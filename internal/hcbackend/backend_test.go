@@ -404,6 +404,75 @@ func TestBackendGet(t *testing.T) {
 	})
 }
 
+// TestGetNativePID proves that Get projects only the hc record's own
+// top-level positive integer pid. A nested foreground pid, a string, a
+// fraction, an exponent, null, a boolean, zero, a negative and an overflow
+// all stay zero; no value is guessed from the caller and no second process
+// query is issued. Live, finished and every prior metadata field are kept.
+func TestGetNativePID(t *testing.T) {
+	target := transport.Target{ID: "t7"}
+	cases := []struct {
+		name string
+		json string
+		want int64
+	}{
+		{"top-level pid", `{"address":"t7","state":"live","status":{"state":"working"},"pid":54449}`, 54449},
+		{"top-level pid wins over nested foreground", `{"address":"t7","state":"live","status":{"state":"working"},"pid":54449,"foreground":{"name":"codex","pid":11111}}`, 54449},
+		{"nested foreground pid alone is unknown", `{"address":"t7","state":"live","status":{"state":"working"},"foreground":{"name":"codex","pid":11111}}`, 0},
+		{"missing pid", `{"address":"t7","state":"live","status":{"state":"idle"}}`, 0},
+		{"zero pid", `{"address":"t7","state":"live","status":{"state":"idle"},"pid":0}`, 0},
+		{"negative pid", `{"address":"t7","state":"live","status":{"state":"idle"},"pid":-7}`, 0},
+		{"string pid is not coerced", `{"address":"t7","state":"live","status":{"state":"idle"},"pid":"54449"}`, 0},
+		{"fraction pid is not truncated", `{"address":"t7","state":"live","status":{"state":"idle"},"pid":54449.5}`, 0},
+		{"exponent pid is not expanded", `{"address":"t7","state":"live","status":{"state":"idle"},"pid":1e3}`, 0},
+		{"null pid", `{"address":"t7","state":"live","status":{"state":"idle"},"pid":null}`, 0},
+		{"boolean pid", `{"address":"t7","state":"live","status":{"state":"idle"},"pid":true}`, 0},
+		{"overflowing pid", `{"address":"t7","state":"live","status":{"state":"idle"},"pid":9223372036854775808}`, 0},
+		{"finished terminal keeps its pid and gone state", `{"address":"t7","state":"finished","status":{"state":"done"},"pid":54449}`, 54449},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			env, calls := fakeHc(t, []fakecli.Rule{{Argv: []string{"get", "t7", "--json"}, Stdout: tc.json}})
+			b := &backend{env: env, client: hc.New(env)}
+			rep := b.Get(context.Background(), target, transport.Call{})
+			if rep.Err != nil || !rep.Valid {
+				t.Fatalf("get failed: err=%v valid=%v", rep.Err, rep.Valid)
+			}
+			if rep.Value.NativePID != tc.want {
+				t.Fatalf("NativePID=%d want %d", rep.Value.NativePID, tc.want)
+			}
+			wantArgv(t, calls(), [][]string{{"get", "t7", "--json"}})
+		})
+	}
+
+	t.Run("a typed pid leaves live status and all prior metadata intact", func(t *testing.T) {
+		const record = `{"address":"t7","name":"w7","state":"live","turn":5,"reported":true,"labels":{"soho.session":"s7","soho.launch_profile":"opencode"},"status":{"state":"working","app":"opencode","msg":"in progress"},"cwd":"/proj","pid":54449,"foreground":{"name":"codex","pid":11111}}`
+		env, _ := fakeHc(t, []fakecli.Rule{{Argv: []string{"get", "t7", "--json"}, Stdout: record}})
+		b := &backend{env: env, client: hc.New(env)}
+		rep := b.Get(context.Background(), target, transport.Call{})
+		if rep.Err != nil || !rep.Valid {
+			t.Fatalf("get failed: err=%v valid=%v", rep.Err, rep.Valid)
+		}
+		wantTerminalFields(t, rep.Value, transport.Terminal{
+			Target:        target,
+			Name:          "w7",
+			PaneID:        "t7",
+			State:         "working",
+			NativeState:   "live",
+			NativePID:     54449,
+			Sequence:      json.RawMessage(`5`),
+			Msg:           "in progress",
+			Cwd:           "/proj",
+			WorkspaceID:   "s7",
+			ProgramHints:  []string{"opencode", "codex"},
+			LaunchProfile: "opencode",
+			Reported:      true,
+			ReporterApp:   "opencode",
+		})
+	})
+}
+
 // wantTerminalFields asserts the strict per-field projection of one Get
 // reply, so a drift in any state, identity or metadata field fails with the
 // field named.
@@ -423,6 +492,9 @@ func wantTerminalFields(t *testing.T, got, want transport.Terminal) {
 	}
 	if got.NativeState != want.NativeState {
 		t.Fatalf("native state %q want %q", got.NativeState, want.NativeState)
+	}
+	if got.NativePID != want.NativePID {
+		t.Fatalf("native pid %d want %d", got.NativePID, want.NativePID)
 	}
 	if string(got.Sequence) != string(want.Sequence) {
 		t.Fatalf("sequence %q want %q", got.Sequence, want.Sequence)

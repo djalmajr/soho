@@ -569,6 +569,28 @@ func reporterAppOf(obj *jsonjs.Object) string {
 	return ""
 }
 
+// nativePIDOf reads the top-level "pid" of the hc get record already fetched
+// by Get. Only a bare, positive base-10 integer that fits in int64 qualifies:
+// a string, fraction, exponent, null, boolean, zero, negative or overflow
+// stays zero, never coerced, and a nested foreground pid is never substituted
+// for a missing top-level one. It parses the same record bytes; it issues no
+// process query and makes no guess about the caller or its children.
+func nativePIDOf(stdout string) int64 {
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+		return 0
+	}
+	raw, ok := record["pid"]
+	if !ok {
+		return 0
+	}
+	pid, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
 // processRecord keeps one successful hc read's raw record on the reply's
 // Process (the exit zero and the record's stdout), so a later slice can read
 // how, complete and why out of it.
@@ -778,7 +800,10 @@ func (b *backend) listAllLocal(ctx context.Context, call transport.Call) transpo
 // are the gone state with no error, like the Herdr backend; any other
 // failure is unavailable with the cause; a live terminal with no status is
 // unknown. The reply's Value also carries the record's source metadata: the
-// soho.launch_profile label, the top-level reported flag and the status app.
+// soho.launch_profile label, the top-level reported flag and the status app,
+// and the record's own top-level positive integer pid (NativePID, zero when
+// it is absent or not an exact positive integer). None of these fields makes
+// a policy decision for the caller.
 func (b *backend) Get(ctx context.Context, target transport.Target, call transport.Call) transport.Reply[transport.Terminal] {
 	out, err := b.run(ctx, call, "get", addr(target))
 	if err != nil {
@@ -802,6 +827,7 @@ func (b *backend) Get(ctx context.Context, target transport.Target, call transpo
 			ParentKnown:   parentKnown,
 			State:         stateOf(obj),
 			NativeState:   nativeStateOf(obj),
+			NativePID:     nativePIDOf(out),
 			Sequence:      turnRaw(json.RawMessage(out)),
 			Msg:           statusMsgOf(obj),
 			Cwd:           cwdOf(obj),
@@ -1531,7 +1557,7 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			return transport.Reply[string]{Err: failure}
 		}
 	}
-	if start.Kind == "opencode" {
+	if start.Kind == "opencode" || start.Kind == "omp" {
 		if err := launchprofile.ValidateNativeLaunchProfile(start.Kind, start.LaunchProfile, args, envOverrides); err != nil {
 			// The shared validator's one fixed value-free error: no
 			// supplied argument, configuration or environment text
@@ -1662,7 +1688,7 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		return startRunFailure(start.Name, err)
 	}
 
-	return b.waitReady(ctx, call, start.Name, address, start.LaunchProfile, startTimeout(start.Timeout), start.StartupDialog)
+	return b.waitReady(ctx, call, start.Name, address, start.LaunchProfile, session, b.env.Get("HC_TERMINAL_ID"), startTimeout(start.Timeout), start.StartupDialog)
 }
 
 // loginShellLaunch wraps the agent launch in the user's login shell: the
@@ -1726,7 +1752,7 @@ func startRunFailure(name string, err error) transport.Reply[string] {
 // second observation is made, and blocked, exited, cancelled and timeout
 // keep their original priority (the qualification runs only after an
 // ordinary success).
-func (b *backend) waitReady(ctx context.Context, call transport.Call, name, address, expectedProfile string, deadline time.Duration, dialog func(context.Context, string, string) transport.StartupDialogAction) transport.Reply[string] {
+func (b *backend) waitReady(ctx context.Context, call transport.Call, name, address, expectedProfile, expectedSession, expectedCaller string, deadline time.Duration, dialog func(context.Context, string, string) transport.StartupDialogAction) transport.Reply[string] {
 	deadlineAt := time.Now().Add(deadline)
 	var lastErr *transport.Failure
 	var lastDialogRead time.Time
@@ -1761,11 +1787,19 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 				// get record: a record that the strict metadata does not
 				// qualify for the admitted profile is a protocol failure
 				// with the known address, never a second observation.
-				if rep.Err == nil && expectedProfile != "" && !primaryProfileReady(out, address) {
-					return transport.Reply[string]{Value: address, Err: &transport.Failure{
-						Kind:    transport.FailureProtocol,
-						Message: "native primary profile readiness metadata mismatch",
-					}}
+				if rep.Err == nil && expectedProfile != "" {
+					message := "native primary profile readiness metadata mismatch"
+					qualified := primaryProfileReady(out, address)
+					if expectedProfile == launchprofile.OMPNativeManagedProfile {
+						message = "native managed OMP readiness metadata mismatch"
+						qualified = managedOMPReady(out, address, name, expectedSession, expectedCaller)
+					}
+					if !qualified {
+						return transport.Reply[string]{Value: address, Err: &transport.Failure{
+							Kind:    transport.FailureProtocol,
+							Message: message,
+						}}
+					}
 				}
 				return *rep
 			}
@@ -1878,6 +1912,32 @@ func primaryProfileReady(out, address string) bool {
 		reporterAppOf(obj),
 		nativeStateOf(obj),
 		stateOf(obj),
+	)
+}
+
+// managedOMPReady qualifies the get record that decided ordinary startup
+// success for the managed native OMP profile. The record must be the created
+// address, carry the requested worker name, the managed launch-profile label,
+// the caller's own session label and a reported omp app that is still live
+// and settled, and report an authoritative positive top-level PID. A Core
+// record that names a parent is also checked against the caller address;
+// an omitted parent is no claim and is not invented. A mismatch on any of
+// these refuses the success on the same record without a second observation.
+func managedOMPReady(out, address, name, session, caller string) bool {
+	obj, ok := terminalObject(out)
+	if !ok || addressOf(obj) != address || nameOf(obj) != name || sessionOfRecord(obj) != session {
+		return false
+	}
+	if parent, known := listedParent(obj); known && parent != "" && caller != "" && parent != caller {
+		return false
+	}
+	return launchprofile.OMPNativeManagedReady(
+		launchProfileOf(obj),
+		reportedOf(obj),
+		reporterAppOf(obj),
+		nativeStateOf(obj),
+		stateOf(obj),
+		nativePIDOf(out),
 	)
 }
 

@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 // SessionFromJournal reads the session UUID from an announced legacy OMP
@@ -34,11 +36,28 @@ func SessionFromJournal(path string) string {
 	return ""
 }
 
+// The template's substitutions are whole expressions, so a value is quoted
+// as one TypeScript string literal and can never break out into code. The
+// legacy observer keeps a literal terminal (and an inert guard); the native
+// Core observer renders its terminal inside the launched process from that
+// process's own HC_TERMINAL_ID and refuses to emit when it is not a valid
+// terminal name. No other environment value reaches the observer.
+const (
+	eventFileToken     = `"__SOHO_EVENT_FILE__"`
+	generationToken    = `"__SOHO_GENERATION__"`
+	terminalExprToken  = "__SOHO_TERMINAL_EXPR__"
+	terminalGuardToken = "__SOHO_TERMINAL_GUARD__"
+	coreTerminalExpr   = `process.env.HC_TERMINAL_ID ?? ""`
+	coreTerminalGuard  = `if (!/^[a-z0-9_-]{1,32}$/.test(TERMINAL)) return;`
+)
+
 // Materialize writes a per-launch copy of the bundled observer with its
 // placeholders replaced by the private event file, generation token and
 // terminal label. The copy lives under the launch's private state directory,
 // so no worker shares another worker's evidence path. The caller owns cleanup
-// of the returned directory when the worker is released.
+// of the returned directory when the worker is released. The terminal is a
+// quoted literal and the native terminal guard stays inert, so the legacy
+// observer's emitted events are unchanged.
 func Materialize(template []byte, stateDir, name, terminal string) (observerPath, eventFile, generation string, err error) {
 	if len(template) == 0 || stateDir == "" || name == "" {
 		return "", "", "", fmt.Errorf("ompevents: incomplete materialization inputs")
@@ -54,9 +73,56 @@ func Materialize(template []byte, stateDir, name, terminal string) (observerPath
 	}
 	eventFile = filepath.Join(dir, "events.jsonl")
 	body := string(template)
-	body = strings.ReplaceAll(body, "__SOHO_EVENT_FILE__", eventFile)
-	body = strings.ReplaceAll(body, "__SOHO_GENERATION__", generation)
-	body = strings.ReplaceAll(body, "__SOHO_TERMINAL__", terminal)
+	body = strings.ReplaceAll(body, eventFileToken, strconv.Quote(eventFile))
+	body = strings.ReplaceAll(body, generationToken, strconv.Quote(generation))
+	body = strings.ReplaceAll(body, terminalExprToken, strconv.Quote(terminal))
+	body = strings.ReplaceAll(body, terminalGuardToken, "")
+	observerPath = filepath.Join(dir, "observer-v1.ts")
+	if err := os.WriteFile(observerPath, []byte(body), 0o600); err != nil {
+		return "", "", "", fmt.Errorf("ompevents: cannot write the private observer: %w", err)
+	}
+	if err := os.WriteFile(eventFile, nil, 0o600); err != nil {
+		return "", "", "", fmt.Errorf("ompevents: cannot create the private event file: %w", err)
+	}
+	return observerPath, eventFile, generation, nil
+}
+
+// MaterializeCore writes a per-launch observer for a managed native Core
+// launch under the same private 0700/0600 state. It takes no terminal from
+// the caller: the launched OMP process renders its own terminal from
+// HC_TERMINAL_ID, so neither the calling terminal nor a worker's guessed name
+// can enter the events. A missing or invalid terminal name makes the observer
+// emit nothing at all, and the consumer's exact terminal join is a second
+// gate. It issues no process query and reads no other environment value.
+func MaterializeCore(template []byte, stateDir, name string) (observerPath, eventFile, generation string, err error) {
+	if len(template) == 0 || !filepath.IsAbs(stateDir) || name == "" {
+		return "", "", "", fmt.Errorf("ompevents: incomplete native materialization inputs")
+	}
+	body := string(template)
+	for _, token := range []string{eventFileToken, generationToken, terminalExprToken, terminalGuardToken} {
+		if !strings.Contains(body, token) {
+			return "", "", "", fmt.Errorf("ompevents: native observer template is missing %s", token)
+		}
+	}
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", "", "", fmt.Errorf("ompevents: cannot create a launch generation: %w", err)
+	}
+	generation = hex.EncodeToString(token[:])
+	dir := filepath.Join(stateDir, "omp-events", generation)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", "", fmt.Errorf("ompevents: cannot create private state: %w", err)
+	}
+	eventFile = filepath.Join(dir, "events.jsonl")
+	body = strings.ReplaceAll(body, eventFileToken, strconv.Quote(eventFile))
+	body = strings.ReplaceAll(body, generationToken, strconv.Quote(generation))
+	body = strings.ReplaceAll(body, terminalExprToken, coreTerminalExpr)
+	body = strings.ReplaceAll(body, terminalGuardToken, coreTerminalGuard)
+	for _, stale := range []string{"__SOHO_EVENT_FILE__", "__SOHO_GENERATION__", "__SOHO_TERMINAL__", terminalExprToken, terminalGuardToken} {
+		if strings.Contains(body, stale) {
+			return "", "", "", fmt.Errorf("ompevents: native observer template has an unreplaced token")
+		}
+	}
 	observerPath = filepath.Join(dir, "observer-v1.ts")
 	if err := os.WriteFile(observerPath, []byte(body), 0o600); err != nil {
 		return "", "", "", fmt.Errorf("ompevents: cannot write the private observer: %w", err)
@@ -96,8 +162,7 @@ func ReadLaunchState(ctx context.Context, stateDir, name string) (LaunchState, b
 		return state, false
 	}
 	dir := filepath.Join(stateDir, "omp-events")
-	resolvedDir, err := filepath.EvalSymlinks(dir)
-	if err != nil || resolvedDir != filepath.Clean(dir) {
+	if !ownedEventsDir(dir) {
 		return state, false
 	}
 	path := filepath.Join(dir, name+".json")
@@ -134,6 +199,76 @@ func ReadLaunchState(ctx context.Context, stateDir, name string) (LaunchState, b
 	return state, true
 }
 
+// ownedEventsDir reports whether the managed events directory is a real
+// directory and not itself a symlink. Ancestors may be symlinks (a temp root
+// on macOS is), but the managed directory and the files inside it may not be
+// redirected.
+func ownedEventsDir(dir string) bool {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	_, err = filepath.EvalSymlinks(dir)
+	return err == nil
+}
+
+// WriteLaunchState writes one private launch binding with the same strict
+// shape ReadLaunchState accepts. It writes a fresh 0600 file in the owned
+// directory and renames it onto the binding, then re-reads and requires the
+// exact value, so a redirected or partially written binding is never
+// published as an owner's proof.
+func WriteLaunchState(ctx context.Context, stateDir, name string, state LaunchState) bool {
+	if ctx.Err() != nil || stateDir == "" || name == "" ||
+		strings.ContainsAny(name, "/\\\t\r\n") || strings.HasPrefix(name, ".") {
+		return false
+	}
+	dir := filepath.Join(stateDir, "omp-events")
+	if !ownedEventsDir(dir) {
+		return false
+	}
+	path := filepath.Join(dir, name+".json")
+	if filepath.Dir(path) != dir || !safeGeneration(state.Generation) ||
+		state.EventFile == "" || !filepath.IsAbs(state.EventFile) ||
+		strings.ContainsAny(state.EventFile, "\t\r\n") ||
+		filepath.Dir(state.EventFile) != filepath.Join(dir, state.Generation) {
+		return false
+	}
+	body, err := json.Marshal(state)
+	if err != nil || len(body) >= 4096 {
+		return false
+	}
+	body = append(body, '\n')
+	tmp := filepath.Join(dir, name+".json.tmp-"+state.Generation)
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return false
+	}
+	_, writeErr := file.Write(body)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil || os.Rename(tmp, path) != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	read, ok := ReadLaunchState(ctx, stateDir, name)
+	return ok && read == state
+}
+
+// BindCoreTerminal records the exact Core terminal address a fresh Get has
+// joined to the launch generation. It only ever fills an empty binding or
+// repeats the same address, so a different or unconfirmed terminal cannot
+// take ownership of another launch's evidence.
+func BindCoreTerminal(ctx context.Context, stateDir, name, terminal string) bool {
+	if ctx.Err() != nil || !transport.ValidTerminalName(terminal) {
+		return false
+	}
+	state, ok := ReadLaunchState(ctx, stateDir, name)
+	if !ok || (state.Terminal != "" && state.Terminal != terminal) {
+		return false
+	}
+	state.Terminal = terminal
+	return WriteLaunchState(ctx, stateDir, name, state)
+}
+
 // Cleanup removes one exact locally owned observer generation and its binding.
 // It must be called under the caller's existing state lock and only after the
 // worker is confirmed gone. It reads the binding again and refuses to remove
@@ -145,8 +280,7 @@ func Cleanup(ctx context.Context, stateDir, name, generation string) bool {
 		return false
 	}
 	dir := filepath.Join(stateDir, "omp-events")
-	resolved, err := filepath.EvalSymlinks(dir)
-	if err != nil || resolved != filepath.Clean(dir) {
+	if !ownedEventsDir(dir) {
 		return false
 	}
 	state, ok := ReadLaunchState(ctx, stateDir, name)
@@ -195,8 +329,7 @@ func RemoveGeneration(ctx context.Context, stateDir, generation string) bool {
 		return false
 	}
 	dir := filepath.Join(stateDir, "omp-events")
-	resolved, err := filepath.EvalSymlinks(dir)
-	if err != nil || resolved != filepath.Clean(dir) {
+	if !ownedEventsDir(dir) {
 		return false
 	}
 	genDir := filepath.Join(dir, generation)

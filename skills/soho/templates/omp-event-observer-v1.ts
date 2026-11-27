@@ -3,14 +3,16 @@
 // only bounded evidence: event name, pid, session, terminal, a SHA-256 of input
 // text, timestamps and compaction IDs. No prompt, model response, provider
 // error, secret, personal metadata or user configuration is ever written.
-// Soho materializes a per-launch copy by replacing the three __SOHO_*__ tokens;
-// the bundled template itself carries only placeholders.
+// Soho materializes a per-launch copy by replacing the __SOHO_*__ tokens; the
+// bundled template itself carries only placeholders. Legacy launches receive
+// a quoted terminal literal; native Core launches render the terminal from
+// their own HC_TERMINAL_ID and refuse to emit when it is missing or invalid.
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 
 const EVENT_FILE = "__SOHO_EVENT_FILE__";
 const GENERATION = "__SOHO_GENERATION__";
-const TERMINAL = "__SOHO_TERMINAL__";
+const TERMINAL = __SOHO_TERMINAL_EXPR__;
 
 function digest(text: unknown): string {
   if (typeof text !== "string") return "";
@@ -25,6 +27,7 @@ export default function sohoOMPEventObserver(api: any): void {
       // object. A hook without a verified nonempty session proves nothing.
       const session = ctx?.sessionManager?.getSessionId();
       if (typeof session !== "string" || !session) return;
+      __SOHO_TERMINAL_GUARD__
       const pid = process.pid;
       const prev = type === "session_switch" && lastSession ? lastSession : undefined;
       lastSession = session;

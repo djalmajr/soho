@@ -629,7 +629,9 @@ func TestSpawnOMPLaneAndCoreAdmission(t *testing.T) {
 		if _, err := fakecli.Install(t, f.bin, "hc", nil); err != nil {
 			t.Fatal(err)
 		}
-		const want = "spawn: managed OMP workers require the legacy Herdr transport. Use transport=herdr"
+		// A native managed launch is admitted only with a Core terminal
+		// identity; without one it refuses before any hc call or side effect.
+		const want = "transport=hc: not inside an hc terminal (HC_TERMINAL_ID is not set); run soho from a terminal started with hc"
 		if got := assertOMPSpawnRefusal(t, f, args, want); got != want {
 			t.Fatalf("refusal=%q, want %q", got, want)
 		}

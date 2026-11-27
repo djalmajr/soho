@@ -216,6 +216,101 @@ func armOMPEvents(o *spawnOptions, env platform.Env, cwd, sd string, agentArgs [
 	return append(agentArgs, "-e", observer)
 }
 
+// nativeOMPManaged reports the one narrow native OMP path this slice admits:
+// an explicitly configured managed profile on transport=hc. Every other OMP
+// request, including the ordinary hc backend start, stays as unsupported as
+// it was before.
+func nativeOMPManaged(kind string, env platform.Env) bool {
+	return kind == "omp" && env.Get("SOHO_TRANSPORT") == "hc"
+}
+
+// armOMPEventsCore is the fail-closed native counterpart of armOMPEvents. It
+// runs before terminal.run: the packaged observer must resolve at its exact
+// versioned path with exact bytes, and the private generation and its binding
+// must be written before any Core terminal exists. It appends exactly one -e
+// pair carrying the private copy; a missing or unverifiable asset refuses the
+// launch instead of silently running an unobserved worker.
+func armOMPEventsCore(o *spawnOptions, env platform.Env, cwd, sd string, agentArgs []string) []string {
+	refuse := func(detail string) {
+		core.DieFriction("spawn: cannot confirm the managed native OMP observer before launch: "+detail+"; nothing was launched", 4, "", "spawn")
+	}
+	if o.ompPolicyPath == "" {
+		refuse("the managed policy was not verified")
+	}
+	asset, err := ompevents.AssetPath(env, cwd)
+	if err != nil {
+		refuse(err.Error())
+	}
+	verified, err := os.ReadFile(asset)
+	if err != nil {
+		refuse("the packaged observer could not be read")
+	}
+	observer, eventFile, generation, err := ompevents.MaterializeCore(verified, sd, o.name)
+	if err != nil {
+		refuse(err.Error())
+	}
+	if !ompevents.WriteLaunchState(context.Background(), sd, o.name, ompevents.LaunchState{
+		Generation: generation, EventFile: eventFile,
+	}) {
+		refuse("the private launch binding could not be written")
+	}
+	return append(agentArgs, "-e", observer)
+}
+
+// joinManagedOMPCore is the post-start registration gate. It joins the exact
+// address terminal.run returned to a fresh Core Get of that address, the
+// observed launch metadata and positive PID, and an exact nonempty session in
+// the private generation this spawn materialized. A refused join leaves the
+// terminal and its private evidence untouched for manual release and appends
+// no roster row; nothing is guessed from another name, home or observation.
+func joinManagedOMPCore(o *spawnOptions, svc transport.Services, ctx *core.Config, env platform.Env, address string) {
+	refuse := func(detail string) {
+		core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal '%s' is not registered for this launch: %s; the terminal and its private evidence are preserved for inspection; nothing was registered", address, detail), 4, "", "spawn")
+	}
+	stateDir := o.registryDir
+	if stateDir == "" {
+		refuse("no owned private state root was resolved")
+	}
+	bg := context.Background()
+	get := svc.Runtime.Get(bg, transport.Target{ID: address}, transport.Call{})
+	if get.Err != nil || !get.Valid {
+		refuse("the fresh Core read of that address failed")
+	}
+	observed := get.Value
+	if observed.Target.ID != address || observed.PaneID != address || observed.Name != o.name {
+		refuse("the fresh Core read names another terminal")
+	}
+	if observed.LaunchProfile != kinds.OMPNativeManagedProfile {
+		refuse("the fresh Core read has no managed launch profile")
+	}
+	if !observed.Reported || observed.ReporterApp != "omp" || observed.NativeState != "live" ||
+		(observed.State != "idle" && observed.State != "done") {
+		refuse("the fresh Core read is not a live, reported omp worker")
+	}
+	if observed.NativePID <= 0 {
+		refuse("the fresh Core read has no positive Core PID")
+	}
+	caller := svc.Runtime.Caller()
+	if observed.WorkspaceID == "" || (caller.WorkspaceID != "" && observed.WorkspaceID != caller.WorkspaceID) {
+		refuse("the fresh Core read is not owned by the caller's workspace")
+	}
+	state, ok := ompevents.ReadLaunchState(bg, stateDir, o.name)
+	if !ok || (state.Terminal != "" && state.Terminal != address) {
+		refuse("no owned private binding for this launch")
+	}
+	records, ok := ompevents.ReadAll(bg, state.EventFile, filepath.Dir(state.EventFile))
+	if !ok {
+		refuse("the private event file could not be read")
+	}
+	session, ok := ompevents.CurrentCoreSession(records, address, observed.NativePID, state.Generation)
+	if !ok || session == "" {
+		refuse("no exact session for this terminal, PID and generation")
+	}
+	if !ompevents.BindCoreTerminal(bg, stateDir, o.name, address) {
+		refuse("the exact terminal could not be bound to the launch generation")
+	}
+}
+
 func refuseOMPReuse() {
 	core.DieFriction("spawn: worker has no matching verified managed OMP launch; reopen it or release it before reusing that name", 2, "", "spawn")
 }

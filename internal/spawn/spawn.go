@@ -1258,15 +1258,17 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	core.ResolveRole(o.role, env, cwd)
 	flagModel := o.model
 	res := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
-	if res.Kind == "omp" && env.Get("SOHO_TRANSPORT") == "hc" {
-		core.DieFriction("spawn: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, "", "spawn")
-	}
+	// A managed native OMP spawn is admitted only through the versioned
+	// profile resolved and validated below. An ordinary (empty-profile) OMP
+	// start under hc stays explicitly unsupported in the backend.
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: hc has no rename; the orchestrator keeps its
 		// terminal name and nothing else happens.
 		warnOnce("hc-no-rename", "spawn: transport=hc has no rename; the orchestrator keeps its terminal name", ctx, env, cwd, admissionOnly, warn)
 	}
-	deferRename := res.Kind == "omp"
+	// A managed native OMP launch has no pane to rename: hc has no rename
+	// verb, so it must not enter the legacy OMP deferred-rename path.
+	deferRename := res.Kind == "omp" && env.Get("SOHO_TRANSPORT") != "hc"
 	if res.Kind == "opencode" && env.Get("SOHO_TRANSPORT") != "hc" {
 		selector, err := core.OpenCodeTUIProfile(ctx, env)
 		if err != nil {
@@ -1443,8 +1445,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		opens := (plan.action == "" || plan.action == "open") && reuseRow == "" && unavailable == ""
 		nativeProfile := ""
-		if kind == "opencode" {
+		switch kind {
+		case "opencode":
 			nativeProfile = kinds.OpenCodePrimaryProfile
+		case "omp":
+			if env.Get("SOHO_TRANSPORT") == "hc" {
+				nativeProfile = kinds.OMPNativeManagedProfile
+			}
 		}
 		canStart := env.Get("SOHO_TRANSPORT") != "hc" || kinds.NativeStatusSupported(kind, nativeProfile)
 		if opens && canStart && len(refuseParts) == 0 && !capacity.Full {
@@ -1656,6 +1663,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		return name
 	}
+	if nativeOMPManaged(kind, env) && o.name != "" && nameTaken(o.name) {
+		core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
+	}
 	if o.name != "" {
 		if nameTaken(o.name) {
 			taken := o.name
@@ -1681,7 +1691,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	native, agentArgs := freshSpawnArgs(o, lane, kind, ctx, env, cwd, res, false)
 	if kind == "omp" {
-		agentArgs = armOMPEvents(&o, env, cwd, sd, agentArgs)
+		if nativeOMPManaged(kind, env) {
+			agentArgs = armOMPEventsCore(&o, env, cwd, sd, agentArgs)
+		} else {
+			agentArgs = armOMPEvents(&o, env, cwd, sd, agentArgs)
+		}
 	}
 	warnFreshSpawnModelOrigin(o, kind, modelSpec, lane, res, ctx, env, cwd, warn)
 	if explainMismatch != nil {
@@ -1798,6 +1812,17 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// shell. Only an actual create/split exported this new reservation.
 		if e2ePort != "" && paneEnv.Get("SOHO_CREATED_E2E_PANE") != o.pane {
 			e2ePort = ""
+		}
+	}
+	// A managed native OMP launch must never detach from a safety refusal:
+	// an existing row or a live terminal of the final name is refused before
+	// any task-pointer retirement, terminal creation or roster mutation.
+	if nativeOMPManaged(kind, env) {
+		if existing := core.RosterLine(sd, o.name); existing != "" {
+			core.DieFriction(fmt.Sprintf("spawn: managed OMP worker '%s' already has a roster row; reuse or release it before spawning", o.name), 4, "", "spawn")
+		}
+		if nameTaken(o.name) {
+			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
 		}
 	}
 	// Reuse paths returned above. This path starts a new agent, including
@@ -2490,6 +2515,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				}
 			}
 			o.pane = rep.Value
+			if nativeOMPManaged(kind, env) {
+				joinManagedOMPCore(o, svc, ctx, env, rep.Value)
+			}
 			return
 		}
 		if rep.Err.Kind == transport.FailureRunOutcomeUnknown {
@@ -2499,6 +2527,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain; requested terminal '%s' preserved for manual inspection", o.name), 4, "", "spawn")
 		}
 		if rep.Err.Kind == transport.FailureConflict {
+			if nativeOMPManaged(kind, env) {
+				core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing to rename after private evidence was materialized; release the name and retry", o.name), 4, "", "spawn")
+			}
 			if tries+1 >= 10 {
 				core.DieFriction(fmt.Sprintf("spawn: no free hc terminal name for '%s' after 10 tries", base), 4, "", "spawn")
 			}
