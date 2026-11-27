@@ -161,6 +161,14 @@ type Terminal struct {
 	// missing/non-string stays empty), independent of mapped agent activity
 	// in State. Source metadata for local verification, never a public field.
 	NativeState string
+	// NativePID is the terminal's own top-level positive integer process ID
+	// as reported by the backend's typed record (e.g. the hc get record's
+	// top-level "pid", never a foreground child's or a caller's guess). Zero
+	// means unknown: an absent, zero, negative, non-integer or overflowing
+	// value stays zero, never coerced. It is source metadata for a local
+	// identity join, never a public field, and it does not by itself assert
+	// liveness, a qualified address or any other caller policy.
+	NativePID int64
 	// Parent is the native terminal address of its parent, or empty when
 	// the backend reports none. ParentKnown is false when the backend sent a
 	// parent that is not a string: Parent "" then proves nothing. Source

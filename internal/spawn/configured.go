@@ -6,11 +6,18 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
 )
 
 func resolveSpawnLaunchProfile(kind, model, effort string, ctx *core.Config, env platform.Env) (kinds.LaunchProfile, error) {
+	if kind == "omp" && env.Get("SOHO_TRANSPORT") == "hc" {
+		// The managed native OMP profile is an inert label plus the exact
+		// validated model pair. Approval and effort keep their existing
+		// explicit flags; nothing is read from config or the provider.
+		return launchprofile.ResolveOMPNativeManaged(model)
+	}
 	if kind != "opencode" {
 		return kinds.LaunchProfile{}, nil
 	}

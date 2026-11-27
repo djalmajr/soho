@@ -23,6 +23,10 @@ type LaunchProfile = launchprofile.Profile
 // qualification requires.
 const OpenCodePrimaryProfile = launchprofile.OpenCodePrimaryProfile
 
+// OMPNativeManagedProfile is the only profile under which native Core may
+// start a managed OMP worker; an ordinary OMP start stays unsupported.
+const OMPNativeManagedProfile = launchprofile.OMPNativeManagedProfile
+
 // The value-free refusal errors the resolver returns. They are aliases of
 // the neutral launchprofile sentinels, so the existing private names and
 // their identity semantics stay exactly the same: they never carry the
@@ -164,4 +168,15 @@ func OpenCodePrimaryObserved(t transport.Terminal) bool {
 // ready: its reported agent activity is idle or done.
 func OpenCodePrimaryReady(t transport.Terminal) bool {
 	return launchprofile.OpenCodePrimaryReady(t.LaunchProfile, t.Reported, t.ReporterApp, t.NativeState, t.State)
+}
+
+// OMPNativeManagedObserved reports whether one terminal observation is the
+// managed native OMP launch, including its authoritative positive Core PID.
+func OMPNativeManagedObserved(t transport.Terminal) bool {
+	return launchprofile.OMPNativeManagedObserved(t.LaunchProfile, t.Reported, t.ReporterApp, t.NativeState, t.NativePID)
+}
+
+// OMPNativeManagedReady additionally requires settled agent activity.
+func OMPNativeManagedReady(t transport.Terminal) bool {
+	return launchprofile.OMPNativeManagedReady(t.LaunchProfile, t.Reported, t.ReporterApp, t.NativeState, t.State, t.NativePID)
 }

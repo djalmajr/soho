@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -416,5 +417,217 @@ func TestObserverTemplateUsesHookContext(t *testing.T) {
 	b, _ := json.Marshal(Record{V: 1, Type: "session_switch", Session: sessionB, Prev: sessionA, Generation: genA})
 	if !strings.Contains(string(b), `"prev":"`+sessionA+`"`) {
 		t.Fatalf("Go record does not carry prev: %s", b)
+	}
+}
+
+const (
+	coreTerminal   = "t2"
+	corePID        = int64(93407)
+	coreGeneration = "0e329f523a216ddb177f1f880669acbc"
+)
+
+// TestMaterializeCore proves the explicit native entry takes no terminal
+// from its caller: the launched process renders its own HC_TERMINAL_ID and
+// emits nothing when it is missing or invalid. The private 0700/0600 state,
+// bounded generation token and safe literal substitution are unchanged, and
+// the legacy Materialize still writes a quoted literal with an inert guard.
+func TestMaterializeCore(t *testing.T) {
+	stateDir := t.TempDir()
+	observer, events, generation, err := MaterializeCore([]byte(ObserverBytes), stateDir, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !safeGeneration(generation) {
+		t.Fatalf("generation %q is not the exact 32-hex launch token", generation)
+	}
+	dir := filepath.Dir(observer)
+	if filepath.Dir(dir) != filepath.Join(stateDir, "omp-events") || filepath.Base(observer) != "observer-v1.ts" || events != filepath.Join(dir, "events.jsonl") {
+		t.Fatalf("paths observer=%q events=%q dir=%q", observer, events, dir)
+	}
+	for _, tc := range []struct {
+		path string
+		want os.FileMode
+	}{
+		{dir, 0o700},
+		{observer, 0o600},
+		{events, 0o600},
+	} {
+		info, err := os.Stat(tc.path)
+		if err != nil {
+			t.Fatalf("stat %q: %v", tc.path, err)
+		}
+		if info.Mode().Perm() != tc.want {
+			t.Fatalf("%q perm %o want %o", tc.path, info.Mode().Perm(), tc.want)
+		}
+	}
+	if info, err := os.Stat(events); err != nil || info.Size() != 0 {
+		t.Fatalf("event file is not an empty private baseline: info=%v err=%v", info, err)
+	}
+	body, err := os.ReadFile(observer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(body)
+	for _, want := range []string{
+		`const TERMINAL = process.env.HC_TERMINAL_ID ?? "";`,
+		`if (!/^[a-z0-9_-]{1,32}$/.test(TERMINAL)) return;`,
+		`const GENERATION = "` + generation + `";`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("native observer lacks %q", want)
+		}
+	}
+	if n := strings.Count(s, "process.env"); n != 1 {
+		t.Fatalf("observer reads %d environment values, want only HC_TERMINAL_ID: %d", n, n)
+	}
+	if strings.Contains(s, `const TERMINAL = "`) {
+		t.Fatal("native observer rendered a caller-supplied or guessed terminal literal")
+	}
+	for _, stale := range []string{"__SOHO_EVENT_FILE__", "__SOHO_GENERATION__", "__SOHO_TERMINAL_EXPR__", "__SOHO_TERMINAL_GUARD__"} {
+		if strings.Contains(s, stale) {
+			t.Fatalf("native observer left token %s unreplaced", stale)
+		}
+	}
+
+	t.Run("legacy terminal is one safely quoted literal with an inert guard", func(t *testing.T) {
+		hostile := "a\"\\b\nc"
+		legacy, _, _, err := Materialize([]byte(ObserverBytes), stateDir, "worker", hostile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLine := `const TERMINAL = ` + strconv.Quote(hostile) + `;`
+		found := false
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == wantLine {
+				found = true
+			}
+			if strings.Contains(line, "__SOHO_") && strings.Contains(line, "TERMINAL") {
+				t.Fatalf("legacy observer left a terminal token: %q", line)
+			}
+		}
+		if !found {
+			t.Fatalf("legacy observer lacks the safely quoted terminal line %q", wantLine)
+		}
+	})
+
+	t.Run("a non-absolute state root is refused", func(t *testing.T) {
+		if _, _, _, err := MaterializeCore([]byte(ObserverBytes), "relative", "worker"); err == nil {
+			t.Fatal("relative native state root was admitted")
+		}
+	})
+}
+
+func coreRec(typ string, ts int64, f func(*Record)) Record {
+	r := Record{V: 1, Type: typ, PID: corePID, Session: sessionA, Terminal: coreTerminal, Generation: coreGeneration, TS: ts}
+	if f != nil {
+		f(&r)
+	}
+	return r
+}
+
+// TestCurrentCoreSession is the exact native identity join. It requires one
+// bound nonempty session_start, accepts only a properly linked same-PID
+// session_switch, and refuses blank, replaced, foreign, broken-history and
+// unbound records. The evidence it returns is only the current UUID.
+func TestCurrentCoreSession(t *testing.T) {
+	start := coreRec("session_start", 100, nil)
+	switchAB := coreRec("session_switch", 200, func(r *Record) { r.Prev = sessionA; r.Session = sessionB })
+	inputA := coreRec("input", 150, func(r *Record) { r.SHA256 = digestA })
+
+	cases := []struct {
+		name    string
+		records []Record
+		term    string
+		pid     int64
+		gen     string
+		want    string
+		ok      bool
+	}{
+		{"session start only", []Record{start}, coreTerminal, corePID, coreGeneration, sessionA, true},
+		{"linked same-pid switch keeps the new session", []Record{start, switchAB}, coreTerminal, corePID, coreGeneration, sessionB, true},
+		{"no records", nil, coreTerminal, corePID, coreGeneration, "", false},
+		{"no session start", []Record{inputA}, coreTerminal, corePID, coreGeneration, "", false},
+		{"record before session start is unbound", []Record{inputA, start}, coreTerminal, corePID, coreGeneration, "", false},
+		{"two starts are ambiguous", []Record{start, coreRec("session_start", 110, nil)}, coreTerminal, corePID, coreGeneration, "", false},
+		{"start with a previous uuid is not a start", []Record{coreRec("session_start", 100, func(r *Record) { r.Prev = sessionB })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"blank start session", []Record{coreRec("session_start", 100, func(r *Record) { r.Session = "" })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"malformed start session", []Record{coreRec("session_start", 100, func(r *Record) { r.Session = "not-a-uuid" })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"switch with a wrong previous uuid", []Record{start, coreRec("session_switch", 200, func(r *Record) { r.Prev = sessionB; r.Session = sessionB })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"switch with no previous uuid", []Record{start, coreRec("session_switch", 200, func(r *Record) { r.Session = sessionB })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"switch to the same session", []Record{start, coreRec("session_switch", 200, nil)}, coreTerminal, corePID, coreGeneration, "", false},
+		{"switch from a different pid", []Record{start, coreRec("session_switch", 200, func(r *Record) { r.Prev = sessionA; r.Session = sessionB; r.PID = 99999 })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"previous session after the switch is stale", []Record{start, switchAB, inputA}, coreTerminal, corePID, coreGeneration, "", false},
+		{"record from another terminal", []Record{start, switchAB, coreRec("input", 300, func(r *Record) { r.Terminal = "t3" })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"record with an empty terminal is not bound", []Record{coreRec("session_start", 100, func(r *Record) { r.Terminal = "" })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"record from another generation", []Record{start, coreRec("input", 150, func(r *Record) { r.SHA256 = digestA; r.Generation = "gen-b" })}, coreTerminal, corePID, coreGeneration, "", false},
+		{"legacy terminal form is not a core anchor", []Record{start}, terminalA, corePID, coreGeneration, "", false},
+		{"foreign expected pid", []Record{start}, coreTerminal, 1, coreGeneration, "", false},
+		{"zero expected pid", []Record{start}, coreTerminal, 0, coreGeneration, "", false},
+		{"foreign expected generation", []Record{start}, coreTerminal, corePID, genA, "", false},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := CurrentCoreSession(tc.records, tc.term, tc.pid, tc.gen)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("CurrentCoreSession = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+
+	// The exact private-receipt shape from the binding experiment, joined
+	// through the same strict Parse entry point the future consumer uses.
+	t.Run("private receipt shape joins to the switched session", func(t *testing.T) {
+		data := []byte(`{"v":1,"type":"session_start","pid":93407,"session":"01a21f2e-fe8e-76a2-83f8-9155e80a8d6f","terminal":"t2","generation":"0e329f523a216ddb177f1f880669acbc","ts":1795819503611}` + "\n" +
+			`{"v":1,"type":"session_switch","pid":93407,"session":"01a21f2f-00dc-77d7-b9b1-d7d22e3ef802","terminal":"t2","generation":"0e329f523a216ddb177f1f880669acbc","prev":"01a21f2e-fe8e-76a2-83f8-9155e80a8d6f","ts":1795819503859}` + "\n")
+		records, ok := Parse(data)
+		if !ok {
+			t.Fatal("receipt-shaped records were rejected by Parse")
+		}
+		got, ok := CurrentCoreSession(records, "t2", 93407, "0e329f523a216ddb177f1f880669acbc")
+		if !ok || got != "01a21f2f-00dc-77d7-b9b1-d7d22e3ef802" {
+			t.Fatalf("receipt join = (%q, %v)", got, ok)
+		}
+	})
+}
+
+// TestBindCoreTerminal pins ownership of one generated binding: a fresh
+// launch starts unbound, the exact verified address can be written once, and
+// a different terminal can never take over the same generation.
+func TestBindCoreTerminal(t *testing.T) {
+	stateDir := t.TempDir()
+	_, eventFile, generation, err := MaterializeCore([]byte(ObserverBytes), stateDir, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := LaunchState{Generation: generation, EventFile: eventFile}
+	if !WriteLaunchState(context.Background(), stateDir, "worker", state) {
+		t.Fatal("initial binding was refused")
+	}
+	if got, ok := ReadLaunchState(context.Background(), stateDir, "worker"); !ok || got != state {
+		t.Fatalf("initial binding = %+v, %v", got, ok)
+	}
+	if !BindCoreTerminal(context.Background(), stateDir, "worker", "t7") {
+		t.Fatal("binding the exact terminal was refused")
+	}
+	got, ok := ReadLaunchState(context.Background(), stateDir, "worker")
+	if !ok || got.Terminal != "t7" || got.Generation != generation || got.EventFile != eventFile {
+		t.Fatalf("bound state = %+v, %v", got, ok)
+	}
+	if !BindCoreTerminal(context.Background(), stateDir, "worker", "t7") {
+		t.Fatal("rebinding the same terminal was refused")
+	}
+	if BindCoreTerminal(context.Background(), stateDir, "worker", "t9") {
+		t.Fatal("a different terminal took over the generation")
+	}
+	if BindCoreTerminal(context.Background(), stateDir, "worker", "w0:p0") {
+		t.Fatal("a legacy terminal form was bound")
+	}
+	if got, ok := ReadLaunchState(context.Background(), stateDir, "worker"); !ok || got.Terminal != "t7" {
+		t.Fatalf("ownership drifted: %+v, %v", got, ok)
 	}
 }

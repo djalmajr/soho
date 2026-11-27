@@ -15,6 +15,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -41,6 +43,13 @@ type Profile struct {
 // backend's start request carries and the record field its readiness
 // qualification requires.
 const OpenCodePrimaryProfile = "opencode-primary-v2"
+
+// OMPNativeManagedProfile is the only launch profile under which native Core
+// may start a managed OMP worker. It is an inert label plus an exact,
+// validated argv shape: no new user setting, no argument pass-through and no
+// broad OMP kind capability. An ordinary (empty-profile) OMP start stays
+// unsupported.
+const OMPNativeManagedProfile = "omp-native-managed-v1"
 
 // The value-free refusal errors the resolver returns. They never carry the
 // caller's model or inline configuration text, so a bad reference or config
@@ -224,17 +233,36 @@ func agentsBuildObject(root map[string]any) (map[string]any, error) {
 // NativeStatusSupported reports whether a launch profile is supported for
 // native status under transport=hc: the five kinds whose executable
 // reports the 7501 status the hc backend observes carry the empty
-// (pass-through) profile, and opencode carries exactly the primary
-// profile. Every other combination is unsupported.
+// (pass-through) profile, opencode carries exactly the primary profile,
+// and omp carries only the explicit managed profile. Every other
+// combination, including an ordinary empty-profile omp, is unsupported.
 func NativeStatusSupported(kind, profile string) bool {
 	switch kind {
 	case "claude", "codex", "pi", "grok", "agy":
 		return profile == ""
 	case "opencode":
 		return profile == OpenCodePrimaryProfile
+	case "omp":
+		return profile == OMPNativeManagedProfile
 	default:
 		return false
 	}
+}
+
+// managedOMPModelRef is the exact provider/model grammar the spawn already
+// requires of a managed OMP request. Keeping the same grammar here means the
+// backend's profile validator cannot admit a model the spawn would refuse.
+var managedOMPModelRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:/@+-]*$`)
+
+// ResolveOMPNativeManaged returns the inert managed OMP profile for one
+// explicit model reference. It carries no environment override and no extra
+// argv beyond the exact model pair; approval and effort stay as the spawn's
+// existing explicit flags. It reads nothing and mutates nothing.
+func ResolveOMPNativeManaged(model string) (Profile, error) {
+	if !managedOMPModelRef.MatchString(model) {
+		return Profile{}, ErrInvalidNativeProfile
+	}
+	return Profile{Name: OMPNativeManagedProfile, ModelArgs: []string{"--model", model}}, nil
 }
 
 // ValidateNativeLaunchProfile refuses a launch profile the native hc
@@ -254,10 +282,19 @@ func NativeStatusSupported(kind, profile string) bool {
 // model, configuration and optional directory must return exactly the
 // candidate environment map. Every refusal is the one fixed value-free
 // error, so no argument, configuration or directory text reaches the
-// error channel.
+// error channel. The managed OMP profile admits only the exact spawn-generated
+// argv — one approval mode, one exact model pair, one effort pair, the verified
+// managed policy pair and at most one appended private observer pair — with no
+// per-child environment override.
 func ValidateNativeLaunchProfile(kind, profile string, args []string, overrides map[string]string) error {
 	if !NativeStatusSupported(kind, profile) {
 		return ErrInvalidNativeProfile
+	}
+	if kind == "omp" {
+		if len(overrides) != 0 {
+			return ErrInvalidNativeProfile
+		}
+		return validateManagedOMPArgs(args)
 	}
 	if kind != "opencode" {
 		return nil
@@ -339,6 +376,93 @@ func ValidateNativeLaunchProfile(kind, profile string, args []string, overrides 
 		}
 	}
 	return nil
+}
+
+// validateManagedOMPArgs accepts only the exact managed OMP argv the spawn
+// builds. The optional last pair is the byte-verified private observer the
+// spawn appends before terminal.run; its path must be absolute, carry the
+// versioned filename and hold no tab or line break. Any extra, reordered,
+// repeated or unknown token is refused with the same value-free error.
+func validateManagedOMPArgs(args []string) error {
+	n := len(args)
+	if n != 6 && n != 8 && n != 10 {
+		return ErrInvalidNativeProfile
+	}
+	if args[0] != "--approval-mode" {
+		return ErrInvalidNativeProfile
+	}
+	switch args[1] {
+	case "always-ask", "write", "yolo":
+	default:
+		return ErrInvalidNativeProfile
+	}
+	if args[2] != "--model" || !managedOMPModelRef.MatchString(args[3]) {
+		return ErrInvalidNativeProfile
+	}
+	if args[4] != "--thinking" {
+		return ErrInvalidNativeProfile
+	}
+	switch args[5] {
+	case "low", "medium", "high", "xhigh", "max":
+	default:
+		return ErrInvalidNativeProfile
+	}
+	// The spawn validates its argv before it appends the verified policy and
+	// observer pairs; the backend validates the final argv, so both shapes
+	// are admitted only in this order and only with exact versioned paths.
+	next := 6
+	if n >= 8 && args[6] == "--config" {
+		if !managedOMPPolicyPath(args[7]) {
+			return ErrInvalidNativeProfile
+		}
+		next = 8
+	}
+	if n == next+2 {
+		if args[next] != "-e" || !managedOMPObserverPath(args[next+1]) {
+			return ErrInvalidNativeProfile
+		}
+		next += 2
+	}
+	if n != next {
+		return ErrInvalidNativeProfile
+	}
+	return nil
+}
+
+// managedOMPPolicyPath and managedOMPObserverPath accept only the exact
+// versioned, absolute, newline-free asset paths the managed spawn can have
+// produced. They are path-shape checks, not existence checks: byte verification
+// happens at the packaged-asset resolver before any terminal exists.
+func managedOMPPolicyPath(path string) bool {
+	if !filepath.IsAbs(path) || strings.ContainsAny(path, "\t\r\n") || len(path) > 4096 {
+		return false
+	}
+	switch filepath.Base(path) {
+	case "omp-managed-v3.yml", "omp-managed-read-only-v1.yml":
+		return true
+	default:
+		return false
+	}
+}
+
+func managedOMPObserverPath(path string) bool {
+	return filepath.IsAbs(path) && filepath.Base(path) == "observer-v1.ts" &&
+		!strings.ContainsAny(path, "\t\r\n") && len(path) <= 4096
+}
+
+// OMPNativeManagedObserved reports whether one terminal observation is the
+// managed native OMP launch: the exact profile label, the record's own
+// reported flag, the reporter application omp, the raw native lifecycle live
+// and a positive authoritative Core PID. A foreign app, an unreported or
+// finished record, or a zero PID proves nothing.
+func OMPNativeManagedObserved(profile string, reported bool, app, nativeState string, pid int64) bool {
+	return profile == OMPNativeManagedProfile && reported && app == "omp" && nativeState == "live" && pid > 0
+}
+
+// OMPNativeManagedReady additionally requires the mapped agent activity to
+// have settled (idle or done).
+func OMPNativeManagedReady(profile string, reported bool, app, nativeState, state string, pid int64) bool {
+	return OMPNativeManagedObserved(profile, reported, app, nativeState, pid) && (state == "idle" || state == "done")
 }
 
 // OpenCodePrimaryObserved reports whether one terminal observation is

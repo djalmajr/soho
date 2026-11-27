@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 const (
@@ -179,6 +180,51 @@ func samePID(records []Record, e Expectation, pid int64) bool {
 		}
 	}
 	return true
+}
+
+// CurrentCoreSession is the pure identity join for a native Core launch. The
+// caller supplies the already verified Core terminal name, the authoritative
+// positive Core PID and the exact minted generation; every action must supply
+// and recheck them. It consumes records already parsed by Parse (no second
+// parse, no pathname inference, no transport, no legacy terminal form) and
+// returns only the current session UUID as evidence. It requires exactly one
+// nonempty session_start bound to all three anchors, accepts a session_switch
+// only when its prev is the current UUID and its PID, terminal and generation
+// are unchanged, and refuses blank, foreign, replaced, broken-history and
+// unbound records anywhere in the sequence. No prompt, response or personal
+// metadata is part of the result.
+func CurrentCoreSession(records []Record, terminal string, pid int64, generation string) (string, bool) {
+	if !transport.ValidTerminalName(terminal) || pid <= 0 || !safeGeneration(generation) {
+		return "", false
+	}
+	current := ""
+	starts := 0
+	for _, r := range records {
+		if !isUUID(r.Session) || r.Terminal != terminal || r.PID != pid || r.Generation != generation {
+			return "", false
+		}
+		switch r.Type {
+		case "session_start":
+			starts++
+			if starts > 1 || current != "" || r.Prev != "" {
+				return "", false
+			}
+			current = r.Session
+		case "session_switch":
+			if starts != 1 || current == "" || r.Prev != current || r.Session == current {
+				return "", false
+			}
+			current = r.Session
+		default:
+			if starts != 1 || current == "" || r.Session != current {
+				return "", false
+			}
+		}
+	}
+	if starts != 1 || current == "" {
+		return "", false
+	}
+	return current, true
 }
 
 // EvaluateInput looks for exactly one accepted input matching digest after
