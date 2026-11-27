@@ -153,6 +153,10 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 
 	if closes {
 		if created == "1" {
+			var observer ompevents.LaunchState
+			if field(2) == "omp" {
+				observer, _ = ompevents.ReadLaunchState(context.Background(), sd, agent)
+			}
 			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
 			if !closed && closePane && !hcMode {
 				// A herdr pane already gone counts as closed. Under hc the
@@ -161,6 +165,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 				closed = svc.Terminal.GetGone(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
 			}
 			if closed {
+				if observer.Generation != "" {
+					ompevents.Cleanup(context.Background(), sd, agent, observer.Generation)
+				}
 				suffix := ""
 				if burst {
 					suffix = " (temporary)"
@@ -192,10 +199,6 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		return 4
 	}
 	core.RosterRemove(sd, agent)
-	// Only a confirmed release removes the locally owned observer generation.
-	// Cleanup is conservative: a changed binding, symlink or unknown file
-	// leaves the private state untouched.
-	ompevents.CleanupBound(context.Background(), sd, agent)
 	releaseReviewSnapshots(sd, agent, keepCopies, env, cwd)
 	releaseProcs(sd, agent, keepProcs, env)
 	_ = os.Remove(core.LastReportPath(sd, agent))
@@ -326,9 +329,19 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 		}
 		core.DieFriction(fmt.Sprintf("agent '%s' is not in the roster and is %s; pass --force to close its pane", name, state), 10, frictionLogPath, "release")
 	}
+	sd := core.StateDirPath(ctx, env, cwd)
+	var observer ompevents.LaunchState
+	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+		if row.Name == name && row.Pane == orphan.Pane && row.Kind == "omp" {
+			observer, _ = ompevents.ReadLaunchState(context.Background(), sd, name)
+			break
+		}
+	}
 	if svc.Runtime.Close(context.Background(), transport.Target{ID: orphan.Pane}, transport.Call{}).Value {
 		core.ReleasedPanesForget(ctx, env, cwd, orphan.Pane)
-		ompevents.CleanupBound(context.Background(), core.StateDirPath(ctx, env, cwd), name)
+		if observer.Generation != "" {
+			ompevents.Cleanup(context.Background(), sd, name, observer.Generation)
+		}
 		if hcMode {
 			_, _ = fmt.Fprintf(platform.Stdout, "released %s (terminal %s closed; it was no longer in the roster)\n", name, orphan.Pane)
 		} else {
