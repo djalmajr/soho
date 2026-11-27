@@ -17,16 +17,20 @@ import (
 
 func TestReopenOMPManagedPolicy(t *testing.T) {
 	const policy = "retry:\n  modelFallback: false\ncontextPromotion:\n  enabled: false\ntask:\n  maxRecursionDepth: 0\n"
+	const readOnlyPolicy = policy + "tools:\n  approval:\n    write: deny\n    edit: deny\n    ast_edit: deny\n"
 	const oldPolicy = "retry:\n  modelFallback: false\ntools:\n  approval:\n    task: deny\n"
 	for _, tc := range []struct {
 		name, body  string
 		priorPolicy bool
+		readOnly    bool
 		wantCode    int
 	}{
 		{name: "missing", wantCode: 2},
 		{name: "invalid", body: strings.Replace(policy, "maxRecursionDepth: 0", "maxRecursionDepth: 1", 1), wantCode: 2},
 		{name: "replace historical worker", body: policy},
 		{name: "replace worker with path-only policy", body: policy, priorPolicy: true},
+		{name: "missing read-only policy", readOnly: true, wantCode: 2},
+		{name: "apply read-only policy on reopen", body: readOnlyPolicy, readOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, err := filepath.EvalSymlinks(t.TempDir())
@@ -52,13 +56,20 @@ func TestReopenOMPManagedPolicy(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			policyPath := filepath.Join(skill, "templates", "omp-managed-v3.yml")
+			policyName := "omp-managed-v3.yml"
+			role := "---\nkind: omp\napprovals: ask\n---\n"
+			if tc.readOnly {
+				policyName = "omp-managed-read-only-v1.yml"
+				role = "---\nkind: omp\napprovals: ask\nmode: read-only\n---\n"
+				write(filepath.Join(skill, "templates", "omp-managed-v3.yml"), policy)
+			}
+			policyPath := filepath.Join(skill, "templates", policyName)
 			oldPath := filepath.Join(skill, "templates", "omp-managed-v1.yml")
 			write(oldPath, oldPolicy)
 			if tc.body != "" {
 				write(policyPath, tc.body)
 			}
-			write(filepath.Join(skill, "roles", "worker.md"), "---\nkind: omp\napprovals: ask\n---\n")
+			write(filepath.Join(skill, "roles", "worker.md"), role)
 			const model = "fixture/model"
 			row := []string{"worker", "p-old", "omp", "worker", "", "1", cwd, "now", model, "full", "worker", "", "", "", "xhigh", "inherit", "", "--approval-mode yolo"}
 			if tc.priorPolicy {
@@ -113,7 +124,7 @@ func TestReopenOMPManagedPolicy(t *testing.T) {
 			}
 			if code != 0 {
 				pointerBody, err := os.ReadFile(pointer)
-				if err != nil || string(pointerBody) != report+"\n" || string(rowBytes) != before || out.Len() != 0 || !strings.Contains(stderr.String(), "managed OMP policy omp-managed-v3.yml") {
+				if err != nil || string(pointerBody) != report+"\n" || string(rowBytes) != before || out.Len() != 0 || !strings.Contains(stderr.String(), "managed OMP policy "+policyName) {
 					t.Fatalf("refusal altered old worker: out=%q stderr=%q roster=%q pointer=%q err=%v", out.String(), stderr.String(), rowBytes, pointerBody, err)
 				}
 				if len(calls) != 0 {

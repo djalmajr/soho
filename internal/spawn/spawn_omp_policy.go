@@ -16,39 +16,45 @@ import (
 )
 
 const (
-	ompPolicyAsset    = "omp-managed-v3.yml"
-	ompPolicyBytes    = "retry:\n  modelFallback: false\ncontextPromotion:\n  enabled: false\ntask:\n  maxRecursionDepth: 0\n"
-	ompPolicyColumn   = 19 // After the optional E2E port, OMP approval and environment policy.
-	ompApprovalColumn = 17
-	ompPolicyVersion  = "omp-policy:v3:"
-	ompReuseReadLimit = time.Second
+	ompPolicyAsset         = "omp-managed-v3.yml"
+	ompPolicyBytes         = "retry:\n  modelFallback: false\ncontextPromotion:\n  enabled: false\ntask:\n  maxRecursionDepth: 0\n"
+	ompReadOnlyPolicyAsset = "omp-managed-read-only-v1.yml"
+	ompReadOnlyPolicyBytes = ompPolicyBytes + "tools:\n  approval:\n    write: deny\n    edit: deny\n    ast_edit: deny\n"
+	ompPolicyColumn        = 19 // After the optional E2E port, OMP approval and environment policy.
+	ompApprovalColumn      = 17
+	ompPolicyVersion       = "omp-policy:v3:"
+	ompReuseReadLimit      = time.Second
 )
 
 // managedOMPPolicy resolves the stable packaged asset. OMP watches this path,
 // so future revisions must use a new filename and retain published versions.
-func managedOMPPolicy(env platform.Env, cwd string) (string, error) {
+func managedOMPPolicy(env platform.Env, cwd, role string) (string, error) {
+	asset, expected := ompPolicyAsset, ompPolicyBytes
+	if core.RoleDeclaredReadOnly(role, env, cwd) {
+		asset, expected = ompReadOnlyPolicyAsset, ompReadOnlyPolicyBytes
+	}
 	skill := platform.SkillDir(env)
 	if !filepath.IsAbs(skill) {
 		skill = filepath.Join(cwd, skill)
 	}
-	path, err := filepath.EvalSymlinks(filepath.Join(skill, "templates", ompPolicyAsset))
+	path, err := filepath.EvalSymlinks(filepath.Join(skill, "templates", asset))
 	if err != nil {
-		return "", fmt.Errorf("managed OMP policy %s is unavailable: %w", ompPolicyAsset, err)
+		return "", fmt.Errorf("managed OMP policy %s is unavailable: %w", asset, err)
 	}
-	if !filepath.IsAbs(path) || filepath.Base(path) != ompPolicyAsset || strings.ContainsAny(path, "\t\r\n") {
-		return "", fmt.Errorf("managed OMP policy %s requires its versioned filename at an absolute path without tabs or line breaks", ompPolicyAsset)
+	if !filepath.IsAbs(path) || filepath.Base(path) != asset || strings.ContainsAny(path, "\t\r\n") {
+		return "", fmt.Errorf("managed OMP policy %s requires its versioned filename at an absolute path without tabs or line breaks", asset)
 	}
 	file, err := platform.OpenRegularFile(path)
 	if err != nil {
-		return "", fmt.Errorf("managed OMP policy %s is unreadable: %w", ompPolicyAsset, err)
+		return "", fmt.Errorf("managed OMP policy %s is unreadable: %w", asset, err)
 	}
 	defer file.Close()
-	body, err := io.ReadAll(io.LimitReader(file, int64(len(ompPolicyBytes)+1)))
+	body, err := io.ReadAll(io.LimitReader(file, int64(len(expected)+1)))
 	if err != nil {
-		return "", fmt.Errorf("managed OMP policy %s is unreadable: %w", ompPolicyAsset, err)
+		return "", fmt.Errorf("managed OMP policy %s is unreadable: %w", asset, err)
 	}
-	if string(body) != ompPolicyBytes {
-		return "", fmt.Errorf("managed OMP policy %s is invalid; reinstall the matching Soho skill", ompPolicyAsset)
+	if string(body) != expected {
+		return "", fmt.Errorf("managed OMP policy %s is invalid; reinstall the matching Soho skill", asset)
 	}
 	return path, nil
 }

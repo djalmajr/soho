@@ -603,7 +603,7 @@ func FindReusableMcp(role, kind, workerCwd, name, wantModel, wantApprovals, want
 	policy := ""
 	if kind == "omp" {
 		var err error
-		policy, err = managedOMPPolicy(env, cwd)
+		policy, err = managedOMPPolicy(env, cwd, role)
 		if err != nil {
 			return "", "", false
 		}
@@ -1397,7 +1397,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		core.DieFriction("spawn: omp does not accept extra native args; set model, effort and approvals with Soho options", 2, "", "spawn")
 	}
 	if kind == "omp" {
-		policy, err := managedOMPPolicy(env, cwd)
+		policy, err := managedOMPPolicy(env, cwd, o.role)
 		if err != nil {
 			core.DieFriction("spawn: "+err.Error(), 2, "", "spawn")
 		}

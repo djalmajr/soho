@@ -13,6 +13,8 @@ import (
 
 const ompFixtureModel = "openrouter/anthropic/claude-test"
 const ompFixturePolicy = "retry:\n  modelFallback: false\ncontextPromotion:\n  enabled: false\ntask:\n  maxRecursionDepth: 0\n"
+const ompFixtureReadOnlyPolicy = ompFixturePolicy + "tools:\n  approval:\n    write: deny\n    edit: deny\n    ast_edit: deny\n"
+const ompFixtureReadOnlyPolicyAsset = "omp-managed-read-only-v1.yml"
 const ompFixtureOldPolicy = "retry:\n  modelFallback: false\ntools:\n  approval:\n    task: deny\n"
 
 func ompFixturePolicyPath(skill string) string {
@@ -31,16 +33,21 @@ func newOMPSpawnFixture(t *testing.T, overrides ...fakecli.Rule) spawnFixture {
 	f.env["PATH"] = f.bin
 	f.env["TMPDIR"] = f.root
 	f.env["SOHO_CALLER_CHECK"] = "off"
-	policy := ompFixturePolicyPath(f.env["SOHO_SKILL_DIR"])
-	packaged, err := os.ReadFile(ompFixturePolicyPath(filepath.Join("..", "..", "skills", "soho")))
-	if err != nil || string(packaged) != ompFixturePolicy {
-		t.Fatalf("packaged OMP policy = %q, err=%v, want %q", packaged, err, ompFixturePolicy)
-	}
-	if err := os.MkdirAll(filepath.Dir(policy), 0o700); err != nil {
+	policyDir := filepath.Join(f.env["SOHO_SKILL_DIR"], "templates")
+	if err := os.MkdirAll(policyDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(policy, packaged, 0o600); err != nil {
-		t.Fatal(err)
+	for _, policy := range []struct{ name, contents string }{
+		{"omp-managed-v3.yml", ompFixturePolicy},
+		{ompFixtureReadOnlyPolicyAsset, ompFixtureReadOnlyPolicy},
+	} {
+		packaged, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "templates", policy.name))
+		if err != nil || string(packaged) != policy.contents {
+			t.Fatalf("packaged OMP policy %s = %q, err=%v, want %q", policy.name, packaged, err, policy.contents)
+		}
+		if err := os.WriteFile(filepath.Join(policyDir, policy.name), packaged, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := fakecli.Install(t, f.bin, "omp", nil); err != nil {
 		t.Fatal(err)
@@ -105,6 +112,55 @@ func TestSpawnOMPVerifiedLaunchAndReuse(t *testing.T) {
 				t.Fatalf("reuse changed the launch count or roster row, launches=%d", count)
 			}
 		})
+	}
+}
+
+func TestSpawnOMPReadOnlyRolePolicy(t *testing.T) {
+	f := newOMPSpawnFixture(t)
+	policyPath, err := filepath.EvalSymlinks(filepath.Join(f.env["SOHO_SKILL_DIR"], "templates", ompFixtureReadOnlyPolicyAsset))
+	if err != nil {
+		t.Fatal(err)
+	}
+	role := filepath.Join(f.env["SOHO_ROLES"], "worker.md")
+	setRoleMode := func(mode string) {
+		t.Helper()
+		if err := os.WriteFile(role, []byte("---\nmode: "+mode+"\n---\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRoleMode("read-only")
+	args := []string{"worker", "--kind", "omp", "--mcp", "inherit", "--approvals", "full", "--model", ompFixtureModel, "--effort", "high"}
+	code, out, stderr, calls := runCmdSpawn(t, f, args)
+	if code != 0 || !spawnJSONHasField(t, out, `"status": "ready"`) {
+		t.Fatalf("fresh exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	var seenStart bool
+	for _, call := range calls {
+		if len(call.Argv) < 2 || !slices.Equal(call.Argv[:2], []string{"agent", "start"}) {
+			continue
+		}
+		offset := slices.Index(call.Argv, "--")
+		want := []string{"--approval-mode", "yolo", "--model", ompFixtureModel, "--thinking", "high", "--config", policyPath}
+		if seenStart || offset < 0 || !slices.Equal(call.Argv[offset+1:], want) {
+			t.Fatalf("native argv=%q, want one launch with %q", call.Argv, want)
+		}
+		seenStart = true
+	}
+	if !seenStart {
+		t.Fatal("missing OMP launch")
+	}
+
+	before := rosterBytes(t, f)
+	code, out, stderr, calls = runCmdSpawn(t, f, args)
+	if code != 0 || !spawnJSONHasField(t, out, `"reused": true`) || rosterBytes(t, f) != before {
+		t.Fatalf("matching reuse exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	n := len(calls)
+	setRoleMode("edit")
+	code, out, stderr, refusal, calls := runLaneModelSpawn(t, f, append(args, "--name", "worker"))
+	if code != 2 || out != "" || !strings.Contains(refusal, "no matching verified managed OMP launch") ||
+		rosterBytes(t, f) != before || len(herdrActs(calls[n:])) != 0 {
+		t.Fatalf("mode drift exit=%d stdout=%q stderr=%q refusal=%q calls=%+v", code, out, stderr, refusal, calls[n:])
 	}
 }
 
@@ -244,6 +300,12 @@ func TestSpawnOMPManagedReuseIdentity(t *testing.T) {
 				rules = append(rules, fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Stdout: tc.changedReply})
 			}
 			f := newOMPSpawnFixture(t, rules...)
+			// Reassignment stays within the same startup policy. Different role
+			// policies are exercised by TestSpawnOMPReadOnlyRolePolicy.
+			role := filepath.Join(f.env["SOHO_ROLES"], "worker.md")
+			if err := os.WriteFile(role, []byte("---\nmode: read-only\n---\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			f.env["SOHO_LANES"] = "on"
 			for key, value := range map[string]string{"lane_build_roles": "worker,scouter", "lane_build_panes": "1"} {
 				f.ctx.Entries[key] = core.ConfigEntry{Value: value, Source: "project"}
