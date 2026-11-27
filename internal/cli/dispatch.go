@@ -3662,35 +3662,56 @@ func readOMPDispatchState(svc transport.Services, agent string, ceiling *dispatc
 	return st
 }
 
-func readOMPDispatchIdentity(svc transport.Services, pane string, ceiling *dispatchWaitBudget) ompDispatchIdentity {
+// readOMPDispatchIdentity returns the compared identity fields plus the
+// reported session source, all from the same bounded pane read. The source
+// stays out of ompDispatchIdentity so the established warm comparison is
+// unchanged; only a cold receipt requires it to be "herdr:omp".
+func readOMPDispatchIdentity(svc transport.Services, pane string, ceiling *dispatchWaitBudget) (ompDispatchIdentity, string) {
 	call, ok := ompDispatchObservationCall(ceiling)
 	if !ok {
-		return ompDispatchIdentity{}
+		return ompDispatchIdentity{}, ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
 	defer cancel()
 	rep := svc.Legacy.AgentGetRaw(ctx, transport.Target{ID: pane}, call)
 	if !rep.Valid || rep.Err != nil || ctx.Err() != nil {
-		return ompDispatchIdentity{}
+		return ompDispatchIdentity{}, ""
 	}
 	var response struct {
 		Result struct {
-			Agent ompDispatchIdentity `json:"agent"`
+			Agent struct {
+				Name      string `json:"name"`
+				Kind      string `json:"agent"`
+				Pane      string `json:"pane_id"`
+				Terminal  string `json:"terminal_id"`
+				Workspace string `json:"workspace_id"`
+				Session   struct {
+					Kind   string `json:"kind"`
+					Source string `json:"source"`
+					Path   string `json:"value"`
+				} `json:"agent_session"`
+			} `json:"agent"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal([]byte(rep.Value), &response); err != nil || !ompDispatchEvidenceCurrent(ctx, ceiling) {
-		return ompDispatchIdentity{}
+		return ompDispatchIdentity{}, ""
 	}
-	return response.Result.Agent
+	full := response.Result.Agent
+	identity := ompDispatchIdentity{Name: full.Name, Kind: full.Kind, Pane: full.Pane, Terminal: full.Terminal, Workspace: full.Workspace}
+	identity.Session.Kind, identity.Session.Path = full.Session.Kind, full.Session.Path
+	return identity, full.Session.Source
 }
 
 // armOMPDispatchArrival samples the journal before input. Only a single
-// added user marker can trigger a bounded post-send identity probe.
+// added user marker can trigger a bounded post-send identity probe. A legacy
+// herdr:omp session whose announced journal is exactly absent before send
+// gets a cold receipt: its identity is pinned on the first post-send open and
+// the new journal must carry a v3 header bound to the announced filename.
 func armOMPDispatchArrival(svc transport.Services, sd, agent, pane, row, marker string, ceiling *dispatchWaitBudget) func() bool {
 	if pane == "" {
 		return nil
 	}
-	initial := readOMPDispatchIdentity(svc, pane, ceiling)
+	initial, initialSource := readOMPDispatchIdentity(svc, pane, ceiling)
 	path := initial.Session.Path
 	if initial.Name != agent || initial.Kind != "omp" || initial.Pane != pane || initial.Workspace != filepath.Base(sd) ||
 		strings.TrimSpace(initial.Terminal) == "" || initial.Session.Kind != "path" || !filepath.IsAbs(path) ||
@@ -3702,8 +3723,17 @@ func armOMPDispatchArrival(svc transport.Services, sd, agent, pane, row, marker 
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
+	defer cancel()
 	receipt, armed := transcript.OpenOMPReceipt(ctx, path)
-	cancel()
+	// The optional cold preflight shares the warm preflight's deadline. Only
+	// a proved legacy herdr:omp session source can use it; a failed warm
+	// probe that could not prove exact ENOENT never promotes an ineligible
+	// state, because OpenOMPColdReceipt checks the path again on that same
+	// context.
+	cold := !armed && initialSource == "herdr:omp"
+	if cold {
+		receipt, armed = transcript.OpenOMPColdReceipt(ctx, path)
+	}
 	if !armed {
 		return nil
 	}
@@ -3717,7 +3747,13 @@ func armOMPDispatchArrival(svc transport.Services, sd, agent, pane, row, marker 
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
 		defer cancel()
-		n, readable := receipt.Count(ctx, marker, confirm)
+		var n int
+		var readable bool
+		if cold {
+			n, readable = receipt.CountCold(ctx, marker, confirm)
+		} else {
+			n, readable = receipt.Count(ctx, marker, confirm)
+		}
 		_, withinBudget := dispatchObservationCall(ceiling)
 		return n, readable && withinBudget
 	}
@@ -3730,7 +3766,7 @@ func armOMPDispatchArrival(svc transport.Services, sd, agent, pane, row, marker 
 			return false
 		}
 		probed = true
-		if readOMPDispatchIdentity(svc, pane, ceiling) != initial {
+		if current, source := readOMPDispatchIdentity(svc, pane, ceiling); current != initial || (cold && source != initialSource) {
 			return false
 		}
 		// The same file must still contain exactly one new marker after

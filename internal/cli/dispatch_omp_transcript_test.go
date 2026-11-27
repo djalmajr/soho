@@ -15,6 +15,14 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
+// ompColdJournalName and ompColdMillisJournalName are announced first-turn
+// journals: their timestamps and uuids are the header expectation a cold
+// receipt checks. The nonzero-millisecond name is the native canary.
+const (
+	ompColdJournalName       = "2026-09-29T00-00-00-000Z_01a0ea76-0c00-7400-b091-e3998e515889.jsonl"
+	ompColdMillisJournalName = "2026-09-29T00-00-00-946Z_01a0ea76-0fb2-7400-b091-e3998e515889.jsonl"
+)
+
 func TestOMPDispatchObservationCallFloor(t *testing.T) {
 	now := time.Unix(1, 0)
 	oldClock := dispatchCeilingNow
@@ -51,13 +59,34 @@ func TestDispatchOMPTranscriptArrival(t *testing.T) {
 	}
 	const pane = "ws:p0a"
 	for _, tc := range []struct {
-		name, sessionKind, changeFrom, changeTo, probeEvent, fileKind string
-		compact                                                       string
-		add                                                           []string
-		wantCode, wantPaneGets, wantStates, wantScreens               int
-		noCheck, rejectAtStart                                        bool
+		name, sessionKind, sessionSource, changeFrom, changeTo, probeEvent, fileKind string
+		compact                                                                      string
+		add                                                                          []string
+		wantCode, wantPaneGets, wantStates, wantScreens                              int
+		noCheck, rejectAtStart                                                       bool
 	}{
 		{name: "one fresh user line", add: []string{"metadata", "user"}, wantPaneGets: 2},
+		{name: "first user line in a new journal after the turn settles", fileKind: "cold", add: []string{"coldHeader", "user"}, wantPaneGets: 2},
+		{name: "first user line in a new journal with nonzero milliseconds", fileKind: "coldMillis", add: []string{"coldHeaderMillis", "user"}, wantPaneGets: 2},
+		{name: "user marker before the cold journal header", fileKind: "coldMillis", add: []string{"user", "coldHeaderMillis"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with wrong session id", fileKind: "cold", add: []string{"coldWrongID", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with wrong timestamp", fileKind: "cold", add: []string{"coldWrongTimestamp", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with unsupported version", fileKind: "cold", add: []string{"coldWrongVersion", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal without session header", fileKind: "cold", add: []string{"coldTitleOnly", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with two session headers", fileKind: "cold", add: []string{"coldTwoHeaders", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with unrelated marker", fileKind: "cold", add: []string{"coldHeader", "unrelatedUser"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with marker outside a user record", fileKind: "cold", add: []string{"coldHeader", "metadata"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with duplicate user lines", fileKind: "cold", add: []string{"coldHeader", "user", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with malformed record", fileKind: "cold", add: []string{"coldHeader", "malformed", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with oversize record", fileKind: "cold", add: []string{"coldHeader", "oversize", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal with incomplete user line", fileKind: "cold", add: []string{"coldHeader", "user"}, probeEvent: "partial", wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal replaced at same path", fileKind: "cold", add: []string{"coldHeader", "user"}, probeEvent: "replace", wantCode: 15, wantPaneGets: 2},
+		{name: "cold journal with changed worker identity", fileKind: "cold", add: []string{"coldHeader", "user"}, changeFrom: `"terminal_id":"term-start"`, changeTo: `"terminal_id":"term-changed"`, wantCode: 15, wantPaneGets: 2},
+		{name: "cold journal from untrusted session source", fileKind: "cold", sessionSource: "herdr:pi", add: []string{"coldHeader", "user"}, wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal budget exhausted by preflight", fileKind: "cold", probeEvent: "preflight", wantCode: 10, wantPaneGets: 1},
+		{name: "cold journal budget exhausted before verification", fileKind: "cold", add: []string{"coldHeader", "user"}, probeEvent: "before", wantCode: 15, wantPaneGets: 1},
+		{name: "cold journal budget exhausted during verification", fileKind: "cold", add: []string{"coldHeader", "user"}, probeEvent: "during", wantCode: 15, wantPaneGets: 2},
+		{name: "cold symlink journal", fileKind: "coldsymlink", add: []string{"coldHeader", "user"}, wantCode: 15, wantPaneGets: 1},
 		{name: "one user line after large retained history", fileKind: "large", add: []string{"user"}, wantPaneGets: 2},
 		{name: "one fresh user line after compaction", compact: "success", add: []string{"metadata", "user"}, wantPaneGets: 2},
 		{name: "failed compaction never starts receipt", compact: "failed", wantCode: 9},
@@ -107,6 +136,11 @@ func TestDispatchOMPTranscriptArrival(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
 			session, gate := filepath.Join(tmp, "session.jsonl"), filepath.Join(tmp, "prompt-gate")
+			if tc.fileKind == "cold" || tc.fileKind == "coldsymlink" {
+				session = filepath.Join(tmp, ompColdJournalName)
+			} else if tc.fileKind == "coldMillis" {
+				session = filepath.Join(tmp, ompColdMillisJournalName)
+			}
 			if err := os.WriteFile(gate, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -118,7 +152,11 @@ func TestDispatchOMPTranscriptArrival(t *testing.T) {
 			if tc.fileKind == "relative" {
 				reportedPath = filepath.Join("..", filepath.Base(tmp), filepath.Base(session))
 			}
-			sessionRecord := fmt.Sprintf(`{"kind":%q,"source":"herdr:omp","value":%q}`, kind, reportedPath)
+			source := tc.sessionSource
+			if source == "" {
+				source = "herdr:omp"
+			}
+			sessionRecord := fmt.Sprintf(`{"kind":%q,"source":%q,"value":%q}`, kind, source, reportedPath)
 			if kind == "missing" {
 				sessionRecord = "null"
 			}
@@ -200,12 +238,12 @@ func TestDispatchOMPTranscriptArrival(t *testing.T) {
 				session:                session, promptGate: gate,
 			}
 			metadata := `{"type":"model_usage","completion":` + fmt.Sprintf("%q", f.composed) + `}`
-			if tc.fileKind == "symlink" {
+			if tc.fileKind == "symlink" || tc.fileKind == "coldsymlink" {
 				if err := os.Symlink(filepath.Join(tmp, "target.jsonl"), session); err != nil {
 					t.Skipf("symlink unavailable: %v", err)
 				}
 			}
-			if tc.fileKind != "absent" {
+			if tc.fileKind != "absent" && tc.fileKind != "cold" && tc.fileKind != "coldMillis" && tc.fileKind != "coldsymlink" {
 				f.seedSession(t, piTranscriptLine("user", f.composed), metadata)
 			}
 			if tc.fileKind == "large" {
@@ -223,7 +261,44 @@ func TestDispatchOMPTranscriptArrival(t *testing.T) {
 			if len(tc.add) != 0 {
 				lines := make([]string, 0, len(tc.add))
 				for _, role := range tc.add {
-					if role == "oversize" {
+					if role == "coldHeader" {
+						lines = append(lines,
+							`{"type":"title","title":"OMP fixture"}`,
+							`{"type":"session","version":3,"id":"01a0ea76-0c00-7400-b091-e3998e515889","timestamp":"2026-09-29T00:00:00.000Z"}`,
+						)
+					} else if role == "coldHeaderMillis" {
+						lines = append(lines,
+							`{"type":"title","title":"OMP fixture"}`,
+							`{"type":"session","version":3,"id":"01a0ea76-0fb2-7400-b091-e3998e515889","timestamp":"2026-09-29T00:00:00.946Z"}`,
+						)
+					} else if role == "coldWrongID" {
+						lines = append(lines,
+							`{"type":"title","title":"OMP fixture"}`,
+							`{"type":"session","version":3,"id":"00000000-0000-0000-0000-000000000000","timestamp":"2026-09-29T00:00:00.000Z"}`,
+						)
+					} else if role == "coldWrongTimestamp" {
+						lines = append(lines,
+							`{"type":"title","title":"OMP fixture"}`,
+							`{"type":"session","version":3,"id":"01a0ea76-0c00-7400-b091-e3998e515889","timestamp":"2026-09-29T00:00:00.001Z"}`,
+						)
+					} else if role == "coldWrongVersion" {
+						lines = append(lines,
+							`{"type":"title","title":"OMP fixture"}`,
+							`{"type":"session","version":2,"id":"01a0ea76-0c00-7400-b091-e3998e515889","timestamp":"2026-09-29T00:00:00.000Z"}`,
+						)
+					} else if role == "coldTitleOnly" {
+						lines = append(lines, `{"type":"title","title":"OMP fixture"}`)
+					} else if role == "coldTwoHeaders" {
+						lines = append(lines,
+							`{"type":"title","title":"OMP fixture"}`,
+							`{"type":"session","version":3,"id":"01a0ea76-0c00-7400-b091-e3998e515889","timestamp":"2026-09-29T00:00:00.000Z"}`,
+							`{"type":"session","version":3,"id":"01a0ea76-0c00-7400-b091-e3998e515889","timestamp":"2026-09-29T00:00:00.000Z"}`,
+						)
+					} else if role == "unrelatedUser" {
+						lines = append(lines, piTranscriptLine("user", "/unrelated/brief.md"))
+					} else if role == "malformed" {
+						lines = append(lines, "{broken")
+					} else if role == "oversize" {
 						lines = append(lines, fmt.Sprintf(`{"type":"model_usage","completion":%q}`, strings.Repeat("x", 1<<20)))
 					} else if role == "metadata" {
 						lines = append(lines, metadata)
