@@ -3,6 +3,7 @@ package spawn
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -21,6 +22,7 @@ type laneReuseRequest struct {
 	kindFlag                                                                   bool
 	ompPolicyPath                                                              string
 	ompLegacy                                                                  transport.LegacyTransport
+	ompSeen                                                                    map[string]ompReuseState
 	ctx                                                                        *core.Config
 	env                                                                        platform.Env
 	processCwd                                                                 string
@@ -30,8 +32,21 @@ func newLaneReuseRequest(o spawnOptions, res core.RoleSettings, sd, nativeArgs s
 	return laneReuseRequest{
 		role: o.role, lane: res.Lane, kind: res.Kind, model: o.model, effort: o.effort, approvals: o.approvals, mcp: o.mcp,
 		workerCwd: o.cwd, sd: sd, nativeArgs: nativeArgs, kindFlag: o.kind != "", ctx: ctx, env: env, processCwd: cwd,
-		ompPolicyPath: o.ompPolicyPath,
+		ompPolicyPath: o.ompPolicyPath, ompSeen: make(map[string]ompReuseState),
 	}
+}
+
+// ompState observes a row's live identity once per request. Eligibility and
+// mismatch reporting share the cached observation, so a policy difference
+// costs no extra identity subprocess.
+func (r laneReuseRequest) ompState(f []string) ompReuseState {
+	row := strings.Join(f, "\t")
+	if state, ok := r.ompSeen[row]; ok {
+		return state
+	}
+	state := observeOMPReuseState(r.ompLegacy, f, r.ompPolicyPath, r.env, r.processCwd)
+	r.ompSeen[row] = state
+	return state
 }
 
 func (r laneReuseRequest) forModel(model string) laneReuseRequest {
@@ -46,8 +61,14 @@ func (r laneReuseRequest) eligible(f []string, state string) bool {
 	if state != "idle" && state != "done" || envDropMarker(f) != "" {
 		return false
 	}
-	if r.kind == "omp" && fieldAt(f, 2) == "omp" && !ompReuseReady(r.ompLegacy, f, r.ompPolicyPath) {
-		return false
+	if r.kind == "omp" && fieldAt(f, 2) == "omp" {
+		state := r.ompState(f)
+		// A verified receipt with a different managed policy is a real
+		// mismatch candidate, not an unverified identity. An unverified or
+		// replaced session still drops the row like a busy lane.
+		if !state.identity {
+			return false
+		}
 	}
 	if report := core.LastReport(r.sd, fieldAt(f, 0)); report != "" {
 		info, err := os.Stat(report)
@@ -95,6 +116,11 @@ func (r laneReuseRequest) differences(f []string) []reuseDifference {
 		differences = append(differences, reuseDifference{"cwd", held, r.workerCwd})
 	}
 	add("args", fieldAt(f, 13), r.nativeArgs)
+	if r.kind == "omp" && fieldAt(f, 2) == "omp" {
+		if state := r.ompState(f); state.identity && state.openingPolicy != "" && state.openingPolicy != r.ompPolicyPath {
+			differences = append(differences, reuseDifference{"policy", filepath.Base(state.openingPolicy), filepath.Base(r.ompPolicyPath)})
+		}
+	}
 	return differences
 }
 
@@ -165,6 +191,8 @@ func (sources laneReuseSources) requested(field, role string, res core.RoleSetti
 		return sources.cwd
 	case "args":
 		return sources.args
+	case "policy":
+		return "role " + role + " mode"
 	}
 	return reuseConfigSource(from, role, res.Lane, field, laneField)
 }

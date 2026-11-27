@@ -26,13 +26,10 @@ const (
 	ompReuseReadLimit      = time.Second
 )
 
-// managedOMPPolicy resolves the stable packaged asset. OMP watches this path,
-// so future revisions must use a new filename and retain published versions.
-func managedOMPPolicy(env platform.Env, cwd, role string) (string, error) {
-	asset, expected := ompPolicyAsset, ompPolicyBytes
-	if core.RoleDeclaredReadOnly(role, env, cwd) {
-		asset, expected = ompReadOnlyPolicyAsset, ompReadOnlyPolicyBytes
-	}
+// managedOMPAssetPath resolves and byte-verifies one packaged asset. OMP
+// watches this path, so future revisions must use a new filename and retain
+// published versions.
+func managedOMPAssetPath(env platform.Env, cwd, asset, expected string) (string, error) {
 	skill := platform.SkillDir(env)
 	if !filepath.IsAbs(skill) {
 		skill = filepath.Join(cwd, skill)
@@ -59,6 +56,22 @@ func managedOMPPolicy(env platform.Env, cwd, role string) (string, error) {
 	return path, nil
 }
 
+// managedOMPPolicy resolves the stable packaged asset for a role.
+func managedOMPPolicy(env platform.Env, cwd, role string) (string, error) {
+	asset, expected := ompPolicyAsset, ompPolicyBytes
+	if core.RoleDeclaredReadOnly(role, env, cwd) {
+		asset, expected = ompReadOnlyPolicyAsset, ompReadOnlyPolicyBytes
+	}
+	return managedOMPAssetPath(env, cwd, asset, expected)
+}
+
+// OMPManagedPolicy is the managed policy asset a fresh OMP worker for this
+// role receives. Dispatch uses it to compare a requested role with a worker's
+// opening policy.
+func OMPManagedPolicy(env platform.Env, cwd, role string) (string, error) {
+	return managedOMPPolicy(env, cwd, role)
+}
+
 func ompPolicyReceipt(path, approvals string, agent ompStartupAgent) string {
 	if path == "" || !agent.matches(agent.Name, agent.Pane) || agent.Session.Kind != "path" ||
 		agent.Session.Source != "herdr:omp" || agent.Session.Value == "" {
@@ -82,36 +95,91 @@ func ompPolicyRecorded(fields []string) bool {
 		fieldAt(fields, 15) == "inherit" && fieldAt(fields, ompApprovalColumn) == strings.Join(mode, " ")
 }
 
-func observeOMPReuse(legacy transport.LegacyTransport, fields []string, policy string) (ompStartupAgent, bool) {
+// ompReuseState separates a verified live identity from a policy match. A
+// recorded receipt that binds to either managed asset proves which policy the
+// settled worker opened with; only the current role files can say what a new
+// worker would receive. policyMatch is computed only when a policy is given.
+type ompReuseState struct {
+	agent         ompStartupAgent
+	identity      bool
+	policyMatch   bool
+	openingPolicy string
+}
+
+func observeOMPReuseState(legacy transport.LegacyTransport, fields []string, policy string, env platform.Env, cwd string) ompReuseState {
+	var state ompReuseState
 	pane := fieldAt(fields, 1)
-	if legacy == nil || pane == "" || policy == "" || !ompPolicyRecorded(fields) {
-		return ompStartupAgent{}, false
+	if legacy == nil || pane == "" || !ompPolicyRecorded(fields) {
+		return state
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ompReuseReadLimit)
 	defer cancel()
 	agent, ok := readOMPAgent(ctx, legacy, pane, transport.Call{Timeout: ompReuseReadLimit})
-	return agent, ok && ctx.Err() == nil && agent.matches(fieldAt(fields, 0), pane) &&
-		ompPolicyReceipt(policy, fieldAt(fields, 9), agent) == fieldAt(fields, ompPolicyColumn)
+	if !ok || ctx.Err() != nil || !agent.matches(fieldAt(fields, 0), pane) {
+		return state
+	}
+	state.agent = agent
+	recorded := fieldAt(fields, ompPolicyColumn)
+	approvals := fieldAt(fields, 9)
+	for _, candidate := range []struct{ asset, body string }{
+		{ompPolicyAsset, ompPolicyBytes},
+		{ompReadOnlyPolicyAsset, ompReadOnlyPolicyBytes},
+	} {
+		path, err := managedOMPAssetPath(env, cwd, candidate.asset, candidate.body)
+		if err != nil {
+			continue
+		}
+		if ompPolicyReceipt(path, approvals, agent) != recorded {
+			continue
+		}
+		state.identity = true
+		state.openingPolicy = path
+		if path == policy {
+			state.policyMatch = true
+		}
+		break
+	}
+	return state
 }
 
-func ompReuseReady(legacy transport.LegacyTransport, fields []string, policy string) bool {
-	agent, verified := observeOMPReuse(legacy, fields, policy)
-	return verified && (agent.State == "idle" || agent.State == "done")
+func ompReuseReady(legacy transport.LegacyTransport, fields []string, policy string, env platform.Env, cwd string) bool {
+	state := observeOMPReuseState(legacy, fields, policy, env, cwd)
+	return state.policyMatch && (state.agent.State == "idle" || state.agent.State == "done")
 }
 
-func guardOMPReuseName(svc transport.Services, sd string, o spawnOptions) {
+// OMPOpeningPolicy verifies the managed policy recorded in an OMP roster row
+// against the live pane identity. verified is false when the receipt is absent,
+// malformed, bound to a non-managed path, or the settled worker is gone or
+// replaced. Current role files are never used to infer the opening policy.
+func OMPOpeningPolicy(fields []string, legacy transport.LegacyTransport, env platform.Env, cwd string) (asset string, verified bool) {
+	state := observeOMPReuseState(legacy, fields, "", env, cwd)
+	return state.openingPolicy, state.identity
+}
+
+func guardOMPReuseName(svc transport.Services, sd string, o spawnOptions, env platform.Env, cwd string) {
 	fields := strings.Split(core.RosterLine(sd, o.name), "\t")
 	if fieldAt(fields, 2) != "omp" {
 		return
 	}
-	if _, verified := observeOMPReuse(svc.Legacy, fields, o.ompPolicyPath); verified {
+	state := observeOMPReuseState(svc.Legacy, fields, o.ompPolicyPath, env, cwd)
+	if state.policyMatch {
 		return
 	}
-	if state, _ := agentGetState(svc.Runtime, o.name); state != "gone" {
+	if state.identity && state.openingPolicy != o.ompPolicyPath {
+		refuseOMPReusePolicy(fieldAt(fields, 0), filepath.Base(state.openingPolicy), filepath.Base(o.ompPolicyPath))
+	}
+	if agentState, _ := agentGetState(svc.Runtime, o.name); agentState != "gone" {
 		refuseOMPReuse()
 	}
 }
 
 func refuseOMPReuse() {
 	core.DieFriction("spawn: worker has no matching verified managed OMP launch; reopen it or release it before reusing that name", 2, "", "spawn")
+}
+
+// refuseOMPReusePolicy names the opening and requested managed assets. Reopen
+// uses the roster role's own policy, so it cannot resolve a cross-policy name
+// request; only a new worker or a release can.
+func refuseOMPReusePolicy(name, opening, requested string) {
+	core.DieFriction(fmt.Sprintf("spawn: worker '%s' has a verified managed OMP launch with policy %s, but %s is required; release it before reusing that name or spawn a worker with %s", name, opening, requested, requested), 2, "", "spawn")
 }

@@ -709,7 +709,7 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 			continue
 		}
 		if state == "idle" || state == "done" {
-			if kind == "omp" && !ompReuseReady(svc.Legacy, f, ompPolicy) {
+			if kind == "omp" && !ompReuseReady(svc.Legacy, f, ompPolicy, env, cwd) {
 				if name != "" {
 					refuseOMPReuse()
 				}
@@ -946,7 +946,7 @@ func reuseSelected(svc transport.Services, sd, line string, o spawnOptions, kind
 	if kind == "omp" {
 		fields := strings.Split(line, "\t")
 		verify = func() {
-			if !ompReuseReady(svc.Legacy, fields, o.ompPolicyPath) {
+			if !ompReuseReady(svc.Legacy, fields, o.ompPolicyPath, env, cwd) {
 				refuseOMPReuse()
 			}
 		}
@@ -1403,7 +1403,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		o.ompPolicyPath = policy
 		if o.reuse == "on" && o.name != "" && o.pane == "" && reuseDir != "" {
-			guardOMPReuseName(svc, reuseDir, o)
+			guardOMPReuseName(svc, reuseDir, o, env, cwd)
 		}
 	}
 	request := newLaneReuseRequest(o, res, reuseDir, native, ctx, env, cwd)

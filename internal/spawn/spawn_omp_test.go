@@ -158,9 +158,104 @@ func TestSpawnOMPReadOnlyRolePolicy(t *testing.T) {
 	n := len(calls)
 	setRoleMode("edit")
 	code, out, stderr, refusal, calls := runLaneModelSpawn(t, f, append(args, "--name", "worker"))
-	if code != 2 || out != "" || !strings.Contains(refusal, "no matching verified managed OMP launch") ||
+	if code != 2 || out != "" || !strings.Contains(refusal, "omp-managed-read-only-v1.yml") ||
+		!strings.Contains(refusal, "omp-managed-v3.yml") || strings.Contains(refusal, "reopen") ||
 		rosterBytes(t, f) != before || len(herdrActs(calls[n:])) != 0 {
 		t.Fatalf("mode drift exit=%d stdout=%q stderr=%q refusal=%q calls=%+v", code, out, stderr, refusal, calls[n:])
+	}
+}
+
+// A verified idle worker opened for an edit role cannot take a read-only
+// request in a full lane. The refusal is the ordinary full-lane mismatch
+// (exit 13) naming the two managed policies, not a busy lane (exit 10), and
+// it costs one pane-addressed identity read.
+func TestSpawnOMPCrossPolicyFullLaneMismatch(t *testing.T) {
+	f := newOMPSpawnFixture(t)
+	f.env["SOHO_LANES"] = "on"
+	for key, value := range map[string]string{"lane_build_roles": "worker,scouter", "lane_build_panes": "1"} {
+		f.ctx.Entries[key] = core.ConfigEntry{Value: value, Source: "project"}
+		f.ctx.Order = append(f.ctx.Order, key)
+	}
+	common := []string{"--kind", "omp", "--mcp", "inherit", "--model", ompFixtureModel, "--effort", "high", "--approvals", "ask"}
+	code, out, stderr, launchCalls := runCmdSpawn(t, f, append([]string{"worker", "--fresh"}, common...))
+	if code != 0 || !spawnJSONHasField(t, out, `"status": "ready"`) {
+		t.Fatalf("launch exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	callsBefore := len(launchCalls)
+	before := rosterBytes(t, f)
+	code, out, stderr, refusal, calls := runLaneModelSpawn(t, f, append([]string{"scouter"}, common...))
+	calls = calls[callsBefore:]
+	if code != 13 {
+		t.Fatalf("cross-policy full lane exit=%d want=13 stdout=%q stderr=%q refusal=%q", code, out, stderr, refusal)
+	}
+	if !spawnJSONHasField(t, out, `"status": "kind-mismatch"`) ||
+		!spawnJSONHasField(t, out, `"session_policy": "omp-managed-v3.yml"`) ||
+		!spawnJSONHasField(t, out, `"requested_policy": "omp-managed-read-only-v1.yml"`) ||
+		!strings.Contains(stderr, "policy differs") || !strings.Contains(stderr, "release it to free its slot") {
+		t.Fatalf("lost policy mismatch: stdout=%q stderr=%q", out, stderr)
+	}
+	if rosterBytes(t, f) != before || len(herdrActs(calls)) != 0 || renameCalls(calls) != 0 {
+		t.Fatalf("refusal changed roster or produced terminal effects: roster=%q calls=%+v", rosterBytes(t, f), calls)
+	}
+	reads := 0
+	for _, call := range calls {
+		if slices.Equal(call.Argv, []string{"agent", "get", "p2"}) {
+			reads++
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("pane-addressed identity reads=%d want=1 calls=%+v", reads, calls)
+	}
+}
+
+// With room in the lane the same cross-policy worker is an explained mismatch
+// and the correct read-policy worker is opened instead of reusing the edit one.
+func TestSpawnOMPCrossPolicyOpensWithCapacity(t *testing.T) {
+	second := strings.Replace(ompStartupRecord("p-root", "term_second", "second-session"), `"name":"worker"`, `"name":"scouter"`, 1)
+	f := newOMPSpawnFixture(t,
+		fakecli.Rule{Argv: []string{"agent", "start", "scouter"}, ArgvPrefix: true, Stdout: second},
+		fakecli.Rule{Argv: []string{"agent", "get", "p-root"}, Stdout: second},
+		fakecli.Rule{Argv: []string{"agent", "read", "p-root", "--source", "visible"}, Stdout: ompReadyScreen},
+		fakecli.Rule{Argv: []string{"agent", "get", "scouter"}, Stdout: second},
+		fakecli.Rule{Argv: []string{"agent", "read", "scouter", "--source", "visible"}, ArgvPrefix: true, Stdout: ompReadyScreen},
+	)
+	f.env["SOHO_LANES"] = "on"
+	f.env["SOHO_LAYOUT"] = "tab"
+	for key, value := range map[string]string{"lane_build_roles": "worker,scouter", "lane_build_panes": "2"} {
+		f.ctx.Entries[key] = core.ConfigEntry{Value: value, Source: "project"}
+		f.ctx.Order = append(f.ctx.Order, key)
+	}
+	common := []string{"--kind", "omp", "--mcp", "inherit", "--model", ompFixtureModel, "--effort", "high", "--approvals", "ask"}
+	code, out, stderr, launchCalls := runCmdSpawn(t, f, append([]string{"worker", "--fresh"}, common...))
+	if code != 0 || !spawnJSONHasField(t, out, `"status": "ready"`) {
+		t.Fatalf("launch exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	callsBefore := len(launchCalls)
+	before := rosterBytes(t, f)
+	code, out, stderr, _, calls := runLaneModelSpawn(t, f, append([]string{"scouter"}, common...))
+	calls = calls[callsBefore:]
+	if code != 0 || !spawnJSONHasField(t, out, `"status": "ready"`) || rosterBytes(t, f) == before {
+		t.Fatalf("cross-policy open exit=%d stdout=%q stderr=%q roster=%q calls=%+v", code, out, stderr, rosterBytes(t, f), calls)
+	}
+	policy, err := filepath.EvalSymlinks(filepath.Join(f.env["SOHO_SKILL_DIR"], "templates", ompFixtureReadOnlyPolicyAsset))
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts := 0
+	for _, call := range calls {
+		if len(call.Argv) < 2 || !slices.Equal(call.Argv[:2], []string{"agent", "start"}) {
+			continue
+		}
+		starts++
+		if !slices.Contains(call.Argv, policy) {
+			t.Fatalf("new worker launched without the read-only policy: %q", call.Argv)
+		}
+	}
+	if starts != 1 {
+		t.Fatalf("new worker launch count=%d want=1", starts)
+	}
+	if !strings.Contains(stderr, "policy differs") {
+		t.Fatalf("capacity open did not explain the policy difference: %q", stderr)
 	}
 }
 
