@@ -1812,6 +1812,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	} else {
 		base := o.role
+		if nativeOMPManaged(kind, env) && nameTaken(base) {
+			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", base), 4, "", "spawn")
+		}
 		o.name = uniqueName(base)
 		if !AgentNameRE.MatchString(o.name) {
 			core.DieFriction(fmt.Sprintf("invalid agent name '%s' (must match [a-z][a-z0-9_-]{0,31})", o.name), 2, "", "")
