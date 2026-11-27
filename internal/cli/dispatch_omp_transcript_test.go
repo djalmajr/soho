@@ -82,6 +82,8 @@ func TestDispatchOMPTranscriptArrival(t *testing.T) {
 		{name: "cold journal with incomplete user line", fileKind: "cold", add: []string{"coldHeader", "user"}, probeEvent: "partial", wantCode: 15, wantPaneGets: 1},
 		{name: "cold journal replaced at same path", fileKind: "cold", add: []string{"coldHeader", "user"}, probeEvent: "replace", wantCode: 15, wantPaneGets: 2},
 		{name: "cold journal with changed worker identity", fileKind: "cold", add: []string{"coldHeader", "user"}, changeFrom: `"terminal_id":"term-start"`, changeTo: `"terminal_id":"term-changed"`, wantCode: 15, wantPaneGets: 2},
+		{name: "cold journal source changed after send", fileKind: "cold", add: []string{"coldHeader", "user"}, changeFrom: `"source":"herdr:omp"`, changeTo: `"source":"herdr:pi"`, wantCode: 15, wantPaneGets: 2},
+		{name: "cold journal roster changed during verification", fileKind: "cold", add: []string{"coldHeader", "user"}, probeEvent: "roster", wantCode: 15, wantPaneGets: 2},
 		{name: "cold journal from untrusted session source", fileKind: "cold", sessionSource: "herdr:pi", add: []string{"coldHeader", "user"}, wantCode: 15, wantPaneGets: 1},
 		{name: "cold journal budget exhausted by preflight", fileKind: "cold", probeEvent: "preflight", wantCode: 10, wantPaneGets: 1},
 		{name: "cold journal budget exhausted before verification", fileKind: "cold", add: []string{"coldHeader", "user"}, probeEvent: "before", wantCode: 15, wantPaneGets: 1},
@@ -464,6 +466,19 @@ func TestDispatchOMPTranscriptArrival(t *testing.T) {
 					if postSendGet(readCalls()) {
 						return start.Add(time.Minute)
 					}
+				case "roster":
+					if !verified && countArgv(readCalls(), paneGet) == 2 {
+						verified = true
+						// Leave the pane reply and journal intact. Only the
+						// recorded row changes after the live identity read.
+						changed := strings.Replace(body, "\tnow\t", "\tlater\t", 1)
+						if changed == body {
+							t.Fatal("fixture could not change the roster row")
+						}
+						if err := os.WriteFile(roster, []byte(changed), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
 				case "during", "duplicate", "replace":
 					gets := 0
 					for _, call := range readCalls() {
@@ -503,6 +518,9 @@ func TestDispatchOMPTranscriptArrival(t *testing.T) {
 			}
 			code, out, stderr := base.run(t, args...)
 			calls := readCalls()
+			if tc.probeEvent == "roster" && !verified {
+				t.Fatal("fixture did not replace the roster row during verification")
+			}
 			if tc.wantCode == 10 {
 				sd := filepath.Join(base.state, "ws")
 				if code != 10 || out != "" || strings.Count(stderr, "--no-wait gave up after") != 1 ||

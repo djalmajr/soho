@@ -464,6 +464,11 @@ func TestDispatchOMPRolePolicyGuard(t *testing.T) {
 			badIdentity: true, brief: readBrief, override: "scouter", wantCode: 2,
 			want: "has no verified managed OMP opening policy",
 		},
+		{
+			name: "lost identity cannot prove edit override", rosterRole: "scouter", receiptRole: "scouter", withReceipt: true,
+			badIdentity: true, brief: editBrief, override: "implementer", wantCode: 2,
+			want: "has no verified managed OMP opening policy",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pane := ""
