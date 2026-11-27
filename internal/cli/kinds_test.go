@@ -123,7 +123,7 @@ const ompCLIFixture = `{"models":[
 {"provider":"fixture-alpha","kind":"chat","id":"ordinary","selector":"fixture-alpha/ordinary","reasoning":false,"thinking":null},
 {"provider":"fixture-alpha","kind":"chat","id":"shared","selector":"fixture-alpha/shared","reasoning":true,"thinking":["low","high"]},
 {"provider":"fixture-beta","kind":"chat","id":"shared","selector":"fixture-beta/shared","reasoning":true,"thinking":["medium","max"]},
-{"provider":"team","kind":"chat","id":"nested/model","selector":"team/custom/nested/model","reasoning":false},
+{"provider":"team","kind":"chat","id":"custom/nested/model","selector":"team/custom/nested/model","reasoning":false},
 {"provider":"team","kind":"embedding","id":"embed","selector":"team/embed"}
 ]}`
 
