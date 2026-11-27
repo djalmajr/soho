@@ -67,7 +67,7 @@ func TestParseOMPModelsTriStateAndIdentity(t *testing.T) {
 	const doc = `{"models":[
 {"provider":"fixture-alpha","kind":"chat","id":"shared","selector":"fixture-alpha/shared","reasoning":true,"thinking":["low","high"],"name":"secret-name","cost":{"input":9},"privateToken":"do-not-print"},
 {"provider":"fixture-beta","kind":"chat","id":"shared","selector":"fixture-beta/shared","reasoning":true,"thinking":["medium","max"]},
-{"provider":"team","kind":"chat","id":"nested/model","selector":"team/custom/nested/model","reasoning":false,"thinking":null},
+{"provider":"team","kind":"chat","id":"custom/nested/model","selector":"team/custom/nested/model","reasoning":false,"thinking":null},
 {"provider":"team","kind":"chat","id":"unreported","selector":"team/unreported"},
 {"provider":"team","kind":"embedding","id":"embed","selector":"team/embed","reasoning":false,"thinking":["x"]}
 ]}`
@@ -80,7 +80,7 @@ func TestParseOMPModelsTriStateAndIdentity(t *testing.T) {
 			ThinkingState: OMPThinkingReported, ThinkingLevels: []string{"low", "high"}},
 		{Provider: "fixture-beta", ID: "shared", Selector: "fixture-beta/shared", Reasoning: true, ReasoningKnown: true,
 			ThinkingState: OMPThinkingReported, ThinkingLevels: []string{"medium", "max"}},
-		{Provider: "team", ID: "nested/model", Selector: "team/custom/nested/model", Reasoning: false, ReasoningKnown: true,
+		{Provider: "team", ID: "custom/nested/model", Selector: "team/custom/nested/model", Reasoning: false, ReasoningKnown: true,
 			ThinkingState: OMPThinkingUnsupported},
 		{Provider: "team", ID: "unreported", Selector: "team/unreported", ThinkingState: OMPThinkingUnknown},
 	}
@@ -105,6 +105,7 @@ func TestParseOMPModelsMalformedRejectsWholeResponse(t *testing.T) {
 		{"empty", `{"models":[]}`, errOMPNoModels},
 		{"missing selector", `{"models":[{"provider":"p","kind":"chat","id":"i"}]}`, errOMPMalformed},
 		{"empty provider", `{"models":[{"provider":"","kind":"chat","id":"i","selector":"p/i"}]}`, errOMPMalformed},
+		{"inconsistent selector", `{"models":[{"provider":"p","kind":"chat","id":"nested/i","selector":"other/nested/i"}]}`, errOMPMalformed},
 		{"wrong thinking type", `{"models":[{"provider":"p","kind":"chat","id":"i","selector":"p/i","thinking":"high"}]}`, errOMPMalformed},
 		{"wrong reasoning type", `{"models":[{"provider":"p","kind":"chat","id":"i","selector":"p/i","reasoning":"yes"}]}`, errOMPMalformed},
 		{"only non-chat", `{"models":[{"provider":"p","kind":"embedding","id":"i","selector":"p/i"}]}`, errOMPNoModels},

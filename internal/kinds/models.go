@@ -267,6 +267,9 @@ func ParseOMPModels(stdout string) ([]OMPModel, error) {
 		if *entry.Kind != "chat" {
 			continue
 		}
+		if *entry.Selector != *entry.Provider+"/"+*entry.ID {
+			return nil, errOMPMalformed
+		}
 		model := OMPModel{
 			Provider:      *entry.Provider,
 			ID:            *entry.ID,
