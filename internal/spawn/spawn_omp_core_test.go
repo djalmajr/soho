@@ -221,3 +221,35 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		}
 	})
 }
+
+func TestSpawnManagedOMPRefusesWhileSameNameLifecycleIsLocked(t *testing.T) {
+	cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
+	if _, err := fakecli.Install(t, bin, "hc", hcFixtureRules()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := core.TryLockWorkerLifecycle(sd, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	args := []string{"worker", "--fresh", "--mcp", "inherit", "--approvals", "ask", "--model", ompFixtureModel, "--effort", "high"}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+
+	exit, _, _, calls := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "cannot reserve managed OMP worker 'worker'") {
+		t.Fatalf("exit=%v", exit)
+	}
+	if _, err := os.Stat(ompevents.StatePath(sd, "worker")); !os.IsNotExist(err) {
+		t.Fatalf("refusal published a binding: %v", err)
+	}
+	if row := core.RosterLine(sd, "worker"); row != "" {
+		t.Fatalf("refusal published a roster row: %q", row)
+	}
+	if strings.Contains(string(conn.getWritten()), "terminal.run") {
+		t.Fatalf("refusal requested terminal.run")
+	}
+	assertHcOnlyReads(t, bin, calls)
+}

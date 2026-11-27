@@ -1824,6 +1824,22 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			_, _ = fmt.Fprint(platform.Stderr, o.outputText(fmt.Sprintf("soho: spawn: the new worker is '%s' ('%s' is already live); dispatch to '%s'\n", o.name, base, o.name)))
 		}
 	}
+	// The native OMP binding is a single file per worker name. Hold the
+	// lifecycle lock from the final name check through materialization,
+	// launch, and registration so another spawn cannot replace its generation.
+	if nativeOMPManaged(kind, env) {
+		unlock, err := core.TryLockWorkerLifecycle(sd, o.name)
+		if err != nil {
+			core.DieFriction(fmt.Sprintf("spawn: cannot reserve managed OMP worker '%s': %v", o.name, err), 4, "", "spawn")
+		}
+		defer unlock()
+		if existing := core.RosterLine(sd, o.name); existing != "" {
+			core.DieFriction(fmt.Sprintf("spawn: managed OMP worker '%s' already has a roster row; reuse or release it before spawning", o.name), 4, "", "spawn")
+		}
+		if nameTaken(o.name) {
+			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
+		}
+	}
 	native, agentArgs := freshSpawnArgs(o, lane, kind, ctx, env, cwd, res, false)
 	if kind == "omp" {
 		if nativeOMPManaged(kind, env) {
@@ -1947,17 +1963,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// shell. Only an actual create/split exported this new reservation.
 		if e2ePort != "" && paneEnv.Get("SOHO_CREATED_E2E_PANE") != o.pane {
 			e2ePort = ""
-		}
-	}
-	// A managed native OMP launch must never detach from a safety refusal:
-	// an existing row or a live terminal of the final name is refused before
-	// any task-pointer retirement, terminal creation or roster mutation.
-	if nativeOMPManaged(kind, env) {
-		if existing := core.RosterLine(sd, o.name); existing != "" {
-			core.DieFriction(fmt.Sprintf("spawn: managed OMP worker '%s' already has a roster row; reuse or release it before spawning", o.name), 4, "", "spawn")
-		}
-		if nameTaken(o.name) {
-			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
 		}
 	}
 	// Reuse paths returned above. This path starts a new agent, including
