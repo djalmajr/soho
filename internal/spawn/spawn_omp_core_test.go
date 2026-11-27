@@ -1,6 +1,7 @@
 package spawn
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -51,8 +52,9 @@ func managedOMPRecord(address, name, session, nativeState, mappedState string, p
 // managedOMPEvents injects an exact session_start and a properly linked
 // session_switch into the private event file after MaterializeCore has run.
 // The binding is read at the terminal.run seam, so the generation is the one
-// this spawn actually minted; a foreign terminal label cannot join.
-func managedOMPEvents(sd, name, terminal string) {
+// this spawn actually minted; a foreign terminal label cannot join. A broken
+// previous UUID makes the switch unlinked and the whole join fail closed.
+func managedOMPEvents(sd, name, terminal string, brokenHistory bool) {
 	binding, err := os.ReadFile(ompevents.StatePath(sd, name))
 	if err != nil {
 		return
@@ -61,8 +63,12 @@ func managedOMPEvents(sd, name, terminal string) {
 	if json.Unmarshal(binding, &state) != nil || state.Generation == "" {
 		return
 	}
-	makeLine := func(typ, session, prev string, ts int64) string {
-		r := ompevents.Record{V: 1, Type: typ, PID: managedOMPPID, Session: session, Terminal: terminal, Generation: state.Generation, TS: ts, Prev: prev}
+	linked := managedOMPSessionA
+	if brokenHistory {
+		linked = managedOMPSessionB
+	}
+	makeLine := func(typ, sid, linked string, ts int64) string {
+		r := ompevents.Record{V: 1, Type: typ, PID: managedOMPPID, Session: sid, Terminal: terminal, Generation: state.Generation, TS: ts, Prev: linked}
 		body, err := json.Marshal(r)
 		if err != nil {
 			return ""
@@ -71,7 +77,7 @@ func managedOMPEvents(sd, name, terminal string) {
 	}
 	_ = os.WriteFile(state.EventFile, []byte(
 		makeLine("session_start", managedOMPSessionA, "", 100)+
-			makeLine("session_switch", managedOMPSessionB, managedOMPSessionA, 200)), 0o600)
+			makeLine("session_switch", managedOMPSessionB, linked, 200)), 0o600)
 }
 
 func TestSpawnManagedOMPNativeCore(t *testing.T) {
@@ -92,7 +98,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 		conn.beforeRead = func(req []byte) {
 			if strings.Contains(string(req), "terminal.run") {
-				managedOMPEvents(sd, "worker", "t7")
+				managedOMPEvents(sd, "worker", "t7", false)
 			}
 		}
 		out, _, calls := spawnHcWithConn(t, bin, args, ctx, env, cwd, conn)
@@ -136,6 +142,9 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		if row := core.RosterLine(sd, "worker"); row != "" {
 			t.Fatalf("refused launch left a roster row: %q", row)
 		}
+		if bound, ok := ompevents.ReadLaunchState(context.Background(), sd, "worker"); !ok || bound.Generation == "" || bound.Terminal != "" {
+			t.Fatalf("refused launch lost its owned generation: %+v, %v", bound, ok)
+		}
 		for _, call := range calls {
 			if (call.Argv[0] == "kill" || call.Argv[0] == "rm") && len(call.Argv) > 1 && call.Argv[1] == "t7" {
 				t.Fatalf("refused launch removed an unconfirmed Core terminal: %v", call.Argv)
@@ -152,7 +161,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 		conn.beforeRead = func(req []byte) {
 			if strings.Contains(string(req), "terminal.run") {
-				managedOMPEvents(sd, "worker", "t9")
+				managedOMPEvents(sd, "worker", "t9", false)
 			}
 		}
 		exit, _, _, _ := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
@@ -161,6 +170,27 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		}
 		if row := core.RosterLine(sd, "worker"); row != "" {
 			t.Fatalf("refused launch left a roster row: %q", row)
+		}
+	})
+
+	t.Run("a fresh Get of another address is refused", func(t *testing.T) {
+		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
+		rules := append(hcFixtureRules(),
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t8", "worker", "sX", "live", "idle", managedOMPPID)},
+		)
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+			t.Fatal(err)
+		}
+		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+		conn.beforeRead = func(req []byte) {
+			if strings.Contains(string(req), "terminal.run") {
+				managedOMPEvents(sd, "worker", "t7", false)
+			}
+		}
+		exit, _, _, _ := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
+		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "names another terminal") {
+			t.Fatalf("exit=%v", exit)
 		}
 	})
 
@@ -176,12 +206,52 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 		conn.beforeRead = func(req []byte) {
 			if strings.Contains(string(req), "terminal.run") {
-				managedOMPEvents(sd, "worker", "t7")
+				managedOMPEvents(sd, "worker", "t7", false)
 			}
 		}
 		exit, _, _, _ := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
 		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "no positive Core PID") {
 			t.Fatalf("exit=%v", exit)
+		}
+	})
+
+	t.Run("broken session history is refused", func(t *testing.T) {
+		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
+		rules := append(hcFixtureRules(), ready()...)
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+			t.Fatal(err)
+		}
+		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+		conn.beforeRead = func(req []byte) {
+			if strings.Contains(string(req), "terminal.run") {
+				managedOMPEvents(sd, "worker", "t7", true)
+			}
+		}
+		exit, _, _, _ := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
+		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "no exact session") {
+			t.Fatalf("exit=%v", exit)
+		}
+		if bound, err := os.ReadFile(ompevents.StatePath(sd, "worker")); err != nil || !strings.Contains(string(bound), `"generation"`) {
+			t.Fatalf("generation was discarded after a refused join: %q err=%v", bound, err)
+		}
+	})
+
+	t.Run("a live Core name conflict is refused before terminal.run", func(t *testing.T) {
+		cwd, bin, _, env, ctx, _ := managedOMPFixture(t)
+		rules := []fakecli.Rule{
+			{Argv: []string{"get", "t1", "--json"}, Stdout: hcCallerTerminal},
+			{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, Stdout: `{"terminals":[{"address":"t7","name":"worker","state":"live","status":{"state":"idle"}}]}`},
+		}
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+			t.Fatal(err)
+		}
+		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+		exit, _, _, _ := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
+		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "already in use") {
+			t.Fatalf("exit=%v", exit)
+		}
+		if conn.getConnectCount() != 0 {
+			t.Fatal("terminal.run happened despite a live name conflict")
 		}
 	})
 
