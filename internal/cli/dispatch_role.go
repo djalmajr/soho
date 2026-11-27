@@ -151,16 +151,16 @@ func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit boo
 	core.DieFriction(fmt.Sprintf("dispatch: brief %s asks for edits (%s) but '%s' %s the read-only role '%s'; nothing was sent. %s, %s", brief, strings.Join(signals, ", "), agent, wording, role, editRole, remedy), 2, frictionLogPath, "dispatch")
 }
 
-// guardOMPDispatchPolicy checks the opening tool policy before an explicit
-// role selection can write task state or send input. A cross-role request or
-// a read-only selection requires proof. An older same-role edit worker may
-// lack a receipt, but a verified earlier read-only launch still cannot edit.
+// guardOMPDispatchPolicy verifies the selected role against the opening
+// tool policy before writing task state or sending input. An explicit
+// cross-role or read-only selection requires proof. Legacy dispatch can
+// lack a receipt, but a verified policy mismatch always needs a new launch.
 func guardOMPDispatchPolicy(cols []string, role, rosterRole, agent string, explicit bool, svc transport.Services, env platform.Env, cwd string) {
-	if !explicit || len(cols) <= 2 || cols[2] != "omp" {
+	if len(cols) <= 2 || cols[2] != "omp" {
 		return
 	}
 	sameRole := role == rosterRole
-	requiresProof := !sameRole || core.RoleDeclaredReadOnly(role, env, cwd)
+	requiresProof := explicit && (!sameRole || core.RoleDeclaredReadOnly(role, env, cwd))
 	opening, verified := spawn.OMPOpeningPolicy(cols, svc.Legacy, env, cwd)
 	if !verified && !requiresProof {
 		return

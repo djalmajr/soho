@@ -445,6 +445,16 @@ func TestDispatchOMPRolePolicyGuard(t *testing.T) {
 			want: "opened with the managed OMP policy omp-managed-read-only-v1.yml, not omp-managed-v3.yml",
 		},
 		{
+			name: "implicit read-only role with a recorded edit policy", rosterRole: "scouter", receiptRole: "implementer", withReceipt: true,
+			brief: readBrief, wantCode: 2,
+			want: "opened with the managed OMP policy omp-managed-v3.yml, not omp-managed-read-only-v1.yml",
+		},
+		{
+			name: "implicit edit role with a recorded read-only policy", rosterRole: "implementer", receiptRole: "scouter", withReceipt: true,
+			brief: editBrief, wantCode: 2,
+			want: "opened with the managed OMP policy omp-managed-read-only-v1.yml, not omp-managed-v3.yml",
+		},
+		{
 			name: "same read-only role without a receipt", rosterRole: "scouter",
 			brief: readBrief, override: "scouter", wantCode: 2,
 			want: "has no verified managed OMP opening policy",
@@ -463,12 +473,20 @@ func TestDispatchOMPRolePolicyGuard(t *testing.T) {
 			f := ompRoleDispatchFixture(t, tc.rosterRole, tc.receiptRole, tc.withReceipt, pane)
 			writeRoleFixture(t, f.brief, tc.brief)
 			before := mustRead(t, filepath.Join(f.state, "ws", "agents.tsv"))
-			code, out, msg := f.run(t, "worker", f.brief, "--role", tc.override, "--no-wait")
+			args := []string{"worker", f.brief, "--no-wait"}
+			if tc.override != "" {
+				args = append(args, "--role", tc.override)
+			}
+			code, out, msg := f.run(t, args...)
 			if code != tc.wantCode || !strings.Contains(msg, tc.want) ||
 				(tc.notWant != "" && strings.Contains(msg, tc.notWant)) {
 				t.Fatalf("code=%d out=%q msg=%q want=%q notWant=%q", code, out, msg, tc.want, tc.notWant)
 			}
-			if !strings.Contains(msg, "Spawn a new '"+tc.override+"' OMP worker") {
+			selectedRole := tc.override
+			if selectedRole == "" {
+				selectedRole = tc.rosterRole
+			}
+			if !strings.Contains(msg, "Spawn a new '"+selectedRole+"' OMP worker") {
 				t.Fatalf("remedy did not name a new worker: %q", msg)
 			}
 			assertRoleNoSend(t, f)
@@ -487,6 +505,7 @@ func TestDispatchOMPRolePolicyAllowsVerifiedAndLegacy(t *testing.T) {
 	}{
 		{name: "compatible read-only override", rosterRole: "scouter", receiptRole: "scouter", withReceipt: true, override: "reviewer"},
 		{name: "ordinary same-role legacy path", rosterRole: "scouter"},
+		{name: "verified implicit role with matching policy", rosterRole: "scouter", receiptRole: "scouter", withReceipt: true},
 		{name: "same edit role without a receipt", rosterRole: "implementer", override: "implementer"},
 		{name: "verified same read-only role", rosterRole: "scouter", receiptRole: "scouter", override: "scouter", withReceipt: true},
 	} {
