@@ -82,6 +82,9 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			newModel = ""
 		}
 	}
+	if env.Get("SOHO_TRANSPORT") == "hc" && (wkind == "omp" || kind == "omp") {
+		platform.Die("reopen: native Core OMP workers cannot be reopened yet", 2)
+	}
 	if kindOverride != "" && kind != wkind && native != "" {
 		// The recorded args belong to the CLI the old worker ran. Like the
 		// old kind's model, they must not reach a different CLI after the

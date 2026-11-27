@@ -278,3 +278,59 @@ func TestReopenStaysRefusedUnderNowriteOnHc(t *testing.T) {
 		t.Fatalf("NOWRITE started a worker: %v", err)
 	}
 }
+
+func TestReopenHcOMPRefusesBeforeClosingWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name, current string
+		options       []string
+	}{
+		{name: "same_kind", current: "omp"},
+		{name: "replace_omp", current: "omp", options: []string{"--kind", "claude", "--force"}},
+		{name: "convert_to_omp", current: "codex", options: []string{"--kind", "omp", "--model", "fixture/model", "--force"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReopenHcFixture(t)
+			roster := filepath.Join(f.sd, "agents.tsv")
+			fields := strings.Split(core.RosterLine(f.sd, "worker"), "\t")
+			fields[2] = tc.current
+			if tc.current == "omp" {
+				fields[8], fields[13] = "fixture/model", ""
+				fields = append(fields, "inherit")
+			}
+			before := []byte("# header\n" + strings.Join(fields, "\t") + "\n")
+			if err := os.WriteFile(roster, before, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pointer := taskreport.TaskReportPointerPath(f.sd, "worker")
+			task, err := os.ReadFile(pointer)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			args := append([]string{"reopen", "worker"}, tc.options...)
+			code, out, stderr := f.run(t, args...)
+			const want = "soho: reopen: native Core OMP workers cannot be reopened yet\n"
+			if code != 2 || out != "" || stderr != want {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			for path, expected := range map[string][]byte{roster: before, pointer: task} {
+				got, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(got, expected) {
+					t.Fatalf("refusal changed %s: %q (%v)", path, got, err)
+				}
+			}
+			calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			for _, op := range []string{"kill", "rm", "connect", "send"} {
+				if matches := hcCallIndexes(calls, []string{op}); len(matches) != 0 {
+					t.Fatalf("refusal used %q: %#v", op, calls)
+				}
+			}
+			if _, err := os.Stat(f.rpcRequest); !os.IsNotExist(err) {
+				t.Fatalf("refusal reached terminal.run: %v", err)
+			}
+		})
+	}
+}
