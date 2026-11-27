@@ -17,12 +17,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/layout"
+	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn/codexhooks"
@@ -47,7 +49,140 @@ const (
 	// contextWindowWindow is how long spawn waits for grok's
 	// "Context window set to" line on the visible screen.
 	contextWindowWindow = 10 * time.Second
+	// piExtensionProbeTimeout bounds the local `pi --help` capability
+	// observation; it never reaches a provider or the network.
+	piExtensionProbeTimeout = 2 * time.Second
 )
+
+// piHelpHeading recognizes Pi's own invocation line, not an arbitrary Usage
+// banner from a wrapper. The option block alone is only a structure marker.
+func piHelpHeading(line string) bool {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	if strings.HasPrefix(lower, "usage:") {
+		rest := strings.TrimSpace(strings.TrimPrefix(lower, "usage:"))
+		return rest == "pi" || strings.HasPrefix(rest, "pi ") || strings.HasPrefix(rest, "pi\t") || strings.HasPrefix(rest, "pi[")
+	}
+	return lower == "pi" || strings.HasPrefix(lower, "pi ") || strings.HasPrefix(lower, "pi\t")
+}
+
+// piOptionTokens reads indented option declarations, never prose or an
+// indented diagnostic. The grammar mirrors the kinds Pi capability parser
+// that cannot be edited from this slice.
+func piOptionTokens(line string) []string {
+	if line == "" || line == strings.TrimLeft(line, " \t") {
+		return nil
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return nil
+	}
+	first := strings.Trim(fields[0], ",.;:()[]")
+	if !strings.HasPrefix(first, "-") {
+		return nil
+	}
+	second := strings.ToLower(strings.Trim(fields[1], ",.;:()[]"))
+	for _, diagnostic := range []string{"is", "was", "does", "did", "not", "cannot"} {
+		if second == diagnostic {
+			return nil
+		}
+	}
+	if !strings.HasPrefix(second, "-") {
+		return []string{first}
+	}
+	if !strings.HasPrefix(first, "--") && !strings.HasSuffix(strings.TrimSpace(fields[0]), ",") {
+		return nil
+	}
+	return []string{first, second}
+}
+
+// piSupportsExplicitExtension observes the exact effective Pi executable
+// resolved from the supplied environment, with the supplied environment and
+// one bounded --help run. A real option declaration is required: prose,
+// diagnostics, generic banners and inconclusive help keep the legacy launch.
+func piSupportsExplicitExtension(env platform.Env, cwd string) bool {
+	program, ok := platform.FindExecutable(agentexec.Executable("pi"), env, platform.Current())
+	if !ok {
+		return false
+	}
+	res := platform.RunExecutable(program, []string{"--help"}, platform.RunOptions{
+		Env: env, TimeoutMs: int(piExtensionProbeTimeout.Milliseconds()), Cwd: cwd,
+	})
+	if res.NotFound || res.TimedOut || res.Status == nil || *res.Status != 0 {
+		return false
+	}
+	output := res.Stdout
+	if res.Stderr != "" {
+		if output != "" && !strings.HasSuffix(output, "\n") {
+			output += "\n"
+		}
+		output += res.Stderr
+	}
+	if strings.TrimSpace(output) == "" {
+		return false
+	}
+	piHelp := false
+	for _, line := range strings.Split(output, "\n") {
+		if piHelpHeading(line) {
+			piHelp = true
+		}
+		for _, token := range piOptionTokens(line) {
+			if token == "-e" || token == "--extension" {
+				return true
+			}
+		}
+	}
+	_ = piHelp // a real declaration is decisive; no declaration is inconclusive
+	return false
+}
+
+// recoverUnconfirmedLaunch makes a live launch whose cleanup Close could not
+// be confirmed reachable by the existing released-panes release path. The
+// orphan row is written only after the exact-address index succeeds, and a
+// release hint is returned only when both records actually exist.
+func recoverUnconfirmedLaunch(ctx *core.Config, env platform.Env, cwd, stateDir, name, address string, launch *pishutdown.Launch) string {
+	if launch == nil || address == "" {
+		return ""
+	}
+	manual := fmt.Sprintf("its managed Pi channel at %s was preserved; inspect terminal %s by hand (hc kill %s && hc rm %s)", launch.Dir, address, address, address)
+	if err := pishutdown.RecordLaunch(stateDir, address, launch); err != nil {
+		return manual
+	}
+	if err := core.ReleasedPanesRecordErr(ctx, env, cwd, name, address, "pi"); err != nil {
+		return manual
+	}
+	recorded := false
+	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+		if row.Name == name && row.Pane == address && row.Kind == "pi" {
+			recorded = true
+			break
+		}
+	}
+	if !recorded {
+		return manual
+	}
+	return fmt.Sprintf("its managed Pi channel and orphan row were recorded; release %s --close can recover it by terminal %s", name, address)
+}
+
+// piManagedLaunch returns the prepared channel when this is a fresh local
+// Core Pi launch with a proven extension flag. Preparation happens before
+// terminal.run and never touches the user's argv or settings.
+func piManagedLaunch(ctx *core.Config, env platform.Env, kind, stateDir, cwd string) *pishutdown.Launch {
+	if env.Get("SOHO_TRANSPORT") != "hc" || kind != "pi" || stateDir == "" {
+		return nil
+	}
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return nil
+	}
+	if !piSupportsExplicitExtension(env, cwd) {
+		return nil
+	}
+	launch, err := pishutdown.Prepare(stateDir)
+	if err != nil {
+		Warn(fmt.Sprintf("spawn: managed Pi shutdown channel was not prepared (%v); the launch continues without it", err), ctx, env, "spawn")
+		return nil
+	}
+	return launch
+}
 
 // AgentNameRE is the agent-name rule spawn enforces. The single regexp
 // definition lives in wait, which cannot import spawn (spawn depends on wait
@@ -2393,6 +2528,17 @@ func startHcAgent(ctx *core.Config, o *spawnOptions, kind string, env platform.E
 func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string, svc transport.Services) {
 	rt := svc.Terminal
 	base := o.name
+	// A managed channel is prepared before terminal.run, from the caller's
+	// private state dir, and is attached only to this launch's actual argv.
+	// The persisted roster native args and the user's saved argv never see
+	// the generated -e path.
+	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
+	discardManaged := func() {
+		if managed != nil {
+			_ = pishutdown.DiscardPrepared(o.registryDir, managed)
+			managed = nil
+		}
+	}
 	for tries := 0; ; tries++ {
 		// SOH-201 phase B: forward the resolved launch profile's name and its
 		// explicit per-child env overrides; the zero profile and nil
@@ -2405,7 +2551,13 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				overrides[name] = value
 			}
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: args, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		attemptArgs := args
+		if managed != nil {
+			// Only the actual argv carries the generated asset; never the
+			// persisted native args or the user's configured argv.
+			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
+		}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "codex" {
 			approved := false
 			start.StartupDialog = func(callCtx context.Context, address, screen string) transport.StartupDialogAction {
@@ -2461,6 +2613,16 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		}
 		rep := rt.Start(context.Background(), start, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
 		if rep.Err == nil {
+			if managed != nil {
+				if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
+					// The terminal is already live. Never discard the only
+					// channel, never downgrade it to a legacy hard close, and
+					// never register a worker without its identity: refuse
+					// with the existing spawn failure code and leave the
+					// channel on disk for inspection.
+					core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for live terminal %s could not be indexed (%v); the channel at %s was preserved; do not release --close until the exact terminal identity is inspected or recovered as an orphan", rep.Value, err, managed.Dir), 4, "", "spawn")
+				}
+			}
 			if kind == "pi" {
 				screen := svc.Runtime.Read(context.Background(), transport.Target{ID: rep.Value}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
 				keyFailure := false
@@ -2477,10 +2639,23 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 					}
 				}
 				if keyFailure {
+					if managed != nil {
+						if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
+							core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for live terminal %s could not be indexed (%v); the channel at %s was preserved; do not release --close until the exact terminal identity is inspected", rep.Value, err, managed.Dir), 4, "", "spawn")
+						}
+					}
 					closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
 					if closed.Err != nil || !closed.Value {
-						Warn(o.outputText(fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'", rep.Value, o.name)), ctx, env, "spawn")
+						diag := recoverUnconfirmedLaunch(ctx, env, o.cwd, o.registryDir, o.name, rep.Value, managed)
+						suffix := ""
+						if diag != "" {
+							suffix = "; " + diag
+						}
+						Warn(o.outputText(fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'%s", rep.Value, o.name, suffix)), ctx, env, "spawn")
+					} else {
+						_ = pishutdown.DiscardLaunch(o.registryDir, rep.Value)
 					}
+					managed = nil
 					Warn("spawn: pi worker could not load its provider key from the Core environment; use soho config set login_shell on (or --user), or a key command that starts a shell which loads the profile. Screen follows", ctx, env, "spawn")
 					_, _ = fmt.Fprint(platform.Stdout, o.outputText(screen.Value))
 					platform.Die("", 7)
@@ -2490,6 +2665,21 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			return
 		}
 		if rep.Err.Kind == transport.FailureRunOutcomeUnknown {
+			// An uncertain live launch is preserved for inspection. When an
+			// address was observed, keep the channel indexed so a later
+			// managed release can still find it; without one there is no key
+			// and no safe cleanup, so say so explicitly.
+			if rep.Value != "" && managed != nil {
+				if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
+					core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for uncertain live terminal %s could not be indexed (%v); the channel at %s was preserved; do not hard-close it, inspect its identity or recover it as an orphan", rep.Value, err, managed.Dir), 4, "", "spawn")
+				}
+				managed = nil
+			} else if managed != nil {
+				// No exact address means no index key and no safe cleanup.
+				// Keep the channel and refuse; a managed refusal here keeps
+				// the door open for later orphan identity recovery.
+				core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain and no address was observed; managed Pi channel at %s was preserved for inspection; do not hard-close it", managed.Dir), 4, "", "spawn")
+			}
 			if rep.Value != "" {
 				core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain; terminal %s preserved for manual inspection", rep.Value), 4, "", "spawn")
 			}
@@ -2510,7 +2700,19 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		}
 		if rep.Err.Kind == transport.FailureBlocked {
 			if rep.Value == "" {
+				if managed != nil {
+					core.DieFriction(fmt.Sprintf("spawn: blocked start has no observed terminal address; managed Pi channel at %s was preserved; do not hard-close it", managed.Dir), 4, "", "spawn")
+				}
 				core.DieFriction(rep.Err.Error(), 4, "", "spawn")
+			}
+			// A blocked start is a registered live worker with an exact Core
+			// address. Keep the channel and its index so the operator can
+			// resolve the dialog and later use the managed release path.
+			if managed != nil {
+				if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
+					core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for blocked live terminal %s could not be indexed (%v); the channel at %s was preserved; do not release --close until the exact terminal identity is inspected", rep.Value, err, managed.Dir), 4, "", "spawn")
+				}
+				managed = nil
 			}
 			o.pane = rep.Value
 			o.blockedAtStartup = true
@@ -2520,11 +2722,25 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		if rep.Value != "" {
 			// The readiness failure left a terminal behind; close it before
 			// the die, the way the herdr path closes the pane it opened. A
-			// terminal that survives holds the name, so say which one.
+			// terminal that survives holds the name, so say which one. Only
+			// a confirmed close, or a definitive failure with no address,
+			// disposes of this launch's owned channel.
 			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
 			if closed.Err != nil || !closed.Value {
-				Warn(o.outputText(fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'", rep.Value, o.name)), ctx, env, "spawn")
+				diag := ""
+				if managed != nil {
+					diag = recoverUnconfirmedLaunch(ctx, env, o.cwd, o.registryDir, o.name, rep.Value, managed)
+				}
+				suffix := ""
+				if diag != "" {
+					suffix = "; " + diag
+				}
+				Warn(o.outputText(fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'%s", rep.Value, o.name, suffix)), ctx, env, "spawn")
+			} else {
+				discardManaged()
 			}
+		} else {
+			discardManaged()
 		}
 		message := rep.Err.Error()
 		if rep.Err.Screen != "" && !core.Nowrite(env) {

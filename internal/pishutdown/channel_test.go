@@ -3,6 +3,7 @@ package pishutdown
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -408,6 +409,181 @@ func TestRequestNoDeadlineIsError(t *testing.T) {
 	outcome, err := Request(context.Background(), l, testTerminal)
 	if err == nil || outcome != OutcomeUnavailable {
 		t.Fatalf("outcome=%v err=%v, want error for deadline-free context", outcome, err)
+	}
+}
+
+func TestManagedLaunchIDFromArgv(t *testing.T) {
+	state := t.TempDir()
+	launch, err := Prepare(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset := filepath.Join(launch.Dir, "extension.ts")
+	got, managed := ManagedLaunchIDFromArgv([]string{"/bin/pi", "-e", asset}, state)
+	if !managed || got != launch.LaunchID {
+		t.Fatalf("id=%q managed=%t, want %q true", got, managed, launch.LaunchID)
+	}
+	if got, managed := ManagedLaunchIDFromArgv([]string{"/bin/pi", "--model", "old"}, state); managed || got != "" {
+		t.Fatalf("legacy argv was read as managed: %q %t", got, managed)
+	}
+	if got, managed := ManagedLaunchIDFromArgv([]string{"/bin/pi", "-e", asset, "-e", asset}, state); !managed || got != "" {
+		t.Fatalf("ambiguous argv was not refused: %q %t", got, managed)
+	}
+}
+
+func TestRecoverLaunchVerifiesAssetIdentity(t *testing.T) {
+	state := t.TempDir()
+	launch, err := Prepare(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := RecoverLaunch(state, launch.LaunchID)
+	if err != nil || recovered.Dir != launch.Dir || recovered.AssetPath != launch.AssetPath {
+		t.Fatalf("recovered=%+v err=%v", recovered, err)
+	}
+	if _, err := RecoverLaunch(state, "0123456789abcdef0123456789abcdef"); err == nil {
+		t.Fatal("missing launch was recovered")
+	}
+}
+
+func TestIndexRecordLookupDiscard(t *testing.T) {
+	sd := t.TempDir()
+	launch, err := Prepare(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordLaunch(sd, testTerminal, launch); err != nil {
+		t.Fatal(err)
+	}
+	found, err := LookupLaunch(sd, testTerminal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found.Dir != launch.Dir || found.AssetPath != launch.AssetPath || found.LaunchID != launch.LaunchID {
+		t.Fatalf("lookup=%+v, want %+v", found, launch)
+	}
+	writeRecordFile(t, filepath.Join(launch.Dir, identityFileName), testIdentity(launch))
+	if err := DiscardLaunch(sd, testTerminal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LookupLaunch(sd, testTerminal); !errors.Is(err, ErrNotManaged) {
+		t.Fatalf("after discard err=%v, want ErrNotManaged", err)
+	}
+	if _, err := os.Lstat(launch.Dir); !os.IsNotExist(err) {
+		t.Fatalf("launch dir survived discard: %v", err)
+	}
+}
+
+func TestIndexMissingIsLegacy(t *testing.T) {
+	if _, err := LookupLaunch(t.TempDir(), testTerminal); !errors.Is(err, ErrNotManaged) {
+		t.Fatalf("err=%v, want ErrNotManaged", err)
+	}
+}
+
+func TestIndexRejectsMalformedAndMismatched(t *testing.T) {
+	sd := t.TempDir()
+	launch, err := Prepare(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := indexPath(sd, testTerminal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		rec  indexRecord
+		want error
+	}{
+		{name: "wrong version", rec: indexRecord{Version: 2, Address: testTerminal, LaunchID: launch.LaunchID, Dir: launch.Dir}, want: ErrMismatched},
+		{name: "wrong address", rec: indexRecord{Version: indexRecordVersion, Address: "t-other", LaunchID: launch.LaunchID, Dir: launch.Dir}, want: ErrMismatched},
+		{name: "bad launch id", rec: indexRecord{Version: indexRecordVersion, Address: testTerminal, LaunchID: "not-hex", Dir: launch.Dir}, want: ErrMismatched},
+		{name: "escaping dir", rec: indexRecord{Version: indexRecordVersion, Address: testTerminal, LaunchID: launch.LaunchID, Dir: filepath.Join(os.TempDir(), "elsewhere")}, want: ErrMismatched},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeRecordFile(t, path, tc.rec)
+			if _, err := LookupLaunch(sd, testTerminal); !errors.Is(err, tc.want) {
+				t.Fatalf("err=%v, want %v", err, tc.want)
+			}
+		})
+	}
+	os.WriteFile(path, []byte(strings.Repeat("x", maxIndexRecordSize+1)), 0600)
+	if _, err := LookupLaunch(sd, testTerminal); !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("oversized err=%v, want ErrUnreadable", err)
+	}
+	if runtime.GOOS != "windows" {
+		os.Remove(path)
+		target := filepath.Join(sd, "target.json")
+		writeRecordFile(t, target, indexRecord{Version: indexRecordVersion, Address: testTerminal, LaunchID: launch.LaunchID, Dir: launch.Dir})
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LookupLaunch(sd, testTerminal); !errors.Is(err, ErrUnreadable) {
+			t.Fatalf("symlink err=%v, want ErrUnreadable", err)
+		}
+	}
+}
+
+func TestIndexDoesNotFollowSymlinkedDirectory(t *testing.T) {
+	state := t.TempDir()
+	other := t.TempDir()
+	launch, err := Prepare(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(state, indexDirName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordLaunch(state, testTerminal, launch); !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("RecordLaunch err=%v, want ErrUnreadable", err)
+	}
+	entries, err := os.ReadDir(other)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("index escaped into the other directory: entries=%v err=%v", entries, err)
+	}
+	if _, err := LookupLaunch(state, testTerminal); !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("LookupLaunch err=%v, want ErrUnreadable", err)
+	}
+	if err := DiscardLaunch(state, testTerminal); !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("DiscardLaunch err=%v, want ErrUnreadable", err)
+	}
+	if _, err := os.Lstat(filepath.Join(state, indexDirName)); err != nil {
+		t.Fatalf("the unrelated symlink was removed: %v", err)
+	}
+}
+
+func TestIndexRefusesSymlinkInsideLaunchPath(t *testing.T) {
+	state := t.TempDir()
+	other := t.TempDir()
+	if err := os.Symlink(other, filepath.Join(state, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	launch := &Launch{
+		Dir:       filepath.Join(state, "linked", "child"),
+		LaunchID:  "0123456789abcdef0123456789abcdef",
+		AssetPath: filepath.Join(state, "linked", "child", assetFileName),
+	}
+	if err := RecordLaunch(state, testTerminal, launch); !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("RecordLaunch err=%v, want ErrUnreadable", err)
+	}
+	if err := DiscardPrepared(state, launch); !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("DiscardPrepared err=%v, want ErrUnreadable", err)
+	}
+	entries, err := os.ReadDir(other)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("external directory was touched: entries=%v err=%v", entries, err)
+	}
+}
+
+func TestIndexRecordLaunchRefusesEscapingDir(t *testing.T) {
+	sd := t.TempDir()
+	launch := &Launch{Dir: filepath.Join(os.TempDir(), "outside-state"), LaunchID: "0123456789abcdef0123456789abcdef"}
+	if err := RecordLaunch(sd, testTerminal, launch); !errors.Is(err, ErrMismatched) {
+		t.Fatalf("err=%v, want ErrMismatched", err)
 	}
 }
 

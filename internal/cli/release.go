@@ -8,13 +8,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
+	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -30,6 +33,185 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 type releaseTarget struct {
 	stateDir string
 	row      string
+}
+
+// piCloseBounds returns the single short deadline and poll interval for the
+// managed Pi close. Both are bounded and configurable only as test seams;
+// legacy release paths never read them.
+func piCloseBounds(env platform.Env) (deadline, poll time.Duration) {
+	deadline = 5 * time.Second
+	poll = 50 * time.Millisecond
+	read := func(name string, low, high int, fallback time.Duration) time.Duration {
+		raw := env.Get(name)
+		if raw == "" {
+			return fallback
+		}
+		ms, err := strconv.Atoi(raw)
+		if err != nil || ms < low || ms > high {
+			return fallback
+		}
+		return time.Duration(ms) * time.Millisecond
+	}
+	deadline = read("SOHO_PI_CLOSE_DEADLINE_MS", 1, 60000, deadline)
+	poll = read("SOHO_PI_CLOSE_POLL_MS", 1, 1000, poll)
+	if poll >= deadline {
+		poll = deadline / 2
+		if poll < time.Millisecond {
+			poll = time.Millisecond
+		}
+	}
+	return deadline, poll
+}
+
+// tryManagedPiClose is the Core-local graceful close. It reports handled=false
+// when the exact terminal is a genuine legacy or non-managed worker. A handled attempt
+// never kills, signals or types: every failure keeps the roster, index and
+// report for inspection or retry.
+func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc transport.Services) (handled, closed bool, err error) {
+	mc, ok := svc.Runtime.(transport.ManagedCore)
+	if !ok {
+		return false, false, nil
+	}
+
+	deadline, poll := piCloseBounds(env)
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	target := transport.Target{ID: pane}
+	call := transport.Call{Timeout: deadline}
+
+	launch, lookupErr := pishutdown.LookupLaunch(sd, pane)
+	var departure transport.Reply[transport.CoreDeparture]
+	var recoveredLaunch *pishutdown.Launch
+	if lookupErr != nil && !errors.Is(lookupErr, pishutdown.ErrNotManaged) {
+		return true, false, permanentManaged("managed Pi launch index is unusable (%v)", lookupErr)
+	}
+	if errors.Is(lookupErr, pishutdown.ErrNotManaged) {
+		if kind != "pi" {
+			// No managed channel exists for another kind: keep its exact
+			// close path and issue no extra Core reads.
+			return false, false, nil
+		}
+		// An index is not the only authority. One bounded read of the exact
+		// Core record recovers a managed marker from its own argv; only a
+		// fully verified recovery may turn a lost index into a managed
+		// close. A genuine pre-feature Pi has no marker and keeps the legacy
+		// fallback.
+		departure = mc.Departure(ctx, target, call)
+		if departure.Err != nil {
+			return true, false, fmt.Errorf("normal Core departure could not be read (%v)", departure.Err)
+		}
+		if departure.Value.Present && len(departure.Value.Argv) == 0 {
+			return true, false, permanentManaged("terminal %s has no decodable Core argument vector to verify its Pi launch", pane)
+		}
+		id, managed := pishutdown.ManagedLaunchIDFromArgv(departure.Value.Argv, sd)
+		if !managed {
+			return false, false, nil
+		}
+		if id == "" {
+			return true, false, permanentManaged("terminal %s carries an ambiguous managed asset argument; its launch identity could not be verified and it was not closed", pane)
+		}
+		recovered, recoverErr := pishutdown.RecoverLaunch(sd, id)
+		if recoverErr != nil {
+			return true, false, permanentManaged("terminal %s carries managed launch %s but its identity could not be verified (%v); it was not closed", pane, id, recoverErr)
+		}
+		launch = recovered
+		recoveredLaunch = recovered
+	} else {
+		departure = mc.Departure(ctx, target, call)
+		if departure.Err != nil {
+			return true, false, fmt.Errorf("normal Core departure could not be read (%v)", departure.Err)
+		}
+	}
+
+	if !departure.Value.Present {
+		// The exact record is already gone; nothing to remove or claim.
+		_ = pishutdown.DiscardLaunch(sd, pane)
+		return true, true, nil
+	}
+	if departure.Value.Finished() {
+		if !departure.Value.NormalExit() {
+			return true, false, permanentManaged("terminal %s finished before the request with reason %q, exit %s, signal %s; it was not removed; no hook can complete on a finished process", pane, departure.Value.Reason, exitDisplay(departure.Value.ExitCode), departure.Value.SignalDisplay())
+		}
+		return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
+	}
+
+	outcome, requestErr := pishutdown.Request(ctx, launch, pane)
+	if requestErr != nil {
+		return true, false, fmt.Errorf("managed Pi request failed (%v)", requestErr)
+	}
+	if outcome != pishutdown.OutcomeCompleted {
+		return true, false, fmt.Errorf("managed Pi request was %s; terminal %s was left open", outcome, pane)
+	}
+
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for {
+		departure = mc.Departure(ctx, target, call)
+		if departure.Err != nil {
+			return true, false, fmt.Errorf("normal Core departure could not be read (%v)", departure.Err)
+		}
+		if departure.Value.NormalExit() {
+			break
+		}
+		if departure.Value.Finished() {
+			return true, false, permanentManaged("terminal %s exited abnormally without a typed normal exit (reason %q, exit %s, signal %s); it was not removed", pane, departure.Value.Reason, exitDisplay(departure.Value.ExitCode), departure.Value.SignalDisplay())
+		}
+		if !departure.Value.Present {
+			// The exact record may still be settling; a plain retry takes
+			// the already-gone branch and completes idempotently. Keep this
+			// transient instead of escalating to --force.
+			return true, false, fmt.Errorf("the exact terminal record %s disappeared before a normal exit could be proved", pane)
+		}
+		select {
+		case <-ctx.Done():
+			return true, false, fmt.Errorf("managed Pi deadline elapsed before normal Core departure for terminal %s", pane)
+		case <-ticker.C:
+		}
+	}
+	return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
+}
+
+func removeManagedRecord(sd, pane string, ctx context.Context, target transport.Target, call transport.Call, mc transport.ManagedCore, recovered *pishutdown.Launch) (bool, bool, error) {
+	removed := mc.RemoveOnly(ctx, target, call)
+	if removed.Err != nil {
+		return true, false, fmt.Errorf("removal of terminal %s was not proven (%v)", pane, removed.Err)
+	}
+	if recovered != nil {
+		_ = pishutdown.DiscardPrepared(sd, recovered)
+	} else {
+		_ = pishutdown.DiscardLaunch(sd, pane)
+	}
+	return true, true, nil
+}
+
+// permanentManagedError marks a refusal that another release --close cannot
+// clear: the recorded terminal state or the managed identity will not change
+// on retry. Only transient outcomes keep the retry hint.
+type permanentManagedError struct{ message string }
+
+func (e *permanentManagedError) Error() string { return e.message }
+
+func permanentManaged(format string, args ...any) error {
+	return &permanentManagedError{message: fmt.Sprintf(format, args...)}
+}
+
+// managedCloseDiagnostic keeps the existing failure wording for transient
+// outcomes and replaces a useless retry hint with the explicit force path
+// for permanent ones.
+func managedCloseDiagnostic(err error, kept string) string {
+	var permanent *permanentManagedError
+	if errors.As(err, &permanent) {
+		return fmt.Sprintf("release: %s; the %s were kept; inspect it, then release --close --force", err, kept)
+	}
+	return fmt.Sprintf("release: %s; the %s were kept; retry release --close", err, kept)
+}
+
+// exitDisplay prints the numeric exit value, never a pointer address.
+func exitDisplay(code *int) string {
+	if code == nil {
+		return "null"
+	}
+	return strconv.Itoa(*code)
 }
 
 func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env, cwd string, expected releaseTarget) int {
@@ -152,14 +334,29 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 
 	if closes {
 		if created == "1" {
-			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
-			if !closed && closePane && !hcMode {
-				// A herdr pane already gone counts as closed. Under hc the
-				// close is kill plus rm, and a finished terminal whose record
-				// was not removed is not closed.
-				closed = svc.Terminal.GetGone(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
+			managedHandled, closed := false, false
+			if hcMode && !force {
+				var managedErr error
+				managedHandled, closed, managedErr = tryManagedPiClose(sd, agent, pane, field(2), env, svc)
+				if managedErr != nil {
+					core.DieFriction(managedCloseDiagnostic(managedErr, "roster and report"), 4, frictionLogPath, "release")
+				}
+			}
+			if !managedHandled {
+				closed = svc.Runtime.Close(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
+				if !closed && closePane && !hcMode {
+					// A herdr pane already gone counts as closed. Under hc the
+					// close is kill plus rm, and a finished terminal whose record
+					// was not removed is not closed.
+					closed = svc.Terminal.GetGone(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
+				}
 			}
 			if closed {
+				if hcMode {
+					// Only a confirmed removal may clear this launch's own
+					// data, including on the explicit force path.
+					_ = pishutdown.DiscardLaunch(sd, pane)
+				}
 				suffix := ""
 				if burst {
 					suffix = " (temporary)"
@@ -321,7 +518,26 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 		}
 		core.DieFriction(fmt.Sprintf("agent '%s' is not in the roster and is %s; pass --force to close its pane", name, state), 10, frictionLogPath, "release")
 	}
-	if svc.Runtime.Close(context.Background(), transport.Target{ID: orphan.Pane}, transport.Call{}).Value {
+	closed := false
+	managedHandled := false
+	if hcMode && !force {
+		kind := ""
+		for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+			if row.Name == name && row.Pane == orphan.Pane {
+				kind = row.Kind
+				break
+			}
+		}
+		var managedErr error
+		managedHandled, closed, managedErr = tryManagedPiClose(core.StateDirPath(ctx, env, cwd), name, orphan.Pane, kind, env, svc)
+		if managedErr != nil {
+			core.DieFriction(managedCloseDiagnostic(managedErr, "released-panes row and report"), 4, frictionLogPath, "release")
+		}
+	}
+	if !managedHandled {
+		closed = svc.Runtime.Close(context.Background(), transport.Target{ID: orphan.Pane}, transport.Call{}).Value
+	}
+	if closed {
 		core.ReleasedPanesForget(ctx, env, cwd, orphan.Pane)
 		if hcMode {
 			_, _ = fmt.Fprintf(platform.Stdout, "released %s (terminal %s closed; it was no longer in the roster)\n", name, orphan.Pane)

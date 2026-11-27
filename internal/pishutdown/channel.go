@@ -26,6 +26,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
@@ -48,12 +49,39 @@ const (
 	stateAccepted  = "accepted"
 	stateRefused   = "refused"
 	stateCompleted = "completed"
+
+	indexDirName       = "pishutdown"
+	indexRecordVersion = 1
+	maxAddressBytes    = 256
+	maxIndexRecordSize = 4096
+	maxAssetBytes      = 1 << 20
+
+	assetConfigMarker = "const config: Config = "
 )
 
 var (
 	errTooLarge = errors.New("pishutdown: record exceeds size limit")
 	errTrailing = errors.New("pishutdown: trailing data after record")
+
+	// ErrNotManaged means the state root has no launch index for the exact
+	// terminal address: that row follows the legacy close path.
+	ErrNotManaged = errors.New("pishutdown: no managed launch for terminal")
+	// ErrUnreadable means an index entry exists but cannot be read as a
+	// bounded, non-symlinked regular file.
+	ErrUnreadable = errors.New("pishutdown: launch index unreadable")
+	// ErrMismatched means an index entry parsed but its version, address,
+	// launch ID or directory fails strict validation.
+	ErrMismatched = errors.New("pishutdown: launch index mismatched")
 )
+
+// indexRecord is the bounded, restricted entry that ties one prepared launch
+// to the exact Core address returned by terminal.run.
+type indexRecord struct {
+	Version  int    `json:"version"`
+	Address  string `json:"address"`
+	LaunchID string `json:"launchID"`
+	Dir      string `json:"dir"`
+}
 
 // Launch describes one prepared, private channel instance, created before the
 // native child exists.
@@ -374,6 +402,327 @@ func writeBoundedJSONAtomic(path string, v any) error {
 		return err
 	}
 	return nil
+}
+
+// ManagedLaunchIDFromArgv reads the exact Core record's own argument vector.
+// The bool is true when a managed asset argument was seen, even when it is
+// malformed or ambiguous: the caller must refuse rather than fall back to a
+// destructive legacy close for a live managed terminal whose index is lost.
+func ManagedLaunchIDFromArgv(argv []string, stateDir string) (string, bool) {
+	root, _, err := indexRoot(stateDir)
+	if err != nil {
+		return "", true
+	}
+	id := ""
+	seen := 0
+	for i, arg := range argv {
+		if arg != "-e" || i+1 >= len(argv) {
+			continue
+		}
+		asset := argv[i+1]
+		if filepath.Base(asset) != assetFileName {
+			continue
+		}
+		dir := filepath.Dir(asset)
+		base := filepath.Base(dir)
+		if !strings.HasPrefix(base, "pishutdown-") {
+			continue
+		}
+		seen++
+		if len(base) != len("pishutdown-")+32 || !filepath.IsAbs(asset) {
+			return "", true
+		}
+		rel, err := filepath.Rel(root, dir)
+		if err != nil || rel != base || !validLaunchID(strings.TrimPrefix(base, "pishutdown-")) {
+			return "", true
+		}
+		candidate := strings.TrimPrefix(base, "pishutdown-")
+		if id != "" && id != candidate {
+			return "", true
+		}
+		id = candidate
+	}
+	if seen == 0 {
+		return "", false
+	}
+	if seen != 1 || id == "" {
+		return "", true
+	}
+	return id, true
+}
+
+// RecoverLaunch rebuilds a managed launch from an independently verified
+// launch ID: the directory must be a real, unlinked directory under the
+// state root and its own asset must carry the matching launch ID and path.
+func RecoverLaunch(stateDir, launchID string) (*Launch, error) {
+	if !validLaunchID(launchID) {
+		return nil, fmt.Errorf("%w: invalid recovered launch id", ErrMismatched)
+	}
+	root, _, err := indexRoot(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(root, "pishutdown-"+launchID)
+	if err := safeDirWithin(root, dir); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: recovered launch directory", ErrMismatched)
+	}
+	asset := filepath.Join(dir, assetFileName)
+	f, err := platform.OpenRegularFileNoFollow(asset)
+	if err != nil {
+		return nil, fmt.Errorf("%w: recovered launch asset: %v", ErrUnreadable, err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxAssetBytes+1))
+	if err != nil || len(data) > maxAssetBytes {
+		return nil, fmt.Errorf("%w: recovered launch asset is unreadable or oversized", ErrUnreadable)
+	}
+	text := string(data)
+	start := strings.Index(text, assetConfigMarker)
+	if start < 0 {
+		return nil, fmt.Errorf("%w: recovered asset has no config", ErrMismatched)
+	}
+	rest := text[start+len(assetConfigMarker):]
+	end := strings.Index(rest, ";")
+	if end < 0 {
+		return nil, fmt.Errorf("%w: recovered asset config is malformed", ErrMismatched)
+	}
+	var cfg extensionConfig
+	if err := json.Unmarshal([]byte(rest[:end]), &cfg); err != nil || cfg.LaunchID != launchID || cfg.ChannelDir != dir {
+		return nil, fmt.Errorf("%w: recovered asset identity does not match", ErrMismatched)
+	}
+	return &Launch{Dir: dir, AssetPath: asset, LaunchID: launchID}, nil
+}
+
+// indexRoot resolves the index directory only under the caller's known state
+// root. A symlinked root, an escaping path and an empty root are refused.
+func indexRoot(stateDir string) (root, dir string, err error) {
+	if stateDir == "" {
+		return "", "", ErrUnreadable
+	}
+	root, err = filepath.Abs(stateDir)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %v", ErrUnreadable, err)
+	}
+	info, err := os.Lstat(root)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", "", fmt.Errorf("%w: state root is not a real directory", ErrUnreadable)
+	}
+	dir = filepath.Join(root, indexDirName)
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", "", fmt.Errorf("%w: index path escapes the state root", ErrUnreadable)
+	}
+	return root, dir, nil
+}
+
+// checkIndexDir refuses a pre-existing symlink or non-directory at the index
+// path before any read, write or removal reaches it. With create it makes the
+// restricted directory once; without it a missing directory is left missing
+// so lookups report ErrNotManaged.
+func checkIndexDir(root, dir string, create bool) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("%w: %v", ErrUnreadable, err)
+		}
+		if !create {
+			return nil
+		}
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%w: index directory: %v", ErrUnreadable, err)
+		}
+		info, err = os.Lstat(dir)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrUnreadable, err)
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: index directory is not a real directory", ErrUnreadable)
+	}
+	return nil
+}
+
+func indexPath(stateDir, address string) (string, error) {
+	if address == "" || len(address) > maxAddressBytes {
+		return "", fmt.Errorf("%w: invalid terminal address", ErrMismatched)
+	}
+	root, dir, err := indexRoot(stateDir)
+	if err != nil {
+		return "", err
+	}
+	if err := checkIndexDir(root, dir, false); err != nil {
+		return "", err
+	}
+	// hex characters and a fixed suffix cannot escape the index directory.
+	path := filepath.Join(dir, hex.EncodeToString([]byte(address))+".json")
+	rel, err := filepath.Rel(dir, path)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("%w: index filename", ErrUnreadable)
+	}
+	return path, nil
+}
+
+func validLaunchID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, r := range id {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// safeDirWithin checks every component from the verified state root to the
+// target directory on the opened-path side: a symlink anywhere in that chain
+// would otherwise move a read or removal outside the state root.
+func safeDirWithin(root, path string) error {
+	if path == "" || !filepath.IsAbs(path) {
+		return fmt.Errorf("%w: path is not absolute", ErrMismatched)
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("%w: path escapes the state root", ErrMismatched)
+	}
+	if rel == "." {
+		return nil
+	}
+	current := root
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrUnreadable, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink in launch path", ErrUnreadable)
+		}
+	}
+	return nil
+}
+
+// RecordLaunch persists the launch ID keyed by the exact Core address after
+// terminal.run returns it. The index entry is a bounded atomic restricted
+// write, and a launch directory outside the state root is refused.
+func RecordLaunch(stateDir, address string, launch *Launch) error {
+	if launch == nil || !validLaunchID(launch.LaunchID) {
+		return fmt.Errorf("%w: invalid launch id", ErrMismatched)
+	}
+	path, err := indexPath(stateDir, address)
+	if err != nil {
+		return err
+	}
+	root, _, err := indexRoot(stateDir)
+	if err != nil {
+		return err
+	}
+	if err := safeDirWithin(root, launch.Dir); err != nil {
+		return err
+	}
+	info, err := os.Lstat(launch.Dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: launch directory is not a real directory", ErrMismatched)
+	}
+	if err := checkIndexDir(root, filepath.Dir(path), true); err != nil {
+		return err
+	}
+	return writeBoundedJSONAtomic(path, indexRecord{
+		Version:  indexRecordVersion,
+		Address:  address,
+		LaunchID: launch.LaunchID,
+		Dir:      launch.Dir,
+	})
+}
+
+// LookupLaunch reads the index for an exact Core address. A missing entry is
+// ErrNotManaged (legacy close); an unreadable or malformed entry is a
+// different error so the managed close can keep the worker and its state.
+func LookupLaunch(stateDir, address string) (*Launch, error) {
+	path, err := indexPath(stateDir, address)
+	if err != nil {
+		return nil, err
+	}
+	var rec indexRecord
+	if err := readBoundedJSON(path, &rec); err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotManaged
+		}
+		return nil, fmt.Errorf("%w: %v", ErrUnreadable, err)
+	}
+	root, _, err := indexRoot(stateDir)
+	if err != nil || rec.Version != indexRecordVersion || rec.Address != address ||
+		!validLaunchID(rec.LaunchID) || safeDirWithin(root, rec.Dir) != nil {
+		return nil, fmt.Errorf("%w: %s", ErrMismatched, address)
+	}
+	info, err := os.Lstat(rec.Dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: launch directory", ErrMismatched)
+	}
+	return &Launch{Dir: rec.Dir, AssetPath: filepath.Join(rec.Dir, assetFileName), LaunchID: rec.LaunchID}, nil
+}
+
+// DiscardLaunch removes only this launch's own data after a confirmed record
+// removal, or a prepared launch after a real launch failure. It removes named
+// files in the exact recorded directory and never recurses through a replaced
+// root or a symlink.
+func DiscardLaunch(stateDir, address string) error {
+	path, err := indexPath(stateDir, address)
+	if err != nil {
+		return err
+	}
+	var rec indexRecord
+	known := readBoundedJSON(path, &rec) == nil
+	var first error
+	if info, statErr := os.Lstat(path); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			first = fmt.Errorf("%w: symlinked index entry", ErrUnreadable)
+		} else if err := os.Remove(path); err != nil && !os.IsNotExist(err) && first == nil {
+			first = err
+		}
+	}
+	if known {
+		root, _, rootErr := indexRoot(stateDir)
+		if rootErr == nil && rec.Address == address && validLaunchID(rec.LaunchID) && safeDirWithin(root, rec.Dir) == nil {
+			if err := discardDir(root, rec.Dir); err != nil && first == nil {
+				first = err
+			}
+		}
+	}
+	return first
+}
+
+// DiscardPrepared removes a prepared launch that was never indexed because
+// terminal.run failed. It removes only named files in the exact launch
+// directory under the state root, never a recursive walk through a replaced
+// root or a symlink.
+func DiscardPrepared(stateDir string, launch *Launch) error {
+	if launch == nil {
+		return nil
+	}
+	root, _, err := indexRoot(stateDir)
+	if err != nil {
+		return err
+	}
+	if err := safeDirWithin(root, launch.Dir); err != nil {
+		return err
+	}
+	return discardDir(root, launch.Dir)
+}
+
+func discardDir(root, dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	for _, name := range []string{assetFileName, identityFileName, requestFileName, receiptFileName} {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+	return os.Remove(dir)
 }
 
 func randomHex(nbytes int) (string, error) {

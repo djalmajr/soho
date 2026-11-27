@@ -27,6 +27,7 @@ import (
 	"github.com/djalmajr/soho/internal/hc"
 	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn/codexhooks"
 	"github.com/djalmajr/soho/internal/testutil"
@@ -450,6 +451,193 @@ func TestSpawnHcWorkersRunWithTheHerdrArgv(t *testing.T) {
 	}
 }
 
+// installPiHelp gives the fixture's fake Pi a --help rule. The probe reads
+// the same SOHO_FAKECLI_CONFIG the fixture installs, so it observes this
+// scripted help like any other local Pi invocation.
+func installPiHelp(t *testing.T, bin string, help string) {
+	t.Helper()
+	script := map[string]any{
+		"log":   filepath.Join(bin, "pi.calls.jsonl"),
+		"rules": []map[string]any{{"argv": []string{"--help"}, "stdout": help}},
+	}
+	b, err := json.Marshal(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "pi.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hcRunArgv(t *testing.T, conn *fakeSpawnRPCConn) []string {
+	t.Helper()
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	values, ok := params["argv"].([]any)
+	if !ok {
+		t.Fatalf("argv not a slice: %v", params["argv"])
+	}
+	argv := make([]string, 0, len(values))
+	for _, value := range values {
+		argv = append(argv, fmt.Sprint(value))
+	}
+	return argv
+}
+
+func TestSpawnHcPiManagedChannelArgvAndIndex(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>  load extension\n")
+	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+
+	argv := hcRunArgv(t, conn)
+	if len(argv) < 2 || argv[len(argv)-2] != "-e" || !filepath.IsAbs(argv[len(argv)-1]) {
+		t.Fatalf("argv must end with the absolute -e asset: %q", argv)
+	}
+	launch, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil {
+		t.Fatalf("managed launch was not indexed by the exact address: %v", err)
+	}
+	if launch.AssetPath != argv[len(argv)-1] {
+		t.Fatalf("indexed asset %q != argv asset %q", launch.AssetPath, argv[len(argv)-1])
+	}
+	row := rosterRow(t, state, "sX")
+	if strings.Contains(row[13], "-e") || strings.Contains(row[13], "pishutdown") {
+		t.Fatalf("generated -e flag leaked into the persisted native argv: %q", row[13])
+	}
+	f, ok := os.Stat(launch.AssetPath)
+	if ok != nil || f.Mode().Perm()&0077 != 0 {
+		t.Fatalf("asset missing or not restricted: %v %v", f, ok)
+	}
+}
+
+func TestSpawnHcPiWithoutExtensionFlagKeepsLegacyArgv(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  --model <name>\n")
+	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+
+	argv := hcRunArgv(t, conn)
+	for _, arg := range argv {
+		if arg == "-e" || strings.Contains(arg, "pishutdown") {
+			t.Fatalf("old Pi received a managed asset: %q", argv)
+		}
+	}
+	if _, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("no index was expected for an old Pi: %v", err)
+	}
+}
+
+func TestSpawnHcPiHelpProseIsNotAnExtensionDeclaration(t *testing.T) {
+	for _, tc := range []struct{ name, help string }{
+		{"prose", "Use --extension to load a file in a new shell.\n"},
+		{"diagnostic", "wrapper ready\n  --extension is unsupported here\n"},
+		{"generic banner", "Usage: tool [options]\n  --model <id>  choose a model\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+			installPiHelp(t, bin, tc.help)
+			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+			for _, arg := range hcRunArgv(t, conn) {
+				if arg == "-e" || strings.Contains(arg, "pishutdown") {
+					t.Fatalf("inconclusive help still attached a channel: %q", arg)
+				}
+			}
+			if _, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+				t.Fatalf("no index expected: %v", err)
+			}
+		})
+	}
+}
+
+func TestSpawnHcPiIndexFailureRefusesLiveLaunch(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	installPiHelp(t, bin, "Usage: pi [options]\n  -e, --extension <file>  load extension\n")
+	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	sd := filepath.Join(state, "sX")
+	if err := os.MkdirAll(sd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	if err := os.Symlink(other, filepath.Join(sd, "pishutdown")); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v, want code 4; stderr=%s", exit, stderr.String())
+	}
+	diagnostic := exit.Msg + "\n" + stderr.String()
+	if !strings.Contains(diagnostic, "could not be indexed") || strings.Contains(diagnostic, "legacy") {
+		t.Fatalf("diagnostic must keep the managed refusal without a legacy downgrade: %q", diagnostic)
+	}
+	roster, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(roster), "\tt7\t") {
+		t.Fatalf("a live managed terminal was registered without its index: %q", roster)
+	}
+	entries, err := os.ReadDir(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channelDirs := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "pishutdown-") && entry.IsDir() {
+			channelDirs++
+		}
+	}
+	if channelDirs != 1 {
+		t.Fatalf("the only channel was not preserved: dirs=%d", channelDirs)
+	}
+}
+
+func TestSpawnHcPiReopenCreatesNewChannel(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "implementer", "--json"}, Stdout: `{"address":"t7","name":"implementer","state":"finished","exit_code":0,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"get", "t8", "--json"}, Stdout: `{"address":"t8","state":"live","reported":true,"status":{"state":"idle"}}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
+	first, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRun := `{"jsonrpc":"2.0","id":2,"result":{"address":"t8"}}`
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+secondRun+"\n"))
+	second, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.LaunchID == second.LaunchID || first.AssetPath == second.AssetPath {
+		t.Fatalf("reopen reused a channel: %+v / %+v", first, second)
+	}
+	if row := rosterRow(t, state, "sX"); row[1] != "t8" || strings.Contains(row[13], "-e") {
+		t.Fatalf("reopen roster row incorrect: %q", row)
+	}
+}
+
 func TestSpawnHcPaneFlagIsIgnored(t *testing.T) {
 	// DJA-604 2b-2b acceptance (b): --pane and --tab-label have no meaning
 	// to hc; each degrades to the warning and the spawn still opens a new
@@ -664,6 +852,9 @@ func TestSpawnHcBlockedStartPreservesTerminalAndExitsSeven(t *testing.T) {
 	if f[0] != "worker" || f[1] != "t7" || f[2] != "pi" || f[5] != "1" {
 		t.Fatalf("roster row = %v, want worker, t7, pi, created_pane=1", f)
 	}
+	if dirs := managedChannelDirs(t, filepath.Join(state, "sX")); len(dirs) != 0 {
+		t.Fatalf("legacy trust blocking created a managed channel: %v", dirs)
+	}
 }
 
 func TestSpawnHcBlockedStartWithoutMsg(t *testing.T) {
@@ -792,6 +983,272 @@ func (m *missingAddrBlockedTerminal) Start(ctx context.Context, start transport.
 			Kind:    transport.FailureBlocked,
 			Message: "agent " + start.Name + " is blocked during startup",
 		},
+	}
+}
+
+func releasedPaneRow(t *testing.T, sd, name, address string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(sd, "released-panes.tsv"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		t.Fatalf("released-panes registry unreadable: %v", err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, name+"\t"+address+"\t") {
+			return line
+		}
+	}
+	return ""
+}
+
+func managedChannelDirs(t *testing.T, sd string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := []string{}
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "pishutdown-") {
+			dirs = append(dirs, entry.Name())
+		}
+	}
+	return dirs
+}
+
+func TestSpawnHcBlockedManagedStartPreservesChannelAndIndex(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>  load extension\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"blocked","msg":"Trust project folder?"}}`},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: `{"text":"Trust project folder?\n"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, out, stderr, calls := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v stderr=%s, want exit 7", exit, stderr.String())
+	}
+	argv := hcRunArgv(t, conn)
+	if len(argv) < 2 || argv[len(argv)-2] != "-e" {
+		t.Fatalf("blocked managed launch lost its -e asset: %q", argv)
+	}
+	launch, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil {
+		t.Fatalf("blocked managed launch was not indexed by the exact address: %v", err)
+	}
+	if launch.AssetPath != argv[len(argv)-1] {
+		t.Fatalf("indexed asset %q != argv asset %q", launch.AssetPath, argv[len(argv)-1])
+	}
+	if _, err := os.Stat(launch.AssetPath); err != nil {
+		t.Fatalf("blocked launch asset was removed: %v", err)
+	}
+	if row := rosterRow(t, state, "sX"); row[1] != "t7" || row[2] != "pi" {
+		t.Fatalf("blocked managed row = %q", row)
+	}
+	if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
+		t.Fatalf("stdout missing blocked status: %q", out.String())
+	}
+	for _, c := range calls {
+		if c.Argv[0] == "kill" || c.Argv[0] == "rm" || c.Argv[0] == "keys" || c.Argv[0] == "send" {
+			t.Fatalf("blocked start must not touch the terminal: %v", c.Argv)
+		}
+	}
+}
+
+func TestSpawnHcBlockedManagedIndexFailureRefusesRegistration(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"blocked","msg":"Trust project folder?"}}`},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: `{"text":"Trust project folder?\n"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	sd := filepath.Join(state, "sX")
+	if err := os.MkdirAll(sd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(sd, "pishutdown")); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v stderr=%s, want the actionable index refusal", exit, stderr.String())
+	}
+	if !strings.Contains(exit.Msg, "could not be indexed") {
+		t.Fatalf("diagnostic=%q, want the actionable index refusal", exit.Msg)
+	}
+	roster, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err == nil && strings.Contains(string(roster), "\tt7\t") {
+		t.Fatalf("blocked worker was registered without its index: %q", roster)
+	}
+	if dirs := managedChannelDirs(t, sd); len(dirs) != 1 {
+		t.Fatalf("channel was not preserved after index failure: %v", dirs)
+	}
+}
+
+func TestSpawnHcManagedFailedReadinessConfirmedCloseDiscardsChannel(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"removed":"t7"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v, want exit 4", exit)
+	}
+	if dirs := managedChannelDirs(t, filepath.Join(state, "sX")); len(dirs) != 0 {
+		t.Fatalf("channel survived a confirmed close: %v", dirs)
+	}
+}
+
+func TestSpawnHcManagedFailedReadinessConfirmedCloseLeavesNoRecoveryRow(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"removed":"t7"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v, want exit 4", exit)
+	}
+	sd := filepath.Join(state, "sX")
+	if _, err := pishutdown.LookupLaunch(sd, "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("index survived confirmed close: %v", err)
+	}
+	if row := releasedPaneRow(t, sd, "worker", "t7"); row != "" {
+		t.Fatalf("orphan row survived confirmed close: %q", row)
+	}
+}
+
+func TestSpawnHcManagedFailedReadinessRegistryWriteFailureGivesManualGuidance(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"live"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Code: 1, Stderr: `{"error":{"kind":"internal","message":"rm failed"}}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	sd := filepath.Join(state, "sX")
+	if err := os.MkdirAll(filepath.Join(sd, "released-panes.tsv"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v stderr=%s, want the existing spawn failure", exit, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "release worker --close") {
+		t.Fatalf("no named-release hint without an orphan row: %s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "hc kill t7 && hc rm t7") {
+		t.Fatalf("stderr must give terminal-address guidance: %s", stderr.String())
+	}
+	if _, err := pishutdown.LookupLaunch(sd, "t7"); err != nil {
+		t.Fatalf("exact channel index was not preserved: %v", err)
+	}
+	if dirs := managedChannelDirs(t, sd); len(dirs) != 1 {
+		t.Fatalf("owned channel was not preserved: %v", dirs)
+	}
+	roster, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err == nil && strings.Contains(string(roster), "\tt7\t") {
+		t.Fatalf("a failed launch was registered live: %q", roster)
+	}
+}
+
+func TestSpawnHcManagedFailedReadinessFailedCloseRetainsChannel(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Code: 1, Stderr: `{"error":{"kind":"internal","message":"rm failed"}}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v, want exit 4", exit)
+	}
+	if !strings.Contains(stderr.String(), "its managed Pi channel and orphan row were recorded") {
+		t.Fatalf("stderr must say the channel and orphan row were recorded: %s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "release worker --close can recover it by terminal t7") {
+		t.Fatalf("stderr must name the recoverable release only when both records exist: %s", stderr.String())
+	}
+	sd := filepath.Join(state, "sX")
+	if _, err := pishutdown.LookupLaunch(sd, "t7"); err != nil {
+		t.Fatalf("failed launch was not indexed by the exact address: %v", err)
+	}
+	if row := releasedPaneRow(t, sd, "worker", "t7"); !strings.Contains(row, "\tpi\t") {
+		t.Fatalf("orphan row = %q, want (worker, t7, pi)", row)
+	}
+	roster, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err == nil && strings.Contains(string(roster), "\tt7\t") {
+		t.Fatalf("a failed launch was registered in the live roster: %q", roster)
+	}
+	dirs := managedChannelDirs(t, sd)
+	if len(dirs) != 1 {
+		t.Fatalf("channel was discarded after an unconfirmed close: %v", dirs)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Join(state, "sX"), dirs[0], "extension.ts")); err != nil {
+		t.Fatalf("owned asset missing after unconfirmed close: %v", err)
+	}
+}
+
+func TestSpawnHcManagedProviderKeyFailureRetainsChannel(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle"}}`},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: `{"text":"No API key found for openai\n"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"live"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Code: 1, Stderr: `{"error":{"kind":"internal","message":"rm failed"}}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v, want provider-key exit 7", exit)
+	}
+	launch, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil {
+		t.Fatalf("provider-key failure lost its index: %v", err)
+	}
+	if _, err := os.Stat(launch.AssetPath); err != nil {
+		t.Fatalf("provider-key failure lost its asset: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "its managed Pi channel and orphan row were recorded") {
+		t.Fatalf("stderr must explain the recoverable state: %s", stderr.String())
+	}
+	if row := releasedPaneRow(t, filepath.Join(state, "sX"), "worker", "t7"); !strings.Contains(row, "\tpi\t") {
+		t.Fatalf("provider-key failure has no orphan row: %q", row)
 	}
 }
 

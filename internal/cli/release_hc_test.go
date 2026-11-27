@@ -8,12 +8,16 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
@@ -66,6 +70,11 @@ func newReleaseHcFixture(t *testing.T, rules []fakecli.Rule) *releaseHcFixture {
 	env := platform.Env{
 		"PATH": bin, "HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": conf,
 		"TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin,
+		// The fake hc/herdr binaries are re-executions of this test binary.
+		// Under -race their default atexit sleep is about one second per
+		// call, which breaks the managed sequence's short bounds. Pass the
+		// repository's standard race options to every child.
+		"GORACE":   fakecli.RaceOptions(os.Environ()),
 		"SOHO_DIR": state, "SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1",
 		"SOHO_LANES": "off", "SOHO_WAIT_POLL_MS": "50",
 	}
@@ -437,11 +446,644 @@ func TestReleaseHcOrphanClosesTheTerminal(t *testing.T) {
 	f.assertHcNeverTouchedHerdr(t)
 }
 
+// Managed Pi close fixtures. The fake hc record for t7 is live on the first
+// departure read and a normal finished exit on the second, so a removal is
+// provable only after the callback and the raw record agree.
+
+const managedPiFinished = `{"address":"t7","name":"worker","state":"finished","reason":"exited","exit_code":0,"signal":null}`
+
+func managedReleaseRules() []fakecli.Rule {
+	return []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: hcReleaseWorkerLive},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: managedPiFinished},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: managedPiFinished},
+		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+	}
+}
+
+func addManagedPiChannel(t *testing.T, f *releaseHcFixture, address string) *pishutdown.Launch {
+	t.Helper()
+	launch, err := pishutdown.Prepare(f.sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setManagedPiIdentity(t, launch, address)
+	if err := pishutdown.RecordLaunch(f.sd, address, launch); err != nil {
+		t.Fatal(err)
+	}
+	return launch
+}
+
+func setManagedPiIdentity(t *testing.T, launch *pishutdown.Launch, address string) {
+	t.Helper()
+	identity := pishutdown.Identity{
+		Version: pishutdown.Version, LaunchID: launch.LaunchID,
+		SessionID: "pi-session-1", Nonce: "nonce-1", TerminalID: address,
+	}
+	b, err := json.Marshal(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(launch.Dir, "identity.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func answerManagedRequest(t *testing.T, launch *pishutdown.Launch) {
+	t.Helper()
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			b, err := os.ReadFile(filepath.Join(launch.Dir, "request.json"))
+			if err == nil {
+				var req pishutdown.RequestRecord
+				if json.Unmarshal(b, &req) == nil && req.RequestID != "" {
+					receipt := pishutdown.Receipt{
+						Version: req.Version, LaunchID: req.LaunchID, SessionID: req.SessionID,
+						Nonce: req.Nonce, TerminalID: req.TerminalID, RequestID: req.RequestID,
+						State: "completed",
+					}
+					rb, _ := json.Marshal(receipt)
+					_ = os.WriteFile(filepath.Join(launch.Dir, "receipt.json"), rb, 0600)
+					return
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	t.Cleanup(func() { close(stop) })
+}
+
+func rewriteHcRuleStdout(t *testing.T, f *releaseHcFixture, index int, stdout string) {
+	t.Helper()
+	path := filepath.Join(f.bin, "hc.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script map[string]any
+	if err := json.Unmarshal(b, &script); err != nil {
+		t.Fatal(err)
+	}
+	rules, ok := script["rules"].([]any)
+	if !ok || index >= len(rules) {
+		t.Fatalf("hc script has no rule %d", index)
+	}
+	rule, ok := rules[index].(map[string]any)
+	if !ok {
+		t.Fatalf("hc rule %d is not an object", index)
+	}
+	rule["stdout"] = stdout
+	updated, err := json.Marshal(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setReleaseHcKind(t *testing.T, f *releaseHcFixture, kind string) {
+	t.Helper()
+	path := filepath.Join(f.sd, "agents.tsv")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, "worker\t") {
+			fields := strings.Split(line, "\t")
+			fields[2] = kind
+			lines[i] = strings.Join(fields, "\t")
+		}
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func releaseRecordWithArgv(address string, argv []string) string {
+	obj := map[string]any{
+		"address": address, "name": "worker", "state": "live", "turn": 5,
+		"reported": true, "status": map[string]any{"state": "idle"}, "argv": argv,
+	}
+	b, _ := json.Marshal(obj)
+	return string(b)
+}
+
+// removeManagedIndex deletes only the index entry, leaving the launch asset
+// and directory in place, the way the independent lost-index fixture does.
+func removeManagedIndex(t *testing.T, sd, address string) {
+	t.Helper()
+	dir := filepath.Join(sd, "pishutdown")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed := 0
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+				t.Fatal(err)
+			}
+			removed++
+		}
+	}
+	if removed != 1 {
+		t.Fatalf("expected one index entry for %s, removed %d", address, removed)
+	}
+}
+
+func shortManagedBounds(f *releaseHcFixture) {
+	f.env["SOHO_PI_CLOSE_DEADLINE_MS"] = "500"
+	f.env["SOHO_PI_CLOSE_POLL_MS"] = "20"
+}
+
+func TestReleaseHcManagedPiClosesAfterCallbackAndNormalExit(t *testing.T) {
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	answerManagedRequest(t, launch)
+	shortManagedBounds(f)
+	code, out, errText := f.run(t, "worker", "--close")
+	if code != 0 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+	}
+	if !strings.Contains(out, "closed terminal t7\n") {
+		t.Fatalf("stdout=%q, want the closed terminal line", out)
+	}
+	rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"})
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 || len(rms) != 1 {
+		t.Fatalf("managed close must not kill: kills=%v rms=%v", kills, rms)
+	}
+	if _, err := pishutdown.LookupLaunch(f.sd, "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("launch index kept after confirmed removal: %v", err)
+	}
+	if row := core.RosterLine(f.sd, "worker"); row != "" {
+		t.Fatalf("roster row kept: %q", row)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+}
+
+func TestReleaseHcManagedPiTimeoutKeepsWorker(t *testing.T) {
+	rules := managedReleaseRules()
+	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive}
+	rules[3] = rules[2]
+	f := newReleaseHcFixture(t, rules)
+	addReleaseHcReport(t, f, false)
+	addManagedPiChannel(t, f, "t7")
+	f.env["SOHO_PI_CLOSE_DEADLINE_MS"] = "200"
+	f.env["SOHO_PI_CLOSE_POLL_MS"] = "20"
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(errText, "deadline") {
+		t.Fatalf("code=%d stderr=%s, want deadline failure", code, errText)
+	}
+	if !strings.Contains(errText, "retry release --close") {
+		t.Fatalf("a transient deadline must keep the retry hint: %q", errText)
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("timeout must not kill: %v", kills)
+	}
+	if rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"}); len(rms) != 0 {
+		t.Fatalf("timeout must not remove: %v", rms)
+	}
+	if row := core.RosterLine(f.sd, "worker"); row == "" {
+		t.Fatal("roster row was removed on timeout")
+	}
+	if _, err := pishutdown.LookupLaunch(f.sd, "t7"); err != nil {
+		t.Fatalf("index was removed on timeout: %v", err)
+	}
+}
+
+func TestReleaseHcManagedPiMismatchedIdentityKeepsWorker(t *testing.T) {
+	rules := managedReleaseRules()
+	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive}
+	rules[3] = rules[2]
+	f := newReleaseHcFixture(t, rules)
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	setManagedPiIdentity(t, launch, "t-other")
+	shortManagedBounds(f)
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(errText, "unavailable") {
+		t.Fatalf("code=%d stderr=%s, want unavailable failure", code, errText)
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("stale identity must not kill: %v", kills)
+	}
+	if row := core.RosterLine(f.sd, "worker"); row == "" {
+		t.Fatal("roster row was removed on stale identity")
+	}
+	if _, err := pishutdown.LookupLaunch(f.sd, "t7"); err != nil {
+		t.Fatalf("index was removed on stale identity: %v", err)
+	}
+}
+
+func TestReleaseHcManagedPiAbnormalExitKeepsWorker(t *testing.T) {
+	rules := managedReleaseRules()
+	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished","reason":"killed","exit_code":0}`}
+	rules[3] = rules[2]
+	f := newReleaseHcFixture(t, rules)
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	answerManagedRequest(t, launch)
+	shortManagedBounds(f)
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(errText, "abnormally") {
+		t.Fatalf("code=%d stderr=%s, want abnormal-exit failure", code, errText)
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("abnormal exit must not kill: %v", kills)
+	}
+	if rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"}); len(rms) != 0 {
+		t.Fatalf("abnormal exit must not remove: %v", rms)
+	}
+}
+
+func TestReleaseHcManagedPiAlreadyFinishedRemovesWithoutHook(t *testing.T) {
+	rules := managedReleaseRules()
+	rules[1] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: managedPiFinished}
+	f := newReleaseHcFixture(t, rules)
+	addReleaseHcReport(t, f, false)
+	addManagedPiChannel(t, f, "t7")
+	shortManagedBounds(f)
+	code, out, errText := f.run(t, "worker", "--close")
+	if code != 0 || !strings.Contains(out, "closed terminal t7\n") {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("pre-finished terminal must not be killed: %v", kills)
+	}
+	if rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"}); len(rms) != 1 {
+		t.Fatalf("pre-finished terminal should be removed once: %v", rms)
+	}
+	if _, err := pishutdown.LookupLaunch(f.sd, "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("index kept after removal: %v", err)
+	}
+}
+
+func TestReleaseHcManagedPiMissingRecordIsAlreadyGone(t *testing.T) {
+	rules := managedReleaseRules()
+	rules[1] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}
+	f := newReleaseHcFixture(t, rules)
+	addReleaseHcReport(t, f, false)
+	addManagedPiChannel(t, f, "t7")
+	shortManagedBounds(f)
+	code, out, errText := f.run(t, "worker", "--close")
+	if code != 0 || !strings.Contains(out, "closed terminal t7\n") {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("missing terminal must not be killed: %v", kills)
+	}
+	if rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"}); len(rms) != 0 {
+		t.Fatalf("missing terminal needs no rm: %v", rms)
+	}
+	if _, err := pishutdown.LookupLaunch(f.sd, "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("index kept for an already-gone terminal: %v", err)
+	}
+}
+
+func TestReleaseHcManagedPiForceUsesHardClose(t *testing.T) {
+	f := newReleaseHcFixture(t, []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
+		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+	})
+	addReleaseHcReport(t, f, false)
+	addManagedPiChannel(t, f, "t7")
+	shortManagedBounds(f)
+	code, out, errText := f.run(t, "worker", "--close", "--force")
+	if code != 0 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+	}
+	kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"})
+	rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"})
+	if len(kills) != 1 || len(rms) != 1 || rms[0] < kills[0] {
+		t.Fatalf("force must use hard close: kills=%v rms=%v", kills, rms)
+	}
+	if _, err := pishutdown.LookupLaunch(f.sd, "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("index kept after confirmed force removal: %v", err)
+	}
+}
+
+func TestReleaseHcManagedPiOrphanClose(t *testing.T) {
+	sessionLS := `{"terminals":[` +
+		`{"address":"t1","name":"orchestrator","state":"live","turn":1,"reported":true,"status":{"state":"idle"}},` +
+		`{"address":"t7","name":"worker","state":"live","turn":9,"reported":true,"status":{"state":"idle"}}` +
+		`]}`
+	f := newReleaseHcFixture(t, append([]fakecli.Rule{
+		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, ArgvPrefix: true, Stdout: sessionLS},
+	}, managedReleaseRules()...))
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "released-panes.tsv"), []byte("# name\tpane\tkind\treleased\nworker\tt7\tpi\t2026-11-27T00:00:00Z\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	launch := addManagedPiChannel(t, f, "t7")
+	answerManagedRequest(t, launch)
+	shortManagedBounds(f)
+	code, out, errText := f.run(t, "worker", "--close")
+	if code != 0 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+	}
+	if want := "released worker (terminal t7 closed; it was no longer in the roster)\n"; !strings.Contains(out, want) {
+		t.Fatalf("stdout=%q, want %q", out, want)
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("orphan managed close must not kill: %v", kills)
+	}
+	if _, err := pishutdown.LookupLaunch(f.sd, "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("index kept after orphan removal: %v", err)
+	}
+	registry, err := os.ReadFile(filepath.Join(f.sd, "released-panes.tsv"))
+	if err != nil || strings.Contains(string(registry), "worker\tt7\t") {
+		t.Fatalf("released-panes row kept: %q err=%v", registry, err)
+	}
+}
+
 // TestReleaseHcGuardedCommandsKeepTheHerdrWording is the negative control:
 // under transport=herdr the same fixture's lines keep the pane wording
 // (the hc branches must not leak into the herdr path). The herdr-path
 // release tests in release_test.go pin the full behavior; this pins the
 // two lines this slice touches.
+// TestManagedPiRequiresTypedDeparture replays the independent review
+// control through the public release CLI: only an explicitly null signal and
+// a numeric zero exit code, on both the observation and the final pre-remove
+// read, authorize a removal.
+func TestReleaseHcManagedPiLostIndexStillCloses(t *testing.T) {
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	argv := []string{"/bin/pi", "-e", filepath.Join(f.sd, "pishutdown-"+launch.LaunchID, "extension.ts")}
+	rewriteHcRuleStdout(t, f, 2, releaseRecordWithArgv("t7", argv))
+	removeManagedIndex(t, f.sd, "t7")
+	if got, managed := pishutdown.ManagedLaunchIDFromArgv(argv, f.sd); !managed || got != launch.LaunchID {
+		t.Fatalf("fixture marker id=%q managed=%t, want %q", got, managed, launch.LaunchID)
+	}
+	if fields := strings.Split(core.RosterLine(f.sd, "worker"), "\t"); len(fields) < 3 || fields[2] != "pi" {
+		t.Fatalf("fixture kind=%v, want pi", fields)
+	}
+	answerManagedRequest(t, launch)
+	shortManagedBounds(f)
+	code, out, errText := f.run(t, "worker", "--close")
+	if code != 0 || !strings.Contains(out, "closed terminal t7\n") {
+		t.Fatalf("code=%d out=%s stderr=%s calls=%#v", code, out, errText, f.hcCalls(t))
+	}
+	calls := f.hcCalls(t)
+	if kills := hcCallIndexes(calls, []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("lost index must not kill: %v", kills)
+	}
+	if rms := hcCallIndexes(calls, []string{"rm", "t7"}); len(rms) != 1 {
+		t.Fatalf("want one rm after verified recovery: %v", rms)
+	}
+	if _, err := pishutdown.LookupLaunch(f.sd, "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("index should stay absent: %v", err)
+	}
+	if _, err := os.Lstat(launch.AssetPath); !os.IsNotExist(err) {
+		t.Fatalf("owned launch asset after successful recovery: %v", err)
+	}
+
+}
+
+func TestReleaseHcManagedPiLostIndexWithoutCallbackRefuses(t *testing.T) {
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	argv := []string{"/bin/pi", "-e", filepath.Join(f.sd, "pishutdown-"+launch.LaunchID, "extension.ts")}
+	rewriteHcRuleStdout(t, f, 2, releaseRecordWithArgv("t7", argv))
+	// Confirmation stays live so no hook/departure can be claimed.
+	rewriteHcRuleStdout(t, f, 3, releaseRecordWithArgv("t7", argv))
+	rewriteHcRuleStdout(t, f, 4, releaseRecordWithArgv("t7", argv))
+	removeManagedIndex(t, f.sd, "t7")
+	f.env["SOHO_PI_CLOSE_DEADLINE_MS"] = "200"
+	f.env["SOHO_PI_CLOSE_POLL_MS"] = "20"
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(errText, "deadline") {
+		t.Fatalf("code=%d stderr=%s, want deadline refusal", code, errText)
+	}
+	calls := f.hcCalls(t)
+	if kills := hcCallIndexes(calls, []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("refusal must not kill: %v", kills)
+	}
+	if rms := hcCallIndexes(calls, []string{"rm", "t7"}); len(rms) != 0 {
+		t.Fatalf("refusal must not remove: %v", rms)
+	}
+	if row := core.RosterLine(f.sd, "worker"); row == "" {
+		t.Fatal("roster row was removed on refusal")
+	}
+}
+
+func TestReleaseHcManagedPiLostIndexMalformedMarkerRefuses(t *testing.T) {
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	asset := filepath.Join(f.sd, "pishutdown-"+launch.LaunchID, "extension.ts")
+	argv := []string{"/bin/pi", "-e", asset, "-e", asset}
+	rewriteHcRuleStdout(t, f, 2, releaseRecordWithArgv("t7", argv))
+	removeManagedIndex(t, f.sd, "t7")
+	shortManagedBounds(f)
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(errText, "ambiguous") {
+		t.Fatalf("code=%d stderr=%s, want ambiguous-marker refusal", code, errText)
+	}
+	calls := f.hcCalls(t)
+	if kills := hcCallIndexes(calls, []string{"kill", "t7"}); len(kills) != 0 || len(hcCallIndexes(calls, []string{"rm", "t7"})) != 0 {
+		t.Fatalf("ambiguous marker must not reach destructive close: %#v", calls)
+	}
+}
+
+func TestReleaseHcManagedPiMalformedIndexRefuses(t *testing.T) {
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	argv := []string{"/bin/pi", "-e", filepath.Join(f.sd, "pishutdown-"+launch.LaunchID, "extension.ts")}
+	rewriteHcRuleStdout(t, f, 2, releaseRecordWithArgv("t7", argv))
+	entries, err := os.ReadDir(filepath.Join(f.sd, "pishutdown"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("index entries=%v err=%v", entries, err)
+	}
+	index := filepath.Join(f.sd, "pishutdown", entries[0].Name())
+	if err := os.WriteFile(index, []byte("{malformed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	shortManagedBounds(f)
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(errText, "launch index") {
+		t.Fatalf("code=%d stderr=%s, want malformed-index refusal", code, errText)
+	}
+	calls := f.hcCalls(t)
+	if kills := hcCallIndexes(calls, []string{"kill", "t7"}); len(kills) != 0 || len(hcCallIndexes(calls, []string{"rm", "t7"})) != 0 {
+		t.Fatalf("malformed index must not reach destructive close: %#v", calls)
+	}
+}
+
+func TestReleaseHcGenuineUnindexedLegacyPiUsesHardClose(t *testing.T) {
+	f := newReleaseHcFixture(t, []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: releaseRecordWithArgv("t7", []string{"/bin/pi", "--model", "old"})},
+		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
+		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+	})
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	code, out, errText := f.run(t, "worker", "--close")
+	if code != 0 || !strings.Contains(out, "closed terminal t7\n") {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+	}
+	kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"})
+	rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"})
+	if len(kills) != 1 || len(rms) != 1 || rms[0] < kills[0] {
+		t.Fatalf("legacy Pi must keep kill+rm: kills=%v rms=%v", kills, rms)
+	}
+}
+
+func TestReleaseHcDetachedManagedPiLostIndexStillCloses(t *testing.T) {
+	sessionLS := `{"terminals":[` +
+		`{"address":"t1","name":"orchestrator","state":"live","turn":1,"reported":true,"status":{"state":"idle"}},` +
+		`{"address":"t7","name":"worker","state":"live","turn":9,"reported":true,"status":{"state":"idle"}}` +
+		`]}`
+	f := newReleaseHcFixture(t, append([]fakecli.Rule{
+		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, ArgvPrefix: true, Stdout: sessionLS},
+	}, managedReleaseRules()...))
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "released-panes.tsv"), []byte("# name\tpane\tkind\treleased\nworker\tt7\tpi\t2026-11-27T00:00:00Z\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	launch := addManagedPiChannel(t, f, "t7")
+	argv := []string{"/bin/pi", "-e", filepath.Join(f.sd, "pishutdown-"+launch.LaunchID, "extension.ts")}
+	rewriteHcRuleStdout(t, f, 3, releaseRecordWithArgv("t7", argv))
+	removeManagedIndex(t, f.sd, "t7")
+	answerManagedRequest(t, launch)
+	shortManagedBounds(f)
+	code, out, errText := f.run(t, "worker", "--close")
+	if code != 0 || !strings.Contains(out, "released worker (terminal t7 closed; it was no longer in the roster)\n") {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+	}
+	calls := f.hcCalls(t)
+	if kills := hcCallIndexes(calls, []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("detached lost index must not kill: %v", kills)
+	}
+	if rms := hcCallIndexes(calls, []string{"rm", "t7"}); len(rms) != 1 {
+		t.Fatalf("detached lost index should remove once: %v", rms)
+	}
+}
+
+func TestReleaseHcManagedPiVanishedRecordRecommendsRetry(t *testing.T) {
+	rules := managedReleaseRules()
+	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}
+	rules[3] = rules[2]
+	f := newReleaseHcFixture(t, rules)
+	report := addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	answerManagedRequest(t, launch)
+	shortManagedBounds(f)
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 {
+		t.Fatalf("code=%d stderr=%s, want managed refusal", code, errText)
+	}
+	if !strings.Contains(errText, "disappeared") || !strings.Contains(errText, "retry release --close") {
+		t.Fatalf("vanished exact record must be transient: %q", errText)
+	}
+	if strings.Contains(errText, "--force") {
+		t.Fatalf("vanished exact record must not escalate to force: %q", errText)
+	}
+	calls := f.hcCalls(t)
+	if kills := hcCallIndexes(calls, []string{"kill", "t7"}); len(kills) != 0 || len(hcCallIndexes(calls, []string{"rm", "t7"})) != 0 {
+		t.Fatalf("vanished record must not reach destructive close: %#v", calls)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster row was removed")
+	}
+	if _, err := os.Stat(report); err != nil {
+		t.Fatalf("report was removed: %v", err)
+	}
+}
+
+func TestReleaseHcManagedPiDefinitiveCrashPublicOutput(t *testing.T) {
+	crashed := `{"address":"t7","state":"finished","reason":"exited","exit_code":1,"signal":null}`
+	rules := managedReleaseRules()
+	rules[2].Stdout = crashed
+	rules[3].Stdout = crashed
+	f := newReleaseHcFixture(t, rules)
+	report := addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	answerManagedRequest(t, launch)
+	shortManagedBounds(f)
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 {
+		t.Fatalf("code=%d stderr=%s, want managed refusal", code, errText)
+	}
+	if !strings.Contains(errText, "exit 1") || !strings.Contains(errText, "--force") {
+		t.Fatalf("diagnostic must show the numeric exit and the explicit force path: %q", errText)
+	}
+	if strings.Contains(errText, "retry release --close") {
+		t.Fatalf("a definitive crash cannot be cleared by retrying: %q", errText)
+	}
+	calls := f.hcCalls(t)
+	if kills := hcCallIndexes(calls, []string{"kill", "t7"}); len(kills) != 0 || len(hcCallIndexes(calls, []string{"rm", "t7"})) != 0 {
+		t.Fatalf("definitive crash must not reach destructive close: %#v", calls)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster row was removed")
+	}
+	if _, err := os.Stat(report); err != nil {
+		t.Fatalf("report was removed: %v", err)
+	}
+}
+
+func TestManagedPiRequiresTypedDeparture(t *testing.T) {
+	const normal = `{"address":"t7","state":"finished","reason":"exited","exit_code":0,"signal":null}`
+	const signaled = `{"address":"t7","state":"finished","reason":"exited","exit_code":0,"signal":9}`
+	const missingSignal = `{"address":"t7","state":"finished","reason":"exited","exit_code":0}`
+	const stringExit = `{"address":"t7","state":"finished","reason":"exited","exit_code":"0","signal":null}`
+	for _, tc := range []struct {
+		name, observation, confirmation string
+		want                            int
+	}{
+		{"matching-normal", normal, normal, 0},
+		{"numeric-signal", signaled, signaled, 4},
+		{"missing-signal", missingSignal, missingSignal, 4},
+		{"exit-code-string", stringExit, stringExit, 4},
+		{"recheck-became-signaled", normal, signaled, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := managedReleaseRules()
+			rules[2].Stdout = tc.observation
+			rules[3].Stdout = tc.confirmation
+			f := newReleaseHcFixture(t, rules)
+			addReleaseHcReport(t, f, false)
+			launch := addManagedPiChannel(t, f, "t7")
+			answerManagedRequest(t, launch)
+			shortManagedBounds(f)
+			code, _, stderr := f.run(t, "worker", "--close")
+			calls := f.hcCalls(t)
+			kills := hcCallIndexes(calls, []string{"kill", "t7"})
+			removes := hcCallIndexes(calls, []string{"rm", "t7"})
+			kept := core.RosterLine(f.sd, "worker") != ""
+			_, indexErr := pishutdown.LookupLaunch(f.sd, "t7")
+			wantRemoval := tc.want == 0
+			if code != tc.want || len(kills) != 0 || (len(removes) == 1) != wantRemoval || kept == wantRemoval || (indexErr == nil) == wantRemoval {
+				t.Fatalf("exit=%d want=%d kills=%d removes=%d roster_kept=%t index_kept=%t stderr=%q", code, tc.want, len(kills), len(removes), kept, indexErr == nil, stderr)
+			}
+		})
+	}
+}
+
 func TestReleaseHcGuardedCommandsKeepTheHerdrWording(t *testing.T) {
 	t.Run("unavailable refusal names herdr", func(t *testing.T) {
 		f := newReleaseFixture(t, "", `{"error":{"code":"permission_denied","message":"not allowed"}}`)
@@ -459,4 +1101,37 @@ func TestReleaseHcGuardedCommandsKeepTheHerdrWording(t *testing.T) {
 			t.Fatalf("code=%d stdout=%q, want the herdr pane line", r.code, r.stdout)
 		}
 	})
+}
+
+func TestReleaseHcLostPiIndexRequiresDecodableArgv(t *testing.T) {
+	for _, item := range []struct{ name, raw string }{
+		{"absent", ""},
+		{"null", ",\"argv\":null"},
+		{"wrong-type", ",\"argv\":\"pi\""},
+		{"malformed-element", ",\"argv\":[\"/bin/pi\",9]"},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			live := strings.TrimSuffix(hcReleaseWorkerLive, "}") + item.raw + "}"
+			f := newReleaseHcFixture(t, []fakecli.Rule{
+				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+				{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: live},
+				{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: "{\"address\":\"t7\",\"state\":\"finished\"}"},
+				{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: "{\"removed\":\"t7\"}"},
+			})
+			setReleaseHcKind(t, f, "pi")
+			addReleaseHcReport(t, f, false)
+			launch := addManagedPiChannel(t, f, "t7")
+			removeManagedIndex(t, f.sd, "t7")
+			shortManagedBounds(f)
+			code, _, stderr := f.run(t, "worker", "--close")
+			calls := f.hcCalls(t)
+			kills := hcCallIndexes(calls, []string{"kill", "t7"})
+			removes := hcCallIndexes(calls, []string{"rm", "t7"})
+			_, assetErr := os.Stat(launch.AssetPath)
+			if code != 4 || len(kills) != 0 || len(removes) != 0 || core.RosterLine(f.sd, "worker") == "" || assetErr != nil {
+				t.Fatalf("exit=%d kills=%d removes=%d asset_err=%v roster_kept=%t stderr=%q", code, len(kills), len(removes),
+					assetErr, core.RosterLine(f.sd, "worker") != "", stderr)
+			}
+		})
+	}
 }
