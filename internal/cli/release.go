@@ -70,7 +70,7 @@ func piCloseBounds(env platform.Env) (deadline, poll time.Duration) {
 // report for inspection or retry.
 func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc transport.Services) (handled, closed bool, err error) {
 	mc, ok := svc.Runtime.(transport.ManagedCore)
-	if !ok {
+	if !ok || kind != "" && kind != "pi" {
 		return false, false, nil
 	}
 
@@ -266,7 +266,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 		return fields[index]
 	}
-	pane, created, wdir := field(1), field(5), field(6)
+	pane, kind, created, wdir := field(1), field(2), field(5), field(6)
 	burst := field(12) == "burst"
 	closes := closePane || burst && created == "1"
 	report := core.LastReport(sd, agent)
@@ -336,13 +336,13 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	if closes {
 		if created == "1" {
 			var observer ompevents.LaunchState
-			if field(2) == "omp" {
+			if kind == "omp" {
 				observer, _ = ompevents.ReadLaunchState(context.Background(), sd, agent)
 			}
 			managedHandled, closed := false, false
 			if hcMode && !force {
 				var managedErr error
-				managedHandled, closed, managedErr = tryManagedPiClose(sd, agent, pane, field(2), env, svc)
+				managedHandled, closed, managedErr = tryManagedPiClose(sd, agent, pane, kind, env, svc)
 				if managedErr != nil {
 					core.DieFriction(managedCloseDiagnostic(managedErr, "roster and report"), 4, frictionLogPath, "release")
 				}
@@ -360,7 +360,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 				if observer.Generation != "" {
 					ompevents.Cleanup(context.Background(), sd, agent, observer.Generation)
 				}
-				if hcMode {
+				if hcMode && (kind == "pi" || kind == "") {
 					// Only a confirmed removal may clear this launch's own
 					// data, including on the explicit force path.
 					_ = pishutdown.DiscardLaunch(sd, pane)

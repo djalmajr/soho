@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -608,6 +609,7 @@ func shortManagedBounds(f *releaseHcFixture) {
 
 func TestReleaseHcManagedPiClosesAfterCallbackAndNormalExit(t *testing.T) {
 	f := newReleaseHcFixture(t, managedReleaseRules())
+	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
 	launch := addManagedPiChannel(t, f, "t7")
 	answerManagedRequest(t, launch)
@@ -637,6 +639,7 @@ func TestReleaseHcManagedPiTimeoutKeepsWorker(t *testing.T) {
 	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive}
 	rules[3] = rules[2]
 	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
 	addManagedPiChannel(t, f, "t7")
 	f.env["SOHO_PI_CLOSE_DEADLINE_MS"] = "200"
@@ -667,6 +670,7 @@ func TestReleaseHcManagedPiMismatchedIdentityKeepsWorker(t *testing.T) {
 	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive}
 	rules[3] = rules[2]
 	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
 	launch := addManagedPiChannel(t, f, "t7")
 	setManagedPiIdentity(t, launch, "t-other")
@@ -691,6 +695,7 @@ func TestReleaseHcManagedPiAbnormalExitKeepsWorker(t *testing.T) {
 	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished","reason":"killed","exit_code":0}`}
 	rules[3] = rules[2]
 	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
 	launch := addManagedPiChannel(t, f, "t7")
 	answerManagedRequest(t, launch)
@@ -711,6 +716,7 @@ func TestReleaseHcManagedPiAlreadyFinishedRemovesWithoutHook(t *testing.T) {
 	rules := managedReleaseRules()
 	rules[1] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: managedPiFinished}
 	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
 	addManagedPiChannel(t, f, "t7")
 	shortManagedBounds(f)
@@ -733,6 +739,7 @@ func TestReleaseHcManagedPiMissingRecordIsAlreadyGone(t *testing.T) {
 	rules := managedReleaseRules()
 	rules[1] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}
 	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
 	addManagedPiChannel(t, f, "t7")
 	shortManagedBounds(f)
@@ -757,6 +764,7 @@ func TestReleaseHcManagedPiForceUsesHardClose(t *testing.T) {
 		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
 		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
 	})
+	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
 	addManagedPiChannel(t, f, "t7")
 	shortManagedBounds(f)
@@ -1006,6 +1014,7 @@ func TestReleaseHcManagedPiVanishedRecordRecommendsRetry(t *testing.T) {
 	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}
 	rules[3] = rules[2]
 	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "pi")
 	report := addReleaseHcReport(t, f, false)
 	launch := addManagedPiChannel(t, f, "t7")
 	answerManagedRequest(t, launch)
@@ -1038,6 +1047,7 @@ func TestReleaseHcManagedPiDefinitiveCrashPublicOutput(t *testing.T) {
 	rules[2].Stdout = crashed
 	rules[3].Stdout = crashed
 	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "pi")
 	report := addReleaseHcReport(t, f, false)
 	launch := addManagedPiChannel(t, f, "t7")
 	answerManagedRequest(t, launch)
@@ -1151,5 +1161,84 @@ func TestReleaseHcLostPiIndexRequiresDecodableArgv(t *testing.T) {
 					assetErr, core.RosterLine(f.sd, "worker") != "", stderr)
 			}
 		})
+	}
+}
+
+func TestReleaseHcUnconfirmedOMPRemovalKeepsObserver(t *testing.T) {
+	for _, orphan := range []bool{false, true} {
+		name := "roster"
+		if orphan {
+			name = "released_pane"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newReleaseHcFixture(t, []fakecli.Rule{
+				{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, ArgvPrefix: true, Stdout: `{"terminals":[{"address":"t7","name":"worker","state":"live","reported":true,"status":{"state":"idle"}}]}`},
+				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+				{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+				{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
+				{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Code: 1, Stderr: `{"error":{"kind":"internal","message":"rm failed"}}`},
+			})
+			rowPath := filepath.Join(f.sd, "agents.tsv")
+			if orphan {
+				if err := os.WriteFile(rowPath, []byte("# name\tpane\tkind\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				rowPath = filepath.Join(f.sd, "released-panes.tsv")
+				row := strings.Replace(releasedRow("worker", "t7"), "\tgrok\t", "\tomp\t", 1)
+				if err := os.WriteFile(rowPath, []byte("# name\tpane\tkind\treleased\n"+row+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				setReleaseHcKind(t, f, "omp")
+			}
+			report := addReleaseHcReport(t, f, false)
+			observer, events := writeOMPEventGeneration(t, f.sd, ompEventGeneration)
+			writeOMPEventBindingFor(t, f.sd, "worker", ompEventGeneration)
+
+			code, out, stderr := f.run(t, "worker", "--close")
+			if code != 4 || out != "" || !strings.Contains(stderr, "could not close the terminal t7") {
+				t.Fatalf("release exit=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			if calls := callsTo(f.hcCalls(t), "rm", "t7", "--json"); len(calls) != 1 {
+				t.Fatalf("expected one failed removal, got %#v", calls)
+			}
+			row, err := os.ReadFile(rowPath)
+			if err != nil || !strings.Contains(string(row), "worker\tt7\tomp\t") {
+				t.Fatalf("release did not preserve the OMP row: %q (%v)", row, err)
+			}
+			for _, path := range []string{observer, events, ompevents.StatePath(f.sd, "worker"), report} {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("release did not preserve %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseHcOMPIgnoresStalePiChannelAtSameAddress(t *testing.T) {
+	f := newReleaseHcFixture(t, []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
+		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+	})
+	setReleaseHcKind(t, f, "omp")
+	addReleaseHcReport(t, f, false)
+	stale := addManagedPiChannel(t, f, "t7")
+	shortManagedBounds(f)
+
+	code, out, stderr := f.run(t, "worker", "--close")
+	if code != 0 || !strings.Contains(out, "closed terminal t7") || core.RosterLine(f.sd, "worker") != "" {
+		t.Fatalf("release exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	calls := f.hcCalls(t)
+	if len(callsTo(calls, "kill", "t7", "--json")) != 1 || len(callsTo(calls, "rm", "t7", "--json")) != 1 {
+		t.Fatalf("expected close of the exact OMP terminal: %#v", calls)
+	}
+	if indexed, err := pishutdown.LookupLaunch(f.sd, "t7"); err != nil || indexed.AssetPath != stale.AssetPath {
+		t.Fatalf("release changed the unrelated Pi index: %#v (%v)", indexed, err)
+	}
+	if _, err := os.Stat(stale.AssetPath); err != nil {
+		t.Fatalf("release removed the unrelated Pi asset: %v", err)
 	}
 }
