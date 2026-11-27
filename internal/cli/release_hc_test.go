@@ -1094,6 +1094,7 @@ func TestManagedPiRequiresTypedDeparture(t *testing.T) {
 			rules[2].Stdout = tc.observation
 			rules[3].Stdout = tc.confirmation
 			f := newReleaseHcFixture(t, rules)
+			setReleaseHcKind(t, f, "pi")
 			addReleaseHcReport(t, f, false)
 			launch := addManagedPiChannel(t, f, "t7")
 			answerManagedRequest(t, launch)
