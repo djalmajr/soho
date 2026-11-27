@@ -254,6 +254,76 @@ func validateOMPJournalPrefix(data []byte, expect ompSessionExpectation, marker 
 	return count, true
 }
 
+// OMPNewCompactions reads complete JSONL records appended after offset from a
+// pinned v3 OMP journal and returns the IDs of manual compaction entries that
+// are exactly new in this observation. It fails closed on a truncated tail, a
+// malformed record, a replaced inode, an out-of-bounds offset or a moved
+// context. Automatic entries (fromExtension=true) and compactions already in
+// the retained prefix are not returned. The caller must still match the ID to
+// a native event bound to the same launch.
+func OMPNewCompactions(ctx context.Context, path string, offset int64) ([]string, bool) {
+	type result struct {
+		ids []string
+		ok  bool
+	}
+	out, ran := runOMPReceiptIO(ctx, func() result {
+		bad := result{}
+		expected, err := os.Lstat(path)
+		if err != nil || !expected.Mode().IsRegular() {
+			return bad
+		}
+		file, info := openOMPJournal(ctx, path, expected, platform.OpenRegularFileNoFollow)
+		if file == nil {
+			return bad
+		}
+		defer func() { _ = file.Close() }()
+		size := info.Size() - offset
+		if offset < 0 || size < 0 || size > ompReceiptMaxBytes {
+			return bad
+		}
+		data := make([]byte, int(size))
+		if size > 0 {
+			if _, err := file.ReadAt(data, offset); err != nil || data[len(data)-1] != '\n' {
+				return bad
+			}
+		}
+		var ids []string
+		for len(data) > 0 {
+			var line []byte
+			line, data, _ = bytes.Cut(data, []byte{'\n'})
+			line = bytes.TrimSpace(line)
+			if ctx.Err() != nil || len(line) == 0 || line[0] != '{' || !json.Valid(line) {
+				return bad
+			}
+			entry := parsed(string(line))
+			if get(entry, "type") == "compaction" && get(entry, "fromExtension") != true {
+				id, _ := get(entry, "id").(string)
+				if !ompShortID(id) || ctx.Err() != nil {
+					return bad
+				}
+				ids = append(ids, id)
+			}
+		}
+		if ctx.Err() != nil || !ompJournalCurrent(ctx, path, info) {
+			return bad
+		}
+		return result{ids: ids, ok: true}
+	})
+	return out.ids, ran && out.ok
+}
+
+func ompShortID(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // parseOMPJournalName reads the legacy OMP session filename
 // <UTC-milliseconds>_<uuid>.jsonl. The millisecond spelling in the header is
 // normalized from the filename; a portable birth time is never consulted.

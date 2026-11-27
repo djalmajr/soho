@@ -1026,6 +1026,20 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if checkOn && !hcMode && kind == "omp" && !wasWorking && !queue && !resend {
 		initialArrival = armOMPDispatchArrival(svc, sd, agent, at(1), line, transcriptPathMarker(composed), ceiling)
 		ompJournalArmed = initialArrival != nil
+		// Native OMP event evidence is an additional arrival proof, never a
+		// replacement for the journal, screen, provider or lifecycle guards.
+		// It is armed before the send like the journal receipt and only reads
+		// appended records bound to this launch generation. Observer absence
+		// or failure leaves the established proof unchanged.
+		if eventArrival := armOMPEventArrival(svc, sd, agent, at(1), line, text, ceiling); eventArrival != nil {
+			journalArrival := initialArrival
+			initialArrival = func() bool {
+				if journalArrival != nil && journalArrival() {
+					return true
+				}
+				return eventArrival()
+			}
+		}
 		ceiling.abort("OMP journal preflight", 10)
 	}
 	// Decide at the delivery boundary, even if the earlier sample was working.
@@ -3673,6 +3687,17 @@ func readOMPDispatchIdentity(svc transport.Services, pane string, ceiling *dispa
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
 	defer cancel()
+	identity, source := readOMPIdentityCtx(svc, pane, ctx, call)
+	if !ompDispatchEvidenceCurrent(ctx, ceiling) {
+		return ompDispatchIdentity{}, ""
+	}
+	return identity, source
+}
+
+// readOMPIdentityCtx is the shared identity read used by dispatch, compact and
+// the native event consumer. All of them must compare the same live fields
+// from the same bounded pane read.
+func readOMPIdentityCtx(svc transport.Services, pane string, ctx context.Context, call transport.Call) (ompDispatchIdentity, string) {
 	rep := svc.Legacy.AgentGetRaw(ctx, transport.Target{ID: pane}, call)
 	if !rep.Valid || rep.Err != nil || ctx.Err() != nil {
 		return ompDispatchIdentity{}, ""
@@ -3693,7 +3718,7 @@ func readOMPDispatchIdentity(svc transport.Services, pane string, ceiling *dispa
 			} `json:"agent"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(rep.Value), &response); err != nil || !ompDispatchEvidenceCurrent(ctx, ceiling) {
+	if err := json.Unmarshal([]byte(rep.Value), &response); err != nil || ctx.Err() != nil {
 		return ompDispatchIdentity{}, ""
 	}
 	full := response.Result.Agent

@@ -640,6 +640,21 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	}
 	compactDieOnDeadWorker(agent, state)
 	proof := compactProof(kind)
+	// Native OMP compact evidence is armed before the send from the launch's
+	// private observer binding and the pinned journal offset. An absent or
+	// incompatible observer keeps the screen/journal fallback unchanged.
+	var nativeCompact *ompCompactArm
+	if kind == "omp" {
+		nativeCompact, _ = armOMPCompact(budget.svc, core.StateDirPath(ctx, env, cwd), agent, pane, budget.ctx, transport.Call{Timeout: herdr.Timeout})
+	}
+	nativeCompactProved := func() bool {
+		if nativeCompact == nil {
+			return false
+		}
+		proofCtx, proofCancel := context.WithTimeout(budget.ctx, herdr.Timeout)
+		defer proofCancel()
+		return nativeCompact.proved(proofCtx, transport.Call{Timeout: herdr.Timeout})
+	}
 	// The proof lines already on screen before the send: pi does not echo the
 	// /compact it runs, so a proof counts when it sits below the echoed command
 	// (claude, codex) or when it is a line that was not there before the send.
@@ -883,7 +898,7 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 						break
 					}
 				}
-				if proofNew(screen) || footerDropped(screen) || transcriptRisen() {
+				if proofNew(screen) || footerDropped(screen) || transcriptRisen() || nativeCompactProved() {
 					proofObserved = true
 				}
 				if proofObserved {
@@ -922,7 +937,7 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 			observeEnding(screen)
 		}
 		if endStatus == "" {
-			if proofObserved || proofNew(screen) || footerDropped(screen) || transcriptRisen() {
+			if proofObserved || proofNew(screen) || footerDropped(screen) || transcriptRisen() || nativeCompactProved() {
 				// The idle wait that follows gets a short cap of its own: ten poll
 				// intervals from now.
 				compacted = compactWaitIdle(agent, env, platform.Now().Add(compactPollInterval*10), budget)

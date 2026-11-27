@@ -3,14 +3,17 @@ package spawn
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
 )
@@ -171,6 +174,46 @@ func guardOMPReuseName(svc transport.Services, sd string, o spawnOptions, env pl
 	if agentState, _ := agentGetState(svc.Runtime, o.name); agentState != "gone" {
 		refuseOMPReuse()
 	}
+}
+
+// armOMPEvents loads the versioned native observer into a managed OMP launch
+// when the bundled asset is present and byte-verified. It appends exactly one
+// `-e <private copy>` to the native argv and persists a private binding for
+// dispatch and compact. Any inability to positively admit the observer keeps
+// the existing legacy argv unchanged: no new executable or runtime is
+// required and no provider call is made.
+func armOMPEvents(o *spawnOptions, env platform.Env, cwd, sd string, agentArgs []string) []string {
+	if o.ompPolicyPath == "" {
+		return agentArgs
+	}
+	// A generation left by a launch that never registered, or by a managed
+	// reopen whose predecessor row is already gone, is reclaimed only when the
+	// worker name has no roster row. A detached or uncertain live worker keeps
+	// its private state untouched.
+	if row := strings.Split(core.RosterLine(sd, o.name), "\t"); len(row) < 2 || strings.TrimSpace(row[1]) == "" {
+		ompevents.CleanupBound(context.Background(), sd, o.name)
+	}
+	asset, err := ompevents.AssetPath(env, cwd)
+	if err != nil {
+		return agentArgs
+	}
+	verified, err := os.ReadFile(asset)
+	if err != nil {
+		return agentArgs
+	}
+	observer, eventFile, generation, err := ompevents.Materialize(verified, sd, o.name, "")
+	if err != nil {
+		return agentArgs
+	}
+	binding, err := json.Marshal(ompevents.LaunchState{Generation: generation, EventFile: eventFile})
+	if err != nil {
+		return agentArgs
+	}
+	if os.WriteFile(ompevents.StatePath(sd, o.name), append(binding, '\n'), 0o600) != nil {
+		ompevents.RemoveGeneration(context.Background(), sd, generation)
+		return agentArgs
+	}
+	return append(agentArgs, "-e", observer)
 }
 
 func refuseOMPReuse() {

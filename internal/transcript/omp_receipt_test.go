@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 )
@@ -45,4 +46,46 @@ func TestOMPReceiptIOCancellation(t *testing.T) {
 	if _, ok := runOMPReceiptIO(t.Context(), func() int { return 7 }); ok {
 		t.Fatal("started another probe while the stalled worker owned the slot")
 	}
+}
+
+func TestOMPNewCompactions(t *testing.T) {
+	path := t.TempDir() + "/journal.jsonl"
+	prefix := `{"type":"session","version":3,"id":"01a21ef9-429e-73c3-a9ef-c154bedc9bc8"}` + "\n" +
+		`{"type":"compaction","id":"aaaaaaaa","fromExtension":false}` + "\n"
+	if err := os.WriteFile(path, []byte(prefix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	offset := int64(len(prefix))
+	appended := `{"type":"compaction","id":"89c8e64d","fromExtension":false}` + "\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(appended)
+	_ = f.Close()
+	ids, ok := OMPNewCompactions(t.Context(), path, offset)
+	if !ok || len(ids) != 1 || ids[0] != "89c8e64d" {
+		t.Fatalf("new compactions = %#v, %v", ids, ok)
+	}
+	if ids, ok := OMPNewCompactions(t.Context(), path, 0); !ok || len(ids) != 2 {
+		t.Fatalf("all compactions = %#v, %v", ids, ok)
+	}
+	t.Run("automatic excluded", func(t *testing.T) {
+		auto := `{"type":"compaction","id":"bbbbbbbb","fromExtension":true}` + "\n"
+		f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		_, _ = f.WriteString(auto)
+		_ = f.Close()
+		ids, ok := OMPNewCompactions(t.Context(), path, offset)
+		if !ok || len(ids) != 1 || ids[0] != "89c8e64d" {
+			t.Fatalf("automatic compaction leaked: %#v, %v", ids, ok)
+		}
+	})
+	t.Run("incomplete tail refused", func(t *testing.T) {
+		f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		_, _ = f.WriteString(`{"type":"compaction","id":"`)
+		_ = f.Close()
+		if _, ok := OMPNewCompactions(t.Context(), path, offset); ok {
+			t.Fatal("incomplete journal tail admitted")
+		}
+	})
 }

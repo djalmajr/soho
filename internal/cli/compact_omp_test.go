@@ -182,3 +182,54 @@ func assertOMPCompactCalls(t *testing.T, calls []fakecli.Call, pane string, sent
 		t.Fatalf("expected %d brief sends: %#v", wantPrompt, calls)
 	}
 }
+
+// TestCompactOMPNativeEventWithoutScreenMarker proves the public compact path
+// accepts a native completion with no fresh divider on screen. The only new
+// evidence is a session_compact event whose ID matches a new journal entry in
+// the pinned launch generation.
+func TestCompactOMPNativeEventWithoutScreenMarker(t *testing.T) {
+	fakeFastClock(t, 6*time.Second)
+	journal := filepath.Join(t.TempDir(), "2026-11-27T21-46-21-726Z_"+ompEventSession+".jsonl")
+	writeCompactOMPJournal(t, journal, ompEventSession)
+	f := newCompactFixture(t, "omp", []fakecli.Rule{
+		{Argv: []string{"agent", "get", "worker"}, Stdout: compactStateJSON("idle", 1)},
+		{Argv: []string{"agent", "get", "p1"}, Stdout: ompEventIdentityJSON(journal)},
+		{Argv: compactReadArgv("worker"), Call: 1, Stdout: ompCompactBefore},
+		{Argv: compactReadArgv("worker"), Stdout: ompCompactBefore},
+		{Argv: []string{"pane", "send-text", "p1", "/compact"}, Stdout: `{"result":{}}`},
+		{Argv: []string{"pane", "send-keys", "p1", "Enter"}, Stdout: `{"result":{}}`},
+	})
+	eventFile := setupCompactOMPEvent(t, f, ompEventSession, ompEventGeneration)
+	watchCompactOMPWrite(t, f, eventFile, journal, ompEventSession, ompEventGeneration, "89c8e64d", true)
+	code, out, stderr := f.run(t, "compact", "worker", "--timeout", "5s")
+	if code != 0 || compactJSON(t, out)["status"] != "compacted" {
+		t.Fatalf("exit=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if strings.Contains(stderr, "timed out") {
+		t.Fatalf("native compact proof reported a timeout: %q", stderr)
+	}
+}
+
+func ompEventIdentityJSON(journal string) string {
+	return `{"result":{"agent":{"name":"worker","agent":"omp","pane_id":"p1","terminal_id":"term-omp-1","workspace_id":"ws","agent_session":{"kind":"path","source":"herdr:omp","value":"` + journal + `"}}}}`
+}
+
+func TestCompactOMPStaleEventRefused(t *testing.T) {
+	fakeFastClock(t, 6*time.Second)
+	journal := filepath.Join(t.TempDir(), "2026-11-27T21-46-21-726Z_"+ompEventSession+".jsonl")
+	writeCompactOMPJournal(t, journal, ompEventSession)
+	f := newCompactFixture(t, "omp", []fakecli.Rule{
+		{Argv: []string{"agent", "get", "worker"}, Stdout: compactStateJSON("idle", 1)},
+		{Argv: []string{"agent", "get", "p1"}, Stdout: ompEventIdentityJSON(journal)},
+		{Argv: compactReadArgv("worker"), Call: 1, Stdout: ompCompactBefore},
+		{Argv: compactReadArgv("worker"), Stdout: ompCompactBefore},
+		{Argv: []string{"pane", "send-text", "p1", "/compact"}, Stdout: `{"result":{}}`},
+		{Argv: []string{"pane", "send-keys", "p1", "Enter"}, Stdout: `{"result":{}}`},
+	})
+	eventFile := setupCompactOMPEvent(t, f, ompEventSession, ompEventGeneration)
+	watchCompactOMPWrite(t, f, eventFile, journal, ompEventSession, ompEventGeneration, "89c8e64d", false)
+	code, out, _ := f.run(t, "compact", "worker", "--timeout", "5s")
+	if code != 9 || compactJSON(t, out)["status"] != "timeout" {
+		t.Fatalf("stale event was accepted: exit=%d out=%q", code, out)
+	}
+}

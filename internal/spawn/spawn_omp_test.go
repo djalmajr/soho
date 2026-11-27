@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -636,4 +637,44 @@ func TestSpawnOMPLaneAndCoreAdmission(t *testing.T) {
 			t.Fatalf("hc call log exists or cannot be checked: %v", err)
 		}
 	})
+}
+
+func TestSpawnOMPLoadsVersionedObserver(t *testing.T) {
+	f := newOMPSpawnFixture(t)
+	asset := filepath.Join(f.env["SOHO_SKILL_DIR"], "templates", "omp-event-observer-v1.ts")
+	if err := os.WriteFile(asset, []byte(ompevents.ObserverBytes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"worker", "--kind", "omp", "--mcp", "inherit", "--approvals", "ask", "--model", ompFixtureModel, "--effort", "xhigh"}
+	code, out, stderr, calls := runCmdSpawn(t, f, args)
+	if code != 0 || !spawnJSONHasField(t, out, `"status": "ready"`) {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	extension := ""
+	starts := 0
+	for _, call := range calls {
+		if len(call.Argv) < 2 || !slices.Equal(call.Argv[:2], []string{"agent", "start"}) {
+			continue
+		}
+		starts++
+		for i, a := range call.Argv {
+			if a == "-e" && i+1 < len(call.Argv) {
+				extension = call.Argv[i+1]
+			}
+		}
+	}
+	if starts != 1 || extension == "" {
+		t.Fatalf("expected one launch with -e, starts=%d extension=%q calls=%#v", starts, extension, calls)
+	}
+	if filepath.Base(extension) != "observer-v1.ts" || !filepath.IsAbs(extension) {
+		t.Fatalf("observer not materialized under private state: %q", extension)
+	}
+	body, err := os.ReadFile(extension)
+	if err != nil || strings.Contains(string(body), "__SOHO_GENERATION__") || strings.Contains(string(body), "__SOHO_EVENT_FILE__") {
+		t.Fatalf("observer placeholders were not replaced: %q err=%v", body, err)
+	}
+	binding := ompevents.StatePath(filepath.Join(f.state, "ws"), "worker")
+	if _, err := os.Stat(binding); err != nil {
+		t.Fatalf("missing private launch binding: %v", err)
+	}
 }

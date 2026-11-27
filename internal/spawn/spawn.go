@@ -1680,6 +1680,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	native, agentArgs := freshSpawnArgs(o, lane, kind, ctx, env, cwd, res, false)
+	if kind == "omp" {
+		agentArgs = armOMPEvents(&o, env, cwd, sd, agentArgs)
+	}
 	warnFreshSpawnModelOrigin(o, kind, modelSpec, lane, res, ctx, env, cwd, warn)
 	if explainMismatch != nil {
 		explainMismatch()

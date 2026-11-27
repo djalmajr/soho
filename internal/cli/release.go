@@ -15,6 +15,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -191,6 +192,10 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		return 4
 	}
 	core.RosterRemove(sd, agent)
+	// Only a confirmed release removes the locally owned observer generation.
+	// Cleanup is conservative: a changed binding, symlink or unknown file
+	// leaves the private state untouched.
+	ompevents.CleanupBound(context.Background(), sd, agent)
 	releaseReviewSnapshots(sd, agent, keepCopies, env, cwd)
 	releaseProcs(sd, agent, keepProcs, env)
 	_ = os.Remove(core.LastReportPath(sd, agent))
@@ -323,6 +328,7 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 	}
 	if svc.Runtime.Close(context.Background(), transport.Target{ID: orphan.Pane}, transport.Call{}).Value {
 		core.ReleasedPanesForget(ctx, env, cwd, orphan.Pane)
+		ompevents.CleanupBound(context.Background(), core.StateDirPath(ctx, env, cwd), name)
 		if hcMode {
 			_, _ = fmt.Fprintf(platform.Stdout, "released %s (terminal %s closed; it was no longer in the roster)\n", name, orphan.Pane)
 		} else {
