@@ -1106,6 +1106,118 @@ func (b *backend) Close(ctx context.Context, target transport.Target, call trans
 	return transport.Reply[bool]{Value: true, Valid: true}
 }
 
+// rawStringField reads one top-level string of a terminal record without
+// folding it into Get's state word.
+func rawStringField(obj *jsonjs.Object, key string) string {
+	if v, ok := obj.Get(key); ok {
+		if s, isString := v.(string); isString {
+			return s
+		}
+	}
+	return ""
+}
+
+// argvOf reads the record's argument vector. A malformed vector is nil, so
+// it can never carry a managed marker.
+func argvOf(obj *jsonjs.Object) []string {
+	v, ok := obj.Get("argv")
+	if !ok {
+		return nil
+	}
+	values, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	argv := make([]string, 0, len(values))
+	for _, value := range values {
+		s, ok := value.(string)
+		if !ok {
+			return nil
+		}
+		argv = append(argv, s)
+	}
+	return argv
+}
+
+// signalField classifies the record's signal by JSON type. Only an explicit
+// null is a normal departure; a missing key, a string, a number or any other
+// value is kept distinct for diagnostics and never satisfies NormalExit.
+func signalField(obj *jsonjs.Object) (kind, value string) {
+	v, ok := obj.Get("signal")
+	if !ok {
+		return "missing", ""
+	}
+	switch typed := v.(type) {
+	case nil:
+		return "null", ""
+	case string:
+		return "string", typed
+	case float64:
+		return "number", fmt.Sprint(typed)
+	default:
+		return "other", fmt.Sprint(typed)
+	}
+}
+
+// Departure reads the raw record of the exact target address for the managed
+// Pi close. A missing record is Present false with no error; a record whose
+// address is not the requested one is a protocol failure, never a match.
+func (b *backend) Departure(ctx context.Context, target transport.Target, call transport.Call) transport.Reply[transport.CoreDeparture] {
+	id := addr(target)
+	out, err := b.run(ctx, call, "get", id)
+	if err != nil {
+		if notFound(err) {
+			return transport.Reply[transport.CoreDeparture]{Value: transport.CoreDeparture{Present: false}, Valid: true}
+		}
+		return transport.Reply[transport.CoreDeparture]{Err: failure(err)}
+	}
+	obj, ok := terminalObject(out)
+	if !ok || addressOf(obj) != id {
+		return transport.Reply[transport.CoreDeparture]{Err: &transport.Failure{Kind: transport.FailureProtocol, Message: "hc get returned no record for the exact terminal address"}}
+	}
+	departure := transport.CoreDeparture{
+		Present: true,
+		Address: addressOf(obj),
+		State:   nativeStateOf(obj),
+		Reason:  rawStringField(obj, "reason"),
+	}
+	departure.SignalKind, departure.SignalValue = signalField(obj)
+	departure.Argv = argvOf(obj)
+	if code, ok := exitCodeOf(obj); ok {
+		departure.ExitCode = &code
+	}
+	return transport.Reply[transport.CoreDeparture]{Value: departure, Valid: true}
+}
+
+// RemoveOnly removes the record of an already finished terminal at the exact
+// address without killing it. It is the narrow capability the managed Pi
+// close uses after it has proved a normal departure. A missing exact record
+// reports false (already gone); a live record is a conflict and is left
+// untouched.
+func (b *backend) RemoveOnly(ctx context.Context, target transport.Target, call transport.Call) transport.Reply[bool] {
+	departure := b.Departure(ctx, target, call)
+	if departure.Err != nil {
+		return transport.Reply[bool]{Err: departure.Err}
+	}
+	if !departure.Value.Present {
+		return transport.Reply[bool]{Value: false, Valid: true}
+	}
+	if !departure.Value.NormalExit() {
+		exit := "missing"
+		if departure.Value.ExitCode != nil {
+			exit = strconv.Itoa(*departure.Value.ExitCode)
+		}
+		return transport.Reply[bool]{Err: &transport.Failure{Kind: transport.FailureConflict, Message: fmt.Sprintf("terminal record %s is not a typed normal exit (state %q, reason %q, exit %s, signal %s); it was not removed", departure.Value.Address, departure.Value.State, departure.Value.Reason, exit, departure.Value.SignalDisplay())}}
+	}
+	if _, err := b.run(ctx, call, "rm", addr(target)); err != nil {
+		if notFound(err) {
+			return transport.Reply[bool]{Value: false, Valid: true}
+		}
+		return transport.Reply[bool]{Err: failure(err)}
+	}
+	return transport.Reply[bool]{Value: true, Valid: true}
+}
+
 // Window.
 
 // Layout is a no-op: hc has no panes or layout, and herdr-app owns them.

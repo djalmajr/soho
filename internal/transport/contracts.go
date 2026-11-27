@@ -19,6 +19,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -755,6 +756,72 @@ type Waker interface {
 	// with no news. A wake that finds no news is not an error: the bound
 	// check-in is the expected quiet outcome.
 	Wake(ctx context.Context, target Target, max time.Duration, call Call) Reply[string]
+}
+
+// CoreDeparture is the raw record the managed Pi close needs. It is kept out
+// of Terminal so Get's state word and the general Close semantics stay as
+// they are: a missing exact record is Present false, and a normal exit is a
+// finished record with reason exited, exit code 0 and no signal.
+type CoreDeparture struct {
+	Present bool
+	// Address is the address observed on the record itself. Departure
+	// refuses a record whose address is not exactly the requested one.
+	Address string
+	State   string
+	Reason  string
+	// ExitCode is nil unless the record carries a JSON number. A string,
+	// an absent field and a malformed value are all nil, never zero.
+	ExitCode *int
+	// SignalKind is "null" only when the record has an explicit JSON null.
+	// "missing", "string", "number" and "other" are distinct refusals.
+	SignalKind  string
+	SignalValue string
+	// Argv is the record's own argument vector. A managed launch is
+	// recognized only by its generated asset argument at the exact address.
+	Argv []string
+}
+
+// Finished reports an existing record in Core's finished state. It does not
+// claim a normal exit: the typed predicate below is the only authority for a
+// managed remove.
+func (d CoreDeparture) Finished() bool {
+	return d.Present && d.State == "finished"
+}
+
+// NormalExit is the only departure the managed path may act on before a
+// remove: the exact record, finished, reason exited, a numeric zero exit code
+// and an explicitly null signal. Missing, numeric, string and malformed
+// signals cannot satisfy it.
+func (d CoreDeparture) NormalExit() bool {
+	return d.Present && d.Address != "" && d.State == "finished" &&
+		d.Reason == "exited" && d.ExitCode != nil && *d.ExitCode == 0 &&
+		d.SignalKind == "null"
+}
+
+// SignalDisplay names the observed signal for a diagnostic without treating
+// any non-null kind as a normal departure.
+func (d CoreDeparture) SignalDisplay() string {
+	if d.SignalKind == "string" {
+		return fmt.Sprintf("string %q", d.SignalValue)
+	}
+	if d.SignalKind == "" {
+		return "missing"
+	}
+	return d.SignalKind
+}
+
+// ManagedCore is the optional Core capability for the Pi graceful-close
+// path. It is implemented only by the native Core backend; other backends
+// simply do not expose it, and the managed path reports that as unproven
+// rather than falling through to a destructive close.
+type ManagedCore interface {
+	// Departure reads the raw record of the exact target address. A missing
+	// record is a valid reply with Present false, not an error.
+	Departure(ctx context.Context, target Target, call Call) Reply[CoreDeparture]
+	// RemoveOnly removes the record of an already finished terminal without
+	// killing it. Value false means the exact record was already gone; a
+	// record that is not finished is a failure, never a removal.
+	RemoveOnly(ctx context.Context, target Target, call Call) Reply[bool]
 }
 
 // ValidTerminalName reports whether name satisfies the native terminal name

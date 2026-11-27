@@ -267,6 +267,34 @@ func TestReleasedPanesRecordAndForget(t *testing.T) {
 	}
 }
 
+func TestReleasedPanesRecordErrReportsWriteFailure(t *testing.T) {
+	// A directory at the registry file path makes the atomic write fail; the
+	// error-returning operation reports it instead of panicking and leaves
+	// the registry untouched.
+	env, ctx, cwd, state := releasedPanesWriteFixture(t, nil, nil)
+	if err := os.MkdirAll(filepath.Join(state, releasedPanesFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReleasedPanesRecordErr(ctx, env, cwd, "worker", "ws:p2", "pi"); err == nil {
+		t.Fatal("a failed registry write returned no error")
+	}
+	info, err := os.Lstat(filepath.Join(state, releasedPanesFile))
+	if err != nil || !info.IsDir() {
+		t.Fatalf("failed write replaced the registry destination: info=%v err=%v", info, err)
+	}
+}
+
+func TestReleasedPanesRecordErrWritesNormally(t *testing.T) {
+	env, ctx, cwd, state := releasedPanesWriteFixture(t, []string{"ws:p2"}, nil)
+	if err := ReleasedPanesRecordErr(ctx, env, cwd, "worker", "ws:p2", "pi"); err != nil {
+		t.Fatal(err)
+	}
+	want := ReleasedPane{Name: "worker", Pane: "ws:p2", Kind: "pi", Released: "20261001T120000"}
+	if got := readFixtureRows(t, state); len(got) != 1 || got[0] != want {
+		t.Fatalf("record=%#v want %#v", got, want)
+	}
+}
+
 func TestReleasedPanesWritePrunesGonePanes(t *testing.T) {
 	// A row whose pane is gone (pane_not_found) is pruned on the next write;
 	// a row whose pane get fails for any other cause is kept.
