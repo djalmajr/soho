@@ -15,7 +15,7 @@ const DecisionBytes = `// Soho native OMP approval decision observer v1.
 // written. Soho materializes a per-launch copy by replacing the __SOHO_*
 // tokens; the bundled template holds placeholders only.
 import { createHash } from "node:crypto";
-import { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW, O_NONBLOCK, O_RDONLY } from "node:constants";
+import { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_EXCL } from "node:constants";
 import { openSync, writeSync, readSync, fstatSync, closeSync, renameSync, unlinkSync } from "node:fs";
 
 const DECISIONS = "__SOHO_DECISION_FILE__";
@@ -83,29 +83,39 @@ function base(type: string, event: any, ctx: any): Record<string, unknown> | nul
 let modelTimer: any = null;
 let modelAnswered = "";
 
-function publishReceipt(record: Record<string, unknown>, requestId: string): void {
-  const line = JSON.stringify(record) + "\n";
-  if (!line || line.length > 1024) return;
+function publishReceipt(record: Record<string, unknown>, requestId: string): boolean {
+  // The nonce names a temporary file; bound it before deriving that path.
+  if (typeof requestId !== "string" || !/^[0-9a-f]{32}$/.test(requestId)) return false;
+  const buffer = Buffer.from(JSON.stringify(record) + "\n", "utf8");
+  if (!buffer.length || buffer.length > 1024) return false;
   const tmp = MODEL_RECEIPT + ".tmp-" + requestId;
   let fd = -1;
+  let created = false;
+  let published = false;
   try {
-    fd = openSync(tmp, O_WRONLY | O_CREAT | O_EXCL, 0o600);
-    const written = writeSync(fd, line, 0, line.length, null);
-    if (written !== line.length) return;
+    fd = openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
+    created = true;
+    const written = writeSync(fd, buffer, 0, buffer.length, null);
+    if (written !== buffer.length) return false;
     closeSync(fd);
     fd = -1;
     renameSync(tmp, MODEL_RECEIPT);
+    published = true;
+    return true;
   } catch {
-    try { unlinkSync(tmp); } catch {}
+    return false;
   } finally {
     if (fd >= 0) { try { closeSync(fd); } catch {} }
+    // Only clean our own failed temporary file; an exclusive-open collision
+    // belongs to whoever created that file.
+    if (created && !published) { try { unlinkSync(tmp); } catch {} }
   }
 }
 
 function readModelRequest(): any {
   let fd = -1;
   try {
-    fd = openSync(MODEL_REQUEST, O_RDONLY | O_NOFOLLOW);
+    fd = openSync(MODEL_REQUEST, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     const info = fstatSync(fd);
     if (!info.isFile() || info.size < 2 || info.size > 1024) return null;
     const buffer = Buffer.alloc(1025);
@@ -146,10 +156,9 @@ function answerModel(ctx: any, api: any, token: any): void {
   } catch { selected = ""; }
   const base = { v: 1, generation: req.generation, terminal: req.terminal,
     session: req.session, pid: req.pid, request_id: req.request_id };
-  if (!selected) {
-    if (publishReceipt({ ...base, model: "", thinking: "unsupported", effective: null }, req.request_id)) modelAnswered = req.request_id;
-    return;
-  }
+  // No valid selection is not a positive sample: leave the request for a
+  // later answer instead of publishing a misleading unsupported receipt.
+  if (!selected) return;
   const split = selected.indexOf("/");
   const provider = selected.slice(0, split);
   const id = selected.slice(split + 1);
@@ -167,7 +176,8 @@ function answerModel(ctx: any, api: any, token: any): void {
   let effective: string | null = null;
   try {
     const level = api.getThinkingLevel ? api.getThinkingLevel() : ctx.getThinkingLevel && ctx.getThinkingLevel();
-    if (typeof level === "string" && EFFORTS.indexOf(level) >= 0 && levels.indexOf(level) >= 0) effective = level;
+    if (typeof level === "string" && EFFORTS.indexOf(level) >= 0 &&
+        (level === "off" || levels.indexOf(level) >= 0)) effective = level;
   } catch { effective = null; }
   if (publishReceipt({ ...base, model: selected, thinking: "reported", effective, levels }, req.request_id)) modelAnswered = req.request_id;
 }

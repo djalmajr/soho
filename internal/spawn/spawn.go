@@ -2252,7 +2252,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}())
 	if o.modelState != "" {
 		out.Set("launch_model", o.launchModel)
-		out.Set("effective_effort_at_launch", o.effectiveAtLaunch)
+		if o.effectiveAtLaunch == "" {
+			out.Set("effective_effort_at_launch", nil)
+		} else {
+			out.Set("effective_effort_at_launch", o.effectiveAtLaunch)
+		}
 		out.Set("effective_effort_state", o.modelState)
 	}
 	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile {

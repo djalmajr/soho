@@ -164,6 +164,26 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		}
 	})
 
+	t.Run("absent model sample keeps the requested effort and null effective", func(t *testing.T) {
+		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
+		rules := append(hcFixtureRules(), ready()...)
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+			t.Fatal(err)
+		}
+		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+		conn.beforeRead = func(req []byte) {
+			if strings.Contains(string(req), "terminal.run") {
+				managedOMPEvents(sd, "worker", "t7", false)
+			}
+		}
+		out, _, _ := spawnHcWithConn(t, bin, args, ctx, env, cwd, conn)
+		for _, want := range []string{`"effort": "high"`, `"effective_effort_at_launch": null`, `"effective_effort_state": "unknown"`} {
+			if !spawnJSONHasField(t, out.String(), want) {
+				t.Fatalf("spawn result missing %s: %s", want, out.String())
+			}
+		}
+	})
+
 	t.Run("foreign decision bytes refuse before any terminal", func(t *testing.T) {
 		cwd, bin, _, env, ctx, _ := managedOMPFixture(t)
 		asset := filepath.Join(env["SOHO_SKILL_DIR"], "templates", ompevents.DecisionAsset)
