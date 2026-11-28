@@ -921,8 +921,13 @@ func TestReadOnlyRaceReplacement(t *testing.T) {
 	os.Remove(filepath.Join(root, "probe-link"))
 
 	stop := make(chan struct{})
-	defer close(stop)
+	done := make(chan struct{})
+	defer func() {
+		close(stop)
+		<-done
+	}()
 	go func() {
+		defer close(done)
 		for {
 			select {
 			case <-stop:
