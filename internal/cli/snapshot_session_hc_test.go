@@ -30,8 +30,13 @@ func TestHcCommandHelpWithoutTransport(t *testing.T) {
 		t.Fatalf("help changed fixture: before=%v after=%v", before, after)
 	}
 	code, out, stderr := runMutationGuardHc(t, []string{"compact", "--help", "extra"}, f.env.Clone())
-	if code != 2 || out != "" || !strings.Contains(stderr, hcRefusalLine) {
+	if code != 2 || out != "" || !strings.Contains(stderr, "compact help does not accept extra arguments") {
 		t.Fatalf("non-exact help: exit=%d out=%q stderr=%q", code, out, stderr)
+	}
+	assertZeroCliCalls(t, filepath.Join(f.bin, "hc.calls.jsonl"), "hc")
+	assertZeroCliCalls(t, filepath.Join(f.bin, "herdr.calls.jsonl"), "herdr")
+	if after := fileSnapshot(t, f.root); !reflect.DeepEqual(before, after) {
+		t.Fatalf("non-exact help changed fixture: before=%v after=%v", before, after)
 	}
 }
 

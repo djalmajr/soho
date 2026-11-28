@@ -14,6 +14,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 const envDropFixtureMarker = "env-drop:v1:DROP_ONE,DROP_TWO"
@@ -78,8 +79,10 @@ func TestEnvDropCLIReopen(t *testing.T) {
 			if marker != "" {
 				envDropCLIAssertHelper(t, argv, filepath.Join(f.bin, "claude"))
 			}
-			if marker == "" && (len(argv) == 0 || filepath.Base(argv[0]) != "claude") {
-				t.Fatalf("legacy bare row acquired a policy: argv=%q", argv)
+			if marker == "" {
+				if slices.Contains(argv, "--soho-worker-env-exec") || !slices.Contains(argv, filepath.Join(f.bin, "claude")) {
+					t.Fatalf("legacy bare row acquired a policy: argv=%q", argv)
+				}
 			}
 			if !slices.Contains(argv, "old-native") || !slices.Contains(envDropCLIVerbs(t, f), "kill") {
 				t.Fatalf("reopen skipped ordinary behavior: argv=%q", argv)
@@ -322,7 +325,7 @@ func TestEnvDropCLIReuse(t *testing.T) {
 						t.Fatalf("filtered worker reused outside a lane: stdout=%q stderr=%q", out, stderr)
 					}
 					argv := envDropCLIArgv(t, f)
-					if len(argv) == 0 || filepath.Base(argv[0]) != "claude" {
+					if !slices.Contains(argv, filepath.Join(f.bin, "claude")) || slices.Contains(argv, "--soho-worker-env-exec") {
 						t.Fatalf("unfiltered replacement acquired the old worker's policy: %q", argv)
 					}
 				}
@@ -348,7 +351,7 @@ func envDropCLISeparateWorker(t *testing.T, f *reopenHcFixture) {
 	const scoped = `{"terminals":[{"address":"t7","name":"worker","state":"live","status":{"state":"idle"},"labels":{"soho.session":"sX"}}]}`
 	config.Rules = append([]fakecli.Rule{
 		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: scoped},
-		{Argv: []string{"get", "t8", "--json"}, Stdout: `{"address":"t8","state":"live","reported":true,"status":{"state":"idle"}}`},
+		{Argv: []string{"get", "t8", "--json"}, Stdout: strings.Replace(reopenWorkerExitRecordAt("t8", "idle", "claude"), `"name":"worker"`, `"name":"worker-2"`, 1)},
 	}, config.Rules...)
 	data, err = json.Marshal(config)
 	if err != nil {
@@ -408,9 +411,18 @@ func envDropCLIAssertHelper(t *testing.T, argv []string, workerExe string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{self, "--soho-worker-env-exec", "DROP_ONE", "DROP_TWO", "--", workerExe}
-	if len(argv) < len(want) || !slices.Equal(argv[:len(want)], want) {
+	want := []string{self, "--soho-worker-env-exec", "DROP_ONE", "DROP_TWO", "--"}
+	if len(argv) < len(want)+1 || !slices.Equal(argv[:len(want)], want) {
 		t.Fatalf("terminal.run argv=%q; want prefix %q", argv, want)
+	}
+	// The managed worker-exit wrapper sits between the env filter and the
+	// real worker executable; its root and program are part of the request.
+	marker := slices.Index(argv, workerexit.Mode)
+	if marker < 0 || marker+3 >= len(argv) || argv[marker+1] != "--root" || !workerexit.ValidRoot(argv[marker+2]) || argv[marker+3] != "--" {
+		t.Fatalf("terminal.run argv=%q; want managed worker-exit wrapper", argv)
+	}
+	if marker+4 >= len(argv) || argv[marker+4] != workerExe {
+		t.Fatalf("terminal.run argv=%q; want helper program %q", argv, workerExe)
 	}
 }
 

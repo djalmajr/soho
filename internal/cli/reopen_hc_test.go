@@ -20,6 +20,7 @@ import (
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 func init() {
@@ -44,6 +45,11 @@ func init() {
 	if err != nil || os.WriteFile(request, data, 0o600) != nil {
 		os.Exit(92)
 	}
+	// A managed Claude/Grok launch writes its private receipt at the
+	// terminal.run seam from the root this launch placed in the wrapper argv.
+	if strings.Contains(string(data), workerexit.Mode) {
+		seedReopenWorkerExitReceipt(string(data), os.Getenv("SOHO_REOPEN_RPC_FRAME"))
+	}
 	// A managed native OMP replacement needs its anchored opening record at
 	// the terminal.run seam. The state path and session are passed explicitly
 	// by the fixture; no other command or environment is read.
@@ -62,6 +68,51 @@ func init() {
 	}
 	fmt.Fprintln(os.Stdout, frame)
 	os.Exit(0)
+}
+
+func reopenWorkerExitRecordAt(address, state, app string) string {
+	return fmt.Sprintf(`{"address":%q,"name":"worker","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":%q,"app":%q},"pid":54449}`, address, state, app)
+}
+
+func reopenWorkerExitRecord(state, app string) string {
+	return reopenWorkerExitRecordAt("t7", state, app)
+}
+
+func seedReopenWorkerExitReceipt(payload, frameLine string) {
+	terminal := "t7"
+	var frame map[string]any
+	if json.Unmarshal([]byte(frameLine), &frame) == nil {
+		if result, ok := frame["result"].(map[string]any); ok {
+			if address, ok := result["address"].(string); ok && address != "" {
+				terminal = address
+			}
+		}
+	}
+	first := strings.SplitN(payload, "\n", 2)[0]
+	var envelope map[string]any
+	if json.Unmarshal([]byte(first), &envelope) != nil {
+		return
+	}
+	params, _ := envelope["params"].(map[string]any)
+	argv, _ := params["argv"].([]any)
+	tokens := make([]string, 0, len(argv))
+	for _, token := range argv {
+		tokens = append(tokens, fmt.Sprint(token))
+	}
+	for i, token := range tokens {
+		if token != workerexit.Mode || i+3 >= len(tokens) || tokens[i+1] != "--root" {
+			continue
+		}
+		receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+			Terminal: terminal, Nonce: "0123456789abcdef0123456789abcdef",
+			SupervisorPID: 54449, ChildPID: 54450,
+		}}
+		body, err := json.Marshal(receipt)
+		if err == nil {
+			_ = os.WriteFile(filepath.Join(tokens[i+2], workerexit.ReceiptFile), append(body, '\n'), 0o600)
+		}
+		return
+	}
 }
 
 type reopenHcFixture struct {
@@ -106,7 +157,7 @@ func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "t1", "--json"}, Stdout: `{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`},
 		{Argv: []string{"get", "worker", "--json"}, Stdout: `{"address":"t7","name":"worker","state":"live","turn":5,"reported":true,"status":{"state":"idle"}}`},
-		{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","name":"worker","state":"live","turn":6,"reported":true,"status":{"state":"idle"}}`},
+		{Argv: []string{"get", "t7", "--json"}, Stdout: reopenWorkerExitRecord("idle", "claude")},
 		{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
 		{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"removed":"t7"}`},
 		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, Stdout: `{"terminals":[]}`},

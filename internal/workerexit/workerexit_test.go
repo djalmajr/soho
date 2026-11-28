@@ -25,16 +25,19 @@ const testTerminal = "t1275"
 // its tests. The supervisor is exercised in-process by the tests; the child is
 // a real subprocess started and owned by that supervisor.
 func TestMain(m *testing.M) {
-	if mode := os.Getenv("WORKEREXIT_TEST_CHILD"); mode != "" {
-		runTestChild(mode)
+	// The child role and its fixture controls are explicit argv, supplied by
+	// startSupervisor after the command separator. No inherited environment
+	// is consulted to decide whether this process is the owned child.
+	args := os.Args[1:]
+	if len(args) >= 4 && args[0] == "--worker-child" {
+		runTestChild(args[1], args[2], args[3], args[4:])
 		return
 	}
 	os.Exit(m.Run())
 }
 
-func runTestChild(mode string) {
-	dir := os.Getenv("WORKEREXIT_TEST_DIR")
-	_ = os.WriteFile(filepath.Join(dir, "argv.txt"), []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0o600)
+func runTestChild(mode, dir, exitArg string, childArgs []string) {
+	_ = os.WriteFile(filepath.Join(dir, "argv.txt"), []byte(strings.Join(childArgs, "\n")+"\n"), 0o600)
 	ready := filepath.Join(dir, "ready")
 	switch mode {
 	case "exit":
@@ -46,7 +49,7 @@ func runTestChild(mode string) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		code, _ := strconv.Atoi(os.Getenv("WORKEREXIT_TEST_EXIT"))
+		code, _ := strconv.Atoi(exitArg)
 		os.Exit(code)
 	case "signal":
 		received := make(chan os.Signal, 8)
@@ -101,12 +104,11 @@ func startSupervisor(t *testing.T, root, mode string, exitCode int) <-chan super
 		t.Fatal(err)
 	}
 	t.Setenv("HC_TERMINAL_ID", testTerminal)
-	t.Setenv("WORKEREXIT_TEST_CHILD", mode)
-	t.Setenv("WORKEREXIT_TEST_DIR", root)
-	t.Setenv("WORKEREXIT_TEST_EXIT", strconv.Itoa(exitCode))
 	done := make(chan superviseResult, 1)
 	go func() {
-		code, err := Supervise([]string{"--root", root, "--", exe, "child-arg-one", "child-arg two"})
+		code, err := Supervise([]string{"--root", root, "--", exe,
+			"--worker-child", mode, root, strconv.Itoa(exitCode),
+			"child-arg-one", "child-arg two"})
 		done <- superviseResult{code: code, err: err}
 	}()
 	return done

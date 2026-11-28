@@ -254,6 +254,12 @@ func Run(args []string, env platform.Env) (code int) {
 		_, _ = io.WriteString(platform.Stdout, commandHelp(args[0]))
 		return 0
 	}
+	// Reject malformed compact help before reaching the generic help shortcut
+	// or consulting a Core terminal. Exact two-token help is handled above.
+	if env.Get("SOHO_TRANSPORT") == "hc" && len(args) > 2 && args[0] == "compact" &&
+		(args[1] == "--help" || args[1] == "-h") {
+		platform.Die("compact help does not accept extra arguments", 2)
+	}
 	// Machine-wide inventory owns its read-only bootstrap; it must not
 	// enter caller, managed-job, current-project or friction setup.
 	if len(args) > 0 && args[0] == "inventory" {
