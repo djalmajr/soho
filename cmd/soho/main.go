@@ -6,9 +6,20 @@ import (
 
 	"github.com/djalmajr/soho/internal/cli"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 func main() {
+	// The private worker-exit supervisor owns its CLI child and is routing
+	// before configuration, state or transport work, like the environment
+	// helper below. It is never a user-facing command.
+	if len(os.Args) >= 2 && os.Args[1] == workerexit.Mode {
+		code, err := workerexit.Supervise(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "soho: "+err.Error())
+		}
+		os.Exit(code)
+	}
 	// The native worker environment helper runs before any configuration,
 	// state or transport work: it filters only its named entries and execs
 	// the worker in this process.
