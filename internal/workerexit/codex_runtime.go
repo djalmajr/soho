@@ -58,12 +58,13 @@ var (
 
 // CodexOptions is the typed set of caller-applicable options. Model becomes
 // --model, Effort becomes the canonical -c reasoning-effort pair and the token
-// slices are retained verbatim. ServerArgs carries the real launch machinery's
-// configuration overrides (the -c/--config pairs for MCP, Apps, trust and
-// updates) to the owned app-server as well as the TUI: both processes read the
-// same config, so a flag the server consumes is never dropped by the wrapper.
-// The adapter adds no seed thread, provider prompt, resume argument or
-// shared-daemon flag of its own.
+// slices are retained verbatim. ServerArgs carries every pre-delimiter token
+// the owned app-server also accepts (the -c/--config key=value pairs in both
+// spaced and long equals spellings, plus --enable/--disable FEATURE toggles)
+// in the caller's order, alongside the TUI's copy in Extra. Both processes
+// read the same config, so a flag the server consumes is never dropped by the
+// wrapper. The adapter adds no seed thread, provider prompt, resume argument
+// or shared-daemon flag of its own.
 type CodexOptions struct {
 	Model        string
 	Effort       string
@@ -98,8 +99,19 @@ var codexRefusedToken = map[string]bool{
 	"exec": true, "serve": true, "mcp": true,
 }
 
+// codexInvalidOptionToken is the typed-side counterpart of the backend's
+// pre-delimiter refusal: a blank token, a shared/foreign server request or a
+// subcommand that would replace the owned app-server. It is never applied to
+// caller text after the prompt delimiter.
+func codexInvalidOptionToken(token string) bool {
+	return token == "" || codexRefusedToken[token] ||
+		strings.HasPrefix(token, "--remote=") || strings.HasPrefix(token, "--listen=")
+}
+
 // Validate refuses an already-remote or otherwise incompatible option and any
-// token that could inject a flag or a new line through a typed value.
+// token that could inject a flag or a new line through a typed value. The
+// optional "--" in Extra is the prompt delimiter: tokens after it are caller
+// text, exactly as in ValidAdapterArgs, and are not inspected here.
 func (o CodexOptions) Validate() error {
 	if o.Model != "" && strings.HasPrefix(o.Model, "--") {
 		return ErrCodexOption
@@ -107,12 +119,19 @@ func (o CodexOptions) Validate() error {
 	if strings.ContainsAny(o.Model+o.Effort, "\x00\r\n\"") {
 		return ErrCodexOption
 	}
-	for _, list := range [][]string{o.Approval, o.Presentation, o.Extra, o.ServerArgs} {
+	for _, list := range [][]string{o.Approval, o.Presentation, o.ServerArgs} {
 		for _, token := range list {
-			if token == "" || codexRefusedToken[token] ||
-				strings.HasPrefix(token, "--remote=") || strings.HasPrefix(token, "--listen=") {
+			if codexInvalidOptionToken(token) {
 				return ErrCodexOption
 			}
+		}
+	}
+	for _, token := range o.Extra {
+		if token == "--" {
+			break
+		}
+		if codexInvalidOptionToken(token) {
+			return ErrCodexOption
 		}
 	}
 	return nil
@@ -243,14 +262,29 @@ func codexTUIArgs(l CodexLaunch, endpoint string) []string {
 	return append([]string{l.Executable, "--remote", "unix://" + endpoint}, l.Options.Args()...)
 }
 
+// codexShortConfigToken recognizes the short attached -cKEY=VALUE spelling
+// accepted by the installed Codex 0.172.0 offline startup parser. It requires
+// a single-dash -c, a non-empty key, an explicit "=" and a non-empty value, so
+// an unrelated native token that merely starts with -c is never treated as
+// config. The token itself is returned unchanged: bytes and spelling survive.
+func codexShortConfigToken(arg string) bool {
+	if len(arg) < 4 || arg[0] != '-' || arg[1] != 'c' || arg[2] == '-' {
+		return false
+	}
+	key, _, ok := strings.Cut(arg[2:], "=")
+	return ok && key != ""
+}
+
 // codexLaunchFromAdapter maps the already-built assistant argv onto the typed
 // launch. It is the private boundary between the normal Core launch machinery
 // and the owned runtime: flags are taken from that argv, never invented here.
 // Everything before the optional prompt delimiter is scanned for an already
 // remote or foreign subcommand request; those are refused before any child.
-// Configuration overrides (-c and --config pairs) are duplicated into
-// ServerArgs so the app-server receives the effective MCP/Apps/trust/update
-// settings, and kept in Extra so the TUI receives the same configuration.
+// The raw argv is kept verbatim and in order in Extra for the TUI, so the
+// adapter never re-extracts a model or effort value and cannot reorder mixed
+// aliases. Config-bearing forms the installed app-server accepts are copied
+// in that same order into ServerArgs. Tokens after "--" are caller prompt
+// data: they stay in Extra only and never reach ServerArgs.
 func codexLaunchFromAdapter(program, project string, args []string) (CodexLaunch, error) {
 	if err := ValidAdapterArgs(CodexAdapter, args); err != nil {
 		return CodexLaunch{}, err
@@ -262,38 +296,31 @@ func codexLaunchFromAdapter(program, project string, args []string) (CodexLaunch
 			launch.Options.Extra = append(launch.Options.Extra, args[i:]...)
 			break
 		}
-		// Codex rejects --no-daemon together with --remote. The owned
-		// endpoint already avoids the shared daemon for this launch.
+		// Codex rejects --no-daemon with --remote. The owned endpoint
+		// already avoids the shared daemon.
 		if arg == "--no-daemon" {
 			i++
 			continue
 		}
-		if arg == "--model" && i+1 < len(args) {
-			launch.Options.Model = args[i+1]
-			i += 2
-			continue
+
+		end := i + 1
+		hasValue := end < len(args) && args[end] != "--"
+		serverOption := false
+		switch {
+		case arg == "--model" && hasValue:
+			end++
+		case (arg == "-c" || arg == "--config" || arg == "--enable" || arg == "--disable") && hasValue:
+			end++
+			serverOption = true
+		case codexShortConfigToken(arg), strings.HasPrefix(arg, "--config="),
+			strings.HasPrefix(arg, "--enable="), strings.HasPrefix(arg, "--disable="):
+			serverOption = true
 		}
-		if arg == "-c" && i+1 < len(args) {
-			pair := args[i+1]
-			launch.Options.ServerArgs = append(launch.Options.ServerArgs, arg, pair)
-			if strings.HasPrefix(pair, "model_reasoning_effort=") {
-				value := strings.TrimPrefix(pair, "model_reasoning_effort=")
-				value = strings.Trim(value, `"`)
-				launch.Options.Effort = value
-			} else {
-				launch.Options.Extra = append(launch.Options.Extra, arg, pair)
-			}
-			i += 2
-			continue
+		if serverOption {
+			launch.Options.ServerArgs = append(launch.Options.ServerArgs, args[i:end]...)
 		}
-		if arg == "--config" && i+1 < len(args) {
-			launch.Options.ServerArgs = append(launch.Options.ServerArgs, arg, args[i+1])
-			launch.Options.Extra = append(launch.Options.Extra, arg, args[i+1])
-			i += 2
-			continue
-		}
-		launch.Options.Extra = append(launch.Options.Extra, arg)
-		i++
+		launch.Options.Extra = append(launch.Options.Extra, args[i:end]...)
+		i = end
 	}
 	return launch, nil
 }

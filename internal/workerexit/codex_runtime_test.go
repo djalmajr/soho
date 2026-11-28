@@ -256,9 +256,14 @@ func TestCodexLaunchFromAdapterMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if built.Executable != "/abs/path/codex" || built.Project != "/abs/project" ||
-		built.Options.Model != "gpt-5.4" || built.Options.Effort != "medium" {
+	if built.Executable != "/abs/path/codex" || built.Project != "/abs/project" {
 		t.Fatalf("launch %+v", built)
+	}
+	// The raw adapter keeps argv verbatim in order; it does not re-extract
+	// --model or the effort pair into typed fields. The TUI assertions below
+	// prove both tokens still arrive, in their original positions.
+	if built.Options.Model != "" || built.Options.Effort != "" {
+		t.Fatalf("raw adapter extracted typed fields: %+v", built.Options)
 	}
 	server := strings.Join(built.Options.ServerArgs, "\x00")
 	for _, want := range []string{"features.apps=false", "mcp_servers.build.enabled=false", `model_reasoning_effort="medium"`} {
@@ -826,5 +831,169 @@ func TestCodexStartupRollbackKeepsReplacementEndpoint(t *testing.T) {
 	}
 	if _, err := os.Lstat(endpoint); err != nil {
 		t.Fatalf("replacement endpoint was cleaned: %v", err)
+	}
+}
+
+func TestCodexConfigFormsReachOwnedServerAndTUI(t *testing.T) {
+	endpoint := "/tmp/wx-flags/codex-remote.sock"
+	args := []string{
+		"--config=mcp_servers.local_witness.enabled=false",
+		"-c", "features.apps=false",
+		"--config", "mcp_servers.build.enabled=true",
+		"--enable", "hooks",
+		"--disable=apps",
+		"--model", "gpt-5.4",
+		"--", "--config=attacker=1", "mcp", "--remote", "unix:///tmp/shared",
+	}
+	built, err := codexLaunchFromAdapter("/abs/path/codex", "/abs/project", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantServer := []string{
+		"--config=mcp_servers.local_witness.enabled=false",
+		"-c", "features.apps=false",
+		"--config", "mcp_servers.build.enabled=true",
+		"--enable", "hooks",
+		"--disable=apps",
+	}
+	if got := strings.Join(built.Options.ServerArgs, "\x00"); got != strings.Join(wantServer, "\x00") {
+		t.Fatalf("server config %q, want %q in original order", got, strings.Join(wantServer, "\x00"))
+	}
+	server := strings.Join(codexServerArgs(built.Executable, endpoint, built.Options.ServerArgs), "\x00")
+	for _, want := range []string{
+		"--config=mcp_servers.local_witness.enabled=false",
+		"--enable\x00hooks", "--disable=apps",
+	} {
+		if !strings.Contains(server, want) {
+			t.Fatalf("app-server argv %q missing %q", server, want)
+		}
+	}
+	tui := strings.Join(codexTUIArgs(built, endpoint), "\x00")
+	flags, prompt, ok := strings.Cut(tui, "\x00--\x00")
+	if !ok {
+		t.Fatalf("TUI argv %q has no prompt delimiter", tui)
+	}
+	for _, want := range []string{
+		"--config=mcp_servers.local_witness.enabled=false",
+		"-c\x00features.apps=false",
+		"--config\x00mcp_servers.build.enabled=true",
+		"--enable\x00hooks", "--disable=apps",
+	} {
+		if !strings.Contains(flags, want) {
+			t.Fatalf("TUI flags %q missing %q", flags, want)
+		}
+	}
+	if want := "--config=attacker=1\x00mcp\x00--remote\x00unix:///tmp/shared"; prompt != want {
+		t.Fatalf("TUI prompt %q, want %q", prompt, want)
+	}
+	for _, leaked := range []string{"attacker", "--remote", "unix:///tmp/shared"} {
+		if strings.Contains(server, leaked) {
+			t.Fatalf("prompt data %q reached the app-server argv %q", leaked, server)
+		}
+	}
+	if err := ValidAdapterArgs(CodexAdapter, args); err != nil {
+		t.Fatalf("both boundary validators must accept this launch: %v", err)
+	}
+	if err := built.Options.Validate(); err != nil {
+		t.Fatalf("typed options must accept literal prompt data: %v", err)
+	}
+}
+
+func TestCodexPostDelimiterIsPromptDataNotServerOption(t *testing.T) {
+	endpoint := "/tmp/wx-flags/codex-remote.sock"
+	args := []string{"-c", "features.apps=false", "--", "mcp", "--remote", "unix:///tmp/shared", "--config=evil=1", "exec"}
+	if err := ValidAdapterArgs(CodexAdapter, args); err != nil {
+		t.Fatalf("the backend gate must accept caller prompt text: %v", err)
+	}
+	built, err := codexLaunchFromAdapter("/abs/path/codex", "/abs/project", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := built.Options.Validate(); err != nil {
+		t.Fatalf("tokens after -- are prompt data, not launch options: %v", err)
+	}
+	server := strings.Join(codexServerArgs(built.Executable, endpoint, built.Options.ServerArgs), "\x00")
+	for _, forbidden := range []string{"mcp", "--remote", "--config=evil=1", "exec"} {
+		if strings.Contains(server, forbidden) {
+			t.Fatalf("prompt token %q became an app-server option: %q", forbidden, server)
+		}
+	}
+	for i, bad := range [][]string{
+		{"mcp"}, {"exec"}, {"--remote", "unix:///tmp/shared"}, {"app-server"},
+	} {
+		if err := ValidAdapterArgs(CodexAdapter, bad); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("pre-delimiter case %d err=%v, want ErrInvalid", i, err)
+		}
+	}
+}
+
+func TestCodexRawAdapterPreservesConfigOrderAndAttachedForm(t *testing.T) {
+	endpoint := "/tmp/wx-order/codex-remote.sock"
+	low := `--config=model_reasoning_effort="low"`
+	high := `model_reasoning_effort="high"`
+	args := []string{
+		"-cfeatures.apps=false",
+		"-cmodel=",
+		low,
+		"-c", high,
+		"--enable", "hooks",
+		"-cmcp_servers.build.enabled=true",
+		"--model", "gpt-5.4",
+		"--", "-cfeatures.evil=true", "mcp",
+	}
+	built, err := codexLaunchFromAdapter("/abs/path/codex", "/abs/project", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantConfig := []string{
+		"-cfeatures.apps=false",
+		"-cmodel=",
+		low,
+		"-c", high,
+		"--enable", "hooks",
+		"-cmcp_servers.build.enabled=true",
+	}
+	wantJoined := strings.Join(wantConfig, "\x00")
+	if got := strings.Join(built.Options.ServerArgs, "\x00"); got != wantJoined {
+		t.Fatalf("server config order %q, want %q", got, wantJoined)
+	}
+	server := strings.Join(codexServerArgs(built.Executable, endpoint, built.Options.ServerArgs), "\x00")
+	if !strings.HasSuffix(server, wantJoined) {
+		t.Fatalf("app-server argv %q does not end with config order %q", server, wantJoined)
+	}
+	if strings.Contains(server, "evil") {
+		t.Fatalf("post-delimiter prompt data reached the app-server: %q", server)
+	}
+	tui := strings.Join(codexTUIArgs(built, endpoint), "\x00")
+	flags, prompt, ok := strings.Cut(tui, "\x00--\x00")
+	if !ok {
+		t.Fatalf("TUI argv %q has no prompt delimiter", tui)
+	}
+	wantFlags := wantJoined + "\x00--model\x00gpt-5.4"
+	if !strings.HasSuffix(flags, wantFlags) {
+		t.Fatalf("TUI flags %q do not end with the original argv order %q", flags, wantFlags)
+	}
+	if want := "-cfeatures.evil=true\x00mcp"; prompt != want {
+		t.Fatalf("TUI prompt %q, want %q", prompt, want)
+	}
+	if err := ValidAdapterArgs(CodexAdapter, args); err != nil {
+		t.Fatalf("both boundaries must accept this launch: %v", err)
+	}
+	if err := built.Options.Validate(); err != nil {
+		t.Fatalf("typed validation must accept this launch: %v", err)
+	}
+}
+
+func TestCodexShortPrefixIsNotConfig(t *testing.T) {
+	args := []string{"-color", "--enable-feature", "--", "prompt"}
+	built, err := codexLaunchFromAdapter("/abs/path/codex", "/abs/project", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(built.Options.ServerArgs) != 0 {
+		t.Fatalf("unrelated native options became server config: %q", built.Options.ServerArgs)
+	}
+	if got, want := strings.Join(built.Options.Extra, "\x00"), "-color\x00--enable-feature\x00--\x00prompt"; got != want {
+		t.Fatalf("TUI extras %q, want verbatim %q", got, want)
 	}
 }
