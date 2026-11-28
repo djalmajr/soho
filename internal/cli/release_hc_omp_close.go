@@ -18,7 +18,9 @@ import (
 // for the cooperative OMP close. Both are shorten-only test seams; an ordinary
 // legacy close never reads them.
 func ompCloseBounds(env platform.Env) (deadline, poll time.Duration) {
-	deadline, poll = 5*time.Second, 50*time.Millisecond
+	// A normal OMP departure can follow hook completion by several seconds.
+	const maxDeadline = 15 * time.Second
+	deadline, poll = maxDeadline, 50*time.Millisecond
 	read := func(name string, low, high int, fallback time.Duration) time.Duration {
 		raw := env.Get(name)
 		if raw == "" {
@@ -30,7 +32,7 @@ func ompCloseBounds(env platform.Env) (deadline, poll time.Duration) {
 		}
 		return time.Duration(ms) * time.Millisecond
 	}
-	deadline = read("SOHO_OMP_CLOSE_DEADLINE_MS", 1, 5000, deadline)
+	deadline = read("SOHO_OMP_CLOSE_DEADLINE_MS", 1, int(maxDeadline/time.Millisecond), deadline)
 	poll = read("SOHO_OMP_CLOSE_POLL_MS", 1, 1000, poll)
 	if poll >= deadline {
 		poll = deadline / 2

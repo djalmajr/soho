@@ -419,11 +419,11 @@ func TestReleaseHcManagedOMPRetryReconcilesTypedFinished(t *testing.T) {
 
 func TestOMPCloseBoundsAreShortenOnly(t *testing.T) {
 	deadline, poll := ompCloseBounds(platform.Env{
-		"SOHO_OMP_CLOSE_DEADLINE_MS": "9000",
+		"SOHO_OMP_CLOSE_DEADLINE_MS": "20000",
 		"SOHO_OMP_CLOSE_POLL_MS":     "6000",
 	})
-	if deadline != 5*time.Second || poll >= deadline {
-		t.Fatalf("deadline=%s poll=%s; production ceiling must stay 5s", deadline, poll)
+	if deadline != 15*time.Second || poll >= deadline {
+		t.Fatalf("deadline=%s poll=%s; production ceiling must stay 15s", deadline, poll)
 	}
 	deadline, poll = ompCloseBounds(platform.Env{
 		"SOHO_OMP_CLOSE_DEADLINE_MS": "1000",
