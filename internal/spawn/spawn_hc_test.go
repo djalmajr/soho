@@ -2132,7 +2132,13 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", tc.kind)
 			ctx.Entries["hooks_review"] = core.ConfigEntry{Value: tc.mode}
-			working := `{"address":"t7","state":"live","reported":true,"status":{"state":"working"}}`
+			// This fixture exercises hook approval. Repository trust has its own tests.
+			ctx.Entries["trust_cwd"] = core.ConfigEntry{Value: "off"}
+			managedRecord := func(state string) string {
+				return fmt.Sprintf(`{"address":"t7","name":"reviewer","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":%q,"app":"codex"},"pid":54449}`, state)
+			}
+			working := managedRecord("working")
+			ready := managedRecord("idle")
 			read := []string{"read", "t7", "--lines", "0", "--json"}
 			get := []string{"get", "t7", "--json"}
 			screen := menu
@@ -2152,7 +2158,7 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 				if tc.name == "trust" && reflect.DeepEqual(args, get) {
 					for _, c := range hcCallLog(t, bin) {
 						if reflect.DeepEqual(c.Argv, []string{"keys", "t7", "enter", "--json"}) {
-							result.Stdout = hcReadyWorker
+							result.Stdout = ready
 						}
 					}
 				}
@@ -2166,7 +2172,7 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 			if tc.wantExit != 4 {
 				timeout = "60000"
 			}
-			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", timeout}, ctx, env, cwd, newFakeSpawnRPCConn(), adjust)
+			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", timeout}, ctx, env, cwd, seededPrimaryConn(t), adjust)
 			code := 0
 			if exit != nil {
 				code = exit.Code
