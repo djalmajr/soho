@@ -526,6 +526,26 @@ func cmdCompact(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	if compactProof(kind) == "" {
 		core.DieFriction(fmt.Sprintf("compact: kind '%s' has no verified compact command; release --close and spawn --fresh instead", kind), 2, frictionLogPath, "compact")
 	}
+	// Under native Core only the verified managed OMP branch is reachable.
+	// Every other kind keeps the earlier refusal, and a roster row without a
+	// known workspace or address cannot reach any input. The phase repeats
+	// the full identity, argv, policy and observer join before the send.
+	if env.Get("SOHO_TRANSPORT") == "hc" {
+		if kind != "omp" {
+			core.DieFriction("compact does not support transport=hc yet; set transport=herdr or see DJA-604", 2, frictionLogPath, "compact")
+		}
+		if at(1) == "" || core.WorkspaceID(ctx, env, cwd) == "" {
+			core.DieFriction("compact: managed native OMP identity could not be proven from this workspace; nothing was sent", 2, frictionLogPath, "compact")
+		}
+		// Serialize a standalone compact with dispatch and reopen; dispatch
+		// already holds the lock around its compact phase, so this applies
+		// only to the standalone entry.
+		unlock, err := workerLifecycleLock(sd, agent)
+		if err != nil {
+			core.DieFriction("compact: "+err.Error(), 4, frictionLogPath, "compact")
+		}
+		defer unlock()
+	}
 	return compactRun(agent, at(1), kind, at(3), at(11), at(8), timeoutMS, ctx, env, cwd, false)
 }
 
@@ -640,11 +660,41 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	}
 	compactDieOnDeadWorker(agent, state)
 	proof := compactProof(kind)
-	// Native OMP compact evidence is armed before the send from the launch's
+	sd := core.StateDirPath(ctx, env, cwd)
+	// A managed native Core OMP worker uses the same admission as ordinary
+	// dispatch and the private observer, never a screen or a reported turn.
+	// An unbound Core OMP record refuses here instead of falling through to
+	// the legacy screen/keypress path.
+	managedCoreCompact := false
+	var coreArm *managedOMPCompactArm
+	if kind == "omp" && env.Get("SOHO_TRANSPORT") == "hc" {
+		callTimeout := herdr.Timeout
+		if deadline, ok := budgetCtx.Deadline(); ok {
+			callTimeout = min(callTimeout, time.Until(deadline))
+		}
+		if callTimeout <= 0 {
+			panic(compactDeadlineExceeded{})
+		}
+		row := core.RosterLine(sd, agent)
+		fields := strings.Split(row, "\t")
+		id, reason, admitted := admitManagedOMPCoreDispatchCall(budget.svc, sd, agent, pane, fields, role, env, cwd, transport.Call{Timeout: callTimeout})
+		if !admitted {
+			if reason == "legacy" {
+				core.DieFriction("compact: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, frictionLogPath, "compact")
+			}
+			core.DieFriction("compact: managed native OMP launch identity or policy could not be proven; nothing was sent", 2, frictionLogPath, "compact")
+		}
+		coreArm = armManagedOMPCompact(budget.svc, sd, agent, pane, id, row)
+		if coreArm == nil {
+			core.DieFriction("compact: the managed native OMP receipt could not be pinned before /compact; nothing was sent", 2, frictionLogPath, "compact")
+		}
+		managedCoreCompact = true
+	}
+	// Legacy OMP compact evidence is armed before the send from the launch's
 	// private observer binding and the pinned journal offset. An absent or
 	// incompatible observer keeps the screen/journal fallback unchanged.
 	var nativeCompact *ompCompactArm
-	if kind == "omp" {
+	if kind == "omp" && !managedCoreCompact {
 		nativeCompact, _ = armOMPCompact(budget.svc, core.StateDirPath(ctx, env, cwd), agent, pane, budget.ctx, transport.Call{Timeout: herdr.Timeout})
 	}
 	nativeCompactProved := func() bool {
@@ -659,7 +709,10 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	// /compact it runs, so a proof counts when it sits below the echoed command
 	// (claude, codex) or when it is a line that was not there before the send.
 	var readOK bool
-	before, readOK = budget.readOK(agent, "recent", intPtr(compactScreenLines))
+	before, readOK = "", true
+	if !managedCoreCompact {
+		before, readOK = budget.readOK(agent, "recent", intPtr(compactScreenLines))
+	}
 	if !readOK {
 		// Without the screen before the send, an earlier compaction still on screen
 		// would read as this one's proof: send nothing.
@@ -816,7 +869,16 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 			}
 		}
 	}
-	if !lowContext && !budget.sendText(pane, "/compact") {
+	if managedCoreCompact {
+		// The same capability-negotiated, single guarded send as ordinary
+		// managed dispatch, addressed by the roster's own address. A busy or
+		// blocked guard keeps the existing observable compact failure; the
+		// old done-only fallback is not used here.
+		rep := budget.svc.Runtime.Send(budget.ctx, transport.Target{ID: pane}, transport.Send{Text: "/compact"}, transport.Call{Timeout: herdr.Timeout})
+		if rep.Err != nil || !rep.Valid {
+			core.DieFriction(fmt.Sprintf("compact: could not send /compact to pane '%s'; release --close and spawn --fresh instead", pane), 4, frictionLogPath, "compact")
+		}
+	} else if !lowContext && !budget.sendText(pane, "/compact") {
 		core.DieFriction(fmt.Sprintf("compact: could not send /compact to pane '%s'; release --close and spawn --fresh instead", pane), 4, frictionLogPath, "compact")
 	}
 	// opencode pops up a command menu above the input box when the /compact
@@ -861,7 +923,7 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	}
 	start := platform.Now()
 	if proceedToWait {
-		if !budget.sendKeys(pane, "Enter") {
+		if !managedCoreCompact && !budget.sendKeys(pane, "Enter") {
 			core.DieFriction(fmt.Sprintf("compact: could not send Enter to pane '%s'; release --close and spawn --fresh instead", pane), 4, frictionLogPath, "compact")
 		}
 		if kind == "pi" && thinkingOff {
@@ -873,49 +935,66 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 		deadline := start.Add(time.Duration(timeoutMS) * time.Millisecond)
 		for {
 			if !compacted && endStatus == "" {
-				screen := budget.read(agent, "recent", intPtr(compactScreenLines))
-				if kind == "codex" && compactCodexComposerStuck(screen, proof) && !proofNew(screen) {
-					// A /compact on the composer line, with no proof below the last
-					// /compact, means the command never ran: an Enter that lands before
-					// the TUI draws /compact and its command popup does not submit the
-					// box, and no proof can then appear (codex has no endings), so
-					// without this check the wait only ends at the full deadline. A
-					// delivered /compact instead leaves its echo in the history above a
-					// now-empty or busy composer, with the proof below the last echo:
-					// the composer is not stuck then, fresh or stale proof alike, and
-					// the screen goes to the proof check — a stale proof with no new
-					// evidence ends at the deadline timeout, with no second Enter and no
-					// clear. When the composer is really stuck: confirm the line left the
-					// box (five seconds, one poll per second) before any proof is
-					// trusted; one more Enter gets the same confirm, and a line that
-					// stays in the box after both is cleared and reported (4, nothing
-					// was compacted).
-					screen = compactCodexComposerRetry(agent, pane, kind, proof, env, budget)
-				}
-				if kind == "omp" {
-					observeEnding(screen)
-					if endStatus != "" {
-						break
+				if managedCoreCompact {
+					// No screen, turn counter or raw started flag is read: the
+					// pinned native receipt plus a live identity recheck is the
+					// only proof, bounded by the compact deadline.
+					callTimeout := herdr.Timeout
+					if left := time.Until(deadline); left < callTimeout {
+						callTimeout = left
 					}
-				}
-				if proofNew(screen) || footerDropped(screen) || transcriptRisen() || nativeCompactProved() {
-					proofObserved = true
-				}
-				if proofObserved {
-					compacted = compactWaitIdle(agent, env, deadline, budget)
+					if callTimeout > 0 {
+						proofCtx, cancel := context.WithTimeout(budgetCtx, callTimeout)
+						if coreArm.proved(proofCtx, transport.Call{Timeout: callTimeout}) {
+							compacted = true
+						}
+						cancel()
+					}
 				} else {
-					// An ending counts only when it belongs to this attempt: below a
-					// /compact the screen gained since the pre-send read, on a line
-					// not there before the send, or when its line count on screen
-					// grew (a CLI that does not echo the command); it never waits
-					// for the worker back at idle.
-					if kind != "omp" {
-						observeEnding(screen)
+					screen := budget.read(agent, "recent", intPtr(compactScreenLines))
+					if kind == "codex" && compactCodexComposerStuck(screen, proof) && !proofNew(screen) {
+						// A /compact on the composer line, with no proof below the last
+						// /compact, means the command never ran: an Enter that lands before
+						// the TUI draws /compact and its command popup does not submit the
+						// box, and no proof can then appear (codex has no endings), so
+						// without this check the wait only ends at the full deadline. A
+						// delivered /compact instead leaves its echo in the history above a
+						// now-empty or busy composer, with the proof below the last echo:
+						// the composer is not stuck then, fresh or stale proof alike, and
+						// the screen goes to the proof check — a stale proof with no new
+						// evidence ends at the deadline timeout, with no second Enter and no
+						// clear. When the composer is really stuck: confirm the line left the
+						// box (five seconds, one poll per second) before any proof is
+						// trusted; one more Enter gets the same confirm, and a line that
+						// stays in the box after both is cleared and reported (4, nothing
+						// was compacted).
+						screen = compactCodexComposerRetry(agent, pane, kind, proof, env, budget)
 					}
-					if endStatus == "" {
-						// No proof yet: a worker that died meanwhile stops the wait now (6, 4)
-						// instead of running out the deadline.
-						compactDieOnDeadWorker(agent, budget.state(agent))
+					if kind == "omp" {
+						observeEnding(screen)
+						if endStatus != "" {
+							break
+						}
+					}
+					if proofNew(screen) || footerDropped(screen) || transcriptRisen() || nativeCompactProved() {
+						proofObserved = true
+					}
+					if proofObserved {
+						compacted = compactWaitIdle(agent, env, deadline, budget)
+					} else {
+						// An ending counts only when it belongs to this attempt: below a
+						// /compact the screen gained since the pre-send read, on a line
+						// not there before the send, or when its line count on screen
+						// grew (a CLI that does not echo the command); it never waits
+						// for the worker back at idle.
+						if kind != "omp" {
+							observeEnding(screen)
+						}
+						if endStatus == "" {
+							// No proof yet: a worker that died meanwhile stops the wait now (6, 4)
+							// instead of running out the deadline.
+							compactDieOnDeadWorker(agent, budget.state(agent))
+						}
 					}
 				}
 			}
@@ -932,15 +1011,36 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	// re-evaluated on a screen that may have scrolled: it still gets the
 	// capped idle wait that follows.
 	if !compacted && endStatus == "" {
-		screen := budget.read(agent, "recent", intPtr(compactScreenLines))
-		if kind == "omp" {
+		if managedCoreCompact {
+			// One final bounded proof read; /compact is never sent again.
+			callTimeout := herdr.Timeout
+			if deadline, ok := budgetCtx.Deadline(); ok && time.Until(deadline) < callTimeout {
+				callTimeout = time.Until(deadline)
+			}
+			if callTimeout > 0 {
+				proofCtx, cancel := context.WithTimeout(budgetCtx, callTimeout)
+				compacted = coreArm.proved(proofCtx, transport.Call{Timeout: callTimeout})
+				cancel()
+			}
+		}
+		screen := ""
+		if !managedCoreCompact {
+			screen = budget.read(agent, "recent", intPtr(compactScreenLines))
+		}
+		if kind == "omp" && !managedCoreCompact {
 			observeEnding(screen)
 		}
 		if endStatus == "" {
 			if proofObserved || proofNew(screen) || footerDropped(screen) || transcriptRisen() || nativeCompactProved() {
-				// The idle wait that follows gets a short cap of its own: ten poll
-				// intervals from now.
-				compacted = compactWaitIdle(agent, env, platform.Now().Add(compactPollInterval*10), budget)
+				if managedCoreCompact {
+					// The pinned proof already reconfirmed idle/done and the
+					// original identity; no screen-based idle wait is needed.
+					compacted = true
+				} else {
+					// The idle wait that follows gets a short cap of its own: ten poll
+					// intervals from now.
+					compacted = compactWaitIdle(agent, env, platform.Now().Add(compactPollInterval*10), budget)
+				}
 			} else if kind != "omp" {
 				observeEnding(screen)
 			}

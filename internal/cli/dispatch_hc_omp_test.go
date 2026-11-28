@@ -137,6 +137,7 @@ func (f *ompCoreFixture) setGetRecords(t *testing.T, first, second string) {
 	}
 	all := append(guardProbeRules(), []fakecli.Rule{
 		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: hcDispatchCaller},
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
 		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, ArgvPrefix: true, Stdout: hcDispatchSessionLS},
 	}...)
 	all = append(all, gets...)
@@ -151,6 +152,36 @@ func (f *ompCoreFixture) setGetRecords(t *testing.T, first, second string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(f.bin, "hc.json"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setCompactWait makes the single guarded send wait until the test has
+// appended the native receipt, so the first bounded proof read sees it.
+func (f *ompCoreFixture) setCompactWait(t *testing.T, waitFile string) {
+	t.Helper()
+	path := filepath.Join(f.bin, "hc.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Log   string         `json:"log"`
+		Rules []fakecli.Rule `json:"rules"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for i := range cfg.Rules {
+		if len(cfg.Rules[i].Argv) > 1 && cfg.Rules[i].Argv[0] == "send" && cfg.Rules[i].Argv[1] == "--if" {
+			cfg.Rules[i].WaitFile = waitFile
+		}
+	}
+	body, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

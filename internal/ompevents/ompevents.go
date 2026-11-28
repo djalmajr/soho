@@ -57,18 +57,19 @@ func (e Expectation) complete() bool {
 // parsed into the base fields and ignored by the evaluators; a malformed
 // record fails the whole observation.
 type Record struct {
-	V             int    `json:"v"`
-	Type          string `json:"type"`
-	PID           int64  `json:"pid"`
-	Session       string `json:"session"`
-	Terminal      string `json:"terminal"`
-	Generation    string `json:"generation"`
-	TS            int64  `json:"ts"`
-	Source        string `json:"source,omitempty"`
-	SHA256        string `json:"sha256,omitempty"`
-	CompactionID  string `json:"compaction_id,omitempty"`
-	FromExtension bool   `json:"from_extension,omitempty"`
-	Prev          string `json:"prev,omitempty"`
+	V                  int    `json:"v"`
+	Type               string `json:"type"`
+	PID                int64  `json:"pid"`
+	Session            string `json:"session"`
+	Terminal           string `json:"terminal"`
+	Generation         string `json:"generation"`
+	TS                 int64  `json:"ts"`
+	Source             string `json:"source,omitempty"`
+	SHA256             string `json:"sha256,omitempty"`
+	CompactionID       string `json:"compaction_id,omitempty"`
+	FromExtension      bool   `json:"from_extension,omitempty"`
+	FromExtensionKnown bool   `json:"-"`
+	Prev               string `json:"prev,omitempty"`
 }
 
 // Parse reads complete newline-terminated NDJSON records. It fails closed on
@@ -97,6 +98,18 @@ func Parse(data []byte) ([]Record, bool) {
 		}
 		if r.V != 1 || r.Type == "" || r.PID <= 0 || !isUUID(r.Session) || r.Generation == "" || r.TS <= 0 {
 			return nil, false
+		}
+		if r.Type == "session_compact" {
+			// The manual marker must be present as an actual JSON Boolean.
+			// An absent or null field is not an explicit false: legacy
+			// evaluators still read the bool, but Core compact needs proof.
+			var marker struct {
+				FromExtension *bool `json:"from_extension"`
+			}
+			if err := json.Unmarshal(line, &marker); err != nil {
+				return nil, false
+			}
+			r.FromExtensionKnown = marker.FromExtension != nil
 		}
 		records = append(records, r)
 	}
@@ -349,6 +362,44 @@ func EvaluateCompact(records []Record, e Expectation, journalID string, afterTS,
 // the pre-send boundary, never a timestamp: the records supplied must be the
 // complete appended suffix pinned before the /compact command. It requires
 // exactly one non-extension session_compact with journalID in this generation.
+// EvaluateCompactCore proves one manual native-Core compaction from the
+// complete suffix appended after a pinned pre-send offset. The three events
+// must be in order and bound to the same launch: an interactive input whose
+// digest is the exact command, a session_before_compact, and one
+// session_compact with a nonempty ID and an explicit non-extension marker.
+// A duplicate, a reordered or auto compaction, a replaced generation and a
+// digest from another source all fail closed.
+func EvaluateCompactCore(records []Record, e Expectation, digest string) Result {
+	if !e.complete() || !validDigest(digest) {
+		return reject("incomplete expectation or malformed compact input digest")
+	}
+	// The appended suffix is the whole receipt: no unrelated or repeated
+	// event may enter it between the command and its completion.
+	if len(records) > 3 {
+		return reject("unexpected event in the manual compact receipt")
+	}
+	types := [...]string{"input", "session_before_compact", "session_compact"}
+	for i, record := range records {
+		if record.Type != types[i] || !sameGeneration(record, e) || record.PID != records[0].PID {
+			return reject("manual compact events are reordered or from a different worker")
+		}
+		if i > 0 && record.TS < records[i-1].TS {
+			return reject("manual compact event time moved backwards")
+		}
+	}
+	if len(records) > 0 && (records[0].Source != "interactive" || records[0].SHA256 != digest) {
+		return reject("native input does not match the interactive compact command")
+	}
+	if len(records) < 3 {
+		return pending("no completed compact receipt yet")
+	}
+	completion := records[2]
+	if !completion.FromExtensionKnown || completion.FromExtension || completion.CompactionID == "" {
+		return reject("compaction is not explicitly manual or lacks its ID")
+	}
+	return Result{Decision: Accept, Reason: "ordered interactive compact receipt", At: completion.TS}
+}
+
 func EvaluateCompactNew(records []Record, e Expectation, journalID string) Result {
 	if !e.complete() || journalID == "" {
 		return reject("incomplete expectation or missing compaction ID")

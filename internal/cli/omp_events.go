@@ -271,9 +271,18 @@ func sameManagedCoreID(a, b managedOMPCoreID) bool {
 // roster column or an active configuration. It returns the identity that
 // every later check must match exactly.
 func admitManagedOMPCoreDispatch(svc transport.Services, sd, agent, address string, cols []string, role string, env platform.Env, cwd string, ceiling *dispatchWaitBudget) (managedOMPCoreID, string, bool) {
-	var zero managedOMPCoreID
 	call, ok := dispatchObservationCall(ceiling)
-	if !ok || len(cols) < 18 || cols[2] != "omp" {
+	if !ok {
+		return managedOMPCoreID{}, "legacy", false
+	}
+	return admitManagedOMPCoreDispatchCall(svc, sd, agent, address, cols, role, env, cwd, call)
+}
+
+// admitManagedOMPCoreDispatchCall is the call-level join shared by dispatch
+// and the compact phase; both give it one bounded exact-address Get.
+func admitManagedOMPCoreDispatchCall(svc transport.Services, sd, agent, address string, cols []string, role string, env platform.Env, cwd string, call transport.Call) (managedOMPCoreID, string, bool) {
+	var zero managedOMPCoreID
+	if len(cols) < 18 || cols[2] != "omp" || call.Timeout <= 0 {
 		return zero, "legacy", false
 	}
 	join := readManagedOMPCoreJoin(svc, sd, agent, address, call)
@@ -352,6 +361,56 @@ func armManagedOMPCoreArrival(svc transport.Services, sd, agent string, pinned m
 		probed = true
 		return true
 	}
+}
+
+// managedOMPCompactArm pins the private event inode and append offset, the
+// already admitted Core identity and the roster row before one /compact send.
+// It is the native-Core counterpart of the legacy journal/screen arm.
+type managedOMPCompactArm struct {
+	svc                     transport.Services
+	sd, agent, address, row string
+	id                      managedOMPCoreID
+	file                    ompevents.File
+	exp                     ompevents.Expectation
+	digest                  string
+}
+
+// armManagedOMPCompact pins one admitted identity before any /compact input.
+func armManagedOMPCompact(svc transport.Services, sd, agent, address string, id managedOMPCoreID, row string) *managedOMPCompactArm {
+	file, ok := ompevents.Open(context.Background(), id.state.EventFile, filepath.Dir(id.state.EventFile))
+	if !ok {
+		return nil
+	}
+	sum := sha256.Sum256([]byte("/compact"))
+	return &managedOMPCompactArm{
+		svc: svc, sd: sd, agent: agent, address: address, row: row, id: id, file: file,
+		exp: ompevents.Expectation{
+			Name: agent, Pane: address, Terminal: address, Session: id.session, Generation: id.state.Generation,
+		},
+		digest: hex.EncodeToString(sum[:]),
+	}
+}
+
+// proved requires the complete ordered interactive receipt appended after the
+// pinned offset and reconfirms the original identity, generation, session,
+// binding, row and live idle/done state inside the caller's budget. No screen,
+// work flag, raw started flag or turn counter can stand in for it.
+func (a *managedOMPCompactArm) proved(ctx context.Context, call transport.Call) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	records, ok := a.file.Read(ctx, nil)
+	if !ok || ctx.Err() != nil {
+		return false
+	}
+	if ompevents.EvaluateCompactCore(records, a.exp, a.digest).Decision != ompevents.Accept {
+		return false
+	}
+	current, ok := readManagedOMPCoreID(a.svc, a.sd, a.agent, a.address, call)
+	if !ok || !sameManagedCoreID(current, a.id) || core.RosterLine(a.sd, a.agent) != a.row {
+		return false
+	}
+	return ctx.Err() == nil
 }
 
 // ompCompactArm pins the event file and the pinned journal offset before a

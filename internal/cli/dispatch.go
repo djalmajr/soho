@@ -312,11 +312,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			code = hit.code
 		}()
 	}
-	// DJA-604 2b-3a: the compact step is a later slice under hc; refuse
-	// before anything is sent.
-	if compact && env.Get("SOHO_TRANSPORT") == "hc" {
-		core.DieFriction("dispatch: --compact is not supported under transport=hc yet", 2, frictionLogPath, "dispatch")
-	}
 	explicitRole := role != ""
 	if st, err := os.Stat(brief); err != nil || !st.Mode().IsRegular() {
 		core.DieFriction("brief not found: "+brief, 2, frictionLogPath, "dispatch")
@@ -405,6 +400,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// border, the cursor marker cleanup) are herdr-only: none of them runs
 	// for the five kinds hc accepts.
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
+	// The compact phase under hc is admitted only for the managed native
+	// Core OMP worker; the runner proves it from the private observer and
+	// the live Core record. Every other kind keeps the earlier refusal.
+	if compact && hcMode && kind != "omp" {
+		core.DieFriction("dispatch: --compact is not supported under transport=hc yet", 2, frictionLogPath, "dispatch")
+	}
 	// SOH-201: opencode under hc is admitted only while its roster terminal
 	// actually reports the live primary launch profile. The check reads the
 	// terminal through Get on the roster's own terminal id (never a display
