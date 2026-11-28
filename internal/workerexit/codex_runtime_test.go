@@ -367,10 +367,21 @@ func TestCodexRendezvousShape(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		dir = "/private/tmp"
 	}
-	endpoint := "/tmp/wx-fixture/codex-remote.sock"
+	root := ownedRoot(t)
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := filepath.Join(canonical, CodexEndpointFile)
 	want := fmt.Sprintf("%s/codex-daemon-%d/%x", dir, os.Getuid(), sha256.Sum256([]byte(endpoint)))
-	if got := codexRendezvous(endpoint); got != want {
-		t.Fatalf("rendezvous %q want %q", got, want)
+	for _, parent := range []string{canonical, root, alias} {
+		if got := codexRendezvous(filepath.Join(parent, CodexEndpointFile)); got != want {
+			t.Fatalf("rendezvous for parent %q: got %q, want %q", parent, got, want)
+		}
 	}
 }
 

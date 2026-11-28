@@ -219,14 +219,19 @@ func defaultCodexRuntime() codexRuntime {
 
 // codexRendezvous is the exact path Codex resolves an owned --listen endpoint
 // to: /private/tmp on macOS, /tmp on Linux, then codex-daemon-<uid>/<sha256 of
-// the endpoint string>. It is checked against the symlink Codex creates before
+// the endpoint under its canonical parent>. It is checked against the symlink Codex creates before
 // the TUI is launched.
 func codexRendezvous(endpoint string) string {
 	dir := "/tmp"
 	if runtime.GOOS == "darwin" {
 		dir = "/private/tmp"
 	}
-	return fmt.Sprintf("%s/codex-daemon-%d/%x", dir, os.Getuid(), sha256.Sum256([]byte(endpoint)))
+	parent, err := filepath.EvalSymlinks(filepath.Dir(endpoint))
+	if err != nil {
+		return ""
+	}
+	canonical := filepath.Join(parent, filepath.Base(endpoint))
+	return fmt.Sprintf("%s/codex-daemon-%d/%x", dir, os.Getuid(), sha256.Sum256([]byte(canonical)))
 }
 
 func codexServerArgs(exe, endpoint string, serverArgs []string) []string {
@@ -578,6 +583,10 @@ func runCodex(root string, launch CodexLaunch, rt codexRuntime) (CodexResult, er
 	if _, err := os.Lstat(endpoint); !errors.Is(err, os.ErrNotExist) {
 		return refused, ErrCodexEndpoint
 	}
+	expected := rt.rendezvous(endpoint)
+	if expected == "" {
+		return refused, ErrCodexEndpoint
+	}
 
 	cleanup := &codexCleanup{root: dir, endpoint: endpoint}
 	// Every return path reaps the children it started before returning; this
@@ -591,7 +600,6 @@ func runCodex(root string, launch CodexLaunch, rt codexRuntime) (CodexResult, er
 	}
 	serverDone = waitCodex(server)
 
-	expected := rt.rendezvous(endpoint)
 	deadline := time.Now().Add(rt.readyTimeout)
 	for {
 		select {
