@@ -31,7 +31,8 @@ const (
 	// procFlagsFakePsMarkerEnv selects the fake ps behavior: the value is
 	// the semicolon-separated per-format spec, one spec for each -o format
 	// the production readers ask for: full:<row|FAIL|FAIL:<text>>;
-	// ident:<row|FAIL|FAIL:<text>>;alive:<row|FAIL|FAIL:<text>>. A row
+	// ident:<row|FAIL|FAIL:<text>>;alive:<row|FAIL|FAIL:<text>>;
+	// parents:<row|FAIL|FAIL:<text>>. A row
 	// prints on success (exit 0); FAIL fails without output (exit 9); and
 	// FAIL:<text> fails (exit 9) after printing the misleading <text>.
 	procFlagsFakePsMarkerEnv = "HERDR_PROC_FLAGS_FAKE_PS"
@@ -77,6 +78,8 @@ func main() {
 		kind = "ident"
 	case "pid=,state=":
 		kind = "alive"
+	case "pid=,ppid=":
+		kind = "parents"
 	}
 	row, ok := rowFor(os.Getenv("HERDR_PROC_FLAGS_FAKE_PS"), kind)
 	if path := os.Getenv("HERDR_PROC_FLAGS_FAKE_PS_CANARY"); path != "" {
@@ -157,6 +160,46 @@ func procFlagsFakePsEnv(t *testing.T, bin, marker string) (Env, string) {
 	t.Helper()
 	canary := filepath.Join(t.TempDir(), "fakeps-canary")
 	return Env{"PATH": bin, procFlagsFakePsMarkerEnv: marker, procFlagsFakePsCanaryEnv: canary}, canary
+}
+
+func TestStopProcessTreeRechecksFinalLiveness(t *testing.T) {
+	bin := procFlagsFakePsBin(t)
+	for _, name := range []string{"confirmed gone", "unreadable"} {
+		t.Run(name, func(t *testing.T) {
+			realEnv := procTestEnv(t)
+			child := fixtureSpawn(t, realEnv, "sleeper")
+			pid := child.Process.Pid
+			started, _, ok := ProcInfo(pid, realEnv)
+			if !ok {
+				t.Fatalf("could not read owned fixture %d", pid)
+			}
+			// The aggregate polling result remains stale through both rounds.
+			env, _ := procFlagsFakePsEnv(t, bin, fmt.Sprintf("parents:;alive:%d S", pid))
+			read, sendTerm := procReadIdentity, procSendTerm
+			t.Cleanup(func() { procReadIdentity, procSendTerm = read, sendTerm })
+			procSendTerm = func(int, Env) error { return nil }
+			reads := 0
+			procReadIdentity = func(target int, _ Env) (procIdentity, ProcLiveness) {
+				reads++
+				id, live := read(target, realEnv)
+				if reads == 4 && name == "unreadable" && live == ProcGone {
+					return procIdentity{}, ProcUnknown
+				}
+				return id, live
+			}
+			err := StopProcessTree(pid, started, env)
+			if reads != 4 {
+				t.Fatalf("identity reads = %d, want four including the final observation", reads)
+			}
+			if name == "unreadable" {
+				if err == nil || !strings.Contains(err.Error(), "unreadable") {
+					t.Fatalf("StopProcessTree = %v, want an unreadable process diagnostic", err)
+				}
+			} else if err != nil {
+				t.Fatalf("StopProcessTree = %v after the final read confirmed departure", err)
+			}
+		})
+	}
 }
 
 // canaryContent reads the fake ps canary file (fatal when unreadable):
