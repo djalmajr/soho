@@ -95,14 +95,12 @@ function check(ctx: any, token: { dead: boolean; handle: any }): void {
       typeof request.deadline_ms !== "number") {
     return;
   }
-  // One request produces exactly one published decision. Expired and busy
-  // refusals are remembered but do not retire the poll, so a later distinct
-  // request in the same session can still be answered.
+  // A published refusal is final for that request. Keep polling so a
+  // distinct request can still close the current session.
   if (answeredID === request.request_id) return;
   const session = ctx && ctx.sessionManager && ctx.sessionManager.getSessionId();
   if (session !== request.session) {
     if (refuse(request, "identity")) answeredID = request.request_id;
-    retire(ctx);
     return;
   }
   if (request.deadline_ms <= Date.now()) {
