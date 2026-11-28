@@ -262,6 +262,12 @@ func codexLaunchFromAdapter(program, project string, args []string) (CodexLaunch
 			launch.Options.Extra = append(launch.Options.Extra, args[i:]...)
 			break
 		}
+		// Codex rejects --no-daemon together with --remote. The owned
+		// endpoint already avoids the shared daemon for this launch.
+		if arg == "--no-daemon" {
+			i++
+			continue
+		}
 		if arg == "--model" && i+1 < len(args) {
 			launch.Options.Model = args[i+1]
 			i += 2

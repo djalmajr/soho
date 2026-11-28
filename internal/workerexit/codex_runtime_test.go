@@ -250,7 +250,7 @@ func TestCodexLaunchFromAdapterMapping(t *testing.T) {
 		"-c", "features.apps=false",
 		"-c", "mcp_servers.build.enabled=false",
 		"--no-alt-screen", "--no-daemon",
-		"--", "a prompt with remote words",
+		"--", "--no-daemon",
 	}
 	built, err := codexLaunchFromAdapter("/abs/path/codex", "/abs/project", args)
 	if err != nil {
@@ -271,10 +271,14 @@ func TestCodexLaunchFromAdapterMapping(t *testing.T) {
 	}
 	tui := strings.Join(codexTUIArgs(built, "/tmp/wx/codex-remote.sock"), "\x00")
 	for _, want := range []string{"--remote\x00unix:///tmp/wx/codex-remote.sock", "--model\x00gpt-5.4",
-		"-s\x00workspace-write", "-a\x00never", "--no-alt-screen", "--no-daemon", "a prompt with remote words"} {
+		"-s\x00workspace-write", "-a\x00never", "--no-alt-screen", "--\x00--no-daemon"} {
 		if !strings.Contains(tui, want) {
 			t.Fatalf("TUI argv %q missing %q", tui, want)
 		}
+	}
+	flags, _, _ := strings.Cut(tui, "\x00--\x00")
+	if strings.Contains(flags, "\x00--no-daemon") {
+		t.Fatalf("owned remote cannot use --no-daemon as a native flag: %q", tui)
 	}
 	if strings.Count(tui, "--remote\x00") != 1 {
 		t.Fatalf("adapter injected more than one --remote: %q", tui)
