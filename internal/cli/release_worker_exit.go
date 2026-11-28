@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
 	"github.com/djalmajr/soho/internal/workerexit"
@@ -42,6 +43,8 @@ func knownReporter(kind, app string) bool {
 		return app == "claude" || app == "claude-code"
 	case "grok":
 		return app == "grok"
+	case "opencode":
+		return app == "opencode"
 	default:
 		return false
 	}
@@ -53,7 +56,7 @@ func knownReporter(kind, app string) bool {
 // exact cooperative departure and removes only that record, or keeps every
 // piece of state for inspection.
 func tryManagedWorkerExitClose(sd, agent, pane, kind string, env platform.Env, svc transport.Services) (handled, closed bool, err error) {
-	if kind != "claude" && kind != "grok" {
+	if kind != "claude" && kind != "grok" && kind != "opencode" {
 		return false, false, nil
 	}
 	mc, ok := svc.Runtime.(transport.ManagedCore)
@@ -61,7 +64,7 @@ func tryManagedWorkerExitClose(sd, agent, pane, kind string, env platform.Env, s
 		return true, false, permanentManaged("managed worker-exit close is unavailable on this transport; terminal %s was not closed", pane)
 	}
 	expectedCode := 143
-	if kind == "grok" {
+	if kind == "grok" || kind == "opencode" {
 		expectedCode = 0
 	}
 	deadline, poll := workerExitCloseBounds(env)
@@ -109,8 +112,12 @@ func tryManagedWorkerExitClose(sd, agent, pane, kind string, env platform.Env, s
 	if owner == "" {
 		owner = caller.WorkspaceID
 	}
+	wantProfile := ""
+	if kind == "opencode" {
+		wantProfile = kinds.OpenCodePrimaryProfile
+	}
 	if observed.Target.ID != pane || observed.PaneID != pane || observed.Name != agent ||
-		observed.LaunchProfile != "" || observed.WorkspaceID == "" || observed.WorkspaceID != owner ||
+		observed.LaunchProfile != wantProfile || observed.WorkspaceID == "" || observed.WorkspaceID != owner ||
 		observed.NativePID != session.Identity.PID || !knownReporter(kind, observed.ReporterApp) {
 		return true, false, permanentManaged("terminal %s no longer matches its owner, kind or immutable launch identity; it was not closed", pane)
 	}

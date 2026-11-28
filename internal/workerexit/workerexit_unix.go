@@ -128,13 +128,16 @@ func (s *ownedSocket) remove() {
 // until the child exits. It returns the child's actual exit status (128+signal
 // when signaled) or a fixed refusal status.
 func Supervise(args []string) (code int, err error) {
-	launch, parseErr := ParseArgs(args)
+	launch, adapter, parseErr := SuperviseArgs(args)
 	if parseErr != nil {
 		return clientExitCode, parseErr
 	}
 	terminal := os.Getenv("HC_TERMINAL_ID")
 	if !ValidTerminal(terminal) {
 		return clientExitCode, ErrMalformed
+	}
+	if adapter != "" {
+		return superviseOpenCodeRuntime(launch.Root, terminal, launch)
 	}
 	root, rootErr := checkRoot(launch.Root)
 	if rootErr != nil {

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
 	"github.com/djalmajr/soho/internal/workerexit"
@@ -16,10 +17,26 @@ import (
 // a fresh Claude or Grok launch on desktop Core. A reuse, a legacy transport,
 // an unsupported host and every other kind keep their exact existing paths.
 func workerExitManaged(kind string, env platform.Env) bool {
-	if env.Get("SOHO_TRANSPORT") != "hc" || (kind != "claude" && kind != "grok") {
+	if env.Get("SOHO_TRANSPORT") != "hc" {
+		return false
+	}
+	switch kind {
+	case "claude", "grok":
+	case "opencode":
+		// The existing native profile gate already refuses any other
+		// opencode profile before this helper is reached.
+	default:
 		return false
 	}
 	return runtime.GOOS == "darwin" || runtime.GOOS == "linux"
+}
+
+// workerExitAdapter names the private runtime a managed launch needs.
+func workerExitAdapter(kind string, env platform.Env) string {
+	if !workerExitManaged(kind, env) || kind != "opencode" {
+		return ""
+	}
+	return workerexit.OpenCodeAdapter
 }
 
 // prepareWorkerExit allocates the exclusive short root before terminal.run.
@@ -50,7 +67,7 @@ func recordWorkerExit(stateDir, address string, session *workerexit.Session) {
 // joinWorkerExit joins the exact address to a fresh Core read, the caller's
 // workspace, the authoritative supervisor PID and the exact private receipt.
 // A refused join leaves the terminal and the private root intact.
-func joinWorkerExit(o *spawnOptions, svc transport.Services, ctx *core.Config, env platform.Env, address string, session *workerexit.Session) {
+func joinWorkerExit(o *spawnOptions, svc transport.Services, ctx *core.Config, env platform.Env, kind, address string, session *workerexit.Session) {
 	if session == nil {
 		return
 	}
@@ -66,8 +83,12 @@ func joinWorkerExit(o *spawnOptions, svc transport.Services, ctx *core.Config, e
 	if observed.Target.ID != address || observed.PaneID != address || observed.Name != o.name {
 		refuse("the fresh Core read names another terminal")
 	}
-	if observed.NativeState != "live" || observed.LaunchProfile != "" {
-		refuse("the fresh Core read is not a live pass-through worker")
+	wantProfile := ""
+	if kind == "opencode" {
+		wantProfile = kinds.OpenCodePrimaryProfile
+	}
+	if observed.NativeState != "live" || observed.LaunchProfile != wantProfile {
+		refuse("the fresh Core read is not a live managed worker")
 	}
 	caller := svc.Runtime.Caller()
 	if observed.WorkspaceID == "" || (caller.WorkspaceID != "" && observed.WorkspaceID != caller.WorkspaceID) {

@@ -2609,7 +2609,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		}
 		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if workerSession != nil {
-			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root}
+			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root, Adapter: workerExitAdapter(kind, env)}
 		}
 		if kind == "codex" {
 			approved := false
@@ -2716,7 +2716,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			}
 			o.pane = rep.Value
 			if workerSession != nil {
-				joinWorkerExit(o, svc, ctx, env, rep.Value, workerSession)
+				joinWorkerExit(o, svc, ctx, env, kind, rep.Value, workerSession)
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
 			if nativeOMPManaged(kind, env) {

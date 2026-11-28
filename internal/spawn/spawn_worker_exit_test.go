@@ -41,7 +41,14 @@ func seedWorkerExitReceipt(conn *fakeSpawnRPCConn) {
 			if token != workerexit.Mode {
 				continue
 			}
-			if i+4 >= len(tokens) || tokens[i+1] != "--root" || tokens[i+3] != "--" {
+			if i+3 >= len(tokens) || tokens[i+1] != "--root" {
+				return
+			}
+			programAt := i + 3
+			if tokens[i+3] == "--adapter" {
+				programAt = i + 5
+			}
+			if programAt >= len(tokens) || tokens[programAt] != "--" || programAt+1 >= len(tokens) {
 				return
 			}
 			receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{

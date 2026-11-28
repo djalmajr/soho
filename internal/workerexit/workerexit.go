@@ -60,6 +60,33 @@ const (
 	RequestTimeout = 2 * time.Second
 )
 
+// OpenCodeAdapter is the private adapter identifier carried in the wrapper
+// argv. It is never a public command or a user-facing flag.
+const OpenCodeAdapter = "opencode"
+
+// ValidAdapterArgs validates only the existing managed native option contract.
+// Any server/remote/raw launch argument is refused: a managed worker must
+// never connect to a shared or caller-supplied server.
+func ValidAdapterArgs(adapter string, args []string) error {
+	if adapter != OpenCodeAdapter {
+		return ErrMalformed
+	}
+	auto := 0
+	for _, arg := range args {
+		switch arg {
+		case "--standalone":
+		case "--auto":
+			auto++
+		default:
+			return ErrInvalid
+		}
+	}
+	if auto > 1 {
+		return ErrInvalid
+	}
+	return nil
+}
+
 // Fixed, value-free errors. No caller data is ever interpolated into them.
 var (
 	ErrUnsupported = errors.New("workerexit: unsupported on this platform")

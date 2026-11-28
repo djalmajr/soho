@@ -1883,7 +1883,27 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 				Cause:   failure,
 			}}
 		}
-		wrapped := []string{workerexit.Mode, "--root", start.WorkerExit.Root, "--", program}
+		wrapped := []string{workerexit.Mode, "--root", start.WorkerExit.Root}
+		if start.WorkerExit.Adapter != "" {
+			if err := workerexit.ValidAdapterArgs(start.WorkerExit.Adapter, args); err != nil {
+				return transport.Reply[string]{Err: &transport.Failure{
+					Kind:    transport.FailureCommand,
+					Message: "native launch profile is invalid",
+				}}
+			}
+			wrapped = append(wrapped, "--adapter", start.WorkerExit.Adapter)
+			// --standalone is the managed native default: the owned runtime
+			// replaces it with its authenticated local server connection.
+			filtered := args[:0:0]
+			for _, arg := range args {
+				if arg != "--standalone" {
+					filtered = append(filtered, arg)
+				}
+			}
+			args = filtered
+		}
+		wrapped = append(wrapped, "--")
+		wrapped = append(wrapped, program)
 		args = append(wrapped, args...)
 		program = helper
 	}

@@ -334,6 +334,9 @@ type Start struct {
 // adopts a root itself.
 type WorkerExitLaunch struct {
 	Root string
+	// Adapter names the private runtime the supervisor child should run
+	// instead of the assistant CLI directly. Empty keeps the generic path.
+	Adapter string
 }
 
 // StartupDialogAction directs readiness polling after a dialog observation.
