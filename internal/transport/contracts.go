@@ -169,6 +169,12 @@ type Terminal struct {
 	// identity join, never a public field, and it does not by itself assert
 	// liveness, a qualified address or any other caller policy.
 	NativePID int64
+	// NativeArgv is the argv of the same native record Get just read, in
+	// record order and byte-exact, with no shell split, configuration read
+	// or second lookup. Nil means the record did not carry a well-formed
+	// array of strings; a caller that needs launch flags must fail closed
+	// rather than infer them from a roster row or an active config.
+	NativeArgv []string `json:"-"`
 	// Parent is the native terminal address of its parent, or empty when
 	// the backend reports none. ParentKnown is false when the backend sent a
 	// parent that is not a string: Parent "" then proves nothing. Source

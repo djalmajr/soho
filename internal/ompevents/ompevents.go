@@ -232,6 +232,21 @@ func CurrentCoreSession(records []Record, terminal string, pid int64, generation
 // change in between. A completed native turn is what makes an input "accepted";
 // without one the caller retains the established journal check.
 func EvaluateInput(records []Record, e Expectation, digest string, sinceTS int64) Result {
+	return evaluateInput(records, e, digest, sinceTS, "")
+}
+
+// EvaluateInputCore is the strict native-Core variant. It adds the one
+// requirement the legacy consumer cannot assume: the matching input must be
+// reported by the observer as interactive. A tool- or agent-sourced record
+// carrying the same digest cannot prove that a composed brief reached the
+// interactive CLI. Everything else — the single post-offset match, the exact
+// generation/PID/session, the completed native turn and the refusal of
+// duplicates and replacements — is the shared evaluator above.
+func EvaluateInputCore(records []Record, e Expectation, digest string, sinceTS int64) Result {
+	return evaluateInput(records, e, digest, sinceTS, "interactive")
+}
+
+func evaluateInput(records []Record, e Expectation, digest string, sinceTS int64, source string) Result {
 	if !e.complete() || !validDigest(digest) {
 		return reject("incomplete expectation or malformed input digest")
 	}
@@ -240,7 +255,8 @@ func EvaluateInput(records []Record, e Expectation, digest string, sinceTS int64
 	var at int
 	for i := 0; i < limit; i++ {
 		r := records[i]
-		if r.Type != "input" || !sameGeneration(r, e) || r.SHA256 != digest || r.TS < sinceTS {
+		if r.Type != "input" || !sameGeneration(r, e) || r.SHA256 != digest || r.TS < sinceTS ||
+			(source != "" && r.Source != source) {
 			continue
 		}
 		if !samePID(records, e, r.PID) {
@@ -252,7 +268,8 @@ func EvaluateInput(records []Record, e Expectation, digest string, sinceTS int64
 	if matches == 0 {
 		// A matching digest after the generation moved away is a replacement.
 		for _, r := range records {
-			if r.Type == "input" && r.SHA256 == digest && !sameGeneration(r, e) {
+			if r.Type == "input" && r.SHA256 == digest && !sameGeneration(r, e) &&
+				(source == "" || r.Source == source) {
 				return reject("matching input belongs to a replaced generation")
 			}
 		}

@@ -828,6 +828,7 @@ func (b *backend) Get(ctx context.Context, target transport.Target, call transpo
 			State:         stateOf(obj),
 			NativeState:   nativeStateOf(obj),
 			NativePID:     nativePIDOf(out),
+			NativeArgv:    argvOf(obj),
 			Sequence:      turnRaw(json.RawMessage(out)),
 			Msg:           statusMsgOf(obj),
 			Cwd:           cwdOf(obj),

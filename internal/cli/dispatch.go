@@ -421,7 +421,27 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		hcProfile = got.Value.LaunchProfile
 	}
-	if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {
+	// A freshly managed native Core OMP worker is the one new hc dispatch
+	// path. It joins the exact roster address to the live managed launch and
+	// its private binding before any brief, sidecar or task pointer is
+	// written; every other OMP record keeps the earlier refusal.
+	managedCoreOMP := false
+	var managedCoreID managedOMPCoreID
+	if hcMode && kind == "omp" {
+		managedCoreOMP = true
+		if amend || resend || queue || (explicitRole && role != at(3)) {
+			core.DieFriction("dispatch: managed native OMP dispatch accepts only an ordinary idle same-role brief; --amend, --resend, --queue and --role overrides are not supported yet; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+		var admitted bool
+		var reason string
+		managedCoreID, reason, admitted = admitManagedOMPCoreDispatch(svc, sd, agent, at(1), rosterFields, role, env, cwd, ceiling)
+		if !admitted {
+			if reason == "legacy" {
+				core.DieFriction("dispatch: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, frictionLogPath, "dispatch")
+			}
+			core.DieFriction("dispatch: managed native OMP launch identity or policy could not be proven from the live terminal record; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+	} else if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {
 		message := fmt.Sprintf("dispatch: kind %s does not report status under transport=hc; use transport=herdr", kind)
 		if kind == "omp" {
 			message = "dispatch: managed OMP workers require the legacy Herdr transport. Use transport=herdr"
@@ -543,6 +563,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	oldReport := strings.TrimSpace(string(lastData))
 	suffix := dispatch.DispatchPairSuffix(composedAt, reportAt, func(p string) bool { _, e := os.Stat(p); return e == nil }, oldReport)
 	composed, report := composedAt(suffix), reportAt(suffix)
+	// The exact text handed to Send is the digest input for the managed
+	// native OMP receipt. It depends only on these two paths, so it is known
+	// before any task or sidecar write and the observer can be armed there.
+	text := fmt.Sprintf("Read the file %s in full and execute it. It contains your role, your brief, and your report contract. When finished, write your report to %s and reply with exactly that path and nothing else.", composed, report)
 	if err := os.MkdirAll(filepath.Dir(composed), 0o777); err != nil {
 		panic(err)
 	}
@@ -727,6 +751,18 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
+	// The managed Core OMP observer and the first admitted identity are
+	// reconfirmed before ANY task or sidecar write. A change here refuses
+	// with exit 2 and leaves the previous pointer, wait marker and sidecar
+	// exactly as they were; no attempt is marked accepted and no not-received
+	// marker is written when no send took place.
+	var managedCoreArrival func() bool
+	if managedCoreOMP {
+		managedCoreArrival = armManagedOMPCoreArrival(svc, sd, agent, managedCoreID, line, text, ceiling)
+		if managedCoreArrival == nil {
+			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+	}
 	sidecar := dispatch.DispatchSidecar(composed)
 	// priorPointer and taskReport are read before the first sidecar write: the
 	// sidecar's task_report is the pointer's value after this dispatch
@@ -810,7 +846,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
-	text := fmt.Sprintf("Read the file %s in full and execute it. It contains your role, your brief, and your report contract. When finished, write your report to %s and reply with exactly that path and nothing else.", composed, report)
 	if amend {
 		text = fmt.Sprintf("Read the file %s in full and execute it. It amends the brief you are working on. When finished, write your report to %s and reply with exactly that path and nothing else.", composed, report)
 	}
@@ -1042,14 +1077,31 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		ceiling.abort("OMP journal preflight", 10)
 	}
+	// Reconfirm the pinned identity and row immediately before the one
+	// guarded send, inside the same bounded observation call. The observer
+	// itself was armed before any write; this read cannot widen the budget.
+	if managedCoreOMP {
+		call, ok := dispatchObservationCall(ceiling)
+		current, currentOK := readManagedOMPCoreID(svc, sd, agent, managedCoreID.address, call)
+		if !ok || !currentOK || !sameManagedCoreID(current, managedCoreID) || core.RosterLine(sd, agent) != line {
+			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+	}
 	// Decide at the delivery boundary, even if the earlier sample was working.
-	promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text, Queue: queue && !hcMode}, sendCall)
+	// The managed Core OMP send is addressed by the roster's own selected
+	// address only: no pane search and no display-name resolution.
+	sendTarget := transport.Target{ID: agent}
+	if managedCoreOMP {
+		sendTarget = transport.Target{ID: at(1)}
+	}
+	promptRep = svc.Runtime.Send(context.Background(), sendTarget, transport.Send{Text: text, Queue: queue && !hcMode}, sendCall)
 	if sendReachedCeiling(promptRep) {
 		finishAgyDelivery()
 		return sendNotReceivedAtCeiling()
 	}
 
-	if hcMode && !queuedHC && !busyRefusal && promptRep.Err != nil && promptRep.Err.Kind == transport.FailureBusy {
+	if hcMode && !managedCoreOMP && !queuedHC && !busyRefusal && promptRep.Err != nil && promptRep.Err.Kind == transport.FailureBusy {
 		if amend || queue {
 			if queueEligible {
 				queuedHC = true
@@ -1187,6 +1239,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		_ = writeQueuedMarker(filepath.Join(sd, "wait", agent+".queued"), fmt.Sprintf("%d %s %s\n", platform.Now().Unix(), seq, composed))
 
+	} else if hcMode && managedCoreOMP {
+		// A transport started flag or turn rise alone is not OMP receipt.
+		// The observer receipt proves the exact composed brief reached the
+		// interactive CLI in the pinned generation and completed a turn.
+		arrived := waitDispatchArrival(time.Duration(checkSecs)*time.Second, env, managedCoreArrival, ceiling)
+		if !arrived {
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "no interactive OMP input with a completed native turn under hc")
+		}
 	} else if hcMode {
 		// An accepted hc send proves arrival with its started flag or
 		// a later turn rise. Only failed arrival allows a narrow visible
