@@ -844,7 +844,7 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 			continue
 		}
 		if state == "idle" || state == "done" {
-			if kind == "omp" && !ompReuseReady(svc.Legacy, f, ompPolicy, env, cwd) {
+			if kind == "omp" && !ompSelectionReady(kind, svc, sd, f, ompPolicy, env, cwd) {
 				if name != "" {
 					refuseOMPReuse()
 				}
@@ -1081,7 +1081,7 @@ func reuseSelected(svc transport.Services, sd, line string, o spawnOptions, kind
 	if kind == "omp" {
 		fields := strings.Split(line, "\t")
 		verify = func() {
-			if !ompReuseReady(svc.Legacy, fields, o.ompPolicyPath, env, cwd) {
+			if !ompSelectionReady(kind, svc, sd, fields, o.ompPolicyPath, env, cwd) {
 				refuseOMPReuse()
 			}
 		}
