@@ -29,6 +29,7 @@ func TestMain(m *testing.M) {
 	// startSupervisor after the command separator. No inherited environment
 	// is consulted to decide whether this process is the owned child.
 	args := os.Args[1:]
+	runLegacyGeminiProbeFixture(args)
 	if len(args) >= 4 && args[0] == "--worker-child" {
 		runTestChild(args[1], args[2], args[3], args[4:])
 		return
