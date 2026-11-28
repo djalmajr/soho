@@ -2664,7 +2664,13 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				return transport.StartupDialogBlocked
 			}
 		}
+		callerMS, ok := core.ParseTimeoutMS(o.timeout)
+		if !ok || callerMS <= 0 {
+			callerMS = 60_000
+		}
+		startAt := time.Now()
 		rep := rt.Start(context.Background(), start, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
+		remainingAllowance := time.Duration(callerMS)*time.Millisecond - time.Since(startAt)
 		if rep.Err == nil {
 			if managed != nil {
 				if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
@@ -2716,7 +2722,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			}
 			o.pane = rep.Value
 			if workerSession != nil {
-				joinWorkerExit(o, svc, ctx, env, kind, rep.Value, workerSession)
+				joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
 			if nativeOMPManaged(kind, env) {

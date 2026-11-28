@@ -33,6 +33,7 @@ import (
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 const (
@@ -288,6 +289,14 @@ func spawnHc(t *testing.T, bin string, argv []string, ctx *core.Config, env plat
 	t.Helper()
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 	return spawnHcWithConn(t, bin, argv, ctx, env, cwd, conn)
+}
+
+// spawnHcPrimary runs a fresh managed opencode spawn; the conn publishes the
+// exact receipt at the wrapper seam, so the join binds instead of waiting for
+// a receipt a plain fake conn would never write.
+func spawnHcPrimary(t *testing.T, bin string, argv []string, ctx *core.Config, env platform.Env, cwd string) (out, stderr *bytes.Buffer, calls []fakecli.Call) {
+	t.Helper()
+	return spawnHcWithConn(t, bin, argv, ctx, env, cwd, seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
 }
 
 func spawnHcWithConn(t *testing.T, bin string, argv []string, ctx *core.Config, env platform.Env, cwd string, conn *fakeSpawnRPCConn) (out, stderr *bytes.Buffer, calls []fakecli.Call) {
@@ -1640,6 +1649,17 @@ type captureStartRuntime struct {
 func (c *captureStartRuntime) Start(ctx context.Context, start transport.Start, call transport.Call) transport.Reply[string] {
 	c.start = start
 	c.got = true
+	// A managed wrapper reads its exact receipt from disk during the join.
+	// Publish one here using the root this start actually placed, so the
+	// profile assertions below run through the owned path, not around it.
+	if start.WorkerExit != nil {
+		receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+			Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
+			SupervisorPID: int(workerExitPID), ChildPID: int(workerExitPID) + 1,
+		}}
+		body, _ := json.Marshal(receipt)
+		_ = os.WriteFile(filepath.Join(start.WorkerExit.Root, workerexit.ReceiptFile), append(body, '\n'), 0o600)
+	}
 	return transport.Reply[string]{Value: "t7", Valid: true}
 }
 
@@ -1675,7 +1695,16 @@ func opencodePrimaryReadyTerminal(targetID string) transport.Terminal {
 // opencodePrimaryRecord is the fake hc record the strict Get metadata
 // projects into opencodePrimaryReadyTerminal for the address it reports.
 func opencodePrimaryRecord(address string) string {
-	return fmt.Sprintf(`{"address":%q,"state":"live","reported":true,"status":{"state":"idle","app":"opencode"},"labels":{"soho.session":"sX","soho.launch_profile":%q}}`, address, kinds.OpenCodePrimaryProfile)
+	return fmt.Sprintf(`{"address":%q,"name":"writer","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"status":{"state":"idle","app":"opencode"},"labels":{"soho.session":"sX","soho.launch_profile":%q},"pid":54449}`, address, kinds.OpenCodePrimaryProfile)
+}
+
+// seededPrimaryConn attaches the exact managed receipt at the terminal.run
+// seam, so the older primary-profile assertions run through the owned wrapper.
+func seededPrimaryConn(t *testing.T, responses ...string) *fakeSpawnRPCConn {
+	t.Helper()
+	conn := newFakeSpawnRPCConn(responses...)
+	seedWorkerExitReceipt(conn)
+	return conn
 }
 
 // captureSpawn runs one spawn through the real services with only
@@ -1727,7 +1756,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
-		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+		conn := seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n")
 		out, _, calls := spawnHcWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
 		assertHcOnlyReads(t, bin, calls)
 
@@ -1739,7 +1768,6 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			exe += ".exe"
 		}
-		wantArgv := []string{exe, "--auto", "--standalone"}
 		gotArgv, ok := params["argv"].([]any)
 		if !ok {
 			t.Fatalf("argv not a slice: %v", params["argv"])
@@ -1748,8 +1776,15 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		for _, a := range gotArgv {
 			strArgv = append(strArgv, fmt.Sprint(a))
 		}
-		if strings.Join(strArgv, "\x00") != strings.Join(wantArgv, "\x00") {
-			t.Fatalf("argv=%q, want %q (no generated model flag)", strArgv, wantArgv)
+		// Under the owned wrapper the assistant is not launched directly:
+		// --soho-worker-exit carries the private root and --adapter opencode
+		// selects the owned runtime. --standalone is translated, not passed,
+		// and the only assistant argument is --auto (no generated model flag).
+		joined := strings.Join(strArgv, "\x00")
+		if !strings.Contains(joined, workerexit.Mode+"\x00--root\x00") ||
+			!strings.Contains(joined, "--adapter\x00"+workerexit.OpenCodeAdapter+"\x00--\x00"+exe+"\x00--auto") ||
+			strings.Contains(joined, "--standalone") {
+			t.Fatalf("managed argv=%q, want the supervisor wrapper with --adapter opencode, no --standalone and only --auto for the assistant", strArgv)
 		}
 		if !spawnJSONHasField(t, out.String(), `"launch_profile": "`+kinds.OpenCodePrimaryProfile+`"`) ||
 			!spawnJSONHasField(t, out.String(), `"status": "ready"`) ||
@@ -1774,7 +1809,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker":"no-leak-canary"}`
 		env["OPENCODE_CONFIG_DIR"] = "/cfg-dir-explicit"
 		rules := append(hcFixtureRules(),
-			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -1816,7 +1851,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		cwd, bin, _, env, ctx := hcSpawnFixture(t, "writer", "opencode")
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker":"no-leak-canary"}`
 		rules := append(hcFixtureRules(),
-			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -1844,7 +1879,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		}
 		// An empty resolved model refuses: the profile never defaults to
 		// another model.
-		conn := newFakeSpawnRPCConn()
+		conn := seededPrimaryConn(t)
 		exit, out, _, _ := spawnHcExitWithConn(t, bin, []string{"writer", "--approvals", "full"}, ctx, env, cwd, conn)
 		if exit == nil || exit.Code != 2 || exit.Msg != "launch profile: model reference is malformed" {
 			t.Fatalf("exit=%+v, want the empty-model refusal", exit)
@@ -1854,7 +1889,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		}
 		// Malformed inline configuration refuses the same way.
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker": oops`
-		conn = newFakeSpawnRPCConn()
+		conn = seededPrimaryConn(t)
 		exit, out, _, _ = spawnHcExitWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
 		if exit == nil || exit.Code != 2 || exit.Msg != "launch profile: inline configuration is not a single non-null JSON object" {
 			t.Fatalf("exit=%+v, want the malformed-configuration refusal", exit)
@@ -1865,7 +1900,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		// A fresh primary worker exists and is idle; an incompatible user
 		// arg still refuses before the successful reuse it would take.
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker":"no-leak-canary"}`
-		fresh, _, _ := spawnHc(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
+		fresh, _, _ := spawnHcPrimary(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
 		if !spawnJSONHasField(t, fresh.String(), `"status": "ready"`) {
 			t.Fatalf("the fresh primary worker did not start ready: %s", fresh.String())
 		}
@@ -1873,7 +1908,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn = newFakeSpawnRPCConn()
+		conn = seededPrimaryConn(t)
 		exit, out, _, _ = spawnHcExitWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full", "--", "--remote"}, ctx, env, cwd, conn)
 		if exit == nil || exit.Code != 2 || exit.Msg != "native launch profile is invalid" {
 			t.Fatalf("exit=%+v, want the incompatible-arg refusal", exit)
@@ -1905,7 +1940,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
-		fresh, _, _ := spawnHc(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
+		fresh, _, _ := spawnHcPrimary(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
 		if !spawnJSONHasField(t, fresh.String(), `"status": "ready"`) {
 			t.Fatalf("the fresh primary worker did not start ready: %s", fresh.String())
 		}
@@ -1913,7 +1948,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn := newFakeSpawnRPCConn()
+		conn := seededPrimaryConn(t)
 		out, stderr, calls := spawnHcWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
 		assertHcOnlyReads(t, bin, calls)
 		if conn.getConnectCount() != 0 {
@@ -1946,13 +1981,16 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		// profile: the legacy form the gate must refuse.
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "writer", "--json"}, Stdout: `{"address":"t7","state":"live","status":{"state":"idle"}}`},
-			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodePrimaryRecord("t7")},
-			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"opencode"}}`},
+			// The fresh managed spawn makes three get t7 reads (Start
+			// readiness, join Get, join Departure); all see the primary
+			// record. The reuse gate's qualification read is the fourth.
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 4, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"opencode"}}`},
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
-		fresh, _, _ := spawnHc(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
+		fresh, _, _ := spawnHcPrimary(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
 		if !spawnJSONHasField(t, fresh.String(), `"status": "ready"`) {
 			t.Fatalf("the fresh primary worker did not start ready: %s", fresh.String())
 		}
@@ -1968,14 +2006,14 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 			}
 			return n
 		}
-		if n := getT7(hcCallLog(t, bin)); n != 1 {
-			t.Fatalf("fresh setup get t7 calls = %d, want exactly the one readiness read", n)
+		if n := getT7(hcCallLog(t, bin)); n != 3 {
+			t.Fatalf("fresh setup get t7 calls = %d, want the readiness read plus the join's Get and Departure reads", n)
 		}
 		rosterBefore, err := os.ReadFile(filepath.Join(state, "sX", "agents.tsv"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn := newFakeSpawnRPCConn()
+		conn := seededPrimaryConn(t)
 		exit, out, _, calls := spawnHcExitWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
 		assertHcOnlyReads(t, bin, calls)
 		if exit == nil || exit.Code != 4 || exit.Msg != gateMsg {
@@ -1987,8 +2025,8 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		// The log now carries the second get t7 as well: the refused
 		// qualification really read the distinct unqualified record,
 		// not the fresh setup's primary one.
-		if n := getT7(calls); n != 2 {
-			t.Fatalf("get t7 calls after the refusal = %d, want the readiness read plus the qualification read", n)
+		if n := getT7(calls); n != 4 {
+			t.Fatalf("get t7 calls after the refusal = %d, want the three fresh reads plus the qualification read", n)
 		}
 		for _, c := range calls {
 			if c.Argv[0] == "send" || c.Argv[0] == "keys" || c.Argv[0] == "kill" || c.Argv[0] == "rm" || c.Argv[0] == "run" || c.Argv[0] == "connect" {
@@ -2018,7 +2056,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
-		fresh, _, _ := spawnHc(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
+		fresh, _, _ := spawnHcPrimary(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
 		if !spawnJSONHasField(t, fresh.String(), `"status": "ready"`) {
 			t.Fatalf("the fresh primary worker did not start ready: %s", fresh.String())
 		}

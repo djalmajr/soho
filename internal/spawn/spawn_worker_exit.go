@@ -2,9 +2,13 @@ package spawn
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/kinds"
@@ -77,56 +81,110 @@ func recordWorkerExit(stateDir, address string, session *workerexit.Session) {
 // joinWorkerExit joins the exact address to a fresh Core read, the caller's
 // workspace, the authoritative supervisor PID and the exact private receipt.
 // A refused join leaves the terminal and the private root intact.
-func joinWorkerExit(o *spawnOptions, svc transport.Services, ctx *core.Config, env platform.Env, kind, address string, session *workerexit.Session) {
+func joinWorkerExit(o *spawnOptions, svc transport.Services, kind, address string, session *workerexit.Session, budget time.Duration) {
 	if session == nil {
 		return
 	}
 	refuse := func(detail string) {
 		core.DieFriction(fmt.Sprintf("spawn: managed worker-exit terminal '%s' is not registered for this launch: %s; the terminal and its private root at %s are preserved for inspection; nothing was registered", address, detail, session.Root), 4, "", "spawn")
 	}
-	bg := context.Background()
-	get := svc.Runtime.Get(bg, transport.Target{ID: address}, transport.Call{})
-	if get.Err != nil || !get.Valid {
-		refuse("the fresh Core read of that address failed")
-	}
-	observed := get.Value
-	if observed.Target.ID != address || observed.PaneID != address || observed.Name != o.name {
-		refuse("the fresh Core read names another terminal")
-	}
+	waitForReceipt := kind == "opencode"
+	ctx := context.Background()
+	var ticker *time.Ticker
 	wantProfile := ""
-	if kind == "opencode" {
+	if waitForReceipt {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+		ticker = time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
 		wantProfile = kinds.OpenCodePrimaryProfile
-	}
-	if observed.NativeState != "live" || observed.LaunchProfile != wantProfile {
-		refuse("the fresh Core read is not a live managed worker")
-	}
-	caller := svc.Runtime.Caller()
-	if observed.WorkspaceID == "" || (caller.WorkspaceID != "" && observed.WorkspaceID != caller.WorkspaceID) {
-		refuse("the fresh Core read is not owned by the caller's workspace")
-	}
-	if observed.NativePID <= 0 {
-		refuse("the fresh Core read has no positive supervisor PID")
 	}
 	mc, ok := svc.Runtime.(transport.ManagedCore)
 	if !ok {
 		refuse("the typed Core record reader is unavailable")
 	}
-	departure := mc.Departure(bg, transport.Target{ID: address}, transport.Call{})
-	if departure.Err != nil || !departure.Value.Present {
-		refuse("the exact Core record could not be read")
-	}
-	identity := departure.Value.ImmutableID()
-	if !identity.Qualified() || identity.Address != address ||
-		identity.PID != observed.NativePID || identity.Workspace != observed.WorkspaceID {
-		refuse("the exact Core record does not qualify this launch")
-	}
-	session.Identity = identity
-	receipt, err := workerexit.ReadReceipt(bg, session.Root)
-	if err != nil || !workerexit.ValidIdentity(receipt.Identity) {
-		refuse("the exact launch receipt is unavailable")
-	}
-	if receipt.Terminal != address || receipt.SupervisorPID != int(observed.NativePID) || receipt.ChildPID <= 0 {
-		refuse("the receipt does not name this terminal and supervisor")
+	receiptPath := filepath.Join(session.Root, workerexit.ReceiptFile)
+	var pinned transport.CoreRecordID
+
+	for {
+		get := svc.Runtime.Get(ctx, transport.Target{ID: address}, transport.Call{})
+		if ctx.Err() != nil {
+			refuse("the remaining launch allowance elapsed before the launch receipt was published")
+		}
+		if get.Err != nil || !get.Valid {
+			refuse("the fresh Core read of that address failed")
+		}
+		observed := get.Value
+		if observed.Target.ID != address || observed.PaneID != address || observed.Name != o.name {
+			refuse("the fresh Core read names another terminal")
+		}
+		if observed.NativeState != "live" || observed.LaunchProfile != wantProfile {
+			refuse("the managed worker departed before its launch receipt was published")
+		}
+		caller := svc.Runtime.Caller()
+		if observed.WorkspaceID == "" || (caller.WorkspaceID != "" && observed.WorkspaceID != caller.WorkspaceID) {
+			refuse("the fresh Core read is not owned by the caller's workspace")
+		}
+		departure := mc.Departure(ctx, transport.Target{ID: address}, transport.Call{})
+		if ctx.Err() != nil {
+			refuse("the remaining launch allowance elapsed before the launch receipt was published")
+		}
+		if departure.Err != nil || !departure.Value.Present {
+			refuse("the exact Core record could not be read")
+		}
+		if departure.Value.State != "live" || departure.Value.Finished() {
+			refuse("the managed worker departed before its launch receipt was published")
+		}
+		identity := departure.Value.ImmutableID()
+		if identity.Address != address || identity.Name != o.name || identity.Workspace != observed.WorkspaceID || identity.CreatedMS <= 0 {
+			refuse("the exact Core record does not qualify this launch")
+		}
+		if observed.NativePID > 0 && identity.PID > 0 && observed.NativePID != identity.PID {
+			refuse("two different supervisor PIDs were observed for this launch")
+		}
+		// Pin the stable record even while the supervisor PID is being
+		// published. A known PID must stay unchanged on every typed read.
+		record, previous := identity, pinned
+		record.PID, previous.PID = 0, 0
+		if pinned.Address != "" && (record != previous || (pinned.PID > 0 && pinned.PID != identity.PID)) {
+			refuse("the exact Core record changed during startup")
+		}
+		pinned = identity
+		if observed.NativePID <= 0 || identity.PID <= 0 {
+			// The same launch may still be publishing its supervisor PID.
+			if !waitForReceipt {
+				refuse("the fresh Core read has no positive supervisor PID")
+			}
+			select {
+			case <-ctx.Done():
+				refuse("the remaining launch allowance elapsed before the launch receipt was published")
+			case <-ticker.C:
+				continue
+			}
+		}
+		if _, err := os.Lstat(receiptPath); errors.Is(err, os.ErrNotExist) {
+			if !waitForReceipt {
+				refuse("the exact launch receipt is unavailable")
+			}
+			select {
+			case <-ctx.Done():
+				refuse("the remaining launch allowance elapsed before the launch receipt was published")
+			case <-ticker.C:
+				continue
+			}
+		} else if err != nil {
+			refuse("the launch receipt could not be inspected")
+		}
+		receipt, err := workerexit.ReadReceipt(ctx, session.Root)
+		if err != nil || !workerexit.ValidIdentity(receipt.Identity) {
+			refuse("the exact launch receipt is unavailable or malformed")
+		}
+		if receipt.Terminal != address || receipt.SupervisorPID != int(observed.NativePID) || receipt.ChildPID <= 0 {
+			refuse("the receipt does not name this terminal and supervisor")
+		}
+		session.Identity = identity
+		return
 	}
 }
 
