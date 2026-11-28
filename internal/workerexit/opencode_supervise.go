@@ -106,6 +106,9 @@ func superviseOpenCodeRuntime(root, terminal string, launch Launch) (int, error)
 	if result != nil {
 		return clientExitCode, ErrUnavailable
 	}
+	if err := runtime.discardAssets(); err != nil {
+		return clientExitCode, err
+	}
 	return 0, nil
 }
 

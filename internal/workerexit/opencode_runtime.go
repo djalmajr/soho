@@ -72,6 +72,7 @@ type OpenCodeRuntime struct {
 	completionErr     error
 	completionStarted bool
 	ready             OpenCodeReady
+	assets            []ownedLeaf
 	reaped            bool
 }
 
@@ -149,6 +150,7 @@ func StartOpenCode(ctx context.Context, launch OpenCodeLaunch) (*OpenCodeRuntime
 	if err != nil {
 		return nil, err
 	}
+	r.assets = prepared
 	defer func() {
 		if err != nil {
 			r.Rollback()
@@ -267,13 +269,41 @@ func opencodeCreatePrivate(path string, body []byte) (os.FileInfo, error) {
 
 // opencodeRemoveOwned deletes only the exact inode this launch created and
 // still owns. A replacement file, symlink, FIFO or directory is left intact.
-func opencodeRemoveOwned(path string, created os.FileInfo) {
+func opencodeRemoveOwned(path string, created os.FileInfo) error {
 	current, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil || current.Mode()&os.ModeSymlink != 0 || !owned(current) ||
 		!os.SameFile(created, current) || current.IsDir() != created.IsDir() {
-		return
+		return ErrUnavailable
 	}
-	_ = os.Remove(path)
+	return os.Remove(path)
+}
+
+// discardAssets runs after normal owned departure, before the supervisor
+// reports success. Replacement inodes and unexpected entries stay intact.
+func (r *OpenCodeRuntime) discardAssets() error {
+	r.mu.Lock()
+	assets := append([]ownedLeaf(nil), r.assets...)
+	r.mu.Unlock()
+	for i := len(assets) - 1; i >= 0; i-- {
+		if err := opencodeRemoveOwned(assets[i].path, assets[i].info); err != nil {
+			return ErrUnavailable
+		}
+	}
+	entries, err := os.ReadDir(r.launch.Root)
+	if err != nil {
+		return ErrUnavailable
+	}
+	for _, entry := range entries {
+		switch entry.Name() {
+		case SocketFile, ReceiptFile, claimName:
+		default:
+			return ErrUnavailable
+		}
+	}
+	return nil
 }
 
 // opencodeAdditiveConfig appends the launch-owned plugin to the inline config's
@@ -427,8 +457,13 @@ func (r *OpenCodeRuntime) awaitReady(ctx context.Context) error {
 				receipt.PID <= 0 || (r.tui.Process != nil && receipt.PID != r.tui.Process.Pid) {
 				return ErrInvalid
 			}
+			current, err := os.Lstat(path)
+			if err != nil || !os.SameFile(info, current) {
+				return ErrInvalid
+			}
 			r.mu.Lock()
 			r.ready = receipt
+			r.assets = append(r.assets, ownedLeaf{path, info})
 			r.mu.Unlock()
 			return nil
 		}
@@ -480,12 +515,16 @@ func (r *OpenCodeRuntime) RequestExit(terminal, nonce string, tuiPID int) error 
 	if err != nil {
 		return ErrInvalid
 	}
+	info, statErr := file.Stat()
 	_, writeErr := io.WriteString(file, nonce+"\n")
 	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = os.Remove(path)
+	if statErr != nil || writeErr != nil || closeErr != nil {
+		if info != nil {
+			_ = opencodeRemoveOwned(path, info)
+		}
 		return ErrInvalid
 	}
+	r.assets = append(r.assets, ownedLeaf{path, info})
 	r.requested = true
 	return nil
 }
@@ -565,13 +604,17 @@ func (r *OpenCodeRuntime) finishOwned() error {
 		outcomeErr = fmt.Errorf("opencode: owned server exit was not the typed normal 143 status")
 	} else if status, ok := exited.Sys().(syscall.WaitStatus); !ok || status.Signaled() {
 		outcomeErr = fmt.Errorf("opencode: owned server exit was a raw signal, not a typed normal status")
-	} else if !validOpenCodeCleanup(filepath.Join(r.launch.Root, opencodeCleanupFile)) {
-		outcomeErr = fmt.Errorf("opencode: server cleanup did not complete")
-	}
-	if outcomeErr == nil {
-		r.mu.Lock()
-		r.reaped = true
-		r.mu.Unlock()
+	} else {
+		cleanupPath := filepath.Join(r.launch.Root, opencodeCleanupFile)
+		cleanupInfo := readOpenCodeCleanup(cleanupPath)
+		if cleanupInfo == nil {
+			outcomeErr = fmt.Errorf("opencode: server cleanup did not complete")
+		} else {
+			r.mu.Lock()
+			r.assets = append(r.assets, ownedLeaf{cleanupPath, cleanupInfo})
+			r.reaped = true
+			r.mu.Unlock()
+		}
 	}
 	if tuiErr != nil {
 		return fmt.Errorf("opencode: attached TUI did not exit normally (%v)", tuiErr)
@@ -579,19 +622,22 @@ func (r *OpenCodeRuntime) finishOwned() error {
 	return outcomeErr
 }
 
-func validOpenCodeCleanup(path string) bool {
+func readOpenCodeCleanup(path string) os.FileInfo {
 	const marker = "done\n"
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !owned(info) {
-		return false
+		return nil
 	}
 	body, err := io.ReadAll(io.LimitReader(file, int64(len(marker)+1)))
-	return err == nil && string(body) == marker
+	if err != nil || string(body) != marker {
+		return nil
+	}
+	return info
 }
 
 func (r *OpenCodeRuntime) setCompletion(err error) {
