@@ -18,6 +18,7 @@ type LegacyLaunch struct {
 	Workspace string
 	Identity  Identity
 	Program   string
+	ProgramID string
 	PGID      int
 	Requested bool
 }
@@ -30,6 +31,7 @@ type legacyIndexRecord struct {
 	Workspace string   `json:"workspace"`
 	Identity  Identity `json:"identity"`
 	Program   string   `json:"program"`
+	ProgramID string   `json:"program_id,omitempty"`
 	PGID      int      `json:"pgid"`
 	Requested bool     `json:"requested,omitempty"`
 }
@@ -59,7 +61,7 @@ func PrepareLegacyLaunch(stateDir, workspace, executable, program string) (*Lega
 		_ = os.RemoveAll(session.Root)
 		return nil, err
 	}
-	return &LegacyLaunch{Root: session.Root, ID: session.ID, Workspace: workspace, Program: program}, nil
+	return &LegacyLaunch{Root: session.Root, ID: session.ID, Workspace: workspace, Program: program, ProgramID: legacyProgramIDFromPath(program)}, nil
 }
 
 // RecordLegacyLaunch binds the exact pane and verified receipt to the
@@ -84,6 +86,7 @@ func RecordLegacyLaunch(stateDir, pane string, launch *LegacyLaunch) error {
 		Workspace: launch.Workspace,
 		Identity:  launch.Identity,
 		Program:   launch.Program,
+		ProgramID: launch.ProgramID,
 		PGID:      launch.PGID,
 		Requested: launch.Requested,
 	})
@@ -161,7 +164,7 @@ func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
 	if _, err := checkRoot(rec.Root); err != nil {
 		return nil, ErrMismatched
 	}
-	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, PGID: rec.PGID, Requested: rec.Requested}, nil
+	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID, PGID: rec.PGID, Requested: rec.Requested}, nil
 }
 
 // RemoveLegacyLaunch removes only the record whose ID still matches the

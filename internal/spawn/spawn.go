@@ -2044,7 +2044,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !blocked {
 		legacyPiStartupAdmission(o, kind, env, agentArgs, lastScreen)
 	}
-	bindLegacyGeminiLaunch(&o, svc, blocked)
+	bindLegacyGeminiLaunch(&o, svc, env, blocked)
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
 		core.RosterRemove(sd, stale[0])
 		Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", stale[0], stale[1]), ctx, env, "spawn")

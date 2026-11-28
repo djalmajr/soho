@@ -83,7 +83,7 @@ func TestBindLegacyGeminiRefusesMissingReceipt(t *testing.T) {
 				}
 			}
 		}()
-		bindLegacyGeminiLaunch(o, backend.New(env), false)
+		bindLegacyGeminiLaunch(o, backend.New(env), env, false)
 	}()
 	if !strings.Contains(message, "exact managed receipt") {
 		t.Fatalf("missing receipt was not refused first: %q", message)

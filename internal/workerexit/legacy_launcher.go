@@ -17,8 +17,9 @@ const LegacyGeminiLauncherEnv = "SOHO_LEGACY_GEMINI_LAUNCH"
 const legacyGeminiLaunchFile = "legacy-launch-v1.json"
 
 type legacyGeminiLaunch struct {
-	Version int    `json:"version"`
-	Program string `json:"program"`
+	Version   int    `json:"version"`
+	Program   string `json:"program"`
+	ProgramID string `json:"program_id,omitempty"`
 }
 
 // PrepareLegacyGeminiLauncher binds the native executable and the Soho
@@ -40,7 +41,7 @@ func PrepareLegacyGeminiLauncher(root, executable, program string) error {
 		os.SameFile(launcherInfo, programInfo) {
 		return ErrUnavailable
 	}
-	body := encode(legacyGeminiLaunch{Version: Version, Program: program})
+	body := encode(legacyGeminiLaunch{Version: Version, Program: program, ProgramID: legacyProgramID(programInfo)})
 	if len(body) == 0 || len(body) > MaxReceiptBytes {
 		return ErrInvalid
 	}
@@ -83,7 +84,7 @@ func RunLegacyGeminiLauncher(argv []string) (handled bool, code int, err error) 
 	if runErr != nil || aliasErr != nil || !os.SameFile(runningInfo, aliasInfo) {
 		return true, refusal, ErrInvalid
 	}
-	program, err := readLegacyGeminiProgram(dir)
+	program, _, err := readLegacyGeminiProgram(dir)
 	if err != nil {
 		return true, refusal, err
 	}
@@ -115,28 +116,37 @@ func RunLegacyGeminiLauncher(argv []string) (handled bool, code int, err error) 
 	return true, code, err
 }
 
-func readLegacyGeminiProgram(dir string) (string, error) {
+func readLegacyGeminiProgram(dir string) (string, string, error) {
 	path := filepath.Join(dir, legacyGeminiLaunchFile)
 	f, err := platform.OpenRegularFileNoFollow(path)
 	if err != nil {
-		return "", ErrInvalid
+		return "", "", ErrInvalid
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || info.Mode().Perm() != 0o600 || info.Size() <= 0 || info.Size() > MaxReceiptBytes {
-		return "", ErrInvalid
+		return "", "", ErrInvalid
 	}
 	body, err := io.ReadAll(io.LimitReader(f, MaxReceiptBytes+1))
 	if err != nil {
-		return "", ErrInvalid
+		return "", "", ErrInvalid
 	}
 	current, err := os.Lstat(path)
 	if err != nil || !os.SameFile(info, current) || current.Size() != int64(len(body)) {
-		return "", ErrInvalid
+		return "", "", ErrInvalid
 	}
 	var launch legacyGeminiLaunch
 	if decodeExact(body, MaxReceiptBytes, &launch) != nil || launch.Version != Version || !filepath.IsAbs(launch.Program) {
-		return "", ErrInvalid
+		return "", "", ErrInvalid
 	}
-	return launch.Program, nil
+	return launch.Program, launch.ProgramID, nil
+}
+
+// legacyProgramIDFromPath returns the prepared inode identity for the index.
+func legacyProgramIDFromPath(program string) string {
+	info, err := os.Stat(program)
+	if err != nil {
+		return ""
+	}
+	return legacyProgramID(info)
 }

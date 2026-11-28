@@ -42,7 +42,7 @@ func prepareLegacyGeminiLauncher(o *spawnOptions, env, paneEnv platform.Env, svc
 // bindLegacyGeminiLaunch refuses a ready pane unless it carries the exact
 // receipt, the verified foreground supervisor and the expected executable.
 // An idle observation without that evidence is never managed registration.
-func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, blocked bool) {
+func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, env platform.Env, blocked bool) {
 	if o.legacyGemini == nil || blocked {
 		return
 	}
@@ -68,15 +68,12 @@ func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, blocked boo
 	if !processInfoHasPID(reply.Value, receipt.Identity.ChildPID) {
 		core.DieFriction("spawn: the legacy gemini pane does not carry the receipted child", 4, "", "spawn")
 	}
-	// ProcExecutable is the exact kernel identity check where supported:
-	// ps comm only says "gemini", so SameFile against the resolved native
-	// program and the private soho executable is the proof.
-	if exe, err := platform.ProcExecutable(receipt.Identity.ChildPID); err == nil {
-		expected, statErr := os.Stat(launch.Program)
-		actual, actualErr := os.Stat(exe)
-		if statErr != nil || actualErr != nil || !os.SameFile(expected, actual) {
-			core.DieFriction("spawn: the receipted legacy gemini child is not the selected native program", 4, "", "spawn")
-		}
+	// The prepared plan is qualified by inode, and the direct child is
+	// qualified either by its kernel executable or by an exact argument path
+	// (an interpreter-backed shebang or version-manager shim). A bare PID, a
+	// basename or ps comm is never enough.
+	if !workerexit.LegacyChildProgramQualified(receipt.Identity.ChildPID, launch.Program, launch.ProgramID, env) {
+		core.DieFriction("spawn: the receipted legacy gemini child is not the selected native program", 4, "", "spawn")
 	}
 	if exe, err := platform.ProcExecutable(receipt.Identity.SupervisorPID); err == nil {
 		running, runErr := platform.WorkerExecutable()

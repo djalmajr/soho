@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 const launcherTestArg = "SOHO_TEST_GEMINI_LAUNCHER_ARG"
@@ -153,4 +155,43 @@ func runLegacyLauncherTest(t *testing.T, root, pane, arg string) (string, int) {
 		t.Fatalf("starting Go launcher: %v", err)
 	}
 	return string(out), cmd.ProcessState.ExitCode()
+}
+
+// TestLegacyChildProgramQualifiedInterpreterScript proves a real interpreter-
+// backed CLI qualifies: the kernel executable is /bin/sh, while the exact
+// prepared script path appears in the bracketed argument vector.
+func TestLegacyChildProgramQualifiedInterpreterScript(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "gemini-script")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec /bin/sleep 3\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(script)
+	if err := child.Start(); err != nil {
+		t.Fatalf("starting interpreter-backed CLI: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	id := legacyProgramIDFromPath(script)
+	env := platform.Env{"PATH": "/bin:/usr/bin"}
+	if !LegacyChildProgramQualified(child.Process.Pid, script, id, env) {
+		t.Fatal("the prepared interpreter-backed CLI was not qualified")
+	}
+
+	other := exec.Command("/bin/sleep", "3")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = other.Process.Kill()
+		_ = other.Wait()
+	})
+	if LegacyChildProgramQualified(other.Process.Pid, script, id, env) {
+		t.Fatal("an unrelated process qualified for the prepared plan")
+	}
+	if LegacyChildProgramQualified(child.Process.Pid, script, strings.Repeat("0", len(id)), env) {
+		t.Fatal("a substituted prepared plan qualified")
+	}
 }
