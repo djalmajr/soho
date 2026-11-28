@@ -44,6 +44,9 @@ func TestLegacyGeminiWrapperEntry(t *testing.T) {
 		"--adapter", LegacyGeminiAdapter,
 		"--", exe, "--worker-child", mode, childDir, childCode,
 	}
+	if os.Getenv("G74_LEGACY_INTERRUPT_CHILD") != "" {
+		args = append(args[:5], "/bin/sleep", "4")
+	}
 	exitCode, err := Supervise(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -51,7 +54,7 @@ func TestLegacyGeminiWrapperEntry(t *testing.T) {
 	os.Exit(exitCode)
 }
 
-func startLegacyWrapper(t *testing.T, root, childDir string) *exec.Cmd {
+func startLegacyWrapper(t *testing.T, root, childDir string, extraEnv ...string) *exec.Cmd {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -64,6 +67,7 @@ func startLegacyWrapper(t *testing.T, root, childDir string) *exec.Cmd {
 		legacyChildDir+"="+childDir,
 		"HC_TERMINAL_ID="+legacyTerminal,
 	)
+	cmd.Env = append(cmd.Env, extraEnv...)
 	// The wrapper must already be its own group leader; the production
 	// shell grants this, and the test harness grants it here.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -143,6 +147,38 @@ func TestLegacyGeminiAcceptedFlowPublishesCompletion(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(root, leaf)); err != nil {
 			t.Fatalf("completion consumer lost %s: %v", leaf, err)
 		}
+	}
+}
+
+func TestLegacyGeminiInterruptKeepsSupervisorResponsibleForChild(t *testing.T) {
+	root := ownedRoot(t)
+	wrapper := startLegacyWrapper(t, root, t.TempDir(), "G74_LEGACY_INTERRUPT_CHILD=1")
+	receipt := awaitLegacyReceipt(t, root)
+	if receipt.SupervisorPID != wrapper.Process.Pid {
+		t.Fatal("receipt names a different supervisor")
+	}
+	group, err := syscall.Getpgid(receipt.ChildPID)
+	if err != nil || group != wrapper.Process.Pid {
+		t.Fatalf("child group=%d err=%v, want the test-owned foreground group", group, err)
+	}
+	child, err := os.FindProcess(receipt.ChildPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A terminal interrupt reaches both members. Signal the two exact
+	// test-owned processes individually to keep the exercise scoped.
+	if err := wrapper.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	_ = wrapper.Wait()
+	if code := wrapper.ProcessState.ExitCode(); code != 130 {
+		t.Fatalf("supervisor status=%s code=%d, want the child's actual 130", wrapper.ProcessState, code)
+	}
+	if _, err := os.Lstat(filepath.Join(root, LegacyCompletionFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a terminal interrupt published a cooperative completion: %v", err)
 	}
 }
 

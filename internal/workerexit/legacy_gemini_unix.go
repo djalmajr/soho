@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -116,6 +117,13 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 		claim.release()
 		return clientExitCode, ErrUnavailable
 	}
+
+	// A terminal interrupt already reaches Gemini in this foreground
+	// group. Catch it here so the supervisor can still reap the child and
+	// return its status. The child's exec restores the caught dispositions.
+	terminalSignals := make(chan os.Signal, 1)
+	signal.Notify(terminalSignals, syscall.SIGINT, syscall.SIGQUIT)
+	defer signal.Stop(terminalSignals)
 
 	cmd := exec.Command(launch.Program, launch.Args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
