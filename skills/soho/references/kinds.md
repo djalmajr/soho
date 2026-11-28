@@ -29,6 +29,8 @@ Soho checks whether Grok may run configured Claude hooks and treats an absent co
 
 Where supported, `mcp: none` disables MCP servers. Access to the shell, files, network and credentials follows the executor's permissions. For fresh macOS or Linux Core workers, repeat `spawn --fresh --env-drop NAME` to remove up to 16 names from the initial environment after any login profile. Routing names and conflicts with `--env-from` are refused. `reopen` reapplies the stored removal names to the replacement. Values supplied with `--env-from` apply only to the individual launch. A shell started later can read its own profile and restore a removed value. Use a restricted execution environment when a task requires isolation.
 
+For a managed Codex worker on native Core, Soho forwards explicit `-c` / `--config` overrides and `--enable` / `--disable` options to the owned app-server. Codex 0.172.0 applies `--profile` only to the terminal UI in this launch. Use explicit overrides for settings the app-server must receive.
+
 ## Session-end events
 
 `soho release --close` closes terminals created by SoHo through the active transport. Fresh managed Pi, Claude, Grok, Codex and OpenCode workers on macOS and Linux Core use a private close request and an exact terminal recheck before removal. Other workers follow the normal transport close path. Core hard close sends a hangup and can escalate. Verify the hook receipt before relying on any handoff, cleanup or memory work it triggers. Hook configuration, trust and callback timeouts follow the assistant CLI.
