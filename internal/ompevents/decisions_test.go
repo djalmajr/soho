@@ -416,6 +416,10 @@ func TestDecisionAssetAnswersOneBoundedModelQuery(t *testing.T) {
 		`created = true;`,
 		`if (created && !published)`,
 		`if (!selected) return;`,
+		`if (registry && typeof registry.find === "function") entry = registry.find(provider, id);`,
+		`if (!entry) return;`,
+		`if (!Array.isArray(thinking.efforts) || thinking.efforts.length > 7) return;`,
+		`if (!effective) return;`,
 		`level === "off" || levels.indexOf(level) >= 0`,
 		`getBranch`,
 		`"model_change"`,
@@ -431,6 +435,9 @@ func TestDecisionAssetAnswersOneBoundedModelQuery(t *testing.T) {
 	}
 	if !strings.Contains(text, "1024") || !strings.Contains(text, "MODEL_SELECTOR") {
 		t.Fatal("model query does not enforce the bounded selector shape")
+	}
+	if strings.Contains(text, `thinking: "reported", effective: null`) {
+		t.Fatal("producer still publishes reported with a null effective level")
 	}
 }
 

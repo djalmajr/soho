@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -354,10 +355,14 @@ func generationFileAllowed(name string) bool {
 	case "observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json", DecisionAsset, DecisionFile, ModelRequestFile, ModelReceiptFile:
 		return true
 	}
-	if strings.HasPrefix(name, "model-request.json.tmp-") {
-		return true
-	}
-	return false
+	return ownedModelTemp(name, "model-request.json.tmp-") ||
+		ownedModelTemp(name, "model-receipt.json.tmp-")
+}
+
+// ownedModelTemp admits only this package's bounded temporary names: an
+// exact prefix followed by the same 32-hex nonce the request carries.
+func ownedModelTemp(name, prefix string) bool {
+	return strings.HasPrefix(name, prefix) && safeGeneration(strings.TrimPrefix(name, prefix))
 }
 
 func ownedGenerationFiles(genDir string) bool {
@@ -384,13 +389,18 @@ func removeGenerationFiles(genDir string) error {
 			return err
 		}
 	}
-	temps, err := filepath.Glob(filepath.Join(genDir, "model-request.json.tmp-*"))
-	if err != nil {
-		return err
-	}
-	for _, path := range temps {
-		if err := os.Remove(path); err != nil {
+	for _, prefix := range []string{"model-request.json.tmp-", "model-receipt.json.tmp-"} {
+		temps, err := filepath.Glob(filepath.Join(genDir, prefix+"*"))
+		if err != nil {
 			return err
+		}
+		for _, path := range temps {
+			if !ownedModelTemp(filepath.Base(path), prefix) {
+				return errors.New("unowned model temporary leaf")
+			}
+			if err := os.Remove(path); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

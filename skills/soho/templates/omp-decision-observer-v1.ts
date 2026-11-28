@@ -153,23 +153,38 @@ function answerModel(ctx: any, api: any, token: any): void {
   const split = selected.indexOf("/");
   const provider = selected.slice(0, split);
   const id = selected.slice(split + 1);
-  let levels: string[] = [];
+  // A missing registry, a throwing or unknown find, or a malformed positive
+  // ladder are all unknown: no receipt is published and reuse cannot be
+  // admitted by a falsely positive unsupported sample.
+  let entry: any = null;
   try {
     const registry = ctx.modelRegistry || api.modelRegistry;
-    const entry = registry && registry.find && registry.find(provider, id);
-    const efforts = entry && entry.thinking && entry.thinking.efforts;
-    if (Array.isArray(efforts)) levels = efforts.filter((level: any) => EFFORTS.indexOf(level) >= 0).slice(0, 7);
-  } catch { levels = []; }
+    if (registry && typeof registry.find === "function") entry = registry.find(provider, id);
+  } catch { return; }
+  if (!entry) return;
+  const thinking = entry.thinking;
+  const levels: string[] = [];
+  if (thinking && thinking.efforts !== undefined && thinking.efforts !== null) {
+    if (!Array.isArray(thinking.efforts) || thinking.efforts.length > 7) return;
+    for (const level of thinking.efforts) {
+      if (typeof level !== "string" || EFFORTS.indexOf(level) < 0 || levels.indexOf(level) >= 0) return;
+      levels.push(level);
+    }
+  }
+  // Only a resolved model with no supported ladder is honestly unsupported.
   if (!levels.length) {
     if (publishReceipt({ ...base, model: selected, thinking: "unsupported", effective: null }, req.request_id)) modelAnswered = req.request_id;
     return;
   }
-  let effective: string | null = null;
+  let effective = "";
   try {
     const level = api.getThinkingLevel ? api.getThinkingLevel() : ctx.getThinkingLevel && ctx.getThinkingLevel();
     if (typeof level === "string" && EFFORTS.indexOf(level) >= 0 &&
         (level === "off" || levels.indexOf(level) >= 0)) effective = level;
-  } catch { effective = null; }
+  } catch { effective = ""; }
+  // A recognized ladder without a qualified effective value stays unknown;
+  // never publish reported with a null effective level.
+  if (!effective) return;
   if (publishReceipt({ ...base, model: selected, thinking: "reported", effective, levels }, req.request_id)) modelAnswered = req.request_id;
 }
 
