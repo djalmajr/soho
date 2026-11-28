@@ -166,6 +166,9 @@ func addReleaseHcReport(t *testing.T, f *releaseHcFixture, pointerOnly bool) str
 func TestReleaseHcCloseIdleWorkerWithReport(t *testing.T) {
 	f := newReleaseHcFixture(t, []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+		// The new typed address read must find this unmanaged codex worker
+		// before the generic kill/rm path is allowed to proceed.
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("codex")},
 		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
 		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
 	})
@@ -415,6 +418,7 @@ func TestReleaseHcOrphanClosesTheTerminal(t *testing.T) {
 	f := newReleaseHcFixture(t, []fakecli.Rule{
 		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, ArgvPrefix: true, Stdout: sessionLS},
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("codex")},
 		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
 		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
 	})
