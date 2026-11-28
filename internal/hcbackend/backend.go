@@ -1220,6 +1220,16 @@ func signalField(obj *jsonjs.Object) (kind, value string) {
 func (b *backend) Departure(ctx context.Context, target transport.Target, call transport.Call) transport.Reply[transport.CoreDeparture] {
 	id := addr(target)
 	out, err := b.run(ctx, call, "get", id)
+	// A call that outlived its context can come back with an empty stdout and
+	// an exit-zero-looking result. Report the expired context, not a bogus
+	// empty Core record: a deadline is a bounded refusal, never a departure.
+	if cerr := ctx.Err(); cerr != nil {
+		return transport.Reply[transport.CoreDeparture]{Err: &transport.Failure{
+			Kind:    transport.FailureCancelled,
+			Message: cerr.Error(),
+			Cause:   cerr,
+		}}
+	}
 	if err != nil {
 		if notFound(err) {
 			return transport.Reply[transport.CoreDeparture]{Value: transport.CoreDeparture{Present: false}, Valid: true}
@@ -1276,7 +1286,23 @@ func (b *backend) RemoveOnly(ctx context.Context, target transport.Target, call 
 		if notFound(err) {
 			return transport.Reply[bool]{Value: false, Valid: true}
 		}
-		return transport.Reply[bool]{Err: failure(err)}
+		// The scoped removal was attempted but its acknowledgement is
+		// uncertain. One short, separately bounded observation of the exact
+		// address can establish an authoritative gone. Anything else keeps
+		// the state: no second rm and no kill.
+		observeCtx, cancel := context.WithTimeout(context.Background(), removeObserveTimeout)
+		defer cancel()
+		observeCall := call
+		observeCall.Timeout = removeObserveTimeout
+		observed := b.Departure(observeCtx, target, observeCall)
+		if observed.Err == nil && !observed.Value.Present {
+			return transport.Reply[bool]{Value: true, Valid: true}
+		}
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureUnavailable,
+			Message: "removal outcome was not proven by an exact gone observation; the terminal and its state were kept",
+			Cause:   err,
+		}}
 	}
 	return transport.Reply[bool]{Value: true, Valid: true}
 }
