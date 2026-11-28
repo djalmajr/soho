@@ -217,10 +217,9 @@ func nativeArgValues(args []string, flag string) []string {
 }
 
 // managedNativeArgv admits one exact native launch. Every flag the managed
-// profile owns appears once, with the byte-verified policy path and the
-// observer from this launch's own binding. Alternate =forms, duplicates,
-// conflicting approval flags and a different executable are refused; no
-// value is split from a roster string or read from active configuration.
+// profile owns appears once, with the verified policy, the bound observer
+// and an optional owned shutdown extension in its exact launch position.
+// Alternate forms, duplicates and conflicting approval flags are refused.
 func managedNativeArgv(argv []string, id managedOMPCoreID, policy, approval string) bool {
 	if len(argv) == 0 || strings.TrimSuffix(filepath.Base(argv[0]), ".exe") != "omp" {
 		return false
@@ -240,12 +239,16 @@ func managedNativeArgv(argv []string, id managedOMPCoreID, policy, approval stri
 			}
 		}
 	}
-	if counts["--config"] != 1 || counts["-e"] != 1 || counts["--approval-mode"] != 1 ||
+	extensionCount := 1
+	if spawn.NativeOMPCloseCapable(argv, id.state.EventFile) {
+		extensionCount = 2
+	}
+	if counts["--config"] != 1 || counts["-e"] != extensionCount || counts["--approval-mode"] != 1 ||
 		counts["--model"] > 1 || counts["--thinking"] > 1 {
 		return false
 	}
 	configs, observers, modes := nativeArgValues(argv, "--config"), nativeArgValues(argv, "-e"), nativeArgValues(argv, "--approval-mode")
-	if len(configs) != 1 || len(observers) != 1 || len(modes) != 1 {
+	if len(configs) != 1 || len(observers) != extensionCount || len(modes) != 1 {
 		return false
 	}
 	if configs[0] != policy || observers[0] != filepath.Join(filepath.Dir(id.state.EventFile), "observer-v1.ts") || modes[0] != approval {

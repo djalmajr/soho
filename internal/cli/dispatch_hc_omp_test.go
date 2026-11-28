@@ -120,6 +120,10 @@ func (f *ompCoreFixture) healthyArgv() []string {
 	return []string{"/bin/omp", "--approval-mode", "always-ask", "--model", "fixture/model", "--thinking", "high", "--config", f.policyPath, "-e", f.observer}
 }
 
+func (f *ompCoreFixture) argvWithShutdown() []string {
+	return append(f.healthyArgv(), "-e", filepath.Join(filepath.Dir(f.eventFile), ompevents.ShutdownAsset))
+}
+
 // setGetRecord replaces the scripted Core observation before dispatch, so an
 // identity that is foreign to this managed launch can be exercised at the
 // public entry point.
@@ -314,8 +318,10 @@ func TestDispatchHcManagedOMPCoreReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, wantStatus string
 		wantCode               int
+		shutdown               bool
 	}{
 		{name: "interactive input with completed turn", mode: "ok", wantStatus: "submitted", wantCode: 0},
+		{name: "interactive input with shutdown extension", mode: "ok", wantStatus: "submitted", wantCode: 0, shutdown: true},
 		{name: "missing completed turn", mode: "no-turn", wantStatus: "not-received", wantCode: 15},
 		{name: "wrong digest", mode: "wrong-digest", wantStatus: "not-received", wantCode: 15},
 		{name: "wrong source", mode: "wrong-source", wantStatus: "not-received", wantCode: 15},
@@ -323,6 +329,9 @@ func TestDispatchHcManagedOMPCoreReceipt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newOMPCoreFixture(t)
+			if tc.shutdown {
+				f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithShutdown()))
+			}
 			f.watchOMPCoreReceipt(t, tc.mode)
 			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
 			if code != tc.wantCode {
@@ -419,6 +428,21 @@ func TestDispatchHcManagedOMPCoreRefusesBeforeWrites(t *testing.T) {
 		}},
 		{name: "foreign observer from live record", setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := withFlagValue(f.healthyArgv(), "-e", f.observer+"-other")
+			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
+		}},
+		{name: "foreign shutdown extension", setup: func(t *testing.T, f *ompCoreFixture) {
+			argv := f.argvWithShutdown()
+			argv[len(argv)-1] = filepath.Join(filepath.Dir(filepath.Dir(f.eventFile)), ompevents.ShutdownAsset)
+			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
+		}},
+		{name: "reordered shutdown extension", setup: func(t *testing.T, f *ompCoreFixture) {
+			argv := f.argvWithShutdown()
+			argv[10], argv[12] = argv[12], argv[10]
+			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
+		}},
+		{name: "duplicate shutdown extension", setup: func(t *testing.T, f *ompCoreFixture) {
+			argv := f.argvWithShutdown()
+			argv = append(argv, argv[len(argv)-2:]...)
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
 		{name: "conflicting approval flag", setup: func(t *testing.T, f *ompCoreFixture) {
