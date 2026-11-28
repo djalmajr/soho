@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,12 +63,28 @@ func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, f
 	launch.PGID = id.SupervisorPID
 	launch.ShellPID = 9
 	launch.ShellStart = "test-shell-start"
+	if err := os.Mkdir(filepath.Join(launch.Root, "claim"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket, listenErr := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(launch.Root, workerexit.SocketFile), Net: "unix"})
+	if listenErr != nil {
+		t.Fatal(listenErr)
+	}
+	socket.SetUnlinkOnClose(false)
+	if err := os.Chmod(filepath.Join(launch.Root, workerexit.SocketFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = socket.Close()
+	childBody := fmt.Sprintf(`{"version":%d,"child_pid":%d,"start":"test-child-start"}`, workerexit.Version, id.ChildPID)
+	if err := os.WriteFile(filepath.Join(launch.Root, workerexit.LegacyChildIdentityFile), append([]byte(childBody), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	writeLegacyArtifacts(t, launch.Root, id, completion)
 	workerexit.CaptureLegacyAssetIDs(launch)
 	if err := workerexit.RecordLegacyLaunch(state, legacyTestPane, launch); err != nil {
 		t.Fatal(err)
 	}
-	infoJSON := `{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":100,"foreground_processes":[{"pid":9}]}}}`
+	infoJSON := `{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":9,"foreground_processes":[{"pid":9}]}}}`
 	if len(foreground) > 0 {
 		infoJSON = foreground[0]
 	}
@@ -156,7 +175,7 @@ func TestLegacyGeminiNaturalDepartureClosesWithoutCompletion(t *testing.T) {
 
 func TestLegacyGeminiRefusesForeignForeground(t *testing.T) {
 	id := legacyTestIdentity()
-	foreign := `{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":100,"foreground_processes":[{"pid":9},{"pid":77}]}}}`
+	foreign := `{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":9,"foreground_processes":[{"pid":9},{"pid":77}]}}}`
 	state, _, env, svc := legacyCloseFixture(t, id, false, foreign)
 	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
 	if err == nil || !handled || closed {
@@ -204,5 +223,83 @@ func TestLegacyGeminiPreservesReplacedAsset(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatalf("replacement leaf was removed: %v", err)
+	}
+}
+
+func TestLegacyShellProofDistinguishesRestoredAndLaunchGroups(t *testing.T) {
+	id := legacyTestIdentity()
+	for _, tc := range []struct {
+		name      string
+		group     int
+		accepting bool
+	}{
+		{"restored shell group", 9, true},
+		{"launch supervisor group", 100, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			infoJSON := fmt.Sprintf(`{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":%d,"foreground_processes":[{"pid":9}]}}}`, tc.group)
+			state, _, _, svc := legacyCloseFixture(t, id, false, infoJSON)
+			launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := legacyShellStillOpening(context.Background(), svc, launch); got != tc.accepting {
+				t.Fatalf("shell proof=%t want %t", got, tc.accepting)
+			}
+		})
+	}
+}
+
+func TestLegacyGeminiRefusesReplacedRootThroughRelease(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, false)
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("replaced root handled=%t closed=%t err=%v", handled, closed, err)
+	}
+}
+
+func TestLegacyGeminiRefusesReplacedLeafThroughRelease(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, false)
+	path := filepath.Join(root, workerexit.ReceiptFile)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("replaced leaf handled=%t closed=%t err=%v", handled, closed, err)
+	}
+}
+
+func TestLegacyGeminiRefusesReplacedCompletionLeafThroughRelease(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, true)
+	path := filepath.Join(root, workerexit.LegacyCompletionFile)
+	body, err := json.Marshal(workerexit.LegacyCompletion{Version: workerexit.Version, Identity: id, PGID: id.SupervisorPID, ExitCode: 143})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("replaced completion leaf handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("replaced completion leaf was removed: %v", err)
 	}
 }

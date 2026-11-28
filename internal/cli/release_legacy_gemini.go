@@ -49,7 +49,7 @@ var legacyShellStartReader = platform.ProcStartIdentity
 func legacyShellStillOpening(ctx context.Context, svc transport.Services, launch *workerexit.LegacyLaunch) bool {
 	info, ok := legacyDecodedForeground(ctx, svc, launch.Identity.Terminal)
 	if !ok || launch.ShellPID <= 0 || info.ShellPID != launch.ShellPID ||
-		info.ForegroundProcessGroupID != launch.PGID || !info.ShellOnly() {
+		info.ForegroundProcessGroupID != info.ShellPID || !info.ShellOnly() {
 		return false
 	}
 	start, _, live := legacyShellStartReader(info.ShellPID, platform.EnvFromOS())
@@ -107,6 +107,9 @@ func tryManagedLegacyGeminiClose(sd, pane, kind string, env platform.Env, svc tr
 	if !legacyCallerMatches(svc, launch) {
 		return true, false, permanentManaged("pane %s is not owned by the caller's workspace; it was not closed", pane)
 	}
+	if !workerexit.VerifyLegacyAssetIDs(launch) {
+		return true, false, permanentManaged("pane %s no longer carries its pinned legacy gemini root and leaves; it was not closed", pane)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), legacyGeminiCloseBounds(env))
 	defer cancel()
 
@@ -160,7 +163,7 @@ func tryManagedLegacyGeminiClose(sd, pane, kind string, env platform.Env, svc tr
 	}
 
 	if proven {
-		if err := workerexit.RefreshLegacyAssetIDs(sd, pane, launch.ID); err != nil {
+		if err := workerexit.BindLegacyCompletionID(ctx, sd, pane, launch.ID); err != nil {
 			return true, false, fmt.Errorf("legacy gemini completion assets for %s could not be bound; its state was kept", pane)
 		}
 	}

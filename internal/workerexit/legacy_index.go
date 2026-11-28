@@ -1,6 +1,7 @@
 package workerexit
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -321,5 +322,54 @@ func RefreshLegacyAssetIDs(stateDir, pane, id string) error {
 		return ErrMismatched
 	}
 	CaptureLegacyAssetIDs(launch)
+	return RecordLegacyLaunch(stateDir, pane, launch)
+}
+
+// VerifyLegacyAssetIDs checks that the owned root and every recorded leaf
+// still carry the identity pinned at admission. An unrecorded leaf is not a
+// positive match; the late completion leaf is bound only after it is read.
+func VerifyLegacyAssetIDs(launch *LegacyLaunch) bool {
+	if launch == nil || launch.RootID == "" || legacyNodeID(launch.Root) != launch.RootID {
+		return false
+	}
+	for _, leaf := range legacyOwnedLeafNames() {
+		if leaf == LegacyCompletionFile {
+			continue
+		}
+		recorded := launch.LeafIDs[leaf]
+		if recorded == "" || legacyNodeID(filepath.Join(launch.Root, leaf)) != recorded {
+			return false
+		}
+	}
+	return true
+}
+
+// BindLegacyCompletionID adds only the positively verified completion inode
+// to the index. It never replaces the root or any identity pinned at admission
+// and refuses an already recorded but different completion inode.
+func BindLegacyCompletionID(ctx context.Context, stateDir, pane, id string) error {
+	launch, err := LookupLegacyLaunch(stateDir, pane)
+	if err != nil || launch.ID != id || !VerifyLegacyAssetIDs(launch) {
+		return ErrMismatched
+	}
+	path := filepath.Join(launch.Root, LegacyCompletionFile)
+	inode := legacyNodeID(path)
+	if inode == "" {
+		return ErrUnavailable
+	}
+	completion, err := ReadLegacyCompletion(ctx, launch.Root)
+	if err != nil || completion.Identity != launch.Identity {
+		return ErrInvalid
+	}
+	if legacyNodeID(path) != inode || !VerifyLegacyAssetIDs(launch) {
+		return ErrMismatched
+	}
+	if launch.LeafIDs == nil {
+		launch.LeafIDs = make(map[string]string)
+	}
+	if existing := launch.LeafIDs[LegacyCompletionFile]; existing != "" && existing != inode {
+		return ErrMismatched
+	}
+	launch.LeafIDs[LegacyCompletionFile] = inode
 	return RecordLegacyLaunch(stateDir, pane, launch)
 }
