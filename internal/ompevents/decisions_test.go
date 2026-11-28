@@ -401,3 +401,68 @@ func TestParseDecisionFactsRefusesNullForbiddenFields(t *testing.T) {
 		}
 	}
 }
+
+func TestDecisionAssetAnswersOneBoundedModelQuery(t *testing.T) {
+	text := DecisionBytes
+	for _, want := range []string{
+		`"__SOHO_MODEL_REQUEST_FILE__"`,
+		`"__SOHO_MODEL_RECEIPT_FILE__"`,
+		`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
+		`O_EXCL`,
+		`function publishReceipt(record: Record<string, unknown>, requestId: string): boolean`,
+		`Buffer.from(JSON.stringify(record) + "\n", "utf8")`,
+		`writeSync(fd, buffer, 0, buffer.length, null)`,
+		`let created = false;`,
+		`created = true;`,
+		`if (created && !published)`,
+		`if (!selected) return;`,
+		`level === "off" || levels.indexOf(level) >= 0`,
+		`getBranch`,
+		`"model_change"`,
+		`getThinkingLevel`,
+		`MODEL_SELECTOR.test(row.model)`,
+		`effective: null`,
+		`"session_start", "session_switch"`,
+		` retireModel(ctx);`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("shipped decision asset is missing %q", want)
+		}
+	}
+	if !strings.Contains(text, "1024") || !strings.Contains(text, "MODEL_SELECTOR") {
+		t.Fatal("model query does not enforce the bounded selector shape")
+	}
+}
+
+func TestCleanupRemovesOwnedModelLeavesOnly(t *testing.T) {
+	state := t.TempDir()
+	observer, _, generation, err := MaterializeCore([]byte(ObserverBytes), state, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(observer)
+	if !WriteLaunchState(context.Background(), state, "worker", LaunchState{Generation: generation, EventFile: filepath.Join(dir, "events.jsonl"), Terminal: "t7"}) {
+		t.Fatal("binding was not written")
+	}
+	for _, name := range []string{ModelRequestFile, ModelReceiptFile, "model-request.json.tmp-0123456789abcdef0123456789abcdef"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	foreign := filepath.Join(dir, "foreign.jsonl")
+	if err := os.WriteFile(foreign, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if Cleanup(context.Background(), state, "worker", generation) {
+		t.Fatal("cleanup removed an unowned foreign leaf")
+	}
+	if err := os.Remove(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if !Cleanup(context.Background(), state, "worker", generation) {
+		t.Fatal("cleanup refused the exact owned model leaves")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("generation kept after cleanup: %v", err)
+	}
+}

@@ -137,9 +137,12 @@ func MaterializeCore(template []byte, stateDir, name string) (observerPath, even
 // a launch's event file. It is persisted by spawn under the private state dir
 // keyed by worker name.
 type LaunchState struct {
-	Generation string `json:"generation"`
-	EventFile  string `json:"event_file"`
-	Terminal   string `json:"terminal"`
+	Generation        string `json:"generation"`
+	EventFile         string `json:"event_file"`
+	Terminal          string `json:"terminal"`
+	LaunchModel       string `json:"launch_model,omitempty"`
+	EffectiveAtLaunch string `json:"effective_at_launch,omitempty"`
+	ModelState        string `json:"model_state,omitempty"`
 }
 
 // StatePath returns the private-state path that holds one worker's binding.
@@ -348,7 +351,10 @@ func RemoveGeneration(ctx context.Context, stateDir, generation string) bool {
 // entry, including a symlink, refuses cleanup.
 func generationFileAllowed(name string) bool {
 	switch name {
-	case "observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json", DecisionAsset, DecisionFile:
+	case "observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json", DecisionAsset, DecisionFile, ModelRequestFile, ModelReceiptFile:
+		return true
+	}
+	if strings.HasPrefix(name, "model-request.json.tmp-") {
 		return true
 	}
 	return false
@@ -366,7 +372,7 @@ func ownedGenerationFiles(genDir string) bool {
 }
 
 func removeGenerationFiles(genDir string) error {
-	for _, file := range []string{"observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json", DecisionAsset, DecisionFile} {
+	for _, file := range []string{"observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json", DecisionAsset, DecisionFile, ModelRequestFile, ModelReceiptFile} {
 		path := filepath.Join(genDir, file)
 		if _, err := os.Lstat(path); err != nil {
 			if os.IsNotExist(err) {
@@ -374,6 +380,15 @@ func removeGenerationFiles(genDir string) error {
 			}
 			return err
 		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	temps, err := filepath.Glob(filepath.Join(genDir, "model-request.json.tmp-*"))
+	if err != nil {
+		return err
+	}
+	for _, path := range temps {
 		if err := os.Remove(path); err != nil {
 			return err
 		}

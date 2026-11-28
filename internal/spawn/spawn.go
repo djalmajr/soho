@@ -1146,8 +1146,11 @@ type spawnOptions struct {
 	loginShell                                                                                                   string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
-	ompLaunch     *ompStartupAgent
-	ompPolicyPath string
+	ompLaunch         *ompStartupAgent
+	ompPolicyPath     string
+	launchModel       string
+	effectiveAtLaunch string
+	modelState        string
 	// piStartScreen is hc's post-ready screen read, reused for the thinking
 	// footer so a fresh pi terminal keeps its established single-read start.
 	piStartScreen      string
@@ -2247,6 +2250,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		return "ready"
 	}())
+	if o.modelState != "" {
+		out.Set("launch_model", o.launchModel)
+		if o.effectiveAtLaunch == "" {
+			out.Set("effective_effort_at_launch", nil)
+		} else {
+			out.Set("effective_effort_at_launch", o.effectiveAtLaunch)
+		}
+		out.Set("effective_effort_state", o.modelState)
+	}
 	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile {
 		// SOH-201 phase B: disclose the known launch profile name only; the
 		// profile's environment never reaches the JSON or the roster.
@@ -2727,6 +2739,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			}
 			if nativeOMPManaged(kind, env) {
 				joinManagedOMPCore(o, svc, ctx, env, rep.Value)
+				o.projectManagedOMPModel(svc, ctx, env, Warn)
 			}
 			return
 		}

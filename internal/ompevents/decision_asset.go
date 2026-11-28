@@ -15,10 +15,12 @@ const DecisionBytes = `// Soho native OMP approval decision observer v1.
 // written. Soho materializes a per-launch copy by replacing the __SOHO_*
 // tokens; the bundled template holds placeholders only.
 import { createHash } from "node:crypto";
-import { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW, O_NONBLOCK } from "node:constants";
-import { openSync, writeSync, fstatSync, closeSync } from "node:fs";
+import { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_EXCL } from "node:constants";
+import { openSync, writeSync, readSync, fstatSync, closeSync, renameSync, unlinkSync } from "node:fs";
 
 const DECISIONS = "__SOHO_DECISION_FILE__";
+const MODEL_REQUEST = "__SOHO_MODEL_REQUEST_FILE__";
+const MODEL_RECEIPT = "__SOHO_MODEL_RECEIPT_FILE__";
 const GENERATION = "__SOHO_GENERATION__";
 const TERMINAL = __SOHO_TERMINAL_EXPR__;
 const MAX_FILE = 65536;
@@ -27,6 +29,8 @@ const MAX_RECORD = 512;
 const DATA_LIMIT = MAX_FILE - MAX_RECORD;
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "glob", "web", "other"];
+const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const MODEL_SELECTOR = /^[A-Za-z0-9._:-]{1,64}\/[A-Za-z0-9._:\/-]{1,128}$/;
 
 function category(name: any): string {
   if (typeof name !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(name)) return "";
@@ -76,6 +80,125 @@ function base(type: string, event: any, ctx: any): Record<string, unknown> | nul
     generation: GENERATION, ts: Date.now(), tool, call };
 }
 
+let modelTimer: any = null;
+let modelAnswered = "";
+
+function publishReceipt(record: Record<string, unknown>, requestId: string): boolean {
+  // The nonce names a temporary file; bound it before deriving that path.
+  if (typeof requestId !== "string" || !/^[0-9a-f]{32}$/.test(requestId)) return false;
+  const buffer = Buffer.from(JSON.stringify(record) + "\n", "utf8");
+  if (!buffer.length || buffer.length > 1024) return false;
+  const tmp = MODEL_RECEIPT + ".tmp-" + requestId;
+  let fd = -1;
+  let created = false;
+  let published = false;
+  try {
+    fd = openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
+    created = true;
+    const written = writeSync(fd, buffer, 0, buffer.length, null);
+    if (written !== buffer.length) return false;
+    closeSync(fd);
+    fd = -1;
+    renameSync(tmp, MODEL_RECEIPT);
+    published = true;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd >= 0) { try { closeSync(fd); } catch {} }
+    // Only clean our own failed temporary file; an exclusive-open collision
+    // belongs to whoever created that file.
+    if (created && !published) { try { unlinkSync(tmp); } catch {} }
+  }
+}
+
+function readModelRequest(): any {
+  let fd = -1;
+  try {
+    fd = openSync(MODEL_REQUEST, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size < 2 || info.size > 1024) return null;
+    const buffer = Buffer.alloc(1025);
+    const count = readSync(fd, buffer, 0, 1025, 0);
+    if (count < 2 || count > 1024) return null;
+    const raw = buffer.toString("utf8", 0, count);
+    if (raw[count - 1] !== "\n") return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) { try { closeSync(fd); } catch {} }
+  }
+}
+
+function answerModel(ctx: any, api: any, token: any): void {
+  if (modelTimer !== token || token.dead) return;
+  __SOHO_TERMINAL_GUARD__
+  const req = readModelRequest();
+  if (!req || req.v !== 1 || req.generation !== GENERATION || req.terminal !== TERMINAL ||
+      req.pid !== process.pid || typeof req.session !== "string" || !req.session ||
+      typeof req.request_id !== "string" || !req.request_id ||
+      typeof req.deadline_ms !== "number" || req.deadline_ms <= Date.now()) return;
+  const session = ctx && ctx.sessionManager && ctx.sessionManager.getSessionId();
+  if (session !== req.session || modelAnswered === req.request_id) return;
+  let selected = "";
+  try {
+    const branch = ctx && ctx.sessionManager && ctx.sessionManager.getBranch && ctx.sessionManager.getBranch();
+    if (Array.isArray(branch)) {
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const row = branch[i];
+        if (row && row.type === "model_change" && typeof row.model === "string" && MODEL_SELECTOR.test(row.model)) {
+          selected = row.model;
+          break;
+        }
+      }
+    }
+  } catch { selected = ""; }
+  const base = { v: 1, generation: req.generation, terminal: req.terminal,
+    session: req.session, pid: req.pid, request_id: req.request_id };
+  // No valid selection is not a positive sample: leave the request for a
+  // later answer instead of publishing a misleading unsupported receipt.
+  if (!selected) return;
+  const split = selected.indexOf("/");
+  const provider = selected.slice(0, split);
+  const id = selected.slice(split + 1);
+  let levels: string[] = [];
+  try {
+    const registry = ctx.modelRegistry || api.modelRegistry;
+    const entry = registry && registry.find && registry.find(provider, id);
+    const efforts = entry && entry.thinking && entry.thinking.efforts;
+    if (Array.isArray(efforts)) levels = efforts.filter((level: any) => EFFORTS.indexOf(level) >= 0).slice(0, 7);
+  } catch { levels = []; }
+  if (!levels.length) {
+    if (publishReceipt({ ...base, model: selected, thinking: "unsupported", effective: null }, req.request_id)) modelAnswered = req.request_id;
+    return;
+  }
+  let effective: string | null = null;
+  try {
+    const level = api.getThinkingLevel ? api.getThinkingLevel() : ctx.getThinkingLevel && ctx.getThinkingLevel();
+    if (typeof level === "string" && EFFORTS.indexOf(level) >= 0 &&
+        (level === "off" || levels.indexOf(level) >= 0)) effective = level;
+  } catch { effective = null; }
+  if (publishReceipt({ ...base, model: selected, thinking: "reported", effective, levels }, req.request_id)) modelAnswered = req.request_id;
+}
+
+function installModel(ctx: any, api: any): void {
+  retireModel(ctx);
+  if (typeof ctx.setInterval !== "function") return;
+  const token = { dead: false, handle: null as any };
+  modelTimer = token;
+  token.handle = ctx.setInterval(() => answerModel(ctx, api, token), 30);
+  if (token.dead) { try { if (typeof ctx.clearTimer === "function") ctx.clearTimer(token.handle); } catch {} }
+}
+
+function retireModel(ctx: any): void {
+  if (modelTimer === null) return;
+  const old = modelTimer;
+  modelTimer = null;
+  old.dead = true;
+  try { if (ctx && typeof ctx.clearTimer === "function") ctx.clearTimer(old.handle); } catch {}
+}
+
 export default function sohoOMPDecisionObserver(api: any): void {
   const on = (name: string, type: string, extra: (event: any, record: Record<string, unknown>) => boolean) => {
     try {
@@ -102,5 +225,13 @@ export default function sohoOMPDecisionObserver(api: any): void {
     record.approved = event.approved;
     return true;
   });
+  for (const name of ["session_start", "session_switch"]) {
+    try {
+      api.on(name, (_event: any, ctx: any) => installModel(ctx, api));
+    } catch {}
+  }
+  try {
+    api.on("session_shutdown", (_event: any, ctx: any) => { retireModel(ctx); });
+  } catch {}
 }
 `

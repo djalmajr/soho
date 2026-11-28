@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/ompevents"
@@ -36,6 +37,13 @@ func nativeReuseArgv(policy, observer string) []string {
 		"--thinking", "high", "--config", policy, "-e", observer}
 }
 
+func nativeReuseArgvWithDecision(policy, observer string) []string {
+	dir := filepath.Dir(observer)
+	return append(nativeReuseArgv(policy, observer),
+		"-e", filepath.Join(dir, ompevents.ShutdownAsset),
+		"-e", filepath.Join(dir, ompevents.DecisionAsset))
+}
+
 func nativeReuseRecordArgv(session string, pid int64, state, parent string, argv []string) string {
 	encoded, _ := json.Marshal(argv)
 	return fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"labels":{"soho.session":"sX","soho.launch_profile":"omp-native-managed-v1"},"status":{"state":%q,"app":"omp"},"pid":%d,"parent":%q,"argv":%s}`,
@@ -63,6 +71,10 @@ func newNativeReuseFixture(t *testing.T, session string) *nativeReuseFixture {
 	eventFile := filepath.Join(dir, "events.jsonl")
 	observer := filepath.Join(dir, "observer-v1.ts")
 	if err := os.WriteFile(observer, []byte("private observer\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decision := filepath.Join(dir, ompevents.DecisionAsset)
+	if err := os.WriteFile(decision, []byte("private decision observer\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	binding, _ := json.Marshal(ompevents.LaunchState{Generation: reuseGeneration, EventFile: eventFile, Terminal: reuseAddress})
@@ -237,17 +249,17 @@ func TestSpawnNativeOMPReuseRefusesChangedIdentity(t *testing.T) {
 				"--thinking", "high", "--config", policy, "-e"}
 		}},
 		{name: "drifted model", pid: reusePID, state: "idle", argv: func(policy, observer string) []string {
-			a := nativeReuseArgv(policy, observer)
+			a := nativeReuseArgvWithDecision(policy, observer)
 			a[4] = "openrouter/anthropic/claude-other"
 			return a
 		}},
 		{name: "drifted effort", pid: reusePID, state: "idle", argv: func(policy, observer string) []string {
-			a := nativeReuseArgv(policy, observer)
+			a := nativeReuseArgvWithDecision(policy, observer)
 			a[6] = "low"
 			return a
 		}},
 		{name: "reordered argv", pid: reusePID, state: "idle", argv: func(policy, observer string) []string {
-			a := nativeReuseArgv(policy, observer)
+			a := nativeReuseArgvWithDecision(policy, observer)
 			a[2], a[4] = a[4], a[2]
 			return a
 		}},
@@ -263,7 +275,7 @@ func TestSpawnNativeOMPReuseRefusesChangedIdentity(t *testing.T) {
 				appendForeignSessionEvent(t, f.eventFile)
 			}
 			observer := filepath.Join(filepath.Dir(f.eventFile), "observer-v1.ts")
-			argv := nativeReuseArgv(f.policy, observer)
+			argv := nativeReuseArgvWithDecision(f.policy, observer)
 			if tc.argv != nil {
 				argv = tc.argv(f.policy, observer)
 			}
@@ -417,4 +429,134 @@ func stringBindingPath(raw []byte) string {
 		return ""
 	}
 	return state.EventFile
+}
+
+// watchModelQuery answers this generation's one model request with a bounded
+// receipt built from the exact request identity.
+func watchModelQueryFor(t *testing.T, stateDir, name, model, thinking, effective string, levels []string) {
+	t.Helper()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			raw, err := os.ReadFile(ompevents.StatePath(stateDir, name))
+			if err != nil {
+				continue
+			}
+			var binding ompevents.LaunchState
+			if json.Unmarshal(raw, &binding) != nil || binding.Generation == "" {
+				continue
+			}
+			watchModelQuery(t, filepath.Join(stateDir, "omp-events", binding.Generation), model, thinking, effective, levels)
+			return
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+}
+
+func watchModelQuery(t *testing.T, genDir, model, thinking, effective string, levels []string) {
+	t.Helper()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			raw, err := os.ReadFile(filepath.Join(genDir, ompevents.ModelRequestFile))
+			if err != nil {
+				continue
+			}
+			var req map[string]any
+			if json.Unmarshal(raw, &req) != nil {
+				continue
+			}
+			receipt := map[string]any{"v": 1, "generation": req["generation"], "terminal": req["terminal"],
+				"session": req["session"], "pid": req["pid"], "request_id": req["request_id"],
+				"model": model, "thinking": thinking, "effective": effective}
+			if thinking == "reported" {
+				receipt["levels"] = levels
+				if effective != "off" {
+					found := false
+					for _, level := range levels {
+						if level == effective {
+							found = true
+						}
+					}
+					if !found {
+						return
+					}
+				}
+			} else {
+				receipt["effective"] = nil
+			}
+			body, _ := json.Marshal(receipt)
+			_ = os.WriteFile(filepath.Join(genDir, ompevents.ModelReceiptFile), append(body, '\n'), 0o600)
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+}
+
+func (f *nativeReuseFixture) enableModelCapability(t *testing.T) {
+	t.Helper()
+	observer := filepath.Join(filepath.Dir(f.eventFile), "observer-v1.ts")
+	binding, err := os.ReadFile(ompevents.StatePath(f.sd, "worker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state ompevents.LaunchState
+	if json.Unmarshal(binding, &state) != nil {
+		t.Fatal("bad binding")
+	}
+	state.LaunchModel = ompFixtureModel
+	state.EffectiveAtLaunch = "low"
+	state.ModelState = "reported"
+	body, _ := json.Marshal(state)
+	if err := os.WriteFile(ompevents.StatePath(f.sd, "worker"), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record := nativeReuseRecordArgv(managedOMPSessionA, reusePID, "idle", "t1", nativeReuseArgvWithDecision(f.policy, observer))
+	f.installCoreGets(t, []fakecli.Rule{{Argv: []string{"get", reuseAddress, "--json"}, ArgvPrefix: true, Stdout: record}})
+}
+
+func TestSpawnNativeOMPReuseModelIdentity(t *testing.T) {
+	t.Run("matching model and effort reuse", func(t *testing.T) {
+		f := newNativeReuseFixture(t, managedOMPSessionA)
+		f.enableModelCapability(t)
+		watchModelQuery(t, filepath.Join(f.sd, "omp-events", reuseGeneration), ompFixtureModel, "reported", "low", []string{"low", "high"})
+		exit, out, stderr := f.runSpawn(t)
+		if exit != nil || !spawnJSONHasField(t, out, `"reused": true`) {
+			t.Fatalf("reuse refused: exit=%+v out=%s stderr=%s", exit, out, stderr)
+		}
+	})
+	t.Run("drifted active model refuses reuse", func(t *testing.T) {
+		f := newNativeReuseFixture(t, managedOMPSessionA)
+		f.enableModelCapability(t)
+		watchModelQuery(t, filepath.Join(f.sd, "omp-events", reuseGeneration), "fixture-beta/shared", "reported", "low", []string{"low", "high"})
+		exit, out, stderr := f.runSpawn(t)
+		if exit == nil || !strings.Contains(exit.Msg, "no matching verified managed OMP launch") {
+			t.Fatalf("drifted model was not refused: exit=%+v out=%s stderr=%s", exit, out, stderr)
+		}
+	})
+	t.Run("absent model receipt refuses reuse", func(t *testing.T) {
+		f := newNativeReuseFixture(t, managedOMPSessionA)
+		f.enableModelCapability(t)
+		exit, out, stderr := f.runSpawn(t)
+		if exit == nil || !strings.Contains(exit.Msg, "no matching verified managed OMP launch") {
+			t.Fatalf("absent sample was not refused: exit=%+v out=%s stderr=%s", exit, out, stderr)
+		}
+	})
 }

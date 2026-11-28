@@ -34,6 +34,8 @@ const (
 
 var (
 	decisionFileToken = `"` + "__SOHO_DECISION_FILE__" + `"`
+	modelRequestToken = `"` + "__SOHO_MODEL_REQUEST_FILE__" + `"`
+	modelReceiptToken = `"` + "__SOHO_MODEL_RECEIPT_FILE__" + `"`
 	decisionToolName  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 	decisionCallID    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
@@ -345,7 +347,7 @@ func MaterializeDecisionCore(template []byte, stateDir, generation string) (stri
 		return "", errors.New("ompevents: incomplete decision materialization inputs")
 	}
 	body := string(template)
-	for _, token := range []string{decisionFileToken, shutdownGenerationToken, terminalExprToken, terminalGuardToken} {
+	for _, token := range []string{decisionFileToken, modelRequestToken, modelReceiptToken, shutdownGenerationToken, terminalExprToken, terminalGuardToken} {
 		if !strings.Contains(body, token) {
 			return "", errors.New("ompevents: decision template is missing a substitution token")
 		}
@@ -360,10 +362,12 @@ func MaterializeDecisionCore(template []byte, stateDir, generation string) (stri
 		return "", errors.New("ompevents: launch generation directory is not owned")
 	}
 	body = strings.ReplaceAll(body, decisionFileToken, strconv.Quote(DecisionsPath(stateDir, generation)))
+	body = strings.ReplaceAll(body, modelRequestToken, strconv.Quote(filepath.Join(dir, ModelRequestFile)))
+	body = strings.ReplaceAll(body, modelReceiptToken, strconv.Quote(filepath.Join(dir, ModelReceiptFile)))
 	body = strings.ReplaceAll(body, shutdownGenerationToken, strconv.Quote(generation))
 	body = strings.ReplaceAll(body, terminalExprToken, coreTerminalExpr)
 	body = strings.ReplaceAll(body, terminalGuardToken, coreTerminalGuard)
-	for _, stale := range []string{"__SOHO_DECISION_FILE__", "__SOHO_GENERATION__", terminalExprToken, terminalGuardToken} {
+	for _, stale := range []string{"__SOHO_DECISION_FILE__", "__SOHO_MODEL_REQUEST_FILE__", "__SOHO_MODEL_RECEIPT_FILE__", "__SOHO_GENERATION__", terminalExprToken, terminalGuardToken} {
 		if strings.Contains(body, stale) {
 			return "", errors.New("ompevents: decision template has an unreplaced token")
 		}
