@@ -281,6 +281,31 @@ func opencodeRemoveOwned(path string, created os.FileInfo) error {
 	return os.Remove(path)
 }
 
+// The index cleanup in session.go is cross-platform, but these owned leaves
+// exist only with the unix runtime. Install the detection there and keep the
+// no-op default everywhere else.
+func init() { checkAdapterLeavesHook = checkAdapterLeaves }
+
+// opencodePluginFiles are the exact files prepare() creates in the owned
+// plugin directory. They are listed here as evidence of what a normal exit
+// removes through discardAssets, not as candidates for force-path deletion.
+var opencodePluginFiles = []string{"package.json", "server.ts", "tui.ts"}
+
+// checkAdapterLeaves reports an OpenCode root that still carries private
+// leaves after a force or abnormal departure. A path's current name, type,
+// mode and owner are not creation-time identity: a same-user same-shape
+// replacement is indistinguishable at this point and must survive. The
+// validated normal-exit path keeps using r.assets and opencodeRemoveOwned,
+// which compare to the inode captured when each leaf was created.
+func checkAdapterLeaves(root string) error {
+	for _, name := range []string{opencodePluginDir, opencodeRequestFile, opencodeCleanupFile, opencodeTUIReadyFile, CodexEndpointFile} {
+		if _, err := os.Lstat(filepath.Join(root, name)); err == nil {
+			return &UnprovenAssets{Root: root}
+		}
+	}
+	return nil
+}
+
 // discardAssets runs after normal owned departure, before the supervisor
 // reports success. Replacement inodes and unexpected entries stay intact.
 func (r *OpenCodeRuntime) discardAssets() error {

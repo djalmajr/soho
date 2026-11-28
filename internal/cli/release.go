@@ -368,7 +368,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 					// data, including on the explicit force path.
 					_ = pishutdown.DiscardLaunch(sd, pane)
 				}
-				if hcMode && (kind == "claude" || kind == "grok") {
+				if hcMode && managedWorkerExitKind(kind) {
+					// Only a confirmed absence may clear this launch's index
+					// and owned leaves, including after an explicit force.
 					discardWorkerExitIfGone(sd, pane, svc)
 				}
 				suffix := ""
@@ -566,7 +568,7 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 		if hcMode && kind == "pi" && !managedHandled {
 			_ = pishutdown.DiscardLaunch(sd, orphan.Pane)
 		}
-		if hcMode && (kind == "claude" || kind == "grok") {
+		if hcMode && managedWorkerExitKind(kind) {
 			// Only an exact gone observation may clear this released
 			// worker's owned channel, including after an explicit force.
 			// The cooperative path has already discarded its own state;

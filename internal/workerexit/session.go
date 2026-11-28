@@ -215,6 +215,29 @@ func RecoverLaunch(stateDir string, argv []string) (*Session, bool, error) {
 	return nil, true, fmt.Errorf("%w: no index for wrapper root", ErrMismatched)
 }
 
+// ErrUnprovenAssets marks an owned root whose adapter assets cannot be
+// distinguished from a same-shape replacement after a forced close. No such
+// asset may be removed without creation-time identity evidence.
+var ErrUnprovenAssets = errors.New("workerexit: adapter assets preserved; creation-time ownership proof unavailable")
+
+// UnprovenAssets carries the exact root that was preserved, so the public
+// release path can print an actionable diagnostic. It matches ErrUnprovenAssets
+// through errors.Is without copying any asset content into the message.
+type UnprovenAssets struct{ Root string }
+
+func (e *UnprovenAssets) Error() string {
+	return "workerexit: adapter assets at " + e.Root + " preserved; creation-time ownership proof unavailable"
+}
+
+func (e *UnprovenAssets) Is(target error) bool { return target == ErrUnprovenAssets }
+
+// checkAdapterLeavesHook reports whether adapter-specific leaves remain in an
+// owned root read from the verified index. The unix OpenCode runtime installs
+// the detection; other platforms keep the safe no-op. It never deletes: a
+// cleanup-time name/owner/mode observation cannot prove creation-time
+// identity, so every such leaf is preserved for inspection.
+var checkAdapterLeavesHook = func(string) error { return nil }
+
 // DiscardLaunch removes only the index and the owned leaves of this exact
 // launch after a proven Core record removal. It never walks a replaced root.
 func DiscardLaunch(stateDir, address string) error {
@@ -234,6 +257,11 @@ func DiscardLaunch(stateDir, address string) error {
 		}
 	}
 	if known && validSessionFields(rec.Root, rec.ID) {
+		// The index has already been removed at this point. An unproved
+		// adapter leaf keeps its root and is reported; it is never guessed at.
+		if err := checkAdapterLeavesHook(rec.Root); err != nil && first == nil {
+			first = err
+		}
 		if err := discardRoot(rec.Root); err != nil && first == nil {
 			first = err
 		}
@@ -249,6 +277,8 @@ func DiscardPrepared(stateDir string, launch *Session) error {
 	if _, err := indexRoot(stateDir); err != nil {
 		return err
 	}
+	// No heuristic adapter-leaf cleanup here: a prepared root that never
+	// reached a worker keeps every leaf it owns.
 	return discardRoot(launch.Root)
 }
 

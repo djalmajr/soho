@@ -318,26 +318,98 @@ func TestReleaseHcManagedWorkerExitTypedRecheck(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitForceCleansAfterGone(t *testing.T) {
-	rules := workerExitRules("claude", 143)
+	for _, kind := range []string{"claude", "grok", "codex", "opencode"} {
+		t.Run(kind, func(t *testing.T) {
+			rules := workerExitRules(kind, 143)
+			rules = append([]fakecli.Rule{{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}}, rules...)
+			f := newReleaseHcFixture(t, rules)
+			setReleaseHcKind(t, f, kind)
+			addReleaseHcReport(t, f, false)
+			channel := addManagedWorkerExit(t, f, kind, workerExitSupervisorPID)
+			shortWorkerExitBounds(f)
+			code, _, stderr := f.run(t, "worker", "--close", "--force")
+			if code != 0 {
+				t.Fatalf("force code=%d stderr=%q", code, stderr)
+			}
+			if _, err := workerexit.LookupLaunch(f.sd, "t7"); err == nil {
+				var seen []string
+				for _, call := range f.hcCalls(t) {
+					seen = append(seen, strings.Join(call.Argv, " "))
+				}
+				t.Fatalf("force left the managed index behind; calls=%v", seen)
+			}
+			if _, err := os.Lstat(channel.session.Root); !os.IsNotExist(err) {
+				t.Fatalf("force left the owned root behind: %v", err)
+			}
+		})
+	}
+}
+
+// TestReleaseHcManagedOpenCodeForcePreservesUnprovenAssets proves the public
+// force path reports and keeps a same-shape adapter leaf while still clearing
+// the exact stale index after confirmed absence.
+func TestReleaseHcManagedOpenCodeForcePreservesUnprovenAssets(t *testing.T) {
+	rules := workerExitRules("opencode", 143)
 	rules = append([]fakecli.Rule{{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}}, rules...)
 	f := newReleaseHcFixture(t, rules)
-	setReleaseHcKind(t, f, "claude")
+	setReleaseHcKind(t, f, "opencode")
 	addReleaseHcReport(t, f, false)
-	channel := addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
-	shortWorkerExitBounds(f)
+	channel := addManagedWorkerExit(t, f, "opencode", workerExitSupervisorPID)
+	plugin := filepath.Join(channel.session.Root, "opencode-plugin")
+	if err := os.Mkdir(plugin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	asset := filepath.Join(plugin, "server.ts")
+	if err := os.WriteFile(asset, []byte("same-shape replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(asset)
+	if err != nil {
+		t.Fatal(err)
+	}
 	code, _, stderr := f.run(t, "worker", "--close", "--force")
 	if code != 0 {
 		t.Fatalf("force code=%d stderr=%q", code, stderr)
 	}
 	if _, err := workerexit.LookupLaunch(f.sd, "t7"); err == nil {
-		var seen []string
-		for _, call := range f.hcCalls(t) {
-			seen = append(seen, strings.Join(call.Argv, " "))
-		}
-		t.Fatalf("force left the managed index behind; calls=%v", seen)
+		t.Fatal("index survived a proved force close")
 	}
-	if _, err := os.Lstat(channel.session.Root); !os.IsNotExist(err) {
-		t.Fatalf("force left the owned root behind: %v", err)
+	after, err := os.Lstat(asset)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("unproven asset was removed: before=%v after=%v err=%v", before, after, err)
+	}
+	if !strings.Contains(stderr, "managed adapter assets in "+channel.session.Root+" were preserved") {
+		t.Fatalf("no actionable diagnostic: %q", stderr)
+	}
+}
+
+// TestReleaseDetachedManagedWorkerExitForceCleansCodexAndOpenCode covers the
+// released-panes/orphan force path that the active-roster gate also owns.
+func TestReleaseDetachedManagedWorkerExitForceCleansCodexAndOpenCode(t *testing.T) {
+	for _, kind := range []string{"codex", "opencode"} {
+		t.Run(kind, func(t *testing.T) {
+			rules := []fakecli.Rule{
+				{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`},
+				{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"killed":"t7"}`},
+				{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+			}
+			f := detachedWorkerExitFixture(t, rules)
+			row := "# name\tpane\tkind\treleased\nworker\tt7\t" + kind + "\t2026-11-27T00:00:00Z\n"
+			if err := os.WriteFile(filepath.Join(f.sd, "released-panes.tsv"), []byte(row), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			channel := addManagedWorkerExit(t, f, kind, workerExitSupervisorPID)
+			code, _, stderr := f.run(t, "worker", "--close", "--force")
+			if code != 0 || countHcCalls(f.hcCalls(t), "kill", "t7") != 1 || countHcCalls(f.hcCalls(t), "rm", "t7") != 1 {
+				t.Fatalf("code=%d calls=%#v stderr=%q", code, f.hcCalls(t), stderr)
+			}
+			if _, err := workerexit.LookupLaunch(f.sd, "t7"); err == nil {
+				t.Fatal("orphan force left the managed index behind")
+			}
+			if _, err := os.Lstat(channel.session.Root); !os.IsNotExist(err) {
+				t.Fatalf("orphan force left the owned root behind: %v", err)
+			}
+		})
 	}
 }
 

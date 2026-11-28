@@ -52,13 +52,26 @@ func knownReporter(kind, app string) bool {
 	}
 }
 
+// managedWorkerExitKind is the single set of kinds whose private launch state
+// this package owns. Both the cooperative close and the post-force cleanup
+// must use it: widening one without the other leaves an indexed root behind
+// after an explicit force close.
+func managedWorkerExitKind(kind string) bool {
+	switch kind {
+	case "claude", "grok", "opencode", "codex":
+		return true
+	default:
+		return false
+	}
+}
+
 // tryManagedWorkerExitClose is the Core-local cooperative close for a managed
 // native Claude, Grok, OpenCode or Codex launch. It never types PTY input,
 // signals a process itself, or falls back to a hard close: a handled attempt
 // either proves the exact cooperative departure and removes only that record,
 // or keeps every piece of state for inspection.
 func tryManagedWorkerExitClose(sd, agent, pane, kind string, env platform.Env, svc transport.Services) (handled, closed bool, err error) {
-	if kind != "claude" && kind != "grok" && kind != "opencode" && kind != "codex" {
+	if !managedWorkerExitKind(kind) {
 		return false, false, nil
 	}
 	mc, ok := svc.Runtime.(transport.ManagedCore)
@@ -215,12 +228,26 @@ func removeManagedWorkerExit(sd, pane string, ctx context.Context, target transp
 	return true, true, nil
 }
 
-// discardWorkerExitIfGone clears only this launch's owned channel state after
-// the terminal is confirmed gone, including on the explicit force path.
+// discardWorkerExitIfGone clears only this launch's index and generic channel
+// state after the terminal is confirmed gone, including on the explicit force
+// path. Adapter leaves without creation-time identity proof are left in their
+// exact root and reported with an actionable diagnostic.
 func discardWorkerExitIfGone(sd, pane string, svc transport.Services) {
 	target := transport.Target{ID: pane}
 	if !svc.Terminal.GetGone(context.Background(), target, transport.Call{}).Value {
 		return
 	}
-	_ = workerexit.DiscardLaunch(sd, pane)
+	session, _ := workerexit.LookupLaunch(sd, pane)
+	root := ""
+	if session != nil {
+		root = session.Root
+	}
+	err := workerexit.DiscardLaunch(sd, pane)
+	if errors.Is(err, workerexit.ErrUnprovenAssets) {
+		var unproven *workerexit.UnprovenAssets
+		if errors.As(err, &unproven) && unproven.Root != "" {
+			root = unproven.Root
+		}
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: managed adapter assets in %s were preserved: creation-time ownership proof is unavailable after a forced close; inspect that root before reuse\n", root)
+	}
 }
