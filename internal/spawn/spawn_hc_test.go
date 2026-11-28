@@ -1372,7 +1372,7 @@ func TestSpawnHcOrdinaryFailureClosesTerminal(t *testing.T) {
 func TestSpawnHcFailedCloseWarnsWithTheAddress(t *testing.T) {
 	// A genuinely cleanup-eligible failure whose close fails still dies with exit 4,
 	// and warns first that the terminal may still hold the name.
-	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "")
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
 		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"live"}`},
@@ -1382,13 +1382,25 @@ func TestSpawnHcFailedCloseWarnsWithTheAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	disconnect := func(args []string, result platform.RunResult) platform.RunResult {
+		if len(args) > 0 && args[0] == "rm" {
+			if err := os.Remove(filepath.Join(bin, "hc.json")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result
+	}
+	exit, _, stderr, _ := spawnHcExitWithLaunch(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn, disconnect)
 	if exit == nil || exit.Code != 4 || exit.Msg != "agent worker exited during startup (exit 1, exited)" {
 		t.Fatalf("exit=%+v, want exit 4 with exited message", exit)
 	}
 	want := "spawn: could not close hc terminal t7 after the failed start; it may still hold the name 'worker'"
 	if !strings.Contains(stderr.String(), want) {
 		t.Fatalf("stderr = %q, want the warning %q", stderr.String(), want)
+	}
+	log, err := os.ReadFile(filepath.Join(state, "sX", "friction.log"))
+	if err != nil || !strings.Contains(string(log), want) {
+		t.Fatalf("friction log = %q, %v, want the cleanup warning", log, err)
 	}
 }
 

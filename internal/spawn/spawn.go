@@ -2735,12 +2735,12 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 						if diag != "" {
 							suffix = "; " + diag
 						}
-						Warn(o.outputText(fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'%s", rep.Value, o.name, suffix)), ctx, env, "spawn")
+						warnHcStartup(o, env, fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'%s", rep.Value, o.name, suffix))
 					} else {
 						_ = pishutdown.DiscardLaunch(o.registryDir, rep.Value)
 					}
 					managed = nil
-					Warn("spawn: pi worker could not load its provider key from the Core environment; use soho config set login_shell on (or --user), or a key command that starts a shell which loads the profile. Screen follows", ctx, env, "spawn")
+					warnHcStartup(o, env, "spawn: pi worker could not load its provider key from the Core environment; use soho config set login_shell on (or --user), or a key command that starts a shell which loads the profile. Screen follows")
 					_, _ = fmt.Fprint(platform.Stdout, o.outputText(screen.Value))
 					platform.Die("", 7)
 				}
@@ -2852,7 +2852,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				if diag != "" {
 					suffix = "; " + diag
 				}
-				Warn(o.outputText(fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'%s", rep.Value, o.name, suffix)), ctx, env, "spawn")
+				warnHcStartup(o, env, fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'%s", rep.Value, o.name, suffix))
 			} else {
 				discardManaged()
 			}
@@ -3577,4 +3577,14 @@ func laneConfigSuffix(role string, ctx *core.Config, env platform.Env) string {
 		}
 	}
 	return ""
+}
+
+// warnHcStartup reports a failure using the registry already selected for
+// this launch. A fresh caller lookup could replace the original failure.
+func warnHcStartup(o *spawnOptions, env platform.Env, message string) {
+	logFile := ""
+	if o.registryDir != "" && !core.Nowrite(env) {
+		logFile = filepath.Join(o.registryDir, "friction.log")
+	}
+	core.Warn(o.outputText(message), logFile, "spawn")
 }
