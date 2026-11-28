@@ -343,6 +343,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			if hcMode && !force {
 				var managedErr error
 				managedHandled, closed, managedErr = tryManagedPiClose(sd, agent, pane, kind, env, svc)
+				if managedErr == nil && !managedHandled {
+					managedHandled, closed, managedErr = tryManagedWorkerExitClose(sd, agent, pane, kind, env, svc)
+				}
 				if managedErr != nil {
 					core.DieFriction(managedCloseDiagnostic(managedErr, "roster and report"), 4, frictionLogPath, "release")
 				}
@@ -364,6 +367,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 					// Only a confirmed removal may clear this launch's own
 					// data, including on the explicit force path.
 					_ = pishutdown.DiscardLaunch(sd, pane)
+				}
+				if hcMode && (kind == "claude" || kind == "grok") {
+					discardWorkerExitIfGone(sd, pane, svc)
 				}
 				suffix := ""
 				if burst {
@@ -543,6 +549,12 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 	if hcMode && !force {
 		var managedErr error
 		managedHandled, closed, managedErr = tryManagedPiClose(sd, name, orphan.Pane, kind, env, svc)
+		if managedErr == nil && !managedHandled {
+			// A released managed Claude/Grok worker keeps the same exact
+			// cooperative path as an active-roster worker. It is never
+			// hard-closed while its identity and channel are verifiable.
+			managedHandled, closed, managedErr = tryManagedWorkerExitClose(sd, name, orphan.Pane, kind, env, svc)
+		}
 		if managedErr != nil {
 			core.DieFriction(managedCloseDiagnostic(managedErr, "released-panes row and report"), 4, frictionLogPath, "release")
 		}
@@ -553,6 +565,13 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 	if closed {
 		if hcMode && kind == "pi" && !managedHandled {
 			_ = pishutdown.DiscardLaunch(sd, orphan.Pane)
+		}
+		if hcMode && (kind == "claude" || kind == "grok") {
+			// Only an exact gone observation may clear this released
+			// worker's owned channel, including after an explicit force.
+			// The cooperative path has already discarded its own state;
+			// this is a second, inode-safe confirmation, not a new action.
+			discardWorkerExitIfGone(sd, orphan.Pane, svc)
 		}
 		core.ReleasedPanesForget(ctx, env, cwd, orphan.Pane)
 		if observer.Generation != "" {

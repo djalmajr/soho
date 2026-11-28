@@ -16,6 +16,8 @@ package hcbackend
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +36,7 @@ import (
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 // SessionLabel is the terminal label that carries the soho session id the
@@ -401,6 +404,12 @@ func nameOf(obj *jsonjs.Object) string {
 	return ""
 }
 
+// parentOf reads the record's parent address ("" when absent or not a string).
+func parentOf(obj *jsonjs.Object) string {
+	parent, _ := listedParent(obj)
+	return parent
+}
+
 // addressOf reads the record's address ("" when absent).
 func addressOf(obj *jsonjs.Object) string {
 	if v, ok := obj.Get("address"); ok {
@@ -589,6 +598,25 @@ func nativePIDOf(stdout string) int64 {
 		return 0
 	}
 	return pid
+}
+
+// createdMSOf reads the record's top-level numeric creation timestamp with the
+// same strict integer rule as nativePIDOf. A string, fraction, overflow or
+// absent field stays zero; no coercion or clock guessing is allowed.
+func createdMSOf(stdout string) int64 {
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+		return 0
+	}
+	raw, ok := record["created_ms"]
+	if !ok {
+		return 0
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || value <= 0 {
+		return 0
+	}
+	return value
 }
 
 // processRecord keeps one successful hc read's raw record on the reply's
@@ -1203,13 +1231,21 @@ func (b *backend) Departure(ctx context.Context, target transport.Target, call t
 		return transport.Reply[transport.CoreDeparture]{Err: &transport.Failure{Kind: transport.FailureProtocol, Message: "hc get returned no record for the exact terminal address"}}
 	}
 	departure := transport.CoreDeparture{
-		Present: true,
-		Address: addressOf(obj),
-		State:   nativeStateOf(obj),
-		Reason:  rawStringField(obj, "reason"),
+		Present:     true,
+		Address:     addressOf(obj),
+		State:       nativeStateOf(obj),
+		Reason:      rawStringField(obj, "reason"),
+		Name:        nameOf(obj),
+		Parent:      parentOf(obj),
+		Cwd:         cwdOf(obj),
+		WorkspaceID: sessionOfRecord(obj),
+		PID:         nativePIDOf(out),
+		CreatedMS:   createdMSOf(out),
 	}
 	departure.SignalKind, departure.SignalValue = signalField(obj)
 	departure.Argv = argvOf(obj)
+	sum := sha256.Sum256([]byte(strings.Join(departure.Argv, "\x00")))
+	departure.ArgvDigest = hex.EncodeToString(sum[:])
 	if code, ok := exitCodeOf(obj); ok {
 		departure.ExitCode = &code
 	}
@@ -1241,6 +1277,66 @@ func (b *backend) RemoveOnly(ctx context.Context, target transport.Target, call 
 			return transport.Reply[bool]{Value: false, Valid: true}
 		}
 		return transport.Reply[bool]{Err: failure(err)}
+	}
+	return transport.Reply[bool]{Value: true, Valid: true}
+}
+
+// removeObserveTimeout bounds the separate observation after an attempted
+// removal whose acknowledgement was lost or cancelled. It is deliberately
+// short and independent of the close deadline: it can only confirm an
+// authoritative gone, never extend hook or departure policy.
+const removeObserveTimeout = 1500 * time.Millisecond
+
+// RemoveCooperative is the scoped removal for a managed cooperative close
+// with a typed non-zero exit code. It re-reads the exact record, requires a
+// normal zero exit or the expected code with reason exited and an explicit
+// null signal, and only then issues the single remove call.
+func (b *backend) RemoveCooperative(ctx context.Context, target transport.Target, call transport.Call, code int, id transport.CoreRecordID) transport.Reply[bool] {
+	departure := b.Departure(ctx, target, call)
+	if departure.Err != nil {
+		return transport.Reply[bool]{Err: departure.Err}
+	}
+	if !departure.Value.Present || departure.Value.Address != addr(target) {
+		return transport.Reply[bool]{Value: false, Valid: true}
+	}
+	// The last read before rm must name the exact same immutable launch, not
+	// merely the same address and exit state. Core's rm has no identity
+	// parameter, so this checked read is the entire atomic scope we can offer.
+	if !id.Qualified() || !departure.Value.ImmutableID().Matches(id) {
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureConflict,
+			Message: "terminal record identity changed before removal; it was not removed",
+		}}
+	}
+	if !departure.Value.NormalExit() && !departure.Value.CooperativeExit(code) {
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureConflict,
+			Message: "terminal record is not a typed managed departure; it was not removed",
+		}}
+	}
+	if _, err := b.run(ctx, call, "rm", addr(target)); err != nil {
+		if notFound(err) {
+			return transport.Reply[bool]{Value: false, Valid: true}
+		}
+		// The scoped removal was attempted, but the acknowledgement is
+		// ambiguous (a timed/cancelled call can return an empty stdout).
+		// One short, separately bounded observation of the exact address is
+		// the only way to establish that Core already completed the remove.
+		// A still-present, replaced or unreadable record keeps everything:
+		// there is no second rm, no close/kill and no inferred success.
+		observeCtx, cancel := context.WithTimeout(context.Background(), removeObserveTimeout)
+		defer cancel()
+		observeCall := call
+		observeCall.Timeout = removeObserveTimeout
+		observed := b.Departure(observeCtx, target, observeCall)
+		if observed.Err == nil && !observed.Value.Present {
+			return transport.Reply[bool]{Value: true, Valid: true}
+		}
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureUnavailable,
+			Message: "removal outcome was not proven by an exact gone observation; the terminal and its state were kept",
+			Cause:   err,
+		}}
 	}
 	return transport.Reply[bool]{Value: true, Valid: true}
 }
@@ -1736,6 +1832,34 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			return opencodeExecutableUnavailable()
 		}
 		program = abs
+	}
+
+	if start.WorkerExit != nil {
+		// The caller prepared a short owned root before terminal.run. Wrap the
+		// already resolved assistant under this executable's private
+		// supervisor, before the env filter and the login shell, so the final
+		// exec order is shell -> filter -> supervisor -> assistant. A failure
+		// here happens before any terminal exists.
+		if cerr := ctx.Err(); cerr != nil {
+			return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCancelled, Message: cerr.Error(), Cause: cerr}}
+		}
+		if !workerexit.ValidRoot(start.WorkerExit.Root) || !filepath.IsAbs(program) {
+			return transport.Reply[string]{Err: &transport.Failure{
+				Kind:    transport.FailureCommand,
+				Message: "worker exit launch is invalid",
+			}}
+		}
+		helper, failure := platform.WorkerExecutable()
+		if failure != nil {
+			return transport.Reply[string]{Err: &transport.Failure{
+				Kind:    transport.FailureUnavailable,
+				Message: "worker exit executable is unavailable",
+				Cause:   failure,
+			}}
+		}
+		wrapped := []string{workerexit.Mode, "--root", start.WorkerExit.Root, "--", program}
+		args = append(wrapped, args...)
+		program = helper
 	}
 
 	if len(envDrop) > 0 {

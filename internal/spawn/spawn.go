@@ -2569,11 +2569,15 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// The persisted roster native args and the user's saved argv never see
 	// the generated -e path.
 	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
+	caller := svc.Runtime.Caller()
+	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
 	discardManaged := func() {
 		if managed != nil {
 			_ = pishutdown.DiscardPrepared(o.registryDir, managed)
 			managed = nil
 		}
+		discardWorkerExit(o.registryDir, workerSession)
+		workerSession = nil
 	}
 	for tries := 0; ; tries++ {
 		// SOH-201 phase B: forward the resolved launch profile's name and its
@@ -2594,6 +2598,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
 		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		if workerSession != nil {
+			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root}
+		}
 		if kind == "codex" {
 			approved := false
 			start.StartupDialog = func(callCtx context.Context, address, screen string) transport.StartupDialogAction {
@@ -2698,6 +2705,10 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				}
 			}
 			o.pane = rep.Value
+			if workerSession != nil {
+				joinWorkerExit(o, svc, ctx, env, rep.Value, workerSession)
+				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+			}
 			if nativeOMPManaged(kind, env) {
 				joinManagedOMPCore(o, svc, ctx, env, rep.Value)
 			}
@@ -2719,12 +2730,18 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				// the door open for later orphan identity recovery.
 				core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain and no address was observed; managed Pi channel at %s was preserved for inspection; do not hard-close it", managed.Dir), 4, "", "spawn")
 			}
+			if rep.Value != "" && workerSession != nil {
+				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+			}
 			if rep.Value != "" {
 				core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain; terminal %s preserved for manual inspection", rep.Value), 4, "", "spawn")
 			}
 			core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain; requested terminal '%s' preserved for manual inspection", o.name), 4, "", "spawn")
 		}
 		if rep.Err.Kind == transport.FailureConflict {
+			if workerSession != nil {
+				core.DieFriction(fmt.Sprintf("spawn: managed worker-exit terminal name '%s' is already in use; refusing to rename after the private root was prepared", o.name), 4, "", "spawn")
+			}
 			if nativeOMPManaged(kind, env) {
 				core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing to rename after private evidence was materialized; release the name and retry", o.name), 4, "", "spawn")
 			}
@@ -2756,10 +2773,24 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				}
 				managed = nil
 			}
+			if workerSession != nil {
+				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+			}
 			o.pane = rep.Value
 			o.blockedAtStartup = true
 			o.startupDiag = rep.Err.Message
 			return
+		}
+		if workerSession != nil {
+			// A managed launch with an observed terminal is never hard-closed
+			// here: its ownership cannot be proved after a failed readiness
+			// poll. Keep the terminal and its private root for inspection.
+			root := workerSession.Root
+			if rep.Value != "" {
+				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+				core.DieFriction(workerExitRefusal(rep.Value, root), 4, "", "spawn")
+			}
+			discardManaged()
 		}
 		if rep.Value != "" {
 			// The readiness failure left a terminal behind; close it before
