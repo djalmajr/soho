@@ -2,7 +2,10 @@
 
 package workerexit
 
-import "context"
+import (
+	"context"
+	"os"
+)
 
 // claimName mirrors the Unix leaf name so session indexing still compiles on
 // unsupported hosts; no root can be claimed there.
@@ -19,3 +22,21 @@ func ReadReceipt(context.Context, string) (Receipt, error) { return Receipt{}, E
 
 // Request is unavailable on this platform.
 func Send(context.Context, string, Identity) (bool, error) { return false, ErrUnsupported }
+
+// ReadLegacyCompletion is unavailable where no legacy private socket exists.
+func ReadLegacyCompletion(context.Context, string) (LegacyCompletion, error) {
+	return LegacyCompletion{}, ErrUnsupported
+}
+
+// ReadLegacyReceipt is unavailable on this platform.
+func ReadLegacyReceipt(context.Context, string) (Receipt, error) { return Receipt{}, ErrUnsupported }
+
+// SendLegacy is unavailable on this platform.
+func SendLegacy(context.Context, string, Identity) (bool, error) { return false, ErrUnsupported }
+
+// LegacyGroupLeaderLive is unavailable on this platform.
+func LegacyGroupLeaderLive(context.Context, int) bool { return false }
+
+func owned(os.FileInfo) bool { return false }
+
+func ownedFile(string, os.FileMode) (os.FileInfo, error) { return nil, ErrUnsupported }

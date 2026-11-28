@@ -10,6 +10,12 @@ import (
 )
 
 func main() {
+	if handled, code, err := workerexit.RunLegacyGeminiLauncher(os.Args); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "soho: "+err.Error())
+		}
+		os.Exit(code)
+	}
 	// The private worker-exit supervisor owns its CLI child and is routing
 	// before configuration, state or transport work, like the environment
 	// helper below. It is never a user-facing command.

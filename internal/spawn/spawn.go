@@ -33,6 +33,7 @@ import (
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 var busyRetryDelay = time.Second
@@ -1151,6 +1152,9 @@ type spawnOptions struct {
 	launchModel       string
 	effectiveAtLaunch string
 	modelState        string
+	// legacyGemini pins the private launcher root prepared for a newly
+	// allocated legacy Gemini pane until its exact receipt is bound.
+	legacyGemini *workerexit.LegacyLaunch
 	// piStartScreen is hc's post-ready screen read, reused for the thinking
 	// footer so a fresh pi terminal keeps its established single-read start.
 	piStartScreen      string
@@ -1310,6 +1314,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}()
 	}
 	var o spawnOptions
+	// Any prepared legacy Gemini root that never bound a managed pane is
+	// discarded on every exit path, including refusals after preparation.
+	defer discardLegacyGeminiLaunch(&o)
 	modelChoice := "default"
 	// Explicit handoff admission and snapshot precede even warning writes,
 	// caller checks, naming and reuse. The snapshot map itself stays private.
@@ -1946,6 +1953,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			t := layout.HerdTabPane(ctx, o.cwd, o.tabLabel, o.role, paneEnv, cwd, func() {
 				configuredOwned = true
 				reserveForNewShell()
+				prepareLegacyGeminiLauncher(&o, env, paneEnv, svc)
 			})
 			o.pane = t.Pane
 			created = true
@@ -1964,6 +1972,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 				ratio = "0.5"
 			}
 			reserveForNewShell()
+			prepareLegacyGeminiLauncher(&o, env, paneEnv, svc)
 			// The split runs with the pane's registry/E2E env, and its
 			// SOHO_CREATED_E2E_PANE write-back lands in that same env.
 			s := backend.New(paneEnv).Window.Split(context.Background(), transport.Open{Anchor: anchor, Direction: o.direction, Cwd: o.cwd, Ratio: &ratio}, transport.Call{})
@@ -2041,6 +2050,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !blocked {
 		legacyPiStartupAdmission(o, kind, env, agentArgs, lastScreen)
 	}
+	bindLegacyGeminiLaunch(&o, svc, env, blocked)
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
 		core.RosterRemove(sd, stale[0])
 		Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", stale[0], stale[1]), ctx, env, "spawn")

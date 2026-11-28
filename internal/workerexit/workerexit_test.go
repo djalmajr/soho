@@ -29,6 +29,7 @@ func TestMain(m *testing.M) {
 	// startSupervisor after the command separator. No inherited environment
 	// is consulted to decide whether this process is the owned child.
 	args := os.Args[1:]
+	runLegacyGeminiProbeFixture(args)
 	if len(args) >= 4 && args[0] == "--worker-child" {
 		runTestChild(args[1], args[2], args[3], args[4:])
 		return
@@ -514,5 +515,38 @@ func TestCleanupKeepsForeignSocket(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(root, claimName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("claim was not released: %v", err)
+	}
+}
+
+func TestLegacyTerminalAndCompletionValidation(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"w12:p34", true}, {"w1:p2", true}, {"w12345678:p87654321", true},
+		{"t12", false}, {"w12:t34", false}, {"w0:p1", false},
+		{"w1:p2:p3", false}, {"w-1:p2", false}, {"w1:", false},
+		{"w123456789:p1", false}, {"w1:p123456789", false},
+	} {
+		if got := ValidLegacyTerminal(tc.value); got != tc.want {
+			t.Errorf("ValidLegacyTerminal(%q)=%t, want %t", tc.value, got, tc.want)
+		}
+	}
+	id := Identity{Terminal: "w12:p34", Nonce: strings.Repeat("a", 32), SupervisorPID: 100, ChildPID: 101}
+	good := LegacyCompletion{Version: Version, Identity: id, PGID: 100, ExitCode: 143}
+	if !ValidLegacyCompletion(good) {
+		t.Fatal("valid legacy completion refused")
+	}
+	for i, bad := range []LegacyCompletion{
+		{},
+		{Version: Version + 1, Identity: id, PGID: 100, ExitCode: 143},
+		{Version: Version, Identity: id, PGID: 99, ExitCode: 143},
+		{Version: Version, Identity: id, PGID: 100, ExitCode: -1},
+		{Version: Version, Identity: Identity{Terminal: "t1", Nonce: id.Nonce, SupervisorPID: 100, ChildPID: 101}, PGID: 100, ExitCode: 0},
+		{Version: Version, Identity: Identity{Terminal: "w1:p2", Nonce: id.Nonce, SupervisorPID: 100, ChildPID: 100}, PGID: 100, ExitCode: 0},
+	} {
+		if ValidLegacyCompletion(bad) {
+			t.Fatalf("case %d: invalid legacy completion accepted", i)
+		}
 	}
 }
