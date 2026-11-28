@@ -415,6 +415,7 @@ func TestDispatchLiveRunReviewArrival(t *testing.T) {
 	f.env["SOHO_PROMPT_SETTLE_SECONDS"] = "0"
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "1"
 	setLiveRunWorkerCwd(t, f)
+	f.scriptDispatchHc(t)
 	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
 	events := liveRunEventOrder(f.hcCalls(t))
 	t.Logf("code=%d events=%s out=%s stderr=%q", code, events, strings.TrimSpace(out), stderr)

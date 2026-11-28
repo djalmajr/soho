@@ -21,6 +21,7 @@ import (
 	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -75,7 +76,7 @@ func newReleaseHcFixture(t *testing.T, rules []fakecli.Rule) *releaseHcFixture {
 		// Under -race their default atexit sleep is about one second per
 		// call, which breaks the managed sequence's short bounds. Pass the
 		// repository's standard race options to every child.
-		"GORACE":   fakecli.RaceOptions(os.Environ()),
+		"GORACE":   fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 		"SOHO_DIR": state, "SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1",
 		"SOHO_LANES": "off", "SOHO_WAIT_POLL_MS": "50",
 	}
