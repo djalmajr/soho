@@ -57,7 +57,7 @@ func newNativeReopenFixture(t *testing.T, switched bool) *nativeReopenFixture {
 		t.Fatal("cannot locate test source")
 	}
 	assetRoot := filepath.Join(filepath.Dir(sourceFile), "..", "..", "skills", "soho", "templates")
-	for _, asset := range []string{"omp-managed-v3.yml", ompevents.ObserverAsset} {
+	for _, asset := range []string{"omp-managed-v3.yml", ompevents.ObserverAsset, ompevents.ShutdownAsset} {
 		body, err := os.ReadFile(filepath.Join(assetRoot, asset))
 		if err != nil {
 			t.Fatal(err)
@@ -223,8 +223,23 @@ func TestReopenHcManagedOMPSuccess(t *testing.T) {
 			if killedOld != 1 || removedOld != 1 {
 				t.Fatalf("old close=%d/%d, want exactly once", killedOld, removedOld)
 			}
-			if _, err := os.Stat(f.rpcRequest); err != nil {
+			request, err := os.ReadFile(f.rpcRequest)
+			if err != nil {
 				t.Fatalf("replacement did not start: %v", err)
+			}
+			var launch struct {
+				Method string
+				Params struct{ Argv []string }
+			}
+			if err := json.Unmarshal(request, &launch); err != nil {
+				t.Fatal(err)
+			}
+			argv := launch.Params.Argv
+			assets := filepath.Dir(bound.EventFile)
+			if launch.Method != "terminal.run" || len(argv) != 13 ||
+				argv[9] != "-e" || argv[10] != filepath.Join(assets, "observer-v1.ts") ||
+				argv[11] != "-e" || argv[12] != filepath.Join(assets, ompevents.ShutdownAsset) {
+				t.Fatalf("replacement launch does not carry both bound extensions: %s", request)
 			}
 		})
 	}
