@@ -398,13 +398,18 @@ func TestSpawnHcWorkersRunWithTheHerdrArgv(t *testing.T) {
 			if tc.kind == "codex" {
 				agent = append(agent, "-c", "check_for_update_on_startup=false")
 			}
+			workerStatus := hcReadyWorker
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			if tc.kind == "codex" {
+				workerStatus = managedCoreRecord("t7", tc.role, "codex", "idle")
+				seedWorkerExitReceipt(conn)
+			}
 			rules := append(hcFixtureRules(),
-				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerStatus},
 			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
-			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 			out, _, calls := spawnHcWithConn(t, bin, []string{tc.role}, ctx, env, cwd, conn)
 			assertHcOnlyReads(t, bin, calls)
 
@@ -442,7 +447,25 @@ func TestSpawnHcWorkersRunWithTheHerdrArgv(t *testing.T) {
 			for _, a := range gotArgv {
 				strArgv = append(strArgv, fmt.Sprint(a))
 			}
-			if strings.Join(strArgv, "\x00") != strings.Join(wantArgv, "\x00") {
+			if tc.kind == "codex" && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+				// Native Codex runs behind the owned supervisor wrapper: the
+				// helper, worker-exit mode, private root and adapter precede
+				// the delimiter, and the exact assistant argv follows it.
+				sep := -1
+				for i, token := range strArgv {
+					if token == "--" {
+						sep = i
+						break
+					}
+				}
+				if sep < 0 || sep != 6 || strArgv[1] != workerexit.Mode || strArgv[2] != "--root" ||
+					strArgv[4] != "--adapter" || strArgv[5] != workerexit.CodexAdapter {
+					t.Fatalf("managed wrapper prefix=%q", strArgv)
+				}
+				if got := strings.Join(strArgv[sep+1:], "\x00"); got != strings.Join(wantArgv, "\x00") {
+					t.Fatalf("assistant argv after delimiter=%q, want %q", got, strings.Join(wantArgv, "\x00"))
+				}
+			} else if strings.Join(strArgv, "\x00") != strings.Join(wantArgv, "\x00") {
 				t.Fatalf("argv=%q, want %q", strArgv, wantArgv)
 			}
 			if params["no_notify"] != true || params["outlive_parent"] != true || params["wait"] != false {

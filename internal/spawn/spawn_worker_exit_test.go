@@ -14,14 +14,27 @@ import (
 
 const workerExitPID = int64(54449)
 
+// managedCoreRecord is the exact live Core observation a managed join needs:
+// address, name, workspace, creation time and native PID. Renamed workers use
+// a different address and name, so both are parameters rather than literals.
+func managedCoreRecord(address, name, app, state string) string {
+	return fmt.Sprintf(`{"address":%q,"name":%q,"state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":%q,"app":%q},"pid":54449}`, address, name, state, app)
+}
+
 func workerExitRecord(app, state string) string {
-	return fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":%q,"app":%q},"pid":54449}`, state, app)
+	return managedCoreRecord("t7", "worker", app, state)
 }
 
 // seedWorkerExitReceipt writes the private receipt at the terminal.run seam,
 // using the root this spawn actually placed in the wrapper argv and the PID
 // from the exact Core record. Only bytes this launch could own are written.
 func seedWorkerExitReceipt(conn *fakeSpawnRPCConn) {
+	seedWorkerExitReceiptAt(conn, "t7")
+}
+
+// seedWorkerExitReceiptAt binds the receipt to a specific terminal address,
+// for fixtures whose managed worker lands on a new address such as t8.
+func seedWorkerExitReceiptAt(conn *fakeSpawnRPCConn, address string) {
 	conn.beforeRead = func(req []byte) {
 		written := string(req)
 		if !strings.Contains(written, "terminal.run") || !strings.Contains(written, workerexit.Mode) {
@@ -52,7 +65,7 @@ func seedWorkerExitReceipt(conn *fakeSpawnRPCConn) {
 				return
 			}
 			receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
-				Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
+				Terminal: address, Nonce: "0123456789abcdef0123456789abcdef",
 				SupervisorPID: int(workerExitPID), ChildPID: int(workerExitPID) + 1,
 			}}
 			body, _ := json.Marshal(receipt)
