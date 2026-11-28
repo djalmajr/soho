@@ -105,6 +105,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		return []fakecli.Rule{
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+			{Argv: []string{"get", "t7", "--json"}, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 		}
 	}
 
@@ -114,6 +115,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
+		watchModelQueryFor(t, sd, "worker", ompFixtureModel, "reported", "low", []string{"low", "high"})
 		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 		conn.beforeRead = func(req []byte) {
 			if strings.Contains(string(req), "terminal.run") {
@@ -124,6 +126,11 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		assertHcOnlyReads(t, bin, calls)
 		if !spawnJSONHasField(t, out.String(), `"status": "ready"`) || !spawnJSONHasField(t, out.String(), `"pane_id": "t7"`) {
 			t.Fatalf("spawn result: %s", out.String())
+		}
+		for _, field := range []string{`"launch_model": "`, `"effective_effort_at_launch": "low"`, `"effective_effort_state": "reported"`} {
+			if !spawnJSONHasField(t, out.String(), field) {
+				t.Fatalf("spawn result missing %s: %s", field, out.String())
+			}
 		}
 		row := rosterRow(t, state, "sX")
 		if row[0] != "worker" || row[1] != "t7" || row[2] != "omp" {

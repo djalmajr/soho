@@ -263,7 +263,10 @@ func nativeOMPReuseReady(svc transport.Services, sd string, fields []string, pol
 		}
 	}
 	observer := filepath.Join(filepath.Dir(binding.EventFile), "observer-v1.ts")
-	return ctx.Err() == nil && nativeOMPManagedArgv(observed.NativeArgv, policy, observer, mode[1], fieldAt(fields, 8), fieldAt(fields, 14))
+	if ctx.Err() != nil || !nativeOMPManagedArgv(observed.NativeArgv, policy, observer, mode[1], fieldAt(fields, 8), fieldAt(fields, 14)) {
+		return false
+	}
+	return ompReuseModelAgrees(ctx, svc, sd, fields, observed.NativeArgv, binding, session, observed.NativePID)
 }
 
 func ompSelectionReady(kind string, svc transport.Services, sd string, fields []string, policy string, env platform.Env, cwd string) bool {
@@ -584,4 +587,85 @@ func refuseOMPReuse() {
 // request; only a new worker or a release can.
 func refuseOMPReusePolicy(name, opening, requested string) {
 	core.DieFriction(fmt.Sprintf("spawn: worker '%s' has a verified managed OMP launch with policy %s, but %s is required; release it before reusing that name or spawn a worker with %s", name, opening, requested, requested), 2, "", "spawn")
+}
+
+// nativeOMPDecisionCapable reports the ordered three-pair launch shape that
+// carries the model-query handler. Older 11/13-token generations keep their
+// opening-only reuse behavior.
+func nativeOMPDecisionCapable(argv []string, eventFile string) bool {
+	if len(argv) < 10 {
+		return false
+	}
+	extensions, ok := launchprofile.ParseOMPNativeExtensions(argv[9:])
+	return ok && extensions.Decisions != "" && extensions.Decisions == filepath.Join(filepath.Dir(eventFile), ompevents.DecisionAsset)
+}
+
+// projectManagedOMPModel issues one bounded query after a successful join.
+// The sample is evidence for launch output and later reuse; a missing or
+// malformed answer is unknown and never fails the launch.
+func (o *spawnOptions) projectManagedOMPModel(svc transport.Services, ctx *core.Config, env platform.Env, warn func(string, *core.Config, platform.Env, string)) {
+	o.modelState = "unknown"
+	if o.ompLaunch == nil || o.registryDir == "" {
+		return
+	}
+	session := o.ompLaunch.Session.Value
+	if session == "" {
+		return
+	}
+	binding, ok := ompevents.ReadLaunchState(context.Background(), o.registryDir, o.name)
+	if !ok || binding.Terminal == "" {
+		return
+	}
+	get := svc.Runtime.Get(context.Background(), transport.Target{ID: binding.Terminal}, transport.Call{Timeout: ompReuseReadLimit})
+	if get.Err != nil || !get.Valid || get.Value.NativePID <= 0 {
+		return
+	}
+	observation, ok := ompevents.QueryModel(context.Background(), o.registryDir, o.name, ompevents.DecisionExpectation{
+		Generation: binding.Generation, Terminal: binding.Terminal, Session: session, PID: get.Value.NativePID,
+	})
+	if !ok {
+		return
+	}
+	o.launchModel = observation.Model
+	switch observation.Thinking {
+	case "reported":
+		o.modelState = "reported"
+		o.effectiveAtLaunch = observation.Effective
+		if o.effort != "" && observation.Effective != "" && observation.Effective != o.effort && warn != nil {
+			warn(fmt.Sprintf("spawn: %s reports effective effort %s where %s was requested", o.name, observation.Effective, o.effort), ctx, env, o.cwd)
+		}
+	case "unsupported":
+		o.modelState = "unsupported"
+		if warn != nil {
+			warn(fmt.Sprintf("spawn: %s model %s has no supported effort ladder", o.name, observation.Model), ctx, env, o.cwd)
+		}
+	}
+	binding.LaunchModel = o.launchModel
+	binding.EffectiveAtLaunch = o.effectiveAtLaunch
+	binding.ModelState = o.modelState
+	if !ompevents.WriteLaunchState(context.Background(), o.registryDir, o.name, binding) {
+		o.modelState = "unknown"
+	}
+}
+
+// ompReuseModelAgrees applies the fresh model query gate to a decision-managed
+// native launch. Older rows without the handler keep their existing cut.
+func ompReuseModelAgrees(ctx context.Context, svc transport.Services, sd string, fields []string, argv []string, binding ompevents.LaunchState, session string, pid int64) bool {
+	if !nativeOMPDecisionCapable(argv, binding.EventFile) {
+		return true
+	}
+	observation, ok := ompevents.QueryModel(ctx, sd, fieldAt(fields, 0), ompevents.DecisionExpectation{
+		Generation: binding.Generation, Terminal: binding.Terminal, Session: session, PID: pid,
+	})
+	if !ok || observation.Model != fieldAt(fields, 8) {
+		return false
+	}
+	switch binding.ModelState {
+	case "reported":
+		return observation.Thinking == "reported" && observation.Effective == binding.EffectiveAtLaunch
+	case "unsupported":
+		return observation.Thinking == "unsupported" && observation.Model == binding.LaunchModel
+	default:
+		return false
+	}
 }
