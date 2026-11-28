@@ -173,8 +173,15 @@ func nativeOMPManagedArgv(argv []string, policy, observer, approval, model, effo
 // and the unchanged opening session to the verified roster receipt. A session
 // switch, a replaced generation, argv/policy drift, a wrong PID or owner and
 // unknown event history all fail closed.
-func nativeOMPReuseReady(svc transport.Services, sd string, fields []string, policy string) bool {
-	if len(fields) < 18 || !ompPolicyRecorded(fields) || fieldAt(fields, 13) != "" {
+func nativeOMPReuseReady(svc transport.Services, sd string, fields []string, policy string, env platform.Env, cwd string) bool {
+	if len(fields) < 18 || fieldAt(fields, 13) != "" || fieldAt(fields, 15) != "inherit" {
+		return false
+	}
+	// The opening policy must be the byte-verified asset for the row's role
+	// and the policy this request requires. An older row may omit the receipt;
+	// a present one must match the exact startup evidence below.
+	opening, err := managedOMPPolicy(env, cwd, fieldAt(fields, 3))
+	if err != nil || opening != policy {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ompReuseReadLimit)
@@ -211,12 +218,15 @@ func nativeOMPReuseReady(svc transport.Services, sd string, fields []string, pol
 	approvals := fieldAt(fields, 9)
 	agent := ompStartupAgent{Name: name, Pane: address, Kind: "omp", Terminal: address,
 		Session: ompAgentSession{Kind: "path", Source: "herdr:omp", Value: session}}
-	if ompPolicyReceipt(policy, approvals, agent) != fieldAt(fields, ompPolicyColumn) {
-		return false
-	}
 	mode, err := kinds.OMPApprovalArgs(approvals)
 	if err != nil || len(mode) != 2 || mode[0] != "--approval-mode" {
 		return false
+	}
+	receipt := fieldAt(fields, ompPolicyColumn)
+	if receipt != "" {
+		if !ompPolicyRecorded(fields) || ompPolicyReceipt(policy, approvals, agent) != receipt {
+			return false
+		}
 	}
 	observer := filepath.Join(filepath.Dir(binding.EventFile), "observer-v1.ts")
 	return ctx.Err() == nil && nativeOMPManagedArgv(observed.NativeArgv, policy, observer, mode[1], fieldAt(fields, 8), fieldAt(fields, 14))
@@ -224,7 +234,7 @@ func nativeOMPReuseReady(svc transport.Services, sd string, fields []string, pol
 
 func ompSelectionReady(kind string, svc transport.Services, sd string, fields []string, policy string, env platform.Env, cwd string) bool {
 	if nativeOMPManaged(kind, env) {
-		return nativeOMPReuseReady(svc, sd, fields, policy)
+		return nativeOMPReuseReady(svc, sd, fields, policy, env, cwd)
 	}
 	return ompReuseReady(svc.Legacy, fields, policy, env, cwd)
 }
@@ -249,7 +259,7 @@ func guardOMPReuseName(svc transport.Services, sd string, o spawnOptions, env pl
 		return
 	}
 	if nativeOMPManaged(o.kind, env) {
-		if nativeOMPReuseReady(svc, sd, fields, o.ompPolicyPath) {
+		if nativeOMPReuseReady(svc, sd, fields, o.ompPolicyPath, env, cwd) {
 			return
 		}
 		refuseOMPReuse()
@@ -392,12 +402,19 @@ func joinManagedOMPCore(o *spawnOptions, svc transport.Services, ctx *core.Confi
 	if !ok {
 		refuse("the private event file could not be read")
 	}
-	session, ok := ompevents.CurrentCoreSession(records, address, observed.NativePID, state.Generation)
+	// The receipt of a fresh native launch may only come from the anchored
+	// startup record. A later session under the same PID cannot redefine the
+	// opening policy the roster will record.
+	session, ok := ompevents.OpeningCoreSession(records, address, observed.NativePID, state.Generation)
 	if !ok || session == "" {
-		refuse("no exact session for this terminal, PID and generation")
+		refuse("no anchored opening session for this terminal, PID and generation")
 	}
 	if !ompevents.BindCoreTerminal(bg, stateDir, o.name, address) {
 		refuse("the exact terminal could not be bound to the launch generation")
+	}
+	o.ompLaunch = &ompStartupAgent{
+		Name: o.name, Pane: address, Kind: "omp", Terminal: address,
+		Session: ompAgentSession{Kind: "path", Source: "herdr:omp", Value: session},
 	}
 }
 

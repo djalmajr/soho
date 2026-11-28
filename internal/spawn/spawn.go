@@ -788,8 +788,16 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 		if !effortMatches(f, wantEffort) {
 			continue
 		}
-		if kind == "omp" && (!ompPolicyRecorded(f) || at(9) != wantApprovals) {
-			continue
+		if kind == "omp" {
+			if nativeOMPManaged(kind, env) {
+				// An exact native row may predate the receipt column; its
+				// identity is proved from the live record below.
+				if at(9) != wantApprovals {
+					continue
+				}
+			} else if !ompPolicyRecorded(f) || at(9) != wantApprovals {
+				continue
+			}
 		}
 		isSame := at(3) == role
 		wModel, wApprovals := "", ""

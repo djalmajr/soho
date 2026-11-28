@@ -73,22 +73,31 @@ func newNativeReuseFixture(t *testing.T, session string) *nativeReuseFixture {
 	agent := ompStartupAgent{Name: "worker", Pane: reuseAddress, Kind: "omp", Terminal: reuseAddress,
 		Session: ompAgentSession{Kind: "path", Source: "herdr:omp", Value: session}}
 	receipt := ompPolicyReceipt(policy, "ask", agent)
-	row := []string{"worker", reuseAddress, "omp", "implementer", "unknown", "1", cwd, "now",
-		ompFixtureModel, "ask", "implementer", "", "", "", "high", "inherit", "", "--approval-mode always-ask", "", receipt}
-	header := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\tmcp\te2e\tmpapproval\treceipt\n"
-	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte(header+strings.Join(row, "\t")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(env["SOHO_ROLES"], "implementer.md"), []byte("---\nkind: omp\n---\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f := &nativeReuseFixture{cwd: cwd, bin: bin, state: state, env: env, ctx: ctx, sd: sd,
-		policy: policy, eventFile: eventFile, row: row}
+		policy: policy, eventFile: eventFile}
+	f.writeRow(t, receipt)
 	if _, err := fakecli.Install(t, bin, "hc", nil); err != nil {
 		t.Fatal(err)
 	}
 	f.installCoreGets(t, nil)
 	return f
+}
+
+func (f *nativeReuseFixture) writeRow(t *testing.T, receipt string) {
+	t.Helper()
+	row := []string{"worker", reuseAddress, "omp", "implementer", "unknown", "1", f.cwd, "now",
+		ompFixtureModel, "ask", "implementer", "", "", "", "high", "inherit", "", "--approval-mode always-ask"}
+	if receipt != "" {
+		row = append(row, "", receipt)
+	}
+	header := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\tmcp\te2e\tmpapproval\treceipt\n"
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(header+strings.Join(row, "\t")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.row = row
 }
 
 func writeSessionEvents(t *testing.T, path, session string, switched bool) {
@@ -299,4 +308,113 @@ func TestSpawnNativeOMPReuseFreshConflictPreserved(t *testing.T) {
 		t.Fatalf("exit=%+v stdout=%q stderr=%q, want --fresh conflict", exit, out, stderr)
 	}
 	f.assertUnchanged(t, eventsBefore)
+}
+
+func TestSpawnNativeOMPReuseOlderRowWithoutReceipt(t *testing.T) {
+	f := newNativeReuseFixture(t, managedOMPSessionA)
+	f.writeRow(t, "") // exact 18-column older native shape
+	eventsBefore := mustRead(t, f.eventFile)
+	if len(f.row) != 18 || f.row[17] != "--approval-mode always-ask" {
+		t.Fatalf("not the older shape: %#v", f.row)
+	}
+	exit, out, stderr := f.runSpawn(t)
+	if exit != nil {
+		t.Fatalf("unexpected exit=%+v stderr=%s", exit, stderr)
+	}
+	if !spawnJSONHasField(t, out, `"reused": true`) || !spawnJSONHasField(t, out, `"pane_id": "t7"`) {
+		t.Fatalf("reuse result=%s", out)
+	}
+	f.assertUnchanged(t, eventsBefore)
+}
+
+func TestSpawnNativeOMPReuseMalformedReceiptRefuses(t *testing.T) {
+	f := newNativeReuseFixture(t, managedOMPSessionA)
+	f.writeRow(t, "omp-policy:v3:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+	eventsBefore := mustRead(t, f.eventFile)
+	exit, out, stderr := f.runSpawn(t)
+	if exit == nil || exit.Code != 2 || out != "" || !strings.Contains(exit.Error(), "no matching verified managed OMP launch") {
+		t.Fatalf("exit=%+v stdout=%q stderr=%q, want value-free reuse refusal", exit, out, stderr)
+	}
+	f.assertUnchanged(t, eventsBefore)
+}
+
+func TestSpawnNativeOMPReuseUsesActualFreshRow(t *testing.T) {
+	cwd, bin, state, env, ctx, sd := managedOMPFixture(t)
+	rules := append(hcFixtureRules(), []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+		{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+	}...)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	freshConn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	freshConn.beforeRead = func(req []byte) {
+		if strings.Contains(string(req), "terminal.run") {
+			managedOMPEvents(sd, "worker", "t7", false)
+		}
+	}
+	args := []string{"worker", "--mcp", "inherit", "--approvals", "ask", "--model", ompFixtureModel, "--effort", "high"}
+	freshOut, _, freshCalls := spawnHcWithConn(t, bin, args, ctx, env, cwd, freshConn)
+	assertHcOnlyReadsAndRun(t, bin, freshCalls)
+	if !spawnJSONHasField(t, freshOut.String(), `"status": "ready"`) {
+		t.Fatalf("fresh result=%s", freshOut.String())
+	}
+	row := rosterRow(t, state, "sX")
+	if len(row) != 20 || !strings.HasPrefix(row[19], "omp-policy:v3:") {
+		t.Fatalf("fresh row did not carry the anchored receipt: %#v", row)
+	}
+	bindingBefore, err := os.ReadFile(ompevents.StatePath(sd, "worker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsBefore := mustRead(t, filepath.Join(filepath.Dir(stringBindingPath(bindingBefore)), "events.jsonl"))
+
+	policy, err := managedOMPPolicy(env, cwd, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := filepath.Join(filepath.Dir(stringBindingPath(bindingBefore)), "observer-v1.ts")
+	reuseGet := nativeReuseRecord(managedOMPSessionA, managedOMPPID, policy, observer, "idle", "t1")
+	reuseRules := append(hcFixtureRules(), []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: reuseGet},
+		{Argv: []string{"get", "worker", "--json"}, Stdout: hcReadyWorker},
+	}...)
+	config, err := json.Marshal(struct {
+		Log   string         `json:"log"`
+		Rules []fakecli.Rule `json:"rules"`
+	}{Log: filepath.Join(bin, "hc.calls.jsonl"), Rules: reuseRules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "hc.json"), config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reuseConn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	out, _, calls := spawnHcWithConn(t, bin, args, ctx, env, cwd, reuseConn)
+	assertHcOnlyReads(t, bin, calls)
+	if !spawnJSONHasField(t, out.String(), `"reused": true`) || !spawnJSONHasField(t, out.String(), `"pane_id": "t7"`) {
+		t.Fatalf("reuse result=%s", out.String())
+	}
+	if reuseConn.getConnectCount() != 0 || len(reuseConn.getWritten()) != 0 {
+		t.Fatalf("reuse started a terminal: connects=%d written=%d", reuseConn.getConnectCount(), len(reuseConn.getWritten()))
+	}
+	after := rosterRow(t, state, "sX")
+	if len(after) != 20 || after[19] != row[19] || after[1] != row[1] || after[2] != "omp" {
+		t.Fatalf("roster identity changed: %#v -> %#v", row, after)
+	}
+	bindingAfter, err := os.ReadFile(ompevents.StatePath(sd, "worker"))
+	if err != nil || string(bindingAfter) != string(bindingBefore) {
+		t.Fatalf("binding changed: %q err=%v", bindingAfter, err)
+	}
+	if eventsAfter := mustRead(t, filepath.Join(filepath.Dir(stringBindingPath(bindingBefore)), "events.jsonl")); eventsAfter != eventsBefore {
+		t.Fatalf("opening session changed: %q -> %q", eventsBefore, eventsAfter)
+	}
+}
+
+func stringBindingPath(raw []byte) string {
+	var state ompevents.LaunchState
+	if json.Unmarshal(raw, &state) != nil {
+		return ""
+	}
+	return state.EventFile
 }
