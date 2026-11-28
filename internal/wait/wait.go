@@ -23,6 +23,7 @@ import (
 	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
@@ -583,7 +584,17 @@ func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.
 }
 
 func ProbeAgent(sd, agent, report string, ctx *core.Config, env platform.Env) string {
-	return probeAgent(sd, agent, report, ctx, backend.New(env), env, nil)
+	state, _ := ProbeAgentApproval(sd, agent, report, ctx, env)
+	return state
+}
+
+// ProbeAgentApproval is the per-observation entry point: it returns the state
+// and, only for an exact positive approval fact, the addititve allowlisted
+// category. Legacy ProbeAgent callers keep the previous state-only contract.
+func ProbeAgentApproval(sd, agent, report string, ctx *core.Config, env platform.Env) (string, string) {
+	sample := &probeScreen{}
+	state := probeAgent(sd, agent, report, ctx, backend.New(env), env, sample)
+	return state, sample.approval
 }
 
 // claudeStreamWorker identifies a working observation from raw Herdr metadata.
@@ -670,6 +681,7 @@ type probeScreen struct {
 	read          bool
 	nativeWorking bool
 	claudeStream  claudeStreamProbe
+	approval      string
 }
 
 // waitStartupStop uses the quota viewport as a cheap first check. On
@@ -699,46 +711,7 @@ func waitStartupStop(sd, agent, kind, state string, frame transport.Reply[string
 	return d
 }
 
-// managedApprovalTool reads a positive, current-session approval fact for an
-// exact managed native OMP launch. Absence, unknown evidence and identity
-// mismatches are never positive evidence; no input or readiness is inferred.
-func managedApprovalTool(ctx context.Context, sd, agent string, svc transport.Services, env platform.Env) string {
-	if env.Get("SOHO_TRANSPORT") != "hc" {
-		return ""
-	}
-	fields := strings.Split(core.RosterLine(sd, agent), "\t")
-	if len(fields) < 3 || fields[2] != "omp" {
-		return ""
-	}
-	binding, ok := ompevents.ReadLaunchState(ctx, sd, agent)
-	if !ok || binding.Terminal == "" {
-		return ""
-	}
-	observed := svc.Runtime.Get(ctx, transport.Target{ID: binding.Terminal}, transport.Call{Timeout: herdr.Timeout})
-	if observed.Err != nil || !observed.Valid || observed.Value.NativePID <= 0 ||
-		!observed.Value.Reported || observed.Value.ReporterApp != "omp" ||
-		observed.Value.LaunchProfile != "omp-native-managed-v1" {
-		return ""
-	}
-	records, ok := ompevents.ReadAll(ctx, binding.EventFile, filepath.Dir(binding.EventFile))
-	if !ok {
-		return ""
-	}
-	session, ok := ompevents.CurrentCoreSession(records, binding.Terminal, observed.Value.NativePID, binding.Generation)
-	if !ok || session == "" {
-		return ""
-	}
-	tool, pending, known := ompevents.PendingApproval(ctx, sd, binding.Generation, ompevents.DecisionExpectation{
-		Generation: binding.Generation, Terminal: binding.Terminal, Session: session, PID: observed.Value.NativePID,
-	})
-	if !known || !pending {
-		return ""
-	}
-	return tool
-}
-
 func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Services, env platform.Env, sample *probeScreen) string {
-	removeWaitFile(sd, agent, "approval-tool")
 	var previousClaudeStream claudeStreamProbe
 	if sample != nil {
 		previousClaudeStream = sample.claudeStream
@@ -871,8 +844,10 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		}
 	}
 	if st.State == "blocked" {
-		if tool := managedApprovalTool(context.Background(), sd, agent, svc, env); tool != "" {
-			writeWaitFile(sd, agent, "approval-tool", tool+"\n")
+		if tool := managedApprovalTool(context.Background(), sd, agent, st, svc, env, sample); tool != "" {
+			if sample != nil {
+				sample.approval = tool
+			}
 			sendWarning(fmt.Sprintf("agent '%s' is waiting for approval of tool %s; no input is sent — answer it in the terminal", agent, tool))
 			return "blocked"
 		}
@@ -1565,8 +1540,8 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 				blockedVisible, _ := readScreen(svc, agent, "visible", nil)
 				dialog := lastNonEmpty(blockedVisible, 20)
 				blockedLine := jsonjs.O("agent", agent, "status", "blocked", "report", report, "dialog", dialog)
-				if tool, ok := readWaitFile(sd, agent, "approval-tool"); ok && tool != "" {
-					blockedLine.Set("approval", strings.TrimSpace(tool))
+				if sample.approval != "" {
+					blockedLine.Set("approval", sample.approval)
 				}
 				jsonLine(blockedLine)
 				settle(agent)
@@ -2354,4 +2329,55 @@ func claudeStreamSettledGate(sd, agent, row, report, kind string, env platform.E
 		_, cause := provider.ClaudeStreamStop(visible)
 		return cause
 	}
+}
+
+// managedApprovalTool reads one positive approval fact from the exact Core
+// observation that established a blocked managed native OMP worker. The roster
+// pane, the private binding, the live launch record, the current session and
+// the pending fact must all name the same launch. A recorded category is
+// returned only for that exact observation; it is never an input or readiness
+// decision.
+func managedApprovalTool(ctx context.Context, sd, agent string, st stateProbe, svc transport.Services, env platform.Env, sample *probeScreen) string {
+	if env.Get("SOHO_TRANSPORT") != "hc" || st.State != "blocked" || sample == nil {
+		return ""
+	}
+	fields := strings.Split(core.RosterLine(sd, agent), "\t")
+	if len(fields) < 3 || fields[1] == "" || fields[2] != "omp" {
+		return ""
+	}
+	pane := fields[1]
+	binding, ok := ompevents.ReadLaunchState(ctx, sd, agent)
+	if !ok || binding.Terminal != pane {
+		return ""
+	}
+	observed := svc.Runtime.Get(ctx, transport.Target{ID: pane}, transport.Call{Timeout: herdr.Timeout})
+	if observed.Err != nil || !observed.Valid {
+		return ""
+	}
+	record := observed.Value
+	if record.Target.ID != pane || record.PaneID != pane || record.Name != agent ||
+		record.State != "blocked" || record.NativePID <= 0 ||
+		!launchprofile.OMPNativeManagedObserved(record.LaunchProfile, record.Reported, record.ReporterApp, record.NativeState, record.NativePID) {
+		return ""
+	}
+	caller := svc.Runtime.Caller()
+	if record.WorkspaceID == "" || (caller.WorkspaceID != "" && record.WorkspaceID != caller.WorkspaceID) ||
+		(record.ParentKnown && record.Parent != "" && record.Parent != caller.PaneID) {
+		return ""
+	}
+	records, ok := ompevents.ReadAll(ctx, binding.EventFile, filepath.Dir(binding.EventFile))
+	if !ok {
+		return ""
+	}
+	session, ok := ompevents.CurrentCoreSession(records, pane, record.NativePID, binding.Generation)
+	if !ok || session == "" {
+		return ""
+	}
+	tool, pending, known := ompevents.PendingApproval(ctx, sd, binding.Generation, ompevents.DecisionExpectation{
+		Generation: binding.Generation, Terminal: pane, Session: session, PID: record.NativePID,
+	})
+	if !known || !pending {
+		return ""
+	}
+	return tool
 }
