@@ -169,6 +169,15 @@ func rawRequest(t *testing.T, root string, payload string) string {
 	return string(body)
 }
 
+func TestSuperviseArgsConsumesOpenCodeAdapterPair(t *testing.T) {
+	launch, adapter, err := SuperviseArgs([]string{"--root", "/tmp/x", "--adapter", OpenCodeAdapter, "--", "/bin/opencode", "--auto"})
+	if err != nil || adapter != OpenCodeAdapter ||
+		launch.Root != "/tmp/x" || launch.Program != "/bin/opencode" ||
+		len(launch.Args) != 1 || launch.Args[0] != "--auto" {
+		t.Fatalf("launch=%+v adapter=%q err=%v", launch, adapter, err)
+	}
+}
+
 func TestParseArgsAndValidation(t *testing.T) {
 	if _, err := ParseArgs([]string{"--root", "relative", "--", "/bin/true"}); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("relative root err=%v", err)

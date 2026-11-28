@@ -17,8 +17,8 @@ import (
 
 // SuperviseArgs extends ParseArgs with the optional private --adapter pair.
 func SuperviseArgs(args []string) (Launch, string, error) {
-	if len(args) >= 2 && args[0] == "--root" && len(args) >= 4 && args[2] == "--adapter" {
-		base, err := ParseArgs(append(append([]string(nil), args[:2]...), args[3:]...))
+	if len(args) >= 4 && args[0] == "--root" && args[2] == "--adapter" {
+		base, err := ParseArgs(append(append([]string(nil), args[:2]...), args[4:]...))
 		return base, args[3], err
 	}
 	launch, err := ParseArgs(args)
