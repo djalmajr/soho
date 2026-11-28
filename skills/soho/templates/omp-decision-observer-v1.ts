@@ -173,6 +173,7 @@ function answerModel(ctx: any, api: any, token: any): void {
   }
   // Only a resolved model with no supported ladder is honestly unsupported.
   if (!levels.length) {
+    if (entry.reasoning === true) return;
     if (publishReceipt({ ...base, model: selected, thinking: "unsupported", effective: null }, req.request_id)) modelAnswered = req.request_id;
     return;
   }
