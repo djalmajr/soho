@@ -30,7 +30,7 @@ func ompCloseBounds(env platform.Env) (deadline, poll time.Duration) {
 		}
 		return time.Duration(ms) * time.Millisecond
 	}
-	deadline = read("SOHO_OMP_CLOSE_DEADLINE_MS", 1, 60000, deadline)
+	deadline = read("SOHO_OMP_CLOSE_DEADLINE_MS", 1, 5000, deadline)
 	poll = read("SOHO_OMP_CLOSE_POLL_MS", 1, 1000, poll)
 	if poll >= deadline {
 		poll = deadline / 2
@@ -75,9 +75,39 @@ func tryManagedOMPClose(sd, agent, pane, kind string, env platform.Env, svc tran
 	if !ok || binding.Terminal != pane || !spawn.NativeOMPCloseCapable(departure.Value.Argv, binding.EventFile) {
 		return true, false, permanentManaged("terminal %s has no matching managed OMP binding; it was not closed", pane)
 	}
+	caller := svc.Runtime.Caller()
+	records, ok := ompevents.ReadAll(ctx, binding.EventFile, filepath.Dir(binding.EventFile))
+	if !ok {
+		return true, false, permanentManaged("the managed OMP evidence for terminal %s could not be read; it was not closed", pane)
+	}
+	id := departure.Value.ImmutableID()
+	if !id.Qualified() {
+		return true, false, permanentManaged("terminal %s has no qualified immutable Core identity; it was not closed", pane)
+	}
+	if departure.Value.Finished() {
+		// A typed finished record has no live reporter status. Prove only what
+		// the record, its binding and its private evidence can prove: exact
+		// address, name, parent, workspace, PID and the canonical session in
+		// the same generation. No Get, screen read or worker write is needed.
+		if !departure.Value.NormalExit() {
+			return true, false, permanentManaged("terminal %s finished before the request with reason %q, exit %s, signal %s; it was not removed", pane,
+				departure.Value.Reason, exitDisplay(departure.Value.ExitCode), departure.Value.SignalDisplay())
+		}
+		if departure.Value.Address != pane || departure.Value.Name != agent || departure.Value.PID <= 0 ||
+			departure.Value.WorkspaceID == "" ||
+			(caller.WorkspaceID != "" && departure.Value.WorkspaceID != caller.WorkspaceID) ||
+			(caller.PaneID != "" && departure.Value.Parent != caller.PaneID) {
+			return true, false, permanentManaged("terminal %s finished record does not match the managed OMP launch; it was not removed", pane)
+		}
+		current, ok := ompevents.CurrentCoreSession(records, pane, departure.Value.PID, binding.Generation)
+		if !ok || current == "" || ctx.Err() != nil {
+			return true, false, permanentManaged("terminal %s has no current session in its own generation; it was not removed", pane)
+		}
+		return removeCooperativeOMP(ctx, pane, target, call, mec, id)
+	}
+
 	get := svc.Runtime.Get(ctx, target, call)
 	observed := get.Value
-	caller := svc.Runtime.Caller()
 	if get.Err != nil || !get.Valid || ctx.Err() != nil {
 		return true, false, fmt.Errorf("managed OMP Core read failed (%v)", get.Err)
 	}
@@ -90,24 +120,9 @@ func tryManagedOMPClose(sd, agent, pane, kind string, env platform.Env, svc tran
 		(observed.State != "idle" && observed.State != "done" && observed.State != "gone") {
 		return true, false, permanentManaged("terminal %s no longer matches the managed OMP launch; it was not closed", pane)
 	}
-	records, ok := ompevents.ReadAll(ctx, binding.EventFile, filepath.Dir(binding.EventFile))
-	if !ok {
-		return true, false, permanentManaged("the managed OMP evidence for terminal %s could not be read; it was not closed", pane)
-	}
 	session, ok := ompevents.CurrentCoreSession(records, pane, observed.NativePID, binding.Generation)
 	if !ok || session == "" {
 		return true, false, permanentManaged("terminal %s has no current session in its own generation; it was not closed", pane)
-	}
-	id := departure.Value.ImmutableID()
-	if !id.Qualified() {
-		return true, false, permanentManaged("terminal %s has no qualified immutable Core identity; it was not closed", pane)
-	}
-	if departure.Value.Finished() {
-		if !departure.Value.NormalExit() {
-			return true, false, permanentManaged("terminal %s finished before the request with reason %q, exit %s, signal %s; it was not removed", pane,
-				departure.Value.Reason, exitDisplay(departure.Value.ExitCode), departure.Value.SignalDisplay())
-		}
-		return removeCooperativeOMP(ctx, pane, target, call, mec, id)
 	}
 
 	requestID, err := ompevents.NewShutdownRequestID()

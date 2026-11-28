@@ -11,6 +11,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/ompevents"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
@@ -372,5 +373,123 @@ func TestReleaseHcManagedOMPRefusesWrongSessionReceipt(t *testing.T) {
 	}
 	if core.RosterLine(f.sd, "worker") == "" {
 		t.Fatal("wrong-session receipt removed the roster row")
+	}
+}
+
+// ompCloseNativeFinishedRecord mirrors the observed native typed normal exit:
+// same immutable identity and argv, status null, no reporter status object.
+func ompCloseNativeFinishedRecord(argv []string) string {
+	encoded, _ := json.Marshal(argv)
+	return fmt.Sprintf(`{"address":"t7","name":"worker","state":"finished","reason":"exited","exit_code":0,"signal":null,"reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":%q,"soho.launch_profile":"omp-native-managed-v1"},"status":null,"pid":%d,"cwd":"/fixture/worktree","argv":%s}`,
+		ompCloseWorkspace, ompClosePID, encoded)
+}
+
+func TestReleaseHcManagedOMPRetryReconcilesTypedFinished(t *testing.T) {
+	f := newOMPCloseFixture(t, "")
+	writeOMPCloseRulesAllGet(t, f, f.live)
+	code, _, stderr := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(stderr, "acknowledgement for terminal t7 did not arrive") {
+		t.Fatalf("first exit=%d stderr=%q", code, stderr)
+	}
+	if err := os.Remove(filepath.Join(f.bin, "hc.calls.jsonl")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	finished := ompCloseNativeFinishedRecord(f.argv)
+	writeOMPCloseRulesAllGet(t, f, finished)
+	code, out, stderr := f.run(t, "worker", "--close")
+	if code != 0 || !strings.Contains(out, "closed terminal t7\n") {
+		t.Fatalf("retry exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	calls := f.hcCalls(t)
+	if len(callsTo(calls, "kill", "t7", "--json")) != 0 || len(callsTo(calls, "rm", "t7", "--json")) != 1 {
+		t.Fatalf("retry did not do one scoped removal: %#v", calls)
+	}
+	for _, call := range calls {
+		if len(call.Argv) > 0 && (call.Argv[0] == "send" || call.Argv[0] == "keys") {
+			t.Fatalf("reconciliation wrote to the worker: %#v", call)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.genDir, "shutdown-request.json")); !os.IsNotExist(err) {
+		t.Fatalf("reconciliation wrote a request: %v", err)
+	}
+	if core.RosterLine(f.sd, "worker") != "" {
+		t.Fatal("roster row kept after typed finished reconciliation")
+	}
+}
+
+func TestOMPCloseBoundsAreShortenOnly(t *testing.T) {
+	deadline, poll := ompCloseBounds(platform.Env{
+		"SOHO_OMP_CLOSE_DEADLINE_MS": "9000",
+		"SOHO_OMP_CLOSE_POLL_MS":     "6000",
+	})
+	if deadline != 5*time.Second || poll >= deadline {
+		t.Fatalf("deadline=%s poll=%s; production ceiling must stay 5s", deadline, poll)
+	}
+	deadline, poll = ompCloseBounds(platform.Env{
+		"SOHO_OMP_CLOSE_DEADLINE_MS": "1000",
+		"SOHO_OMP_CLOSE_POLL_MS":     "10",
+	})
+	if deadline != time.Second || poll != 10*time.Millisecond {
+		t.Fatalf("shortening override ignored: deadline=%s poll=%s", deadline, poll)
+	}
+}
+
+func TestReleaseHcManagedOMPFinishedReconciliationKeepsConflictingState(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(t *testing.T, f *ompCloseFixture, finished string) string
+	}{
+		{"wrong pid", func(t *testing.T, f *ompCloseFixture, finished string) string {
+			out := strings.Replace(finished, `"pid":54449`, `"pid":1`, 1)
+			if out == finished {
+				t.Fatal("fixture missing PID")
+			}
+			return out
+		}},
+		{"wrong parent", func(t *testing.T, f *ompCloseFixture, finished string) string {
+			out := strings.Replace(finished, `"parent":"t1"`, `"parent":"t9"`, 1)
+			if out == finished {
+				t.Fatal("fixture missing parent")
+			}
+			return out
+		}},
+		{"wrong workspace", func(t *testing.T, f *ompCloseFixture, finished string) string {
+			out := strings.Replace(finished, `"soho.session":"sX"`, `"soho.session":"other"`, 1)
+			if out == finished {
+				t.Fatal("fixture missing workspace")
+			}
+			return out
+		}},
+		{"drifted shutdown asset", func(t *testing.T, f *ompCloseFixture, finished string) string {
+			drifted := append([]string(nil), f.argv...)
+			drifted[len(drifted)-1] = filepath.Join(filepath.Dir(f.shutdown), "11111111111111111111111111111111", ompevents.ShutdownAsset)
+			setOMPCloseArgv(t, f, drifted)
+			return ompCloseNativeFinishedRecord(f.argv)
+		}},
+		{"missing binding", func(t *testing.T, f *ompCloseFixture, finished string) string {
+			if err := os.Remove(ompevents.StatePath(f.sd, "worker")); err != nil {
+				t.Fatal(err)
+			}
+			return finished
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOMPCloseFixture(t, "")
+			finished := tc.change(t, f, ompCloseNativeFinishedRecord(f.argv))
+			writeOMPCloseRulesAllGet(t, f, finished)
+			code, out, stderr := f.run(t, "worker", "--close")
+			if code != 4 {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			if len(callsTo(f.hcCalls(t), "rm", "t7", "--json")) != 0 || core.RosterLine(f.sd, "worker") == "" {
+				t.Fatalf("conflicting finished record was removed: %#v", f.hcCalls(t))
+			}
+			for _, call := range f.hcCalls(t) {
+				if len(call.Argv) > 0 && (call.Argv[0] == "send" || call.Argv[0] == "keys") {
+					t.Fatalf("conflicting finished record wrote to the worker: %#v", call)
+				}
+			}
+		})
 	}
 }

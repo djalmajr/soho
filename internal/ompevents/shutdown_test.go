@@ -264,12 +264,14 @@ func TestShutdownAssetInstallsIdlePollingOnLifecycleEvents(t *testing.T) {
 		`["session_start", "session_switch"]`,
 		`api.on(name,`,
 		`ctx.setInterval(`,
-		`ctx.clearInterval(`,
+		`ctx.clearTimer(`,
 		`api.on("session_shutdown"`,
 		"O_NOFOLLOW",
 		"fstatSync(fd)",
 		"readSync(fd",
 		"MAX_BYTES = 4096",
+		"token.dead",
+		"active !== token",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("shipped shutdown asset is missing %q", want)

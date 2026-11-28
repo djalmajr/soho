@@ -30,7 +30,7 @@ const TERMINAL = __SOHO_TERMINAL_EXPR__;
 const POLL_MS = 30;
 const MAX_BYTES = 4096;
 
-let timer: any = null;
+let active: { dead: boolean; handle: any } | null = null;
 let accepted = false;
 
 function publish(receipt: Record<string, unknown>, requestId: string): boolean {
@@ -94,8 +94,8 @@ function readRequest(): any {
   }
 }
 
-function check(ctx: any): void {
-  if (accepted || timer === null) return;
+function check(ctx: any, token: { dead: boolean; handle: any }): void {
+  if (accepted || active !== token || token.dead) return;
   __SOHO_TERMINAL_GUARD__
   const request = readRequest();
   if (!request || request.v !== 1 || request.generation !== GENERATION ||
@@ -139,21 +139,28 @@ function check(ctx: any): void {
 }
 
 function retire(ctx: any): void {
-  if (timer === null) return;
-  const current = timer;
-  timer = null;
+  if (active === null) return;
+  const old = active;
+  active = null;
+  // A locally bound dead flag makes a callback from a replaced session inert
+  // even if the managed timer cannot be cancelled for any reason.
+  old.dead = true;
   try {
-    if (typeof ctx.clearInterval === "function") ctx.clearInterval(current);
-    else clearInterval(current);
+    if (typeof ctx.clearTimer === "function") ctx.clearTimer(old.handle);
   } catch {
-    try { clearInterval(current); } catch {}
+    // The dead flag above is the deterministic retirement.
   }
 }
 
 function install(ctx: any): void {
   if (typeof ctx.setInterval !== "function") return;
   retire(ctx);
-  timer = ctx.setInterval(() => check(ctx), POLL_MS);
+  const token = { dead: false, handle: null as any };
+  active = token;
+  token.handle = ctx.setInterval(() => check(ctx, token), POLL_MS);
+  if (token.dead) {
+    try { if (typeof ctx.clearTimer === "function") ctx.clearTimer(token.handle); } catch {}
+  }
 }
 
 export default function sohoOMPShutdown(api: any): void {
