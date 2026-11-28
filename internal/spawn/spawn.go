@@ -2839,11 +2839,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			discardManaged()
 		}
 		if rep.Value != "" {
-			// The readiness failure left a terminal behind; close it before
-			// the die, the way the herdr path closes the pane it opened. A
-			// terminal that survives holds the name, so say which one. Only
-			// a confirmed close, or a definitive failure with no address,
-			// disposes of this launch's owned channel.
+			// Close the failed terminal before reporting the startup error.
+			// A surviving terminal may hold the name, so report its address
+			// and preserve this launch's owned channel for recovery.
 			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
 			if closed.Err != nil || !closed.Value {
 				diag := ""
@@ -2862,8 +2860,10 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			discardManaged()
 		}
 		message := rep.Err.Error()
-		if rep.Err.Screen != "" && !core.Nowrite(env) {
-			dir := filepath.Join(core.StateDirPath(ctx, env, o.cwd), "spawn-screens")
+		if rep.Err.Screen != "" && !core.Nowrite(env) && o.registryDir != "" {
+			// The caller lookup can fail during startup cleanup. Use the
+			// registry already selected for this launch to retain its error.
+			dir := filepath.Join(o.registryDir, "spawn-screens")
 			if os.MkdirAll(dir, 0o700) == nil {
 				path := filepath.Join(dir, o.name+"-"+time.Now().UTC().Format("20060102T150405Z")+".txt")
 				if f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
