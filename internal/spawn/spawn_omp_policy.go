@@ -239,6 +239,105 @@ func ompSelectionReady(kind string, svc transport.Services, sd string, fields []
 	return ompReuseReady(svc.Legacy, fields, policy, env, cwd)
 }
 
+// NativeOMPIdentity is the compact, comparable identity snapshot a reopen
+// proves at the pre-close boundary. Two observations must be byte-equal.
+type NativeOMPIdentity struct {
+	Address        string
+	Name           string
+	PID            int64
+	Generation     string
+	EventFile      string
+	OpeningSession string
+	CurrentSession string
+	Policy         string
+	Approval       string
+	Model          string
+	Effort         string
+	Observer       string
+	NativeState    string
+}
+
+// NativeOMPReopenAdmission proves the exact old managed Core OMP worker before
+// any destructive reopen action. It keeps two distinct proofs: the roster
+// receipt and reported argv must match the anchored opening session, while a
+// well-formed linked session_switch is admitted only for the current session
+// of the same exact address, PID and generation (a native /new before reopen).
+func NativeOMPReopenAdmission(svc transport.Services, sd string, fields []string, env platform.Env, cwd string) (NativeOMPIdentity, bool) {
+	var snapshot NativeOMPIdentity
+	if len(fields) < 15 || fieldAt(fields, 2) != "omp" || fieldAt(fields, 15) != "inherit" || fieldAt(fields, 13) != "" {
+		return snapshot, false
+	}
+	policy, err := managedOMPPolicy(env, cwd, fieldAt(fields, 3))
+	if err != nil {
+		return snapshot, false
+	}
+	name, address := fieldAt(fields, 0), fieldAt(fields, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), ompReuseReadLimit)
+	defer cancel()
+	get := svc.Runtime.Get(ctx, transport.Target{ID: address}, transport.Call{Timeout: ompReuseReadLimit})
+	if get.Err != nil || !get.Valid || ctx.Err() != nil {
+		return snapshot, false
+	}
+	observed := get.Value
+	caller := svc.Runtime.Caller()
+	if observed.Target.ID != address || observed.PaneID != address || observed.Name != name ||
+		observed.LaunchProfile != kinds.OMPNativeManagedProfile || !observed.Reported ||
+		observed.ReporterApp != "omp" || observed.NativeState != "live" ||
+		(observed.State != "idle" && observed.State != "done") || observed.NativePID <= 0 ||
+		observed.WorkspaceID == "" || (caller.WorkspaceID != "" && observed.WorkspaceID != caller.WorkspaceID) {
+		return snapshot, false
+	}
+	if observed.ParentKnown && observed.Parent != "" && observed.Parent != caller.PaneID {
+		return snapshot, false
+	}
+	binding, ok := ompevents.ReadLaunchState(ctx, sd, name)
+	if !ok || binding.Terminal != address {
+		return snapshot, false
+	}
+	records, ok := ompevents.ReadAll(ctx, binding.EventFile, filepath.Dir(binding.EventFile))
+	if !ok {
+		return snapshot, false
+	}
+	current, ok := ompevents.CurrentCoreSession(records, address, observed.NativePID, binding.Generation)
+	if !ok || current == "" || ctx.Err() != nil {
+		return snapshot, false
+	}
+	receipt := fieldAt(fields, ompPolicyColumn)
+	// CurrentCoreSession already proved the complete history, including a
+	// linked /new. The receipt still belongs to the first session_start of
+	// that history, never to the session a switch moved to.
+	if len(records) == 0 || records[0].Type != "session_start" || records[0].Session == "" {
+		return snapshot, false
+	}
+	opening := records[0].Session
+	approvals := fieldAt(fields, 9)
+	mode, err := kinds.OMPApprovalArgs(approvals)
+	if err != nil || len(mode) != 2 || mode[0] != "--approval-mode" {
+		return snapshot, false
+	}
+	// The receipt belongs to the first startup record, never to a later
+	// session created by /new.
+	agent := ompStartupAgent{Name: name, Pane: address, Kind: "omp", Terminal: address,
+		Session: ompAgentSession{Kind: "path", Source: "herdr:omp", Value: opening}}
+	if receipt != "" {
+		if !ompPolicyRecorded(fields) || ompPolicyReceipt(policy, approvals, agent) != receipt {
+			return snapshot, false
+		}
+	}
+	observer := filepath.Join(filepath.Dir(binding.EventFile), "observer-v1.ts")
+	model, effort := fieldAt(fields, 8), fieldAt(fields, 14)
+	if !nativeOMPManagedArgv(observed.NativeArgv, policy, observer, mode[1], model, effort) || ctx.Err() != nil {
+		return snapshot, false
+	}
+	snapshot = NativeOMPIdentity{
+		Address: address, Name: name, PID: observed.NativePID, Generation: binding.Generation,
+		EventFile: binding.EventFile, OpeningSession: opening, CurrentSession: current,
+		Policy: policy, Approval: mode[1], Model: model, Effort: effort,
+		Observer: observer, NativeState: observed.State,
+	}
+	return snapshot, true
+}
+
 func ompReuseReady(legacy transport.LegacyTransport, fields []string, policy string, env platform.Env, cwd string) bool {
 	state := observeOMPReuseState(legacy, fields, policy, env, cwd)
 	return state.policyMatch && (state.agent.State == "idle" || state.agent.State == "done")

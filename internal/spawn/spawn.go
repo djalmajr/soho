@@ -889,7 +889,7 @@ func emitReuse(sd, line, role, kind, qualifiedProfile, modelChoice string, env p
 	if name == "" || envDropMarker(f) != "" || kind == "omp" && verify == nil {
 		return false
 	}
-	if env.Get("SOHO_TRANSPORT") == "hc" {
+	if env.Get("SOHO_TRANSPORT") == "hc" && !core.WorkerLifecycleHeld(sd, name) {
 		unlock, err := core.LockWorkerLifecycle(sd, name)
 		if err != nil {
 			core.DieFriction("spawn: "+err.Error(), 4, "", "spawn")
@@ -1839,11 +1839,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// lifecycle lock from the final name check through materialization,
 	// launch, and registration so another spawn cannot replace its generation.
 	if nativeOMPManaged(kind, env) {
-		unlock, err := core.TryLockWorkerLifecycle(sd, o.name)
-		if err != nil {
-			core.DieFriction(fmt.Sprintf("spawn: cannot reserve managed OMP worker '%s': %v", o.name, err), 4, "", "spawn")
+		if !core.WorkerLifecycleHeld(sd, o.name) {
+			unlock, err := core.TryLockWorkerLifecycle(sd, o.name)
+			if err != nil {
+				core.DieFriction(fmt.Sprintf("spawn: cannot reserve managed OMP worker '%s': %v", o.name, err), 4, "", "spawn")
+			}
+			defer unlock()
 		}
-		defer unlock()
 		if existing := core.RosterLine(sd, o.name); existing != "" {
 			core.DieFriction(fmt.Sprintf("spawn: managed OMP worker '%s' already has a roster row; reuse or release it before spawning", o.name), 4, "", "spawn")
 		}

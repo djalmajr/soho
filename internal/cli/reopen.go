@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -82,8 +83,29 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			newModel = ""
 		}
 	}
-	if env.Get("SOHO_TRANSPORT") == "hc" && (wkind == "omp" || kind == "omp") {
+	// Same-kind managed native Core OMP is the only native reopen admitted.
+	// A kind transition involving OMP, another unsupported profile and an
+	// unprovable owner keep the earlier refusal before any destructive step.
+	nativeReopen := env.Get("SOHO_TRANSPORT") == "hc" && wkind == "omp" && kind == wkind
+	var admitted spawn.NativeOMPIdentity
+	if env.Get("SOHO_TRANSPORT") == "hc" && (wkind == "omp" || kind == "omp") && !nativeReopen {
 		platform.Die("reopen: native Core OMP workers cannot be reopened yet", 2)
+	}
+	if nativeReopen {
+		unlock, err := core.LockWorkerLifecycle(sd, agent)
+		if err != nil {
+			core.DieFriction("reopen: "+err.Error(), 4, frictionLogPath, "reopen")
+		}
+		defer unlock()
+		// Release and the replacement spawn reuse this one ownership boundary
+		// without taking a second, nested lock on the same name.
+		defer core.MarkWorkerLifecycleHeld(sd, agent)()
+		svc := backend.New(env)
+		var ok bool
+		admitted, ok = spawn.NativeOMPReopenAdmission(svc, sd, fields, env, cwd)
+		if !ok {
+			core.DieFriction(fmt.Sprintf("reopen: '%s' has no exact managed native OMP identity; nothing was closed", agent), 2, frictionLogPath, "reopen")
+		}
 	}
 	if kindOverride != "" && kind != wkind && native != "" {
 		// The recorded args belong to the CLI the old worker ran. Like the
@@ -164,6 +186,15 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	releaseArgs := []string{agent, "--close"}
 	if force {
 		releaseArgs = append(releaseArgs, "--force")
+	}
+	if nativeReopen {
+		// The proof must still be current at the close boundary: a session
+		// switch, replacement PID/binding or roster change since preflight
+		// keeps the old worker untouched.
+		current, ok := spawn.NativeOMPReopenAdmission(backend.New(env), sd, fields, env, cwd)
+		if !ok || current != admitted || core.RosterLine(sd, agent) != line {
+			core.DieFriction(fmt.Sprintf("reopen: '%s' identity changed before close; nothing was closed", agent), 2, frictionLogPath, "reopen")
+		}
 	}
 	oldOut := platform.Stdout
 	platform.Stdout = releaseDiscardWriter{}
