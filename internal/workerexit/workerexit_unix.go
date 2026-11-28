@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 // clientExitCode is the supervisor's refusal status for a bad invocation or a
@@ -133,14 +135,21 @@ func Supervise(args []string) (code int, err error) {
 		return clientExitCode, parseErr
 	}
 	terminal := os.Getenv("HC_TERMINAL_ID")
-	if !ValidTerminal(terminal) {
-		return clientExitCode, ErrMalformed
-	}
 	switch adapter {
+	case LegacyGeminiAdapter:
+		// Legacy panes use their own bounded wN:pN address and are
+		// qualified inside the legacy supervisor, not by ValidTerminal.
+		return superviseLegacyGeminiRuntime(launch.Root, terminal, launch)
 	case OpenCodeAdapter:
+		if !ValidTerminal(terminal) {
+			return clientExitCode, ErrMalformed
+		}
 		return superviseOpenCodeRuntime(launch.Root, terminal, launch)
 	case CodexAdapter:
 		return superviseCodexRuntime(launch.Root, os.Getenv("PWD"), launch)
+	}
+	if !ValidTerminal(terminal) {
+		return clientExitCode, ErrMalformed
 	}
 	root, rootErr := checkRoot(launch.Root)
 	if rootErr != nil {
@@ -285,34 +294,80 @@ func exitStatus(err error) (int, error) {
 // directory and a regular 0600 file of the same user. It is bounded and
 // checked again after the read, so a replaced or redirected file is refused.
 func ReadReceipt(ctx context.Context, root string) (Receipt, error) {
+	return readReceiptWith(ctx, root, ValidIdentity)
+}
+
+// legacyArtifactReadHook is a deterministic same-package seam invoked after
+// the pre-read identity check and before the no-follow open. Tests use it to
+// install a raced replacement without timing sleeps.
+var (
+	legacyArtifactReadHook     func()
+	legacyArtifactPostReadHook func()
+)
+
+// readOwnedRegular reads an owned regular leaf without ever following a
+// symlink or blocking on a FIFO. The Lstat identity is compared with the
+// opened handle, so a replacement between the two is refused; the caller
+// repeats the same check after the bounded read.
+func readOwnedRegular(ctx context.Context, path string, limit int) ([]byte, os.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return Receipt{}, err
+		return nil, nil, err
 	}
+	info, err := ownedFile(path, 0)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, nil, ErrUnavailable
+	}
+	if legacyArtifactReadHook != nil {
+		legacyArtifactReadHook()
+	}
+	file, err := platform.OpenRegularFileNoFollow(path)
+	if err != nil {
+		return nil, nil, ErrUnavailable
+	}
+	defer func() { _ = file.Close() }()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) || opened.Size() != info.Size() ||
+		!opened.Mode().IsRegular() || opened.Mode().Perm() != 0o600 {
+		return nil, nil, ErrUnavailable
+	}
+	data, err := io.ReadAll(io.LimitReader(file, int64(limit+1)))
+	if err != nil {
+		return nil, nil, ErrUnavailable
+	}
+	if legacyArtifactPostReadHook != nil {
+		legacyArtifactPostReadHook()
+	}
+	return data, info, nil
+}
+
+// ownedLeafStill repeats the identity and size check after a read, so a leaf
+// replaced while the bytes were being read cannot answer the caller.
+func ownedLeafStill(ctx context.Context, path string, info os.FileInfo) bool {
+	if ctx.Err() != nil || info == nil {
+		return false
+	}
+	after, err := os.Lstat(path)
+	return err == nil && os.SameFile(info, after) && after.Size() == info.Size()
+}
+
+// readReceiptWith is the bounded reader shared by the Core and legacy
+// namespaces. The validation function is supplied by the caller, so a legacy
+// wN:pN identity never has to loosen the Core terminal codec.
+func readReceiptWith(ctx context.Context, root string, valid func(Identity) bool) (Receipt, error) {
 	dir, err := checkRoot(root)
 	if err != nil {
 		return Receipt{}, err
 	}
-	path := filepath.Join(dir, ReceiptFile)
-	info, err := ownedFile(path, 0)
-	if err != nil || !info.Mode().IsRegular() {
-		return Receipt{}, ErrUnavailable
-	}
-	file, err := os.Open(path)
+	data, info, err := readOwnedRegular(ctx, filepath.Join(dir, ReceiptFile), MaxReceiptBytes)
 	if err != nil {
-		return Receipt{}, ErrUnavailable
-	}
-	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, int64(MaxReceiptBytes+1)))
-	if err != nil {
-		return Receipt{}, ErrUnavailable
+		return Receipt{}, err
 	}
 	var receipt Receipt
 	if decodeExact(data, MaxReceiptBytes, &receipt) != nil ||
-		receipt.Version != Version || !ValidIdentity(receipt.Identity) {
+		receipt.Version != Version || !valid(receipt.Identity) {
 		return Receipt{}, ErrInvalid
 	}
-	after, err := os.Lstat(path)
-	if err != nil || !os.SameFile(info, after) || after.Size() != info.Size() || ctx.Err() != nil {
+	if !ownedLeafStill(ctx, filepath.Join(dir, ReceiptFile), info) {
 		return Receipt{}, ErrUnavailable
 	}
 	return receipt, nil
@@ -322,10 +377,16 @@ func ReadReceipt(ctx context.Context, root string) (Receipt, error) {
 // controller supplies the already verified terminal, nonce and both PIDs from
 // the receipt; none of them is used to choose a signal target.
 func Send(ctx context.Context, root string, id Identity) (bool, error) {
+	return sendWith(ctx, root, id, ValidIdentity)
+}
+
+// sendWith is the bounded request sender shared by the Core and legacy
+// namespaces; the caller supplies the exact identity qualification.
+func sendWith(ctx context.Context, root string, id Identity, valid func(Identity) bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if !ValidIdentity(id) {
+	if !valid(id) {
 		return false, ErrInvalid
 	}
 	dir, err := checkRoot(root)

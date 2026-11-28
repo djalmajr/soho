@@ -1,0 +1,300 @@
+//go:build (darwin && !ios) || (linux && !android)
+
+package workerexit
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// This file is the low-level private supervisor for a legacy Herdr Gemini
+// worker. It is not wired into spawn, release, flags, settings or the public
+// CLI. The shell that starts the wrapper has already granted the foreground
+// group; this code never calls Setpgid and never takes over a terminal. The
+// only process it may signal is the exact direct child it started itself.
+
+// ReadLegacyReceipt and SendLegacy are the controller-side channel calls for
+// a legacy pane. They reuse the bounded Core channel mechanics but qualify
+// the identity with the legacy wN:pN rule, never by loosening ValidIdentity.
+func ReadLegacyReceipt(ctx context.Context, root string) (Receipt, error) {
+	return readReceiptWith(ctx, root, ValidLegacyIdentity)
+}
+
+func SendLegacy(ctx context.Context, root string, id Identity) (bool, error) {
+	return sendWith(ctx, root, id, ValidLegacyIdentity)
+}
+
+const (
+	// legacyGeminiDrainTimeout is the one absolute supervisor-owned bound
+	// after the child is reaped. The poll cadence is not a settling delay.
+	legacyGeminiDrainTimeout = 15 * time.Second
+	legacyGeminiPoll         = 10 * time.Millisecond
+)
+
+// legacyGuard records the single accepted signal request separately from
+// completion. A request acknowledgement is written before the child is
+// reaped; the completion artifact is written only after the drain succeeds.
+type legacyGuard struct {
+	signal    *signalGuard
+	mu        sync.Mutex
+	requested bool
+}
+
+func (g *legacyGuard) accept() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.requested || !g.signal.signalOnce() {
+		return false
+	}
+	g.requested = true
+	return true
+}
+
+func (g *legacyGuard) wasRequested() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.requested
+}
+
+// superviseLegacyGeminiRuntime owns one private invocation. It requires the
+// already granted supervisor-led foreground group, binds the launch root to
+// the exact legacy pane and both distinct positive PIDs, and preserves the
+// child's actual wait status. Completion is published only on the accepted
+// request path after a trusted group drain.
+func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, error) {
+	if !ValidLegacyTerminal(terminal) {
+		return clientExitCode, ErrMalformed
+	}
+	pgid := syscall.Getpgrp()
+	if pgid <= 0 || pgid != os.Getpid() {
+		return clientExitCode, ErrUnavailable
+	}
+	dir, err := checkRoot(root)
+	if err != nil {
+		return clientExitCode, err
+	}
+	if len(filepath.Join(dir, SocketFile)) > 104 {
+		return clientExitCode, ErrRoot
+	}
+	claim, err := claimRoot(root)
+	if err != nil {
+		return clientExitCode, err
+	}
+	var listener *net.UnixListener
+	defer func() {
+		if listener != nil {
+			// Startup and request artifacts stay on disk for the later
+			// public consumer; closing does not unlink our socket.
+			_ = listener.Close()
+		}
+	}()
+
+	listener, err = net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, SocketFile), Net: "unix"})
+	if err != nil {
+		claim.release()
+		return clientExitCode, ErrUnavailable
+	}
+	listener.SetUnlinkOnClose(false)
+	socketPath := filepath.Join(dir, SocketFile)
+	info, err := os.Lstat(socketPath)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || !owned(info) {
+		claim.release()
+		return clientExitCode, ErrUnavailable
+	}
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		claim.release()
+		return clientExitCode, ErrUnavailable
+	}
+
+	cmd := exec.Command(launch.Program, launch.Args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Start(); err != nil {
+		claim.release()
+		return clientExitCode, ErrUnavailable
+	}
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		claim.release()
+		return clientExitCode, ErrUnavailable
+	}
+	identity := Identity{
+		Terminal:      terminal,
+		Nonce:         hex.EncodeToString(nonce),
+		SupervisorPID: os.Getpid(),
+		ChildPID:      cmd.Process.Pid,
+	}
+	if identity.SupervisorPID <= 0 || identity.ChildPID <= 0 || identity.SupervisorPID == identity.ChildPID {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		claim.release()
+		return clientExitCode, ErrUnavailable
+	}
+	if err := writeReceipt(root, Receipt{Version: Version, Identity: identity}); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		claim.release()
+		return clientExitCode, err
+	}
+
+	guard := &legacyGuard{signal: &signalGuard{cmd: cmd, expected: identity}}
+	done := make(chan struct{})
+	go legacyServe(listener, guard, done)
+	waitErr := cmd.Wait()
+	guard.signal.markWaited()
+	close(done)
+	status, statusErr := exitStatus(waitErr)
+	if statusErr != nil {
+		return clientExitCode, statusErr
+	}
+	if guard.wasRequested() {
+		// The group helper re-verifies that this supervisor is still the
+		// live leader on every snapshot; a failed read, an expired bound,
+		// a changed identity or a remaining member all refuse completion.
+		drainCtx, cancel := context.WithTimeout(context.Background(), legacyGeminiDrainTimeout)
+		err := waitLegacyForegroundGroupDrained(drainCtx, legacyGeminiPoll)
+		cancel()
+		if err == nil {
+			completion := LegacyCompletion{
+				Version:  Version,
+				Identity: identity,
+				PGID:     pgid,
+				ExitCode: status,
+			}
+			if err := writeLegacyCompletion(root, completion); err != nil {
+				return clientExitCode, err
+			}
+		}
+	}
+	return status, nil
+}
+
+func legacyServe(listener *net.UnixListener, guard *legacyGuard, done <-chan struct{}) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			select {
+			case <-done:
+				_ = conn.Close()
+				return
+			default:
+			}
+			legacyAnswer(conn, guard)
+		}()
+	}
+}
+
+func legacyAnswer(conn net.Conn, guard *legacyGuard) {
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(RequestTimeout))
+	reader := bufio.NewReader(io.LimitReader(conn, int64(MaxRequestBytes+1)))
+	line, err := reader.ReadBytes('\n')
+	if err != nil || len(line) > MaxRequestBytes {
+		return
+	}
+	var req Request
+	if decodeExact(line, MaxRequestBytes, &req) != nil || !SameRequest(req, guard.signal.expected) {
+		_ = writeResponse(conn, Response{Version: Version, Reason: describe(ErrInvalid)})
+		return
+	}
+	_ = writeResponse(conn, Response{Version: Version, Accepted: guard.accept(), Reason: describe(ErrClosed)})
+}
+
+// legacyCompletionPublishHook is a deterministic same-package seam invoked
+// after the exclusive temp is written and before publication.
+var legacyCompletionPublishHook func()
+
+// writeLegacyCompletion publishes one inode-safe, bounded marker. The final
+// step is a same-directory hard link to the exclusive temp: os.Link fails
+// when the leaf already exists, so a contender created after the initial Lstat
+// can never be replaced. Cleanup removes only the exact temp inode.
+func writeLegacyCompletion(root string, completion LegacyCompletion) error {
+	dir, err := checkRoot(root)
+	if err != nil {
+		return err
+	}
+	body := encode(completion)
+	if len(body) == 0 || len(body) > MaxReceiptBytes {
+		return ErrInvalid
+	}
+	path := filepath.Join(dir, LegacyCompletionFile)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return ErrUnavailable
+	}
+	tmp := filepath.Join(dir, LegacyCompletionFile+".tmp")
+	if _, err := ownedFile(tmp, 0); err == nil {
+		return ErrRoot
+	}
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ErrUnavailable
+	}
+	_, writeErr := file.Write(body)
+	info, statErr := file.Stat()
+	closeErr := file.Close()
+	removeTmp := func() {
+		if info == nil {
+			return
+		}
+		if after, err := os.Lstat(tmp); err == nil && os.SameFile(info, after) {
+			_ = os.Remove(tmp)
+		}
+	}
+	if writeErr != nil || statErr != nil || closeErr != nil {
+		removeTmp()
+		return ErrUnavailable
+	}
+	if legacyCompletionPublishHook != nil {
+		legacyCompletionPublishHook()
+	}
+	if err := os.Link(tmp, path); err != nil {
+		removeTmp()
+		return ErrUnavailable
+	}
+	published, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, published) {
+		removeTmp()
+		return ErrUnavailable
+	}
+	removeTmp()
+	return nil
+}
+
+// ReadLegacyCompletion is the controller-side read of the bounded completion
+// artifact. It uses the shared no-follow regular reader, compares the pre-read
+// inode with the opened handle and repeats the identity check after the read,
+// so a FIFO, symlink or raced replacement cannot block or answer it.
+func ReadLegacyCompletion(ctx context.Context, root string) (LegacyCompletion, error) {
+	dir, err := checkRoot(root)
+	if err != nil {
+		return LegacyCompletion{}, err
+	}
+	path := filepath.Join(dir, LegacyCompletionFile)
+	data, info, err := readOwnedRegular(ctx, path, MaxReceiptBytes)
+	if err != nil {
+		return LegacyCompletion{}, err
+	}
+	var completion LegacyCompletion
+	if decodeExact(data, MaxReceiptBytes, &completion) != nil || !ValidLegacyCompletion(completion) {
+		return LegacyCompletion{}, ErrInvalid
+	}
+	if !ownedLeafStill(ctx, path, info) {
+		return LegacyCompletion{}, ErrUnavailable
+	}
+	return completion, nil
+}

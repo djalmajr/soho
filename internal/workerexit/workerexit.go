@@ -32,6 +32,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -46,6 +47,10 @@ const (
 	ReceiptFile = "bound-v1.json"
 	// SocketFile is the private 0600 Unix socket inside the owned root.
 	SocketFile = "request.sock"
+	// LegacyCompletionFile is the versioned, bounded completion marker a
+	// legacy Gemini supervisor publishes only after an accepted request, a
+	// real child status and a trusted foreground-group drain.
+	LegacyCompletionFile = "completion-v1.json"
 
 	// MaxRequestBytes and MaxReceiptBytes bound every read from the channel.
 	MaxRequestBytes = 4096
@@ -60,11 +65,14 @@ const (
 	RequestTimeout = 2 * time.Second
 )
 
-// OpenCodeAdapter and CodexAdapter are the private adapter identifiers carried
-// in the wrapper argv. They are never public commands or user-facing flags.
+// OpenCodeAdapter, CodexAdapter and LegacyGeminiAdapter are the private
+// adapter identifiers carried in the wrapper argv. They are never public
+// commands or user-facing flags. Legacy Gemini is only reachable through the
+// private supervisor invocation; spawn, release and settings do not route it.
 const (
-	OpenCodeAdapter = "opencode"
-	CodexAdapter    = "codex"
+	OpenCodeAdapter     = "opencode"
+	CodexAdapter        = "codex"
+	LegacyGeminiAdapter = "legacy-gemini"
 )
 
 // ValidAdapterArgs validates only the existing managed native option contract.
@@ -148,6 +156,19 @@ type Response struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// LegacyCompletion is the bounded artifact a legacy Gemini supervisor writes
+// only after an exact accepted request, the real child status and a trusted
+// group drain. Its presence, not a separate claim, is the completion proof a
+// later public retry can read after a controller deadline. The identity is
+// the already qualified launch identity; PGID is the still-live supervisor's
+// own group and ExitCode is the actual child wait status, including 143.
+type LegacyCompletion struct {
+	Version int `json:"version"`
+	Identity
+	PGID     int `json:"pgid"`
+	ExitCode int `json:"exit_code"`
+}
+
 // Launch is the parsed helper invocation: only the program and its argv are
 // passed to exec.Command; the control-only arguments are consumed here.
 type Launch struct {
@@ -210,6 +231,53 @@ func ValidNonce(s string) bool {
 func ValidIdentity(id Identity) bool {
 	return ValidTerminal(id.Terminal) && ValidNonce(id.Nonce) &&
 		id.SupervisorPID > 0 && id.ChildPID > 0
+}
+
+// ValidLegacyTerminal accepts only the exact bounded wN:pN address a legacy
+// Herdr pane reports in its own environment. It is deliberately separate
+// from ValidTerminal: reusing the Core terminal rule here would let a Core
+// address into the legacy private namespace.
+func ValidLegacyTerminal(s string) bool {
+	if len(s) < 5 || len(s) > 20 || s[0] != 'w' {
+		return false
+	}
+	colon := strings.IndexByte(s, ':')
+	if colon < 2 || colon > 9 || colon+2 >= len(s) || s[colon+1] != 'p' {
+		return false
+	}
+	for _, part := range []string{s[1:colon], s[colon+2:]} {
+		if len(part) < 1 || len(part) > 8 {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidLegacyIdentity is the explicit legacy qualification for the private
+// pane, nonce and both distinct positive PIDs. It does not reuse ValidIdentity
+// because that function accepts only Core terminal names.
+func ValidLegacyIdentity(id Identity) bool {
+	return ValidLegacyTerminal(id.Terminal) && ValidNonce(id.Nonce) &&
+		id.SupervisorPID > 0 && id.ChildPID > 0 && id.SupervisorPID != id.ChildPID
+}
+
+// ValidLegacyCompletion checks the completion artifact before a controller
+// trusts it: the exact version, a well-formed identity where the supervisor
+// and child are distinct positive PIDs, a positive PGID equal to the
+// supervisor and an actual child exit status.
+func ValidLegacyCompletion(c LegacyCompletion) bool {
+	return c.Version == Version && ValidLegacyIdentity(c.Identity) &&
+		c.PGID == c.SupervisorPID && c.PGID > 0 &&
+		c.ExitCode >= 0 && c.ExitCode <= 255
 }
 
 // SameRequest reports whether a parsed request is exactly the expected

@@ -19,3 +19,14 @@ func ReadReceipt(context.Context, string) (Receipt, error) { return Receipt{}, E
 
 // Request is unavailable on this platform.
 func Send(context.Context, string, Identity) (bool, error) { return false, ErrUnsupported }
+
+// ReadLegacyCompletion is unavailable where no legacy private socket exists.
+func ReadLegacyCompletion(context.Context, string) (LegacyCompletion, error) {
+	return LegacyCompletion{}, ErrUnsupported
+}
+
+// ReadLegacyReceipt is unavailable on this platform.
+func ReadLegacyReceipt(context.Context, string) (Receipt, error) { return Receipt{}, ErrUnsupported }
+
+// SendLegacy is unavailable on this platform.
+func SendLegacy(context.Context, string, Identity) (bool, error) { return false, ErrUnsupported }

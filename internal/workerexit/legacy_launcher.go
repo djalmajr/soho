@@ -1,0 +1,140 @@
+package workerexit
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// LegacyGeminiLauncherEnv identifies the private launch directory in a newly
+// allocated legacy pane. The directory is also the first PATH entry there.
+const LegacyGeminiLauncherEnv = "SOHO_LEGACY_GEMINI_LAUNCH"
+
+const legacyGeminiLaunchFile = "legacy-launch-v1.json"
+
+type legacyGeminiLaunch struct {
+	Version int    `json:"version"`
+	Program string `json:"program"`
+}
+
+// PrepareLegacyGeminiLauncher binds the native executable and the Soho
+// executable in an owned directory, before allocating the pane. Herdr still
+// starts its canonical gemini command and supplies its ordinary arguments.
+func PrepareLegacyGeminiLauncher(root, executable, program string) error {
+	dir, err := checkRoot(root)
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(executable) || !filepath.IsAbs(program) {
+		return ErrMalformed
+	}
+	launcherInfo, runErr := os.Stat(executable)
+	programInfo, programErr := os.Stat(program)
+	if runErr != nil || programErr != nil ||
+		!launcherInfo.Mode().IsRegular() || launcherInfo.Mode().Perm()&0o111 == 0 ||
+		!programInfo.Mode().IsRegular() || programInfo.Mode().Perm()&0o111 == 0 ||
+		os.SameFile(launcherInfo, programInfo) {
+		return ErrUnavailable
+	}
+	body := encode(legacyGeminiLaunch{Version: Version, Program: program})
+	if len(body) == 0 || len(body) > MaxReceiptBytes {
+		return ErrInvalid
+	}
+	path := filepath.Join(dir, legacyGeminiLaunchFile)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ErrUnavailable
+	}
+	created, statErr := f.Stat()
+	written, writeErr := f.Write(body)
+	closeErr := f.Close()
+	if statErr != nil || writeErr != nil || written != len(body) || closeErr != nil ||
+		os.Symlink(executable, filepath.Join(dir, "gemini")) != nil {
+		if current, err := os.Lstat(path); err == nil && created != nil && os.SameFile(created, current) {
+			_ = os.Remove(path)
+		}
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// RunLegacyGeminiLauncher routes only the private gemini alias. It maps the
+// pane's own address to the existing supervisor entry and propagates the
+// canonical argv with the inherited terminal.
+func RunLegacyGeminiLauncher(argv []string) (handled bool, code int, err error) {
+	root := os.Getenv(LegacyGeminiLauncherEnv)
+	if len(argv) == 0 || filepath.Base(argv[0]) != "gemini" || root == "" {
+		return false, 0, nil
+	}
+	const refusal = 125
+	dir, err := checkRoot(root)
+	if err != nil {
+		return true, refusal, err
+	}
+	running, err := platform.WorkerExecutable()
+	if err != nil {
+		return true, refusal, ErrUnavailable
+	}
+	runningInfo, runErr := os.Stat(running)
+	aliasInfo, aliasErr := os.Stat(filepath.Join(dir, "gemini"))
+	if runErr != nil || aliasErr != nil || !os.SameFile(runningInfo, aliasInfo) {
+		return true, refusal, ErrInvalid
+	}
+	program, err := readLegacyGeminiProgram(dir)
+	if err != nil {
+		return true, refusal, err
+	}
+	programInfo, err := os.Stat(program)
+	if err != nil || !programInfo.Mode().IsRegular() || programInfo.Mode().Perm()&0o111 == 0 ||
+		os.SameFile(runningInfo, programInfo) {
+		return true, refusal, ErrInvalid
+	}
+	_ = os.Unsetenv(LegacyGeminiLauncherEnv)
+	if prefix, tail, ok := strings.Cut(os.Getenv("PATH"), string(os.PathListSeparator)); ok && prefix == dir {
+		_ = os.Setenv("PATH", tail)
+	}
+	if len(argv) == 2 && (argv[1] == "--version" || argv[1] == "--help" || argv[1] == "-h") {
+		// Capability probes retain the native output and status without
+		// claiming the launch directory or starting a supervisor.
+		if err := platform.WorkerEnvExec([]string{"--", program, argv[1]}); err != nil {
+			return true, refusal, ErrUnavailable
+		}
+		return true, 0, nil
+	}
+	pane := os.Getenv("HERDR_PANE_ID")
+	if !ValidLegacyTerminal(pane) || os.Setenv("HC_TERMINAL_ID", pane) != nil {
+		return true, refusal, ErrInvalid
+	}
+	args := append([]string{"--root", dir, "--adapter", LegacyGeminiAdapter, "--", program}, argv[1:]...)
+	code, err = Supervise(args)
+	return true, code, err
+}
+
+func readLegacyGeminiProgram(dir string) (string, error) {
+	path := filepath.Join(dir, legacyGeminiLaunchFile)
+	f, err := platform.OpenRegularFileNoFollow(path)
+	if err != nil {
+		return "", ErrInvalid
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || info.Mode().Perm() != 0o600 || info.Size() <= 0 || info.Size() > MaxReceiptBytes {
+		return "", ErrInvalid
+	}
+	body, err := io.ReadAll(io.LimitReader(f, MaxReceiptBytes+1))
+	if err != nil {
+		return "", ErrInvalid
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, current) || current.Size() != int64(len(body)) {
+		return "", ErrInvalid
+	}
+	var launch legacyGeminiLaunch
+	if decodeExact(body, MaxReceiptBytes, &launch) != nil || launch.Version != Version || !filepath.IsAbs(launch.Program) {
+		return "", ErrInvalid
+	}
+	return launch.Program, nil
+}

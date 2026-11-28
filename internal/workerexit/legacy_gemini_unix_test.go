@@ -1,0 +1,431 @@
+//go:build (darwin && !ios) || (linux && !android)
+
+package workerexit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const (
+	legacyWrapperEnv = "G74_LEGACY_WRAPPER_ENTRY"
+	legacyRootEnv    = "G74_LEGACY_WRAPPER_ROOT"
+	legacyChildDir   = "G74_LEGACY_CHILD_DIR"
+	legacyTerminal   = "w12:p34"
+)
+
+// TestLegacyGeminiWrapperEntry is the re-executed private-CLI seam: the same
+// Supervise entry cmd/soho uses, with a real group already granted by the
+// test that started this process. It does nothing in the normal test run.
+func TestLegacyGeminiWrapperEntry(t *testing.T) {
+	if os.Getenv(legacyWrapperEnv) == "" {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(clientExitCode)
+	}
+	childDir := os.Getenv(legacyChildDir)
+	mode, childCode := "signal", "143"
+	if os.Getenv("G74_LEGACY_EXIT_NOW") != "" {
+		mode, childCode = "exit", "0"
+	}
+	args := []string{
+		"--root", os.Getenv(legacyRootEnv),
+		"--adapter", LegacyGeminiAdapter,
+		"--", exe, "--worker-child", mode, childDir, childCode,
+	}
+	exitCode, err := Supervise(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+	os.Exit(exitCode)
+}
+
+func startLegacyWrapper(t *testing.T, root, childDir string) *exec.Cmd {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestLegacyGeminiWrapperEntry$")
+	cmd.Env = append(os.Environ(),
+		legacyWrapperEnv+"=1",
+		legacyRootEnv+"="+root,
+		legacyChildDir+"="+childDir,
+		"HC_TERMINAL_ID="+legacyTerminal,
+	)
+	// The wrapper must already be its own group leader; the production
+	// shell grants this, and the test harness grants it here.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting legacy wrapper: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	return cmd
+}
+
+func awaitLegacyReceipt(t *testing.T, root string) Receipt {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		receipt, err := ReadLegacyReceipt(ctx, root)
+		cancel()
+		if err == nil {
+			return receipt
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("receipt never appeared: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func awaitLegacyCompletion(t *testing.T, root string) LegacyCompletion {
+	t.Helper()
+	deadline := time.Now().Add(18 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		completion, err := ReadLegacyCompletion(ctx, root)
+		cancel()
+		if err == nil {
+			return completion
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("completion never appeared: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestLegacyGeminiAcceptedFlowPublishesCompletion(t *testing.T) {
+	root := ownedRoot(t)
+	childDir := t.TempDir()
+	wrapper := startLegacyWrapper(t, root, childDir)
+	receipt := awaitLegacyReceipt(t, root)
+	if receipt.Terminal != legacyTerminal || !ValidLegacyIdentity(receipt.Identity) {
+		t.Fatalf("receipt %+v is not the exact legacy pane", receipt)
+	}
+	if receipt.SupervisorPID != wrapper.Process.Pid || receipt.ChildPID <= 0 || receipt.ChildPID == receipt.SupervisorPID {
+		t.Fatalf("receipt PIDs do not bind this wrapper's own child: %+v", receipt.Identity)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	accepted, err := SendLegacy(ctx, root, receipt.Identity)
+	cancel()
+	if err != nil || !accepted {
+		t.Fatalf("accepted=%t err=%v", accepted, err)
+	}
+	_ = wrapper.Wait()
+	if code := wrapper.ProcessState.ExitCode(); code != 143 {
+		t.Fatalf("wrapper exit=%d, want the child's actual 143", code)
+	}
+	completion := awaitLegacyCompletion(t, root)
+	if completion.Identity != receipt.Identity || completion.PGID != wrapper.Process.Pid || completion.ExitCode != 143 {
+		t.Fatalf("completion %+v does not match the requested departure", completion)
+	}
+	// Startup and request artifacts are kept for the future public consumer.
+	for _, leaf := range []string{SocketFile, ReceiptFile, claimName, LegacyCompletionFile} {
+		if _, err := os.Lstat(filepath.Join(root, leaf)); err != nil {
+			t.Fatalf("completion consumer lost %s: %v", leaf, err)
+		}
+	}
+}
+
+func TestLegacyGeminiWrongIdentityRefusesBeforeSignal(t *testing.T) {
+	root := ownedRoot(t)
+	childDir := t.TempDir()
+	wrapper := startLegacyWrapper(t, root, childDir)
+	receipt := awaitLegacyReceipt(t, root)
+	stale := receipt.Identity
+	stale.Nonce = strings.Repeat("0", 32)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	accepted, err := SendLegacy(ctx, root, stale)
+	cancel()
+	if accepted || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("stale request accepted=%t err=%v, want ErrInvalid before any signal", accepted, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, LegacyCompletionFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused request left a completion artifact: %v", err)
+	}
+	// The child is still live: a real snapshot must still list it.
+	snapCtx, snapCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	rows, err := readLegacyGroupSnapshot(snapCtx)
+	snapCancel()
+	if err != nil {
+		t.Fatalf("snapshot after refusal: %v", err)
+	}
+	live := false
+	for _, row := range rows {
+		if row.pid == receipt.ChildPID && row.pgid == wrapper.Process.Pid && legacyGroupStateOf(row.state) == legacyStateLive {
+			live = true
+		}
+	}
+	if !live {
+		t.Fatal("the refused request signalled or removed the owned child")
+	}
+	// The exact request still works on the same channel.
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	accepted, err = SendLegacy(ctx, root, receipt.Identity)
+	cancel()
+	if err != nil || !accepted {
+		t.Fatalf("exact retry accepted=%t err=%v", accepted, err)
+	}
+	_ = wrapper.Wait()
+	if wrapper.ProcessState.ExitCode() != 143 {
+		t.Fatalf("wrapper exit=%d, want 143", wrapper.ProcessState.ExitCode())
+	}
+	_ = awaitLegacyCompletion(t, root)
+}
+
+func TestLegacyGeminiUnsignaledDepartureHasNoCompletion(t *testing.T) {
+	root := ownedRoot(t)
+	childDir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := exec.Command(exe, "-test.run=^TestLegacyGeminiWrapperEntry$")
+	wrapper.Env = append(os.Environ(),
+		legacyWrapperEnv+"=1",
+		legacyRootEnv+"="+root,
+		legacyChildDir+"="+childDir,
+		"HC_TERMINAL_ID="+legacyTerminal,
+		"G74_LEGACY_EXIT_NOW=1",
+	)
+	wrapper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := wrapper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if wrapper.ProcessState == nil {
+			_ = wrapper.Process.Kill()
+			_ = wrapper.Wait()
+		}
+	})
+	_ = wrapper.Wait()
+	if wrapper.ProcessState.ExitCode() != 0 {
+		t.Fatalf("unsignaled child exit=%d, want 0", wrapper.ProcessState.ExitCode())
+	}
+	if _, err := os.Lstat(filepath.Join(root, LegacyCompletionFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("plain child departure claimed completion: %v", err)
+	}
+}
+
+func TestLegacyGeminiLiveMemberHoldsCompletionUntilDrain(t *testing.T) {
+	root := ownedRoot(t)
+	childDir := t.TempDir()
+	wrapper := startLegacyWrapper(t, root, childDir)
+	receipt := awaitLegacyReceipt(t, root)
+
+	// A joined same-group witness outlives the signalled child. The wrapper
+	// must stay in its bounded drain and withhold completion until it leaves.
+	witness := exec.Command("/bin/sleep", "2")
+	witness.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: wrapper.Process.Pid}
+	if err := witness.Start(); err != nil {
+		t.Fatalf("starting owned witness: %v", err)
+	}
+	t.Cleanup(func() { _ = witness.Wait() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	accepted, err := SendLegacy(ctx, root, receipt.Identity)
+	cancel()
+	if err != nil || !accepted {
+		t.Fatalf("accepted=%t err=%v", accepted, err)
+	}
+	// While the witness is live, the wrapper has not returned and no
+	// completion artifact exists.
+	time.Sleep(200 * time.Millisecond)
+	if wrapper.ProcessState != nil {
+		t.Fatal("wrapper returned while a same-group member was still live")
+	}
+	if _, err := os.Lstat(filepath.Join(root, LegacyCompletionFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("completion was published before the group drained: %v", err)
+	}
+	_ = wrapper.Wait()
+	if wrapper.ProcessState.ExitCode() != 143 {
+		t.Fatalf("wrapper exit=%d, want 143", wrapper.ProcessState.ExitCode())
+	}
+	completion := awaitLegacyCompletion(t, root)
+	if completion.ExitCode != 143 || completion.PGID != wrapper.Process.Pid {
+		t.Fatalf("completion %+v after drain", completion)
+	}
+}
+
+func legacyCompletionFixture() LegacyCompletion {
+	return LegacyCompletion{
+		Version: Version,
+		Identity: Identity{
+			Terminal: legacyTerminal, Nonce: strings.Repeat("a", 32),
+			SupervisorPID: 100, ChildPID: 101,
+		},
+		PGID: 100, ExitCode: 143,
+	}
+}
+
+func withPublishHook(t *testing.T, hook func()) {
+	t.Helper()
+	legacyCompletionPublishHook = hook
+	t.Cleanup(func() { legacyCompletionPublishHook = nil })
+}
+
+func withReadHook(t *testing.T, hook func()) {
+	t.Helper()
+	legacyArtifactReadHook = hook
+	t.Cleanup(func() { legacyArtifactReadHook = nil })
+}
+
+func withPostReadHook(t *testing.T, hook func()) {
+	t.Helper()
+	legacyArtifactPostReadHook = hook
+	t.Cleanup(func() { legacyArtifactPostReadHook = nil })
+}
+
+func TestWriteLegacyCompletionNeverReplacesContender(t *testing.T) {
+	root := ownedRoot(t)
+	path := filepath.Join(root, LegacyCompletionFile)
+	var contenderInfo os.FileInfo
+	// The leaf is absent when publication starts; the contender appears
+	// only in the window after the initial Lstat and before the final link.
+	withPublishHook(t, func() {
+		_ = os.WriteFile(path, []byte("contender\n"), 0o600)
+		contenderInfo, _ = os.Lstat(path)
+	})
+	if err := writeLegacyCompletion(root, legacyCompletionFixture()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("raced publication err=%v, want ErrUnavailable", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != "contender\n" {
+		t.Fatalf("the contender was replaced: after=%q err=%v", after, err)
+	}
+	afterInfo, err := os.Lstat(path)
+	if err != nil || !os.SameFile(contenderInfo, afterInfo) {
+		t.Fatalf("the contender inode was replaced: err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, LegacyCompletionFile+".tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("exact temp inode was not cleaned: %v", err)
+	}
+}
+
+func TestReadLegacyCompletionRacedLeafIsRefused(t *testing.T) {
+	root := ownedRoot(t)
+	path := filepath.Join(root, LegacyCompletionFile)
+	if err := writeLegacyCompletion(root, legacyCompletionFixture()); err != nil {
+		t.Fatal(err)
+	}
+	other := legacyCompletionFixture()
+	other.Nonce = strings.Repeat("b", 32)
+	withReadHook(t, func() {
+		_ = os.Remove(path)
+		_ = os.WriteFile(path, encode(other), 0o600)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := ReadLegacyCompletion(ctx, root); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("raced completion read err=%v, want ErrUnavailable", err)
+	}
+}
+
+func TestReadLegacyReceiptRacedLeafIsRefused(t *testing.T) {
+	root := ownedRoot(t)
+	path := filepath.Join(root, ReceiptFile)
+	first := Receipt{Version: Version, Identity: Identity{
+		Terminal: testTerminal, Nonce: strings.Repeat("a", 32), SupervisorPID: 100, ChildPID: 101,
+	}}
+	if err := writeReceipt(root, first); err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.Nonce = strings.Repeat("b", 32)
+	withReadHook(t, func() {
+		_ = os.Remove(path)
+		_ = os.WriteFile(path, encode(second), 0o600)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := ReadLegacyReceipt(ctx, root); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("raced receipt read err=%v, want ErrUnavailable", err)
+	}
+}
+
+func TestLegacyArtifactsRefuseFIFOAndSymlinkLeaves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		leaf string
+		read func(context.Context, string) error
+	}{
+		{"completion", LegacyCompletionFile, func(ctx context.Context, root string) error {
+			_, err := ReadLegacyCompletion(ctx, root)
+			return err
+		}},
+		{"receipt", ReceiptFile, func(ctx context.Context, root string) error {
+			_, err := ReadLegacyReceipt(ctx, root)
+			return err
+		}},
+	} {
+		t.Run(tc.name+" fifo", func(t *testing.T) {
+			root := ownedRoot(t)
+			if err := syscall.Mkfifo(filepath.Join(root, tc.leaf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			err := tc.read(ctx, root)
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("FIFO leaf err=%v, want ErrUnavailable", err)
+			}
+			if time.Since(started) > 400*time.Millisecond {
+				t.Fatal("the FIFO leaf blocked the controller past its deadline")
+			}
+		})
+		t.Run(tc.name+" symlink", func(t *testing.T) {
+			root := ownedRoot(t)
+			target := filepath.Join(root, "target")
+			if err := os.WriteFile(target, []byte("x\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, filepath.Join(root, tc.leaf)); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := tc.read(ctx, root); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("symlink leaf err=%v, want ErrUnavailable", err)
+			}
+		})
+	}
+}
+
+func TestReadLegacyCompletionReplacedDuringReadIsRefused(t *testing.T) {
+	root := ownedRoot(t)
+	path := filepath.Join(root, LegacyCompletionFile)
+	if err := writeLegacyCompletion(root, legacyCompletionFixture()); err != nil {
+		t.Fatal(err)
+	}
+	other := legacyCompletionFixture()
+	other.Nonce = strings.Repeat("c", 32)
+	withPostReadHook(t, func() {
+		_ = os.Remove(path)
+		_ = os.WriteFile(path, encode(other), 0o600)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := ReadLegacyCompletion(ctx, root); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("leaf replaced during the read err=%v, want ErrUnavailable", err)
+	}
+}
