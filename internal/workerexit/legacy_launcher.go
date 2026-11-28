@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/platform"
@@ -61,9 +62,8 @@ func PrepareLegacyGeminiLauncher(root, executable, program string) error {
 	return nil
 }
 
-// RunLegacyGeminiLauncher routes only the private gemini alias. It maps the
-// pane's own address to the existing supervisor entry and propagates the
-// canonical argv with the inherited terminal.
+// RunLegacyGeminiLauncher routes only the private gemini alias. It passes
+// the canonical argv to the supervisor with the inherited terminal.
 func RunLegacyGeminiLauncher(argv []string) (handled bool, code int, err error) {
 	root := os.Getenv(LegacyGeminiLauncherEnv)
 	if len(argv) == 0 || filepath.Base(argv[0]) != "gemini" || root == "" {
@@ -93,8 +93,10 @@ func RunLegacyGeminiLauncher(argv []string) (handled bool, code int, err error) 
 		return true, refusal, ErrInvalid
 	}
 	_ = os.Unsetenv(LegacyGeminiLauncherEnv)
-	if prefix, tail, ok := strings.Cut(os.Getenv("PATH"), string(os.PathListSeparator)); ok && prefix == dir {
-		_ = os.Setenv("PATH", tail)
+	if path, present := os.LookupEnv("PATH"); present {
+		entries := filepath.SplitList(path)
+		entries = slices.DeleteFunc(entries, func(entry string) bool { return entry == dir })
+		_ = os.Setenv("PATH", strings.Join(entries, string(os.PathListSeparator)))
 	}
 	if len(argv) == 2 && (argv[1] == "--version" || argv[1] == "--help" || argv[1] == "-h") {
 		// Capability probes retain the native output and status without
@@ -105,7 +107,7 @@ func RunLegacyGeminiLauncher(argv []string) (handled bool, code int, err error) 
 		return true, 0, nil
 	}
 	pane := os.Getenv("HERDR_PANE_ID")
-	if !ValidLegacyTerminal(pane) || os.Setenv("HC_TERMINAL_ID", pane) != nil {
+	if !ValidLegacyTerminal(pane) {
 		return true, refusal, ErrInvalid
 	}
 	args := append([]string{"--root", dir, "--adapter", LegacyGeminiAdapter, "--", program}, argv[1:]...)

@@ -138,7 +138,11 @@ func Supervise(args []string) (code int, err error) {
 	switch adapter {
 	case LegacyGeminiAdapter:
 		// Legacy panes use their own bounded wN:pN address and are
-		// qualified inside the legacy supervisor, not by ValidTerminal.
+		// qualified inside the legacy supervisor. The direct private
+		// adapter entry also supports its existing test/controller input.
+		if pane := os.Getenv("HERDR_PANE_ID"); pane != "" {
+			terminal = pane
+		}
 		return superviseLegacyGeminiRuntime(launch.Root, terminal, launch)
 	case OpenCodeAdapter:
 		if !ValidTerminal(terminal) {
