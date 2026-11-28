@@ -12,10 +12,9 @@ import (
 func legacyProgramID(os.FileInfo) string { return "" }
 
 // LegacyChildProgramQualified keeps the old single-executable coverage on
-// platforms without the exact argument-vector and start-identity reads. It is
-// never an interpreter-backed match there.
-func LegacyChildProgramQualified(pid int, program, programID string, _ platform.Env) bool {
-	if pid <= 0 || program == "" || programID != "" {
+// platforms without the exact parent/group/start-identity reads.
+func LegacyChildProgramQualified(pid, supervisorPID int, program, programID, expectedStart string, _ platform.Env) bool {
+	if pid <= 0 || program == "" || programID != "" || expectedStart == "" {
 		return false
 	}
 	exe, err := platform.ProcExecutable(pid)

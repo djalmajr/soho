@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/djalmajr/soho/internal/platform"
@@ -25,15 +27,33 @@ func legacyProgramID(info os.FileInfo) string {
 	return fmt.Sprintf("%x:%x", stat.Dev, stat.Ino)
 }
 
+func legacyProcessField(pid int, field string, env platform.Env) (int, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	locale := env.Clone()
+	locale["LC_ALL"] = "C"
+	r := platform.RunCli("ps", []string{"-o", field + "=", "-p", strconv.Itoa(pid)}, platform.RunOptions{Env: locale, TimeoutMs: 5000})
+	if r.NotFound || r.TimedOut || r.Error != "" || r.Status == nil || *r.Status != 0 {
+		return 0, false
+	}
+	fields := strings.Fields(r.Stdout)
+	if len(fields) != 1 {
+		return 0, false
+	}
+	value, err := strconv.Atoi(fields[0])
+	return value, err == nil && value > 0
+}
+
 // LegacyChildProgramQualified proves that pid is the still-live direct child
-// of the prepared plan. A Node interpreter running a shebang CLI, or a
-// version-manager shim that execs one, has a kernel executable that is not the
-// selected script: the exact argument vector may still name the prepared
-// program. Each candidate is compared by inode, never by basename or label,
-// and the identity read is bracketed with two ProcStartIdentity reads. No
-// argument text is logged or returned.
-func LegacyChildProgramQualified(pid int, program, programID string, env platform.Env) bool {
-	if pid <= 0 || program == "" || !filepath.IsAbs(program) {
+// of the qualified supervisor and was started from the exact prepared plan.
+// The proof is a launch-owned start identity written by that supervisor, a
+// direct kernel parent and foreground group match, and a stable process
+// lifetime bracketed around one executable read. An interpreter that execs
+// over the original script is legitimate: no argv token or executable name is
+// used as the plan identity. No raw argument text is read or logged.
+func LegacyChildProgramQualified(pid, supervisorPID int, program, programID, expectedStart string, env platform.Env) bool {
+	if pid <= 0 || supervisorPID <= 0 || pid == supervisorPID || program == "" || !filepath.IsAbs(program) || expectedStart == "" {
 		return false
 	}
 	prepared, err := os.Stat(program)
@@ -43,24 +63,22 @@ func LegacyChildProgramQualified(pid int, program, programID string, env platfor
 	if programID != "" && legacyProgramID(prepared) != programID {
 		return false
 	}
+	if parent, ok := legacyProcessField(pid, "ppid", env); !ok || parent != supervisorPID {
+		return false
+	}
+	if group, ok := legacyProcessField(pid, "pgid", env); !ok || group != supervisorPID {
+		return false
+	}
 	before, _, beforeLive := platform.ProcStartIdentity(pid, env)
-	if before == "" || beforeLive != platform.ProcRunning {
+	if before == "" || beforeLive != platform.ProcRunning || before != expectedStart {
 		return false
 	}
-	exe, argv, err := platform.ProcExec(pid)
+	exe, _, exeErr := platform.ProcExec(pid)
 	after, _, afterLive := platform.ProcStartIdentity(pid, env)
-	if err != nil || after == "" || afterLive != platform.ProcRunning || before != after {
+	if exeErr != nil || exe == "" || after == "" || afterLive != platform.ProcRunning || after != expectedStart {
 		return false
 	}
-	if legacySameFile(exe, prepared) {
-		return true
-	}
-	for _, token := range argv {
-		if filepath.IsAbs(token) && legacySameFile(token, prepared) {
-			return true
-		}
-	}
-	return false
+	return true
 }
 
 func legacySameFile(path string, expected os.FileInfo) bool {

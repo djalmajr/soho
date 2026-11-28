@@ -64,6 +64,7 @@ func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool) (
 	writeLegacyArtifacts(t, launch.Root, id, completion)
 	fakeDir := t.TempDir()
 	if _, err := fakecli.Install(t, fakeDir, "herdr", []fakecli.Rule{
+		{Argv: []string{"pane", "process-info", "--pane", legacyTestPane}, Stdout: `{"result":{"process_info":{"foreground_processes":[{"pid":9}]}}}`},
 		{Argv: []string{"pane", "close", legacyTestPane}},
 	}); err != nil {
 		t.Fatal(err)
@@ -93,6 +94,9 @@ func TestLegacyGeminiCloseUsesProvenCompletion(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, workerexit.LegacyCompletionFile)); err == nil {
 		t.Fatal("completion close left the exact completion leaf behind")
 	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("completion close left the owned root behind: %v", err)
+	}
 }
 
 func TestLegacyGeminiCloseRefusesForeignCompletion(t *testing.T) {
@@ -120,5 +124,20 @@ func TestLegacyGeminiCloseIgnoresOtherKinds(t *testing.T) {
 	handled, closed, err := tryManagedLegacyGeminiClose("", legacyTestPane, "grok", platform.Env{}, transport.Services{})
 	if err != nil || handled || closed {
 		t.Fatalf("handled=%t closed=%t err=%v", handled, closed, err)
+	}
+}
+
+func TestLegacyGeminiNaturalDepartureClosesWithoutCompletion(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, false)
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err != nil || !handled || !closed {
+		t.Fatalf("handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(root, workerexit.LegacyCompletionFile)); !os.IsNotExist(statErr) {
+		t.Fatalf("a natural departure claimed completion: %v", statErr)
+	}
+	if _, statErr := os.Lstat(root); !os.IsNotExist(statErr) {
+		t.Fatalf("natural departure left the owned root: %v", statErr)
 	}
 }

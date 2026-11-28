@@ -383,6 +383,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 					// and owned leaves, including after an explicit force.
 					discardWorkerExitIfGone(sd, pane, svc)
 				}
+				if !hcMode && kind == "gemini" {
+					discardManagedLegacyByPane(sd, pane)
+				}
 				suffix := ""
 				if burst {
 					suffix = " (temporary)"
@@ -594,6 +597,9 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 			// The cooperative path has already discarded its own state;
 			// this is a second, inode-safe confirmation, not a new action.
 			discardWorkerExitIfGone(sd, orphan.Pane, svc)
+		}
+		if !hcMode && kind == "gemini" {
+			discardManagedLegacyByPane(sd, orphan.Pane)
 		}
 		core.ReleasedPanesForget(ctx, env, cwd, orphan.Pane)
 		if observer.Generation != "" {

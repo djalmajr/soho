@@ -2,10 +2,9 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +26,45 @@ func legacyGeminiCloseBounds(env platform.Env) time.Duration {
 	return deadline
 }
 
+func legacyForegroundHasPID(ctx context.Context, svc transport.Services, pane string, pid int) (bool, bool) {
+	legacy, ok := svc.Runtime.(transport.LegacyTransport)
+	if !ok {
+		return false, false
+	}
+	reply := legacy.ProcessInfo(ctx, transport.Target{ID: pane}, transport.Call{})
+	if reply.Err != nil || !reply.Valid {
+		return false, false
+	}
+	return processInfoHasPID(reply.Value, pid), true
+}
+
+func legacyCallerMatches(svc transport.Services, launch *workerexit.LegacyLaunch) bool {
+	caller := svc.Runtime.Caller().WorkspaceID
+	return caller == "" || caller == launch.Workspace
+}
+
+// discardManagedLegacy finishes one verified launch and reports any leaf the
+// exact discard refused to remove. A preserved leaf keeps the pane's evidence
+// honest instead of silently claiming full cleanup.
+func discardManagedLegacy(sd, pane string, launch *workerexit.LegacyLaunch) {
+	preserved, err := workerexit.DiscardLegacyLaunch(sd, pane, launch.ID)
+	if err != nil {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: legacy gemini index %s was kept: %v\n", pane, err)
+		return
+	}
+	for _, leaf := range preserved {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: legacy gemini leaf %s was preserved; inspect the owned root\n", leaf)
+	}
+}
+
+func closeLegacyPane(svc transport.Services, pane string) bool {
+	if svc.Runtime.Close(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value {
+		return true
+	}
+	// A pane removed between completion and close is a confirmed close.
+	return svc.Terminal.GetGone(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
+}
+
 func tryManagedLegacyGeminiClose(sd, pane, kind string, env platform.Env, svc transport.Services) (handled, closed bool, err error) {
 	if kind != "gemini" || env.Get("SOHO_TRANSPORT") == "hc" {
 		return false, false, nil
@@ -38,60 +76,98 @@ func tryManagedLegacyGeminiClose(sd, pane, kind string, env platform.Env, svc tr
 	if lookupErr != nil {
 		return true, false, permanentManaged("legacy gemini launch index is unusable (%v); pane %s was not closed", lookupErr, pane)
 	}
+	if !legacyCallerMatches(svc, launch) {
+		return true, false, permanentManaged("pane %s is not owned by the caller's workspace; it was not closed", pane)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), legacyGeminiCloseBounds(env))
 	defer cancel()
 
 	completion, completionErr := workerexit.ReadLegacyCompletion(ctx, launch.Root)
-	requested := completionErr == nil && completion.Identity == launch.Identity
-	if !requested {
+	proven := completionErr == nil && completion.Identity == launch.Identity
+	if proven {
+		// A retry after a controller deadline still has to prove the pane
+		// no longer holds the receipted child before closing by address.
+		hasPID, readable := legacyForegroundHasPID(ctx, svc, pane, launch.Identity.ChildPID)
+		if !readable || hasPID {
+			return true, false, permanentManaged("pane %s no longer proves the completed legacy gemini foreground; it was not closed", pane)
+		}
+	} else {
 		receipt, receiptErr := workerexit.ReadLegacyReceipt(ctx, launch.Root)
 		if receiptErr != nil || !workerexit.ValidLegacyIdentity(receipt.Identity) || receipt.Identity != launch.Identity {
 			return true, false, permanentManaged("pane %s no longer carries its exact legacy gemini receipt; it was not closed", pane)
 		}
-		if !workerexit.LegacyGroupLeaderLive(ctx, receipt.Identity.SupervisorPID) {
-			return true, false, permanentManaged("the legacy gemini supervisor of %s is no longer the live group leader; it was not closed", pane)
+		hasPID, readable := legacyForegroundHasPID(ctx, svc, pane, receipt.Identity.ChildPID)
+		if !readable {
+			return true, false, permanentManaged("pane %s has no readable legacy gemini foreground; it was not closed", pane)
 		}
-		accepted, sendErr := workerexit.SendLegacy(ctx, launch.Root, receipt.Identity)
-		if sendErr != nil || !accepted {
-			return true, false, fmt.Errorf("the exact legacy gemini close request was not accepted for %s; its state was kept", pane)
-		}
-		launch.Requested = true
-		_ = workerexit.RecordLegacyLaunch(sd, pane, launch)
-		deadline := time.Now().Add(legacyGeminiCloseBounds(env))
-		for {
-			completion, completionErr = workerexit.ReadLegacyCompletion(ctx, launch.Root)
-			if completionErr == nil && completion.Identity == launch.Identity {
-				requested = true
-				break
+		if workerexit.LegacyGroupLeaderLive(ctx, receipt.Identity.SupervisorPID) {
+			accepted, sendErr := workerexit.SendLegacy(ctx, launch.Root, receipt.Identity)
+			if sendErr != nil || !accepted {
+				return true, false, fmt.Errorf("the exact legacy gemini close request was not accepted for %s; its state was kept", pane)
 			}
-			if ctx.Err() != nil || time.Now().After(deadline) {
-				return true, false, fmt.Errorf("legacy gemini completion for %s was not proven before the deadline; its state was kept for retry", pane)
+			if err := workerexit.RecordLegacyLaunch(sd, pane, launch); err != nil {
+				return true, false, fmt.Errorf("legacy gemini request state for %s could not be kept; pane was not closed", pane)
 			}
-			time.Sleep(25 * time.Millisecond)
+			deadline := time.Now().Add(legacyGeminiCloseBounds(env))
+			for {
+				completion, completionErr = workerexit.ReadLegacyCompletion(ctx, launch.Root)
+				if completionErr == nil && completion.Identity == launch.Identity {
+					proven = true
+					break
+				}
+				if ctx.Err() != nil || time.Now().After(deadline) {
+					return true, false, fmt.Errorf("legacy gemini completion for %s was not proven before the deadline; its state was kept for retry", pane)
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if hasPID, readable = legacyForegroundHasPID(ctx, svc, pane, receipt.Identity.ChildPID); !readable || hasPID {
+				return true, false, permanentManaged("pane %s still holds the legacy gemini child after completion; it was not closed", pane)
+			}
+		} else {
+			// F1: a natural or crashed departure leaves no live supervisor.
+			// An empty foreground proves the shell is back; close without
+			// claiming cooperative completion.
+			if hasPID {
+				return true, false, permanentManaged("pane %s still holds the legacy gemini child with no live supervisor; it was not closed", pane)
+			}
 		}
 	}
 
-	result := svc.Runtime.Close(context.Background(), transport.Target{ID: pane}, transport.Call{})
-	if !result.Value {
-		return true, false, fmt.Errorf("the legacy gemini pane %s could not be closed after proven completion", pane)
+	if !closeLegacyPane(svc, pane) {
+		return true, false, fmt.Errorf("the legacy gemini pane %s could not be closed after its state was retired", pane)
 	}
-	removeLegacyGeminiLeaves(sd, pane, launch)
+	discardManagedLegacy(sd, pane, launch)
 	return true, true, nil
 }
 
-// removeLegacyGeminiLeaves removes only the exact bounded leaves of the
-// verified launch. A foreign or replaced leaf is preserved.
-func removeLegacyGeminiLeaves(sd, pane string, launch *workerexit.LegacyLaunch) {
-	for _, leaf := range []string{
-		workerexit.LegacyCompletionFile, workerexit.ReceiptFile, workerexit.SocketFile,
-		"claim", "gemini", "legacy-launch-v1.json",
-	} {
-		path := filepath.Join(launch.Root, leaf)
-		info, err := os.Lstat(path)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		_ = os.Remove(path)
+func processInfoHasPID(raw json.RawMessage, pid int) bool {
+	var info struct {
+		Result struct {
+			ProcessInfo struct {
+				ForegroundProcesses []struct {
+					PID int `json:"pid"`
+				} `json:"foreground_processes"`
+			} `json:"process_info"`
+		} `json:"result"`
 	}
-	_ = workerexit.RemoveLegacyLaunch(sd, pane, launch.ID)
+	if json.Unmarshal(raw, &info) != nil {
+		return false
+	}
+	for _, proc := range info.Result.ProcessInfo.ForegroundProcesses {
+		if proc.PID == pid {
+			return true
+		}
+	}
+	return false
+}
+
+// discardManagedLegacyByPane retires a verified legacy launch found by pane
+// after a force close or a confirmed absence. An unusable index is ignored:
+// force is the operator's escape hatch and must not become a new refusal.
+func discardManagedLegacyByPane(sd, pane string) {
+	launch, err := workerexit.LookupLegacyLaunch(sd, pane)
+	if err != nil {
+		return
+	}
+	discardManagedLegacy(sd, pane, launch)
 }

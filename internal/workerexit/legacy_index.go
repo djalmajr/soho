@@ -1,6 +1,8 @@
 package workerexit
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -98,15 +100,24 @@ func writeLegacyIndex(path string, rec legacyIndexRecord) error {
 		return ErrUnreadable
 	}
 	body = append(body, '\n')
-	tmp := path + ".tmp"
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return ErrUnreadable
+	}
+	tmp := path + ".tmp-" + hex.EncodeToString(nonce)
 	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return ErrUnreadable
 	}
+	info, statErr := file.Stat()
 	_, writeErr := file.Write(body)
 	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil || os.Rename(tmp, path) != nil {
-		_ = os.Remove(tmp)
+	if statErr != nil || writeErr != nil || closeErr != nil || os.Rename(tmp, path) != nil {
+		if info != nil {
+			if after, err := os.Lstat(tmp); err == nil && os.SameFile(info, after) {
+				_ = os.Remove(tmp)
+			}
+		}
 		return ErrUnreadable
 	}
 	return nil
@@ -182,4 +193,84 @@ func RemoveLegacyLaunch(stateDir, pane, id string) error {
 		return err
 	}
 	return os.Remove(path)
+}
+
+// DiscardLegacyLaunch retires one verified legacy launch: the index is removed
+// only when its ID still matches, then the exact owned leaves and the now-empty
+// root are removed. A replaced or unexpected leaf is preserved and named in
+// the returned list; no recursion follows a replacement.
+func DiscardLegacyLaunch(stateDir, pane, id string) (preserved []string, err error) {
+	launch, err := LookupLegacyLaunch(stateDir, pane)
+	if err != nil {
+		return nil, err
+	}
+	if launch.ID != id {
+		return nil, ErrMismatched
+	}
+	path, err := legacyIndexPath(stateDir, pane)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	root, err := checkRoot(launch.Root)
+	if err != nil {
+		return nil, err
+	}
+	type leafKind int
+	const (
+		regularLeaf leafKind = iota
+		socketLeaf
+		directoryLeaf
+		symlinkLeaf
+	)
+	for _, leaf := range []struct {
+		name string
+		kind leafKind
+	}{
+		{LegacyCompletionFile, regularLeaf},
+		{legacyGeminiLaunchFile, regularLeaf},
+		{LegacyChildIdentityFile, regularLeaf},
+		{ReceiptFile, regularLeaf},
+		{SocketFile, socketLeaf},
+		{claimName, directoryLeaf},
+		{"gemini", symlinkLeaf},
+	} {
+		leafPath := filepath.Join(root, leaf.name)
+		info, statErr := os.Lstat(leafPath)
+		if statErr != nil {
+			continue
+		}
+		match := false
+		switch leaf.kind {
+		case regularLeaf:
+			match = info.Mode().IsRegular() && info.Mode().Perm() == 0o600 && owned(info)
+		case socketLeaf:
+			match = info.Mode()&os.ModeSocket != 0 && info.Mode().Perm() == 0o600 && owned(info)
+		case directoryLeaf:
+			match = info.IsDir() && info.Mode().Perm() == 0o700 && owned(info)
+		case symlinkLeaf:
+			match = info.Mode()&os.ModeSymlink != 0 && owned(info)
+		}
+		if !match {
+			preserved = append(preserved, leaf.name)
+			continue
+		}
+		if removeErr := os.Remove(leafPath); removeErr != nil {
+			preserved = append(preserved, leaf.name)
+		}
+	}
+	// The root is removed only when nothing unexpected remains.
+	if len(preserved) == 0 {
+		if entries, readErr := os.ReadDir(root); readErr == nil && len(entries) != 0 {
+			for _, entry := range entries {
+				preserved = append(preserved, entry.Name())
+			}
+		}
+	}
+	if len(preserved) == 0 {
+		_ = os.Remove(root)
+	}
+	return preserved, nil
 }

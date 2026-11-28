@@ -53,7 +53,8 @@ func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, env platfor
 	if err != nil || !workerexit.ValidLegacyIdentity(receipt.Identity) || receipt.Identity.Terminal != o.pane {
 		core.DieFriction("spawn: the legacy gemini pane did not publish the exact managed receipt", 4, "", "spawn")
 	}
-	launch.Identity = receipt.Identity
+	qualified := *launch
+	qualified.Identity = receipt.Identity
 	if !workerexit.LegacyGroupLeaderLive(ctx, receipt.Identity.SupervisorPID) {
 		core.DieFriction("spawn: the legacy gemini supervisor is not the live foreground group leader", 4, "", "spawn")
 	}
@@ -68,11 +69,15 @@ func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, env platfor
 	if !processInfoHasPID(reply.Value, receipt.Identity.ChildPID) {
 		core.DieFriction("spawn: the legacy gemini pane does not carry the receipted child", 4, "", "spawn")
 	}
-	// The prepared plan is qualified by inode, and the direct child is
-	// qualified either by its kernel executable or by an exact argument path
-	// (an interpreter-backed shebang or version-manager shim). A bare PID, a
-	// basename or ps comm is never enough.
-	if !workerexit.LegacyChildProgramQualified(receipt.Identity.ChildPID, launch.Program, launch.ProgramID, env) {
+	// The launch-owned child proof was written by the exact supervisor before
+	// the receipt. Bind the direct child by parent, group and start identity;
+	// an interpreter exec over the prepared script is legitimate.
+	proof, proofErr := workerexit.ReadLegacyChildIdentity(launch.Root)
+	if proofErr != nil || proof.ChildPID != receipt.Identity.ChildPID || proof.ProgramID != launch.ProgramID {
+		core.DieFriction("spawn: the legacy gemini child plan proof is unavailable", 4, "", "spawn")
+	}
+	if !workerexit.LegacyChildProgramQualified(receipt.Identity.ChildPID, receipt.Identity.SupervisorPID,
+		launch.Program, launch.ProgramID, proof.Start, env) {
 		core.DieFriction("spawn: the receipted legacy gemini child is not the selected native program", 4, "", "spawn")
 	}
 	if exe, err := platform.ProcExecutable(receipt.Identity.SupervisorPID); err == nil {
@@ -83,10 +88,12 @@ func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, env platfor
 			core.DieFriction("spawn: the legacy gemini supervisor is not the private soho executable", 4, "", "spawn")
 		}
 	}
-	launch.PGID = receipt.Identity.SupervisorPID
-	if err := workerexit.RecordLegacyLaunch(o.registryDir, o.pane, launch); err != nil {
+	qualified.PGID = receipt.Identity.SupervisorPID
+	if err := workerexit.RecordLegacyLaunch(o.registryDir, o.pane, &qualified); err != nil {
 		core.DieFriction("spawn: could not index the managed legacy gemini launch", 4, "", "spawn")
 	}
+	launch.Identity = qualified.Identity
+	launch.PGID = qualified.PGID
 }
 
 func processInfoHasPID(raw json.RawMessage, pid int) bool {

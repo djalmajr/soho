@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -166,32 +167,65 @@ func TestLegacyChildProgramQualifiedInterpreterScript(t *testing.T) {
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec /bin/sleep 3\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	child := exec.Command(script)
-	if err := child.Start(); err != nil {
-		t.Fatalf("starting interpreter-backed CLI: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = child.Process.Kill()
-		_ = child.Wait()
-	})
-	id := legacyProgramIDFromPath(script)
-	env := platform.Env{"PATH": "/bin:/usr/bin"}
-	if !LegacyChildProgramQualified(child.Process.Pid, script, id, env) {
-		t.Fatal("the prepared interpreter-backed CLI was not qualified")
-	}
-
-	other := exec.Command("/bin/sleep", "3")
-	if err := other.Start(); err != nil {
+	pidFile := filepath.Join(dir, "child.pid")
+	supervisorScript := filepath.Join(dir, "supervisor")
+	scriptBody := fmt.Sprintf("#!/bin/sh\n%s &\necho $! > %s\nwait\n", strconv.Quote(script), strconv.Quote(pidFile))
+	if err := os.WriteFile(supervisorScript, []byte(scriptBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = other.Process.Kill()
-		_ = other.Wait()
-	})
-	if LegacyChildProgramQualified(other.Process.Pid, script, id, env) {
-		t.Fatal("an unrelated process qualified for the prepared plan")
+	supervisor := exec.Command(supervisorScript)
+	supervisor.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := supervisor.Start(); err != nil {
+		t.Fatalf("starting owned supervisor: %v", err)
 	}
-	if LegacyChildProgramQualified(child.Process.Pid, script, strings.Repeat("0", len(id)), env) {
+	t.Cleanup(func() {
+		_ = supervisor.Process.Kill()
+		_ = supervisor.Wait()
+	})
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		data, err := os.ReadFile(pidFile)
+		if err == nil {
+			childPID, err = strconv.Atoi(strings.TrimSpace(string(data)))
+			if err == nil && childPID > 0 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("owned supervisor did not publish its direct child")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	env := platform.Env{"PATH": "/bin:/usr/bin"}
+	// Wait until the shebang script has actually exec'd its final interpreter.
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		exe, _, err := platform.ProcExec(childPID)
+		if err == nil && strings.HasSuffix(exe, "/sleep") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the child never exec'd the final interpreter")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	start, _, live := platform.ProcStartIdentity(childPID, env)
+	if start == "" || live != platform.ProcRunning {
+		t.Fatal("direct child start identity unavailable")
+	}
+	id := legacyProgramIDFromPath(script)
+	if !LegacyChildProgramQualified(childPID, supervisor.Process.Pid, script, id, start, env) {
+		t.Fatal("the prepared interpreter-backed CLI was not qualified")
+	}
+	if LegacyChildProgramQualified(childPID, supervisor.Process.Pid, script, strings.Repeat("0", len(id)), start, env) {
 		t.Fatal("a substituted prepared plan qualified")
+	}
+	if LegacyChildProgramQualified(childPID, supervisor.Process.Pid+1, script, id, start, env) {
+		t.Fatal("a foreign supervisor qualified")
+	}
+	if LegacyChildProgramQualified(childPID, supervisor.Process.Pid, script, id, strings.Repeat("0", len(start)), env) {
+		t.Fatal("a changed child start identity qualified")
 	}
 }

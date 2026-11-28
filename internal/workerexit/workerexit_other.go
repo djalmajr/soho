@@ -2,7 +2,10 @@
 
 package workerexit
 
-import "context"
+import (
+	"context"
+	"os"
+)
 
 // claimName mirrors the Unix leaf name so session indexing still compiles on
 // unsupported hosts; no root can be claimed there.
@@ -33,3 +36,7 @@ func SendLegacy(context.Context, string, Identity) (bool, error) { return false,
 
 // LegacyGroupLeaderLive is unavailable on this platform.
 func LegacyGroupLeaderLive(context.Context, int) bool { return false }
+
+func owned(os.FileInfo) bool { return false }
+
+func ownedFile(string, os.FileMode) (os.FileInfo, error) { return nil, ErrUnsupported }

@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 // This file is the low-level private supervisor for a legacy Herdr Gemini
@@ -149,6 +151,25 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 		_ = cmd.Wait()
 		claim.release()
 		return clientExitCode, ErrUnavailable
+	}
+	// Record the direct child's launch-owned start identity before the
+	// controller can read the receipt. The shell may exec its final
+	// interpreter later; the start identity survives that exec.
+	_, planID, planErr := readLegacyGeminiProgram(dir)
+	start, _, startLive := platform.ProcStartIdentity(cmd.Process.Pid, platform.EnvFromOS())
+	if planErr != nil || start == "" || startLive != platform.ProcRunning {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		claim.release()
+		return clientExitCode, ErrUnavailable
+	}
+	if err := writeLegacyChildIdentity(root, legacyChildIdentity{
+		Version: Version, ChildPID: cmd.Process.Pid, Start: start, ProgramID: planID,
+	}); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		claim.release()
+		return clientExitCode, err
 	}
 	if err := writeReceipt(root, Receipt{Version: Version, Identity: identity}); err != nil {
 		_ = cmd.Process.Kill()

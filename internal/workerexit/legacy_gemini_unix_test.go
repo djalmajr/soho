@@ -54,6 +54,17 @@ func TestLegacyGeminiWrapperEntry(t *testing.T) {
 	os.Exit(exitCode)
 }
 
+func prepareLegacyTestRoot(t *testing.T, root string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareLegacyGeminiLauncher(root, "/bin/echo", exe); err != nil {
+		t.Fatalf("preparing legacy launcher: %v", err)
+	}
+}
+
 func startLegacyWrapper(t *testing.T, root, childDir string, extraEnv ...string) *exec.Cmd {
 	t.Helper()
 	exe, err := os.Executable()
@@ -120,6 +131,7 @@ func awaitLegacyCompletion(t *testing.T, root string) LegacyCompletion {
 func TestLegacyGeminiAcceptedFlowPublishesCompletion(t *testing.T) {
 	root := ownedRoot(t)
 	childDir := t.TempDir()
+	prepareLegacyTestRoot(t, root)
 	wrapper := startLegacyWrapper(t, root, childDir)
 	receipt := awaitLegacyReceipt(t, root)
 	if receipt.Terminal != legacyTerminal || !ValidLegacyIdentity(receipt.Identity) {
@@ -152,6 +164,7 @@ func TestLegacyGeminiAcceptedFlowPublishesCompletion(t *testing.T) {
 
 func TestLegacyGeminiInterruptKeepsSupervisorResponsibleForChild(t *testing.T) {
 	root := ownedRoot(t)
+	prepareLegacyTestRoot(t, root)
 	wrapper := startLegacyWrapper(t, root, t.TempDir(), "G74_LEGACY_INTERRUPT_CHILD=1")
 	receipt := awaitLegacyReceipt(t, root)
 	if receipt.SupervisorPID != wrapper.Process.Pid {
@@ -185,6 +198,7 @@ func TestLegacyGeminiInterruptKeepsSupervisorResponsibleForChild(t *testing.T) {
 func TestLegacyGeminiWrongIdentityRefusesBeforeSignal(t *testing.T) {
 	root := ownedRoot(t)
 	childDir := t.TempDir()
+	prepareLegacyTestRoot(t, root)
 	wrapper := startLegacyWrapper(t, root, childDir)
 	receipt := awaitLegacyReceipt(t, root)
 	stale := receipt.Identity
@@ -230,6 +244,7 @@ func TestLegacyGeminiWrongIdentityRefusesBeforeSignal(t *testing.T) {
 
 func TestLegacyGeminiUnsignaledDepartureHasNoCompletion(t *testing.T) {
 	root := ownedRoot(t)
+	prepareLegacyTestRoot(t, root)
 	childDir := t.TempDir()
 	exe, err := os.Executable()
 	if err != nil {
@@ -265,6 +280,7 @@ func TestLegacyGeminiUnsignaledDepartureHasNoCompletion(t *testing.T) {
 func TestLegacyGeminiLiveMemberHoldsCompletionUntilDrain(t *testing.T) {
 	root := ownedRoot(t)
 	childDir := t.TempDir()
+	prepareLegacyTestRoot(t, root)
 	wrapper := startLegacyWrapper(t, root, childDir)
 	receipt := awaitLegacyReceipt(t, root)
 

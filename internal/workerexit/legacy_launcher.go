@@ -1,6 +1,7 @@
 package workerexit
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,7 +15,10 @@ import (
 // allocated legacy pane. The directory is also the first PATH entry there.
 const LegacyGeminiLauncherEnv = "SOHO_LEGACY_GEMINI_LAUNCH"
 
-const legacyGeminiLaunchFile = "legacy-launch-v1.json"
+const (
+	legacyGeminiLaunchFile  = "legacy-launch-v1.json"
+	LegacyChildIdentityFile = "child-v1.json"
+)
 
 type legacyGeminiLaunch struct {
 	Version   int    `json:"version"`
@@ -149,4 +153,73 @@ func legacyProgramIDFromPath(program string) string {
 		return ""
 	}
 	return legacyProgramID(info)
+}
+
+// legacyChildIdentity is the launch-owned proof written by the private
+// supervisor before it publishes the receipt. The controller reads it to bind
+// the exact direct child, its start identity and the prepared plan.
+type legacyChildIdentity struct {
+	Version   int    `json:"version"`
+	ChildPID  int    `json:"child_pid"`
+	Start     string `json:"start"`
+	ProgramID string `json:"program_id,omitempty"`
+}
+
+// ReadLegacyChildIdentity reads the bounded launch-owned child proof. An
+// absent, nonregular, replaced or malformed leaf is unknown, never positive.
+func ReadLegacyChildIdentity(root string) (legacyChildIdentity, error) {
+	var proof legacyChildIdentity
+	dir, err := checkRoot(root)
+	if err != nil {
+		return proof, err
+	}
+	path := filepath.Join(dir, LegacyChildIdentityFile)
+	info, err := ownedFile(path, 0)
+	if err != nil || !info.Mode().IsRegular() {
+		return proof, ErrUnavailable
+	}
+	f, err := platform.OpenRegularFileNoFollow(path)
+	if err != nil {
+		return proof, ErrUnavailable
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, int64(MaxReceiptBytes+1)))
+	if err != nil {
+		return proof, ErrUnavailable
+	}
+	if decodeExact(data, MaxReceiptBytes, &proof) != nil || proof.Version != Version || proof.ChildPID <= 0 || proof.Start == "" {
+		return legacyChildIdentity{}, ErrInvalid
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, after) || after.Size() != info.Size() {
+		return legacyChildIdentity{}, ErrUnavailable
+	}
+	return proof, nil
+}
+
+// writeLegacyChildIdentity publishes the launch-owned proof once.
+func writeLegacyChildIdentity(root string, proof legacyChildIdentity) error {
+	dir, err := checkRoot(root)
+	if err != nil {
+		return err
+	}
+	body := encode(proof)
+	if len(body) == 0 || len(body) > MaxReceiptBytes {
+		return ErrInvalid
+	}
+	path := filepath.Join(dir, LegacyChildIdentityFile)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return ErrUnavailable
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ErrUnavailable
+	}
+	_, writeErr := f.Write(body)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(path)
+		return ErrUnavailable
+	}
+	return nil
 }

@@ -1311,6 +1311,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}()
 	}
 	var o spawnOptions
+	// Any prepared legacy Gemini root that never bound a managed pane is
+	// discarded on every exit path, including refusals after preparation.
+	defer discardLegacyGeminiLaunch(&o)
 	modelChoice := "default"
 	// Explicit handoff admission and snapshot precede even warning writes,
 	// caller checks, naming and reuse. The snapshot map itself stays private.
