@@ -60,9 +60,9 @@ func newApprovalFixture(t *testing.T, facts string) *approvalFixture {
 			t.Fatal(err)
 		}
 	}
-	record := fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"labels":{"soho.session":%q,"soho.launch_profile":"omp-native-managed-v1"},"status":{"state":"idle","app":"omp"},"pid":%d,"argv":[]}`, approvalSession, approvalPID)
+	record := fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"labels":{"soho.session":%q,"soho.launch_profile":"omp-native-managed-v1"},"status":{"state":"blocked","app":"omp"},"pid":%d,"argv":[]}`, approvalSession, approvalPID)
 	rules := []fakecli.Rule{
-		{Argv: []string{"get", "t1", "--json"}, Stdout: `{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`},
+		{Argv: []string{"get", "t1", "--json"}, Stdout: fmt.Sprintf(`{"address":"t1","state":"live","labels":{"soho.session":%q}}`, approvalSession)},
 		{Argv: []string{"get", "worker", "--json"}, Stdout: `{"address":"t7","state":"live","status":{"state":"blocked"}}`},
 		{Argv: []string{"get", "t7", "--json"}, Stdout: record},
 		{Argv: []string{"read", "worker", "--source", "visible", "--lines", "40"}, Stdout: "Allow tool: write\n"},
@@ -93,13 +93,9 @@ func approvalLine(kind, session, tool string) string {
 func TestManagedApprovalWaitObservation(t *testing.T) {
 	t.Run("pending names an allowlisted tool and sends no input", func(t *testing.T) {
 		f := newApprovalFixture(t, approvalLine("approval_requested", approvalSession, "write"))
-		got := ProbeAgent(f.sd, "worker", "", f.ctx, f.env)
-		if got != "blocked" {
-			t.Fatalf("wait result=%q", got)
-		}
-		tool, ok := readWaitFile(f.sd, "worker", "approval-tool")
-		if !ok || strings.TrimSpace(tool) != "write" {
-			t.Fatalf("approval tool marker=%q ok=%v", tool, ok)
+		got, approval := ProbeAgentApproval(f.sd, "worker", "", f.ctx, f.env)
+		if got != "blocked" || approval != "write" {
+			t.Fatalf("wait result=%q approval=%q", got, approval)
 		}
 		for _, call := range f.calls(t) {
 			if len(call.Argv) > 0 && (call.Argv[0] == "send" || call.Argv[0] == "keys" || call.Argv[0] == "send-keys") {
@@ -110,23 +106,89 @@ func TestManagedApprovalWaitObservation(t *testing.T) {
 	t.Run("resolved fact clears the pending observation", func(t *testing.T) {
 		facts := approvalLine("approval_requested", approvalSession, "write") + approvalLine("approval_resolved", approvalSession, "write")
 		f := newApprovalFixture(t, facts)
-		_ = ProbeAgent(f.sd, "worker", "", f.ctx, f.env)
-		if _, ok := readWaitFile(f.sd, "worker", "approval-tool"); ok {
-			t.Fatal("resolved fact still produced a pending approval")
+		_, approval := ProbeAgentApproval(f.sd, "worker", "", f.ctx, f.env)
+		if approval != "" {
+			t.Fatalf("resolved fact still produced approval %q", approval)
 		}
 	})
 	t.Run("foreign session is not positive evidence", func(t *testing.T) {
 		f := newApprovalFixture(t, approvalLine("approval_requested", "01a21f47-1b84-74f3-b8d8-e034e5987ae9", "write"))
-		_ = ProbeAgent(f.sd, "worker", "", f.ctx, f.env)
-		if _, ok := readWaitFile(f.sd, "worker", "approval-tool"); ok {
-			t.Fatal("foreign session produced a pending approval")
+		_, approval := ProbeAgentApproval(f.sd, "worker", "", f.ctx, f.env)
+		if approval != "" {
+			t.Fatalf("foreign session produced approval %q", approval)
 		}
 	})
 	t.Run("absent facts are not positive evidence", func(t *testing.T) {
 		f := newApprovalFixture(t, "")
-		_ = ProbeAgent(f.sd, "worker", "", f.ctx, f.env)
-		if _, ok := readWaitFile(f.sd, "worker", "approval-tool"); ok {
-			t.Fatal("absent sidecar produced a pending approval")
+		_, approval := ProbeAgentApproval(f.sd, "worker", "", f.ctx, f.env)
+		if approval != "" {
+			t.Fatalf("absent sidecar produced approval %q", approval)
+		}
+	})
+}
+
+func (f *approvalFixture) setRecord(t *testing.T, record string) {
+	t.Helper()
+	path := filepath.Join(f.bin, "hc.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script map[string]json.RawMessage
+	if json.Unmarshal(data, &script) != nil {
+		t.Fatal("bad hc fixture config")
+	}
+	var rules []map[string]any
+	if json.Unmarshal(script["rules"], &rules) != nil {
+		t.Fatal("bad hc fixture rules")
+	}
+	for _, rule := range rules {
+		argv, _ := rule["argv"].([]any)
+		if len(argv) == 3 && argv[0] == "get" && argv[1] == "t7" {
+			rule["stdout"] = record
+		}
+	}
+	encoded, err := json.Marshal(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script["rules"] = encoded
+	data, err = json.Marshal(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagedApprovalRejectsMismatchedObservation(t *testing.T) {
+	t.Run("roster target differs from binding terminal", func(t *testing.T) {
+		f := newApprovalFixture(t, approvalLine("approval_requested", approvalSession, "write"))
+		row := filepath.Join(f.sd, "agents.tsv")
+		body, err := os.ReadFile(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(row, []byte(strings.Replace(string(body), "worker\tt7\t", "worker\tt8\t", 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, approval := ProbeAgentApproval(f.sd, "worker", "", f.ctx, f.env); approval != "" {
+			t.Fatalf("roster mismatch produced approval %q", approval)
+		}
+	})
+	t.Run("replaced Core record", func(t *testing.T) {
+		f := newApprovalFixture(t, approvalLine("approval_requested", approvalSession, "write"))
+		f.setRecord(t, fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"labels":{"soho.session":%q,"soho.launch_profile":"omp-native-managed-v1"},"status":{"state":"blocked","app":"omp"},"pid":1,"argv":[]}`, approvalSession))
+		if _, approval := ProbeAgentApproval(f.sd, "worker", "", f.ctx, f.env); approval != "" {
+			t.Fatalf("replaced record produced approval %q", approval)
+		}
+	})
+	t.Run("idle record with stale pending fact", func(t *testing.T) {
+		f := newApprovalFixture(t, approvalLine("approval_requested", approvalSession, "write"))
+		f.setRecord(t, fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"labels":{"soho.session":%q,"soho.launch_profile":"omp-native-managed-v1"},"status":{"state":"idle","app":"omp"},"pid":%d,"argv":[]}`, approvalSession, approvalPID))
+		if _, approval := ProbeAgentApproval(f.sd, "worker", "", f.ctx, f.env); approval != "" {
+			t.Fatalf("idle record produced approval %q", approval)
 		}
 	})
 }
