@@ -1280,6 +1280,12 @@ func (b *backend) RemoveOnly(ctx context.Context, target transport.Target, call 
 	return transport.Reply[bool]{Value: true, Valid: true}
 }
 
+// removeObserveTimeout bounds the separate observation after an attempted
+// removal whose acknowledgement was lost or cancelled. It is deliberately
+// short and independent of the close deadline: it can only confirm an
+// authoritative gone, never extend hook or departure policy.
+const removeObserveTimeout = 1500 * time.Millisecond
+
 // RemoveCooperative is the scoped removal for a managed cooperative close
 // with a typed non-zero exit code. It re-reads the exact record, requires a
 // normal zero exit or the expected code with reason exited and an explicit
@@ -1311,7 +1317,25 @@ func (b *backend) RemoveCooperative(ctx context.Context, target transport.Target
 		if notFound(err) {
 			return transport.Reply[bool]{Value: false, Valid: true}
 		}
-		return transport.Reply[bool]{Err: failure(err)}
+		// The scoped removal was attempted, but the acknowledgement is
+		// ambiguous (a timed/cancelled call can return an empty stdout).
+		// One short, separately bounded observation of the exact address is
+		// the only way to establish that Core already completed the remove.
+		// A still-present, replaced or unreadable record keeps everything:
+		// there is no second rm, no close/kill and no inferred success.
+		observeCtx, cancel := context.WithTimeout(context.Background(), removeObserveTimeout)
+		defer cancel()
+		observeCall := call
+		observeCall.Timeout = removeObserveTimeout
+		observed := b.Departure(observeCtx, target, observeCall)
+		if observed.Err == nil && !observed.Value.Present {
+			return transport.Reply[bool]{Value: true, Valid: true}
+		}
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureUnavailable,
+			Message: "removal outcome was not proven by an exact gone observation; the terminal and its state were kept",
+			Cause:   err,
+		}}
 	}
 	return transport.Reply[bool]{Value: true, Valid: true}
 }

@@ -18,8 +18,9 @@ func workerExitCloseBounds(env platform.Env) (deadline, poll time.Duration) {
 	deadline = 5 * time.Second
 	poll = 50 * time.Millisecond
 	if raw := env.Get("SOHO_WORKEREXIT_CLOSE_DEADLINE_MS"); raw != "" {
-		// A test-only bound; it never lengthens the production deadline.
-		if ms, err := strconv.Atoi(raw); err == nil && ms >= 1 && ms <= 60000 {
+		// Test-only bound: values are accepted only up to the production
+		// default, so a test can shorten the deadline but never lengthen it.
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 1 && ms <= int(5*time.Second/time.Millisecond) {
 			deadline = time.Duration(ms) * time.Millisecond
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/transport"
 	"github.com/djalmajr/soho/internal/workerexit"
@@ -422,5 +423,91 @@ func TestReleaseHcManagedWorkerExitRejectedRequestThenUnproven143(t *testing.T) 
 	}
 	if session, err := workerexit.LookupLaunch(f.sd, "t7"); err != nil || session.Requested {
 		t.Fatalf("a rejected request was recorded as accepted: %+v err=%v", session, err)
+	}
+}
+
+// ambiguousRemoveRules runs one scoped rm whose acknowledgement is lost, then
+// answers the separately bounded observation with the supplied stdout/code.
+func ambiguousRemoveRules(observe fakecli.Rule) []fakecli.Rule {
+	finished := workerExitFinishedRecord(143, workerExitSupervisorPID)
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("claude")},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: workerExitLiveRecord("claude")},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: finished},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 3, Stdout: finished},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 4, Stdout: finished},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 5, Stdout: finished},
+	}
+	observe.Argv = []string{"get", "t7", "--json"}
+	observe.ArgvPrefix = true
+	observe.Call = 6
+	rules = append(rules, observe,
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: finished},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Code: 1, Stderr: ""},
+	)
+	return rules
+}
+
+func TestReleaseHcManagedWorkerExitLostRmAcknowledgement(t *testing.T) {
+	rules := ambiguousRemoveRules(fakecli.Rule{
+		Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`,
+	})
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 0 || removed != 1 {
+		t.Fatalf("code=%d removes=%d stderr=%q; an authoritative gone must finish the close", code, removed, stderr)
+	}
+	if core.RosterLine(f.sd, "worker") != "" {
+		t.Fatal("roster survived a proved gone")
+	}
+	if _, err := workerexit.LookupLaunch(f.sd, "t7"); err == nil {
+		t.Fatal("index survived a proved gone")
+	}
+}
+
+func TestReleaseHcManagedWorkerExitUncertainRemoveKeepsState(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rule fakecli.Rule
+	}{
+		{"unavailable observation", fakecli.Rule{Code: 1, Stderr: `{"error":{"kind":"internal","message":"core exploded"}}`}},
+		{"replacement observation", fakecli.Rule{Stdout: workerExitFinishedRecord(143, 1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReleaseHcFixture(t, ambiguousRemoveRules(tc.rule))
+			setReleaseHcKind(t, f, "claude")
+			addReleaseHcReport(t, f, false)
+			addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+			shortWorkerExitBounds(f)
+			code, _, stderr := f.run(t, "worker", "--close")
+			removed := assertNoHardClose(t, f.hcCalls(t))
+			if code != 4 || removed != 1 || !strings.Contains(stderr, "removal outcome was not proven") {
+				t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+			}
+			if core.RosterLine(f.sd, "worker") == "" {
+				t.Fatal("roster was removed on an unproven removal")
+			}
+			if _, err := workerexit.LookupLaunch(f.sd, "t7"); err != nil {
+				t.Fatalf("index was discarded on an unproven removal: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkerExitCloseTestBoundCannotLengthenProduction(t *testing.T) {
+	env := platform.Env{"SOHO_WORKEREXIT_CLOSE_DEADLINE_MS": "60000"}
+	deadline, poll := workerExitCloseBounds(env)
+	if deadline > 5*time.Second || poll >= deadline {
+		t.Fatalf("test-only bound lengthened production policy: deadline=%s poll=%s", deadline, poll)
+	}
+	env["SOHO_WORKEREXIT_CLOSE_DEADLINE_MS"] = "120"
+	deadline, poll = workerExitCloseBounds(env)
+	if deadline != 120*time.Millisecond || poll >= deadline {
+		t.Fatalf("shortening bound failed: deadline=%s poll=%s", deadline, poll)
 	}
 }

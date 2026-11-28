@@ -150,8 +150,9 @@ func LookupLaunch(stateDir, address string) (*Session, error) {
 	return &Session{Root: rec.Root, ID: rec.ID, Kind: rec.Kind, Workspace: rec.Workspace, Requested: rec.Requested, Identity: rec.Identity}, nil
 }
 
-// MarkRequested persists that one exact cooperative request was authorized
-// for this address before it is sent. A later already-finished abnormal exit
+// MarkRequested persists that one exact cooperative request was positively
+// acknowledged by the private socket for this address. It is called only
+// after a successful acknowledgement; a later already-finished abnormal exit
 // can then be classified as cooperative instead of an unproven departure.
 func MarkRequested(stateDir, address string) error {
 	launch, err := LookupLaunch(stateDir, address)
