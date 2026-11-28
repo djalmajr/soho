@@ -27,6 +27,28 @@ func legacyLeader(pid int) legacyGroupProc {
 	return legacyGroupProc{pid: pid, pgid: pid, state: "S"}
 }
 
+func TestLegacyGroupSnapshotWithZeroPGIDs(t *testing.T) {
+	rows, err := parseLegacyGroupSnapshot("2 0 S\n4242 4242 S+\n4243 4242 S+\n4244 4242 R\n", 4244)
+	if err != nil || len(rows) != 3 || rows[0] != (legacyGroupProc{pid: 2, pgid: 0, state: "S"}) ||
+		rows[1] != (legacyGroupProc{pid: 4242, pgid: 4242, state: "S+"}) ||
+		rows[2] != (legacyGroupProc{pid: 4243, pgid: 4242, state: "S+"}) {
+		t.Fatalf("rows=%v err=%v, want the leader and child alongside the zero-PGID row", rows, err)
+	}
+	withLegacyGroupSnapshot(t, func(context.Context) ([]legacyGroupProc, error) { return rows, nil })
+	ctx := context.Background()
+	if !LegacyGroupLeaderLive(ctx, 4242) || LegacyGroupLeaderLive(ctx, 2) || LegacyGroupLeaderLive(ctx, 4243) {
+		t.Fatal("only the live positive group leader should qualify")
+	}
+}
+
+func TestLegacyGroupSnapshotRejectsInvalidIDs(t *testing.T) {
+	for _, line := range []string{"0 0 S", "2 -1 S", "2 +0 S", "2 ??? S", "2 0 S\n2 4000 S"} {
+		if _, err := parseLegacyGroupSnapshot(line, 0); !errors.Is(err, errLegacyGroupSnapshot) {
+			t.Errorf("line=%q err=%v, want errLegacyGroupSnapshot", line, err)
+		}
+	}
+}
+
 func TestWaitLegacyGroupDrainedOnFirstObservation(t *testing.T) {
 	withLegacySupervisorPID(t, 4242)
 	calls := 0

@@ -76,7 +76,11 @@ func readLegacyGroupSnapshot(ctx context.Context) ([]legacyGroupProc, error) {
 	if r.NotFound || r.TimedOut || r.Error != "" || r.Status == nil || *r.Status != 0 {
 		return nil, errLegacyGroupSnapshot
 	}
-	lines := strings.Split(strings.TrimSpace(r.Stdout), "\n")
+	return parseLegacyGroupSnapshot(r.Stdout, observerPID)
+}
+
+func parseLegacyGroupSnapshot(stdout string, observerPID int) ([]legacyGroupProc, error) {
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
 	rows := make([]legacyGroupProc, 0, len(lines))
 	seen := make(map[int]bool, len(lines))
 	for _, line := range lines {
@@ -91,9 +95,15 @@ func readLegacyGroupSnapshot(ctx context.Context) ([]legacyGroupProc, error) {
 		if observerPID > 0 && pid == observerPID {
 			continue
 		}
-		pgid, ok := legacyGroupID(fields[1])
-		if !ok {
-			return nil, errLegacyGroupSnapshot
+		// Linux ps can report zero for a process with no visible group.
+		// Retain its PID for uniqueness checks and leave group ownership
+		// to the consumer, which requires a matching positive PGID.
+		var pgid int
+		if fields[1] != "0" {
+			pgid, ok = legacyGroupID(fields[1])
+			if !ok {
+				return nil, errLegacyGroupSnapshot
+			}
 		}
 		if seen[pid] {
 			return nil, errLegacyGroupSnapshot
