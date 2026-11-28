@@ -16,35 +16,39 @@ import (
 // pane. It is keyed by the exact wN:pN pane address and never becomes a user
 // argument or a Core identity.
 type LegacyLaunch struct {
-	Root       string
-	ID         string
-	Workspace  string
-	Identity   Identity
-	Program    string
-	ProgramID  string
-	PGID       int
-	ShellPID   int
-	ShellStart string
-	Requested  bool
-	RootID     string
-	LeafIDs    map[string]string
+	Root        string
+	ID          string
+	Workspace   string
+	Identity    Identity
+	Program     string
+	ProgramID   string
+	PGID        int
+	ShellPID    int
+	ShellStart  string
+	Requested   bool
+	PlannedOnly bool
+	Started     bool
+	RootID      string
+	LeafIDs     map[string]string
 }
 
 type legacyIndexRecord struct {
-	Version    int               `json:"version"`
-	Pane       string            `json:"pane"`
-	Root       string            `json:"root"`
-	ID         string            `json:"id"`
-	Workspace  string            `json:"workspace"`
-	Identity   Identity          `json:"identity"`
-	Program    string            `json:"program"`
-	ProgramID  string            `json:"program_id,omitempty"`
-	PGID       int               `json:"pgid"`
-	ShellPID   int               `json:"shell_pid,omitempty"`
-	ShellStart string            `json:"shell_start,omitempty"`
-	Requested  bool              `json:"requested,omitempty"`
-	RootID     string            `json:"root_id,omitempty"`
-	LeafIDs    map[string]string `json:"leaf_ids,omitempty"`
+	Version     int               `json:"version"`
+	Pane        string            `json:"pane"`
+	Root        string            `json:"root"`
+	ID          string            `json:"id"`
+	Workspace   string            `json:"workspace"`
+	Identity    Identity          `json:"identity"`
+	Program     string            `json:"program"`
+	ProgramID   string            `json:"program_id,omitempty"`
+	PGID        int               `json:"pgid"`
+	ShellPID    int               `json:"shell_pid,omitempty"`
+	ShellStart  string            `json:"shell_start,omitempty"`
+	Requested   bool              `json:"requested,omitempty"`
+	PlannedOnly bool              `json:"planned_only,omitempty"`
+	Started     bool              `json:"started,omitempty"`
+	RootID      string            `json:"root_id,omitempty"`
+	LeafIDs     map[string]string `json:"leaf_ids,omitempty"`
 }
 
 const legacyIndexFilePrefix = "legacy-"
@@ -72,7 +76,9 @@ func PrepareLegacyLaunch(stateDir, workspace, executable, program string) (*Lega
 		_ = os.RemoveAll(session.Root)
 		return nil, err
 	}
-	return &LegacyLaunch{Root: session.Root, ID: session.ID, Workspace: workspace, Program: program, ProgramID: legacyProgramIDFromPath(program)}, nil
+	launch := &LegacyLaunch{Root: session.Root, ID: session.ID, Workspace: workspace, Program: program, ProgramID: legacyProgramIDFromPath(program), PlannedOnly: true}
+	CaptureLegacyAssetIDs(launch)
+	return launch, nil
 }
 
 // RecordLegacyLaunch binds the exact pane and verified receipt to the
@@ -90,20 +96,22 @@ func RecordLegacyLaunch(stateDir, pane string, launch *LegacyLaunch) error {
 		return err
 	}
 	return writeLegacyIndex(path, legacyIndexRecord{
-		Version:    indexVersion,
-		Pane:       pane,
-		Root:       launch.Root,
-		ID:         launch.ID,
-		Workspace:  launch.Workspace,
-		Identity:   launch.Identity,
-		Program:    launch.Program,
-		ProgramID:  launch.ProgramID,
-		PGID:       launch.PGID,
-		ShellPID:   launch.ShellPID,
-		ShellStart: launch.ShellStart,
-		Requested:  launch.Requested,
-		RootID:     launch.RootID,
-		LeafIDs:    launch.LeafIDs,
+		Version:     indexVersion,
+		Pane:        pane,
+		Root:        launch.Root,
+		ID:          launch.ID,
+		Workspace:   launch.Workspace,
+		Identity:    launch.Identity,
+		Program:     launch.Program,
+		ProgramID:   launch.ProgramID,
+		PGID:        launch.PGID,
+		ShellPID:    launch.ShellPID,
+		ShellStart:  launch.ShellStart,
+		Requested:   launch.Requested,
+		PlannedOnly: launch.PlannedOnly,
+		Started:     launch.Started,
+		RootID:      launch.RootID,
+		LeafIDs:     launch.LeafIDs,
 	})
 }
 
@@ -188,7 +196,7 @@ func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
 	if _, err := checkRoot(rec.Root); err != nil {
 		return nil, ErrMismatched
 	}
-	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID, PGID: rec.PGID, ShellPID: rec.ShellPID, ShellStart: rec.ShellStart, Requested: rec.Requested, RootID: rec.RootID, LeafIDs: rec.LeafIDs}, nil
+	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID, PGID: rec.PGID, ShellPID: rec.ShellPID, ShellStart: rec.ShellStart, Requested: rec.Requested, PlannedOnly: rec.PlannedOnly, Started: rec.Started, RootID: rec.RootID, LeafIDs: rec.LeafIDs}, nil
 }
 
 // RemoveLegacyLaunch removes only the record whose ID still matches the
@@ -372,4 +380,48 @@ func BindLegacyCompletionID(ctx context.Context, stateDir, pane, id string) erro
 	}
 	launch.LeafIDs[LegacyCompletionFile] = inode
 	return RecordLegacyLaunch(stateDir, pane, launch)
+}
+
+// discardLegacyRoot removes only leaves whose pinned identity still matches,
+// never recursively, and returns the names it preserved. It never runs on an
+// unknown or replaced root.
+func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
+	root, err := checkRoot(launch.Root)
+	if err != nil || launch.RootID == "" || legacyNodeID(root) != launch.RootID {
+		return []string{"root"}
+	}
+	for _, leaf := range legacyOwnedLeafNames() {
+		path := filepath.Join(root, leaf)
+		if _, statErr := os.Lstat(path); statErr != nil {
+			continue
+		}
+		recorded := launch.LeafIDs[leaf]
+		if recorded == "" || legacyNodeID(path) != recorded {
+			preserved = append(preserved, leaf)
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			preserved = append(preserved, leaf)
+		}
+	}
+	if len(preserved) == 0 {
+		if entries, err := os.ReadDir(root); err == nil {
+			for _, entry := range entries {
+				preserved = append(preserved, entry.Name())
+			}
+		}
+	}
+	if len(preserved) == 0 {
+		_ = os.Remove(root)
+	}
+	return preserved
+}
+
+// DiscardLegacyPlannedRoot removes a root prepared for a launch that never
+// started. An unknown or possibly live root is kept for recovery.
+func DiscardLegacyPlannedRoot(launch *LegacyLaunch) (preserved []string) {
+	if launch == nil || !launch.PlannedOnly || launch.Started {
+		return nil
+	}
+	return discardLegacyRoot(launch)
 }
