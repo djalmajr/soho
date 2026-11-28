@@ -31,6 +31,9 @@ const (
 	// watches loaded extensions, so a new payload must use a new filename and
 	// retain the published versions.
 	ObserverAsset = "omp-event-observer-v1.ts"
+	// ShutdownAsset is the separately versioned, byte-verified cooperative
+	// close extension. It is never loaded on legacy or unmanaged launches.
+	ShutdownAsset = "omp-shutdown-v1.ts"
 	// MaxFileBytes bounds one read of the observer event file.
 	MaxFileBytes = 256 << 10
 	// MaxRecordBytes bounds one NDJSON record.

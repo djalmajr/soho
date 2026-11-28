@@ -41,6 +41,13 @@ func managedOMPFixture(t *testing.T) (cwd string, bin string, state string, env 
 	if err := os.WriteFile(filepath.Join(templates, ompevents.ObserverAsset), observer, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	shutdown, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "templates", ompevents.ShutdownAsset))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(templates, ompevents.ShutdownAsset), shutdown, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return cwd, bin, state, env, ctx, filepath.Join(state, "sX")
 }
 
@@ -129,7 +136,8 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 			t.Fatalf("labels %v", labels)
 		}
 		argv, _ := params["argv"].([]any)
-		if len(argv) != 11 || fmt.Sprint(argv[len(argv)-2]) != "-e" || !strings.HasSuffix(fmt.Sprint(argv[len(argv)-1]), "observer-v1.ts") {
+		if len(argv) != 13 || fmt.Sprint(argv[9]) != "-e" || !strings.HasSuffix(fmt.Sprint(argv[10]), "observer-v1.ts") ||
+			fmt.Sprint(argv[11]) != "-e" || !strings.HasSuffix(fmt.Sprint(argv[12]), ompevents.ShutdownAsset) {
 			t.Fatalf("argv %v", argv)
 		}
 	})

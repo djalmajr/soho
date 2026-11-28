@@ -153,7 +153,7 @@ func observeOMPReuseState(legacy transport.LegacyTransport, fields []string, pol
 // unknown token and any model/effort drift without a parser that can index a
 // missing value.
 func nativeOMPManagedArgv(argv []string, policy, observer, approval, model, effort string) bool {
-	if len(argv) != 11 || model == "" || effort == "" || approval == "" || policy == "" || observer == "" {
+	if len(argv) != 11 && len(argv) != 13 || model == "" || effort == "" || approval == "" || policy == "" || observer == "" {
 		return false
 	}
 	if strings.TrimSuffix(filepath.Base(argv[0]), ".exe") != "omp" {
@@ -166,7 +166,31 @@ func nativeOMPManagedArgv(argv []string, policy, observer, approval, model, effo
 			return false
 		}
 	}
+	if len(argv) == 13 {
+		return NativeOMPCloseCapable(argv, filepath.Join(filepath.Dir(observer), "events.jsonl"))
+	}
 	return true
+}
+
+// NativeOMPCloseCapable reports the exact 13-token argv shape that carries the
+// versioned cooperative-close extension in the same generation as the event
+// file. An 11-token older launch, a reordered pair or a foreign asset refuses,
+// so release keeps its legacy close for genuine older workers.
+func NativeOMPCloseCapable(argv []string, eventFile string) bool {
+	if !NativeOMPCloseAdvertised(argv) || eventFile == "" {
+		return false
+	}
+	dir := filepath.Dir(eventFile)
+	return filepath.Base(argv[10]) == "observer-v1.ts" &&
+		argv[12] == filepath.Join(dir, ompevents.ShutdownAsset) && filepath.Dir(argv[12]) == dir
+}
+
+// NativeOMPCloseAdvertised detects the 13-token capability shape without
+// needing a binding. A launch that advertises the extension but cannot prove
+// its private binding is refused by release, never silently hard-closed.
+func NativeOMPCloseAdvertised(argv []string) bool {
+	return len(argv) == 13 && argv[9] == "-e" && argv[10] != "" &&
+		argv[11] == "-e" && filepath.Base(argv[12]) == ompevents.ShutdownAsset
 }
 
 // nativeOMPReuseReady joins the live Core record, the owned private binding
@@ -448,12 +472,24 @@ func armOMPEventsCore(o *spawnOptions, env platform.Env, cwd, sd string, agentAr
 	if err != nil {
 		refuse(err.Error())
 	}
+	shutdownAsset, err := managedOMPAssetPath(env, cwd, ompevents.ShutdownAsset, ompevents.ShutdownBytes)
+	if err != nil {
+		refuse("the managed native OMP shutdown extension is unavailable: " + err.Error())
+	}
+	shutdownTemplate, err := os.ReadFile(shutdownAsset)
+	if err != nil {
+		refuse("the packaged shutdown extension could not be read")
+	}
+	shutdown, err := ompevents.MaterializeShutdownCore(shutdownTemplate, sd, generation)
+	if err != nil {
+		refuse(err.Error())
+	}
 	if !ompevents.WriteLaunchState(context.Background(), sd, o.name, ompevents.LaunchState{
 		Generation: generation, EventFile: eventFile,
 	}) {
 		refuse("the private launch binding could not be written")
 	}
-	return append(agentArgs, "-e", observer)
+	return append(agentArgs, "-e", observer, "-e", shutdown)
 }
 
 // joinManagedOMPCore is the post-start registration gate. It joins the exact

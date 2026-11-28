@@ -342,7 +342,10 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			managedHandled, closed := false, false
 			if hcMode && !force {
 				var managedErr error
-				managedHandled, closed, managedErr = tryManagedPiClose(sd, agent, pane, kind, env, svc)
+				managedHandled, closed, managedErr = tryManagedOMPClose(sd, agent, pane, kind, env, svc)
+				if managedErr == nil && !managedHandled {
+					managedHandled, closed, managedErr = tryManagedPiClose(sd, agent, pane, kind, env, svc)
+				}
 				if managedErr == nil && !managedHandled {
 					managedHandled, closed, managedErr = tryManagedWorkerExitClose(sd, agent, pane, kind, env, svc)
 				}
@@ -550,7 +553,10 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 	managedHandled := false
 	if hcMode && !force {
 		var managedErr error
-		managedHandled, closed, managedErr = tryManagedPiClose(sd, name, orphan.Pane, kind, env, svc)
+		managedHandled, closed, managedErr = tryManagedOMPClose(sd, name, orphan.Pane, kind, env, svc)
+		if managedErr == nil && !managedHandled {
+			managedHandled, closed, managedErr = tryManagedPiClose(sd, name, orphan.Pane, kind, env, svc)
+		}
 		if managedErr == nil && !managedHandled {
 			// A released managed Claude/Grok worker keeps the same exact
 			// cooperative path as an active-roster worker. It is never

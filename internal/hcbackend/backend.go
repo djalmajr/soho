@@ -1792,11 +1792,18 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			return transport.Reply[string]{Err: failure}
 		}
 	}
-	if start.Kind == "opencode" || start.Kind == "omp" {
-		if err := launchprofile.ValidateNativeLaunchProfile(start.Kind, start.LaunchProfile, args, envOverrides); err != nil {
+	if start.Kind == "omp" {
+		if err := validateManagedOMPStartArgs(start.LaunchProfile, args, envOverrides); err != nil {
 			// The shared validator's one fixed value-free error: no
 			// supplied argument, configuration or environment text
 			// reaches the caller.
+			return transport.Reply[string]{Err: &transport.Failure{
+				Kind:    transport.FailureCommand,
+				Message: "native launch profile is invalid",
+			}}
+		}
+	} else if start.Kind == "opencode" {
+		if err := launchprofile.ValidateNativeLaunchProfile(start.Kind, start.LaunchProfile, args, envOverrides); err != nil {
 			return transport.Reply[string]{Err: &transport.Failure{
 				Kind:    transport.FailureCommand,
 				Message: "native launch profile is invalid",
@@ -2731,4 +2738,32 @@ func (b *backend) workerEnvExecProgram() (string, *transport.Failure) {
 
 func invalidEnvDrop(message string) *transport.Failure {
 	return &transport.Failure{Kind: transport.FailureCommand, Message: message}
+}
+
+// validateManagedOMPStartArgs is the native Core start shape for a managed OMP
+// launch. The first ten tokens are the shared validator's exact policy, model,
+// effort and observer shape; the final pair is the separately versioned
+// cooperative-close extension. No value from either path reaches an error.
+func validateManagedOMPStartArgs(profile string, args []string, overrides map[string]string) error {
+	if len(args) == 10 {
+		return launchprofile.ValidateNativeLaunchProfile("omp", profile, args, overrides)
+	}
+	if len(args) != 12 {
+		return launchprofile.ErrInvalidNativeProfile
+	}
+	if err := launchprofile.ValidateNativeLaunchProfile("omp", profile, args[:10], overrides); err != nil {
+		return err
+	}
+	if args[10] != "-e" || !managedOMPShutdownPath(args[11]) {
+		return launchprofile.ErrInvalidNativeProfile
+	}
+	return nil
+}
+
+// managedOMPShutdownPath accepts only the exact versioned, absolute,
+// newline-free asset path the managed spawn can have produced. It is a
+// path-shape check, not an existence check.
+func managedOMPShutdownPath(path string) bool {
+	return filepath.IsAbs(path) && !strings.ContainsAny(path, "\t\r\n") &&
+		len(path) <= 4096 && filepath.Base(path) == "omp-shutdown-v1.ts"
 }

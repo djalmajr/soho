@@ -292,25 +292,22 @@ func Cleanup(ctx context.Context, stateDir, name, generation string) bool {
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	for _, file := range []string{"observer-v1.ts", "events.jsonl"} {
-		path := filepath.Join(genDir, file)
-		fi, err := os.Lstat(path)
-		if err != nil || !fi.Mode().IsRegular() {
-			return false
-		}
+	if !ownedGenerationFiles(genDir) {
+		return false
 	}
 	entries, err := os.ReadDir(genDir)
-	if err != nil || len(entries) != 2 {
+	if err != nil || len(entries) < 2 {
 		return false
 	}
 	for _, entry := range entries {
-		if entry.Name() != "observer-v1.ts" && entry.Name() != "events.jsonl" {
+		if !generationFileAllowed(entry.Name()) {
+			return false
+		}
+		if !entry.Type().IsRegular() {
 			return false
 		}
 	}
-	if os.Remove(filepath.Join(genDir, "observer-v1.ts")) != nil ||
-		os.Remove(filepath.Join(genDir, "events.jsonl")) != nil ||
-		os.Remove(genDir) != nil {
+	if removeGenerationFiles(genDir) != nil || os.Remove(genDir) != nil {
 		return false
 	}
 	// Remove the binding only if it still names the generation we just owned.
@@ -334,20 +331,54 @@ func RemoveGeneration(ctx context.Context, stateDir, generation string) bool {
 	}
 	genDir := filepath.Join(dir, generation)
 	entries, err := os.ReadDir(genDir)
-	if err != nil || len(entries) != 2 {
+	if err != nil || len(entries) < 2 {
 		return false
 	}
 	for _, entry := range entries {
-		if entry.Name() != "observer-v1.ts" && entry.Name() != "events.jsonl" {
+		if !generationFileAllowed(entry.Name()) || !entry.Type().IsRegular() {
 			return false
 		}
 	}
+	return removeGenerationFiles(genDir) == nil && os.Remove(genDir) == nil
+}
+
+// generationFileAllowed is the exact allowlist of files this package may
+// create in one generation. The observer and event file are required; the
+// three optional close files may be present together or not at all. Any other
+// entry, including a symlink, refuses cleanup.
+func generationFileAllowed(name string) bool {
+	switch name {
+	case "observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json":
+		return true
+	}
+	return false
+}
+
+func ownedGenerationFiles(genDir string) bool {
 	for _, file := range []string{"observer-v1.ts", "events.jsonl"} {
-		if os.Remove(filepath.Join(genDir, file)) != nil {
+		path := filepath.Join(genDir, file)
+		fi, err := os.Lstat(path)
+		if err != nil || !fi.Mode().IsRegular() {
 			return false
 		}
 	}
-	return os.Remove(genDir) == nil
+	return true
+}
+
+func removeGenerationFiles(genDir string) error {
+	for _, file := range []string{"observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json"} {
+		path := filepath.Join(genDir, file)
+		if _, err := os.Lstat(path); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CleanupBound reads the binding once and removes exactly the generation it
