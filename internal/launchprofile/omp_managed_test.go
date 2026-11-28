@@ -2,6 +2,7 @@ package launchprofile
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 )
 
@@ -77,5 +78,42 @@ func TestOMPNativeManagedProfile(t *testing.T) {
 	if !OMPNativeManagedReady(OMPNativeManagedProfile, true, "omp", "live", "idle", 42) ||
 		OMPNativeManagedReady(OMPNativeManagedProfile, true, "omp", "live", "working", 42) {
 		t.Fatal("managed OMP readiness predicate is not strict")
+	}
+}
+
+func TestOMPNativeOrderedExtensions(t *testing.T) {
+	dir, err := filepath.Abs("private/omp-events/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(dir, "omp-managed-v3.yml")
+	observer := filepath.Join(dir, "observer-v1.ts")
+	shutdown := filepath.Join(dir, "omp-shutdown-v1.ts")
+	decision := filepath.Join(dir, "omp-decision-observer-v1.ts")
+	base := []string{"--approval-mode", "always-ask", "--model", "fixture/model",
+		"--thinking", "high", "--config", policy}
+	for _, tc := range []struct {
+		name      string
+		arguments []string
+		wantValid bool
+	}{
+		{"observer", []string{"-e", observer}, true},
+		{"observer and shutdown", []string{"-e", observer, "-e", shutdown}, true},
+		{"all three", []string{"-e", observer, "-e", shutdown, "-e", decision}, true},
+		{"decision without shutdown", []string{"-e", observer, "-e", decision}, false},
+		{"swapped order", []string{"-e", observer, "-e", decision, "-e", shutdown}, false},
+		{"duplicate shutdown", []string{"-e", observer, "-e", shutdown, "-e", shutdown}, false},
+		{"foreign shutdown directory", []string{"-e", observer, "-e", filepath.Join(filepath.Dir(dir), filepath.Base(shutdown))}, false},
+		{"foreign decision directory", []string{"-e", observer, "-e", shutdown, "-e", filepath.Join(filepath.Dir(dir), filepath.Base(decision))}, false},
+		{"unknown trailing flag", []string{"-e", observer, "-e", shutdown, "--extension", decision}, false},
+		{"trailing arg", []string{"-e", observer, "-e", shutdown, "-e", decision, "tail"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append(append([]string(nil), base...), tc.arguments...)
+			err := ValidateNativeLaunchProfile("omp", OMPNativeManagedProfile, args, nil)
+			if (err == nil) != tc.wantValid {
+				t.Fatalf("validation err=%v want valid=%v", err, tc.wantValid)
+			}
+		})
 	}
 }

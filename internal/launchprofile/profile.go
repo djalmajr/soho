@@ -379,13 +379,11 @@ func ValidateNativeLaunchProfile(kind, profile string, args []string, overrides 
 }
 
 // validateManagedOMPArgs accepts only the exact managed OMP argv the spawn
-// builds. The optional last pair is the byte-verified private observer the
-// spawn appends before terminal.run; its path must be absolute, carry the
-// versioned filename and hold no tab or line break. Any extra, reordered,
-// repeated or unknown token is refused with the same value-free error.
+// builds. The extension tail carries ordered, versioned assets from the
+// same generation. An observer-only launch remains valid for older workers.
 func validateManagedOMPArgs(args []string) error {
 	n := len(args)
-	if n != 6 && n != 8 && n != 10 {
+	if n < 6 || n > 14 {
 		return ErrInvalidNativeProfile
 	}
 	if args[0] != "--approval-mode" {
@@ -407,9 +405,7 @@ func validateManagedOMPArgs(args []string) error {
 	default:
 		return ErrInvalidNativeProfile
 	}
-	// The spawn validates its argv before it appends the verified policy and
-	// observer pairs; the backend validates the final argv, so both shapes
-	// are admitted only in this order and only with exact versioned paths.
+	// Spawn validates the base args before attaching the managed assets.
 	next := 6
 	if n >= 8 && args[6] == "--config" {
 		if !managedOMPPolicyPath(args[7]) {
@@ -417,22 +413,18 @@ func validateManagedOMPArgs(args []string) error {
 		}
 		next = 8
 	}
-	if n == next+2 {
-		if args[next] != "-e" || !managedOMPObserverPath(args[next+1]) {
-			return ErrInvalidNativeProfile
-		}
-		next += 2
+	if n == next {
+		return nil
 	}
-	if n != next {
+	extensions, ok := ParseOMPNativeExtensions(args[next:])
+	if !ok || (extensions.Shutdown != "" && next == 6) {
 		return ErrInvalidNativeProfile
 	}
 	return nil
 }
 
-// managedOMPPolicyPath and managedOMPObserverPath accept only the exact
-// versioned, absolute, newline-free asset paths the managed spawn can have
-// produced. They are path-shape checks, not existence checks: byte verification
-// happens at the packaged-asset resolver before any terminal exists.
+// managedOMPPolicyPath checks the absolute versioned asset path. Spawn
+// verifies the selected file's bytes before opening a terminal.
 func managedOMPPolicyPath(path string) bool {
 	if !filepath.IsAbs(path) || strings.ContainsAny(path, "\t\r\n") || len(path) > 4096 {
 		return false
@@ -445,9 +437,32 @@ func managedOMPPolicyPath(path string) bool {
 	}
 }
 
-func managedOMPObserverPath(path string) bool {
-	return filepath.IsAbs(path) && filepath.Base(path) == "observer-v1.ts" &&
-		!strings.ContainsAny(path, "\t\r\n") && len(path) <= 4096
+// OMPNativeExtensions holds the private paths from one ordered native launch.
+// The observer is required. Shutdown and decisions were introduced in order.
+type OMPNativeExtensions struct {
+	Observer  string
+	Shutdown  string
+	Decisions string
+}
+
+// ParseOMPNativeExtensions validates the tail of paired extension arguments.
+// Callers that have a launch binding also compare Observer to its exact path.
+func ParseOMPNativeExtensions(args []string) (OMPNativeExtensions, bool) {
+	if len(args) != 2 && len(args) != 4 && len(args) != 6 {
+		return OMPNativeExtensions{}, false
+	}
+	dir := filepath.Dir(args[1])
+	names := [...]string{"observer-v1.ts", "omp-shutdown-v1.ts", "omp-decision-observer-v1.ts"}
+	var paths [len(names)]string
+	for i, name := range names[:len(args)/2] {
+		path := args[2*i+1]
+		if args[2*i] != "-e" || !filepath.IsAbs(path) || len(path) > 4096 ||
+			strings.ContainsAny(path, "\x00\t\r\n") || path != filepath.Join(dir, name) {
+			return OMPNativeExtensions{}, false
+		}
+		paths[i] = path
+	}
+	return OMPNativeExtensions{Observer: paths[0], Shutdown: paths[1], Decisions: paths[2]}, true
 }
 
 // OMPNativeManagedObserved reports whether one terminal observation is the
