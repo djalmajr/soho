@@ -71,6 +71,18 @@ type allowedSite struct {
 
 var allowedSites = []allowedSite{
 	{
+		file:     "internal/workerexit/legacy_launcher.go",
+		function: "RunLegacyGeminiLauncher",
+		rules:    "2",
+		reason:   "the private legacy Gemini wrapper consumes the HERDR_PANE_ID address inherited from the Herdr-assigned pane; it validates that exact legacy address with ValidLegacyTerminal, independently binds the transport-provided address through the owned root before starting the worker, and performs no Herdr client action; backend/herdr already depends on workerexit so no new import edge is introduced",
+	},
+	{
+		file:     "internal/workerexit/workerexit_unix.go",
+		function: "Supervise",
+		rules:    "2",
+		reason:   "the private supervisor prefers the same inherited HERDR_PANE_ID only for the legacy Gemini adapter, after HC_TERMINAL_ID is established; the runtime is qualified inside the owned launch root and no Herdr client call is made; backend/herdr already depends on workerexit",
+	},
+	{
 		file:     "internal/backend/backend.go",
 		function: "New",
 		rules:    "3",

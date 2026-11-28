@@ -148,8 +148,11 @@ func runLegacyLauncherTest(t *testing.T, root, pane, arg string) (string, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, filepath.Join(root, "gemini"), "-test.run=^TestLegacyGeminiLauncherEntry$")
-	cmd.Env = append(os.Environ(), LegacyGeminiLauncherEnv+"="+root, launcherTestArg+"="+arg,
-		"HERDR_PANE_ID="+pane, "HC_TERMINAL_ID=original-core-id", "PATH=/bin:"+root+":/usr/bin:"+root)
+	cmd.Env = []string{
+		"HOME=" + t.TempDir(), "TMPDIR=" + t.TempDir(),
+		LegacyGeminiLauncherEnv + "=" + root, launcherTestArg + "=" + arg,
+		"HERDR_PANE_ID=" + pane, "HC_TERMINAL_ID=original-core-id", "PATH=/bin:" + root + ":/usr/bin:" + root,
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	out, err := cmd.CombinedOutput()
 	if err != nil && cmd.ProcessState == nil {

@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
 const (
@@ -72,12 +74,15 @@ func startLegacyWrapper(t *testing.T, root, childDir string, extraEnv ...string)
 		t.Fatal(err)
 	}
 	cmd := exec.Command(exe, "-test.run=^TestLegacyGeminiWrapperEntry$")
-	cmd.Env = append(os.Environ(),
-		legacyWrapperEnv+"=1",
-		legacyRootEnv+"="+root,
-		legacyChildDir+"="+childDir,
-		"HC_TERMINAL_ID="+legacyTerminal,
-	)
+	cmd.Env = []string{
+		"HOME=" + t.TempDir(),
+		"TMPDIR=" + t.TempDir(),
+		"PATH=" + testenv.HostPath(),
+		legacyWrapperEnv + "=1",
+		legacyRootEnv + "=" + root,
+		legacyChildDir + "=" + childDir,
+		"HC_TERMINAL_ID=" + legacyTerminal,
+	}
 	cmd.Env = append(cmd.Env, extraEnv...)
 	// The wrapper must already be its own group leader; the production
 	// shell grants this, and the test harness grants it here.
@@ -251,13 +256,16 @@ func TestLegacyGeminiUnsignaledDepartureHasNoCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrapper := exec.Command(exe, "-test.run=^TestLegacyGeminiWrapperEntry$")
-	wrapper.Env = append(os.Environ(),
-		legacyWrapperEnv+"=1",
-		legacyRootEnv+"="+root,
-		legacyChildDir+"="+childDir,
-		"HC_TERMINAL_ID="+legacyTerminal,
+	wrapper.Env = []string{
+		"HOME=" + t.TempDir(),
+		"TMPDIR=" + t.TempDir(),
+		"PATH=" + testenv.HostPath(),
+		legacyWrapperEnv + "=1",
+		legacyRootEnv + "=" + root,
+		legacyChildDir + "=" + childDir,
+		"HC_TERMINAL_ID=" + legacyTerminal,
 		"G74_LEGACY_EXIT_NOW=1",
-	)
+	}
 	wrapper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := wrapper.Start(); err != nil {
 		t.Fatal(err)
