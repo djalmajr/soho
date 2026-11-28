@@ -14,6 +14,7 @@ import (
 	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn"
+	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transcript"
 	"github.com/djalmajr/soho/internal/transport"
 )
@@ -155,7 +156,7 @@ type managedOMPCoreJoin struct {
 // the exact selected address names one live reported managed OMP with the
 // caller's workspace and a positive Core PID, and the private binding and
 // that PID and generation yield exactly one current native session.
-func readManagedOMPCoreJoin(svc transport.Services, sd, agent, address string, call transport.Call) managedOMPCoreJoin {
+func readManagedOMPCoreJoin(svc transport.Services, sd, agent, address string, call transport.Call, afterSend bool) managedOMPCoreJoin {
 	var result managedOMPCoreJoin
 	if address == "" || call.Timeout <= 0 {
 		return result
@@ -171,7 +172,7 @@ func readManagedOMPCoreJoin(svc transport.Services, sd, agent, address string, c
 	caller := svc.Runtime.Caller()
 	if observed.Target.ID != address || observed.PaneID != address || observed.Name != agent ||
 		!result.managed || !observed.Reported || observed.ReporterApp != "omp" || observed.NativeState != "live" ||
-		(observed.State != "idle" && observed.State != "done") || observed.NativePID <= 0 {
+		(observed.State != "idle" && observed.State != "done" && !(afterSend && observed.State == "error")) || observed.NativePID <= 0 {
 		return result
 	}
 	if observed.WorkspaceID == "" || (caller.WorkspaceID != "" && observed.WorkspaceID != caller.WorkspaceID) {
@@ -200,7 +201,7 @@ func readManagedOMPCoreJoin(svc transport.Services, sd, agent, address string, c
 }
 
 func readManagedOMPCoreID(svc transport.Services, sd, agent, address string, call transport.Call) (managedOMPCoreID, bool) {
-	join := readManagedOMPCoreJoin(svc, sd, agent, address, call)
+	join := readManagedOMPCoreJoin(svc, sd, agent, address, call, false)
 	return join.id, join.ok
 }
 
@@ -275,17 +276,19 @@ func admitManagedOMPCoreDispatch(svc transport.Services, sd, agent, address stri
 	if !ok {
 		return managedOMPCoreID{}, "legacy", false
 	}
-	return admitManagedOMPCoreDispatchCall(svc, sd, agent, address, cols, role, env, cwd, call)
+	return admitManagedOMPCoreDispatchCall(svc, sd, agent, address, cols, role, env, cwd, call, false)
 }
 
 // admitManagedOMPCoreDispatchCall is the call-level join shared by dispatch
-// and the compact phase; both give it one bounded exact-address Get.
-func admitManagedOMPCoreDispatchCall(svc transport.Services, sd, agent, address string, cols []string, role string, env platform.Env, cwd string, call transport.Call) (managedOMPCoreID, string, bool) {
+// and the compact phase; both give it one bounded exact-address Get. After a
+// proven send the same join also admits the terminal's error state so a
+// reported assistant stop can be attributed only after receipt.
+func admitManagedOMPCoreDispatchCall(svc transport.Services, sd, agent, address string, cols []string, role string, env platform.Env, cwd string, call transport.Call, afterSend bool) (managedOMPCoreID, string, bool) {
 	var zero managedOMPCoreID
 	if len(cols) < 18 || cols[2] != "omp" || call.Timeout <= 0 {
 		return zero, "legacy", false
 	}
-	join := readManagedOMPCoreJoin(svc, sd, agent, address, call)
+	join := readManagedOMPCoreJoin(svc, sd, agent, address, call, afterSend)
 	if !join.managed {
 		return zero, "legacy", false
 	}
@@ -315,7 +318,7 @@ func admitManagedOMPCoreDispatchCall(svc transport.Services, sd, agent, address 
 // completed native turn in the pinned generation, then reconfirms the same
 // identity and row inside the observation budget. A transport started flag
 // or a turn rise is never used as receipt here.
-func armManagedOMPCoreArrival(svc transport.Services, sd, agent string, pinned managedOMPCoreID, row, text string, ceiling *dispatchWaitBudget) func() bool {
+func armManagedOMPCoreArrival(svc transport.Services, sd, agent string, pinned managedOMPCoreID, row, sendText string, cols []string, role string, env platform.Env, cwd string, ceiling *dispatchWaitBudget) func() (bool, string) {
 	call, ok := dispatchObservationCall(ceiling)
 	if !ok {
 		return nil
@@ -328,38 +331,50 @@ func armManagedOMPCoreArrival(svc transport.Services, sd, agent string, pinned m
 	if !ok {
 		return nil
 	}
-	sum := sha256.Sum256([]byte(text))
+	sum := sha256.Sum256([]byte(sendText))
 	digest := hex.EncodeToString(sum[:])
 	exp := ompevents.Expectation{
 		Name: agent, Pane: pinned.address, Terminal: pinned.address, Session: pinned.session, Generation: pinned.state.Generation,
 	}
 	probed := false
-	return func() bool {
+	return func() (bool, string) {
 		if probed || !ompDispatchEvidenceCurrent(context.Background(), ceiling) {
-			return false
+			return false, ""
 		}
 		call, ok := dispatchObservationCall(ceiling)
 		if !ok {
-			return false
+			return false, ""
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
 		defer cancel()
 		records, ok := file.Read(ctx, nil)
 		if !ok {
-			return false
+			return false, ""
 		}
+		// Receipt is exact input plus a completed native turn. No transport
+		// flag, turn counter or terminal error alone can establish it.
 		if ompevents.EvaluateInputCore(records, exp, digest, 0).Decision != ompevents.Accept {
-			return false
+			return false, ""
 		}
-		current, ok := readManagedOMPCoreID(svc, sd, agent, pinned.address, call)
-		if !ok || !sameManagedCoreID(current, pinned) || core.RosterLine(sd, agent) != row {
-			return false
+		// Reconfirm the full live join, including argv/policy and roster,
+		// inside the same budget. The error state is admitted only here,
+		// after receipt; admission and pre-send arming stay idle/done.
+		joined, reason, ok := admitManagedOMPCoreDispatchCall(svc, sd, agent, pinned.address, cols, role, env, cwd, call, true)
+		if !ok || reason != "" || !sameManagedCoreID(joined, pinned) || core.RosterLine(sd, agent) != row {
+			return false, ""
 		}
 		if !ompDispatchEvidenceCurrent(ctx, ceiling) {
-			return false
+			return false, ""
 		}
 		probed = true
-		return true
+		if joined.terminal.State == "error" {
+			cause := text.SanitizeCause(text.RedactSecrets(joined.terminal.Msg))
+			if cause == "" {
+				cause = "the assistant reported an error"
+			}
+			return true, cause
+		}
+		return true, ""
 	}
 }
 

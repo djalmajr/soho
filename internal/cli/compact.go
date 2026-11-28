@@ -677,7 +677,7 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 		}
 		row := core.RosterLine(sd, agent)
 		fields := strings.Split(row, "\t")
-		id, reason, admitted := admitManagedOMPCoreDispatchCall(budget.svc, sd, agent, pane, fields, role, env, cwd, transport.Call{Timeout: callTimeout})
+		id, reason, admitted := admitManagedOMPCoreDispatchCall(budget.svc, sd, agent, pane, fields, role, env, cwd, transport.Call{Timeout: callTimeout}, false)
 		if !admitted {
 			if reason == "legacy" {
 				core.DieFriction("compact: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, frictionLogPath, "compact")

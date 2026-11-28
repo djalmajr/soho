@@ -757,9 +757,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// with exit 2 and leaves the previous pointer, wait marker and sidecar
 	// exactly as they were; no attempt is marked accepted and no not-received
 	// marker is written when no send took place.
-	var managedCoreArrival func() bool
+	var managedCoreArrival func() (bool, string)
 	if managedCoreOMP {
-		managedCoreArrival = armManagedOMPCoreArrival(svc, sd, agent, managedCoreID, line, text, ceiling)
+		managedCoreArrival = armManagedOMPCoreArrival(svc, sd, agent, managedCoreID, line, text, cols, role, env, cwd, ceiling)
 		if managedCoreArrival == nil {
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
@@ -1244,7 +1244,18 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// A transport started flag or turn rise alone is not OMP receipt.
 		// The observer receipt proves the exact composed brief reached the
 		// interactive CLI in the pinned generation and completed a turn.
-		arrived := waitDispatchArrival(time.Duration(checkSecs)*time.Second, env, managedCoreArrival, ceiling)
+		// Only after the exact receipt and full identity reconfirmation can a
+		// terminal's typed error be reported as a provider stop. A report
+		// already on the worker takes precedence, and nothing is resent.
+		var nativeProviderCause string
+		arrived := waitDispatchArrival(time.Duration(checkSecs)*time.Second, env, func() bool {
+			var received bool
+			received, nativeProviderCause = managedCoreArrival()
+			return received
+		}, ceiling)
+		if arrived && nativeProviderCause != "" && !nonEmpty(report) {
+			return providerStopResult(&provider.Detection{Status: "provider-error", Cause: nativeProviderCause})
+		}
 		if !arrived {
 			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "no interactive OMP input with a completed native turn under hc")
 		}

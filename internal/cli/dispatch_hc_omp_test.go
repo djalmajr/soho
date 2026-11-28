@@ -512,3 +512,149 @@ func TestOMPCoreDigestUsesExactText(t *testing.T) {
 		t.Fatalf("changed text was accepted: %+v", res)
 	}
 }
+
+// ompCoreGetError is the live Core record after an assistant stop: same
+// identity and argv, with a typed error state and a secret-bearing message.
+func ompCoreGetError(msg string, argv []string) string {
+	encoded, _ := json.Marshal(argv)
+	return fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"labels":{"soho.session":"sX","soho.launch_profile":"omp-native-managed-v1"},"status":{"state":"error","app":"omp","msg":%q},"pid":54449,"argv":%s}`, msg, string(encoded))
+}
+
+// setGetSequence scripts one exact Core Get per call, so admission, pre-send
+// arm and post-proof recheck can differ deterministically.
+func (f *ompCoreFixture) setGetSequence(t *testing.T, gets ...string) {
+	t.Helper()
+	rules := make([]fakecli.Rule, 0, len(gets))
+	for i, get := range gets {
+		rule := fakecli.Rule{Argv: []string{"get", ompCoreAddress, "--json"}, ArgvPrefix: true, Stdout: get}
+		if i < len(gets)-1 {
+			rule.Call = i + 1
+		}
+		rules = append(rules, rule)
+	}
+	all := append(guardProbeRules(), []fakecli.Rule{
+		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: hcDispatchCaller},
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
+		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, ArgvPrefix: true, Stdout: hcDispatchSessionLS},
+	}...)
+	all = append(all, rules...)
+	all = append(all, fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", ompCoreAddress}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`})
+	body, err := json.Marshal(struct {
+		Log   string         `json:"log"`
+		Rules []fakecli.Rule `json:"rules"`
+	}{Log: filepath.Join(f.bin, "hc.calls.jsonl"), Rules: all})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.bin, "hc.json"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ompCoreProviderFixture(t *testing.T, third func(*ompCoreFixture) string) *ompCoreFixture {
+	t.Helper()
+	f := newOMPCoreFixture(t)
+	healthy := ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv())
+	// admission, pre-send arm and the immediate pre-send recheck are all
+	// healthy; only the post-proof join sees the terminal's typed state.
+	f.setGetSequence(t, healthy, healthy, healthy, third(f))
+	return f
+}
+
+func TestDispatchHcManagedOMPProviderStopAfterReceipt(t *testing.T) {
+	const secret = "Bearer sk-isolated-fixture-secret"
+	f := ompCoreProviderFixture(t, func(f *ompCoreFixture) string { return ompCoreGetError("401 Invalid API key "+secret, f.healthyArgv()) })
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 14 {
+		t.Fatalf("code=%d want 14 (provider-error), out=%s stderr=%s", code, out, stderr)
+	}
+	if status := dispatchHcOutputStatus(t, out); status != "provider-error" {
+		t.Fatalf("status=%q want provider-error: %s", status, out)
+	}
+	if !strings.Contains(out, `"cause":"401 Invalid API key`) || !strings.Contains(out, "redacted") {
+		t.Fatalf("cause was not sanitized/redacted: %s", out)
+	}
+	if strings.Contains(out, secret) || strings.Contains(stderr, secret) {
+		t.Fatalf("secret leaked: out=%s stderr=%s", out, stderr)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one (no resend): %#v", len(sends), sends)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+}
+
+func TestDispatchHcManagedOMPProviderErrorNeedsReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+	}{
+		{name: "unproven digest", mode: "wrong-digest"},
+		{name: "missing completed turn", mode: "no-turn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := ompCoreProviderFixture(t, func(f *ompCoreFixture) string {
+				return ompCoreGetError("401 Invalid API key (isolated fixture)", f.healthyArgv())
+			})
+			f.watchOMPCoreReceipt(t, tc.mode)
+			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+			if code != 15 || dispatchHcOutputStatus(t, out) != "not-received" {
+				t.Fatalf("code=%d status=%q out=%s stderr=%s, want 15/not-received", code, dispatchHcOutputStatus(t, out), out, stderr)
+			}
+			if strings.Contains(out, "provider-error") || strings.Contains(stderr, "provider error:") {
+				t.Fatalf("provider stop reported without proof: out=%s stderr=%s", out, stderr)
+			}
+			if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+				t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+			}
+		})
+	}
+}
+
+func TestDispatchHcManagedOMPReportPrecedesProviderStop(t *testing.T) {
+	f := ompCoreProviderFixture(t, func(f *ompCoreFixture) string {
+		return ompCoreGetError("401 Invalid API key (isolated fixture)", f.healthyArgv())
+	})
+	f.watchOMPCoreReceipt(t, "ok")
+	// The report path is selected after the composed pair, so learn it from
+	// the pointer dispatch writes before the send and make it nonempty then.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			ptr, err := os.ReadFile(filepath.Join(f.sd, "last-report-worker"))
+			if err == nil {
+				path := strings.TrimSpace(string(ptr))
+				if path != "" && os.WriteFile(path, []byte("existing report\n"), 0o600) == nil {
+					return
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	t.Cleanup(func() { <-done })
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 || dispatchHcOutputStatus(t, out) != "submitted" {
+		t.Fatalf("code=%d status=%q out=%s stderr=%s, want submitted", code, dispatchHcOutputStatus(t, out), out, stderr)
+	}
+	if strings.Contains(out, "provider-error") || strings.Contains(stderr, "provider error:") {
+		t.Fatalf("existing report did not take precedence: out=%s stderr=%s", out, stderr)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+}
+
+func TestDispatchHcManagedOMPRecoveredRateLimitStillSubmits(t *testing.T) {
+	f := ompCoreProviderFixture(t, func(f *ompCoreFixture) string {
+		return ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv())
+	})
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 || dispatchHcOutputStatus(t, out) != "submitted" {
+		t.Fatalf("code=%d status=%q out=%s stderr=%s, want submitted", code, dispatchHcOutputStatus(t, out), out, stderr)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+}
