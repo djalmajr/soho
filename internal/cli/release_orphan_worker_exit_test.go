@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/workerexit"
 )
@@ -76,8 +75,8 @@ func TestReleaseDetachedManagedWorkerExitCooperative(t *testing.T) {
 	if !strings.Contains(out, "released worker (terminal t7 closed; it was no longer in the roster)") {
 		t.Fatalf("output %q", out)
 	}
-	for _, row := range core.ReleasedPanes(f.ctx, f.env, f.root) {
-		if row.Name == "worker" && row.Pane == "t7" {
+	for _, row := range releasedPanesRows(t, f.sd, "worker") {
+		if row.Pane == "t7" {
 			t.Fatal("released-panes row survived a proved close")
 		}
 	}
@@ -109,8 +108,8 @@ func TestReleaseDetachedManagedWorkerExitTimeoutKeepsState(t *testing.T) {
 		t.Fatalf("stderr %q", stderr)
 	}
 	found := false
-	for _, row := range core.ReleasedPanes(f.ctx, f.env, f.root) {
-		if row.Name == "worker" && row.Pane == "t7" {
+	for _, row := range releasedPanesRows(t, f.sd, "worker") {
+		if row.Pane == "t7" {
 			found = true
 		}
 	}
