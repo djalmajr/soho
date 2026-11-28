@@ -2790,6 +2790,10 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				managed = nil
 			}
 			if workerSession != nil {
+				if kind == "codex" {
+					// The dialog may block readiness after the supervisor has published its receipt.
+					joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
+				}
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
 			o.pane = rep.Value

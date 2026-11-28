@@ -2130,7 +2130,7 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 		{"quoted", "codex", "trust", false, true, 4, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", tc.kind)
+			cwd, bin, state, env, ctx := hcSpawnFixture(t, "reviewer", tc.kind)
 			ctx.Entries["hooks_review"] = core.ConfigEntry{Value: tc.mode}
 			// This fixture exercises hook approval. Repository trust has its own tests.
 			ctx.Entries["trust_cwd"] = core.ConfigEntry{Value: "off"}
@@ -2179,6 +2179,12 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 			}
 			if code != tc.wantExit {
 				t.Fatalf("exit=%d want=%d stderr=%s out=%s", code, tc.wantExit, stderr, out)
+			}
+			if tc.wantExit == 7 && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+				launch, lookupErr := workerexit.LookupLaunch(filepath.Join(state, "sX"), "t7")
+				if lookupErr != nil || launch == nil || !launch.Identity.Qualified() {
+					t.Fatalf("registered blocked launch has no qualified Core record: found=%t lookup=%v", launch != nil, lookupErr)
+				}
 			}
 			keys := 0
 			for _, c := range calls {
