@@ -48,6 +48,13 @@ func managedOMPFixture(t *testing.T) (cwd string, bin string, state string, env 
 	if err := os.WriteFile(filepath.Join(templates, ompevents.ShutdownAsset), shutdown, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	decision, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "templates", ompevents.DecisionAsset))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(templates, ompevents.DecisionAsset), decision, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return cwd, bin, state, env, ctx, filepath.Join(state, "sX")
 }
 
@@ -136,9 +143,38 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 			t.Fatalf("labels %v", labels)
 		}
 		argv, _ := params["argv"].([]any)
-		if len(argv) != 13 || fmt.Sprint(argv[9]) != "-e" || !strings.HasSuffix(fmt.Sprint(argv[10]), "observer-v1.ts") ||
-			fmt.Sprint(argv[11]) != "-e" || !strings.HasSuffix(fmt.Sprint(argv[12]), ompevents.ShutdownAsset) {
+		if len(argv) != 15 || fmt.Sprint(argv[9]) != "-e" || !strings.HasSuffix(fmt.Sprint(argv[10]), "observer-v1.ts") ||
+			fmt.Sprint(argv[11]) != "-e" || !strings.HasSuffix(fmt.Sprint(argv[12]), ompevents.ShutdownAsset) ||
+			fmt.Sprint(argv[13]) != "-e" || !strings.HasSuffix(fmt.Sprint(argv[14]), ompevents.DecisionAsset) {
 			t.Fatalf("argv %v", argv)
+		}
+		genDir := filepath.Dir(bound.EventFile)
+		decisionPath := filepath.Join(genDir, ompevents.DecisionAsset)
+		body, err := os.ReadFile(decisionPath)
+		if err != nil || !strings.Contains(string(body), bound.Generation) ||
+			strings.Contains(string(body), "__SOHO_DECISION_FILE__") {
+			t.Fatalf("decision asset was not materialized in the bound generation: %q err=%v", body, err)
+		}
+	})
+
+	t.Run("foreign decision bytes refuse before any terminal", func(t *testing.T) {
+		cwd, bin, _, env, ctx, _ := managedOMPFixture(t)
+		asset := filepath.Join(env["SOHO_SKILL_DIR"], "templates", ompevents.DecisionAsset)
+		if err := os.WriteFile(asset, []byte("foreign decision observer\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rules := append(hcFixtureRules(), ready()...)
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+			t.Fatal(err)
+		}
+		exit, _, _, calls := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
+		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "decision extension is unavailable") {
+			t.Fatalf("exit=%v", exit)
+		}
+		for _, call := range calls {
+			if strings.Contains(strings.Join(call.Argv, " "), "terminal.run") {
+				t.Fatalf("terminal.run was attempted: %#v", calls)
+			}
 		}
 	})
 

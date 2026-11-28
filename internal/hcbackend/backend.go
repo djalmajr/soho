@@ -2745,19 +2745,7 @@ func invalidEnvDrop(message string) *transport.Failure {
 // effort and observer shape; the final pair is the separately versioned
 // cooperative-close extension. No value from either path reaches an error.
 func validateManagedOMPStartArgs(profile string, args []string, overrides map[string]string) error {
-	if len(args) == 10 {
-		return launchprofile.ValidateNativeLaunchProfile("omp", profile, args, overrides)
-	}
-	if len(args) != 12 {
-		return launchprofile.ErrInvalidNativeProfile
-	}
-	if err := launchprofile.ValidateNativeLaunchProfile("omp", profile, args[:10], overrides); err != nil {
-		return err
-	}
-	if args[10] != "-e" || !managedOMPShutdownPath(args[11]) {
-		return launchprofile.ErrInvalidNativeProfile
-	}
-	return nil
+	return launchprofile.ValidateNativeLaunchProfile("omp", profile, args, overrides)
 }
 
 // managedOMPShutdownPath accepts only the exact versioned, absolute,

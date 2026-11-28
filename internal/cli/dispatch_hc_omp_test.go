@@ -124,6 +124,11 @@ func (f *ompCoreFixture) argvWithShutdown() []string {
 	return append(f.healthyArgv(), "-e", filepath.Join(filepath.Dir(f.eventFile), ompevents.ShutdownAsset))
 }
 
+// argvWithDecision is the fully activated 15-token managed shape.
+func (f *ompCoreFixture) argvWithDecision() []string {
+	return append(f.argvWithShutdown(), "-e", filepath.Join(filepath.Dir(f.eventFile), ompevents.DecisionAsset))
+}
+
 // setGetRecord replaces the scripted Core observation before dispatch, so an
 // identity that is foreign to this managed launch can be exercised at the
 // public entry point.
@@ -680,5 +685,42 @@ func TestDispatchHcManagedOMPRecoveredRateLimitStillSubmits(t *testing.T) {
 	}
 	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
 		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+}
+
+func TestDispatchHcManagedOMPDecisionTail(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantStatus string
+		wantCode         int
+		change           func([]string) []string
+	}{
+		{name: "ordered three extensions", wantStatus: "submitted", wantCode: 0},
+		{name: "foreign decision generation", wantStatus: "refused", wantCode: 2, change: func(argv []string) []string {
+			argv[len(argv)-1] = filepath.Join(filepath.Dir(filepath.Dir(argv[len(argv)-1])), ompevents.DecisionAsset)
+			return argv
+		}},
+		{name: "reordered decision pair", wantStatus: "refused", wantCode: 2, change: func(argv []string) []string {
+			argv[12], argv[14] = argv[14], argv[12]
+			return argv
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOMPCoreFixture(t)
+			argv := f.argvWithDecision()
+			if tc.change != nil {
+				argv = tc.change(argv)
+			}
+			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
+			f.watchOMPCoreReceipt(t, "ok")
+			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+			if code != tc.wantCode {
+				t.Fatalf("code=%d want %d out=%s stderr=%s", code, tc.wantCode, out, stderr)
+			}
+			if tc.wantCode == 0 {
+				ompCoreAsserts(t, f, code, out, stderr, tc.wantStatus)
+			} else if !strings.Contains(stderr, "managed native OMP launch identity or policy could not be proven") {
+				t.Fatalf("refused without identity diagnostic: %q", stderr)
+			}
+		})
 	}
 }

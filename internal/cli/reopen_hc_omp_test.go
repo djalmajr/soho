@@ -57,7 +57,7 @@ func newNativeReopenFixture(t *testing.T, switched bool) *nativeReopenFixture {
 		t.Fatal("cannot locate test source")
 	}
 	assetRoot := filepath.Join(filepath.Dir(sourceFile), "..", "..", "skills", "soho", "templates")
-	for _, asset := range []string{"omp-managed-v3.yml", ompevents.ObserverAsset, ompevents.ShutdownAsset} {
+	for _, asset := range []string{"omp-managed-v3.yml", ompevents.ObserverAsset, ompevents.ShutdownAsset, ompevents.DecisionAsset} {
 		body, err := os.ReadFile(filepath.Join(assetRoot, asset))
 		if err != nil {
 			t.Fatal(err)
@@ -236,10 +236,11 @@ func TestReopenHcManagedOMPSuccess(t *testing.T) {
 			}
 			argv := launch.Params.Argv
 			assets := filepath.Dir(bound.EventFile)
-			if launch.Method != "terminal.run" || len(argv) != 13 ||
+			if launch.Method != "terminal.run" || len(argv) != 15 ||
 				argv[9] != "-e" || argv[10] != filepath.Join(assets, "observer-v1.ts") ||
-				argv[11] != "-e" || argv[12] != filepath.Join(assets, ompevents.ShutdownAsset) {
-				t.Fatalf("replacement launch does not carry both bound extensions: %s", request)
+				argv[11] != "-e" || argv[12] != filepath.Join(assets, ompevents.ShutdownAsset) ||
+				argv[13] != "-e" || argv[14] != filepath.Join(assets, ompevents.DecisionAsset) {
+				t.Fatalf("replacement launch does not carry the three bound extensions: %s", request)
 			}
 		})
 	}

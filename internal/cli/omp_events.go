@@ -11,6 +11,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -239,19 +240,26 @@ func managedNativeArgv(argv []string, id managedOMPCoreID, policy, approval stri
 			}
 		}
 	}
+	dir := filepath.Dir(id.state.EventFile)
+	extensions, ok := launchprofile.ParseOMPNativeExtensions(argv[9:])
+	if !ok || extensions.Observer != filepath.Join(dir, "observer-v1.ts") ||
+		(extensions.Shutdown != "" && extensions.Shutdown != filepath.Join(dir, ompevents.ShutdownAsset)) ||
+		(extensions.Decisions != "" && extensions.Decisions != filepath.Join(dir, ompevents.DecisionAsset)) {
+		return false
+	}
 	extensionCount := 1
-	if spawn.NativeOMPCloseCapable(argv, id.state.EventFile) {
-		extensionCount = 2
+	if extensions.Shutdown != "" {
+		extensionCount++
+	}
+	if extensions.Decisions != "" {
+		extensionCount++
 	}
 	if counts["--config"] != 1 || counts["-e"] != extensionCount || counts["--approval-mode"] != 1 ||
 		counts["--model"] > 1 || counts["--thinking"] > 1 {
 		return false
 	}
-	configs, observers, modes := nativeArgValues(argv, "--config"), nativeArgValues(argv, "-e"), nativeArgValues(argv, "--approval-mode")
-	if len(configs) != 1 || len(observers) != extensionCount || len(modes) != 1 {
-		return false
-	}
-	if configs[0] != policy || observers[0] != filepath.Join(filepath.Dir(id.state.EventFile), "observer-v1.ts") || modes[0] != approval {
+	configs, modes := nativeArgValues(argv, "--config"), nativeArgValues(argv, "--approval-mode")
+	if len(configs) != 1 || len(modes) != 1 || configs[0] != policy || modes[0] != approval {
 		return false
 	}
 	return true

@@ -131,3 +131,33 @@ func TestStartManagedOMP(t *testing.T) {
 		}
 	})
 }
+
+func TestStartManagedOMPRejectsForeignDecisionGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		decision  string
+		reordered bool
+	}{
+		{name: "foreign generation", decision: "/state/omp-events/11111111111111111111111111111111/omp-decision-observer-v1.ts"},
+		{name: "reordered pairs", decision: "/state/omp-events/abcdef0123456789abcdef0123456789/omp-decision-observer-v1.ts", reordered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, conn, _ := managedOMPEnv(t)
+			start := managedOMPStart()
+			dir := "/state/omp-events/abcdef0123456789abcdef0123456789"
+			start.Args = append(start.Args, "-e", dir+"/omp-shutdown-v1.ts", "-e", tc.decision)
+			if tc.reordered {
+				n := len(start.Args)
+				start.Args[n-1], start.Args[n-3] = start.Args[n-3], start.Args[n-1]
+			}
+			b := newBackend(env, conn)
+			rep := b.Start(context.Background(), start, transport.Call{})
+			if rep.Err == nil || rep.Err.Message != "native launch profile is invalid" {
+				t.Fatalf("rep: %+v", rep)
+			}
+			if conn.getConnectCount() != 0 {
+				t.Fatal("invalid argv reached terminal.run")
+			}
+		})
+	}
+}

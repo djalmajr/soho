@@ -13,6 +13,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
@@ -153,7 +154,7 @@ func observeOMPReuseState(legacy transport.LegacyTransport, fields []string, pol
 // unknown token and any model/effort drift without a parser that can index a
 // missing value.
 func nativeOMPManagedArgv(argv []string, policy, observer, approval, model, effort string) bool {
-	if len(argv) != 11 && len(argv) != 13 || model == "" || effort == "" || approval == "" || policy == "" || observer == "" {
+	if len(argv) != 11 && len(argv) != 13 && len(argv) != 15 || model == "" || effort == "" || approval == "" || policy == "" || observer == "" {
 		return false
 	}
 	if strings.TrimSuffix(filepath.Base(argv[0]), ".exe") != "omp" {
@@ -166,7 +167,7 @@ func nativeOMPManagedArgv(argv []string, policy, observer, approval, model, effo
 			return false
 		}
 	}
-	if len(argv) == 13 {
+	if len(argv) > 11 {
 		return NativeOMPCloseCapable(argv, filepath.Join(filepath.Dir(observer), "events.jsonl"))
 	}
 	return true
@@ -175,16 +176,19 @@ func nativeOMPManagedArgv(argv []string, policy, observer, approval, model, effo
 // NativeOMPCloseCapable qualifies the ordered native argv and both exact
 // extension paths against the private generation.
 func NativeOMPCloseCapable(argv []string, eventFile string) bool {
-	if len(argv) != 13 || !filepath.IsAbs(eventFile) ||
-		strings.TrimSuffix(filepath.Base(argv[0]), ".exe") != "omp" ||
+	if !filepath.IsAbs(eventFile) || strings.TrimSuffix(filepath.Base(argv[0]), ".exe") != "omp" ||
 		argv[1] != "--approval-mode" || argv[3] != "--model" ||
-		argv[5] != "--thinking" || argv[7] != "--config" ||
-		argv[9] != "-e" || argv[11] != "-e" {
+		argv[5] != "--thinking" || argv[7] != "--config" {
+		return false
+	}
+	extensions, ok := launchprofile.ParseOMPNativeExtensions(argv[9:])
+	if !ok || extensions.Shutdown == "" {
 		return false
 	}
 	dir := filepath.Dir(eventFile)
-	return argv[10] == filepath.Join(dir, "observer-v1.ts") &&
-		argv[12] == filepath.Join(dir, ompevents.ShutdownAsset)
+	return extensions.Observer == filepath.Join(dir, "observer-v1.ts") &&
+		extensions.Shutdown == filepath.Join(dir, ompevents.ShutdownAsset) &&
+		(extensions.Decisions == "" || extensions.Decisions == filepath.Join(dir, ompevents.DecisionAsset))
 }
 
 // NativeOMPCloseAdvertised recognizes the shutdown extension before positional
@@ -490,12 +494,24 @@ func armOMPEventsCore(o *spawnOptions, env platform.Env, cwd, sd string, agentAr
 	if err != nil {
 		refuse(err.Error())
 	}
+	decisionAsset, err := managedOMPAssetPath(env, cwd, ompevents.DecisionAsset, ompevents.DecisionBytes)
+	if err != nil {
+		refuse("the managed native OMP decision extension is unavailable: " + err.Error())
+	}
+	decisionTemplate, err := os.ReadFile(decisionAsset)
+	if err != nil {
+		refuse("the packaged decision extension could not be read")
+	}
+	decision, err := ompevents.MaterializeDecisionCore(decisionTemplate, sd, generation)
+	if err != nil {
+		refuse(err.Error())
+	}
 	if !ompevents.WriteLaunchState(context.Background(), sd, o.name, ompevents.LaunchState{
 		Generation: generation, EventFile: eventFile,
 	}) {
 		refuse("the private launch binding could not be written")
 	}
-	return append(agentArgs, "-e", observer, "-e", shutdown)
+	return append(agentArgs, "-e", observer, "-e", shutdown, "-e", decision)
 }
 
 // joinManagedOMPCore is the post-start registration gate. It joins the exact

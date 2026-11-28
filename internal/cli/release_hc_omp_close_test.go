@@ -58,6 +58,10 @@ func newOMPCloseFixture(t *testing.T, finished string) *ompCloseFixture {
 	if err := os.WriteFile(shutdown, []byte("private shutdown extension\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	decision := filepath.Join(dir, ompevents.DecisionAsset)
+	if err := os.WriteFile(decision, []byte("private decision observer\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	line, err := json.Marshal(ompevents.Record{V: 1, Type: "session_start", PID: ompClosePID,
 		Session: ompCloseSession, Terminal: "t7", Generation: ompCloseGeneration, TS: 100})
 	if err != nil {
@@ -75,7 +79,7 @@ func newOMPCloseFixture(t *testing.T, finished string) *ompCloseFixture {
 		t.Fatal(err)
 	}
 	argv := []string{"/bin/omp", "--approval-mode", "always-ask", "--model", "fixture/model",
-		"--thinking", "high", "--config", policy, "-e", observer, "-e", shutdown}
+		"--thinking", "high", "--config", policy, "-e", observer, "-e", shutdown, "-e", decision}
 	live := ompCloseRecord(argv, "live", "", nil)
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: hcReleaseCaller},

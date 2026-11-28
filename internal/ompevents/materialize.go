@@ -348,7 +348,7 @@ func RemoveGeneration(ctx context.Context, stateDir, generation string) bool {
 // entry, including a symlink, refuses cleanup.
 func generationFileAllowed(name string) bool {
 	switch name {
-	case "observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json":
+	case "observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json", DecisionAsset, DecisionFile:
 		return true
 	}
 	return false
@@ -366,7 +366,7 @@ func ownedGenerationFiles(genDir string) bool {
 }
 
 func removeGenerationFiles(genDir string) error {
-	for _, file := range []string{"observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json"} {
+	for _, file := range []string{"observer-v1.ts", "events.jsonl", ShutdownAsset, "shutdown-request.json", "shutdown-receipt.json", DecisionAsset, DecisionFile} {
 		path := filepath.Join(genDir, file)
 		if _, err := os.Lstat(path); err != nil {
 			if os.IsNotExist(err) {

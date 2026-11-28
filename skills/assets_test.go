@@ -827,8 +827,8 @@ func TestEmbeddedTreeBeforePackageMove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 42 {
-		t.Fatalf("embedded file count = %d, want 42", len(files))
+	if len(files) != 43 {
+		t.Fatalf("embedded file count = %d, want 43", len(files))
 	}
 	found := map[string]bool{
 		"SKILL.md":                               false,
@@ -838,6 +838,7 @@ func TestEmbeddedTreeBeforePackageMove(t *testing.T) {
 		"templates/omp-managed-read-only-v1.yml": false,
 		"templates/omp-event-observer-v1.ts":     false,
 		"templates/omp-shutdown-v1.ts":           false,
+		"templates/omp-decision-observer-v1.ts":  false,
 	}
 	for _, file := range files {
 		if _, ok := found[file.name]; ok {
