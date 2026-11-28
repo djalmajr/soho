@@ -251,3 +251,55 @@ func LegacyGroupLeaderLive(ctx context.Context, pid int) bool {
 	}
 	return false
 }
+
+// WaitLegacyGroupDrained waits, without signalling anything, until the positive
+// process group pgid has no live or inconclusive member. A known zombie is the
+// only member that may be excluded. Every read uses the trusted snapshot above;
+// an unavailable, malformed or ownership-inconsistent observation refuses, and
+// a repurposed group with any surviving member simply holds the wait until the
+// caller's context expires. The context is checked before each read, after the
+// read and once more before a successful return, so a late snapshot cannot
+// report a drain after expiry. poll is the observation cadence, not a settling
+// delay. Errors are fixed and value-free; no process or group is signalled.
+func WaitLegacyGroupDrained(ctx context.Context, pgid int, poll time.Duration) error {
+	if ctx == nil || pgid <= 0 || poll <= 0 {
+		return errLegacyGroupArgument
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		rows, err := legacyGroupSnapshot(ctx)
+		if err != nil {
+			return errLegacyGroupSnapshot
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		open := 0
+		for _, row := range rows {
+			if row.pgid <= 0 || row.pgid != pgid {
+				continue
+			}
+			switch legacyGroupStateOf(row.state) {
+			case legacyStateDead:
+				// A zombie is known dead and cannot hold the drain.
+			default:
+				open++
+			}
+		}
+		if open == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}

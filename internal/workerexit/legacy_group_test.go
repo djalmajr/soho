@@ -208,3 +208,111 @@ func TestWaitLegacyGroupRefusesBadArguments(t *testing.T) {
 		t.Fatalf("zero supervisor err=%v, want errLegacyGroupArgument", err)
 	}
 }
+
+func TestWaitLegacyGroupDrainedOnEmptyObservation(t *testing.T) {
+	calls := 0
+	withLegacyGroupSnapshot(t, func(context.Context) ([]legacyGroupProc, error) {
+		calls++
+		return nil, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := WaitLegacyGroupDrained(ctx, 4242, time.Millisecond); err != nil {
+		t.Fatalf("empty group refused the drain: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("snapshot calls=%d, want exactly one observation", calls)
+	}
+}
+
+func TestWaitLegacyGroupDrainedWaitsForLastSameGroupMember(t *testing.T) {
+	calls := 0
+	withLegacyGroupSnapshot(t, func(context.Context) ([]legacyGroupProc, error) {
+		calls++
+		if calls == 1 {
+			return []legacyGroupProc{{pid: 4243, pgid: 4242, state: "S+"}}, nil
+		}
+		return []legacyGroupProc{{pid: 4243, pgid: 4242, state: "Z"}}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := WaitLegacyGroupDrained(ctx, 4242, time.Millisecond); err != nil {
+		t.Fatalf("group with a reaped last member did not drain: %v", err)
+	}
+	if calls < 2 {
+		t.Fatalf("snapshot calls=%d, want the live observation followed by a clean one", calls)
+	}
+}
+
+func TestWaitLegacyGroupDrainedDeadlineKeepsLastMember(t *testing.T) {
+	rows := []legacyGroupProc{{pid: 4243, pgid: 4242, state: "R"}}
+	withLegacyGroupSnapshot(t, func(context.Context) ([]legacyGroupProc, error) { return rows, nil })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Millisecond)
+	defer cancel()
+	if err := WaitLegacyGroupDrained(ctx, 4242, time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v, want the surviving group member to hold the wait until expiry", err)
+	}
+}
+
+func TestWaitLegacyGroupDrainedIgnoresZombiesAndOtherGroups(t *testing.T) {
+	rows := []legacyGroupProc{
+		{pid: 4243, pgid: 4242, state: "Z"},
+		{pid: 4244, pgid: 4242, state: "Z+"},
+		{pid: 5000, pgid: 9000, state: "R"},
+		{pid: 5001, pgid: 9000, state: "?"},
+		{pid: 5002, pgid: 0, state: "R"},
+	}
+	withLegacyGroupSnapshot(t, func(context.Context) ([]legacyGroupProc, error) { return rows, nil })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := WaitLegacyGroupDrained(ctx, 4242, time.Millisecond); err != nil {
+		t.Fatalf("zombie or foreign group blocked the drain: %v", err)
+	}
+}
+
+func TestWaitLegacyGroupDrainedInconclusiveMemberHolds(t *testing.T) {
+	rows := []legacyGroupProc{{pid: 4243, pgid: 4242, state: "?"}}
+	withLegacyGroupSnapshot(t, func(context.Context) ([]legacyGroupProc, error) { return rows, nil })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Millisecond)
+	defer cancel()
+	if err := WaitLegacyGroupDrained(ctx, 4242, time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v, want an unknown same-group state to stay inconclusive", err)
+	}
+}
+
+func TestWaitLegacyGroupDrainedRefusesFailedSnapshot(t *testing.T) {
+	withLegacyGroupSnapshot(t, func(context.Context) ([]legacyGroupProc, error) {
+		return nil, errors.New("probe failure")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := WaitLegacyGroupDrained(ctx, 4242, time.Millisecond); !errors.Is(err, errLegacyGroupSnapshot) {
+		t.Fatalf("err=%v, want errLegacyGroupSnapshot", err)
+	}
+}
+
+func TestWaitLegacyGroupDrainedCancellationDuringRead(t *testing.T) {
+	withLegacyGroupSnapshot(t, func(ctx context.Context) ([]legacyGroupProc, error) {
+		<-ctx.Done()
+		return nil, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Millisecond)
+	defer cancel()
+	if err := WaitLegacyGroupDrained(ctx, 4242, time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v, want the post-read deadline to refuse a late clean snapshot", err)
+	}
+}
+
+func TestWaitLegacyGroupDrainedRefusesBadArguments(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := WaitLegacyGroupDrained(nil, 4242, time.Millisecond); !errors.Is(err, errLegacyGroupArgument) {
+		t.Fatalf("nil context err=%v, want errLegacyGroupArgument", err)
+	}
+	if err := WaitLegacyGroupDrained(ctx, 0, time.Millisecond); !errors.Is(err, errLegacyGroupArgument) {
+		t.Fatalf("zero group err=%v, want errLegacyGroupArgument", err)
+	}
+	if err := WaitLegacyGroupDrained(ctx, 4242, 0); !errors.Is(err, errLegacyGroupArgument) {
+		t.Fatalf("zero poll err=%v, want errLegacyGroupArgument", err)
+	}
+}

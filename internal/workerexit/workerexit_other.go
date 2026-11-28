@@ -5,6 +5,7 @@ package workerexit
 import (
 	"context"
 	"os"
+	"time"
 )
 
 // claimName mirrors the Unix leaf name so session indexing still compiles on
@@ -36,6 +37,9 @@ func SendLegacy(context.Context, string, Identity) (bool, error) { return false,
 
 // LegacyGroupLeaderLive is unavailable on this platform.
 func LegacyGroupLeaderLive(context.Context, int) bool { return false }
+
+// WaitLegacyGroupDrained is unavailable without the trusted process snapshot.
+func WaitLegacyGroupDrained(context.Context, int, time.Duration) error { return ErrUnsupported }
 
 func owned(os.FileInfo) bool { return false }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,14 @@ func legacyDecodedForeground(ctx context.Context, svc transport.Services, pane s
 // legacyShellStartReader is a same-package seam so fixtures can supply a
 // stable opening-shell identity without a live test terminal.
 var legacyShellStartReader = platform.ProcStartIdentity
+
+// legacyGroupDrain is the same-package seam for the trusted passive group
+// observation. Production always uses workerexit's trusted OS process snapshot.
+var legacyGroupDrain = workerexit.WaitLegacyGroupDrained
+
+// legacyGroupPoll is the observation cadence of the passive natural-departure
+// drain, not a settling delay; the caller's context bounds the whole wait.
+const legacyGroupPoll = 25 * time.Millisecond
 
 func legacyShellStillOpening(ctx context.Context, svc transport.Services, launch *workerexit.LegacyLaunch) bool {
 	info, ok := legacyDecodedForeground(ctx, svc, launch.Identity.Terminal)
@@ -153,11 +162,43 @@ func tryManagedLegacyGeminiClose(sd, pane, kind string, env platform.Env, svc tr
 				return true, false, permanentManaged("pane %s still holds a foreign legacy gemini foreground after completion; it was not closed", pane)
 			}
 		} else {
-			// F1: a natural or crashed departure leaves no live supervisor.
-			// An empty foreground proves the shell is back; close without
-			// claiming cooperative completion.
+			// A natural or crashed departure leaves no live supervisor, but
+			// the original shell can already be back while a same-group
+			// SessionEnd callback is still running. Wait passively for the
+			// recorded group to drain, then revalidate that same opening
+			// shell. No process is signalled and no completion is claimed.
 			if !legacyShellStillOpening(ctx, svc, launch) {
 				return true, false, permanentManaged("pane %s still holds a foreign foreground after the supervisor departed; it was not closed", pane)
+			}
+			if err := legacyGroupDrain(ctx, launch.PGID, legacyGroupPoll); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					return true, false, fmt.Errorf("legacy gemini close deadline elapsed while waiting for the recorded process group of %s; its pane and state were kept; retry release --close after the group exits", pane)
+				}
+				return true, false, fmt.Errorf("legacy gemini passive drain for %s could not be verified: %v; its pane and state were kept for retry", pane, err)
+			}
+			// The wait widens the ownership window: the index must still name
+			// this launch and its exact receipt, with the original pinned
+			// root and leaf identities still present on disk.
+			current, currentErr := workerexit.LookupLegacyLaunch(sd, pane)
+			if currentErr != nil || current.ID != launch.ID || current.Root != launch.Root ||
+				current.Workspace != launch.Workspace || current.Identity != launch.Identity ||
+				current.ShellPID != launch.ShellPID || current.ShellStart != launch.ShellStart ||
+				current.RootID != launch.RootID || !maps.Equal(current.LeafIDs, launch.LeafIDs) {
+				return true, false, permanentManaged("pane %s legacy gemini claim changed during the natural-departure drain; its pane and state were kept", pane)
+			}
+			if !workerexit.VerifyLegacyAssetIDs(launch) {
+				return true, false, permanentManaged("pane %s legacy gemini root or leaves were replaced during the natural-departure drain; its pane and state were kept", pane)
+			}
+			finalReceipt, finalReceiptErr := workerexit.ReadLegacyReceipt(ctx, launch.Root)
+			shellStillOpening := legacyShellStillOpening(ctx, svc, launch)
+			if err := ctx.Err(); err != nil {
+				return true, false, fmt.Errorf("could not finish verifying the legacy gemini receipt and opening shell for %s: %w; its pane and state were kept; retry release --close", pane, err)
+			}
+			if finalReceiptErr != nil || finalReceipt.Identity != launch.Identity {
+				return true, false, permanentManaged("pane %s legacy gemini receipt changed during the natural-departure drain; its pane and state were kept", pane)
+			}
+			if !shellStillOpening {
+				return true, false, permanentManaged("pane %s no longer proves the opening shell after the natural-departure drain; it was not closed", pane)
 			}
 		}
 	}

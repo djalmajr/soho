@@ -3,12 +3,14 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/platform"
@@ -88,11 +90,18 @@ func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, f
 	if len(foreground) > 0 {
 		infoJSON = foreground[0]
 	}
-	fakeDir := t.TempDir()
-	if _, err := fakecli.Install(t, fakeDir, "herdr", []fakecli.Rule{
+	rules := []fakecli.Rule{
 		{Argv: []string{"pane", "process-info", "--pane", legacyTestPane}, Stdout: infoJSON},
-		{Argv: []string{"pane", "close", legacyTestPane}},
-	}); err != nil {
+	}
+	if len(foreground) > 1 {
+		rules[0].Call = 1
+		rules = append(rules, fakecli.Rule{
+			Argv: []string{"pane", "process-info", "--pane", legacyTestPane}, Call: 2, Stdout: foreground[1],
+		})
+	}
+	rules = append(rules, fakecli.Rule{Argv: []string{"pane", "close", legacyTestPane}})
+	fakeDir := t.TempDir()
+	if _, err := fakecli.Install(t, fakeDir, "herdr", rules); err != nil {
 		t.Fatal(err)
 	}
 	previousReader := legacyShellStartReader
@@ -100,6 +109,9 @@ func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, f
 		return "test-shell-start", "sh", platform.ProcRunning
 	}
 	t.Cleanup(func() { legacyShellStartReader = previousReader })
+	previousDrain := legacyGroupDrain
+	legacyGroupDrain = func(context.Context, int, time.Duration) error { return nil }
+	t.Cleanup(func() { legacyGroupDrain = previousDrain })
 	env = withFakeCLI(env, fakeDir)
 	return state, launch.Root, env, backend.New(env)
 }
@@ -302,4 +314,186 @@ func TestLegacyGeminiRefusesReplacedCompletionLeafThroughRelease(t *testing.T) {
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatalf("replaced completion leaf was removed: %v", err)
 	}
+}
+
+func assertLegacyNaturalRefusalKeepsState(t *testing.T, state, root string) {
+	t.Helper()
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("a refused natural close destroyed the launch index: %v", err)
+	}
+	if _, err := os.Lstat(root); err != nil {
+		t.Fatalf("a refused natural close removed the owned root: %v", err)
+	}
+}
+
+func TestLegacyGeminiNaturalDepartureWaitsForGroupDrain(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, false)
+	observed := 0
+	legacyGroupDrain = func(_ context.Context, pgid int, _ time.Duration) error {
+		observed++
+		if pgid != id.SupervisorPID {
+			t.Fatalf("drain observed pgid=%d, want the recorded %d", pgid, id.SupervisorPID)
+		}
+		return context.DeadlineExceeded
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !strings.Contains(err.Error(), "close deadline elapsed while waiting for the recorded process group") || !handled || closed {
+		t.Fatalf("undrained group handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	if observed != 1 {
+		t.Fatalf("drain calls=%d, want one passive observation", observed)
+	}
+	assertLegacyNaturalRefusalKeepsState(t, state, root)
+	calls, err := fakecli.ReadCallsForConfig(filepath.Join(env.Get("SOHO_FAKECLI_CONFIG"), "herdr.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range calls {
+		if len(call.Argv) > 1 && call.Argv[0] == "pane" && call.Argv[1] == "close" {
+			t.Fatalf("an undrained group still closed the pane: %v", call.Argv)
+		}
+	}
+}
+
+func TestLegacyGeminiNaturalDepartureRefusesUnavailableObservation(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, false)
+	legacyGroupDrain = func(context.Context, int, time.Duration) error { return fmt.Errorf("snapshot unavailable") }
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("unavailable observation handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	assertLegacyNaturalRefusalKeepsState(t, state, root)
+}
+
+func TestLegacyGeminiNaturalDepartureRechecksShellAfterDrain(t *testing.T) {
+	id := legacyTestIdentity()
+	shellOnly := `{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":9,"foreground_processes":[{"pid":9}]}}}`
+	foreign := `{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":9,"foreground_processes":[{"pid":9},{"pid":77}]}}}`
+	state, root, env, svc := legacyCloseFixture(t, id, false, shellOnly, foreign)
+	observed := 0
+	legacyGroupDrain = func(context.Context, int, time.Duration) error { observed++; return nil }
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("replacement after drain handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	if observed != 1 {
+		t.Fatalf("drain calls=%d, want one observation before the replacement check", observed)
+	}
+	assertLegacyNaturalRefusalKeepsState(t, state, root)
+}
+
+func TestLegacyGeminiNaturalDepartureKeepsStateOnLateShellProof(t *testing.T) {
+	state, root, env, svc := legacyCloseFixture(t, legacyTestIdentity(), false)
+	env["SOHO_LEGACY_GEMINI_CLOSE_MS"] = "1500"
+	var drainContext context.Context
+	legacyGroupDrain = func(ctx context.Context, _ int, _ time.Duration) error {
+		drainContext = ctx
+		return nil
+	}
+	originalReader := legacyShellStartReader
+	lateProof := false
+	legacyShellStartReader = func(pid int, env platform.Env) (string, string, platform.ProcLiveness) {
+		if drainContext != nil {
+			<-drainContext.Done()
+			lateProof = true
+		}
+		return originalReader(pid, env)
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if !lateProof || !errors.Is(err, context.DeadlineExceeded) || !handled || closed {
+		t.Fatalf("late shell proof observed=%t handled=%t closed=%t err=%v", lateProof, handled, closed, err)
+	}
+	assertLegacyNaturalRefusalKeepsState(t, state, root)
+}
+
+func TestLegacyGeminiCooperativeCloseDoesNotUsePassiveDrain(t *testing.T) {
+	id := legacyTestIdentity()
+	state, _, env, svc := legacyCloseFixture(t, id, true)
+	legacyGroupDrain = func(context.Context, int, time.Duration) error {
+		t.Fatal("the owned cooperative path must not use the passive natural-departure drain")
+		return nil
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err != nil || !handled || !closed {
+		t.Fatalf("cooperative close handled=%t closed=%t err=%v", handled, closed, err)
+	}
+}
+
+func TestLegacyGeminiNaturalDepartureRefusesClaimReplacedDuringDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*workerexit.LegacyLaunch)
+	}{
+		{"receipt identity", func(launch *workerexit.LegacyLaunch) { launch.Identity.Nonce = strings.Repeat("b", 32) }},
+		{"workspace", func(launch *workerexit.LegacyLaunch) { launch.Workspace = "different-workspace" }},
+		{"opening shell", func(launch *workerexit.LegacyLaunch) { launch.ShellStart = "different-shell-start" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, root, env, svc := legacyCloseFixture(t, legacyTestIdentity(), false)
+			legacyGroupDrain = func(context.Context, int, time.Duration) error {
+				current, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.mutate(current)
+				if err := workerexit.RecordLegacyLaunch(state, legacyTestPane, current); err != nil {
+					t.Fatal(err)
+				}
+				return nil
+			}
+			handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+			if err == nil || !handled || closed {
+				t.Fatalf("replaced claim during drain handled=%t closed=%t err=%v", handled, closed, err)
+			}
+			assertLegacyNaturalRefusalKeepsState(t, state, root)
+		})
+	}
+}
+
+func TestLegacyGeminiNaturalDepartureRefusesAssetReplacedDuringDrain(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, false)
+	legacyGroupDrain = func(context.Context, int, time.Duration) error {
+		current, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(root, workerexit.ReceiptFile)
+		if err := os.Rename(path, filepath.Join(root, "retired-receipt")); err != nil {
+			t.Fatal(err)
+		}
+		writeLegacyArtifacts(t, root, current.Identity, false)
+		return nil
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("replaced asset during drain handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	assertLegacyNaturalRefusalKeepsState(t, state, root)
+}
+
+func TestLegacyGeminiNaturalDepartureRefusesReceiptRewrittenDuringDrain(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, false)
+	legacyGroupDrain = func(context.Context, int, time.Duration) error {
+		path := filepath.Join(root, workerexit.ReceiptFile)
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id.Nonce = strings.Repeat("b", 32)
+		writeLegacyArtifacts(t, root, id, false)
+		after, err := os.Stat(path)
+		if err != nil || !os.SameFile(before, after) {
+			t.Fatalf("the receipt should be rewritten in place: %v", err)
+		}
+		return nil
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !strings.Contains(err.Error(), "receipt changed") || !handled || closed {
+		t.Fatalf("rewritten receipt during drain handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	assertLegacyNaturalRefusalKeepsState(t, state, root)
 }
