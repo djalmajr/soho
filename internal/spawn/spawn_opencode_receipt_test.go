@@ -160,9 +160,9 @@ func testSpawnOpenCodeRefusesReplacement(t *testing.T, originalPID int64) {
 	first := opencodeRecordAt(originalPID, "1795828533311")
 	replacement := opencodeRecordAt(54449, "1795828533312")
 	// Start readiness (1) and the first join observation (Get 2, Departure 3)
-	// see the original launch. The receipt is deliberately late so the second
-	// join observation (Get 4, Departure 5) reads a mutually consistent but
-	// replaced same-address terminal before any receipt exists.
+	// see the original launch. Publish the replacement's receipt when the
+	// second observation starts, after the startup code has pinned the first
+	// record. The fake clock and subprocess scheduling cannot reorder this.
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: first},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: first},
@@ -173,9 +173,32 @@ func testSpawnOpenCodeRefusesReplacement(t *testing.T, originalPID int64) {
 	if _, err := fakecli.Install(t, bin, "hc", all); err != nil {
 		t.Fatal(err)
 	}
-	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	scheduleReceipt(conn, 150*time.Millisecond, nil)
-	exit, _, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--model", "provider/model", "--timeout", "2s"}, ctx, env, cwd, conn)
+	conn := newFakeSpawnRPCConn()
+	seedWorkerExitReceipt(conn)
+	publish := conn.beforeRead
+	var launchFrame []byte
+	conn.beforeRead = func(frame []byte) {
+		if receiptRootOf(frame) != "" {
+			launchFrame = append([]byte(nil), frame...)
+		}
+	}
+	gets := 0
+	adjust := func(args []string, result platform.RunResult) platform.RunResult {
+		if len(args) >= 2 && args[0] == "get" && args[1] == "t7" {
+			gets++
+			if gets == 4 {
+				if len(launchFrame) == 0 {
+					t.Fatal("terminal.run did not capture the private launch root")
+				}
+				publish(launchFrame)
+			}
+		}
+		return result
+	}
+	exit, _, _, _ := spawnHcExitWithLaunch(t, bin, []string{"worker", "--model", "provider/model", "--timeout", "2s"}, ctx, env, cwd, conn, adjust)
+	if gets != 5 {
+		t.Fatalf("read %d terminal records, want the original and replacement observations", gets)
+	}
 	if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "exact Core record changed during startup") {
 		t.Fatalf("exit=%v want a pinned-identity refusal", exit)
 	}

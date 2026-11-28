@@ -1373,15 +1373,17 @@ func TestSpawnHcGrokContextWindowIsNotTyped(t *testing.T) {
 	// DJA-604 2b-2b acceptance (f): the configured grok context window is
 	// not typed under hc — the spawn warns and nothing is sent or read
 	// beyond the session reads and the run.
-	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "")
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "grok")
 	env["SOHO_CONTEXT_WINDOW_GROK"] = "128k"
 	rules := append(hcFixtureRules(),
-		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerExitRecord("grok", "idle")},
 	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
-	out, stderr, calls := spawnHc(t, bin, []string{"worker", "--kind", "grok"}, ctx, env, cwd)
+	conn := newFakeSpawnRPCConn()
+	seedWorkerExitReceipt(conn)
+	out, stderr, calls := spawnHcWithConn(t, bin, []string{"worker", "--kind", "grok"}, ctx, env, cwd, conn)
 	assertHcOnlyReads(t, bin, calls)
 	warn := "soho: warning: spawn: transport=hc cannot type /context-window into grok; the context window stays at grok's default"
 	if !strings.Contains(stderr.String(), warn) {
