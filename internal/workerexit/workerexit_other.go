@@ -30,3 +30,6 @@ func ReadLegacyReceipt(context.Context, string) (Receipt, error) { return Receip
 
 // SendLegacy is unavailable on this platform.
 func SendLegacy(context.Context, string, Identity) (bool, error) { return false, ErrUnsupported }
+
+// LegacyGroupLeaderLive is unavailable on this platform.
+func LegacyGroupLeaderLive(context.Context, int) bool { return false }

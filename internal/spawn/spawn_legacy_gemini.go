@@ -1,0 +1,123 @@
+package spawn
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/workerexit"
+)
+
+// prepareLegacyGeminiLauncher binds a short private root and the real native
+// Gemini executable before a new legacy pane is allocated. The wrapper is
+// installed only in that pane's environment; neither the user's profile nor
+// any other kind or transport is touched.
+func prepareLegacyGeminiLauncher(o *spawnOptions, env, paneEnv platform.Env, svc transport.Services) {
+	if o.kind != "gemini" || env.Get("SOHO_TRANSPORT") == "hc" || o.pane != "" || o.legacyGemini != nil {
+		return
+	}
+	program, ok := platform.FindExecutable("gemini", env, platform.Current())
+	if !ok || !filepath.IsAbs(program) {
+		core.DieFriction("spawn: cannot resolve an absolute legacy gemini executable", 4, "", "spawn")
+	}
+	executable, err := platform.WorkerExecutable()
+	if err != nil || !filepath.IsAbs(executable) {
+		core.DieFriction("spawn: cannot resolve the private soho executable", 4, "", "spawn")
+	}
+	workspace := svc.Runtime.Caller().WorkspaceID
+	launch, err := workerexit.PrepareLegacyLaunch(o.registryDir, workspace, executable, program)
+	if err != nil {
+		core.DieFriction("spawn: could not prepare the legacy gemini launcher", 4, "", "spawn")
+	}
+	paneEnv[workerexit.LegacyGeminiLauncherEnv] = launch.Root
+	paneEnv["PATH"] = launch.Root + string(os.PathListSeparator) + paneEnv.Get("PATH")
+	o.legacyGemini = launch
+}
+
+// bindLegacyGeminiLaunch refuses a ready pane unless it carries the exact
+// receipt, the verified foreground supervisor and the expected executable.
+// An idle observation without that evidence is never managed registration.
+func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, blocked bool) {
+	if o.legacyGemini == nil || blocked {
+		return
+	}
+	launch := o.legacyGemini
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	receipt, err := workerexit.ReadLegacyReceipt(ctx, launch.Root)
+	if err != nil || !workerexit.ValidLegacyIdentity(receipt.Identity) || receipt.Identity.Terminal != o.pane {
+		core.DieFriction("spawn: the legacy gemini pane did not publish the exact managed receipt", 4, "", "spawn")
+	}
+	launch.Identity = receipt.Identity
+	if !workerexit.LegacyGroupLeaderLive(ctx, receipt.Identity.SupervisorPID) {
+		core.DieFriction("spawn: the legacy gemini supervisor is not the live foreground group leader", 4, "", "spawn")
+	}
+	legacy, ok := svc.Runtime.(transport.LegacyTransport)
+	if !ok {
+		core.DieFriction("spawn: this transport cannot verify a legacy gemini process", 4, "", "spawn")
+	}
+	reply := legacy.ProcessInfo(ctx, transport.Target{ID: o.pane}, transport.Call{})
+	if reply.Err != nil || !reply.Valid {
+		core.DieFriction("spawn: could not read the legacy gemini foreground process", 4, "", "spawn")
+	}
+	if !processInfoHasPID(reply.Value, receipt.Identity.ChildPID) {
+		core.DieFriction("spawn: the legacy gemini pane does not carry the receipted child", 4, "", "spawn")
+	}
+	// ProcExecutable is the exact kernel identity check where supported:
+	// ps comm only says "gemini", so SameFile against the resolved native
+	// program and the private soho executable is the proof.
+	if exe, err := platform.ProcExecutable(receipt.Identity.ChildPID); err == nil {
+		expected, statErr := os.Stat(launch.Program)
+		actual, actualErr := os.Stat(exe)
+		if statErr != nil || actualErr != nil || !os.SameFile(expected, actual) {
+			core.DieFriction("spawn: the receipted legacy gemini child is not the selected native program", 4, "", "spawn")
+		}
+	}
+	if exe, err := platform.ProcExecutable(receipt.Identity.SupervisorPID); err == nil {
+		running, runErr := platform.WorkerExecutable()
+		actual, actualErr := os.Stat(exe)
+		expected, expectedErr := os.Stat(running)
+		if runErr == nil && actualErr == nil && expectedErr == nil && !os.SameFile(expected, actual) {
+			core.DieFriction("spawn: the legacy gemini supervisor is not the private soho executable", 4, "", "spawn")
+		}
+	}
+	launch.PGID = receipt.Identity.SupervisorPID
+	if err := workerexit.RecordLegacyLaunch(o.registryDir, o.pane, launch); err != nil {
+		core.DieFriction("spawn: could not index the managed legacy gemini launch", 4, "", "spawn")
+	}
+}
+
+func processInfoHasPID(raw json.RawMessage, pid int) bool {
+	var info struct {
+		Result struct {
+			ProcessInfo struct {
+				ForegroundProcesses []struct {
+					PID int `json:"pid"`
+				} `json:"foreground_processes"`
+			} `json:"process_info"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &info) != nil {
+		return false
+	}
+	for _, proc := range info.Result.ProcessInfo.ForegroundProcesses {
+		if proc.PID == pid {
+			return true
+		}
+	}
+	return false
+}
+
+// discardLegacyGeminiLaunch removes only a prepared root that never bound a
+// managed pane. A bound launch keeps its evidence for release.
+func discardLegacyGeminiLaunch(o *spawnOptions) {
+	if o != nil && o.legacyGemini != nil && o.legacyGemini.Identity.Terminal == "" {
+		_ = os.RemoveAll(o.legacyGemini.Root)
+		o.legacyGemini = nil
+	}
+}

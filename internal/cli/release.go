@@ -353,6 +353,13 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 					core.DieFriction(managedCloseDiagnostic(managedErr, "roster and report"), 4, frictionLogPath, "release")
 				}
 			}
+			if !hcMode && !force && !managedHandled {
+				var managedErr error
+				managedHandled, closed, managedErr = tryManagedLegacyGeminiClose(sd, pane, kind, env, svc)
+				if managedErr != nil {
+					core.DieFriction(managedCloseDiagnostic(managedErr, "roster and report"), 4, frictionLogPath, "release")
+				}
+			}
 			if !managedHandled {
 				closed = svc.Runtime.Close(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
 				if !closed && closePane && !hcMode {
@@ -565,6 +572,13 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 		}
 		if managedErr != nil {
 			core.DieFriction(managedCloseDiagnostic(managedErr, "released-panes row and report"), 4, frictionLogPath, "release")
+		}
+	}
+	if !hcMode && !force && !managedHandled {
+		var legacyErr error
+		managedHandled, closed, legacyErr = tryManagedLegacyGeminiClose(sd, orphan.Pane, kind, env, svc)
+		if legacyErr != nil {
+			core.DieFriction(managedCloseDiagnostic(legacyErr, "released-panes row and report"), 4, frictionLogPath, "release")
 		}
 	}
 	if !managedHandled {

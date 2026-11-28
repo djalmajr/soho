@@ -221,3 +221,23 @@ func waitLegacyForegroundGroupDrained(ctx context.Context, poll time.Duration) e
 		}
 	}
 }
+
+// LegacyGroupLeaderLive reports whether pid is still a live leader of its own
+// foreground group in the trusted PID/PGID/state snapshot. It is the exact
+// group check a public legacy Gemini consumer uses after ProcessInfo has
+// supplied the supervisor identity.
+func LegacyGroupLeaderLive(ctx context.Context, pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	rows, err := legacyGroupSnapshot(ctx)
+	if err != nil {
+		return false
+	}
+	for _, row := range rows {
+		if row.pid == pid && row.pgid == pid && legacyGroupStateOf(row.state) == legacyStateLive {
+			return true
+		}
+	}
+	return false
+}
