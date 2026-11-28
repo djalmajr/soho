@@ -44,7 +44,7 @@ func writeLegacyArtifacts(t *testing.T, root string, id workerexit.Identity, com
 	}
 }
 
-func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool) (string, string, platform.Env, transport.Services) {
+func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, foreground ...string) (string, string, platform.Env, transport.Services) {
 	t.Helper()
 	env, _ := commandFixture(t)
 	state := filepath.Join(env.Get("SOHO_DIR"), "ws")
@@ -58,17 +58,29 @@ func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool) (
 	t.Cleanup(func() { _ = os.RemoveAll(launch.Root) })
 	launch.Identity = id
 	launch.PGID = id.SupervisorPID
+	launch.ShellPID = 9
+	launch.ShellStart = "test-shell-start"
+	writeLegacyArtifacts(t, launch.Root, id, completion)
+	workerexit.CaptureLegacyAssetIDs(launch)
 	if err := workerexit.RecordLegacyLaunch(state, legacyTestPane, launch); err != nil {
 		t.Fatal(err)
 	}
-	writeLegacyArtifacts(t, launch.Root, id, completion)
+	infoJSON := `{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":100,"foreground_processes":[{"pid":9}]}}}`
+	if len(foreground) > 0 {
+		infoJSON = foreground[0]
+	}
 	fakeDir := t.TempDir()
 	if _, err := fakecli.Install(t, fakeDir, "herdr", []fakecli.Rule{
-		{Argv: []string{"pane", "process-info", "--pane", legacyTestPane}, Stdout: `{"result":{"process_info":{"foreground_processes":[{"pid":9}]}}}`},
+		{Argv: []string{"pane", "process-info", "--pane", legacyTestPane}, Stdout: infoJSON},
 		{Argv: []string{"pane", "close", legacyTestPane}},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	previousReader := legacyShellStartReader
+	legacyShellStartReader = func(int, platform.Env) (string, string, platform.ProcLiveness) {
+		return "test-shell-start", "sh", platform.ProcRunning
+	}
+	t.Cleanup(func() { legacyShellStartReader = previousReader })
 	env = withFakeCLI(env, fakeDir)
 	return state, launch.Root, env, backend.New(env)
 }
@@ -139,5 +151,58 @@ func TestLegacyGeminiNaturalDepartureClosesWithoutCompletion(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(root); !os.IsNotExist(statErr) {
 		t.Fatalf("natural departure left the owned root: %v", statErr)
+	}
+}
+
+func TestLegacyGeminiRefusesForeignForeground(t *testing.T) {
+	id := legacyTestIdentity()
+	foreign := `{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":9,"foreground_process_group_id":100,"foreground_processes":[{"pid":9},{"pid":77}]}}}`
+	state, _, env, svc := legacyCloseFixture(t, id, false, foreign)
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("foreign foreground handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	if _, e := workerexit.LookupLegacyLaunch(state, legacyTestPane); e != nil {
+		t.Fatalf("refusal destroyed the launch index: %v", e)
+	}
+}
+
+func TestLegacyGeminiRefusesMalformedProcessInfo(t *testing.T) {
+	id := legacyTestIdentity()
+	malformed := `{"result":{"process_info":{"shell_pid":9}}}`
+	state, _, env, svc := legacyCloseFixture(t, id, false, malformed)
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("malformed process-info handled=%t closed=%t err=%v", handled, closed, err)
+	}
+}
+
+func TestLegacyGeminiPreservesReplacedAsset(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, _, _ := legacyCloseFixture(t, id, true)
+	path := filepath.Join(root, workerexit.ReceiptFile)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(path, []byte("replacement\n"), 0o600)
+	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, leaf := range preserved {
+		if leaf == workerexit.ReceiptFile {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("same-type replacement was not preserved: %v", preserved)
+	}
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("replacement leaf was removed: %v", err)
 	}
 }

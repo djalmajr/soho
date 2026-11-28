@@ -66,8 +66,13 @@ func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, env platfor
 	if reply.Err != nil || !reply.Valid {
 		core.DieFriction("spawn: could not read the legacy gemini foreground process", 4, "", "spawn")
 	}
-	if !processInfoHasPID(reply.Value, receipt.Identity.ChildPID) {
-		core.DieFriction("spawn: the legacy gemini pane does not carry the receipted child", 4, "", "spawn")
+	info, parseErr := workerexit.ParseLegacyProcessInfo(reply.Value, o.pane)
+	if parseErr != nil || !info.HasPID(receipt.Identity.ChildPID) || info.ForegroundProcessGroupID != receipt.Identity.SupervisorPID {
+		core.DieFriction("spawn: the legacy gemini pane does not carry the receipted child in the verified group", 4, "", "spawn")
+	}
+	shellStart, _, shellLive := platform.ProcStartIdentity(info.ShellPID, env)
+	if shellStart == "" || shellLive != platform.ProcRunning {
+		core.DieFriction("spawn: the legacy gemini opening shell has no stable start identity", 4, "", "spawn")
 	}
 	// The launch-owned child proof was written by the exact supervisor before
 	// the receipt. Bind the direct child by parent, group and start identity;
@@ -89,11 +94,16 @@ func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, env platfor
 		}
 	}
 	qualified.PGID = receipt.Identity.SupervisorPID
+	qualified.ShellPID = info.ShellPID
+	qualified.ShellStart = shellStart
+	workerexit.CaptureLegacyAssetIDs(&qualified)
 	if err := workerexit.RecordLegacyLaunch(o.registryDir, o.pane, &qualified); err != nil {
 		core.DieFriction("spawn: could not index the managed legacy gemini launch", 4, "", "spawn")
 	}
 	launch.Identity = qualified.Identity
 	launch.PGID = qualified.PGID
+	launch.ShellPID = qualified.ShellPID
+	launch.ShellStart = qualified.ShellStart
 }
 
 func processInfoHasPID(raw json.RawMessage, pid int) bool {

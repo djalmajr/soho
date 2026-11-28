@@ -1,6 +1,7 @@
 package workerexit
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -222,4 +223,93 @@ func writeLegacyChildIdentity(root string, proof legacyChildIdentity) error {
 		return ErrUnavailable
 	}
 	return nil
+}
+
+// LegacyProcessInfo is the full typed process-info envelope the controller
+// uses. Every field is required; a sparse, malformed or wrong-pane response is
+// unknown and can never stand in for a shell-only foreground.
+type LegacyProcessInfo struct {
+	PaneID                   string
+	ShellPID                 int
+	ForegroundProcessGroupID int
+	ForegroundPIDs           []int
+}
+
+// ParseLegacyProcessInfo decodes one pane process-info envelope for the exact
+// pane. It is the single decoder shared by the spawn and release controllers.
+func ParseLegacyProcessInfo(raw json.RawMessage, pane string) (LegacyProcessInfo, error) {
+	var envelope struct {
+		Result struct {
+			ProcessInfo struct {
+				PaneID                   json.RawMessage   `json:"pane_id"`
+				ShellPID                 json.RawMessage   `json:"shell_pid"`
+				ForegroundProcessGroupID json.RawMessage   `json:"foreground_process_group_id"`
+				ForegroundProcesses      []json.RawMessage `json:"foreground_processes"`
+			} `json:"process_info"`
+		} `json:"result"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &envelope) != nil {
+		return LegacyProcessInfo{}, ErrInvalid
+	}
+	info := LegacyProcessInfo{}
+	if err := json.Unmarshal(envelope.Result.ProcessInfo.PaneID, &info.PaneID); err != nil || info.PaneID != pane {
+		return LegacyProcessInfo{}, ErrInvalid
+	}
+	shell, err := legacyJSONInt(envelope.Result.ProcessInfo.ShellPID)
+	if err != nil || shell <= 0 {
+		return LegacyProcessInfo{}, ErrInvalid
+	}
+	info.ShellPID = shell
+	group, err := legacyJSONInt(envelope.Result.ProcessInfo.ForegroundProcessGroupID)
+	if err != nil || group <= 0 {
+		return LegacyProcessInfo{}, ErrInvalid
+	}
+	info.ForegroundProcessGroupID = group
+	if len(envelope.Result.ProcessInfo.ForegroundProcesses) == 0 {
+		return LegacyProcessInfo{}, ErrInvalid
+	}
+	for _, row := range envelope.Result.ProcessInfo.ForegroundProcesses {
+		var proc struct {
+			PID json.RawMessage `json:"pid"`
+		}
+		if json.Unmarshal(row, &proc) != nil {
+			return LegacyProcessInfo{}, ErrInvalid
+		}
+		pid, err := legacyJSONInt(proc.PID)
+		if err != nil || pid <= 0 {
+			return LegacyProcessInfo{}, ErrInvalid
+		}
+		info.ForegroundPIDs = append(info.ForegroundPIDs, pid)
+	}
+	return info, nil
+}
+
+func legacyJSONInt(raw json.RawMessage) (int, error) {
+	var value int
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return 0, err
+	}
+	return value, nil
+}
+
+// ShellOnly reports a foreground containing only the verified opening shell.
+func (i LegacyProcessInfo) ShellOnly() bool {
+	if i.ShellPID <= 0 || len(i.ForegroundPIDs) == 0 {
+		return false
+	}
+	for _, pid := range i.ForegroundPIDs {
+		if pid != i.ShellPID {
+			return false
+		}
+	}
+	return true
+}
+
+func (i LegacyProcessInfo) HasPID(pid int) bool {
+	for _, value := range i.ForegroundPIDs {
+		if value == pid {
+			return true
+		}
+	}
+	return false
 }

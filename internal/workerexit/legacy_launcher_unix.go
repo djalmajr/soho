@@ -88,3 +88,16 @@ func legacySameFile(path string, expected os.FileInfo) bool {
 	info, err := os.Stat(path)
 	return err == nil && os.SameFile(info, expected)
 }
+
+// legacyNodeID returns the immutable dev/inode identity of an owned leaf.
+func legacyNodeID(path string) string {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return ""
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%x:%x", stat.Dev, stat.Ino)
+}

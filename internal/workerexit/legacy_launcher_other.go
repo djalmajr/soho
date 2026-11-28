@@ -25,3 +25,5 @@ func LegacyChildProgramQualified(pid, supervisorPID int, program, programID, exp
 	expected, statErr := os.Stat(program)
 	return err == nil && statErr == nil && os.SameFile(actual, expected)
 }
+
+func legacyNodeID(string) string { return "" }

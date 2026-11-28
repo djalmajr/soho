@@ -26,16 +26,44 @@ func legacyGeminiCloseBounds(env platform.Env) time.Duration {
 	return deadline
 }
 
-func legacyForegroundHasPID(ctx context.Context, svc transport.Services, pane string, pid int) (bool, bool) {
+func legacyDecodedForeground(ctx context.Context, svc transport.Services, pane string) (workerexit.LegacyProcessInfo, bool) {
 	legacy, ok := svc.Runtime.(transport.LegacyTransport)
 	if !ok {
-		return false, false
+		return workerexit.LegacyProcessInfo{}, false
 	}
 	reply := legacy.ProcessInfo(ctx, transport.Target{ID: pane}, transport.Call{})
 	if reply.Err != nil || !reply.Valid {
-		return false, false
+		return workerexit.LegacyProcessInfo{}, false
 	}
-	return processInfoHasPID(reply.Value, pid), true
+	info, err := workerexit.ParseLegacyProcessInfo(reply.Value, pane)
+	if err != nil {
+		return workerexit.LegacyProcessInfo{}, false
+	}
+	return info, true
+}
+
+// legacyShellStartReader is a same-package seam so fixtures can supply a
+// stable opening-shell identity without a live test terminal.
+var legacyShellStartReader = platform.ProcStartIdentity
+
+func legacyShellStillOpening(ctx context.Context, svc transport.Services, launch *workerexit.LegacyLaunch) bool {
+	info, ok := legacyDecodedForeground(ctx, svc, launch.Identity.Terminal)
+	if !ok || launch.ShellPID <= 0 || info.ShellPID != launch.ShellPID ||
+		info.ForegroundProcessGroupID != launch.PGID || !info.ShellOnly() {
+		return false
+	}
+	start, _, live := legacyShellStartReader(info.ShellPID, platform.EnvFromOS())
+	return start != "" && live == platform.ProcRunning && start == launch.ShellStart
+}
+
+func legacyChildStillForeground(ctx context.Context, svc transport.Services, launch *workerexit.LegacyLaunch) bool {
+	info, ok := legacyDecodedForeground(ctx, svc, launch.Identity.Terminal)
+	if !ok || launch.ShellPID <= 0 || info.ShellPID != launch.ShellPID ||
+		info.ForegroundProcessGroupID != launch.PGID || !info.HasPID(launch.Identity.ChildPID) {
+		return false
+	}
+	start, _, live := legacyShellStartReader(info.ShellPID, platform.EnvFromOS())
+	return start != "" && live == platform.ProcRunning && start == launch.ShellStart
 }
 
 func legacyCallerMatches(svc transport.Services, launch *workerexit.LegacyLaunch) bool {
@@ -87,20 +115,18 @@ func tryManagedLegacyGeminiClose(sd, pane, kind string, env platform.Env, svc tr
 	if proven {
 		// A retry after a controller deadline still has to prove the pane
 		// no longer holds the receipted child before closing by address.
-		hasPID, readable := legacyForegroundHasPID(ctx, svc, pane, launch.Identity.ChildPID)
-		if !readable || hasPID {
-			return true, false, permanentManaged("pane %s no longer proves the completed legacy gemini foreground; it was not closed", pane)
+		if !legacyShellStillOpening(ctx, svc, launch) {
+			return true, false, permanentManaged("pane %s no longer proves the completed legacy gemini opening shell; it was not closed", pane)
 		}
 	} else {
 		receipt, receiptErr := workerexit.ReadLegacyReceipt(ctx, launch.Root)
 		if receiptErr != nil || !workerexit.ValidLegacyIdentity(receipt.Identity) || receipt.Identity != launch.Identity {
 			return true, false, permanentManaged("pane %s no longer carries its exact legacy gemini receipt; it was not closed", pane)
 		}
-		hasPID, readable := legacyForegroundHasPID(ctx, svc, pane, receipt.Identity.ChildPID)
-		if !readable {
-			return true, false, permanentManaged("pane %s has no readable legacy gemini foreground; it was not closed", pane)
-		}
 		if workerexit.LegacyGroupLeaderLive(ctx, receipt.Identity.SupervisorPID) {
+			if !legacyChildStillForeground(ctx, svc, launch) {
+				return true, false, permanentManaged("pane %s has no verified legacy gemini child in the opening foreground; it was not closed", pane)
+			}
 			accepted, sendErr := workerexit.SendLegacy(ctx, launch.Root, receipt.Identity)
 			if sendErr != nil || !accepted {
 				return true, false, fmt.Errorf("the exact legacy gemini close request was not accepted for %s; its state was kept", pane)
@@ -120,19 +146,24 @@ func tryManagedLegacyGeminiClose(sd, pane, kind string, env platform.Env, svc tr
 				}
 				time.Sleep(25 * time.Millisecond)
 			}
-			if hasPID, readable = legacyForegroundHasPID(ctx, svc, pane, receipt.Identity.ChildPID); !readable || hasPID {
-				return true, false, permanentManaged("pane %s still holds the legacy gemini child after completion; it was not closed", pane)
+			if !legacyShellStillOpening(ctx, svc, launch) {
+				return true, false, permanentManaged("pane %s still holds a foreign legacy gemini foreground after completion; it was not closed", pane)
 			}
 		} else {
 			// F1: a natural or crashed departure leaves no live supervisor.
 			// An empty foreground proves the shell is back; close without
 			// claiming cooperative completion.
-			if hasPID {
-				return true, false, permanentManaged("pane %s still holds the legacy gemini child with no live supervisor; it was not closed", pane)
+			if !legacyShellStillOpening(ctx, svc, launch) {
+				return true, false, permanentManaged("pane %s still holds a foreign foreground after the supervisor departed; it was not closed", pane)
 			}
 		}
 	}
 
+	if proven {
+		if err := workerexit.RefreshLegacyAssetIDs(sd, pane, launch.ID); err != nil {
+			return true, false, fmt.Errorf("legacy gemini completion assets for %s could not be bound; its state was kept", pane)
+		}
+	}
 	if !closeLegacyPane(svc, pane) {
 		return true, false, fmt.Errorf("the legacy gemini pane %s could not be closed after its state was retired", pane)
 	}

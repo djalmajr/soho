@@ -15,27 +15,35 @@ import (
 // pane. It is keyed by the exact wN:pN pane address and never becomes a user
 // argument or a Core identity.
 type LegacyLaunch struct {
-	Root      string
-	ID        string
-	Workspace string
-	Identity  Identity
-	Program   string
-	ProgramID string
-	PGID      int
-	Requested bool
+	Root       string
+	ID         string
+	Workspace  string
+	Identity   Identity
+	Program    string
+	ProgramID  string
+	PGID       int
+	ShellPID   int
+	ShellStart string
+	Requested  bool
+	RootID     string
+	LeafIDs    map[string]string
 }
 
 type legacyIndexRecord struct {
-	Version   int      `json:"version"`
-	Pane      string   `json:"pane"`
-	Root      string   `json:"root"`
-	ID        string   `json:"id"`
-	Workspace string   `json:"workspace"`
-	Identity  Identity `json:"identity"`
-	Program   string   `json:"program"`
-	ProgramID string   `json:"program_id,omitempty"`
-	PGID      int      `json:"pgid"`
-	Requested bool     `json:"requested,omitempty"`
+	Version    int               `json:"version"`
+	Pane       string            `json:"pane"`
+	Root       string            `json:"root"`
+	ID         string            `json:"id"`
+	Workspace  string            `json:"workspace"`
+	Identity   Identity          `json:"identity"`
+	Program    string            `json:"program"`
+	ProgramID  string            `json:"program_id,omitempty"`
+	PGID       int               `json:"pgid"`
+	ShellPID   int               `json:"shell_pid,omitempty"`
+	ShellStart string            `json:"shell_start,omitempty"`
+	Requested  bool              `json:"requested,omitempty"`
+	RootID     string            `json:"root_id,omitempty"`
+	LeafIDs    map[string]string `json:"leaf_ids,omitempty"`
 }
 
 const legacyIndexFilePrefix = "legacy-"
@@ -81,16 +89,20 @@ func RecordLegacyLaunch(stateDir, pane string, launch *LegacyLaunch) error {
 		return err
 	}
 	return writeLegacyIndex(path, legacyIndexRecord{
-		Version:   indexVersion,
-		Pane:      pane,
-		Root:      launch.Root,
-		ID:        launch.ID,
-		Workspace: launch.Workspace,
-		Identity:  launch.Identity,
-		Program:   launch.Program,
-		ProgramID: launch.ProgramID,
-		PGID:      launch.PGID,
-		Requested: launch.Requested,
+		Version:    indexVersion,
+		Pane:       pane,
+		Root:       launch.Root,
+		ID:         launch.ID,
+		Workspace:  launch.Workspace,
+		Identity:   launch.Identity,
+		Program:    launch.Program,
+		ProgramID:  launch.ProgramID,
+		PGID:       launch.PGID,
+		ShellPID:   launch.ShellPID,
+		ShellStart: launch.ShellStart,
+		Requested:  launch.Requested,
+		RootID:     launch.RootID,
+		LeafIDs:    launch.LeafIDs,
 	})
 }
 
@@ -175,7 +187,7 @@ func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
 	if _, err := checkRoot(rec.Root); err != nil {
 		return nil, ErrMismatched
 	}
-	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID, PGID: rec.PGID, Requested: rec.Requested}, nil
+	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID, PGID: rec.PGID, ShellPID: rec.ShellPID, ShellStart: rec.ShellStart, Requested: rec.Requested, RootID: rec.RootID, LeafIDs: rec.LeafIDs}, nil
 }
 
 // RemoveLegacyLaunch removes only the record whose ID still matches the
@@ -218,6 +230,9 @@ func DiscardLegacyLaunch(stateDir, pane, id string) (preserved []string, err err
 	if err != nil {
 		return nil, err
 	}
+	if launch.RootID != "" && legacyNodeID(root) != launch.RootID {
+		return legacyOwnedLeafNames(), nil
+	}
 	type leafKind int
 	const (
 		regularLeaf leafKind = iota
@@ -253,7 +268,8 @@ func DiscardLegacyLaunch(stateDir, pane, id string) (preserved []string, err err
 		case symlinkLeaf:
 			match = info.Mode()&os.ModeSymlink != 0 && owned(info)
 		}
-		if !match {
+		recorded := launch.LeafIDs[leaf.name]
+		if !match || recorded == "" || legacyNodeID(leafPath) != recorded {
 			preserved = append(preserved, leaf.name)
 			continue
 		}
@@ -273,4 +289,37 @@ func DiscardLegacyLaunch(stateDir, pane, id string) (preserved []string, err err
 		_ = os.Remove(root)
 	}
 	return preserved, nil
+}
+
+// CaptureLegacyAssetIDs records the root and leaf inode identities of a
+// prepared launch. It is called on admission and again after a completion
+// artifact is published, so cleanup can distinguish exact leaves from
+// same-type replacements.
+func CaptureLegacyAssetIDs(launch *LegacyLaunch) {
+	if launch == nil {
+		return
+	}
+	launch.RootID = legacyNodeID(launch.Root)
+	launch.LeafIDs = make(map[string]string)
+	for _, leaf := range legacyOwnedLeafNames() {
+		launch.LeafIDs[leaf] = legacyNodeID(filepath.Join(launch.Root, leaf))
+	}
+}
+
+func legacyOwnedLeafNames() []string {
+	return []string{
+		LegacyChildIdentityFile, legacyGeminiLaunchFile, LegacyCompletionFile,
+		ReceiptFile, SocketFile, claimName, "gemini",
+	}
+}
+
+// RefreshLegacyAssetIDs rewrites the index with the current exact leaf IDs
+// after a verified completion artifact appears.
+func RefreshLegacyAssetIDs(stateDir, pane, id string) error {
+	launch, err := LookupLegacyLaunch(stateDir, pane)
+	if err != nil || launch.ID != id {
+		return ErrMismatched
+	}
+	CaptureLegacyAssetIDs(launch)
+	return RecordLegacyLaunch(stateDir, pane, launch)
 }
