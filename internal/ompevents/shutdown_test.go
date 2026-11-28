@@ -272,12 +272,16 @@ func TestShutdownAssetInstallsIdlePollingOnLifecycleEvents(t *testing.T) {
 		"MAX_BYTES = 4096",
 		"token.dead",
 		"active !== token",
+		"let answeredID: string | null = null;",
+		"if (answeredID === request.request_id) return;",
+		`if (refuse(request, "busy")) answeredID = request.request_id;`,
+		`if (refuse(request, "expired")) answeredID = request.request_id;`,
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("shipped shutdown asset is missing %q", want)
 		}
 	}
-	for _, stale := range []string{`api.on("turn_end"`, `api.on("agent_end"`} {
+	for _, stale := range []string{`api.on("turn_end"`, `api.on("agent_end"`, "let accepted"} {
 		if strings.Contains(text, stale) {
 			t.Fatalf("shipped shutdown asset still depends on %q", stale)
 		}

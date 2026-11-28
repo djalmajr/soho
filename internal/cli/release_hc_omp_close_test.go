@@ -493,3 +493,70 @@ func TestReleaseHcManagedOMPFinishedReconciliationKeepsConflictingState(t *testi
 		})
 	}
 }
+
+func writeOMPCloseRulesAbsent(t *testing.T, f *ompCloseFixture) {
+	t.Helper()
+	absent := fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Code: 3,
+		Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: hcReleaseCaller},
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: f.live},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: f.live},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 3, Stdout: absent.Stdout, Code: absent.Code, Stderr: absent.Stderr},
+		absent,
+		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
+		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+	}
+	writeLifecycleRules(t, f.bin, rules)
+}
+
+func TestReleaseHcManagedOMPAbsentRecordAfterAcceptIsTransient(t *testing.T) {
+	f := newOMPCloseFixture(t, "")
+	writeOMPCloseRulesAbsent(t, f)
+	answerOMPShutdown(t, f, "accepted", "", nil, nil)
+	code, out, stderr := f.run(t, "worker", "--close")
+	if code != 4 || out != "" || !strings.Contains(stderr, "disappeared before a normal OMP exit was proved") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	if len(callsTo(f.hcCalls(t), "rm", "t7", "--json")) != 0 || core.RosterLine(f.sd, "worker") == "" {
+		t.Fatalf("absent record was treated as a replacement: %#v", f.hcCalls(t))
+	}
+	if _, err := os.Stat(filepath.Join(f.genDir, "shutdown-request.json")); !os.IsNotExist(err) {
+		t.Fatalf("absent-record branch left its request: %v", err)
+	}
+}
+
+func TestReleaseHcManagedOMPIdentityChangeAfterAcceptKeepsState(t *testing.T) {
+	f := newOMPCloseFixture(t, "")
+	drifted := strings.Replace(f.live, `"created_ms":1795828533311`, `"created_ms":1795828533312`, 1)
+	if drifted == f.live {
+		t.Fatal("fixture missing created_ms")
+	}
+	writeOMPCloseRulesWithGet(t, f, drifted, drifted)
+	answerOMPShutdown(t, f, "accepted", "", nil, nil)
+	code, _, stderr := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(stderr, "changed identity during the managed OMP close") {
+		t.Fatalf("exit=%d stderr=%q", code, stderr)
+	}
+	if len(callsTo(f.hcCalls(t), "rm", "t7", "--json")) != 0 || core.RosterLine(f.sd, "worker") == "" {
+		t.Fatalf("identity change was removed: %#v", f.hcCalls(t))
+	}
+	if _, err := os.Stat(filepath.Join(f.genDir, "shutdown-request.json")); !os.IsNotExist(err) {
+		t.Fatalf("identity change left its request: %v", err)
+	}
+}
+
+func TestReleaseHcManagedOMPAdvertisedWithoutBindingRefuses(t *testing.T) {
+	f := newOMPCloseFixture(t, "")
+	if err := os.Remove(ompevents.StatePath(f.sd, "worker")); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := f.run(t, "worker", "--close")
+	if code != 4 || !strings.Contains(stderr, "no matching managed OMP binding") {
+		t.Fatalf("exit=%d stderr=%q", code, stderr)
+	}
+	if len(callsTo(f.hcCalls(t), "rm", "t7", "--json")) != 0 {
+		t.Fatalf("unbound advertised worker was hard-closed: %#v", f.hcCalls(t))
+	}
+}

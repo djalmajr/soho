@@ -31,7 +31,7 @@ const POLL_MS = 30;
 const MAX_BYTES = 4096;
 
 let active: { dead: boolean; handle: any } | null = null;
-let accepted = false;
+let answeredID: string | null = null;
 
 function publish(receipt: Record<string, unknown>, requestId: string): boolean {
   let fd = -1;
@@ -95,7 +95,7 @@ function readRequest(): any {
 }
 
 function check(ctx: any, token: { dead: boolean; handle: any }): void {
-  if (accepted || active !== token || token.dead) return;
+  if (active !== token || token.dead) return;
   __SOHO_TERMINAL_GUARD__
   const request = readRequest();
   if (!request || request.v !== 1 || request.generation !== GENERATION ||
@@ -105,20 +105,23 @@ function check(ctx: any, token: { dead: boolean; handle: any }): void {
       typeof request.deadline_ms !== "number") {
     return;
   }
+  // One request produces exactly one published decision. Expired and busy
+  // refusals are remembered but do not retire the poll, so a later distinct
+  // request in the same session can still be answered.
+  if (answeredID === request.request_id) return;
   const session = ctx && ctx.sessionManager && ctx.sessionManager.getSessionId();
   if (session !== request.session) {
-    const sent = refuse(request, "identity");
-    if (sent) retire(ctx);
+    if (refuse(request, "identity")) answeredID = request.request_id;
+    retire(ctx);
     return;
   }
   if (request.deadline_ms <= Date.now()) {
-    const sent = refuse(request, "expired");
-    if (sent) retire(ctx);
+    if (refuse(request, "expired")) answeredID = request.request_id;
     return;
   }
   if (typeof ctx.isIdle !== "function" || typeof ctx.hasPendingMessages !== "function" ||
       ctx.isIdle() !== true || ctx.hasPendingMessages() !== false) {
-    refuse(request, "busy");
+    if (refuse(request, "busy")) answeredID = request.request_id;
     return;
   }
   if (!publish({ v: 1, generation: request.generation, terminal: request.terminal,
@@ -126,7 +129,7 @@ function check(ctx: any, token: { dead: boolean; handle: any }): void {
     state: "accepted", reason: "" }, request.request_id)) {
     return;
   }
-  accepted = true;
+  answeredID = request.request_id;
   retire(ctx);
   // ctx.shutdown is the explicit operator release. Upstream OMP's
   // cancellable human quit uses a different path; this never types a command
@@ -134,7 +137,7 @@ function check(ctx: any, token: { dead: boolean; handle: any }): void {
   try {
     ctx.shutdown();
   } catch {
-    accepted = false;
+    // The decision was already published; this request is not answered twice.
   }
 }
 

@@ -146,21 +146,22 @@ func tryManagedOMPClose(sd, agent, pane, kind string, env platform.Env, svc tran
 	if !ompevents.WriteShutdownRequest(ctx, sd, agent, request) {
 		return true, false, fmt.Errorf("managed OMP request could not be written for terminal %s", pane)
 	}
+	// Every exit after publication retires exactly this invocation's request.
+	// The exact-request check in ClearShutdownRequest leaves a replaced request
+	// untouched, so a later release can write a new id.
+	defer func() { _ = ompevents.ClearShutdownRequest(context.Background(), sd, agent, request) }()
 	receipt, ok := awaitOMPReceipt(ctx, sd, agent, request, poll)
 	if !ok {
-		_ = ompevents.ClearShutdownRequest(context.Background(), sd, agent, request)
 		return true, false, fmt.Errorf("managed OMP shutdown acknowledgement for terminal %s did not arrive", pane)
 	}
 	switch receipt.State {
 	case "refused":
-		_ = ompevents.ClearShutdownRequest(context.Background(), sd, agent, request)
 		if receipt.Reason == "identity" {
 			return true, false, permanentManaged("terminal %s refused the managed OMP request as foreign; it was not closed", pane)
 		}
 		return true, false, fmt.Errorf("terminal %s was busy; retry release --close", pane)
 	case "accepted":
 	default:
-		_ = ompevents.ClearShutdownRequest(context.Background(), sd, agent, request)
 		return true, false, fmt.Errorf("managed OMP receipt for terminal %s was malformed", pane)
 	}
 
@@ -169,29 +170,23 @@ func tryManagedOMPClose(sd, agent, pane, kind string, env platform.Env, svc tran
 	for {
 		departure = mc.Departure(ctx, target, call)
 		if departure.Err != nil || ctx.Err() != nil {
-			_ = ompevents.ClearShutdownRequest(context.Background(), sd, agent, request)
 			return true, false, fmt.Errorf("managed OMP departure could not be read after acknowledgement (%v)", departure.Err)
+		}
+		if !departure.Value.Present {
+			return true, false, fmt.Errorf("the exact terminal record %s disappeared before a normal OMP exit was proved", pane)
 		}
 		if !departure.Value.ImmutableID().Matches(id) {
 			return true, false, permanentManaged("terminal %s changed identity during the managed OMP close; it was not removed", pane)
 		}
 		if departure.Value.NormalExit() {
-			if !departure.Value.ImmutableID().Matches(id) {
-				return true, false, permanentManaged("terminal %s changed identity during the managed OMP close; it was not removed", pane)
-			}
 			return removeCooperativeOMP(ctx, pane, target, call, mec, id)
 		}
 		if departure.Value.Finished() {
 			return true, false, permanentManaged("terminal %s finished abnormally with reason %q, exit %s, signal %s; it was not removed", pane,
 				departure.Value.Reason, exitDisplay(departure.Value.ExitCode), departure.Value.SignalDisplay())
 		}
-		if !departure.Value.Present {
-			_ = ompevents.ClearShutdownRequest(context.Background(), sd, agent, request)
-			return true, false, fmt.Errorf("the exact terminal record %s disappeared before a normal OMP exit was proved", pane)
-		}
 		select {
 		case <-ctx.Done():
-			_ = ompevents.ClearShutdownRequest(context.Background(), sd, agent, request)
 			return true, false, fmt.Errorf("managed OMP deadline elapsed before normal Core departure for terminal %s", pane)
 		case <-ticker.C:
 		}
