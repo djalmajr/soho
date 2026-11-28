@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil"
@@ -41,6 +43,22 @@ func init() {
 	data, err := json.Marshal(run)
 	if err != nil || os.WriteFile(request, data, 0o600) != nil {
 		os.Exit(92)
+	}
+	// A managed native OMP replacement needs its anchored opening record at
+	// the terminal.run seam. The state path and session are passed explicitly
+	// by the fixture; no other command or environment is read.
+	if stateDir, session := os.Getenv("SOHO_REOPEN_OMP_STATE"), os.Getenv("SOHO_REOPEN_OMP_SESSION"); stateDir != "" && session != "" {
+		if binding, err := os.ReadFile(filepath.Join(stateDir, "omp-events", "worker.json")); err == nil {
+			var bound ompevents.LaunchState
+			if json.Unmarshal(binding, &bound) == nil && bound.EventFile != "" {
+				pid, _ := strconv.ParseInt(os.Getenv("SOHO_REOPEN_OMP_PID"), 10, 64)
+				rec := ompevents.Record{V: 1, Type: "session_start", PID: pid, Session: session,
+					Terminal: os.Getenv("SOHO_REOPEN_OMP_TERMINAL"), Generation: bound.Generation, TS: 100}
+				if line, err := json.Marshal(rec); err == nil {
+					_ = os.WriteFile(bound.EventFile, append(line, '\n'), 0o600)
+				}
+			}
+		}
 	}
 	fmt.Fprintln(os.Stdout, frame)
 	os.Exit(0)
@@ -284,7 +302,6 @@ func TestReopenHcOMPRefusesBeforeClosingWorker(t *testing.T) {
 		name, current string
 		options       []string
 	}{
-		{name: "same_kind", current: "omp"},
 		{name: "replace_omp", current: "omp", options: []string{"--kind", "claude", "--force"}},
 		{name: "convert_to_omp", current: "codex", options: []string{"--kind", "omp", "--model", "fixture/model", "--force"}},
 	} {

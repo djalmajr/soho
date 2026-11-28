@@ -239,6 +239,65 @@ func ompSelectionReady(kind string, svc transport.Services, sd string, fields []
 	return ompReuseReady(svc.Legacy, fields, policy, env, cwd)
 }
 
+// NativeOMPReopenAdmission proves the exact old managed Core OMP worker before
+// any destructive reopen action. Unlike reuse it accepts a well-formed linked
+// session_switch in the same generation: a /new may precede a reopen, and the
+// current session must still belong to this exact terminal, PID and binding.
+func NativeOMPReopenAdmission(svc transport.Services, sd string, fields []string, env platform.Env, cwd string) bool {
+	if len(fields) < 15 || fieldAt(fields, 2) != "omp" || fieldAt(fields, 15) != "inherit" || fieldAt(fields, 13) != "" {
+		return false
+	}
+	policy, err := managedOMPPolicy(env, cwd, fieldAt(fields, 3))
+	if err != nil {
+		return false
+	}
+	name, address := fieldAt(fields, 0), fieldAt(fields, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), ompReuseReadLimit)
+	defer cancel()
+	get := svc.Runtime.Get(ctx, transport.Target{ID: address}, transport.Call{Timeout: ompReuseReadLimit})
+	if get.Err != nil || !get.Valid || ctx.Err() != nil {
+		return false
+	}
+	observed := get.Value
+	caller := svc.Runtime.Caller()
+	if observed.Target.ID != address || observed.PaneID != address || observed.Name != name ||
+		observed.LaunchProfile != kinds.OMPNativeManagedProfile || !observed.Reported ||
+		observed.ReporterApp != "omp" || observed.NativeState != "live" ||
+		(observed.State != "idle" && observed.State != "done") || observed.NativePID <= 0 ||
+		observed.WorkspaceID == "" || (caller.WorkspaceID != "" && observed.WorkspaceID != caller.WorkspaceID) {
+		return false
+	}
+	if observed.ParentKnown && observed.Parent != "" && observed.Parent != caller.PaneID {
+		return false
+	}
+	binding, ok := ompevents.ReadLaunchState(ctx, sd, name)
+	if !ok || binding.Terminal != address {
+		return false
+	}
+	records, ok := ompevents.ReadAll(ctx, binding.EventFile, filepath.Dir(binding.EventFile))
+	if !ok {
+		return false
+	}
+	session, ok := ompevents.CurrentCoreSession(records, address, observed.NativePID, binding.Generation)
+	if !ok || session == "" || ctx.Err() != nil {
+		return false
+	}
+	approvals := fieldAt(fields, 9)
+	mode, err := kinds.OMPApprovalArgs(approvals)
+	if err != nil || len(mode) != 2 || mode[0] != "--approval-mode" {
+		return false
+	}
+	agent := ompStartupAgent{Name: name, Pane: address, Kind: "omp", Terminal: address,
+		Session: ompAgentSession{Kind: "path", Source: "herdr:omp", Value: session}}
+	if receipt := fieldAt(fields, ompPolicyColumn); receipt != "" {
+		if !ompPolicyRecorded(fields) || ompPolicyReceipt(policy, approvals, agent) != receipt {
+			return false
+		}
+	}
+	observer := filepath.Join(filepath.Dir(binding.EventFile), "observer-v1.ts")
+	return nativeOMPManagedArgv(observed.NativeArgv, policy, observer, mode[1], fieldAt(fields, 8), fieldAt(fields, 14)) && ctx.Err() == nil
+}
+
 func ompReuseReady(legacy transport.LegacyTransport, fields []string, policy string, env platform.Env, cwd string) bool {
 	state := observeOMPReuseState(legacy, fields, policy, env, cwd)
 	return state.policyMatch && (state.agent.State == "idle" || state.agent.State == "done")
