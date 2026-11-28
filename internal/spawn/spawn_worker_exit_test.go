@@ -1,0 +1,165 @@
+package spawn
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/workerexit"
+)
+
+const workerExitPID = int64(54449)
+
+func workerExitRecord(app, state string) string {
+	return fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":%q,"app":%q},"pid":54449}`, state, app)
+}
+
+// seedWorkerExitReceipt writes the private receipt at the terminal.run seam,
+// using the root this spawn actually placed in the wrapper argv and the PID
+// from the exact Core record. Only bytes this launch could own are written.
+func seedWorkerExitReceipt(conn *fakeSpawnRPCConn) {
+	conn.beforeRead = func(req []byte) {
+		written := string(req)
+		if !strings.Contains(written, "terminal.run") || !strings.Contains(written, workerexit.Mode) {
+			return
+		}
+		var envelope map[string]any
+		if json.Unmarshal([]byte(written[:strings.Index(written, "\n")]), &envelope) != nil {
+			return
+		}
+		params, _ := envelope["params"].(map[string]any)
+		argv, _ := params["argv"].([]any)
+		tokens := make([]string, 0, len(argv))
+		for _, token := range argv {
+			tokens = append(tokens, fmt.Sprint(token))
+		}
+		for i, token := range tokens {
+			if token != workerexit.Mode {
+				continue
+			}
+			if i+4 >= len(tokens) || tokens[i+1] != "--root" || tokens[i+3] != "--" {
+				return
+			}
+			receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+				Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
+				SupervisorPID: int(workerExitPID), ChildPID: int(workerExitPID) + 1,
+			}}
+			body, _ := json.Marshal(receipt)
+			_ = os.WriteFile(filepath.Join(tokens[i+2], workerexit.ReceiptFile), append(body, '\n'), 0o600)
+			return
+		}
+	}
+}
+
+func TestSpawnNativeClaudeUsesOwnedSupervisor(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "claude")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: workerExitRecord("claude", "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: workerExitRecord("claude", "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 3, Stdout: workerExitRecord("claude", "idle")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(conn)
+	out, _, calls := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model"}, ctx, env, cwd, conn)
+	assertHcOnlyReads(t, bin, calls)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) || !spawnJSONHasField(t, out.String(), `"pane_id": "t7"`) {
+		t.Fatalf("spawn result %s", out.String())
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	argv, _ := params["argv"].([]any)
+	tokens := make([]string, 0, len(argv))
+	for _, token := range argv {
+		tokens = append(tokens, fmt.Sprint(token))
+	}
+	marker := -1
+	for i, token := range tokens {
+		if token == workerexit.Mode {
+			marker = i
+		}
+	}
+	if marker < 0 || tokens[marker+1] != "--root" || !workerexit.ValidRoot(tokens[marker+2]) || tokens[marker+3] != "--" {
+		t.Fatalf("wrapper argv %q", tokens)
+	}
+	if !strings.Contains(strings.Join(tokens, "\x00"), "--model\x00provider/model") {
+		t.Fatalf("assistant argv changed: %q", tokens)
+	}
+	session, err := workerexit.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil || session.Kind != "claude" || session.Workspace != "sX" || session.Root != tokens[marker+2] {
+		t.Fatalf("index %+v err=%v", session, err)
+	}
+}
+
+func TestSpawnNativeGrokUsesOwnedSupervisor(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "grok")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: workerExitRecord("grok", "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: workerExitRecord("grok", "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 3, Stdout: workerExitRecord("grok", "idle")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(conn)
+	out, _, _ := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model"}, ctx, env, cwd, conn)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn result %s", out.String())
+	}
+	session, err := workerexit.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil || session.Kind != "grok" {
+		t.Fatalf("index %+v err=%v", session, err)
+	}
+}
+
+func TestSpawnWorkerExitRefusesMismatchedReceipt(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "claude")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: workerExitRecord("claude", "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: workerExitRecord("claude", "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 3, Stdout: workerExitRecord("claude", "idle")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	// Seed a receipt that names a different supervisor PID.
+	conn.beforeRead = func(req []byte) {
+		if !strings.Contains(string(req), "terminal.run") {
+			return
+		}
+		var envelope map[string]any
+		written := string(req)
+		_ = json.Unmarshal([]byte(written[:strings.Index(written, "\n")]), &envelope)
+		params, _ := envelope["params"].(map[string]any)
+		argv, _ := params["argv"].([]any)
+		for i, token := range argv {
+			if fmt.Sprint(token) != workerexit.Mode {
+				continue
+			}
+			root := fmt.Sprint(argv[i+2])
+			receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+				Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
+				SupervisorPID: 1, ChildPID: int(workerExitPID) + 1,
+			}}
+			body, _ := json.Marshal(receipt)
+			_ = os.WriteFile(filepath.Join(root, workerexit.ReceiptFile), append(body, '\n'), 0o600)
+			return
+		}
+	}
+	exit, _, _, calls := spawnHcExitWithConn(t, bin, []string{"worker", "--model", "provider/model"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "receipt does not name this terminal and supervisor") {
+		t.Fatalf("exit=%v", exit)
+	}
+	for _, call := range calls {
+		if (call.Argv[0] == "kill" || call.Argv[0] == "rm") && len(call.Argv) > 1 && call.Argv[1] == "t7" {
+			t.Fatalf("refused launch removed the terminal: %v", call.Argv)
+		}
+	}
+}

@@ -4,6 +4,12 @@ package workerexit
 
 import "context"
 
+// claimName mirrors the Unix leaf name so session indexing still compiles on
+// unsupported hosts; no root can be claimed there.
+const claimName = "claim"
+
+func checkRoot(string) (string, error) { return "", ErrUnsupported }
+
 // Supervise is unavailable where the supervisor has no private local socket
 // and no supported child-signal contract. The launcher still compiles.
 func Supervise([]string) (int, error) { return 125, ErrUnsupported }

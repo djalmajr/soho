@@ -1,0 +1,426 @@
+package cli
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/workerexit"
+)
+
+const workerExitSupervisorPID = 54449
+
+const workerExitCreatedMS = int64(1795828533311)
+
+func workerExitDigest() string {
+	sum := sha256.Sum256([]byte(""))
+	return hex.EncodeToString(sum[:])
+}
+
+func workerExitIdentity(pid int64) transport.CoreRecordID {
+	return transport.CoreRecordID{
+		Address: "t7", Name: "worker", Parent: "t1", Workspace: "sX",
+		ArgvDigest: workerExitDigest(), PID: pid, CreatedMS: workerExitCreatedMS,
+	}
+}
+
+func workerExitLiveRecord(app string) string {
+	return fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":"idle","app":%q},"pid":%d}`, app, workerExitSupervisorPID)
+}
+
+func workerExitFinishedRecord(code, pid int) string {
+	return fmt.Sprintf(`{"address":"t7","name":"worker","state":"finished","reason":"exited","exit_code":%d,"signal":null,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":"done"},"pid":%d}`, code, pid)
+}
+
+func workerExitRules(app string, code int) []fakecli.Rule {
+	finished := workerExitFinishedRecord(code, workerExitSupervisorPID)
+	return []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord(app)},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: workerExitLiveRecord(app)},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: finished},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: finished},
+		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"killed":"t7"}`},
+		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+	}
+}
+
+type fakeWorkerExitChannel struct {
+	session  *workerexit.Session
+	listener *net.UnixListener
+	stop     chan struct{}
+}
+
+// addManagedWorkerExit prepares the same private index and receipt the spawn
+// path writes, and answers exactly one bounded request over a real local
+// socket. Only subprocesses this test owns are started.
+func addManagedWorkerExit(t *testing.T, f *releaseHcFixture, kind string, supervisorPID int) *fakeWorkerExitChannel {
+	t.Helper()
+	session, err := workerexit.Prepare(f.sd, kind, "sX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+		Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
+		SupervisorPID: supervisorPID, ChildPID: supervisorPID + 1,
+	}}
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(session.Root, workerexit.ReceiptFile), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	session.Identity = workerExitIdentity(int64(supervisorPID))
+	if err := workerexit.RecordLaunch(f.sd, "t7", session); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(session.Root, workerexit.SocketFile)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	channel := &fakeWorkerExitChannel{session: session, listener: listener, stop: make(chan struct{})}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(time.Second))
+			var req workerexit.Request
+			accepted := json.NewDecoder(conn).Decode(&req) == nil && workerexit.SameRequest(req, receipt.Identity)
+			response := workerexit.Response{Version: workerexit.Version, Accepted: accepted}
+			if !accepted {
+				response.Reason = workerexit.ErrInvalid.Error()
+			}
+			body, _ := json.Marshal(response)
+			_, _ = conn.Write(append(body, '\n'))
+			_ = conn.Close()
+			if accepted {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(channel.stop)
+		_ = listener.Close()
+		_ = os.Remove(path)
+		_ = workerexit.DiscardPrepared(f.sd, session)
+	})
+	return channel
+}
+
+func shortWorkerExitBounds(f *releaseHcFixture) {
+	f.env["SOHO_WORKEREXIT_CLOSE_DEADLINE_MS"] = "5000"
+	f.env["SOHO_WORKEREXIT_CLOSE_POLL_MS"] = "50"
+}
+
+func assertNoHardClose(t *testing.T, calls []fakecli.Call) int {
+	t.Helper()
+	for _, call := range calls {
+		if len(call.Argv) > 1 && call.Argv[0] == "kill" && call.Argv[1] == "t7" {
+			t.Fatalf("managed close reached a hard kill: %v", call.Argv)
+		}
+	}
+	removed := 0
+	for _, call := range calls {
+		if len(call.Argv) > 1 && call.Argv[0] == "rm" && call.Argv[1] == "t7" {
+			removed++
+		}
+	}
+	return removed
+}
+
+func TestReleaseHcManagedWorkerExitCooperative(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		code       int
+	}{
+		{"claude-143", "claude", 143},
+		{"grok-0", "grok", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReleaseHcFixture(t, workerExitRules(tc.kind, tc.code))
+			setReleaseHcKind(t, f, tc.kind)
+			addReleaseHcReport(t, f, false)
+			channel := addManagedWorkerExit(t, f, tc.kind, workerExitSupervisorPID)
+			shortWorkerExitBounds(f)
+			code, _, stderr := f.run(t, "worker", "--close")
+			removed := assertNoHardClose(t, f.hcCalls(t))
+			if code != 0 || removed != 1 {
+				t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+			}
+			if core.RosterLine(f.sd, "worker") != "" {
+				t.Fatal("roster row was kept after a proved close")
+			}
+			if _, err := workerexit.LookupLaunch(f.sd, "t7"); err == nil {
+				t.Fatal("launch index survived a proved close")
+			}
+			if _, err := os.Lstat(channel.session.Root); !os.IsNotExist(err) {
+				t.Fatalf("owned root survived a proved close: %v", err)
+			}
+		})
+	}
+}
+
+func TestReleaseHcManagedWorkerExitNaturalZero(t *testing.T) {
+	f := newReleaseHcFixture(t, workerExitRules("claude", 0))
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 0 || removed != 1 {
+		t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+	}
+}
+
+func TestReleaseHcManagedWorkerExitUnauthorized143(t *testing.T) {
+	rules := workerExitRules("claude", 143)
+	rules[1].Stdout = workerExitFinishedRecord(143, workerExitSupervisorPID)
+	rules[2].Stdout = workerExitFinishedRecord(143, workerExitSupervisorPID)
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "claude")
+	report := addReleaseHcReport(t, f, false)
+	channel := addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 4 || removed != 0 || !strings.Contains(stderr, "without an accepted cooperative request") {
+		t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster row was removed on an unproven departure")
+	}
+	if _, err := os.Stat(report); err != nil {
+		t.Fatalf("report was removed: %v", err)
+	}
+	if _, err := os.Lstat(channel.session.Root); err != nil {
+		t.Fatalf("owned root was discarded on refusal: %v", err)
+	}
+}
+
+func TestReleaseHcManagedWorkerExitStaleReceipt(t *testing.T) {
+	f := newReleaseHcFixture(t, workerExitRules("claude", 143))
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	channel := addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	stale := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+		Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
+		SupervisorPID: 1, ChildPID: workerExitSupervisorPID + 1,
+	}}
+	body, _ := json.Marshal(stale)
+	if err := os.WriteFile(filepath.Join(channel.session.Root, workerexit.ReceiptFile), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 4 || removed != 0 || !strings.Contains(stderr, "no exact live worker-exit receipt") {
+		t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+	}
+}
+
+func TestReleaseHcManagedWorkerExitTimeoutKeepsState(t *testing.T) {
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("claude")},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("claude")},
+		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"killed":"t7"}`},
+		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+	}
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "claude")
+	report := addReleaseHcReport(t, f, false)
+	channel := addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	f.env["SOHO_WORKEREXIT_CLOSE_DEADLINE_MS"] = "1500"
+	f.env["SOHO_WORKEREXIT_CLOSE_POLL_MS"] = "100"
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 4 || removed != 0 || !strings.Contains(stderr, "deadline elapsed") {
+		t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+	}
+	if core.RosterLine(f.sd, "worker") == "" || func() bool { _, err := os.Stat(report); return err != nil }() {
+		t.Fatal("timeout removed roster or report")
+	}
+	if _, err := workerexit.LookupLaunch(f.sd, "t7"); err != nil {
+		t.Fatalf("timeout discarded the launch index: %v", err)
+	}
+	if _, err := os.Lstat(channel.session.Root); err != nil {
+		t.Fatalf("timeout discarded the owned root: %v", err)
+	}
+}
+
+func TestReleaseHcManagedWorkerExitTypedRecheck(t *testing.T) {
+	rules := workerExitRules("claude", 143)
+	rules[3].Stdout = `{"address":"t7","name":"worker","state":"finished","reason":"exited","exit_code":143,"signal":9,"labels":{"soho.session":"sX"},"pid":54449}`
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 4 || removed != 0 || !(strings.Contains(stderr, "final recheck failed") || strings.Contains(stderr, "replaced or disappeared") || strings.Contains(stderr, "exited abnormally")) {
+		t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster was removed after a failed final recheck")
+	}
+}
+
+func TestReleaseHcManagedWorkerExitForceCleansAfterGone(t *testing.T) {
+	rules := workerExitRules("claude", 143)
+	rules = append([]fakecli.Rule{{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}}, rules...)
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	channel := addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close", "--force")
+	if code != 0 {
+		t.Fatalf("force code=%d stderr=%q", code, stderr)
+	}
+	if _, err := workerexit.LookupLaunch(f.sd, "t7"); err == nil {
+		var seen []string
+		for _, call := range f.hcCalls(t) {
+			seen = append(seen, strings.Join(call.Argv, " "))
+		}
+		t.Fatalf("force left the managed index behind; calls=%v", seen)
+	}
+	if _, err := os.Lstat(channel.session.Root); !os.IsNotExist(err) {
+		t.Fatalf("force left the owned root behind: %v", err)
+	}
+}
+
+func TestReleaseHcUnmanagedClaudeKeepsLegacyPath(t *testing.T) {
+	f := newReleaseHcFixture(t, workerExitRules("claude", 0))
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	shortWorkerExitBounds(f)
+	code, _, _ := f.run(t, "worker", "--close")
+	calls := f.hcCalls(t)
+	kills := 0
+	for _, call := range calls {
+		if len(call.Argv) > 1 && call.Argv[0] == "kill" && call.Argv[1] == "t7" {
+			kills++
+		}
+	}
+	if code != 0 || kills != 1 {
+		t.Fatalf("code=%d kills=%d; unmanaged worker must keep the legacy close", code, kills)
+	}
+}
+
+func TestReleaseHcManagedWorkerExitClaudeCodeReporter(t *testing.T) {
+	rules := workerExitRules("claude", 143)
+	rules[2].Stdout = workerExitLiveRecord("claude-code")
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 0 || removed != 1 {
+		t.Fatalf("code=%d removes=%d stderr=%q; claude-code is the real reporter spelling", code, removed, stderr)
+	}
+}
+
+func TestReleaseHcManagedWorkerExitFinishedZeroWithoutReceipt(t *testing.T) {
+	rules := workerExitRules("grok", 0)
+	rules[1].Stdout = workerExitFinishedRecord(0, workerExitSupervisorPID)
+	rules[2].Stdout = workerExitFinishedRecord(0, workerExitSupervisorPID)
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "grok")
+	addReleaseHcReport(t, f, false)
+	channel := addManagedWorkerExit(t, f, "grok", workerExitSupervisorPID)
+	if err := os.Remove(filepath.Join(channel.session.Root, workerexit.ReceiptFile)); err != nil {
+		t.Fatal(err)
+	}
+	_ = channel.listener.Close()
+	_ = os.Remove(filepath.Join(channel.session.Root, workerexit.SocketFile))
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 0 || removed != 1 {
+		t.Fatalf("code=%d removes=%d stderr=%q; a verified natural zero needs no receipt", code, removed, stderr)
+	}
+}
+
+func TestReleaseHcManagedWorkerExitReplacementAtFinalRemoval(t *testing.T) {
+	correct := workerExitFinishedRecord(143, workerExitSupervisorPID)
+	replacement := workerExitFinishedRecord(143, 1)
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("claude")},
+	}
+	for i := 1; i <= 4; i++ {
+		stdout := workerExitLiveRecord("claude")
+		if i == 3 || i == 4 {
+			stdout = correct
+		}
+		rules = append(rules, fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: i, Stdout: stdout})
+	}
+	rules = append(rules,
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 5, Stdout: replacement},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: replacement},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"killed":"t7"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
+	)
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 4 || removed != 0 || !(strings.Contains(stderr, "final recheck failed") || strings.Contains(stderr, "identity changed before removal")) {
+		t.Fatalf("code=%d removes=%d stderr=%q; a replaced PID must not be removed", code, removed, stderr)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster was removed after replacement")
+	}
+}
+
+func TestReleaseHcManagedWorkerExitRejectedRequestThenUnproven143(t *testing.T) {
+	f := newReleaseHcFixture(t, workerExitRules("claude", 143))
+	setReleaseHcKind(t, f, "claude")
+	addReleaseHcReport(t, f, false)
+	channel := addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
+	// A different nonce is a well-formed receipt for another launch; the
+	// private socket rejects it, so no accepted state may be recorded.
+	stale := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+		Terminal: "t7", Nonce: "ffffffffffffffffffffffffffffffff",
+		SupervisorPID: workerExitSupervisorPID, ChildPID: workerExitSupervisorPID + 1,
+	}}
+	body, _ := json.Marshal(stale)
+	if err := os.WriteFile(filepath.Join(channel.session.Root, workerexit.ReceiptFile), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 4 || removed != 0 || !strings.Contains(stderr, "not accepted") {
+		t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster was removed after a rejected request")
+	}
+	if session, err := workerexit.LookupLaunch(f.sd, "t7"); err != nil || session.Requested {
+		t.Fatalf("a rejected request was recorded as accepted: %+v err=%v", session, err)
+	}
+}

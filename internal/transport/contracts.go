@@ -313,6 +313,21 @@ type Start struct {
 	// final exec, after any login shell profile. Empty keeps the normal
 	// launch. The legacy Herdr backend ignores it.
 	EnvDrop []string
+
+	// WorkerExit, when non-nil, asks the native backend to start this worker
+	// under the private workerexit supervisor in the given short owned root.
+	// The backend wraps the already resolved assistant program and its argv
+	// after its own executable lookup and before env-drop and login-shell
+	// wrapping, so the final exec order is login shell -> env filter ->
+	// supervisor -> assistant. No user-facing argument is changed.
+	WorkerExit *WorkerExitLaunch
+}
+
+// WorkerExitLaunch names the short owned directory that an already prepared
+// workerexit session allocated. The backend validates it and never creates or
+// adopts a root itself.
+type WorkerExitLaunch struct {
+	Root string
 }
 
 // StartupDialogAction directs readiness polling after a dialog observation.
@@ -787,6 +802,54 @@ type CoreDeparture struct {
 	// Argv is the record's own argument vector. A managed launch is
 	// recognized only by its generated asset argument at the exact address.
 	Argv []string
+	// Name, Parent, Cwd and WorkspaceID are the record's own identity labels.
+	// CreatedMS is the exact numeric creation timestamp; zero means the
+	// record did not carry one. PID is the record's authoritative top-level
+	// process ID. All are part of CoreRecordID.
+	Name        string
+	Parent      string
+	Cwd         string
+	WorkspaceID string
+	PID         int64
+	CreatedMS   int64
+	// ArgvDigest is a SHA-256 of the raw argv, so a binding can carry the
+	// argv identity without storing prompt-bearing argument text.
+	ArgvDigest string
+}
+
+// CoreRecordID is the immutable identity of one Core terminal record. It is
+// read from the same typed record projection for live and finished states and
+// is the only basis for deciding that a later record is the same launch.
+type CoreRecordID struct {
+	Address    string `json:"address"`
+	Name       string `json:"name"`
+	Parent     string `json:"parent"`
+	Workspace  string `json:"workspace"`
+	ArgvDigest string `json:"argv_digest"`
+	PID        int64  `json:"pid"`
+	CreatedMS  int64  `json:"created_ms"`
+}
+
+// ImmutableID projects the identity fields that must not change between the
+// prepared launch, the cooperative request, the finished record and the final
+// read before removal. A zero CreatedMS or PID never matches a qualified ID.
+func (d CoreDeparture) ImmutableID() CoreRecordID {
+	return CoreRecordID{
+		Address: d.Address, Name: d.Name, Parent: d.Parent,
+		Workspace: d.WorkspaceID, ArgvDigest: d.ArgvDigest,
+		PID: d.PID, CreatedMS: d.CreatedMS,
+	}
+}
+
+// Matches reports whether two immutable identities are exactly the same.
+func (id CoreRecordID) Matches(other CoreRecordID) bool {
+	return id == other && id.PID > 0 && id.CreatedMS > 0 && id.Address != ""
+}
+
+// Qualified reports whether an identity carries the exact numeric fields the
+// managed close requires before it can authorize any action.
+func (id CoreRecordID) Qualified() bool {
+	return id.Address != "" && id.PID > 0 && id.CreatedMS > 0
 }
 
 // Finished reports an existing record in Core's finished state. It does not
@@ -804,6 +867,15 @@ func (d CoreDeparture) NormalExit() bool {
 	return d.Present && d.Address != "" && d.State == "finished" &&
 		d.Reason == "exited" && d.ExitCode != nil && *d.ExitCode == 0 &&
 		d.SignalKind == "null"
+}
+
+// CooperativeExit reports an observed, typed cooperative close: the exact
+// finished record must name reason "exited", carry the expected numeric exit
+// code and an explicit null signal. A string, a missing signal or a different
+// code is not an authenticated cooperative outcome.
+func (d CoreDeparture) CooperativeExit(code int) bool {
+	return d.Present && d.State == "finished" && d.Reason == "exited" &&
+		d.ExitCode != nil && *d.ExitCode == code && d.SignalKind == "null"
 }
 
 // SignalDisplay names the observed signal for a diagnostic without treating
@@ -892,6 +964,18 @@ type ChildRunner interface {
 	// when a record was removed, and false, without an error, when there is
 	// none: no such terminal, a live one, or one of another parent.
 	RemoveFinishedChild(ctx context.Context, name string, call Call) Reply[bool]
+}
+
+// ManagedExitCore is the optional scoped removal capability for a managed
+// cooperative close whose typed exit code is not the Pi normal zero. It is
+// separate from ManagedCore so existing Pi consumers keep their narrow
+// remove-only contract. A backend that does not implement it can never remove
+// a cooperative non-zero departure.
+type ManagedExitCore interface {
+	// RemoveCooperative removes the record of an exact finished terminal
+	// whose typed departure is either a normal zero exit or the expected
+	// cooperative code with reason exited and an explicit null signal.
+	RemoveCooperative(ctx context.Context, target Target, call Call, code int, id CoreRecordID) Reply[bool]
 }
 
 // Services is the set of capabilities a backend provides, built once per

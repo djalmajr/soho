@@ -343,6 +343,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			if hcMode && !force {
 				var managedErr error
 				managedHandled, closed, managedErr = tryManagedPiClose(sd, agent, pane, kind, env, svc)
+				if managedErr == nil && !managedHandled {
+					managedHandled, closed, managedErr = tryManagedWorkerExitClose(sd, agent, pane, kind, env, svc)
+				}
 				if managedErr != nil {
 					core.DieFriction(managedCloseDiagnostic(managedErr, "roster and report"), 4, frictionLogPath, "release")
 				}
@@ -364,6 +367,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 					// Only a confirmed removal may clear this launch's own
 					// data, including on the explicit force path.
 					_ = pishutdown.DiscardLaunch(sd, pane)
+				}
+				if hcMode && (kind == "claude" || kind == "grok") {
+					discardWorkerExitIfGone(sd, pane, svc)
 				}
 				suffix := ""
 				if burst {
