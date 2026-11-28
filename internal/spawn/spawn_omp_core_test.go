@@ -75,9 +75,14 @@ func managedOMPEvents(sd, name, terminal string, brokenHistory bool) {
 		}
 		return string(body) + "\n"
 	}
-	_ = os.WriteFile(state.EventFile, []byte(
-		makeLine("session_start", managedOMPSessionA, "", 100)+
-			makeLine("session_switch", managedOMPSessionB, linked, 200)), 0o600)
+	if brokenHistory {
+		// An unbound opening record cannot produce a receipt.
+		bad := makeLine("session_start", linked, "", 100)
+		bad = strings.Replace(bad, state.Generation, "ffffffffffffffffffffffffffffffff", 1)
+		_ = os.WriteFile(state.EventFile, []byte(bad), 0o600)
+		return
+	}
+	_ = os.WriteFile(state.EventFile, []byte(makeLine("session_start", managedOMPSessionA, "", 100)), 0o600)
 }
 
 func TestSpawnManagedOMPNativeCore(t *testing.T) {
@@ -136,7 +141,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 			t.Fatal(err)
 		}
 		exit, _, _, calls := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
-		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "no exact session for this terminal, PID and generation") {
+		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "no anchored opening session") {
 			t.Fatalf("exit=%v", exit)
 		}
 		if row := core.RosterLine(sd, "worker"); row != "" {
@@ -165,7 +170,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 			}
 		}
 		exit, _, _, _ := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
-		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "no exact session") {
+		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "no anchored opening session") {
 			t.Fatalf("exit=%v", exit)
 		}
 		if row := core.RosterLine(sd, "worker"); row != "" {
@@ -228,7 +233,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 			}
 		}
 		exit, _, _, _ := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
-		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "no exact session") {
+		if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "no anchored opening session") {
 			t.Fatalf("exit=%v", exit)
 		}
 		if bound, err := os.ReadFile(ompevents.StatePath(sd, "worker")); err != nil || !strings.Contains(string(bound), `"generation"`) {
@@ -275,7 +280,10 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 
 	t.Run("an existing roster row is refused before any mutation", func(t *testing.T) {
 		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
-		if _, err := fakecli.Install(t, bin, "hc", hcFixtureRules()); err != nil {
+		rules := append(hcFixtureRules(),
+			fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcReadyWorker},
+			fakecli.Rule{Argv: []string{"get", "p2", "--json"}, Stdout: hcReadyWorker})
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.MkdirAll(sd, 0o700); err != nil {

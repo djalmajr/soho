@@ -788,8 +788,16 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 		if !effortMatches(f, wantEffort) {
 			continue
 		}
-		if kind == "omp" && (!ompPolicyRecorded(f) || at(9) != wantApprovals) {
-			continue
+		if kind == "omp" {
+			if nativeOMPManaged(kind, env) {
+				// An exact native row may predate the receipt column; its
+				// identity is proved from the live record below.
+				if at(9) != wantApprovals {
+					continue
+				}
+			} else if !ompPolicyRecorded(f) || at(9) != wantApprovals {
+				continue
+			}
 		}
 		isSame := at(3) == role
 		wModel, wApprovals := "", ""
@@ -844,7 +852,7 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 			continue
 		}
 		if state == "idle" || state == "done" {
-			if kind == "omp" && !ompReuseReady(svc.Legacy, f, ompPolicy, env, cwd) {
+			if kind == "omp" && !ompSelectionReady(kind, svc, sd, f, ompPolicy, env, cwd) {
 				if name != "" {
 					refuseOMPReuse()
 				}
@@ -1081,7 +1089,7 @@ func reuseSelected(svc transport.Services, sd, line string, o spawnOptions, kind
 	if kind == "omp" {
 		fields := strings.Split(line, "\t")
 		verify = func() {
-			if !ompReuseReady(svc.Legacy, fields, o.ompPolicyPath, env, cwd) {
+			if !ompSelectionReady(kind, svc, sd, fields, o.ompPolicyPath, env, cwd) {
 				refuseOMPReuse()
 			}
 		}

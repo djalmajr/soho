@@ -145,6 +145,100 @@ func observeOMPReuseState(legacy transport.LegacyTransport, fields []string, pol
 	return state
 }
 
+// nativeOMPManagedArgv compares the live record's argv to the exact ordered
+// vector a managed launch produces: executable, approval, model, effort,
+// byte-verified policy and the owned observer. The native roster intentionally
+// leaves its argv column blank, so only this record can prove the opening
+// settings. Direct matching rejects a short trailing flag, a reordered or
+// unknown token and any model/effort drift without a parser that can index a
+// missing value.
+func nativeOMPManagedArgv(argv []string, policy, observer, approval, model, effort string) bool {
+	if len(argv) != 11 || model == "" || effort == "" || approval == "" || policy == "" || observer == "" {
+		return false
+	}
+	if strings.TrimSuffix(filepath.Base(argv[0]), ".exe") != "omp" {
+		return false
+	}
+	want := []string{"--approval-mode", approval, "--model", model, "--thinking", effort,
+		"--config", policy, "-e", observer}
+	for i, value := range want {
+		if argv[i+1] != value {
+			return false
+		}
+	}
+	return true
+}
+
+// nativeOMPReuseReady joins the live Core record, the owned private binding
+// and the unchanged opening session to the verified roster receipt. A session
+// switch, a replaced generation, argv/policy drift, a wrong PID or owner and
+// unknown event history all fail closed.
+func nativeOMPReuseReady(svc transport.Services, sd string, fields []string, policy string, env platform.Env, cwd string) bool {
+	if len(fields) < 18 || fieldAt(fields, 13) != "" || fieldAt(fields, 15) != "inherit" {
+		return false
+	}
+	// The opening policy must be the byte-verified asset for the row's role
+	// and the policy this request requires. An older row may omit the receipt;
+	// a present one must match the exact startup evidence below.
+	opening, err := managedOMPPolicy(env, cwd, fieldAt(fields, 3))
+	if err != nil || opening != policy {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ompReuseReadLimit)
+	defer cancel()
+	name, address := fieldAt(fields, 0), fieldAt(fields, 1)
+	get := svc.Runtime.Get(ctx, transport.Target{ID: address}, transport.Call{Timeout: ompReuseReadLimit})
+	if get.Err != nil || !get.Valid || ctx.Err() != nil {
+		return false
+	}
+	observed := get.Value
+	caller := svc.Runtime.Caller()
+	if observed.Target.ID != address || observed.PaneID != address || observed.Name != name ||
+		observed.LaunchProfile != kinds.OMPNativeManagedProfile || !observed.Reported ||
+		observed.ReporterApp != "omp" || observed.NativeState != "live" ||
+		(observed.State != "idle" && observed.State != "done") || observed.NativePID <= 0 ||
+		observed.WorkspaceID == "" || (caller.WorkspaceID != "" && observed.WorkspaceID != caller.WorkspaceID) {
+		return false
+	}
+	if observed.ParentKnown && observed.Parent != "" && observed.Parent != caller.PaneID {
+		return false
+	}
+	binding, ok := ompevents.ReadLaunchState(ctx, sd, name)
+	if !ok || binding.Terminal != address {
+		return false
+	}
+	records, ok := ompevents.ReadAll(ctx, binding.EventFile, filepath.Dir(binding.EventFile))
+	if !ok {
+		return false
+	}
+	session, ok := ompevents.OpeningCoreSession(records, address, observed.NativePID, binding.Generation)
+	if !ok || session == "" {
+		return false
+	}
+	approvals := fieldAt(fields, 9)
+	agent := ompStartupAgent{Name: name, Pane: address, Kind: "omp", Terminal: address,
+		Session: ompAgentSession{Kind: "path", Source: "herdr:omp", Value: session}}
+	mode, err := kinds.OMPApprovalArgs(approvals)
+	if err != nil || len(mode) != 2 || mode[0] != "--approval-mode" {
+		return false
+	}
+	receipt := fieldAt(fields, ompPolicyColumn)
+	if receipt != "" {
+		if !ompPolicyRecorded(fields) || ompPolicyReceipt(policy, approvals, agent) != receipt {
+			return false
+		}
+	}
+	observer := filepath.Join(filepath.Dir(binding.EventFile), "observer-v1.ts")
+	return ctx.Err() == nil && nativeOMPManagedArgv(observed.NativeArgv, policy, observer, mode[1], fieldAt(fields, 8), fieldAt(fields, 14))
+}
+
+func ompSelectionReady(kind string, svc transport.Services, sd string, fields []string, policy string, env platform.Env, cwd string) bool {
+	if nativeOMPManaged(kind, env) {
+		return nativeOMPReuseReady(svc, sd, fields, policy, env, cwd)
+	}
+	return ompReuseReady(svc.Legacy, fields, policy, env, cwd)
+}
+
 func ompReuseReady(legacy transport.LegacyTransport, fields []string, policy string, env platform.Env, cwd string) bool {
 	state := observeOMPReuseState(legacy, fields, policy, env, cwd)
 	return state.policyMatch && (state.agent.State == "idle" || state.agent.State == "done")
@@ -163,6 +257,12 @@ func guardOMPReuseName(svc transport.Services, sd string, o spawnOptions, env pl
 	fields := strings.Split(core.RosterLine(sd, o.name), "\t")
 	if fieldAt(fields, 2) != "omp" {
 		return
+	}
+	if nativeOMPManaged(o.kind, env) {
+		if nativeOMPReuseReady(svc, sd, fields, o.ompPolicyPath, env, cwd) {
+			return
+		}
+		refuseOMPReuse()
 	}
 	state := observeOMPReuseState(svc.Legacy, fields, o.ompPolicyPath, env, cwd)
 	if state.policyMatch {
@@ -302,12 +402,19 @@ func joinManagedOMPCore(o *spawnOptions, svc transport.Services, ctx *core.Confi
 	if !ok {
 		refuse("the private event file could not be read")
 	}
-	session, ok := ompevents.CurrentCoreSession(records, address, observed.NativePID, state.Generation)
+	// The receipt of a fresh native launch may only come from the anchored
+	// startup record. A later session under the same PID cannot redefine the
+	// opening policy the roster will record.
+	session, ok := ompevents.OpeningCoreSession(records, address, observed.NativePID, state.Generation)
 	if !ok || session == "" {
-		refuse("no exact session for this terminal, PID and generation")
+		refuse("no anchored opening session for this terminal, PID and generation")
 	}
 	if !ompevents.BindCoreTerminal(bg, stateDir, o.name, address) {
 		refuse("the exact terminal could not be bound to the launch generation")
+	}
+	o.ompLaunch = &ompStartupAgent{
+		Name: o.name, Pane: address, Kind: "omp", Terminal: address,
+		Session: ompAgentSession{Kind: "path", Source: "herdr:omp", Value: session},
 	}
 }
 

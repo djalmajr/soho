@@ -240,6 +240,37 @@ func CurrentCoreSession(records []Record, terminal string, pid int64, generation
 	return current, true
 }
 
+// OpeningCoreSession is the read-only opening-session proof for reuse. It is
+// stricter than CurrentCoreSession: the first record must be the one anchored
+// session_start, every following same-generation event must carry that opening
+// session, and a second start, a session_switch (including a well-formed /new),
+// a record before the start or a foreign UUID refuses reuse. All records must
+// belong to the exact terminal, PID and generation; no wire field is added or
+// interpreted.
+func OpeningCoreSession(records []Record, terminal string, pid int64, generation string) (string, bool) {
+	if !transport.ValidTerminalName(terminal) || pid <= 0 || !safeGeneration(generation) || len(records) == 0 {
+		return "", false
+	}
+	first := records[0]
+	if first.Type != "session_start" || first.Prev != "" || !isUUID(first.Session) ||
+		first.Terminal != terminal || first.PID != pid || first.Generation != generation {
+		return "", false
+	}
+	opening := first.Session
+	// The start anchors the whole appended history: no earlier record, no
+	// second start, no switch and no foreign (even valid) UUID may appear.
+	for _, r := range records[1:] {
+		if !isUUID(r.Session) || r.Session != opening || r.Terminal != terminal ||
+			r.PID != pid || r.Generation != generation {
+			return "", false
+		}
+		if r.Type == "session_start" || r.Type == "session_switch" {
+			return "", false
+		}
+	}
+	return opening, true
+}
+
 // EvaluateInput looks for exactly one accepted input matching digest after
 // sinceTS, bound to exp, with a corresponding completed turn and no generation
 // change in between. A completed native turn is what makes an input "accepted";
