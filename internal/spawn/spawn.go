@@ -1314,9 +1314,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}()
 	}
 	var o spawnOptions
-	// Any prepared legacy Gemini root that never bound a managed pane is
-	// discarded on every exit path, including refusals after preparation.
-	defer discardLegacyGeminiLaunch(&o)
+	// Only a root prepared for a launch that never started may be retired;
+	// once a pane exists its channel is kept for operator recovery.
+	defer discardPlannedLegacyGemini(&o)
 	modelChoice := "default"
 	// Explicit handoff admission and snapshot precede even warning writes,
 	// caller checks, naming and reuse. The snapshot map itself stays private.
@@ -1995,6 +1995,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if err := taskreport.RetireTaskReportPointer(sd, o.name); err != nil {
 		core.DieFriction("spawn: could not retire task pointer: "+err.Error(), 4, "", "")
 	}
+	// Mark the root before submitting the launch. A failure before bind can
+	// occur while the subprocess is already running.
+	markLegacyGeminiStart(&o)
 	blocked := false
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
