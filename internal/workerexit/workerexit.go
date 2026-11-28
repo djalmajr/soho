@@ -60,31 +60,53 @@ const (
 	RequestTimeout = 2 * time.Second
 )
 
-// OpenCodeAdapter is the private adapter identifier carried in the wrapper
-// argv. It is never a public command or a user-facing flag.
-const OpenCodeAdapter = "opencode"
+// OpenCodeAdapter and CodexAdapter are the private adapter identifiers carried
+// in the wrapper argv. They are never public commands or user-facing flags.
+const (
+	OpenCodeAdapter = "opencode"
+	CodexAdapter    = "codex"
+)
 
 // ValidAdapterArgs validates only the existing managed native option contract.
-// Any server/remote/raw launch argument is refused: a managed worker must
-// never connect to a shared or caller-supplied server.
+// Any server/remote/subcommand launch argument is refused before a terminal or
+// a child is created: a managed worker must never connect to a shared or
+// caller-supplied server. Tokens after the prompt delimiter are caller text,
+// not flags, and are not inspected.
 func ValidAdapterArgs(adapter string, args []string) error {
-	if adapter != OpenCodeAdapter {
-		return ErrMalformed
-	}
-	auto := 0
-	for _, arg := range args {
-		switch arg {
-		case "--standalone":
-		case "--auto":
-			auto++
-		default:
+	switch adapter {
+	case OpenCodeAdapter:
+		auto := 0
+		for _, arg := range args {
+			switch arg {
+			case "--standalone":
+			case "--auto":
+				auto++
+			default:
+				return ErrInvalid
+			}
+		}
+		if auto > 1 {
 			return ErrInvalid
 		}
+		return nil
+	case CodexAdapter:
+		for _, arg := range args {
+			if arg == "--" {
+				return nil
+			}
+			if arg == "--remote" || strings.HasPrefix(arg, "--remote=") ||
+				arg == "--listen" || strings.HasPrefix(arg, "--listen=") {
+				return ErrInvalid
+			}
+			switch arg {
+			case "app-server", "resume", "exec", "serve", "mcp":
+				return ErrInvalid
+			}
+		}
+		return nil
+	default:
+		return ErrMalformed
 	}
-	if auto > 1 {
-		return ErrInvalid
-	}
-	return nil
 }
 
 // Fixed, value-free errors. No caller data is ever interpolated into them.

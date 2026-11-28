@@ -45,18 +45,20 @@ func knownReporter(kind, app string) bool {
 		return app == "grok"
 	case "opencode":
 		return app == "opencode"
+	case "codex":
+		return app == "codex" || app == "codex-tui"
 	default:
 		return false
 	}
 }
 
 // tryManagedWorkerExitClose is the Core-local cooperative close for a managed
-// native Claude or Grok launch. It never types PTY input, signals a process
-// itself, or falls back to a hard close: a handled attempt either proves the
-// exact cooperative departure and removes only that record, or keeps every
-// piece of state for inspection.
+// native Claude, Grok, OpenCode or Codex launch. It never types PTY input,
+// signals a process itself, or falls back to a hard close: a handled attempt
+// either proves the exact cooperative departure and removes only that record,
+// or keeps every piece of state for inspection.
 func tryManagedWorkerExitClose(sd, agent, pane, kind string, env platform.Env, svc transport.Services) (handled, closed bool, err error) {
-	if kind != "claude" && kind != "grok" && kind != "opencode" {
+	if kind != "claude" && kind != "grok" && kind != "opencode" && kind != "codex" {
 		return false, false, nil
 	}
 	mc, ok := svc.Runtime.(transport.ManagedCore)
@@ -64,7 +66,7 @@ func tryManagedWorkerExitClose(sd, agent, pane, kind string, env platform.Env, s
 		return true, false, permanentManaged("managed worker-exit close is unavailable on this transport; terminal %s was not closed", pane)
 	}
 	expectedCode := 143
-	if kind == "grok" || kind == "opencode" {
+	if kind == "grok" || kind == "opencode" || kind == "codex" {
 		expectedCode = 0
 	}
 	deadline, poll := workerExitCloseBounds(env)
@@ -123,6 +125,13 @@ func tryManagedWorkerExitClose(sd, agent, pane, kind string, env platform.Env, s
 	}
 
 	if departure.Value.Finished() {
+		// A private Codex wrapper reports zero only after an accepted request
+		// and both reaped children. A wrapper that finished on its own — even
+		// with a typed zero from an unrequested server departure — is not an
+		// accepted cooperative close and keeps every piece of state.
+		if kind == "codex" && !session.Requested {
+			return true, false, permanentManaged("terminal %s finished before an accepted Codex adapter close was requested; it was not removed", pane)
+		}
 		if departure.Value.NormalExit() {
 			// A verified natural zero exit is narrower than a cooperative
 			// request: the live receipt and socket are already gone by then.

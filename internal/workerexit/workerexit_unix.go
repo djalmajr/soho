@@ -136,8 +136,11 @@ func Supervise(args []string) (code int, err error) {
 	if !ValidTerminal(terminal) {
 		return clientExitCode, ErrMalformed
 	}
-	if adapter != "" {
+	switch adapter {
+	case OpenCodeAdapter:
 		return superviseOpenCodeRuntime(launch.Root, terminal, launch)
+	case CodexAdapter:
+		return superviseCodexRuntime(launch.Root, os.Getenv("PWD"), launch)
 	}
 	root, rootErr := checkRoot(launch.Root)
 	if rootErr != nil {

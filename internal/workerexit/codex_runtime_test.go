@@ -195,9 +195,14 @@ func launchFixture() CodexLaunch {
 
 func TestCodexArgsAndStdioMapping(t *testing.T) {
 	endpoint := "/tmp/wx-fixture/codex-remote.sock"
-	if got, want := strings.Join(codexServerArgs("/abs/path/codex", endpoint), "|"),
+	if got, want := strings.Join(codexServerArgs("/abs/path/codex", endpoint, nil), "|"),
 		"/abs/path/codex|app-server|--listen|unix://"+endpoint; got != want {
 		t.Fatalf("server argv %q want %q", got, want)
+	}
+	serverConfig := []string{"-c", "features.apps=false", "--config", "/tmp/codex.toml"}
+	if got, want := strings.Join(codexServerArgs("/abs/path/codex", endpoint, serverConfig), "|"),
+		"/abs/path/codex|app-server|--listen|unix://"+endpoint+"|-c|features.apps=false|--config|/tmp/codex.toml"; got != want {
+		t.Fatalf("server config argv %q want %q", got, want)
 	}
 	want := strings.Join([]string{
 		"/abs/path/codex", "--remote", "unix://" + endpoint,
@@ -210,6 +215,85 @@ func TestCodexArgsAndStdioMapping(t *testing.T) {
 	for _, token := range codexTUIArgs(launchFixture(), endpoint) {
 		if token == "resume" || strings.HasPrefix(token, "--remote=") {
 			t.Fatalf("adapter created a %q argument", token)
+		}
+	}
+}
+
+func TestCodexAdapterArgsRefuseRemoteBeforeLaunch(t *testing.T) {
+	good := []string{"--model", "gpt-5.4", "-c", "features.apps=false", "--no-daemon"}
+	if err := ValidAdapterArgs(CodexAdapter, good); err != nil {
+		t.Fatalf("valid codex args refused: %v", err)
+	}
+	if err := ValidAdapterArgs(CodexAdapter, []string{"--model", "m", "--", "--remote", "unix:///tmp/shared"}); err != nil {
+		t.Fatalf("caller prompt text was refused: %v", err)
+	}
+	for i, args := range [][]string{
+		{"--remote", "unix:///tmp/shared"},
+		{"--remote=unix:///tmp/shared"},
+		{"--listen", "unix:///tmp/other"},
+		{"app-server"}, {"resume"}, {"exec"}, {"serve"}, {"mcp"},
+	} {
+		if err := ValidAdapterArgs(CodexAdapter, args); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("case %d err=%v want ErrInvalid", i, err)
+		}
+	}
+	if err := ValidAdapterArgs("other", good); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("unknown adapter err=%v", err)
+	}
+}
+
+func TestCodexLaunchFromAdapterMapping(t *testing.T) {
+	args := []string{
+		"--model", "gpt-5.4",
+		"-c", `model_reasoning_effort="medium"`,
+		"-s", "workspace-write", "-a", "never",
+		"-c", "features.apps=false",
+		"-c", "mcp_servers.build.enabled=false",
+		"--no-alt-screen", "--no-daemon",
+		"--", "a prompt with remote words",
+	}
+	built, err := codexLaunchFromAdapter("/abs/path/codex", "/abs/project", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if built.Executable != "/abs/path/codex" || built.Project != "/abs/project" ||
+		built.Options.Model != "gpt-5.4" || built.Options.Effort != "medium" {
+		t.Fatalf("launch %+v", built)
+	}
+	server := strings.Join(built.Options.ServerArgs, "\x00")
+	for _, want := range []string{"features.apps=false", "mcp_servers.build.enabled=false", `model_reasoning_effort="medium"`} {
+		if !strings.Contains(server, want) {
+			t.Fatalf("app-server config %q missing %q", server, want)
+		}
+	}
+	if !strings.Contains(strings.Join(codexServerArgs(built.Executable, "/tmp/wx/codex-remote.sock", built.Options.ServerArgs), "\x00"), "features.apps=false") {
+		t.Fatal("config override did not reach the app-server argv")
+	}
+	tui := strings.Join(codexTUIArgs(built, "/tmp/wx/codex-remote.sock"), "\x00")
+	for _, want := range []string{"--remote\x00unix:///tmp/wx/codex-remote.sock", "--model\x00gpt-5.4",
+		"-s\x00workspace-write", "-a\x00never", "--no-alt-screen", "--no-daemon", "a prompt with remote words"} {
+		if !strings.Contains(tui, want) {
+			t.Fatalf("TUI argv %q missing %q", tui, want)
+		}
+	}
+	if strings.Count(tui, "--remote\x00") != 1 {
+		t.Fatalf("adapter injected more than one --remote: %q", tui)
+	}
+}
+
+func TestCodexWrapperCode(t *testing.T) {
+	cases := []struct {
+		res  CodexResult
+		want int
+	}{
+		{CodexResult{Status: CodexNormal, Code: 0}, 0},
+		{CodexResult{Status: CodexAbnormal, Code: 0}, clientExitCode},
+		{CodexResult{Status: CodexIndependent, Code: 7}, 7},
+		{CodexResult{Status: CodexNoReady, Code: clientExitCode}, clientExitCode},
+	}
+	for i, tc := range cases {
+		if got := codexWrapperCode(tc.res); got != tc.want {
+			t.Fatalf("case %d code=%d want %d", i, got, tc.want)
 		}
 	}
 }

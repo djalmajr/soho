@@ -153,6 +153,7 @@ func TestReleaseHcManagedWorkerExitCooperative(t *testing.T) {
 	}{
 		{"claude-143", "claude", 143},
 		{"grok-0", "grok", 0},
+		{"codex-0", "codex", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReleaseHcFixture(t, workerExitRules(tc.kind, tc.code))
@@ -213,6 +214,37 @@ func TestReleaseHcManagedWorkerExitUnauthorized143(t *testing.T) {
 	}
 	if _, err := os.Lstat(channel.session.Root); err != nil {
 		t.Fatalf("owned root was discarded on refusal: %v", err)
+	}
+}
+
+// TestReleaseHcCodexUnrequestedZeroIsKept pins the public boundary: a Codex
+// wrapper that finished with a typed zero before any accepted request is not
+// mapped to a normal wrapper zero. The roster, index and private root stay.
+func TestReleaseHcCodexUnrequestedZeroIsKept(t *testing.T) {
+	rules := workerExitRules("codex", 0)
+	rules[1].Stdout = workerExitFinishedRecord(0, workerExitSupervisorPID)
+	rules[2].Stdout = workerExitFinishedRecord(0, workerExitSupervisorPID)
+	f := newReleaseHcFixture(t, rules)
+	setReleaseHcKind(t, f, "codex")
+	report := addReleaseHcReport(t, f, false)
+	channel := addManagedWorkerExit(t, f, "codex", workerExitSupervisorPID)
+	shortWorkerExitBounds(f)
+	code, _, stderr := f.run(t, "worker", "--close")
+	removed := assertNoHardClose(t, f.hcCalls(t))
+	if code != 4 || removed != 0 || !strings.Contains(stderr, "before an accepted Codex adapter close") {
+		t.Fatalf("code=%d removes=%d stderr=%q", code, removed, stderr)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster row was removed on an unrequested zero")
+	}
+	if _, err := workerexit.LookupLaunch(f.sd, "t7"); err != nil {
+		t.Fatalf("index was discarded on an unrequested zero: %v", err)
+	}
+	if _, err := os.Lstat(channel.session.Root); err != nil {
+		t.Fatalf("private root was discarded on an unrequested zero: %v", err)
+	}
+	if _, err := os.Stat(report); err != nil {
+		t.Fatalf("report was removed: %v", err)
 	}
 }
 

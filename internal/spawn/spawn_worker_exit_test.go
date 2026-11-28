@@ -125,6 +125,50 @@ func TestSpawnNativeGrokUsesOwnedSupervisor(t *testing.T) {
 	}
 }
 
+func TestSpawnNativeCodexUsesOwnedAdapter(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "codex")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: workerExitRecord("codex", "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: workerExitRecord("codex", "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 3, Stdout: workerExitRecord("codex", "idle")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(conn)
+	out, _, calls := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model"}, ctx, env, cwd, conn)
+	assertHcOnlyReads(t, bin, calls)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn result %s", out.String())
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	argv, _ := params["argv"].([]any)
+	tokens := make([]string, 0, len(argv))
+	for _, token := range argv {
+		tokens = append(tokens, fmt.Sprint(token))
+	}
+	joined := strings.Join(tokens, "\x00")
+	if !strings.Contains(joined, workerexit.Mode+"\x00--root") ||
+		!strings.Contains(joined, "--adapter\x00codex") || !strings.Contains(joined, "--\x00") {
+		t.Fatalf("codex adapter argv %q", joined)
+	}
+	if strings.Contains(joined, "--remote") {
+		t.Fatalf("wrapper argv injected a shared-daemon remote: %q", joined)
+	}
+	// launchArgs decides the exact model/approval spellings; the adapter must
+	// keep them byte for byte rather than invent its own flags.
+	for _, want := range []string{"-m\x00provider/model", "--approve-for-me", "-c\x00check_for_update_on_startup=false"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("assistant flag %q missing from %q", want, joined)
+		}
+	}
+	session, err := workerexit.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil || session.Kind != "codex" || session.Workspace != "sX" {
+		t.Fatalf("index %+v err=%v", session, err)
+	}
+}
+
 func TestSpawnWorkerExitRefusesMismatchedReceipt(t *testing.T) {
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "claude")
 	rules := append(hcFixtureRules(),

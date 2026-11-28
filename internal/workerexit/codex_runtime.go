@@ -56,16 +56,21 @@ var (
 	ErrCodexEndpoint = errors.New("workerexit: codex endpoint is not owned by this launch")
 )
 
-// CodexOptions is the typed set of caller-applicable TUI options. Model becomes
+// CodexOptions is the typed set of caller-applicable options. Model becomes
 // --model, Effort becomes the canonical -c reasoning-effort pair and the token
-// slices are retained verbatim. The adapter adds no seed thread, provider
-// prompt, resume argument or shared-daemon flag of its own.
+// slices are retained verbatim. ServerArgs carries the real launch machinery's
+// configuration overrides (the -c/--config pairs for MCP, Apps, trust and
+// updates) to the owned app-server as well as the TUI: both processes read the
+// same config, so a flag the server consumes is never dropped by the wrapper.
+// The adapter adds no seed thread, provider prompt, resume argument or
+// shared-daemon flag of its own.
 type CodexOptions struct {
 	Model        string
 	Effort       string
 	Approval     []string
 	Presentation []string
 	Extra        []string
+	ServerArgs   []string
 }
 
 // Args maps the typed options to exact TUI argv tokens, in a stable order.
@@ -102,7 +107,7 @@ func (o CodexOptions) Validate() error {
 	if strings.ContainsAny(o.Model+o.Effort, "\x00\r\n\"") {
 		return ErrCodexOption
 	}
-	for _, list := range [][]string{o.Approval, o.Presentation, o.Extra} {
+	for _, list := range [][]string{o.Approval, o.Presentation, o.Extra, o.ServerArgs} {
 		for _, token := range list {
 			if token == "" || codexRefusedToken[token] ||
 				strings.HasPrefix(token, "--remote=") || strings.HasPrefix(token, "--listen=") {
@@ -224,12 +229,62 @@ func codexRendezvous(endpoint string) string {
 	return fmt.Sprintf("%s/codex-daemon-%d/%x", dir, os.Getuid(), sha256.Sum256([]byte(endpoint)))
 }
 
-func codexServerArgs(exe, endpoint string) []string {
-	return []string{exe, "app-server", "--listen", "unix://" + endpoint}
+func codexServerArgs(exe, endpoint string, serverArgs []string) []string {
+	args := []string{exe, "app-server", "--listen", "unix://" + endpoint}
+	return append(args, serverArgs...)
 }
 
 func codexTUIArgs(l CodexLaunch, endpoint string) []string {
 	return append([]string{l.Executable, "--remote", "unix://" + endpoint}, l.Options.Args()...)
+}
+
+// codexLaunchFromAdapter maps the already-built assistant argv onto the typed
+// launch. It is the private boundary between the normal Core launch machinery
+// and the owned runtime: flags are taken from that argv, never invented here.
+// Everything before the optional prompt delimiter is scanned for an already
+// remote or foreign subcommand request; those are refused before any child.
+// Configuration overrides (-c and --config pairs) are duplicated into
+// ServerArgs so the app-server receives the effective MCP/Apps/trust/update
+// settings, and kept in Extra so the TUI receives the same configuration.
+func codexLaunchFromAdapter(program, project string, args []string) (CodexLaunch, error) {
+	if err := ValidAdapterArgs(CodexAdapter, args); err != nil {
+		return CodexLaunch{}, err
+	}
+	launch := CodexLaunch{Executable: program, Project: project}
+	for i := 0; i < len(args); {
+		arg := args[i]
+		if arg == "--" {
+			launch.Options.Extra = append(launch.Options.Extra, args[i:]...)
+			break
+		}
+		if arg == "--model" && i+1 < len(args) {
+			launch.Options.Model = args[i+1]
+			i += 2
+			continue
+		}
+		if arg == "-c" && i+1 < len(args) {
+			pair := args[i+1]
+			launch.Options.ServerArgs = append(launch.Options.ServerArgs, arg, pair)
+			if strings.HasPrefix(pair, "model_reasoning_effort=") {
+				value := strings.TrimPrefix(pair, "model_reasoning_effort=")
+				value = strings.Trim(value, `"`)
+				launch.Options.Effort = value
+			} else {
+				launch.Options.Extra = append(launch.Options.Extra, arg, pair)
+			}
+			i += 2
+			continue
+		}
+		if arg == "--config" && i+1 < len(args) {
+			launch.Options.ServerArgs = append(launch.Options.ServerArgs, arg, args[i+1])
+			launch.Options.Extra = append(launch.Options.Extra, arg, args[i+1])
+			i += 2
+			continue
+		}
+		launch.Options.Extra = append(launch.Options.Extra, arg)
+		i++
+	}
+	return launch, nil
 }
 
 // validateCodexEndpoint proves the endpoint is the rendezvous this launch's
@@ -464,6 +519,39 @@ func RunCodex(root string, launch CodexLaunch) (CodexResult, error) {
 	return runCodex(root, launch, defaultCodexRuntime())
 }
 
+// superviseCodexRuntime is the private supervisor entry for the Codex adapter.
+// It owns the same exclusive root and nonce-bound channel, but the wrapper's
+// exit status is the adapter's typed result: only an accepted close whose owned
+// server and TUI were both reaped reports zero. Every other settled path is a
+// fixed nonzero code so a wrapper zero can never be mistaken for proof of a
+// cooperative close.
+func superviseCodexRuntime(root, project string, launch Launch) (int, error) {
+	if err := ValidAdapterArgs(CodexAdapter, launch.Args); err != nil {
+		return clientExitCode, err
+	}
+	claim, err := claimRoot(root)
+	if err != nil {
+		return clientExitCode, err
+	}
+	defer claim.release()
+	built, err := codexLaunchFromAdapter(launch.Program, project, launch.Args)
+	if err != nil {
+		return clientExitCode, err
+	}
+	res, err := RunCodex(root, built)
+	return codexWrapperCode(res), err
+}
+
+func codexWrapperCode(res CodexResult) int {
+	if res.Status == CodexNormal {
+		return 0
+	}
+	if res.Code > 0 && res.Code != clientExitCode {
+		return res.Code
+	}
+	return clientExitCode
+}
+
 func runCodex(root string, launch CodexLaunch, rt codexRuntime) (CodexResult, error) {
 	refused := CodexResult{Status: CodexRefused, Code: clientExitCode}
 	if err := launch.validate(); err != nil {
@@ -497,7 +585,7 @@ func runCodex(root string, launch CodexLaunch, rt codexRuntime) (CodexResult, er
 	defer cleanup.run()
 	var serverDone, tuiDone <-chan error
 
-	server, err := rt.start.Start("server", codexServerArgs(launch.Executable, endpoint), launch.Project, nil, io.Discard, io.Discard)
+	server, err := rt.start.Start("server", codexServerArgs(launch.Executable, endpoint, launch.Options.ServerArgs), launch.Project, nil, io.Discard, io.Discard)
 	if err != nil {
 		return refused, ErrUnavailable
 	}

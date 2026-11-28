@@ -1885,6 +1885,12 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		}
 		wrapped := []string{workerexit.Mode, "--root", start.WorkerExit.Root}
 		if start.WorkerExit.Adapter != "" {
+			// For Codex this refuses an already-remote or foreign-subcommand
+			// launch here, before any terminal or child exists. The assistant
+			// argv is otherwise passed verbatim: the adapter derives both
+			// children's flags from it, and duplicates the -c/--config pairs
+			// (MCP servers, Apps, trust, update and effort) to the owned
+			// app-server because both processes read the same config.
 			if err := workerexit.ValidAdapterArgs(start.WorkerExit.Adapter, args); err != nil {
 				return transport.Reply[string]{Err: &transport.Failure{
 					Kind:    transport.FailureCommand,
@@ -1892,15 +1898,18 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 				}}
 			}
 			wrapped = append(wrapped, "--adapter", start.WorkerExit.Adapter)
-			// --standalone is the managed native default: the owned runtime
-			// replaces it with its authenticated local server connection.
-			filtered := args[:0:0]
-			for _, arg := range args {
-				if arg != "--standalone" {
-					filtered = append(filtered, arg)
+			if start.WorkerExit.Adapter == workerexit.OpenCodeAdapter {
+				// --standalone is the managed OpenCode default: the owned
+				// runtime replaces it with its authenticated local server
+				// connection. Codex flags are never filtered here.
+				filtered := args[:0:0]
+				for _, arg := range args {
+					if arg != "--standalone" {
+						filtered = append(filtered, arg)
+					}
 				}
+				args = filtered
 			}
-			args = filtered
 		}
 		wrapped = append(wrapped, "--")
 		wrapped = append(wrapped, program)

@@ -13,15 +13,17 @@ import (
 	"github.com/djalmajr/soho/internal/workerexit"
 )
 
-// workerExitManaged reports the one narrow native path this candidate admits:
-// a fresh Claude or Grok launch on desktop Core. A reuse, a legacy transport,
-// an unsupported host and every other kind keep their exact existing paths.
+// workerExitManaged reports the narrow native paths this candidate admits:
+// fresh Claude, Grok, OpenCode and Codex launches on desktop Core. A reuse, a
+// legacy transport, an unsupported host and every other kind keep their exact
+// existing paths. The backend applies the per-kind launch-profile gate before
+// any of these wrap branches run.
 func workerExitManaged(kind string, env platform.Env) bool {
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		return false
 	}
 	switch kind {
-	case "claude", "grok":
+	case "claude", "grok", "codex":
 	case "opencode":
 		// The existing native profile gate already refuses any other
 		// opencode profile before this helper is reached.
@@ -31,12 +33,20 @@ func workerExitManaged(kind string, env platform.Env) bool {
 	return runtime.GOOS == "darwin" || runtime.GOOS == "linux"
 }
 
-// workerExitAdapter names the private runtime a managed launch needs.
+// workerExitAdapter names the private runtime a managed launch needs. The
+// generic supervisor keeps its empty adapter for Claude and Grok; only the
+// two native runtimes that replace the CLI launch have one.
 func workerExitAdapter(kind string, env platform.Env) string {
-	if !workerExitManaged(kind, env) || kind != "opencode" {
+	if !workerExitManaged(kind, env) {
 		return ""
 	}
-	return workerexit.OpenCodeAdapter
+	switch kind {
+	case "opencode":
+		return workerexit.OpenCodeAdapter
+	case "codex":
+		return workerexit.CodexAdapter
+	}
+	return ""
 }
 
 // prepareWorkerExit allocates the exclusive short root before terminal.run.

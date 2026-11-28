@@ -22,6 +22,7 @@ type CodexOptions struct {
 	Approval     []string
 	Presentation []string
 	Extra        []string
+	ServerArgs   []string
 }
 
 func (o CodexOptions) Args() []string  { return nil }

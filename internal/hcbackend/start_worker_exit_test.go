@@ -91,6 +91,65 @@ func TestStartWorkerExitRefusesInvalidRootBeforeTerminal(t *testing.T) {
 	}
 }
 
+func TestStartWorkerExitRefusesRemoteCodexBeforeTerminal(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "codex bin")
+	_ = installFakeAgentExecutable(t, dir, "codex")
+	env, conn, _ := startEnv(t, nil)
+	env["PATH"] = dir + string(filepath.ListSeparator) + env["PATH"]
+	for i, args := range [][]string{
+		{"--remote", "unix:///tmp/shared"},
+		{"app-server", "--listen", "unix:///tmp/shared"},
+	} {
+		start := transport.Start{
+			Name: "w7", Kind: "codex", Args: args,
+			WorkerExit: &transport.WorkerExitLaunch{Root: "/tmp/wx-0123456789abcdef", Adapter: workerexit.CodexAdapter},
+		}
+		b := newBackend(env, conn)
+		rep := b.Start(context.Background(), start, transport.Call{})
+		if rep.Err == nil || rep.Err.Kind != transport.FailureCommand || rep.Err.Message != "native launch profile is invalid" {
+			t.Fatalf("case %d rep: %+v", i, rep)
+		}
+	}
+	if conn.getConnectCount() != 0 {
+		t.Fatal("an incompatible Codex launch reached terminal.run")
+	}
+}
+
+func TestStartWorkerExitCodexKeepsLaunchArgs(t *testing.T) {
+	const root = "/tmp/wx-0123456789abcdef"
+	dir := filepath.Join(t.TempDir(), "codex bin")
+	exePath := installFakeAgentExecutable(t, dir, "codex")
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"codex"}}`},
+	})
+	env["PATH"] = dir + string(filepath.ListSeparator) + env["PATH"]
+	start := transport.Start{
+		Name: "w7", Kind: "codex", Timeout: "3000",
+		Args:       []string{"--model", "gpt-5.4", "-c", "model_reasoning_effort=\"medium\"", "-c", "features.apps=false", "--no-daemon"},
+		WorkerExit: &transport.WorkerExitLaunch{Root: root, Adapter: workerexit.CodexAdapter},
+	}
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), start, transport.Call{})
+	if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
+		t.Fatalf("rep: %+v", rep)
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	argv, _ := params["argv"].([]any)
+	tokens := make([]string, 0, len(argv))
+	for _, token := range argv {
+		tokens = append(tokens, fmt.Sprint(token))
+	}
+	joined := strings.Join(tokens, "\x00")
+	if !strings.Contains(joined, workerexit.Mode+"\x00--root\x00"+root+"\x00--adapter\x00codex\x00--\x00"+exePath) {
+		t.Fatalf("codex wrapper shape %q", joined)
+	}
+	for _, want := range []string{"--model\x00gpt-5.4", "-c\x00model_reasoning_effort=\"medium\"", "-c\x00features.apps=false", "--no-daemon"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("assistant flag %q missing from %q", want, joined)
+		}
+	}
+}
+
 func TestWorkerExitExecutableContract(t *testing.T) {
 	exe, err := platform.WorkerExecutable()
 	if err != nil || !filepath.IsAbs(exe) {
