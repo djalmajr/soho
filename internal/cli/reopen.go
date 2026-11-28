@@ -87,6 +87,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	// A kind transition involving OMP, another unsupported profile and an
 	// unprovable owner keep the earlier refusal before any destructive step.
 	nativeReopen := env.Get("SOHO_TRANSPORT") == "hc" && wkind == "omp" && kind == wkind
+	var admitted spawn.NativeOMPIdentity
 	if env.Get("SOHO_TRANSPORT") == "hc" && (wkind == "omp" || kind == "omp") && !nativeReopen {
 		platform.Die("reopen: native Core OMP workers cannot be reopened yet", 2)
 	}
@@ -100,7 +101,9 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		// without taking a second, nested lock on the same name.
 		defer core.MarkWorkerLifecycleHeld(sd, agent)()
 		svc := backend.New(env)
-		if !spawn.NativeOMPReopenAdmission(svc, sd, fields, env, cwd) {
+		var ok bool
+		admitted, ok = spawn.NativeOMPReopenAdmission(svc, sd, fields, env, cwd)
+		if !ok {
 			core.DieFriction(fmt.Sprintf("reopen: '%s' has no exact managed native OMP identity; nothing was closed", agent), 2, frictionLogPath, "reopen")
 		}
 	}
@@ -188,8 +191,8 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		// The proof must still be current at the close boundary: a session
 		// switch, replacement PID/binding or roster change since preflight
 		// keeps the old worker untouched.
-		if !spawn.NativeOMPReopenAdmission(backend.New(env), sd, fields, env, cwd) ||
-			core.RosterLine(sd, agent) != line {
+		current, ok := spawn.NativeOMPReopenAdmission(backend.New(env), sd, fields, env, cwd)
+		if !ok || current != admitted || core.RosterLine(sd, agent) != line {
 			core.DieFriction(fmt.Sprintf("reopen: '%s' identity changed before close; nothing was closed", agent), 2, frictionLogPath, "reopen")
 		}
 	}

@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -95,11 +97,8 @@ func newNativeReopenFixture(t *testing.T, switched bool) *nativeReopenFixture {
 	if err := os.WriteFile(ompevents.StatePath(f.sd, "worker"), append(binding, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	row := strings.Join([]string{"worker", "t7", "omp", "implementer", "unknown", "1", f.cwd, "now",
-		"fixture/model", "ask", "implementer", "", "", "", "high", "inherit", "", "--approval-mode always-ask"}, "\t")
-	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# header\n"+row+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	fixture := &nativeReopenFixture{reopenHcFixture: f, policy: policy, oldEvents: eventFile}
+	fixture.writeRow(t, "")
 
 	oldRecord := reopenRecord("t7", reopenOldPID, policy, observer, "idle")
 	newRecord := reopenRecord(reopenNewAddress, reopenNewPID, policy, filepath.Join(f.sd, "omp-events", "bbbbbccccccdddddeeeeeeffffff0", "observer-v1.ts"), "idle")
@@ -132,7 +131,27 @@ func newNativeReopenFixture(t *testing.T, switched bool) *nativeReopenFixture {
 	f.env["SOHO_REOPEN_OMP_SESSION"] = reopenNewSession
 	f.env["SOHO_REOPEN_OMP_PID"] = "60011"
 	f.env["SOHO_REOPEN_OMP_TERMINAL"] = reopenNewAddress
-	return &nativeReopenFixture{reopenHcFixture: f, policy: policy, oldEvents: eventFile}
+	return fixture
+}
+
+func reopenPolicyReceipt(policy, approvals, session string) string {
+	key := fmt.Sprintf("%q", []string{policy, approvals, "worker", "omp", "t7", "t7", "path", "herdr:omp", session})
+	return "omp-policy:v3:" + fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+}
+
+// writeRow emits the older 18-column shape when no receipt is given, or the
+// exact freshly registered 20-column shape with a receipt for the given
+// anchored opening session.
+func (f *nativeReopenFixture) writeRow(t *testing.T, receipt string) {
+	t.Helper()
+	row := []string{"worker", "t7", "omp", "implementer", "unknown", "1", f.cwd, "now",
+		"fixture/model", "ask", "implementer", "", "", "", "high", "inherit", "", "--approval-mode always-ask"}
+	if receipt != "" {
+		row = append(row, "", receipt)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# header\n"+strings.Join(row, "\t")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func reopenCalls(t *testing.T, f *reopenHcFixture) []fakecli.Call {
@@ -290,4 +309,100 @@ func TestReopenHcManagedOMPLockHeldByOther(t *testing.T) {
 		t.Fatalf("code=%d stdout=%q stderr=%q, want busy refusal", code, out, stderr)
 	}
 	assertNoClose(t, f.reopenHcFixture)
+}
+
+func TestReopenHcManagedOMPWithOpeningReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		switched bool
+	}{
+		{name: "anchored receipt"},
+		{name: "receipt survives native /new", switched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNativeReopenFixture(t, tc.switched)
+			f.writeRow(t, reopenPolicyReceipt(f.policy, "ask", reopenOldSession))
+			code, out, stderr := f.run(t, "reopen", "worker")
+			if code != 0 {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			if !strings.Contains(out, `"pane_id":"t2"`) || !strings.Contains(out, `"status":"ready"`) {
+				t.Fatalf("reopen result=%s", out)
+			}
+			if _, err := os.Stat(f.rpcRequest); err != nil {
+				t.Fatalf("no replacement: %v", err)
+			}
+		})
+	}
+}
+
+func TestReopenHcManagedOMPRejectsWrongReceipt(t *testing.T) {
+	f := newNativeReopenFixture(t, false)
+	f.writeRow(t, reopenPolicyReceipt(f.policy, "ask", reopenNewSession))
+	code, out, stderr := f.run(t, "reopen", "worker")
+	if code != 2 || out != "" || !strings.Contains(stderr, "no exact managed native OMP identity") {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want receipt refusal", code, out, stderr)
+	}
+	assertNoClose(t, f.reopenHcFixture)
+}
+
+func TestReopenHcManagedOMPRefusesIdentityDriftDuringPreflight(t *testing.T) {
+	f := newNativeReopenFixture(t, false)
+	healthy := reopenRecord("t7", reopenOldPID, f.policy,
+		filepath.Join(f.sd, "omp-events", reopenOldGen, "observer-v1.ts"), "idle")
+	drifted := reopenRecord("t7", reopenOldPID+7, f.policy,
+		filepath.Join(f.sd, "omp-events", reopenOldGen, "observer-v1.ts"), "idle")
+	rewriteReopenT7Gets(t, f, []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: healthy},
+		{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: drifted},
+		{Argv: []string{"get", "t7", "--json"}, Stdout: healthy},
+	})
+	code, out, stderr := f.run(t, "reopen", "worker")
+	if code != 2 || out != "" || !strings.Contains(stderr, "identity changed before close") {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want boundary refusal", code, out, stderr)
+	}
+	assertNoClose(t, f.reopenHcFixture)
+}
+
+func TestReopenHcManagedOMPInvalidModelPreflight(t *testing.T) {
+	f := newNativeReopenFixture(t, false)
+	code, out, stderr := f.run(t, "reopen", "worker", "--model", "not-a-provider-model")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want model preflight refusal", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "model") {
+		t.Fatalf("diagnosis does not name replacement model: %q", stderr)
+	}
+	assertNoClose(t, f.reopenHcFixture)
+}
+
+func rewriteReopenT7Gets(t *testing.T, f *nativeReopenFixture, gets []fakecli.Rule) {
+	t.Helper()
+	cfgPath := filepath.Join(f.bin, "hc.json")
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Log   string         `json:"log"`
+		Rules []fakecli.Rule `json:"rules"`
+	}
+	if json.Unmarshal(data, &cfg) != nil {
+		t.Fatal("bad hc config")
+	}
+	kept := make([]fakecli.Rule, 0, len(cfg.Rules))
+	for _, rule := range cfg.Rules {
+		if len(rule.Argv) > 1 && rule.Argv[0] == "get" && rule.Argv[1] == "t7" {
+			continue
+		}
+		kept = append(kept, rule)
+	}
+	cfg.Rules = append(kept, gets...)
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
