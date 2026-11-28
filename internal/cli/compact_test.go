@@ -481,6 +481,10 @@ func TestCompactBusyWorkerExits10(t *testing.T) {
 }
 
 func TestCompactTimeoutExits9(t *testing.T) {
+	// This case exercises a submitted compact that never produces proof.
+	// Deadline tests separately cover a transport call that takes too long.
+	compactFixtureBudget(t)
+	fakeFastClock(t, 500*time.Millisecond)
 	f := newCompactFixture(t, "claude", []fakecli.Rule{
 		{Argv: []string{"agent", "get", "worker"}, Call: 1, Stdout: compactStateJSON("idle", 1)},
 		{Argv: []string{"pane", "send-text", "p1", "/compact"}, Stdout: `{"result":{}}`},
