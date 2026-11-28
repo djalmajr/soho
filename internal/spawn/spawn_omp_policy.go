@@ -172,25 +172,31 @@ func nativeOMPManagedArgv(argv []string, policy, observer, approval, model, effo
 	return true
 }
 
-// NativeOMPCloseCapable reports the exact 13-token argv shape that carries the
-// versioned cooperative-close extension in the same generation as the event
-// file. An 11-token older launch, a reordered pair or a foreign asset refuses,
-// so release keeps its legacy close for genuine older workers.
+// NativeOMPCloseCapable qualifies the ordered native argv and both exact
+// extension paths against the private generation.
 func NativeOMPCloseCapable(argv []string, eventFile string) bool {
-	if !NativeOMPCloseAdvertised(argv) || eventFile == "" {
+	if len(argv) != 13 || !filepath.IsAbs(eventFile) ||
+		strings.TrimSuffix(filepath.Base(argv[0]), ".exe") != "omp" ||
+		argv[1] != "--approval-mode" || argv[3] != "--model" ||
+		argv[5] != "--thinking" || argv[7] != "--config" ||
+		argv[9] != "-e" || argv[11] != "-e" {
 		return false
 	}
 	dir := filepath.Dir(eventFile)
-	return filepath.Base(argv[10]) == "observer-v1.ts" &&
-		argv[12] == filepath.Join(dir, ompevents.ShutdownAsset) && filepath.Dir(argv[12]) == dir
+	return argv[10] == filepath.Join(dir, "observer-v1.ts") &&
+		argv[12] == filepath.Join(dir, ompevents.ShutdownAsset)
 }
 
-// NativeOMPCloseAdvertised detects the 13-token capability shape without
-// needing a binding. A launch that advertises the extension but cannot prove
-// its private binding is refused by release, never silently hard-closed.
+// NativeOMPCloseAdvertised recognizes the shutdown extension before positional
+// qualification. Release refuses an advertised launch when its arguments or
+// generation cannot be proved.
 func NativeOMPCloseAdvertised(argv []string) bool {
-	return len(argv) == 13 && argv[9] == "-e" && argv[10] != "" &&
-		argv[11] == "-e" && filepath.Base(argv[12]) == ompevents.ShutdownAsset
+	for i := 1; i+1 < len(argv) && argv[i] != "--"; i++ {
+		if argv[i] == "-e" && filepath.Base(argv[i+1]) == ompevents.ShutdownAsset {
+			return true
+		}
+	}
+	return false
 }
 
 // nativeOMPReuseReady joins the live Core record, the owned private binding

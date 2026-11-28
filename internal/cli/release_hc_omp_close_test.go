@@ -560,3 +560,46 @@ func TestReleaseHcManagedOMPAdvertisedWithoutBindingRefuses(t *testing.T) {
 		t.Fatalf("unbound advertised worker was hard-closed: %#v", f.hcCalls(t))
 	}
 }
+
+func TestReleaseHcManagedOMPAdvertisedWithInvalidArgsRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func([]string, *ompCloseFixture) []string
+	}{
+		{"trailing extension", func(argv []string, f *ompCloseFixture) []string {
+			return append(argv, "-e", filepath.Join(f.genDir, "unproven.ts"))
+		}},
+		{"reordered extension pairs", func(argv []string, _ *ompCloseFixture) []string {
+			argv[10], argv[12] = argv[12], argv[10]
+			return argv
+		}},
+		{"observer outside the bound generation", func(argv []string, f *ompCloseFixture) []string {
+			argv[10] = filepath.Join(filepath.Dir(f.genDir), "other-generation", filepath.Base(f.observer))
+			return argv
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOMPCloseFixture(t, "")
+			args := tc.change(append([]string(nil), f.argv...), f)
+			f.finished = ompCloseNativeFinishedRecord(args)
+			setOMPCloseArgv(t, f, args)
+			requests := make(chan ompevents.ShutdownRequest, 1)
+			answerOMPShutdown(t, f, "accepted", "", requests, nil)
+
+			code, out, stderr := f.run(t, "worker", "--close")
+			if code != 4 || out != "" || !strings.Contains(stderr, "no matching managed OMP binding") {
+				t.Errorf("exit=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			calls := f.hcCalls(t)
+			if len(callsTo(calls, "kill", "t7", "--json")) != 0 ||
+				len(callsTo(calls, "rm", "t7", "--json")) != 0 || core.RosterLine(f.sd, "worker") == "" {
+				t.Error("unproven managed launch was closed or forgotten")
+			}
+			select {
+			case <-requests:
+				t.Error("unproven managed launch received a shutdown request")
+			default:
+			}
+		})
+	}
+}
