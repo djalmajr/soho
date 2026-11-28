@@ -22,7 +22,7 @@ Line citations identify the source snapshot used for the experiment; the delegat
 
 | Model action | Go function and boundary abstracted |
 | --- | --- |
-| `Submit`, `NameConflict` | `internal/spawn/spawn.go:2564` `startHcAgentUsingServices`, particularly `Start` at 2617 and conflict handling at 2691-2703; `internal/hcbackend/backend.go:1724` `(*backend).Start` maps `name_taken` to `FailureConflict` via `internal/hcbackend/backend.go:1967-1972` `startRunFailure`. Core's atomic name uniqueness is an assumption, not a roster-lock guarantee. |
+| `Submit`, `NameConflict` | `internal/spawn/spawn.go:2564` `startHcAgentUsingServices`, particularly `Start` at 2617 and conflict handling at 2691-2703; `internal/hcbackend/backend.go:1750` `(*backend).Start` maps `name_taken` to `FailureConflict` via `internal/hcbackend/backend.go:1993-1998` `startRunFailure`. Core's atomic name uniqueness is an assumption, not a roster-lock guarantee. |
 | `StartReply` | `internal/spawn/spawn.go:2658-2782` `startHcAgentUsingServices`: success, uncertain outcome, conflict and confirmed blocked results; `internal/hc/terminal_run.go:342-366` `(*Client).RunTerminal` classifies failures after request submission as uncertain. |
 | `PruneStale`, `Publish` | `internal/spawn/spawn.go:2031-2059` `cmdSpawnPrepared`, `internal/spawn/spawn.go:3154` `staleRosterLines`, `internal/core/state.go:406-482` `RosterAppend`, and `internal/core/state.go:495-506` `RosterRemove`. The latter calls each acquire `WithRosterLock` separately. |
 | `PreserveUnknown`, `CleanupFailed` | `internal/spawn/spawn.go:2717-2740,2620-2628` `startHcAgentUsingServices`: unknown returns without retry/close; a known failed readiness result can close its returned address. |
