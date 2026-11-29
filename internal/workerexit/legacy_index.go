@@ -440,15 +440,28 @@ func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
 	if !isProven(launch) || legacyNodeID(root) != launch.RootID {
 		return []string{"root"}
 	}
-	proofInfo, err := legacyProofDirInfo(root)
-	if err != nil || legacyNodeID(filepath.Join(root, legacyProofDirName)) != launch.ProofRootID {
-		preserved := []string{legacyProofDirName}
-		for _, leaf := range legacyOwnedLeafNames() {
-			if _, err := os.Lstat(filepath.Join(root, leaf)); !errors.Is(err, os.ErrNotExist) {
-				preserved = append(preserved, leaf)
-			}
+	proofPath := filepath.Join(root, legacyProofDirName)
+	proofInfo, proofLerr := os.Lstat(proofPath)
+	if proofLerr != nil {
+		if !errors.Is(proofLerr, os.ErrNotExist) {
+			return []string{"root"}
 		}
-		return preserved
+		// A confirmed-missing proof directory cannot authenticate any present
+		// leaf: report the leaves actually present, truthfully, and keep the
+		// index. An empty root with no durable proof is kept as well — the
+		// recorded RootID alone never retires it.
+		if preserved := legacyPresentLeafNames(root); len(preserved) != 0 {
+			return preserved
+		}
+		return []string{"root"}
+	}
+	if !proofInfo.IsDir() || proofInfo.Mode()&os.ModeSymlink != 0 ||
+		proofInfo.Mode().Perm() != 0o700 || !owned(proofInfo) ||
+		legacyNodeID(proofPath) != launch.ProofRootID {
+		// A present but mismatched proof directory is reported as itself,
+		// plus the leaves that are actually present.
+		preserved := []string{legacyProofDirName}
+		return append(preserved, legacyPresentLeafNames(root)...)
 	}
 	dir, err := legacyProofRoot(root)
 	if err != nil {
@@ -478,23 +491,16 @@ func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
 			preserved = append(preserved, leaf)
 			continue
 		}
+		if leaf == claimName {
+			if err := legacyClaimLeafDiscard(dir, info, rootInfo, root); err != nil {
+				preserved = append(preserved, leaf)
+				continue
+			}
+			continue
+		}
 		if err := legacyVerifyProofPair(dir, leaf); err != nil {
 			preserved = append(preserved, leaf)
 			continue
-		}
-		if leaf == claimName {
-			// Remove the marker before the directory, only while it is
-			// the exact inode the producer created.
-			markerPath := claimName + "/" + legacyClaimMarkerName
-			markerInfo, merr := dir.Lstat(markerPath)
-			if merr != nil || !legacyRegular0600OK(markerInfo) {
-				preserved = append(preserved, leaf)
-				continue
-			}
-			if err := legacyRemoveMarkerAndProof(dir, markerInfo); err != nil {
-				preserved = append(preserved, leaf)
-				continue
-			}
 		}
 		if err := dir.Remove(leaf); err != nil {
 			preserved = append(preserved, leaf)
@@ -582,24 +588,99 @@ func legacyRegular0600OK(info os.FileInfo) bool {
 	return info != nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o600 && owned(info)
 }
 
-// legacyRemoveMarkerAndProof drops the marker and its stale proof link, only
-// while the marker is the exact inode the producer created.
-func legacyRemoveMarkerAndProof(dir *os.Root, markerInfo os.FileInfo) error {
-	if markerInfo == nil {
+// legacyClaimAfterMarkerHook is a deterministic same-package seam invoked
+// inside the claim-leaf cleanup after the producer's marker is removed and
+// before the directory is removed, so tests can exercise the restore path.
+var legacyClaimAfterMarkerHook func()
+
+// legacyPresentLeafNames lists the owned leaves that are actually present at
+// the root right now. It reports existence, never proof.
+func legacyPresentLeafNames(root string) []string {
+	var names []string
+	for _, leaf := range legacyOwnedLeafNames() {
+		if _, err := os.Lstat(filepath.Join(root, leaf)); !errors.Is(err, os.ErrNotExist) {
+			names = append(names, leaf)
+		}
+	}
+	return names
+}
+
+// legacyClaimLeafDiscard retires one claim leaf: it verifies the directory
+// contents before consuming the marker, removes the marker only while it is
+// the exact inode the producer created, keeps the marker's proof link until
+// the directory is retired, and restores the original marker from the
+// retained proof when the directory cannot be removed but still matches its
+// pinned identity. A consumed marker (ErrNotExist) is treated as the retired
+// state: the directory is accepted only while empty, the recorded root
+// identity still matches and the leaf still matches its pinned identity.
+func legacyClaimLeafDiscard(dir *os.Root, leafInfo os.FileInfo, rootInfo os.FileInfo, root string) error {
+	curRoot, err := os.Lstat(root)
+	if err != nil || !os.SameFile(curRoot, rootInfo) {
 		return ErrUnavailable
 	}
 	markerPath := claimName + "/" + legacyClaimMarkerName
-	after, err := dir.Lstat(markerPath)
-	if err != nil || !os.SameFile(markerInfo, after) {
+	entries, err := os.ReadDir(filepath.Join(root, claimName))
+	if err != nil {
+		return ErrUnavailable
+	}
+	if len(entries) == 0 {
+		// The marker was already consumed (an earlier removal or an
+		// interruption between the unlink and the rmdir): the claim is
+		// retired state, accepted only while the directory is empty and
+		// the recorded identities still match.
+		after, err := dir.Lstat(claimName)
+		if err != nil || !os.SameFile(leafInfo, after) {
+			return ErrUnavailable
+		}
+		if err := dir.Remove(claimName); err != nil {
+			return ErrUnavailable
+		}
+		return nil
+	}
+	if len(entries) != 1 || entries[0].Name() != legacyClaimMarkerName {
+		// An unexpected entry alongside the producer's marker refuses the
+		// removal: nothing is consumed and both marker names stay.
+		return ErrUnavailable
+	}
+	info, err := dir.Lstat(markerPath)
+	if err != nil || !legacyRegular0600OK(info) {
+		return ErrUnavailable
+	}
+	proofName, ok := legacyProofName(claimName)
+	if !ok {
+		return ErrUnavailable
+	}
+	proofPath := legacyProofDirName + "/" + proofName
+	proofInfo, err := dir.Lstat(proofPath)
+	if err != nil || !os.SameFile(proofInfo, info) {
 		return ErrUnavailable
 	}
 	if err := dir.Remove(markerPath); err != nil {
 		return ErrUnavailable
 	}
-	name, _ := legacyProofName(claimName)
-	// The stale claim-proof link is dropped only while it still pins the
-	// exact marker inode; a foreign link is left alone.
-	_ = legacyRemoveProofLink(dir, name, markerInfo)
+	if legacyClaimAfterMarkerHook != nil {
+		legacyClaimAfterMarkerHook()
+	}
+	after, err := dir.Lstat(claimName)
+	if err != nil || !os.SameFile(leafInfo, after) {
+		// The directory was replaced mid-cleanup: the unproven path is
+		// preserved, and the retained proof is left alone.
+		return ErrUnavailable
+	}
+	if err := dir.Remove(claimName); err != nil {
+		// Restore the original marker from the retained proof link, only
+		// while the directory still matches its pinned identity. Otherwise
+		// preserve the unproven path and leave the proof retained.
+		after, lerr := dir.Lstat(claimName)
+		if lerr == nil && os.SameFile(leafInfo, after) {
+			if _, lerr := dir.Lstat(markerPath); errors.Is(lerr, os.ErrNotExist) {
+				_ = dir.Link(proofPath, markerPath)
+			}
+		}
+		return ErrUnavailable
+	}
+	// The directory is retired; drop the stale marker proof link.
+	_ = legacyRemoveProofLink(dir, proofName, info)
 	return nil
 }
 

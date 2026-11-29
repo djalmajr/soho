@@ -649,6 +649,7 @@ func TestDiscardPlannedLegacyRootRefusesUnprovenRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer os.RemoveAll(launch.Root)
 	// Simulate a root written before the proof design: no proof directory,
 	// no proof metadata on the launch.
 	if err := os.RemoveAll(filepath.Join(launch.Root, ".proof")); err != nil {

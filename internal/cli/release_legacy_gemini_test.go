@@ -724,3 +724,236 @@ func TestLegacyGeminiDiscardRefusesReplacedProofDirectory(t *testing.T) {
 		t.Fatalf("refusal destroyed the index: %v", err)
 	}
 }
+
+// TestLegacyGeminiClaimRetryAfterForeignEntryPreservesMarker puts an
+// unknown entry alongside the real claim marker, requires the cleanup to
+// refuse while keeping both the marker and its retained proof, then removes
+// the test-owned entry and asserts the retry retires the claim exactly.
+func TestLegacyGeminiClaimRetryAfterForeignEntryPreservesMarker(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, _, _ := legacyCloseFixture(t, id, false)
+	foreign := filepath.Join(root, "claim", "foreign")
+	if err := os.WriteFile(foreign, []byte("foreign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(root, "claim", "marker")
+	before, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, name := range preserved {
+		if name == "claim" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the unknown entry did not refuse the claim cleanup: %v", preserved)
+	}
+	// Both original claim marker names stay, byte-for-byte.
+	after, err := os.ReadFile(markerPath)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("the marker was consumed despite the unknown entry: after=%q err=%v", after, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".proof", "claim-marker")); err != nil {
+		t.Fatalf("the retained proof was dropped before the directory was retired: %v", err)
+	}
+	if _, err := os.Lstat(foreign); err != nil {
+		t.Fatalf("the test-owned unknown entry was removed: %v", err)
+	}
+	// Remove the unknown entry and retry: the claim retires exactly.
+	if err := os.Remove(foreign); err != nil {
+		t.Fatal(err)
+	}
+	launch, err = workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err = workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preserved) != 0 {
+		t.Fatalf("a retry after the foreign entry was removed still preserved: %v", preserved)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("the retried cleanup left the owned root behind: %v", err)
+	}
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err == nil {
+		t.Fatal("the retried cleanup kept the index behind")
+	}
+}
+
+// TestLegacyGeminiClaimRetiredStatePreservesNonEmptyDirectory simulates an
+// cleanup interrupted after the marker was consumed but before the directory
+// was retired, with an unproven entry left behind, and asserts the retry
+// keeps the marker-less claim non-empty until the entry is gone.
+func TestLegacyGeminiClaimRetiredStatePreservesNonEmptyDirectory(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, _, _ := legacyCloseFixture(t, id, false)
+	claimPath := filepath.Join(root, "claim")
+	if err := os.Remove(filepath.Join(claimPath, "marker")); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(claimPath, "foreign")
+	if err := os.WriteFile(foreign, []byte("foreign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, name := range preserved {
+		if name == "claim" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("a non-empty marker-less claim was not preserved: %v", preserved)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".proof", "claim-marker")); err != nil {
+		t.Fatalf("the retained proof was dropped for a preserved claim: %v", err)
+	}
+	if _, err := os.Lstat(foreign); err != nil {
+		t.Fatalf("the test-owned foreign entry was removed: %v", err)
+	}
+	if err := os.Remove(foreign); err != nil {
+		t.Fatal(err)
+	}
+	launch, err = workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err = workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preserved) != 0 {
+		t.Fatalf("a retired-state retry preserved: %v", preserved)
+	}
+	if _, err := os.Lstat(claimPath); !os.IsNotExist(err) {
+		t.Fatalf("the retired-state claim was not removed: %v", err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("the retired-state cleanup left the owned root behind: %v", err)
+	}
+}
+
+// TestLegacyGeminiClaimRetiredStateAcceptsEmptyDirectory covers the retry
+// after an interruption between the marker unlink and the rmdir: with the
+// directory empty, the claim is accepted as retired.
+func TestLegacyGeminiClaimRetiredStateAcceptsEmptyDirectory(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, _, _ := legacyCloseFixture(t, id, false)
+	if err := os.Remove(filepath.Join(root, "claim", "marker")); err != nil {
+		t.Fatal(err)
+	}
+	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preserved) != 0 {
+		t.Fatalf("an already-retired claim was preserved: %v", preserved)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("an already-retired claim left the owned root behind: %v", err)
+	}
+}
+
+// TestLegacyGeminiMissingProofDirectoryReportsLeavesOnly covers the confirmed
+// absence of the proof directory: the preserved list names the leaves that
+// are actually present and never reports an absent .proof file.
+func TestLegacyGeminiMissingProofDirectoryReportsLeavesOnly(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, _, _ := legacyCloseFixture(t, id, false)
+	if err := os.RemoveAll(filepath.Join(root, ".proof")); err != nil {
+		t.Fatal(err)
+	}
+	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range preserved {
+		if name == ".proof" {
+			t.Fatalf("absent .proof was reported as preserved: %v", preserved)
+		}
+	}
+	// Every existing leaf is reported truthfully.
+	for _, leaf := range []string{workerexit.ReceiptFile, workerexit.SocketFile, workerexit.LegacyChildIdentityFile, "claim", "gemini"} {
+		found := false
+		for _, name := range preserved {
+			if name == leaf {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("present leaf %s is missing from preserved list: %v", leaf, preserved)
+		}
+	}
+	// The index and the root are kept: unproven assets are never cleaned.
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("refusal destroyed the index: %v", err)
+	}
+	if _, err := os.Lstat(root); err != nil {
+		t.Fatalf("refusal removed the root: %v", err)
+	}
+}
+
+// TestLegacyGeminiEmptyRootWithMissingProofIsKept covers the case where the
+// proof directory is absent and no leaf remains: the empty root is kept and
+// reported truthfully, never retired on the recorded RootID alone.
+func TestLegacyGeminiEmptyRootWithMissingProofIsKept(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, _, _ := legacyCloseFixture(t, id, false)
+	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove .proof and every owned leaf by hand.
+	if err := os.RemoveAll(filepath.Join(root, ".proof")); err != nil {
+		t.Fatal(err)
+	}
+	claimPath := filepath.Join(root, "claim")
+	if err := os.Remove(filepath.Join(claimPath, "marker")); err != nil {
+		t.Fatal(err)
+	}
+	for _, leaf := range []string{claimPath, filepath.Join(root, workerexit.SocketFile), filepath.Join(root, workerexit.ReceiptFile), filepath.Join(root, workerexit.LegacyChildIdentityFile), filepath.Join(root, "gemini"), filepath.Join(root, "legacy-launch-v1.json")} {
+		if err := os.Remove(leaf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preserved) != 1 || preserved[0] != "root" {
+		t.Fatalf("an empty unproven root was reported as %v, want exactly [root]", preserved)
+	}
+	if _, err := os.Lstat(root); err != nil {
+		t.Fatalf("an empty unproven root was removed: %v", err)
+	}
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("refusal destroyed the index: %v", err)
+	}
+}

@@ -604,3 +604,210 @@ func TestReadLegacyCompletionReplacedDuringReadIsRefused(t *testing.T) {
 		t.Fatalf("leaf replaced during the read err=%v, want ErrUnavailable", err)
 	}
 }
+
+// TestLegacyGeminiSocketProofCollisionRefusesStartup drives the real
+// supervisor fixture with a pre-existing socket proof link, so the startup
+// fails after the claim marker is created. The rollback must remove only the
+// original claim/marker proof and leave the pre-existing socket proof alone.
+func TestLegacyGeminiSocketProofCollisionRefusesStartup(t *testing.T) {
+	root := ownedRoot(t)
+	prepareLegacyTestRoot(t, root)
+	// Pre-create the socket proof link (a parent-visible anchor the launcher
+	// must refuse, never adopt).
+	socketProof := filepath.Join(root, ".proof", "socket")
+	if err := os.Link(filepath.Join(root, legacyGeminiLaunchFile), socketProof); err != nil {
+		t.Fatal(err)
+	}
+	preExistingSocketProof, err := os.Lstat(socketProof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := startLegacyWrapper(t, root, t.TempDir())
+	_ = wrapper.Wait()
+	if code := wrapper.ProcessState.ExitCode(); code != clientExitCode {
+		t.Fatalf("wrapper exit=%d, want %d (the expected startup refusal)", code, clientExitCode)
+	}
+	if _, err := os.Lstat(filepath.Join(root, claimName, legacyClaimMarkerName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the original marker was left behind: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".proof", "claim-marker")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the original claim-marker proof was left behind: %v", err)
+	}
+	// The refusal happened inside the startup path: the socket was created
+	// (startup never got past it), but the marker was rolled back.
+	if _, err := os.Lstat(filepath.Join(root, SocketFile)); err != nil {
+		t.Fatalf("startup did not reach the socket publication: %v", err)
+	}
+	// The pre-existing socket proof is left exactly as it was.
+	after, err := os.Lstat(socketProof)
+	if err != nil || !os.SameFile(preExistingSocketProof, after) {
+		t.Fatalf("the pre-existing socket proof was touched: %v", err)
+	}
+}
+
+// TestLegacyGeminiClaimRollbackPreservesSwappedMarker is a narrow direct
+// control: the marker replaced with a distinct inode must survive the
+// rollback helper, byte-for-byte, without relying on allocator reuse.
+func TestLegacyGeminiClaimRollbackPreservesSwappedMarker(t *testing.T) {
+	root := ownedRoot(t)
+	if _, err := legacyEnsureProofDir(root); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := claimRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerInfo, err := legacyClaimMarker(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(root, claimName, legacyClaimMarkerName)
+	keptPath := filepath.Join(root, claimName, "original-marker")
+	// Keep the original inode alive under a different name, then replace the
+	// marker with a fresh file so the replacement cannot reuse the inode.
+	if err := os.Rename(markerPath, keptPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerPath, []byte("swapped-marker\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	swappedInfo, err := os.Lstat(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(swappedInfo, markerInfo) {
+		t.Fatal("the replacement marker reused the original inode")
+	}
+	releaseLegacyClaim(root, claim, markerInfo)
+	after, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("the swapped marker was removed: %v", err)
+	}
+	if string(after) != "swapped-marker\n" {
+		t.Fatalf("the rollback helper replaced the swapped marker: %q", after)
+	}
+	if _, err := os.Lstat(keptPath); err != nil {
+		t.Fatalf("the original marker was removed: %v", err)
+	}
+}
+
+// TestLegacyGeminiClaimLeafRestoresMarkerOnRmdirFailure drives the claim-leaf
+// cleanup with a foreign entry winning the window between the marker unlink
+// and the directory removal, and asserts that the original marker is restored
+// from the retained proof instead of being dropped.
+func TestLegacyGeminiClaimLeafRestoresMarkerOnRmdirFailure(t *testing.T) {
+	root := ownedRoot(t)
+	if _, err := legacyEnsureProofDir(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, claimName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(root, claimName, legacyClaimMarkerName)
+	original := []byte("claim-marker\n")
+	if err := os.WriteFile(markerPath, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markerInfo, err := os.Lstat(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofName := legacyProofLeafNames[claimName]
+	if err := os.Link(markerPath, filepath.Join(root, ".proof", proofName)); err != nil {
+		t.Fatal(err)
+	}
+	leafInfo, err := os.Lstat(filepath.Join(root, claimName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := legacyProofRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	foreign := filepath.Join(root, claimName, "foreign")
+	defer func() { legacyClaimAfterMarkerHook = nil }()
+	legacyClaimAfterMarkerHook = func() {
+		// A foreign entry wins the window between the marker unlink and
+		// the directory removal.
+		_ = os.WriteFile(foreign, []byte("foreign\n"), 0o600)
+	}
+	if err := legacyClaimLeafDiscard(dir, leafInfo, rootInfo, root); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("rmdir failure err=%v, want ErrUnavailable", err)
+	}
+	after, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("the marker was not restored from the retained proof: %v", err)
+	}
+	if string(after) != string(original) {
+		t.Fatalf("restored marker bytes = %q, want %q", after, original)
+	}
+	afterInfo, err := os.Lstat(markerPath)
+	if err != nil || !os.SameFile(markerInfo, afterInfo) {
+		t.Fatalf("restored marker is not the original inode: %v", err)
+	}
+	if _, err := os.Lstat(foreign); err != nil {
+		t.Fatalf("the foreign entry was removed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".proof", proofName)); err != nil {
+		t.Fatalf("the retained proof was dropped: %v", err)
+	}
+}
+
+// TestLegacyGeminiClaimLeafPreservesReplacedDirectory drives the claim-leaf
+// cleanup with the claim directory replaced mid-cleanup, and asserts the
+// replacement is never removed and no marker is restored into it.
+func TestLegacyGeminiClaimLeafPreservesReplacedDirectory(t *testing.T) {
+	root := ownedRoot(t)
+	if _, err := legacyEnsureProofDir(root); err != nil {
+		t.Fatal(err)
+	}
+	claimPath := filepath.Join(root, claimName)
+	if err := os.Mkdir(claimPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(claimPath, legacyClaimMarkerName)
+	if err := os.WriteFile(markerPath, []byte("claim-marker\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proofName := legacyProofLeafNames[claimName]
+	if err := os.Link(markerPath, filepath.Join(root, ".proof", proofName)); err != nil {
+		t.Fatal(err)
+	}
+	leafInfo, err := os.Lstat(claimPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := legacyProofRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	aside := filepath.Join(root, "replaced-claim")
+	defer func() { legacyClaimAfterMarkerHook = nil }()
+	legacyClaimAfterMarkerHook = func() {
+		// Replace the claim directory with a different inode mid-cleanup.
+		_ = os.Rename(claimPath, aside)
+		_ = os.Mkdir(claimPath, 0o700)
+	}
+	if err := legacyClaimLeafDiscard(dir, leafInfo, rootInfo, root); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("replaced directory err=%v, want ErrUnavailable", err)
+	}
+	if _, err := os.Lstat(claimPath); err != nil {
+		t.Fatalf("the replacement directory was removed: %v", err)
+	}
+	if _, err := os.Lstat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("a marker was restored into the replacement directory: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".proof", proofName)); err != nil {
+		t.Fatalf("the retained proof was dropped: %v", err)
+	}
+}
