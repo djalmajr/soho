@@ -43,6 +43,15 @@ func TestWorkflowContract(t *testing.T) {
 	if !strings.Contains(check, "if: ${{ !("+full+") }}\n") {
 		t.Errorf("check.yml: scoped-job condition must negate the full condition inside ${{ }}")
 	}
+	// The scoped job tests the merge of the pull request into its base
+	// (github.sha), not the head commit: a head that predates a tool added to
+	// the base would not contain it (PR #547 failed on cmd/soho-ci-affected).
+	if strings.Contains(check, "pull_request.head.sha") {
+		t.Errorf("check.yml: the scoped job must check out github.sha (the merge ref), not the pull request head")
+	}
+	if countOf(check, "CHECK_SHA: ${{ github.sha }}\n") != 2 {
+		t.Errorf("check.yml: both jobs must check out github.sha, got %d", countOf(check, "CHECK_SHA: ${{ github.sha }}\n"))
+	}
 	// A YAML scalar that starts with '!' is a tag, not an expression: GitHub
 	// refuses the workflow. Negations must sit inside ${{ }}.
 	for name, body := range map[string]string{"check.yml": check, "container-image.yml": image} {

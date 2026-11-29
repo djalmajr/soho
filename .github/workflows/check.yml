@@ -138,7 +138,7 @@ jobs:
       CGO_ENABLED: 1
       CHECK_REPO: ${{ github.repository }}
       CHECK_BASE: ${{ github.event.pull_request.base.sha }}
-      CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CHECK_SHA: ${{ github.sha }}
     steps:
       - name: Check out the exact commit
         shell: pwsh
