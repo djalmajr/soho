@@ -338,6 +338,25 @@ func TestReleaseStatusNoPRSkipsTheForge(t *testing.T) {
 func TestReleaseStatusMissingGHKeepsTheLocalFacts(t *testing.T) {
 	// No fake gh at all: the PATH has git only.
 	f := newReleaseStatusFixture(t, nil, "https://github.com/example/example.git")
+	// A host may ship gh in a system directory (/usr/bin on GitHub runners):
+	// drop every PATH entry holding one. A decoy gh that exits 4 stands for
+	// it here, so the filter is exercised on every host.
+	ghName := "gh"
+	if runtime.GOOS == "windows" {
+		ghName = "gh.exe"
+	}
+	decoy := t.TempDir()
+	if err := os.WriteFile(filepath.Join(decoy, ghName), []byte("#!/bin/sh\nexit 4\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keep := []string{}
+	for _, dir := range filepath.SplitList(decoy + string(os.PathListSeparator) + f.env["PATH"]) {
+		if _, err := os.Stat(filepath.Join(dir, ghName)); err == nil {
+			continue
+		}
+		keep = append(keep, dir)
+	}
+	f.env["PATH"] = strings.Join(keep, string(os.PathListSeparator))
 	makeReleaseBranch(t, f, "release/0.4.0")
 	releaseStatusTags(t, f, "v0.3.1")
 	f.git(f.repo, "checkout", "-q", "release/0.4.0")
