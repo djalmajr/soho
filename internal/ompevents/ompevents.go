@@ -550,8 +550,15 @@ func Open(ctx context.Context, path, dir string) (File, bool) {
 		_ = file.Close()
 		return zero, false
 	}
+	if OpenFileTestHook != nil {
+		OpenFileTestHook(file)
+	}
 	return File{path: clean, dir: dir, file: file, info: opened, offset: opened.Size()}, true
 }
+
+// OpenFileTestHook is a test-only observer of the exact descriptor returned
+// by a successful Open. The caller of Open retains ownership of the file.
+var OpenFileTestHook func(*os.File)
 
 // Close releases the pinned descriptor and is idempotent. A zero or
 // already-closed File is a no-op.

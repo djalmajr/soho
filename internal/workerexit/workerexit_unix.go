@@ -301,13 +301,17 @@ func ReadReceipt(ctx context.Context, root string) (Receipt, error) {
 	return readReceiptWith(ctx, root, ValidIdentity)
 }
 
-// legacyArtifactReadHook is a deterministic same-package seam invoked after
-// the pre-read identity check and before the no-follow open. Tests use it to
-// install a raced replacement without timing sleeps.
+// legacyArtifactReadHook runs after the no-follow open and descriptor stat,
+// before the pre-read pathname recheck. Tests use it to install a replacement
+// without timing sleeps.
 var (
 	legacyArtifactReadHook     func()
 	legacyArtifactPostReadHook func()
 )
+
+// ownedRegularValidatedHook is a test seam after validation and the final
+// pathname check, while the original descriptor is still pinned.
+var ownedRegularValidatedHook func(*os.File, os.FileInfo)
 
 // readOwnedRegular keeps the opened leaf pinned through the bounded read,
 // validation, and final pathname check. Keeping the original descriptor
@@ -348,6 +352,9 @@ func readOwnedRegular(ctx context.Context, path string, limit int, validate func
 	}
 	if !ownedLeafStill(ctx, path, opened) {
 		return ErrUnavailable
+	}
+	if ownedRegularValidatedHook != nil {
+		ownedRegularValidatedHook(file, opened)
 	}
 	return nil
 }
