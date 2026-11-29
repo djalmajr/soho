@@ -403,10 +403,11 @@ func TestCodexEndpointOwnershipRefusal(t *testing.T) {
 	listener := fakeEndpoint(t, endpoint, target)
 	defer func() { _ = listener.Close() }()
 
-	info, err := validateCodexEndpoint(root, endpoint, expected)
-	if err != nil || info == nil {
+	desc, err := validateCodexEndpoint(root, endpoint, expected)
+	if err != nil || desc == nil {
 		t.Fatalf("valid endpoint err=%v", err)
 	}
+	defer func() { _ = desc.Close() }()
 
 	if _, err := validateCodexEndpoint(root, endpoint, expected+"x"); !errors.Is(err, ErrCodexEndpoint) {
 		t.Fatalf("wrong target err=%v", err)
@@ -437,7 +438,65 @@ func TestCodexEndpointOwnershipRefusal(t *testing.T) {
 	if err := os.Symlink(other, endpoint); err != nil {
 		t.Fatal(err)
 	}
-	removeIfSame(endpoint, info)
+	(&codexCleanup{endpoint: endpoint, link: desc}).removeEndpoint()
+	if _, err := os.Lstat(endpoint); err != nil {
+		t.Fatalf("replacement endpoint was removed: %v", err)
+	}
+}
+
+// TestCodexEndpointDescriptorSurvivesRemoval pins the deterministic
+// descriptor-lifetime contract: a descriptor held from validation identifies
+// the original symlink after its name is removed and replaced at the same
+// path with an identical target, and cleanup preserves that replacement.
+// It does not rely on the allocator returning a distinct inode, and it works
+// identically on filesystems that reuse inodes.
+func TestCodexEndpointDescriptorSurvivesRemoval(t *testing.T) {
+	root := ownedRoot(t)
+	base := fixtureBase(t)
+	endpoint := filepath.Join(root, CodexEndpointFile)
+	expected := fixtureRendezvous(base)(endpoint)
+	listener := fakeEndpoint(t, endpoint, expected)
+	defer func() { _ = listener.Close() }()
+
+	desc, err := validateCodexEndpoint(root, endpoint, expected)
+	if err != nil || desc == nil {
+		t.Fatalf("valid endpoint err=%v", err)
+	}
+	defer func() { _ = desc.Close() }()
+	original, err := desc.Stat()
+	if err != nil {
+		t.Fatalf("descriptor stat: %v", err)
+	}
+	if original.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("descriptor pinned %v, want the symlink itself", original.Mode())
+	}
+
+	// Remove the original's name and recreate a symlink at the same path
+	// with an identical target. The replacement must not be the original.
+	if err := os.Remove(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(expected, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := os.Lstat(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(original, replacement) {
+		t.Fatalf("same-target replacement reused the pinned symlink inode")
+	}
+	// The held descriptor still identifies the original symlink.
+	pinned, err := desc.Stat()
+	if err != nil {
+		t.Fatalf("descriptor no longer stats after the name was removed: %v", err)
+	}
+	if !os.SameFile(original, pinned) {
+		t.Fatalf("descriptor no longer identifies the original symlink")
+	}
+
+	// Normal cleanup preserves the replacement.
+	(&codexCleanup{endpoint: endpoint, link: desc}).removeEndpoint()
 	if _, err := os.Lstat(endpoint); err != nil {
 		t.Fatalf("replacement endpoint was removed: %v", err)
 	}
@@ -516,6 +575,9 @@ func TestCodexNormalServerBeforeTUI(t *testing.T) {
 	}
 	if _, err := ReadReceipt(context.Background(), root); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("receipt not cleaned: %v", err)
+	}
+	if _, err := os.Lstat(endpoint); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("endpoint not cleaned: %v", err)
 	}
 }
 

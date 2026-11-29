@@ -327,44 +327,63 @@ func codexLaunchFromAdapter(program, project string, args []string) (CodexLaunch
 
 // validateCodexEndpoint proves the endpoint is the rendezvous this launch's
 // server created: a symlink at the owned leaf to the expected daemon path,
-// resolving to a 0600 socket of this user. It pins the symlink inode so later
-// cleanup cannot remove a replacement, and rechecks identity and mode.
-func validateCodexEndpoint(root, endpoint, expected string) (os.FileInfo, error) {
+// resolving to a 0600 socket of this user. The symlink is pinned by an open
+// descriptor that is never followed, so cleanup can identify the original
+// symlink (and leave any replacement alone) even after its name is removed.
+// The descriptor is returned on success and closed on every rejection path.
+func validateCodexEndpoint(root, endpoint, expected string) (*os.File, error) {
 	if filepath.Dir(endpoint) != filepath.Clean(root) {
 		return nil, ErrCodexEndpoint
 	}
-	link, err := os.Lstat(endpoint)
-	if err != nil || link.Mode()&os.ModeSymlink == 0 || !owned(link) {
+	desc, err := openCodexLink(endpoint)
+	if err != nil {
 		return nil, ErrCodexEndpoint
+	}
+	if err := validateCodexLink(desc, endpoint, expected); err != nil {
+		_ = desc.Close()
+		return nil, err
+	}
+	return desc, nil
+}
+
+// validateCodexLink checks the pinned descriptor and the announced path: the
+// leaf must be a symlink owned by this user, still named by the announced path
+// with the expected target, resolving to the expected 0600 socket of this user.
+// The descriptor identifies the symlink itself; the announced path is checked
+// only to confirm that the same symlink is still what cleanup will see.
+func validateCodexLink(desc *os.File, endpoint, expected string) error {
+	link, err := desc.Stat()
+	if err != nil || link.Mode()&os.ModeSymlink == 0 || !owned(link) {
+		return ErrCodexEndpoint
 	}
 	target, err := os.Readlink(endpoint)
 	if err != nil || target != expected {
-		return nil, ErrCodexEndpoint
+		return ErrCodexEndpoint
 	}
 	sock, err := os.Stat(endpoint)
 	if err != nil || sock.Mode()&os.ModeSocket == 0 || sock.Mode().Perm() != 0o600 || !owned(sock) {
-		return nil, ErrCodexEndpoint
+		return ErrCodexEndpoint
 	}
 	afterLink, err := os.Lstat(endpoint)
 	if err != nil || !os.SameFile(link, afterLink) {
-		return nil, ErrCodexEndpoint
+		return ErrCodexEndpoint
 	}
 	afterSock, err := os.Stat(endpoint)
 	if err != nil || !os.SameFile(sock, afterSock) ||
 		afterSock.Mode()&os.ModeSocket == 0 || afterSock.Mode().Perm() != 0o600 || !owned(afterSock) {
-		return nil, ErrCodexEndpoint
+		return ErrCodexEndpoint
 	}
 	if target, err = os.Readlink(endpoint); err != nil || target != expected {
-		return nil, ErrCodexEndpoint
+		return ErrCodexEndpoint
 	}
-	return link, nil
+	return nil
 }
 
 // codexCleanup deletes only the exact inodes this launch created.
 type codexCleanup struct {
 	root       string
 	endpoint   string
-	linkInfo   os.FileInfo
+	link       *os.File
 	socket     string
 	socketInfo os.FileInfo
 	listener   *net.UnixListener
@@ -377,9 +396,27 @@ func (c *codexCleanup) run() {
 		_ = c.listener.Close()
 	}
 	removeIfSame(c.socket, c.socketInfo)
-	removeIfSame(c.endpoint, c.linkInfo)
+	c.removeEndpoint()
 	if c.published {
 		removeOwnedReceipt(c.root, c.identity)
+	}
+}
+
+// removeEndpoint removes the endpoint only if the path still names the exact
+// symlink the launch validated. The descriptor is held from validation to this
+// point and is stat'ed while it is open, so the identity is the descriptor
+// itself, never a detached FileInfo comparison: a replaced symlink — even one
+// with an identical target — survives. The descriptor is always closed.
+func (c *codexCleanup) removeEndpoint() {
+	desc := c.link
+	c.link = nil
+	if desc == nil {
+		return
+	}
+	defer func() { _ = desc.Close() }()
+	info, err := desc.Stat()
+	if err == nil {
+		removeIfSame(c.endpoint, info)
 	}
 }
 
@@ -638,13 +675,12 @@ func runCodex(root string, launch CodexLaunch, rt codexRuntime) (CodexResult, er
 		select {
 		case err := <-serverDone:
 			serverDone = nil
-			cleanup.linkInfo = nil
 			return refused, &codexExitError{status: CodexAbnormal, code: codeFromWait(err)}
 		default:
 		}
-		info, valErr := validateCodexEndpoint(dir, endpoint, expected)
+		desc, valErr := validateCodexEndpoint(dir, endpoint, expected)
 		if valErr == nil {
-			cleanup.linkInfo = info
+			cleanup.link = desc
 			break
 		}
 		if time.Now().After(deadline) {
