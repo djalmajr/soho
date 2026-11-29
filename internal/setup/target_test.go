@@ -49,10 +49,12 @@ func TestRefreshTargetForNamesTheSelectedTarget(t *testing.T) {
 	})
 }
 
-// TestFormerNameLeftoversNamesTheMigrationsONames proves the refusal
-// detector names the same former-name artifacts setup would move: a former
-// project config, a former user config directory and a former state dir.
-func TestFormerNameLeftoversNamesTheMigrationNames(t *testing.T) {
+// TestFormerNamePlanNamesTheMigrationActions proves the refusal detector
+// returns the migration's own planned actions for the former-name
+// artifacts: the former project config and user config entry would move,
+// the emptied former user dir would be removed, and the former state dir
+// would move. It names the same artifacts `soho setup` would change.
+func TestFormerNamePlanNamesTheMigrationActions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fixture is POSIX")
 	}
@@ -82,31 +84,39 @@ func TestFormerNameLeftoversNamesTheMigrationNames(t *testing.T) {
 	}
 	// A plain os.Getwd-independent caller: LoadLocalConfigReadOnly needs the
 	// cwd's own git root, so the state is pointed at the project root.
-	former := FormerNameLeftovers(env, root)
-	wantProject := filepath.Join(root, ".agents", "herdr-soho.conf")
-	wantUser := filepath.Join(xdg, "herdr-soho")
-	wantState := filepath.Join(root, ".herdr-soho")
-	found := map[string]bool{}
-	for _, f := range former {
-		found[f] = true
+	plan := FormerNamePlan(env, root)
+	got := map[string]string{}
+	for _, action := range plan {
+		got[action.Path] = action.Kind
 	}
-	if !found[wantProject] {
-		t.Fatalf("former project conf not named (for} := %v)", former)
+	wants := []struct {
+		path string
+		kind string
+		to   string
+	}{
+		{filepath.Join(root, ".agents", "herdr-soho.conf"), FormerNameMove, filepath.Join(root, ".agents", "soho.conf")},
+		{filepath.Join(xdg, "herdr-soho", "config"), FormerNameMove, filepath.Join(xdg, "soho", "config")},
+		{filepath.Join(xdg, "herdr-soho"), FormerNameRemove, ""},
+		{filepath.Join(root, ".herdr-soho"), FormerNameMove, filepath.Join(root, ".soho")},
 	}
-	if !found[wantUser] {
-		t.Fatalf("former user config dir not named (for := %v)", former)
+	for _, w := range wants {
+		if got[w.path] != w.kind {
+			t.Fatalf("action for %s = %q, want %q (plan = %+v)", w.path, got[w.path], w.kind, plan)
+		}
+		for _, action := range plan {
+			if action.Path == w.path && action.To != w.to {
+				t.Fatalf("action for %s has To = %q, want %q", w.path, action.To, w.to)
+			}
+		}
 	}
-	if !found[wantState] {
-		t.Fatalf("former state dir not named (for := %v)", former)
-	}
-	if len(former) != 3 {
-		t.Fatalf("former names = %v, want 3 entries", former)
+	if len(plan) != len(wants) {
+		t.Fatalf("plan = %+v, want %d actions", plan, len(wants))
 	}
 }
 
-// TestFormerNameLeftoversEmptyWhenClean proves a project with no former
-// names yields an empty list.
-func TestFormerNameLeftoversEmptyWhenClean(t *testing.T) {
+// TestFormerNamePlanEmptyWhenClean proves a project with no former names
+// yields no action at all.
+func TestFormerNamePlanEmptyWhenClean(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
 	xdg := filepath.Join(home, ".config")
@@ -118,7 +128,7 @@ func TestFormerNameLeftoversEmptyWhenClean(t *testing.T) {
 		"USERPROFILE":     home,
 		"XDG_CONFIG_HOME": xdg,
 	}
-	if former := FormerNameLeftovers(env, root); len(former) != 0 {
-		t.Fatalf("clean project named %v, want none", former)
+	if plan := FormerNamePlan(env, root); len(plan) != 0 {
+		t.Fatalf("clean project planned %+v, want none", plan)
 	}
 }

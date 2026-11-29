@@ -37,22 +37,73 @@ const skillReexecOutputLimit = 4096
 // replace it with a path inside their fixture.
 var selfExecutable = os.Executable
 
+// humanStdout is where the update flow's human lines go: platform.Stdout
+// normally, platform.Stderr under --json, so stdout carries exactly one
+// JSON object.
+func humanStdout(jsonOut bool) io.Writer {
+	if jsonOut {
+		return platform.Stderr
+	}
+	return platform.Stdout
+}
+
+// runWithHumanStderr runs fn with platform.Stdout pointed at stderr: the
+// setup writers and the home-skill step print through platform.Stdout and
+// must not pollute the --json document on stdout. Without jsonOut it just
+// runs fn.
+func runWithHumanStderr(jsonOut bool, fn func()) {
+	if !jsonOut {
+		fn()
+		return
+	}
+	saved := platform.Stdout
+	platform.Stdout = platform.Stderr
+	defer func() { platform.Stdout = saved }()
+	fn()
+}
+
 // formerNamesReason is the one reason the former-name refusal gives: the
-// files present, and the one-time migration command that fixes them.
+// files the migration would change, and the one-time migration command
+// that fixes them.
 func formerNamesReason(paths []string) string {
 	return fmt.Sprintf("former-name configuration or state is present (%s); run 'soho setup' once to migrate them (no files were changed)", strings.Join(paths, ", "))
 }
 
-// warnFormerNames prints the refusal reason and exits 2 when the project
-// still carries former-name configuration or state, which setup migrates
-// once. It refuses before any write in the --project flow.
+// splitFormerNames runs the migration's own read-only plan for this
+// project and user configuration and splits it into the paths a refresh
+// must refuse on (the moves and removals the migration would perform) and
+// the artifacts the migration deliberately keeps, each with setup's own
+// keep reason. The printed migration text is never parsed: the plan is the
+// same decision `soho setup` prints.
+func splitFormerNames(env platform.Env, cwd string) (movable, kept []setup.FormerNameAction) {
+	for _, action := range setup.FormerNamePlan(env, cwd) {
+		switch action.Kind {
+		case setup.FormerNameMove, setup.FormerNameRemove:
+			movable = append(movable, action)
+		default:
+			kept = append(kept, action)
+		}
+	}
+	return movable, kept
+}
+
+// warnFormerNames refuses with exit 2, before any write, when the planned
+// former-name migration would move or remove anything; with only kept
+// artifacts it proceeds and prints one stderr warning per kept artifact,
+// using setup's own keep reason.
 func warnFormerNames(env platform.Env) {
 	cwd, _ := os.Getwd()
-	former := setup.FormerNameLeftovers(env, cwd)
-	if len(former) == 0 {
-		return
+	movable, kept := splitFormerNames(env, cwd)
+	if len(movable) > 0 {
+		paths := make([]string, 0, len(movable))
+		for _, action := range movable {
+			paths = append(paths, action.Path)
+		}
+		platform.DieFriction("update: "+formerNamesReason(paths), 2)
 	}
-	platform.DieFriction("update: "+formerNamesReason(former), 2)
+	for _, action := range kept {
+		fmt.Fprintf(platform.Stderr, "update: warning: kept %s: %s\n", action.Path, action.Reason)
+	}
 }
 
 // cmdUpdate checks for and installs the newest release of the running
@@ -171,7 +222,7 @@ func cmdUpdate(args []string, env platform.Env) int {
 		}
 		tag = res.Newest.Tag
 		if update.Same(tag, version) {
-			fmt.Fprintf(platform.Stdout, "soho %s · already up to date (%s)\n", version, res.Channel)
+			fmt.Fprintf(humanStdout(*jsonOut), "soho %s · already up to date (%s)\n", version, res.Channel)
 			if *all {
 				return cmdUpdateApplyAfterSame(env, effective, tag, *project, *jsonOut)
 			}
@@ -194,19 +245,23 @@ func cmdUpdate(args []string, env platform.Env) int {
 	if err != nil {
 		platform.Die(err.Error(), 1)
 	}
-	fmt.Fprintf(platform.Stdout, "installed %s\n", res.Destination)
+	// Under --all --json these human lines go to stderr: stdout carries the
+	// one JSON table. Without --json the writer is platform.Stdout, exactly
+	// as before.
+	human := humanStdout(*jsonOut)
+	fmt.Fprintf(human, "installed %s\n", res.Destination)
 	if line := movedAsideLine(res); line != "" {
-		fmt.Fprintln(platform.Stdout, line)
+		fmt.Fprintln(human, line)
 	}
 	for _, line := range strandedLines(res) {
-		fmt.Fprintln(platform.Stdout, line)
+		fmt.Fprintln(human, line)
 	}
-	fmt.Fprintf(platform.Stdout, "sha256 %s\n", res.Digest)
-	fmt.Fprintf(platform.Stdout, "release %s\n", res.ReleaseURL)
+	fmt.Fprintf(human, "sha256 %s\n", res.Digest)
+	fmt.Fprintf(human, "release %s\n", res.ReleaseURL)
 	if !*all {
-		fmt.Fprintln(platform.Stdout, "next: run 'soho setup --local' in each project to refresh the instruction block")
+		fmt.Fprintln(human, "next: run 'soho setup --local' in each project to refresh the instruction block")
 		if line := skillUpdateAdvice(env, tag); line != "" {
-			fmt.Fprintln(platform.Stdout, line)
+			fmt.Fprintln(human, line)
 		}
 		return 0
 	}
@@ -265,7 +320,14 @@ func cmdUpdatePlan(env platform.Env, versionFlag string, jsonOut bool, effective
 		}
 	}
 	target := setup.RefreshTargetFor(env, cwd)
-	former := setup.FormerNameLeftovers(env, cwd)
+	// The plan rows are refused only for artifacts the migration would move
+	// or remove: kept artifacts do not refuse a row (the refusal of
+	// --all --project proceeds with one warning each).
+	movable, _ := splitFormerNames(env, cwd)
+	var former []string
+	for _, action := range movable {
+		former = append(former, action.Path)
+	}
 	channel := effective
 	if !named && checkErr == nil {
 		channel = res.Channel
@@ -304,14 +366,17 @@ func cmdUpdatePlan(env platform.Env, versionFlag string, jsonOut bool, effective
 // cmdUpdateApplyAfterSame handles --all when the running binary is already
 // the newest release (unchanged): the running process refreshes the home
 // skill itself, then the project files (with --project) and the table.
+// Under --json the skill step's and the writers' lines go to stderr: the
+// table is the only stdout document.
 func cmdUpdateApplyAfterSame(env platform.Env, channel, tag string, project, jsonOut bool) int {
 	cwd, _ := os.Getwd()
-	code := cmdUpdateSkill(env)
+	code := 0
+	runWithHumanStderr(jsonOut, func() { code = cmdUpdateSkill(env) })
 	if code != 0 {
 		return code
 	}
 	if project {
-		cmdUpdateProject(env, cwd)
+		runWithHumanStderr(jsonOut, func() { cmdUpdateProject(env, cwd) })
 	}
 	printApplyTable(env, cwd, channel, tag, project, jsonOut, "same", "", nil)
 	return 0
@@ -326,20 +391,25 @@ func cmdUpdateApplyAfterInstall(env platform.Env, res install.Result, channel, t
 	if res.Destination == "" {
 		platform.Die("update: the install reported no destination", 1)
 	}
-	skillLine, err := reexecSkill(res.Destination, env)
+	skillLine, err := reexecSkill(res.Destination, env, jsonOut)
 	if err != nil {
 		platform.Die("update: re-exec of the installed binary failed: "+err.Error(), 1)
 	}
 	if project {
-		cmdUpdateProject(env, cwd)
+		runWithHumanStderr(jsonOut, func() { cmdUpdateProject(env, cwd) })
 	}
 	printApplyTable(env, cwd, channel, tag, project, jsonOut, "installed", res.Destination, &skillLine)
 	return 0
 }
 
 // homeSkillLinePattern is the child's one status line: "home skill: <state> (<dir>)",
-// with an optional ": reason" tail on the skipped and refused states.
-var homeSkillLinePattern = regexp.MustCompile(`^home skill: (\S+) \(([^)]*)\)`)
+// with an optional ": reason" tail on the skipped and refused states. The
+// directory may contain anything a path holds — parentheses and colons
+// included — so the capture is greedy and the closing parenthesis is the
+// last one before the optional ": reason" tail at the end of the line;
+// only a reason that itself ends in a parenthesis reads back as part of
+// the directory.
+var homeSkillLinePattern = regexp.MustCompile(`^home skill: (\S+) \((.*)\)(: .*)?$`)
 
 // homeSkillStatus is the parsed form of the installed binary's status line:
 // the state it printed, the directory it names, and -- only when the line
@@ -377,9 +447,10 @@ func parseHomeSkillStatus(out string) homeSkillStatus {
 
 // reexecSkill re-execs the installed binary with the internal --skill step,
 // which writes its own embedded bundle. The child's captured output is
-// printed verbatim. A bounded timeout and bounded output keep it a step,
+// printed verbatim. Under --json the echo goes to stderr: stdout carries
+// only the table. A bounded timeout and bounded output keep it a step,
 // never a hang.
-func reexecSkill(dest string, env platform.Env) (homeSkillStatus, error) {
+func reexecSkill(dest string, env platform.Env, jsonOut bool) (homeSkillStatus, error) {
 	childEnv := env.Clone()
 	childEnv["SOHO_BIN"] = dest
 	argv := make([]string, 0, len(childEnv))
@@ -402,11 +473,11 @@ func reexecSkill(dest string, env platform.Env) (homeSkillStatus, error) {
 	}
 	runErr := cmd.Wait()
 	if out.String() != "" {
-		fmt.Fprint(platform.Stdout, out.String())
+		fmt.Fprint(humanStdout(jsonOut), out.String())
 	}
 	if runErr != nil {
 		if s := strings.TrimSpace(errOut.String()); s != "" {
-			fmt.Fprintln(platform.Stdout, s)
+			fmt.Fprintln(humanStdout(jsonOut), s)
 		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return homeSkillStatus{}, fmt.Errorf("timed out after %s", skillReexecTimeout)
@@ -494,8 +565,8 @@ func projectHooksPart(project bool, target setup.RefreshTarget) update.Part {
 }
 
 // blockPart reports the marked block row for the selected target: refused
-// with the former-names reason when former-name configuration or state is
-// present, else the target file's post-apply state.
+// with the former-names reason when the migration would move or remove a
+// former-name artifact, else the target file's post-apply state.
 func blockPart(target setup.RefreshTarget, former []string) update.Part {
 	if len(former) > 0 {
 		return update.Part{Name: update.PartBlock, State: update.StateRefused, Detail: formerNamesReason(former)}
@@ -504,8 +575,9 @@ func blockPart(target setup.RefreshTarget, former []string) update.Part {
 }
 
 // hooksPart reports the hooks row for the selected target: refused with the
-// former-names reason when former-name configuration or state is present,
-// else the selected settings, codex and pi files' post-apply state.
+// former-names reason when the migration would move or remove a former-name
+// artifact, else the selected settings, codex and pi files' post-apply
+// state.
 func hooksPart(target setup.RefreshTarget, former []string) update.Part {
 	if len(former) > 0 {
 		return update.Part{Name: update.PartHooks, State: update.StateRefused, Detail: formerNamesReason(former)}

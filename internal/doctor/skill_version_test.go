@@ -140,6 +140,21 @@ func TestDoctorStackPartsPrintsOneLinePerMixedState(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"), []byte(*merged), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		codexDir := filepath.Join(root, ".codex")
+		if err := os.MkdirAll(codexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		codex := setuptext.CodexHooksResult(nil)
+		if err := os.WriteFile(filepath.Join(codexDir, "hooks.json"), []byte(*codex), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		piDir := filepath.Join(root, ".pi", "extensions")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(piDir, "soho-inbound.ts"), []byte(setuptext.PiInboundExtension()), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		env := platform.Env{"HOME": t.TempDir(), "USERPROFILE": t.TempDir(), "XDG_CONFIG_HOME": t.TempDir(), "TMPDIR": t.TempDir(), "PATH": ""}
 		var out bytes.Buffer
 		s := &Say{Out: &out}
@@ -148,7 +163,7 @@ func TestDoctorStackPartsPrintsOneLinePerMixedState(t *testing.T) {
 			t.Fatalf("warnings = %d, output:\n%s", s.Warn, out.String())
 		}
 	})
-	t.Run("missing hooks file prints nothing (the setup checks cover it)", func(t *testing.T) {
+	t.Run("missing hooks files warn (the refresh writes them)", func(t *testing.T) {
 		root := t.TempDir()
 		if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n\n"+setuptext.SetupBlock()+"\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -157,8 +172,8 @@ func TestDoctorStackPartsPrintsOneLinePerMixedState(t *testing.T) {
 		var out bytes.Buffer
 		s := &Say{Out: &out}
 		doctorStackParts(&core.Config{Entries: map[string]core.ConfigEntry{}}, env, root, s)
-		if s.Warn != 0 {
-			t.Fatalf("warnings = %d, want 0:\n%s", s.Warn, out.String())
+		if s.Warn != 1 || !strings.Contains(out.String(), "hooks differ from the current setup text") {
+			t.Fatalf("warnings = %d, output:\n%s", s.Warn, out.String())
 		}
 	})
 }

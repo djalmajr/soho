@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
 )
@@ -74,60 +75,6 @@ func writeFile(t *testing.T, root, rel, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestMarkedBlockPartStates(t *testing.T) {
-	t.Run("missing", func(t *testing.T) {
-		root := t.TempDir()
-		part := MarkedBlockPart(root)
-		if part.Name != PartBlock || part.State != StateMissing {
-			t.Fatalf("part = %+v, want missing", part)
-		}
-	})
-	t.Run("unchanged", func(t *testing.T) {
-		root := t.TempDir()
-		writeFile(t, root, "AGENTS.md", "Here is the instructions.\n\n"+setuptext.SetupBlock()+"\n")
-		part := MarkedBlockPart(root)
-		if part.State != StateUnchanged {
-			t.Fatalf("part = %+v, want unchanged", part)
-		}
-	})
-	t.Run("differs", func(t *testing.T) {
-		root := t.TempDir()
-		writeFile(t, root, "AGENTS.md", "stale block:\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n")
-		part := MarkedBlockPart(root)
-		if part.State != StateDiffers {
-			t.Fatalf("part = %+v, want differs", part)
-		}
-	})
-}
-
-func TestHooksPartStates(t *testing.T) {
-	t.Run("missing", func(t *testing.T) {
-		root := t.TempDir()
-		part := HooksPart(root)
-		if part.State != StateMissing {
-			t.Fatalf("part = %+v, want missing", part)
-		}
-	})
-	t.Run("differs", func(t *testing.T) {
-		root := t.TempDir()
-		writeFile(t, root, ".claude/settings.json", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"soho hook doctor"}]}]}}`)
-		part := HooksPart(root)
-		if part.State != StateDiffers {
-			t.Fatalf("part = %+v, want differs", part)
-		}
-	})
-	t.Run("unchanged", func(t *testing.T) {
-		root := t.TempDir()
-		// The writer's own output for an empty file: identical to what
-		// setup would write, so the row is unchanged.
-		writeFile(t, root, ".claude/settings.json", *setuptext.SettingsHooksResult(nil))
-		part := HooksPart(root)
-		if part.State != StateUnchanged {
-			t.Fatalf("part = %+v, want unchanged", part)
-		}
-	})
 }
 
 func TestBinaryPartStates(t *testing.T) {
@@ -277,14 +224,37 @@ func TestMarkedBlockPartForStates(t *testing.T) {
 	})
 }
 
-// TestHooksPartForStates proves the target-aware hooks row reads the
-// selected settings file — never the canonical one in local mode — and
-// reports the pi extension that the refresh writes.
+// settingsWithEvent renders one settings file carrying only the given
+// event with the given command, the shape a hand-split install carries.
+func settingsWithEvent(event, command string) string {
+	hook := jsonjs.O("type", "command", "command", command)
+	row := jsonjs.O("hooks", []any{hook})
+	hooks := jsonjs.O(event, []any{row})
+	return jsonjs.StringifyIndent(jsonjs.O("hooks", hooks), 2) + "\n"
+}
+
+// currentCodex writes the current codex hooks file.
+func currentCodex(t *testing.T, root string) {
+	t.Helper()
+	writeFile(t, root, ".codex/hooks.json", *setuptext.CodexHooksResult(nil))
+}
+
+// currentPi writes the current pi extension.
+func currentPi(t *testing.T, root string) {
+	t.Helper()
+	writeFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundExtension())
+}
+
+// TestHooksPartForStates proves the target-aware hooks row mirrors the
+// hooks writer: it reads the selected settings file through the writer's
+// own decision, counts every missing selected file as differs (the refresh
+// creates it), and reports the pi extension the refresh writes.
 func TestHooksPartForStates(t *testing.T) {
 	t.Run("canonical selects the canonical settings file", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, ".claude/settings.json", *setuptext.SettingsHooksResult(nil))
-		writeFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundExtension())
+		currentCodex(t, root)
+		currentPi(t, root)
 		part := HooksPartFor(root, false)
 		if part.State != StateUnchanged {
 			t.Fatalf("part = %+v, want unchanged", part)
@@ -297,7 +267,8 @@ func TestHooksPartForStates(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, ".claude/settings.json", "stale canonical")
 		writeFile(t, root, ".claude/settings.local.json", *setuptext.SettingsHooksResult(nil))
-		writeFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundExtension())
+		currentCodex(t, root)
+		currentPi(t, root)
 		part := HooksPartFor(root, true)
 		if part.State != StateUnchanged {
 			t.Fatalf("part = %+v, want unchanged", part)
@@ -306,9 +277,104 @@ func TestHooksPartForStates(t *testing.T) {
 			t.Fatalf("part.Detail = %q, want the local settings file", part.Detail)
 		}
 	})
+	t.Run("missing selected settings differs", func(t *testing.T) {
+		root := t.TempDir()
+		currentCodex(t, root)
+		currentPi(t, root)
+		part := HooksPartFor(root, false)
+		if part.State != StateDiffers {
+			t.Fatalf("part = %+v, want differs (the refresh creates the file)", part)
+		}
+		if !strings.Contains(part.Detail, filepath.Join(".claude", "settings.json")) {
+			t.Fatalf("part.Detail = %q, want the missing settings file named", part.Detail)
+		}
+	})
+	t.Run("missing local settings differs", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", "stale canonical")
+		currentCodex(t, root)
+		currentPi(t, root)
+		part := HooksPartFor(root, true)
+		if part.State != StateDiffers {
+			t.Fatalf("part = %+v, want differs (the refresh creates the file)", part)
+		}
+		if !strings.Contains(part.Detail, filepath.Join(".claude", "settings.local.json")) {
+			t.Fatalf("part.Detail = %q, want the missing local settings file named", part.Detail)
+		}
+	})
+	t.Run("missing codex differs", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", *setuptext.SettingsHooksResult(nil))
+		currentPi(t, root)
+		part := HooksPartFor(root, false)
+		if part.State != StateDiffers {
+			t.Fatalf("part = %+v, want differs (the refresh creates the file)", part)
+		}
+		if !strings.Contains(part.Detail, filepath.Join(".codex", "hooks.json")) {
+			t.Fatalf("part.Detail = %q, want the missing codex file named", part.Detail)
+		}
+	})
+	t.Run("missing settings and codex name both", func(t *testing.T) {
+		root := t.TempDir()
+		currentPi(t, root)
+		part := HooksPartFor(root, false)
+		if part.State != StateDiffers {
+			t.Fatalf("part = %+v, want differs", part)
+		}
+		if !strings.Contains(part.Detail, filepath.Join(".claude", "settings.json")) || !strings.Contains(part.Detail, filepath.Join(".codex", "hooks.json")) {
+			t.Fatalf("part.Detail = %q, want both missing files named", part.Detail)
+		}
+	})
+	t.Run("canonical split hooks are unchanged (local reminder, shared doctor)", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", settingsWithEvent("SessionStart", setuptext.SetupHookDoctor()))
+		writeFile(t, root, ".claude/settings.local.json", settingsWithEvent("UserPromptSubmit", setuptext.SetupHookReminder()))
+		currentCodex(t, root)
+		currentPi(t, root)
+		part := HooksPartFor(root, false)
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged: the canonical writer leaves the split hooks alone", part)
+		}
+	})
+	t.Run("canonical split hooks are unchanged (local doctor, shared reminder)", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", settingsWithEvent("UserPromptSubmit", setuptext.SetupHookReminder()))
+		writeFile(t, root, ".claude/settings.local.json", settingsWithEvent("SessionStart", setuptext.SetupHookDoctor()))
+		currentCodex(t, root)
+		currentPi(t, root)
+		part := HooksPartFor(root, false)
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged: the canonical writer leaves the split hooks alone", part)
+		}
+	})
+	t.Run("both events local: shared file untouched", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", `{"hooks":{}}`+"\n")
+		writeFile(t, root, ".claude/settings.local.json", *setuptext.SettingsHooksResult(nil))
+		currentCodex(t, root)
+		currentPi(t, root)
+		part := HooksPartFor(root, false)
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged: both events are local, the shared file changes nothing", part)
+		}
+	})
+	t.Run("unreadable settings refuses", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", "not json at all")
+		currentCodex(t, root)
+		currentPi(t, root)
+		part := HooksPartFor(root, false)
+		if part.State != StateRefused {
+			t.Fatalf("part = %+v, want refused", part)
+		}
+		if !strings.Contains(part.Detail, "unreadable or unpaired") {
+			t.Fatalf("part.Detail = %q, want the refusal reason", part.Detail)
+		}
+	})
 	t.Run("missing pi extension differs", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, ".claude/settings.json", *setuptext.SettingsHooksResult(nil))
+		currentCodex(t, root)
 		part := HooksPartFor(root, false)
 		if part.State != StateDiffers {
 			t.Fatalf("part = %+v, want differs", part)
@@ -319,6 +385,8 @@ func TestHooksPartForStates(t *testing.T) {
 	})
 	t.Run("stale pi extension differs", func(t *testing.T) {
 		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", *setuptext.SettingsHooksResult(nil))
+		currentCodex(t, root)
 		writeFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundMarker+"\n// stale extension\n")
 		part := HooksPartFor(root, false)
 		if part.State != StateDiffers {
@@ -327,6 +395,8 @@ func TestHooksPartForStates(t *testing.T) {
 	})
 	t.Run("unmarked pi extension is unchanged", func(t *testing.T) {
 		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", *setuptext.SettingsHooksResult(nil))
+		currentCodex(t, root)
 		writeFile(t, root, ".pi/extensions/soho-inbound.ts", "// project-owned extension\n")
 		part := HooksPartFor(root, false)
 		if part.State != StateUnchanged {

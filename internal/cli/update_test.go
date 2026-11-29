@@ -3,6 +3,7 @@ package cli
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
 	"github.com/djalmajr/soho/internal/testutil"
@@ -1733,5 +1735,488 @@ func TestUpdateProjectRefusesFormerNames(t *testing.T) {
 	}
 	if refused != 2 {
 		t.Fatalf("plan shows %d refused project rows, want 2:\n%s", refused, planOut)
+	}
+}
+
+// fix523bGitInit creates a git repository so the tracked-file decision and
+// the setup writers behave like a real project.
+func fix523bGitInit(t *testing.T, root string) string {
+	t.Helper()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required")
+	}
+	if out, err := exec.Command(gitBin, "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	return gitBin
+}
+
+// fix523bWriteFile writes a project file, creating parent dirs.
+func fix523bWriteFile(t *testing.T, root, rel, text string) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fix523bHomeWithSkill builds a home whose home skill is stale, so the
+// --all paths have a real home-skill step to run.
+func fix523bHomeWithSkill(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "soho")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+// TestUpdateProjectRefusesFormerRolesDirectory proves the artifact the
+// path-existence detector missed — .agents/herdr-roles/ with entries the
+// migration moves — now refuses update --all --project before any write,
+// names the roles paths in the reason, and the plan rows carry the same
+// refusal.
+func TestUpdateProjectRefusesFormerRolesDirectory(t *testing.T) {
+	root := t.TempDir()
+	gitBin := fix523bGitInit(t, root)
+	stale := "# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"
+	fix523bWriteFile(t, root, "AGENTS.md", stale)
+	fix523bWriteFile(t, root, ".agents/herdr-roles/reviewer.md", "# reviewer\n")
+	if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/herdr-roles/reviewer.md").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	home := fix523bHomeWithSkill(t)
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	t.Logf("apply code=%d stderr=%s", code, errOut)
+	if code != 2 {
+		t.Fatalf("code=%d, want 2 before any write for former project roles; stdout=%s", code, out)
+	}
+	if !strings.Contains(errOut, "former-name configuration or state is present") || !strings.Contains(errOut, ".agents/herdr-roles") && !strings.Contains(errOut, filepath.Join(root, ".agents", "herdr-roles")) {
+		t.Fatalf("refusal does not name the roles directory:\n%s", errOut)
+	}
+	if after, err := os.ReadFile(filepath.Join(root, "AGENTS.md")); err != nil || string(after) != stale {
+		t.Fatalf("AGENTS.md changed despite the refusal: %q, %v", after, err)
+	}
+	for _, rel := range []string{"CLAUDE.local.md", ".claude/settings.json", ".codex/hooks.json", ".pi/extensions/soho-inbound.ts"} {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Fatalf("%s was created despite the refusal (err=%v)", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agents", "soho-roles", "reviewer.md")); !os.IsNotExist(err) {
+		t.Fatalf("the roles entry moved despite the refusal (err=%v)", err)
+	}
+	planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+	if planCode != 0 {
+		t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
+	}
+	refused := 0
+	for _, line := range strings.Split(planOut, "\n") {
+		if strings.HasPrefix(line, "  marked block  ") || strings.HasPrefix(line, "  hooks  ") {
+			if !strings.Contains(line, "  refused  ") || !strings.Contains(line, "former-name configuration or state is present") {
+				t.Fatalf("plan row is not refused with the former-name reason: %q", line)
+			}
+			refused++
+		}
+	}
+	if refused != 2 {
+		t.Fatalf("plan refused rows=%d, want 2:\n%s", refused, planOut)
+	}
+}
+
+// TestUpdateProjectProceedsWithWarningOnKeptFormerArtifacts proves a kept
+// artifact never refuses the refresh: a former project config that setup
+// deliberately keeps (its soho.conf destination exists) proceeds, prints
+// one stderr warning carrying setup's own keep reason, and the --plan
+// rows are not refused.
+func TestUpdateProjectProceedsWithWarningOnKeptFormerArtifacts(t *testing.T) {
+	root := t.TempDir()
+	gitBin := fix523bGitInit(t, root)
+	fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
+	fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target=canonical\n")
+	fix523bWriteFile(t, root, ".agents/herdr-soho.conf", "panes=2\n")
+	if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/soho.conf").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	home := fix523bHomeWithSkill(t)
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	t.Logf("apply code=%d stderr=%s", code, errOut)
+	if code != 0 {
+		t.Fatalf("a kept artifact refused the refresh: code=%d stderr=%q stdout=%s", code, errOut, out)
+	}
+	if !strings.Contains(errOut, "update: warning: kept") || !strings.Contains(errOut, ".agents/herdr-soho.conf") || !strings.Contains(errOut, "already exists; merge by hand") {
+		t.Fatalf("stderr misses the kept warning with setup's keep reason:\n%s", errOut)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agents", "herdr-soho.conf")); err != nil {
+		t.Fatalf("the kept artifact vanished: %v", err)
+	}
+	planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+	if planCode != 0 {
+		t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
+	}
+	for _, line := range strings.Split(planOut, "\n") {
+		if strings.HasPrefix(line, "  marked block  ") || strings.HasPrefix(line, "  hooks  ") {
+			if strings.Contains(line, "  refused  ") || strings.Contains(line, "former-name") {
+				t.Fatalf("plan row refused a kept artifact: %q", line)
+			}
+		}
+	}
+}
+
+// TestUpdateProjectPinnedFormerStateProceeds proves the class of pinned
+// state artifacts end to end: a former state dir that the state-dir pin
+// makes soho setup keep forever no longer refuses update --all --project
+// (the refusal that never cleared); it proceeds with the keep warning and
+// leaves the state in place.
+func TestUpdateProjectPinnedFormerStateProceeds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	root := t.TempDir()
+	gitBin := fix523bGitInit(t, root)
+	fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
+	fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target=canonical\n")
+	fix523bWriteFile(t, root, ".herdr-soho/ws1/agents.tsv", "# roster\n")
+	if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/soho.conf").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	home := fix523bHomeWithSkill(t)
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	env["SOHO_STATE_DIR"] = t.TempDir()
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	t.Logf("apply code=%d stderr=%s", code, errOut)
+	if code != 0 {
+		t.Fatalf("the pinned kept state dir refused the refresh forever: code=%d stderr=%q stdout=%s", code, errOut, out)
+	}
+	if !strings.Contains(errOut, "update: warning: kept") || !strings.Contains(errOut, ".herdr-soho") || !strings.Contains(errOut, "the state dir is set to") {
+		t.Fatalf("stderr misses the pinned-state keep warning:\n%s", errOut)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".herdr-soho", "ws1", "agents.tsv")); err != nil {
+		t.Fatalf("the kept state dir vanished: %v", err)
+	}
+}
+
+// TestUpdateProjectCleanNamesNoFormerWarning proves the clean case: with
+// nothing former-named there is neither a refusal nor a keep warning.
+func TestUpdateProjectCleanNamesNoFormerWarning(t *testing.T) {
+	root := t.TempDir()
+	gitBin := fix523bGitInit(t, root)
+	fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
+	fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target=canonical\n")
+	if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/soho.conf").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	home := fix523bHomeWithSkill(t)
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q stdout=%s", code, errOut, out)
+	}
+	if strings.Contains(errOut, "update: warning: kept") || strings.Contains(errOut, "former-name") {
+		t.Fatalf("a clean project got a former-name warning:\n%s", errOut)
+	}
+}
+
+// TestParseHomeSkillStatusRoundTripsAnyDirectory proves the child's status
+// line parses whole for the class of directory names: parentheses, colons,
+// spaces, and with the optional reason tail.
+func TestParseHomeSkillStatusRoundTripsAnyDirectory(t *testing.T) {
+	cases := []struct {
+		name, out, state, dir, raw string
+	}{
+		{name: "plain", out: "home skill: refreshed (/tmp/skill)\n", state: "refreshed", dir: "/tmp/skill"},
+		{name: "parenthesized dir", out: "home skill: refreshed (/tmp/home (work)/.agents/skills/soho)\n", state: "refreshed", dir: "/tmp/home (work)/.agents/skills/soho"},
+		{name: "colon in dir", out: "home skill: verified (/tmp/we:ird/.agents/skills/soho)\n", state: "verified", dir: "/tmp/we:ird/.agents/skills/soho"},
+		{name: "colon in dir with reason", out: "home skill: skipped (/tmp/we:ird/.agents/skills/soho): dev build\n", state: "skipped", dir: "/tmp/we:ird/.agents/skills/soho"},
+		{name: "parenthesized dir with reason", out: "home skill: refused (/tmp/home (work)/.agents/skills/soho): symlink\n", state: "refused", dir: "/tmp/home (work)/.agents/skills/soho"},
+		{name: "nested parens dir", out: "home skill: refreshed (/a (b) c/d (e (f)) )\n", state: "refreshed", dir: "/a (b) c/d (e (f)) "},
+		{name: "extra lines", out: "notice\nhome skill: refreshed (/tmp/skill)\nafter\n", state: "refreshed", dir: "/tmp/skill"},
+		{name: "skipped with reason", out: "home skill: skipped (/tmp/skill): dev build\n", state: "skipped", dir: "/tmp/skill"},
+		{name: "unparseable status", out: "home skill: unexpected state (dir)\n", state: "unknown", raw: "home skill: unexpected state (dir)"},
+		{name: "no status", out: "notice only\n", state: "unknown", raw: "notice only"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseHomeSkillStatus(tc.out)
+			if got.state != tc.state || got.dir != tc.dir || got.raw != tc.raw {
+				t.Fatalf("parseHomeSkillStatus(%q) = %+v, want state=%q dir=%q raw=%q", tc.out, got, tc.state, tc.dir, tc.raw)
+			}
+		})
+	}
+}
+
+// TestUpdateAllJSONParsesParenthesizedSkillDir proves the child's status
+// line with a parenthesized directory reaches the JSON table whole: the
+// home_skill row carries the full directory as its detail.
+func TestUpdateAllJSONParsesParenthesizedSkillDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake installed binary is a POSIX shell script")
+	}
+	payload := []byte("#!/bin/sh\nprintf 'home skill: refreshed (/tmp/home (work)/.agents/skills/soho)\\n'\nexit 0\n")
+	srv, _ := fakeBinaryFixture(t, "v0.3.2", payload)
+	dir := t.TempDir()
+	running := filepath.Join(dir, installBinaryName())
+	if err := os.WriteFile(running, []byte("old running binary\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setSelfExecutable(t, running)
+	setBuildVersion(t, "v0.3.1")
+	home := fix523bHomeWithSkill(t)
+	env := installTestEnv(t, home)
+	env["SOHO_RELEASES_API"] = srv.URL + "/api"
+	env["SOHO_RELEASE_BASE"] = srv.URL + "/releases"
+	code, out, errOut := runUpdateIn(t, t.TempDir(), env, "--all", "--json")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+	if !strings.Contains(out, `"detail": "/tmp/home (work)/.agents/skills/soho"`) {
+		t.Fatalf("the JSON home_skill row lost the parenthesized directory:\n%s", out)
+	}
+}
+
+// TestUpdateAllJSONIsOneJSONObject is the --all sibling of
+// TestUpdatePlanJSONIsTheCompanionDocument: with --all --json, stdout
+// carries exactly one JSON object on the same-release and the
+// post-install paths, while the human lines (resolution, install, skill,
+// echoed child status) go to stderr — moved, not dropped.
+func TestUpdateAllJSONIsOneJSONObject(t *testing.T) {
+	fixAllEnv := func(t *testing.T, srvURL, home string) platform.Env {
+		t.Helper()
+		env := installTestEnv(t, home)
+		env["SOHO_RELEASES_API"] = srvURL + "/api"
+		env["SOHO_RELEASE_BASE"] = srvURL + "/releases"
+		return env
+	}
+	t.Run("same release", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the fake installed binary is a POSIX shell script")
+		}
+		srv, _ := fakeBinaryFixture(t, "v0.3.2", []byte("#!/bin/sh\nexit 0\n"))
+		setBuildVersion(t, "v0.3.2")
+		setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+		env := fixAllEnv(t, srv.URL, fix523bHomeWithSkill(t))
+		code, out, errOut := runUpdateIn(t, t.TempDir(), env, "--all", "--json")
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if err := json.Unmarshal([]byte(out), new(map[string]any)); err != nil {
+			t.Fatalf("stdout is not one JSON object (%v):\n%s", err, out)
+		}
+		if !strings.Contains(errOut, "already up to date") || !strings.Contains(errOut, "home skill:") {
+			t.Fatalf("the resolution line or the skill line was dropped instead of moved to stderr:\n%s", errOut)
+		}
+	})
+	t.Run("after install", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the fake installed binary is a POSIX shell script")
+		}
+		payload := []byte("#!/bin/sh\nprintf 'home skill: refreshed (/fake/skill)\\n'\nexit 0\n")
+		srv, _ := fakeBinaryFixture(t, "v0.3.2", payload)
+		dir := t.TempDir()
+		running := filepath.Join(dir, installBinaryName())
+		if err := os.WriteFile(running, []byte("old running binary\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		setSelfExecutable(t, running)
+		setBuildVersion(t, "v0.3.1")
+		env := fixAllEnv(t, srv.URL, fix523bHomeWithSkill(t))
+		code, out, errOut := runUpdateIn(t, t.TempDir(), env, "--all", "--json")
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if err := json.Unmarshal([]byte(out), new(map[string]any)); err != nil {
+			t.Fatalf("stdout is not one JSON object (%v):\n%s", err, out)
+		}
+		for _, want := range []string{"installed ", "sha256 ", "home skill:"} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("stderr misses the human line %q (moved, not dropped):\n%s", want, errOut)
+			}
+		}
+	})
+}
+
+// fix523bHooksLine returns the hooks row of a plan or apply table.
+func fix523bHooksLine(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "  hooks  ") {
+			return line
+		}
+	}
+	return ""
+}
+
+// fix523bSettings renders a settings file carrying only the given event
+// with the given command, the shape of a hand-split install.
+func fix523bSettings(event, command string) string {
+	hook := jsonjs.O("type", "command", "command", command)
+	row := jsonjs.O("hooks", []any{hook})
+	hooks := jsonjs.O(event, []any{row})
+	return jsonjs.StringifyIndent(jsonjs.O("hooks", hooks), 2) + "\n"
+}
+
+// TestUpdatePlanCountsMissingSelectedHookFiles proves the plan row counts
+// every missing selected settings or Codex hooks file as differs (the
+// refresh creates it), names the missing files, and the apply then really
+// creates them.
+func TestUpdatePlanCountsMissingSelectedHookFiles(t *testing.T) {
+	cases := []struct {
+		name            string
+		local           bool
+		pi              string
+		settings, codex bool
+	}{
+		{name: "canonical current pi missing settings and codex", pi: "current"},
+		{name: "canonical unmarked pi missing settings and codex", pi: "unmarked"},
+		{name: "canonical current pi missing codex", pi: "current", settings: true},
+		{name: "canonical current pi missing settings", pi: "current", codex: true},
+		{name: "local current pi missing settings and codex", local: true, pi: "current"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			gitBin := fix523bGitInit(t, root)
+			fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
+			mode := "canonical"
+			if tc.local {
+				mode = "local"
+			}
+			fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target="+mode+"\n")
+			if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/soho.conf").CombinedOutput(); err != nil {
+				t.Fatalf("git add: %v: %s", err, out)
+			}
+			switch tc.pi {
+			case "current":
+				fix523bWriteFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundExtension())
+			case "unmarked":
+				fix523bWriteFile(t, root, ".pi/extensions/soho-inbound.ts", "// project-owned extension\n")
+			}
+			settingsRel := ".claude/settings.json"
+			if tc.local {
+				settingsRel = ".claude/settings.local.json"
+			}
+			if tc.settings {
+				fix523bWriteFile(t, root, settingsRel, *setuptext.SettingsHooksResult(nil))
+			}
+			if tc.codex {
+				fix523bWriteFile(t, root, ".codex/hooks.json", *setuptext.CodexHooksResult(nil))
+			}
+			home := fix523bHomeWithSkill(t)
+			f := updateFixtureServer(t, "v0.3.1")
+			env := f.env(t, home)
+			env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+			setBuildVersion(t, "v0.3.1")
+			setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+			planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+			if planCode != 0 {
+				t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
+			}
+			hooksLine := fix523bHooksLine(planOut)
+			t.Logf("plan hooks row: %q", hooksLine)
+			if !strings.Contains(hooksLine, "  differs  ") {
+				t.Errorf("plan reports hooks unchanged although the refresh creates missing selected hook files: %q", hooksLine)
+			}
+			if !tc.settings && !strings.Contains(hooksLine, settingsRel) {
+				t.Errorf("plan differs without naming the missing selected settings file %s: %q", settingsRel, hooksLine)
+			}
+			if !tc.codex && !strings.Contains(hooksLine, ".codex/hooks.json") {
+				t.Errorf("plan differs without naming the missing codex hooks file: %q", hooksLine)
+			}
+			code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+			if code != 0 {
+				t.Fatalf("apply failed: code=%d stderr=%q stdout=%s", code, errOut, out)
+			}
+			if !tc.settings {
+				if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(settingsRel))); err != nil {
+					t.Errorf("apply did not create %s: %v", settingsRel, err)
+				}
+			}
+			if !tc.codex {
+				if _, err := os.Stat(filepath.Join(root, ".codex", "hooks.json")); err != nil {
+					t.Errorf("apply did not create .codex/hooks.json: %v", err)
+				}
+			}
+			t.Logf("post-apply hooks row: %q", fix523bHooksLine(out))
+		})
+	}
+}
+
+// TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision proves the
+// hooks row follows the canonical writer's split decision: when the local
+// settings file already carries soho events, the canonical writer leaves
+// the shared file untouched, so the row is unchanged — both for a local
+// reminder with a shared doctor and for the reverse — and the apply keeps
+// the shared file byte-identical while it reports the writer's own note.
+func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, localEvent, localCommand, sharedEvent, sharedCommand string
+	}{
+		{name: "local reminder shared doctor", localEvent: "UserPromptSubmit", localCommand: setuptext.SetupHookReminder(), sharedEvent: "SessionStart", sharedCommand: setuptext.SetupHookDoctor()},
+		{name: "local doctor shared reminder", localEvent: "SessionStart", localCommand: setuptext.SetupHookDoctor(), sharedEvent: "UserPromptSubmit", sharedCommand: setuptext.SetupHookReminder()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			gitBin := fix523bGitInit(t, root)
+			fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
+			fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target=canonical\n")
+			shared := fix523bSettings(tc.sharedEvent, tc.sharedCommand)
+			fix523bWriteFile(t, root, ".claude/settings.json", shared)
+			fix523bWriteFile(t, root, ".claude/settings.local.json", fix523bSettings(tc.localEvent, tc.localCommand))
+			fix523bWriteFile(t, root, ".codex/hooks.json", *setuptext.CodexHooksResult(nil))
+			fix523bWriteFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundExtension())
+			if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/soho.conf", ".claude/settings.json").CombinedOutput(); err != nil {
+				t.Fatalf("git add: %v: %s", err, out)
+			}
+			home := fix523bHomeWithSkill(t)
+			f := updateFixtureServer(t, "v0.3.1")
+			env := f.env(t, home)
+			env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+			setBuildVersion(t, "v0.3.1")
+			setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+			planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+			if planCode != 0 {
+				t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
+			}
+			hooksLine := fix523bHooksLine(planOut)
+			t.Logf("plan hooks row: %q", hooksLine)
+			if !strings.Contains(hooksLine, "  unchanged  ") {
+				t.Errorf("plan reports a difference although the canonical writer leaves the split shared/local hooks unchanged: %q", hooksLine)
+			}
+			code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+			if code != 0 {
+				t.Fatalf("apply failed: code=%d stderr=%q stdout=%s", code, errOut, out)
+			}
+			if after, err := os.ReadFile(filepath.Join(root, ".claude", "settings.json")); err != nil || string(after) != shared {
+				t.Errorf("canonical writer changed the shared settings: %q, %v", after, err)
+			}
+			if !strings.Contains(out, "hooks stay in .claude/settings.local.json") {
+				t.Errorf("canonical writer did not report the local-hook decision: %s", out)
+			}
+			t.Logf("post-apply hooks row: %q", fix523bHooksLine(out))
+		})
 	}
 }

@@ -17,7 +17,9 @@ var linkProjectRole = (*os.Root).Link
 
 // migrateProjectRoles moves entries only through a project-rooted handle,
 // so a raced or pre-existing symlink cannot redirect a move outside the project.
-func migrateProjectRoles(project string, env platform.Env, dry bool) []string {
+// Like migrateNames, every line it reports carries its structured action,
+// so the read-only FormerNamePlan sees the roles directory too.
+func migrateProjectRoles(project string, env platform.Env, dry bool) []migrateStep {
 	old, next := filepath.Join(".agents", "herdr-roles"), filepath.Join(".agents", "soho-roles")
 	root, err := os.OpenRoot(project)
 	if err != nil {
@@ -28,24 +30,35 @@ func migrateProjectRoles(project string, env platform.Env, dry bool) []string {
 	if os.IsNotExist(err) {
 		return nil
 	}
-	kept := func(path string, cause any) string {
-		return fmt.Sprintf("migrate: kept %s: %v", filepath.Join(project, path), cause)
+	kept := func(path string, cause any) migrateStep {
+		full := filepath.Join(project, path)
+		return migrateStep{
+			line:   fmt.Sprintf("migrate: kept %s: %v", full, cause),
+			action: &FormerNameAction{Kind: FormerNameKeep, Path: full, Reason: fmt.Sprint(cause)},
+		}
 	}
 	if err != nil {
-		return []string{kept(old, err)}
+		return []migrateStep{kept(old, err)}
 	}
 	if !info.IsDir() {
-		return []string{kept(old, "not a real directory; symlinks are not followed")}
+		return []migrateStep{kept(old, "not a real directory; symlinks are not followed")}
 	}
 	verb := "moved"
 	if dry {
 		verb = "would move"
 	}
+	movedEntry := func(src, dst string) migrateStep {
+		srcFull, dstFull := filepath.Join(project, src), filepath.Join(project, dst)
+		return migrateStep{
+			line:   fmt.Sprintf("migrate: %s %s to %s", verb, srcFull, dstFull),
+			action: &FormerNameAction{Kind: FormerNameMove, Path: srcFull, To: dstFull},
+		}
+	}
 	dest, err := root.Lstat(next)
 	if os.IsNotExist(err) {
 		if !dry {
 			if err := root.Mkdir(next, 0o700); err != nil && !os.IsExist(err) {
-				return []string{kept(old, err)}
+				return []migrateStep{kept(old, err)}
 			}
 			dest, err = root.Lstat(next)
 		} else {
@@ -53,22 +66,22 @@ func migrateProjectRoles(project string, env platform.Env, dry bool) []string {
 		}
 	}
 	if err != nil {
-		return []string{kept(old, err)}
+		return []migrateStep{kept(old, err)}
 	}
 	if dest != nil && !dest.IsDir() {
-		return []string{kept(old, "destination is not a real directory; symlinks are not followed")}
+		return []migrateStep{kept(old, "destination is not a real directory; symlinks are not followed")}
 	}
 	dir, err := root.Open(old)
 	if err != nil {
-		return []string{kept(old, err)}
+		return []migrateStep{kept(old, err)}
 	}
 	entries, err := dir.ReadDir(-1)
 	_ = dir.Close()
 	if err != nil {
-		return []string{kept(old, err)}
+		return []migrateStep{kept(old, err)}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	lines := []string{}
+	steps := []migrateStep{}
 	remaining := 0
 	moved := false
 	for _, entry := range entries {
@@ -76,13 +89,13 @@ func migrateProjectRoles(project string, env platform.Env, dry bool) []string {
 		info, err := root.Lstat(src)
 		if err != nil || !info.Mode().IsRegular() {
 			remaining++
-			lines = append(lines, kept(src, "not a regular file; move by hand"))
+			steps = append(steps, kept(src, "not a regular file; move by hand"))
 			continue
 		}
 		if dry {
 			if _, err := root.Lstat(dst); !os.IsNotExist(err) {
 				remaining++
-				lines = append(lines, kept(src, fmt.Sprintf("%s already exists; merge by hand", filepath.Join(project, dst))))
+				steps = append(steps, kept(src, fmt.Sprintf("%s already exists; merge by hand", filepath.Join(project, dst))))
 				continue
 			}
 		} else {
@@ -92,31 +105,40 @@ func migrateProjectRoles(project string, env platform.Env, dry bool) []string {
 				if os.IsExist(err) {
 					cause = fmt.Sprintf("%s already exists; merge by hand", filepath.Join(project, dst))
 				}
-				lines = append(lines, kept(src, cause))
+				steps = append(steps, kept(src, cause))
 				continue
 			}
 			if err := root.Remove(src); err != nil {
 				remaining++
-				lines = append(lines, kept(src, fmt.Sprintf("destination linked, source retained (%v)", err)))
+				steps = append(steps, kept(src, fmt.Sprintf("destination linked, source retained (%v)", err)))
 				continue
 			}
 			moved = true
 		}
-		lines = append(lines, fmt.Sprintf("migrate: %s %s to %s", verb, filepath.Join(project, src), filepath.Join(project, dst)))
+		steps = append(steps, movedEntry(src, dst))
 	}
 	if remaining == 0 {
+		oldFull := filepath.Join(project, old)
 		if dry {
-			lines = append(lines, "migrate: would remove the empty "+filepath.Join(project, old))
+			steps = append(steps, migrateStep{
+				line:   "migrate: would remove the empty " + oldFull,
+				action: &FormerNameAction{Kind: FormerNameRemove, Path: oldFull},
+			})
 		} else if err := root.Remove(old); err != nil {
-			lines = append(lines, kept(old, err))
+			steps = append(steps, kept(old, err))
 		} else {
-			lines = append(lines, "migrate: removed the empty "+filepath.Join(project, old))
+			steps = append(steps, migrateStep{
+				line:   "migrate: removed the empty " + oldFull,
+				action: &FormerNameAction{Kind: FormerNameRemove, Path: oldFull},
+			})
 		}
 	}
 	if moved {
-		lines = append(lines, migrateRolesExclude(project, env)...)
+		for _, line := range migrateRolesExclude(project, env) {
+			steps = append(steps, migrateStep{line: line})
+		}
 	}
-	return lines
+	return steps
 }
 
 const rolesSetupUsage = "usage: setup --roles [--plan|--dry-run]"
@@ -136,8 +158,8 @@ func cmdSetupRoles(args []string, env platform.Env, cwd string) {
 	if skill := core.StatePathInSkill(env, project); skill != "" {
 		platform.DieFriction(core.StateInSkillMessage("setup", project, skill), 2)
 	}
-	for _, line := range migrateProjectRoles(project, env, dry) {
-		fmt.Fprintln(platform.Stdout, line)
+	for _, step := range migrateProjectRoles(project, env, dry) {
+		fmt.Fprintln(platform.Stdout, step.line)
 	}
 }
 

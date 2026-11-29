@@ -108,6 +108,60 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 	return &text, claudeLocalHooksNote
 }
 
+// HooksPreview is the hooks writer's own read-only decision for one Claude
+// settings file: what the refresh would do to it. The update plan's hooks
+// row uses it instead of re-deriving the merge, so the row can never
+// diverge from what `soho setup` and the refresh write.
+type HooksPreview struct {
+	// WouldWrite is true when the refresh would create or rewrite the file.
+	WouldWrite bool
+	// Refused is true when the refresh would refuse the file; Reason names
+	// why then.
+	Refused bool
+	// Reason is the writer's refusal reason (empty unless Refused).
+	Reason string
+}
+
+// PreviewSettingsHooks answers, with no write and no refusal, what the hooks
+// refresh would do to the selected Claude settings file. Local mode uses
+// the same SettingsHooksResult merge the local writer performs; canonical
+// mode uses canonicalClaudeHooks, including the split that keeps locally
+// managed events out of the shared file. A missing file is one the refresh
+// creates, so it counts as a write. A file that cannot be read or merged is
+// refused with the writer's own reason.
+func PreviewSettingsHooks(root, file string, local bool) HooksPreview {
+	var before *string
+	raw, err := platform.ReadTextFile(file)
+	if err == nil {
+		before = &raw
+	} else if !os.IsNotExist(err) {
+		return HooksPreview{Refused: true, Reason: "could not read " + file + ": " + err.Error()}
+	}
+	if local {
+		merged := setuptext.SettingsHooksResult(before)
+		if merged == nil {
+			return HooksPreview{Refused: true, Reason: "the hooks file is unreadable or unpaired: " + file}
+		}
+		return HooksPreview{WouldWrite: before == nil || *merged != *before}
+	}
+	// Canonical mode reads the local settings file too; a file that cannot
+	// be read is one the writer's readOrRefuse refuses, so the preview
+	// refuses it without running canonicalClaudeHooks into that refusal.
+	localFile := claudeSettingsPath(root, true)
+	if _, err := platform.ReadTextFile(localFile); err != nil && !os.IsNotExist(err) {
+		return HooksPreview{Refused: true, Reason: "could not read " + localFile + ": " + err.Error()}
+	}
+	after, _ := canonicalClaudeHooks(root, before, true)
+	if after == nil {
+		return HooksPreview{Refused: true, Reason: "the hooks file is unreadable or unpaired: " + file}
+	}
+	// The writer writes exactly when the canonical result is text that
+	// differs from the file as it stands; a note with no change (the local
+	// hooks stay where they are, or a duplicate needs manual repair) is a
+	// refresh that changes nothing.
+	return HooksPreview{WouldWrite: before == nil || *after != *before}
+}
+
 // Reuse the merge's exact ownership recognition: its last row is the newly
 // generated hook, and every preceding row is a preserved foreign entry.
 func sharedHooksMigration(root string) (string, *string) {

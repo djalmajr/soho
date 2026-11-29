@@ -749,20 +749,24 @@ func doctorSohoSkill(env platform.Env, s *Say) {
 }
 
 // doctorStackParts prints one line per part of the stack whose state is
-// mixed: the marked block and the hooks of the project (canonical or local)
-// differ from the current setup text. The skill and the update-available
-// line keep their own checks and lines; a missing block or hooks file is
-// the existing checkSetup's business, not this one's.
+// mixed: the marked block and the hooks of the selected target (canonical
+// or local) differ from the current setup text. It uses the same target
+// decision and the same row functions as `soho update --plan`: a local
+// project never warns about the canonical files local setup does not own.
+// The skill and the update-available line keep their own checks and lines;
+// a missing block target is the existing checkSetup's business, not this
+// one's, while a missing hooks file counts as a difference because the
+// refresh writes it.
 func doctorStackParts(_ *core.Config, env platform.Env, cwd string, s *Say) {
-	root := platform.ProjectRoot(env, cwd)
-	blockPart := update.MarkedBlockPart(root)
+	target := setupcmd.RefreshTargetFor(env, cwd)
+	blockPart := update.MarkedBlockPartFor(target.Dest)
 	switch blockPart.State {
 	case update.StateDiffers:
 		s.Warning(fmt.Sprintf("marked block differs from the current setup text: %s", blockPart.Detail))
 	case update.StateRefused:
 		s.Warning(fmt.Sprintf("marked block unreadable or unpaired: %s", blockPart.Detail))
 	}
-	hooksPart := update.HooksPart(root)
+	hooksPart := update.HooksPartFor(target.Root, target.Local)
 	switch hooksPart.State {
 	case update.StateDiffers:
 		s.Warning(fmt.Sprintf("hooks differ from the current setup text: %s", hooksPart.Detail))
