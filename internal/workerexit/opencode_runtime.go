@@ -627,14 +627,38 @@ func (r *OpenCodeRuntime) RequestExit(terminal, nonce string, tuiPID int) error 
 	if err != nil {
 		return ErrInvalid
 	}
-	info, statErr := file.Stat()
-	_, writeErr := io.WriteString(file, nonce+"\n")
-	if statErr != nil || writeErr != nil || !info.Mode().IsRegular() || !owned(info) {
-		_ = removeOwnedLeaf(&ownedLeaf{path: path, desc: file})
-		_ = file.Close()
+	leaf := ownedLeaf{path: path, desc: file}
+	defer func() {
+		if !r.requested {
+			_ = removeOwnedLeaf(&leaf)
+			leaf.close()
+		}
+	}()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || !owned(info) {
 		return ErrInvalid
 	}
-	r.assets = append(r.assets, ownedLeaf{path: path, desc: file})
+	written, err := io.WriteString(file, nonce+"\n")
+	if err != nil || written != len(nonce)+1 {
+		return ErrInvalid
+	}
+
+	// Keep the exact inode pinned while closing the writer. Its close
+	// must succeed before the supervisor acknowledges the request.
+	pin, err := platform.OpenRegularFileNoFollow(path)
+	if err != nil {
+		return ErrInvalid
+	}
+	pinned, err := pin.Stat()
+	if err != nil || !os.SameFile(info, pinned) {
+		_ = pin.Close()
+		return ErrInvalid
+	}
+	leaf.desc = pin
+	if err := file.Close(); err != nil {
+		return ErrInvalid
+	}
+	r.assets = append(r.assets, leaf)
 	r.requested = true
 	return nil
 }

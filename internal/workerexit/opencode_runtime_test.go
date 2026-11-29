@@ -367,6 +367,32 @@ func TestOpenCodeAbnormalTUIStillRetiresServer(t *testing.T) {
 	if err := syscall.Kill(r.server.Process.Pid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("owned server still exists after verdict: %v", err)
 	}
+	leaves := append([]ownedLeaf(nil), r.assets...)
+	if len(leaves) != 7 {
+		t.Fatalf("retained %d leaves after refusal, want 7", len(leaves))
+	}
+	before := make([]os.FileInfo, len(leaves))
+	for i, leaf := range leaves {
+		info, err := leaf.desc.Stat()
+		if err != nil {
+			t.Fatalf("leaf %s lost its pin before refusal cleanup: %v", leaf.path, err)
+		}
+		before[i] = info
+	}
+	r.closeAssets()
+	r.closeAssets()
+	if len(r.assets) != 0 {
+		t.Fatalf("refusal cleanup retained %d assets", len(r.assets))
+	}
+	for i, leaf := range leaves {
+		if _, err := leaf.desc.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("leaf %s descriptor was not closed: %v", leaf.path, err)
+		}
+		after, err := os.Lstat(leaf.path)
+		if err != nil || !os.SameFile(before[i], after) {
+			t.Fatalf("refusal cleanup changed leaf %s: %v", leaf.path, err)
+		}
+	}
 }
 
 func TestOpenCodePreReadinessExitFinishesPromptly(t *testing.T) {
