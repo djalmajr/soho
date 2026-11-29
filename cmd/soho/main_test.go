@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -15,7 +16,13 @@ import (
 // work. A malformed invocation exits with the fixed refusal status and a
 // fixed, value-free diagnostic; there is no user-facing command behind it.
 func TestWorkerExitEntryRouting(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "soho")
+	// go build writes the binary at the exact -o path; Windows exec only
+	// runs a name that carries the .exe suffix.
+	name := "soho"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := filepath.Join(t.TempDir(), name)
 	build := exec.Command("go", "build", "-o", bin, ".")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)

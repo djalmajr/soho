@@ -188,6 +188,13 @@ func legacyProgramIDFromPath(program string) string {
 	return legacyProgramID(info)
 }
 
+// LegacyNodeID returns the immutable dev:inode identity string the launch
+// record pins for an owned path, in the exact stored format. Platforms
+// without inode identity return "", where no recorded identity can ever be
+// a positive match. Exposed so consumers and tests can distinguish a real
+// replacement from inode reuse without reimplementing the format.
+func LegacyNodeID(path string) string { return legacyNodeID(path) }
+
 // legacyChildIdentity is the launch-owned proof written by the private
 // supervisor before it publishes the receipt. The controller reads it to bind
 // the exact direct child, its start identity and the prepared plan.

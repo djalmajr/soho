@@ -32,6 +32,7 @@ type LegacyLaunch struct {
 	Started      bool
 	RootID       string
 	ProofRootID  string
+	ProofToken   string
 	ProofVersion int
 	LeafIDs      map[string]string
 }
@@ -53,6 +54,7 @@ type legacyIndexRecord struct {
 	Started      bool              `json:"started,omitempty"`
 	RootID       string            `json:"root_id,omitempty"`
 	ProofRootID  string            `json:"proof_root_id,omitempty"`
+	ProofToken   string            `json:"proof_root_token,omitempty"`
 	ProofVersion int               `json:"proof_version,omitempty"`
 	LeafIDs      map[string]string `json:"leaf_ids,omitempty"`
 }
@@ -126,6 +128,7 @@ func RecordLegacyLaunch(stateDir, pane string, launch *LegacyLaunch) error {
 		Started:      launch.Started,
 		RootID:       launch.RootID,
 		ProofRootID:  launch.ProofRootID,
+		ProofToken:   launch.ProofToken,
 		ProofVersion: launch.ProofVersion,
 		LeafIDs:      launch.LeafIDs,
 	})
@@ -235,7 +238,7 @@ func (index *legacyIndex) read(pane string) (*LegacyLaunch, error) {
 		Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID,
 		PGID: rec.PGID, ShellPID: rec.ShellPID, ShellStart: rec.ShellStart,
 		Requested: rec.Requested, PlannedOnly: rec.PlannedOnly, Started: rec.Started,
-		RootID: rec.RootID, ProofRootID: rec.ProofRootID, ProofVersion: rec.ProofVersion, LeafIDs: rec.LeafIDs,
+		RootID: rec.RootID, ProofRootID: rec.ProofRootID, ProofToken: rec.ProofToken, ProofVersion: rec.ProofVersion, LeafIDs: rec.LeafIDs,
 	}, nil
 }
 
@@ -320,9 +323,17 @@ func CaptureLegacyAssetIDs(launch *LegacyLaunch) {
 	}
 	launch.RootID = legacyNodeID(launch.Root)
 	launch.ProofRootID = legacyNodeID(filepath.Join(launch.Root, legacyProofDirName))
+	launch.ProofToken = ""
 	launch.ProofVersion = 0
 	if launch.ProofRootID != "" {
-		launch.ProofVersion = legacyProofVersion
+		// The dev:inode alone cannot survive inode reuse: the proof
+		// directory is only pinned once a token leaf is written inside it.
+		// A capture that cannot write the token leaves the record unproven
+		// — an unpinable root never becomes a positive match.
+		if token, err := legacyWriteProofToken(launch.Root); err == nil {
+			launch.ProofToken = token
+			launch.ProofVersion = legacyProofVersion
+		}
 	}
 	launch.LeafIDs = make(map[string]string)
 	for _, leaf := range legacyOwnedLeafNames() {
@@ -339,9 +350,10 @@ func legacyOwnedLeafNames() []string {
 
 // VerifyLegacyAssetIDs checks that the owned root and every recorded leaf
 // still carry the creation-time proof pinned at preparation. A record
-// written before the proof design, a missing proof directory or a leaf whose
-// proof link does not match the leaf are not positive matches; the late
-// completion leaf is bound only after it is read.
+// written before the proof design, a proof directory that fails the recorded
+// dev:inode and token pair, or a leaf whose proof link does not match the
+// leaf are not positive matches; the late completion leaf is bound only
+// after it is read.
 func VerifyLegacyAssetIDs(launch *LegacyLaunch) bool {
 	if launch == nil || !isProven(launch) {
 		return false
@@ -364,6 +376,12 @@ func VerifyLegacyAssetIDs(launch *LegacyLaunch) bool {
 		return false
 	}
 	defer dir.Close()
+	// The dev:inode match alone cannot survive inode reuse: the proof
+	// directory only verifies when it still carries the token leaf the
+	// producer pinned inside the original.
+	if !legacyProofTokenMatches(dir, launch.ProofToken) {
+		return false
+	}
 	for _, leaf := range legacyOwnedLeafNames() {
 		info, lerr := dir.Lstat(leaf)
 		if lerr != nil {
@@ -431,7 +449,9 @@ func BindLegacyCompletionID(ctx context.Context, stateDir, pane, id string) erro
 // discardLegacyRoot removes only leaves whose creation-time proof still
 // matches, never recursively, and returns the names it preserved. It refuses
 // up front on an unknown or replaced root and on a missing or mismatched
-// private proof directory, and it never runs on an asset it cannot verify.
+// private proof directory — a mismatch is the recorded dev:inode, the
+// pinned token leaf, the type, mode or ownership disagreeing — and it never
+// runs on an asset it cannot verify.
 // A confirmed missing name is skipped; an unreadable path is preserved. The
 // root and the proof directory are re-checked before their contents are
 // cleared, and the index removal stays with the caller.
@@ -482,6 +502,14 @@ func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
 	openedProof, err := dir.Lstat(legacyProofDirName)
 	if err != nil || !os.SameFile(proofInfo, openedProof) {
 		return []string{legacyProofDirName}
+	}
+	if !legacyProofTokenMatches(dir, launch.ProofToken) {
+		// The recorded dev:inode matched but the token leaf does not: a
+		// same-name replacement that reused the freed inode cannot present
+		// the token the original held. Report it as the mismatched proof
+		// directory it is, plus the leaves that are actually present.
+		preserved := []string{legacyProofDirName}
+		return append(preserved, legacyPresentLeafNames(root)...)
 	}
 	for _, leaf := range legacyOwnedLeafNames() {
 		info, lerr := dir.Lstat(leaf)
@@ -544,6 +572,7 @@ func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
 	for _, name := range legacyProofNames() {
 		_ = dir.Remove(legacyProofDirName + "/" + name)
 	}
+	_ = dir.Remove(legacyProofDirName + "/" + legacyProofTokenName)
 	if err := dir.Remove(legacyProofDirName); err != nil {
 		if entries, rerr := os.ReadDir(filepath.Join(root, legacyProofDirName)); rerr == nil {
 			for _, entry := range entries {

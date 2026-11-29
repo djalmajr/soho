@@ -637,6 +637,7 @@ func TestLegacyGeminiOldRecordLackingProofIsUnproven(t *testing.T) {
 	}
 	launch.ProofVersion = 0
 	launch.ProofRootID = ""
+	launch.ProofToken = ""
 	if err := workerexit.RecordLegacyLaunch(state, legacyTestPane, launch); err != nil {
 		t.Fatal(err)
 	}
@@ -645,8 +646,8 @@ func TestLegacyGeminiOldRecordLackingProofIsUnproven(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the old record no longer decodes: %v", err)
 	}
-	if stored.ProofVersion != 0 || stored.ProofRootID != "" {
-		t.Fatalf("an old record was adopted: proof_version=%d proof_root_id=%q", stored.ProofVersion, stored.ProofRootID)
+	if stored.ProofVersion != 0 || stored.ProofRootID != "" || stored.ProofToken != "" {
+		t.Fatalf("an old record was adopted: proof_version=%d proof_root_id=%q proof_root_token=%q", stored.ProofVersion, stored.ProofRootID, stored.ProofToken)
 	}
 	// The close path refuses rather than closing a replacement pane.
 	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
@@ -692,11 +693,34 @@ func TestLegacyGeminiDiscardRefusesReplacedProofDirectory(t *testing.T) {
 	if err := os.WriteFile(foreign, []byte("keep\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate inode reuse deterministically: rewrite the record's proof
+	// directory identity to the replacement directory's current dev:inode,
+	// exactly what a freed-and-recycled ext4 inode hands back. The identity
+	// check alone then passes, and only the token the original proof
+	// directory held can refuse the replacement.
+	replacementID := workerexit.LegacyNodeID(replacement)
+	if replacementID == "" {
+		t.Skip("no inode identity on this platform: cannot simulate proof-directory inode reuse")
+	}
 	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
 	if err != nil {
 		t.Fatal(err)
 	}
-	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if launch.ProofVersion == 0 || launch.ProofToken == "" {
+		t.Fatalf("the prepared record does not pin a proof token: version=%d token=%q", launch.ProofVersion, launch.ProofToken)
+	}
+	launch.ProofRootID = replacementID
+	if err := workerexit.RecordLegacyLaunch(state, legacyTestPane, launch); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.ProofRootID != replacementID {
+		t.Fatalf("the record does not carry the replacement dev:inode: %q want %q", stored.ProofRootID, replacementID)
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, stored.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -722,6 +746,176 @@ func TestLegacyGeminiDiscardRefusesReplacedProofDirectory(t *testing.T) {
 	}
 	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
 		t.Fatalf("refusal destroyed the index: %v", err)
+	}
+}
+
+// TestLegacyGeminiOldProofVersionRecordsAreUnproven keeps the conservative
+// path for records that do not carry the current proof design: they decode,
+// but they never become a positive match, no matter how well their recorded
+// identities fit the disk. A record whose token field is empty is refused
+// even when the proof directory on disk still carries a valid token leaf.
+func TestLegacyGeminiOldProofVersionRecordsAreUnproven(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		version    int // -1 keeps the version the capture pinned
+		dropTok    bool
+		wantRefuse string // the preserved name the refusal must name
+	}{
+		// The version 1 design pinned the proof directory by dev:inode
+		// only; on disk everything still matches, and it must still be
+		// refused: dev:inode alone cannot survive inode reuse. An
+		// unproven record refuses at the root.
+		{"version1WithoutToken", 1, true, "root"},
+		// A record restamped to an older version while carrying a token:
+		// the version gate alone refuses it, even though every on-disk
+		// identity including the token leaf matches.
+		{"version1RestampedWithToken", 1, false, "root"},
+		// A current-version record whose token field is empty: a record
+		// without a token is never a positive match; the refusal names
+		// the proof directory it cannot authenticate.
+		{"currentVersionMissingToken", -1, true, ".proof"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := legacyTestIdentity()
+			state, root, _, _ := legacyCloseFixture(t, id, false)
+			if workerexit.LegacyNodeID(filepath.Join(root, ".proof")) == "" {
+				t.Skip("no inode identity on this platform: the proof design never pins here")
+			}
+			launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if launch.ProofVersion == 0 || launch.ProofToken == "" {
+				t.Fatalf("the prepared record does not pin a proof token: version=%d token=%q", launch.ProofVersion, launch.ProofToken)
+			}
+			if tc.version >= 0 {
+				launch.ProofVersion = tc.version
+			}
+			if tc.dropTok {
+				launch.ProofToken = ""
+			}
+			if err := workerexit.RecordLegacyLaunch(state, legacyTestPane, launch); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, stored.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(preserved) == 0 {
+				t.Fatalf("an unproven record was cleaned: %+v", stored)
+			}
+			found := false
+			for _, name := range preserved {
+				if name == tc.wantRefuse {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("preserved list does not name %s: %v", tc.wantRefuse, preserved)
+			}
+			for _, leaf := range []string{workerexit.ReceiptFile, "claim", workerexit.SocketFile} {
+				if _, err := os.Lstat(filepath.Join(root, leaf)); err != nil {
+					t.Fatalf("an unproven cleanup removed %s: %v", leaf, err)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(root, ".proof", "root-token")); err != nil {
+				t.Fatalf("an unproven cleanup removed the token leaf: %v", err)
+			}
+			if _, err := os.Lstat(root); err != nil {
+				t.Fatalf("an unproven cleanup removed the root: %v", err)
+			}
+			if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+				t.Fatalf("the refusal destroyed the index: %v", err)
+			}
+		})
+	}
+}
+
+// TestLegacyGeminiDiscardRefusesHostileProofTokenFile treats the token leaf
+// as untrusted input: every deviation — absent, wrong content, a symlink
+// even with the right bytes, oversized content, a widened mode — refuses the
+// cleanup, on every platform where the proof design pins (deterministic: the
+// proof directory itself is never recreated, so no inode reuse is assumed in
+// either direction).
+func TestLegacyGeminiDiscardRefusesHostileProofTokenFile(t *testing.T) {
+	for _, tc := range []string{"missing", "wrong-content", "symlink", "oversized", "widened-mode"} {
+		t.Run(tc, func(t *testing.T) {
+			id := legacyTestIdentity()
+			state, root, _, _ := legacyCloseFixture(t, id, false)
+			tokenPath := filepath.Join(root, ".proof", "root-token")
+			if workerexit.LegacyNodeID(filepath.Join(root, ".proof")) == "" {
+				t.Skip("no inode identity on this platform: the proof design never pins here")
+			}
+			launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if launch.ProofToken == "" {
+				t.Fatal("the prepared record does not pin a proof token")
+			}
+			switch tc {
+			case "missing":
+				if err := os.Remove(tokenPath); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong-content":
+				if err := os.WriteFile(tokenPath, []byte(strings.Repeat("f", len(launch.ProofToken))), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				target := filepath.Join(root, "token-target")
+				if err := os.WriteFile(target, []byte(launch.ProofToken), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(tokenPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("token-target", tokenPath); err != nil {
+					t.Fatal(err)
+				}
+			case "oversized":
+				if err := os.WriteFile(tokenPath, []byte(launch.ProofToken+strings.Repeat("0", 512)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "widened-mode":
+				if err := os.Chmod(tokenPath, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(preserved) == 0 {
+				t.Fatal("a hostile proof token file was accepted")
+			}
+			for _, want := range []string{".proof", workerexit.ReceiptFile, "claim", workerexit.SocketFile} {
+				found := false
+				for _, name := range preserved {
+					if name == want {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("preserved list does not name %s: %v", want, preserved)
+				}
+			}
+			if tc == "symlink" {
+				if _, err := os.Lstat(filepath.Join(root, "token-target")); err != nil {
+					t.Fatalf("the symlink target was removed: %v", err)
+				}
+			}
+			if _, err := os.Lstat(root); err != nil {
+				t.Fatalf("a refused cleanup removed the root: %v", err)
+			}
+			if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+				t.Fatalf("the refusal destroyed the index: %v", err)
+			}
+		})
 	}
 }
 

@@ -1,6 +1,9 @@
 package workerexit
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -8,13 +11,33 @@ import (
 // legacyProofVersion identifies records that carry creation-time proof for
 // the leaves this package owns. It is optional on the record: records without
 // it predate this design and remain decodable, and are never silently
-// adopted — they are classified as unproven.
-const legacyProofVersion = 1
+// adopted — they are classified as unproven. Version 2 added the proof
+// directory token: dev:inode alone cannot survive inode reuse, so a record
+// that does not pin a token inside the proof directory (every record of an
+// earlier version) is never a positive match.
+const legacyProofVersion = 2
 
 // legacyProofDirName is the fixed private subdirectory inside the owned
 // launch root that anchors every proof link. It is never recursed: cleanup
-// removes only the known proof links and the directory itself.
+// removes only the known proof links, the token leaf and the directory
+// itself.
 const legacyProofDirName = ".proof"
+
+// legacyProofTokenName is the fixed leaf inside the private proof directory
+// where the producer writes a crypto/rand token at preparation. A later
+// identity check requires BOTH the recorded dev:inode of the proof directory
+// and this exact token: a same-name replacement that reuses the freed inode
+// cannot present the token the original held.
+const legacyProofTokenName = "root-token"
+
+// legacyProofTokenBytes is the entropy of the generated token; it is stored
+// hex-encoded, so the leaf carries twice as many bytes.
+const legacyProofTokenBytes = 16
+
+// legacyProofTokenMaxBytes bounds every read of the token leaf. The token
+// file is untrusted input: anything longer than this is refused, never
+// adopted, no matter what it contains.
+const legacyProofTokenMaxBytes = 128
 
 // legacyClaimMarkerName is the fixed name of the exclusive marker the
 // supervisor creates inside the claim directory. The marker is the anchored
@@ -70,6 +93,85 @@ func legacyProofDirInfo(root string) (os.FileInfo, error) {
 		return nil, ErrUnavailable
 	}
 	return info, nil
+}
+
+// legacyWriteProofToken pins a fresh crypto/rand token inside the verified
+// private proof directory and returns it for the launch record. The leaf is
+// created exclusive with the producer's descriptor held through
+// verification: only the exact inode this call created is ever removed on
+// failure, and a foreign or swapped leaf is left untouched.
+func legacyWriteProofToken(root string) (string, error) {
+	if _, err := legacyProofDirInfo(root); err != nil {
+		return "", err
+	}
+	entropy := make([]byte, legacyProofTokenBytes)
+	if _, err := rand.Read(entropy); err != nil {
+		return "", ErrUnavailable
+	}
+	token := hex.EncodeToString(entropy)
+	dir, err := legacyProofRoot(root)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	path := legacyProofDirName + "/" + legacyProofTokenName
+	f, err := dir.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	created, statErr := f.Stat()
+	_, writeErr := f.Write([]byte(token))
+	closeErr := f.Close()
+	if statErr != nil || writeErr != nil || closeErr != nil {
+		if created != nil {
+			if after, err := dir.Lstat(path); err == nil && os.SameFile(created, after) {
+				_ = dir.Remove(path)
+			}
+		}
+		return "", ErrUnavailable
+	}
+	after, err := dir.Lstat(path)
+	if err != nil || !os.SameFile(created, after) {
+		return "", ErrUnavailable
+	}
+	return token, nil
+}
+
+// legacyProofTokenMatches reports whether the still-open proof directory
+// under dir carries the exact token the record pinned at preparation. The
+// token leaf is untrusted input: a symlink or any other non-regular leaf, a
+// wrong mode or owner, a size outside its bounds, or a leaf that changes
+// under the read is refused — never adopted. A record without a token is
+// never a positive match.
+func legacyProofTokenMatches(dir *os.Root, expected string) bool {
+	if expected == "" || len(expected) > legacyProofTokenMaxBytes {
+		return false
+	}
+	path := legacyProofDirName + "/" + legacyProofTokenName
+	info, err := dir.Lstat(path)
+	// IsRegular excludes the symlink: a token symlink is refused outright.
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !owned(info) ||
+		info.Size() <= 0 || info.Size() > legacyProofTokenMaxBytes {
+		return false
+	}
+	f, err := dir.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(f, legacyProofTokenMaxBytes+1))
+	if err != nil || len(body) != int(info.Size()) || len(body) > legacyProofTokenMaxBytes {
+		return false
+	}
+	after, err := dir.Lstat(path)
+	if err != nil || !os.SameFile(info, after) {
+		return false
+	}
+	return string(body) == expected
 }
 
 // legacyEnsureProofDir creates the private proof directory with the same
