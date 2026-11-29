@@ -10,6 +10,7 @@ export const CAPABILITIES = [
   "report_json",
   "assistants_json",
   "health_json",
+  "release_json",
 ];
 
 const LANE_LABELS = { build: "Build", review: "Review", critical: "Risky code", docs: "Docs" };
@@ -51,6 +52,7 @@ export function sectionReads(caps) {
     assistantsJson: support.assistantsJson,
     legacyKinds: !support.assistantsJson,
     health: support.healthJson,
+    release: support.releaseJson,
   };
 }
 
@@ -534,6 +536,56 @@ export function statTiles(stats) {
   return rows;
 }
 
+// The release-status answer: a plain, sanitized shape, or null when the
+// answer is not an object. Fields come only from the CLI's own keys; a
+// missing key is an empty string, never a guess. The parser keeps the
+// facts that the CLI reported honestly (including unknown forge facts) and
+// nothing else — the render turns them into text, never checks them.
+export function releaseFacts(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const clean = (s) => releaseClean(String(s ?? ""));
+  const pr = payload.release_pr && typeof payload.release_pr === "object" ? {
+    number: Number(payload.release_pr.number) || 0,
+    state: clean(payload.release_pr.state),
+    draft: Boolean(payload.release_pr.draft),
+    url: clean(payload.release_pr.url),
+  } : null;
+  const features = Array.isArray(payload.features) ? payload.features.map((f) => ({
+    key: clean(f?.key),
+    title: clean(f?.title),
+    checked: Boolean(f?.checked),
+    state: clean(f?.state) || "pending",
+    pr: Number(f?.pr) || 0,
+  })) : null;
+  const extra = Array.isArray(payload.extra) ? payload.extra.map((e) => ({
+    key: clean(e?.key),
+    title: clean(e?.title),
+    pr: Number(e?.pr) || 0,
+  })) : null;
+  const unknown = clean(payload.features_unknown ?? payload.release_pr_unknown);
+  return {
+    release: clean(payload.release),
+    branch: clean(payload.branch),
+    lastTag: clean(payload.last_tag),
+    pr,
+    features,
+    extra,
+    unknown,
+  };
+}
+
+// releaseClean strips terminal control sequences and control bytes so the
+// untrusted facts never reach the panel as raw text (the CLI sanitizes them
+// too; this is the cheap second pass).
+function releaseClean(s) {
+  if (!s) return "";
+  return String(s)
+    .replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])/g, "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .join(" ");
+}
+
 // Tabs follow the capabilities: a missing feature is hidden, never an error.
 export function tabsFor(caps) {
   const support = capabilities(caps);
@@ -543,6 +595,7 @@ export function tabsFor(caps) {
     { id: "assistants", label: "Assistants" },
   ];
   if (support.healthJson) tabs.push({ id: "health", label: "Health" });
+  if (support.releaseJson) tabs.push({ id: "release", label: "Release" });
   return tabs;
 }
 
