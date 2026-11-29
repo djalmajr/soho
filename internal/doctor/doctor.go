@@ -766,7 +766,7 @@ func doctorStackParts(_ *core.Config, env platform.Env, cwd string, s *Say) {
 	case update.StateRefused:
 		s.Warning(fmt.Sprintf("marked block unreadable or unpaired: %s", blockPart.Detail))
 	}
-	hooksPart := update.HooksPartFor(target.Root, target.Local)
+	hooksPart := update.HooksPartFor(env, target.Root, target.Local, target.Cache)
 	switch hooksPart.State {
 	case update.StateDiffers:
 		s.Warning(fmt.Sprintf("hooks differ from the current setup text: %s", hooksPart.Detail))

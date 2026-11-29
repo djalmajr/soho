@@ -336,7 +336,7 @@ func cmdUpdatePlan(env platform.Env, versionFlag string, jsonOut bool, effective
 		update.BinaryPart(tag, channel, current, checkErr, named),
 		update.HomeSkillPart(env, version),
 		blockPart(target, former),
-		hooksPart(target, former),
+		hooksPart(env, target, former),
 		update.PluginPart(tag),
 	}
 	updateAvailable := false
@@ -526,7 +526,7 @@ func printApplyTable(env platform.Env, cwd, channel, tag string, project, jsonOu
 		{Name: update.PartBinary, State: binaryState, Detail: detail},
 		skillPart,
 		projectPart(project, target),
-		projectHooksPart(project, target),
+		projectHooksPart(env, project, target),
 		update.PluginPart(tag),
 	}
 	p := &update.Plan{
@@ -557,11 +557,11 @@ func projectPart(project bool, target setup.RefreshTarget) update.Part {
 
 // projectHooksPart reports the hooks row: skipped when --project was not
 // asked for, otherwise the selected target's post-apply state.
-func projectHooksPart(project bool, target setup.RefreshTarget) update.Part {
+func projectHooksPart(env platform.Env, project bool, target setup.RefreshTarget) update.Part {
 	if !project {
 		return update.Part{Name: update.PartHooks, State: update.StateSkipped, Detail: "no --project"}
 	}
-	return hooksPart(target, nil)
+	return hooksPart(env, target, nil)
 }
 
 // blockPart reports the marked block row for the selected target: refused
@@ -577,12 +577,13 @@ func blockPart(target setup.RefreshTarget, former []string) update.Part {
 // hooksPart reports the hooks row for the selected target: refused with the
 // former-names reason when the migration would move or remove a former-name
 // artifact, else the selected settings, codex and pi files' post-apply
-// state.
-func hooksPart(target setup.RefreshTarget, former []string) update.Part {
+// state, computed from the hooks writer's own decisions over the target's
+// tracking cache.
+func hooksPart(env platform.Env, target setup.RefreshTarget, former []string) update.Part {
 	if len(former) > 0 {
 		return update.Part{Name: update.PartHooks, State: update.StateRefused, Detail: formerNamesReason(former)}
 	}
-	return update.HooksPartFor(target.Root, target.Local)
+	return update.HooksPartFor(env, target.Root, target.Local, target.Cache)
 }
 
 // skillUpdateAdvice is the one-line instruction to update the home skill to

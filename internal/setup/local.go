@@ -71,6 +71,13 @@ type setupTracking struct {
 	values map[string]fileTracking
 }
 
+// SetupTracking is the exported alias of the tracking cache a setup or
+// refresh invocation carries (RefreshTarget.Cache). It lets the plan, the
+// apply table and doctor hand that same cache to PreviewHooks, so the hooks
+// row consults the tracking the writers consult and never queries Git a
+// second time for an answer the invocation already took.
+type SetupTracking = setupTracking
+
 func (c *setupTracking) status(root, rel string, env platform.Env) fileTracking {
 	if c == nil {
 		return trackingStatus(root, rel, env)
@@ -770,24 +777,41 @@ func protectedLocalFile(root, rel string, env platform.Env, cache *setupTracking
 	return err == nil && cache.status(root, rel, env) != trackingUntracked
 }
 
-func trackedLocalChange(root, rel string, env platform.Env, before, after *string, cache *setupTracking) bool {
+// wouldSkipLocalChange is the hooks writers' and the plan's one per-file
+// local-mode decision: whether --local leaves the file as it is, and the
+// note the writer prints when it does. A file that is missing (before is
+// nil) or already carries the merged text is not skipped: there is nothing
+// to leave. A file Git reports as tracked is left as is, and a file whose
+// tracking could not be resolved (a failed lookup or no git) is left as is
+// too — --local never rewrites a file it cannot prove untracked. The
+// function prints nothing and writes nothing: trackedLocalChange prints the
+// note for the writers, and PreviewHooks reports the skip for the plan, the
+// apply table and doctor, so both consult this one decision and cannot
+// diverge from it.
+func wouldSkipLocalChange(root, rel string, env platform.Env, before, after *string, cache *setupTracking) (bool, string) {
 	if before == nil || (after != nil && *before == *after) {
-		return false
+		return false, ""
 	}
 	file := filepath.Join(root, filepath.FromSlash(rel))
 	switch cache.status(root, rel, env) {
 	case trackingTracked:
-		fmt.Fprintf(platform.Stdout, "%s is tracked; --local leaves it as is (run 'soho setup' on a work branch to refresh it)\n", file)
-		return true
+		return true, fmt.Sprintf("%s is tracked; --local leaves it as is (run 'soho setup' on a work branch to refresh it)\n", file)
 	case trackingUnknown:
 		reason := "git lookup failed"
 		if _, ok := platform.FindExecutable("git", env, platform.Current()); !ok {
 			reason = "git not found"
 		}
-		fmt.Fprintf(platform.Stdout, "could not tell whether %s is tracked (%s); --local leaves it as is\n", file, reason)
-		return true
+		return true, fmt.Sprintf("could not tell whether %s is tracked (%s); --local leaves it as is\n", file, reason)
 	}
-	return false
+	return false, ""
+}
+
+func trackedLocalChange(root, rel string, env platform.Env, before, after *string, cache *setupTracking) bool {
+	skip, note := wouldSkipLocalChange(root, rel, env, before, after, cache)
+	if skip {
+		fmt.Fprint(platform.Stdout, note)
+	}
+	return skip
 }
 
 func warnTrackedCanonical(root, file string, env platform.Env, before, after *string, cache *setupTracking) {

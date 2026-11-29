@@ -2220,3 +2220,138 @@ func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 		})
 	}
 }
+
+// updateHooksRow returns the plan/apply table's hooks row line.
+func updateHooksRow(t *testing.T, out string) string {
+	t.Helper()
+	line := ""
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "  hooks") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatalf("no hooks row in output:\n%s", out)
+	}
+	return line
+}
+
+// TestUpdateTrackedLocalHookFilesAreNotReportedAsDiffers is the CLI-level
+// F1 fixture: a local-mode project whose tracked hook files carry stale
+// hook text. --local refreshes leave every tracked file as is and print
+// their note, so the plan row, the apply table and a post-apply plan must
+// never name a tracked file or claim it differs, and the files must stay
+// byte-identical on disk.
+func TestUpdateTrackedLocalHookFilesAreNotReportedAsDiffers(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required for the tracked-file fixtures")
+	}
+	for _, tc := range []struct {
+		name      string
+		files     []string
+		staleRels []string
+	}{
+		{name: "settings only", files: []string{".claude/settings.local.json"}},
+		{name: "codex only", files: []string{".codex/hooks.json"}},
+		{name: "pi only", files: []string{".pi/extensions/soho-inbound.ts"}},
+		{name: "all three", files: []string{".claude/settings.local.json", ".codex/hooks.json", ".pi/extensions/soho-inbound.ts"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := t.TempDir()
+			f := updateFixtureServer(t, "v0.3.1")
+			env := f.env(t, home)
+			env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+			git := func(args ...string) {
+				t.Helper()
+				cmd := exec.Command(gitBin, args...)
+				cmd.Env = env.List()
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("git %v: %v: %s", args, err, out)
+				}
+			}
+			git("init", "-q", root)
+			write := func(rel, text string) {
+				t.Helper()
+				p := filepath.Join(root, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(".agents/soho.conf", "setup_target=local\n")
+			before := map[string]string{}
+			for _, rel := range tc.files {
+				switch rel {
+				case ".claude/settings.local.json", ".codex/hooks.json":
+					before[rel] = "{\"hooks\":{}}\n"
+				default:
+					before[rel] = setuptext.PiInboundExtension() + "\n// stale\n"
+				}
+				write(rel, before[rel])
+			}
+			git("-C", root, "add", "-A")
+			skillDir := filepath.Join(home, ".agents", "skills", "soho")
+			if err := os.MkdirAll(skillDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setBuildVersion(t, "v0.3.1")
+			setSelfExecutable(t, filepath.Join(t.TempDir(), "soho"))
+			planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+			if planCode != 0 {
+				t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
+			}
+			hooks := updateHooksRow(t, planOut)
+			assertRowSkipsTracked(t, "plan", hooks, tc.files)
+			if len(tc.files) == 3 && !strings.Contains(hooks, "unchanged") {
+				t.Fatalf("every tracked stale file is skipped, so the row must be unchanged: %q", hooks)
+			}
+			code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+			if code != 0 {
+				t.Fatalf("update failed: code=%d stderr=%q", code, errOut)
+			}
+			for _, rel := range tc.files {
+				if !strings.Contains(out, rel+" is tracked; --local leaves it as is") {
+					t.Fatalf("apply did not print the writer's tracked note for %s:\n%s", rel, out)
+				}
+				data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(data) != before[rel] {
+					t.Fatalf("apply rewrote the tracked file %s: %q", rel, data)
+				}
+			}
+			if applyRow := updateHooksRow(t, out); !strings.Contains(applyRow, "unchanged") {
+				t.Fatalf("the apply table hooks row does not report the skipped tracked files as unchanged: %q", applyRow)
+			}
+			planCode, planOut, planErr = runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+			if planCode != 0 {
+				t.Fatalf("post-apply plan failed: code=%d stderr=%q", planCode, planErr)
+			}
+			assertRowSkipsTracked(t, "post-apply plan", updateHooksRow(t, planOut), tc.files)
+		})
+	}
+}
+
+// assertRowSkipsTracked proves a hooks row never lists a tracked file as
+// one the refresh would change. An unchanged row names the selected
+// settings file it read (the wording it has always had); what it must
+// never do is state differs with a tracked file in the changed list.
+func assertRowSkipsTracked(t *testing.T, stage, row string, tracked []string) {
+	t.Helper()
+	if !strings.Contains(row, "differs") {
+		return
+	}
+	for _, rel := range tracked {
+		if strings.Contains(row, rel) {
+			t.Fatalf("the %s hooks row lists the tracked file %s as changed: %q", stage, rel, row)
+		}
+	}
+}

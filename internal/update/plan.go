@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/platform"
@@ -137,73 +136,34 @@ func markedBlockPart(file string, raw *string) Part {
 	return Part{Name: PartBlock, State: StateDiffers, Detail: file}
 }
 
-// HooksPartFor computes the hooks row for the selected target, mirroring
-// the hooks writer's own read-only preview: the selected Claude settings
-// file goes through the writer's decision (the SettingsHooksResult merge in
-// local mode, canonicalClaudeHooks in canonical mode, including the split
-// that keeps locally managed events out of the shared file); the codex
-// hooks file goes through the same CodexHooksResult merge the writer
-// performs. A missing selected settings file or codex file counts as
-// differs because the refresh creates it. A missing pi extension counts as
-// differs because the refresh writes it; a stale one does too. An unmarked
-// pi extension leaves the refresh untouched by the writer's own warning, so
-// it counts as unchanged. The detail names the files the refresh would
-// change; a refused file (unreadable or unpaired) names the refusal.
-func HooksPartFor(root string, local bool) Part {
-	settingsRel := ".claude/settings.json"
-	if local {
-		settingsRel = ".claude/settings.local.json"
-	}
-	settings := filepath.Join(root, filepath.FromSlash(settingsRel))
-	codex := filepath.Join(root, filepath.FromSlash(".codex/hooks.json"))
-	pi := filepath.Join(root, filepath.FromSlash(".pi/extensions/soho-inbound.ts"))
+// HooksPartFor computes the hooks row for the selected target from the
+// hooks writer's own per-file decisions (setup.PreviewHooks): a file counts
+// as differing only when the refresh would write it, so a file --local
+// leaves as is (tracked, or tracking that could not be resolved) stays out
+// of the row exactly as it stays on disk. A missing selected settings file
+// or codex file counts as differs because the refresh creates it; a missing
+// pi extension counts as differs because the refresh writes it, a stale one
+// does too; an unmarked pi extension leaves the refresh untouched by the
+// writer's own warning, so it counts as unchanged. The detail names the
+// files the refresh would change; a refused file (unreadable or unpaired)
+// names the refusal. The env and the invocation's tracking cache are the
+// ones the refresh itself carries, so the row consults the same tracking
+// answers as the writer.
+func HooksPartFor(env platform.Env, root string, local bool, cache *setup.SetupTracking) Part {
+	decisions := setup.PreviewHooks(env, root, local, cache)
 	var differing []string
-	preview := setup.PreviewSettingsHooks(root, settings, local)
-	if preview.Refused {
-		return Part{Name: PartHooks, State: StateRefused, Detail: preview.Reason}
-	}
-	if preview.WouldWrite {
-		differing = append(differing, settings)
-	}
-	// The codex branch mirrors writeHooksSection's own merge: the file is
-	// written when it is missing or when the merge changes it.
-	raw, err := platform.ReadTextFile(codex)
-	switch {
-	case err == nil:
-		merged := setuptext.CodexHooksResult(&raw)
-		if merged == nil {
-			return Part{Name: PartHooks, State: StateRefused, Detail: "the hooks file is unreadable or unpaired: " + codex}
+	for _, decision := range decisions {
+		switch decision.Action {
+		case setup.HookFileRefused:
+			return Part{Name: PartHooks, State: StateRefused, Detail: decision.Reason}
+		case setup.HookFileWrites:
+			differing = append(differing, decision.File)
 		}
-		if *merged != raw {
-			differing = append(differing, codex)
-		}
-	case os.IsNotExist(err):
-		differing = append(differing, codex)
-	default:
-		return Part{Name: PartHooks, State: StateRefused, Detail: err.Error()}
-	}
-	piRaw, err := platform.ReadTextFile(pi)
-	switch {
-	case err == nil:
-		merged := setuptext.PiInboundResult(&piRaw)
-		if merged == nil {
-			// An unmarked extension is left untouched by the writer's own
-			// warning: the refresh changes nothing about it.
-			break
-		}
-		if *merged != piRaw {
-			differing = append(differing, pi)
-		}
-	case os.IsNotExist(err):
-		// The refresh writes the extension: an absent file counts as differs.
-		differing = append(differing, pi)
-	default:
-		return Part{Name: PartHooks, State: StateRefused, Detail: err.Error()}
 	}
 	if len(differing) > 0 {
 		return Part{Name: PartHooks, State: StateDiffers, Detail: strings.Join(differing, ", ")}
 	}
-	return Part{Name: PartHooks, State: StateUnchanged, Detail: settings}
+	return Part{Name: PartHooks, State: StateUnchanged, Detail: decisions[0].File}
 }
 
 // BinaryPart is the binary row: resolved from the release check (or the
