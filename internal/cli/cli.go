@@ -44,7 +44,7 @@ var knownCommands = map[string]bool{
 	"reopen": true, "compact": true, "metrics": true, "copies": true, "gc": true,
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
-	"report": true, "model-set": true,
+	"report": true, "model-set": true, "release-status": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -267,7 +267,7 @@ func Run(args []string, env platform.Env) (code int) {
 		// transport is the configured worker transport for this directory
 		// (DJA-603); the other fields are fixed for this binary.
 		cwd, _ := os.Getwd()
-		_, _ = fmt.Fprintf(platform.Stdout, "{\"schema\":1,\"worker_collaboration\":1,\"ephemeral_job\":1,\"job_events\":1,\"inventory\":1,\"report_json\":1,\"team_json\":1,\"config_dry_run\":1,\"config_unset\":1,\"roster_workers\":1,\"roster_detached\":1,\"transport\":%q}\n", core.TransportModeAt(env, cwd))
+		_, _ = fmt.Fprintf(platform.Stdout, "{\"schema\":1,\"worker_collaboration\":1,\"ephemeral_job\":1,\"job_events\":1,\"inventory\":1,\"report_json\":1,\"team_json\":1,\"config_dry_run\":1,\"config_unset\":1,\"roster_workers\":1,\"roster_detached\":1,\"release_json\":1,\"transport\":%q}\n", core.TransportModeAt(env, cwd))
 		return 0
 	}
 
@@ -687,6 +687,8 @@ func Run(args []string, env platform.Env) (code int) {
 		return cmdInstall(args[1:], decisionEnv)
 	case "update":
 		return cmdUpdate(args[1:], decisionEnv)
+	case "release-status":
+		return cmdReleaseStatus(args[1:], decisionEnv)
 	}
 	// A registered command without a native case dies with the same
 	// diagnostic as an unknown one: nothing is probed or executed.
@@ -734,7 +736,7 @@ func hcCommandAllowed(command string) bool {
 		return true
 	case "", "help", "-h", "--help":
 		return true
-	case "status", "wait", "spawn", "dispatch", "release", "reopen", "collaborate", "doctor", "config", "explain", "capabilities", "report":
+	case "status", "wait", "spawn", "dispatch", "release", "reopen", "collaborate", "doctor", "config", "explain", "capabilities", "report", "release-status":
 		return true
 	case "copies", "gc", "procs", "friction", "roster", "collect":
 		// The housekeeping commands (DJA-604): they read and write soho's own
@@ -774,7 +776,7 @@ func dieNowriteGenericRefusal(command string, args []string) {
 		}
 		extra = fmt.Sprintf(" (%d extra %s not allowed)", count, noun)
 	}
-	platform.Die("soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]'; rejected: "+shown+extra+" — unset SOHO_NOWRITE to write", 2)
+	platform.Die("soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'release-status [--json] [--branch <name>] [--no-pr]'; rejected: "+shown+extra+" — unset SOHO_NOWRITE to write", 2)
 }
 
 // nowriteReadInvocation decides, from the shape of the invocation alone, what
@@ -819,6 +821,8 @@ func nowriteReadInvocation(args []string) bool {
 		return nowriteBareOrReviewContext(args)
 	case "update":
 		return nowriteUpdateCheck(args[1:])
+	case "release-status":
+		return nowriteReleaseStatus(args[1:])
 	case "config":
 		if len(args) == 1 || (len(args) == 3 && args[1] == "get" && args[2] != "") {
 			return true
@@ -866,6 +870,30 @@ func nowriteUpdateCheck(argv []string) bool {
 		}
 	}
 	return seenCheck
+}
+
+// nowriteReleaseStatus accepts exactly the shape the read command parses:
+// release-status [--json] [--branch <name>] [--no-pr]. Anything else is
+// refused before the command runs, so a rejected invocation writes nothing.
+func nowriteReleaseStatus(argv []string) bool {
+	seenBranch := false
+	for i := 0; i < len(argv); i++ {
+		switch argv[i] {
+		case "--json", "--no-pr":
+		case "--branch":
+			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") || argv[i+1] == "" {
+				return false
+			}
+			if seenBranch {
+				return false
+			}
+			seenBranch = true
+			i++
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // nowriteConfigSetDryRun admits exactly the shape the command itself calls a
