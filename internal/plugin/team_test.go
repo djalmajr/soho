@@ -52,6 +52,7 @@ func teamPanelFixture(t *testing.T) (platform.Env, string, string) {
 		{Argv: []string{"collect", "worker-2", "--lines", "60"}, Stdout: "report two line\n"},
 		{Argv: []string{"release", "worker-1", "--close"}, Stdout: "released one\n"},
 		{Argv: []string{"release", "worker-2", "--close"}, Stdout: "released two\n"},
+		{Argv: []string{"release-status"}, Stdout: "release: 0.4.0\nbranch: release/0.4.0\nrelease PR: #42 (open, draft)\nlast tag: v0.3.1\nfeatures: none\nextra merged: none\n"},
 	}, fakecli.InstallOptions{CaptureEnv: []string{"HERDR_WORKSPACE_ID", "HERDR_PANE_ID", "HERDR_TAB_ID", "SOHO_NOWRITE", "PATH"}})
 	if err != nil {
 		t.Fatal(err)
@@ -545,6 +546,70 @@ func TestTeamPanelInitialViewDoctor(t *testing.T) {
 	teamWaitExit(t, finished, 0)
 }
 
+// TestTeamPanelInitialViewRelease: --view release starts on the release
+// view (the first CLI call is release-status) and marks it in the bar.
+func TestTeamPanelInitialViewRelease(t *testing.T) {
+	env, cli, _ := teamPanelFixture(t)
+	writer, output, finished := teamStartWithPipes(t, env, cli, []string{"--view", "release"})
+	teamWaitForOutput(t, output, "release: 0.4.0")
+	teamWaitForOutput(t, output, ">5 release")
+	calls := teamCalls(t, cli)
+	if len(calls) != 1 || !reflect.DeepEqual(calls[0].Argv, []string{"release-status"}) {
+		t.Fatalf("initial view calls=%#v want only the release-status read", calls)
+	}
+	if calls[0].Env["SOHO_NOWRITE"] != "1" {
+		t.Fatalf("release-status read did not carry SOHO_NOWRITE=1: %#v", calls[0].Env)
+	}
+	_, _ = writer.Write([]byte("q"))
+	_ = writer.Close()
+	teamWaitExit(t, finished, 0)
+}
+
+// TestTeamReleaseViewRendersLines: the release view renders the CLI's
+// release-status output.
+func TestTeamReleaseViewRendersLines(t *testing.T) {
+	env, cli, _ := teamPanelFixture(t)
+	writer, output, finished := teamStartWithPipes(t, env, cli, nil)
+	teamWaitForOutput(t, output, "worker-1")
+	_, _ = writer.Write([]byte("5"))
+	teamWaitForOutput(t, output, "release: 0.4.0")
+	teamWaitForOutput(t, output, ">5 release")
+	calls := teamCalls(t, cli)
+	if len(calls) == 0 || !reflect.DeepEqual(calls[len(calls)-1].Argv, []string{"release-status"}) {
+		t.Fatalf("release view calls=%#v want the last call to be release-status", calls)
+	}
+	if calls[len(calls)-1].Env["SOHO_NOWRITE"] != "1" {
+		t.Fatalf("release-status read lost SOHO_NOWRITE=1: %#v", calls[len(calls)-1].Env)
+	}
+	_, _ = writer.Write([]byte("q"))
+	_ = writer.Close()
+	teamWaitExit(t, finished, 0)
+}
+
+// TestTeamInitialViewReleaseParsesFlags: --view release is accepted and
+// starts the release view.
+func TestTeamInitialViewReleaseParsesFlags(t *testing.T) {
+	if view, err := teamInitialView([]string{"--view", "release"}); view != teamViewRelease || err != nil {
+		t.Fatalf("release view=%d err=%v", view, err)
+	}
+	if _, err := teamInitialView([]string{"--view", "team"}); err == nil {
+		t.Fatal("unknown --view accepted")
+	}
+}
+
+// TestTeamReleaseTabWrapsToTeam: Tab from the release view cycles back to
+// the equipe view.
+func TestTeamReleaseTabWrapsToTeam(t *testing.T) {
+	env, cli, _ := teamPanelFixture(t)
+	writer, output, finished := teamStartWithPipes(t, env, cli, []string{"--view", "release"})
+	teamWaitForOutput(t, output, "release: 0.4.0")
+	_, _ = writer.Write([]byte("\t"))
+	teamWaitForOutput(t, output, ">1 equipe")
+	_, _ = writer.Write([]byte("q"))
+	_ = writer.Close()
+	teamWaitExit(t, finished, 0)
+}
+
 // TestTeamInitialViewParsesFlags: no flag means the equipe view, --view
 // accepts only "doctor", and anything else is rejected.
 func TestTeamInitialViewParsesFlags(t *testing.T) {
@@ -567,13 +632,14 @@ func TestTeamInitialViewParsesFlags(t *testing.T) {
 func TestTeamRenderNeverPassesWidth(t *testing.T) {
 	state := NewTeamState(teamViewTeam)
 	state.target = teamTarget{WorkspaceID: "ws-a", PaneID: "p", TabID: "t", Cwd: "/a/very/long/cwd/path/for/the/team/panel/target"}
-	state.viewLoaded = [4]bool{true, true, true, true}
+	state.viewLoaded = [5]bool{true, true, true, true, true}
 	state.explainLines = []string{"A equipe " + strings.Repeat("界", 40) + " está trabalhando " + strings.Repeat("x", 80)}
 	state.workers = []string{strings.Repeat("worker-name ", 6) + "codex working " + strings.Repeat("\U0001F600", 30)}
 	state.selected = 1
 	state.doctorLines = []string{strings.Repeat("doctor line ", 10)}
 	state.gcLines = []string{"pressure 12%", strings.Repeat("gc ", 40)}
 	state.frictionLines = []string{strings.Repeat("friction ", 40)}
+	state.releaseStatusLines = []string{"release: 0.4.0", strings.Repeat("features ", 40)}
 	state.releaseAgent = "worker-1"
 	state.releaseOut = []string{strings.Repeat("released ", 20)}
 	state.gcYesOut = []string{strings.Repeat("gc done ", 20)}
@@ -592,7 +658,7 @@ func TestTeamRenderNeverPassesWidth(t *testing.T) {
 			}
 		}
 	}
-	for view := teamViewTeam; view <= teamViewFriction; view++ {
+	for view := teamViewTeam; view <= teamViewRelease; view++ {
 		state.view = view
 		check("", "worker-1")
 	}
@@ -728,12 +794,13 @@ func TestTeamPanelEnablesAndDisablesBracketedPaste(t *testing.T) {
 func TestTeamRenderWideRuneAtOneTwoThreeColumns(t *testing.T) {
 	state := NewTeamState(teamViewTeam)
 	state.target = teamTarget{WorkspaceID: "ws-界", PaneID: "p", TabID: "t", Cwd: "/cwd/界/\U0001F600"}
-	state.viewLoaded = [4]bool{true, true, true, true}
+	state.viewLoaded = [5]bool{true, true, true, true, true}
 	state.explainLines = []string{"界", "\U0001F600", strings.Repeat("界", 10) + " fim " + strings.Repeat("\U0001F600", 5)}
 	state.workers = []string{"界 codex working 界", "\U0001F600 idle task"}
 	state.doctorLines = []string{"界 doctor 界"}
 	state.gcLines = []string{"gc 界 --yes \U0001F600"}
 	state.frictionLines = []string{"friction \U0001F600 界"}
+	state.releaseStatusLines = []string{"release: \U0001F600 界", "branch: release/0.4.0"}
 	state.releaseAgent = "worker-界"
 	state.releaseOut = []string{strings.Repeat("released 界 ", 10)}
 	state.gcYesOut = []string{strings.Repeat("gc done \U0001F600 ", 10)}
@@ -760,7 +827,7 @@ func TestTeamRenderWideRuneAtOneTwoThreeColumns(t *testing.T) {
 			}
 		}
 	}
-	for view := teamViewTeam; view <= teamViewFriction; view++ {
+	for view := teamViewTeam; view <= teamViewRelease; view++ {
 		state.view = view
 		check("")
 	}

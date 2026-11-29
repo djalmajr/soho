@@ -8,7 +8,7 @@ import * as M from "./model.js";
 import { button, errorBlock, growText, markdown, notice, TEXT } from "./ui.js";
 import {
   renderAssistants, renderEdit, renderEmpty, renderGrouped, renderHealth,
-  renderList, renderNow, renderReport, sortMenu, toolTabs, moreMenu,
+  renderRelease, renderList, renderNow, renderReport, sortMenu, toolTabs, moreMenu,
 } from "./views.js";
 
 const NOTICE_MS = 8000;
@@ -28,7 +28,7 @@ export default class SohoPanel extends View {
     this.width = 0;
     this.data = {
       capabilities: null, team: null, roster: null, report: null, reportMarkdown: null,
-      assistants: null, kindsText: "", modelsByKind: {}, choices: null, health: null, configText: null,
+      assistants: null, kindsText: "", modelsByKind: {}, choices: null, health: null, release: null, configText: null,
     };
     this.errors = {};
     this.notes = {};
@@ -501,6 +501,10 @@ export default class SohoPanel extends View {
         if (reads.health) {
           const health = await this.runSection(ctx, "health", ["health", "--json"], origin);
           if (this.alive(origin) && health) this.publish("health", health.value, health.origin);
+        }
+        if (reads.release) {
+          const release = await this.runSection(ctx, "release", ["release-status", "--json"], origin);
+          if (this.alive(origin) && release) this.publish("release", release.value, release.origin);
         }
         const agent = this.reportAgent
           || (this.tab === "now" && this.band === "wide" ? this.selectedWorker : "");
@@ -1468,6 +1472,7 @@ export default class SohoPanel extends View {
     if (this.tab === "report") return renderReport(this, t, cx);
     if (this.tab === "assistants") return renderAssistants(this, t);
     if (this.tab === "health") return renderHealth(this, t, cx);
+    if (this.tab === "release") return renderRelease(this, t, cx);
     if (this.tab === "config") return markdown("soho-config", this.data.configText ?? "");
     return div();
   }

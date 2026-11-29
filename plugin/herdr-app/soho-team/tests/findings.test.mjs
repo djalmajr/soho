@@ -188,9 +188,9 @@ test("F12: a failed or malformed capability answer keeps the default and the ind
     { caps: null, error: "soho capabilities --json did not return an object" });
   assert.deepEqual(M.capabilityAnswer({ schema: 1 }), { caps: { schema: 1 }, error: "" });
   assert.deepEqual(M.sectionReads(M.capabilities(null)),
-    { assistantsJson: false, legacyKinds: true, health: false });
-  assert.deepEqual(M.sectionReads(M.capabilities({ assistants_json: true, health_json: true })),
-    { assistantsJson: true, legacyKinds: false, health: true });
+    { assistantsJson: false, legacyKinds: true, health: false, release: false });
+  assert.deepEqual(M.sectionReads(M.capabilities({ assistants_json: true, health_json: true, release_json: true })),
+    { assistantsJson: true, legacyKinds: false, health: true, release: true });
 });
 
 test("F13: each folder restores its own view and sort, with defaults for a new folder", () => {
