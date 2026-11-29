@@ -314,16 +314,15 @@ func ReadLegacyCompletion(ctx context.Context, root string) (LegacyCompletion, e
 		return LegacyCompletion{}, err
 	}
 	path := filepath.Join(dir, LegacyCompletionFile)
-	data, info, err := readOwnedRegular(ctx, path, MaxReceiptBytes)
+	var completion LegacyCompletion
+	err = readOwnedRegular(ctx, path, MaxReceiptBytes, func(data []byte) error {
+		if decodeExact(data, MaxReceiptBytes, &completion) != nil || !ValidLegacyCompletion(completion) {
+			return ErrInvalid
+		}
+		return nil
+	})
 	if err != nil {
 		return LegacyCompletion{}, err
-	}
-	var completion LegacyCompletion
-	if decodeExact(data, MaxReceiptBytes, &completion) != nil || !ValidLegacyCompletion(completion) {
-		return LegacyCompletion{}, ErrInvalid
-	}
-	if !ownedLeafStill(ctx, path, info) {
-		return LegacyCompletion{}, ErrUnavailable
 	}
 	return completion, nil
 }

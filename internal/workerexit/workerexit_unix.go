@@ -309,39 +309,47 @@ var (
 	legacyArtifactPostReadHook func()
 )
 
-// readOwnedRegular reads an owned regular leaf without ever following a
-// symlink or blocking on a FIFO. The Lstat identity is compared with the
-// opened handle, so a replacement between the two is refused; the caller
-// repeats the same check after the bounded read.
-func readOwnedRegular(ctx context.Context, path string, limit int) ([]byte, os.FileInfo, error) {
+// readOwnedRegular keeps the opened leaf pinned through the bounded read,
+// validation, and final pathname check. Keeping the original descriptor
+// open prevents an unlink and recreation from reusing its inode.
+func readOwnedRegular(ctx context.Context, path string, limit int, validate func([]byte) error) error {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return err
 	}
 	info, err := ownedFile(path, 0)
 	if err != nil || !info.Mode().IsRegular() {
-		return nil, nil, ErrUnavailable
-	}
-	if legacyArtifactReadHook != nil {
-		legacyArtifactReadHook()
+		return ErrUnavailable
 	}
 	file, err := platform.OpenRegularFileNoFollow(path)
 	if err != nil {
-		return nil, nil, ErrUnavailable
+		return ErrUnavailable
 	}
 	defer func() { _ = file.Close() }()
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(info, opened) || opened.Size() != info.Size() ||
-		!opened.Mode().IsRegular() || opened.Mode().Perm() != 0o600 {
-		return nil, nil, ErrUnavailable
+		opened.Mode().Perm() != 0o600 || !owned(opened) {
+		return ErrUnavailable
+	}
+	if legacyArtifactReadHook != nil {
+		legacyArtifactReadHook()
+	}
+	if !ownedLeafStill(ctx, path, opened) {
+		return ErrUnavailable
 	}
 	data, err := io.ReadAll(io.LimitReader(file, int64(limit+1)))
 	if err != nil {
-		return nil, nil, ErrUnavailable
+		return ErrUnavailable
 	}
 	if legacyArtifactPostReadHook != nil {
 		legacyArtifactPostReadHook()
 	}
-	return data, info, nil
+	if err := validate(data); err != nil {
+		return err
+	}
+	if !ownedLeafStill(ctx, path, opened) {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // ownedLeafStill repeats the identity and size check after a read, so a leaf
@@ -362,17 +370,16 @@ func readReceiptWith(ctx context.Context, root string, valid func(Identity) bool
 	if err != nil {
 		return Receipt{}, err
 	}
-	data, info, err := readOwnedRegular(ctx, filepath.Join(dir, ReceiptFile), MaxReceiptBytes)
+	var receipt Receipt
+	err = readOwnedRegular(ctx, filepath.Join(dir, ReceiptFile), MaxReceiptBytes, func(data []byte) error {
+		if decodeExact(data, MaxReceiptBytes, &receipt) != nil ||
+			receipt.Version != Version || !valid(receipt.Identity) {
+			return ErrInvalid
+		}
+		return nil
+	})
 	if err != nil {
 		return Receipt{}, err
-	}
-	var receipt Receipt
-	if decodeExact(data, MaxReceiptBytes, &receipt) != nil ||
-		receipt.Version != Version || !valid(receipt.Identity) {
-		return Receipt{}, ErrInvalid
-	}
-	if !ownedLeafStill(ctx, filepath.Join(dir, ReceiptFile), info) {
-		return Receipt{}, ErrUnavailable
 	}
 	return receipt, nil
 }
