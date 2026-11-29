@@ -17,12 +17,7 @@ func newMutationRepoFixture(t *testing.T) mutationCopyFixture {
 		t.Fatal(err)
 	}
 	f := mutationCopyFixture{root: root, source: filepath.Join(root, "repo"), home: filepath.Join(root, "home"), tmp: filepath.Join(root, "tmp"), env: platform.Env{}}
-	for _, entry := range testutil.CleanEnv(t) {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok {
-			f.env[k] = v
-		}
-	}
+	testutil.MergeEnv(f.env, testutil.CleanEnv(t))
 	f.env["HOME"], f.env["USERPROFILE"], f.env["XDG_CONFIG_HOME"], f.env["TMPDIR"] = f.home, f.home, filepath.Join(root, "config"), f.tmp
 	f.env["GIT_CONFIG_GLOBAL"], f.env["GIT_CONFIG_SYSTEM"] = os.DevNull, os.DevNull
 	f.env["GIT_AUTHOR_NAME"], f.env["GIT_COMMITTER_NAME"] = "fixture", "fixture"

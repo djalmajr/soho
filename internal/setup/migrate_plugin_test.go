@@ -89,12 +89,7 @@ func migratePluginFixture(t *testing.T) (platform.Env, string, string, string, s
 		}
 	}
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	// Every executable the migration resolves must come from the fixture.
 	env["PATH"] = bin
 	if runtime.GOOS == "windows" {

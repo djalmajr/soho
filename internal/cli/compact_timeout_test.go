@@ -7,6 +7,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,7 +50,18 @@ func compactTimeoutReads(t *testing.T, f *compactPhaseDispatchFixture) int {
 	return countArgvPrefix(f.calls(t), compactReadArgv("worker"))
 }
 
+// The fixture's screen reads advance the logical clock on every poll.
+// Waiting for the production polling interval adds wall time without changing
+// the configured timeout or the number of reads that proves it.
+func skipCompactTimeoutFixturePollWait(t *testing.T) {
+	t.Helper()
+	previous := compactSleep
+	compactSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { compactSleep = previous })
+}
+
 func TestCompactCommandReadsCompactTimeoutKey(t *testing.T) {
+	skipCompactTimeoutFixturePollWait(t)
 	// The pinned clock advances 30 s per read, so the 90 s cap runs out on
 	// the third poll and the 300000 ms default on the tenth: the number of
 	// screen reads is the deadline the phase actually got.
@@ -91,6 +103,7 @@ func TestCompactCommandReadsCompactTimeoutKey(t *testing.T) {
 }
 
 func TestDispatchCompactTimeoutFrictionLine(t *testing.T) {
+	skipCompactTimeoutFixturePollWait(t)
 	// A timeout in the phase (exit 9) keeps today's stderr line and adds the
 	// friction line with the effective limit, in the numberSeconds form. The
 	// pinned clock advances 30 s per read, as in the cmdCompact test, so the

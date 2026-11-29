@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
@@ -276,6 +277,42 @@ func TestSpawnHcTimeoutScreenWriteUnavailable(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSpawnHcTimeoutScreenKeepsRegistryWhenCallerLookupFails(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":false,"status":{"state":"working"}}`},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: `{"text":"dialog\nfooter","complete":true}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	var removed bool
+	disconnect := func(args []string, result platform.RunResult) platform.RunResult {
+		if len(args) > 0 && args[0] == "rm" && result.Status != nil && *result.Status == 0 {
+			if err := os.Remove(filepath.Join(bin, "hc.json")); err != nil {
+				t.Fatal(err)
+			}
+			removed = true
+		}
+		return result
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, _, _ := spawnHcExitWithLaunch(t, bin, []string{"worker", "--kind", "pi", "--timeout", "300ms"}, ctx, env, cwd, conn, disconnect)
+	if !removed || exit == nil || exit.Code != 4 {
+		t.Fatalf("removed=%t exit=%+v, want cleanup and the startup failure", removed, exit)
+	}
+	path, saved := strings.CutPrefix(exit.Msg, `agent worker still not ready after 0.3s; last visible line: "footer"; screen saved to `)
+	if !saved || filepath.Dir(path) != filepath.Join(state, "sX", "spawn-screens") {
+		t.Fatalf("startup failure=%q, want a screen under the resolved registry", exit.Msg)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "dialog\nfooter" {
+		t.Fatalf("saved screen=%q err=%v", data, err)
 	}
 }
 

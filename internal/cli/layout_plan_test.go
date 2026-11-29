@@ -358,12 +358,7 @@ func TestLayoutPlanFromInsideTheSkillGitCheckout(t *testing.T) {
 	})
 	entries := fakecli.Env(testutil.CleanEnv(t), bin, fakecli.EnvOptions{IncludeBasePath: true})
 	env := platform.Env{}
-	for _, entry := range entries {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, entries)
 	home := t.TempDir()
 	env["HERDR_ENV"], env["HERDR_PANE_ID"], env["HERDR_WORKSPACE_ID"] = "1", "C", "ws"
 	env["SOHO_SKILL_DIR"] = skill

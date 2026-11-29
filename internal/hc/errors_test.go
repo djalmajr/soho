@@ -5,7 +5,6 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/platform"
@@ -20,12 +19,7 @@ func TestMain(m *testing.M) { fakecli.RunTests(m) }
 func hcEnvFromDir(t *testing.T, dir string) platform.Env {
 	t.Helper()
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), dir) {
-		k, v, ok := strings.Cut(item, "=")
-		if ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir))
 	return env
 }
 

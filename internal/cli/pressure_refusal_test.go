@@ -73,12 +73,7 @@ func runPressureFixture(t *testing.T) (env platform.Env, root, bin, state, brief
 	}
 	entries := fakecli.Env(testutil.CleanEnv(t), bin)
 	env = platform.Env{}
-	for _, entry := range entries {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, entries)
 	env["HERDR_ENV"], env["HERDR_WORKSPACE_ID"], env["SOHO_DIR"] = "1", "ws", stateDir
 	env["SOHO_ROLES"], env["SOHO_SKILL_DIR"] = rolesDir, testSkillDir(t)
 	env["SOHO_LANES"], env["SOHO_LAYOUT"], env["SOHO_REGRID"] = "off", "split", "off"

@@ -1426,7 +1426,7 @@ func TestUpdateAllIsRefusedUnderNowritePinsTheFullMessage(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("code=%d, want 2", code)
 	}
-	want := "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]'; rejected: update (1 extra argument not allowed) — unset SOHO_NOWRITE to write\n"
+	want := "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]'; rejected: update (1 extra argument not allowed) — unset SOHO_NOWRITE to write\n"
 	if errOut != want {
 		t.Fatalf("stderr mismatch:\n got: %q\nwant: %q", errOut, want)
 	}

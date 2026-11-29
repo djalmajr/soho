@@ -85,8 +85,19 @@ func readReleasedPanes(dir string) []ReleasedPane {
 // the file is rewritten atomically. A pane that fails the get for any other
 // cause is kept, so a herdr outage never wipes the registry.
 func releasedPanesWrite(ctx *Config, env platform.Env, cwd string, mutate func(rows []ReleasedPane) []ReleasedPane) {
+	if err := releasedPanesWriteErr(ctx, env, cwd, mutate); err != nil {
+		panic(err)
+	}
+}
+
+// releasedPanesWriteErr applies the same locked read/prune/rewrite as the
+// existing callers, but reports the atomic write failure to the caller that
+// needs to handle it (a failed Pi launch). It does not recover panics from
+// other failures; only the ordinary write error is returned.
+func releasedPanesWriteErr(ctx *Config, env platform.Env, cwd string, mutate func(rows []ReleasedPane) []ReleasedPane) error {
 	sd := StateDir(ctx, env, cwd)
 	svc := backend.New(env)
+	var writeErr error
 	WithRosterLock(sd, func() {
 		current := readReleasedPanes(sd)
 		pruned := make([]ReleasedPane, 0, len(current))
@@ -95,8 +106,9 @@ func releasedPanesWrite(ctx *Config, env platform.Env, cwd string, mutate func(r
 				pruned = append(pruned, row)
 			}
 		}
-		writeReleasedPanes(sd, mutate(pruned))
+		writeErr = writeReleasedPanesErr(sd, mutate(pruned))
 	})
+	return writeErr
 }
 
 // ReleasedPanesRecord registers a release without --close: one row per
@@ -128,6 +140,12 @@ func ReleasedPanesForget(ctx *Config, env platform.Env, cwd string, pane string)
 }
 
 func writeReleasedPanes(dir string, rows []ReleasedPane) {
+	if err := writeReleasedPanesErr(dir, rows); err != nil {
+		panic(err)
+	}
+}
+
+func writeReleasedPanesErr(dir string, rows []ReleasedPane) error {
 	lines := make([]string, 0, len(rows)+1)
 	lines = append(lines, releasedPanesHeader)
 	for _, row := range rows {
@@ -137,9 +155,22 @@ func writeReleasedPanes(dir string, rows []ReleasedPane) {
 	if len(lines) != 0 {
 		content = strings.Join(lines, "\n") + "\n"
 	}
-	if err := platform.AtomicWrite(filepath.Join(dir, releasedPanesFile), content); err != nil {
-		panic(err)
-	}
+	return platform.AtomicWrite(filepath.Join(dir, releasedPanesFile), content)
+}
+
+// ReleasedPanesRecordErr registers a release without --close and reports a
+// bounded registry write failure. It is the Pi failed-start variant of
+// ReleasedPanesRecord; the existing callers keep their panic-on-write behavior.
+func ReleasedPanesRecordErr(ctx *Config, env platform.Env, cwd string, name, pane, kind string) error {
+	return releasedPanesWriteErr(ctx, env, cwd, func(rows []ReleasedPane) []ReleasedPane {
+		for i, row := range rows {
+			if row.Name == name && row.Pane == pane {
+				rows = append(rows[:i], rows[i+1:]...)
+				break
+			}
+		}
+		return append(rows, ReleasedPane{Name: name, Pane: pane, Kind: kind, Released: NowStamp(platform.Now())})
+	})
 }
 
 // OrphansOf classifies a herdr agent list into the orphans of the current

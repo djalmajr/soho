@@ -727,6 +727,10 @@ func TestDispatchHcBusyQueuedReceipts(t *testing.T) {
 					if _, err := fakecli.Install(t, f.bin, "hc", rules); err != nil {
 						t.Fatal(err)
 					}
+					if flag == "--amend" {
+						f.hcRules = rules
+						f.scriptDispatchHc(t)
+					}
 					code, out, stderr := f.run(t, "worker", f.brief, flag, "--no-wait")
 					if code != 0 || !strings.Contains(out, `"wait_status":"queued"`) {
 						t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
@@ -768,6 +772,9 @@ func TestDispatchHcBusyQueueRefusalAndSendError(t *testing.T) {
 			rules := []fakecli.Rule{{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "working")}, {Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Code: 10, Stderr: `{"error":{"kind":"status_mismatch","message":"busy"}}`}, {Argv: []string{"send", "--json", "--", "worker"}, ArgvPrefix: true, Code: 1, Stderr: `{"error":{"kind":"unavailable","message":"failed"}}`}}
 			rules = append(rules, guardProbeRules()...)
 			f := newDispatchHcFixture(t, rules)
+			if tc.flag == "--amend" {
+				f.scriptDispatchHc(t)
+			}
 			rosterPath := filepath.Join(f.sd, "agents.tsv")
 			roster, err := os.ReadFile(rosterPath)
 			if err != nil {

@@ -410,3 +410,13 @@ func rolesJSONArray(rows []roleTableRow) []any {
 func CmdRolesJSON(env platform.Env, cwd string) {
 	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("roles", rolesJSONArray(collectRoles(nil, env, cwd)))))
 }
+
+// RoleDeclaredReadOnly reports an explicit mode: read-only while preserving
+// the edit role precedence used by dispatch. An unspecified mode is not read-only.
+func RoleDeclaredReadOnly(role string, env platform.Env, cwd string) bool {
+	if hasWord(EditRoles, role) {
+		return false
+	}
+	file := RoleFile(role, env, cwd)
+	return file != "" && FmGet(file, "mode") == "read-only"
+}

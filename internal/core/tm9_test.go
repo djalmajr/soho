@@ -289,11 +289,7 @@ func tm9LiveWorkerFixture(t *testing.T, rows []string, rules []fakecli.Rule) (pl
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range testutil.CleanEnv(t) {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["SOHO_SKILL_DIR"] = testSkillDir(t)
 	env["HERDR_WORKSPACE_ID"] = "ws"
 	env["HOME"] = filepath.Join(root, "home")

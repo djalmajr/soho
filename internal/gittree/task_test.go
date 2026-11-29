@@ -45,11 +45,7 @@ func audit338FixtureWith(t *testing.T, build func(root string) []fakecli.Rule) (
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(item, "="); ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR"} {
 		env[key] = root
 	}

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
@@ -368,5 +370,186 @@ func TestDispatchSecurityAdvisoryTracksPersistedWorker(t *testing.T) {
 				t.Fatal("dispatch changed the roster")
 			}
 		})
+	}
+}
+
+// OMP fixtures bind the receipt to one settled pane identity. The hash format
+// is the one spawn records for a managed launch: quoted path, approvals, name,
+// kind, pane, terminal and the three session fields.
+func ompDispatchReceipt(policy, approvals string) string {
+	key := fmt.Sprintf("%q", []string{policy, approvals, "worker", "omp", "p2", "term1", "path", "herdr:omp", "session-1"})
+	return "omp-policy:v3:" + fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+}
+
+const ompDispatchIdentityReply = `{"result":{"agent":{"name":"worker","pane_id":"p2","terminal_id":"term1","agent":"omp","agent_status":"idle","state_change_seq":1,"workspace_id":"ws","agent_session":{"kind":"path","source":"herdr:omp","value":"session-1"}}}}`
+
+// ompRoleDispatchFixture installs an OMP roster row opened with the policy of
+// receiptRole (or no receipt at all). An empty paneReply leaves the identity
+// unverifiable, which models a replaced or unreadable settled worker.
+func ompRoleDispatchFixture(t *testing.T, rosterRole, receiptRole string, withReceipt bool, paneReply string) *dispatchArrivalFixture {
+	t.Helper()
+	var rules []fakecli.Rule
+	if paneReply == "" {
+		paneReply = ompDispatchIdentityReply
+	}
+	rules = append(rules, fakecli.Rule{Argv: []string{"agent", "get", "p2"}, Stdout: paneReply})
+	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0", rules...)
+	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+	for _, item := range []struct{ name, mode string }{
+		{"implementer", "edit"}, {"scouter", "read-only"}, {"reviewer", "read-only"},
+	} {
+		writeRoleFixture(t, filepath.Join(f.root, "roles", item.name+".md"), fmt.Sprintf("---\nname: %s\nmode: %s\n---\nRole body.\n", item.name, item.mode))
+	}
+	receipt := ""
+	if withReceipt {
+		policy, err := spawn.OMPManagedPolicy(f.env, f.root, receiptRole)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt = ompDispatchReceipt(policy, "ask")
+	}
+	row := strings.Join([]string{"worker", "p2", "omp", rosterRole, "anthropic", "1", "", "now", "fixture/model", "ask", rosterRole, "", "", "", "high", "inherit", "", "--approval-mode always-ask", "", receipt}, "\t")
+	writeRoleFixture(t, filepath.Join(f.state, "ws", "agents.tsv"), "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"+row+"\n")
+	return f
+}
+
+func TestDispatchOMPRolePolicyGuard(t *testing.T) {
+	const editBrief = "Type: backend\n# Owned files\n- app.go\n"
+	const readBrief = "Type: review\nRead it.\n"
+	for _, tc := range []struct {
+		name, rosterRole, receiptRole, brief, override, want, notWant string
+		withReceipt                                                   bool
+		badIdentity                                                   bool
+		wantCode                                                      int
+	}{
+		{
+			name: "edit override against read-only launch", rosterRole: "scouter", receiptRole: "scouter", withReceipt: true,
+			brief: editBrief, override: "implementer", wantCode: 2,
+			want:    "opened with the managed OMP policy omp-managed-read-only-v1.yml, not omp-managed-v3.yml",
+			notWant: "Pass --role",
+		},
+		{
+			name: "read-only override against edit launch", rosterRole: "implementer", receiptRole: "implementer", withReceipt: true,
+			brief: readBrief, override: "scouter", wantCode: 2,
+			want:    "opened with the managed OMP policy omp-managed-v3.yml, not omp-managed-read-only-v1.yml",
+			notWant: "Pass --role",
+		},
+		{
+			name: "same read-only role with a recorded edit policy", rosterRole: "scouter", receiptRole: "implementer", withReceipt: true,
+			brief: readBrief, override: "scouter", wantCode: 2,
+			want: "opened with the managed OMP policy omp-managed-v3.yml, not omp-managed-read-only-v1.yml",
+		},
+		{
+			name: "same edit role with a recorded read-only policy", rosterRole: "implementer", receiptRole: "scouter", withReceipt: true,
+			brief: editBrief, override: "implementer", wantCode: 2,
+			want: "opened with the managed OMP policy omp-managed-read-only-v1.yml, not omp-managed-v3.yml",
+		},
+		{
+			name: "implicit read-only role with a recorded edit policy", rosterRole: "scouter", receiptRole: "implementer", withReceipt: true,
+			brief: readBrief, wantCode: 2,
+			want: "opened with the managed OMP policy omp-managed-v3.yml, not omp-managed-read-only-v1.yml",
+		},
+		{
+			name: "implicit edit role with a recorded read-only policy", rosterRole: "implementer", receiptRole: "scouter", withReceipt: true,
+			brief: editBrief, wantCode: 2,
+			want: "opened with the managed OMP policy omp-managed-read-only-v1.yml, not omp-managed-v3.yml",
+		},
+		{
+			name: "same read-only role without a receipt", rosterRole: "scouter",
+			brief: readBrief, override: "scouter", wantCode: 2,
+			want: "has no verified managed OMP opening policy",
+		},
+		{
+			name: "lost identity cannot prove read-only override", rosterRole: "implementer", receiptRole: "implementer", withReceipt: true,
+			badIdentity: true, brief: readBrief, override: "scouter", wantCode: 2,
+			want: "has no verified managed OMP opening policy",
+		},
+		{
+			name: "lost identity cannot prove edit override", rosterRole: "scouter", receiptRole: "scouter", withReceipt: true,
+			badIdentity: true, brief: editBrief, override: "implementer", wantCode: 2,
+			want: "has no verified managed OMP opening policy",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pane := ""
+			if tc.badIdentity {
+				pane = strings.Replace(ompDispatchIdentityReply, "session-1", "replaced-session", 1)
+			}
+			f := ompRoleDispatchFixture(t, tc.rosterRole, tc.receiptRole, tc.withReceipt, pane)
+			writeRoleFixture(t, f.brief, tc.brief)
+			before := mustRead(t, filepath.Join(f.state, "ws", "agents.tsv"))
+			args := []string{"worker", f.brief, "--no-wait"}
+			if tc.override != "" {
+				args = append(args, "--role", tc.override)
+			}
+			code, out, msg := f.run(t, args...)
+			if code != tc.wantCode || !strings.Contains(msg, tc.want) ||
+				(tc.notWant != "" && strings.Contains(msg, tc.notWant)) {
+				t.Fatalf("code=%d out=%q msg=%q want=%q notWant=%q", code, out, msg, tc.want, tc.notWant)
+			}
+			selectedRole := tc.override
+			if selectedRole == "" {
+				selectedRole = tc.rosterRole
+			}
+			if !strings.Contains(msg, "Spawn a new '"+selectedRole+"' OMP worker") {
+				t.Fatalf("remedy did not name a new worker: %q", msg)
+			}
+			assertRoleNoSend(t, f)
+			if mustRead(t, filepath.Join(f.state, "ws", "agents.tsv")) != before {
+				t.Fatal("refusal changed the roster")
+			}
+		})
+	}
+}
+
+func TestDispatchOMPRolePolicyAllowsVerifiedAndLegacy(t *testing.T) {
+	const readBrief = "Type: review\nRead it.\n"
+	for _, tc := range []struct {
+		name, rosterRole, receiptRole, override string
+		withReceipt                             bool
+	}{
+		{name: "compatible read-only override", rosterRole: "scouter", receiptRole: "scouter", withReceipt: true, override: "reviewer"},
+		{name: "ordinary same-role legacy path", rosterRole: "scouter"},
+		{name: "verified implicit role with matching policy", rosterRole: "scouter", receiptRole: "scouter", withReceipt: true},
+		{name: "same edit role without a receipt", rosterRole: "implementer", override: "implementer"},
+		{name: "verified same read-only role", rosterRole: "scouter", receiptRole: "scouter", override: "scouter", withReceipt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := ompRoleDispatchFixture(t, tc.rosterRole, tc.receiptRole, tc.withReceipt, "")
+			writeRoleFixture(t, f.brief, readBrief)
+			args := []string{"worker", f.brief, "--no-wait"}
+			if tc.override != "" {
+				args = append(args, "--role", tc.override)
+			}
+			code, out, msg := f.run(t, args...)
+			for _, forbidden := range []string{"cannot change a launch policy", "no verified managed OMP opening policy", "asks for edits"} {
+				if strings.Contains(msg, forbidden) {
+					t.Fatalf("guard blocked a compatible request: code=%d out=%q msg=%q", code, out, msg)
+				}
+			}
+			if code != 0 {
+				t.Fatalf("compatible dispatch exit=%d out=%q msg=%q", code, out, msg)
+			}
+			calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "herdr.json"))
+			if err != nil || countArgvPrefix(calls, []string{"agent", "prompt"}) != 1 {
+				t.Fatalf("compatible dispatch did not send the prompt: code=%d calls=%v err=%v", code, calls, err)
+			}
+		})
+	}
+}
+
+// The read-only edit refusal must not hand an OMP worker a --role remedy: the
+// built-in edit tools stay denied for the worker's process lifetime.
+func TestDispatchOMPReadOnlyBriefNamesSpawnRemedy(t *testing.T) {
+	f := ompRoleDispatchFixture(t, "scouter", "scouter", true, "")
+	writeRoleFixture(t, f.brief, "Type: backend\n# Owned files\n- app.go\n")
+	before := mustRead(t, filepath.Join(f.state, "ws", "agents.tsv"))
+	code, out, msg := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 2 || !strings.Contains(msg, "spawn an edit-role OMP worker with implementer (soho spawn implementer --kind omp)") || strings.Contains(msg, "Pass --role") {
+		t.Fatalf("code=%d out=%q msg=%q", code, out, msg)
+	}
+	assertRoleNoSend(t, f)
+	if mustRead(t, filepath.Join(f.state, "ws", "agents.tsv")) != before {
+		t.Fatal("refusal changed the roster")
 	}
 }

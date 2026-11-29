@@ -39,12 +39,7 @@ func setupTM5CommandFixture(t *testing.T) (platform.Env, string) {
 		t.Fatalf("git init: %s: %v", output, err)
 	}
 	env := platform.Env{}
-	for _, item := range testutil.CleanEnv(t) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	for key := range env {
 		if key == "SOHO_FAKECLI_CONFIG" {
 			continue

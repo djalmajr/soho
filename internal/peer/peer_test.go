@@ -32,7 +32,17 @@ func TestMain(m *testing.M) {
 	// package, so the expected prompts built in the tests match the
 	// emitted ones byte for byte.
 	peerNow = func() time.Time { return peerTestNow }
-	fakecli.RunTests(m)
+	fakecli.Main()
+	home, err := os.MkdirTemp("", "soho-test-home-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	restore := platform.SetCurrentUserHomeForTest(func() (string, error) { return home, nil })
+	fakecli.RunTests(m, func() {
+		restore()
+		os.RemoveAll(home)
+	})
 }
 
 // peerTestSentTime is the header's send time at the pinned instant.

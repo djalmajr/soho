@@ -1,0 +1,289 @@
+// Command soho-ci-affected prints the import paths of the Go packages a
+// diff between two commits can affect, one per line.
+//
+// The workflow uses it to scope a pull request check: the packages that
+// contain changed .go files (or an embedded file under them), plus every
+// package in the module that imports one of them transitively, whether the
+// import is production, in-package test or external test. A change
+// to go.mod, go.sum or .github/workflows/** makes every package affected,
+// and a diff with no Go-relevant change prints nothing (the caller then
+// runs no tests and passes). Uses git and go list -json ./... as child
+// processes and nothing else; no new module dependencies.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// goPackage is the subset of go list -json fields the rule needs.
+type goPackage struct {
+	ImportPath   string   `json:"ImportPath"`
+	Dir          string   `json:"Dir"`
+	EmbedFiles   []string `json:"EmbedFiles"`
+	Imports      []string `json:"Imports"`
+	TestImports  []string `json:"TestImports"`
+	XTestImports []string `json:"XTestImports"`
+}
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("soho-ci-affected", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	base := flags.String("base", "", "base commit (or ref) to diff from")
+	head := flags.String("head", "", "head commit (or ref) to diff to")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *base == "" || *head == "" {
+		return fmt.Errorf("--base and --head are required")
+	}
+
+	root, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
+
+	changed, err := changedFiles(root, *base, *head)
+	if err != nil {
+		return err
+	}
+
+	packages, err := listPackages(root)
+	if err != nil {
+		return err
+	}
+	if len(packages) == 0 {
+		return fmt.Errorf("go list found no packages")
+	}
+
+	if allPackagesTrigger(changed) {
+		return printPackages(stdout, packages)
+	}
+
+	// The packages that contain changed Go files (or a changed file embedded
+	// under them), then every module package importing one of them transitively.
+	direct := directPackages(changed, packages, root)
+	if len(direct) == 0 {
+		return nil
+	}
+	affected := reverseExpansion(direct, packages)
+
+	var out []string
+	for _, p := range packages {
+		if affected[p.ImportPath] {
+			out = append(out, p.ImportPath)
+		}
+	}
+	sort.Strings(out)
+	for _, p := range out {
+		if _, err := fmt.Fprintln(stdout, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// allPackagesTrigger reports whether the diff touches go.mod, go.sum or
+// .github/workflows/**, in which case every package is affected.
+func allPackagesTrigger(changed []string) bool {
+	for _, f := range changed {
+		if f == "go.mod" || f == "go.sum" || strings.HasPrefix(f, ".github/workflows/") {
+			return true
+		}
+	}
+	return false
+}
+
+// changedFiles runs git diff --name-only --no-renames -z <base> <head> and
+// returns the changed paths relative to the repository root, one per entry.
+// The -z format keeps paths with spaces (or newlines) intact. --no-renames
+// keeps the source path of a renamed .go file, so the package it came from
+// is selected too.
+func changedFiles(root, base, head string) ([]string, error) {
+	cmd := exec.Command("git", "diff", "--name-only", "--no-renames", "-z", base, head)
+	cmd.Dir = root
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git diff %s %s: %s: %w", base, head, strings.TrimSpace(stderr.String()), err)
+	}
+	names := bytes.Split(stdout.Bytes(), []byte{0})
+	files := make([]string, 0, len(names))
+	for _, n := range names {
+		if len(n) == 0 {
+			continue
+		}
+		files = append(files, string(n))
+	}
+	return files, nil
+}
+
+// listPackages runs go list -json ./... in root and decodes the JSON stream.
+func listPackages(root string) ([]goPackage, error) {
+	cmd := exec.Command("go", "list", "-json", "./...")
+	cmd.Dir = root
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("go list: %s: %w", strings.TrimSpace(stderr.String()), err)
+	}
+	decoder := json.NewDecoder(&stdout)
+	var packages []goPackage
+	for {
+		var p goPackage
+		err := decoder.Decode(&p)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse go list output: %w", err)
+		}
+		if p.ImportPath == "" || p.Dir == "" {
+			continue
+		}
+		packages = append(packages, p)
+	}
+	return packages, nil
+}
+
+// printPackages prints every package's import path, sorted, one per line.
+func printPackages(stdout io.Writer, packages []goPackage) error {
+	var out []string
+	for _, p := range packages {
+		out = append(out, p.ImportPath)
+	}
+	sort.Strings(out)
+	for _, p := range out {
+		if _, err := fmt.Fprintln(stdout, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// relativeDir returns the package's directory relative to the repository
+// root, with forward slashes; the root itself is the empty string.
+func relativeDir(root, pkgDir string) (string, error) {
+	rel, err := filepath.Rel(root, pkgDir)
+	if err != nil {
+		return "", err
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "." {
+		rel = ""
+	}
+	return rel, nil
+}
+
+// directPackages finds the packages that contain a changed .go file or a
+// changed file embedded under them, as import paths.
+func directPackages(changed []string, packages []goPackage, root string) []string {
+	// Map each package's relative directory to its import path.
+	byDir := make(map[string]string, len(packages))
+	for _, p := range packages {
+		rel, err := relativeDir(root, p.Dir)
+		if err != nil {
+			continue
+		}
+		byDir[rel] = p.ImportPath
+	}
+
+	direct := map[string]bool{}
+	for _, f := range changed {
+		if strings.HasSuffix(f, ".go") {
+			dir := path.Dir(f)
+			if dir == "." {
+				dir = ""
+			}
+			if imp, ok := byDir[dir]; ok {
+				direct[imp] = true
+			}
+			continue
+		}
+		for _, p := range packages {
+			rel, err := relativeDir(root, p.Dir)
+			if err != nil {
+				continue
+			}
+			for _, embedFile := range p.EmbedFiles {
+				// An embedded file's path is relative to the package dir.
+				if path.Join(rel, embedFile) == f {
+					direct[p.ImportPath] = true
+				}
+			}
+		}
+	}
+
+	out := make([]string, 0, len(direct))
+	for imp := range direct {
+		out = append(out, imp)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// reverseExpansion adds every module package that imports a direct package
+// transitively.
+func reverseExpansion(direct []string, packages []goPackage) map[string]bool {
+	moduleImports := make(map[string]map[string]bool, len(packages))
+	importPaths := make(map[string]bool, len(packages))
+	for _, p := range packages {
+		importPaths[p.ImportPath] = true
+	}
+	for _, p := range packages {
+		set := make(map[string]bool, len(p.Imports)+len(p.TestImports)+len(p.XTestImports))
+		for _, imports := range [][]string{p.Imports, p.TestImports, p.XTestImports} {
+			for _, imp := range imports {
+				if importPaths[imp] {
+					set[imp] = true
+				}
+			}
+		}
+		moduleImports[p.ImportPath] = set
+	}
+
+	reverse := make(map[string][]string, len(packages))
+	for _, p := range packages {
+		for imp := range moduleImports[p.ImportPath] {
+			reverse[imp] = append(reverse[imp], p.ImportPath)
+		}
+	}
+
+	affected := make(map[string]bool, len(packages))
+	queue := make([]string, 0, len(direct))
+	for _, imp := range direct {
+		if !affected[imp] {
+			affected[imp] = true
+			queue = append(queue, imp)
+		}
+	}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		for _, importer := range reverse[dir] {
+			if !affected[importer] {
+				affected[importer] = true
+				queue = append(queue, importer)
+			}
+		}
+	}
+	return affected
+}

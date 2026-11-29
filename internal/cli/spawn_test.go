@@ -71,12 +71,7 @@ func TestSpawnEntryCatchJavaScriptCases(t *testing.T) {
 func commandSpawnEnv(t *testing.T, root, state, bin string) platform.Env {
 	t.Helper()
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["HOME"] = root
 	env["HERDR_ENV"] = "1"
 	env["HERDR_WORKSPACE_ID"] = "ws"

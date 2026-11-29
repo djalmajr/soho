@@ -17,7 +17,19 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
-func TestMain(m *testing.M) { fakecli.RunTests(m) }
+func TestMain(m *testing.M) {
+	fakecli.Main()
+	home, err := os.MkdirTemp("", "soho-test-home-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	restore := platform.SetCurrentUserHomeForTest(func() (string, error) { return home, nil })
+	fakecli.RunTests(m, func() {
+		restore()
+		os.RemoveAll(home)
+	})
+}
 
 func TestSetupReadCommands(t *testing.T) {
 	t.Run("// JS: \"unifiedDiff: equal contents produce no diff\"", func(t *testing.T) {
@@ -239,12 +251,7 @@ func TestSetupDetectJavaScriptCases(t *testing.T) {
 func fakeEnv(t *testing.T, bin string) platform.Env {
 	t.Helper()
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	// Keep host-installed assistant CLIs out of test execution; every available
 	// executable must come from the fixture directory.
 	env["PATH"] = bin
@@ -560,4 +567,30 @@ func TestNoMigrationLocalRefreshLeavesSharedSettingsAlone(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, ".claude", "settings.local.json")); err != nil {
 		t.Fatalf("local hooks missing: %v", err)
 	}
+}
+
+func TestSetupDetectOMP(t *testing.T) {
+	bin := t.TempDir()
+	if _, err := fakecli.Install(t, bin, "omp", nil); err != nil {
+		t.Fatal(err)
+	}
+	env := fakeEnv(t, bin)
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR"} {
+		env[key] = t.TempDir()
+	}
+	doc := Detect(&core.Config{}, env, t.TempDir())
+	kinds, _ := doc.Get("kinds")
+	for _, raw := range kinds.([]any) {
+		row := raw.(*jsonjs.Object)
+		if kind, _ := row.Get("kind"); kind != "omp" {
+			continue
+		}
+		for k, want := range map[string]any{"executable": "omp", "installed": true, "family": "by model", "effort_ceiling": "max"} {
+			if got, _ := row.Get(k); got != want {
+				t.Errorf("OMP detect %s = %v, want %v", k, got, want)
+			}
+		}
+		return
+	}
+	t.Fatal("setup detection omitted OMP")
 }

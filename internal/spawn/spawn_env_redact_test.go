@@ -147,6 +147,11 @@ func TestSpawnEnvLaneRefusalOutput(t *testing.T) {
 	for _, kind := range []string{"pi", "codex"} {
 		t.Run("group-kind-"+kind, func(t *testing.T) {
 			cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+			// An existing roster path can contain the same word as the canary.
+			cwd = filepath.Join(cwd, "full-fixture")
+			if err := os.Mkdir(cwd, 0o700); err != nil {
+				t.Fatal(err)
+			}
 			// An explicitly chosen Pi worker is admitted to either group.
 			// A full group still refuses before connecting to start it.
 			env["SELECTED_CANARY"], env["SOHO_LANES"] = "full", "on"
@@ -164,14 +169,17 @@ func TestSpawnEnvLaneRefusalOutput(t *testing.T) {
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
+			before := envFixtureState(t, state)
 			conn := newFakeSpawnRPCConn()
 			exit, out, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--fresh", "--kind", "pi", "--env-from", "SELECTED_CANARY"}, ctx, env, cwd, conn)
 			if exit == nil || exit.Code != 10 || !strings.Contains(out.String(), `"status":"busy"`) {
 				t.Fatalf("wrong exit: %+v; out=%s stderr=%s", exit, out, stderr)
 			}
 			public := out.String() + stderr.String()
-			for _, contents := range envFixtureState(t, state) {
-				public += contents
+			for path, contents := range envFixtureState(t, state) {
+				if contents != before[path] {
+					public += contents
+				}
 			}
 			if strings.Contains(public, env["SELECTED_CANARY"]) {
 				t.Fatal("lane refusal leaked selected word")

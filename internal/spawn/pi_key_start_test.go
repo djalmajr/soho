@@ -53,11 +53,19 @@ func TestHcPiKeyStartup(t *testing.T) {
 				kill.Code = 1
 				kill.Stderr = `{"error":{"kind":"internal","message":"close failed"}}`
 			}
-			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker}, read, kill, fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`})
+			// A managed Codex worker must present its exact Core identity and
+			// receipt. The Pi cases stay on the legacy ready observation.
+			workerStatus := hcReadyWorker
+			conn := newFakeSpawnRPCConn()
+			if tc.kind == "codex" {
+				workerStatus = workerExitRecord("codex", "idle")
+				seedWorkerExitReceipt(conn)
+			}
+			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerStatus}, read, kill, fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`})
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
-			exit, out, stderr, calls := spawnHcExitWithConn(t, bin, []string{"worker"}, ctx, env, cwd, newFakeSpawnRPCConn())
+			exit, out, stderr, calls := spawnHcExitWithConn(t, bin, []string{"worker"}, ctx, env, cwd, conn)
 			reads, readAt, kills, rms, killAt, rmAt := 0, -1, 0, 0, -1, -1
 			for i, c := range calls {
 				switch c.Argv[0] {

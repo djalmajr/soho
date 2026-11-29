@@ -102,7 +102,7 @@ Or install it from GitHub, for example with the tag of the installed release:
 herdr plugin install djalmajr/soho/plugin --ref <tag>
 ```
 
-The `team`, `roster` and `doctor` actions open the team panel on the workspace currently focused in Herdr (which can differ from the invoking shell's `HERDR_*` variables): `team` and `roster` start on the team view, `doctor` starts on the doctor view. The panel names the resolved workspace and cwd on its first line, and never refreshes by itself (`r` reloads). Its only writes are `x` (release the selected worker) and `g` (`gc --yes`), and only after their on-screen confirmation; every other CLI call runs with `SOHO_NOWRITE=1`.
+The `team`, `roster` and `doctor` actions open the team panel on the workspace currently focused in Herdr (which can differ from the invoking shell's `HERDR_*` variables): `team` and `roster` start on the team view, `doctor` starts on the doctor view, and `--view release` starts on the release view (`5` switches to it and `Tab` cycles back). The panel names the resolved workspace and cwd on its first line, and never refreshes by itself (`r` reloads). Its only writes are `x` (release the selected worker) and `g` (`gc --yes`), and only after their on-screen confirmation; every other CLI call runs with `SOHO_NOWRITE=1`. The release view shows the facts of the release round reported by `soho release-status` (the branch and its version, the release PR with state and draft flag, the newest `v*` tag, the scope items of the release PR body with their state and the extra merged PRs), and it is always read-only.
 
 ### Finding a session
 

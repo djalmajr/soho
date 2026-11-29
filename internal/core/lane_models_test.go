@@ -89,11 +89,11 @@ func TestLiveModelCountsWaitsForWorkspaceLockWithoutProbing(t *testing.T) {
 	if _, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{{Argv: []string{"agent", "get", "live1"}, Stdout: `{"result":{"agent":{"agent_status":"working"}}}`}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	// The fixture's keys win (HOME, XDG_CONFIG_HOME, SOHO_DIR, PATH). PATH is
+	// handled explicitly: the fixture's git-only PATH stays, and the fake
+	// binary directory goes in front so the fake herdr resolves.
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
+	env["PATH"] = bin + string(os.PathListSeparator) + env["PATH"]
 	ws := filepath.Join(env.Get("SOHO_DIR"), "ws")
 	if err := os.MkdirAll(ws, 0o700); err != nil {
 		t.Fatal(err)
@@ -157,11 +157,11 @@ func TestLiveModelCountsServerScope(t *testing.T) {
 	if _, err := fakecli.Install(t, bin, "herdr", rules); err != nil {
 		t.Fatal(err)
 	}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	// The fixture's keys win (HOME, XDG_CONFIG_HOME, SOHO_DIR, PATH). PATH is
+	// handled explicitly: the fixture's git-only PATH stays, and the fake
+	// binary directory goes in front so the fake herdr resolves.
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
+	env["PATH"] = bin + string(os.PathListSeparator) + env["PATH"]
 	root := env.Get("SOHO_DIR")
 	for dir, rows := range map[string]string{
 		"ws1": strings.Join([]string{modelCountRow("live1", "m1"), modelCountRow("gone", "m1"), modelCountRow("released-state", "m1")}, "\n") + "\n",

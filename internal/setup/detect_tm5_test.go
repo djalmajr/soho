@@ -264,12 +264,7 @@ func TestSetupDetectTM5PolicyCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		env = platform.Env{}
-		for _, item := range fakecli.Env(testutil.CleanEnv(t), bin, fakecli.EnvOptions{SystemPath: "/usr/bin:/bin"}) {
-			key, value, ok := strings.Cut(item, "=")
-			if ok {
-				env[key] = value
-			}
-		}
+		testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin, fakecli.EnvOptions{SystemPath: "/usr/bin:/bin"}))
 		home := t.TempDir()
 		env["HOME"], env["USERPROFILE"], env["XDG_CONFIG_HOME"], env["TMPDIR"] = home, home, filepath.Join(home, ".config"), t.TempDir()
 		env["SOHO_SKILL_DIR"] = filepath.Join("..", "..", "skills", "soho")
