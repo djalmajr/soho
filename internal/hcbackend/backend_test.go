@@ -94,11 +94,7 @@ func fakeHc(t *testing.T, rules []fakecli.Rule) (platform.Env, func() []fakecli.
 	}
 	list := fakecli.Env(testutil.CleanEnv(t), dir)
 	env := platform.Env{}
-	for _, item := range list {
-		if k, v, ok := strings.Cut(item, "="); ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, list)
 	env["HC_TERMINAL_ID"] = "t1"
 	return env, func() []fakecli.Call {
 		calls, err := fakecli.ReadCallsForConfig(filepath.Join(env["SOHO_FAKECLI_CONFIG"], "hc.json"))

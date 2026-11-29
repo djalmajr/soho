@@ -249,12 +249,7 @@ func TestSetupDetectJavaScriptCases(t *testing.T) {
 func fakeEnv(t *testing.T, bin string) platform.Env {
 	t.Helper()
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	// Keep host-installed assistant CLIs out of test execution; every available
 	// executable must come from the fixture directory.
 	env["PATH"] = bin

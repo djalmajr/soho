@@ -23,11 +23,7 @@ func orphanFixture(t *testing.T, rosterRows, releasedRows []string, agentsJSON, 
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range testutil.CleanEnv(t) {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["SOHO_SKILL_DIR"] = testSkillDir(t)
 	env["HERDR_WORKSPACE_ID"] = "ws"
 	env["SOHO_DIR"] = filepath.Join(root, "state")
@@ -146,11 +142,7 @@ func TestOrphansOfFailedPaneListClassifiesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range testutil.CleanEnv(t) {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["SOHO_SKILL_DIR"] = testSkillDir(t)
 	env["HERDR_WORKSPACE_ID"] = "ws"
 	env["SOHO_DIR"] = filepath.Join(root, "state")
@@ -182,11 +174,7 @@ func releasedPanesWriteFixture(t *testing.T, okPanes, gonePanes []string) (platf
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range testutil.CleanEnv(t) {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["SOHO_SKILL_DIR"] = testSkillDir(t)
 	env["HERDR_WORKSPACE_ID"] = "ws"
 	env["SOHO_DIR"] = filepath.Join(root, "state")

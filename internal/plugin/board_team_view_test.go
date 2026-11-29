@@ -333,12 +333,7 @@ func TestBoardTeamViewLoopOpensLoadsAndReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}) {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}))
 	env["HERDR_BIN_PATH"] = herdr
 	env["HERDR_WORKSPACE_ID"] = "shell-ws" // the row's target must win over the shell decoy
 	env["HERDR_PANE_ID"] = "shell-pane"
@@ -582,12 +577,7 @@ func startBoardTeamLoop(t *testing.T) (*os.File, string, chan os.Signal, chan in
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}) {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}))
 	env["HERDR_BIN_PATH"] = herdr
 	input, writer, err := os.Pipe()
 	if err != nil {

@@ -35,12 +35,7 @@ func pickerTeamFixture(t *testing.T, rules []fakecli.Rule) (platform.Env, string
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}) {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}))
 	env["HERDR_BIN_PATH"] = herdr
 	env["HERDR_WORKSPACE_ID"] = "shell-ws"
 	env["HERDR_PANE_ID"] = "shell-pane"

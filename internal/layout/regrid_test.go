@@ -44,11 +44,7 @@ func layoutFake(t *testing.T, rules []fakecli.Rule) (platform.Env, *core.Config,
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["HERDR_ENV"], env["HERDR_WORKSPACE_ID"], env["SOHO_DIR"] = "1", "ws", filepath.Join(root, "state")
 	env["SOHO_SKILL_DIR"], env["TMPDIR"] = "../../skills/soho", filepath.Join(root, "tmp")
 	cwd := root

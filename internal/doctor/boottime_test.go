@@ -46,11 +46,7 @@ func TestDoctorBootNoticeCheapConditions(t *testing.T) {
 				t.Fatal(err)
 			}
 			env := platform.Env{}
-			for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-				if k, v, ok := strings.Cut(item, "="); ok {
-					env[k] = v
-				}
-			}
+			testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 			env["PATH"], env["SOHO_DIR"], env["HERDR_WORKSPACE_ID"] = bin, filepath.Join(root, "state"), "ws"
 			stamp := "20261003T100000"
 			if name == "after-boot" {

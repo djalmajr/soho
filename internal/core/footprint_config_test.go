@@ -50,12 +50,7 @@ func footprintConfigSetFixture(t *testing.T) (*Config, platform.Env, string, str
 	}
 	base := testutil.CleanEnv(t)
 	env := platform.Env{}
-	for _, item := range base {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, base)
 	env["HOME"] = home
 	env["USERPROFILE"] = home
 	env["SOHO_SKILL_DIR"] = skill

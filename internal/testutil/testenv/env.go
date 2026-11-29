@@ -84,3 +84,24 @@ func CleanEnv(t testing.TB) []string {
 	return append(env, "HERDR_SOCKET_PATH="+filepath.Join(t.TempDir(), "herdr.sock"), "TMPDIR="+t.TempDir(),
 		"SOHO_PRESSURE_DISK_FREE_PERCENT=0", "SOHO_PRESSURE_SWAP_PERCENT=0")
 }
+
+// MergeEnv adds pairs to env one at a time, but only for a key the env does
+// not already hold: a pair never overwrites a key the fixture set (HOME,
+// XDG_CONFIG_HOME, SOHO_DIR, PATH, HERDR_WORKSPACE_ID, ...), so an inherited
+// process value can never silently repoint the fixture at the developer's
+// real machine. A key the fixture did not set is added exactly as written;
+// a pair without an equals sign or with an empty key is skipped. A test
+// that deliberately wants an inherited or fake-binary value over the
+// fixture's sets the key itself after the call, with a comment saying why.
+func MergeEnv(env map[string]string, pairs []string) {
+	for _, pair := range pairs {
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok || key == "" {
+			continue
+		}
+		if _, already := env[key]; already {
+			continue
+		}
+		env[key] = value
+	}
+}

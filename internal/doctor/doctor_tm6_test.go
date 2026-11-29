@@ -45,12 +45,8 @@ func tm6DoctorEnv(t *testing.T) (platform.Env, string) {
 			t.Fatal(err)
 		}
 	}
-	clean := map[string]string{}
-	for _, item := range testutil.CleanEnv(t) {
-		if key, value, ok := strings.Cut(item, "="); ok {
-			clean[key] = value
-		}
-	}
+	clean := platform.Env{}
+	testutil.MergeEnv(clean, testutil.CleanEnv(t))
 	clean["HOME"], clean["USERPROFILE"], clean["PATH"] = home, home, bin
 	clean["XDG_CONFIG_HOME"] = filepath.Join(home, ".config")
 	delete(clean, "OPENCODE_CONFIG")

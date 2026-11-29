@@ -23,11 +23,7 @@ func tm6CLIEnv(t *testing.T) (platform.Env, string) {
 	t.Helper()
 	base, cwd := commandFixture(t)
 	clean := platform.Env{}
-	for _, item := range testutil.CleanEnv(t) {
-		if key, value, ok := strings.Cut(item, "="); ok {
-			clean[key] = value
-		}
-	}
+	testutil.MergeEnv(clean, testutil.CleanEnv(t))
 	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "HERDR_WORKSPACE_ID"} {
 		clean[key] = base.Get(key)
 	}

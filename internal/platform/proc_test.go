@@ -26,12 +26,7 @@ import (
 func procTestEnv(t *testing.T) Env {
 	t.Helper()
 	env := Env{}
-	for _, item := range testutil.CleanEnv(t) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	psPath, err := exec.LookPath("ps")
 	if err != nil {
 		t.Skip("ps is not available (the production process code depends on it)")

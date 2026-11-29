@@ -12,7 +12,6 @@ package collaboration
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -43,11 +42,7 @@ func hcIdentityFixture(t *testing.T, repo, addr, record string, exit int) (strin
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["SOHO_TRANSPORT"] = "hc"
 	env["HC_TERMINAL_ID"] = "t1"
 	return stateDir, env, bin

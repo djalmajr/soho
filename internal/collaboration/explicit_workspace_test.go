@@ -46,11 +46,7 @@ func explicitWsFixture(t *testing.T, repo, envCaller, agentWorkspace string) (st
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	if envCaller != "" {
 		env["HERDR_WORKSPACE_ID"] = envCaller
 	}
@@ -170,11 +166,7 @@ func hcExplicitWsFixture(t *testing.T, repo, callerID, callerSession string) (st
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["SOHO_TRANSPORT"] = "hc"
 	if callerID != "" {
 		env["HC_TERMINAL_ID"] = callerID

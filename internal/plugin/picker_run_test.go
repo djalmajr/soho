@@ -44,12 +44,7 @@ func TestPickerRunExecutesAbsoluteCmdThroughPlatformInvocation(t *testing.T) {
 	}
 	entries := fakecli.Env(testutil.CleanEnv(t), pathDir)
 	env := platform.Env{"COMSPEC": cmd}
-	for _, entry := range entries {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, entries)
 	got := pickerRun(contextpkg.Background(), target, []string{"find", "has space"}, env, "win32", 5000, "")
 	if got.NotFound || got.Status == nil || *got.Status != 0 || got.Resolved != target {
 		t.Fatalf("pickerRun result=%#v, want successful exact-path run", got)

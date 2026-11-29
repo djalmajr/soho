@@ -409,12 +409,7 @@ func newModelSetHcFixture(t *testing.T, screen string) *modelSetHcFixture {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["HC_TERMINAL_ID"] = "t1"
 	env["SOHO_TRANSPORT"] = "hc"
 	env["SOHO_DIR"] = state

@@ -3,7 +3,6 @@ package plugin
 import (
 	contextpkg "context"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/platform"
@@ -32,12 +31,7 @@ func TestTeamCallSetsDelegatedPane(t *testing.T) {
 				t.Fatal(err)
 			}
 			env := platform.Env{}
-			for _, entry := range fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}) {
-				key, value, ok := strings.Cut(entry, "=")
-				if ok {
-					env[key] = value
-				}
-			}
+			testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}))
 			env["HERDR_BIN_PATH"] = cli
 			// The shell's decoy ids must lose to the focused target's.
 			env["HERDR_WORKSPACE_ID"] = "shell-ws"

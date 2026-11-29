@@ -54,12 +54,7 @@ func newCompactFixture(t *testing.T, kind string, rules []fakecli.Rule) *compact
 	}
 	entries := fakecli.Env(testutil.CleanEnv(t), bin)
 	env := platform.Env{}
-	for _, entry := range entries {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, entries)
 	env["HERDR_ENV"] = "1"
 	env["SOHO_DIR"] = state
 	env["HERDR_WORKSPACE_ID"] = "ws"

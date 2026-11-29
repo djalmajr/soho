@@ -70,12 +70,7 @@ func teamEnv(t *testing.T, dir string, values map[string]string) platform.Env {
 	t.Helper()
 	entries := fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true})
 	env := platform.Env{}
-	for _, entry := range entries {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, entries)
 	for key, value := range values {
 		env[key] = value
 	}
