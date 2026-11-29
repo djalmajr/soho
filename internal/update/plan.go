@@ -115,14 +115,35 @@ func MarkedBlockPart(root string) Part {
 	if target == "" {
 		return Part{Name: PartBlock, State: StateMissing, Detail: filepath.Join(root, "AGENTS.md")}
 	}
-	result := setuptext.SetupBlockResult(&raw)
+	return markedBlockPart(target, &raw)
+}
+
+// MarkedBlockPartFor computes the marked block row for the one file the
+// no-migration setup refresh would write: that file's block is compared
+// against the current setup text, read-only. A missing file counts as
+// missing, never as the canonical default.
+func MarkedBlockPartFor(file string) Part {
+	raw, err := platform.ReadTextFile(file)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Part{Name: PartBlock, State: StateMissing, Detail: file}
+		}
+		return Part{Name: PartBlock, State: StateRefused, Detail: err.Error()}
+	}
+	return markedBlockPart(file, &raw)
+}
+
+// markedBlockPart compares the raw text of one file against the current
+// setup text and names it in the row, read-only.
+func markedBlockPart(file string, raw *string) Part {
+	result := setuptext.SetupBlockResult(raw)
 	if result == nil {
-		return Part{Name: PartBlock, State: StateRefused, Detail: "the marked block is unpaired in " + target}
+		return Part{Name: PartBlock, State: StateRefused, Detail: "the marked block is unpaired in " + file}
 	}
-	if *result == raw {
-		return Part{Name: PartBlock, State: StateUnchanged, Detail: target}
+	if *result == *raw {
+		return Part{Name: PartBlock, State: StateUnchanged, Detail: file}
 	}
-	return Part{Name: PartBlock, State: StateDiffers, Detail: target}
+	return Part{Name: PartBlock, State: StateDiffers, Detail: file}
 }
 
 // HooksPart computes the hooks row: the canonical Claude settings file and
@@ -170,6 +191,87 @@ func HooksPart(root string) Part {
 	}
 	if len(differing) > 0 {
 		return Part{Name: PartHooks, State: worst, Detail: strings.Join(differing, ", ")}
+	}
+	return Part{Name: PartHooks, State: worst, Detail: first}
+}
+
+// HooksPartFor computes the hooks row for the selected target: the Claude
+// settings file the refresh would write (the local settings file in local
+// mode, the canonical one otherwise), the codex hooks file and the pi
+// extension are compared against the current setup text, read-only. A
+// missing pi extension counts as differs because the refresh writes it; a
+// stale one does too. An unmarked pi extension leaves the refresh untouched
+// by the writer's own warning, so it counts as unchanged. The state names
+// the worst of the files present, and the detail names the differing files.
+func HooksPartFor(root string, local bool) Part {
+	settingsRel := ".claude/settings.json"
+	if local {
+		settingsRel = ".claude/settings.local.json"
+	}
+	settings := filepath.Join(root, filepath.FromSlash(settingsRel))
+	codex := filepath.Join(root, filepath.FromSlash(".codex/hooks.json"))
+	pi := filepath.Join(root, filepath.FromSlash(".pi/extensions/soho-inbound.ts"))
+	// Only the settings and codex files that exist take a part: a missing
+	// settings file is the existing setup checks' business, not this row's.
+	worst := StateUnchanged
+	present := 0
+	first := ""
+	var differing []string
+	for _, path := range []string{settings, codex} {
+		raw, err := platform.ReadTextFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return Part{Name: PartHooks, State: StateRefused, Detail: err.Error()}
+		}
+		if present == 0 {
+			first = path
+		}
+		present++
+		var merged *string
+		if strings.HasSuffix(path, "hooks.json") {
+			merged = setuptext.CodexHooksResult(&raw)
+		} else {
+			merged = setuptext.SettingsHooksResult(&raw)
+		}
+		if merged == nil {
+			return Part{Name: PartHooks, State: StateRefused, Detail: "the hooks file is unreadable or unpaired: " + path}
+		}
+		if *merged != raw {
+			worst = StateDiffers
+			differing = append(differing, path)
+		}
+	}
+	piRaw, err := platform.ReadTextFile(pi)
+	switch {
+	case err == nil:
+		present++
+		if first == "" {
+			first = pi
+		}
+		merged := setuptext.PiInboundResult(&piRaw)
+		if merged == nil {
+			// An unmarked extension is left untouched by the writer's own
+			// warning: the refresh changes nothing about it.
+			break
+		}
+		if *merged != piRaw {
+			worst = StateDiffers
+			differing = append(differing, pi)
+		}
+	case os.IsNotExist(err):
+		// The refresh writes the extension: an absent file counts as differs.
+		worst = StateDiffers
+		differing = append(differing, pi)
+	default:
+		return Part{Name: PartHooks, State: StateRefused, Detail: err.Error()}
+	}
+	if len(differing) > 0 {
+		return Part{Name: PartHooks, State: worst, Detail: strings.Join(differing, ", ")}
+	}
+	if first == "" {
+		first = settings
 	}
 	return Part{Name: PartHooks, State: worst, Detail: first}
 }

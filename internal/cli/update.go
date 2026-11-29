@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -35,6 +36,24 @@ const skillReexecOutputLimit = 4096
 // directory, the same destination `soho install` uses by default. Tests
 // replace it with a path inside their fixture.
 var selfExecutable = os.Executable
+
+// formerNamesReason is the one reason the former-name refusal gives: the
+// files present, and the one-time migration command that fixes them.
+func formerNamesReason(paths []string) string {
+	return fmt.Sprintf("former-name configuration or state is present (%s); run 'soho setup' once to migrate them (no files were changed)", strings.Join(paths, ", "))
+}
+
+// warnFormerNames prints the refusal reason and exits 2 when the project
+// still carries former-name configuration or state, which setup migrates
+// once. It refuses before any write in the --project flow.
+func warnFormerNames(env platform.Env) {
+	cwd, _ := os.Getwd()
+	former := setup.FormerNameLeftovers(env, cwd)
+	if len(former) == 0 {
+		return
+	}
+	platform.DieFriction("update: "+formerNamesReason(former), 2)
+}
 
 // cmdUpdate checks for and installs the newest release of the running
 // binary's channel. The channel comes from the binary's own version string
@@ -117,6 +136,13 @@ func cmdUpdate(args []string, env platform.Env) int {
 
 	if *check {
 		return updateCheck(effective, *jsonOut, env)
+	}
+
+	// A project refresh on former-name configuration or state refuses before
+	// any write: the plan, the install, the home skill refresh and the
+	// project refresh all follow, so nothing touches the tree.
+	if *project {
+		warnFormerNames(env)
 	}
 
 	// The update replaces the running binary in its own directory, so the
@@ -238,7 +264,8 @@ func cmdUpdatePlan(env platform.Env, versionFlag string, jsonOut bool, effective
 			tag = res.Newest.Tag
 		}
 	}
-	root := platform.ProjectRoot(env, cwd)
+	target := setup.RefreshTargetFor(env, cwd)
+	former := setup.FormerNameLeftovers(env, cwd)
 	channel := effective
 	if !named && checkErr == nil {
 		channel = res.Channel
@@ -246,8 +273,8 @@ func cmdUpdatePlan(env platform.Env, versionFlag string, jsonOut bool, effective
 	parts := []update.Part{
 		update.BinaryPart(tag, channel, current, checkErr, named),
 		update.HomeSkillPart(env, version),
-		update.MarkedBlockPart(root),
-		update.HooksPart(root),
+		blockPart(target, former),
+		hooksPart(target, former),
 		update.PluginPart(tag),
 	}
 	updateAvailable := false
@@ -286,7 +313,7 @@ func cmdUpdateApplyAfterSame(env platform.Env, channel, tag string, project, jso
 	if project {
 		cmdUpdateProject(env, cwd)
 	}
-	printApplyTable(env, cwd, channel, tag, project, jsonOut, "same", "")
+	printApplyTable(env, cwd, channel, tag, project, jsonOut, "same", "", nil)
 	return 0
 }
 
@@ -299,21 +326,60 @@ func cmdUpdateApplyAfterInstall(env platform.Env, res install.Result, channel, t
 	if res.Destination == "" {
 		platform.Die("update: the install reported no destination", 1)
 	}
-	if err := reexecSkill(res.Destination, env); err != nil {
+	skillLine, err := reexecSkill(res.Destination, env)
+	if err != nil {
 		platform.Die("update: re-exec of the installed binary failed: "+err.Error(), 1)
 	}
 	if project {
 		cmdUpdateProject(env, cwd)
 	}
-	printApplyTable(env, cwd, channel, tag, project, jsonOut, "installed", res.Destination)
+	printApplyTable(env, cwd, channel, tag, project, jsonOut, "installed", res.Destination, &skillLine)
 	return 0
+}
+
+// homeSkillLinePattern is the child's one status line: "home skill: <state> (<dir>)",
+// with an optional ": reason" tail on the skipped and refused states.
+var homeSkillLinePattern = regexp.MustCompile(`^home skill: (\S+) \(([^)]*)\)`)
+
+// homeSkillStatus is the parsed form of the installed binary's status line:
+// the state it printed, the directory it names, and -- only when the line
+// does not parse -- the raw line that could not be read.
+type homeSkillStatus struct {
+	state string
+	dir   string
+	raw   string
+}
+
+// parseHomeSkillStatus reads the installed binary's home-skill status line
+// out of the captured output, so the table carries the child's own result
+// instead of recomputing the comparison with the running process's bundle.
+// A line that does not parse yields the unknown state and the raw line.
+func parseHomeSkillStatus(out string) homeSkillStatus {
+	first := ""
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if first == "" {
+			first = line
+		}
+		if !strings.HasPrefix(line, "home skill: ") {
+			continue
+		}
+		if m := homeSkillLinePattern.FindStringSubmatch(line); m != nil {
+			return homeSkillStatus{state: m[1], dir: m[2]}
+		}
+		return homeSkillStatus{state: update.StateUnknown, raw: line}
+	}
+	return homeSkillStatus{state: update.StateUnknown, raw: first}
 }
 
 // reexecSkill re-execs the installed binary with the internal --skill step,
 // which writes its own embedded bundle. The child's captured output is
 // printed verbatim. A bounded timeout and bounded output keep it a step,
 // never a hang.
-func reexecSkill(dest string, env platform.Env) error {
+func reexecSkill(dest string, env platform.Env) (homeSkillStatus, error) {
 	childEnv := env.Clone()
 	childEnv["SOHO_BIN"] = dest
 	argv := make([]string, 0, len(childEnv))
@@ -332,7 +398,7 @@ func reexecSkill(dest string, env platform.Env) error {
 	cmd.Stdout = &out
 	cmd.Stderr = &limitedWriter{w: &errOut, n: skillReexecOutputLimit}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start: %w", err)
+		return homeSkillStatus{}, fmt.Errorf("start: %w", err)
 	}
 	runErr := cmd.Wait()
 	if out.String() != "" {
@@ -343,11 +409,11 @@ func reexecSkill(dest string, env platform.Env) error {
 			fmt.Fprintln(platform.Stdout, s)
 		}
 		if ctx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("timed out after %s", skillReexecTimeout)
+			return homeSkillStatus{}, fmt.Errorf("timed out after %s", skillReexecTimeout)
 		}
-		return fmt.Errorf("exited: %w", runErr)
+		return homeSkillStatus{}, fmt.Errorf("exited: %w", runErr)
 	}
-	return nil
+	return parseHomeSkillStatus(out.String()), nil
 }
 
 // cmdUpdateProject refreshes the project's marked block and hooks through
@@ -363,23 +429,33 @@ func cmdUpdateProject(env platform.Env, cwd string) {
 
 // printApplyTable re-reads the state after the apply and prints the
 // per-part table (text or --json).
-func printApplyTable(env platform.Env, cwd, channel, tag string, project, jsonOut bool, binaryState, binaryDetail string) {
+func printApplyTable(env platform.Env, cwd, channel, tag string, project, jsonOut bool, binaryState, binaryDetail string, skillStatus *homeSkillStatus) {
 	cwd2 := cwd
 	if cwd2 == "" {
 		cwd2, _ = os.Getwd()
 	}
-	root := platform.ProjectRoot(env, cwd2)
 	detail := binaryDetail
 	if binaryState == "same" {
 		detail = "already up to date"
 	} else if detail == "" {
 		detail = "installed " + tag
 	}
+	target := setup.RefreshTargetFor(env, cwd2)
+	var skillPart update.Part
+	if skillStatus != nil {
+		if skillStatus.raw != "" {
+			skillPart = update.Part{Name: update.PartHomeSkill, State: skillStatus.state, Detail: skillStatus.raw}
+		} else {
+			skillPart = update.Part{Name: update.PartHomeSkill, State: skillStatus.state, Detail: skillStatus.dir}
+		}
+	} else {
+		skillPart = update.HomeSkillPart(env, version)
+	}
 	parts := []update.Part{
 		{Name: update.PartBinary, State: binaryState, Detail: detail},
-		update.HomeSkillPart(env, version),
-		projectPart(project, root),
-		projectHooksPart(project, root),
+		skillPart,
+		projectPart(project, target),
+		projectHooksPart(project, target),
 		update.PluginPart(tag),
 	}
 	p := &update.Plan{
@@ -400,21 +476,41 @@ func printApplyTable(env platform.Env, cwd, channel, tag string, project, jsonOu
 }
 
 // projectPart reports the block row: skipped when --project was not asked
-// for, otherwise the post-apply state.
-func projectPart(project bool, root string) update.Part {
+// for, otherwise the selected target's post-apply state.
+func projectPart(project bool, target setup.RefreshTarget) update.Part {
 	if !project {
 		return update.Part{Name: update.PartBlock, State: update.StateSkipped, Detail: "no --project"}
 	}
-	return update.MarkedBlockPart(root)
+	return blockPart(target, nil)
 }
 
 // projectHooksPart reports the hooks row: skipped when --project was not
-// asked for, otherwise the post-apply state.
-func projectHooksPart(project bool, root string) update.Part {
+// asked for, otherwise the selected target's post-apply state.
+func projectHooksPart(project bool, target setup.RefreshTarget) update.Part {
 	if !project {
 		return update.Part{Name: update.PartHooks, State: update.StateSkipped, Detail: "no --project"}
 	}
-	return update.HooksPart(root)
+	return hooksPart(target, nil)
+}
+
+// blockPart reports the marked block row for the selected target: refused
+// with the former-names reason when former-name configuration or state is
+// present, else the target file's post-apply state.
+func blockPart(target setup.RefreshTarget, former []string) update.Part {
+	if len(former) > 0 {
+		return update.Part{Name: update.PartBlock, State: update.StateRefused, Detail: formerNamesReason(former)}
+	}
+	return update.MarkedBlockPartFor(target.Dest)
+}
+
+// hooksPart reports the hooks row for the selected target: refused with the
+// former-names reason when former-name configuration or state is present,
+// else the selected settings, codex and pi files' post-apply state.
+func hooksPart(target setup.RefreshTarget, former []string) update.Part {
+	if len(former) > 0 {
+		return update.Part{Name: update.PartHooks, State: update.StateRefused, Detail: formerNamesReason(former)}
+	}
+	return update.HooksPartFor(target.Root, target.Local)
 }
 
 // skillUpdateAdvice is the one-line instruction to update the home skill to

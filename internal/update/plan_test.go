@@ -237,3 +237,100 @@ func TestHomeSkillPartDevBuildMissingSkips(t *testing.T) {
 		t.Fatalf("part = %+v, want skipped", part)
 	}
 }
+
+// TestMarkedBlockPartForStates proves the target-aware block row reads one
+// file — never the canonical default — and names that file in the row.
+func TestMarkedBlockPartForStates(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		root := t.TempDir()
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"))
+		if part.Name != PartBlock || part.State != StateMissing {
+			t.Fatalf("part = %+v, want missing", part)
+		}
+		if part.Detail != filepath.Join(root, "CLAUDE.local.md") {
+			t.Fatalf("part.Detail = %q, want the selected file", part.Detail)
+		}
+	})
+	t.Run("unchanged", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, "CLAUDE.local.md", "Here is the instructions.\n\n"+setuptext.SetupBlock()+"\n")
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"))
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged", part)
+		}
+	})
+	t.Run("differs", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, "CLAUDE.local.md", "stale block:\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n")
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"))
+		if part.State != StateDiffers {
+			t.Fatalf("part = %+v, want differs", part)
+		}
+	})
+	t.Run("refused", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, "CLAUDE.local.md", "<!-- soho:start -->\nno end marker\n")
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"))
+		if part.State != StateRefused {
+			t.Fatalf("part = %+v, want refused", part)
+		}
+	})
+}
+
+// TestHooksPartForStates proves the target-aware hooks row reads the
+// selected settings file — never the canonical one in local mode — and
+// reports the pi extension that the refresh writes.
+func TestHooksPartForStates(t *testing.T) {
+	t.Run("canonical selects the canonical settings file", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", *setuptext.SettingsHooksResult(nil))
+		writeFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundExtension())
+		part := HooksPartFor(root, false)
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged", part)
+		}
+		if part.Detail != filepath.Join(root, ".claude", "settings.json") {
+			t.Fatalf("part.Detail = %q, want the canonical settings file", part.Detail)
+		}
+	})
+	t.Run("local selects the local settings file, never the canonical one", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", "stale canonical")
+		writeFile(t, root, ".claude/settings.local.json", *setuptext.SettingsHooksResult(nil))
+		writeFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundExtension())
+		part := HooksPartFor(root, true)
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged", part)
+		}
+		if strings.Contains(part.Detail, "settings.json") && !strings.Contains(part.Detail, "settings.local.json") {
+			t.Fatalf("part.Detail = %q, want the local settings file", part.Detail)
+		}
+	})
+	t.Run("missing pi extension differs", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.json", *setuptext.SettingsHooksResult(nil))
+		part := HooksPartFor(root, false)
+		if part.State != StateDiffers {
+			t.Fatalf("part = %+v, want differs", part)
+		}
+		if !strings.Contains(part.Detail, ".pi/extensions/soho-inbound.ts") {
+			t.Fatalf("part.Detail = %q, want the pi extension path", part.Detail)
+		}
+	})
+	t.Run("stale pi extension differs", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".pi/extensions/soho-inbound.ts", setuptext.PiInboundMarker+"\n// stale extension\n")
+		part := HooksPartFor(root, false)
+		if part.State != StateDiffers {
+			t.Fatalf("part = %+v, want differs", part)
+		}
+	})
+	t.Run("unmarked pi extension is unchanged", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".pi/extensions/soho-inbound.ts", "// project-owned extension\n")
+		part := HooksPartFor(root, false)
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged", part)
+		}
+	})
+}

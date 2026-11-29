@@ -17,6 +17,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/setuptext"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	skillassets "github.com/djalmajr/soho/skills"
@@ -1117,7 +1118,8 @@ func TestUpdateAllRefreshesTheSkillThroughTheInstalledBinary(t *testing.T) {
 	if string(data) != "stale skill v0.3.1\n" {
 		t.Fatalf("the home skill was rewritten by the running process: %q", data)
 	}
-	// The table prints the refresh row from the outer state (stale).
+	// The table prints the installed binary's own result for the home skill:
+	// the fake prints no status line, so the row is unknown.
 	if !strings.Contains(out, "soho update --all") {
 		t.Fatalf("stdout misses the table:\n%s", out)
 	}
@@ -1274,12 +1276,14 @@ func TestUpdateHelpPrintsThePlanAndAllLines(t *testing.T) {
 	}
 }
 
-// TestUpdateAllWithProjectDoesNotMigratePlugin proves the fix for F1: an
-// --all --project refresh on a legacy project (former plugin registered, no
-// djalmajr.soho, a former project conf) never runs the former-plugin
-// migration — no herdr plugin command, no migrate lines, no former-config
-// rename — and still writes the marked block and the hooks. The fixture shape
-// follows the reviewer's probe (soh523-rev-20261129T140629.probe.go).
+// TestUpdateAllWithProjectDoesNotMigratePlugin proves F1: an --all --project
+// refresh on a legacy project (a former plugin registered, no djalmajr.soho)
+// never runs the former-plugin migration — no herdr plugin command, no
+// migrate lines, no former-config rename — and still writes the marked block
+// and the hooks. A former-name conf or state directory refuses the refresh
+// entirely before any write (TestUpdateProjectRefusesFormerNames), so it is
+// not in this fixture. The fixture shape follows the reviewer's probe
+// (soh523-rev-20261129T140629.probe.go).
 func TestUpdateAllWithProjectDoesNotMigratePlugin(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
@@ -1293,14 +1297,6 @@ func TestUpdateAllWithProjectDoesNotMigratePlugin(t *testing.T) {
 	}
 	agents := filepath.Join(root, "AGENTS.md")
 	if err := os.WriteFile(agents, []byte("# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	agentsDir := filepath.Join(root, ".agents")
-	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	formerConf := filepath.Join(agentsDir, "herdr-soho.conf")
-	if err := os.WriteFile(formerConf, []byte("panes=3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	configToml := filepath.Join(herdrHome, "config.toml")
@@ -1364,15 +1360,7 @@ func TestUpdateAllWithProjectDoesNotMigratePlugin(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); err != nil {
 		t.Fatalf("claude settings not written: %v\n%s", err, out)
 	}
-	// No former-name migration: the former project conf is untouched and no
-	// soho.conf appeared.
-	data, err = os.ReadFile(formerConf)
-	if err != nil || string(data) != "panes=3\n" {
-		t.Fatalf("the former project conf changed: %q, %v", data, err)
-	}
-	if _, err := os.Stat(filepath.Join(agentsDir, "soho.conf")); !os.IsNotExist(err) {
-		t.Fatalf("a soho.conf appeared next to the former conf (err=%v)", err)
-	}
+	// No former-plugin or former-name migration.
 	if strings.Contains(out, "migrate:") {
 		t.Fatalf("stdout printed migration lines:\n%s", out)
 	}
@@ -1439,5 +1427,311 @@ func TestUpdateAllIsRefusedUnderNowritePinsTheFullMessage(t *testing.T) {
 	want := "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]'; rejected: update (1 extra argument not allowed) — unset SOHO_NOWRITE to write\n"
 	if errOut != want {
 		t.Fatalf("stderr mismatch:\n got: %q\nwant: %q", errOut, want)
+	}
+}
+
+// TestUpdateApplyAfterInstallNamesTheInstalledHomeSkillRow proves the
+// apply table carries the newly installed binary's own home-skill result:
+// the child prints its status line and the running process reports that
+// line instead of recomputing the comparison against the old bundle.
+func TestUpdateApplyAfterInstallNamesTheInstalledHomeSkillRow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake installed binary is a POSIX shell script")
+	}
+	t.Run("refreshed line", func(t *testing.T) {
+		payload := []byte("#!/bin/sh\nprintf 'home skill: refreshed (fake-home-skill-dir)\\n'\nexit 0\n")
+		srv, _ := fakeBinaryFixture(t, "v0.3.2", payload)
+		dir := t.TempDir()
+		running := filepath.Join(dir, installBinaryName())
+		if err := os.WriteFile(running, []byte("old running binary\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		setSelfExecutable(t, running)
+		setBuildVersion(t, "v0.3.1")
+		home := t.TempDir()
+		skillDir := filepath.Join(home, ".agents", "skills", "soho")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		env := installTestEnv(t, home)
+		env["SOHO_RELEASES_API"] = srv.URL + "/api"
+		env["SOHO_RELEASE_BASE"] = srv.URL + "/releases"
+		code, out, errOut := runUpdateIn(t, t.TempDir(), env, "--all")
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if !strings.Contains(out, "home skill  refreshed") {
+			t.Fatalf("table misses the installed binary's refreshed line:\n%s", out)
+		}
+		if strings.Contains(out, "home skill  differs") {
+			t.Fatalf("table reports the old bundle as differing after the installed binary refreshed:\n%s", out)
+		}
+	})
+	t.Run("unparsable line", func(t *testing.T) {
+		payload := []byte("#!/bin/sh\nprintf 'home skill: unexpected state char (dir)\n'\nexit 0\n")
+		srv, _ := fakeBinaryFixture(t, "v0.3.2", payload)
+		dir := t.TempDir()
+		running := filepath.Join(dir, installBinaryName())
+		if err := os.WriteFile(running, []byte("old running binary\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		setSelfExecutable(t, running)
+		setBuildVersion(t, "v0.3.1")
+		env := installTestEnv(t, t.TempDir())
+		env["SOHO_RELEASES_API"] = srv.URL + "/api"
+		env["SOHO_RELEASE_BASE"] = srv.URL + "/releases"
+		code, out, errOut := runUpdateIn(t, t.TempDir(), env, "--all")
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if !strings.Contains(out, "home skill  unknown") {
+			t.Fatalf("table misses the unknown row for an unparsable line:\n%s", out)
+		}
+		if !strings.Contains(out, "home skill: unexpected state") {
+			t.Fatalf("table misses the raw line as detail:\n%s", out)
+		}
+	})
+}
+
+// TestUpdatePlanAndApplyReportTheSelectedLocalTarget proves the plan and
+// apply rows name the same local target the refresh writer uses: with a
+// current canonical block and a stale local block, the marked block row
+// names the local file in both outputs, and the canonical files are never
+// reported.
+func TestUpdatePlanAndApplyReportTheSelectedLocalTarget(t *testing.T) {
+	root := t.TempDir()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required for the local-mode target row test")
+	}
+	if out, err := exec.Command(gitBin, "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	file := func(rel, text string) {
+		t.Helper()
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonical := "# Project\n\n" + setuptext.SetupBlock()
+	file("AGENTS.md", canonical)
+	file(".agents/soho.conf", "setup_target=local\n")
+	file("CLAUDE.local.md", "# Project\n\n<!-- soho:start -->\nstale local rules\n<!-- soho:end -->\n")
+	if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/soho.conf").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "soho")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), "soho"))
+	planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+	if planCode != 0 {
+		t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
+	}
+	for _, line := range strings.Split(planOut, "\n") {
+		if strings.HasPrefix(line, "  marked block") {
+			if !strings.Contains(line, "CLAUDE.local.md") {
+				t.Fatalf("plan reports a different block row than the selected local target: %q", line)
+			}
+			if strings.Contains(line, "AGENTS.md") {
+				t.Fatalf("plan reports the untouched canonical file for the block row: %q", line)
+			}
+		}
+		if strings.HasPrefix(line, "  hooks") {
+			if strings.Contains(line, "AGENTS.md") || strings.Contains(line, ".claude/settings.json") {
+				t.Fatalf("plan reports the untouched canonical files: %q", line)
+			}
+		}
+	}
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	if code != 0 {
+		t.Fatalf("update failed: code=%d stderr=%q", code, errOut)
+	}
+	afterLocal, err := os.ReadFile(filepath.Join(root, "CLAUDE.local.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(afterLocal), "stale local rules") {
+		t.Fatalf("the local block was not refreshed:\n%s", afterLocal)
+	}
+	if afterCanonical, err := os.ReadFile(filepath.Join(root, "AGENTS.md")); err != nil || string(afterCanonical) != canonical {
+		t.Fatalf("the canonical block changed despite local mode: %q, %v", afterCanonical, err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "  marked block") {
+			if !strings.Contains(line, "CLAUDE.local.md") {
+				t.Fatalf("apply table reports a different block row than the selected local target: %q", line)
+			}
+			if strings.Contains(line, "AGENTS.md") {
+				t.Fatalf("apply table reports the untouched canonical file: %q", line)
+			}
+		}
+		if strings.HasPrefix(line, "  hooks") && strings.Contains(line, ".claude/settings.json") {
+			t.Fatalf("apply table reports the untouched canonical settings file: %q", line)
+		}
+	}
+}
+
+// TestUpdatePlanAndApplyHooksRowReportsThePiExtension proves the hooks row
+// reports the pi extension the writer writes: a missing extension makes the
+// plan row differs and names the extension's path.
+func TestUpdatePlanAndApplyHooksRowReportsThePiExtension(t *testing.T) {
+	root := t.TempDir()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required for the hooks row test")
+	}
+	if out, err := exec.Command(gitBin, "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	file := func(rel, text string) {
+		t.Helper()
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file("AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
+	file(".claude/settings.json", *setuptext.SettingsHooksResult(nil))
+	file(".codex/hooks.json", *setuptext.CodexHooksResult(nil))
+	if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".claude/settings.json", ".codex/hooks.json").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "soho")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), "soho"))
+	planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+	if planCode != 0 {
+		t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
+	}
+	for _, line := range strings.Split(planOut, "\n") {
+		if strings.HasPrefix(line, "  hooks") {
+			if !strings.Contains(line, "differs") {
+				t.Fatalf("a missing pi extension does not make the hooks row differs: %q", line)
+			}
+			if !strings.Contains(line, ".pi/extensions/soho-inbound.ts") {
+				t.Fatalf("the hooks row does not name the missing pi extension: %q", line)
+			}
+		}
+	}
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	if code != 0 {
+		t.Fatalf("update failed: code=%d stderr=%q", code, errOut)
+	}
+	if after, err := os.ReadFile(filepath.Join(root, ".pi", "extensions", "soho-inbound.ts")); err != nil || string(after) != setuptext.PiInboundExtension() {
+		t.Fatalf("the pi extension was not refreshed: %q, %v", after, err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "  hooks") {
+			if !strings.Contains(line, "unchanged") {
+				t.Fatalf("apply table hooks row does not reflect the refreshed extension: %q", line)
+			}
+		}
+	}
+}
+
+// TestUpdateProjectRefusesFormerNames proves a project carrying former-name
+// configuration or state is refused before any write: exit 2, no files
+// changed, and the plan shows the project rows as refused with the same
+// reason.
+func TestUpdateProjectRefusesFormerNames(t *testing.T) {
+	root := t.TempDir()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required for the former-names refusal test")
+	}
+	if out, err := exec.Command(gitBin, "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	agents := filepath.Join(root, "AGENTS.md")
+	stale := "# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"
+	if err := os.WriteFile(agents, []byte(stale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".agents", "herdr-soho.conf"), []byte("setup_target=local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "soho")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), "soho"))
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	if code != 2 {
+		t.Fatalf("code=%d, want 2 (former-name refusal); stdout=%s", code, out)
+	}
+	if !strings.Contains(errOut, "former-name configuration or state is present") || !strings.Contains(errOut, "run 'soho setup' once to migrate them") {
+		t.Fatalf("refusal message misses the files and the migration hint:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, ".agents") || !strings.Contains(errOut, "herdr-soho.conf") {
+		t.Fatalf("refusal message does not name the former file:\n%s", errOut)
+	}
+	if data, err := os.ReadFile(agents); err != nil || string(data) != stale {
+		t.Fatalf("AGENTS.md changed despite the refusal: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "CLAUDE.local.md")); !os.IsNotExist(err) {
+		t.Fatalf("CLAUDE.local.md appeared despite the refusal (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agents", "soho.conf")); !os.IsNotExist(err) {
+		t.Fatalf(".agents/soho.conf appeared despite the refusal (err=%v)", err)
+	}
+	planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+	if planCode != 0 {
+		t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
+	}
+	refused := 0
+	for _, line := range strings.Split(planOut, "\n") {
+		if strings.HasPrefix(line, "  marked block") || strings.HasPrefix(line, "  hooks") {
+			if !strings.Contains(line, "refused") {
+				t.Fatalf("plan row is not refused: %q", line)
+			}
+			if !strings.Contains(line, "former-name configuration or state is present") {
+				t.Fatalf("plan row misses the reason: %q", line)
+			}
+			refused++
+		}
+	}
+	if refused != 2 {
+		t.Fatalf("plan shows %d refused project rows, want 2:\n%s", refused, planOut)
 	}
 }

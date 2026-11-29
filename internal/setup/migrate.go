@@ -238,3 +238,34 @@ func shortRosterError(err error) string {
 	}
 	return err.Error()
 }
+
+// FormerNameLeftovers names the former-name artifacts present in this
+// repository and user configuration for the no-migration refresh: the two
+// former project configs, the former user config directories and the
+// former .herdr-soho state dir. It reuses the migration's own constants
+// and path checks and never reads or writes through them: detection only,
+// so the update --project refusal can name the files that `soho setup`
+// would move without rewriting setup's logic.
+func FormerNameLeftovers(env platform.Env, cwd string) []string {
+	root := platform.ProjectRoot(env, cwd)
+	var out []string
+	for _, base := range formerProjectConfNames {
+		path := filepath.Join(root, ".agents", base)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			out = append(out, path)
+		}
+	}
+	novo := filepath.Dir(platform.UserConfigPath(platform.Current(), env))
+	for _, base := range formerUserConfigDirs {
+		antigo := filepath.Join(filepath.Dir(novo), base)
+		if entries, err := os.ReadDir(antigo); err == nil && len(entries) > 0 {
+			out = append(out, antigo)
+		}
+	}
+	stateRoot := platform.StateProjectRoot(env, cwd)
+	antigoState := filepath.Join(stateRoot, ".herdr-soho")
+	if info, err := os.Stat(antigoState); err == nil && info.IsDir() {
+		out = append(out, antigoState)
+	}
+	return out
+}
