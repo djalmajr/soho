@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 // LegacyLaunch is the private binding of one newly allocated legacy Gemini
@@ -158,38 +160,9 @@ func writeLegacyIndex(path string, rec legacyIndexRecord) error {
 	return nil
 }
 
-func readLegacyIndex(path string, rec *legacyIndexRecord) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		return ErrUnreadable
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, int64(maxIndexBytes+1)))
-	if err != nil {
-		return err
-	}
-	if decodeExact(data, maxIndexBytes, rec) != nil {
-		return ErrMismatched
-	}
-	after, err := os.Lstat(path)
-	if err != nil || !os.SameFile(info, after) || after.Size() != info.Size() {
-		return ErrUnreadable
-	}
-	return nil
-}
-
-// LookupLegacyLaunch reads the exact pane's private binding. A missing entry
-// is ErrNotManaged; a malformed entry is distinct so it can never fall back.
-// A record written before the proof design still decodes; it is simply not
-// proven and any destructive cleanup must refuse it.
-func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
+// openLegacyIndex reads the exact pane binding and keeps the decoded file
+// pinned for callers that retire the generation after cleaning its assets.
+func openLegacyIndex(stateDir, pane string) (*legacyIndex, error) {
 	if !ValidLegacyTerminal(pane) {
 		return nil, ErrMismatched
 	}
@@ -197,11 +170,49 @@ func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Preserve the unmanaged result when this platform has no no-follow
+	// opener and no legacy index was ever created.
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotManaged
+	} else if err != nil {
+		return nil, ErrUnreadable
+	}
+	file, err := platform.OpenRegularFileNoFollow(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotManaged
+	}
+	if err != nil {
+		return nil, ErrUnreadable
+	}
+	index := &legacyIndex{path: path, file: file}
+	launch, err := index.read(pane)
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	index.launch = launch
+	return index, nil
+}
+
+type legacyIndex struct {
+	path   string
+	file   *os.File
+	info   os.FileInfo
+	launch *LegacyLaunch
+}
+
+func (index *legacyIndex) read(pane string) (*LegacyLaunch, error) {
+	info, err := index.file.Stat()
+	if err != nil || !legacyRegular0600OK(info) {
+		return nil, ErrUnreadable
+	}
+	index.info = info
+	data, err := io.ReadAll(io.LimitReader(index.file, int64(maxIndexBytes+1)))
+	if err != nil || int64(len(data)) != info.Size() {
+		return nil, ErrUnreadable
+	}
 	var rec legacyIndexRecord
-	if err := readLegacyIndex(path, &rec); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, ErrNotManaged
-		}
+	if decodeExact(data, maxIndexBytes, &rec) != nil || index.checkPath() != nil {
 		return nil, ErrUnreadable
 	}
 	if rec.Version != indexVersion ||
@@ -212,64 +223,83 @@ func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
 	if _, err := checkRoot(rec.Root); err != nil {
 		return nil, ErrMismatched
 	}
-	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID, PGID: rec.PGID, ShellPID: rec.ShellPID, ShellStart: rec.ShellStart, Requested: rec.Requested, PlannedOnly: rec.PlannedOnly, Started: rec.Started, RootID: rec.RootID, ProofRootID: rec.ProofRootID, ProofVersion: rec.ProofVersion, LeafIDs: rec.LeafIDs}, nil
+	return &LegacyLaunch{
+		Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace,
+		Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID,
+		PGID: rec.PGID, ShellPID: rec.ShellPID, ShellStart: rec.ShellStart,
+		Requested: rec.Requested, PlannedOnly: rec.PlannedOnly, Started: rec.Started,
+		RootID: rec.RootID, ProofRootID: rec.ProofRootID, ProofVersion: rec.ProofVersion, LeafIDs: rec.LeafIDs,
+	}, nil
+}
+
+func (index *legacyIndex) checkPath() error {
+	after, err := os.Lstat(index.path)
+	if err != nil {
+		return err
+	}
+	if !legacyRegular0600OK(after) || !os.SameFile(index.info, after) ||
+		after.Size() != index.info.Size() || !after.ModTime().Equal(index.info.ModTime()) {
+		return ErrMismatched
+	}
+	return nil
+}
+
+func (index *legacyIndex) remove() error {
+	err := index.checkPath()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(index.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// LookupLegacyLaunch reads the exact pane's private binding. A missing entry
+// is ErrNotManaged; a malformed entry is distinct so it can never fall back.
+// Earlier records remain readable and are classified as unproven.
+func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
+	index, err := openLegacyIndex(stateDir, pane)
+	if err != nil {
+		return nil, err
+	}
+	defer index.file.Close()
+	return index.launch, nil
 }
 
 // RemoveLegacyLaunch removes only the record whose ID still matches the
 // caller's verified launch. A replacement is preserved for its own owner.
 func RemoveLegacyLaunch(stateDir, pane, id string) error {
-	launch, err := LookupLegacyLaunch(stateDir, pane)
+	index, err := openLegacyIndex(stateDir, pane)
 	if err != nil {
 		return err
 	}
-	if launch.ID != id {
+	defer index.file.Close()
+	if index.launch.ID != id {
 		return ErrMismatched
 	}
-	path, err := legacyIndexPath(stateDir, pane)
-	if err != nil {
-		return err
-	}
-	return os.Remove(path)
+	return index.remove()
 }
 
-// DiscardLegacyLaunch retires one verified legacy launch: the exact owned
-// leaves and the now-empty root are removed, and the index is removed only
-// when the whole cleanup is clean and the index generation still matches
-// the one this launch was captured from. A replaced or unproven leaf is
-// preserved and named in the returned list; no recursion follows a
-// replacement. An unproven record is kept verbatim for operator inspection.
-func DiscardLegacyLaunch(stateDir, pane, id string) (preserved []string, err error) {
-	launch, err := LookupLegacyLaunch(stateDir, pane)
+// DiscardLegacyLaunch retires one verified legacy launch. The index is
+// removed only after successful cleanup and while the decoded file remains
+// at its original path. Unproven assets and their index stay available.
+func DiscardLegacyLaunch(stateDir, pane, id string) ([]string, error) {
+	index, err := openLegacyIndex(stateDir, pane)
 	if err != nil {
 		return nil, err
 	}
-	if launch.ID != id {
+	defer index.file.Close()
+	if index.launch.ID != id {
 		return nil, ErrMismatched
 	}
-	path, err := legacyIndexPath(stateDir, pane)
-	if err != nil {
-		return nil, err
-	}
-	indexInfo, err := os.Lstat(path)
-	if err != nil {
-		// The index was removed between the lookup and the cleanup: the
-		// launch record is gone, so its cleanup is still worth reporting.
-		return discardLegacyRoot(launch), nil
-	}
-	preserved = discardLegacyRoot(launch)
-	if len(preserved) != 0 {
+	if preserved := discardLegacyRoot(index.launch); len(preserved) != 0 {
 		return preserved, nil
 	}
-	// The index is removed only after a clean cleanup and only while the
-	// exact generation that carried this launch is still present.
-	after, err := os.Lstat(path)
-	if err != nil || !os.SameFile(indexInfo, after) || after.Size() != indexInfo.Size() {
-		return nil, ErrMismatched
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	return nil, nil
+	return nil, index.remove()
 }
 
 // CaptureLegacyAssetIDs records the root, the proof-directory and leaf
@@ -391,27 +421,6 @@ func BindLegacyCompletionID(ctx context.Context, stateDir, pane, id string) erro
 	return RecordLegacyLaunch(stateDir, pane, launch)
 }
 
-// legacyPreservedPresentLeaves lists only the assets that are verifiably
-// present right now; the caller reports that list verbatim and never claims
-// an asset as removed when it could not be checked.
-func legacyPreservedPresentLeaves(root string) []string {
-	dir, err := legacyProofRoot(root)
-	if err != nil {
-		return []string{"root"}
-	}
-	defer dir.Close()
-	var preserved []string
-	for _, leaf := range legacyOwnedLeafNames() {
-		if _, err := dir.Lstat(leaf); err == nil {
-			preserved = append(preserved, leaf)
-		}
-	}
-	if _, err := dir.Lstat(legacyProofDirName); err == nil {
-		preserved = append(preserved, legacyProofDirName)
-	}
-	return preserved
-}
-
 // discardLegacyRoot removes only leaves whose creation-time proof still
 // matches, never recursively, and returns the names it preserved. It refuses
 // up front on an unknown or replaced root and on a missing or mismatched
@@ -429,25 +438,31 @@ func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
 		return []string{"root"}
 	}
 	if !isProven(launch) || legacyNodeID(root) != launch.RootID {
-		return legacyPreservedPresentLeaves(root)
+		return []string{"root"}
 	}
 	proofInfo, err := legacyProofDirInfo(root)
 	if err != nil || legacyNodeID(filepath.Join(root, legacyProofDirName)) != launch.ProofRootID {
-		// A missing or mismatched proof directory cannot authenticate
-		// any present leaf, so the cleanup is refused and the assets stay.
-		// An already-cleaned root with no leaves left is the one case where
-		// nothing remains to mis-identify and the root can be retired.
-		if preserved := legacyPreservedPresentLeaves(root); len(preserved) == 0 {
-			return discardLegacyRootEmpty(root, rootInfo)
-		} else {
-			return preserved
+		preserved := []string{legacyProofDirName}
+		for _, leaf := range legacyOwnedLeafNames() {
+			if _, err := os.Lstat(filepath.Join(root, leaf)); !errors.Is(err, os.ErrNotExist) {
+				preserved = append(preserved, leaf)
+			}
 		}
+		return preserved
 	}
 	dir, err := legacyProofRoot(root)
 	if err != nil {
-		return legacyPreservedPresentLeaves(root)
+		return []string{"root"}
 	}
 	defer dir.Close()
+	openedRoot, err := dir.Stat(".")
+	if err != nil || !os.SameFile(rootInfo, openedRoot) {
+		return []string{"root"}
+	}
+	openedProof, err := dir.Lstat(legacyProofDirName)
+	if err != nil || !os.SameFile(proofInfo, openedProof) {
+		return []string{legacyProofDirName}
+	}
 	for _, leaf := range legacyOwnedLeafNames() {
 		info, lerr := dir.Lstat(leaf)
 		if lerr != nil {
@@ -498,6 +513,20 @@ func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
 	curProof, err := os.Lstat(filepath.Join(root, legacyProofDirName))
 	if err != nil || !os.SameFile(curProof, proofInfo) {
 		return []string{legacyProofDirName}
+	}
+	// Keep the proof directory available for a retry while a foreign
+	// entry keeps the root alive.
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return []string{"root"}
+	}
+	for _, entry := range entries {
+		if entry.Name() != legacyProofDirName {
+			preserved = append(preserved, entry.Name())
+		}
+	}
+	if len(preserved) != 0 {
+		return preserved
 	}
 	for _, name := range legacyProofNames() {
 		_ = dir.Remove(legacyProofDirName + "/" + name)

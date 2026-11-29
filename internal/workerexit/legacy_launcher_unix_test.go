@@ -255,3 +255,40 @@ func TestLegacyGeminiPreparesRefusingPreExistingProofDirectory(t *testing.T) {
 		t.Fatalf("a refused prepare published the launcher plan: %v", err)
 	}
 }
+
+func TestLegacyGeminiIndexKeepsReplacementAfterUnlink(t *testing.T) {
+	_, executable, probe := legacyLauncherFixture(t)
+	stateDir := t.TempDir()
+	launch, err := PrepareLegacyLaunch(stateDir, "workspace", executable, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(launch.Root) })
+	launch.Identity = legacyCompletionFixture().Identity
+	launch.PGID = launch.Identity.SupervisorPID
+	pane := launch.Identity.Terminal
+	if err := RecordLegacyLaunch(stateDir, pane, launch); err != nil {
+		t.Fatal(err)
+	}
+	index, err := openLegacyIndex(stateDir, pane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.file.Close()
+	if err := os.Remove(index.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordLegacyLaunch(stateDir, pane, launch); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := index.file.Stat()
+	if err != nil || !os.SameFile(pinned, index.info) {
+		t.Fatalf("the decoded index was not pinned after unlink: %v", err)
+	}
+	if err := index.remove(); !errors.Is(err, ErrMismatched) {
+		t.Fatalf("removing a replaced index: got %v, want ErrMismatched", err)
+	}
+	if current, err := LookupLegacyLaunch(stateDir, pane); err != nil || current.ID != launch.ID {
+		t.Fatalf("qualified replacement was not preserved: %v", err)
+	}
+}
