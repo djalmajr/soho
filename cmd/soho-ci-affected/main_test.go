@@ -1,0 +1,337 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/testutil"
+)
+
+var testBinary string
+
+// TestMain builds the command once; the tests run it in the fixture
+// repository as a child process, the same entry point the workflow uses.
+func TestMain(m *testing.M) {
+	tmp, err := os.MkdirTemp("", "soho-ci-affected-bin-*")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "build soho-ci-affected:", err)
+		os.Exit(1)
+	}
+	testBinary = filepath.Join(tmp, "soho-ci-affected")
+	cmd := exec.Command("go", "build", "-o", testBinary, ".")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "build soho-ci-affected:", err)
+		os.RemoveAll(tmp)
+		os.Exit(1)
+	}
+	code := m.Run()
+	os.RemoveAll(tmp)
+	os.Exit(code)
+}
+
+// copyFixture copies a testdata fixture module into a fresh temp dir.
+func copyFixture(t *testing.T, name string) string {
+	t.Helper()
+	src := filepath.Join("testdata", name)
+	dst := t.TempDir()
+	err := filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, info.Mode().Perm())
+	})
+	if err != nil {
+		t.Fatalf("copy fixture %s: %v", name, err)
+	}
+	return dst
+}
+
+func fixtureEnv(t *testing.T) []string {
+	t.Helper()
+	return testutil.CleanEnv(t)
+}
+
+func gitOut(t *testing.T, root string, env []string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s: %v\n%s", args, root, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// setupFixtureRepo copies the fixture, initializes a git repository and
+// commits the initial state, returning the repo root and its base commit.
+func setupFixtureRepo(t *testing.T, name string) (string, string) {
+	t.Helper()
+	root := copyFixture(t, name)
+	env := fixtureEnv(t)
+	gitOut(t, root, env, "init", "-q", "-b", "main")
+	gitOut(t, root, env, "config", "user.email", "soho-test@invalid")
+	gitOut(t, root, env, "config", "user.name", "Soho Test")
+	gitOut(t, root, env, "add", "-A")
+	gitOut(t, root, env, "commit", "-q", "-m", "fixture")
+	return root, gitOut(t, root, env, "rev-parse", "HEAD")
+}
+
+// changeFixtureFile rewrites one file, commits and returns the new head SHA.
+func changeFixtureFile(t *testing.T, root string, env []string, change string, content string) string {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(change))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, root, env, "add", "-A")
+	gitOut(t, root, env, "commit", "-q", "-m", "change "+change)
+	return gitOut(t, root, env, "rev-parse", "HEAD")
+}
+
+// runAffected runs the built command in the fixture repository and returns
+// its stdout (exit code expected to be 0).
+func runAffected(t *testing.T, root string, env []string, base, head string) string {
+	t.Helper()
+	cmd := exec.Command(testBinary, "--base", base, "--head", head)
+	cmd.Dir = root
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("soho-ci-affected --base %s --head %s: %v\n%s", base, head, err, out)
+	}
+	return string(out)
+}
+
+func TestReverseDependencyExpansion(t *testing.T) {
+	root, base := setupFixtureRepo(t, "graph")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "a/a.go", "package a\n\nfunc A() int { return 2 }\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/graph/a",
+		"example.com/graph/b",
+		"example.com/graph/c",
+	}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestEmbeddedFileChangeAffectsEmbedderAndItsImporter(t *testing.T) {
+	root, base := setupFixtureRepo(t, "graph")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "res/data.txt", "changed\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/graph/d",
+		"example.com/graph/res",
+	}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestGoModChangeAffectsEveryPackage(t *testing.T) {
+	root, base := setupFixtureRepo(t, "graph")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "go.mod", "module example.com/graph\n\ngo 1.25\n\n// touched\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/graph/a",
+		"example.com/graph/b",
+		"example.com/graph/c",
+		"example.com/graph/d",
+		"example.com/graph/res",
+	}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestWorkflowFileChangeAffectsEveryPackage(t *testing.T) {
+	root, base := setupFixtureRepo(t, "graph")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, ".github/workflows/extra.yml", "name: extra\n\non: [push]\n\njobs: {}\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/graph/a",
+		"example.com/graph/b",
+		"example.com/graph/c",
+		"example.com/graph/d",
+		"example.com/graph/res",
+	}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestOnlyDocChangePrintsNothing(t *testing.T) {
+	root, base := setupFixtureRepo(t, "graph")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "README.md", "# Changed\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	if strings.TrimSpace(got) != "" {
+		t.Fatalf("affected packages = %q, want empty output", got)
+	}
+}
+
+func TestSameCommitPrintsNothing(t *testing.T) {
+	root, base := setupFixtureRepo(t, "graph")
+	env := fixtureEnv(t)
+
+	got := runAffected(t, root, env, base, base)
+
+	if strings.TrimSpace(got) != "" {
+		t.Fatalf("affected packages = %q, want empty output", got)
+	}
+}
+
+func TestDocFileWithSpacesInNamePrintsNothing(t *testing.T) {
+	root, base := setupFixtureRepo(t, "spaces")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "data with spaces.txt", "changed\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	if strings.TrimSpace(got) != "" {
+		t.Fatalf("affected packages = %q, want empty output", got)
+	}
+}
+
+func TestGoFileWithSpacesInNameAffectsItsPackage(t *testing.T) {
+	root, base := setupFixtureRepo(t, "spaces")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "script with spaces.go", "package spaces\n\nfunc S() int { return 1 }\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{"example.com/spaces"}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestTestImportsAffectTestOnlyImporters(t *testing.T) {
+	root, base := setupFixtureRepo(t, "testimports")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "helper/helper.go", "package helper\n\nfunc Value() int { return 2 }\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/testimports/helper",
+		"example.com/testimports/in_test",
+		"example.com/testimports/prod",
+		"example.com/testimports/x_test",
+	}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestDeletedGoFileFromRemainingPackageSelectsSourcePackage(t *testing.T) {
+	root, base := setupFixtureRepo(t, "rename")
+	env := fixtureEnv(t)
+	gitOut(t, root, env, "rm", "old/one.go")
+	gitOut(t, root, env, "commit", "-q", "-m", "delete one file")
+	head := gitOut(t, root, env, "rev-parse", "HEAD")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{"example.com/rename/old"}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestRenamedGoFileSelectsSourcePackage(t *testing.T) {
+	root, base := setupFixtureRepo(t, "rename")
+	env := fixtureEnv(t)
+	if err := os.MkdirAll(filepath.Join(root, "new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, root, env, "mv", "old/one.go", "new/one.go")
+	if err := os.WriteFile(filepath.Join(root, "new", "one.go"), []byte("package new\n\nfunc One() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, root, env, "add", "-A")
+	gitOut(t, root, env, "commit", "-q", "-m", "rename")
+	head := gitOut(t, root, env, "rev-parse", "HEAD")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/rename/new",
+		"example.com/rename/old",
+	}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func splitOutput(out string) []string {
+	var packages []string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			packages = append(packages, line)
+		}
+	}
+	sort.Strings(packages)
+	return packages
+}
+
+func sameStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
