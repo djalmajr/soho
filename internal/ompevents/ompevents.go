@@ -537,9 +537,15 @@ func Open(ctx context.Context, path, dir string) (File, bool) {
 	if !info.Mode().IsRegular() {
 		return zero, false
 	}
+	if beforeOpenFileTestHook != nil {
+		beforeOpenFileTestHook()
+	}
 	file, err := platform.OpenRegularFileNoFollow(clean)
 	if err != nil {
 		return zero, false
+	}
+	if openRawFileTestHook != nil {
+		openRawFileTestHook(file)
 	}
 	opened, err := file.Stat()
 	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
@@ -555,6 +561,12 @@ func Open(ctx context.Context, path, dir string) (File, bool) {
 	}
 	return File{path: clean, dir: dir, file: file, info: opened, offset: opened.Size()}, true
 }
+
+// beforeOpenFileTestHook runs between the pathname stat and the open.
+var beforeOpenFileTestHook func()
+
+// openRawFileTestHook observes the original descriptor before Open validates it.
+var openRawFileTestHook func(*os.File)
 
 // OpenFileTestHook is a test-only observer of the exact descriptor returned
 // by a successful Open. The caller of Open retains ownership of the file.

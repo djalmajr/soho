@@ -339,12 +339,18 @@ func validateCodexEndpoint(root, endpoint, expected string) (*os.File, error) {
 	if err != nil {
 		return nil, ErrCodexEndpoint
 	}
+	if codexEndpointOpenedTestHook != nil {
+		codexEndpointOpenedTestHook(desc)
+	}
 	if err := validateCodexLink(desc, endpoint, expected); err != nil {
 		_ = desc.Close()
 		return nil, err
 	}
 	return desc, nil
 }
+
+// codexEndpointOpenedTestHook observes the original descriptor before validation.
+var codexEndpointOpenedTestHook func(*os.File)
 
 // validateCodexLink checks the pinned descriptor and the announced path: the
 // leaf must be a symlink owned by this user, still named by the announced path
