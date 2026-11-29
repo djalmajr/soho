@@ -268,3 +268,20 @@ func TestRefreshHomeSkillExtraFilesSurvive(t *testing.T) {
 		t.Fatalf("extra file = %q, %v; want preserved", data, err)
 	}
 }
+
+func TestRefreshHomeSkillDevBuildMissingSkips(t *testing.T) {
+	// The dev-build check runs before the missing branch, so a dev build with no
+	// home skill reports skipped — never missing, never an npx line for a tag
+	// that does not exist.
+	home := t.TempDir()
+	env := testUpdateEnv(t, home)
+	for _, version := range []string{"dev", "", "garbage"} {
+		res := RefreshHomeSkill(env, version)
+		if res.State != RefreshStateSkipped {
+			t.Fatalf("version %q: state = %s, want skipped", version, res.State)
+		}
+		if res.Reason == "" {
+			t.Fatalf("version %q: reason is empty", version)
+		}
+	}
+}

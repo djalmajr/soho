@@ -226,3 +226,14 @@ func TestHomeSkillPartIsFixtureBound(t *testing.T) {
 		t.Fatalf("detail = %q, must be under the fixture home %s", part.Detail, home)
 	}
 }
+
+func TestHomeSkillPartDevBuildMissingSkips(t *testing.T) {
+	// The dev-build check runs before the missing branch, so a dev build with no
+	// home skill reports skipped — never missing, never an npx line for a tag
+	// that does not exist.
+	env := testUpdateEnv(t, t.TempDir())
+	part := HomeSkillPart(env, "dev")
+	if part.Name != PartHomeSkill || part.State != StateSkipped {
+		t.Fatalf("part = %+v, want skipped", part)
+	}
+}

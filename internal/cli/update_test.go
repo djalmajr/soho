@@ -16,6 +16,8 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	skillassets "github.com/djalmajr/soho/skills"
 )
 
@@ -1229,6 +1231,21 @@ func TestUpdateSkillStandalone(t *testing.T) {
 			t.Fatalf("stdout misses the npx advice:\n%s", out)
 		}
 	})
+	t.Run("dev build with no home skill skips, never prints a tag", func(t *testing.T) {
+		home := t.TempDir()
+		env := installTestEnv(t, home)
+		setBuildVersion(t, "dev")
+		code, out, _ := runUpdateIn(t, t.TempDir(), env, "--skill")
+		if code != 0 {
+			t.Fatalf("code=%d", code)
+		}
+		if !strings.Contains(out, "skipped") {
+			t.Fatalf("stdout misses the skip line:\n%s", out)
+		}
+		if strings.Contains(out, "npx") || strings.Contains(out, "#dev") {
+			t.Fatalf("stdout prints an advice line with a dev tag:\n%s", out)
+		}
+	})
 }
 
 func TestUpdateSkillIsRefusedUnderNowrite(t *testing.T) {
@@ -1253,5 +1270,124 @@ func TestUpdateHelpPrintsThePlanAndAllLines(t *testing.T) {
 		if !strings.Contains(out, line) {
 			t.Fatalf("update --help misses %q:\n%s", line, out)
 		}
+	}
+}
+
+// TestUpdateAllWithProjectDoesNotMigratePlugin proves the fix for F1: an
+// --all --project refresh on a legacy project (former plugin registered, no
+// djalmajr.soho, a former project conf) never runs the former-plugin
+// migration — no herdr plugin command, no migrate lines, no former-config
+// rename — and still writes the marked block and the hooks. The fixture shape
+// follows the reviewer's probe (soh523-rev-20261129T140629.probe.go).
+func TestUpdateAllWithProjectDoesNotMigratePlugin(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	herdrHome := filepath.Join(root, "herdrhome")
+	configDir := filepath.Join(herdrHome, "plugins", "config", "djalmajr.soho")
+	for _, dir := range []string{bin, configDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agents := filepath.Join(root, "AGENTS.md")
+	if err := os.WriteFile(agents, []byte("# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agentsDir := filepath.Join(root, ".agents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	formerConf := filepath.Join(agentsDir, "herdr-soho.conf")
+	if err := os.WriteFile(formerConf, []byte("panes=3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configToml := filepath.Join(herdrHome, "config.toml")
+	if err := os.WriteFile(configToml, []byte("[[keys.command]]\nkey = \"cmd+p\"\ntype = \"plugin_action\"\ncommand = \"djalmajr.herdr-soho.pick\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list := `{"id":"cli:plugin","result":{"plugins":[{"plugin_id":"djalmajr.herdr-soho","source":{"kind":"local"},"enabled":true}]}}`
+	if _, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
+		{Argv: []string{"plugin", "list", "--json"}, Stdout: list},
+		{Argv: []string{"plugin", "config-dir", "djalmajr.soho"}, Stdout: configDir},
+		{Argv: []string{"plugin", "install", "djalmajr/soho/plugin", "--ref", "v0.3.1", "--yes"}},
+		{Argv: []string{"server", "reload-config"}},
+		{Argv: []string{"plugin", "unlink", "djalmajr.herdr-soho"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
+		key, value, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		env[key] = value
+	}
+	env["HOME"] = home
+	env["USERPROFILE"] = home
+	env["PATH"] = bin
+	env["SOHO_TRANSPORT"] = "herdr"
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(root, "soho"))
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	calls := []fakecli.Call{}
+	if _, err := os.Stat(filepath.Join(bin, "herdr.calls.jsonl")); err == nil {
+		calls, err = fakecli.ReadCalls(filepath.Join(bin, "herdr.calls.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, call := range calls {
+		t.Logf("herdr call: %v", call.Argv)
+	}
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q stdout=%s", code, errOut, out)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("update --all --project ran %d herdr calls; want none: %v", len(calls), calls)
+	}
+	// The block was refreshed through the setup writers.
+	data, err := os.ReadFile(agents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "<!-- soho:start -->") || !strings.Contains(string(data), "Design") {
+		t.Fatalf("the block was not refreshed:\n%s", data)
+	}
+	if strings.Contains(string(data), "stale rules") {
+		t.Fatalf("the stale marker text is still in the block:\n%s", data)
+	}
+	// The hooks were written.
+	if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); err != nil {
+		t.Fatalf("claude settings not written: %v\n%s", err, out)
+	}
+	// No former-name migration: the former project conf is untouched and no
+	// soho.conf appeared.
+	data, err = os.ReadFile(formerConf)
+	if err != nil || string(data) != "panes=3\n" {
+		t.Fatalf("the former project conf changed: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "soho.conf")); !os.IsNotExist(err) {
+		t.Fatalf("a soho.conf appeared next to the former conf (err=%v)", err)
+	}
+	if strings.Contains(out, "migrate:") {
+		t.Fatalf("stdout printed migration lines:\n%s", out)
+	}
+}
+
+// TestUpdateAllIsRefusedUnderNowritePinsTheFullMessage proves the refused
+// update form prints the full allowlist message, with --plan admitted.
+func TestUpdateAllIsRefusedUnderNowritePinsTheFullMessage(t *testing.T) {
+	env := installTestEnv(t, t.TempDir())
+	env["SOHO_NOWRITE"] = "1"
+	code, _, errOut := runUpdateCLI(t, env, "--all")
+	if code != 2 {
+		t.Fatalf("code=%d, want 2", code)
+	}
+	want := "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]'; rejected: update (1 extra argument not allowed) — unset SOHO_NOWRITE to write\n"
+	if errOut != want {
+		t.Fatalf("stderr mismatch:\n got: %q\nwant: %q", errOut, want)
 	}
 }

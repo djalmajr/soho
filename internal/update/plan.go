@@ -73,12 +73,15 @@ func partLabel(name string) string {
 }
 
 // HomeSkillPart computes the home skill row without any network access:
-// missing when the directory does not exist, refused when it is not a plain
-// directory (or a link sits anywhere in the path), verified when it already
-// matches the embedded bundle, differs when it needs the refresh, and
-// skipped for a dev build.
+// skipped for a dev build, missing when the directory does not exist,
+// refused when it is not a plain directory (or a link sits anywhere in the
+// path), verified when it already matches the embedded bundle, and differs
+// when it needs the refresh.
 func HomeSkillPart(env platform.Env, version string) Part {
 	dir := HomeSkillDir(env)
+	if !ReleaseVersion(version) {
+		return Part{Name: PartHomeSkill, State: StateSkipped, Detail: "dev build — the home skill refresh is release-only"}
+	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -94,9 +97,6 @@ func HomeSkillPart(env platform.Env, version string) Part {
 	}
 	if err := checkHomeAncestors(platform.HomeDir(platform.Current(), env), dir); err != nil {
 		return Part{Name: PartHomeSkill, State: StateRefused, Detail: err.Error()}
-	}
-	if !ReleaseVersion(version) {
-		return Part{Name: PartHomeSkill, State: StateSkipped, Detail: "dev build — the home skill refresh is release-only"}
 	}
 	same, err := skillassets.MatchesEmbedded(dir)
 	if err != nil {

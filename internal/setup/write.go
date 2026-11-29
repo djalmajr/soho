@@ -364,6 +364,56 @@ func planExtraHooks(root string, guard, local bool, env platform.Env, cache *set
 // release). The plugin migration installs the soho plugin at this tag.
 var BuildVersion = "dev"
 
+// CmdSetupNoMigration writes only the marked instruction block and the hooks
+// of the canonical (non-local) path, using the same writers and the same
+// read-only refusals as CmdSetup's canonical run, and performs none of the
+// setup steps beyond them: no former-name migration (no config or state-dir
+// renames, no role moves, no ignore-rule extension), no former-plugin
+// migration (no herdr plugin install/config-dir/reload-config/unlink), no
+// local mode decision (no CLAUDE.local.md, no local excludes), no preset or
+// lane/role assignments, no state-dir ignore, no config notice. It is the
+// entry point `update --project` uses: a project refresh must never install,
+// unlink or reload a Herdr plugin, and must never rewrite files outside the
+// block and the hooks.
+func CmdSetupNoMigration(env platform.Env, cwd string) {
+	root := platform.ProjectRoot(env, cwd)
+	cache := &setupTracking{}
+	if skill := core.StatePathInSkill(env, root); skill != "" {
+		platform.DieFriction(core.StateInSkillMessage("setup", root, skill), 2)
+	}
+	var target string
+	if existing := setupTargetExisting(root); existing != "" {
+		target = existing
+	} else {
+		agents, claude := filepath.Join(root, "AGENTS.md"), filepath.Join(root, "CLAUDE.md")
+		if info, err := os.Stat(agents); err == nil && info.Mode().IsRegular() {
+			target = agents
+		} else if info, err := os.Stat(claude); err == nil && info.Mode().IsRegular() && !setupIsSymlink(claude) {
+			target = claude
+		} else {
+			target = agents
+		}
+	}
+	target = setupTargetPath(root, target)
+	// The same read-only preflight the canonical path runs: an unreadable
+	// destination or settings file, or an unpaired marker, refuses before
+	// anything is written. With no migrations it can never be preceded by a
+	// change.
+	before, preview := setupPreflight(root, nil, env, cwd, false, target, true, false, false, cache)
+	warnTrackedCanonical(root, target, env, before, preview, cache)
+	printBlockResult(target)
+	claude := filepath.Join(root, "CLAUDE.md")
+	if info, err := os.Stat(claude); err == nil && info.Mode().IsRegular() && !setupIsSymlink(claude) && target != claude {
+		text, readErr := platform.ReadTextFile(claude)
+		if readErr == nil && strings.Contains(text, setuptext.LegacySetupStart) && !strings.Contains(text, setuptext.SetupStart) {
+			core.Warn("CLAUDE.md exists separately and still has the legacy herdr-soho block: run 'setup --target CLAUDE.md' too", "", "setup")
+		} else if readErr == nil && !strings.Contains(text, setuptext.SetupStart) {
+			core.Warn("CLAUDE.md exists separately and has no block: run 'setup --target CLAUDE.md' too, or make CLAUDE.md a symlink to AGENTS.md", "", "setup")
+		}
+	}
+	writeHooksSection(root, env, false, false, cache)
+}
+
 func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	cache := &setupTracking{}
 	if containsSetupArg(args, "--roles") {

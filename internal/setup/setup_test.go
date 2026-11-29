@@ -271,3 +271,65 @@ func TestDetectRespectsConfiguredModelTimeout(t *testing.T) { // Mutation captur
 		t.Fatalf("explicit 10ms timeout was ignored; models=%v", got)
 	}
 }
+
+// TestSetupNoMigrationWritesBlockAndHooksOnly proves the no-migration entry
+// point: on a legacy project (former plugin registered, no djalmajr.soho, a
+// former project conf) it writes only the marked block and the hooks — no
+// herdr calls, no former-name migration, no state-dir ignore — while the
+// block and the hooks are refreshed through the same writers.
+func TestSetupNoMigrationWritesBlockAndHooksOnly(t *testing.T) {
+	env, root, bin, _, _ := migratePluginFixture(t)
+	if _, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
+		{Argv: []string{"plugin", "list", "--json"}, Stdout: mpListJSON(mpFormerLocal)},
+		{Argv: []string{"plugin", "config-dir", "djalmajr.soho"}, Stdout: filepath.Join(root, "herdrhome", "plugins", "config", "djalmajr.soho")},
+		{Argv: []string{"plugin", "install", "djalmajr/soho/plugin", "--ref", "v0.3.1", "--yes"}},
+		{Argv: []string{"server", "reload-config"}},
+		{Argv: []string{"plugin", "unlink", "djalmajr.herdr-soho"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agents := filepath.Join(root, "AGENTS.md")
+	if err := os.WriteFile(agents, []byte("# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agentsDir := filepath.Join(root, ".agents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	formerConf := filepath.Join(agentsDir, "herdr-soho.conf")
+	if err := os.WriteFile(formerConf, []byte("panes=3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	CmdSetupNoMigration(env, root)
+
+	calls := [][]string{}
+	callsPath := filepath.Join(bin, "herdr.calls.jsonl")
+	if _, err := os.Stat(callsPath); err == nil {
+		calls = mpCalls(t, bin)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("CmdSetupNoMigration ran %d herdr calls; want none: %v", len(calls), calls)
+	}
+	data, err := os.ReadFile(agents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "<!-- soho:start -->") || !strings.Contains(string(data), "Design") {
+		t.Fatalf("the block was not refreshed:\n%s", data)
+	}
+	if strings.Contains(string(data), "stale rules") {
+		t.Fatalf("the stale marker text is still in the block:\n%s", data)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); err != nil {
+		t.Fatalf("claude settings not written: %v", err)
+	}
+	if data, err := os.ReadFile(formerConf); err != nil || string(data) != "panes=3\n" {
+		t.Fatalf("the former project conf changed: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "soho.conf")); !os.IsNotExist(err) {
+		t.Fatalf("a soho.conf appeared next to the former conf (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".gitignore")); !os.IsNotExist(err) {
+		t.Fatalf("a .gitignore appeared (err=%v)", err)
+	}
+}

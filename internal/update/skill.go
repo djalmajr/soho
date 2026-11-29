@@ -66,10 +66,15 @@ func NpxAdviceLine(tag string) string {
 // non-directory is refused, never followed; files that are not in the
 // bundle are preserved; bundled files that differ are rewritten in place;
 // the result is re-verified with MatchesEmbedded before anything is
-// reported as refreshed. A dev build never writes.
+// reported as refreshed. A dev build never writes: it reports skipped before any state is decided.
 func RefreshHomeSkill(env platform.Env, version string) HomeSkillRefresh {
 	dir := HomeSkillDir(env)
 	res := HomeSkillRefresh{Dir: dir}
+	if !ReleaseVersion(version) {
+		res.State = RefreshStateSkipped
+		res.Reason = "dev build — the home skill refresh is release-only; the bundle is not written"
+		return res
+	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -93,11 +98,6 @@ func RefreshHomeSkill(env platform.Env, version string) HomeSkillRefresh {
 	if err := checkHomeAncestors(platform.HomeDir(platform.Current(), env), dir); err != nil {
 		res.State = RefreshStateRefused
 		res.Reason = err.Error()
-		return res
-	}
-	if !ReleaseVersion(version) {
-		res.State = RefreshStateSkipped
-		res.Reason = "dev build — the home skill refresh is release-only; the bundle is not written"
 		return res
 	}
 	same, err := skillassets.MatchesEmbedded(dir)

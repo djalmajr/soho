@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/install"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setup"
@@ -352,12 +351,13 @@ func reexecSkill(dest string, env platform.Env) error {
 }
 
 // cmdUpdateProject refreshes the project's marked block and hooks through
-// the existing setup writers, with soho setup's default semantics. The
-// setup writers write their own lines and refuse with setup's own semantics.
+// the no-migration entry point: the same setup writers, without any
+// migration. The writers write their own lines and refuse with setup's own
+// semantics. The former-plugin migration, the former-name migration and the
+// local mode all stay with `soho setup`; a project refresh must never
+// install, unlink or reload a Herdr plugin.
 func cmdUpdateProject(env platform.Env, cwd string) {
-	ctx := core.LoadConfigFor(env, cwd, core.UserSelection{})
-	setup.BuildVersion = version
-	setup.CmdSetup(nil, &ctx, env, cwd)
+	setup.CmdSetupNoMigration(env, cwd)
 }
 
 // printApplyTable re-reads the state after the apply and prints the
