@@ -312,6 +312,7 @@ func TestSuperviseRefusesWrongIdentityWithoutSignaling(t *testing.T) {
 }
 
 func TestRootAndChannelModes(t *testing.T) {
+	t.Setenv("HC_TERMINAL_ID", testTerminal)
 	root := ownedRoot(t)
 	if err := os.Chmod(root, 0o777); err != nil {
 		t.Fatal(err)
