@@ -846,18 +846,37 @@ func nowriteReadInvocation(args []string) bool {
 	return false
 }
 
-// nowriteUpdateCheck accepts only the read-only `update --check` shape: the
-// check itself with the optional --json and --channel stable|rc. Anything else
-// (an install) writes and is refused before it runs.
+// nowriteUpdateCheck accepts only the read-only `update --check` and
+// `update --plan` shapes: the check or the plan itself with the optional
+// --json, --channel stable|rc and (--plan only) --version vTAG. Anything
+// else (an install, an apply or a refresh) writes and is refused before it
+// runs.
 func nowriteUpdateCheck(argv []string) bool {
 	seenCheck := false
+	seenPlan := false
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
 		case "--check":
+			if seenCheck || seenPlan {
+				return false
+			}
 			seenCheck = true
+		case "--plan":
+			if seenCheck || seenPlan {
+				return false
+			}
+			seenPlan = true
 		case "--json":
 		case "--channel":
 			if i+1 >= len(argv) || (argv[i+1] != update.ChannelStable && argv[i+1] != update.ChannelRC) {
+				return false
+			}
+			i++
+		case "--version":
+			if seenCheck {
+				return false
+			}
+			if i+1 >= len(argv) || !strings.HasPrefix(argv[i+1], "v") {
 				return false
 			}
 			i++
@@ -865,7 +884,7 @@ func nowriteUpdateCheck(argv []string) bool {
 			return false
 		}
 	}
-	return seenCheck
+	return seenCheck || seenPlan
 }
 
 // nowriteConfigSetDryRun admits exactly the shape the command itself calls a

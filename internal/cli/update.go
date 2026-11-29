@@ -1,23 +1,36 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/install"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/setup"
 	"github.com/djalmajr/soho/internal/update"
 )
 
 // updateInstallTimeout bounds the install half of soho update (both downloads
 // and the local replacement), on top of the core's per-request timeout.
 const updateInstallTimeout = 10 * time.Minute
+
+// skillReexecTimeout bounds the re-exec of the installed binary that writes
+// the home skill. The refresh is local and bounded by the embedded bundle.
+const skillReexecTimeout = 30 * time.Second
+
+// skillReexecOutputLimit caps the captured re-exec output.
+const skillReexecOutputLimit = 4096
 
 // selfExecutable resolves the running binary: update installs into its
 // directory, the same destination `soho install` uses by default. Tests
@@ -36,11 +49,22 @@ var selfExecutable = os.Executable
 // refusing a version lower than the running one unless --version names it.
 // The running executable must be the canonical destination install writes:
 // a renamed binary is refused before any request or download.
+//
+// --plan prints one row per stack part (binary, home skill, marked block,
+// hooks, plugin) without writing anything and exits 0 when the plan was
+// produced. --all additionally refreshes the home skill (the running binary
+// when the binary did not change, the newly installed binary otherwise,
+// through an internal --skill step), and with --project refreshes the
+// project's marked block and hooks through the existing setup writers.
 func cmdUpdate(args []string, env platform.Env) int {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	check := fs.Bool("check", false, "check for a newer release and install nothing")
-	jsonOut := fs.Bool("json", false, "print the check as one JSON object (with --check)")
+	plan := fs.Bool("plan", false, "print the per-part update plan and write nothing")
+	all := fs.Bool("all", false, "install the binary and refresh the home skill (and, with --project, the project's block and hooks)")
+	project := fs.Bool("project", false, "with --all: refresh the project's marked block and hooks through the setup writers")
+	skillOnly := fs.Bool("skill", false, "refresh the home skill from this binary's embedded bundle (internal step)")
+	jsonOut := fs.Bool("json", false, "print the companion document as one JSON object (with --check, --plan or --all)")
 	channel := fs.String("channel", "", "release channel: stable or rc (default: the running version's)")
 	versionFlag := fs.String("version", "", "install this release tag (v-prefixed) instead of the channel's newest")
 	if err := fs.Parse(args); err != nil {
@@ -49,8 +73,29 @@ func cmdUpdate(args []string, env platform.Env) int {
 	if fs.NArg() > 0 {
 		platform.Die(fmt.Sprintf("update: unexpected arguments: %v", fs.Args()), 2)
 	}
-	if *jsonOut && !*check {
-		platform.Die("update: --json applies to --check", 2)
+	if *skillOnly {
+		if *plan || *all || *project || *check || *jsonOut || *channel != "" || *versionFlag != "" {
+			platform.Die("update: --skill is a standalone internal step", 2)
+		}
+		return cmdUpdateSkill(env)
+	}
+	if *plan && *check {
+		platform.Die("update: --plan and --check are exclusive; --plan prints the whole stack", 2)
+	}
+	if *plan && *all {
+		platform.Die("update: --plan and --all are exclusive", 2)
+	}
+	if *plan && *project {
+		platform.Die("update: --project applies with --all", 2)
+	}
+	if *all && *check {
+		platform.Die("update: --check installs nothing; drop --all", 2)
+	}
+	if *project && !*all {
+		platform.Die("update: --project applies with --all", 2)
+	}
+	if *jsonOut && !*check && !*plan && !*all {
+		platform.Die("update: --json applies to --check, --plan or --all", 2)
 	}
 	if *check && *versionFlag != "" {
 		platform.Die("update: --check installs nothing; drop --version", 2)
@@ -65,6 +110,10 @@ func cmdUpdate(args []string, env platform.Env) int {
 	effective := selected
 	if effective == "" {
 		effective = update.ChannelFor(version)
+	}
+
+	if *plan {
+		return cmdUpdatePlan(env, *versionFlag, *jsonOut, effective)
 	}
 
 	if *check {
@@ -98,6 +147,9 @@ func cmdUpdate(args []string, env platform.Env) int {
 		tag = res.Newest.Tag
 		if update.Same(tag, version) {
 			fmt.Fprintf(platform.Stdout, "soho %s · already up to date (%s)\n", version, res.Channel)
+			if *all {
+				return cmdUpdateApplyAfterSame(env, effective, tag, *project, *jsonOut)
+			}
 			return 0
 		}
 		if update.Lower(tag, version) {
@@ -126,11 +178,259 @@ func cmdUpdate(args []string, env platform.Env) int {
 	}
 	fmt.Fprintf(platform.Stdout, "sha256 %s\n", res.Digest)
 	fmt.Fprintf(platform.Stdout, "release %s\n", res.ReleaseURL)
-	fmt.Fprintln(platform.Stdout, "next: run 'soho setup --local' in each project to refresh the instruction block")
-	if line := skillUpdateAdvice(env, tag); line != "" {
-		fmt.Fprintln(platform.Stdout, line)
+	if !*all {
+		fmt.Fprintln(platform.Stdout, "next: run 'soho setup --local' in each project to refresh the instruction block")
+		if line := skillUpdateAdvice(env, tag); line != "" {
+			fmt.Fprintln(platform.Stdout, line)
+		}
+		return 0
+	}
+	return cmdUpdateApplyAfterInstall(env, res, effective, tag, *project, *jsonOut)
+}
+
+// cmdUpdateSkill is the dedicated internal step: refresh the home skill from
+// the running binary's embedded bundle. It is what `--all` re-execs through
+// the newly installed binary when the binary changed.
+func cmdUpdateSkill(env platform.Env) int {
+	res := update.RefreshHomeSkill(env, version)
+	switch res.State {
+	case update.RefreshStateMissing:
+		fmt.Fprintf(platform.Stdout, "home skill: missing (%s)\n", res.Dir)
+		fmt.Fprintln(platform.Stdout, update.NpxAdviceLine(version))
+		return 0
+	case update.RefreshStateSkipped:
+		fmt.Fprintf(platform.Stdout, "home skill: skipped (%s): %s\n", res.Dir, res.Reason)
+		return 0
+	case update.RefreshStateRefused:
+		fmt.Fprintf(platform.Stdout, "home skill: refused (%s): %s\n", res.Dir, res.Reason)
+		return 1
+	case update.RefreshStateVerified:
+		fmt.Fprintf(platform.Stdout, "home skill: verified (%s)\n", res.Dir)
+		return 0
+	case update.RefreshStateRefreshed:
+		fmt.Fprintf(platform.Stdout, "home skill: refreshed (%s)\n", res.Dir)
+		return 0
+	}
+	fmt.Fprintf(platform.Stdout, "home skill: unexpected state %q (%s)\n", res.State, res.Dir)
+	return 1
+}
+
+// cmdUpdatePlan prints the per-part plan without writing or installing
+// anything. The binary row may resolve the newest release (existing 5 s
+// bound); a resolution failure is reported on the binary row only, and the
+// local rows are never blocked.
+func cmdUpdatePlan(env platform.Env, versionFlag string, jsonOut bool, effective string) int {
+	cwd, _ := os.Getwd()
+	current := version
+	named := versionFlag != ""
+	var tag string
+	var res update.Check
+	var checkErr error
+	if named {
+		tag = versionFlag
+		if err := install.ValidateVersion(tag); err != nil {
+			platform.Die(err.Error(), 2)
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), update.RequestTimeout)
+		res, checkErr = update.CheckChannel(ctx, update.CheckOptions{Current: version, Channel: effective, API: env.Get(install.EnvReleasesAPI)})
+		cancel()
+		if checkErr == nil {
+			tag = res.Newest.Tag
+		}
+	}
+	root := platform.ProjectRoot(env, cwd)
+	channel := effective
+	if !named && checkErr == nil {
+		channel = res.Channel
+	}
+	parts := []update.Part{
+		update.BinaryPart(tag, channel, current, checkErr, named),
+		update.HomeSkillPart(env, version),
+		update.MarkedBlockPart(root),
+		update.HooksPart(root),
+		update.PluginPart(tag),
+	}
+	updateAvailable := false
+	if named {
+		updateAvailable = tag != current
+	} else if checkErr == nil {
+		updateAvailable = res.UpdateAvailable
+	}
+	p := &update.Plan{
+		Mode:            "plan",
+		Current:         current,
+		Channel:         channel,
+		Tag:             tag,
+		UpdateAvailable: updateAvailable,
+		Parts:           parts,
+	}
+	if jsonOut {
+		if err := update.RenderJSON(platform.Stdout, p); err != nil {
+			platform.Die("update: encoding the plan: "+err.Error(), 1)
+		}
+	} else {
+		update.RenderText(platform.Stdout, p)
 	}
 	return 0
+}
+
+// cmdUpdateApplyAfterSame handles --all when the running binary is already
+// the newest release (unchanged): the running process refreshes the home
+// skill itself, then the project files (with --project) and the table.
+func cmdUpdateApplyAfterSame(env platform.Env, channel, tag string, project, jsonOut bool) int {
+	cwd, _ := os.Getwd()
+	code := cmdUpdateSkill(env)
+	if code != 0 {
+		return code
+	}
+	if project {
+		cmdUpdateProject(env, cwd)
+	}
+	printApplyTable(env, cwd, channel, tag, project, jsonOut, "same", "")
+	return 0
+}
+
+// cmdUpdateApplyAfterInstall handles --all once the binary was installed:
+// the home skill is refreshed by the newly installed binary (an internal
+// --skill re-exec, never by the running process), then the project files
+// (with --project) and the table.
+func cmdUpdateApplyAfterInstall(env platform.Env, res install.Result, channel, tag string, project, jsonOut bool) int {
+	cwd, _ := os.Getwd()
+	if res.Destination == "" {
+		platform.Die("update: the install reported no destination", 1)
+	}
+	if err := reexecSkill(res.Destination, env); err != nil {
+		platform.Die("update: re-exec of the installed binary failed: "+err.Error(), 1)
+	}
+	if project {
+		cmdUpdateProject(env, cwd)
+	}
+	printApplyTable(env, cwd, channel, tag, project, jsonOut, "installed", res.Destination)
+	return 0
+}
+
+// reexecSkill re-execs the installed binary with the internal --skill step,
+// which writes its own embedded bundle. The child's captured output is
+// printed verbatim. A bounded timeout and bounded output keep it a step,
+// never a hang.
+func reexecSkill(dest string, env platform.Env) error {
+	childEnv := env.Clone()
+	childEnv["SOHO_BIN"] = dest
+	argv := make([]string, 0, len(childEnv))
+	for k, v := range childEnv {
+		argv = append(argv, k+"="+v)
+	}
+	sort.Strings(argv)
+	ctx, cancel := context.WithTimeout(context.Background(), skillReexecTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, dest, "update", "--skill")
+	cmd.Env = argv
+	cmd.WaitDelay = 5 * time.Second
+	var out boundedOutput
+	out.limit = skillReexecOutputLimit
+	var errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &limitedWriter{w: &errOut, n: skillReexecOutputLimit}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start: %w", err)
+	}
+	runErr := cmd.Wait()
+	if out.String() != "" {
+		fmt.Fprint(platform.Stdout, out.String())
+	}
+	if runErr != nil {
+		if s := strings.TrimSpace(errOut.String()); s != "" {
+			fmt.Fprintln(platform.Stdout, s)
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("timed out after %s", skillReexecTimeout)
+		}
+		return fmt.Errorf("exited: %w", runErr)
+	}
+	return nil
+}
+
+// cmdUpdateProject refreshes the project's marked block and hooks through
+// the existing setup writers, with soho setup's default semantics. The
+// setup writers write their own lines and refuse with setup's own semantics.
+func cmdUpdateProject(env platform.Env, cwd string) {
+	ctx := core.LoadConfigFor(env, cwd, core.UserSelection{})
+	setup.BuildVersion = version
+	setup.CmdSetup(nil, &ctx, env, cwd)
+}
+
+// printApplyTable re-reads the state after the apply and prints the
+// per-part table (text or --json).
+func printApplyTable(env platform.Env, cwd, channel, tag string, project, jsonOut bool, binaryState, binaryDetail string) {
+	cwd2 := cwd
+	if cwd2 == "" {
+		cwd2, _ = os.Getwd()
+	}
+	root := platform.ProjectRoot(env, cwd2)
+	detail := binaryDetail
+	if binaryState == "same" {
+		detail = "already up to date"
+	} else if detail == "" {
+		detail = "installed " + tag
+	}
+	parts := []update.Part{
+		{Name: update.PartBinary, State: binaryState, Detail: detail},
+		update.HomeSkillPart(env, version),
+		projectPart(project, root),
+		projectHooksPart(project, root),
+		update.PluginPart(tag),
+	}
+	p := &update.Plan{
+		Mode:            "all",
+		Current:         version,
+		Channel:         channel,
+		Tag:             tag,
+		UpdateAvailable: binaryState == "installed",
+		Parts:           parts,
+	}
+	if jsonOut {
+		if err := update.RenderJSON(platform.Stdout, p); err != nil {
+			platform.Die("update: encoding the table: "+err.Error(), 1)
+		}
+		return
+	}
+	update.RenderText(platform.Stdout, p)
+}
+
+// projectPart reports the block row: skipped when --project was not asked
+// for, otherwise the post-apply state.
+func projectPart(project bool, root string) update.Part {
+	if !project {
+		return update.Part{Name: update.PartBlock, State: update.StateSkipped, Detail: "no --project"}
+	}
+	return update.MarkedBlockPart(root)
+}
+
+// projectHooksPart reports the hooks row: skipped when --project was not
+// asked for, otherwise the post-apply state.
+func projectHooksPart(project bool, root string) update.Part {
+	if !project {
+		return update.Part{Name: update.PartHooks, State: update.StateSkipped, Detail: "no --project"}
+	}
+	return update.HooksPart(root)
+}
+
+// skillUpdateAdvice is the one-line instruction to update the home skill to
+// the release just installed. It prints the command and never runs it, and it
+// makes no comparison: the still-running process carries the old embedded
+// skill, so only the freshly installed tag can be named truthfully. A missing
+// home skill is not this line's business (setup creates it).
+func skillUpdateAdvice(env platform.Env, tag string) string {
+	home := platform.HomeDir(platform.Current(), env)
+	if home == "" {
+		return ""
+	}
+	dir := filepath.Join(home, ".agents", "skills", "soho")
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return ""
+	}
+	return update.NpxAdviceLine(tag)
 }
 
 // updateCheckJSON is the --check --json document. Newest, Published and Error
@@ -198,21 +498,4 @@ func updateCheck(channel string, jsonOut bool, env platform.Env) int {
 	}
 	fmt.Fprintf(platform.Stdout, "soho %s · up to date (%s)\n", version, res.Channel)
 	return 0
-}
-
-// skillUpdateAdvice is the one-line instruction to update the home skill to
-// the release just installed. It prints the command and never runs it, and it
-// makes no comparison: the still-running process carries the old embedded
-// skill, so only the freshly installed tag can be named truthfully. A missing
-// home skill is not this line's business (setup creates it).
-func skillUpdateAdvice(env platform.Env, tag string) string {
-	home := platform.HomeDir(platform.Current(), env)
-	if home == "" {
-		return ""
-	}
-	dir := filepath.Join(home, ".agents", "skills", "soho")
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-		return ""
-	}
-	return fmt.Sprintf("update the home skill to this release: npx -y skills add %q --global --skill soho -y", "djalmajr/soho#"+tag)
 }

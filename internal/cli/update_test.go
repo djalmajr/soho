@@ -765,3 +765,493 @@ func TestUpdateRefusesANonCanonicalRunningBinary(t *testing.T) {
 		t.Fatalf("the sibling installation changed: %q, %v", got, err)
 	}
 }
+
+// runUpdateIn runs `update` with the process cwd set to the prepared root
+// (the project root for the new plan/apply tests), capturing the output.
+func runUpdateIn(t *testing.T, root string, env platform.Env, argv ...string) (int, string, string) {
+	t.Helper()
+	oldCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldCwd) })
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, errOut strings.Builder
+	platform.Stdout, platform.Stderr = &out, &errOut
+	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
+	code := Run(append([]string{"update"}, argv...), env)
+	return code, out.String(), errOut.String()
+}
+
+// planFixture builds the home and the project fixture for the plan tests.
+func planFixture(t *testing.T) (platform.Env, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "soho")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(stale, []byte("stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A stale block in the project file.
+	agents := filepath.Join(root, "AGENTS.md")
+	if err := os.WriteFile(agents, []byte("# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := installTestEnv(t, home)
+	return env, root, home
+}
+
+func TestUpdatePlanWritesNothing(t *testing.T) {
+	env, root, home := planFixture(t)
+	env["SOHO_RELEASES_API"] = closedUpdatePortURL(t)
+	env["SOHO_RELEASE_BASE"] = "http://127.0.0.1:1/releases"
+	beforeSkill := snapshotDir(t, filepath.Join(home, ".agents"))
+	beforeRoot := snapshotDir(t, root)
+	code, out, errOut := runUpdateIn(t, root, env, "--plan")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+	if strings.Contains(errOut, "SOHO_NOWRITE") {
+		t.Fatalf("stderr=%q", errOut)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "installed ") || strings.HasPrefix(line, "sha256 ") || strings.HasPrefix(line, "release ") {
+			t.Fatalf("stdout printed an install:\n%s", out)
+		}
+	}
+	if strings.Contains(out, "block updated") || strings.Contains(out, "hooks written") {
+		t.Fatalf("stdout printed a project refresh:\n%s", out)
+	}
+	if strings.Contains(out, `"checked"`) {
+		t.Fatalf("stdout printed the --check JSON:\n%s", out)
+	}
+	afterSkill := snapshotDir(t, filepath.Join(home, ".agents"))
+	afterRoot := snapshotDir(t, root)
+	if len(beforeSkill) != len(afterSkill) {
+		t.Fatalf("home dir entries: %d before, %d after", len(beforeSkill), len(afterSkill))
+	}
+	for rel, hash := range beforeSkill {
+		if afterSkill[rel] != hash {
+			t.Fatalf("home file %s changed (%s before, %s after)", rel, hash, afterSkill[rel])
+		}
+	}
+	if len(beforeRoot) != len(afterRoot) {
+		t.Fatalf("project entries: %d before, %d after", len(beforeRoot), len(afterRoot))
+	}
+	for rel, hash := range beforeRoot {
+		if afterRoot[rel] != hash {
+			t.Fatalf("project file %s changed (%s before, %s after)", rel, hash, afterRoot[rel])
+		}
+	}
+	// The plan prints one row per part and the binary row reports the
+	// resolution failure without blocking the rest.
+	for _, line := range []string{"soho update --plan", "binary", "home skill", "marked block", "hooks", "plugin", "could-not-resolve"} {
+		if !strings.Contains(out, line) {
+			t.Fatalf("stdout misses %q:\n%s", line, out)
+		}
+	}
+}
+
+func TestUpdatePlanJSONIsTheCompanionDocument(t *testing.T) {
+	env, root, _ := planFixture(t)
+	env["SOHO_RELEASES_API"] = closedUpdatePortURL(t)
+	env["SOHO_RELEASE_BASE"] = "http://127.0.0.1:1/releases"
+	code, out, errOut := runUpdateIn(t, root, env, "--plan", "--json")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+	if !strings.HasPrefix(out, "{\n") {
+		t.Fatalf("stdout is not one JSON object:\n%s", out)
+	}
+	if !strings.Contains(out, `"schema": "1"`) {
+		t.Fatalf("stdout misses schema 1:\n%s", out)
+	}
+	if strings.Contains(out, `"checked"`) || strings.Contains(out, `"newest"`) {
+		t.Fatalf("stdout carries the --check shape, not the companion document:\n%s", out)
+	}
+	if !strings.Contains(out, `"part": "binary"`) || !strings.Contains(out, `"part": "marked_block"`) {
+		t.Fatalf("stdout misses the parts:\n%s", out)
+	}
+}
+
+func TestUpdatePlanWithANamedVersionNeedsNoNetwork(t *testing.T) {
+	env, root, _ := planFixture(t)
+	// Point the releases API at a closed port: a resolution must never happen.
+	env["SOHO_RELEASES_API"] = closedUpdatePortURL(t)
+	code, out, errOut := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1-rc.19")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+	if !strings.Contains(out, "v0.3.1-rc.19") {
+		t.Fatalf("stdout misses the named tag:\n%s", out)
+	}
+	if strings.Contains(out, "could-not-resolve") {
+		t.Fatalf("stdout reports a resolution failure with a named tag:\n%s", out)
+	}
+}
+
+func TestUpdatePlanAdmitsUnderNowrite(t *testing.T) {
+	env, root, _ := planFixture(t)
+	env["SOHO_NOWRITE"] = "1"
+	env["SOHO_RELEASES_API"] = closedUpdatePortURL(t)
+	code, out, errOut := runUpdateIn(t, root, env, "--plan")
+	if code != 0 || errOut != "" {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+	if !strings.Contains(out, "soho update --plan") {
+		t.Fatalf("stdout misses the plan:\n%s", out)
+	}
+}
+
+func TestUpdateAllSkipsProjectFilesWithoutProject(t *testing.T) {
+	// Mutation 5: --all must never touch the marked block without --project.
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake installed binary is a POSIX shell script")
+	}
+	payload := []byte("#!/bin/sh\nexit 0\n")
+	srv, _ := fakeBinaryFixture(t, "v0.3.2", payload)
+	dir := t.TempDir()
+	running := filepath.Join(dir, installBinaryName())
+	if err := os.WriteFile(running, []byte("old running binary\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setSelfExecutable(t, running)
+	setBuildVersion(t, "v0.3.1")
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "soho")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	agg := filepath.Join(root, "AGENTS.md")
+	if err := os.WriteFile(agg, []byte("# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settingsDir := filepath.Join(root, ".claude")
+	if err := os.MkdirAll(settingsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"), []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"soho hook doctor"}]}]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := installTestEnv(t, home)
+	env["SOHO_RELEASES_API"] = srv.URL + "/api"
+	env["SOHO_RELEASE_BASE"] = srv.URL + "/releases"
+	before := snapshotDir(t, root)
+	code, out, errOut := runUpdateIn(t, root, env, "--all")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q\n%s", code, errOut, out)
+	}
+	after := snapshotDir(t, root)
+	if len(before) != len(after) {
+		t.Fatalf("entries: %d before, %d after", len(before), len(after))
+	}
+	for rel, hash := range before {
+		if after[rel] != hash {
+			t.Fatalf("project file %s changed (%s before, %s after)", rel, hash, after[rel])
+		}
+	}
+	if strings.Contains(out, "block updated") || strings.Contains(out, "hooks written") {
+		t.Fatalf("stdout printed a project refresh:\n%s", out)
+	}
+}
+
+// TestUpdateAllWithoutProjectKeepsTheProjectOnARefusedInstall proves the same
+// rule applies when the install itself fails: the project is never touched.
+func TestUpdateAllWithoutProjectKeepsTheProjectOnARefusedInstall(t *testing.T) {
+	dir := t.TempDir()
+	running := filepath.Join(dir, installBinaryName())
+	if err := os.WriteFile(running, []byte("running binary\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setSelfExecutable(t, running)
+	setBuildVersion(t, "v0.3.1-rc.19")
+	home := t.TempDir()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := installTestEnv(t, home)
+	env["SOHO_RELEASES_API"] = closedUpdatePortURL(t)
+	before := snapshotDir(t, root)
+	code, _, _ := runUpdateIn(t, root, env, "--all", "--version", "v0.3.1-rc.19")
+	if code != 1 {
+		t.Fatalf("code=%d, want 1 (a refused install)", code)
+	}
+	after := snapshotDir(t, root)
+	if len(before) != len(after) {
+		t.Fatalf("entries: %d before, %d after", len(before), len(after))
+	}
+	for rel, hash := range before {
+		if after[rel] != hash {
+			t.Fatalf("project file %s changed (%s before, %s after)", rel, hash, after[rel])
+		}
+	}
+}
+
+func TestUpdateAllRefreshesTheSkillInProcessWhenUnchanged(t *testing.T) {
+	// The binary did not change (already up to date): the running binary
+	// refreshes the home skill itself, offline.
+	dir := t.TempDir()
+	running := filepath.Join(dir, installBinaryName())
+	if err := os.WriteFile(running, []byte("running binary\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setSelfExecutable(t, running)
+	setBuildVersion(t, "v0.3.1-rc.19")
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "soho")
+	if err := os.MkdirAll(filepath.Join(home, ".agents", "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := installTestEnv(t, home)
+	f := updateFixtureServer(t, "v0.3.1-rc.19")
+	env["SOHO_RELEASES_API"] = f.srv.URL + "/api"
+	env["SOHO_RELEASE_BASE"] = f.srv.URL + "/releases"
+	code, out, errOut := runUpdateIn(t, t.TempDir(), env, "--all")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+	// The refresh ran in-process: the stale skill is now verified against
+	// the embedded bundle.
+	same, err := skillassets.MatchesEmbedded(skillDir)
+	if err != nil || !same {
+		t.Fatalf("skill not refreshed: same=%t err=%v", same, err)
+	}
+	if !strings.Contains(out, "home skill: refreshed") {
+		t.Fatalf("stdout misses the refresh line:\n%s", out)
+	}
+	if !strings.Contains(out, "soho update --all") {
+		t.Fatalf("stdout misses the table:\n%s", out)
+	}
+}
+
+// fakeBinaryFixture serves one release whose artifact is the given payload.
+func fakeBinaryFixture(t *testing.T, tag string, payload []byte) (*httptest.Server, *int32) {
+	t.Helper()
+	var apiReqs int32
+	name := "soho_" + runtime.GOOS + "_" + runtime.GOARCH
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	sum := sha256.Sum256(payload)
+	sums := hex.EncodeToString(sum[:]) + "  " + name + "\n"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&apiReqs, 1)
+		_, _ = fmt.Fprintf(w, `[{"tag_name":%q,"draft":false,"prerelease":false,"published_at":"2026-11-20T10:00:00Z"}]`, tag)
+	})
+	mux.HandleFunc("/releases/download/"+tag+"/"+name, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	})
+	mux.HandleFunc("/releases/download/"+tag+"/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(sums))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, &apiReqs
+}
+
+func TestUpdateAllRefreshesTheSkillThroughTheInstalledBinary(t *testing.T) {
+	// Mutation 1: skipping the re-exec — the running process refreshes the
+	// skill in-process — must fail this test.
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake installed binary is a POSIX shell script")
+	}
+	marker := filepath.Join(t.TempDir(), "invoked")
+	payload := []byte("#!/bin/sh\nprintf 'invoked\\n' >> \"" + marker + "\"\nexit 0\n")
+	tag := "v0.3.2"
+	srv, _ := fakeBinaryFixture(t, tag, payload)
+	dir := t.TempDir()
+	running := filepath.Join(dir, installBinaryName())
+	if err := os.WriteFile(running, []byte("old running binary\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setSelfExecutable(t, running)
+	setBuildVersion(t, "v0.3.1")
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "soho")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	versionTag := "v0.3.1"
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale skill "+versionTag+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := installTestEnv(t, home)
+	env["SOHO_RELEASES_API"] = srv.URL + "/api"
+	env["SOHO_RELEASE_BASE"] = srv.URL + "/releases"
+	root := t.TempDir()
+	code, out, errOut := runUpdateIn(t, root, env, "--all")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+	// The new binary was re-exec'd: its fake invocation is recorded.
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the installed binary was never invoked (marker %s missing):\n%s", marker, out)
+	}
+	// The running process did NOT refresh the home skill in-process.
+	data, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "stale skill v0.3.1\n" {
+		t.Fatalf("the home skill was rewritten by the running process: %q", data)
+	}
+	// The table prints the refresh row from the outer state (stale).
+	if !strings.Contains(out, "soho update --all") {
+		t.Fatalf("stdout misses the table:\n%s", out)
+	}
+}
+
+func TestUpdateAllWithProjectRefreshesTheBlockAndHooks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake installed binary is a POSIX shell script")
+	}
+	payload := []byte("#!/bin/sh\nexit 0\n")
+	srv, _ := fakeBinaryFixture(t, "v0.3.2", payload)
+	dir := t.TempDir()
+	running := filepath.Join(dir, installBinaryName())
+	if err := os.WriteFile(running, []byte("old running binary\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setSelfExecutable(t, running)
+	setBuildVersion(t, "v0.3.1")
+	home := t.TempDir()
+	env := installTestEnv(t, home)
+	env["SOHO_RELEASES_API"] = srv.URL + "/api"
+	env["SOHO_RELEASE_BASE"] = srv.URL + "/releases"
+	skill, err := skillassets.Materialize(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env["SOHO_SKILL_DIR"] = skill
+	root := t.TempDir()
+	agents := filepath.Join(root, "AGENTS.md")
+	if err := os.WriteFile(agents, []byte("# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q\n%s", code, errOut, out)
+	}
+	// The project block was refreshed through the setup writers.
+	data, err := os.ReadFile(agents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "<!-- soho:start -->") || !strings.Contains(string(data), "Design") {
+		t.Fatalf("the block was not refreshed:\n%s", data)
+	}
+	if strings.Contains(string(data), "stale rules") {
+		t.Fatalf("the stale marker text is still in the block:\n%s", data)
+	}
+	// The hooks were written: the canonical settings file exists.
+	if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); err != nil {
+		t.Fatalf("claude settings not written: %v\n%s", err, out)
+	}
+}
+
+func TestUpdateSkillStandalone(t *testing.T) {
+	t.Run("refresh line", func(t *testing.T) {
+		home := t.TempDir()
+		env := installTestEnv(t, home)
+		skillDir := filepath.Join(home, ".agents", "skills", "soho")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		setBuildVersion(t, "v0.3.1-rc.19")
+		code, out, errOut := runUpdateIn(t, t.TempDir(), env, "--skill")
+		if code != 0 || errOut != "" {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if !strings.Contains(out, "home skill: refreshed") {
+			t.Fatalf("stdout misses the refresh line:\n%s", out)
+		}
+		if same, err := skillassets.MatchesEmbedded(skillDir); err != nil || !same {
+			t.Fatalf("skill not refreshed: %t, %v", same, err)
+		}
+	})
+	t.Run("dev build skips", func(t *testing.T) {
+		home := t.TempDir()
+		env := installTestEnv(t, home)
+		skillDir := filepath.Join(home, ".agents", "skills", "soho")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("stale\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		setBuildVersion(t, "dev")
+		code, out, _ := runUpdateIn(t, t.TempDir(), env, "--skill")
+		if code != 0 {
+			t.Fatalf("code=%d", code)
+		}
+		if !strings.Contains(out, "skipped") {
+			t.Fatalf("stdout misses the skip line:\n%s", out)
+		}
+		data, _ := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+		if string(data) != "stale\n" {
+			t.Fatalf("dev build wrote the skill: %q", data)
+		}
+	})
+	t.Run("missing home skill prints the advice", func(t *testing.T) {
+		home := t.TempDir()
+		env := installTestEnv(t, home)
+		setBuildVersion(t, "v0.3.1-rc.19")
+		code, out, _ := runUpdateIn(t, t.TempDir(), env, "--skill")
+		if code != 0 {
+			t.Fatalf("code=%d", code)
+		}
+		if !strings.Contains(out, "home skill: missing") {
+			t.Fatalf("stdout misses the missing line:\n%s", out)
+		}
+		if !strings.Contains(out, `npx -y skills add "djalmajr/soho#v0.3.1-rc.19" --global --skill soho -y`) {
+			t.Fatalf("stdout misses the npx advice:\n%s", out)
+		}
+	})
+}
+
+func TestUpdateSkillIsRefusedUnderNowrite(t *testing.T) {
+	env := installTestEnv(t, t.TempDir())
+	env["SOHO_NOWRITE"] = "1"
+	code, _, errOut := runUpdateIn(t, t.TempDir(), env, "--skill")
+	if code != 2 || !strings.Contains(errOut, "SOHO_NOWRITE") {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+}
+
+func TestUpdateHelpPrintsThePlanAndAllLines(t *testing.T) {
+	env := installTestEnv(t, t.TempDir())
+	code, out, errOut := runUpdateCLI(t, env, "--help")
+	if code != 0 || errOut != "" {
+		t.Fatalf("code=%d stderr=%q", code, errOut)
+	}
+	for _, line := range []string{
+		"soho update --plan [--json] [--channel stable|rc] [--version vTAG]",
+		"soho update --all [--channel stable|rc] [--version vTAG] [--project] [--json]",
+	} {
+		if !strings.Contains(out, line) {
+			t.Fatalf("update --help misses %q:\n%s", line, out)
+		}
+	}
+}

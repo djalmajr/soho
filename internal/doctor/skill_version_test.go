@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/setuptext"
 	skill "github.com/djalmajr/soho/skills"
 )
 
@@ -90,4 +92,73 @@ func TestDoctorSohoSkill(t *testing.T) {
 			}
 		})
 	}
+}
+
+// pendingStackParts builds the project fixture and runs doctorStackParts.
+func TestDoctorStackPartsPrintsOneLinePerMixedState(t *testing.T) {
+	writeFixture := func(t *testing.T, root string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		settingsDir := filepath.Join(root, ".claude")
+		if err := os.MkdirAll(settingsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"), []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"some-old-thing"}]}]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("stale block and stale hooks warn one line each", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root)
+		env := platform.Env{"HOME": t.TempDir(), "USERPROFILE": t.TempDir(), "XDG_CONFIG_HOME": t.TempDir(), "TMPDIR": t.TempDir(), "PATH": ""}
+		var out bytes.Buffer
+		s := &Say{Out: &out}
+		doctorStackParts(&core.Config{Entries: map[string]core.ConfigEntry{}}, env, root, s)
+		got := out.String()
+		if !strings.Contains(got, "marked block differs from the current setup text") {
+			t.Fatalf("output misses the block line:\n%s", got)
+		}
+		if !strings.Contains(got, "hooks differ from the current setup text") {
+			t.Fatalf("output misses the hooks line:\n%s", got)
+		}
+		if s.Warn != 2 {
+			t.Fatalf("warnings = %d, want 2:\n%s", s.Warn, got)
+		}
+	})
+	t.Run("current files print nothing", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n\n"+setuptext.SetupBlock()+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		settingsDir := filepath.Join(root, ".claude")
+		if err := os.MkdirAll(settingsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		merged := setuptext.SettingsHooksResult(nil)
+		if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"), []byte(*merged), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		env := platform.Env{"HOME": t.TempDir(), "USERPROFILE": t.TempDir(), "XDG_CONFIG_HOME": t.TempDir(), "TMPDIR": t.TempDir(), "PATH": ""}
+		var out bytes.Buffer
+		s := &Say{Out: &out}
+		doctorStackParts(&core.Config{Entries: map[string]core.ConfigEntry{}}, env, root, s)
+		if s.Warn != 0 || strings.Contains(out.String(), "differs") {
+			t.Fatalf("warnings = %d, output:\n%s", s.Warn, out.String())
+		}
+	})
+	t.Run("missing hooks file prints nothing (the setup checks cover it)", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n\n"+setuptext.SetupBlock()+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		env := platform.Env{"HOME": t.TempDir(), "USERPROFILE": t.TempDir(), "XDG_CONFIG_HOME": t.TempDir(), "TMPDIR": t.TempDir(), "PATH": ""}
+		var out bytes.Buffer
+		s := &Say{Out: &out}
+		doctorStackParts(&core.Config{Entries: map[string]core.ConfigEntry{}}, env, root, s)
+		if s.Warn != 0 {
+			t.Fatalf("warnings = %d, want 0:\n%s", s.Warn, out.String())
+		}
+	})
 }

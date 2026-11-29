@@ -668,6 +668,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// The three setup checks share one memoized local-setup decision;
 	// each root is probed once because tracking runs several git commands.
 	doctorSetupChecks(ctx, env, cwd, s, &doctorSetupMemo{})
+	doctorStackParts(ctx, env, cwd, s)
 	doctorPeerInbound(ctx, svc, env, cwd, s)
 	doctorFootprint(ctx, svc, env, cwd, s)
 	doctorUpdateNotice(ctx, env, cwd, out)
@@ -744,6 +745,29 @@ func doctorSohoSkill(env platform.Env, s *Say) {
 		} else {
 			s.Warning(fmt.Sprintf("skill: %s differs from the skill of this build", dir))
 		}
+	}
+}
+
+// doctorStackParts prints one line per part of the stack whose state is
+// mixed: the marked block and the hooks of the project (canonical or local)
+// differ from the current setup text. The skill and the update-available
+// line keep their own checks and lines; a missing block or hooks file is
+// the existing checkSetup's business, not this one's.
+func doctorStackParts(_ *core.Config, env platform.Env, cwd string, s *Say) {
+	root := platform.ProjectRoot(env, cwd)
+	blockPart := update.MarkedBlockPart(root)
+	switch blockPart.State {
+	case update.StateDiffers:
+		s.Warning(fmt.Sprintf("marked block differs from the current setup text: %s", blockPart.Detail))
+	case update.StateRefused:
+		s.Warning(fmt.Sprintf("marked block unreadable or unpaired: %s", blockPart.Detail))
+	}
+	hooksPart := update.HooksPart(root)
+	switch hooksPart.State {
+	case update.StateDiffers:
+		s.Warning(fmt.Sprintf("hooks differ from the current setup text: %s", hooksPart.Detail))
+	case update.StateRefused:
+		s.Warning(fmt.Sprintf("hooks unreadable or unpaired: %s", hooksPart.Detail))
 	}
 }
 
