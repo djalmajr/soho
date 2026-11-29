@@ -509,3 +509,190 @@ func TestLegacyIndexHandleClosedOnReadAndReturn(t *testing.T) {
 		})
 	})
 }
+
+func legacyReceiptFixture(nonce ...string) Receipt {
+	kind := "a"
+	if len(nonce) > 0 && nonce[0] != "" {
+		kind = nonce[0]
+	}
+	return Receipt{Version: Version, Identity: Identity{
+		Terminal: legacyTerminal, Nonce: strings.Repeat(kind, 32),
+		SupervisorPID: 100, ChildPID: 101,
+	}}
+}
+
+// TestWriteLegacyReceiptWriterClosedBeforeReturn observes the exclusive writer
+// handle before cleanup and asserts it is closed once the producer returns.
+// The writer close must happen in every path, including a successful
+// publication: the handle is never left open past the call.
+func TestWriteLegacyReceiptWriterClosedBeforeReturn(t *testing.T) {
+	root := ownedRoot(t)
+	dir, err := legacyEnsureProofDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	var captured *os.File
+	legacyReceiptWriterHook = func(file *os.File) { captured = file }
+	defer func() { legacyReceiptWriterHook = nil }()
+	if err := writeLegacyReceipt(root, legacyReceiptFixture()); err != nil {
+		t.Fatalf("receipt publication err=%v", err)
+	}
+	if captured == nil {
+		t.Fatal("the exclusive writer handle was never observed")
+	}
+	if _, err := captured.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("the receipt writer was not closed before return: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ReceiptFile)); err != nil {
+		t.Fatalf("the receipt was not published: %v", err)
+	}
+}
+
+// TestWriteLegacyReceiptProofFailureRetiresTemp drives the proof-failure
+// refusal path at the producer level: a foreign proof link already occupies
+// the allowlisted proof name, so the producer must retire the temp it
+// created and leave the foreign proof intact. The receipt-collision fixture
+// collides before the temp exists, so it never reaches this path.
+func TestWriteLegacyReceiptProofFailureRetiresTemp(t *testing.T) {
+	root := ownedRoot(t)
+	dir, err := legacyEnsureProofDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	foreign := filepath.Join(root, "foreign-receipt-target")
+	if err := os.WriteFile(foreign, []byte("foreign receipt proof\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proof := filepath.Join(root, legacyProofDirName, legacyProofLeafNames[ReceiptFile])
+	if err := os.Link(foreign, proof); err != nil {
+		t.Fatal(err)
+	}
+	proofInfo, err := os.Lstat(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLegacyReceipt(root, legacyReceiptFixture()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("receipt proof collision err=%v, want ErrUnavailable", err)
+	}
+	assertNoLegacyTempLeaf(t, root)
+	if _, err := os.Lstat(filepath.Join(root, ReceiptFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the failed publication published a receipt leaf: %v", err)
+	}
+	after, err := os.Lstat(proof)
+	if err != nil || !os.SameFile(proofInfo, after) {
+		t.Fatalf("the foreign receipt proof was changed: %v", err)
+	}
+}
+
+// TestWriteLegacyReceiptLinkFailureRetiresTemp drives the public-link refusal
+// path at the producer level: a contender appears in the window between the
+// proof and the hard link, so the link must fail, the temp must be retired
+// and the contender must keep its inode.
+func TestWriteLegacyReceiptLinkFailureRetiresTemp(t *testing.T) {
+	root := ownedRoot(t)
+	dir, err := legacyEnsureProofDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	contenderPath := filepath.Join(root, ReceiptFile)
+	var contenderInfo os.FileInfo
+	legacyReceiptPublishHook = func() {
+		_ = os.WriteFile(contenderPath, []byte("contender\n"), 0o600)
+		contenderInfo, _ = os.Lstat(contenderPath)
+	}
+	defer func() { legacyReceiptPublishHook = nil }()
+	if err := writeLegacyReceipt(root, legacyReceiptFixture()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("raced publication err=%v, want ErrUnavailable", err)
+	}
+	if contenderInfo == nil {
+		t.Fatal("the fixture never created the contender")
+	}
+	assertNoLegacyTempLeaf(t, root)
+	body, err := os.ReadFile(contenderPath)
+	if err != nil || string(body) != "contender\n" {
+		t.Fatalf("the contender was changed: %q, %v", body, err)
+	}
+	after, err := os.Lstat(contenderPath)
+	if err != nil || !os.SameFile(contenderInfo, after) {
+		t.Fatalf("the contender inode was replaced: %v", err)
+	}
+}
+
+// TestWriteLegacyReceiptPostLinkMismatchRetiresTemp drives the post-link
+// identity refusal path at the producer level: the public leaf is replaced
+// after the link, so the published inode no longer matches the temp and the
+// producer must retire the temp while preserving the replacement.
+func TestWriteLegacyReceiptPostLinkMismatchRetiresTemp(t *testing.T) {
+	root := ownedRoot(t)
+	dir, err := legacyEnsureProofDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	publicPath := filepath.Join(root, ReceiptFile)
+	var replacementInfo os.FileInfo
+	legacyReceiptPostLinkHook = func() {
+		_ = os.Remove(publicPath)
+		_ = os.WriteFile(publicPath, []byte("replacement\n"), 0o600)
+		replacementInfo, _ = os.Lstat(publicPath)
+	}
+	defer func() { legacyReceiptPostLinkHook = nil }()
+	if err := writeLegacyReceipt(root, legacyReceiptFixture()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("post-link mismatch err=%v, want ErrUnavailable", err)
+	}
+	if replacementInfo == nil {
+		t.Fatal("the fixture never replaced the public leaf")
+	}
+	assertNoLegacyTempLeaf(t, root)
+	body, err := os.ReadFile(publicPath)
+	if err != nil || string(body) != "replacement\n" {
+		t.Fatalf("the replacement leaf was changed: %q, %v", body, err)
+	}
+	after, err := os.Lstat(publicPath)
+	if err != nil || !os.SameFile(replacementInfo, after) {
+		t.Fatalf("the replacement leaf inode was replaced: %v", err)
+	}
+}
+
+// TestDiscardLegacyLaunchPreservesUnknownEntryInsideProofDir drives the
+// unknown-entry diagnostic of discardLegacyRoot through the caller that keeps
+// the index and reports preserved paths: an unexpected entry inside the
+// original proof directory must be named in the preserved list and the index
+// must be kept.
+func TestDiscardLegacyLaunchPreservesUnknownEntryInsideProofDir(t *testing.T) {
+	stateDir := t.TempDir()
+	launch := legacyRecordedIndexFixture(t, stateDir)
+	foreignEntry := "foreign-proof-entry"
+	if err := os.WriteFile(filepath.Join(launch.Root, legacyProofDirName, foreignEntry), []byte("foreign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pane := launch.Identity.Terminal
+	preserved, err := DiscardLegacyLaunch(stateDir, pane, launch.ID)
+	if err != nil {
+		t.Fatalf("DiscardLegacyLaunch err=%v", err)
+	}
+	found := false
+	for _, leaf := range preserved {
+		if leaf == legacyProofDirName+"/"+foreignEntry {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the unknown entry was not preserved: %v", preserved)
+	}
+	// The index is kept: the recorded launch is still visible.
+	looked, err := LookupLegacyLaunch(stateDir, pane)
+	if err != nil {
+		t.Fatalf("the index was removed: %v", err)
+	}
+	if looked == nil || looked.ID != launch.ID {
+		t.Fatalf("the index was removed: %+v", looked)
+	}
+	// The foreign entry and the proof directory survive the kept index.
+	if _, err := os.Lstat(filepath.Join(launch.Root, legacyProofDirName, foreignEntry)); err != nil {
+		t.Fatalf("the preserved foreign entry was removed: %v", err)
+	}
+}

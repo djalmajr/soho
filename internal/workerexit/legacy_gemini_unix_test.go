@@ -239,7 +239,18 @@ func TestLegacyGeminiAnchorsEveryStartupLeaf(t *testing.T) {
 		t.Fatalf("receipt proof does not pin the receipt: %v", err)
 	}
 	// A successful publication retires the exclusive temp; the proof must
-	// pin the public leaf, never the temp inode.
+	// pin the public leaf, never the temp inode. The public receipt read
+	// alone does not prove the producer has finished: the temp is removed
+	// only after the public leaf is linked and checked. The cooperative
+	// request is accepted only by the supervisor's serve loop, which starts
+	// only after writeLegacyReceipt has returned, so acceptance is the
+	// observable event that publication is complete.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	accepted, err := SendLegacy(ctx, root, receipt.Identity)
+	cancel()
+	if err != nil || !accepted {
+		t.Fatalf("accepted=%t err=%v", accepted, err)
+	}
 	assertNoLegacyTempLeaf(t, root)
 	// The child-identity proof pins the leaf the controller binds from.
 	childInfo, err := os.Lstat(filepath.Join(root, LegacyChildIdentityFile))

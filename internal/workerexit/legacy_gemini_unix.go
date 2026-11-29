@@ -56,6 +56,20 @@ var (
 	legacyIdentityHook        func(*Identity)
 )
 
+// Nil-by-default fixture seams for the receipt publication boundaries. Production
+// never installs one; a test installs a hook only in its own process.
+var (
+	// legacyReceiptWriterHook observes the exclusive receipt writer before
+	// the producer closes it.
+	legacyReceiptWriterHook func(*os.File)
+	// legacyReceiptPublishHook runs after the proof exists and before the
+	// public hard link is created.
+	legacyReceiptPublishHook func()
+	// legacyReceiptPostLinkHook runs after the public hard link is created
+	// and before the published inode is checked.
+	legacyReceiptPostLinkHook func()
+)
+
 // writeLegacyReceipt publishes the bound receipt from its proven exclusive
 // temp. The temp is held, verified and anchored in the proof directory
 // before any public receipt appears: the controller can never observe a
@@ -84,6 +98,9 @@ func writeLegacyReceipt(root string, receipt Receipt) error {
 	if err != nil {
 		return ErrUnavailable
 	}
+	if legacyReceiptWriterHook != nil {
+		legacyReceiptWriterHook(file)
+	}
 	_, writeErr := file.Write(body)
 	info, statErr := file.Stat()
 	proofErr := error(nil)
@@ -105,9 +122,15 @@ func writeLegacyReceipt(root string, receipt Receipt) error {
 	}
 	// The public leaf is published only after its proof exists, via the
 	// same-directory hard link: a contender created after the link fails.
+	if legacyReceiptPublishHook != nil {
+		legacyReceiptPublishHook()
+	}
 	if err := os.Link(tmp, filepath.Join(dir, ReceiptFile)); err != nil {
 		removeTmp()
 		return ErrUnavailable
+	}
+	if legacyReceiptPostLinkHook != nil {
+		legacyReceiptPostLinkHook()
 	}
 	published, err := os.Lstat(filepath.Join(dir, ReceiptFile))
 	if err != nil || !os.SameFile(info, published) {
