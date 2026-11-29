@@ -117,17 +117,20 @@ func TestDiscardLaunchPreservesSameShapeReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(target); err != nil {
+	staged := target + ".replacement"
+	if err := os.WriteFile(staged, []byte("owned"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(target, []byte("owned"), 0o600); err != nil {
+	if err := os.Rename(staged, target); err != nil {
 		t.Fatal(err)
 	}
 	replacement, err := os.Lstat(target)
 	if err != nil || os.SameFile(original, replacement) {
 		t.Fatalf("replacement info=%v err=%v", replacement, err)
 	}
-	_ = DiscardLaunch(stateDir, "t7")
+	if err := DiscardLaunch(stateDir, "t7"); !errors.Is(err, ErrUnprovenAssets) {
+		t.Fatalf("unproven adapter asset was not reported: %v", err)
+	}
 	after, err := os.Lstat(target)
 	if err != nil || !os.SameFile(replacement, after) {
 		t.Fatalf("same-shape replacement was removed: before=%v after=%v err=%v", replacement, after, err)
