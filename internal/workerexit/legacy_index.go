@@ -610,9 +610,8 @@ func legacyPresentLeafNames(root string) []string {
 // the exact inode the producer created, keeps the marker's proof link until
 // the directory is retired, and restores the original marker from the
 // retained proof when the directory cannot be removed but still matches its
-// pinned identity. A consumed marker (ErrNotExist) is treated as the retired
-// state: the directory is accepted only while empty, the recorded root
-// identity still matches and the leaf still matches its pinned identity.
+// pinned identity. A claim directory without its marker, empty or not, is
+// preserved: nothing recorded proves which directory the producer created.
 func legacyClaimLeafDiscard(dir *os.Root, leafInfo os.FileInfo, rootInfo os.FileInfo, root string) error {
 	curRoot, err := os.Lstat(root)
 	if err != nil || !os.SameFile(curRoot, rootInfo) {
@@ -624,18 +623,12 @@ func legacyClaimLeafDiscard(dir *os.Root, leafInfo os.FileInfo, rootInfo os.File
 		return ErrUnavailable
 	}
 	if len(entries) == 0 {
-		// The marker was already consumed (an earlier removal or an
-		// interruption between the unlink and the rmdir): the claim is
-		// retired state, accepted only while the directory is empty and
-		// the recorded identities still match.
-		after, err := dir.Lstat(claimName)
-		if err != nil || !os.SameFile(leafInfo, after) {
-			return ErrUnavailable
-		}
-		if err := dir.Remove(claimName); err != nil {
-			return ErrUnavailable
-		}
-		return nil
+		// An empty claim directory without the producer's marker is never
+		// adopted: leafInfo was observed by this cleanup, so it cannot prove
+		// that the directory is the one the producer created, and the
+		// retained marker proof pins only the marker's inode. Preserve it
+		// for the operator.
+		return ErrUnavailable
 	}
 	if len(entries) != 1 || entries[0].Name() != legacyClaimMarkerName {
 		// An unexpected entry alongside the producer's marker refuses the

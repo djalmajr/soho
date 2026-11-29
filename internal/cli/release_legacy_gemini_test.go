@@ -792,10 +792,38 @@ func TestLegacyGeminiClaimRetryAfterForeignEntryPreservesMarker(t *testing.T) {
 	}
 }
 
-// TestLegacyGeminiClaimRetiredStatePreservesNonEmptyDirectory simulates an
+// assertLegacyClaimPreserved checks that a discard kept the marker-less claim,
+// the retained marker proof, the owned root and the index.
+func assertLegacyClaimPreserved(t *testing.T, state, root string, preserved []string) {
+	t.Helper()
+	found := false
+	for _, name := range preserved {
+		if name == "claim" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("a marker-less claim was not preserved: %v", preserved)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "claim")); err != nil {
+		t.Fatalf("the marker-less claim directory was removed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".proof", "claim-marker")); err != nil {
+		t.Fatalf("the retained proof was dropped for a preserved claim: %v", err)
+	}
+	if _, err := os.Lstat(root); err != nil {
+		t.Fatalf("the owned root was removed with an unproven claim: %v", err)
+	}
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("the cleanup dropped the index with an unproven claim: %v", err)
+	}
+}
+
+// TestLegacyGeminiClaimRetiredStatePreservesNonEmptyDirectory simulates a
 // cleanup interrupted after the marker was consumed but before the directory
-// was retired, with an unproven entry left behind, and asserts the retry
-// keeps the marker-less claim non-empty until the entry is gone.
+// was retired, with an unproven entry left behind. The retry keeps the
+// marker-less claim, and it still keeps it once the entry is gone: nothing
+// recorded proves which directory the producer created.
 func TestLegacyGeminiClaimRetiredStatePreservesNonEmptyDirectory(t *testing.T) {
 	id := legacyTestIdentity()
 	state, root, _, _ := legacyCloseFixture(t, id, false)
@@ -815,18 +843,7 @@ func TestLegacyGeminiClaimRetiredStatePreservesNonEmptyDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, name := range preserved {
-		if name == "claim" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("a non-empty marker-less claim was not preserved: %v", preserved)
-	}
-	if _, err := os.Lstat(filepath.Join(root, ".proof", "claim-marker")); err != nil {
-		t.Fatalf("the retained proof was dropped for a preserved claim: %v", err)
-	}
+	assertLegacyClaimPreserved(t, state, root, preserved)
 	if _, err := os.Lstat(foreign); err != nil {
 		t.Fatalf("the test-owned foreign entry was removed: %v", err)
 	}
@@ -841,39 +858,43 @@ func TestLegacyGeminiClaimRetiredStatePreservesNonEmptyDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(preserved) != 0 {
-		t.Fatalf("a retired-state retry preserved: %v", preserved)
-	}
-	if _, err := os.Lstat(claimPath); !os.IsNotExist(err) {
-		t.Fatalf("the retired-state claim was not removed: %v", err)
-	}
-	if _, err := os.Lstat(root); !os.IsNotExist(err) {
-		t.Fatalf("the retired-state cleanup left the owned root behind: %v", err)
-	}
+	assertLegacyClaimPreserved(t, state, root, preserved)
 }
 
-// TestLegacyGeminiClaimRetiredStateAcceptsEmptyDirectory covers the retry
-// after an interruption between the marker unlink and the rmdir: with the
-// directory empty, the claim is accepted as retired.
-func TestLegacyGeminiClaimRetiredStateAcceptsEmptyDirectory(t *testing.T) {
-	id := legacyTestIdentity()
-	state, root, _, _ := legacyCloseFixture(t, id, false)
-	if err := os.Remove(filepath.Join(root, "claim", "marker")); err != nil {
-		t.Fatal(err)
-	}
-	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
-	if err != nil {
-		t.Fatal(err)
-	}
-	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(preserved) != 0 {
-		t.Fatalf("an already-retired claim was preserved: %v", preserved)
-	}
-	if _, err := os.Lstat(root); !os.IsNotExist(err) {
-		t.Fatalf("an already-retired claim left the owned root behind: %v", err)
+// TestLegacyGeminiClaimRetiredStateRefusesUnprovenEmptyDirectory covers an
+// empty claim directory without the producer's marker: whether it is the
+// original directory after an interruption between the marker unlink and the
+// rmdir, or a fresh directory put in its place, the cleanup preserves it.
+func TestLegacyGeminiClaimRetiredStateRefusesUnprovenEmptyDirectory(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "original"
+		if replace {
+			name = "replaced"
+		}
+		t.Run(name, func(t *testing.T) {
+			id := legacyTestIdentity()
+			state, root, _, _ := legacyCloseFixture(t, id, false)
+			claimPath := filepath.Join(root, "claim")
+			if replace {
+				if err := os.RemoveAll(claimPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(claimPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Remove(filepath.Join(claimPath, "marker")); err != nil {
+				t.Fatal(err)
+			}
+			launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertLegacyClaimPreserved(t, state, root, preserved)
+		})
 	}
 }
 
