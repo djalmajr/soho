@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -418,11 +419,12 @@ func TestOpenCodeConcurrentOwnerTransition(t *testing.T) {
 func TestOpenCodeRemoveOwnedKeepsReplacement(t *testing.T) {
 	root := ocTestRoot(t)
 	path := filepath.Join(root, "leaf")
-	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
+	defer func() { _ = file.Close() }()
+	if _, err := file.WriteString("original"); err != nil {
 		t.Fatal(err)
 	}
 	other := filepath.Join(root, "replacement")
@@ -432,9 +434,171 @@ func TestOpenCodeRemoveOwnedKeepsReplacement(t *testing.T) {
 	if err := os.Rename(other, path); err != nil {
 		t.Fatal(err)
 	}
-	opencodeRemoveOwned(path, info)
+	if err := removeOwnedLeaf(&ownedLeaf{path: path, desc: file}); err == nil {
+		t.Fatal("distinct-inode replacement was removed")
+	}
 	body, err := os.ReadFile(path)
 	if err != nil || string(body) != "replacement" {
 		t.Fatalf("same-UID replacement was removed: %q err=%v", body, err)
+	}
+}
+
+func TestOpenCodeCleanupPreservesReplacementAfterUnlink(t *testing.T) {
+	root := ocTestRoot(t)
+	launch := ocLaunch(t, root, "tui-ok")
+	r, err := StartOpenCode(context.Background(), launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Rollback()
+	ready, ok := r.Ready()
+	if !ok {
+		t.Fatal("no ready receipt")
+	}
+	if err := r.RequestExit(launch.Terminal, launch.Nonce, ready.PID); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	r.mu.Lock()
+	leaves := append([]ownedLeaf(nil), r.assets...)
+	r.mu.Unlock()
+	cleanupPath := filepath.Join(root, opencodeCleanupFile)
+	var cleanup *ownedLeaf
+	for i := range leaves {
+		if leaves[i].path == cleanupPath {
+			cleanup = &leaves[i]
+			break
+		}
+	}
+	if cleanup == nil {
+		t.Fatal("cleanup marker was not retained")
+	}
+
+	// The retained descriptor still names the original marker.
+	info, err := cleanup.desc.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Fatalf("original stat: %v err=%v", info, err)
+	}
+	if _, err := cleanup.desc.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	original, err := io.ReadAll(cleanup.desc)
+	if err != nil || string(original) != "done\n" {
+		t.Fatalf("original read: %q err=%v", original, err)
+	}
+
+	// Unlink the original's name: the descriptor still pins the inode.
+	if err := os.Remove(cleanupPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanup.desc.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	again, err := io.ReadAll(cleanup.desc)
+	if err != nil || string(again) != "done\n" {
+		t.Fatalf("pinned original lost after unlink: %q err=%v", again, err)
+	}
+	infoAfter, err := cleanup.desc.Stat()
+	if err != nil || !os.SameFile(info, infoAfter) {
+		t.Fatalf("pinned original changed identity after unlink: %v err=%v", infoAfter, err)
+	}
+
+	// Replace the path with identical bytes and mode.
+	replacement, err := os.OpenFile(cleanupPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replacement.WriteString("done\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = replacement.Close()
+
+	if err := r.discardAssets(); err == nil {
+		t.Fatal("same-type same-bytes replacement was removed")
+	}
+	body, err := os.ReadFile(cleanupPath)
+	if err != nil || string(body) != "done\n" {
+		t.Fatalf("replacement was destroyed: %q err=%v", body, err)
+	}
+	for i := range leaves {
+		if _, err := leaves[i].desc.Stat(); err == nil {
+			t.Fatalf("descriptor %d (%s) was not closed", i, leaves[i].path)
+		}
+	}
+}
+
+func TestOpenCodeCleanupRemovesOwnedLeaves(t *testing.T) {
+	root := ocTestRoot(t)
+	launch := ocLaunch(t, root, "tui-ok")
+	r, err := StartOpenCode(context.Background(), launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Rollback()
+	ready, ok := r.Ready()
+	if !ok {
+		t.Fatal("no ready receipt")
+	}
+	if err := r.RequestExit(launch.Terminal, launch.Nonce, ready.PID); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	leaves := append([]ownedLeaf(nil), r.assets...)
+	r.mu.Unlock()
+	if len(leaves) != 7 {
+		t.Fatalf("retained %d leaves, want 7", len(leaves))
+	}
+	if err := r.discardAssets(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{opencodePluginDir, opencodeRequestFile, opencodeTUIReadyFile, opencodeCleanupFile} {
+		if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("leaf %s survived cleanup: %v", name, err)
+		}
+	}
+	for i := range leaves {
+		if _, err := leaves[i].desc.Stat(); err == nil {
+			t.Fatalf("descriptor %d (%s) was not closed", i, leaves[i].path)
+		}
+	}
+}
+
+func TestOpenCodePrepareRetainsAndReleasesLeafDescriptors(t *testing.T) {
+	root := ocTestRoot(t)
+	launch := ocLaunch(t, root, "tui-ok")
+	r := &OpenCodeRuntime{launch: launch}
+	leaves, err := r.prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leaves) != 4 {
+		t.Fatalf("prepare retained %d leaves, want 4", len(leaves))
+	}
+	for i, leaf := range leaves {
+		info, err := leaf.desc.Stat()
+		if err != nil {
+			t.Fatalf("leaf %d (%s) has no live descriptor: %v", i, leaf.path, err)
+		}
+		if leaf.dir != info.IsDir() {
+			t.Fatalf("leaf %d type mismatch: dir=%v isDir=%v", i, leaf.dir, info.IsDir())
+		}
+	}
+	for i := len(leaves) - 1; i >= 0; i-- {
+		if err := removeOwnedLeaf(&leaves[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range leaves {
+		leaves[i].close()
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("root not empty after teardown: entries=%v err=%v", entries, err)
 	}
 }

@@ -89,11 +89,13 @@ func superviseOpenCodeRuntime(root, terminal string, launch Launch) (int, error)
 	ready, ok := runtime.Ready()
 	if !ok || ready.PID <= 0 {
 		runtime.Rollback()
+		runtime.closeAssets()
 		return clientExitCode, ErrUnavailable
 	}
 	identity.ChildPID = ready.PID
 	if err := writeReceipt(root, Receipt{Version: Version, Identity: identity}); err != nil {
 		runtime.Rollback()
+		runtime.closeAssets()
 		return clientExitCode, err
 	}
 	guard := &openCodeGuard{runtime: runtime, expected: identity}
@@ -104,6 +106,7 @@ func superviseOpenCodeRuntime(root, terminal string, launch Launch) (int, error)
 	close(done)
 	removeOwnedReceipt(root, identity)
 	if result != nil {
+		runtime.closeAssets()
 		return clientExitCode, ErrUnavailable
 	}
 	if err := runtime.discardAssets(); err != nil {

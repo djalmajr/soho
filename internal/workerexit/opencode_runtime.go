@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 //go:embed opencode_plugin_server.ts
@@ -155,7 +157,10 @@ func StartOpenCode(ctx context.Context, launch OpenCodeLaunch) (*OpenCodeRuntime
 		if err != nil {
 			r.Rollback()
 			for i := len(prepared) - 1; i >= 0; i-- {
-				opencodeRemoveOwned(prepared[i].path, prepared[i].info)
+				_ = removeOwnedLeaf(&prepared[i])
+			}
+			for i := range prepared {
+				prepared[i].close()
 			}
 		}
 	}()
@@ -179,7 +184,8 @@ func StartOpenCode(ctx context.Context, launch OpenCodeLaunch) (*OpenCodeRuntime
 }
 
 // prepare writes only launch-owned files and returns the exact leaves it
-// created, with their inodes, so partial-startup cleanup removes only them.
+// created, each still pinned by its descriptor, so partial-startup cleanup
+// removes only them. Descriptors are closed by the caller's rollback path.
 func (r *OpenCodeRuntime) prepare() ([]ownedLeaf, error) {
 	root := r.launch.Root
 	for _, leaf := range []string{opencodeRequestFile, opencodeCleanupFile, opencodeTUIReadyFile, opencodePluginDir} {
@@ -194,27 +200,43 @@ func (r *OpenCodeRuntime) prepare() ([]ownedLeaf, error) {
 	created := []ownedLeaf{}
 	rollback := func() {
 		for i := len(created) - 1; i >= 0; i-- {
-			opencodeRemoveOwned(created[i].path, created[i].info)
+			_ = removeOwnedLeaf(&created[i])
+		}
+		for i := range created {
+			created[i].close()
 		}
 	}
-	dirInfo, err := os.Lstat(plugin)
-	if err != nil || !dirInfo.IsDir() || !owned(dirInfo) {
+	dirFd, err := syscall.Open(plugin, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
 		rollback()
 		return nil, ErrUnavailable
 	}
-	created = append(created, ownedLeaf{plugin, dirInfo})
+	dirFile := os.NewFile(uintptr(dirFd), plugin)
+	dirInfo, dirErr := dirFile.Stat()
+	if dirErr != nil || !dirInfo.IsDir() || !owned(dirInfo) {
+		_ = dirFile.Close()
+		rollback()
+		return nil, ErrUnavailable
+	}
+	currentDir, err := os.Lstat(plugin)
+	if err != nil || !os.SameFile(dirInfo, currentDir) {
+		_ = dirFile.Close()
+		rollback()
+		return nil, ErrUnavailable
+	}
+	created = append(created, ownedLeaf{path: plugin, desc: dirFile, dir: true})
 	pkg := `{"name":"soho-workerexit-opencode","type":"module","private":true,"exports":{".":"./server.ts","./tui":"./tui.ts"}}`
 	for _, item := range []struct{ path, body string }{
 		{filepath.Join(plugin, "package.json"), pkg},
 		{filepath.Join(plugin, "server.ts"), opencodeServerPlugin},
 		{filepath.Join(plugin, "tui.ts"), opencodeTUIPlugin},
 	} {
-		info, err := opencodeCreatePrivate(item.path, []byte(item.body))
+		file, err := opencodeCreatePrivate(item.path, []byte(item.body))
 		if err != nil {
 			rollback()
 			return nil, err
 		}
-		created = append(created, ownedLeaf{item.path, info})
+		created = append(created, ownedLeaf{path: item.path, desc: file})
 	}
 	// Copy overrides before merging. The caller's map is never mutated and the
 	// merged content lives only in child environments, never on disk: it can
@@ -238,16 +260,28 @@ func (r *OpenCodeRuntime) prepare() ([]ownedLeaf, error) {
 	return created, nil
 }
 
-// ownedLeaf is a file or directory this launch created, with the exact inode
-// captured at creation so cleanup can never remove a same-UID replacement.
+// ownedLeaf is a file or directory this launch created or qualified, still
+// pinned by the descriptor opened at creation or admission. The descriptor
+// is the identity: cleanup never removes a pathname unless the live descriptor
+// names the same inode the path still points at.
 type ownedLeaf struct {
 	path string
-	info os.FileInfo
+	desc *os.File
+	dir  bool
+}
+
+func (leaf *ownedLeaf) close() {
+	if leaf.desc == nil {
+		return
+	}
+	_ = leaf.desc.Close()
+	leaf.desc = nil
 }
 
 // opencodeCreatePrivate creates a launch-owned leaf without following a
-// symlink and without replacing an existing file.
-func opencodeCreatePrivate(path string, body []byte) (os.FileInfo, error) {
+// symlink and without replacing an existing file. The retained descriptor is
+// the identity for later removal.
+func opencodeCreatePrivate(path string, body []byte) (*os.File, error) {
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		return nil, ErrUnavailable
 	}
@@ -255,30 +289,54 @@ func opencodeCreatePrivate(path string, body []byte) (os.FileInfo, error) {
 	if err != nil {
 		return nil, ErrUnavailable
 	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !owned(info) {
+		_ = file.Close()
+		return nil, ErrUnavailable
+	}
 	_, writeErr := file.Write(body)
-	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil {
+	if writeErr != nil {
+		_ = removeOwnedLeaf(&ownedLeaf{path: path, desc: file})
+		_ = file.Close()
 		return nil, ErrUnavailable
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || !owned(info) {
-		return nil, ErrUnavailable
-	}
-	return info, nil
+	return file, nil
 }
 
-// opencodeRemoveOwned deletes only the exact inode this launch created and
-// still owns. A replacement file, symlink, FIFO or directory is left intact.
-func opencodeRemoveOwned(path string, created os.FileInfo) error {
-	current, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
+// removeOwnedLeaf deletes only the path whose current no-follow name names
+// the same inode the descriptor pinned: the descriptor's stat and the live
+// pathname are compared while the descriptor is still open, so a replaced
+// leaf is left intact. The caller closes every owned descriptor. A leaf whose
+// path is already gone is forgotten; the caller still closes its descriptor.
+func removeOwnedLeaf(leaf *ownedLeaf) error {
+	if leaf.desc == nil {
 		return nil
 	}
-	if err != nil || current.Mode()&os.ModeSymlink != 0 || !owned(current) ||
-		!os.SameFile(created, current) || current.IsDir() != created.IsDir() {
+	after, err := os.Lstat(leaf.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return ErrUnavailable
 	}
-	return os.Remove(path)
+	info, err := leaf.desc.Stat()
+	if err != nil {
+		return ErrUnavailable
+	}
+	if after.Mode()&os.ModeSymlink != 0 || !owned(after) || !os.SameFile(info, after) {
+		return ErrUnavailable
+	}
+	if leaf.dir {
+		if !info.IsDir() || !after.IsDir() {
+			return ErrUnavailable
+		}
+		// Nonrecursive: a remaining child refuses removal, leaving it intact.
+		return os.Remove(leaf.path)
+	}
+	if !info.Mode().IsRegular() || !after.Mode().IsRegular() {
+		return ErrUnavailable
+	}
+	return os.Remove(leaf.path)
 }
 
 // The index cleanup in session.go is cross-platform, but these owned leaves
@@ -295,8 +353,8 @@ var opencodePluginFiles = []string{"package.json", "server.ts", "tui.ts"}
 // leaves after a force or abnormal departure. A path's current name, type,
 // mode and owner are not creation-time identity: a same-user same-shape
 // replacement is indistinguishable at this point and must survive. The
-// validated normal-exit path keeps using r.assets and opencodeRemoveOwned,
-// which compare to the inode captured when each leaf was created.
+// validated normal-exit path keeps using r.assets and removeOwnedLeaf,
+// which compare to the inode each leaf was pinned with at creation.
 func checkAdapterLeaves(root string) error {
 	for _, name := range []string{opencodePluginDir, opencodeRequestFile, opencodeCleanupFile, opencodeTUIReadyFile, CodexEndpointFile} {
 		if _, err := os.Lstat(filepath.Join(root, name)); err == nil {
@@ -308,12 +366,19 @@ func checkAdapterLeaves(root string) error {
 
 // discardAssets runs after normal owned departure, before the supervisor
 // reports success. Replacement inodes and unexpected entries stay intact.
+// Every descriptor is closed exactly once, whether removal succeeds or refuses.
 func (r *OpenCodeRuntime) discardAssets() error {
 	r.mu.Lock()
 	assets := append([]ownedLeaf(nil), r.assets...)
+	r.assets = nil
 	r.mu.Unlock()
+	defer func() {
+		for i := range assets {
+			assets[i].close()
+		}
+	}()
 	for i := len(assets) - 1; i >= 0; i-- {
-		if err := opencodeRemoveOwned(assets[i].path, assets[i].info); err != nil {
+		if err := removeOwnedLeaf(&assets[i]); err != nil {
 			return ErrUnavailable
 		}
 	}
@@ -329,6 +394,22 @@ func (r *OpenCodeRuntime) discardAssets() error {
 		}
 	}
 	return nil
+}
+
+// closeAssets releases every retained descriptor without removing any path.
+// It is the supervisor's narrow lifetime call: a refused or abnormal departure
+// keeps unproven leaves for inspection while the process releases its pins,
+// exactly once.
+func (r *OpenCodeRuntime) closeAssets() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.assets {
+		if r.assets[i].desc != nil {
+			_ = r.assets[i].desc.Close()
+			r.assets[i].desc = nil
+		}
+	}
+	r.assets = nil
 }
 
 // opencodeAdditiveConfig appends the launch-owned plugin to the inline config's
@@ -460,46 +541,52 @@ func (r *OpenCodeRuntime) startServer(ctx context.Context) (string, string, erro
 
 // awaitReady reads the private versioned receipt from the attached TUI and
 // requires the exact child PID, terminal and nonce. No config or handshake
-// value is copied into an error or a log.
+// value is copied into an error or a log. The retained read descriptor pins
+// the validated leaf through cleanup: a replaced file is never removed.
 func (r *OpenCodeRuntime) awaitReady(ctx context.Context) error {
 	path := filepath.Join(r.launch.Root, opencodeTUIReadyFile)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		info, err := os.Lstat(path)
-		if err == nil {
-			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 ||
-				info.Mode().Perm() != 0o600 || !owned(info) {
-				return ErrInvalid
+		file, err := platform.OpenRegularFileNoFollow(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-ticker.C:
+				}
+				continue
 			}
-			body, readErr := os.ReadFile(path)
-			if readErr != nil || len(body) == 0 || len(body) > 4096 {
-				return ErrInvalid
-			}
-			var receipt OpenCodeReady
-			if decodeExact(body, 4096, &receipt) != nil || receipt.Version != Version ||
-				receipt.Terminal != r.launch.Terminal || receipt.Nonce != r.launch.Nonce ||
-				receipt.PID <= 0 || (r.tui.Process != nil && receipt.PID != r.tui.Process.Pid) {
-				return ErrInvalid
-			}
-			current, err := os.Lstat(path)
-			if err != nil || !os.SameFile(info, current) {
-				return ErrInvalid
-			}
-			r.mu.Lock()
-			r.ready = receipt
-			r.assets = append(r.assets, ownedLeaf{path, info})
-			r.mu.Unlock()
-			return nil
+			return ErrInvalid
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return ErrUnavailable
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !owned(info) {
+			_ = file.Close()
+			return ErrInvalid
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
+		body, readErr := io.ReadAll(io.LimitReader(file, 4097))
+		if readErr != nil || len(body) == 0 || len(body) > 4096 {
+			_ = file.Close()
+			return ErrInvalid
 		}
+		var receipt OpenCodeReady
+		if decodeExact(body, 4096, &receipt) != nil || receipt.Version != Version ||
+			receipt.Terminal != r.launch.Terminal || receipt.Nonce != r.launch.Nonce ||
+			receipt.PID <= 0 || (r.tui.Process != nil && receipt.PID != r.tui.Process.Pid) {
+			_ = file.Close()
+			return ErrInvalid
+		}
+		current, err := os.Lstat(path)
+		if err != nil || !os.SameFile(info, current) {
+			_ = file.Close()
+			return ErrInvalid
+		}
+		r.mu.Lock()
+		r.ready = receipt
+		r.assets = append(r.assets, ownedLeaf{path: path, desc: file})
+		r.mu.Unlock()
+		return nil
 	}
 }
 
@@ -542,14 +629,12 @@ func (r *OpenCodeRuntime) RequestExit(terminal, nonce string, tuiPID int) error 
 	}
 	info, statErr := file.Stat()
 	_, writeErr := io.WriteString(file, nonce+"\n")
-	closeErr := file.Close()
-	if statErr != nil || writeErr != nil || closeErr != nil {
-		if info != nil {
-			_ = opencodeRemoveOwned(path, info)
-		}
+	if statErr != nil || writeErr != nil || !info.Mode().IsRegular() || !owned(info) {
+		_ = removeOwnedLeaf(&ownedLeaf{path: path, desc: file})
+		_ = file.Close()
 		return ErrInvalid
 	}
-	r.assets = append(r.assets, ownedLeaf{path, info})
+	r.assets = append(r.assets, ownedLeaf{path: path, desc: file})
 	r.requested = true
 	return nil
 }
@@ -631,12 +716,12 @@ func (r *OpenCodeRuntime) finishOwned() error {
 		outcomeErr = fmt.Errorf("opencode: owned server exit was a raw signal, not a typed normal status")
 	} else {
 		cleanupPath := filepath.Join(r.launch.Root, opencodeCleanupFile)
-		cleanupInfo := readOpenCodeCleanup(cleanupPath)
-		if cleanupInfo == nil {
+		cleanupFile := readOpenCodeCleanup(cleanupPath)
+		if cleanupFile == nil {
 			outcomeErr = fmt.Errorf("opencode: server cleanup did not complete")
 		} else {
 			r.mu.Lock()
-			r.assets = append(r.assets, ownedLeaf{cleanupPath, cleanupInfo})
+			r.assets = append(r.assets, ownedLeaf{path: cleanupPath, desc: cleanupFile})
 			r.reaped = true
 			r.mu.Unlock()
 		}
@@ -647,22 +732,32 @@ func (r *OpenCodeRuntime) finishOwned() error {
 	return outcomeErr
 }
 
-func readOpenCodeCleanup(path string) os.FileInfo {
+// readOpenCodeCleanup validates the server's completion marker with the same
+// no-follow, non-blocking, bounded read the receipt uses and retains the read
+// descriptor for the lifetime the runtime owns the leaf. The pathname is
+// checked while the descriptor is still open, so a replaced marker is refused.
+func readOpenCodeCleanup(path string) *os.File {
 	const marker = "done\n"
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := platform.OpenRegularFileNoFollow(path)
 	if err != nil {
 		return nil
 	}
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !owned(info) {
+		_ = file.Close()
+		return nil
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, current) {
+		_ = file.Close()
 		return nil
 	}
 	body, err := io.ReadAll(io.LimitReader(file, int64(len(marker)+1)))
 	if err != nil || string(body) != marker {
+		_ = file.Close()
 		return nil
 	}
-	return info
+	return file
 }
 
 func (r *OpenCodeRuntime) setCompletion(err error) {
