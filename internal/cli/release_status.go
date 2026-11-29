@@ -268,7 +268,7 @@ func remoteHost(url string) string {
 // base = main) and derives the scope items from the release PR's body. A
 // failure of the call, or of its answer, rejects the whole facts.
 func releasePRFacts(gh string, env platform.Env, cwd string, branch string) (*releaseStatusPR, []releaseStatusFeature, error) {
-	out, err := runGH(gh, env, cwd, "pr", "list", "--head", branch, "--base", "main", "--state", "all", "--json", "number,url,isDraft,state,body")
+	out, err := runGH(gh, env, cwd, "pr", "list", "--head", branch, "--base", "main", "--state", "all", "--json", "number,url,isDraft,state,body", "--limit", ghListLimit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -308,7 +308,7 @@ func releasePRFacts(gh string, env platform.Env, cwd string, branch string) (*re
 // wins over open, and the forge's list order is kept for the extras. The
 // caller rejects the whole facts on a failure.
 func mergedExtras(gh string, env platform.Env, cwd string, branch string, scope []releaseStatusFeature) ([]releaseStatusFeature, []releaseStatusExtra, error) {
-	out, err := runGH(gh, env, cwd, "pr", "list", "--base", branch, "--state", "all", "--json", "number,title,headRefName,state,isDraft,url,mergedAt")
+	out, err := runGH(gh, env, cwd, "pr", "list", "--base", branch, "--state", "all", "--json", "number,title,headRefName,state,isDraft,url,mergedAt", "--limit", ghListLimit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -422,6 +422,10 @@ func keyForPR(headRefName string, title string, number int) string {
 	}
 	return "#" + strconv.Itoa(number)
 }
+
+// ghListLimit lifts gh pr list above its default of 30 rows, so a release
+// with many PRs still reports every merged card (one bounded page).
+const ghListLimit = "1000"
 
 func runGH(gh string, env platform.Env, cwd string, args ...string) (string, error) {
 	result := platform.RunExecutable(gh, args, platform.RunOptions{

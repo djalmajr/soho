@@ -572,3 +572,39 @@ func TestReleaseStatusPRStateLine(t *testing.T) {
 
 var _ = fmt.Sprintf
 var _ = os.DevNull
+
+// gh pr list returns 30 rows unless --limit is given: a card merged in an
+// older PR must still read merged (review F1 of 9dfe18cd).
+func TestReleaseStatusReportsMergedCardsBeyondTheDefaultPage(t *testing.T) {
+	head := `[{"number":42,"url":"https://github.com/example/example/pull/42","isDraft":false,"state":"OPEN","body":"- [ ] SOH-999 the old card\n"}]`
+	truncated := []string{}
+	full := []string{}
+	for i := 100; i >= 70; i-- {
+		row := fmt.Sprintf(`{"number":%d,"title":"unrelated %d","headRefName":"chore/unrelated-%d","state":"MERGED","isDraft":false,"url":"https://github.com/example/example/pull/%d","mergedAt":"2026-11-01T00:00:00Z"}`, i, i, i, i)
+		if i >= 71 {
+			truncated = append(truncated, row)
+		}
+		full = append(full, row)
+	}
+	full[30] = `{"number":70,"title":"SOH-999 the old card","headRefName":"feat/SOH-999-old-card","state":"MERGED","isDraft":false,"url":"https://github.com/example/example/pull/70","mergedAt":"2026-11-01T00:00:00Z"}`
+	rules := []fakecli.Rule{
+		{Argv: []string{"pr", "list", "--head"}, ArgvPrefix: true, Stdout: head},
+		{Argv: []string{"pr", "list", "--base", "release/0.4.0", "--state", "all", "--json", "number,title,headRefName,state,isDraft,url,mergedAt", "--limit", "1000"}, Stdout: "[" + strings.Join(full, ",") + "]"},
+		{Argv: []string{"pr", "list", "--base"}, ArgvPrefix: true, Stdout: "[" + strings.Join(truncated, ",") + "]"},
+	}
+	f := newReleaseStatusFixture(t, rules, "https://github.com/example/example.git")
+	makeReleaseBranch(t, f, "release/0.4.0")
+	releaseStatusTags(t, f, "v0.3.1")
+	f.git(f.repo, "checkout", "-q", "release/0.4.0")
+	code, out, stderr := f.run(t, f.env, "release-status")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	t.Logf("release-status output:\n%s", out)
+	if !strings.Contains(out, "SOH-999 the old card — merged (#70)") {
+		t.Fatalf("a merged card outside the default 30 rows was not reported merged")
+	}
+	if strings.Contains(out, "SOH-999 the old card — pending") {
+		t.Fatalf("a merged card was reported pending")
+	}
+}
