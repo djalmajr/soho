@@ -25,6 +25,9 @@ func SuperviseArgs(args []string) (Launch, string, error) {
 	return launch, "", err
 }
 
+// openCodeSuperviseRuntimeHook is a same-package test seam for a started runtime.
+var openCodeSuperviseRuntimeHook func(*OpenCodeRuntime)
+
 // superviseOpenCodeRuntime runs the private OpenCode adapter as the exact
 // child of this supervisor and serves the same nonce-bound request channel.
 // The wrapper exit is the adapter's typed normal completion, never a generic
@@ -85,6 +88,9 @@ func superviseOpenCodeRuntime(root, terminal string, launch Launch) (int, error)
 	})
 	if err != nil {
 		return clientExitCode, ErrUnavailable
+	}
+	if openCodeSuperviseRuntimeHook != nil {
+		openCodeSuperviseRuntimeHook(runtime)
 	}
 	ready, ok := runtime.Ready()
 	if !ok || ready.PID <= 0 {

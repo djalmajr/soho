@@ -633,6 +633,9 @@ func TestLegacyGeminiSocketProofCollisionRefusesStartup(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, ".proof", "claim-marker")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the original claim-marker proof was left behind: %v", err)
 	}
+	if _, err := os.Lstat(filepath.Join(root, claimName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the original claim directory was left behind: %v", err)
+	}
 	// The refusal happened inside the startup path: the socket was created
 	// (startup never got past it), but the marker was rolled back.
 	if _, err := os.Lstat(filepath.Join(root, SocketFile)); err != nil {
