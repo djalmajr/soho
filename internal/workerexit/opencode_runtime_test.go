@@ -58,13 +58,15 @@ func init() {
 		}
 		_ = listener.Close()
 		os.Exit(143)
-	case "tui-ok", "tui-early", "tui-signal", "tui-slow":
-		if path := os.Getenv("SOHO_OC_TUI_READY"); path != "" {
-			receipt := fmt.Sprintf(`{"version":1,"terminal":%q,"nonce":%q,"pid":%d}`+"\n",
-				os.Getenv("SOHO_OC_TERMINAL"), os.Getenv("SOHO_OC_NONCE"), os.Getpid())
-			temporary := path + ".tmp-" + fmt.Sprint(os.Getpid())
-			_ = os.WriteFile(temporary, []byte(receipt), 0o600)
-			_ = os.Rename(temporary, path)
+	case "tui-ok", "tui-early", "tui-signal", "tui-slow", "tui-no-ready":
+		if mode != "tui-no-ready" {
+			if path := os.Getenv("SOHO_OC_TUI_READY"); path != "" {
+				receipt := fmt.Sprintf(`{"version":1,"terminal":%q,"nonce":%q,"pid":%d}`+"\n",
+					os.Getenv("SOHO_OC_TERMINAL"), os.Getenv("SOHO_OC_NONCE"), os.Getpid())
+				temporary := path + ".tmp-" + fmt.Sprint(os.Getpid())
+				_ = os.WriteFile(temporary, []byte(receipt), 0o600)
+				_ = os.Rename(temporary, path)
+			}
 		}
 		if mode == "tui-early" {
 			os.Exit(0)

@@ -45,6 +45,26 @@ var (
 	opencodePasswordLine = regexp.MustCompile(`^server password ([^[:space:]]+)$`)
 )
 
+// The hooks below are nil in production. They expose one ownership boundary
+// at a time so same-package tests can capture a descriptor or inject a
+// fixture fault without changing the adapter's behavior.
+var (
+	opencodePreparedHook        func([]ownedLeaf)
+	opencodePrepareDirHook      func(string, *os.File)
+	opencodePrepareRollbackHook func([]ownedLeaf)
+	opencodeDirStatHook         func(*os.File) error
+	opencodePrivateStatHook     func(*os.File) error
+	opencodePrivateWriteHook    func(*os.File) error
+	opencodeTUIStartHook        func(*exec.Cmd)
+	opencodeReadyOpenHook       func(*os.File)
+	opencodeRequestOpenHook     func(*os.File)
+	opencodeRequestStatHook     func(*os.File) (os.FileInfo, error)
+	opencodeRequestWriteHook    func(*os.File) error
+	opencodeRequestPinHook      func(*os.File) (os.FileInfo, error)
+	opencodeRequestCloseHook    func(*os.File) error
+	opencodeCleanupOpenHook     func(*os.File)
+)
+
 // OpenCodeLaunch is the private adapter input. Env holds only the launch's
 // explicit overrides; the caller's whole environment is inherited by the
 // children without being copied into any state file or diagnostic.
@@ -153,6 +173,9 @@ func StartOpenCode(ctx context.Context, launch OpenCodeLaunch) (*OpenCodeRuntime
 		return nil, err
 	}
 	r.assets = prepared
+	if opencodePreparedHook != nil {
+		opencodePreparedHook(prepared)
+	}
 	defer func() {
 		if err != nil {
 			r.Rollback()
@@ -199,6 +222,9 @@ func (r *OpenCodeRuntime) prepare() ([]ownedLeaf, error) {
 	}
 	created := []ownedLeaf{}
 	rollback := func() {
+		if opencodePrepareRollbackHook != nil {
+			opencodePrepareRollbackHook(created)
+		}
 		for i := len(created) - 1; i >= 0; i-- {
 			_ = removeOwnedLeaf(&created[i])
 		}
@@ -206,17 +232,31 @@ func (r *OpenCodeRuntime) prepare() ([]ownedLeaf, error) {
 			created[i].close()
 		}
 	}
+	if opencodePrepareDirHook != nil {
+		opencodePrepareDirHook("before-open", nil)
+	}
 	dirFd, err := syscall.Open(plugin, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		rollback()
 		return nil, ErrUnavailable
 	}
 	dirFile := os.NewFile(uintptr(dirFd), plugin)
+	if opencodePrepareDirHook != nil {
+		opencodePrepareDirHook("open", dirFile)
+	}
 	dirInfo, dirErr := dirFile.Stat()
+	if opencodeDirStatHook != nil {
+		if fault := opencodeDirStatHook(dirFile); fault != nil {
+			dirErr = fault
+		}
+	}
 	if dirErr != nil || !dirInfo.IsDir() || !owned(dirInfo) {
 		_ = dirFile.Close()
 		rollback()
 		return nil, ErrUnavailable
+	}
+	if opencodePrepareDirHook != nil {
+		opencodePrepareDirHook("rebind", dirFile)
 	}
 	currentDir, err := os.Lstat(plugin)
 	if err != nil || !os.SameFile(dirInfo, currentDir) {
@@ -225,6 +265,9 @@ func (r *OpenCodeRuntime) prepare() ([]ownedLeaf, error) {
 		return nil, ErrUnavailable
 	}
 	created = append(created, ownedLeaf{path: plugin, desc: dirFile, dir: true})
+	if opencodePrepareDirHook != nil {
+		opencodePrepareDirHook("files", dirFile)
+	}
 	pkg := `{"name":"soho-workerexit-opencode","type":"module","private":true,"exports":{".":"./server.ts","./tui":"./tui.ts"}}`
 	for _, item := range []struct{ path, body string }{
 		{filepath.Join(plugin, "package.json"), pkg},
@@ -290,11 +333,21 @@ func opencodeCreatePrivate(path string, body []byte) (*os.File, error) {
 		return nil, ErrUnavailable
 	}
 	info, err := file.Stat()
+	if opencodePrivateStatHook != nil {
+		if fault := opencodePrivateStatHook(file); fault != nil {
+			err = fault
+		}
+	}
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !owned(info) {
 		_ = file.Close()
 		return nil, ErrUnavailable
 	}
 	_, writeErr := file.Write(body)
+	if opencodePrivateWriteHook != nil {
+		if fault := opencodePrivateWriteHook(file); fault != nil {
+			writeErr = fault
+		}
+	}
 	if writeErr != nil {
 		_ = removeOwnedLeaf(&ownedLeaf{path: path, desc: file})
 		_ = file.Close()
@@ -560,6 +613,9 @@ func (r *OpenCodeRuntime) awaitReady(ctx context.Context) error {
 			}
 			return ErrInvalid
 		}
+		if opencodeReadyOpenHook != nil {
+			opencodeReadyOpenHook(file)
+		}
 		info, err := file.Stat()
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !owned(info) {
 			_ = file.Close()
@@ -602,6 +658,9 @@ func (r *OpenCodeRuntime) startTUI() error {
 		"SOHO_OC_TUI_READY": filepath.Join(r.launch.Root, opencodeTUIReadyFile),
 	})
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if opencodeTUIStartHook != nil {
+		opencodeTUIStartHook(cmd)
+	}
 	if err := cmd.Start(); err != nil {
 		return ErrUnavailable
 	}
@@ -634,11 +693,27 @@ func (r *OpenCodeRuntime) RequestExit(terminal, nonce string, tuiPID int) error 
 			leaf.close()
 		}
 	}()
+	if opencodeRequestOpenHook != nil {
+		opencodeRequestOpenHook(file)
+	}
 	info, err := file.Stat()
+	if opencodeRequestStatHook != nil {
+		observed, fault := opencodeRequestStatHook(file)
+		if fault != nil {
+			err = fault
+		} else if observed != nil {
+			info = observed
+		}
+	}
 	if err != nil || !info.Mode().IsRegular() || !owned(info) {
 		return ErrInvalid
 	}
 	written, err := io.WriteString(file, nonce+"\n")
+	if opencodeRequestWriteHook != nil {
+		if fault := opencodeRequestWriteHook(file); fault != nil {
+			err = fault
+		}
+	}
 	if err != nil || written != len(nonce)+1 {
 		return ErrInvalid
 	}
@@ -650,12 +725,24 @@ func (r *OpenCodeRuntime) RequestExit(terminal, nonce string, tuiPID int) error 
 		return ErrInvalid
 	}
 	pinned, err := pin.Stat()
+	if opencodeRequestPinHook != nil {
+		observed, fault := opencodeRequestPinHook(pin)
+		if fault != nil {
+			err = fault
+		} else if observed != nil {
+			pinned = observed
+		}
+	}
 	if err != nil || !os.SameFile(info, pinned) {
 		_ = pin.Close()
 		return ErrInvalid
 	}
 	leaf.desc = pin
-	if err := file.Close(); err != nil {
+	if opencodeRequestCloseHook != nil {
+		if err := opencodeRequestCloseHook(file); err != nil {
+			return ErrInvalid
+		}
+	} else if err := file.Close(); err != nil {
 		return ErrInvalid
 	}
 	r.assets = append(r.assets, leaf)
@@ -765,6 +852,9 @@ func readOpenCodeCleanup(path string) *os.File {
 	file, err := platform.OpenRegularFileNoFollow(path)
 	if err != nil {
 		return nil
+	}
+	if opencodeCleanupOpenHook != nil {
+		opencodeCleanupOpenHook(file)
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !owned(info) {
