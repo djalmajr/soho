@@ -22,6 +22,8 @@ const (
 	legacyRootEnv    = "G74_LEGACY_WRAPPER_ROOT"
 	legacyChildDir   = "G74_LEGACY_CHILD_DIR"
 	legacyTerminal   = "w12:p34"
+	legacyFaultEnv   = "G74_LEGACY_FAULT"
+	legacyChildProg  = "G74_LEGACY_CHILD_PROGRAM"
 )
 
 // TestLegacyGeminiWrapperEntry is the re-executed private-CLI seam: the same
@@ -37,14 +39,20 @@ func TestLegacyGeminiWrapperEntry(t *testing.T) {
 		os.Exit(clientExitCode)
 	}
 	childDir := os.Getenv(legacyChildDir)
+	root := os.Getenv(legacyRootEnv)
+	legacyInstallRefusalFault(root)
+	child := exe
+	if missing := os.Getenv(legacyChildProg); missing != "" {
+		child = missing
+	}
 	mode, childCode := "signal", "143"
 	if os.Getenv("G74_LEGACY_EXIT_NOW") != "" {
 		mode, childCode = "exit", "0"
 	}
 	args := []string{
-		"--root", os.Getenv(legacyRootEnv),
+		"--root", root,
 		"--adapter", LegacyGeminiAdapter,
-		"--", exe, "--worker-child", mode, childDir, childCode,
+		"--", child, "--worker-child", mode, childDir, childCode,
 	}
 	if os.Getenv("G74_LEGACY_INTERRUPT_CHILD") != "" {
 		args = append(args[:5], "/bin/sleep", "4")
@@ -230,6 +238,9 @@ func TestLegacyGeminiAnchorsEveryStartupLeaf(t *testing.T) {
 	if err != nil || !os.SameFile(receiptInfo, receiptProof) {
 		t.Fatalf("receipt proof does not pin the receipt: %v", err)
 	}
+	// A successful publication retires the exclusive temp; the proof must
+	// pin the public leaf, never the temp inode.
+	assertNoLegacyTempLeaf(t, root)
 	// The child-identity proof pins the leaf the controller binds from.
 	childInfo, err := os.Lstat(filepath.Join(root, LegacyChildIdentityFile))
 	if err != nil {

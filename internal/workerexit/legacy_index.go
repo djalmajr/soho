@@ -160,6 +160,10 @@ func writeLegacyIndex(path string, rec legacyIndexRecord) error {
 	return nil
 }
 
+// legacyIndexOpenHook is a nil-by-default fixture seam that observes the
+// decoded index handle before the reader either returns it or closes it.
+var legacyIndexOpenHook func(*os.File)
+
 // openLegacyIndex reads the exact pane binding and keeps the decoded file
 // pinned for callers that retire the generation after cleaning its assets.
 func openLegacyIndex(stateDir, pane string) (*legacyIndex, error) {
@@ -185,6 +189,9 @@ func openLegacyIndex(stateDir, pane string) (*legacyIndex, error) {
 		return nil, ErrUnreadable
 	}
 	index := &legacyIndex{path: path, file: file}
+	if legacyIndexOpenHook != nil {
+		legacyIndexOpenHook(file)
+	}
 	launch, err := index.read(pane)
 	if err != nil {
 		_ = file.Close()

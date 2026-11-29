@@ -45,6 +45,17 @@ const (
 	legacyGeminiPoll         = 10 * time.Millisecond
 )
 
+// Nil-by-default fixtures for the supervisor refusal boundaries. Production
+// never installs one; a test installs a hook only in its own process.
+var (
+	legacyBeforeListenHook    func()
+	legacyAfterListenHook     func()
+	legacySocketChmodHook     func(string) error
+	legacyAfterChildStartHook func(*exec.Cmd)
+	legacyNonceReadHook       func([]byte) (int, error)
+	legacyIdentityHook        func(*Identity)
+)
+
 // writeLegacyReceipt publishes the bound receipt from its proven exclusive
 // temp. The temp is held, verified and anchored in the proof directory
 // before any public receipt appears: the controller can never observe a
@@ -174,19 +185,31 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 		}
 	}()
 
+	if legacyBeforeListenHook != nil {
+		legacyBeforeListenHook()
+	}
 	listener, err = net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, SocketFile), Net: "unix"})
 	if err != nil {
 		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
 	listener.SetUnlinkOnClose(false)
+	if legacyAfterListenHook != nil {
+		legacyAfterListenHook()
+	}
 	socketPath := filepath.Join(dir, SocketFile)
 	info, err := os.Lstat(socketPath)
 	if err != nil || info.Mode()&os.ModeSocket == 0 || !owned(info) {
 		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
-	if err := os.Chmod(socketPath, 0o600); err != nil {
+	chmodErr := error(nil)
+	if legacySocketChmodHook != nil {
+		chmodErr = legacySocketChmodHook(socketPath)
+	} else {
+		chmodErr = os.Chmod(socketPath, 0o600)
+	}
+	if chmodErr != nil {
 		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
@@ -208,8 +231,17 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
+	if legacyAfterChildStartHook != nil {
+		legacyAfterChildStartHook(cmd)
+	}
 	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
+	nonceErr := error(nil)
+	if legacyNonceReadHook != nil {
+		_, nonceErr = legacyNonceReadHook(nonce)
+	} else {
+		_, nonceErr = rand.Read(nonce)
+	}
+	if nonceErr != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		releaseLegacyClaim(dir, claim, claimMarkerInfo)
@@ -220,6 +252,9 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 		Nonce:         hex.EncodeToString(nonce),
 		SupervisorPID: os.Getpid(),
 		ChildPID:      cmd.Process.Pid,
+	}
+	if legacyIdentityHook != nil {
+		legacyIdentityHook(&identity)
 	}
 	if identity.SupervisorPID <= 0 || identity.ChildPID <= 0 || identity.SupervisorPID == identity.ChildPID {
 		_ = cmd.Process.Kill()

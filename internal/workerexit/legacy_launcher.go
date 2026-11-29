@@ -21,6 +21,10 @@ const (
 	LegacyChildIdentityFile = "child-v1.json"
 )
 
+// legacyPrepareProofDirHook is a nil-by-default fixture seam called while the
+// new proof directory handle is open, before the launcher publishes a leaf.
+var legacyPrepareProofDirHook func(*os.Root)
+
 type legacyGeminiLaunch struct {
 	Version   int    `json:"version"`
 	Program   string `json:"program"`
@@ -58,6 +62,9 @@ func PrepareLegacyGeminiLauncher(root, executable, program string) error {
 		return err
 	}
 	defer proofDir.Close()
+	if legacyPrepareProofDirHook != nil {
+		legacyPrepareProofDirHook(proofDir)
+	}
 	path := filepath.Join(dir, legacyGeminiLaunchFile)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
