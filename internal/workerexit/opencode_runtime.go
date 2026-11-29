@@ -57,6 +57,7 @@ var (
 	opencodePrivateWriteHook    func(*os.File) error
 	opencodeTUIStartHook        func(*exec.Cmd)
 	opencodeReadyOpenHook       func(*os.File)
+	opencodeReadyWaitHook       func()
 	opencodeRequestOpenHook     func(*os.File)
 	opencodeRequestStatHook     func(*os.File) (os.FileInfo, error)
 	opencodeRequestWriteHook    func(*os.File) error
@@ -597,6 +598,9 @@ func (r *OpenCodeRuntime) startServer(ctx context.Context) (string, string, erro
 // value is copied into an error or a log. The retained read descriptor pins
 // the validated leaf through cleanup: a replaced file is never removed.
 func (r *OpenCodeRuntime) awaitReady(ctx context.Context) error {
+	if opencodeReadyWaitHook != nil {
+		opencodeReadyWaitHook()
+	}
 	path := filepath.Join(r.launch.Root, opencodeTUIReadyFile)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()

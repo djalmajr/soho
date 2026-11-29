@@ -3,6 +3,7 @@
 package workerexit
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -79,11 +80,13 @@ func TestOpenCodeStartFailureReleasesPreparedDescriptors(t *testing.T) {
 		name    string
 		tuiMode string
 		startup time.Duration
+		stage   string
 		fault   func(*testing.T, *exec.Cmd)
 	}{
 		{
 			name:    "tui-start-refused",
 			tuiMode: "tui-ok",
+			stage:   "tui-start",
 			fault: func(t *testing.T, cmd *exec.Cmd) {
 				cmd.Path = filepath.Join(t.TempDir(), "missing-program")
 			},
@@ -92,6 +95,7 @@ func TestOpenCodeStartFailureReleasesPreparedDescriptors(t *testing.T) {
 			name:    "readiness-refused",
 			tuiMode: "tui-no-ready",
 			startup: 300 * time.Millisecond,
+			stage:   "readiness",
 		},
 	}
 	for _, tc := range cases {
@@ -102,17 +106,33 @@ func TestOpenCodeStartFailureReleasesPreparedDescriptors(t *testing.T) {
 				launch.Startup = tc.startup
 			}
 			var prepared []ownedLeaf
+			var tuiStartAttempted, readinessWaitEntered bool
 			opencodePreparedHook = func(leaves []ownedLeaf) { prepared = rbCapturedLeaves(leaves) }
-			if tc.fault != nil {
-				opencodeTUIStartHook = func(cmd *exec.Cmd) { tc.fault(t, cmd) }
+			opencodeTUIStartHook = func(cmd *exec.Cmd) {
+				tuiStartAttempted = true
+				if tc.fault != nil {
+					tc.fault(t, cmd)
+				}
 			}
+			opencodeReadyWaitHook = func() { readinessWaitEntered = true }
 			defer func() {
 				opencodePreparedHook = nil
 				opencodeTUIStartHook = nil
+				opencodeReadyWaitHook = nil
 			}()
 
 			if _, err := StartOpenCode(context.Background(), launch); err == nil {
 				t.Fatal("a failed startup was reported as success")
+			}
+			switch tc.stage {
+			case "tui-start":
+				if !tuiStartAttempted {
+					t.Fatal("TUI start was not attempted: the failure happened before the intended stage")
+				}
+			case "readiness":
+				if !readinessWaitEntered {
+					t.Fatal("readiness wait was not entered: the failure happened before the intended stage")
+				}
 			}
 			if len(prepared) != 4 {
 				t.Fatalf("captured %d prepared leaves, want 4", len(prepared))
@@ -384,6 +404,18 @@ func TestOpenCodeReadyHandleClosedOnValidationFaults(t *testing.T) {
 			},
 		},
 		{
+			name: "empty-body",
+			fault: func(path string, _ []byte, _ *os.FileInfo, err *error) {
+				*err = os.WriteFile(path, []byte{}, 0o600)
+			},
+		},
+		{
+			name: "oversized-body",
+			fault: func(path string, _ []byte, _ *os.FileInfo, err *error) {
+				*err = os.WriteFile(path, bytes.Repeat([]byte("x"), 4097), 0o600)
+			},
+		},
+		{
 			name: "inode-mismatch",
 			fault: func(path string, body []byte, replacement *os.FileInfo, err *error) {
 				if *err = os.Rename(path, path+"-original"); *err != nil {
@@ -501,7 +533,16 @@ func TestOpenCodeRequestHandleClosedOnFailure(t *testing.T) {
 		{
 			name: "writer-close-refused",
 			install: func(t *testing.T, _ string, st *rbRequestState) {
-				opencodeRequestCloseHook = func(*os.File) error { return ErrUnavailable }
+				opencodeRequestPinHook = func(pin *os.File) (os.FileInfo, error) {
+					st.pin = pin
+					return nil, nil
+				}
+				opencodeRequestCloseHook = func(file *os.File) error {
+					if err := file.Close(); err != nil {
+						st.err = err
+					}
+					return ErrUnavailable
+				}
 			},
 		},
 	}
@@ -539,12 +580,7 @@ func TestOpenCodeRequestHandleClosedOnFailure(t *testing.T) {
 				t.Fatal("no request writer was captured")
 			}
 			rbTrackFiles(t, st.writer)
-			// A failed writer close is reported separately: the current code
-			// replaces leaf.desc with the pin before closing the writer, so the
-			// writer is not closed on that error path.
-			if tc.name != "writer-close-refused" {
-				rbAssertClosed(t, []*os.File{st.writer})
-			}
+			rbAssertClosed(t, []*os.File{st.writer})
 			if st.pin != nil {
 				rbTrackFiles(t, st.pin)
 				rbAssertClosed(t, []*os.File{st.pin})
