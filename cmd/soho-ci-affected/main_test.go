@@ -251,6 +251,67 @@ func TestGoFileWithSpacesInNameAffectsItsPackage(t *testing.T) {
 	}
 }
 
+func TestTestImportsAffectTestOnlyImporters(t *testing.T) {
+	root, base := setupFixtureRepo(t, "testimports")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "helper/helper.go", "package helper\n\nfunc Value() int { return 2 }\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/testimports/helper",
+		"example.com/testimports/in_test",
+		"example.com/testimports/prod",
+		"example.com/testimports/x_test",
+	}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestDeletedGoFileFromRemainingPackageSelectsSourcePackage(t *testing.T) {
+	root, base := setupFixtureRepo(t, "rename")
+	env := fixtureEnv(t)
+	gitOut(t, root, env, "rm", "old/one.go")
+	gitOut(t, root, env, "commit", "-q", "-m", "delete one file")
+	head := gitOut(t, root, env, "rev-parse", "HEAD")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{"example.com/rename/old"}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestRenamedGoFileSelectsSourcePackage(t *testing.T) {
+	root, base := setupFixtureRepo(t, "rename")
+	env := fixtureEnv(t)
+	if err := os.MkdirAll(filepath.Join(root, "new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, root, env, "mv", "old/one.go", "new/one.go")
+	if err := os.WriteFile(filepath.Join(root, "new", "one.go"), []byte("package new\n\nfunc One() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, root, env, "add", "-A")
+	gitOut(t, root, env, "commit", "-q", "-m", "rename")
+	head := gitOut(t, root, env, "rev-parse", "HEAD")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/rename/new",
+		"example.com/rename/old",
+	}
+	gotPackages := splitOutput(got)
+	if !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
 func splitOutput(out string) []string {
 	var packages []string
 	for _, line := range strings.Split(out, "\n") {

@@ -3,7 +3,8 @@
 //
 // The workflow uses it to scope a pull request check: the packages that
 // contain changed .go files (or an embedded file under them), plus every
-// package in the module that imports one of them transitively. A change
+// package in the module that imports one of them transitively, whether the
+// import is production, in-package test or external test. A change
 // to go.mod, go.sum or .github/workflows/** makes every package affected,
 // and a diff with no Go-relevant change prints nothing (the caller then
 // runs no tests and passes). Uses git and go list -json ./... as child
@@ -26,10 +27,12 @@ import (
 
 // goPackage is the subset of go list -json fields the rule needs.
 type goPackage struct {
-	ImportPath string   `json:"ImportPath"`
-	Dir        string   `json:"Dir"`
-	EmbedFiles []string `json:"EmbedFiles"`
-	Imports    []string `json:"Imports"`
+	ImportPath   string   `json:"ImportPath"`
+	Dir          string   `json:"Dir"`
+	EmbedFiles   []string `json:"EmbedFiles"`
+	Imports      []string `json:"Imports"`
+	TestImports  []string `json:"TestImports"`
+	XTestImports []string `json:"XTestImports"`
 }
 
 func main() {
@@ -107,11 +110,13 @@ func allPackagesTrigger(changed []string) bool {
 	return false
 }
 
-// changedFiles runs git diff --name-only -z <base> <head> and returns the
-// changed paths relative to the repository root, one per entry. The -z format
-// keeps paths with spaces (or newlines) intact.
+// changedFiles runs git diff --name-only --no-renames -z <base> <head> and
+// returns the changed paths relative to the repository root, one per entry.
+// The -z format keeps paths with spaces (or newlines) intact. --no-renames
+// keeps the source path of a renamed .go file, so the package it came from
+// is selected too.
 func changedFiles(root, base, head string) ([]string, error) {
-	cmd := exec.Command("git", "diff", "--name-only", "-z", base, head)
+	cmd := exec.Command("git", "diff", "--name-only", "--no-renames", "-z", base, head)
 	cmd.Dir = root
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -244,10 +249,12 @@ func reverseExpansion(direct []string, packages []goPackage) map[string]bool {
 		importPaths[p.ImportPath] = true
 	}
 	for _, p := range packages {
-		set := make(map[string]bool, len(p.Imports))
-		for _, imp := range p.Imports {
-			if importPaths[imp] {
-				set[imp] = true
+		set := make(map[string]bool, len(p.Imports)+len(p.TestImports)+len(p.XTestImports))
+		for _, imports := range [][]string{p.Imports, p.TestImports, p.XTestImports} {
+			for _, imp := range imports {
+				if importPaths[imp] {
+					set[imp] = true
+				}
 			}
 		}
 		moduleImports[p.ImportPath] = set
