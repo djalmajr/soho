@@ -351,11 +351,12 @@ func reexecSkill(dest string, env platform.Env) error {
 }
 
 // cmdUpdateProject refreshes the project's marked block and hooks through
-// the no-migration entry point: the same setup writers, without any
-// migration. The writers write their own lines and refuse with setup's own
-// semantics. The former-plugin migration, the former-name migration and the
-// local mode all stay with `soho setup`; a project refresh must never
-// install, unlink or reload a Herdr plugin.
+// the no-migration entry point: the same setup writers and the same target
+// decision, without any migration. The writers write their own lines and
+// refuse with setup's own semantics. The former-plugin migration, the
+// former-name migration, the presets, the assignments and the state-dir
+// ignore stay with `soho setup`; a project refresh must never install,
+// unlink or reload a Herdr plugin.
 func cmdUpdateProject(env platform.Env, cwd string) {
 	setup.CmdSetupNoMigration(env, cwd)
 }

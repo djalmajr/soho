@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1374,6 +1375,55 @@ func TestUpdateAllWithProjectDoesNotMigratePlugin(t *testing.T) {
 	}
 	if strings.Contains(out, "migrate:") {
 		t.Fatalf("stdout printed migration lines:\n%s", out)
+	}
+}
+
+// TestUpdateAllWithProjectLocalModeRefreshWritesLocalFiles proves the fix for
+// F1 round 2: the --all --project refresh on an implicit-local git repository
+// writes the local block and the local hooks — never a canonical block or a
+// canonical shared settings file — and exits 0.
+func TestUpdateAllWithProjectLocalModeRefreshWritesLocalFiles(t *testing.T) {
+	root := t.TempDir()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required for the local-mode refresh test")
+	}
+	if out, err := exec.Command(gitBin, "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	home := t.TempDir()
+	bin := t.TempDir()
+	if _, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{{AnyArgs: true}}); err != nil {
+		t.Fatal(err)
+	}
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["HOME"] = home
+	env["USERPROFILE"] = home
+	env["PATH"] = bin + string(os.PathListSeparator) + filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	env["SOHO_TRANSPORT"] = "herdr"
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(root, "soho"))
+	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q stdout=%s", code, errOut, out)
+	}
+	local := filepath.Join(root, "CLAUDE.local.md")
+	data, err := os.ReadFile(local)
+	if err != nil {
+		t.Fatalf("CLAUDE.local.md missing after the refresh: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(data), "<!-- soho:start -->") || !strings.Contains(string(data), "Design") {
+		t.Fatalf("the local block was not written:\n%s", data)
+	}
+	if _, err := os.Stat(filepath.Join(root, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatalf("a canonical AGENTS.md appeared: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); !os.IsNotExist(err) {
+		t.Fatalf("a canonical .claude/settings.json appeared: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".claude", "settings.local.json")); err != nil {
+		t.Fatalf("the local settings file is missing: %v", err)
 	}
 }
 

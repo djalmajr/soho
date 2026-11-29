@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/setuptext"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
@@ -331,5 +333,231 @@ func TestSetupNoMigrationWritesBlockAndHooksOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, ".gitignore")); !os.IsNotExist(err) {
 		t.Fatalf("a .gitignore appeared (err=%v)", err)
+	}
+}
+
+// noMigrationRun recovers CmdSetupNoMigration's ExitError with the same
+// contract as runSetupWrite, including stderr.
+func noMigrationRun(env platform.Env, cwd string) (code int, stdout, stderr, message string) {
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, errOut bytes.Buffer
+	platform.Stdout, platform.Stderr = &out, &errOut
+	defer func() { platform.Stdout, platform.Stderr = oldOut, oldErr }()
+	defer func() {
+		if value := recover(); value != nil {
+			if e, ok := value.(*platform.ExitError); ok {
+				code, message = e.Code, e.Msg
+				return
+			}
+			panic(value)
+		}
+	}()
+	CmdSetupNoMigration(env, cwd)
+	return 0, out.String(), errOut.String(), ""
+}
+
+// noMigrationWrite creates <rel> (and parent dirs) in the fixture.
+func noMigrationWrite(t *testing.T, root, rel, text string) {
+	t.Helper()
+	file := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func noMigrationMustRead(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(data)
+}
+
+func noMigrationAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be absent, err=%v", path, err)
+	}
+}
+
+func noMigrationExcludeEntries(t *testing.T, root string, env platform.Env) string {
+	t.Helper()
+	path := excludePath(root, env)
+	if path == "" {
+		t.Fatalf("exclude path did not resolve for %s", root)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(data)
+}
+
+func TestNoMigrationLocalModeClassSweep(t *testing.T) {
+	t.Run("local block only, no canonical file: refuses like plain setup", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		local := filepath.Join(root, localInstructionFile)
+		before := setuptext.SetupBlock()
+		noMigrationWrite(t, root, localInstructionFile, before)
+		code, out, _, message := noMigrationRun(env, root)
+		if code != 2 {
+			t.Fatalf("code=%d out=%q message=%q", code, out, message)
+		}
+		if !strings.Contains(message, "this project keeps the soho block in CLAUDE.local.md") || !strings.Contains(message, "(no files were changed)") {
+			t.Fatalf("unexpected refusal message: %q", message)
+		}
+		if after := noMigrationMustRead(t, local); after != before {
+			t.Fatalf("local block changed:\n%s", after)
+		}
+		noMigrationAbsent(t, filepath.Join(root, "AGENTS.md"))
+		noMigrationAbsent(t, filepath.Join(root, "CLAUDE.md"))
+		noMigrationAbsent(t, filepath.Join(root, ".claude", "settings.json"))
+		noMigrationAbsent(t, filepath.Join(root, ".claude", "settings.local.json"))
+		noMigrationAbsent(t, filepath.Join(root, ".codex", "hooks.json"))
+		noMigrationAbsent(t, filepath.Join(root, ".pi", "extensions", "soho-inbound.ts"))
+	})
+
+	t.Run("setup_target=local with an existing canonical block: refreshes the local block", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		agents := filepath.Join(root, "AGENTS.md")
+		before := "# Project\n\n" + setuptext.SetupStart + "\ncanonical rules\n" + setuptext.SetupEnd + "\n"
+		noMigrationWrite(t, root, "AGENTS.md", before)
+		gitIn(t, root, "add", "AGENTS.md")
+		noMigrationWrite(t, root, ".agents/soho.conf", "setup_target=local\n")
+		code, out, errOut, message := noMigrationRun(env, root)
+		if code != 0 {
+			t.Fatalf("code=%d out=%q err=%q message=%q", code, out, errOut, message)
+		}
+		if strings.Contains(errOut, implicitLocalNotice) {
+			t.Fatalf("implicit-local notice printed although setup_target is configured: %q", errOut)
+		}
+		local := filepath.Join(root, localInstructionFile)
+		data := noMigrationMustRead(t, local)
+		if !strings.Contains(data, "<!-- soho:start -->") || !strings.Contains(data, "Design") {
+			t.Fatalf("local block missing after refresh:\n%s", data)
+		}
+		if after := noMigrationMustRead(t, agents); after != before {
+			t.Fatalf("canonical block changed:\n%s", after)
+		}
+		noMigrationAbsent(t, filepath.Join(root, ".claude", "settings.json"))
+		if _, err := os.Stat(filepath.Join(root, ".claude", "settings.local.json")); err != nil {
+			t.Fatalf("local hooks missing: %v", err)
+		}
+		if excludes := noMigrationExcludeEntries(t, root, env); strings.Contains(excludes, "CLAUDE.local.md") || strings.Contains(excludes, ".soho") {
+			t.Fatalf("refresh wrote local excludes:\n%s", excludes)
+		}
+	})
+
+	t.Run("implicit-local git repository: refreshes the local block", func(t *testing.T) {
+		root, env, _ := setupWriteUntrackedFixture(t)
+		code, out, errOut, message := noMigrationRun(env, root)
+		if code != 0 {
+			t.Fatalf("code=%d out=%q err=%q message=%q", code, out, errOut, message)
+		}
+		if !strings.Contains(errOut, implicitLocalNotice) {
+			t.Fatalf("implicit-local notice missing: %q", errOut)
+		}
+		local := filepath.Join(root, localInstructionFile)
+		data := noMigrationMustRead(t, local)
+		if !strings.Contains(data, "<!-- soho:start -->") || !strings.Contains(data, "Design") {
+			t.Fatalf("local block missing after refresh:\n%s", data)
+		}
+		noMigrationAbsent(t, filepath.Join(root, "AGENTS.md"))
+		noMigrationAbsent(t, filepath.Join(root, ".claude", "settings.json"))
+		if _, err := os.Stat(filepath.Join(root, ".claude", "settings.local.json")); err != nil {
+			t.Fatalf("local hooks missing: %v", err)
+		}
+		// Codex and pi hooks are part of the local hooks.
+		if _, err := os.Stat(filepath.Join(root, ".codex", "hooks.json")); err != nil {
+			t.Fatalf("codex hooks missing: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, ".pi", "extensions", "soho-inbound.ts")); err != nil {
+			t.Fatalf("pi extension missing: %v", err)
+		}
+		if excludes := noMigrationExcludeEntries(t, root, env); strings.Contains(excludes, "CLAUDE.local.md") || strings.Contains(excludes, ".soho") {
+			t.Fatalf("refresh wrote local excludes:\n%s", excludes)
+		}
+	})
+
+	t.Run("complete local and canonical blocks: matches plain setup's canonical decision", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		agents := filepath.Join(root, "AGENTS.md")
+		stale := "# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"
+		noMigrationWrite(t, root, "AGENTS.md", stale)
+		gitIn(t, root, "add", "AGENTS.md")
+		local := filepath.Join(root, localInstructionFile)
+		before := setuptext.SetupBlock()
+		noMigrationWrite(t, root, localInstructionFile, before)
+		code, out, errOut, message := noMigrationRun(env, root)
+		if code != 0 {
+			t.Fatalf("code=%d out=%q err=%q message=%q", code, out, errOut, message)
+		}
+		data := noMigrationMustRead(t, agents)
+		if !strings.Contains(data, "<!-- soho:start -->") || !strings.Contains(data, "Design") || strings.Contains(data, "stale rules") {
+			t.Fatalf("canonical block not refreshed:\n%s", data)
+		}
+		if after := noMigrationMustRead(t, local); after != before {
+			t.Fatalf("local block changed:\n%s", after)
+		}
+		// Canonical hooks, not local: a canonical project keeps its canonical hooks.
+		if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); err != nil {
+			t.Fatalf("canonical hooks missing: %v", err)
+		}
+		noMigrationAbsent(t, filepath.Join(root, ".claude", "settings.local.json"))
+	})
+
+	t.Run("canonical-only project: unchanged from today", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		agents := filepath.Join(root, "AGENTS.md")
+		stale := "# Project\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n"
+		noMigrationWrite(t, root, "AGENTS.md", stale)
+		gitIn(t, root, "add", "AGENTS.md")
+		code, out, errOut, message := noMigrationRun(env, root)
+		if code != 0 {
+			t.Fatalf("code=%d out=%q err=%q message=%q", code, out, errOut, message)
+		}
+		data := noMigrationMustRead(t, agents)
+		if !strings.Contains(data, "<!-- soho:start -->") || !strings.Contains(data, "Design") || strings.Contains(data, "stale rules") {
+			t.Fatalf("canonical block not refreshed:\n%s", data)
+		}
+		if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); err != nil {
+			t.Fatalf("claude settings not written: %v", err)
+		}
+		noMigrationAbsent(t, filepath.Join(root, localInstructionFile))
+		noMigrationAbsent(t, filepath.Join(root, ".agents", "soho.conf"))
+		noMigrationAbsent(t, filepath.Join(root, ".gitignore"))
+	})
+}
+
+// TestNoMigrationLocalRefreshLeavesSharedSettingsAlone is the hook-migration
+// discriminator: in local mode the shared .claude/settings.json passes
+// through the refresh unchanged — the refresh performs no shared-hook
+// migration.
+func TestNoMigrationLocalRefreshLeavesSharedSettingsAlone(t *testing.T) {
+	root, env, _ := setupWriteUntrackedFixture(t)
+	shared := filepath.Join(root, ".claude", "settings.json")
+	settings := setuptext.SettingsHooksResult(nil)
+	if settings == nil {
+		t.Fatal("expected a fresh settings merge")
+	}
+	noMigrationWrite(t, root, ".claude/settings.json", *settings)
+	code, out, errOut, message := noMigrationRun(env, root)
+	if code != 0 {
+		t.Fatalf("code=%d out=%q err=%q message=%q", code, out, errOut, message)
+	}
+	// The shared file is left alone.
+	if after := noMigrationMustRead(t, shared); after != *settings {
+		t.Fatalf("shared .claude/settings.json changed:\n%s", after)
+	}
+	// The local hooks were written.
+	if _, err := os.Stat(filepath.Join(root, ".claude", "settings.local.json")); err != nil {
+		t.Fatalf("local hooks missing: %v", err)
 	}
 }
