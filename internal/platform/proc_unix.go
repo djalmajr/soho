@@ -485,7 +485,25 @@ func StopProcessTreeGuarded(pid int, expectedStarted string, env Env, guard func
 	if waitTreeGone(targets, time.Second, env) {
 		return nil
 	}
-	return fmt.Errorf("the tree of %d survived SIGKILL (still running: %s)", pid, strings.Join(mapInts(procStillRunning(targets, env)), ", "))
+	// The last aggregate poll may have been inconclusive. Use the
+	// per-process reads to distinguish departure from an unreadable target.
+	var running, unreadable []int
+	for _, target := range targets {
+		_, live := procReadIdentity(target, env)
+		switch live {
+		case ProcRunning:
+			running = append(running, target)
+		case ProcUnknown:
+			unreadable = append(unreadable, target)
+		}
+	}
+	if len(running) > 0 {
+		return fmt.Errorf("the tree of %d survived SIGKILL (still running: %s)", pid, strings.Join(mapInts(running), ", "))
+	}
+	if len(unreadable) > 0 {
+		return fmt.Errorf("could not verify the tree of %d after SIGKILL (unreadable: %s)", pid, strings.Join(mapInts(unreadable), ", "))
+	}
+	return nil
 }
 
 // procTreeMembers returns the root and its snapshot descendants (BFS
@@ -525,18 +543,6 @@ func procVerifiedTargets(members []int, depths map[int]int, verified map[int]boo
 		}
 		return out[i] < out[j]
 	})
-	return out
-}
-
-// procStillRunning lists, one by-pid read at a time, the pids still
-// running (a zombie is not running; an unreadable read does not count).
-func procStillRunning(pids []int, env Env) []int {
-	out := []int{}
-	for _, pid := range pids {
-		if _, live := procReadIdentity(pid, env); live == ProcRunning {
-			out = append(out, pid)
-		}
-	}
 	return out
 }
 

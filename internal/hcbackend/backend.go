@@ -16,6 +16,8 @@ package hcbackend
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +36,7 @@ import (
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 // SessionLabel is the terminal label that carries the soho session id the
@@ -80,9 +83,10 @@ type backend struct {
 	sessionValue string
 	sessionErr   error
 
-	abs            func(string) (string, error)
-	readyRemaining func(time.Time) time.Duration
-	readyContext   func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	abs               func(string) (string, error)
+	readyRemaining    func(time.Time) time.Duration
+	readyContext      func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	envDropExecutable func() (string, error)
 }
 
 func (b *backend) readinessRemaining(deadline time.Time) time.Duration {
@@ -400,6 +404,12 @@ func nameOf(obj *jsonjs.Object) string {
 	return ""
 }
 
+// parentOf reads the record's parent address ("" when absent or not a string).
+func parentOf(obj *jsonjs.Object) string {
+	parent, _ := listedParent(obj)
+	return parent
+}
+
 // addressOf reads the record's address ("" when absent).
 func addressOf(obj *jsonjs.Object) string {
 	if v, ok := obj.Get("address"); ok {
@@ -566,6 +576,47 @@ func reporterAppOf(obj *jsonjs.Object) string {
 		}
 	}
 	return ""
+}
+
+// nativePIDOf reads the top-level "pid" of the hc get record already fetched
+// by Get. Only a bare, positive base-10 integer that fits in int64 qualifies:
+// a string, fraction, exponent, null, boolean, zero, negative or overflow
+// stays zero, never coerced, and a nested foreground pid is never substituted
+// for a missing top-level one. It parses the same record bytes; it issues no
+// process query and makes no guess about the caller or its children.
+func nativePIDOf(stdout string) int64 {
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+		return 0
+	}
+	raw, ok := record["pid"]
+	if !ok {
+		return 0
+	}
+	pid, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// createdMSOf reads the record's top-level numeric creation timestamp with the
+// same strict integer rule as nativePIDOf. A string, fraction, overflow or
+// absent field stays zero; no coercion or clock guessing is allowed.
+func createdMSOf(stdout string) int64 {
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+		return 0
+	}
+	raw, ok := record["created_ms"]
+	if !ok {
+		return 0
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || value <= 0 {
+		return 0
+	}
+	return value
 }
 
 // processRecord keeps one successful hc read's raw record on the reply's
@@ -777,7 +828,10 @@ func (b *backend) listAllLocal(ctx context.Context, call transport.Call) transpo
 // are the gone state with no error, like the Herdr backend; any other
 // failure is unavailable with the cause; a live terminal with no status is
 // unknown. The reply's Value also carries the record's source metadata: the
-// soho.launch_profile label, the top-level reported flag and the status app.
+// soho.launch_profile label, the top-level reported flag and the status app,
+// and the record's own top-level positive integer pid (NativePID, zero when
+// it is absent or not an exact positive integer). None of these fields makes
+// a policy decision for the caller.
 func (b *backend) Get(ctx context.Context, target transport.Target, call transport.Call) transport.Reply[transport.Terminal] {
 	out, err := b.run(ctx, call, "get", addr(target))
 	if err != nil {
@@ -801,6 +855,8 @@ func (b *backend) Get(ctx context.Context, target transport.Target, call transpo
 			ParentKnown:   parentKnown,
 			State:         stateOf(obj),
 			NativeState:   nativeStateOf(obj),
+			NativePID:     nativePIDOf(out),
+			NativeArgv:    argvOf(obj),
 			Sequence:      turnRaw(json.RawMessage(out)),
 			Msg:           statusMsgOf(obj),
 			Cwd:           cwdOf(obj),
@@ -1101,6 +1157,212 @@ func (b *backend) Close(ctx context.Context, target transport.Target, call trans
 			return transport.Reply[bool]{Value: true, Valid: true}
 		}
 		return transport.Reply[bool]{Err: failure(err)}
+	}
+	return transport.Reply[bool]{Value: true, Valid: true}
+}
+
+// rawStringField reads one top-level string of a terminal record without
+// folding it into Get's state word.
+func rawStringField(obj *jsonjs.Object, key string) string {
+	if v, ok := obj.Get(key); ok {
+		if s, isString := v.(string); isString {
+			return s
+		}
+	}
+	return ""
+}
+
+// argvOf reads the record's argument vector. A malformed vector is nil, so
+// it can never carry a managed marker.
+func argvOf(obj *jsonjs.Object) []string {
+	v, ok := obj.Get("argv")
+	if !ok {
+		return nil
+	}
+	values, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	argv := make([]string, 0, len(values))
+	for _, value := range values {
+		s, ok := value.(string)
+		if !ok {
+			return nil
+		}
+		argv = append(argv, s)
+	}
+	return argv
+}
+
+// signalField classifies the record's signal by JSON type. Only an explicit
+// null is a normal departure; a missing key, a string, a number or any other
+// value is kept distinct for diagnostics and never satisfies NormalExit.
+func signalField(obj *jsonjs.Object) (kind, value string) {
+	v, ok := obj.Get("signal")
+	if !ok {
+		return "missing", ""
+	}
+	switch typed := v.(type) {
+	case nil:
+		return "null", ""
+	case string:
+		return "string", typed
+	case float64:
+		return "number", fmt.Sprint(typed)
+	default:
+		return "other", fmt.Sprint(typed)
+	}
+}
+
+// Departure reads the raw record of the exact target address for the managed
+// Pi close. A missing record is Present false with no error; a record whose
+// address is not the requested one is a protocol failure, never a match.
+func (b *backend) Departure(ctx context.Context, target transport.Target, call transport.Call) transport.Reply[transport.CoreDeparture] {
+	id := addr(target)
+	out, err := b.run(ctx, call, "get", id)
+	// A call that outlived its context can come back with an empty stdout and
+	// an exit-zero-looking result. Report the expired context, not a bogus
+	// empty Core record: a deadline is a bounded refusal, never a departure.
+	if cerr := ctx.Err(); cerr != nil {
+		return transport.Reply[transport.CoreDeparture]{Err: &transport.Failure{
+			Kind:    transport.FailureCancelled,
+			Message: cerr.Error(),
+			Cause:   cerr,
+		}}
+	}
+	if err != nil {
+		if notFound(err) {
+			return transport.Reply[transport.CoreDeparture]{Value: transport.CoreDeparture{Present: false}, Valid: true}
+		}
+		return transport.Reply[transport.CoreDeparture]{Err: failure(err)}
+	}
+	obj, ok := terminalObject(out)
+	if !ok || addressOf(obj) != id {
+		return transport.Reply[transport.CoreDeparture]{Err: &transport.Failure{Kind: transport.FailureProtocol, Message: "hc get returned no record for the exact terminal address"}}
+	}
+	departure := transport.CoreDeparture{
+		Present:     true,
+		Address:     addressOf(obj),
+		State:       nativeStateOf(obj),
+		Reason:      rawStringField(obj, "reason"),
+		Name:        nameOf(obj),
+		Parent:      parentOf(obj),
+		Cwd:         cwdOf(obj),
+		WorkspaceID: sessionOfRecord(obj),
+		PID:         nativePIDOf(out),
+		CreatedMS:   createdMSOf(out),
+	}
+	departure.SignalKind, departure.SignalValue = signalField(obj)
+	departure.Argv = argvOf(obj)
+	sum := sha256.Sum256([]byte(strings.Join(departure.Argv, "\x00")))
+	departure.ArgvDigest = hex.EncodeToString(sum[:])
+	if code, ok := exitCodeOf(obj); ok {
+		departure.ExitCode = &code
+	}
+	return transport.Reply[transport.CoreDeparture]{Value: departure, Valid: true}
+}
+
+// RemoveOnly removes the record of an already finished terminal at the exact
+// address without killing it. It is the narrow capability the managed Pi
+// close uses after it has proved a normal departure. A missing exact record
+// reports false (already gone); a live record is a conflict and is left
+// untouched.
+func (b *backend) RemoveOnly(ctx context.Context, target transport.Target, call transport.Call) transport.Reply[bool] {
+	departure := b.Departure(ctx, target, call)
+	if departure.Err != nil {
+		return transport.Reply[bool]{Err: departure.Err}
+	}
+	if !departure.Value.Present {
+		return transport.Reply[bool]{Value: false, Valid: true}
+	}
+	if !departure.Value.NormalExit() {
+		exit := "missing"
+		if departure.Value.ExitCode != nil {
+			exit = strconv.Itoa(*departure.Value.ExitCode)
+		}
+		return transport.Reply[bool]{Err: &transport.Failure{Kind: transport.FailureConflict, Message: fmt.Sprintf("terminal record %s is not a typed normal exit (state %q, reason %q, exit %s, signal %s); it was not removed", departure.Value.Address, departure.Value.State, departure.Value.Reason, exit, departure.Value.SignalDisplay())}}
+	}
+	if _, err := b.run(ctx, call, "rm", addr(target)); err != nil {
+		if notFound(err) {
+			return transport.Reply[bool]{Value: false, Valid: true}
+		}
+		// The scoped removal was attempted but its acknowledgement is
+		// uncertain. One short, separately bounded observation of the exact
+		// address can establish an authoritative gone. Anything else keeps
+		// the state: no second rm and no kill.
+		observeCtx, cancel := context.WithTimeout(context.Background(), removeObserveTimeout)
+		defer cancel()
+		observeCall := call
+		observeCall.Timeout = removeObserveTimeout
+		observed := b.Departure(observeCtx, target, observeCall)
+		if observed.Err == nil && !observed.Value.Present {
+			return transport.Reply[bool]{Value: true, Valid: true}
+		}
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureUnavailable,
+			Message: "removal outcome was not proven by an exact gone observation; the terminal and its state were kept",
+			Cause:   err,
+		}}
+	}
+	return transport.Reply[bool]{Value: true, Valid: true}
+}
+
+// removeObserveTimeout bounds the separate observation after an attempted
+// removal whose acknowledgement was lost or cancelled. It is deliberately
+// short and independent of the close deadline: it can only confirm an
+// authoritative gone, never extend hook or departure policy.
+const removeObserveTimeout = 1500 * time.Millisecond
+
+// RemoveCooperative is the scoped removal for a managed cooperative close
+// with a typed non-zero exit code. It re-reads the exact record, requires a
+// normal zero exit or the expected code with reason exited and an explicit
+// null signal, and only then issues the single remove call.
+func (b *backend) RemoveCooperative(ctx context.Context, target transport.Target, call transport.Call, code int, id transport.CoreRecordID) transport.Reply[bool] {
+	departure := b.Departure(ctx, target, call)
+	if departure.Err != nil {
+		return transport.Reply[bool]{Err: departure.Err}
+	}
+	if !departure.Value.Present || departure.Value.Address != addr(target) {
+		return transport.Reply[bool]{Value: false, Valid: true}
+	}
+	// The last read before rm must name the exact same immutable launch, not
+	// merely the same address and exit state. Core's rm has no identity
+	// parameter, so this checked read is the entire atomic scope we can offer.
+	if !id.Qualified() || !departure.Value.ImmutableID().Matches(id) {
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureConflict,
+			Message: "terminal record identity changed before removal; it was not removed",
+		}}
+	}
+	if !departure.Value.NormalExit() && !departure.Value.CooperativeExit(code) {
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureConflict,
+			Message: "terminal record is not a typed managed departure; it was not removed",
+		}}
+	}
+	if _, err := b.run(ctx, call, "rm", addr(target)); err != nil {
+		if notFound(err) {
+			return transport.Reply[bool]{Value: false, Valid: true}
+		}
+		// The scoped removal was attempted, but the acknowledgement is
+		// ambiguous (a timed/cancelled call can return an empty stdout).
+		// One short, separately bounded observation of the exact address is
+		// the only way to establish that Core already completed the remove.
+		// A still-present, replaced or unreadable record keeps everything:
+		// there is no second rm, no close/kill and no inferred success.
+		observeCtx, cancel := context.WithTimeout(context.Background(), removeObserveTimeout)
+		defer cancel()
+		observeCall := call
+		observeCall.Timeout = removeObserveTimeout
+		observed := b.Departure(observeCtx, target, observeCall)
+		if observed.Err == nil && !observed.Value.Present {
+			return transport.Reply[bool]{Value: true, Valid: true}
+		}
+		return transport.Reply[bool]{Err: &transport.Failure{
+			Kind:    transport.FailureUnavailable,
+			Message: "removal outcome was not proven by an exact gone observation; the terminal and its state were kept",
+			Cause:   err,
+		}}
 	}
 	return transport.Reply[bool]{Value: true, Valid: true}
 }
@@ -1496,6 +1758,8 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			message = "opencode requires launch profile " + launchprofile.OpenCodePrimaryProfile + " under transport=hc"
 		case start.LaunchProfile != "":
 			message = "native launch profile is unsupported under transport=hc"
+		case start.Kind == "omp":
+			message = "managed OMP workers require the legacy Herdr transport. Use transport=herdr"
 		}
 		return transport.Reply[string]{Err: &transport.Failure{
 			Kind:    transport.FailureUnsupported,
@@ -1508,29 +1772,38 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			Message: fmt.Sprintf("worker name '%s' is not a valid hc terminal name (1-32 of a-z 0-9 - _)", start.Name),
 		}}
 	}
-	// The five empty-profile kinds keep the request's own argv and
-	// environment aliases, exactly as the original start does: no clone
-	// and no native validation, so a synchronous callback that mutates
-	// the caller's values before the launch still reaches the serialized
-	// request.
+	// Keep the empty-profile pass-through aliases unless an explicit
+	// removal needs a per-call snapshot for validation and launch.
 	args := start.Args
 	envOverrides := start.EnvOverrides
-	if start.Kind == "opencode" {
-		// The admitted opencode plan is owned per-call snapshots of the
-		// request's argv and environment, taken before the validation and
-		// every session, lookup or launch callback: the start uses only
-		// these values from here on, so a synchronous callback that
-		// mutates the caller's slice or map cannot change the admitted
-		// plan or the serialized launch.
+	if len(start.EnvDrop) > maxEnvDropNames {
+		return transport.Reply[string]{Err: invalidEnvDrop("environment removal accepts at most 16 names")}
+	}
+	envDrop := append([]string(nil), start.EnvDrop...)
+	if start.Kind == "opencode" || len(envDrop) > 0 {
 		args = append([]string(nil), start.Args...)
 		envOverrides = make(map[string]string, len(start.EnvOverrides))
 		for name, value := range start.EnvOverrides {
 			envOverrides[name] = value
 		}
-		if err := launchprofile.ValidateNativeLaunchProfile(start.Kind, start.LaunchProfile, args, envOverrides); err != nil {
+	}
+	if len(envDrop) > 0 {
+		if failure := b.preflightEnvDrop(envDrop, envOverrides); failure != nil {
+			return transport.Reply[string]{Err: failure}
+		}
+	}
+	if start.Kind == "omp" {
+		if err := validateManagedOMPStartArgs(start.LaunchProfile, args, envOverrides); err != nil {
 			// The shared validator's one fixed value-free error: no
 			// supplied argument, configuration or environment text
 			// reaches the caller.
+			return transport.Reply[string]{Err: &transport.Failure{
+				Kind:    transport.FailureCommand,
+				Message: "native launch profile is invalid",
+			}}
+		}
+	} else if start.Kind == "opencode" {
+		if err := launchprofile.ValidateNativeLaunchProfile(start.Kind, start.LaunchProfile, args, envOverrides); err != nil {
 			return transport.Reply[string]{Err: &transport.Failure{
 				Kind:    transport.FailureCommand,
 				Message: "native launch profile is invalid",
@@ -1594,6 +1867,79 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		program = abs
 	}
 
+	if start.WorkerExit != nil {
+		// The caller prepared a short owned root before terminal.run. Wrap the
+		// already resolved assistant under this executable's private
+		// supervisor, before the env filter and the login shell, so the final
+		// exec order is shell -> filter -> supervisor -> assistant. A failure
+		// here happens before any terminal exists.
+		if cerr := ctx.Err(); cerr != nil {
+			return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCancelled, Message: cerr.Error(), Cause: cerr}}
+		}
+		if !workerexit.ValidRoot(start.WorkerExit.Root) || !filepath.IsAbs(program) {
+			return transport.Reply[string]{Err: &transport.Failure{
+				Kind:    transport.FailureCommand,
+				Message: "worker exit launch is invalid",
+			}}
+		}
+		helper, failure := platform.WorkerExecutable()
+		if failure != nil {
+			return transport.Reply[string]{Err: &transport.Failure{
+				Kind:    transport.FailureUnavailable,
+				Message: "worker exit executable is unavailable",
+				Cause:   failure,
+			}}
+		}
+		wrapped := []string{workerexit.Mode, "--root", start.WorkerExit.Root}
+		if start.WorkerExit.Adapter != "" {
+			// For Codex this refuses an already-remote or foreign-subcommand
+			// launch here, before any terminal or child exists. The assistant
+			// argv is otherwise passed verbatim: the adapter derives both
+			// children's flags from it, and duplicates the -c/--config pairs
+			// (MCP servers, Apps, trust, update and effort) to the owned
+			// app-server because both processes read the same config.
+			if err := workerexit.ValidAdapterArgs(start.WorkerExit.Adapter, args); err != nil {
+				return transport.Reply[string]{Err: &transport.Failure{
+					Kind:    transport.FailureCommand,
+					Message: "native launch profile is invalid",
+				}}
+			}
+			wrapped = append(wrapped, "--adapter", start.WorkerExit.Adapter)
+			if start.WorkerExit.Adapter == workerexit.OpenCodeAdapter {
+				// --standalone is the managed OpenCode default: the owned
+				// runtime replaces it with its authenticated local server
+				// connection. Codex flags are never filtered here.
+				filtered := args[:0:0]
+				for _, arg := range args {
+					if arg != "--standalone" {
+						filtered = append(filtered, arg)
+					}
+				}
+				args = filtered
+			}
+		}
+		wrapped = append(wrapped, "--")
+		wrapped = append(wrapped, program)
+		args = append(wrapped, args...)
+		program = helper
+	}
+
+	if len(envDrop) > 0 {
+		// The worker must be an absolute executable before any PATH entry is
+		// removed; a bare name could only be resolved by a wrapper.
+		if !filepath.IsAbs(program) {
+			return transport.Reply[string]{Err: &transport.Failure{
+				Kind:    transport.FailureUnavailable,
+				Message: "environment removal requires an absolute worker executable path",
+			}}
+		}
+		helper, failure := b.workerEnvExecProgram()
+		if failure != nil {
+			return transport.Reply[string]{Err: failure}
+		}
+		argv := platform.WorkerEnvExecArgv(envDrop, program, args)
+		program, args = helper, append([]string{platform.WorkerEnvExecMode}, argv...)
+	}
 	if start.LoginShell != "" {
 		program, args = loginShellLaunch(start.LoginShell, program, args)
 	}
@@ -1641,7 +1987,7 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		return startRunFailure(start.Name, err)
 	}
 
-	return b.waitReady(ctx, call, start.Name, address, start.LaunchProfile, startTimeout(start.Timeout), start.StartupDialog)
+	return b.waitReady(ctx, call, start.Name, address, start.LaunchProfile, session, b.env.Get("HC_TERMINAL_ID"), startTimeout(start.Timeout), start.StartupDialog)
 }
 
 // loginShellLaunch wraps the agent launch in the user's login shell: the
@@ -1705,7 +2051,7 @@ func startRunFailure(name string, err error) transport.Reply[string] {
 // second observation is made, and blocked, exited, cancelled and timeout
 // keep their original priority (the qualification runs only after an
 // ordinary success).
-func (b *backend) waitReady(ctx context.Context, call transport.Call, name, address, expectedProfile string, deadline time.Duration, dialog func(context.Context, string, string) transport.StartupDialogAction) transport.Reply[string] {
+func (b *backend) waitReady(ctx context.Context, call transport.Call, name, address, expectedProfile, expectedSession, expectedCaller string, deadline time.Duration, dialog func(context.Context, string, string) transport.StartupDialogAction) transport.Reply[string] {
 	deadlineAt := time.Now().Add(deadline)
 	var lastErr *transport.Failure
 	var lastDialogRead time.Time
@@ -1740,11 +2086,19 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 				// get record: a record that the strict metadata does not
 				// qualify for the admitted profile is a protocol failure
 				// with the known address, never a second observation.
-				if rep.Err == nil && expectedProfile != "" && !primaryProfileReady(out, address) {
-					return transport.Reply[string]{Value: address, Err: &transport.Failure{
-						Kind:    transport.FailureProtocol,
-						Message: "native primary profile readiness metadata mismatch",
-					}}
+				if rep.Err == nil && expectedProfile != "" {
+					message := "native primary profile readiness metadata mismatch"
+					qualified := primaryProfileReady(out, address)
+					if expectedProfile == launchprofile.OMPNativeManagedProfile {
+						message = "native managed OMP readiness metadata mismatch"
+						qualified = managedOMPReady(out, address, name, expectedSession, expectedCaller)
+					}
+					if !qualified {
+						return transport.Reply[string]{Value: address, Err: &transport.Failure{
+							Kind:    transport.FailureProtocol,
+							Message: message,
+						}}
+					}
 				}
 				return *rep
 			}
@@ -1857,6 +2211,32 @@ func primaryProfileReady(out, address string) bool {
 		reporterAppOf(obj),
 		nativeStateOf(obj),
 		stateOf(obj),
+	)
+}
+
+// managedOMPReady qualifies the get record that decided ordinary startup
+// success for the managed native OMP profile. The record must be the created
+// address, carry the requested worker name, the managed launch-profile label,
+// the caller's own session label and a reported omp app that is still live
+// and settled, and report an authoritative positive top-level PID. A Core
+// record that names a parent is also checked against the caller address;
+// an omitted parent is no claim and is not invented. A mismatch on any of
+// these refuses the success on the same record without a second observation.
+func managedOMPReady(out, address, name, session, caller string) bool {
+	obj, ok := terminalObject(out)
+	if !ok || addressOf(obj) != address || nameOf(obj) != name || sessionOfRecord(obj) != session {
+		return false
+	}
+	if parent, known := listedParent(obj); known && parent != "" && caller != "" && parent != caller {
+		return false
+	}
+	return launchprofile.OMPNativeManagedReady(
+		launchProfileOf(obj),
+		reportedOf(obj),
+		reporterAppOf(obj),
+		nativeStateOf(obj),
+		stateOf(obj),
+		nativePIDOf(out),
 	)
 }
 
@@ -2310,4 +2690,68 @@ func hcKeyName(keys string) (string, bool) {
 		return keys, true
 	}
 	return "", false
+}
+
+const maxEnvDropNames = platform.WorkerEnvExecMaxNames
+
+func (b *backend) preflightEnvDrop(names []string, overrides map[string]string) *transport.Failure {
+	for _, name := range names {
+		switch platform.WorkerEnvDropNameProblem(name) {
+		case platform.WorkerEnvDropNameInvalid:
+			return invalidEnvDrop("environment removal requires portable environment names")
+		case platform.WorkerEnvDropNameReserved:
+			return invalidEnvDrop("environment removal cannot remove reserved routing names")
+		}
+		if _, present := overrides[name]; present {
+			return invalidEnvDrop("environment removal cannot remove a name supplied by an environment override")
+		}
+	}
+	if _, failure := b.workerEnvExecProgram(); failure != nil {
+		return failure
+	}
+	return nil
+}
+
+// workerEnvExecProgram resolves the current soho executable that runs the
+// internal helper. The seam keeps the refusal testable without depending on
+// the test binary's own location.
+func (b *backend) workerEnvExecProgram() (string, *transport.Failure) {
+	if !platform.WorkerEnvExecSupported() {
+		return "", &transport.Failure{
+			Kind:    transport.FailureUnsupported,
+			Message: "environment removal requires a macOS or Linux Core host",
+		}
+	}
+	resolve := b.envDropExecutable
+	if resolve == nil {
+		resolve = platform.WorkerExecutable
+	}
+	path, err := resolve()
+	if err != nil || path == "" || !filepath.IsAbs(path) {
+		return "", &transport.Failure{
+			Kind:    transport.FailureUnavailable,
+			Message: "environment removal requires a usable absolute soho executable on the Core host",
+		}
+	}
+	return path, nil
+}
+
+func invalidEnvDrop(message string) *transport.Failure {
+	return &transport.Failure{Kind: transport.FailureCommand, Message: message}
+}
+
+// validateManagedOMPStartArgs is the native Core start shape for a managed OMP
+// launch. The first ten tokens are the shared validator's exact policy, model,
+// effort and observer shape; the final pair is the separately versioned
+// cooperative-close extension. No value from either path reaches an error.
+func validateManagedOMPStartArgs(profile string, args []string, overrides map[string]string) error {
+	return launchprofile.ValidateNativeLaunchProfile("omp", profile, args, overrides)
+}
+
+// managedOMPShutdownPath accepts only the exact versioned, absolute,
+// newline-free asset path the managed spawn can have produced. It is a
+// path-shape check, not an existence check.
+func managedOMPShutdownPath(path string) bool {
+	return filepath.IsAbs(path) && !strings.ContainsAny(path, "\t\r\n") &&
+		len(path) <= 4096 && filepath.Base(path) == "omp-shutdown-v1.ts"
 }

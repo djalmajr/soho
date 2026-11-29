@@ -469,12 +469,7 @@ func newTM3bHarnessAt(t *testing.T, root, briefText string) tm3bHarness {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, item := range testutil.CleanEnv(t) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["PATH"] = bin
 	// The user's own config (~/.config/soho/config) must not reach the
 	// harness: a context_window.grok there changes the spawn's herdr calls.

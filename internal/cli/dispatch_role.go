@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -10,7 +11,9 @@ import (
 	"github.com/djalmajr/soho/internal/dispatch"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/spawn"
 	textpkg "github.com/djalmajr/soho/internal/text"
+	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
@@ -126,8 +129,8 @@ func ownedClosingPhrase(text string) bool {
 	return false
 }
 
-func refuseReadOnlyEditBrief(body, brief, agent, role string, explicit bool, ctx *core.Config, env platform.Env, cwd string) {
-	if core.RoleIsEdit(role, env, cwd) || !roleDeclaredReadOnly(role, env, cwd) {
+func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit bool, ctx *core.Config, env platform.Env, cwd string) {
+	if !core.RoleDeclaredReadOnly(role, env, cwd) {
 		return
 	}
 	signals, suggested, remedy := readOnlyEditSignals(body)
@@ -138,19 +141,49 @@ func refuseReadOnlyEditBrief(body, brief, agent, role string, explicit bool, ctx
 	if explicit {
 		wording = "was given"
 	}
-	core.DieFriction(fmt.Sprintf("dispatch: brief %s asks for edits (%s) but '%s' %s the read-only role '%s'; nothing was sent. Pass --role %s to give it an edit role, %s", brief, strings.Join(signals, ", "), agent, wording, role, suggested, remedy), 2, frictionLogPath, "dispatch")
+	// An OMP worker's editing tools are denied for its process lifetime by the
+	// opening policy. --role cannot grant them, so the remedy must open a new
+	// edit-role worker instead of telling the caller to override the role.
+	editRole := fmt.Sprintf("Pass --role %s to give it an edit role", suggested)
+	if kind == "omp" {
+		editRole = fmt.Sprintf("spawn an edit-role OMP worker with %s (soho spawn %s --kind omp) and dispatch there", suggested, suggested)
+	}
+	core.DieFriction(fmt.Sprintf("dispatch: brief %s asks for edits (%s) but '%s' %s the read-only role '%s'; nothing was sent. %s, %s", brief, strings.Join(signals, ", "), agent, wording, role, editRole, remedy), 2, frictionLogPath, "dispatch")
+}
+
+// guardOMPDispatchPolicy verifies the selected role against the opening
+// tool policy before writing task state or sending input. An explicit
+// cross-role or read-only selection requires proof. Legacy dispatch can
+// lack a receipt, but a verified policy mismatch always needs a new launch.
+func guardOMPDispatchPolicy(cols []string, role, rosterRole, agent string, explicit bool, svc transport.Services, env platform.Env, cwd string) {
+	if len(cols) <= 2 || cols[2] != "omp" {
+		return
+	}
+	sameRole := role == rosterRole
+	requiresProof := explicit && (!sameRole || core.RoleDeclaredReadOnly(role, env, cwd))
+	opening, verified := spawn.OMPOpeningPolicy(cols, svc.Legacy, env, cwd)
+	if !verified && !requiresProof {
+		return
+	}
+	requested, err := spawn.OMPManagedPolicy(env, cwd, role)
+	if err != nil {
+		core.DieFriction(fmt.Sprintf("dispatch: role '%s' needs a managed OMP policy that is unavailable (%s); nothing was sent to '%s'. Spawn a new '%s' OMP worker or release '%s' first", role, err, agent, role, agent), 2, frictionLogPath, "dispatch")
+	}
+	if verified && opening == requested {
+		return
+	}
+	remedy := fmt.Sprintf("Spawn a new '%s' OMP worker (soho spawn %s --kind omp) or release '%s' first", role, role, agent)
+	if sameRole {
+		remedy += fmt.Sprintf(", or reopen '%s' to load its current role policy", agent)
+	}
+	if verified {
+		core.DieFriction(fmt.Sprintf("dispatch: brief asks for role '%s', but '%s' opened with the managed OMP policy %s, not %s; --role cannot change a launch policy. Nothing was sent. %s", role, agent, filepath.Base(opening), filepath.Base(requested), remedy), 2, frictionLogPath, "dispatch")
+	}
+	core.DieFriction(fmt.Sprintf("dispatch: brief asks for role '%s', but '%s' has no verified managed OMP opening policy, so its %s policy cannot be proven; --role cannot change a launch policy. Nothing was sent. %s", role, agent, filepath.Base(requested), remedy), 2, frictionLogPath, "dispatch")
 }
 
 func amendmentRoleHeader(roleFile, role, agent string) string {
 	return fmt.Sprintf("The role instructions below replace the role instructions of your previous dispatch.\n\n# Role: %s\n\nYou are running as the `%s` role, agent name `%s`.\n\n%s\n\n", core.FmGet(roleFile, "name"), role, agent, core.RoleBody(roleFile))
-}
-
-// roleDeclaredReadOnly reports a role whose file declares mode: read-only.
-// Only that explicit header contradicts an edit brief; a role without a
-// declared mode (a custom project role) is not refused.
-func roleDeclaredReadOnly(role string, env platform.Env, cwd string) bool {
-	file := core.RoleFile(role, env, cwd)
-	return file != "" && core.FmGet(file, "mode") == "read-only"
 }
 
 // warnSecurityBrief is advisory and never blocks: a brief that declares

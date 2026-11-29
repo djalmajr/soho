@@ -446,12 +446,7 @@ func diagnosisEnvWithRules(t *testing.T, rules []fakecli.Rule) platform.Env {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), dir) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir))
 	return env
 }
 
@@ -545,12 +540,7 @@ func diagnosisEnvironment(t *testing.T, panes []string, infos map[string][]int) 
 	}
 	list := fakecli.Env(testutil.CleanEnv(t), dir)
 	env := platform.Env{}
-	for _, v := range list {
-		k, value, ok := strings.Cut(v, "=")
-		if ok {
-			env[k] = value
-		}
-	}
+	testutil.MergeEnv(env, list)
 	return env
 }
 
@@ -572,11 +562,6 @@ func fakeEnvironment(t *testing.T, name string, rules []fakeRule) platform.Env {
 	}
 	list := fakecli.Env(testutil.CleanEnv(t), dir)
 	env := platform.Env{}
-	for _, entry := range list {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, list)
 	return env
 }

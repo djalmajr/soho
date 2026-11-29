@@ -22,6 +22,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/job"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/text"
 )
@@ -49,6 +50,7 @@ func newJobFix(t *testing.T) *jobFix {
 	f.env = platform.Env{
 		"HOME": f.home, "USERPROFILE": f.home, "XDG_CONFIG_HOME": filepath.Join(root, "xdg"),
 		"SOHO_SKILL_DIR": testSkillDir(t), "PATH": filepath.Join(root, "bin"),
+		"GORACE": fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 	}
 	userFile := platform.UserConfigPath(platform.Current(), f.env)
 	if err := os.MkdirAll(filepath.Dir(userFile), 0o700); err != nil {

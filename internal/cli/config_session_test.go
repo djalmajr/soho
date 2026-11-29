@@ -13,6 +13,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 func commandFixture(t *testing.T) (platform.Env, string) {
@@ -43,6 +44,7 @@ func commandFixture(t *testing.T) (platform.Env, string) {
 	return platform.Env{
 		"HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": conf, "SOHO_DIR": state, "TMPDIR": root,
 		"SOHO_SKILL_DIR": skillDir, "HERDR_WORKSPACE_ID": "ws", "PATH": testutil.HostPath(),
+		"GORACE": fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 	}, repo
 }
 

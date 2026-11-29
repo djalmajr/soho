@@ -13,6 +13,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -43,7 +44,7 @@ var hcRefusedCommands = []string{
 	"send", "stats", "clean",
 	"regrid", "feedback", "tab-label",
 	"layout-plan",
-	"compact", "metrics", "promote",
+	"metrics", "promote",
 	"job", "plugin",
 }
 
@@ -70,6 +71,7 @@ func newHcGuardFixture(t *testing.T) hcGuardFixture {
 		"TMPDIR":         root,
 		"PATH":           bin,
 		"SOHO_TRANSPORT": "hc",
+		"GORACE":         fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 	}
 	return hcGuardFixture{root: root, env: env}
 }
@@ -112,7 +114,7 @@ func TestHcGuardRefusesEveryOtherCommand(t *testing.T) {
 	// their positive/refusal behavior is covered by their command tests.
 	allowed := map[string]bool{
 		"": true, "help": true, "-h": true, "--help": true,
-		"status": true, "wait": true, "spawn": true, "dispatch": true, "release": true, "collaborate": true,
+		"status": true, "wait": true, "spawn": true, "dispatch": true, "compact": true, "release": true, "collaborate": true,
 		"doctor": true, "config": true, "explain": true, "capabilities": true,
 		"init": true, "title": true, "inventory": true,
 		"mutation-copy": true, "review-snapshot": true, "session": true,

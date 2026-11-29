@@ -94,12 +94,7 @@ func (f *statsFixture) invoke(args ...string) (string, string, int) {
 }
 func envFrom(entries []string) platform.Env {
 	env := platform.Env{}
-	for _, entry := range entries {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, entries)
 	return env
 }
 func (f *statsFixture) accepted(kind, model, effort string) string {

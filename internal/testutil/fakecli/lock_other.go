@@ -3,23 +3,32 @@
 package fakecli
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"time"
 )
 
 func lock(path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			_ = f.Close()
-			return func() { _ = os.Remove(path) }, nil
+			// Closing the descriptor releases the lock even when the fake
+			// exits abruptly. Keep the file so contenders use the same inode.
+			return func() { _ = f.Close() }, nil
 		}
-		if !os.IsExist(err) {
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
 			return nil, err
 		}
 		if time.Now().After(deadline) {
+			_ = f.Close()
 			return nil, fmt.Errorf("timed out waiting for %s", path)
 		}
 		time.Sleep(time.Millisecond)

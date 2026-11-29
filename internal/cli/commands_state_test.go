@@ -98,7 +98,17 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fakecli.RunTests(m, cleanup)
+	home, err := os.MkdirTemp("", "soho-test-home-")
+	if err != nil {
+		cleanup()
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	restore := platform.SetCurrentUserHomeForTest(func() (string, error) { return home, nil })
+	fakecli.RunTests(m, cleanup, func() {
+		restore()
+		os.RemoveAll(home)
+	})
 }
 
 func TestStateCommandParity(t *testing.T) {

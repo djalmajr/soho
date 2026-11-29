@@ -47,11 +47,7 @@ func collabSourceFixture(t *testing.T) (src *core.SessionSource, sd, base, repo 
 		t.Fatal(err)
 	}
 	env = platform.Env{}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	a = Assignment{
 		Author: Participant{
 			Name: "author", Pane: "p-author", Kind: "claude", Role: "implementer", Family: "anthropic",

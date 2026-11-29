@@ -125,12 +125,7 @@ func TestTM10FeedbackCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		base := platform.Env{}
-		for _, entry := range fakecli.Env(testutil.CleanEnv(t), fakeDir) {
-			key, value, ok := strings.Cut(entry, "=")
-			if ok {
-				base[key] = value
-			}
-		}
+		testutil.MergeEnv(base, fakecli.Env(testutil.CleanEnv(t), fakeDir))
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		feedbackDir := filepath.Join(root, "feedback")

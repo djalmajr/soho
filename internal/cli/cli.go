@@ -254,6 +254,12 @@ func Run(args []string, env platform.Env) (code int) {
 		_, _ = io.WriteString(platform.Stdout, commandHelp(args[0]))
 		return 0
 	}
+	// Reject malformed compact help before reaching the generic help shortcut
+	// or consulting a Core terminal. Exact two-token help is handled above.
+	if env.Get("SOHO_TRANSPORT") == "hc" && len(args) > 2 && args[0] == "compact" &&
+		(args[1] == "--help" || args[1] == "-h") {
+		platform.Die("compact help does not accept extra arguments", 2)
+	}
 	// Machine-wide inventory owns its read-only bootstrap; it must not
 	// enter caller, managed-job, current-project or friction setup.
 	if len(args) > 0 && args[0] == "inventory" {
@@ -512,7 +518,16 @@ func Run(args []string, env platform.Env) (code int) {
 							frictionLogPath = filepath.Join(sd, "friction.log")
 						}
 					} else {
-						frictionLogPath = filepath.Join(core.StateDir(commandConfig, decisionEnv, commandCwd), "friction.log")
+						// Local init does no state discovery here: WorkspaceID would
+						// query the legacy pane and could replace the pure state
+						// admission diagnostic, and an early friction sink could
+						// write before admission. CmdInit runs the admission checks
+						// and caller gate first, then resolves state itself.
+						localInit := command == "init" && commandConfig != nil &&
+							setup.LocalStateSetupInEffect(platform.StateProjectRoot(decisionEnv, commandCwd), commandConfig, decisionEnv)
+						if !localInit {
+							frictionLogPath = filepath.Join(core.StateDir(commandConfig, decisionEnv, commandCwd), "friction.log")
+						}
 					}
 				}
 			}
@@ -736,7 +751,7 @@ func hcCommandAllowed(command string) bool {
 		return true
 	case "", "help", "-h", "--help":
 		return true
-	case "status", "wait", "spawn", "dispatch", "release", "reopen", "collaborate", "doctor", "config", "explain", "capabilities", "report", "release-status":
+	case "status", "wait", "spawn", "dispatch", "compact", "release", "reopen", "collaborate", "doctor", "config", "explain", "capabilities", "report", "release-status":
 		return true
 	case "copies", "gc", "procs", "friction", "roster", "collect":
 		// The housekeeping commands (DJA-604): they read and write soho's own

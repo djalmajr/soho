@@ -36,12 +36,7 @@ func probeContractContext(t *testing.T, kind, model string, rules []fakecli.Rule
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	delete(env, "SOHO_MODEL_"+strings.ToUpper(kind)+"_WORKER")
 	env["PATH"] = bin
 	home := t.TempDir()
@@ -63,12 +58,7 @@ func probeContractContext(t *testing.T, kind, model string, rules []fakecli.Rule
 func probeAllFakeEnv(t *testing.T, bin string) platform.Env {
 	t.Helper()
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin, fakecli.EnvOptions{SystemPath: "/usr/bin:/bin"}) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin, fakecli.EnvOptions{SystemPath: "/usr/bin:/bin"}))
 	home := t.TempDir()
 	env["HOME"], env["USERPROFILE"] = home, home
 	env["XDG_CONFIG_HOME"], env["TMPDIR"] = filepath.Join(home, ".config"), t.TempDir()

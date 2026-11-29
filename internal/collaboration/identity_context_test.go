@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -36,11 +35,7 @@ func TestResolveParticipantForwardsThePerCallContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["HERDR_WORKSPACE_ID"] = "ws-1"
 
 	// Control: without a context the same registration resolves.

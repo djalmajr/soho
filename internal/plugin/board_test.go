@@ -50,12 +50,7 @@ func boardEntry(ref, machine, wsID, wsLabel, name, kind, status, title string) P
 func boardEnv(t *testing.T, dir, herdr string) platform.Env {
 	t.Helper()
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}))
 	env["HERDR_BIN_PATH"] = herdr
 	return env
 }
@@ -790,12 +785,7 @@ func TestBridgeBoardOpensBoardPane(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}) {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}))
 	env["HERDR_BIN_PATH"] = herdr
 	env["HERDR_PLUGIN_CONTEXT_JSON"] = `{"workspace_id":"ws-a","tab_id":"tab-a","focused_pane_id":"pane-a"}`
 	result, err := Bridge("board", env, platform.Current(), "")

@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +18,17 @@ import (
 func TestMain(m *testing.M) {
 	testutil.CalmPressure()
 
-	fakecli.RunTests(m)
+	fakecli.Main()
+	home, err := os.MkdirTemp("", "soho-test-home-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	restore := platform.SetCurrentUserHomeForTest(func() (string, error) { return home, nil })
+	fakecli.RunTests(m, func() {
+		restore()
+		os.RemoveAll(home)
+	})
 }
 
 func TestResolveApprovalConfigFallbackAutoAndExplicitAsk(t *testing.T) {

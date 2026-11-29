@@ -45,12 +45,7 @@ func newMutationCopyFixture(t *testing.T) mutationCopyFixture {
 	}
 
 	env := make(platform.Env)
-	for _, entry := range testutil.CleanEnv(t) {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["HOME"] = home
 	env["USERPROFILE"] = home
 	env["XDG_CONFIG_HOME"] = filepath.Join(root, "config")

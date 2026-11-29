@@ -20,12 +20,7 @@ func runTM10(t *testing.T, args []string, rules []fakecli.Rule, env platform.Env
 		t.Fatal(err)
 	}
 	clean := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), fakeDir) {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			clean[key] = value
-		}
-	}
+	testutil.MergeEnv(clean, fakecli.Env(testutil.CleanEnv(t), fakeDir))
 	for key, value := range env {
 		clean[key] = value
 	}

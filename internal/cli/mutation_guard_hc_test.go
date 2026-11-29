@@ -56,12 +56,7 @@ func newMutationGuardHcFixture(t *testing.T) mutationGuardHcFixture {
 	}
 
 	env := make(platform.Env)
-	for _, entry := range testutil.CleanEnv(t) {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["HOME"] = home
 	env["USERPROFILE"] = home
 	env["SOHO_DIR"] = state

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -22,7 +23,13 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "build soho-ci-affected:", err)
 		os.Exit(1)
 	}
-	testBinary = filepath.Join(tmp, "soho-ci-affected")
+	// go build writes the binary at the exact -o path; Windows exec only
+	// runs a name that carries the .exe suffix.
+	name := "soho-ci-affected"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	testBinary = filepath.Join(tmp, name)
 	cmd := exec.Command("go", "build", "-o", testBinary, ".")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

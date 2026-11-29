@@ -2,6 +2,7 @@ package layout
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,7 +17,19 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
-func TestMain(m *testing.M) { fakecli.RunTests(m) }
+func TestMain(m *testing.M) {
+	fakecli.Main()
+	home, err := os.MkdirTemp("", "soho-test-home-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	restore := platform.SetCurrentUserHomeForTest(func() (string, error) { return home, nil })
+	fakecli.RunTests(m, func() {
+		restore()
+		os.RemoveAll(home)
+	})
+}
 
 func layoutFake(t *testing.T, rules []fakecli.Rule) (platform.Env, *core.Config, string, string) {
 	t.Helper()
@@ -31,11 +44,7 @@ func layoutFake(t *testing.T, rules []fakecli.Rule) (platform.Env, *core.Config,
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["HERDR_ENV"], env["HERDR_WORKSPACE_ID"], env["SOHO_DIR"] = "1", "ws", filepath.Join(root, "state")
 	env["SOHO_SKILL_DIR"], env["TMPDIR"] = "../../skills/soho", filepath.Join(root, "tmp")
 	cwd := root
