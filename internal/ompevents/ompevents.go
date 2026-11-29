@@ -502,20 +502,25 @@ func AssetPath(env platform.Env, cwd string) (string, error) {
 	return path, nil
 }
 
-// File is a pinned, bounded reader for one observer event file. The inode and
-// end offset are captured at Open; every later read requires the announced
-// path to still name that same regular inode through a no-follow open, so a
-// symlink, replacement or truncation cannot slip different evidence in.
+// File is a pinned, bounded reader for one observer event file. A live
+// no-follow descriptor is held for the lifetime of the File: every Read
+// takes bytes from that pinned inode and fstat of the same handle, so a
+// path replacement cannot slip different evidence in. The end offset and
+// the pinned identity are captured at Open. The announced path is still
+// rechecked on every read, so a symlink, replacement or truncation cannot
+// slip a different file in either.
 type File struct {
 	path   string
 	dir    string
+	file   *os.File
 	info   os.FileInfo
 	offset int64
 }
 
 // Open pins the current regular file and its end offset as a before-send
 // baseline. Only an exact ENOENT establishes a cold absence; permission,
-// symlink, directory and replacement errors fail closed.
+// symlink, directory and replacement errors fail closed. The returned File
+// keeps its descriptor open: the caller must Close it.
 func Open(ctx context.Context, path, dir string) (File, bool) {
 	var zero File
 	if ctx.Err() != nil || !filepath.IsAbs(path) || path == "" {
@@ -536,30 +541,38 @@ func Open(ctx context.Context, path, dir string) (File, bool) {
 	if err != nil {
 		return zero, false
 	}
-	defer func() { _ = file.Close() }()
 	opened, err := file.Stat()
 	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		_ = file.Close()
 		return zero, false
 	}
 	if !containedIn(clean, dir) || !current(ctx, clean, opened) {
+		_ = file.Close()
 		return zero, false
 	}
-	return File{path: clean, dir: dir, info: opened, offset: opened.Size()}, true
+	return File{path: clean, dir: dir, file: file, info: opened, offset: opened.Size()}, true
+}
+
+// Close releases the pinned descriptor and is idempotent. A zero or
+// already-closed File is a no-op.
+func (f *File) Close() {
+	if f == nil || f.file == nil {
+		return
+	}
+	_ = f.file.Close()
+	f.file = nil
 }
 
 // Read returns records appended after the pinned baseline. confirm, when set,
 // must also hold at the end of the bounded read. A replaced inode, a shrunk
-// file, an incomplete tail or a context deadline fails closed.
-func (f File) Read(ctx context.Context, confirm func() bool) ([]Record, bool) {
-	if ctx.Err() != nil || f.info == nil {
+// file, an incomplete tail or a context deadline fails closed. Reads take
+// bytes only from the pinned descriptor; the announced path is still
+// rechecked on every read.
+func (f *File) Read(ctx context.Context, confirm func() bool) ([]Record, bool) {
+	if ctx.Err() != nil || f.file == nil {
 		return nil, false
 	}
-	file, err := platform.OpenRegularFileNoFollow(f.path)
-	if err != nil {
-		return nil, false
-	}
-	defer func() { _ = file.Close() }()
-	info, err := file.Stat()
+	info, err := f.file.Stat()
 	if err != nil || !info.Mode().IsRegular() || !os.SameFile(f.info, info) {
 		return nil, false
 	}
@@ -570,12 +583,12 @@ func (f File) Read(ctx context.Context, confirm func() bool) ([]Record, bool) {
 	var data []byte
 	if size > 0 {
 		data = make([]byte, int(size))
-		if _, err := file.ReadAt(data, f.offset); err != nil || data[len(data)-1] != '\n' {
+		if _, err := f.file.ReadAt(data, f.offset); err != nil || data[len(data)-1] != '\n' {
 			return nil, false
 		}
 	}
 	records, ok := Parse(data)
-	if !ok || ctx.Err() != nil || (confirm != nil && !confirm()) || !current(ctx, f.path, info) {
+	if !ok || ctx.Err() != nil || (confirm != nil && !confirm()) || !containedIn(f.path, f.dir) || !current(ctx, f.path, info) {
 		return nil, false
 	}
 	return records, true
@@ -621,6 +634,7 @@ func ReadAll(ctx context.Context, path, dir string) ([]Record, bool) {
 	if !ok {
 		return nil, false
 	}
+	defer file.Close()
 	file.offset = 0
 	return file.Read(ctx, nil)
 }

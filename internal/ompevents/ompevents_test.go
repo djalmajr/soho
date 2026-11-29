@@ -221,6 +221,7 @@ func TestFileBoundedReadAndRefusals(t *testing.T) {
 	if !ok {
 		t.Fatal("Open failed")
 	}
+	defer f.Close()
 	if records, ok := f.Read(context.Background(), nil); !ok || len(records) != 0 {
 		t.Fatalf("baseline read = %#v, %v", records, ok)
 	}
@@ -231,27 +232,76 @@ func TestFileBoundedReadAndRefusals(t *testing.T) {
 	if !ok || len(records) != 1 || records[0].SHA256 != digestA {
 		t.Fatalf("appended read = %#v, %v", records, ok)
 	}
+	t.Run("valid append succeeds and fails closed after Close", func(t *testing.T) {
+		acceptedDir := t.TempDir()
+		acceptedPath := filepath.Join(acceptedDir, "events.jsonl")
+		if err := os.WriteFile(acceptedPath, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		accepted, ok := Open(context.Background(), acceptedPath, acceptedDir)
+		if !ok {
+			t.Fatal("Open failed")
+		}
+		appendedRecord := line(t, rec("input", 21, func(r *Record) { r.SHA256 = digestA })) + "\n"
+		if err := os.WriteFile(acceptedPath, []byte(initial+appendedRecord), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := accepted.Read(context.Background(), nil)
+		if !ok || len(got) != 1 || got[0].SHA256 != digestA {
+			t.Fatalf("valid append read = %#v, %v", got, ok)
+		}
+		accepted.Close()
+		if _, ok := accepted.Read(context.Background(), nil); ok {
+			t.Fatal("read after Close was admitted")
+		}
+		// Close is idempotent and the failed open is not a panic.
+		accepted.Close()
+		var zero File
+		zero.Close()
+		if _, ok := zero.Read(context.Background(), nil); ok {
+			t.Fatal("zero-File read was admitted")
+		}
+	})
 	t.Run("reject incomplete tail", func(t *testing.T) {
 		f2, ok := Open(context.Background(), path, dir)
 		if !ok {
 			t.Fatal("Open failed")
 		}
+		defer f2.Close()
 		_ = os.WriteFile(path, []byte(initial+`{"v":1,`), 0o600)
 		if _, ok := f2.Read(context.Background(), nil); ok {
 			t.Fatal("incomplete tail was admitted")
 		}
 	})
 	t.Run("reject replacement inode", func(t *testing.T) {
-		f3, ok := Open(context.Background(), filepath.Join(dir, "replaced.jsonl"), dir)
-		if !ok {
-			_ = os.WriteFile(filepath.Join(dir, "replaced.jsonl"), []byte(""), 0o600)
-			f3, ok = Open(context.Background(), filepath.Join(dir, "replaced.jsonl"), dir)
+		path3 := filepath.Join(dir, "replaced.jsonl")
+		if err := os.WriteFile(path3, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
 		}
+		f3, ok := Open(context.Background(), path3, dir)
 		if !ok {
 			t.Fatal("Open failed")
 		}
-		_ = os.Remove(filepath.Join(dir, "replaced.jsonl"))
-		_ = os.WriteFile(filepath.Join(dir, "replaced.jsonl"), []byte(line(t, rec("input", 30, nil))+"\n"), 0o600)
+		defer f3.Close()
+		// Unlink the name: the pinned inode stays held and readable through
+		// the descriptor even though its path is gone.
+		if err := os.Remove(path3); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f3.file.Stat(); err != nil {
+			t.Fatalf("held descriptor is gone after the name was removed: %v", err)
+		}
+		data := make([]byte, len(initial))
+		if _, err := f3.file.ReadAt(data, 0); err != nil {
+			t.Fatalf("held descriptor cannot read the original inode after unlink: %v", err)
+		}
+		if string(data) != initial {
+			t.Fatalf("held descriptor read %q, want %q", data, initial)
+		}
+		// A replacement at the same path must not be accepted.
+		if err := os.WriteFile(path3, []byte(line(t, rec("input", 30, nil))+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if _, ok := f3.Read(context.Background(), nil); ok {
 			t.Fatal("replacement inode was admitted")
 		}

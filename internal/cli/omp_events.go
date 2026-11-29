@@ -82,10 +82,10 @@ func ompeventExpectation(svc transport.Services, sd, agent, pane string, ceiling
 // only an input with that digest in the pinned generation and a completed
 // native turn, then rechecks the live identity and roster row inside the same
 // deadline before it can confirm arrival.
-func armOMPEventArrival(svc transport.Services, sd, agent, pane, row, text string, ceiling *dispatchWaitBudget) func() bool {
+func armOMPEventArrival(svc transport.Services, sd, agent, pane, row, text string, ceiling *dispatchWaitBudget) (func() bool, func()) {
 	b, ok := ompeventExpectation(svc, sd, agent, pane, ceiling)
 	if !ok {
-		return nil
+		return nil, func() {}
 	}
 	sum := sha256.Sum256([]byte(text))
 	digest := hex.EncodeToString(sum[:])
@@ -98,13 +98,13 @@ func armOMPEventArrival(svc transport.Services, sd, agent, pane, row, text strin
 // armOMPEventProof is the service-free core of the arrival proof. verify runs
 // after positive event evidence, under the same bounded observation call, and
 // must hold for the receipt to be used.
-func armOMPEventProof(exp ompevents.Expectation, eventFile, digest string, ceiling *dispatchWaitBudget, verify func(context.Context, transport.Call) bool) func() bool {
+func armOMPEventProof(exp ompevents.Expectation, eventFile, digest string, ceiling *dispatchWaitBudget, verify func(context.Context, transport.Call) bool) (func() bool, func()) {
 	if _, ok := dispatchObservationCall(ceiling); !ok {
-		return nil
+		return nil, func() {}
 	}
 	file, ok := ompevents.Open(context.Background(), eventFile, filepath.Dir(eventFile))
 	if !ok {
-		return nil
+		return nil, func() {}
 	}
 	probed := false
 	return func() bool {
@@ -129,7 +129,7 @@ func armOMPEventProof(exp ompevents.Expectation, eventFile, digest string, ceili
 		}
 		probed = true
 		return true
-	}
+	}, func() { file.Close() }
 }
 
 // managedOMPCoreID is the exact live identity a managed native Core dispatch
@@ -329,18 +329,18 @@ func admitManagedOMPCoreDispatchCall(svc transport.Services, sd, agent, address 
 // completed native turn in the pinned generation, then reconfirms the same
 // identity and row inside the observation budget. A transport started flag
 // or a turn rise is never used as receipt here.
-func armManagedOMPCoreArrival(svc transport.Services, sd, agent string, pinned managedOMPCoreID, row, sendText string, cols []string, role string, env platform.Env, cwd string, ceiling *dispatchWaitBudget) func() (bool, string) {
+func armManagedOMPCoreArrival(svc transport.Services, sd, agent string, pinned managedOMPCoreID, row, sendText string, cols []string, role string, env platform.Env, cwd string, ceiling *dispatchWaitBudget) (func() (bool, string), func()) {
 	call, ok := dispatchObservationCall(ceiling)
 	if !ok {
-		return nil
+		return nil, func() {}
 	}
 	current, ok := readManagedOMPCoreID(svc, sd, agent, pinned.address, call)
 	if !ok || !sameManagedCoreID(current, pinned) || core.RosterLine(sd, agent) != row {
-		return nil
+		return nil, func() {}
 	}
 	file, ok := ompevents.Open(context.Background(), pinned.state.EventFile, filepath.Dir(pinned.state.EventFile))
 	if !ok {
-		return nil
+		return nil, func() {}
 	}
 	sum := sha256.Sum256([]byte(sendText))
 	digest := hex.EncodeToString(sum[:])
@@ -386,7 +386,7 @@ func armManagedOMPCoreArrival(svc transport.Services, sd, agent string, pinned m
 			return true, cause
 		}
 		return true, ""
-	}
+	}, func() { file.Close() }
 }
 
 // managedOMPCompactArm pins the private event inode and append offset, the
@@ -399,6 +399,15 @@ type managedOMPCompactArm struct {
 	file                    ompevents.File
 	exp                     ompevents.Expectation
 	digest                  string
+}
+
+// Close releases the pinned event descriptor. The arm must not be used
+// after Close.
+func (a *managedOMPCompactArm) Close() {
+	if a == nil {
+		return
+	}
+	a.file.Close()
 }
 
 // armManagedOMPCompact pins one admitted identity before any /compact input.
@@ -454,6 +463,15 @@ type ompCompactArm struct {
 	journalOff  int64
 }
 
+// Close releases the pinned event descriptor. The arm must not be used
+// after Close.
+func (a *ompCompactArm) Close() {
+	if a == nil {
+		return
+	}
+	a.eventFile.Close()
+}
+
 func armOMPCompact(svc transport.Services, sd, agent, pane string, ctx context.Context, call transport.Call) (*ompCompactArm, bool) {
 	b, ok := ompeventExpectationCtx(svc, sd, agent, pane, ctx, call)
 	if !ok {
@@ -468,10 +486,12 @@ func armOMPCompact(svc transport.Services, sd, agent, pane string, ctx context.C
 	// not used here.
 	journalPath := b.identity.Session.Path
 	if !filepath.IsAbs(journalPath) || ompevents.SessionFromJournal(journalPath) != b.exp.Session {
+		file.Close()
 		return nil, false
 	}
 	info, err := os.Lstat(journalPath)
 	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
 		return nil, false
 	}
 	return &ompCompactArm{

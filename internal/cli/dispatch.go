@@ -759,10 +759,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// marker is written when no send took place.
 	var managedCoreArrival func() (bool, string)
 	if managedCoreOMP {
-		managedCoreArrival = armManagedOMPCoreArrival(svc, sd, agent, managedCoreID, line, text, cols, role, env, cwd, ceiling)
+		arrival, cleanup := armManagedOMPCoreArrival(svc, sd, agent, managedCoreID, line, text, cols, role, env, cwd, ceiling)
+		managedCoreArrival = arrival
 		if managedCoreArrival == nil {
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
+		defer func() { cleanup() }()
 	}
 	sidecar := dispatch.DispatchSidecar(composed)
 	// priorPointer and taskReport are read before the first sidecar write: the
@@ -1067,7 +1069,8 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// It is armed before the send like the journal receipt and only reads
 		// appended records bound to this launch generation. Observer absence
 		// or failure leaves the established proof unchanged.
-		if eventArrival := armOMPEventArrival(svc, sd, agent, at(1), line, text, ceiling); eventArrival != nil {
+		if eventArrival, cleanup := armOMPEventArrival(svc, sd, agent, at(1), line, text, ceiling); eventArrival != nil {
+			defer func() { cleanup() }()
 			journalArrival := initialArrival
 			initialArrival = func() bool {
 				if journalArrival != nil && journalArrival() {

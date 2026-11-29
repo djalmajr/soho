@@ -688,6 +688,7 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 		if coreArm == nil {
 			core.DieFriction("compact: the managed native OMP receipt could not be pinned before /compact; nothing was sent", 2, frictionLogPath, "compact")
 		}
+		defer coreArm.Close()
 		managedCoreCompact = true
 	}
 	// Legacy OMP compact evidence is armed before the send from the launch's
@@ -696,6 +697,9 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	var nativeCompact *ompCompactArm
 	if kind == "omp" && !managedCoreCompact {
 		nativeCompact, _ = armOMPCompact(budget.svc, core.StateDirPath(ctx, env, cwd), agent, pane, budget.ctx, transport.Call{Timeout: herdr.Timeout})
+		if nativeCompact != nil {
+			defer nativeCompact.Close()
+		}
 	}
 	nativeCompactProved := func() bool {
 		if nativeCompact == nil {

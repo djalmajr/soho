@@ -144,7 +144,8 @@ func TestArmOMPEventProof(t *testing.T) {
 		if err := os.WriteFile(eventFile, []byte(baseline), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		proof := armOMPEventProof(exp, eventFile, digest, nil, verifyOK)
+		proof, cleanup := armOMPEventProof(exp, eventFile, digest, nil, verifyOK)
+		defer cleanup()
 		if proof == nil {
 			t.Fatal("no proof armed")
 		}
@@ -167,7 +168,8 @@ func TestArmOMPEventProof(t *testing.T) {
 		if err := os.WriteFile(eventFile, []byte(appended), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		proof := armOMPEventProof(exp, eventFile, pathDigest, nil, verifyOK)
+		proof, cleanup := armOMPEventProof(exp, eventFile, pathDigest, nil, verifyOK)
+		defer cleanup()
 		if proof == nil || proof() {
 			t.Fatal("brief path digest was accepted as the sent text")
 		}
@@ -179,7 +181,8 @@ func TestArmOMPEventProof(t *testing.T) {
 		if err := os.WriteFile(eventFile, []byte(appended), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		proof := armOMPEventProof(exp, eventFile, digest, nil, verifyBad)
+		proof, cleanup := armOMPEventProof(exp, eventFile, digest, nil, verifyBad)
+		defer cleanup()
 		if proof == nil || proof() {
 			t.Fatal("receipt accepted without the post-send recheck")
 		}
@@ -192,7 +195,8 @@ func TestArmOMPEventProof(t *testing.T) {
 		if err := os.WriteFile(eventFile, []byte(appended), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		proof := armOMPEventProof(exp, eventFile, digest, nil, verifyOK)
+		proof, cleanup := armOMPEventProof(exp, eventFile, digest, nil, verifyOK)
+		defer cleanup()
 		if proof == nil || proof() {
 			t.Fatal("stale generation was accepted")
 		}
@@ -204,7 +208,8 @@ func TestArmOMPEventProof(t *testing.T) {
 		if err := os.WriteFile(eventFile, []byte(appended), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		proof := armOMPEventProof(exp, eventFile, digest, nil, verifyOK)
+		proof, cleanup := armOMPEventProof(exp, eventFile, digest, nil, verifyOK)
+		defer cleanup()
 		if proof == nil || proof() {
 			t.Fatal("repeated input was accepted")
 		}
