@@ -45,6 +45,68 @@ const (
 	legacyGeminiPoll         = 10 * time.Millisecond
 )
 
+// writeLegacyReceipt publishes the bound receipt from its proven exclusive
+// temp. The temp is held, verified and anchored in the proof directory
+// before any public receipt appears: the controller can never observe a
+// public leaf without the proof that pins the exact inode. The generic Core
+// writeReceipt is left untouched; the hard link refuses a public leaf that
+// appeared in the meantime, and the proven temp is left for cleanup rather
+// than removed over a contender.
+func writeLegacyReceipt(root string, receipt Receipt) error {
+	dir, err := checkRoot(root)
+	if err != nil {
+		return err
+	}
+	body := encode(receipt)
+	if len(body) == 0 || len(body) > MaxReceiptBytes {
+		return ErrInvalid
+	}
+	tmpBase := ReceiptFile + ".tmp"
+	tmp := filepath.Join(dir, tmpBase)
+	if _, err := ownedFile(tmp, 0); err == nil {
+		return ErrRoot
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ReceiptFile)); !errors.Is(err, os.ErrNotExist) {
+		return ErrUnavailable
+	}
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ErrUnavailable
+	}
+	_, writeErr := file.Write(body)
+	info, statErr := file.Stat()
+	proofErr := error(nil)
+	if writeErr == nil && statErr == nil {
+		proofErr = legacyLinkTempProof(dir, tmpBase, legacyProofLeafNames[ReceiptFile], info)
+	}
+	closeErr := file.Close()
+	removeTmp := func() {
+		if info == nil {
+			return
+		}
+		if after, err := os.Lstat(tmp); err == nil && os.SameFile(info, after) {
+			_ = os.Remove(tmp)
+		}
+	}
+	if writeErr != nil || statErr != nil || closeErr != nil || proofErr != nil {
+		removeTmp()
+		return ErrUnavailable
+	}
+	// The public leaf is published only after its proof exists, via the
+	// same-directory hard link: a contender created after the link fails.
+	if err := os.Link(tmp, filepath.Join(dir, ReceiptFile)); err != nil {
+		removeTmp()
+		return ErrUnavailable
+	}
+	published, err := os.Lstat(filepath.Join(dir, ReceiptFile))
+	if err != nil || !os.SameFile(info, published) {
+		removeTmp()
+		return ErrUnavailable
+	}
+	removeTmp()
+	return nil
+}
+
 // legacyGuard records the single accepted signal request separately from
 // completion. A request acknowledgement is written before the child is
 // reaped; the completion artifact is written only after the drain succeeds.
@@ -94,6 +156,15 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 	if err != nil {
 		return clientExitCode, err
 	}
+	// The supervisor is the producer of the startup artifacts: before the
+	// bound receipt can admit the launch, the claim's exclusive marker and
+	// the socket must be anchored in the private proof directory.
+	var claimMarkerInfo os.FileInfo
+	claimMarkerInfo, err = legacyClaimMarker(dir)
+	if err != nil {
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
+		return clientExitCode, ErrUnavailable
+	}
 	var listener *net.UnixListener
 	defer func() {
 		if listener != nil {
@@ -105,18 +176,22 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 
 	listener, err = net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, SocketFile), Net: "unix"})
 	if err != nil {
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
 	listener.SetUnlinkOnClose(false)
 	socketPath := filepath.Join(dir, SocketFile)
 	info, err := os.Lstat(socketPath)
 	if err != nil || info.Mode()&os.ModeSocket == 0 || !owned(info) {
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
 	if err := os.Chmod(socketPath, 0o600); err != nil {
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
+		return clientExitCode, ErrUnavailable
+	}
+	if err := legacyLinkLeaf(dir, SocketFile, info); err != nil {
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
 
@@ -130,14 +205,14 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 	cmd := exec.Command(launch.Program, launch.Args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
 	identity := Identity{
@@ -149,7 +224,7 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 	if identity.SupervisorPID <= 0 || identity.ChildPID <= 0 || identity.SupervisorPID == identity.ChildPID {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
 	// Record the direct child's launch-owned start identity before the
@@ -160,7 +235,7 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 	if planErr != nil || start == "" || startLive != platform.ProcRunning {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, ErrUnavailable
 	}
 	if err := writeLegacyChildIdentity(root, legacyChildIdentity{
@@ -168,13 +243,13 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 	}); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, err
 	}
-	if err := writeReceipt(root, Receipt{Version: Version, Identity: identity}); err != nil {
+	if err := writeLegacyReceipt(root, Receipt{Version: Version, Identity: identity}); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		claim.release()
+		releaseLegacyClaim(dir, claim, claimMarkerInfo)
 		return clientExitCode, err
 	}
 
@@ -208,6 +283,16 @@ func superviseLegacyGeminiRuntime(root, terminal string, launch Launch) (int, er
 		}
 	}
 	return status, nil
+}
+
+// releaseLegacyClaim removes the marker (while it is still the exact inode
+// the producer created) and then releases the claim. It never removes a
+// claim whose marker has been swapped.
+func releaseLegacyClaim(dir string, claim *rootClaim, markerInfo os.FileInfo) {
+	if markerInfo != nil {
+		legacyClaimMarkerRelease(dir, markerInfo)
+	}
+	claim.release()
 }
 
 func legacyServe(listener *net.UnixListener, guard *legacyGuard, done <-chan struct{}) {
@@ -265,7 +350,8 @@ func writeLegacyCompletion(root string, completion LegacyCompletion) error {
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		return ErrUnavailable
 	}
-	tmp := filepath.Join(dir, LegacyCompletionFile+".tmp")
+	tmpBase := LegacyCompletionFile + ".tmp"
+	tmp := filepath.Join(dir, tmpBase)
 	if _, err := ownedFile(tmp, 0); err == nil {
 		return ErrRoot
 	}
@@ -275,6 +361,14 @@ func writeLegacyCompletion(root string, completion LegacyCompletion) error {
 	}
 	_, writeErr := file.Write(body)
 	info, statErr := file.Stat()
+	// The exclusive temp is the producer's proof: anchor it in the private
+	// proof directory while the descriptor is still open, before any
+	// no-clobber publication can happen. A retained proof from a failed
+	// publication never qualifies another public leaf.
+	proofErr := error(nil)
+	if writeErr == nil && statErr == nil {
+		proofErr = legacyLinkCompletionTemp(dir, tmpBase, info)
+	}
 	closeErr := file.Close()
 	removeTmp := func() {
 		if info == nil {
@@ -284,7 +378,7 @@ func writeLegacyCompletion(root string, completion LegacyCompletion) error {
 			_ = os.Remove(tmp)
 		}
 	}
-	if writeErr != nil || statErr != nil || closeErr != nil {
+	if writeErr != nil || statErr != nil || closeErr != nil || proofErr != nil {
 		removeTmp()
 		return ErrUnavailable
 	}

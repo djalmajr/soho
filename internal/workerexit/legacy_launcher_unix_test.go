@@ -232,3 +232,26 @@ func TestLegacyChildProgramQualifiedInterpreterScript(t *testing.T) {
 		t.Fatal("a changed child start identity qualified")
 	}
 }
+
+func TestLegacyGeminiPreparesRefusingPreExistingProofDirectory(t *testing.T) {
+	root, executable, probe := legacyLauncherFixture(t)
+	// A pre-existing private proof directory must never be adopted: the
+	// producer refuses and leaves the foreign directory untouched.
+	preExisting := filepath.Join(root, ".proof")
+	if err := os.Mkdir(preExisting, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(preExisting, "foreign")
+	if err := os.WriteFile(foreign, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareLegacyGeminiLauncher(root, executable, probe); err == nil {
+		t.Fatal("prepare adopted a pre-existing proof directory")
+	}
+	if _, err := os.Lstat(foreign); err != nil {
+		t.Fatalf("the pre-existing proof directory was removed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, legacyGeminiLaunchFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused prepare published the launcher plan: %v", err)
+	}
+}

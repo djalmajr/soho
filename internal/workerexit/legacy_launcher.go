@@ -50,6 +50,14 @@ func PrepareLegacyGeminiLauncher(root, executable, program string) error {
 	if len(body) == 0 || len(body) > MaxReceiptBytes {
 		return ErrInvalid
 	}
+	// Every leaf the supervisor publishes must carry a creation-time proof
+	// link before the controller can observe its pathname. The prepared
+	// plan and the gemini alias are claimed here, before any terminal exists.
+	proofDir, err := legacyEnsureProofDir(dir)
+	if err != nil {
+		return err
+	}
+	defer proofDir.Close()
 	path := filepath.Join(dir, legacyGeminiLaunchFile)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -57,12 +65,29 @@ func PrepareLegacyGeminiLauncher(root, executable, program string) error {
 	}
 	created, statErr := f.Stat()
 	written, writeErr := f.Write(body)
+	// Hold the descriptor open through verification and the proof link; the
+	// proof check pins the exact inode the producer created.
+	proofErr := error(nil)
+	if statErr == nil && writeErr == nil && written == len(body) {
+		proofErr = legacyLinkLeaf(dir, legacyGeminiLaunchFile, created)
+	}
 	closeErr := f.Close()
-	if statErr != nil || writeErr != nil || written != len(body) || closeErr != nil ||
-		os.Symlink(executable, filepath.Join(dir, "gemini")) != nil {
-		if current, err := os.Lstat(path); err == nil && created != nil && os.SameFile(created, current) {
-			_ = os.Remove(path)
-		}
+	if statErr != nil || writeErr != nil || written != len(body) || proofErr != nil || closeErr != nil {
+		// Leave the launcher file, the alias and any partial proof link
+		// alone; the caller removes the whole root and never touches a
+		// swapped or foreign leaf.
+		return ErrUnavailable
+	}
+	if err := os.Symlink(executable, filepath.Join(dir, "gemini")); err != nil {
+		return ErrUnavailable
+	}
+	aliasInfo, err := os.Lstat(filepath.Join(dir, "gemini"))
+	if err != nil || aliasInfo.Mode()&os.ModeSymlink == 0 || !owned(aliasInfo) {
+		// The alias is not the one the producer just made; leave it alone.
+		return ErrUnavailable
+	}
+	if err := legacyLinkLeaf(dir, "gemini", aliasInfo); err != nil {
+		// Leave the alias untouched on failure; the caller removes the root.
 		return ErrUnavailable
 	}
 	return nil
@@ -198,7 +223,9 @@ func ReadLegacyChildIdentity(root string) (legacyChildIdentity, error) {
 	return proof, nil
 }
 
-// writeLegacyChildIdentity publishes the launch-owned proof once.
+// writeLegacyChildIdentity publishes the launch-owned proof once. The
+// producer's descriptor is held through the verification and the proof link:
+// the proof is anchored to the exact inode the producer created.
 func writeLegacyChildIdentity(root string, proof legacyChildIdentity) error {
 	dir, err := checkRoot(root)
 	if err != nil {
@@ -216,10 +243,21 @@ func writeLegacyChildIdentity(root string, proof legacyChildIdentity) error {
 	if err != nil {
 		return ErrUnavailable
 	}
+	created, statErr := f.Stat()
 	_, writeErr := f.Write(body)
+	proofErr := error(nil)
+	if statErr == nil && writeErr == nil {
+		proofErr = legacyLinkLeaf(dir, LegacyChildIdentityFile, created)
+	}
 	closeErr := f.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = os.Remove(path)
+	if statErr != nil || writeErr != nil || closeErr != nil || proofErr != nil {
+		// Remove only the leaf the producer created; a swapped or foreign
+		// leaf is left untouched. The proof link is never removed.
+		if created != nil {
+			if after, err := os.Lstat(path); err == nil && os.SameFile(created, after) {
+				_ = os.Remove(path)
+			}
+		}
 		return ErrUnavailable
 	}
 	return nil

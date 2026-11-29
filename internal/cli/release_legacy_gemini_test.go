@@ -49,6 +49,44 @@ func writeLegacyArtifacts(t *testing.T, root string, id workerexit.Identity, com
 	}
 }
 
+// legacyProveLeaf creates the real proof link a producer would create for a
+// leaf the fixture wrote: a hard link from the owned leaf into the private
+// proof directory. The claim directory has no hard-linkable identity, so
+// the fixture anchors the exclusive marker created under it.
+func legacyProveLeaf(t *testing.T, root, leaf, proofName string) {
+	t.Helper()
+	leafPath := filepath.Join(root, leaf)
+	if _, err := os.Lstat(leafPath); err != nil {
+		t.Fatalf("leaf %s: %v", leaf, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".proof")); err != nil {
+		t.Fatalf("proof directory: %v", err)
+	}
+	if err := os.Link(leafPath, filepath.Join(root, ".proof", proofName)); err != nil {
+		t.Fatalf("proof link %s: %v", proofName, err)
+	}
+}
+
+// legacyProveClaim creates the exclusive marker under the claim directory and
+// anchors it in the proof directory, mirroring the producer.
+func legacyProveClaim(t *testing.T, root string) {
+	t.Helper()
+	markerPath := filepath.Join(root, "claim", "marker")
+	marker, err := os.OpenFile(markerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := marker.Write([]byte("claim-marker\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := marker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(markerPath, filepath.Join(root, ".proof", "claim-marker")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, foreground ...string) (string, string, platform.Env, transport.Services) {
 	t.Helper()
 	env, _ := commandFixture(t)
@@ -68,6 +106,7 @@ func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, f
 	if err := os.Mkdir(filepath.Join(launch.Root, "claim"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	legacyProveClaim(t, launch.Root)
 	socket, listenErr := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(launch.Root, workerexit.SocketFile), Net: "unix"})
 	if listenErr != nil {
 		t.Fatal(listenErr)
@@ -77,12 +116,17 @@ func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, f
 		t.Fatal(err)
 	}
 	_ = socket.Close()
+	legacyProveLeaf(t, launch.Root, workerexit.SocketFile, "socket")
 	childBody := fmt.Sprintf(`{"version":%d,"child_pid":%d,"start":"test-child-start"}`, workerexit.Version, id.ChildPID)
 	if err := os.WriteFile(filepath.Join(launch.Root, workerexit.LegacyChildIdentityFile), append([]byte(childBody), '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacyProveLeaf(t, launch.Root, workerexit.LegacyChildIdentityFile, "child-identity")
 	writeLegacyArtifacts(t, launch.Root, id, completion)
-	workerexit.CaptureLegacyAssetIDs(launch)
+	legacyProveLeaf(t, launch.Root, workerexit.ReceiptFile, "receipt")
+	if completion {
+		legacyProveLeaf(t, launch.Root, workerexit.LegacyCompletionFile, "completion")
+	}
 	if err := workerexit.RecordLegacyLaunch(state, legacyTestPane, launch); err != nil {
 		t.Fatal(err)
 	}
@@ -212,10 +256,26 @@ func TestLegacyGeminiPreservesReplacedAsset(t *testing.T) {
 	id := legacyTestIdentity()
 	state, root, _, _ := legacyCloseFixture(t, id, true)
 	path := filepath.Join(root, workerexit.ReceiptFile)
+	original, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(path, []byte("replacement\n"), 0o600)
+	// The replacement carries coherent, valid receipt bytes; only the
+	// proof link distinguishes the original from the replacement.
+	body, err := json.Marshal(workerexit.Receipt{Version: workerexit.Version, Identity: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := os.Lstat(path)
+	if err != nil || os.SameFile(original, replacement) {
+		t.Fatalf("replacement info=%v err=%v", replacement, err)
+	}
 	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
 	if err != nil {
 		t.Fatal(err)
@@ -235,6 +295,20 @@ func TestLegacyGeminiPreservesReplacedAsset(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatalf("replacement leaf was removed: %v", err)
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !os.SameFile(replacement, after) {
+		t.Fatalf("the preserved replacement is the file we wrote: %v", err)
+	}
+	// The pre-existing proof still pins the original inode, not the
+	// replacement, so it cannot leak into cleanup of the new leaf.
+	proofInfo, err := os.Lstat(filepath.Join(root, ".proof", "receipt"))
+	if err != nil || !os.SameFile(original, proofInfo) {
+		t.Fatalf("proof no longer pins the original inode: %v", err)
+	}
+	// A refused cleanup keeps the record intact.
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("refusal destroyed the index: %v", err)
 	}
 }
 
@@ -297,6 +371,11 @@ func TestLegacyGeminiRefusesReplacedCompletionLeafThroughRelease(t *testing.T) {
 	id := legacyTestIdentity()
 	state, root, env, svc := legacyCloseFixture(t, id, true)
 	path := filepath.Join(root, workerexit.LegacyCompletionFile)
+	// Capture the original leaf before the replacement.
+	original, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	body, err := json.Marshal(workerexit.LegacyCompletion{Version: workerexit.Version, Identity: id, PGID: id.SupervisorPID, ExitCode: 143})
 	if err != nil {
 		t.Fatal(err)
@@ -304,6 +383,8 @@ func TestLegacyGeminiRefusesReplacedCompletionLeafThroughRelease(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
+	// The replacement carries coherent bytes and stays otherwise valid; only
+	// the missing proof for this inode distinguishes it.
 	if err := os.WriteFile(path, append(body, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -313,6 +394,15 @@ func TestLegacyGeminiRefusesReplacedCompletionLeafThroughRelease(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatalf("replaced completion leaf was removed: %v", err)
+	}
+	// The pre-existing proof still pins the original inode.
+	proofInfo, err := os.Lstat(filepath.Join(root, ".proof", "completion"))
+	if err != nil || !os.SameFile(original, proofInfo) {
+		t.Fatalf("proof no longer pins the original inode: %v", err)
+	}
+	// The index stays intact for the operator.
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("refusal destroyed the index: %v", err)
 	}
 }
 
@@ -496,4 +586,141 @@ func TestLegacyGeminiNaturalDepartureRefusesReceiptRewrittenDuringDrain(t *testi
 		t.Fatalf("rewritten receipt during drain handled=%t closed=%t err=%v", handled, closed, err)
 	}
 	assertLegacyNaturalRefusalKeepsState(t, state, root)
+}
+
+func TestLegacyGeminiLateCompletionAfterAdmissionClosesAndCleans(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, false)
+	// The launch is admitted at this point (the index records it); the
+	// completion marker is published later, with its proof created at the same
+	// time.
+	body, err := json.Marshal(workerexit.LegacyCompletion{Version: workerexit.Version, Identity: id, PGID: id.SupervisorPID, ExitCode: 143})
+	if err != nil {
+		t.Fatal(err)
+	}
+	completionPath := filepath.Join(root, workerexit.LegacyCompletionFile)
+	if err := os.WriteFile(completionPath, append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(completionPath, filepath.Join(root, ".proof", "completion")); err != nil {
+		t.Fatal(err)
+	}
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err != nil || !handled || !closed {
+		t.Fatalf("handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	if _, err := os.Lstat(completionPath); err == nil {
+		t.Fatal("late completion leaf was not cleaned")
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("late completion close left the root: %v", err)
+	}
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err == nil {
+		t.Fatal("late completion close kept the index")
+	}
+}
+
+func TestLegacyGeminiOldRecordLackingProofIsUnproven(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, env, svc := legacyCloseFixture(t, id, true)
+	// Strip the proof metadata and the anchor files to simulate a record and
+	// root written before the proof design existed.
+	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, ".proof")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "claim", "marker")); err != nil {
+		t.Fatal(err)
+	}
+	launch.ProofVersion = 0
+	launch.ProofRootID = ""
+	if err := workerexit.RecordLegacyLaunch(state, legacyTestPane, launch); err != nil {
+		t.Fatal(err)
+	}
+	// The old record still decodes.
+	stored, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatalf("the old record no longer decodes: %v", err)
+	}
+	if stored.ProofVersion != 0 || stored.ProofRootID != "" {
+		t.Fatalf("an old record was adopted: proof_version=%d proof_root_id=%q", stored.ProofVersion, stored.ProofRootID)
+	}
+	// The close path refuses rather than closing a replacement pane.
+	handled, closed, err := tryManagedLegacyGeminiClose(state, legacyTestPane, "gemini", env, svc)
+	if err == nil || !handled || closed {
+		t.Fatalf("old record handled=%t closed=%t err=%v", handled, closed, err)
+	}
+	// The index remains intact after refusal.
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("refusal destroyed the old index: %v", err)
+	}
+	// Cleanup preserves everything and keeps the record.
+	stored, err = workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, stored.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preserved) == 0 {
+		t.Fatal("a legacy record was cleaned despite having no proof")
+	}
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("cleanup destroyed the old index: %v", err)
+	}
+	if _, err := os.Lstat(root); err != nil {
+		t.Fatalf("cleanup removed an unproven root: %v", err)
+	}
+}
+
+func TestLegacyGeminiDiscardRefusesReplacedProofDirectory(t *testing.T) {
+	id := legacyTestIdentity()
+	state, root, _, _ := legacyCloseFixture(t, id, false)
+	if err := os.RemoveAll(filepath.Join(root, ".proof")); err != nil {
+		t.Fatal(err)
+	}
+	// A same-name replacement proof directory holding a foreign entry.
+	replacement := filepath.Join(root, ".proof")
+	if err := os.Mkdir(replacement, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(replacement, "foreign")
+	if err := os.WriteFile(foreign, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launch, err := workerexit.LookupLegacyLaunch(state, legacyTestPane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := workerexit.DiscardLegacyLaunch(state, legacyTestPane, launch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preserved) == 0 {
+		t.Fatal("a mismatched proof directory was discarded")
+	}
+	for _, leaf := range []string{workerexit.ReceiptFile, "claim", workerexit.SocketFile, ".proof"} {
+		found := false
+		for _, name := range preserved {
+			if name == leaf {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("preserved list does not name the %s proof dir leaf: %v", leaf, preserved)
+		}
+	}
+	if _, err := os.Lstat(foreign); err != nil {
+		t.Fatalf("the foreign proof entry was removed: %v", err)
+	}
+	if _, err := os.Lstat(root); err != nil {
+		t.Fatalf("a refused cleanup removed the root: %v", err)
+	}
+	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
+		t.Fatalf("refusal destroyed the index: %v", err)
+	}
 }

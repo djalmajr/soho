@@ -16,39 +16,43 @@ import (
 // pane. It is keyed by the exact wN:pN pane address and never becomes a user
 // argument or a Core identity.
 type LegacyLaunch struct {
-	Root        string
-	ID          string
-	Workspace   string
-	Identity    Identity
-	Program     string
-	ProgramID   string
-	PGID        int
-	ShellPID    int
-	ShellStart  string
-	Requested   bool
-	PlannedOnly bool
-	Started     bool
-	RootID      string
-	LeafIDs     map[string]string
+	Root         string
+	ID           string
+	Workspace    string
+	Identity     Identity
+	Program      string
+	ProgramID    string
+	PGID         int
+	ShellPID     int
+	ShellStart   string
+	Requested    bool
+	PlannedOnly  bool
+	Started      bool
+	RootID       string
+	ProofRootID  string
+	ProofVersion int
+	LeafIDs      map[string]string
 }
 
 type legacyIndexRecord struct {
-	Version     int               `json:"version"`
-	Pane        string            `json:"pane"`
-	Root        string            `json:"root"`
-	ID          string            `json:"id"`
-	Workspace   string            `json:"workspace"`
-	Identity    Identity          `json:"identity"`
-	Program     string            `json:"program"`
-	ProgramID   string            `json:"program_id,omitempty"`
-	PGID        int               `json:"pgid"`
-	ShellPID    int               `json:"shell_pid,omitempty"`
-	ShellStart  string            `json:"shell_start,omitempty"`
-	Requested   bool              `json:"requested,omitempty"`
-	PlannedOnly bool              `json:"planned_only,omitempty"`
-	Started     bool              `json:"started,omitempty"`
-	RootID      string            `json:"root_id,omitempty"`
-	LeafIDs     map[string]string `json:"leaf_ids,omitempty"`
+	Version      int               `json:"version"`
+	Pane         string            `json:"pane"`
+	Root         string            `json:"root"`
+	ID           string            `json:"id"`
+	Workspace    string            `json:"workspace"`
+	Identity     Identity          `json:"identity"`
+	Program      string            `json:"program"`
+	ProgramID    string            `json:"program_id,omitempty"`
+	PGID         int               `json:"pgid"`
+	ShellPID     int               `json:"shell_pid,omitempty"`
+	ShellStart   string            `json:"shell_start,omitempty"`
+	Requested    bool              `json:"requested,omitempty"`
+	PlannedOnly  bool              `json:"planned_only,omitempty"`
+	Started      bool              `json:"started,omitempty"`
+	RootID       string            `json:"root_id,omitempty"`
+	ProofRootID  string            `json:"proof_root_id,omitempty"`
+	ProofVersion int               `json:"proof_version,omitempty"`
+	LeafIDs      map[string]string `json:"leaf_ids,omitempty"`
 }
 
 const legacyIndexFilePrefix = "legacy-"
@@ -63,6 +67,14 @@ func legacyIndexPath(stateDir, pane string) (string, error) {
 	}
 	name := legacyIndexFilePrefix + strings.ReplaceAll(pane, ":", "-") + ".json"
 	return filepath.Join(root, name), nil
+}
+
+// isProven reports whether the launch was prepared and carried creation-time
+// proof through this design. Records written before the proof design decode
+// and remain intact but are never adopted: they classify as unproven.
+func isProven(launch *LegacyLaunch) bool {
+	return launch != nil && launch.ProofVersion == legacyProofVersion &&
+		launch.RootID != "" && launch.ProofRootID != ""
 }
 
 // PrepareLegacyLaunch allocates the short owned root, prepares the private
@@ -96,22 +108,24 @@ func RecordLegacyLaunch(stateDir, pane string, launch *LegacyLaunch) error {
 		return err
 	}
 	return writeLegacyIndex(path, legacyIndexRecord{
-		Version:     indexVersion,
-		Pane:        pane,
-		Root:        launch.Root,
-		ID:          launch.ID,
-		Workspace:   launch.Workspace,
-		Identity:    launch.Identity,
-		Program:     launch.Program,
-		ProgramID:   launch.ProgramID,
-		PGID:        launch.PGID,
-		ShellPID:    launch.ShellPID,
-		ShellStart:  launch.ShellStart,
-		Requested:   launch.Requested,
-		PlannedOnly: launch.PlannedOnly,
-		Started:     launch.Started,
-		RootID:      launch.RootID,
-		LeafIDs:     launch.LeafIDs,
+		Version:      indexVersion,
+		Pane:         pane,
+		Root:         launch.Root,
+		ID:           launch.ID,
+		Workspace:    launch.Workspace,
+		Identity:     launch.Identity,
+		Program:      launch.Program,
+		ProgramID:    launch.ProgramID,
+		PGID:         launch.PGID,
+		ShellPID:     launch.ShellPID,
+		ShellStart:   launch.ShellStart,
+		Requested:    launch.Requested,
+		PlannedOnly:  launch.PlannedOnly,
+		Started:      launch.Started,
+		RootID:       launch.RootID,
+		ProofRootID:  launch.ProofRootID,
+		ProofVersion: launch.ProofVersion,
+		LeafIDs:      launch.LeafIDs,
 	})
 }
 
@@ -173,6 +187,8 @@ func readLegacyIndex(path string, rec *legacyIndexRecord) error {
 
 // LookupLegacyLaunch reads the exact pane's private binding. A missing entry
 // is ErrNotManaged; a malformed entry is distinct so it can never fall back.
+// A record written before the proof design still decodes; it is simply not
+// proven and any destructive cleanup must refuse it.
 func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
 	if !ValidLegacyTerminal(pane) {
 		return nil, ErrMismatched
@@ -196,7 +212,7 @@ func LookupLegacyLaunch(stateDir, pane string) (*LegacyLaunch, error) {
 	if _, err := checkRoot(rec.Root); err != nil {
 		return nil, ErrMismatched
 	}
-	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID, PGID: rec.PGID, ShellPID: rec.ShellPID, ShellStart: rec.ShellStart, Requested: rec.Requested, PlannedOnly: rec.PlannedOnly, Started: rec.Started, RootID: rec.RootID, LeafIDs: rec.LeafIDs}, nil
+	return &LegacyLaunch{Root: rec.Root, ID: rec.ID, Workspace: rec.Workspace, Identity: rec.Identity, Program: rec.Program, ProgramID: rec.ProgramID, PGID: rec.PGID, ShellPID: rec.ShellPID, ShellStart: rec.ShellStart, Requested: rec.Requested, PlannedOnly: rec.PlannedOnly, Started: rec.Started, RootID: rec.RootID, ProofRootID: rec.ProofRootID, ProofVersion: rec.ProofVersion, LeafIDs: rec.LeafIDs}, nil
 }
 
 // RemoveLegacyLaunch removes only the record whose ID still matches the
@@ -216,10 +232,12 @@ func RemoveLegacyLaunch(stateDir, pane, id string) error {
 	return os.Remove(path)
 }
 
-// DiscardLegacyLaunch retires one verified legacy launch: the index is removed
-// only when its ID still matches, then the exact owned leaves and the now-empty
-// root are removed. A replaced or unexpected leaf is preserved and named in
-// the returned list; no recursion follows a replacement.
+// DiscardLegacyLaunch retires one verified legacy launch: the exact owned
+// leaves and the now-empty root are removed, and the index is removed only
+// when the whole cleanup is clean and the index generation still matches
+// the one this launch was captured from. A replaced or unproven leaf is
+// preserved and named in the returned list; no recursion follows a
+// replacement. An unproven record is kept verbatim for operator inspection.
 func DiscardLegacyLaunch(stateDir, pane, id string) (preserved []string, err error) {
 	launch, err := LookupLegacyLaunch(stateDir, pane)
 	if err != nil {
@@ -232,83 +250,43 @@ func DiscardLegacyLaunch(stateDir, pane, id string) (preserved []string, err err
 	if err != nil {
 		return nil, err
 	}
+	indexInfo, err := os.Lstat(path)
+	if err != nil {
+		// The index was removed between the lookup and the cleanup: the
+		// launch record is gone, so its cleanup is still worth reporting.
+		return discardLegacyRoot(launch), nil
+	}
+	preserved = discardLegacyRoot(launch)
+	if len(preserved) != 0 {
+		return preserved, nil
+	}
+	// The index is removed only after a clean cleanup and only while the
+	// exact generation that carried this launch is still present.
+	after, err := os.Lstat(path)
+	if err != nil || !os.SameFile(indexInfo, after) || after.Size() != indexInfo.Size() {
+		return nil, ErrMismatched
+	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	root, err := checkRoot(launch.Root)
-	if err != nil {
-		return nil, err
-	}
-	if launch.RootID != "" && legacyNodeID(root) != launch.RootID {
-		return legacyOwnedLeafNames(), nil
-	}
-	type leafKind int
-	const (
-		regularLeaf leafKind = iota
-		socketLeaf
-		directoryLeaf
-		symlinkLeaf
-	)
-	for _, leaf := range []struct {
-		name string
-		kind leafKind
-	}{
-		{LegacyCompletionFile, regularLeaf},
-		{legacyGeminiLaunchFile, regularLeaf},
-		{LegacyChildIdentityFile, regularLeaf},
-		{ReceiptFile, regularLeaf},
-		{SocketFile, socketLeaf},
-		{claimName, directoryLeaf},
-		{"gemini", symlinkLeaf},
-	} {
-		leafPath := filepath.Join(root, leaf.name)
-		info, statErr := os.Lstat(leafPath)
-		if statErr != nil {
-			continue
-		}
-		match := false
-		switch leaf.kind {
-		case regularLeaf:
-			match = info.Mode().IsRegular() && info.Mode().Perm() == 0o600 && owned(info)
-		case socketLeaf:
-			match = info.Mode()&os.ModeSocket != 0 && info.Mode().Perm() == 0o600 && owned(info)
-		case directoryLeaf:
-			match = info.IsDir() && info.Mode().Perm() == 0o700 && owned(info)
-		case symlinkLeaf:
-			match = info.Mode()&os.ModeSymlink != 0 && owned(info)
-		}
-		recorded := launch.LeafIDs[leaf.name]
-		if !match || recorded == "" || legacyNodeID(leafPath) != recorded {
-			preserved = append(preserved, leaf.name)
-			continue
-		}
-		if removeErr := os.Remove(leafPath); removeErr != nil {
-			preserved = append(preserved, leaf.name)
-		}
-	}
-	// The root is removed only when nothing unexpected remains.
-	if len(preserved) == 0 {
-		if entries, readErr := os.ReadDir(root); readErr == nil && len(entries) != 0 {
-			for _, entry := range entries {
-				preserved = append(preserved, entry.Name())
-			}
-		}
-	}
-	if len(preserved) == 0 {
-		_ = os.Remove(root)
-	}
-	return preserved, nil
+	return nil, nil
 }
 
-// CaptureLegacyAssetIDs records the root and leaf inode identities of a
-// prepared launch. It is called on admission and again after a completion
-// artifact is published, so cleanup can distinguish exact leaves from
-// same-type replacements.
+// CaptureLegacyAssetIDs records the root, the proof-directory and leaf
+// identities of a prepared launch, once, at preparation. Later callers
+// (bind, release, cleanup) never re-capture: the prepared identity is the
+// only fact the record carries, and a record that never proved the root at
+// preparation is never re-stamped by simply observing filenames.
 func CaptureLegacyAssetIDs(launch *LegacyLaunch) {
 	if launch == nil {
 		return
 	}
 	launch.RootID = legacyNodeID(launch.Root)
+	launch.ProofRootID = legacyNodeID(filepath.Join(launch.Root, legacyProofDirName))
+	launch.ProofVersion = 0
+	if launch.ProofRootID != "" {
+		launch.ProofVersion = legacyProofVersion
+	}
 	launch.LeafIDs = make(map[string]string)
 	for _, leaf := range legacyOwnedLeafNames() {
 		launch.LeafIDs[leaf] = legacyNodeID(filepath.Join(launch.Root, leaf))
@@ -322,34 +300,65 @@ func legacyOwnedLeafNames() []string {
 	}
 }
 
-// RefreshLegacyAssetIDs rewrites the index with the current exact leaf IDs
-// after a verified completion artifact appears.
-func RefreshLegacyAssetIDs(stateDir, pane, id string) error {
-	launch, err := LookupLegacyLaunch(stateDir, pane)
-	if err != nil || launch.ID != id {
-		return ErrMismatched
-	}
-	CaptureLegacyAssetIDs(launch)
-	return RecordLegacyLaunch(stateDir, pane, launch)
-}
-
 // VerifyLegacyAssetIDs checks that the owned root and every recorded leaf
-// still carry the identity pinned at admission. An unrecorded leaf is not a
-// positive match; the late completion leaf is bound only after it is read.
+// still carry the creation-time proof pinned at preparation. A record
+// written before the proof design, a missing proof directory or a leaf whose
+// proof link does not match the leaf are not positive matches; the late
+// completion leaf is bound only after it is read.
 func VerifyLegacyAssetIDs(launch *LegacyLaunch) bool {
-	if launch == nil || launch.RootID == "" || legacyNodeID(launch.Root) != launch.RootID {
+	if launch == nil || !isProven(launch) {
 		return false
 	}
+	root, err := checkRoot(launch.Root)
+	if err != nil {
+		return false
+	}
+	if legacyNodeID(root) != launch.RootID {
+		return false
+	}
+	if _, err := legacyProofDirInfo(root); err != nil {
+		return false
+	}
+	if legacyNodeID(filepath.Join(root, legacyProofDirName)) != launch.ProofRootID {
+		return false
+	}
+	dir, err := legacyProofRoot(root)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
 	for _, leaf := range legacyOwnedLeafNames() {
-		if leaf == LegacyCompletionFile {
-			continue
+		info, lerr := dir.Lstat(leaf)
+		if lerr != nil {
+			if leaf == LegacyCompletionFile && errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return false
 		}
-		recorded := launch.LeafIDs[leaf]
-		if recorded == "" || legacyNodeID(filepath.Join(launch.Root, leaf)) != recorded {
+		if !legacyLeafTypeModeOK(leaf, info) {
+			return false
+		}
+		if err := legacyVerifyProofPair(dir, leaf); err != nil {
 			return false
 		}
 	}
 	return true
+}
+
+// legacyLeafTypeModeOK applies the exact type/mode/owner checks the
+// supervisor publishes: a regular 0600 file, a 0600 socket, a 0700 claim
+// directory or a symlink.
+func legacyLeafTypeModeOK(leaf string, info os.FileInfo) bool {
+	switch leaf {
+	case claimName:
+		return info.IsDir() && info.Mode().Perm() == 0o700 && owned(info)
+	case "gemini":
+		return info.Mode()&os.ModeSymlink != 0 && owned(info)
+	case SocketFile:
+		return info.Mode()&os.ModeSocket != 0 && info.Mode().Perm() == 0o600 && owned(info)
+	default:
+		return info.Mode().IsRegular() && info.Mode().Perm() == 0o600 && owned(info)
+	}
 }
 
 // BindLegacyCompletionID adds only the positively verified completion inode
@@ -375,46 +384,207 @@ func BindLegacyCompletionID(ctx context.Context, stateDir, pane, id string) erro
 	if launch.LeafIDs == nil {
 		launch.LeafIDs = make(map[string]string)
 	}
-	if existing := launch.LeafIDs[LegacyCompletionFile]; existing != "" && existing != inode {
-		return ErrMismatched
-	}
+	// The recorded LeafIDs are a compat field from the pre-proof format and
+	// never gate a destructive cleanup; the producer proof is the only
+	// identity that decides between the original and a same-type replacement.
 	launch.LeafIDs[LegacyCompletionFile] = inode
 	return RecordLegacyLaunch(stateDir, pane, launch)
 }
 
-// discardLegacyRoot removes only leaves whose pinned identity still matches,
-// never recursively, and returns the names it preserved. It never runs on an
-// unknown or replaced root.
-func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
-	root, err := checkRoot(launch.Root)
-	if err != nil || launch.RootID == "" || legacyNodeID(root) != launch.RootID {
+// legacyPreservedPresentLeaves lists only the assets that are verifiably
+// present right now; the caller reports that list verbatim and never claims
+// an asset as removed when it could not be checked.
+func legacyPreservedPresentLeaves(root string) []string {
+	dir, err := legacyProofRoot(root)
+	if err != nil {
 		return []string{"root"}
 	}
+	defer dir.Close()
+	var preserved []string
 	for _, leaf := range legacyOwnedLeafNames() {
-		path := filepath.Join(root, leaf)
-		if _, statErr := os.Lstat(path); statErr != nil {
-			continue
-		}
-		recorded := launch.LeafIDs[leaf]
-		if recorded == "" || legacyNodeID(path) != recorded {
-			preserved = append(preserved, leaf)
-			continue
-		}
-		if err := os.Remove(path); err != nil {
+		if _, err := dir.Lstat(leaf); err == nil {
 			preserved = append(preserved, leaf)
 		}
 	}
-	if len(preserved) == 0 {
-		if entries, err := os.ReadDir(root); err == nil {
+	if _, err := dir.Lstat(legacyProofDirName); err == nil {
+		preserved = append(preserved, legacyProofDirName)
+	}
+	return preserved
+}
+
+// discardLegacyRoot removes only leaves whose creation-time proof still
+// matches, never recursively, and returns the names it preserved. It refuses
+// up front on an unknown or replaced root and on a missing or mismatched
+// private proof directory, and it never runs on an asset it cannot verify.
+// A confirmed missing name is skipped; an unreadable path is preserved. The
+// root and the proof directory are re-checked before their contents are
+// cleared, and the index removal stays with the caller.
+func discardLegacyRoot(launch *LegacyLaunch) (preserved []string) {
+	root, err := checkRoot(launch.Root)
+	if err != nil {
+		return []string{"root"}
+	}
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		return []string{"root"}
+	}
+	if !isProven(launch) || legacyNodeID(root) != launch.RootID {
+		return legacyPreservedPresentLeaves(root)
+	}
+	proofInfo, err := legacyProofDirInfo(root)
+	if err != nil || legacyNodeID(filepath.Join(root, legacyProofDirName)) != launch.ProofRootID {
+		// A missing or mismatched proof directory cannot authenticate
+		// any present leaf, so the cleanup is refused and the assets stay.
+		// An already-cleaned root with no leaves left is the one case where
+		// nothing remains to mis-identify and the root can be retired.
+		if preserved := legacyPreservedPresentLeaves(root); len(preserved) == 0 {
+			return discardLegacyRootEmpty(root, rootInfo)
+		} else {
+			return preserved
+		}
+	}
+	dir, err := legacyProofRoot(root)
+	if err != nil {
+		return legacyPreservedPresentLeaves(root)
+	}
+	defer dir.Close()
+	for _, leaf := range legacyOwnedLeafNames() {
+		info, lerr := dir.Lstat(leaf)
+		if lerr != nil {
+			// Confirmed missing (e.g. a missing late completion) is
+			// skipped; an unreadable path is never guessed.
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			preserved = append(preserved, leaf)
+			continue
+		}
+		if !legacyLeafTypeModeOK(leaf, info) {
+			preserved = append(preserved, leaf)
+			continue
+		}
+		if err := legacyVerifyProofPair(dir, leaf); err != nil {
+			preserved = append(preserved, leaf)
+			continue
+		}
+		if leaf == claimName {
+			// Remove the marker before the directory, only while it is
+			// the exact inode the producer created.
+			markerPath := claimName + "/" + legacyClaimMarkerName
+			markerInfo, merr := dir.Lstat(markerPath)
+			if merr != nil || !legacyRegular0600OK(markerInfo) {
+				preserved = append(preserved, leaf)
+				continue
+			}
+			if err := legacyRemoveMarkerAndProof(dir, markerInfo); err != nil {
+				preserved = append(preserved, leaf)
+				continue
+			}
+		}
+		if err := dir.Remove(leaf); err != nil {
+			preserved = append(preserved, leaf)
+			continue
+		}
+	}
+	if len(preserved) > 0 {
+		return preserved
+	}
+	// Re-check the recorded root and proof directory identities before
+	// clearing anything under them.
+	curRoot, err := os.Lstat(root)
+	if err != nil || !os.SameFile(curRoot, rootInfo) {
+		return []string{"root"}
+	}
+	curProof, err := os.Lstat(filepath.Join(root, legacyProofDirName))
+	if err != nil || !os.SameFile(curProof, proofInfo) {
+		return []string{legacyProofDirName}
+	}
+	for _, name := range legacyProofNames() {
+		_ = dir.Remove(legacyProofDirName + "/" + name)
+	}
+	if err := dir.Remove(legacyProofDirName); err != nil {
+		if entries, rerr := os.ReadDir(filepath.Join(root, legacyProofDirName)); rerr == nil {
+			for _, entry := range entries {
+				preserved = append(preserved, legacyProofDirName+"/"+entry.Name())
+			}
+		} else {
+			preserved = append(preserved, legacyProofDirName)
+		}
+		return preserved
+	}
+	// Re-check the active root path before final removal.
+	return discardLegacyRootEmpty(root, rootInfo)
+}
+
+// discardLegacyRootEmpty removes the recorded, owned root once it is
+// confirmed empty, after the root identity has been re-checked. Foreign or
+// unreadable entries are listed; the root is kept only while something
+// remains or the root could not be verified.
+func discardLegacyRootEmpty(root string, rootInfo os.FileInfo) (preserved []string) {
+	finalRoot, err := os.Lstat(root)
+	if err != nil || !os.SameFile(finalRoot, rootInfo) {
+		return []string{"root"}
+	}
+	entries, rerr := os.ReadDir(root)
+	if rerr != nil {
+		return []string{"root"}
+	}
+	if len(entries) != 0 {
+		for _, entry := range entries {
+			preserved = append(preserved, entry.Name())
+		}
+		return preserved
+	}
+	if err := os.Remove(root); err != nil {
+		if entries, rerr := os.ReadDir(root); rerr == nil && len(entries) != 0 {
 			for _, entry := range entries {
 				preserved = append(preserved, entry.Name())
 			}
+			return preserved
+		}
+		return []string{"root"}
+	}
+	return nil
+}
+
+// legacyRegular0600OK reports whether info is a regular 0600 file owned by
+// this user, for the claim marker.
+func legacyRegular0600OK(info os.FileInfo) bool {
+	return info != nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o600 && owned(info)
+}
+
+// legacyRemoveMarkerAndProof drops the marker and its stale proof link, only
+// while the marker is the exact inode the producer created.
+func legacyRemoveMarkerAndProof(dir *os.Root, markerInfo os.FileInfo) error {
+	if markerInfo == nil {
+		return ErrUnavailable
+	}
+	markerPath := claimName + "/" + legacyClaimMarkerName
+	after, err := dir.Lstat(markerPath)
+	if err != nil || !os.SameFile(markerInfo, after) {
+		return ErrUnavailable
+	}
+	if err := dir.Remove(markerPath); err != nil {
+		return ErrUnavailable
+	}
+	name, _ := legacyProofName(claimName)
+	// The stale claim-proof link is dropped only while it still pins the
+	// exact marker inode; a foreign link is left alone.
+	_ = legacyRemoveProofLink(dir, name, markerInfo)
+	return nil
+}
+
+// legacyProofNames returns the allowlisted proof link names, deduplicated.
+func legacyProofNames() []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, name := range legacyProofLeafNames {
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
 		}
 	}
-	if len(preserved) == 0 {
-		_ = os.Remove(root)
-	}
-	return preserved
+	return names
 }
 
 // DiscardLegacyPlannedRoot removes a root prepared for a launch that never

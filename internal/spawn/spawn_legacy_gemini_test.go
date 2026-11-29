@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -298,6 +299,60 @@ func legacyFixtureProcess(t *testing.T, env platform.Env) (supervisorPID, childP
 	return cmd.Process.Pid, pid, childStart
 }
 
+// legacyProveFixtureLeaf links a leaf the fixture wrote into the private
+// proof directory, mirroring the producer's creation-time proof.
+func legacyProveFixtureLeaf(t *testing.T, root, leaf, proofName string) {
+	t.Helper()
+	leafPath := filepath.Join(root, leaf)
+	if _, err := os.Lstat(leafPath); err != nil {
+		t.Fatalf("leaf %s: %v", leaf, err)
+	}
+	if err := os.Link(leafPath, filepath.Join(root, ".proof", proofName)); err != nil {
+		t.Fatalf("proof link %s: %v", proofName, err)
+	}
+}
+
+// legacyProveFixtureClaim creates the exclusive marker under the claim
+// directory and anchors it in the proof directory, mirroring the supervisor.
+func legacyProveFixtureClaim(t *testing.T, root string) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(root, "claim"), 0o700); err != nil {
+		t.Fatalf("claim directory: %v", err)
+	}
+	markerPath := filepath.Join(root, "claim", "marker")
+	marker, err := os.OpenFile(markerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("claim marker: %v", err)
+	}
+	if _, err := marker.Write([]byte("claim-marker\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := marker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(markerPath, filepath.Join(root, ".proof", "claim-marker")); err != nil {
+		t.Fatalf("claim-marker proof link: %v", err)
+	}
+}
+
+// legacyProveFixtureSocket creates the exact socket shape the supervisor
+// publishes and anchors it in the proof directory, mirroring the producer.
+func legacyProveFixtureSocket(t *testing.T, root string) {
+	t.Helper()
+	socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(root, workerexit.SocketFile), Net: "unix"})
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	socket.SetUnlinkOnClose(false)
+	if err := os.Chmod(filepath.Join(root, workerexit.SocketFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = socket.Close()
+	if err := os.Link(filepath.Join(root, workerexit.SocketFile), filepath.Join(root, ".proof", "socket")); err != nil {
+		t.Fatalf("socket proof link: %v", err)
+	}
+}
+
 func TestBindLegacyGeminiProvenBlockedRetainsAndIndexes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the group proof needs a live Unix process group")
@@ -332,6 +387,7 @@ func TestBindLegacyGeminiProvenBlockedRetainsAndIndexes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(launch.Root, workerexit.ReceiptFile), receipt, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacyProveFixtureLeaf(t, launch.Root, workerexit.ReceiptFile, "receipt")
 	if verified, err := workerexit.ReadLegacyReceipt(context.Background(), launch.Root); err != nil || verified.Identity.Terminal != "w1:p2" {
 		t.Fatalf("fixture receipt not readable: %v %+v (%s)", err, verified, receipt)
 	}
@@ -342,6 +398,9 @@ func TestBindLegacyGeminiProvenBlockedRetainsAndIndexes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(launch.Root, workerexit.LegacyChildIdentityFile), proof, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacyProveFixtureLeaf(t, launch.Root, workerexit.LegacyChildIdentityFile, "child-identity")
+	legacyProveFixtureClaim(t, launch.Root)
+	legacyProveFixtureSocket(t, launch.Root)
 	info := fmt.Sprintf(`{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":%d,"foreground_process_group_id":%d,"foreground_processes":[{"pid":%d}]}}}`, os.Getpid(), supervisorPID, childPID)
 	if _, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
 		{Argv: []string{"pane", "process-info", "--pane", "w1:p2"}, Stdout: info},
@@ -478,6 +537,7 @@ func TestBindLegacyGeminiProvenRefusalPreservesRoot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(launch.Root, workerexit.ReceiptFile), receipt, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacyProveFixtureLeaf(t, launch.Root, workerexit.ReceiptFile, "receipt")
 	proof, err := json.Marshal(legacyFixtureChildProof{Version: 1, ChildPID: childPID, Start: childStart, ProgramID: launch.ProgramID})
 	if err != nil {
 		t.Fatal(err)
@@ -485,11 +545,13 @@ func TestBindLegacyGeminiProvenRefusalPreservesRoot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(launch.Root, workerexit.LegacyChildIdentityFile), proof, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacyProveFixtureLeaf(t, launch.Root, workerexit.LegacyChildIdentityFile, "child-identity")
 	marker := filepath.Join(launch.Root, "recovery")
 	if err := os.WriteFile(marker, []byte("keep\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	workerexit.CaptureLegacyAssetIDs(launch)
+	legacyProveFixtureClaim(t, launch.Root)
+	legacyProveFixtureSocket(t, launch.Root)
 	// The exact pane disambiguates the fake startup reply from any other pane.
 	info := fmt.Sprintf(`{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":%d,"foreground_process_group_id":%d,"foreground_processes":[{"pid":%d}]}}}`, os.Getpid(), supervisorPID, childPID)
 	if _, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
@@ -575,5 +637,122 @@ func TestMarkLegacyGeminiStartBeforeSubmissionKeepsRoot(t *testing.T) {
 	discardPlannedLegacyGemini(&o)
 	if _, err := os.Lstat(marker); err != nil {
 		t.Fatalf("a marked start was retired on the failure unwind: %v", err)
+	}
+}
+
+func TestDiscardPlannedLegacyRootRefusesUnprovenRecord(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "gemini"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	launch, err := workerexit.PrepareLegacyLaunch(t.TempDir(), "ws", os.Args[0], filepath.Join(bin, "gemini"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a root written before the proof design: no proof directory,
+	// no proof metadata on the launch.
+	if err := os.RemoveAll(filepath.Join(launch.Root, ".proof")); err != nil {
+		t.Fatal(err)
+	}
+	launch.ProofVersion = 0
+	launch.ProofRootID = ""
+	preserved := workerexit.DiscardLegacyPlannedRoot(launch)
+	if len(preserved) == 0 {
+		t.Fatal("an unproven planned root was discarded")
+	}
+	if _, err := os.Lstat(launch.Root); err != nil {
+		t.Fatalf("an unproven planned root was removed: %v", err)
+	}
+}
+
+func TestBindLegacyGeminiRefusesReplacedPreparedState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the group proof needs a live Unix process group")
+	}
+	bin := t.TempDir()
+	program := filepath.Join(bin, "gemini")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	base := platform.Env{
+		"PATH":                bin + string(os.PathListSeparator) + testenv.HostPath(),
+		"HERDR_WORKSPACE_ID":  "ws",
+		"SOHO_FAKECLI_CONFIG": bin,
+		"LC_ALL":              "C",
+	}
+	supervisorPID, childPID, childStart := legacyFixtureProcess(t, base)
+	state := t.TempDir()
+	executable, err := platform.WorkerExecutable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch, err := workerexit.PrepareLegacyLaunch(state, "ws", executable, program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(launch.Root)
+	receipt, err := json.Marshal(legacyFixtureReceipt{Version: 1, legacyFixtureIdentity: legacyFixtureIdentity{
+		Terminal: "w1:p2", Nonce: strings.Repeat("a", 32), SupervisorPID: supervisorPID, ChildPID: childPID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(launch.Root, workerexit.ReceiptFile), receipt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyProveFixtureLeaf(t, launch.Root, workerexit.ReceiptFile, "receipt")
+	proof, err := json.Marshal(legacyFixtureChildProof{Version: 1, ChildPID: childPID, Start: childStart, ProgramID: launch.ProgramID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(launch.Root, workerexit.LegacyChildIdentityFile), proof, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyProveFixtureLeaf(t, launch.Root, workerexit.LegacyChildIdentityFile, "child-identity")
+	legacyProveFixtureClaim(t, launch.Root)
+	legacyProveFixtureSocket(t, launch.Root)
+	// Replace the prepared launcher plan with a same-type contender: coherent
+	// bytes, different inode, stale proof link pinning the original.
+	launcherPath := filepath.Join(launch.Root, "legacy-launch-v1.json")
+	original, err := os.ReadFile(launcherPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(launcherPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(launcherPath, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info := fmt.Sprintf(`{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":%d,"foreground_process_group_id":%d,"foreground_processes":[{"pid":%d}]}}}`, os.Getpid(), supervisorPID, childPID)
+	if _, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
+		{Argv: []string{"pane", "process-info", "--pane", "w1:p2"}, Stdout: info},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restore := platform.OverrideProcExecutableRunner(func(int) (string, error) { return executable, nil })
+	defer restore()
+	o := &spawnOptions{kind: "gemini", name: "g", pane: "w1:p2", registryDir: state, legacyGemini: launch}
+	message := ""
+	func() {
+		defer func() {
+			if value := recover(); value != nil {
+				if e, ok := value.(*platform.ExitError); ok {
+					message = e.Msg
+				} else {
+					panic(value)
+				}
+			}
+		}()
+		bindLegacyGeminiLaunch(o, backend.New(base), base, false)
+	}()
+	if !strings.Contains(message, "no longer carries real proof") {
+		t.Fatalf("a replaced prepared state was not refused at the proof gate: %q", message)
+	}
+	if _, err := workerexit.LookupLegacyLaunch(state, o.pane); err == nil {
+		t.Fatal("a replaced prepared state was indexed")
+	}
+	if _, err := os.Lstat(launch.Root); err != nil {
+		t.Fatalf("a refused bind removed the live root: %v", err)
 	}
 }

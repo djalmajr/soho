@@ -165,6 +165,100 @@ func TestLegacyGeminiAcceptedFlowPublishesCompletion(t *testing.T) {
 			t.Fatalf("completion consumer lost %s: %v", leaf, err)
 		}
 	}
+	// The completion proof pins the published leaf inode.
+	completionLeaf, err := os.Lstat(filepath.Join(root, LegacyCompletionFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	completionProof, err := os.Lstat(filepath.Join(root, ".proof", "completion"))
+	if err != nil || !os.SameFile(completionLeaf, completionProof) {
+		t.Fatalf("completion proof does not pin the published leaf: %v", err)
+	}
+}
+
+// TestLegacyGeminiAnchorsEveryStartupLeaf asserts that every producer-owned
+// leaf is anchored in the private proof directory before the receipt can
+// admit the launch, and that the anchor pins the original inode (a same-type
+// replacement cannot answer for the original).
+func TestLegacyGeminiAnchorsEveryStartupLeaf(t *testing.T) {
+	root := ownedRoot(t)
+	prepareLegacyTestRoot(t, root)
+	wrapper := startLegacyWrapper(t, root, t.TempDir())
+	receipt := awaitLegacyReceipt(t, root)
+	if receipt.SupervisorPID != wrapper.Process.Pid {
+		t.Fatal("receipt names a different supervisor")
+	}
+	// prepare created the launcher plan and the gemini alias proofs.
+	for _, name := range []string{"launcher", "gemini"} {
+		if _, err := os.Lstat(filepath.Join(root, ".proof", name)); err != nil {
+			t.Fatalf("proof %s: %v", name, err)
+		}
+	}
+	// The supervisor anchored the claim marker, the socket and the child
+	// identity before the receipt was admitted to the launch.
+	for _, pair := range []struct{ proof string }{
+		{"claim-marker"}, {"socket"}, {"child-identity"}, {"receipt"},
+	} {
+		if _, err := os.Lstat(filepath.Join(root, ".proof", pair.proof)); err != nil {
+			t.Fatalf("proof %s: %v", pair.proof, err)
+		}
+	}
+	// The socket proof pins the inode actually serving the controller.
+	proofInfo, err := os.Lstat(filepath.Join(root, ".proof", "socket"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	socketInfo, err := os.Lstat(filepath.Join(root, SocketFile))
+	if err != nil || !os.SameFile(proofInfo, socketInfo) {
+		t.Fatalf("socket proof does not pin the serving socket: %v", err)
+	}
+	// The claim marker proof pins the exclusive marker inside the claim.
+	markerInfo, err := os.Lstat(filepath.Join(root, claimName, "marker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimProof, err := os.Lstat(filepath.Join(root, ".proof", "claim-marker"))
+	if err != nil || !os.SameFile(markerInfo, claimProof) {
+		t.Fatalf("claim marker proof does not pin the exclusive marker: %v", err)
+	}
+	// The receipt proof pins the leaf the controller just read.
+	receiptInfo, err := os.Lstat(filepath.Join(root, ReceiptFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptProof, err := os.Lstat(filepath.Join(root, ".proof", "receipt"))
+	if err != nil || !os.SameFile(receiptInfo, receiptProof) {
+		t.Fatalf("receipt proof does not pin the receipt: %v", err)
+	}
+	// The child-identity proof pins the leaf the controller binds from.
+	childInfo, err := os.Lstat(filepath.Join(root, LegacyChildIdentityFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	childProof, err := os.Lstat(filepath.Join(root, ".proof", "child-identity"))
+	if err != nil || !os.SameFile(childInfo, childProof) {
+		t.Fatalf("child-identity proof does not pin the leaf: %v", err)
+	}
+	// The launcher plan proof pins the leaf the launcher reads.
+	launcherInfo, err := os.Lstat(filepath.Join(root, legacyGeminiLaunchFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcherProof, err := os.Lstat(filepath.Join(root, ".proof", "launcher"))
+	if err != nil || !os.SameFile(launcherInfo, launcherProof) {
+		t.Fatalf("launcher proof does not pin the plan: %v", err)
+	}
+	// The alias proof pins the symlink the launcher execs.
+	aliasInfo, err := os.Lstat(filepath.Join(root, "gemini"))
+	if err != nil || aliasInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatal(err)
+	}
+	aliasProof, err := os.Lstat(filepath.Join(root, ".proof", "gemini"))
+	if err != nil || !os.SameFile(aliasInfo, aliasProof) {
+		t.Fatalf("alias proof does not pin the symlink: %v", err)
+	}
+	_ = wrapper.Process.Kill()
+	_ = wrapper.Wait()
 }
 
 func TestLegacyGeminiInterruptKeepsSupervisorResponsibleForChild(t *testing.T) {
@@ -357,6 +451,10 @@ func withPostReadHook(t *testing.T, hook func()) {
 
 func TestWriteLegacyCompletionNeverReplacesContender(t *testing.T) {
 	root := ownedRoot(t)
+	// The producer creates the private proof directory before publication.
+	if _, err := legacyEnsureProofDir(root); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, LegacyCompletionFile)
 	var contenderInfo os.FileInfo
 	// The leaf is absent when publication starts; the contender appears
@@ -379,10 +477,23 @@ func TestWriteLegacyCompletionNeverReplacesContender(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, LegacyCompletionFile+".tmp")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("exact temp inode was not cleaned: %v", err)
 	}
+	// The retained proof from the failed publication pins the original
+	// temp inode; it must never qualify the contender leaf.
+	proofInfo, err := os.Lstat(filepath.Join(root, ".proof", "completion"))
+	if err != nil {
+		t.Fatalf("the failed publication retained no proof: %v", err)
+	}
+	if os.SameFile(proofInfo, contenderInfo) {
+		t.Fatal("the retained proof qualified the contender leaf")
+	}
 }
 
 func TestReadLegacyCompletionRacedLeafIsRefused(t *testing.T) {
 	root := ownedRoot(t)
+	// The producer creates the private proof directory before publication.
+	if _, err := legacyEnsureProofDir(root); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, LegacyCompletionFile)
 	if err := writeLegacyCompletion(root, legacyCompletionFixture()); err != nil {
 		t.Fatal(err)
@@ -473,6 +584,10 @@ func TestLegacyArtifactsRefuseFIFOAndSymlinkLeaves(t *testing.T) {
 
 func TestReadLegacyCompletionReplacedDuringReadIsRefused(t *testing.T) {
 	root := ownedRoot(t)
+	// The producer creates the private proof directory before publication.
+	if _, err := legacyEnsureProofDir(root); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, LegacyCompletionFile)
 	if err := writeLegacyCompletion(root, legacyCompletionFixture()); err != nil {
 		t.Fatal(err)

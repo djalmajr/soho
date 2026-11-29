@@ -121,7 +121,16 @@ func bindLegacyGeminiLaunch(o *spawnOptions, svc transport.Services, env platfor
 	qualified.PGID = receipt.Identity.SupervisorPID
 	qualified.ShellPID = info.ShellPID
 	qualified.ShellStart = shellStart
-	workerexit.CaptureLegacyAssetIDs(&qualified)
+	// The prepared identity was captured once, at preparation: the record
+	// carries the prepared root and proof-directory identities. Before the
+	// pane is accepted, the prepared proof and every startup leaf pair must
+	// still verify; a record that was never prepared cannot gain the new
+	// proof version by observing filenames at bind.
+	if !workerexit.VerifyLegacyAssetIDs(&qualified) {
+		if fail("spawn: the legacy gemini prepared state no longer carries real proof; it was not accepted") {
+			return
+		}
+	}
 	if err := workerexit.RecordLegacyLaunch(o.registryDir, o.pane, &qualified); err != nil {
 		if fail(fmt.Sprintf("spawn: could not index the managed legacy gemini launch: %v", err)) {
 			return
