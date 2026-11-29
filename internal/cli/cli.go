@@ -791,7 +791,7 @@ func dieNowriteGenericRefusal(command string, args []string) {
 		}
 		extra = fmt.Sprintf(" (%d extra %s not allowed)", count, noun)
 	}
-	platform.Die("soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'release-status [--json] [--branch <name>] [--no-pr]'; rejected: "+shown+extra+" — unset SOHO_NOWRITE to write", 2)
+	platform.Die("soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]'; rejected: "+shown+extra+" — unset SOHO_NOWRITE to write", 2)
 }
 
 // nowriteReadInvocation decides, from the shape of the invocation alone, what
@@ -800,8 +800,9 @@ func dieNowriteGenericRefusal(command string, args []string) {
 // config (the listing) and config get <key>, copies and procs, roles with
 // the optional --json, friction with only the read options, collect <agent>
 // with its options, status with agent names, gc without --yes, and the
-// read-only update --check. Every other shape is rejected before any command
-// runs, so a rejected invocation writes nothing (not even a friction line).
+// read-only update --check and --plan. Every other shape is rejected before
+// any command runs, so a rejected invocation writes nothing (not even a
+// friction line).
 func nowriteReadInvocation(args []string) bool {
 	if len(args) == 0 {
 		return false
@@ -865,18 +866,37 @@ func nowriteReadInvocation(args []string) bool {
 	return false
 }
 
-// nowriteUpdateCheck accepts only the read-only `update --check` shape: the
-// check itself with the optional --json and --channel stable|rc. Anything else
-// (an install) writes and is refused before it runs.
+// nowriteUpdateCheck accepts only the read-only `update --check` and
+// `update --plan` shapes: the check or the plan itself with the optional
+// --json, --channel stable|rc and (--plan only) --version vTAG. Anything
+// else (an install, an apply or a refresh) writes and is refused before it
+// runs.
 func nowriteUpdateCheck(argv []string) bool {
 	seenCheck := false
+	seenPlan := false
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
 		case "--check":
+			if seenCheck || seenPlan {
+				return false
+			}
 			seenCheck = true
+		case "--plan":
+			if seenCheck || seenPlan {
+				return false
+			}
+			seenPlan = true
 		case "--json":
 		case "--channel":
 			if i+1 >= len(argv) || (argv[i+1] != update.ChannelStable && argv[i+1] != update.ChannelRC) {
+				return false
+			}
+			i++
+		case "--version":
+			if seenCheck {
+				return false
+			}
+			if i+1 >= len(argv) || !strings.HasPrefix(argv[i+1], "v") {
 				return false
 			}
 			i++
@@ -884,7 +904,7 @@ func nowriteUpdateCheck(argv []string) bool {
 			return false
 		}
 	}
-	return seenCheck
+	return seenCheck || seenPlan
 }
 
 // nowriteReleaseStatus accepts exactly the shape the read command parses:

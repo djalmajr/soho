@@ -687,6 +687,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// The three setup checks share one memoized local-setup decision;
 	// each root is probed once because tracking runs several git commands.
 	doctorSetupChecks(ctx, env, cwd, s, &doctorSetupMemo{})
+	doctorStackParts(ctx, env, cwd, s)
 	doctorPeerInbound(ctx, svc, env, cwd, s)
 	doctorFootprint(ctx, svc, env, cwd, s)
 	doctorUpdateNotice(ctx, env, cwd, out)
@@ -763,6 +764,33 @@ func doctorSohoSkill(env platform.Env, s *Say) {
 		} else {
 			s.Warning(fmt.Sprintf("skill: %s differs from the skill of this build", dir))
 		}
+	}
+}
+
+// doctorStackParts prints one line per part of the stack whose state is
+// mixed: the marked block and the hooks of the selected target (canonical
+// or local) differ from the current setup text. It uses the same target
+// decision and the same row functions as `soho update --plan`: a local
+// project never warns about the canonical files local setup does not own.
+// The skill and the update-available line keep their own checks and lines;
+// a missing block target is the existing checkSetup's business, not this
+// one's, while a missing hooks file counts as a difference because the
+// refresh writes it.
+func doctorStackParts(_ *core.Config, env platform.Env, cwd string, s *Say) {
+	target := setupcmd.RefreshTargetFor(env, cwd)
+	blockPart := update.MarkedBlockPartFor(target.Dest)
+	switch blockPart.State {
+	case update.StateDiffers:
+		s.Warning(fmt.Sprintf("marked block differs from the current setup text: %s", blockPart.Detail))
+	case update.StateRefused:
+		s.Warning(fmt.Sprintf("marked block unreadable or unpaired: %s", blockPart.Detail))
+	}
+	hooksPart := update.HooksPartFor(env, target.Root, target.Local, target.Cache)
+	switch hooksPart.State {
+	case update.StateDiffers:
+		s.Warning(fmt.Sprintf("hooks differ from the current setup text: %s", hooksPart.Detail))
+	case update.StateRefused:
+		s.Warning(fmt.Sprintf("hooks unreadable or unpaired: %s", hooksPart.Detail))
 	}
 }
 

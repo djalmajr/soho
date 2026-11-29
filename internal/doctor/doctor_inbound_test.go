@@ -79,7 +79,16 @@ func (d *inboundDoctor) out() string {
 func inboundWarnLines(out string) []string {
 	var lines []string
 	for _, line := range strings.Split(out, "\n") {
-		if strings.HasPrefix(line, "warn") && (strings.Contains(line, "peer") || strings.Contains(line, "inbound")) {
+		if !strings.HasPrefix(line, "warn") {
+			continue
+		}
+		// The stack-parts lines name the managed files (including the pi
+		// soho-inbound extension), so the word "inbound" alone does not
+		// make them peer warnings.
+		if strings.Contains(line, "hooks differ from the current setup text") || strings.Contains(line, "hooks unreadable or unpaired") || strings.Contains(line, "marked block differs from the current setup text") || strings.Contains(line, "marked block unreadable or unpaired") {
+			continue
+		}
+		if strings.Contains(line, "peer") || strings.Contains(line, "inbound") {
 			lines = append(lines, strings.TrimLeft(strings.TrimPrefix(line, "warn"), " "))
 		}
 	}

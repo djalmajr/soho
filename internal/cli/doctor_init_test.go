@@ -166,6 +166,11 @@ func TestDoctorCodexHooksWindowsCommands(t *testing.T) {
 			tm6Write(t, path, string(raw))
 			code, out, stderr := runIn(t, []string{"doctor"}, env, repo)
 			for _, line := range strings.Split(out+"\n"+stderr, "\n") {
+				// The stack-parts lines report the managed files against the
+				// current setup text; they are not about the Windows commands.
+				if strings.Contains(line, "hooks differ from the current setup text") || strings.Contains(line, "hooks unreadable or unpaired") {
+					continue
+				}
 				if strings.Contains(line, "warn") && strings.Contains(strings.ToLower(line), "hook") {
 					t.Fatalf("unexpected hook warning: %s\n%s", line, out)
 				}

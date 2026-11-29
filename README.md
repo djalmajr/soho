@@ -69,6 +69,20 @@ The `#` fragment selects a Git ref, whereas `@` in the `skills` CLI shorthand ac
 
 Installing the skill registers prompt and role instructions with your assistant; it does not install or update the `soho` binary, and does not replace running `soho setup` once per project to write delegation markers and hooks.
 
+### Update the stack
+
+`soho update` keeps checking for a newer release of the running binary's channel, and prints the same lines as before. For the whole stack — binary, home skill, project block and hooks — use the new forms:
+
+```sh
+soho update --plan             # print one row per part (binary, home skill, marked block, hooks, plugin) and write nothing; --json adds a companion document (schema 1)
+soho update --all             # install, then refresh the home skill (embedded bytes, offline): the newly installed binary after a binary change, the running binary when the binary did not change
+soho update --all --project   # additionally refresh the project's marked block and hooks through the existing setup writers
+```
+
+`--plan` works offline for the local rows: the plugin row is never claimed to have a version — the plan and the apply output print the `herdr plugin install djalmajr/soho/plugin --ref <tag>` guidance. The home skill refresh writes only when the directory already exists, refuses a symlink or a non-directory, preserves files that are not in the bundle, re-verifies against the embedded bundle afterwards and never writes from a dev build; a missing home skill prints the npx advice instead. The plugin is never installed or run automatically.
+
+The `--check` form is unchanged, and `doctor`/`init` still print the passive `update available` line.
+
 All commands, including `collaborate`, `send` and `find`, run through the same Go CLI. The [guide](docs/guide.md#worker-collaboration) documents the review cycle and `worker_messages` policy, and the [ephemeral job contract](docs/job-contract.md) specifies the dispatcher-driven `job` family (ephemeral jobs on a machine, with a draft pull request kept by the job supervisor). [VALIDATION.md](VALIDATION.md) describes how a maintainer validates a pull request before merge with a real job run on the exact pull request head.
 
 ## Optional Herdr plugin
