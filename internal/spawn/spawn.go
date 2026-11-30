@@ -1160,6 +1160,12 @@ type spawnOptions struct {
 	piStartScreen      string
 	piStartScreenOK    bool
 	piStartScreenTried bool
+	// SOH-548: the effective-model check of a fresh opencode worker.
+	// modelCheckRan gates the spawn JSON keys; modelVerified is false when
+	// neither the database nor the footer could be read.
+	modelCheckRan  bool
+	modelVerified  bool
+	effectiveModel string
 }
 
 // spawnValueOption is the authoritative option/value grammar; values may look like flags.
@@ -1872,6 +1878,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	warnFreshSpawnModelOrigin(o, kind, modelSpec, lane, res, ctx, env, cwd, warn)
+	guardOpenCodeListedModel(&o, ctx, env, kind)
 	if explainMismatch != nil {
 		explainMismatch()
 	}
@@ -1998,6 +2005,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// Mark the root before submitting the launch. A failure before bind can
 	// occur while the subprocess is already running.
 	markLegacyGeminiStart(&o)
+	launchAt := time.Now()
 	blocked := false
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
@@ -2052,6 +2060,29 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// published a session identifier yet. Ready starts keep the check.
 	if !blocked {
 		legacyPiStartupAdmission(o, kind, env, agentArgs, lastScreen)
+	}
+	// SOH-548: a fresh opencode must open the model it was asked for, not the
+	// one its recents hold. Like the hc path this runs before the ready
+	// result and before the roster row, so a refusal leaves no live row; the
+	// worker is closed and the spawn exits 7, the same startup family as the
+	// pi key check (legacy only: under hc the start helper already ran it at the terminal address). An unreadable source only warns and marks the model
+	// unverified.
+	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && kind == "opencode" && o.model != "" {
+		o.modelCheckRan = true
+		check := verifyOpenCodeStartModel(svc.Runtime, env, o.name, o.cwd, o.model, launchAt)
+		switch check.state {
+		case openCodeModelMismatch:
+			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.name}, transport.Call{})
+			if closed.Err != nil || !closed.Value {
+				Warn(fmt.Sprintf("spawn: could not close pane %s after the effective-model check refused the start; it may still hold the name '%s'", o.pane, o.name), ctx, env, "spawn")
+			}
+			core.DieFriction(o.outputText(openCodeModelMismatchMessage(o.name, o.model, check.effective, env)), 7, "", "spawn")
+		case openCodeModelUnreadable:
+			Warn(openCodeModelUnreadableMessage(o.name, env), ctx, env, "spawn")
+		default:
+			o.modelVerified = true
+			o.effectiveModel = check.effective
+		}
 	}
 	bindLegacyGeminiLaunch(&o, svc, env, blocked)
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
@@ -2285,6 +2316,16 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	if effortEffective != "" {
 		out.Set("effort_effective", effortEffective)
+	}
+	if o.modelCheckRan {
+		// SOH-548: the effective model of a fresh opencode that asked for
+		// one. model_verified is false when neither the database nor the
+		// footer could be read; then effective_model is absent because
+		// nothing was read to name.
+		out.Set("model_verified", o.modelVerified)
+		if o.effectiveModel != "" {
+			out.Set("effective_model", o.effectiveModel)
+		}
 	}
 	if burst {
 		out.Set("burst", true)
@@ -2708,21 +2749,33 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				}
 			}
 			if kind == "pi" {
-				screen := svc.Runtime.Read(context.Background(), transport.Target{ID: rep.Value}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
-				keyFailure := false
-				o.piStartScreenTried = true
-				if screen.Err == nil {
-					o.piStartScreen, o.piStartScreenOK = screen.Value, true
+				readScreen := func() transport.Reply[string] {
+					return svc.Runtime.Read(context.Background(), transport.Target{ID: rep.Value}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
 				}
-				if screen.Err == nil && screen.Valid {
-					for _, line := range strings.Split(screen.Value, "\n") {
-						if strings.Contains(line, "No API key found for") || strings.Contains(line, "Failed to resolve API key") || strings.Contains(line, "API key auth failed for provider") {
-							keyFailure = true
-							break
-						}
+				o.piStartScreenTried = true
+				observe := func(reply transport.Reply[string]) bool {
+					if reply.Err != nil {
+						return false
+					}
+					o.piStartScreen, o.piStartScreenOK = reply.Value, true
+					return reply.Valid && PiKeyErrorLine(reply.Value) != ""
+				}
+				firstReadAt := time.Now()
+				screen := readScreen()
+				found := observe(screen)
+				if !found && piKeyStartReadInconclusive(screen) {
+					// SOH-548: hc readiness reports a terminal at rest, and
+					// a slow-starting pi can print its key error only after
+					// that. One more read inside the same bounded window
+					// gives the line time to land; a start that already drew
+					// its screen pays nothing here.
+					if remaining := piThinkingReadWindow - time.Since(firstReadAt); remaining > 0 {
+						time.Sleep(remaining)
+						screen = readScreen()
+						found = observe(screen)
 					}
 				}
-				if keyFailure {
+				if found {
 					if managed != nil {
 						if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
 							core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for live terminal %s could not be indexed (%v); the channel at %s was preserved; do not release --close until the exact terminal identity is inspected", rep.Value, err, managed.Dir), 4, "", "spawn")
@@ -2740,9 +2793,37 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 						_ = pishutdown.DiscardLaunch(o.registryDir, rep.Value)
 					}
 					managed = nil
-					warnHcStartup(o, env, "spawn: pi worker could not load its provider key from the Core environment; use soho config set login_shell on (or --user), or a key command that starts a shell which loads the profile. Screen follows")
+					warnHcStartup(o, env, piKeyStartupRefusal(o))
 					_, _ = fmt.Fprint(platform.Stdout, o.outputText(screen.Value))
 					platform.Die("", 7)
+				}
+			}
+			if kind == "opencode" && o.model != "" {
+				// SOH-548: verify before the spawn says ready that opencode
+				// opened the requested model and not the one its recents
+				// hold. A confirmed difference closes the just-opened worker
+				// and exits 7 (the same startup family as the pi key check);
+				// an unreadable source only warns and marks the model
+				// unverified. The refusal runs before the worker-exit join
+				// so it leaves no live registration behind.
+				o.modelCheckRan = true
+				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, o.model, startAt)
+				switch check.state {
+				case openCodeModelMismatch:
+					closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
+					if closed.Err != nil || !closed.Value {
+						warnHcStartup(o, env, fmt.Sprintf("spawn: could not close hc terminal %s after the effective-model check refused the start; it may still hold the name '%s'", rep.Value, o.name))
+					} else {
+						discardWorkerExit(o.registryDir, workerSession)
+						workerSession = nil
+					}
+					warnHcStartup(o, env, openCodeModelMismatchMessage(o.name, o.model, check.effective, env))
+					platform.Die("", 7)
+				case openCodeModelUnreadable:
+					warnHcStartup(o, env, openCodeModelUnreadableMessage(o.name, env))
+				default:
+					o.modelVerified = true
+					o.effectiveModel = check.effective
 				}
 			}
 			o.pane = rep.Value
@@ -3577,6 +3658,46 @@ func laneConfigSuffix(role string, ctx *core.Config, env platform.Env) string {
 		}
 	}
 	return ""
+}
+
+// piKeyErrorPatterns are the provider-key failure lines a pi worker prints
+// when it cannot load its provider key; SOHO_LOGIN_SHELL=off is one way to
+// produce them. The dispatch not-received result (internal/cli/dispatch.go)
+// names the same lines, so the scan is exported for it.
+var piKeyErrorPatterns = []string{"No API key found for", "Failed to resolve API key", "API key auth failed for provider"}
+
+// PiKeyErrorLine is the last provider-key failure line of a worker screen,
+// or "" when no line names one. The text on screen is matched, never echoed
+// by the spawn path itself; the dispatch path sanitizes it like a cause.
+func PiKeyErrorLine(screen string) string {
+	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		for _, pattern := range piKeyErrorPatterns {
+			if strings.Contains(lines[i], pattern) {
+				return lines[i]
+			}
+		}
+	}
+	return ""
+}
+
+// piKeyStartReadInconclusive reports the post-ready screen reads that saw
+// nothing: a failed read, or a terminal that had not drawn yet. Only those
+// earn the one bounded retry of the pi key check; a screen that drew (with
+// or without a key error) is already an observation.
+func piKeyStartReadInconclusive(reply transport.Reply[string]) bool {
+	return reply.Err != nil || strings.TrimSpace(reply.Value) == ""
+}
+
+// piKeyStartupRefusal is the refusal line of the pi key startup check. When
+// no login shell was in effect for this worker it names that first: the
+// keys a login shell would have exported are not loaded.
+func piKeyStartupRefusal(o *spawnOptions) string {
+	message := "spawn: pi worker could not load its provider key from the Core environment"
+	if o.loginShell == "" {
+		message += "; SOHO_LOGIN_SHELL=off is in effect, so keys from the login shell are not loaded"
+	}
+	return message + "; use soho config set login_shell on (or --user), or a key command that starts a shell which loads the profile. Screen follows"
 }
 
 // warnHcStartup reports a failure using the registry already selected for
