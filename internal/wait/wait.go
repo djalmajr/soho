@@ -1372,6 +1372,11 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 		for _, agent := range remaining {
 			report := core.LastReport(sd, agent)
 			report = observeReport(sd, agent, report, ctx, env, cwd)
+			renamedReport, renameWarn := resolveRenamedReport(sd, agent, report, env)
+			if renameWarn != "" {
+				sendWarning(renameWarn)
+			}
+			report = renamedReport
 			// An active collaboration owns the pane: the stale report is an
 			// artifact only, and the probe is skipped — no retry, no provider
 			// resume, no keys or prompts sent while the pane is idle.

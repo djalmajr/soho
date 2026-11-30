@@ -1921,10 +1921,12 @@ func originMarkerPath(copyPath string) string {
 }
 
 // readOriginMarker reads the marker beside a copy. It is valid only when it
-// is a regular file (not a symlink) with exactly the three lines
-// project=, source= and created= in that order, with non-empty project and
-// source values; anything else — missing, unreadable or malformed — reads
-// as no origin marker.
+// is a regular file (not a symlink) holding the three lines project=,
+// source= and created= in that order, with non-empty project and source
+// values, and at most one worker=, terminal= and workspace= line after them
+// (the earlier three-line form and the later attribution forms all read);
+// anything else — missing, unreadable or malformed — reads as no origin
+// marker.
 func readOriginMarker(markerPath string) (project, source string, ok bool) {
 	return core.ReadCopyOriginMarker(markerPath)
 }
