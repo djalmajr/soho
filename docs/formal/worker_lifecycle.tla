@@ -15,12 +15,17 @@ EXTENDS Naturals, FiniteSets, TLC
 \* Report-based wait (ReportEventuallyObserved) holds only under the stated
 \* assumption that the worker does not stay blocked forever: the Go wait has no
 \* completion for a blocked terminal with a report (wait.go:472-518). README.md.
+\*
+\* The "redispatch" mode models the SOH-547 stale settlement (issue
+\* djalmajr/soho#549): a settled task still open, its duplicate re-dispatch,
+\* and an out-of-band continuation. README.md.
 VARIABLE s
 vars == <<s>>
 IDs == 1..2
 \* "reopen" is the internal-helper scenario described in the header: no native
 \* command reaches it while the entry guard refuses `reopen`.
-Modes == {"spawns", "release", "reopen", "wait"}
+\* "redispatch" is the SOH-547 scenario described in the header.
+Modes == {"spawns", "release", "reopen", "wait", "redispatch"}
 Ready == {"idle", "done"}
 Live(t) == s.state[t] \notin {"absent", "closed"}
 Named(n) == {t \in IDs : Live(t) /\ s.name[t] = n}
@@ -51,8 +56,12 @@ InitialState(m, st, assigned, report, closes, forced, owned, active) ==
    badRelease |-> FALSE, badOwner |-> FALSE, badWait |-> FALSE,
    badActiveRelease |-> FALSE, badActiveWait |-> FALSE,
    unsafeClose |-> FALSE, gap |-> FALSE,
-   sent |-> FALSE, waitDone |-> FALSE, polls |-> 0,
-   external |-> 1, attempts |-> [i \in IDs |-> 0]]
+   sent |-> (m = "redispatch"), waitDone |-> FALSE, polls |-> 0,
+   external |-> 1, attempts |-> [i \in IDs |-> 0],
+   activity |-> IF m = "redispatch" THEN 1 ELSE 0,
+   obsActivity |-> 0, settledCache |-> FALSE,
+   contBudget |-> 1, settleBudget |-> 1,
+   badStale |-> FALSE, badSubmitted |-> FALSE]
 
 Init == \E m \in Modes, st \in {"idle", "working", "blocked", "done"},
            a \in BOOLEAN, r \in BOOLEAN, c \in BOOLEAN, f \in BOOLEAN,
@@ -60,6 +69,12 @@ Init == \E m \in Modes, st \in {"idle", "working", "blocked", "done"},
           /\ (m \in {"spawns", "wait"} =>
                st = "idle" /\ ~a /\ ~r /\ c /\ ~f /\ o)
           /\ (m = "spawns" => ~active)
+          \* The redispatch scenario starts after the original send: a
+          \* one-brief task with an open pointer, no report, worker working.
+          \* The re-dispatch carries the same brief without --resend or
+          \* --amend, and no active assignment exists in this scenario.
+          /\ (m = "redispatch" =>
+               st = "working" /\ a /\ ~r /\ c /\ ~f /\ o /\ ~active)
           /\ s = InitialState(m, st, a, r, c, f, o, active)
 
 \* The allocation/name test is a Core contract assumption, not a Go lock.
@@ -107,7 +122,8 @@ Read(i) ==
   /\ IF RosterTarget(1) # 0
      THEN s' = [s EXCEPT !.target[i] = RosterTarget(1), !.obs[i] = Status(RosterTarget(1)),
                !.hadTask[i] = s.pointer, !.hadReport[i] = s.report,
-               !.pc[i] = IF s.kind[i] = "dispatch" THEN "prepare"
+               !.pc[i] = IF s.kind[i] = "dispatch" /\ s.mode = "redispatch" THEN "dup"
+                         ELSE IF s.kind[i] = "dispatch" THEN "prepare"
                          ELSE IF s.kind[i] = "reopen" THEN "admit" ELSE "release-check"]
      ELSE s' = [s EXCEPT !.pc[i] = "end"]
 
@@ -136,12 +152,34 @@ DispatchRefused(i) ==
   /\ s.pc[i] = "prepare" /\ ~ObservedAllows(i)
   /\ s' = [s EXCEPT !.pc[i] = "end"]
 
+\* SOH-547: the one-send-once guard runs before the pre-send state read, on
+\* the task sidecar only (same brief, no --resend, by scenario mode). An
+\* open task whose current report is still empty duplicates the brief;
+\* a written report closes the task, so the same brief starts a new one.
+DupCheck(i) ==
+  /\ s.pc[i] = "dup"
+  /\ s.pointer /\ ~s.report
+  /\ s' = [s EXCEPT !.pc[i] = "dup-result"]
+
+\* A duplicate miss continues as an ordinary dispatch: the pre-send read and
+\* the observed guard follow, on the snapshot this scenario's Read took.
+DupMiss(i) ==
+  /\ s.pc[i] = "dup" /\ s.report
+  /\ s' = [s EXCEPT !.pc[i] = "prepare"]
+
+\* The duplicate sends nothing and waits on the existing task's report; with
+\* --no-wait (this mode) the JSON still reports wait_status=submitted, exit 0.
+DuplicateResult(i) ==
+  /\ s.pc[i] = "dup-result"
+  /\ s' = [s EXCEPT !.badSubmitted = TRUE, !.pc[i] = "end"]
+
 \* The Core guard is checked at the write, after the earlier Go read.
 Send(i) ==
   /\ s.pc[i] \in {"send", "send-retry"} /\ Target(1) # 0
   /\ LET t == Target(1) IN
      /\ s.state[t] \in Ready                        \* MUTATE core-send-guard
      /\ s' = [s EXCEPT !.state[t] = "working", !.sent = TRUE,
+                !.activity = @ + 1,
                 !.badCore = @ \/ s.state[t] \notin Ready, !.pc[i] = "end"]
 
 SendBusy(i) ==
@@ -216,6 +254,44 @@ Finalize ==
   /\ s.active /\ s.report
   /\ s' = [s EXCEPT !.active = FALSE]
 
+\* SOH-547 scenario actions. activity counts orchestrated starts of work:
+\* a dispatch send or an out-of-band continuation. The two budgets bound the
+\* scenario: the worker ends its turn without a report once, and one
+\* continuation resumes it.
+
+\* The worker's turn ends with no report: Core reads idle again.
+WorkerSettle ==
+  /\ s.mode = "redispatch" /\ s.settleBudget > 0
+  /\ s.state[1] = "working"
+  /\ s' = [s EXCEPT !.state[1] = "idle", !.settleBudget = @ - 1]
+
+\* The orchestrator sends a continuation straight to the terminal (hc send):
+\* the worker resumes working with no dispatch behind it.
+Continuation ==
+  /\ s.mode = "redispatch" /\ s.contBudget > 0
+  /\ s.state[1] = "idle"
+  /\ s' = [s EXCEPT !.state[1] = "working", !.activity = @ + 1,
+             !.contBudget = @ - 1]
+
+\* A wait poll observes the idle, report-less terminal: after the stable-screen
+\* grace the observation is a settlement (wait.go:1175-1204 probeAgent),
+\* recorded with the activity counter it saw. Repeating it refreshes the
+\* observation, as another poll of the same grace window does in Go.
+WaitObserveNoReport ==
+  /\ s.mode = "redispatch"
+  /\ s.state[1] \in Ready
+  /\ ~s.report
+  /\ s' = [s EXCEPT !.settledCache = TRUE, !.obsActivity = s.activity]
+
+\* A wait reports settled-no-report from the persisted observation: the grace
+\* timestamp survives wait invocations (wait.go:1176-1186,1299-1302), so a
+\* later wait exits at once with the earlier observation. The settlement is
+\* stale when work started after the observation it reports.
+WaitReportSettled ==
+  /\ s.mode = "redispatch" /\ s.settledCache
+  /\ ~s.report
+  /\ s' = [s EXCEPT !.badStale = @ \/ (s.obsActivity # s.activity)]
+
 \* Two stable observations abstract report identity plus the finite working
 \* timeout; the report is assumed stable, the clock advances, no new task.
 \* A blocked terminal does not complete the wait: reportAgentState has no
@@ -236,11 +312,14 @@ WaitPoll ==
 Command(i) == Submit(i) \/ NameConflict(i) \/ StartReply(i) \/ PruneStale(i) \/ Publish(i)
   \/ PreserveUnknown(i) \/ CleanupFailed(i) \/ Read(i) \/ Admit(i)
   \/ PreflightResult(i) \/ PreflightRefused(i) \/ PrepareDispatch(i)
-  \/ DispatchRefused(i) \/ Send(i) \/ SendBusy(i) \/ RetryOnce(i)
+  \/ DispatchRefused(i) \/ DupCheck(i) \/ DupMiss(i) \/ DuplicateResult(i)
+  \/ Send(i) \/ SendBusy(i) \/ RetryOnce(i)
   \/ RetryRefused(i) \/ SendGoneOrBlocked(i) \/ ReleaseCheck(i)
   \/ ReleaseRefused(i) \/ Close(i) \/ CloseRefused(i) \/ Retire(i)
 Next == (\E i \in IDs: Command(i)) \/ (\E t \in IDs: CoreChange(t))
           \/ WriteReport \/ Finalize \/ WaitPoll
+          \/ WorkerSettle \/ Continuation \/ WaitObserveNoReport
+          \/ WaitReportSettled
 Spec == Init /\ [][Next]_vars
           /\ WF_vars(WaitPoll)                      \* MUTATE wait-fairness
 
@@ -262,7 +341,8 @@ ReportEventuallyObserved == s.mode = "wait" =>
   (EventuallyUnblocked => ((s.sent /\ s.report /\ ~s.active) ~> s.waitDone))
 
 \* Diagnostic expectations, deliberately absent from the safety config.
-\* See README: one is a real race, the other is explicitly accepted in Go.
+\* See README: the first two are a real race and an accepted gap; the SOH-547
+\* pair below witness the stale settlement reported from the field.
 NoUnreportedWorkingClose == ~s.unsafeClose
 \* Diagnostic: the same liveness without the unblocked assumption fails on a
 \* worker that stays blocked after its report. Run with
@@ -271,6 +351,16 @@ NoUnreportedWorkingClose == ~s.unsafeClose
 ReportEventuallyObservedUnconditional == s.mode = "wait" =>
   ((s.sent /\ s.report /\ ~s.active) ~> s.waitDone)
 NoReopenGap == ~s.gap
+\* SOH-547 diagnostics. A duplicate re-dispatch reports wait_status=submitted
+\* while sending nothing (dispatch_history.go:229-236): the witness is
+\* DuplicateResult. Expected to fail; the README records the field report.
+SubmittedMeansDelivered == ~s.badSubmitted
+\* A reported settlement never rests on an observation that predates the
+\* worker's latest orchestrated start of work. Expected to fail: a
+\* continuation between the settle observation and its report survives in the
+\* persisted grace window, so a later wait exits with the earlier
+\* settled-no-report. README.md.
+NoStaleSettlement == ~s.badStale
 NoCoreChange == s.external = 1
 CloseRaceInit == Init /\ s.mode = "release" /\ s.state[1] = "idle"
   /\ s.pointer /\ ~s.report /\ s.close /\ ~s.force /\ s.owned /\ ~s.active

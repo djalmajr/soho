@@ -58,6 +58,8 @@ func main() {
 		{"fairness", "wait-fairness", "ReportEventuallyObserved"},
 		{"diagnostic-close", "", "NoUnreportedWorkingClose"},
 		{"diagnostic-gap", "", "NoReopenGap"},
+		{"diagnostic-submitted", "", "SubmittedMeansDelivered"},
+		{"diagnostic-stale", "", "NoStaleSettlement"},
 		{"control-after", "", ""},
 	}
 	for _, e := range experiments {
@@ -138,5 +140,5 @@ func main() {
 	if string(configAfter) != string(config) {
 		panic("configuration changed during experiment")
 	}
-	fmt.Println("PASS: ten independent guard removals killed for nine invariants; fairness removal killed; two diagnostic expectations witnessed; source and config unchanged; fair temporal controls completed before and after")
+	fmt.Println("PASS: ten independent guard removals killed for nine invariants; fairness removal killed; four diagnostic expectations witnessed; source and config unchanged; fair temporal controls completed before and after")
 }
