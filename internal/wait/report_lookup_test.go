@@ -241,6 +241,17 @@ func TestRenamedReportWaitEndToEnd(t *testing.T) {
 	if err := os.WriteFile(found, []byte("# Report\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The rule is strictly after the dispatch pointer; two writes in a row
+	// can share one mtime tick (seen on Linux CI), so the answer is dated
+	// explicitly after the pointer.
+	pointerInfo, err := os.Stat(filepath.Join(f.sd, "last-report-worker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := pointerInfo.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(found, later, later); err != nil {
+		t.Fatal(err)
+	}
 	code, out := f.waitForRun(t, 20000)
 	if code != 0 || !strings.Contains(out, `"status":"done"`) || strings.Contains(out, "settled-no-report") {
 		t.Fatalf("code=%d out=%q, want done / exit 0 on the renamed report", code, out)
