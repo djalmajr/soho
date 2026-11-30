@@ -76,6 +76,7 @@ func seedWorkerExitReceiptAt(conn *fakeSpawnRPCConn, address string) {
 }
 
 func TestSpawnNativeClaudeUsesOwnedSupervisor(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the owned supervisor wrapper is built only where worker-exit supervision is built
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "claude")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: workerExitRecord("claude", "idle")},
@@ -117,6 +118,7 @@ func TestSpawnNativeClaudeUsesOwnedSupervisor(t *testing.T) {
 }
 
 func TestSpawnNativeGrokUsesOwnedSupervisor(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the launch index only exists where the managed supervisor is built
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "grok")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: workerExitRecord("grok", "idle")},
@@ -139,6 +141,7 @@ func TestSpawnNativeGrokUsesOwnedSupervisor(t *testing.T) {
 }
 
 func TestSpawnNativeCodexUsesOwnedAdapter(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the owned codex adapter wrapper is built only where worker-exit supervision is built
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "codex")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: workerExitRecord("codex", "idle")},
@@ -183,6 +186,7 @@ func TestSpawnNativeCodexUsesOwnedAdapter(t *testing.T) {
 }
 
 func TestSpawnWorkerExitRefusesMismatchedReceipt(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the mismatched-receipt refusal is the managed worker-exit join
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "claude")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: workerExitRecord("claude", "idle")},

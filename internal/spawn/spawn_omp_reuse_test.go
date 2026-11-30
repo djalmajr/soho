@@ -198,6 +198,7 @@ func mustRead(t *testing.T, path string) string {
 }
 
 func TestSpawnNativeOMPReuseSameRole(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // reuse admission reads the private binding back through the no-follow open
 	f := newNativeReuseFixture(t, managedOMPSessionA)
 	exit, out, stderr := f.runSpawn(t)
 	if exit != nil {
@@ -323,6 +324,7 @@ func TestSpawnNativeOMPReuseFreshConflictPreserved(t *testing.T) {
 }
 
 func TestSpawnNativeOMPReuseOlderRowWithoutReceipt(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // the reuse success path requires the private binding read to pass
 	f := newNativeReuseFixture(t, managedOMPSessionA)
 	f.writeRow(t, "") // exact 18-column older native shape
 	eventsBefore := mustRead(t, f.eventFile)
@@ -351,6 +353,7 @@ func TestSpawnNativeOMPReuseMalformedReceiptRefuses(t *testing.T) {
 }
 
 func TestSpawnNativeOMPReuseUsesActualFreshRow(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // the fresh launch arms the private binding and the reuse reads it back through the no-follow open
 	cwd, bin, state, env, ctx, sd := managedOMPFixture(t)
 	rules := append(hcFixtureRules(), []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
@@ -534,6 +537,7 @@ func (f *nativeReuseFixture) enableModelCapability(t *testing.T) {
 
 func TestSpawnNativeOMPReuseModelIdentity(t *testing.T) {
 	t.Run("matching model and effort reuse", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // the reuse success path reads the private binding through the no-follow open; the two refusal subtests keep running on Windows
 		f := newNativeReuseFixture(t, managedOMPSessionA)
 		f.enableModelCapability(t)
 		watchModelQuery(t, filepath.Join(f.sd, "omp-events", reuseGeneration), ompFixtureModel, "reported", "low", []string{"low", "high"})
