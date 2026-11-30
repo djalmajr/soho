@@ -39,7 +39,7 @@ func TestDispatchScratchDuplicateVolatile(t *testing.T) {
 				dup, _ := obj.Get("duplicate_of")
 				volatile, present := obj.Get("report_volatile")
 				status, _ := obj.Get("wait_status")
-				wantStatus := "submitted"
+				wantStatus := "duplicate"
 				if waiting {
 					wantStatus = "done"
 				}

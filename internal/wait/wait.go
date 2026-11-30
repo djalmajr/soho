@@ -55,6 +55,27 @@ func readWaitFile(sd, agent, name string) (string, bool) {
 	return strings.TrimRight(data, "\n"), true
 }
 
+// SettledWithoutReport reports whether wait's own records still show the
+// agent settled without a report: the stable-screen marker and its grace
+// clock are on disk and the settled_grace has elapsed since the screen
+// stopped changing. The observation is not re-read from the terminal here:
+// the next wait revalidates it at report time (SOH-547), and dispatch
+// consults it only to decide that a duplicate re-dispatch of a task wait
+// already saw settle must go through --resend.
+func SettledWithoutReport(sd, agent string, ctx *core.Config, env platform.Env) bool {
+	marker, markerOK := readWaitFile(sd, agent, "screen")
+	sinceRaw, sinceOK := readWaitFile(sd, agent, "since")
+	if !markerOK || marker == "" || !sinceOK {
+		return false
+	}
+	since, err := strconv.ParseFloat(strings.TrimSpace(sinceRaw), 64)
+	if err != nil {
+		return false
+	}
+	grace, _ := strconv.ParseFloat(core.Cfg(ctx, "settled_grace", "45", env), 64)
+	return float64(platform.Now().Unix())-since >= grace
+}
+
 // submitFailureState uses the confined metadata reader for both command and
 // inspection paths. A malformed or unsafe marker cannot authorize completion.
 func submitFailureState(sd, agent string, source *core.SessionSource) string {
@@ -1563,11 +1584,33 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					rc = 6
 				}
 			case "settled":
+				// SOH-547: the stable-screen grace lives in sidecars that
+				// outlive the process that observed them, so this settlement
+				// may predate a continuation that resumed the worker. Report
+				// it only while it still stands at report time, re-reading the
+				// two facts the probe settled on: the status must still show
+				// the worker not working, and the visible screen must still
+				// hash to the marker it settled with. The read is used the same
+				// way the probe uses it, so a settlement is never reported on a
+				// screen the probe could not have settled on either. Otherwise
+				// the persisted grace is discarded — it restarts on the current
+				// screen — and the wait keeps waiting exactly as it does on a
+				// working poll. The same waitFor runs for `wait --wake`.
+				st := readState(svc, agent)
+				visible, _ := readScreen(svc, agent, "visible", nil)
+				marker, markerOK := readWaitFile(sd, agent, "screen")
+				hash := strconv.FormatUint(uint64(CksumField(visible)), 10)
+				if st.State == "working" || !markerOK || marker != hash {
+					writeWaitFile(sd, agent, "screen", hash+"\n")
+					writeWaitFile(sd, agent, "since", strconv.FormatInt(platform.Now().Unix(), 10)+"\n")
+					last[agent] = "working"
+					pending = append(pending, agent)
+					break
+				}
 				// The last lines of the visible screen go in the JSON, as in
 				// the blocked case: an agent that settled without its report
 				// shows why (DJA-434: codex's hooks review screen took the
 				// brief's Enter).
-				visible, _ := readScreen(svc, agent, "visible", nil)
 				line := jsonjs.O("agent", agent, "status", "settled-no-report", "report", report, "screen", lastNonEmpty(visible, 20))
 				workerCwd := field(strings.Split(core.RosterLine(sd, agent), "\t"), 6)
 				if WorkerCwdGone(workerCwd) {
