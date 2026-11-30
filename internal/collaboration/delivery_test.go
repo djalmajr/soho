@@ -25,6 +25,22 @@ func TestDuplicateEventNeverRequestsSecondDelivery(t *testing.T) {
 	}
 }
 
+// SOH-547: the one-send-once duplicate reports wait_status=duplicate because
+// it sent nothing. A dispatch duplicate is not a delivery: the status is not
+// a delivery result, the event keeps its pending record, and no escalation
+// or acceptance path sees a submission.
+func TestDispatchDuplicateIsNotADelivery(t *testing.T) {
+	s, a := assignmentFixture(t)
+	prepared := submitFixtureEvent(t, s, a, a.Author, "ready")
+	got, err := CompleteDelivery(s, prepared, DeliveryResult{Status: "duplicate"})
+	if err == nil {
+		t.Fatalf("duplicate accepted as a delivery result: %+v", got.Events[0])
+	}
+	if got.Events[0].Delivery != "pending" {
+		t.Fatalf("the refusal changed the event: %+v", got.Events[0])
+	}
+}
+
 func TestLateDeliveryKeepsRejectedCollaborationFinished(t *testing.T) {
 	s, a := assignmentFixture(t)
 	ready := submitFixtureEvent(t, s, a, a.Author, "ready")
