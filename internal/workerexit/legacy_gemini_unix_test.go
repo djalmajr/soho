@@ -99,9 +99,19 @@ func startLegacyWrapper(t *testing.T, root, childDir string, extraEnv ...string)
 		t.Fatalf("starting legacy wrapper: %v", err)
 	}
 	t.Cleanup(func() {
+		// The wrapper leads its own process group; its children write in the
+		// test's temporary directories and may outlive a wrapper the test
+		// already killed. Kill the whole group and wait until it is gone, so
+		// no member still writes there when the temporary directories are
+		// removed.
+		pid := cmd.Process.Pid
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for syscall.Kill(-pid, 0) == nil && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
 		}
 	})
 	return cmd
