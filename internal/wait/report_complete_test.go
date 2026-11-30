@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -248,5 +249,39 @@ func TestUnknownRoleKeepsWorkingCap(t *testing.T) {
 				t.Fatalf("role=%s stderr=%q want=%q", role, stderr.String(), want)
 			}
 		})
+	}
+}
+
+// TestUnreadableReportKeepsWorkingCap (review F2): the read-failure fail-safe
+// of reportCompleteForTask ("a read failure keeps the ceiling") is pinned by
+// an unreadable report: it never completes on the grace and still settles on
+// the report_working_max ceiling with the cap line.
+func TestUnreadableReportKeepsWorkingCap(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 000 does not deny reads on Windows or for root")
+	}
+	f, report, stderr, now := newSettleFixture(t, "reviewer", completeReviewerReport)
+	if err := os.Chmod(report, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(report, 0o600) })
+	probe := func(want string) {
+		t.Helper()
+		if got := f.probe(report); got != want {
+			t.Fatalf("now=%v got=%s want=%s stderr=%s", now.UTC(), got, want, stderr.String())
+		}
+	}
+	probe("pending")
+	probe("pending") // stable: the grace clock starts
+	*now = now.Add(46 * time.Second)
+	probe("pending") // an unreadable report does not complete on the grace
+	if stderr.String() != "" {
+		t.Fatalf("unreadable report warned at the grace: %q", stderr.String())
+	}
+	*now = now.Add(555 * time.Second)
+	probe("done") // 601 s: the ceiling still settles it, with the cap line
+	want := "soho: wait: 'worker' wrote its report but its pane is still working after 601s; treating the report as final\n"
+	if stderr.String() != want {
+		t.Fatalf("stderr=%q want=%q", stderr.String(), want)
 	}
 }

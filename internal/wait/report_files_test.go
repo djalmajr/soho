@@ -185,6 +185,55 @@ func TestReportFilesHoldCapAndIdentity(t *testing.T) {
 	}
 }
 
+// TestReportFilesHoldCapCompleteShape (review F3): the idle files-changed
+// hold keeps the report_working_max ceiling even when the report already
+// holds the complete implementer shape: the settled_grace grace settles only
+// the working-pane hold, never the SOH-131 hold of a worker that keeps
+// editing owned files after a final-shaped report.
+func TestReportFilesHoldCapCompleteShape(t *testing.T) {
+	f := newReportFilesFixture(t, "idle", "implementer", "## Owned files\n- `*-owned.txt`\n- `owned.txt`\n")
+	reportFilesWrite(t, f.report, completeImplementerReport)
+	if err := os.Chtimes(f.report, f.at, f.at); err != nil {
+		t.Fatal(err)
+	}
+	f.change(t, "z-owned.txt", time.Second)
+	f.change(t, "owned.txt", time.Second)
+	now := f.at
+	oldNow, oldErr := platform.Now, platform.Stderr
+	var stderr bytes.Buffer
+	platform.Now, platform.Stderr = func() time.Time { return now }, &stderr
+	t.Cleanup(func() { platform.Now, platform.Stderr = oldNow, oldErr })
+	if got := f.probe(f.report); got != "pending" { // the first observation records the size
+		t.Fatal(got)
+	}
+	if got := f.probe(f.report); got != "pending" { // stable: the clock starts, the hold warns once
+		t.Fatal(got)
+	}
+	want := "soho: wait: 'worker' changed files after writing its report (owned.txt, 2 in total); waiting for it to finish\n"
+	if stderr.String() != want {
+		t.Fatalf("stderr=%q", stderr.String())
+	}
+	now = f.at.Add(46 * time.Second)
+	if got := f.probe(f.report); got != "pending" {
+		t.Fatalf("the complete-report grace settled the idle files hold: got=%s stderr=%s", got, stderr.String())
+	}
+	if stderr.String() != want {
+		t.Fatalf("the idle hold settled on the grace with its own line: %q", stderr.String())
+	}
+	now = f.at.Add(600 * time.Second)
+	if got := f.probe(f.report); got != "pending" {
+		t.Fatal(got)
+	}
+	now = f.at.Add(601 * time.Second)
+	if got := f.probe(f.report); got != "done" {
+		t.Fatal(got)
+	}
+	want += "soho: wait: 'worker' kept changing files after its report for 601s; treating the report as final\n"
+	if stderr.String() != want {
+		t.Fatalf("stderr=%q", stderr.String())
+	}
+}
+
 func TestReportFilesSettledSkipsLaterEdits(t *testing.T) {
 	f := newReportFilesFixture(t, "idle", "implementer", "## Owned files\n- `owned.txt`\n")
 	f.change(t, "owned.txt", -time.Second)
