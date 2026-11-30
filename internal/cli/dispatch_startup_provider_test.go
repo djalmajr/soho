@@ -195,7 +195,11 @@ func TestDispatchHcStartupStopObservation(t *testing.T) {
 		{"incomplete", "codex", codexConfigScreen, codexConfigScreen, false, false, 15, 1},
 		{"live draft", "codex", codexConfigScreen + "\n› Continue my draft", codexConfigScreen, true, false, 15, 1},
 		{"late idle", "codex", "ready", "", true, false, 15, 0},
-		{"other kind", "pi", codexConfigScreen, codexConfigScreen, true, false, 15, 0},
+		// pi earns no startup diagnostic (its kind is not a StartupStop
+		// kind), but a pi not-received does take SOH-532's one provider
+		// cause read after the send: one visible read, and this screen
+		// carries no pi key line, so the result stays without a cause.
+		{"other kind", "pi", codexConfigScreen, codexConfigScreen, true, false, 15, 1},
 		{"send confirms arrival", "codex", codexConfigScreen, codexConfigScreen, true, true, 0, 0},
 		{"turn rises", "codex", codexConfigScreen, codexConfigScreen, true, false, 0, 0},
 		{"ceiling exhausted", "codex", codexConfigScreen, codexConfigScreen, true, false, 15, 0},
