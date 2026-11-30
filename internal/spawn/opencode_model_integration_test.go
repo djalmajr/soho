@@ -574,3 +574,44 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 		})
 	}
 }
+
+// TestHcOpencodeEffectiveModelChecksOnce: on transport=hc the effective-model
+// check runs once, inside the hc start, at the terminal address. A footer
+// verified there yields model_verified true with no "unverified" warning and a
+// single database query (review finding F1 of SOH-548: a second, legacy-path
+// check read the agent name as a target and warned falsely).
+func TestHcOpencodeEffectiveModelChecksOnce(t *testing.T) {
+	const model = "testprovider/test-model"
+	argv := []string{"writer", "--model", model, "--approvals", "full"}
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "writer", "opencode")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`},
+	)
+	payload, _ := json.Marshal(map[string]any{"text": modelFooterMatch, "complete": true})
+	rules = append(rules, fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(payload)})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, bin, "sqlite3", []fakecli.Rule{{Argv: []string{"-readonly"}, ArgvPrefix: true, Code: 1, Stderr: "Error: unable to open database file"}}); err != nil {
+		t.Fatal(err)
+	}
+	exit, out, stderr, _ := spawnHcExitWithConn(t, bin, argv, ctx, env, cwd, seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
+	if exit != nil {
+		t.Fatalf("unexpected exit: %+v stderr=%s", exit, stderr)
+	}
+	if n := strings.Count(stderr.String(), "could not read the effective model"); n != 0 {
+		t.Fatalf("unverified warnings = %d, want 0; stderr=%s", n, stderr)
+	}
+	if !strings.Contains(out.String(), `"model_verified":true`) {
+		t.Fatalf("stdout lacks model_verified true: %s", out)
+	}
+	calls, err := fakecli.ReadCalls(filepath.Join(bin, "sqlite3.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("sqlite3 calls = %d, want 1 (the check ran more than once)", len(calls))
+	}
+}

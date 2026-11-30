@@ -2065,9 +2065,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// one its recents hold. Like the hc path this runs before the ready
 	// result and before the roster row, so a refusal leaves no live row; the
 	// worker is closed and the spawn exits 7, the same startup family as the
-	// pi key check. An unreadable source only warns and marks the model
+	// pi key check (legacy only: under hc the start helper already ran it at the terminal address). An unreadable source only warns and marks the model
 	// unverified.
-	if !blocked && kind == "opencode" && o.model != "" {
+	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && kind == "opencode" && o.model != "" {
 		o.modelCheckRan = true
 		check := verifyOpenCodeStartModel(svc.Runtime, env, o.name, o.cwd, o.model, launchAt)
 		switch check.state {
