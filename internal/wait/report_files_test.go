@@ -17,6 +17,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 type reportFilesFixture struct {
@@ -336,10 +337,10 @@ func reportWaitInventory(t *testing.T, sd string) map[string]string {
 }
 
 func TestStatusReportFilesReadOnly(t *testing.T) {
-	for _, mode := range []string{"working", "newer", "older", "final", "disabled", "expired", "settled", "settled working", "gone", "unavailable"} {
+	for _, mode := range []string{"working", "newer", "older", "final", "disabled", "expired", "grace", "settled", "settled working", "gone", "unavailable"} {
 		t.Run(mode, func(t *testing.T) {
 			pane := "idle"
-			if mode == "working" || mode == "settled working" {
+			if mode == "working" || mode == "settled working" || mode == "grace" {
 				pane = "working"
 			}
 			if mode == "gone" || mode == "unavailable" {
@@ -361,6 +362,20 @@ func TestStatusReportFilesReadOnly(t *testing.T) {
 				f.ctx.Entries["report_working_max"] = core.ConfigEntry{Value: "0"}
 			case "expired":
 				writeWaitFile(f.sd, "worker", "report-stable-at", fmt.Sprintf("%d\t%s\n", platform.Now().Unix()-601, f.identity(t)))
+			case "grace":
+				// Review F2 (SOH-529): the command-path grace settle — a report
+				// complete for the recorded role, a working pane, and the
+				// wait-armed stability clock past settled_grace. The answer must
+				// read done, and the wait-dir inventory below must stay
+				// byte-identical across the calls: the grace settle promises
+				// "without advancing or changing wait state" and writes no
+				// marker (a report-settled write here would change the answer
+				// nothing but the directory, so only this diff pins it).
+				reportFilesWrite(t, f.report, completeImplementerReport)
+				if err := os.Chtimes(f.report, f.at, f.at); err != nil {
+					t.Fatal(err)
+				}
+				writeWaitFile(f.sd, "worker", "report-stable-at", fmt.Sprintf("%d\t%s\n", platform.Now().Unix()-46, f.identity(t)))
 			}
 			if strings.HasPrefix(mode, "settled") {
 				writeWaitFile(f.sd, "worker", "report-settled", f.identity(t)+"\n")
@@ -371,6 +386,9 @@ func TestStatusReportFilesReadOnly(t *testing.T) {
 			s := notInRosterFixture{cwd: f.tree, state: filepath.Dir(f.sd), ctx: f.ctx, env: f.env}
 			for i := 0; i < 2; i++ {
 				rc, out, stderr := s.run(t, []string{"worker"})
+				if mode == "grace" && strings.Contains(out, "report draft") {
+					t.Fatalf("the grace settle carried a draft cause: out=%q", out)
+				}
 				if rc != 0 || !strings.Contains(out, "worker\t"+want+"\t"+f.report+"\t") || stderr != "" || cause != "" && !strings.Contains(out, cause) {
 					t.Fatalf("rc=%d out=%q stderr=%q want=%s/%s", rc, out, stderr, want, cause)
 				}
@@ -381,5 +399,62 @@ func TestStatusReportFilesReadOnly(t *testing.T) {
 				t.Fatalf("wait changed: before=%#v after=%#v", before, after)
 			}
 		})
+	}
+}
+
+// TestStatusInspectCompleteReportGraceKeepsCap (review F1, SOH-529): the
+// byte-free inspection path the panel and the roster call keeps the
+// report_working_max cap alone on a complete, byte-stable report whose pane
+// still shows working past settled_grace: the `!readOnly && source == nil`
+// scope guard in reportObservation reserves the complete-report grace for the
+// command path. Both inspection forms — the acquired source (what roster,
+// doctor and the inventory collector pass) and the sourceless read-only
+// observation — must answer working with the draft cause, and the inspection
+// reaches done only past the cap. The command path over the same armed state
+// answers done as the positive control: without it a green inspection could
+// just mean the grace state never stood, and with it a dropped scope guard
+// (grace on every observation path) turns this test red.
+func TestStatusInspectCompleteReportGraceKeepsCap(t *testing.T) {
+	f := newSourceViewFixture(t, "worker\tp1\tclaude\treviewer\tanthropic\t\t\t\tmodel-x\t\t\t\n", []fakecli.Rule{
+		{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"working"}}}`},
+		{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Stdout: "Busy on the task 30%\n"},
+	})
+	// The complete reviewer report stands under the state reports dir (an
+	// approved observation root for the acquired source) with the pointer
+	// pointing at it; no sidecar, so the role gate judges the reviewer shape
+	// against the roster row's recorded role.
+	report := filepath.Join(f.sd, "reports", "report.md")
+	reportFilesWrite(t, report, completeReviewerReport)
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(report+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arm := func(elapsed int64) {
+		t.Helper()
+		writeWaitFile(f.sd, "worker", "report-stable-at", fmt.Sprintf("%d\t%s\n", platform.Now().Unix()-elapsed, reportIdentity(report, info)))
+	}
+	arm(46)
+	before := f.fixtureBefore(t)
+	if view := f.inspectWith(t, "worker"); view.State != "working" || view.TerminalState != "working" || !view.ReportReady {
+		t.Fatalf("source inspect at the grace: view=%+v, want working over the complete stable report (the inspection keeps the cap alone)", view)
+	}
+	if view := f.inspect(t, "ws", "worker"); view.State != "working" || view.TerminalState != "working" {
+		t.Fatalf("sourceless inspect at the grace: view=%+v, want working (the inspection keeps the cap alone)", view)
+	}
+	assertTreeUnchanged(t, "inspect", before, f.fixtureBefore(t))
+	// Positive control: the same armed state is a grace settle for the
+	// command path (the shipped parity decision), so the inspection's
+	// working answer is the scope guard, not an un-armed clock.
+	code, out, errOut := f.runStatus(t, []string{"worker"})
+	if code != 0 || errOut != "" || renderedState(t, out) != "done" {
+		t.Fatalf("command path at the grace: code=%d out=%q stderr=%q, want the done answer", code, out, errOut)
+	}
+	// Cap control: past report_working_max the inspection reaches done too.
+	arm(601)
+	if view := f.inspectWith(t, "worker"); view.State != "done" || !view.ReportReady {
+		t.Fatalf("source inspect past the cap: view=%+v, want done", view)
 	}
 }
