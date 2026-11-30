@@ -2,10 +2,13 @@ package cli
 
 // SOH-547: the duplicate re-dispatch sends nothing, so it never reports
 // wait_status=submitted — it reports wait_status=duplicate with the
-// nothing-was-sent stderr line. And when wait's own persisted observation
-// already records the open task settled without a report (the stable-screen
-// sidecars past settled_grace), the dispatch refuses before anything else
-// happens, exit 2: only an explicit --resend starts that task again.
+// nothing-was-sent stderr line. And when wait recorded the open task
+// settling without a report (the settled-at marker waitFor writes when it
+// reports settled-no-report) and a fresh status read at dispatch time still
+// shows the worker not working, the dispatch refuses before anything else
+// happens, exit 2: only an explicit --resend starts that task again. The age
+// of the stable-screen sidecars never decides: every working poll rewrites
+// them, so a duplicate of a still-working worker is never refused.
 
 import (
 	"bytes"
@@ -14,24 +17,31 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/dispatch"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
-// seedWaitSettlement writes what wait records for a settled worker with no
-// report: the stable-screen hash plus a grace clock settled_grace has long
-// passed. It is the record wait itself consults when it reports
-// settled-no-report; the duplicate guard consults the same record, reading
-// only state wait already wrote.
+// seedWaitSettlement writes what wait leaves behind for a settled worker with
+// no report: the settled-at marker (settlement time and the screen hash the
+// settlement was observed with) beside the stable-screen pair the settling
+// probe wrote. The duplicate guard consults the marker and a fresh status
+// read, never the pair's age.
 func seedWaitSettlement(t *testing.T, f *dispatchArrivalFixture) {
 	t.Helper()
-	for name, value := range map[string]string{"screen": "1234567890\n", "since": "1\n"} {
+	for name, value := range map[string]string{"screen": "1234567890\n", "since": "1\n", "settled-at": "1700000120 1234567890\n"} {
 		if err := os.WriteFile(filepath.Join(f.state, "ws", "wait", "worker."+name), []byte(value), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
+}
+
+func settledAtSidecarPath(f *dispatchArrivalFixture) string {
+	return filepath.Join(f.state, "ws", "wait", "worker.settled-at")
 }
 
 // taskFileSnapshot is every task file the dispatch could write: the composed
@@ -166,6 +176,85 @@ func TestDispatchSettledTaskRefusesDuplicate(t *testing.T) {
 	})
 }
 
+// SOH-547 F1 (the reviewer's scenario): one real wait whose last poll saw
+// the worker working leaves the screen/since pair behind and ages past
+// settled_grace while the worker keeps working. The duplicate re-dispatch of
+// that worker is the ordinary duplicate — exit 0, wait_status=duplicate,
+// nothing sent — never the settled-task refusal, because no wait ever
+// recorded a settlement and the worker is working.
+func TestDispatchDuplicateOfAWorkingWorkerIsNotRefused(t *testing.T) {
+	f := newDispatchArrivalFixture(t, "working", 1, 2, "", "0")
+	firstDispatch(t, f)
+	sd := filepath.Join(f.state, "ws")
+	base := time.Unix(1700000000, 0)
+	began := time.Now()
+	oldNow := platform.Now
+	platform.Now = func() time.Time { return base.Add(time.Since(began)) }
+	t.Cleanup(func() { platform.Now = oldNow })
+
+	// One real wait against the fixture: the fake herdr reports the worker
+	// working, so the probe writes the screen/since pair and the wait times
+	// out with the worker still working. No settled-at marker is written.
+	var waitOut, waitErr bytes.Buffer
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	platform.Stdout, platform.Stderr = &waitOut, &waitErr
+	waitCode := waitpkg.WaitFor([]string{"worker"}, sd, f.config, f.env, 300, false, f.root)
+	platform.Stdout, platform.Stderr = oldOut, oldErr
+	if waitCode != 9 {
+		t.Fatalf("wait code=%d out=%q, want the working timeout 9", waitCode, waitOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(sd, "wait", "worker.since")); err != nil {
+		t.Fatalf("the working poll did not write the since sidecar: %v", err)
+	}
+	if _, err := os.Stat(settledAtSidecarPath(f)); !os.IsNotExist(err) {
+		t.Fatalf("a working poll recorded a settled-at marker (err=%v)", err)
+	}
+
+	// 100 s pass with no further poll (settled_grace default 45); the worker
+	// is still working.
+	platform.Now = func() time.Time { return base.Add(100 * time.Second) }
+	code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 || dispatchOutputStatus(t, out) != "duplicate" {
+		t.Fatalf("code=%d out=%s stderr=%s, want exit 0 with wait_status=duplicate", code, out, errText)
+	}
+	if strings.Contains(errText, "settled without a report") {
+		t.Fatalf("a working worker was refused as settled without a report: %s", errText)
+	}
+	want := "soho: dispatch: 'worker' already has this brief open; nothing was sent (use --resend to send it again)"
+	if strings.Count(errText, want+"\n") != 1 {
+		t.Fatalf("stderr=%q, want exactly the nothing-was-sent line %q", errText, want)
+	}
+	if got := countDispatchCalls(mustCalls(t, f), "prompt"); got != 1 {
+		t.Fatalf("agent prompt calls=%d, want 1 (the duplicate sends nothing): %v", got, mustCalls(t, f))
+	}
+}
+
+// SOH-547 F1: even with the settled-at marker on disk, the refusal needs a
+// fresh status read that is not working. Here the duplicate path's fresh
+// agent get (call 1: the duplicate check runs before the pre-send read, and
+// the arrival check is off) reports the worker working, so the re-dispatch
+// takes the ordinary duplicate path.
+func TestDispatchSettledTaskMarkerWithWorkingFreshReadIsDuplicate(t *testing.T) {
+	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0",
+		fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Call: 1, Stdout: `{"result":{"agent":{"agent_status":"working","state_change_seq":2}}}`})
+	firstDispatch(t, f)
+	before := taskFileSnapshot(t, f)
+	seedWaitSettlement(t, f)
+	code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 || dispatchOutputStatus(t, out) != "duplicate" {
+		t.Fatalf("code=%d out=%s stderr=%s, want exit 0 with wait_status=duplicate (the fresh read says working)", code, out, errText)
+	}
+	if strings.Contains(errText, "settled without a report") {
+		t.Fatalf("a working worker was refused as settled without a report: %s", errText)
+	}
+	if got := countDispatchCalls(mustCalls(t, f), "prompt"); got != 1 {
+		t.Fatalf("agent prompt calls=%d, want 1 (the duplicate sends nothing): %v", got, mustCalls(t, f))
+	}
+	if after := taskFileSnapshot(t, f); !equalSnapshots(before, after) {
+		t.Fatalf("the duplicate changed task files: before=%d after=%d files", len(before), len(after))
+	}
+}
+
 func TestDispatchSettledTaskResendStillSends(t *testing.T) {
 	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	firstDispatch(t, f)
@@ -176,6 +265,11 @@ func TestDispatchSettledTaskResendStillSends(t *testing.T) {
 	}
 	if strings.Contains(errText, "settled without a report") || strings.Contains(errText, "already has this brief") {
 		t.Fatalf("--resend must not report the refusal or a duplicate: %s", errText)
+	}
+	// The sending dispatch clears wait's record: a later duplicate of the
+	// fresh send is decided by the new task, not by the old settlement.
+	if _, err := os.Stat(settledAtSidecarPath(f)); !os.IsNotExist(err) {
+		t.Fatalf("--resend left the settled-at marker behind (err=%v)", err)
 	}
 	var fields map[string]any
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &fields); err != nil {

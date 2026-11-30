@@ -56,24 +56,29 @@ func readWaitFile(sd, agent, name string) (string, bool) {
 }
 
 // SettledWithoutReport reports whether wait's own records still show the
-// agent settled without a report: the stable-screen marker and its grace
-// clock are on disk and the settled_grace has elapsed since the screen
-// stopped changing. The observation is not re-read from the terminal here:
-// the next wait revalidates it at report time (SOH-547), and dispatch
-// consults it only to decide that a duplicate re-dispatch of a task wait
-// already saw settle must go through --resend.
-func SettledWithoutReport(sd, agent string, ctx *core.Config, env platform.Env) bool {
-	marker, markerOK := readWaitFile(sd, agent, "screen")
-	sinceRaw, sinceOK := readWaitFile(sd, agent, "since")
-	if !markerOK || marker == "" || !sinceOK {
+// agent settled without a report: the settled-at marker waitFor writes when
+// it reports settled-no-report (the settlement time and the screen hash it
+// was observed with) is on disk, and a fresh state read taken right here
+// proves the worker is not working (SOH-547 F1). The stable-screen
+// sidecars are not consulted: every working poll rewrites that pair, so its
+// age alone never decides a settlement. A state read that shows the worker
+// working, and one that proves nothing (unavailable, unknown), keep the
+// duplicate re-dispatch on its ordinary wait_status=duplicate path.
+func SettledWithoutReport(sd, agent string, env platform.Env) bool {
+	raw, ok := readWaitFile(sd, agent, "settled-at")
+	if !ok {
 		return false
 	}
-	since, err := strconv.ParseFloat(strings.TrimSpace(sinceRaw), 64)
-	if err != nil {
+	parts := strings.Fields(raw)
+	if len(parts) != 2 || !uintPattern.MatchString(parts[0]) || parts[0] == "0" || !uintPattern.MatchString(parts[1]) {
 		return false
 	}
-	grace, _ := strconv.ParseFloat(core.Cfg(ctx, "settled_grace", "45", env), 64)
-	return float64(platform.Now().Unix())-since >= grace
+	switch readState(backend.New(env), agent).State {
+	case "idle", "blocked", "done", "gone", "error":
+		return true
+	default:
+		return false
+	}
 }
 
 // submitFailureState uses the confined metadata reader for both command and
@@ -1475,6 +1480,11 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 			}
 			switch tag {
 			case "done":
+				// SOH-547 F1: a later report that reaches done retires any
+				// settled-at marker still on disk, so the duplicate guard
+				// never refuses a re-dispatch on a settlement the worker
+				// later answered with a report.
+				removeWaitFile(sd, agent, "settled-at")
 				if observe {
 					// The report stays unsettled: no MarkTaskDone, metrics line,
 					// warning marker, mirror, git-tree audit, task-report sync,
@@ -1603,10 +1613,21 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 				if st.State == "working" || !markerOK || marker != hash {
 					writeWaitFile(sd, agent, "screen", hash+"\n")
 					writeWaitFile(sd, agent, "since", strconv.FormatInt(platform.Now().Unix(), 10)+"\n")
+					// SOH-547 F1: the settlement a previous wait recorded no
+					// longer stands, so its settled-at marker goes with the
+					// discarded grace: a duplicate re-dispatch while the
+					// worker is back must never be refused as settled.
+					removeWaitFile(sd, agent, "settled-at")
 					last[agent] = "working"
 					pending = append(pending, agent)
 					break
 				}
+				// SOH-547 F1: record the settlement this wait reports — the
+				// time and the screen hash it was observed with — so the
+				// dispatch duplicate guard can require a recorded settlement
+				// instead of reading one into existence from the age of the
+				// screen/since pair a working poll leaves behind.
+				writeWaitFile(sd, agent, "settled-at", fmt.Sprintf("%d %s\n", platform.Now().Unix(), hash))
 				// The last lines of the visible screen go in the JSON, as in
 				// the blocked case: an agent that settled without its report
 				// shows why (DJA-434: codex's hooks review screen took the

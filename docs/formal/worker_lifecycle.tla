@@ -14,7 +14,7 @@ EXTENDS Naturals, FiniteSets, TLC
 \*
 \* Report-based wait (ReportEventuallyObserved) holds only under the stated
 \* assumption that the worker does not stay blocked forever: the Go wait has no
-\* completion for a blocked terminal with a report (wait.go:472-518). README.md.
+\* completion for a blocked terminal with a report (wait.go:524-610). README.md.
 \*
 \* The "redispatch" mode models the SOH-547 stale settlement (issue
 \* djalmajr/soho#549): a settled task still open, its duplicate re-dispatch,
@@ -61,6 +61,7 @@ InitialState(m, st, assigned, report, closes, forced, owned, active) ==
    activity |-> IF m = "redispatch" THEN 1 ELSE 0,
    obsActivity |-> 0, settledCache |-> FALSE,
    contBudget |-> 1, settleBudget |-> 1,
+   settledAt |-> FALSE, dupStatus |-> "none",
    badStale |-> FALSE, badSubmitted |-> FALSE]
 
 Init == \E m \in Modes, st \in {"idle", "working", "blocked", "done"},
@@ -169,20 +170,35 @@ DupMiss(i) ==
 
 \* SOH-547 (fixed): the duplicate sends nothing and reports the truth about it.
 \* The one-send-once result carries wait_status=duplicate, never submitted
-\* (internal/cli/dispatch_history.go:218-262), and the settled-task refusal
+\* (internal/cli/dispatch_history.go:221-263), and the settled-task refusal
 \* below runs first, so a duplicate never reports a submission for a task wait
-\* already saw settle without a report.
+\* already saw settle without a report. The reported status is a variable
+\* (dupStatus): the dup-status-submitted experiment flips the value the
+\* duplicate reports and SubmittedMeansDelivered must catch it, so the
+\* invariant is falsifiable for the status value, not only for the refusal.
+\* The refusal condition (settledAt below with a non-working fresh read)
+\* appears here unguarded as the negative-control witness: under the intact
+\* guard DuplicateResult can only run when it is FALSE.
 DuplicateResult(i) ==
   /\ s.pc[i] = "dup-result"
-  /\ ~s.settledCache                               \* MUTATE dup-settled-refusal
-  /\ s' = [s EXCEPT !.badSubmitted = @ \/ s.settledCache, !.pc[i] = "end"]
+  /\ ~(s.settledAt /\ s.state[1] # "working")        \* MUTATE dup-settled-refusal
+  /\ s' = [s EXCEPT !.badSubmitted = @ \/ (s.settledAt /\ s.state[1] # "working"),
+             !.dupStatus = "duplicate",              \* MUTATE dup-status-submitted
+             !.pc[i] = "end"]
 
 \* The settled task (internal/wait/wait.go:58-82 SettledWithoutReport read by
-\* internal/cli/dispatch_history.go:218-245): the re-dispatch refuses with exit
-\* 2 and the --resend hint before any write, and sends nothing. The task and
-\* its report presence are unchanged, so the next action sees the same facts.
+\* internal/cli/dispatch_history.go:221-231): the re-dispatch refuses with exit
+\* 2 and the --resend hint before any write, and sends nothing. SOH-547 F1: it
+\* requires the settlement waitFor RECORDED (the settled-at marker the
+\* report-time write leaves, modeled by settledAt) and the fresh status read
+\* SettledWithoutReport takes at call time to prove the worker not working;
+\* s.state[1] # "working" is that fresh read's decision here (the model's
+\* state words for this scenario are idle, working, blocked and done; the
+\* code's inconclusive words unavailable and unknown have no model
+\* counterpart). The task and its report presence are unchanged, so the next
+\* action sees the same facts.
 DuplicateRefusal(i) ==
-  /\ s.pc[i] = "dup-result" /\ s.settledCache
+  /\ s.pc[i] = "dup-result" /\ s.settledAt /\ s.state[1] # "working"
   /\ s' = [s EXCEPT !.pc[i] = "end"]
 
 \* The Core guard is checked at the write, after the earlier Go read.
@@ -192,6 +208,7 @@ Send(i) ==
      /\ s.state[t] \in Ready                        \* MUTATE core-send-guard
      /\ s' = [s EXCEPT !.state[t] = "working", !.sent = TRUE,
                 !.activity = @ + 1,
+                !.settledAt = FALSE,
                 !.badCore = @ \/ s.state[t] \notin Ready, !.pc[i] = "end"]
 
 SendBusy(i) ==
@@ -257,8 +274,11 @@ CoreChange(t) ==
        s' = [s EXCEPT !.state[t] = st, !.external = @ - 1]
 
 WriteReport ==
+  \* SOH-547 F1: the write also stands for the wait that later reports this
+  \* report done, and that done branch removes any settled-at marker on disk
+  \* (internal/wait/wait.go:1482-1487 waitFor case "done").
   /\ s.sent /\ s.pointer /\ ~s.report
-  /\ s' = [s EXCEPT !.report = TRUE]
+  /\ s' = [s EXCEPT !.report = TRUE, !.settledAt = FALSE]
 
 \* External orchestrator explicitly finalizes a valid assignment; evidence,
 \* verdict selection and round validation are not modelled here.
@@ -298,29 +318,34 @@ WaitObserveNoReport ==
 \* A wait reports settled-no-report only while the settlement still stands at
 \* report time (SOH-547, fixed): waitFor re-reads the status and the visible
 \* screen and compares the hash with the marker the probe settled with before
-\* printing (internal/wait/wait.go:1586-1608). The model's recheck is that
+\* printing (internal/wait/wait.go:1609-1624). The model's recheck is that
 \* report-time read: the observation must be at least as new as the last
 \* orchestrated start of work, so a settlement whose worker resumed is not
-\* reported.
+\* reported. Reporting also records the settlement (settledAt, the settled-at
+\* marker waitFor writes beside the line, internal/wait/wait.go:1630):
+\* that record, not the cached observation, is what the dispatch duplicate
+\* refusal requires (SOH-547 F1).
 WaitReportSettled ==
   /\ s.mode = "redispatch" /\ s.settledCache
   /\ ~s.report
   /\ s.obsActivity = s.activity                    \* MUTATE stale-report-recheck
-  /\ s' = [s EXCEPT !.badStale = @ \/ (s.obsActivity # s.activity)]
+  /\ s' = [s EXCEPT !.badStale = @ \/ (s.obsActivity # s.activity),
+             !.settledAt = TRUE]
 
 \* The discarded settlement: the report-time read finds work started after the
 \* observation, so the wait restarts the grace clock on the current screen and
-\* keeps waiting instead of reporting (internal/wait/wait.go:1595-1604). The
-\* next observation records the activity it now sees.
+\* keeps waiting instead of reporting (internal/wait/wait.go:1613-1624). The
+\* discard branch removes any settled-at marker with the discarded grace, and
+\* the next observation records the activity it now sees.
 WaitDiscardStale ==
   /\ s.mode = "redispatch" /\ s.settledCache /\ ~s.report
   /\ s.obsActivity # s.activity
-  /\ s' = [s EXCEPT !.settledCache = FALSE]
+  /\ s' = [s EXCEPT !.settledCache = FALSE, !.settledAt = FALSE]
 
 \* Two stable observations abstract report identity plus the finite working
 \* timeout; the report is assumed stable, the clock advances, no new task.
 \* A blocked terminal does not complete the wait: reportAgentState has no
-\* blocked case and returns pending (internal/wait/wait.go:472-518), so polling
+\* blocked case and returns pending (internal/wait/wait.go:524-610), so polling
 \* makes no progress until the worker leaves the blocked state or the overall
 \* wait timeout ends the command (that timeout is not modelled).
 Blocked == Status(Target(1)) = "blocked"
@@ -358,17 +383,23 @@ OwnedCloseOnly == ~s.badOwner
 ReopenPreflight == s.touchedOld => s.admitted
 WaitHasReport == ~s.badWait
 ActiveAssignmentOwnsCompletion == ~s.badActiveWait /\ ~s.badActiveRelease
-\* SOH-547: a dispatch result that names a submission delivered one. The
-\* one-send-once duplicate reports wait_status=duplicate, and the re-dispatch
-\* of a task wait already saw settle without a report is refused with exit 2
-\* before any write (internal/cli/dispatch_history.go:218-262). Removing the
-\* dup-settled-refusal guard is the negative control: the duplicate for a
-\* settled task reports a submission that delivered no prompt.
-SubmittedMeansDelivered == ~s.badSubmitted
+\* SOH-547: two facts, each with its own negative control. (1) A re-dispatch
+\* of a task whose recorded settlement (settledAt) still stands with a
+\* non-working worker is refused with exit 2 before any write
+\* (internal/cli/dispatch_history.go:221-231): a duplicate that skips that
+\* refusal claims a result for a task whose report this path will never
+\* produce; removing the dup-settled-refusal guard is the control
+\* (badSubmitted). (2) The status a not-sent duplicate reports is
+\* wait_status=duplicate, never a submission (the dup-status-submitted value
+\* mutation flips the reported value and is violated): a duplicate never
+\* names a submission it did not make (internal/cli/dispatch_history.go:238,270).
+\* The Go tests and dispatch history keep the status field itself;
+\* here the value is the model variable dupStatus. README.md.
+SubmittedMeansDelivered == ~s.badSubmitted /\ s.dupStatus # "submitted"
 \* SOH-547: a reported settlement never rests on an observation that predates
 \* the worker's latest orchestrated start of work, because waitFor re-reads the
 \* status and the screen hash at report time and discards a settlement that no
-\* longer stands (internal/wait/wait.go:1586-1608). Removing the
+\* longer stands (internal/wait/wait.go:1609-1624). Removing the
 \* stale-report-recheck guard is the negative control: a continuation between
 \* the observation and its report survives in the persisted grace window, so a
 \* later wait exits with the earlier settled-no-report. README.md.

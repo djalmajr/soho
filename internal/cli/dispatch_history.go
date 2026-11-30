@@ -221,11 +221,12 @@ func findDispatchDuplicate(sd, agent, briefSHA, role string, amend bool) *dispat
 // submission it did not make. It prints the stderr line, then, with the
 // default wait, the same wait (its codes and JSON, plus duplicate_of) on the
 // task's current report; with --no-wait, the JSON with duplicate_of and 0.
-// When wait's own records already show that open task settled without a
-// report, it refuses with exit 2 instead: only --resend starts that task
-// again (SOH-547).
+// When wait recorded that open task settling without a report (the
+// settled-at marker) and a fresh status read shows the worker not working,
+// it refuses with exit 2 instead: only --resend starts that task again
+// (SOH-547). A still-working worker is never refused: the duplicate stands.
 func dispatchDuplicateResult(agent, role, kind string, dup *dispatchDuplicate, noWait bool, timeoutRaw string, sd string, ctx *core.Config, env platform.Env, cwd string) int {
-	if waitpkg.SettledWithoutReport(sd, agent, ctx, env) {
+	if waitpkg.SettledWithoutReport(sd, agent, env) {
 		core.DieFriction("dispatch: the open task of '"+agent+"' settled without a report; nothing was sent; run: soho dispatch "+agent+" <brief> --resend", 2, frictionLogPath, "dispatch")
 	}
 	fmt.Fprintf(platform.Stderr, "soho: dispatch: '%s' already has this brief open; nothing was sent (use --resend to send it again)\n", agent)
