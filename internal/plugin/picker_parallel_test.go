@@ -96,12 +96,7 @@ func pickerParallelFixture(t *testing.T, delays map[string]int, gated bool) (pla
 func pickerParallelEnv(t *testing.T, dir string) platform.Env {
 	t.Helper()
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}))
 	env["HERDR_BIN_PATH"] = filepath.Join(dir, "herdr")
 	return env
 }

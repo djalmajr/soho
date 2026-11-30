@@ -838,12 +838,7 @@ func isolatedHerdrEnv(t *testing.T, git string) platform.Env {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin, fakecli.EnvOptions{IncludeBasePath: true}) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin, fakecli.EnvOptions{IncludeBasePath: true}))
 	sep := string(os.PathListSeparator)
 	env["PATH"] = bin + sep + filepath.Dir(git) + sep + strings.TrimPrefix(env.Get("PATH"), bin+sep)
 	return env

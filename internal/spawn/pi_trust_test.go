@@ -57,15 +57,23 @@ func TestSpawnHcPiTrustDialog(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", tc.kind)
 			body, _ := json.Marshal(map[string]string{"text": tc.screen})
+			// Only the Codex case goes through the managed join; the Pi
+			// cases keep their original status observations.
+			status := tc.status
+			conn := newFakeSpawnRPCConn()
+			if tc.kind == "codex" {
+				status = managedCoreRecord("t7", "reviewer", "codex", "idle")
+				seedWorkerExitReceipt(conn)
+			}
 			rules := append(hcFixtureRules(),
-				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: tc.status},
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: status},
 				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(body)},
 				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "40", "--json"}, Stdout: string(body)},
 			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
-			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, newFakeSpawnRPCConn(), nil)
+			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, conn, nil)
 			code := 0
 			if exit != nil {
 				code = exit.Code

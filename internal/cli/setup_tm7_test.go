@@ -76,12 +76,7 @@ func newSetupTM7Fixture(t *testing.T) setupTM7Fixture {
 		t.Fatal(err)
 	}
 	fix.Env = platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			fix.Env[key] = value
-		}
-	}
+	testutil.MergeEnv(fix.Env, fakecli.Env(testutil.CleanEnv(t), bin))
 	for key := range fix.Env {
 		if key == "SOHO_FAKECLI_CONFIG" {
 			continue

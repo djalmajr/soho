@@ -187,6 +187,7 @@ func TestReleaseHcCloseProviderErrorSkipsWorkingRefusal(t *testing.T) {
 	working := `{"address":"t7","name":"worker","state":"live","turn":5,"reported":true,"status":{"state":"working"}}`
 	f := newReleaseHcFixture(t, []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: working},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("codex")},
 		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
 		{Argv: []string{"rm", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"removed":"t7"}`},
 	})
@@ -340,6 +341,9 @@ func TestReleaseProviderCauseBoundary(t *testing.T) {
 			writeReleaseProviderCause(t, sd, "worker", releaseProviderCauseV)
 		}},
 		{name: "capacity-only screen", screen: releaseCapacityScreen, setup: func(t *testing.T, sd string) {
+			writeReleaseProviderCause(t, sd, "worker", releaseProviderCauseV)
+		}},
+		{name: "unconfirmed stream log retains working refusal", screen: "Error: The response stopped arriving.", setup: func(t *testing.T, sd string) {
 			writeReleaseProviderCause(t, sd, "worker", releaseProviderCauseV)
 		}},
 		{name: "ordinary working screen", screen: "still working on the brief", setup: func(t *testing.T, sd string) {

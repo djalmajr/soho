@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -61,6 +62,10 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		core.DieFriction(message, 3, frictionLogPath, "reopen")
 	}
 	fields := strings.Split(line, "\t")
+	envDrop, err := spawn.RosterEnvDrop(fields)
+	if err != nil {
+		platform.Die("reopen: "+err.Error(), 2)
+	}
 	field := func(index int) string {
 		if index < len(fields) {
 			return fields[index]
@@ -76,6 +81,30 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		// spawn does. An explicit --model still wins over that resolution.
 		if modelOverride == "" && kind != wkind {
 			newModel = ""
+		}
+	}
+	// Same-kind managed native Core OMP is the only native reopen admitted.
+	// A kind transition involving OMP, another unsupported profile and an
+	// unprovable owner keep the earlier refusal before any destructive step.
+	nativeReopen := env.Get("SOHO_TRANSPORT") == "hc" && wkind == "omp" && kind == wkind
+	var admitted spawn.NativeOMPIdentity
+	if env.Get("SOHO_TRANSPORT") == "hc" && (wkind == "omp" || kind == "omp") && !nativeReopen {
+		platform.Die("reopen: native Core OMP workers cannot be reopened yet", 2)
+	}
+	if nativeReopen {
+		unlock, err := core.LockWorkerLifecycle(sd, agent)
+		if err != nil {
+			core.DieFriction("reopen: "+err.Error(), 4, frictionLogPath, "reopen")
+		}
+		defer unlock()
+		// Release and the replacement spawn reuse this one ownership boundary
+		// without taking a second, nested lock on the same name.
+		defer core.MarkWorkerLifecycleHeld(sd, agent)()
+		svc := backend.New(env)
+		var ok bool
+		admitted, ok = spawn.NativeOMPReopenAdmission(svc, sd, fields, env, cwd)
+		if !ok {
+			core.DieFriction(fmt.Sprintf("reopen: '%s' has no exact managed native OMP identity; nothing was closed", agent), 2, frictionLogPath, "reopen")
 		}
 	}
 	if kindOverride != "" && kind != wkind && native != "" {
@@ -123,7 +152,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		}
 	}
 
-	// DJA-392 fatia 2 R2: the roster's last field carries the worker's
+	// DJA-392 fatia 2 R2: a fixed roster field carries the worker's
 	// effective MCP choice; reopen forwards it so the respawn keeps the MCP
 	// it was opened with. A row without the field (predating it) passes no
 	// --mcp and the normal resolution decides, as in a fresh open.
@@ -137,8 +166,14 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if newEffort != "" {
 		spawnArgs = append(spawnArgs, "--effort", newEffort)
 	}
+	if kind == "omp" && wkind == "omp" && field(9) != "" {
+		spawnArgs = append(spawnArgs, "--approvals", field(9))
+	}
 	if mcp != "" {
 		spawnArgs = append(spawnArgs, "--mcp", mcp)
+	}
+	for _, name := range envDrop {
+		spawnArgs = append(spawnArgs, "--env-drop", name)
 	}
 	if native != "" {
 		spawnArgs = append(spawnArgs, "--")
@@ -152,10 +187,19 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if force {
 		releaseArgs = append(releaseArgs, "--force")
 	}
+	if nativeReopen {
+		// The proof must still be current at the close boundary: a session
+		// switch, replacement PID/binding or roster change since preflight
+		// keeps the old worker untouched.
+		current, ok := spawn.NativeOMPReopenAdmission(backend.New(env), sd, fields, env, cwd)
+		if !ok || current != admitted || core.RosterLine(sd, agent) != line {
+			core.DieFriction(fmt.Sprintf("reopen: '%s' identity changed before close; nothing was closed", agent), 2, frictionLogPath, "reopen")
+		}
+	}
 	oldOut := platform.Stdout
 	platform.Stdout = releaseDiscardWriter{}
 	defer func() { platform.Stdout = oldOut }()
-	code := cmdRelease(releaseArgs, ctx, env, cwd)
+	code := cmdReleaseWithExpectedRow(releaseArgs, ctx, env, cwd, releaseTarget{stateDir: sd, row: line})
 	// Successful release retires the task pointer before the replacement
 	// starts; spawn also retires legacy pointers on every new-agent path.
 	platform.Stdout = oldOut

@@ -19,6 +19,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -151,11 +152,29 @@ type Terminal struct {
 	PaneID   string
 	State    string
 	Sequence json.RawMessage
+	// LegacyWorkingClaudeReply carries the same successful Herdr agent get
+	// response used for State and Sequence. Wait uses it for strict identity
+	// corroboration without issuing a second pre-screen command.
+	LegacyWorkingClaudeReply string `json:"-"`
 	// NativeState is the terminal record's actual string lifecycle as
 	// reported by the backend (e.g. hc record's actual "live" or "finished";
 	// missing/non-string stays empty), independent of mapped agent activity
 	// in State. Source metadata for local verification, never a public field.
 	NativeState string
+	// NativePID is the terminal's own top-level positive integer process ID
+	// as reported by the backend's typed record (e.g. the hc get record's
+	// top-level "pid", never a foreground child's or a caller's guess). Zero
+	// means unknown: an absent, zero, negative, non-integer or overflowing
+	// value stays zero, never coerced. It is source metadata for a local
+	// identity join, never a public field, and it does not by itself assert
+	// liveness, a qualified address or any other caller policy.
+	NativePID int64
+	// NativeArgv is the argv of the same native record Get just read, in
+	// record order and byte-exact, with no shell split, configuration read
+	// or second lookup. Nil means the record did not carry a well-formed
+	// array of strings; a caller that needs launch flags must fail closed
+	// rather than infer them from a roster row or an active config.
+	NativeArgv []string `json:"-"`
 	// Parent is the native terminal address of its parent, or empty when
 	// the backend reports none. ParentKnown is false when the backend sent a
 	// parent that is not a string: Parent "" then proves nothing. Source
@@ -295,6 +314,29 @@ type Start struct {
 	// EnvOverrides. Empty adds nothing. The herdr backend ignores both.
 	RegistryDir string
 	Agent       string
+
+	// EnvDrop removes named entries at the native macOS or Linux worker's
+	// final exec, after any login shell profile. Empty keeps the normal
+	// launch. The legacy Herdr backend ignores it.
+	EnvDrop []string
+
+	// WorkerExit, when non-nil, asks the native backend to start this worker
+	// under the private workerexit supervisor in the given short owned root.
+	// The backend wraps the already resolved assistant program and its argv
+	// after its own executable lookup and before env-drop and login-shell
+	// wrapping, so the final exec order is login shell -> env filter ->
+	// supervisor -> assistant. No user-facing argument is changed.
+	WorkerExit *WorkerExitLaunch
+}
+
+// WorkerExitLaunch names the short owned directory that an already prepared
+// workerexit session allocated. The backend validates it and never creates or
+// adopts a root itself.
+type WorkerExitLaunch struct {
+	Root string
+	// Adapter names the private runtime the supervisor child should run
+	// instead of the assistant CLI directly. Empty keeps the generic path.
+	Adapter string
 }
 
 // StartupDialogAction directs readiness polling after a dialog observation.
@@ -748,6 +790,129 @@ type Waker interface {
 	Wake(ctx context.Context, target Target, max time.Duration, call Call) Reply[string]
 }
 
+// CoreDeparture is the raw record the managed Pi close needs. It is kept out
+// of Terminal so Get's state word and the general Close semantics stay as
+// they are: a missing exact record is Present false, and a normal exit is a
+// finished record with reason exited, exit code 0 and no signal.
+type CoreDeparture struct {
+	Present bool
+	// Address is the address observed on the record itself. Departure
+	// refuses a record whose address is not exactly the requested one.
+	Address string
+	State   string
+	Reason  string
+	// ExitCode is nil unless the record carries a JSON number. A string,
+	// an absent field and a malformed value are all nil, never zero.
+	ExitCode *int
+	// SignalKind is "null" only when the record has an explicit JSON null.
+	// "missing", "string", "number" and "other" are distinct refusals.
+	SignalKind  string
+	SignalValue string
+	// Argv is the record's own argument vector. A managed launch is
+	// recognized only by its generated asset argument at the exact address.
+	Argv []string
+	// Name, Parent, Cwd and WorkspaceID are the record's own identity labels.
+	// CreatedMS is the exact numeric creation timestamp; zero means the
+	// record did not carry one. PID is the record's authoritative top-level
+	// process ID. All are part of CoreRecordID.
+	Name        string
+	Parent      string
+	Cwd         string
+	WorkspaceID string
+	PID         int64
+	CreatedMS   int64
+	// ArgvDigest is a SHA-256 of the raw argv, so a binding can carry the
+	// argv identity without storing prompt-bearing argument text.
+	ArgvDigest string
+}
+
+// CoreRecordID is the immutable identity of one Core terminal record. It is
+// read from the same typed record projection for live and finished states and
+// is the only basis for deciding that a later record is the same launch.
+type CoreRecordID struct {
+	Address    string `json:"address"`
+	Name       string `json:"name"`
+	Parent     string `json:"parent"`
+	Workspace  string `json:"workspace"`
+	ArgvDigest string `json:"argv_digest"`
+	PID        int64  `json:"pid"`
+	CreatedMS  int64  `json:"created_ms"`
+}
+
+// ImmutableID projects the identity fields that must not change between the
+// prepared launch, the cooperative request, the finished record and the final
+// read before removal. A zero CreatedMS or PID never matches a qualified ID.
+func (d CoreDeparture) ImmutableID() CoreRecordID {
+	return CoreRecordID{
+		Address: d.Address, Name: d.Name, Parent: d.Parent,
+		Workspace: d.WorkspaceID, ArgvDigest: d.ArgvDigest,
+		PID: d.PID, CreatedMS: d.CreatedMS,
+	}
+}
+
+// Matches reports whether two immutable identities are exactly the same.
+func (id CoreRecordID) Matches(other CoreRecordID) bool {
+	return id == other && id.PID > 0 && id.CreatedMS > 0 && id.Address != ""
+}
+
+// Qualified reports whether an identity carries the exact numeric fields the
+// managed close requires before it can authorize any action.
+func (id CoreRecordID) Qualified() bool {
+	return id.Address != "" && id.PID > 0 && id.CreatedMS > 0
+}
+
+// Finished reports an existing record in Core's finished state. It does not
+// claim a normal exit: the typed predicate below is the only authority for a
+// managed remove.
+func (d CoreDeparture) Finished() bool {
+	return d.Present && d.State == "finished"
+}
+
+// NormalExit is the only departure the managed path may act on before a
+// remove: the exact record, finished, reason exited, a numeric zero exit code
+// and an explicitly null signal. Missing, numeric, string and malformed
+// signals cannot satisfy it.
+func (d CoreDeparture) NormalExit() bool {
+	return d.Present && d.Address != "" && d.State == "finished" &&
+		d.Reason == "exited" && d.ExitCode != nil && *d.ExitCode == 0 &&
+		d.SignalKind == "null"
+}
+
+// CooperativeExit reports an observed, typed cooperative close: the exact
+// finished record must name reason "exited", carry the expected numeric exit
+// code and an explicit null signal. A string, a missing signal or a different
+// code is not an authenticated cooperative outcome.
+func (d CoreDeparture) CooperativeExit(code int) bool {
+	return d.Present && d.State == "finished" && d.Reason == "exited" &&
+		d.ExitCode != nil && *d.ExitCode == code && d.SignalKind == "null"
+}
+
+// SignalDisplay names the observed signal for a diagnostic without treating
+// any non-null kind as a normal departure.
+func (d CoreDeparture) SignalDisplay() string {
+	if d.SignalKind == "string" {
+		return fmt.Sprintf("string %q", d.SignalValue)
+	}
+	if d.SignalKind == "" {
+		return "missing"
+	}
+	return d.SignalKind
+}
+
+// ManagedCore is the optional Core capability for the Pi graceful-close
+// path. It is implemented only by the native Core backend; other backends
+// simply do not expose it, and the managed path reports that as unproven
+// rather than falling through to a destructive close.
+type ManagedCore interface {
+	// Departure reads the raw record of the exact target address. A missing
+	// record is a valid reply with Present false, not an error.
+	Departure(ctx context.Context, target Target, call Call) Reply[CoreDeparture]
+	// RemoveOnly removes the record of an already finished terminal without
+	// killing it. Value false means the exact record was already gone; a
+	// record that is not finished is a failure, never a removal.
+	RemoveOnly(ctx context.Context, target Target, call Call) Reply[bool]
+}
+
 // ValidTerminalName reports whether name satisfies the native terminal name
 // rule: 1-32 characters of a-z 0-9 - _. The hc backend enforces it on every
 // start, and callers that derive a terminal name check it with this function,
@@ -808,6 +973,18 @@ type ChildRunner interface {
 	// when a record was removed, and false, without an error, when there is
 	// none: no such terminal, a live one, or one of another parent.
 	RemoveFinishedChild(ctx context.Context, name string, call Call) Reply[bool]
+}
+
+// ManagedExitCore is the optional scoped removal capability for a managed
+// cooperative close whose typed exit code is not the Pi normal zero. It is
+// separate from ManagedCore so existing Pi consumers keep their narrow
+// remove-only contract. A backend that does not implement it can never remove
+// a cooperative non-zero departure.
+type ManagedExitCore interface {
+	// RemoveCooperative removes the record of an exact finished terminal
+	// whose typed departure is either a normal zero exit or the expected
+	// cooperative code with reason exited and an explicit null signal.
+	RemoveCooperative(ctx context.Context, target Target, call Call, code int, id CoreRecordID) Reply[bool]
 }
 
 // Services is the set of capabilities a backend provides, built once per

@@ -27,11 +27,88 @@ import (
 	"github.com/djalmajr/soho/internal/hc"
 	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn/codexhooks"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
+
+// skipUnlessPiManagedChannelHost gates a test of the managed Pi shutdown
+// channel's supported path to the hosts where the product arms it: the
+// piManagedLaunch in internal/spawn/spawn.go returns nil unless runtime.GOOS
+// is "darwin" or "linux" (and the channel's reads need the atomic no-follow
+// open, internal/platform/regular_open_unix.go //go:build unix). The Pi
+// fail-closed proof on other platforms is the refusal in
+// internal/pishutdown/channel_windows_test.go and the spawn fallback
+// documented at the arm site.
+func skipUnlessPiManagedChannelHost(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("managed Pi shutdown channel: unsupported on windows (spawn.piManagedLaunch arms only on darwin and linux)")
+	}
+}
+
+// skipUnlessWorkerExitSupervisorBuilt gates a test of the worker-exit
+// supervised-launch supported path: internal/workerexit/workerexit_unix.go
+// carries //go:build (darwin && !ios) || (linux && !android) and
+// internal/workerexit/workerexit_other.go's Supervise answers the fixed
+// ErrUnsupported before parsing anything. The probe calls that same entry
+// with no control arguments: the parse refuses with the fixed malformed
+// error and nothing is claimed, opened or sent. Windows keeps its fail-closed
+// proof in cmd/soho TestWorkerExitEntryRouting.
+func skipUnlessWorkerExitSupervisorBuilt(t *testing.T) {
+	t.Helper()
+	if _, err := workerexit.Supervise(nil); errors.Is(err, workerexit.ErrUnsupported) {
+		t.Skip("worker-exit supervision: unsupported on this platform (workerexit: unsupported on this platform)")
+	}
+}
+
+// noFollowOpenSupported asks the product's own primitive whether this build
+// can open a file atomically without following the last symlink:
+// platform.OpenRegularFileNoFollow answers errors.ErrUnsupported where the
+// open carries no no-follow flag (internal/platform/regular_open_other.go,
+// //go:build !unix, mirrored by internal/platform/regular_open_unix.go
+// //go:build unix). Every managed native OMP launch proof in this package
+// writes and reads the private binding through it (ompevents.WriteLaunchState
+// re-reads with ReadLaunchState, internal/ompevents/materialize.go), so a
+// test of one of those supported paths runs only where the answer is yes.
+// The probe shape follows internal/cli/managed_native_support_test.go.
+func noFollowOpenSupported(t *testing.T) bool {
+	t.Helper()
+	probe := filepath.Join(t.TempDir(), "no-follow")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := platform.OpenRegularFileNoFollow(probe)
+	if errors.Is(err, errors.ErrUnsupported) {
+		return false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return true
+}
+
+// skipUnlessManagedOMPEvidence gates a test of the managed native OMP launch
+// and reuse supported path: armOMPEventsCore writes the private launch
+// binding through ompevents.WriteLaunchState, whose re-read is a no-follow
+// open, and every managed reuse admission reads it back through
+// ompevents.ReadLaunchState, the same open (internal/spawn/spawn_omp_policy.go).
+// Windows keeps its fail-closed proof in
+// TestSpawnManagedOMPCoreBindingRefusesOnWindows and the refusal cases that
+// stay ungated here.
+func skipUnlessManagedOMPEvidence(t *testing.T) {
+	t.Helper()
+	if !noFollowOpenSupported(t) {
+		t.Skip("managed native OMP launch proof: unsupported on windows (no atomic no-follow open)")
+	}
+}
 
 const (
 	hcCallerTerminal = `{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`
@@ -202,6 +279,7 @@ func hcSpawnFixture(t *testing.T, role, kind string) (cwd, bin, state string, en
 	}
 	env = platform.Env{
 		"PATH": bin, "HOME": root, "TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin,
+		"GORACE":         fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 		"SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles,
 		"SOHO_DIR": state, "SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1",
 		"SOHO_LANES": "off", "SOHO_NOWRITE": "0", "SOHO_WAIT_POLL_MS": "1",
@@ -285,6 +363,14 @@ func spawnHc(t *testing.T, bin string, argv []string, ctx *core.Config, env plat
 	t.Helper()
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 	return spawnHcWithConn(t, bin, argv, ctx, env, cwd, conn)
+}
+
+// spawnHcPrimary runs a fresh managed opencode spawn; the conn publishes the
+// exact receipt at the wrapper seam, so the join binds instead of waiting for
+// a receipt a plain fake conn would never write.
+func spawnHcPrimary(t *testing.T, bin string, argv []string, ctx *core.Config, env platform.Env, cwd string) (out, stderr *bytes.Buffer, calls []fakecli.Call) {
+	t.Helper()
+	return spawnHcWithConn(t, bin, argv, ctx, env, cwd, seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
 }
 
 func spawnHcWithConn(t *testing.T, bin string, argv []string, ctx *core.Config, env platform.Env, cwd string, conn *fakeSpawnRPCConn) (out, stderr *bytes.Buffer, calls []fakecli.Call) {
@@ -386,13 +472,18 @@ func TestSpawnHcWorkersRunWithTheHerdrArgv(t *testing.T) {
 			if tc.kind == "codex" {
 				agent = append(agent, "-c", "check_for_update_on_startup=false")
 			}
+			workerStatus := hcReadyWorker
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			if tc.kind == "codex" {
+				workerStatus = managedCoreRecord("t7", tc.role, "codex", "idle")
+				seedWorkerExitReceipt(conn)
+			}
 			rules := append(hcFixtureRules(),
-				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerStatus},
 			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
-			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 			out, _, calls := spawnHcWithConn(t, bin, []string{tc.role}, ctx, env, cwd, conn)
 			assertHcOnlyReads(t, bin, calls)
 
@@ -430,7 +521,25 @@ func TestSpawnHcWorkersRunWithTheHerdrArgv(t *testing.T) {
 			for _, a := range gotArgv {
 				strArgv = append(strArgv, fmt.Sprint(a))
 			}
-			if strings.Join(strArgv, "\x00") != strings.Join(wantArgv, "\x00") {
+			if tc.kind == "codex" && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+				// Native Codex runs behind the owned supervisor wrapper: the
+				// helper, worker-exit mode, private root and adapter precede
+				// the delimiter, and the exact assistant argv follows it.
+				sep := -1
+				for i, token := range strArgv {
+					if token == "--" {
+						sep = i
+						break
+					}
+				}
+				if sep < 0 || sep != 6 || strArgv[1] != workerexit.Mode || strArgv[2] != "--root" ||
+					strArgv[4] != "--adapter" || strArgv[5] != workerexit.CodexAdapter {
+					t.Fatalf("managed wrapper prefix=%q", strArgv)
+				}
+				if got := strings.Join(strArgv[sep+1:], "\x00"); got != strings.Join(wantArgv, "\x00") {
+					t.Fatalf("assistant argv after delimiter=%q, want %q", got, strings.Join(wantArgv, "\x00"))
+				}
+			} else if strings.Join(strArgv, "\x00") != strings.Join(wantArgv, "\x00") {
 				t.Fatalf("argv=%q, want %q", strArgv, wantArgv)
 			}
 			if params["no_notify"] != true || params["outlive_parent"] != true || params["wait"] != false {
@@ -445,6 +554,198 @@ func TestSpawnHcWorkersRunWithTheHerdrArgv(t *testing.T) {
 				t.Fatalf("roster row %v, want %s in pane t7 with kind %s", f, tc.role, tc.kind)
 			}
 		})
+	}
+}
+
+// installPiHelp gives the fixture's fake Pi a --help rule. The probe reads
+// the same SOHO_FAKECLI_CONFIG the fixture installs, so it observes this
+// scripted help like any other local Pi invocation.
+func installPiHelp(t *testing.T, bin string, help string) {
+	t.Helper()
+	script := map[string]any{
+		"log":   filepath.Join(bin, "pi.calls.jsonl"),
+		"rules": []map[string]any{{"argv": []string{"--help"}, "stdout": help}},
+	}
+	b, err := json.Marshal(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "pi.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hcRunArgv(t *testing.T, conn *fakeSpawnRPCConn) []string {
+	t.Helper()
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	values, ok := params["argv"].([]any)
+	if !ok {
+		t.Fatalf("argv not a slice: %v", params["argv"])
+	}
+	argv := make([]string, 0, len(values))
+	for _, value := range values {
+		argv = append(argv, fmt.Sprint(value))
+	}
+	return argv
+}
+
+func TestSpawnHcPiManagedChannelArgvAndIndex(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>  load extension\n")
+	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+
+	argv := hcRunArgv(t, conn)
+	if len(argv) < 2 || argv[len(argv)-2] != "-e" || !filepath.IsAbs(argv[len(argv)-1]) {
+		t.Fatalf("argv must end with the absolute -e asset: %q", argv)
+	}
+	launch, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil {
+		t.Fatalf("managed launch was not indexed by the exact address: %v", err)
+	}
+	if launch.AssetPath != argv[len(argv)-1] {
+		t.Fatalf("indexed asset %q != argv asset %q", launch.AssetPath, argv[len(argv)-1])
+	}
+	row := rosterRow(t, state, "sX")
+	if strings.Contains(row[13], "-e") || strings.Contains(row[13], "pishutdown") {
+		t.Fatalf("generated -e flag leaked into the persisted native argv: %q", row[13])
+	}
+	f, ok := os.Stat(launch.AssetPath)
+	if ok != nil || f.Mode().Perm()&0077 != 0 {
+		t.Fatalf("asset missing or not restricted: %v %v", f, ok)
+	}
+}
+
+func TestSpawnHcPiWithoutExtensionFlagKeepsLegacyArgv(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  --model <name>\n")
+	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+
+	argv := hcRunArgv(t, conn)
+	for _, arg := range argv {
+		if arg == "-e" || strings.Contains(arg, "pishutdown") {
+			t.Fatalf("old Pi received a managed asset: %q", argv)
+		}
+	}
+	if _, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("no index was expected for an old Pi: %v", err)
+	}
+}
+
+func TestSpawnHcPiHelpProseIsNotAnExtensionDeclaration(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	for _, tc := range []struct{ name, help string }{
+		{"prose", "Use --extension to load a file in a new shell.\n"},
+		{"diagnostic", "wrapper ready\n  --extension is unsupported here\n"},
+		{"generic banner", "Usage: tool [options]\n  --model <id>  choose a model\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+			installPiHelp(t, bin, tc.help)
+			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+			for _, arg := range hcRunArgv(t, conn) {
+				if arg == "-e" || strings.Contains(arg, "pishutdown") {
+					t.Fatalf("inconclusive help still attached a channel: %q", arg)
+				}
+			}
+			if _, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+				t.Fatalf("no index expected: %v", err)
+			}
+		})
+	}
+}
+
+func TestSpawnHcPiIndexFailureRefusesLiveLaunch(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	installPiHelp(t, bin, "Usage: pi [options]\n  -e, --extension <file>  load extension\n")
+	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	sd := filepath.Join(state, "sX")
+	if err := os.MkdirAll(sd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	if err := os.Symlink(other, filepath.Join(sd, "pishutdown")); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v, want code 4; stderr=%s", exit, stderr.String())
+	}
+	diagnostic := exit.Msg + "\n" + stderr.String()
+	if !strings.Contains(diagnostic, "could not be indexed") || strings.Contains(diagnostic, "legacy") {
+		t.Fatalf("diagnostic must keep the managed refusal without a legacy downgrade: %q", diagnostic)
+	}
+	roster, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(roster), "\tt7\t") {
+		t.Fatalf("a live managed terminal was registered without its index: %q", roster)
+	}
+	entries, err := os.ReadDir(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channelDirs := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "pishutdown-") && entry.IsDir() {
+			channelDirs++
+		}
+	}
+	if channelDirs != 1 {
+		t.Fatalf("the only channel was not preserved: dirs=%d", channelDirs)
+	}
+}
+
+func TestSpawnHcPiReopenCreatesNewChannel(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "implementer", "--json"}, Stdout: `{"address":"t7","name":"implementer","state":"finished","exit_code":0,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"get", "t8", "--json"}, Stdout: `{"address":"t8","state":"live","reported":true,"status":{"state":"idle"}}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
+	first, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRun := `{"jsonrpc":"2.0","id":2,"result":{"address":"t8"}}`
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+secondRun+"\n"))
+	second, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.LaunchID == second.LaunchID || first.AssetPath == second.AssetPath {
+		t.Fatalf("reopen reused a channel: %+v / %+v", first, second)
+	}
+	if row := rosterRow(t, state, "sX"); row[1] != "t8" || strings.Contains(row[13], "-e") {
+		t.Fatalf("reopen roster row incorrect: %q", row)
 	}
 }
 
@@ -662,6 +963,9 @@ func TestSpawnHcBlockedStartPreservesTerminalAndExitsSeven(t *testing.T) {
 	if f[0] != "worker" || f[1] != "t7" || f[2] != "pi" || f[5] != "1" {
 		t.Fatalf("roster row = %v, want worker, t7, pi, created_pane=1", f)
 	}
+	if dirs := managedChannelDirs(t, filepath.Join(state, "sX")); len(dirs) != 0 {
+		t.Fatalf("legacy trust blocking created a managed channel: %v", dirs)
+	}
 }
 
 func TestSpawnHcBlockedStartWithoutMsg(t *testing.T) {
@@ -793,6 +1097,278 @@ func (m *missingAddrBlockedTerminal) Start(ctx context.Context, start transport.
 	}
 }
 
+func releasedPaneRow(t *testing.T, sd, name, address string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(sd, "released-panes.tsv"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		t.Fatalf("released-panes registry unreadable: %v", err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, name+"\t"+address+"\t") {
+			return line
+		}
+	}
+	return ""
+}
+
+func managedChannelDirs(t *testing.T, sd string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := []string{}
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "pishutdown-") {
+			dirs = append(dirs, entry.Name())
+		}
+	}
+	return dirs
+}
+
+func TestSpawnHcBlockedManagedStartPreservesChannelAndIndex(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>  load extension\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"blocked","msg":"Trust project folder?"}}`},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: `{"text":"Trust project folder?\n"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, out, stderr, calls := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v stderr=%s, want exit 7", exit, stderr.String())
+	}
+	argv := hcRunArgv(t, conn)
+	if len(argv) < 2 || argv[len(argv)-2] != "-e" {
+		t.Fatalf("blocked managed launch lost its -e asset: %q", argv)
+	}
+	launch, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil {
+		t.Fatalf("blocked managed launch was not indexed by the exact address: %v", err)
+	}
+	if launch.AssetPath != argv[len(argv)-1] {
+		t.Fatalf("indexed asset %q != argv asset %q", launch.AssetPath, argv[len(argv)-1])
+	}
+	if _, err := os.Stat(launch.AssetPath); err != nil {
+		t.Fatalf("blocked launch asset was removed: %v", err)
+	}
+	if row := rosterRow(t, state, "sX"); row[1] != "t7" || row[2] != "pi" {
+		t.Fatalf("blocked managed row = %q", row)
+	}
+	if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
+		t.Fatalf("stdout missing blocked status: %q", out.String())
+	}
+	for _, c := range calls {
+		if c.Argv[0] == "kill" || c.Argv[0] == "rm" || c.Argv[0] == "keys" || c.Argv[0] == "send" {
+			t.Fatalf("blocked start must not touch the terminal: %v", c.Argv)
+		}
+	}
+}
+
+func TestSpawnHcBlockedManagedIndexFailureRefusesRegistration(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"blocked","msg":"Trust project folder?"}}`},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: `{"text":"Trust project folder?\n"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	sd := filepath.Join(state, "sX")
+	if err := os.MkdirAll(sd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(sd, "pishutdown")); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v stderr=%s, want the actionable index refusal", exit, stderr.String())
+	}
+	if !strings.Contains(exit.Msg, "could not be indexed") {
+		t.Fatalf("diagnostic=%q, want the actionable index refusal", exit.Msg)
+	}
+	roster, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err == nil && strings.Contains(string(roster), "\tt7\t") {
+		t.Fatalf("blocked worker was registered without its index: %q", roster)
+	}
+	if dirs := managedChannelDirs(t, sd); len(dirs) != 1 {
+		t.Fatalf("channel was not preserved after index failure: %v", dirs)
+	}
+}
+
+func TestSpawnHcManagedFailedReadinessConfirmedCloseDiscardsChannel(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"removed":"t7"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v, want exit 4", exit)
+	}
+	if dirs := managedChannelDirs(t, filepath.Join(state, "sX")); len(dirs) != 0 {
+		t.Fatalf("channel survived a confirmed close: %v", dirs)
+	}
+}
+
+func TestSpawnHcManagedFailedReadinessConfirmedCloseLeavesNoRecoveryRow(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"removed":"t7"}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v, want exit 4", exit)
+	}
+	sd := filepath.Join(state, "sX")
+	if _, err := pishutdown.LookupLaunch(sd, "t7"); !errors.Is(err, pishutdown.ErrNotManaged) {
+		t.Fatalf("index survived confirmed close: %v", err)
+	}
+	if row := releasedPaneRow(t, sd, "worker", "t7"); row != "" {
+		t.Fatalf("orphan row survived confirmed close: %q", row)
+	}
+}
+
+func TestSpawnHcManagedFailedReadinessRegistryWriteFailureGivesManualGuidance(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"live"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Code: 1, Stderr: `{"error":{"kind":"internal","message":"rm failed"}}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	sd := filepath.Join(state, "sX")
+	if err := os.MkdirAll(filepath.Join(sd, "released-panes.tsv"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v stderr=%s, want the existing spawn failure", exit, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "release worker --close") {
+		t.Fatalf("no named-release hint without an orphan row: %s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "hc kill t7 && hc rm t7") {
+		t.Fatalf("stderr must give terminal-address guidance: %s", stderr.String())
+	}
+	if _, err := pishutdown.LookupLaunch(sd, "t7"); err != nil {
+		t.Fatalf("exact channel index was not preserved: %v", err)
+	}
+	if dirs := managedChannelDirs(t, sd); len(dirs) != 1 {
+		t.Fatalf("owned channel was not preserved: %v", dirs)
+	}
+	roster, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err == nil && strings.Contains(string(roster), "\tt7\t") {
+		t.Fatalf("a failed launch was registered live: %q", roster)
+	}
+}
+
+func TestSpawnHcManagedFailedReadinessFailedCloseRetainsChannel(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Code: 1, Stderr: `{"error":{"kind":"internal","message":"rm failed"}}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit=%+v, want exit 4", exit)
+	}
+	if !strings.Contains(stderr.String(), "its managed Pi channel and orphan row were recorded") {
+		t.Fatalf("stderr must say the channel and orphan row were recorded: %s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "release worker --close can recover it by terminal t7") {
+		t.Fatalf("stderr must name the recoverable release only when both records exist: %s", stderr.String())
+	}
+	sd := filepath.Join(state, "sX")
+	if _, err := pishutdown.LookupLaunch(sd, "t7"); err != nil {
+		t.Fatalf("failed launch was not indexed by the exact address: %v", err)
+	}
+	if row := releasedPaneRow(t, sd, "worker", "t7"); !strings.Contains(row, "\tpi\t") {
+		t.Fatalf("orphan row = %q, want (worker, t7, pi)", row)
+	}
+	roster, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err == nil && strings.Contains(string(roster), "\tt7\t") {
+		t.Fatalf("a failed launch was registered in the live roster: %q", roster)
+	}
+	dirs := managedChannelDirs(t, sd)
+	if len(dirs) != 1 {
+		t.Fatalf("channel was discarded after an unconfirmed close: %v", dirs)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Join(state, "sX"), dirs[0], "extension.ts")); err != nil {
+		t.Fatalf("owned asset missing after unconfirmed close: %v", err)
+	}
+}
+
+func TestSpawnHcManagedProviderKeyFailureRetainsChannel(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle"}}`},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: `{"text":"No API key found for openai\n"}`},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"live"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Code: 1, Stderr: `{"error":{"kind":"internal","message":"rm failed"}}`},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v, want provider-key exit 7", exit)
+	}
+	launch, err := pishutdown.LookupLaunch(filepath.Join(state, "sX"), "t7")
+	if err != nil {
+		t.Fatalf("provider-key failure lost its index: %v", err)
+	}
+	if _, err := os.Stat(launch.AssetPath); err != nil {
+		t.Fatalf("provider-key failure lost its asset: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "its managed Pi channel and orphan row were recorded") {
+		t.Fatalf("stderr must explain the recoverable state: %s", stderr.String())
+	}
+	if row := releasedPaneRow(t, filepath.Join(state, "sX"), "worker", "t7"); !strings.Contains(row, "\tpi\t") {
+		t.Fatalf("provider-key failure has no orphan row: %q", row)
+	}
+}
+
 func TestSpawnHcBlockedStartPreservesNameConflictSuffix(t *testing.T) {
 	// When initial name conflicts with an existing terminal (name_taken),
 	// the suffixed candidate (worker-2) is preserved under blocked startup.
@@ -881,7 +1457,7 @@ func TestSpawnHcOrdinaryFailureClosesTerminal(t *testing.T) {
 func TestSpawnHcFailedCloseWarnsWithTheAddress(t *testing.T) {
 	// A genuinely cleanup-eligible failure whose close fails still dies with exit 4,
 	// and warns first that the terminal may still hold the name.
-	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "")
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished","exit_code":1,"reason":"exited"}`},
 		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"live"}`},
@@ -891,7 +1467,15 @@ func TestSpawnHcFailedCloseWarnsWithTheAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn)
+	disconnect := func(args []string, result platform.RunResult) platform.RunResult {
+		if len(args) > 0 && args[0] == "rm" {
+			if err := os.Remove(filepath.Join(bin, "hc.json")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result
+	}
+	exit, _, stderr, _ := spawnHcExitWithLaunch(t, bin, []string{"worker", "--kind", "pi"}, ctx, env, cwd, conn, disconnect)
 	if exit == nil || exit.Code != 4 || exit.Msg != "agent worker exited during startup (exit 1, exited)" {
 		t.Fatalf("exit=%+v, want exit 4 with exited message", exit)
 	}
@@ -899,21 +1483,27 @@ func TestSpawnHcFailedCloseWarnsWithTheAddress(t *testing.T) {
 	if !strings.Contains(stderr.String(), want) {
 		t.Fatalf("stderr = %q, want the warning %q", stderr.String(), want)
 	}
+	log, err := os.ReadFile(filepath.Join(state, "sX", "friction.log"))
+	if err != nil || !strings.Contains(string(log), want) {
+		t.Fatalf("friction log = %q, %v, want the cleanup warning", log, err)
+	}
 }
 
 func TestSpawnHcGrokContextWindowIsNotTyped(t *testing.T) {
 	// DJA-604 2b-2b acceptance (f): the configured grok context window is
 	// not typed under hc — the spawn warns and nothing is sent or read
 	// beyond the session reads and the run.
-	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "")
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "grok")
 	env["SOHO_CONTEXT_WINDOW_GROK"] = "128k"
 	rules := append(hcFixtureRules(),
-		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerExitRecord("grok", "idle")},
 	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
-	out, stderr, calls := spawnHc(t, bin, []string{"worker", "--kind", "grok"}, ctx, env, cwd)
+	conn := newFakeSpawnRPCConn()
+	seedWorkerExitReceipt(conn)
+	out, stderr, calls := spawnHcWithConn(t, bin, []string{"worker", "--kind", "grok"}, ctx, env, cwd, conn)
 	assertHcOnlyReads(t, bin, calls)
 	warn := "soho: warning: spawn: transport=hc cannot type /context-window into grok; the context window stays at grok's default"
 	if !strings.Contains(stderr.String(), warn) {
@@ -1181,6 +1771,17 @@ type captureStartRuntime struct {
 func (c *captureStartRuntime) Start(ctx context.Context, start transport.Start, call transport.Call) transport.Reply[string] {
 	c.start = start
 	c.got = true
+	// A managed wrapper reads its exact receipt from disk during the join.
+	// Publish one here using the root this start actually placed, so the
+	// profile assertions below run through the owned path, not around it.
+	if start.WorkerExit != nil {
+		receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+			Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
+			SupervisorPID: int(workerExitPID), ChildPID: int(workerExitPID) + 1,
+		}}
+		body, _ := json.Marshal(receipt)
+		_ = os.WriteFile(filepath.Join(start.WorkerExit.Root, workerexit.ReceiptFile), append(body, '\n'), 0o600)
+	}
 	return transport.Reply[string]{Value: "t7", Valid: true}
 }
 
@@ -1216,7 +1817,16 @@ func opencodePrimaryReadyTerminal(targetID string) transport.Terminal {
 // opencodePrimaryRecord is the fake hc record the strict Get metadata
 // projects into opencodePrimaryReadyTerminal for the address it reports.
 func opencodePrimaryRecord(address string) string {
-	return fmt.Sprintf(`{"address":%q,"state":"live","reported":true,"status":{"state":"idle","app":"opencode"},"labels":{"soho.session":"sX","soho.launch_profile":%q}}`, address, kinds.OpenCodePrimaryProfile)
+	return fmt.Sprintf(`{"address":%q,"name":"writer","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"status":{"state":"idle","app":"opencode"},"labels":{"soho.session":"sX","soho.launch_profile":%q},"pid":54449}`, address, kinds.OpenCodePrimaryProfile)
+}
+
+// seededPrimaryConn attaches the exact managed receipt at the terminal.run
+// seam, so the older primary-profile assertions run through the owned wrapper.
+func seededPrimaryConn(t *testing.T, responses ...string) *fakeSpawnRPCConn {
+	t.Helper()
+	conn := newFakeSpawnRPCConn(responses...)
+	seedWorkerExitReceipt(conn)
+	return conn
 }
 
 // captureSpawn runs one spawn through the real services with only
@@ -1253,10 +1863,19 @@ func captureSpawn(t *testing.T, bin string, env platform.Env, ctx *core.Config, 
 	return cap.start, out
 }
 
+// TestSpawnOpenCodePrimary covers the opencode profile and the reuse gate
+// under transport=hc. Only the subtests that execute the owned worker-exit
+// supervisor (the wrapper argv and the managed launches through the receipt
+// seam) need the supervisor build: skipUnlessWorkerExitSupervisorBuilt gates
+// exactly those. The subtests that read the submitted transport.Start with
+// the captureStartRuntime never reach the supervisor — workerExitManaged is
+// false wherever the supervisor is not built (spawn_worker_exit.go) — so
+// they run on every platform.
 func TestSpawnOpenCodePrimary(t *testing.T) {
 	gateMsg := "spawn: reusable opencode worker is not a reported primary-profile worker ready for input"
 
 	t.Run("fresh spawn submits the primary profile and standalone argv", func(t *testing.T) {
+		skipUnlessWorkerExitSupervisorBuilt(t) // asserts the supervisor wrapper argv
 		cwd, bin, state, env, ctx := hcSpawnFixture(t, "writer", "opencode")
 		if runtime.GOOS == "windows" {
 			env["PATHEXT"] = ".exe"
@@ -1268,7 +1887,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
-		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+		conn := seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n")
 		out, _, calls := spawnHcWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
 		assertHcOnlyReads(t, bin, calls)
 
@@ -1280,7 +1899,6 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			exe += ".exe"
 		}
-		wantArgv := []string{exe, "--auto", "--standalone"}
 		gotArgv, ok := params["argv"].([]any)
 		if !ok {
 			t.Fatalf("argv not a slice: %v", params["argv"])
@@ -1289,8 +1907,15 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		for _, a := range gotArgv {
 			strArgv = append(strArgv, fmt.Sprint(a))
 		}
-		if strings.Join(strArgv, "\x00") != strings.Join(wantArgv, "\x00") {
-			t.Fatalf("argv=%q, want %q (no generated model flag)", strArgv, wantArgv)
+		// Under the owned wrapper the assistant is not launched directly:
+		// --soho-worker-exit carries the private root and --adapter opencode
+		// selects the owned runtime. --standalone is translated, not passed,
+		// and the only assistant argument is --auto (no generated model flag).
+		joined := strings.Join(strArgv, "\x00")
+		if !strings.Contains(joined, workerexit.Mode+"\x00--root\x00") ||
+			!strings.Contains(joined, "--adapter\x00"+workerexit.OpenCodeAdapter+"\x00--\x00"+exe+"\x00--auto") ||
+			strings.Contains(joined, "--standalone") {
+			t.Fatalf("managed argv=%q, want the supervisor wrapper with --adapter opencode, no --standalone and only --auto for the assistant", strArgv)
 		}
 		if !spawnJSONHasField(t, out.String(), `"launch_profile": "`+kinds.OpenCodePrimaryProfile+`"`) ||
 			!spawnJSONHasField(t, out.String(), `"status": "ready"`) ||
@@ -1315,7 +1940,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker":"no-leak-canary"}`
 		env["OPENCODE_CONFIG_DIR"] = "/cfg-dir-explicit"
 		rules := append(hcFixtureRules(),
-			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -1357,7 +1982,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		cwd, bin, _, env, ctx := hcSpawnFixture(t, "writer", "opencode")
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker":"no-leak-canary"}`
 		rules := append(hcFixtureRules(),
-			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -1385,7 +2010,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		}
 		// An empty resolved model refuses: the profile never defaults to
 		// another model.
-		conn := newFakeSpawnRPCConn()
+		conn := seededPrimaryConn(t)
 		exit, out, _, _ := spawnHcExitWithConn(t, bin, []string{"writer", "--approvals", "full"}, ctx, env, cwd, conn)
 		if exit == nil || exit.Code != 2 || exit.Msg != "launch profile: model reference is malformed" {
 			t.Fatalf("exit=%+v, want the empty-model refusal", exit)
@@ -1395,7 +2020,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		}
 		// Malformed inline configuration refuses the same way.
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker": oops`
-		conn = newFakeSpawnRPCConn()
+		conn = seededPrimaryConn(t)
 		exit, out, _, _ = spawnHcExitWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
 		if exit == nil || exit.Code != 2 || exit.Msg != "launch profile: inline configuration is not a single non-null JSON object" {
 			t.Fatalf("exit=%+v, want the malformed-configuration refusal", exit)
@@ -1406,7 +2031,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		// A fresh primary worker exists and is idle; an incompatible user
 		// arg still refuses before the successful reuse it would take.
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker":"no-leak-canary"}`
-		fresh, _, _ := spawnHc(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
+		fresh, _, _ := spawnHcPrimary(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
 		if !spawnJSONHasField(t, fresh.String(), `"status": "ready"`) {
 			t.Fatalf("the fresh primary worker did not start ready: %s", fresh.String())
 		}
@@ -1414,7 +2039,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn = newFakeSpawnRPCConn()
+		conn = seededPrimaryConn(t)
 		exit, out, _, _ = spawnHcExitWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full", "--", "--remote"}, ctx, env, cwd, conn)
 		if exit == nil || exit.Code != 2 || exit.Msg != "native launch profile is invalid" {
 			t.Fatalf("exit=%+v, want the incompatible-arg refusal", exit)
@@ -1446,7 +2071,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
-		fresh, _, _ := spawnHc(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
+		fresh, _, _ := spawnHcPrimary(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
 		if !spawnJSONHasField(t, fresh.String(), `"status": "ready"`) {
 			t.Fatalf("the fresh primary worker did not start ready: %s", fresh.String())
 		}
@@ -1454,7 +2079,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn := newFakeSpawnRPCConn()
+		conn := seededPrimaryConn(t)
 		out, stderr, calls := spawnHcWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
 		assertHcOnlyReads(t, bin, calls)
 		if conn.getConnectCount() != 0 {
@@ -1477,6 +2102,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 	})
 
 	t.Run("unqualified reuse refuses before emit", func(t *testing.T) {
+		skipUnlessWorkerExitSupervisorBuilt(t) // the fresh primary launch runs the supervisor
 		cwd, bin, state, env, ctx := hcSpawnFixture(t, "writer", "opencode")
 		// Per-call scripting on the exact get t7 argv (call numbers are
 		// one-based per argv, not a global call number): the fresh
@@ -1487,13 +2113,16 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		// profile: the legacy form the gate must refuse.
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "writer", "--json"}, Stdout: `{"address":"t7","state":"live","status":{"state":"idle"}}`},
-			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodePrimaryRecord("t7")},
-			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"opencode"}}`},
+			// The fresh managed spawn makes three get t7 reads (Start
+			// readiness, join Get, join Departure); all see the primary
+			// record. The reuse gate's qualification read is the fourth.
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 4, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"opencode"}}`},
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
-		fresh, _, _ := spawnHc(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
+		fresh, _, _ := spawnHcPrimary(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
 		if !spawnJSONHasField(t, fresh.String(), `"status": "ready"`) {
 			t.Fatalf("the fresh primary worker did not start ready: %s", fresh.String())
 		}
@@ -1509,14 +2138,14 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 			}
 			return n
 		}
-		if n := getT7(hcCallLog(t, bin)); n != 1 {
-			t.Fatalf("fresh setup get t7 calls = %d, want exactly the one readiness read", n)
+		if n := getT7(hcCallLog(t, bin)); n != 3 {
+			t.Fatalf("fresh setup get t7 calls = %d, want the readiness read plus the join's Get and Departure reads", n)
 		}
 		rosterBefore, err := os.ReadFile(filepath.Join(state, "sX", "agents.tsv"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn := newFakeSpawnRPCConn()
+		conn := seededPrimaryConn(t)
 		exit, out, _, calls := spawnHcExitWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
 		assertHcOnlyReads(t, bin, calls)
 		if exit == nil || exit.Code != 4 || exit.Msg != gateMsg {
@@ -1528,8 +2157,8 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		// The log now carries the second get t7 as well: the refused
 		// qualification really read the distinct unqualified record,
 		// not the fresh setup's primary one.
-		if n := getT7(calls); n != 2 {
-			t.Fatalf("get t7 calls after the refusal = %d, want the readiness read plus the qualification read", n)
+		if n := getT7(calls); n != 4 {
+			t.Fatalf("get t7 calls after the refusal = %d, want the three fresh reads plus the qualification read", n)
 		}
 		for _, c := range calls {
 			if c.Argv[0] == "send" || c.Argv[0] == "keys" || c.Argv[0] == "kill" || c.Argv[0] == "rm" || c.Argv[0] == "run" || c.Argv[0] == "connect" {
@@ -1559,7 +2188,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
 		}
-		fresh, _, _ := spawnHc(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
+		fresh, _, _ := spawnHcPrimary(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd)
 		if !spawnJSONHasField(t, fresh.String(), `"status": "ready"`) {
 			t.Fatalf("the fresh primary worker did not start ready: %s", fresh.String())
 		}
@@ -1631,9 +2260,15 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 		{"quoted", "codex", "trust", false, true, 4, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", tc.kind)
+			cwd, bin, state, env, ctx := hcSpawnFixture(t, "reviewer", tc.kind)
 			ctx.Entries["hooks_review"] = core.ConfigEntry{Value: tc.mode}
-			working := `{"address":"t7","state":"live","reported":true,"status":{"state":"working"}}`
+			// This fixture exercises hook approval. Repository trust has its own tests.
+			ctx.Entries["trust_cwd"] = core.ConfigEntry{Value: "off"}
+			managedRecord := func(state string) string {
+				return fmt.Sprintf(`{"address":"t7","name":"reviewer","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":%q,"app":"codex"},"pid":54449}`, state)
+			}
+			working := managedRecord("working")
+			ready := managedRecord("idle")
 			read := []string{"read", "t7", "--lines", "0", "--json"}
 			get := []string{"get", "t7", "--json"}
 			screen := menu
@@ -1653,7 +2288,7 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 				if tc.name == "trust" && reflect.DeepEqual(args, get) {
 					for _, c := range hcCallLog(t, bin) {
 						if reflect.DeepEqual(c.Argv, []string{"keys", "t7", "enter", "--json"}) {
-							result.Stdout = hcReadyWorker
+							result.Stdout = ready
 						}
 					}
 				}
@@ -1667,13 +2302,19 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 			if tc.wantExit != 4 {
 				timeout = "60000"
 			}
-			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", timeout}, ctx, env, cwd, newFakeSpawnRPCConn(), adjust)
+			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", timeout}, ctx, env, cwd, seededPrimaryConn(t), adjust)
 			code := 0
 			if exit != nil {
 				code = exit.Code
 			}
 			if code != tc.wantExit {
 				t.Fatalf("exit=%d want=%d stderr=%s out=%s", code, tc.wantExit, stderr, out)
+			}
+			if tc.wantExit == 7 && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+				launch, lookupErr := workerexit.LookupLaunch(filepath.Join(state, "sX"), "t7")
+				if lookupErr != nil || launch == nil || !launch.Identity.Qualified() {
+					t.Fatalf("registered blocked launch has no qualified Core record: found=%t lookup=%v", launch != nil, lookupErr)
+				}
 			}
 			keys := 0
 			for _, c := range calls {

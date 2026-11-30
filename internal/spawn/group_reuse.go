@@ -3,6 +3,7 @@ package spawn
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -19,6 +20,9 @@ import (
 type laneReuseRequest struct {
 	role, lane, kind, model, effort, approvals, mcp, workerCwd, sd, nativeArgs string
 	kindFlag                                                                   bool
+	ompPolicyPath                                                              string
+	ompLegacy                                                                  transport.LegacyTransport
+	ompSeen                                                                    map[string]ompReuseState
 	ctx                                                                        *core.Config
 	env                                                                        platform.Env
 	processCwd                                                                 string
@@ -28,7 +32,21 @@ func newLaneReuseRequest(o spawnOptions, res core.RoleSettings, sd, nativeArgs s
 	return laneReuseRequest{
 		role: o.role, lane: res.Lane, kind: res.Kind, model: o.model, effort: o.effort, approvals: o.approvals, mcp: o.mcp,
 		workerCwd: o.cwd, sd: sd, nativeArgs: nativeArgs, kindFlag: o.kind != "", ctx: ctx, env: env, processCwd: cwd,
+		ompPolicyPath: o.ompPolicyPath, ompSeen: make(map[string]ompReuseState),
 	}
+}
+
+// ompState observes a row's live identity once per request. Eligibility and
+// mismatch reporting share the cached observation, so a policy difference
+// costs no extra identity subprocess.
+func (r laneReuseRequest) ompState(f []string) ompReuseState {
+	row := strings.Join(f, "\t")
+	if state, ok := r.ompSeen[row]; ok {
+		return state
+	}
+	state := observeOMPReuseState(r.ompLegacy, f, r.ompPolicyPath, r.env, r.processCwd)
+	r.ompSeen[row] = state
+	return state
 }
 
 func (r laneReuseRequest) forModel(model string) laneReuseRequest {
@@ -40,8 +58,17 @@ func (r laneReuseRequest) forModel(model string) laneReuseRequest {
 }
 
 func (r laneReuseRequest) eligible(f []string, state string) bool {
-	if state != "idle" && state != "done" {
+	if state != "idle" && state != "done" || envDropMarker(f) != "" {
 		return false
+	}
+	if r.kind == "omp" && fieldAt(f, 2) == "omp" {
+		state := r.ompState(f)
+		// A verified receipt with a different managed policy is a real
+		// mismatch candidate, not an unverified identity. An unverified or
+		// replaced session still drops the row like a busy lane.
+		if !state.identity {
+			return false
+		}
 	}
 	if report := core.LastReport(r.sd, fieldAt(f, 0)); report != "" {
 		info, err := os.Stat(report)
@@ -89,6 +116,11 @@ func (r laneReuseRequest) differences(f []string) []reuseDifference {
 		differences = append(differences, reuseDifference{"cwd", held, r.workerCwd})
 	}
 	add("args", fieldAt(f, 13), r.nativeArgs)
+	if r.kind == "omp" && fieldAt(f, 2) == "omp" {
+		if state := r.ompState(f); state.identity && state.openingPolicy != "" && state.openingPolicy != r.ompPolicyPath {
+			differences = append(differences, reuseDifference{"policy", filepath.Base(state.openingPolicy), filepath.Base(r.ompPolicyPath)})
+		}
+	}
 	return differences
 }
 
@@ -159,6 +191,8 @@ func (sources laneReuseSources) requested(field, role string, res core.RoleSetti
 		return sources.cwd
 	case "args":
 		return sources.args
+	case "policy":
+		return "role " + role + " mode"
 	}
 	return reuseConfigSource(from, role, res.Lane, field, laneField)
 }
@@ -257,12 +291,12 @@ type laneSpawnPlan struct {
 	candidate          laneCandidate
 	action             string
 	busyName, busyHint string
-	renameRefused      bool
+	newNameRefused     bool
 	burst              bool
 }
 
 // planLaneSpawn applies the lane and transport admission rules before model
-// rotation. The global cap is also used to choose rename versus creation.
+// rotation. A different name requires a new slot.
 func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt transport.Transport) laneSpawnPlan {
 	d := core.LaneDecideAt(r.ctx, r.lane, r.role, r.env, r.sd, r.processCwd, o.reuse == "on")
 	p := laneSpawnPlan{decision: d, action: d.Decision}
@@ -270,9 +304,15 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 	case "reuse":
 		var rows, gone []string
 		var namedRow string
-		for _, row := range core.LaneWorkers(r.sd, r.lane, r.ctx, r.env) {
-			name, _, _ := strings.Cut(row, "\t")
-			if !has(d.Occupants, name) {
+		preset := !core.CustomLanesPresent(r.ctx, r.env)
+		for _, row := range lastRosterRows(core.RosterRows(r.sd)) {
+			f := strings.Split(row, "\t")
+			name := fieldAt(f, 0)
+			lane := core.RosterLaneName(fieldAt(f, 11), preset)
+			if lane == "" {
+				lane = name
+			}
+			if lane != r.lane || !has(d.Occupants, name) {
 				continue
 			}
 			if name == o.name {
@@ -342,20 +382,12 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 	return p
 }
 
-// resolveName decides if an otherwise compatible worker can serve an
-// explicitly different name, or if that request needs a new terminal.
-func (p *laneSpawnPlan) resolveName(o spawnOptions, r laneReuseRequest, capacity core.WorkerCapacity) {
-	full := p.decision.N >= p.decision.Capacity || capacity.Full
+// resolveName applies both limits to a request for a different worker name.
+func (p *laneSpawnPlan) resolveName(capacity core.WorkerCapacity) {
 	p.action = "open"
-	if r.env.Get("SOHO_TRANSPORT") == "hc" {
-		if full {
-			p.action = "busy"
-			p.busyName, _, _ = strings.Cut(p.candidate.line, "\t")
-			p.renameRefused = true
-		}
-		return
-	}
-	if full || core.RosterLine(r.sd, o.name) != "" && !has(p.decision.Gone, o.name) {
-		p.action = "reuse"
+	if p.decision.N >= p.decision.Capacity || capacity.Full {
+		p.action = "busy"
+		p.busyName, _, _ = strings.Cut(p.candidate.line, "\t")
+		p.newNameRefused = true
 	}
 }

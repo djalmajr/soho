@@ -22,6 +22,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/job"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/text"
 )
@@ -49,6 +50,7 @@ func newJobFix(t *testing.T) *jobFix {
 	f.env = platform.Env{
 		"HOME": f.home, "USERPROFILE": f.home, "XDG_CONFIG_HOME": filepath.Join(root, "xdg"),
 		"SOHO_SKILL_DIR": testSkillDir(t), "PATH": filepath.Join(root, "bin"),
+		"GORACE": fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 	}
 	userFile := platform.UserConfigPath(platform.Current(), f.env)
 	if err := os.MkdirAll(filepath.Dir(userFile), 0o700); err != nil {
@@ -926,7 +928,7 @@ func TestJobCapabilitiesLine(t *testing.T) {
 	platform.Stdout, platform.Stderr = &out, &errOut
 	code := Run([]string{"capabilities", "--json"}, platform.Env{"HOME": root, "USERPROFILE": root})
 	platform.Stdout, platform.Stderr = oldOut, oldErr
-	want := `{"schema":1,"worker_collaboration":1,"ephemeral_job":1,"job_events":1,"inventory":1,"report_json":1,"team_json":1,"config_dry_run":1,"config_unset":1,"roster_workers":1,"roster_detached":1,"transport":"herdr"}` + "\n"
+	want := `{"schema":1,"worker_collaboration":1,"ephemeral_job":1,"job_events":1,"inventory":1,"report_json":1,"team_json":1,"config_dry_run":1,"config_unset":1,"roster_workers":1,"roster_detached":1,"release_json":1,"transport":"herdr"}` + "\n"
 	if code != 0 || out.String() != want || errOut.Len() != 0 {
 		t.Fatalf("code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}

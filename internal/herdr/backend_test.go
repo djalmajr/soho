@@ -2379,3 +2379,49 @@ func TestBackendServerReloadConfigRaw(t *testing.T) {
 		}
 	})
 }
+
+func TestLegacyLauncherEnvOnlyOnPrivateBootstrap(t *testing.T) {
+	const root = "/tmp/wx-legacy"
+	env := newFake(t, "herdr", []fakecli.Rule{
+		{AnyArgs: true, Call: 1, Stdout: `{"result":{"pane":{"pane_id":"w1:p2"}}}`},
+		{AnyArgs: true, Stdout: `{"result":{"tab":{"tab_id":"t1"},"root_pane":{"pane_id":"w1:p3"}}}`},
+	})
+	env["SOHO_REGISTRY_DIR"] = "/state"
+	readyProbe(t, env)
+	env["SOHO_LEGACY_GEMINI_LAUNCH"] = root
+	path := root + string(os.PathListSeparator) + env.Get("PATH")
+	env["PATH"] = path
+	split := PaneSplit("w1:p1", "right", "/repo", env, nil)
+	if !split.Ok || split.Pane != "w1:p2" {
+		t.Fatalf("split=%+v calls=%#v", split, backendCalls(t, env))
+	}
+	tab := TabCreate(env, "ws", "/repo", "worker")
+	if !tab.Ok {
+		t.Fatalf("tab=%+v", tab)
+	}
+	calls := backendCalls(t, env)
+	if len(calls) != 2 {
+		t.Fatalf("calls=%d, want the split and tab create", len(calls))
+	}
+	for _, c := range calls {
+		joined := strings.Join(c.Argv, "\x00")
+		if !strings.Contains(joined, "SOHO_LEGACY_GEMINI_LAUNCH="+root) || !strings.Contains(joined, "PATH="+path) {
+			t.Fatalf("private bootstrap env missing: %v", c.Argv)
+		}
+	}
+
+	// Without the launcher variable the same operation keeps its old argv.
+	plain := newFake(t, "herdr", []fakecli.Rule{{AnyArgs: true, Stdout: `{"result":{"pane":{"pane_id":"w1:p4"}}}`}})
+	plain["SOHO_REGISTRY_DIR"] = "/state"
+	readyProbe(t, plain)
+	if !PaneSplit("w1:p1", "right", "/repo", plain, nil).Ok {
+		t.Fatal("ordinary split without launcher env failed")
+	}
+	for _, c := range backendCalls(t, plain) {
+		for _, arg := range c.Argv {
+			if strings.Contains(arg, "SOHO_LEGACY_GEMINI_LAUNCH") {
+				t.Fatalf("launcher env leaked without preparation: %v", c.Argv)
+			}
+		}
+	}
+}

@@ -24,12 +24,7 @@ func pressureFixture(t *testing.T) (ctx *core.Config, env platform.Env, stateDir
 	}
 	base := testutil.CleanEnv(t)
 	env = platform.Env{}
-	for _, item := range fakecli.Env(base, filepath.Join(root, "bin")) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(base, filepath.Join(root, "bin")))
 	env["HOME"] = root
 	env["USERPROFILE"] = root
 	env["SOHO_DIR"] = state
@@ -323,12 +318,7 @@ func TestPressureSpawnWarnsAndKeepsTheStdoutJSON(t *testing.T) {
 		}
 		base := testutil.CleanEnv(t)
 		env := platform.Env{}
-		for _, item := range fakecli.Env(base, bin) {
-			key, value, ok := strings.Cut(item, "=")
-			if ok {
-				env[key] = value
-			}
-		}
+		testutil.MergeEnv(env, fakecli.Env(base, bin))
 		env["HOME"] = root
 		env["USERPROFILE"] = root
 		env["SOHO_DIR"] = state

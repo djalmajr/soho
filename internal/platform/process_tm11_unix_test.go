@@ -5,7 +5,6 @@ package platform
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -20,12 +19,7 @@ func TestTM11POSIXRunCliTimeoutDoesNotUseTreeKill(t *testing.T) {
 			t.Fatal(err)
 		}
 		env := Env{}
-		for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-			key, value, ok := strings.Cut(item, "=")
-			if ok {
-				env[key] = value
-			}
-		}
+		testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 		started := time.Now()
 		got := RunCli("slowcli", nil, RunOptions{Env: env, TimeoutMs: 500})
 		if elapsed := time.Since(started); elapsed > 3*time.Second {
@@ -44,12 +38,7 @@ func TestTM11TreeKillHelperContractCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		env := Env{}
-		for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-			key, value, ok := strings.Cut(item, "=")
-			if ok {
-				env[key] = value
-			}
-		}
+		testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 		got := RunCli("fastcli", nil, RunOptions{Env: env, TimeoutMs: 5000})
 		if got.Status == nil || *got.Status != 3 || got.Signal != "" || got.TimedOut || got.Error != "" || got.Stdout != "a-out\n" || got.Stderr != "a-err\n" {
 			t.Fatalf("RunCli result=%#v", got)

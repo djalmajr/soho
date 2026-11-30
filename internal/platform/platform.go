@@ -142,6 +142,17 @@ func HomeDir(platform string, env Env) string {
 	return ""
 }
 
+// SetCurrentUserHomeForTest swaps the user-home fallback used when a test
+// environment carries no HOME/USERPROFILE, and returns a restore func that
+// puts the previous fallback back. Tests use it to point that fallback at an
+// empty per-process temp directory so no test can reach the developer's
+// real home; production code never calls it, and the default path is unchanged.
+func SetCurrentUserHomeForTest(fn func() (string, error)) func() {
+	prev := currentUserHome
+	currentUserHome = fn
+	return func() { currentUserHome = prev }
+}
+
 var currentUserHome = func() (string, error) {
 	current, err := user.Current()
 	if err != nil {

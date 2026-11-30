@@ -64,12 +64,7 @@ func callerSpawnFixture(t *testing.T, herdrRules []fakecli.Rule, parents map[int
 	}
 	t.Cleanup(platform.OverrideAncestorParents(parents))
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["HOME"] = root
 	env["USERPROFILE"] = root
 	env["SOHO_DIR"] = state

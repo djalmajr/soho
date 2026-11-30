@@ -425,12 +425,7 @@ func fakeEnvWithCLI(t *testing.T, dir string) platform.Env {
 	t.Helper()
 	list := fakecli.Env(testutil.CleanEnv(t), dir)
 	env := platform.Env{}
-	for _, item := range list {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, list)
 	delete(env, "HERDR_WORKSPACE_ID")
 	return env
 }
