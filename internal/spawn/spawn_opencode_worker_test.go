@@ -14,6 +14,14 @@ func opencodeWorkerRecord(state string) string {
 	return fmt.Sprintf(`{"address":"t7","name":"worker","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX","soho.launch_profile":"opencode-primary-v2"},"status":{"state":%q,"app":"opencode"},"pid":54449}`, state)
 }
 
+// opencodeInputReadyRead answers the primary-profile Start's input-readiness
+// gate (SOH-420): one visible read of the created terminal whose screen
+// carries OpenCode's interactive session bar. Every fixture that lets a
+// primary Start reach ready scripts this read.
+func opencodeInputReadyRead() fakecli.Rule {
+	return fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, ArgvPrefix: true, Stdout: `{"text":"/repo  3.2K (1%)  ctrl+p commands\n","complete":true,"how":"screen"}`}
+}
+
 func TestSpawnNativeOpenCodeUsesOwnedAdapter(t *testing.T) {
 	skipUnlessWorkerExitSupervisorBuilt(t) // the owned adapter wrapper is built only where worker-exit supervision is built
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "opencode")
@@ -21,6 +29,7 @@ func TestSpawnNativeOpenCodeUsesOwnedAdapter(t *testing.T) {
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodeWorkerRecord("idle")},
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: opencodeWorkerRecord("idle")},
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 3, Stdout: opencodeWorkerRecord("idle")},
+		opencodeInputReadyRead(),
 	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)

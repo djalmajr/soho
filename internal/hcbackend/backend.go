@@ -2100,9 +2100,27 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 						}}
 					}
 				}
-				return *rep
+				// SOH-420: the primary profile's ordinary success is held
+				// further until one visible read of this very terminal shows
+				// OpenCode's interactive session bar. The reported idle word
+				// alone lets a start finish while the TUI still cannot submit
+				// what is typed into it, and the first dispatch's brief then
+				// sits in the composer unsubmitted (five lost first sends in
+				// one night, Cinzel 28/11). The gate adds no timeout of its
+				// own: the readiness deadline already running bounds it and
+				// the ordinary poll re-checks it, so a bar that draws late
+				// still decides ready; when it never draws, the existing
+				// startup-timeout failure answers. Blocked, exited,
+				// cancelled and timeout keep their original priority: the
+				// gate reads only for an ordinary success.
+				if rep.Err == nil && expectedProfile == launchprofile.OpenCodePrimaryProfile && !b.openCodeInputReady(ctx, call, address, deadlineAt) {
+					lastErr = &transport.Failure{Kind: transport.FailureUnavailable, Message: "opencode input is not ready: its interactive session bar has not been observed"}
+				} else {
+					return *rep
+				}
+			} else {
+				lastErr = perr
 			}
-			lastErr = perr
 		}
 		if dialog != nil && time.Since(lastDialogRead) >= time.Second && b.readinessRemaining(deadlineAt) > 0 {
 			lastDialogRead = time.Now()
@@ -2140,6 +2158,53 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 		case <-time.After(wait):
 		}
 	}
+}
+
+// openCodeInputReady is the SOH-420 input-readiness gate of the admitted
+// opencode primary profile: one visible read of the created terminal,
+// bounded by the readiness deadline already running and the backend's
+// screen-read cap, decides. The gate never waits on its own: it answers on
+// the read it takes, and the caller's readiness poll re-checks it on the
+// ordinary interval until the deadline. A cancelled context or a read that
+// is refused, invalid or timed out is not proof, and the caller's next
+// check reports the cancellation or keeps polling.
+func (b *backend) openCodeInputReady(ctx context.Context, call transport.Call, address string, deadlineAt time.Time) bool {
+	if b.readinessRemaining(deadlineAt) <= 0 {
+		return false
+	}
+	readCall := call
+	if readCall.Timeout <= 0 || readCall.Timeout > timeoutScreenReadCap {
+		readCall.Timeout = timeoutScreenReadCap
+	}
+	readCtx, cancel := context.WithDeadline(ctx, deadlineAt)
+	screen := b.Read(readCtx, transport.Target{ID: address}, transport.Read{Source: "visible"}, readCall)
+	cancel()
+	if ctx.Err() != nil {
+		return false
+	}
+	if screen.Err != nil || !screen.Valid {
+		return false
+	}
+	return openCodeInteractiveScreen(screen.Value)
+}
+
+// openCodeInteractiveBar is the right end of OpenCode's interactive session
+// bar, the same grammar the dispatch context reader uses for the opencode
+// footer. It is the only screen proof of OpenCode's interactive session
+// view this codebase holds.
+const openCodeInteractiveBar = "ctrl+p commands"
+
+// openCodeInteractiveScreen reports whether the read visible screen carries
+// OpenCode's interactive session bar: a line whose trimmed text ends with
+// the bar and is not just the bar (the rendered bar carries the worker's
+// cwd, and its context use, to its left).
+func openCodeInteractiveScreen(screen string) bool {
+	for _, line := range strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" && trimmed != openCodeInteractiveBar && strings.HasSuffix(trimmed, openCodeInteractiveBar) {
+			return true
+		}
+	}
+	return false
 }
 
 // readinessReply decides one readiness get. The reply is non-nil when the
