@@ -1361,3 +1361,141 @@ func TestHCNativeModelProfile(t *testing.T) {
 		})
 	}
 }
+
+// TestDispatchHcPiNotReceivedNamesScreenProviderError is SOH-532: a pi
+// worker whose provider key error drew only after spawn keeps the dispatch
+// at not-received, but the result now names the last provider error line of
+// the screen: a `cause` field and one stderr line. The control keeps a
+// pi not-received with a clean screen exactly as it was: no cause field, no
+// extra line.
+func TestDispatchHcPiNotReceivedNamesScreenProviderError(t *testing.T) {
+	cases := []struct {
+		name, kind, screen, wantCause string
+		noRead                        bool // the kind must not earn a screen read at all
+	}{
+		{name: "key error on screen", screen: "starting pi\nError: No API key found for opencode-go.\n", wantCause: "Error: No API key found for opencode-go."},
+		{name: "last matching line wins", screen: "Error: No API key found for old.\nx\nError: Failed to resolve API key for provider\n", wantCause: "Error: Failed to resolve API key for provider"},
+		{name: "clean screen unchanged", screen: "pi idle\n"},
+		{name: "read failure unchanged", screen: ""},
+		{name: "secret on the line is redacted", screen: "Error: No API key found for opencode-go api_key=sk-abc123def\n", wantCause: "Error: No API key found for opencode-go api_key=[redacted]"},
+		{name: "other kinds keep no read", kind: "grok", screen: "Error: No API key found for opencode-go.\n", noRead: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind := tc.kind
+			if kind == "" {
+				kind = "pi"
+			}
+			payload, err := json.Marshal(map[string]any{"text": tc.screen, "complete": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := fakecli.Rule{Argv: []string{"read", "worker"}, ArgvPrefix: true, Stdout: string(payload)}
+			if tc.screen == "" {
+				read = fakecli.Rule{Argv: []string{"read", "worker"}, ArgvPrefix: true, Code: 1, Stderr: `{"error":{"kind":"internal","message":"read failed"}}`}
+			}
+			f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
+				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
+				{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`},
+				read,
+			}...))
+			family := "opencode-go"
+			if kind == "grok" {
+				family = "xai"
+			}
+			roster := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\trules\tlane\tmode\targs\teffort\nworker\tt7\t" + kind + "\timplementer\t" + family + "\t0\t\tnow\tgpt-5\ttask\timplementer\t\t\t\thigh\n"
+			if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+			if code != 15 {
+				t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+			}
+			var value map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &value); err != nil {
+				t.Fatalf("dispatch JSON %q: %v", out, err)
+			}
+			if value["wait_status"] != "not-received" {
+				t.Fatalf("wait_status=%v, want not-received (out=%s)", value["wait_status"], out)
+			}
+			cause, _ := value["cause"].(string)
+			if cause != tc.wantCause {
+				t.Fatalf("cause=%q want %q (out=%s)", cause, tc.wantCause, out)
+			}
+			warnLine := "prompt to 'worker' was not received: the terminal shows a provider error: " + tc.wantCause
+			if tc.wantCause == "" {
+				if strings.Contains(errText, warnLine) {
+					t.Fatalf("clean screen added a warning: %s", errText)
+				}
+			} else if !strings.Contains(errText, warnLine) {
+				t.Fatalf("stderr=%q, want %q", errText, warnLine)
+			}
+			if tc.noRead {
+				for _, c := range f.hcCalls(t) {
+					if len(c.Argv) > 0 && c.Argv[0] == "read" && len(c.Argv) > 1 && c.Argv[1] == "worker" {
+						t.Fatalf("not-received read the %s worker's screen: %v", kind, c.Argv)
+					}
+				}
+			}
+			f.assertHcNeverTouchedHerdr(t)
+		})
+	}
+}
+
+// TestDispatchNotReceivedKnownSeqTakesNoFreshRead pins the lock rule inside
+// the not-received result itself: a call site that already read the worker's
+// sequence (it holds the worker lifecycle lock) passes it as knownSeq, and
+// the result then takes NO fresh transport read — neither markNotReceived's
+// state read nor SOH-532's provider-error screen read. Without a known seq
+// the same result reads the screen once and names the line.
+func TestDispatchNotReceivedKnownSeqTakesNoFreshRead(t *testing.T) {
+	f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
+		{Argv: []string{"read", "worker"}, ArgvPrefix: true, Stdout: `{"text":"Error: No API key found for opencode-go.\n","complete":true}`},
+	}...))
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\trules\tlane\tmode\targs\teffort\nworker\tt7\tpi\timplementer\topencode-go\t0\t\tnow\topencode-go/hungerg-free\ttask\timplementer\t\t\t\thigh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sidecar := filepath.Join(f.sd, "briefs", "worker-x.dispatch.json")
+	report := filepath.Join(f.sd, "reports", "worker-x.md")
+	taskReport := filepath.Join(f.sd, "reports", "worker-x.current.md")
+	call := func(knownSeq ...string) map[string]any {
+		t.Helper()
+		out := &bytes.Buffer{}
+		oldOut := platform.Stdout
+		platform.Stdout = out
+		code := dispatchNotReceived("worker", "implementer", "pi", "composed.md", report, taskReport, f.sd, sidecar, "", "m", "high", "sX", "sha", f.env, false, "no turn started under hc", knownSeq...)
+		platform.Stdout = oldOut
+		if code != 15 {
+			t.Fatalf("code=%d", code)
+		}
+		var value map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &value); err != nil {
+			t.Fatalf("JSON %q: %v", out, err)
+		}
+		return value
+	}
+	if value := call("pre-seq"); value["cause"] != nil {
+		t.Fatalf("knownSeq result carries a cause: %v", value["cause"])
+	}
+	reads := func() int {
+		n := 0
+		for _, c := range f.hcCalls(t) {
+			if len(c.Argv) > 1 && c.Argv[0] == "read" && c.Argv[1] == "worker" {
+				n++
+			}
+		}
+		return n
+	}
+	if got := reads(); got != 0 {
+		t.Fatalf("knownSeq result read the screen %d times, want none", got)
+	}
+	value := call()
+	if got, _ := value["cause"].(string); got != "Error: No API key found for opencode-go." {
+		t.Fatalf("cause=%q without a known seq", got)
+	}
+	if got := reads(); got != 1 {
+		t.Fatalf("unknown-seq result read the screen %d times, want exactly one", got)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+}
