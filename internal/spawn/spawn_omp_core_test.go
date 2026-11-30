@@ -110,6 +110,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	}
 
 	t.Run("fresh launch registers with the exact binding", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // armOMPEventsCore writes and re-reads the private binding through the no-follow open
 		cwd, bin, state, env, ctx, sd := managedOMPFixture(t)
 		rules := append(hcFixtureRules(), ready()...)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
@@ -165,6 +166,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	})
 
 	t.Run("absent model sample keeps the requested effort and null effective", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // the launch arms the private binding before the join reads the model sample
 		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
 		rules := append(hcFixtureRules(), ready()...)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
@@ -206,6 +208,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	})
 
 	t.Run("absent evidence refuses without a roster row and keeps the terminal", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // the join that refuses for absent evidence runs only after the private binding is armed
 		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
 		rules := append(hcFixtureRules(), ready()...)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
@@ -229,6 +232,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	})
 
 	t.Run("foreign evidence is refused", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // the join that reads the private event evidence runs only after the binding is armed
 		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
 		rules := append(hcFixtureRules(), ready()...)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
@@ -250,6 +254,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	})
 
 	t.Run("a fresh Get of another address is refused", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // the fresh-Get join runs only after the launch armed its private binding
 		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
@@ -271,6 +276,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	})
 
 	t.Run("a fresh Get with another PID is refused", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // the fresh-Get join runs only after the launch armed its private binding
 		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
@@ -292,6 +298,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	})
 
 	t.Run("broken session history is refused", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // the join that validates the anchored session history runs only after the binding is armed
 		cwd, bin, _, env, ctx, sd := managedOMPFixture(t)
 		rules := append(hcFixtureRules(), ready()...)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {

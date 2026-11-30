@@ -1329,7 +1329,7 @@ func TestUpdateAllWithProjectDoesNotMigratePlugin(t *testing.T) {
 	env["PATH"] = bin
 	env["SOHO_TRANSPORT"] = "herdr"
 	setBuildVersion(t, "v0.3.1")
-	setSelfExecutable(t, filepath.Join(root, "soho"))
+	setSelfExecutable(t, filepath.Join(root, installBinaryName()))
 	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
 	calls := []fakecli.Call{}
 	if _, err := os.Stat(filepath.Join(bin, "herdr.calls.jsonl")); err == nil {
@@ -1393,7 +1393,7 @@ func TestUpdateAllWithProjectLocalModeRefreshWritesLocalFiles(t *testing.T) {
 	env["PATH"] = bin + string(os.PathListSeparator) + filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
 	env["SOHO_TRANSPORT"] = "herdr"
 	setBuildVersion(t, "v0.3.1")
-	setSelfExecutable(t, filepath.Join(root, "soho"))
+	setSelfExecutable(t, filepath.Join(root, installBinaryName()))
 	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%q stdout=%s", code, errOut, out)
@@ -1541,7 +1541,7 @@ func TestUpdatePlanAndApplyReportTheSelectedLocalTarget(t *testing.T) {
 	env := f.env(t, home)
 	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
 	setBuildVersion(t, "v0.3.1")
-	setSelfExecutable(t, filepath.Join(t.TempDir(), "soho"))
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
 	planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
 	if planCode != 0 {
 		t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
@@ -1556,7 +1556,7 @@ func TestUpdatePlanAndApplyReportTheSelectedLocalTarget(t *testing.T) {
 			}
 		}
 		if strings.HasPrefix(line, "  hooks") {
-			if strings.Contains(line, "AGENTS.md") || strings.Contains(line, ".claude/settings.json") {
+			if strings.Contains(line, "AGENTS.md") || strings.Contains(line, filepath.Join(".claude", "settings.json")) {
 				t.Fatalf("plan reports the untouched canonical files: %q", line)
 			}
 		}
@@ -1584,7 +1584,7 @@ func TestUpdatePlanAndApplyReportTheSelectedLocalTarget(t *testing.T) {
 				t.Fatalf("apply table reports the untouched canonical file: %q", line)
 			}
 		}
-		if strings.HasPrefix(line, "  hooks") && strings.Contains(line, ".claude/settings.json") {
+		if strings.HasPrefix(line, "  hooks") && strings.Contains(line, filepath.Join(".claude", "settings.json")) {
 			t.Fatalf("apply table reports the untouched canonical settings file: %q", line)
 		}
 	}
@@ -1630,7 +1630,7 @@ func TestUpdatePlanAndApplyHooksRowReportsThePiExtension(t *testing.T) {
 	env := f.env(t, home)
 	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
 	setBuildVersion(t, "v0.3.1")
-	setSelfExecutable(t, filepath.Join(t.TempDir(), "soho"))
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
 	planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
 	if planCode != 0 {
 		t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
@@ -1640,7 +1640,7 @@ func TestUpdatePlanAndApplyHooksRowReportsThePiExtension(t *testing.T) {
 			if !strings.Contains(line, "differs") {
 				t.Fatalf("a missing pi extension does not make the hooks row differs: %q", line)
 			}
-			if !strings.Contains(line, ".pi/extensions/soho-inbound.ts") {
+			if !strings.Contains(line, filepath.FromSlash(".pi/extensions/soho-inbound.ts")) {
 				t.Fatalf("the hooks row does not name the missing pi extension: %q", line)
 			}
 		}
@@ -1697,7 +1697,7 @@ func TestUpdateProjectRefusesFormerNames(t *testing.T) {
 	env := f.env(t, home)
 	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
 	setBuildVersion(t, "v0.3.1")
-	setSelfExecutable(t, filepath.Join(t.TempDir(), "soho"))
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
 	code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
 	if code != 2 {
 		t.Fatalf("code=%d, want 2 (former-name refusal); stdout=%s", code, out)
@@ -1861,7 +1861,7 @@ func TestUpdateProjectProceedsWithWarningOnKeptFormerArtifacts(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("a kept artifact refused the refresh: code=%d stderr=%q stdout=%s", code, errOut, out)
 	}
-	if !strings.Contains(errOut, "update: warning: kept") || !strings.Contains(errOut, ".agents/herdr-soho.conf") || !strings.Contains(errOut, "already exists; merge by hand") {
+	if !strings.Contains(errOut, "update: warning: kept") || !strings.Contains(errOut, filepath.FromSlash(".agents/herdr-soho.conf")) || !strings.Contains(errOut, "already exists; merge by hand") {
 		t.Fatalf("stderr misses the kept warning with setup's keep reason:\n%s", errOut)
 	}
 	if _, err := os.Stat(filepath.Join(root, ".agents", "herdr-soho.conf")); err != nil {
@@ -2140,10 +2140,10 @@ func TestUpdatePlanCountsMissingSelectedHookFiles(t *testing.T) {
 			if !strings.Contains(hooksLine, "  differs  ") {
 				t.Errorf("plan reports hooks unchanged although the refresh creates missing selected hook files: %q", hooksLine)
 			}
-			if !tc.settings && !strings.Contains(hooksLine, settingsRel) {
+			if !tc.settings && !strings.Contains(hooksLine, filepath.FromSlash(settingsRel)) {
 				t.Errorf("plan differs without naming the missing selected settings file %s: %q", settingsRel, hooksLine)
 			}
-			if !tc.codex && !strings.Contains(hooksLine, ".codex/hooks.json") {
+			if !tc.codex && !strings.Contains(hooksLine, filepath.FromSlash(".codex/hooks.json")) {
 				t.Errorf("plan differs without naming the missing codex hooks file: %q", hooksLine)
 			}
 			code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
@@ -2302,7 +2302,7 @@ func TestUpdateTrackedLocalHookFilesAreNotReportedAsDiffers(t *testing.T) {
 				t.Fatal(err)
 			}
 			setBuildVersion(t, "v0.3.1")
-			setSelfExecutable(t, filepath.Join(t.TempDir(), "soho"))
+			setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
 			planCode, planOut, planErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
 			if planCode != 0 {
 				t.Fatalf("plan failed: code=%d stderr=%q", planCode, planErr)
@@ -2317,7 +2317,7 @@ func TestUpdateTrackedLocalHookFilesAreNotReportedAsDiffers(t *testing.T) {
 				t.Fatalf("update failed: code=%d stderr=%q", code, errOut)
 			}
 			for _, rel := range tc.files {
-				if !strings.Contains(out, rel+" is tracked; --local leaves it as is") {
+				if !strings.Contains(out, filepath.FromSlash(rel)+" is tracked; --local leaves it as is") {
 					t.Fatalf("apply did not print the writer's tracked note for %s:\n%s", rel, out)
 				}
 				data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
@@ -2350,7 +2350,7 @@ func assertRowSkipsTracked(t *testing.T, stage, row string, tracked []string) {
 		return
 	}
 	for _, rel := range tracked {
-		if strings.Contains(row, rel) {
+		if strings.Contains(row, filepath.FromSlash(rel)) {
 			t.Fatalf("the %s hooks row lists the tracked file %s as changed: %q", stage, rel, row)
 		}
 	}

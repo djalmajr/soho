@@ -15,6 +15,7 @@ func opencodeWorkerRecord(state string) string {
 }
 
 func TestSpawnNativeOpenCodeUsesOwnedAdapter(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the owned adapter wrapper is built only where worker-exit supervision is built
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "opencode")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodeWorkerRecord("idle")},

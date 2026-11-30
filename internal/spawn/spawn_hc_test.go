@@ -66,6 +66,50 @@ func skipUnlessWorkerExitSupervisorBuilt(t *testing.T) {
 	}
 }
 
+// noFollowOpenSupported asks the product's own primitive whether this build
+// can open a file atomically without following the last symlink:
+// platform.OpenRegularFileNoFollow answers errors.ErrUnsupported where the
+// open carries no no-follow flag (internal/platform/regular_open_other.go,
+// //go:build !unix, mirrored by internal/platform/regular_open_unix.go
+// //go:build unix). Every managed native OMP launch proof in this package
+// writes and reads the private binding through it (ompevents.WriteLaunchState
+// re-reads with ReadLaunchState, internal/ompevents/materialize.go), so a
+// test of one of those supported paths runs only where the answer is yes.
+// The probe shape follows internal/cli/managed_native_support_test.go.
+func noFollowOpenSupported(t *testing.T) bool {
+	t.Helper()
+	probe := filepath.Join(t.TempDir(), "no-follow")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := platform.OpenRegularFileNoFollow(probe)
+	if errors.Is(err, errors.ErrUnsupported) {
+		return false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return true
+}
+
+// skipUnlessManagedOMPEvidence gates a test of the managed native OMP launch
+// and reuse supported path: armOMPEventsCore writes the private launch
+// binding through ompevents.WriteLaunchState, whose re-read is a no-follow
+// open, and every managed reuse admission reads it back through
+// ompevents.ReadLaunchState, the same open (internal/spawn/spawn_omp_policy.go).
+// Windows keeps its fail-closed proof in
+// TestSpawnManagedOMPCoreBindingRefusesOnWindows and the refusal cases that
+// stay ungated here.
+func skipUnlessManagedOMPEvidence(t *testing.T) {
+	t.Helper()
+	if !noFollowOpenSupported(t) {
+		t.Skip("managed native OMP launch proof: unsupported on windows (no atomic no-follow open)")
+	}
+}
+
 const (
 	hcCallerTerminal = `{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`
 	hcReadyWorker    = `{"address":"t7","state":"live","reported":true,"status":{"state":"idle"}}`

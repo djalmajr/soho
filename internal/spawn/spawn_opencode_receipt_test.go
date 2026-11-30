@@ -80,6 +80,7 @@ func receiptRules(stdout string) []fakecli.Rule {
 }
 
 func TestSpawnOpenCodeWaitsForLateReceipt(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the receipt wait runs inside the managed worker-exit join, armed only where supervision is built
 	cwd, bin, env, ctx := lateReceiptFixture(t, receiptRules(opencodeWorkerRecord("idle")))
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 	scheduleReceipt(conn, 800*time.Millisecond, nil)
@@ -95,6 +96,7 @@ func TestSpawnOpenCodeWaitsForLateReceipt(t *testing.T) {
 }
 
 func TestSpawnOpenCodeReceiptMissingUntilDeadline(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the missing-receipt deadline refusal is the managed worker-exit join
 	cwd, bin, state, env, ctx := func() (string, string, string, platform.Env, *core.Config) {
 		cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "opencode")
 		all := append(hcFixtureRules(), receiptRules(opencodeWorkerRecord("idle"))...)
@@ -114,6 +116,7 @@ func TestSpawnOpenCodeReceiptMissingUntilDeadline(t *testing.T) {
 }
 
 func TestSpawnOpenCodeRefusesContradictoryReceipt(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the contradictory-receipt refusal is the managed worker-exit join
 	cwd, bin, env, ctx := lateReceiptFixture(t, receiptRules(opencodeWorkerRecord("idle")))
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 	scheduleReceipt(conn, 100*time.Millisecond, func(r *workerexit.Receipt) { r.SupervisorPID = 1 })
@@ -124,6 +127,7 @@ func TestSpawnOpenCodeRefusesContradictoryReceipt(t *testing.T) {
 }
 
 func TestSpawnOpenCodeRefusesDepartedWorkerBeforeReceipt(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the departed-before-receipt refusal is the managed worker-exit join
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "opencode")
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: opencodeWorkerRecord("idle")},
@@ -146,6 +150,7 @@ func opencodeRecordAt(pid int64, created string) string {
 }
 
 func TestSpawnOpenCodeRefusesReplacedTerminalWithOwnReceipt(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // both subtests exercise the managed worker-exit join's pinned-record recheck
 	t.Run("original PID published", func(t *testing.T) {
 		testSpawnOpenCodeRefusesReplacement(t, 54449)
 	})
@@ -205,6 +210,7 @@ func testSpawnOpenCodeRefusesReplacement(t *testing.T, originalPID int64) {
 }
 
 func TestSpawnOpenCodeRefusesConflictingPositivePIDs(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the conflicting-PID refusal is the managed worker-exit join
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "opencode")
 	// Start readiness (1) and the join's Get (2) see PID 54449; the join's
 	// Departure (3) reports a different positive PID for the same immutable
@@ -225,6 +231,12 @@ func TestSpawnOpenCodeRefusesConflictingPositivePIDs(t *testing.T) {
 }
 
 func TestSpawnOldKindDoesNotWaitForReceipt(t *testing.T) {
+	// The old kind waits nothing, but the immediate refusal it proves is
+	// printed by joinWorkerExit, which runs only for a managed launch:
+	// workerExitManaged (internal/spawn/spawn_worker_exit.go) admits
+	// darwin and linux only, so on Windows the claude launch has no
+	// receipt phase to refuse at all and spawn reaches ready.
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "claude")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: workerExitRecord("claude", "idle")},
