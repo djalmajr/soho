@@ -613,6 +613,7 @@ func shortManagedBounds(f *releaseHcFixture) {
 }
 
 func TestReleaseHcManagedPiClosesAfterCallbackAndNormalExit(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, managedReleaseRules())
 	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
@@ -640,6 +641,7 @@ func TestReleaseHcManagedPiClosesAfterCallbackAndNormalExit(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiTimeoutKeepsWorker(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	rules := managedReleaseRules()
 	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive}
 	rules[3] = rules[2]
@@ -671,6 +673,7 @@ func TestReleaseHcManagedPiTimeoutKeepsWorker(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiMismatchedIdentityKeepsWorker(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	rules := managedReleaseRules()
 	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive}
 	rules[3] = rules[2]
@@ -696,6 +699,7 @@ func TestReleaseHcManagedPiMismatchedIdentityKeepsWorker(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiAbnormalExitKeepsWorker(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	rules := managedReleaseRules()
 	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished","reason":"killed","exit_code":0}`}
 	rules[3] = rules[2]
@@ -718,6 +722,7 @@ func TestReleaseHcManagedPiAbnormalExitKeepsWorker(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiAlreadyFinishedRemovesWithoutHook(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	rules := managedReleaseRules()
 	rules[1] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: managedPiFinished}
 	f := newReleaseHcFixture(t, rules)
@@ -741,6 +746,7 @@ func TestReleaseHcManagedPiAlreadyFinishedRemovesWithoutHook(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiMissingRecordIsAlreadyGone(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	rules := managedReleaseRules()
 	rules[1] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}
 	f := newReleaseHcFixture(t, rules)
@@ -764,6 +770,7 @@ func TestReleaseHcManagedPiMissingRecordIsAlreadyGone(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiForceUsesHardClose(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
 		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished"}`},
@@ -788,6 +795,7 @@ func TestReleaseHcManagedPiForceUsesHardClose(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiOrphanClose(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	for _, test := range []struct {
 		name      string
 		force     bool
@@ -851,6 +859,7 @@ func TestReleaseHcManagedPiOrphanClose(t *testing.T) {
 // a numeric zero exit code, on both the observation and the final pre-remove
 // read, authorize a removal.
 func TestReleaseHcManagedPiLostIndexStillCloses(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, managedReleaseRules())
 	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
@@ -887,6 +896,7 @@ func TestReleaseHcManagedPiLostIndexStillCloses(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiLostIndexWithoutCallbackRefuses(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, managedReleaseRules())
 	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
@@ -916,6 +926,7 @@ func TestReleaseHcManagedPiLostIndexWithoutCallbackRefuses(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiLostIndexMalformedMarkerRefuses(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, managedReleaseRules())
 	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
@@ -962,6 +973,7 @@ func TestReleaseHcManagedPiMalformedIndexRefuses(t *testing.T) {
 }
 
 func TestReleaseHcGenuineUnindexedLegacyPiUsesHardClose(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: releaseRecordWithArgv("t7", []string{"/bin/pi", "--model", "old"})},
@@ -982,6 +994,7 @@ func TestReleaseHcGenuineUnindexedLegacyPiUsesHardClose(t *testing.T) {
 }
 
 func TestReleaseHcDetachedManagedPiLostIndexStillCloses(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	sessionLS := `{"terminals":[` +
 		`{"address":"t1","name":"orchestrator","state":"live","turn":1,"reported":true,"status":{"state":"idle"}},` +
 		`{"address":"t7","name":"worker","state":"live","turn":9,"reported":true,"status":{"state":"idle"}}` +
@@ -1015,6 +1028,7 @@ func TestReleaseHcDetachedManagedPiLostIndexStillCloses(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiVanishedRecordRecommendsRetry(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	rules := managedReleaseRules()
 	rules[2] = fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}
 	rules[3] = rules[2]
@@ -1047,6 +1061,7 @@ func TestReleaseHcManagedPiVanishedRecordRecommendsRetry(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiDefinitiveCrashPublicOutput(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	crashed := `{"address":"t7","state":"finished","reason":"exited","exit_code":1,"signal":null}`
 	rules := managedReleaseRules()
 	rules[2].Stdout = crashed
@@ -1080,6 +1095,7 @@ func TestReleaseHcManagedPiDefinitiveCrashPublicOutput(t *testing.T) {
 }
 
 func TestManagedPiRequiresTypedDeparture(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	const normal = `{"address":"t7","state":"finished","reason":"exited","exit_code":0,"signal":null}`
 	const signaled = `{"address":"t7","state":"finished","reason":"exited","exit_code":0,"signal":9}`
 	const missingSignal = `{"address":"t7","state":"finished","reason":"exited","exit_code":0}`
@@ -1222,6 +1238,7 @@ func TestReleaseHcUnconfirmedOMPRemovalKeepsObserver(t *testing.T) {
 }
 
 func TestReleaseHcOMPIgnoresStalePiChannelAtSameAddress(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},

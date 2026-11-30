@@ -2,9 +2,13 @@ package transcript
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 func TestOMPReceiptIOCancellation(t *testing.T) {
@@ -49,7 +53,26 @@ func TestOMPReceiptIOCancellation(t *testing.T) {
 }
 
 func TestOMPNewCompactions(t *testing.T) {
-	path := t.TempDir() + "/journal.jsonl"
+	// The supported path needs the platform's atomic no-follow open:
+	// openOMPJournal reads through platform.OpenRegularFileNoFollow, which
+	// refuses with errors.ErrUnsupported where no such open exists
+	// (internal/platform/regular_open_other.go). The fail-closed refusal is
+	// proven by TestOMPReceiptIOCancellation and the callers' refusals.
+	probe := filepath.Join(t.TempDir(), "no-follow")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := platform.OpenRegularFileNoFollow(probe)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("OMP journal receipt: unsupported on windows (no atomic no-follow open)")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
 	prefix := `{"type":"session","version":3,"id":"01a21ef9-429e-73c3-a9ef-c154bedc9bc8"}` + "\n" +
 		`{"type":"compaction","id":"aaaaaaaa","fromExtension":false}` + "\n"
 	if err := os.WriteFile(path, []byte(prefix), 0o600); err != nil {

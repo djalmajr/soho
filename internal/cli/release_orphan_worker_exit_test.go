@@ -60,6 +60,7 @@ func countHcCalls(calls []fakecli.Call, verb, target string) int {
 }
 
 func TestReleaseDetachedManagedWorkerExitCooperative(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := detachedCooperativeRules(fakecli.Rule{
 		Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`,
 	})
@@ -89,6 +90,7 @@ func TestReleaseDetachedManagedWorkerExitCooperative(t *testing.T) {
 }
 
 func TestReleaseDetachedManagedWorkerExitTimeoutKeepsState(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	live := workerExitLiveRecord("claude")
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: live},
@@ -125,6 +127,7 @@ func TestReleaseDetachedManagedWorkerExitTimeoutKeepsState(t *testing.T) {
 }
 
 func TestReleaseDetachedManagedWorkerExitForceCleansOnGone(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`},
 		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"killed":"t7"}`},
@@ -146,6 +149,7 @@ func TestReleaseDetachedManagedWorkerExitForceCleansOnGone(t *testing.T) {
 }
 
 func TestReleaseDetachedManagedWorkerExitForceKeepsStateWhenGoneUnproven(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 1, Stderr: `{"error":{"kind":"internal","message":"core exploded"}}`},
 		{Argv: []string{"kill", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"killed":"t7"}`},

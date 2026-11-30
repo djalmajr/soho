@@ -70,18 +70,24 @@ func TestDoctorStackPartsLocalTrackedHooksAreNotWarnings(t *testing.T) {
 			doctorStackParts(ctx, env, root, s)
 			text := out.String()
 			t.Logf("mode=%s warnings=%d output=%s", mode, s.Warn, text)
+			// The hooks row names the writer's native paths (setup previews
+			// join each relation with filepath.FromSlash), so the expected
+			// names carry the platform separators. On macOS and Linux
+			// FromSlash is the identity.
+			codexRel := filepath.FromSlash(".codex/hooks.json")
+			piRel := filepath.FromSlash(".pi/extensions/soho-inbound.ts")
 			if mode == "local" {
 				if s.Warn != 0 {
 					t.Errorf("doctor warns about tracked hook files the local refresh leaves as is: %s", text)
 				}
-				if strings.Contains(text, ".codex/hooks.json") || strings.Contains(text, ".pi/extensions/soho-inbound.ts") {
+				if strings.Contains(text, codexRel) || strings.Contains(text, piRel) {
 					t.Errorf("doctor names files the local refresh does not touch: %s", text)
 				}
 				return
 			}
 			// Canonical control: the same tracked stale files are rewritten,
 			// so the hooks row differs and the doctor warns about them.
-			if s.Warn == 0 || !strings.Contains(text, ".codex/hooks.json") {
+			if s.Warn == 0 || !strings.Contains(text, codexRel) {
 				t.Errorf("canonical control must warn about the stale hooks the refresh rewrites: warnings=%d output=%s", s.Warn, text)
 			}
 		})

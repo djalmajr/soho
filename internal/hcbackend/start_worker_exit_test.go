@@ -2,6 +2,7 @@ package hcbackend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -14,7 +15,25 @@ import (
 	"github.com/djalmajr/soho/internal/workerexit"
 )
 
+// skipUnlessWorkerExitSupervisorBuilt gates a test of the worker-exit
+// supported path to the platforms where the supervisor is built:
+// internal/workerexit/workerexit_unix.go carries
+// //go:build (darwin && !ios) || (linux && !android) and
+// internal/workerexit/workerexit_other.go's Supervise answers the fixed
+// ErrUnsupported before parsing anything. The probe calls that same entry
+// with no control arguments: the parse refuses (workerexit.ParseArgs answers
+// the fixed malformed error) and nothing is claimed, opened or sent.
+// Windows keeps its fail-closed proof in TestStartWorkerExitRefusesInvalidRoot-
+// BeforeTerminal and start_worker_exit_windows_test.go.
+func skipUnlessWorkerExitSupervisorBuilt(t *testing.T) {
+	t.Helper()
+	if _, err := workerexit.Supervise(nil); errors.Is(err, workerexit.ErrUnsupported) {
+		t.Skip("worker-exit supervision: unsupported on this platform (workerexit: unsupported on this platform)")
+	}
+}
+
 func TestStartWorkerExitWrapperOrder(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	const root = "/tmp/wx-0123456789abcdef"
 	dir := filepath.Join(t.TempDir(), "claude bin")
 	exePath := installFakeAgentExecutable(t, dir, "claude")
@@ -92,6 +111,7 @@ func TestStartWorkerExitRefusesInvalidRootBeforeTerminal(t *testing.T) {
 }
 
 func TestStartWorkerExitRefusesRemoteCodexBeforeTerminal(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	dir := filepath.Join(t.TempDir(), "codex bin")
 	_ = installFakeAgentExecutable(t, dir, "codex")
 	env, conn, _ := startEnv(t, nil)
@@ -116,6 +136,7 @@ func TestStartWorkerExitRefusesRemoteCodexBeforeTerminal(t *testing.T) {
 }
 
 func TestStartWorkerExitCodexKeepsLaunchArgs(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	const root = "/tmp/wx-0123456789abcdef"
 	dir := filepath.Join(t.TempDir(), "codex bin")
 	exePath := installFakeAgentExecutable(t, dir, "codex")
@@ -151,6 +172,7 @@ func TestStartWorkerExitCodexKeepsLaunchArgs(t *testing.T) {
 }
 
 func TestWorkerExitExecutableContract(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	exe, err := platform.WorkerExecutable()
 	if err != nil || !filepath.IsAbs(exe) {
 		t.Fatalf("worker executable %q err=%v", exe, err)

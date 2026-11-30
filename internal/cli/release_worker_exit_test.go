@@ -147,6 +147,7 @@ func assertNoHardClose(t *testing.T, calls []fakecli.Call) int {
 }
 
 func TestReleaseHcManagedWorkerExitCooperative(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	for _, tc := range []struct {
 		name, kind string
 		code       int
@@ -180,6 +181,7 @@ func TestReleaseHcManagedWorkerExitCooperative(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitNaturalZero(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	f := newReleaseHcFixture(t, workerExitRules("claude", 0))
 	setReleaseHcKind(t, f, "claude")
 	addReleaseHcReport(t, f, false)
@@ -193,6 +195,7 @@ func TestReleaseHcManagedWorkerExitNaturalZero(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitUnauthorized143(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := workerExitRules("claude", 143)
 	rules[1].Stdout = workerExitFinishedRecord(143, workerExitSupervisorPID)
 	rules[2].Stdout = workerExitFinishedRecord(143, workerExitSupervisorPID)
@@ -221,6 +224,7 @@ func TestReleaseHcManagedWorkerExitUnauthorized143(t *testing.T) {
 // wrapper that finished with a typed zero before any accepted request is not
 // mapped to a normal wrapper zero. The roster, index and private root stay.
 func TestReleaseHcCodexUnrequestedZeroIsKept(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := workerExitRules("codex", 0)
 	rules[1].Stdout = workerExitFinishedRecord(0, workerExitSupervisorPID)
 	rules[2].Stdout = workerExitFinishedRecord(0, workerExitSupervisorPID)
@@ -249,6 +253,7 @@ func TestReleaseHcCodexUnrequestedZeroIsKept(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitStaleReceipt(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	f := newReleaseHcFixture(t, workerExitRules("claude", 143))
 	setReleaseHcKind(t, f, "claude")
 	addReleaseHcReport(t, f, false)
@@ -270,6 +275,7 @@ func TestReleaseHcManagedWorkerExitStaleReceipt(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitTimeoutKeepsState(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("claude")},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("claude")},
@@ -300,6 +306,7 @@ func TestReleaseHcManagedWorkerExitTimeoutKeepsState(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitTypedRecheck(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := workerExitRules("claude", 143)
 	rules[3].Stdout = `{"address":"t7","name":"worker","state":"finished","reason":"exited","exit_code":143,"signal":9,"labels":{"soho.session":"sX"},"pid":54449}`
 	f := newReleaseHcFixture(t, rules)
@@ -318,6 +325,7 @@ func TestReleaseHcManagedWorkerExitTypedRecheck(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitForceCleansAfterGone(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	for _, kind := range []string{"claude", "grok", "codex", "opencode"} {
 		t.Run(kind, func(t *testing.T) {
 			rules := workerExitRules(kind, 143)
@@ -349,6 +357,7 @@ func TestReleaseHcManagedWorkerExitForceCleansAfterGone(t *testing.T) {
 // force path reports and keeps a same-shape adapter leaf while still clearing
 // the exact stale index after confirmed absence.
 func TestReleaseHcManagedOpenCodeForcePreservesUnprovenAssets(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := workerExitRules("opencode", 143)
 	rules = append([]fakecli.Rule{{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`}}, rules...)
 	f := newReleaseHcFixture(t, rules)
@@ -386,6 +395,7 @@ func TestReleaseHcManagedOpenCodeForcePreservesUnprovenAssets(t *testing.T) {
 // TestReleaseDetachedManagedWorkerExitForceCleansCodexAndOpenCode covers the
 // released-panes/orphan force path that the active-roster gate also owns.
 func TestReleaseDetachedManagedWorkerExitForceCleansCodexAndOpenCode(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	for _, kind := range []string{"codex", "opencode"} {
 		t.Run(kind, func(t *testing.T) {
 			rules := []fakecli.Rule{
@@ -432,6 +442,7 @@ func TestReleaseHcUnmanagedClaudeKeepsLegacyPath(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitClaudeCodeReporter(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := workerExitRules("claude", 143)
 	rules[2].Stdout = workerExitLiveRecord("claude-code")
 	f := newReleaseHcFixture(t, rules)
@@ -447,6 +458,7 @@ func TestReleaseHcManagedWorkerExitClaudeCodeReporter(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitFinishedZeroWithoutReceipt(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := workerExitRules("grok", 0)
 	rules[1].Stdout = workerExitFinishedRecord(0, workerExitSupervisorPID)
 	rules[2].Stdout = workerExitFinishedRecord(0, workerExitSupervisorPID)
@@ -468,6 +480,7 @@ func TestReleaseHcManagedWorkerExitFinishedZeroWithoutReceipt(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitReplacementAtFinalRemoval(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	correct := workerExitFinishedRecord(143, workerExitSupervisorPID)
 	replacement := workerExitFinishedRecord(143, 1)
 	rules := []fakecli.Rule{
@@ -502,6 +515,7 @@ func TestReleaseHcManagedWorkerExitReplacementAtFinalRemoval(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitRejectedRequestThenUnproven143(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	f := newReleaseHcFixture(t, workerExitRules("claude", 143))
 	setReleaseHcKind(t, f, "claude")
 	addReleaseHcReport(t, f, false)
@@ -553,6 +567,7 @@ func ambiguousRemoveRules(observe fakecli.Rule) []fakecli.Rule {
 }
 
 func TestReleaseHcManagedWorkerExitLostRmAcknowledgement(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := ambiguousRemoveRules(fakecli.Rule{
 		Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`,
 	})
@@ -575,6 +590,7 @@ func TestReleaseHcManagedWorkerExitLostRmAcknowledgement(t *testing.T) {
 }
 
 func TestReleaseHcManagedWorkerExitUncertainRemoveKeepsState(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	for _, tc := range []struct {
 		name string
 		rule fakecli.Rule

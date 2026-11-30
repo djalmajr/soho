@@ -51,6 +51,7 @@ func setOMPReleaseRoster(t *testing.T, f *releaseFixture) {
 }
 
 func TestReleaseRemovesOnlyOwnedOMPGeneration(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newReleaseFixture(t, "idle", "")
 	setOMPReleaseRoster(t, f)
 	addReleaseReport(t, f.state, "worker", false)
@@ -68,6 +69,7 @@ func TestReleaseRemovesOnlyOwnedOMPGeneration(t *testing.T) {
 }
 
 func TestReleaseKeepsOtherOMPGenerations(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newReleaseFixture(t, "idle", "")
 	setOMPReleaseRoster(t, f)
 	addReleaseReport(t, f.state, "worker", false)
@@ -118,6 +120,7 @@ func TestReleaseKeepsLiveOrUnrelatedOMPObserver(t *testing.T) {
 }
 
 func TestReleaseClosesDetachedOMPObserver(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	const name = "review-3"
 	row := strings.Replace(releasedRow(name, "ws:p2"), "\tgrok\t", "\tomp\t", 1)
 	f := newOrphanReleaseFixture(t, orphanAgents, orphanPanes, "", []string{row}, []fakecli.Rule{

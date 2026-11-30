@@ -81,6 +81,7 @@ func ompEventsStatePath(dir string) string {
 }
 
 func TestLoadOMPEventLaunch(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	dir, eventFile := ompEventDir(t)
 	writeOMPEventBinding(t, dir, eventFile)
 	sd := filepath.Dir(dir)
@@ -132,6 +133,7 @@ func TestLoadOMPEventLaunch(t *testing.T) {
 }
 
 func TestArmOMPEventProof(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	digest := ompDigest(ompEventText)
 	pathDigest := ompDigest(ompEventPath)
 	exp := ompEventExp()
@@ -217,6 +219,7 @@ func TestArmOMPEventProof(t *testing.T) {
 }
 
 func TestOMPEventCompactProof(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	dir, eventFile := ompEventDir(t)
 	sd := filepath.Dir(dir)
 	writeOMPEventBinding(t, dir, eventFile)
@@ -350,6 +353,7 @@ func appendFile(path, body string) {
 // exact text the CLI hands to `agent prompt`, so a brief-path digest cannot
 // satisfy it.
 func TestDispatchOMPEventReceipt(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name        string
 		wrongDigest bool

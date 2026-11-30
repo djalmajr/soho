@@ -2,6 +2,7 @@ package wait
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -91,6 +92,26 @@ func approvalLine(kind, session, tool string) string {
 }
 
 func TestManagedApprovalWaitObservation(t *testing.T) {
+	// The approval facts come from the OMP decision journal, read through
+	// platform.OpenRegularFileNoFollow, which refuses with
+	// errors.ErrUnsupported where the platform has no atomic no-follow open
+	// (internal/platform/regular_open_other.go). The wait then observes no
+	// approval and sends nothing — the fail-closed half that
+	// TestManagedApprovalRejectsMismatchedObservation keeps proving here.
+	probe := filepath.Join(t.TempDir(), "no-follow")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := platform.OpenRegularFileNoFollow(probe)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("managed approval observation over the OMP journal: unsupported on windows (no atomic no-follow open)")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
 	t.Run("pending names an allowlisted tool and sends no input", func(t *testing.T) {
 		f := newApprovalFixture(t, approvalLine("approval_requested", approvalSession, "write"))
 		got, approval := ProbeAgentApproval(f.sd, "worker", "", f.ctx, f.env)

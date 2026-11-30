@@ -9,6 +9,7 @@ import (
 )
 
 func TestCleanupRemovesOwnedModelReceiptTempOnly(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	observer, _, generation, err := MaterializeCore([]byte(ObserverBytes), state, "worker")
 	if err != nil {

@@ -1,3 +1,14 @@
+//go:build (darwin && !ios) || (linux && !android)
+
+// Every test in this file drives the trusted legacy Gemini close path, whose
+// primitives are built only for macOS and Linux: the claim, group-drain and
+// launcher files of internal/workerexit (for example legacy_gemini_unix.go,
+// legacy_group_unix.go and workerexit_unix.go, all
+// //go:build (darwin && !ios) || (linux && !android); workerexit_other.go
+// answers "workerexit: unsupported on this platform" elsewhere). The
+// platform-independent routing guard lives in
+// release_legacy_gemini_kind_test.go, and the worker-exit fail-closed proof
+// on other platforms is cmd/soho TestWorkerExitEntryRouting.
 package cli
 
 import (
@@ -204,13 +215,6 @@ func TestLegacyGeminiCloseRefusesForeignCompletion(t *testing.T) {
 	}
 	if _, err := workerexit.LookupLegacyLaunch(state, legacyTestPane); err != nil {
 		t.Fatalf("refusal destroyed the index: %v", err)
-	}
-}
-
-func TestLegacyGeminiCloseIgnoresOtherKinds(t *testing.T) {
-	handled, closed, err := tryManagedLegacyGeminiClose("", legacyTestPane, "grok", platform.Env{}, transport.Services{})
-	if err != nil || handled || closed {
-		t.Fatalf("handled=%t closed=%t err=%v", handled, closed, err)
 	}
 }
 

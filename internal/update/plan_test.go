@@ -382,7 +382,11 @@ func TestHooksPartForStates(t *testing.T) {
 		if part.State != StateDiffers {
 			t.Fatalf("part = %+v, want differs", part)
 		}
-		if !strings.Contains(part.Detail, ".pi/extensions/soho-inbound.ts") {
+		// The plan reports the writer's native path: the fixture writes the
+		// file under the native separators (setup.previewHooksPi joins the
+		// slash-form relation with filepath.FromSlash), so the expected path
+		// carries them too. On macOS and Linux FromSlash is the identity.
+		if !strings.Contains(part.Detail, filepath.FromSlash(".pi/extensions/soho-inbound.ts")) {
 			t.Fatalf("part.Detail = %q, want the pi extension path", part.Detail)
 		}
 	})
