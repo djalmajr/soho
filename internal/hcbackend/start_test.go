@@ -2124,6 +2124,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		start := buildOpenCodePlan(t, inlinePrimary, configDir, false)
 		env, conn, calls, exePath := startOpenCodeEnv(t, []fakecli.Rule{
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodeReadyIdle},
+			{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: openCodeInteractiveBarRead},
 		})
 		b := newBackend(env, conn)
 		rep := b.Start(context.Background(), start, transport.Call{})
@@ -2133,6 +2134,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		wantArgv(t, calls(), [][]string{
 			{"get", "t1", "--json"},
 			{"get", "t7", "--json"},
+			{"read", "t7", "--lines", "0", "--json"},
 		})
 		_, params := parseTerminalRunReq(t, conn.getWritten())
 		wantLabels := map[string]any{"soho.session": "sX", "soho.launch_profile": launchprofile.OpenCodePrimaryProfile}
@@ -2165,6 +2167,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		start := buildOpenCodePlan(t, inlinePrimary, "", true)
 		env, conn, calls, exePath := startOpenCodeEnv(t, []fakecli.Rule{
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodeReadyIdle},
+			{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: openCodeInteractiveBarRead},
 		})
 		b := newBackend(env, conn)
 		rep := b.Start(context.Background(), start, transport.Call{})
@@ -2174,6 +2177,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		wantArgv(t, calls(), [][]string{
 			{"get", "t1", "--json"},
 			{"get", "t7", "--json"},
+			{"read", "t7", "--lines", "0", "--json"},
 		})
 		_, params := parseTerminalRunReq(t, conn.getWritten())
 		if _, present := params["env"].(map[string]any)["OPENCODE_CONFIG_DIR"]; present {
@@ -2192,6 +2196,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		start := buildOpenCodePlan(t, inlineAll, "", false)
 		env, conn, calls, _ := startOpenCodeEnv(t, []fakecli.Rule{
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodeReadyIdle},
+			{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: openCodeInteractiveBarRead},
 		})
 		b := newBackend(env, conn)
 		rep := b.Start(context.Background(), start, transport.Call{})
@@ -2201,6 +2206,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		wantArgv(t, calls(), [][]string{
 			{"get", "t1", "--json"},
 			{"get", "t7", "--json"},
+			{"read", "t7", "--lines", "0", "--json"},
 		})
 	})
 
@@ -2208,6 +2214,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		start := buildOpenCodePlan(t, inlinePrimary, "", false)
 		env, conn, calls, _ := startOpenCodeEnv(t, []fakecli.Rule{
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodeReadyDone},
+			{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: openCodeInteractiveBarRead},
 		})
 		b := newBackend(env, conn)
 		rep := b.Start(context.Background(), start, transport.Call{})
@@ -2217,6 +2224,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		wantArgv(t, calls(), [][]string{
 			{"get", "t1", "--json"},
 			{"get", "t7", "--json"},
+			{"read", "t7", "--lines", "0", "--json"},
 		})
 	})
 
@@ -2373,6 +2381,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		}
 		env, conn, calls, _ := startOpenCodeEnv(t, []fakecli.Rule{
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodeReadyIdle},
+			{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: openCodeInteractiveBarRead},
 		})
 		b := newBackend(env, conn)
 		origLaunch := b.client.Launch
@@ -2395,6 +2404,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		wantArgv(t, calls(), [][]string{
 			{"get", "t1", "--json"},
 			{"get", "t7", "--json"},
+			{"read", "t7", "--lines", "0", "--json"},
 		})
 		_, params := parseTerminalRunReq(t, conn.getWritten())
 		wantEnv := map[string]any{"SOHO_TRANSPORT": "hc", "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_CONFIG_CONTENT": originalContent}
@@ -2407,6 +2417,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		start := buildOpenCodePlan(t, inlinePrimary, "", true)
 		env, conn, calls, exePath := startOpenCodeEnv(t, []fakecli.Rule{
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: opencodeReadyIdle},
+			{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: openCodeInteractiveBarRead},
 		})
 		conn.onConnect = func(context.Context) {
 			// The synchronous connect callback mutates the caller's
@@ -2423,6 +2434,7 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		wantArgv(t, calls(), [][]string{
 			{"get", "t1", "--json"},
 			{"get", "t7", "--json"},
+			{"read", "t7", "--lines", "0", "--json"},
 		})
 		_, params := parseTerminalRunReq(t, conn.getWritten())
 		argvRaw, ok := params["argv"].([]any)

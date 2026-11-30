@@ -44,6 +44,8 @@ When native checks fail or installed commands are absent, stop and report the re
 
 Native HC OpenCode uses the canonical primary profile as current candidate functionality, not as an automatically installed release; verify actual support from the actual selected Soho executable and candidate native profile result, since external OpenCode model syntax alone does not prove selected Soho support, as described in [transport detection and readiness](../SKILL.md#transport-detection-and-readiness).
 
+A fresh native OpenCode worker reports ready only after one visible read of its own terminal shows OpenCode's interactive session bar (a line ending in `ctrl+p commands`), so the first brief is typed into a screen that can submit it; the gate adds no timeout of its own — the ordinary startup-readiness timeout and its saved screen answer when the bar never appears.
+
 Variant syntax such as `provider/model#variant` is optional and model-dependent rather than universal; do not promise that every model supports every variant, and do not promise wire-effort savings, universal MCP disablement, or arbitrary-code isolation.
 
 ## Pi runtime note
