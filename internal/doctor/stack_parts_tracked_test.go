@@ -31,7 +31,7 @@ func TestDoctorStackPartsLocalTrackedHooksAreNotWarnings(t *testing.T) {
 				"HOME":            home,
 				"USERPROFILE":     home,
 				"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
-				"PATH":            filepath.Dir(gitBin) + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"PATH":            filepath.Dir(gitBin),
 			}
 			git := func(args ...string) {
 				t.Helper()
