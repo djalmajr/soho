@@ -76,6 +76,7 @@ func lateReceiptFixture(t *testing.T, rules []fakecli.Rule) (string, string, pla
 func receiptRules(stdout string) []fakecli.Rule {
 	return []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: stdout},
+		opencodeInputReadyRead(),
 	}
 }
 
@@ -134,6 +135,7 @@ func TestSpawnOpenCodeRefusesDepartedWorkerBeforeReceipt(t *testing.T) {
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: opencodeWorkerRecord("idle")},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 3, Stdout: `{"address":"t7","state":"finished","reason":"exited","exit_code":0,"signal":null,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX","soho.launch_profile":"opencode-primary-v2"},"status":{"state":"done","app":"opencode"},"pid":54449}`},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","state":"finished","reason":"exited","exit_code":0,"signal":null,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX","soho.launch_profile":"opencode-primary-v2"},"status":{"state":"done","app":"opencode"},"pid":54449}`},
+		opencodeInputReadyRead(),
 	}
 	all := append(hcFixtureRules(), rules...)
 	if _, err := fakecli.Install(t, bin, "hc", all); err != nil {
@@ -173,6 +175,7 @@ func testSpawnOpenCodeRefusesReplacement(t *testing.T, originalPID int64) {
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: first},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 3, Stdout: first},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: replacement},
+		opencodeInputReadyRead(),
 	}
 	all := append(hcFixtureRules(), rules...)
 	if _, err := fakecli.Install(t, bin, "hc", all); err != nil {
@@ -219,6 +222,7 @@ func TestSpawnOpenCodeRefusesConflictingPositivePIDs(t *testing.T) {
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: opencodeRecordAt(54449, "1795828533311")},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: opencodeRecordAt(54449, "1795828533311")},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: opencodeRecordAt(1, "1795828533311")},
+		opencodeInputReadyRead(),
 	}
 	all := append(hcFixtureRules(), rules...)
 	if _, err := fakecli.Install(t, bin, "hc", all); err != nil {

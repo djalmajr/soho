@@ -1883,6 +1883,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		env["OPENCODE_CONFIG_CONTENT"] = `{"marker":"no-leak-canary"}`
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
+			opencodeInputReadyRead(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -2004,6 +2005,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		// run.
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
+			opencodeInputReadyRead(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -2067,6 +2069,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "writer", "--json"}, Stdout: `{"address":"t7","state":"live","status":{"state":"idle"}}`},
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
+			opencodeInputReadyRead(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -2118,6 +2121,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 			// record. The reuse gate's qualification read is the fourth.
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 4, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"opencode"}}`},
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
+			opencodeInputReadyRead(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -2184,6 +2188,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		// below actually run.
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
+			opencodeInputReadyRead(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
