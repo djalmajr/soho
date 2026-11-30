@@ -124,7 +124,7 @@ func sessionListStdout(t *testing.T, entries ...[3]any) string {
 func workerSessionRules(t *testing.T, wdir string) []fakecli.Rule {
 	now := time.Now()
 	return []fakecli.Rule{
-		{Argv: []string{"session", "list", "--format", "json"}, Stdout: sessionListStdout(t,
+		{Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"}, Stdout: sessionListStdout(t,
 			[3]any{"ses_worker", wdir, now.Add(-4 * time.Minute).UnixMilli()},
 			[3]any{"ses_old", wdir, now.Add(-3 * time.Hour).UnixMilli()},
 			[3]any{"ses_later", wdir, now.Add(2 * time.Hour).UnixMilli()},
@@ -200,7 +200,7 @@ func TestReleaseOpenCodeClose(t *testing.T) {
 		if len(calls) != 2 {
 			t.Fatalf("calls=%#v; want exactly the listing and the delete", calls)
 		}
-		if got := strings.Join(calls[0].Argv, " "); got != "session list --format json" || calls[0].Cwd != of.f.cwd {
+		if got := strings.Join(calls[0].Argv, " "); got != "session list --format json --max-count 10000" || calls[0].Cwd != of.f.cwd {
 			t.Fatalf("listing call=%#v; want it run in the worker directory", calls[0])
 		}
 		if got := strings.Join(calls[1].Argv, " "); got != "session delete ses_worker" || calls[1].Cwd != of.f.cwd {
@@ -269,6 +269,14 @@ func TestReleaseOpenCodeClose(t *testing.T) {
 
 	t.Run("a worker of another kind is left to its own state", func(t *testing.T) {
 		g := newReleaseFixture(t, "idle", "")
+		// Reach the kind gate itself: the row must have a parseable start
+		// time and an existing worker directory, so the refusal can come
+		// only from the kind, never from an earlier bail-out.
+		started := time.Now().Add(-5 * time.Minute)
+		row := strings.Join([]string{"worker", "p-worker", "grok", "implementer", "xai", "1", g.cwd, core.NowStamp(started), "grok-4.7", "full", "implementer", "build"}, "\t")
+		if err := os.WriteFile(filepath.Join(g.state, "agents.tsv"), []byte("# header\n"+row+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		addReleaseReport(t, g.state, "worker", false)
 		rules := workerSessionRules(t, g.cwd)
 		config := filepath.Join(g.fakeDir, "opencode.json")
@@ -296,8 +304,8 @@ func TestReleaseOpenCodeClose(t *testing.T) {
 		}
 		g.env["PATH"] = g.fakeDir + string(os.PathListSeparator) + keepGitBin
 		r := g.run(t, "worker", "--close", "--keep-procs")
-		if r.code != 0 {
-			t.Fatalf("code=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q; want a silent skip with the CLI and a fresh start time in place", r.code, r.stdout, r.stderr)
 		}
 		calls, err := fakecli.ReadCallsForConfig(config)
 		if os.IsNotExist(err) {
@@ -310,6 +318,123 @@ func TestReleaseOpenCodeClose(t *testing.T) {
 		}
 		if got := readTabsBytes(t, tabsPath); got != before {
 			t.Fatalf("a grok worker rewrote the tabs: %s", got)
+		}
+	})
+
+	t.Run("two in-window sessions delete nothing and warn once with the count", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		before := readTabsBytes(t, of.tabsPath)
+		now := time.Now()
+		of.installOpenCodeFake(t, []fakecli.Rule{{
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"},
+			Stdout: sessionListStdout(t,
+				[3]any{"ses_a", of.f.cwd, now.Add(-4 * time.Minute).UnixMilli()},
+				[3]any{"ses_b", of.f.cwd, now.Add(-3 * time.Minute).UnixMilli()},
+			),
+		}})
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q; the ambiguity must not fail the release", r.code, r.stdout, r.stderr)
+		}
+		if stderrLines(r.stderr) != 1 || !strings.Contains(r.stderr, "none was deleted") || !strings.Contains(r.stderr, "2 sessions in "+of.f.cwd) {
+			t.Fatalf("stderr=%q; want exactly one warning naming the count 2 and the directory", r.stderr)
+		}
+		if strings.Contains(r.stderr, "was not found") {
+			t.Fatalf("stderr=%q; the ambiguity must use its own warning, not the lookup failure's", r.stderr)
+		}
+		if calls := of.calls(t); len(calls) != 1 {
+			t.Fatalf("calls=%#v; want only the listing, no delete", calls)
+		}
+		if got := readTabsBytes(t, of.tabsPath); got != before {
+			t.Fatalf("the tabs changed on an ambiguous pick: %s", got)
+		}
+	})
+
+	t.Run("a failing listing keeps the lookup-failure warning", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		before := readTabsBytes(t, of.tabsPath)
+		of.installOpenCodeFake(t, []fakecli.Rule{{
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"}, Stderr: "database is locked", Code: 1,
+		}})
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q; a failing listing must not fail the release", r.code, r.stdout, r.stderr)
+		}
+		if stderrLines(r.stderr) != 1 || !strings.Contains(r.stderr, "was not found") || strings.Contains(r.stderr, "none was deleted") {
+			t.Fatalf("stderr=%q; want exactly the lookup-failure warning", r.stderr)
+		}
+		if got := readTabsBytes(t, of.tabsPath); got != before {
+			t.Fatalf("the tabs changed on a failed lookup: %s", got)
+		}
+	})
+
+	t.Run("an unreadable roster start time warns and never calls the CLI", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		before := readTabsBytes(t, of.tabsPath)
+		// Same worker as the base fixture, but the started column is the
+		// placeholder older fixtures carry: the parse guard must answer
+		// before any CLI runs.
+		row := strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", of.f.cwd, "now", "claude", "full", "implementer", "build"}, "\t")
+		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+row+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		of.installOpenCodeFake(t, workerSessionRules(t, of.f.cwd))
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+		}
+		if stderrLines(r.stderr) != 1 || !strings.Contains(r.stderr, "start time") {
+			t.Fatalf("stderr=%q; want exactly the unreadable-start-time warning", r.stderr)
+		}
+		if calls := of.calls(t); len(calls) != 0 {
+			t.Fatalf("calls=%#v; want none before the start time is readable", calls)
+		}
+		if got := readTabsBytes(t, of.tabsPath); got != before {
+			t.Fatalf("the tabs changed on an unreadable start time: %s", got)
+		}
+	})
+
+	t.Run("a vanished worker directory warns and never calls the CLI", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		before := readTabsBytes(t, of.tabsPath)
+		gone := filepath.Join(of.f.cwd, "removed-worktree")
+		row := strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", gone, core.NowStamp(time.Now().Add(-5 * time.Minute)), "claude", "full", "implementer", "build"}, "\t")
+		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+row+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		of.installOpenCodeFake(t, workerSessionRules(t, of.f.cwd))
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+		}
+		if stderrLines(r.stderr) != 1 || !strings.Contains(r.stderr, gone) || !strings.Contains(r.stderr, "is gone") {
+			t.Fatalf("stderr=%q; want exactly the vanished-directory warning naming %s", r.stderr, gone)
+		}
+		if calls := of.calls(t); len(calls) != 0 {
+			t.Fatalf("calls=%#v; want none for a directory that is gone", calls)
+		}
+		if got := readTabsBytes(t, of.tabsPath); got != before {
+			t.Fatalf("the tabs changed on a vanished directory: %s", got)
+		}
+	})
+
+	t.Run("a worker row without a directory never calls the CLI", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		before := readTabsBytes(t, of.tabsPath)
+		row := strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", "", core.NowStamp(time.Now().Add(-5 * time.Minute)), "claude", "full", "implementer", "build"}, "\t")
+		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+row+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		of.installOpenCodeFake(t, workerSessionRules(t, of.f.cwd))
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q; want silence without a directory to clean", r.code, r.stdout, r.stderr)
+		}
+		if calls := of.calls(t); len(calls) != 0 {
+			t.Fatalf("calls=%#v; want none without a directory", calls)
+		}
+		if got := readTabsBytes(t, of.tabsPath); got != before {
+			t.Fatalf("the tabs changed without a directory: %s", got)
 		}
 	})
 }

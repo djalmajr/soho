@@ -406,8 +406,8 @@ func runMutationCopy(args []string, env platform.Env) int {
 	if parsed.dest != "" {
 		warnMutationCopyDest(dest, cwd, env)
 	}
-	worker, terminal := registerMutationCopy(env, cwd, source, root)
-	finaliseCopyOriginMarker(markerPath, project, source, worker, terminal)
+	worker, terminal, workspace := registerMutationCopy(env, cwd, source, root)
+	finaliseCopyOriginMarker(markerPath, project, source, worker, terminal, workspace)
 	if parsed.printPath {
 		_, _ = fmt.Fprintln(platform.Stdout, dest)
 	} else {
@@ -515,9 +515,11 @@ func mutationPathContains(parent, child string) bool {
 }
 
 // registerMutationCopy records the finished copy in the per-workspace
-// registry so the copies commands know who made it, and returns the worker
-// and terminal the caller appends to the copy's origin marker ("-", "-" when
-// the attribution could not be resolved). It never changes the command's
+// registry so the copies commands know who made it, and returns the worker,
+// the terminal and the workspace the caller appends to the copy's origin
+// marker ("-", "-", "-" when the attribution could not be resolved). The
+// workspace is the id the copy registry itself resolves: the state dir's own
+// name. It never changes the command's
 // stdout or exit code: when the state dir cannot be resolved or the registry
 // cannot be written, the copy stays unregistered, with a stderr warning (the
 // origin marker still carries the attribution, so release --close can find
@@ -526,13 +528,13 @@ func mutationPathContains(parent, child string) bool {
 // the copy queue instead (queueCopy), and only a failed queue leaves the
 // copy unregistered. A dying config or state resolution is caught the same
 // way: the command must not die over the registration.
-func registerMutationCopy(env platform.Env, cwd, source, dest string) (worker, terminal string) {
-	worker, terminal = "-", "-"
+func registerMutationCopy(env platform.Env, cwd, source, dest string) (worker, terminal, workspace string) {
+	worker, terminal, workspace = "-", "-", "-"
 	defer func() {
 		if value := recover(); value != nil {
 			if exitErr, ok := value.(*platform.ExitError); ok {
 				mutationCopyNotRegistered(exitErr.Msg)
-				worker, terminal = "-", "-"
+				worker, terminal, workspace = "-", "-", "-"
 				return
 			}
 			panic(value)
@@ -548,6 +550,7 @@ func registerMutationCopy(env platform.Env, cwd, source, dest string) (worker, t
 			return
 		}
 	}
+	workspace = filepath.Base(sd)
 	callerPane, lookupFailed := registrantPane(env)
 	owner, pane := registrantFromEnv(sd, env, callerPane, lookupFailed)
 	task, report := copyTaskColumns(sd, owner)
@@ -569,7 +572,7 @@ func registerMutationCopy(env platform.Env, cwd, source, dest string) (worker, t
 	}
 	registrantOwnerlessLine("mutation-copy", owner, pane, "copy", env)
 	warnLiveCopies(sd, owner, owner, env)
-	return owner, pane
+	return owner, pane, workspace
 }
 
 func mutationCopyNotRegistered(cause string) {
@@ -705,15 +708,16 @@ func writeCopyLifecycleMarker(markerPath, project, source string) error {
 	return replaceOriginMarker(markerPath, content)
 }
 
-// finaliseCopyOriginMarker appends the attribution lines (SOH-553): the
-// worker and the terminal that made the copy, after the lifecycle lines,
-// keeping the marker's original created value. It acts only on a marker it
-// recognises as this copy's own (it parses, and its project and source
-// match) or on a marker that never got written (its earlier write failed and
-// nothing unrelated appeared since). An unrelated sibling file is never
-// touched. Every failure is silent here: the pre-copy write already warned
-// when the marker could not be written, and the copy itself succeeded.
-func finaliseCopyOriginMarker(markerPath, project, source, worker, terminal string) {
+// finaliseCopyOriginMarker appends the attribution lines (SOH-553, SOH-553
+// fix): the worker, the terminal and the workspace that made the copy, after
+// the lifecycle lines, keeping the marker's original created value. It acts
+// only on a marker it recognises as this copy's own (it parses, and its
+// project and source match) or on a marker that never got written (its
+// earlier write failed and nothing unrelated appeared since). An unrelated
+// sibling file is never touched. Every failure is silent here: the pre-copy
+// write already warned when the marker could not be written, and the copy
+// itself succeeded.
+func finaliseCopyOriginMarker(markerPath, project, source, worker, terminal, workspace string) {
 	if markerPath == "" || project == "" {
 		return
 	}
@@ -723,8 +727,11 @@ func finaliseCopyOriginMarker(markerPath, project, source, worker, terminal stri
 	if terminal == "" || strings.ContainsAny(terminal, "\r\n") {
 		terminal = "-"
 	}
+	if workspace == "" || strings.ContainsAny(workspace, "\r\n") {
+		workspace = "-"
+	}
 	content := func(created string) string {
-		return "project=" + project + "\nsource=" + source + "\ncreated=" + created + "\nworker=" + worker + "\nterminal=" + terminal + "\n"
+		return "project=" + project + "\nsource=" + source + "\ncreated=" + created + "\nworker=" + worker + "\nterminal=" + terminal + "\nworkspace=" + workspace + "\n"
 	}
 	info, statErr := os.Lstat(markerPath)
 	if statErr == nil && !info.Mode().IsRegular() {

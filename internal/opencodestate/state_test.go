@@ -92,16 +92,16 @@ func TestFindWorkerSession(t *testing.T) {
 	t.Cleanup(func() { platform.Now = oldNow })
 	in := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
 
-	t.Run("the newest in-window session of the directory wins", func(t *testing.T) {
+	t.Run("the single in-window session of the directory wins", func(t *testing.T) {
 		env, _, calls := fakeOpenCode(t, []fakecli.Rule{{
-			Argv: []string{"session", "list", "--format", "json"},
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"},
 			Stdout: sessionListJSON(
-				[3]any{"ses_old", cwd, in(-3 * time.Hour)},                                 // older than the worker: not its session
-				[3]any{"ses_first", cwd, in(-25 * time.Minute)},                            // in the window but not the newest
-				[3]any{"ses_worker", cwd, in(-1 * time.Minute)},                            // in the window, newest: the worker
-				[3]any{"ses_later", cwd, in(2 * time.Hour)},                                // created after the release: somebody else's
-				[3]any{"ses_elsewhere", filepath.Join(cwd, "other"), in(-1 * time.Minute)}, // another directory
-				[3]any{"", cwd, in(-1 * time.Minute)},                                      // no id to delete
+				[3]any{"ses_old", cwd, in(-3 * time.Hour)},                                        // older than the worker: not its session
+				[3]any{"ses_worker", cwd, in(-1 * time.Minute)},                                   // the only in-window session of the directory
+				[3]any{"ses_later", cwd, in(2 * time.Hour)},                                       // created after the release: somebody else's
+				[3]any{"ses_elsewhere", filepath.Join(cwd, "other"), in(-1 * time.Minute)},        // another directory, in the window
+				[3]any{"ses_newer_elsewhere", filepath.Join(cwd, "other"), in(-30 * time.Second)}, // another directory, in the window, newer
+				[3]any{"", cwd, in(-1 * time.Minute)},                                             // no id to delete
 			),
 		}})
 		id, found, err := FindWorkerSession(env, cwd, now.Add(-30*time.Minute))
@@ -109,8 +109,61 @@ func TestFindWorkerSession(t *testing.T) {
 			t.Fatalf("id=%q found=%t err=%v; want ses_worker", id, found, err)
 		}
 		listCalls := calls(t)
-		if len(listCalls) != 1 || strings.Join(listCalls[0].Argv, " ") != "session list --format json" || listCalls[0].Cwd != cwd {
+		if len(listCalls) != 1 || strings.Join(listCalls[0].Argv, " ") != "session list --format json --max-count 10000" || listCalls[0].Cwd != cwd {
 			t.Fatalf("calls=%#v; want one listing run in the worker's directory", listCalls)
+		}
+	})
+
+	t.Run("the only session before the window matches nothing", func(t *testing.T) {
+		// The lower bound is what keeps an older human session of the same
+		// directory from being selected when the worker opened none.
+		env, _, _ := fakeOpenCode(t, []fakecli.Rule{{
+			Argv:   []string{"session", "list", "--format", "json", "--max-count", "10000"},
+			Stdout: sessionListJSON([3]any{"ses_old", cwd, in(-3 * time.Hour)}),
+		}})
+		id, found, err := FindWorkerSession(env, cwd, now.Add(-30*time.Minute))
+		if err != nil || found || id != "" {
+			t.Fatalf("id=%q found=%t err=%v; want no match for a session older than the window", id, found, err)
+		}
+	})
+
+	t.Run("two in-window sessions of the directory delete nothing and say the count", func(t *testing.T) {
+		// Two workers may share one --cwd (spawn warns, it does not refuse),
+		// and a human may open a session in the worker's worktree after
+		// spawn: with more than one in-window candidate the pick cannot be
+		// the worker's with certainty, so none is deleted and the error
+		// names the count and the directory for the release's one warning.
+		env, _, _ := fakeOpenCode(t, []fakecli.Rule{{
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"},
+			Stdout: sessionListJSON(
+				[3]any{"ses_a", cwd, in(-2 * time.Minute)},
+				[3]any{"ses_b", cwd, in(-1 * time.Minute)},
+			),
+		}})
+		id, found, err := FindWorkerSession(env, cwd, now.Add(-30*time.Minute))
+		if err == nil || found || id != "" {
+			t.Fatalf("id=%q found=%t err=%v; want no match and an error for two in-window candidates", id, found, err)
+		}
+		if !strings.Contains(err.Error(), "2") || !strings.Contains(err.Error(), cwd) {
+			t.Fatalf("err=%v; want the message to name the count 2 and the directory %s", err, cwd)
+		}
+	})
+
+	t.Run("three in-window sessions name the count", func(t *testing.T) {
+		env, _, _ := fakeOpenCode(t, []fakecli.Rule{{
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"},
+			Stdout: sessionListJSON(
+				[3]any{"ses_a", cwd, in(-2 * time.Minute)},
+				[3]any{"ses_b", cwd, in(-1 * time.Minute)},
+				[3]any{"ses_c", cwd, in(-30 * time.Second)},
+			),
+		}})
+		id, found, err := FindWorkerSession(env, cwd, now.Add(-30*time.Minute))
+		if err == nil || found || id != "" {
+			t.Fatalf("id=%q found=%t err=%v; want no match and an error for three in-window candidates", id, found, err)
+		}
+		if !strings.Contains(err.Error(), "3") {
+			t.Fatalf("err=%v; want the message to name the count 3", err)
 		}
 	})
 
@@ -124,7 +177,7 @@ func TestFindWorkerSession(t *testing.T) {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
 		env, _, _ := fakeOpenCode(t, []fakecli.Rule{{
-			Argv:   []string{"session", "list", "--format", "json"},
+			Argv:   []string{"session", "list", "--format", "json", "--max-count", "10000"},
 			Stdout: sessionListJSON([3]any{"ses_w", real, in(-1 * time.Minute)}),
 		}})
 		id, found, err := FindWorkerSession(env, alias, now.Add(-30*time.Minute))
@@ -135,7 +188,7 @@ func TestFindWorkerSession(t *testing.T) {
 
 	t.Run("nothing matches without error", func(t *testing.T) {
 		env, _, _ := fakeOpenCode(t, []fakecli.Rule{{
-			Argv:   []string{"session", "list", "--format", "json"},
+			Argv:   []string{"session", "list", "--format", "json", "--max-count", "10000"},
 			Stdout: sessionListJSON([3]any{"ses_x", "/elsewhere", in(-1 * time.Minute)}),
 		}})
 		id, found, err := FindWorkerSession(env, cwd, now.Add(-30*time.Minute))
@@ -146,7 +199,7 @@ func TestFindWorkerSession(t *testing.T) {
 
 	t.Run("a failing listing is an error", func(t *testing.T) {
 		env, _, _ := fakeOpenCode(t, []fakecli.Rule{{
-			Argv: []string{"session", "list", "--format", "json"}, Stderr: "database is locked", Code: 1,
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"}, Stderr: "database is locked", Code: 1,
 		}})
 		if _, _, err := FindWorkerSession(env, cwd, now.Add(-30*time.Minute)); err == nil {
 			t.Fatal("want an error for a failing listing")
@@ -155,7 +208,7 @@ func TestFindWorkerSession(t *testing.T) {
 
 	t.Run("unparsable listing JSON is an error", func(t *testing.T) {
 		env, _, _ := fakeOpenCode(t, []fakecli.Rule{{
-			Argv: []string{"session", "list", "--format", "json"}, Stdout: "not json",
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"}, Stdout: "not json",
 		}})
 		if _, _, err := FindWorkerSession(env, cwd, now.Add(-30*time.Minute)); err == nil {
 			t.Fatal("want an error for unparsable JSON")

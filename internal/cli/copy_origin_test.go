@@ -37,7 +37,7 @@ func markerProject(t *testing.T, copyPath string) string {
 		t.Fatalf("no marker beside %s: %v", copyPath, err)
 	}
 	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(lines) != 5 {
+	if len(lines) < 5 || len(lines) > 6 {
 		t.Fatalf("malformed marker beside %s: %q", copyPath, data)
 	}
 	project, ok := strings.CutPrefix(lines[0], "project=")
@@ -102,19 +102,21 @@ func TestOriginMarkerWrittenByMutationCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-		if len(lines) != 5 {
-			t.Fatalf("the marker has %d lines, want 5: %q", len(lines), data)
+		if len(lines) != 6 {
+			t.Fatalf("the marker has %d lines, want 6: %q", len(lines), data)
 		}
 		project, okP := strings.CutPrefix(lines[0], "project=")
 		source, okS := strings.CutPrefix(lines[1], "source=")
 		created, okC := strings.CutPrefix(lines[2], "created=")
 		worker, okW := strings.CutPrefix(lines[3], "worker=")
 		terminal, okT := strings.CutPrefix(lines[4], "terminal=")
-		if !okP || !okS || !okC || !okW || !okT || project == "" || source == "" || created == "" || worker == "" || terminal == "" {
-			t.Fatalf("the marker's lines are not project=/source=/created=/worker=/terminal=: %q", data)
+		workspace, okWS := strings.CutPrefix(lines[5], "workspace=")
+		if !okP || !okS || !okC || !okW || !okT || !okWS || project == "" || source == "" || created == "" || worker == "" || terminal == "" || workspace == "" {
+			t.Fatalf("the marker's lines are not project=/source=/created=/worker=/terminal=/workspace=: %q", data)
 		}
 		// This fixture runs outside Herdr: no roster, so the attribution is
-		// the unattributed "-"/"-" pair, never an empty value.
+		// the unattributed "-"/"-" pair, never an empty value; the workspace
+		// line is present and non-empty whatever the id resolution answers.
 		if worker != "-" || terminal != "-" {
 			t.Fatalf("worker=%q terminal=%q; want \"-\"/\"-\" outside Herdr", worker, terminal)
 		}
@@ -170,8 +172,8 @@ func TestOriginMarkerWrittenByMutationCopy(t *testing.T) {
 			t.Fatalf("no marker beside a --dest copy: %v", err)
 		}
 		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-		if len(lines) != 5 || !strings.HasPrefix(lines[3], "worker=") || !strings.HasPrefix(lines[4], "terminal=") {
-			t.Fatalf("marker=%q; want project/source/created/worker/terminal lines", data)
+		if len(lines) != 6 || !strings.HasPrefix(lines[3], "worker=") || !strings.HasPrefix(lines[4], "terminal=") || !strings.HasPrefix(lines[5], "workspace=") {
+			t.Fatalf("marker=%q; want project/source/created/worker/terminal/workspace lines", data)
 		}
 	})
 

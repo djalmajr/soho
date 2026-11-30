@@ -74,20 +74,37 @@ func runOpenCode(env platform.Env, cwd string, args ...string) (stdout string, n
 	return result.Stdout, false, nil
 }
 
-// FindWorkerSession is the newest top-level session of cwd created inside
+// AmbiguousSessionError reports that more than one session of the directory
+// was created inside the worker's window, so no single one can be picked as
+// the worker's with certainty: two workers may share one --cwd, and a human
+// may open a session in the worker's directory after spawn.
+type AmbiguousSessionError struct {
+	Count int
+	Dir   string
+}
+
+func (e *AmbiguousSessionError) Error() string {
+	return fmt.Sprintf("%d sessions in %s were created inside the worker's window", e.Count, e.Dir)
+}
+
+// FindWorkerSession is the single top-level session of cwd created inside
 // the window around notBefore: the id of the session the worker opened when
-// soho spawned it. The lookup runs `opencode session list --format json` in
-// the worker's own directory (opencode scopes the listing to the current
-// project, which is that directory) and keeps only entries whose directory
-// is the worker's directory — resolved the way the CLI stores it, so a
-// /var alias still matches — and whose creation time sits in the window
-// [notBefore - 10min, now + 5min]: the worker opens its session when soho
-// spawns it, and a session outside the window is somebody else's. It
-// returns no id, no error when nothing matches, and no error when the
-// opencode CLI is missing: an absent CLI is a silent skip. A failing or
-// unparsable listing is an error.
+// soho spawned it. The lookup runs
+// `opencode session list --format json --max-count 10000` (the explicit
+// count keeps the CLI default of 100 from truncating the listing before the
+// filters run) in the worker's own directory. The listing covers the whole
+// current project, which is coarser than the directory, so the entry
+// filter — directory equal to the worker's, resolved the way the CLI
+// stores it so a /var alias still matches, and creation time inside the
+// window [notBefore - 10min, now + 5min] — is what keeps the pick safe: the
+// worker opens its session when soho spawns it, and a session outside the
+// window is somebody else's. Exactly one in-window session of the directory
+// is the worker's; zero return no id and no error; two or more return an
+// AmbiguousSessionError naming the count and the directory, and delete
+// nothing. No error is returned when the opencode CLI is missing: an absent
+// CLI is a silent skip. A failing or unparsable listing is an error.
 func FindWorkerSession(env platform.Env, cwd string, notBefore time.Time) (string, bool, error) {
-	stdout, notFound, err := runOpenCode(env, cwd, "session", "list", "--format", "json")
+	stdout, notFound, err := runOpenCode(env, cwd, "session", "list", "--format", "json", "--max-count", "10000")
 	if notFound {
 		return "", false, nil
 	}
@@ -110,6 +127,7 @@ func FindWorkerSession(env platform.Env, cwd string, notBefore time.Time) (strin
 	minCreated := notBefore.Add(-10 * time.Minute).UnixMilli()
 	maxCreated := now.Add(5 * time.Minute).UnixMilli()
 	bestID, bestCreated := "", int64(0)
+	inWindow := 0
 	for _, entry := range entries {
 		if entry.ID == "" {
 			continue
@@ -120,9 +138,15 @@ func FindWorkerSession(env platform.Env, cwd string, notBefore time.Time) (strin
 		if entry.Created < minCreated || entry.Created > maxCreated {
 			continue
 		}
+		inWindow++
 		if entry.Created > bestCreated {
 			bestID, bestCreated = entry.ID, entry.Created
 		}
+	}
+	if inWindow > 1 {
+		// More than one candidate cannot be told apart: the newest could be
+		// a human's session opened after spawn, so none is deleted.
+		return "", false, &AmbiguousSessionError{Count: inWindow, Dir: cwd}
 	}
 	if bestID == "" {
 		return "", false, nil

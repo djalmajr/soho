@@ -94,7 +94,7 @@ func TestMutationCopyDestDiscoveryWarning(t *testing.T) {
 					t.Fatalf("a --dest copy must carry its marker: %v", err)
 				}
 				lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-				if len(lines) != 5 || lines[3] != "worker=worker" || lines[4] != "terminal=p-worker" {
+				if len(lines) != 6 || lines[3] != "worker=worker" || lines[4] != "terminal=p-worker" || lines[5] != "workspace=ws" {
 					t.Fatalf("marker=%q; want the worker's attribution", data)
 				}
 			}
@@ -308,9 +308,9 @@ func checkExplicitCopyDiscovery(t *testing.T, f *copiesFixture, source, request,
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(lines) != 5 || lines[0] != "project="+wantProject || lines[1] != "source="+source ||
-		!strings.HasPrefix(lines[2], "created=") || lines[3] != "worker=worker" || lines[4] != "terminal=p-worker" {
-		t.Fatalf("marker beside %s: %q; want project/source/created/worker=worker/terminal=p-worker", resolved, data)
+	if len(lines) != 6 || lines[0] != "project="+wantProject || lines[1] != "source="+source ||
+		!strings.HasPrefix(lines[2], "created=") || lines[3] != "worker=worker" || lines[4] != "terminal=p-worker" || lines[5] != "workspace=ws" {
+		t.Fatalf("marker beside %s: %q; want project/source/created/worker=worker/terminal=p-worker/workspace=ws", resolved, data)
 	}
 	// Remove only the fixture row to exercise the real GC listing.
 	f.writeCopies(t, nil)
