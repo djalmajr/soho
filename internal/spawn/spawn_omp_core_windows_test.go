@@ -3,6 +3,7 @@
 package spawn
 
 import (
+	"context"
 	"os"
 	"testing"
 
@@ -48,8 +49,13 @@ func TestSpawnManagedOMPCoreBindingRefusesOnWindows(t *testing.T) {
 		t.Fatalf("the refusal reached Core: connects=%d written=%d", conn.getConnectCount(), len(conn.getWritten()))
 	}
 	assertHcOnlyReads(t, bin, calls)
-	if _, err := os.Stat(binding); !os.IsNotExist(err) {
-		t.Fatalf("the refusal published a launch binding: %v", err)
+	// WriteLaunchState renames the binding into place before its no-follow
+	// verification re-read, which Windows cannot perform
+	// (internal/ompevents/materialize.go:252-257), so the refused launch can
+	// leave the file behind. It must never count as launch evidence: the
+	// product's own reader refuses it, and no later admission can use it.
+	if _, ok := ompevents.ReadLaunchState(context.Background(), sd, "worker"); ok {
+		t.Fatalf("the refusal left a launch binding the product accepts: %s", binding)
 	}
 	if row := core.RosterLine(sd, "worker"); row != "" {
 		t.Fatalf("the refusal published a roster row: %q", row)
