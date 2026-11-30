@@ -35,6 +35,7 @@ func opencodeWorkerBackend(t *testing.T) (platform.Env, *fakeRPCConn) {
 	installFakeAgentExecutable(t, dir, "opencode")
 	env, conn, _ := startEnv(t, []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"labels":{"soho.launch_profile":"opencode-primary-v2"},"status":{"state":"idle","app":"opencode"}}`},
+		{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: openCodeInteractiveBarRead},
 	})
 	env["PATH"] = dir + string(filepath.ListSeparator) + env["PATH"]
 	return env, conn
