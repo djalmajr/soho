@@ -126,7 +126,7 @@ func TestDispatchHistoryOneSendOnce(t *testing.T) {
 		if code != 0 || dispatchOutputStatus(t, out) != "done" {
 			t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
 		}
-		want := "soho: dispatch: worker already has this brief (" + original + "); waiting on it without sending again (--resend sends it again)"
+		want := "soho: dispatch: 'worker' already has this brief open; nothing was sent (use --resend to send it again)"
 		if !strings.Contains(errText, want) {
 			t.Fatalf("stderr missing %q: %s", want, errText)
 		}
@@ -157,7 +157,7 @@ func TestDispatchHistoryOneSendOnce(t *testing.T) {
 		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 		original, _ := firstDispatch(t, f)
 		code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
-		if code != 0 || dispatchOutputStatus(t, out) != "submitted" {
+		if code != 0 || dispatchOutputStatus(t, out) != "duplicate" {
 			t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
 		}
 		if dup, _ := dispatchOutputField(t, out, "duplicate_of"); dup != original {
@@ -281,7 +281,7 @@ func TestDispatchHistoryOneSendOnce(t *testing.T) {
 		amendComposed, _ := dispatchOutputField(t, out, "composed_prompt")
 		// The orchestrator re-sends the same amendment while the task is open.
 		code, out, errText = f.run(t, "worker", amend, "--amend", "--no-wait")
-		if code != 0 || dispatchOutputStatus(t, out) != "submitted" {
+		if code != 0 || dispatchOutputStatus(t, out) != "duplicate" {
 			t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
 		}
 		if dup, _ := dispatchOutputField(t, out, "duplicate_of"); dup != amendComposed {
@@ -336,7 +336,7 @@ func TestDispatchHistoryOneSendOnce(t *testing.T) {
 		if taskReport, _ := dispatchOutputField(t, out, "task_report"); taskReport != readPointerTaskReport(t, f, "worker") {
 			t.Fatalf("task_report=%q, want the pointer's %q", taskReport, readPointerTaskReport(t, f, "worker"))
 		}
-		if !strings.Contains(errText, "already has this brief ("+original+")") {
+		if !strings.Contains(errText, "'worker' already has this brief open; nothing was sent") {
 			t.Fatalf("stderr=%q, want the duplicate line naming the original's composed", errText)
 		}
 		if got := countDispatchCalls(mustCalls(t, f), "prompt"); got != 2 {
