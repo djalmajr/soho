@@ -598,11 +598,11 @@ func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.
 			if !core.Nowrite(env) {
 				writeWaitFile(sd, agent, "report-stable-at", strconv.FormatInt(now, 10)+"\t"+identity+"\n")
 			}
-		} else if now-at > max {
+		} else if limit, complete := reportWorkingFinalLimit(sd, agent, report, ctx, env, max, now-at); now-at > limit {
 			if !core.Nowrite(env) {
 				writeWaitFile(sd, agent, "report-working-final", identity+"\n")
 			}
-			fmt.Fprintf(platform.Stderr, "soho: wait: '%s' wrote its report but its pane is still working after %ds; treating the report as final\n", agent, now-at)
+			fmt.Fprintf(platform.Stderr, reportWorkingFinalLine(complete), agent, now-at)
 			return done()
 		}
 	}
