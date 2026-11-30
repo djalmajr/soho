@@ -74,15 +74,35 @@ func TestMutationCopyDestDiscoveryWarning(t *testing.T) {
 					shownTmp + ", " + configured + "); release or remove " + dest + " yourself, or drop --dest to let soho place it\n"
 			}
 			code, out, stderr := f.run(t, f.env, args...)
-			if code != 0 || out != wantOut || stderr != wantWarning {
-				t.Fatalf("argv=%q exit=%d stdout=%q stderr=%q; want exit 0 stdout=%q stderr=%q", args, code, out, stderr, wantOut, wantWarning)
+			if code != 0 || out != wantOut {
+				t.Fatalf("argv=%q exit=%d stdout=%q stderr=%q; want exit 0 stdout=%q", args, code, out, stderr, wantOut)
 			}
+			markerLines := 0
 			if tc.parent == "nested" {
+				// SOH-553: --dest copies carry a marker too, but an existing
+				// sibling file is never overwritten: the refused write warns.
+				if !strings.HasPrefix(stderr, "mutation-copy: origin marker not written (") || !strings.Contains(stderr, "); gc will not remove this copy\n") {
+					t.Fatalf("stderr=%q; want the marker refusal line", stderr)
+				}
+				markerLines = 1
 				if data, err := os.ReadFile(marker); err != nil || string(data) != "unrelated sibling contents\n" {
 					t.Fatalf("existing sibling marker changed: bytes=%q err=%v", data, err)
 				}
-			} else if _, err := os.Lstat(marker); !os.IsNotExist(err) {
-				t.Fatalf("explicit destination should have no new marker: %v", err)
+			} else {
+				data, err := os.ReadFile(marker)
+				if err != nil {
+					t.Fatalf("a --dest copy must carry its marker: %v", err)
+				}
+				lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+				if len(lines) != 5 || lines[3] != "worker=worker" || lines[4] != "terminal=p-worker" {
+					t.Fatalf("marker=%q; want the worker's attribution", data)
+				}
+			}
+			if wantWarning != "" && !strings.Contains(stderr, wantWarning) {
+				t.Fatalf("stderr=%q; want the discovery warning %q", stderr, wantWarning)
+			}
+			if wantLines := markerLines + boolInt(wantWarning != ""); stderrLines(stderr) != wantLines {
+				t.Fatalf("stderr=%q; want %d warning line(s)", stderr, wantLines)
 			}
 			if rows := f.copiesRows(t); len(rows) != 1 || rows[0].Path != dest || rows[0].Owner != "worker" {
 				t.Fatalf("registry rows=%+v; want worker's copy %q", rows, dest)
@@ -121,15 +141,15 @@ func TestMutationCopyDestWarningUsesCallerConfig(t *testing.T) {
 				}
 			case "caller root":
 				dest := filepath.Join(callerRoot, "soho-mutation-x")
-				checkExplicitCopyDiscovery(t, f, source, dest, dest, f.tmp, callerRoot)
+				checkExplicitCopyDiscovery(t, f, source, dest, dest, "another project: "+source, f.tmp, callerRoot)
 			case "source-only root":
 				dest := filepath.Join(sourceRoot, "soho-mutation-x")
-				checkExplicitCopyDiscovery(t, f, source, dest, "", f.tmp, callerRoot)
+				checkExplicitCopyDiscovery(t, f, source, dest, "", "", f.tmp, callerRoot)
 			case "shared environment root":
 				root := filepath.Join(f.root, "environment copies")
 				f.env["SOHO_COPIES_DIR"] = root
 				dest := filepath.Join(root, "soho-mutation-x")
-				checkExplicitCopyDiscovery(t, f, source, dest, dest, f.tmp, root)
+				checkExplicitCopyDiscovery(t, f, source, dest, dest, "another project: "+source, f.tmp, root)
 			}
 		})
 	}
@@ -161,11 +181,18 @@ func TestMutationCopyDestWarningUsesEntryName(t *testing.T) {
 			if err != nil || !os.SameFile(diskInfo, aliasInfo) {
 				t.Fatalf("case alias %q does not identify %q: %v", request, onDisk, err)
 			}
-			var scanPath string
+			var scanPath, wantOrigin string
 			if tc.listed != "" {
 				scanPath = filepath.Join(f.tmp, tc.listed)
+				// SOH-553: every copy carries a marker beside the resolved
+				// destination. The listed entry classifies as this project
+				// only when it is that destination itself, not an alias.
+				wantOrigin = originThisProject
+				if tc.diskName != tc.listed {
+					wantOrigin = originNoMarker
+				}
 			}
-			checkExplicitCopyDiscovery(t, f, f.repo, request, scanPath, f.tmp)
+			checkExplicitCopyDiscovery(t, f, f.repo, request, scanPath, wantOrigin, f.tmp)
 		})
 	}
 }
@@ -221,11 +248,17 @@ func TestMutationCopyDestWarningRootAndCopyAliases(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var scanPath string
+			var scanPath, wantOrigin string
 			if tc.listedName != "" {
 				scanPath = filepath.Join(root, tc.listedName)
+				// SOH-553: the marker sits beside the resolved destination;
+				// a listed alias of it still reads as no origin marker.
+				wantOrigin = originThisProject
+				if tc.diskName != tc.listedName || tc.targetOutside {
+					wantOrigin = originNoMarker
+				}
 			}
-			checkExplicitCopyDiscovery(t, f, f.repo, request, scanPath, root)
+			checkExplicitCopyDiscovery(t, f, f.repo, request, scanPath, wantOrigin, root)
 		})
 	}
 }
@@ -251,10 +284,10 @@ func TestMutationCopyDestWarningUnreadableScanRoot(t *testing.T) {
 	if _, err := os.ReadDir(f.tmp); !os.IsPermission(err) {
 		t.Skipf("mode 0300 did not block listing: %v", err)
 	}
-	checkExplicitCopyDiscovery(t, f, f.repo, dest, "", f.tmp)
+	checkExplicitCopyDiscovery(t, f, f.repo, dest, "", "", f.tmp)
 }
 
-func checkExplicitCopyDiscovery(t *testing.T, f *copiesFixture, source, request, scanPath string, roots ...string) {
+func checkExplicitCopyDiscovery(t *testing.T, f *copiesFixture, source, request, scanPath, wantOrigin string, roots ...string) {
 	t.Helper()
 	code, out, stderr := f.run(t, f.env, "mutation-copy", "--source", source, "--dest", request, "--print-path")
 	resolved, err := filepath.EvalSymlinks(request)
@@ -264,8 +297,20 @@ func checkExplicitCopyDiscovery(t *testing.T, f *copiesFixture, source, request,
 	if rows := f.copiesRows(t); len(rows) != 1 || rows[0].Owner != "worker" || rows[0].Path != resolved || rows[0].Source != source {
 		t.Fatalf("registry rows=%+v; want worker's copy %q of %q", rows, resolved, source)
 	}
-	if _, err := os.Lstat(resolved + ".soho-origin"); !os.IsNotExist(err) {
-		t.Fatalf("explicit destination marker: %v; want absent", err)
+	// SOH-553: a --dest copy carries its origin marker beside the resolved
+	// destination, attributed to the worker that made it.
+	data, err := os.ReadFile(resolved + ".soho-origin")
+	if err != nil {
+		t.Fatalf("no marker beside --dest copy %s: %v", resolved, err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	wantProject, err := gitCommonDirResolved(source, f.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 5 || lines[0] != "project="+wantProject || lines[1] != "source="+source ||
+		!strings.HasPrefix(lines[2], "created=") || lines[3] != "worker=worker" || lines[4] != "terminal=p-worker" {
+		t.Fatalf("marker beside %s: %q; want project/source/created/worker=worker/terminal=p-worker", resolved, data)
 	}
 	// Remove only the fixture row to exercise the real GC listing.
 	f.writeCopies(t, nil)
@@ -284,10 +329,25 @@ func checkExplicitCopyDiscovery(t *testing.T, f *copiesFixture, source, request,
 		}
 		wantWarning = "mutation-copy: gc does not find --dest copies if their registry row is lost (it looks for soho-mutation-* directly under " +
 			strings.Join(roots, ", ") + "); release or remove " + resolved + " yourself, or drop --dest to let soho place it\n"
-	} else if !strings.Contains(gcOut, "\n"+scanPath+"  ") || !strings.Contains(gcOut, "no origin marker\n") {
-		t.Fatalf("gc missed %q after registry loss: %s", scanPath, gcOut)
+	} else if !strings.Contains(gcOut, "\n"+scanPath+"  ") || !strings.Contains(gcOut, wantOrigin+"\n") {
+		t.Fatalf("gc missed %q (%s) after registry loss: %s", scanPath, wantOrigin, gcOut)
 	}
-	if stderr != wantWarning {
-		t.Fatalf("request=%q scanPath=%q mutation-copy stderr=%q; want %q; gc stdout=%q", request, scanPath, stderr, wantWarning, gcOut)
+	if wantLines := boolInt(wantWarning != ""); stderrLines(stderr) != wantLines {
+		t.Fatalf("mutation-copy stderr=%q; want %d line(s)", stderr, wantLines)
 	}
+	if wantWarning != "" {
+		last := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+		if got := last[len(last)-1] + "\n"; got != wantWarning {
+			t.Fatalf("mutation-copy stderr=%q; want the discovery warning %q as the last line", stderr, wantWarning)
+		}
+	}
+}
+
+// stderrLines counts the lines of captured stderr (empty output is no
+// lines, not one empty one).
+func stderrLines(stderr string) int {
+	if stderr == "" {
+		return 0
+	}
+	return len(strings.Split(strings.TrimSuffix(stderr, "\n"), "\n"))
 }

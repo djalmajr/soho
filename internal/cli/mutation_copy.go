@@ -156,10 +156,20 @@ func runMutationCopy(args []string, env platform.Env) int {
 	}
 	// The automatic directory's name identifies the lifecycle root in the
 	// marker's filename. Write it before copying so an interrupted copy
-	// already carries it; an origin marker error is advisory.
-	if parsed.dest == "" {
+	// already carries it; an origin marker error is advisory. The lifecycle
+	// lines (project, source, created) go out here; the worker and terminal
+	// lines (SOH-553) are appended by the final step of a successful copy,
+	// because resolving the attribution reads the state dir and a refusal
+	// must never touch it. The marker is written for --dest copies too: a
+	// copy's own attribution must survive the loss of its registry row. An
+	// existing marker for this same source (a reused --dest) is replaced;
+	// an unrelated sibling file is never touched.
+	project, projectErr := gitCommonDirResolved(source, env)
+	if projectErr != nil {
+		_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: origin marker not written (%s); gc will not remove this copy\n", projectErr)
+	} else {
 		marker := originMarkerPath(root)
-		if err := writeCopyOriginMarker(marker, source, env); err != nil {
+		if err := writeCopyLifecycleMarker(marker, project, source); err != nil {
 			_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: origin marker not written (%s); gc will not remove this copy\n", err)
 		} else {
 			markerPath = marker
@@ -396,7 +406,8 @@ func runMutationCopy(args []string, env platform.Env) int {
 	if parsed.dest != "" {
 		warnMutationCopyDest(dest, cwd, env)
 	}
-	registerMutationCopy(env, source, root)
+	worker, terminal := registerMutationCopy(env, cwd, source, root)
+	finaliseCopyOriginMarker(markerPath, project, source, worker, terminal)
 	if parsed.printPath {
 		_, _ = fmt.Fprintln(platform.Stdout, dest)
 	} else {
@@ -504,32 +515,33 @@ func mutationPathContains(parent, child string) bool {
 }
 
 // registerMutationCopy records the finished copy in the per-workspace
-// registry so the copies commands know who made it. It never changes the
-// command's stdout or exit code: when the state dir cannot be resolved or
-// the registry cannot be written, the copy stays unregistered, with a
-// stderr warning. A registry the sandbox cannot write (a permission
-// error) sends the row to the copy queue instead (queueCopy), and only a
-// failed queue leaves the copy unregistered. A dying config or state
-// resolution is caught the same way: the command must not die over the
-// registration.
-func registerMutationCopy(env platform.Env, source, dest string) {
+// registry so the copies commands know who made it, and returns the worker
+// and terminal the caller appends to the copy's origin marker ("-", "-" when
+// the attribution could not be resolved). It never changes the command's
+// stdout or exit code: when the state dir cannot be resolved or the registry
+// cannot be written, the copy stays unregistered, with a stderr warning (the
+// origin marker still carries the attribution, so release --close can find
+// the copy even when its row never reached the releasing state dir). A
+// registry the sandbox cannot write (a permission error) sends the row to
+// the copy queue instead (queueCopy), and only a failed queue leaves the
+// copy unregistered. A dying config or state resolution is caught the same
+// way: the command must not die over the registration.
+func registerMutationCopy(env platform.Env, cwd, source, dest string) (worker, terminal string) {
+	worker, terminal = "-", "-"
 	defer func() {
 		if value := recover(); value != nil {
 			if exitErr, ok := value.(*platform.ExitError); ok {
 				mutationCopyNotRegistered(exitErr.Msg)
+				worker, terminal = "-", "-"
 				return
 			}
 			panic(value)
 		}
 	}()
-	cwd, err := os.Getwd()
-	if err != nil {
-		mutationCopyNotRegistered(err.Error())
-		return
-	}
 	ctx := core.LoadConfig(env, cwd)
 	sd := registryDestination(env)
 	if sd == "" {
+		var err error
 		sd, err = core.StateDirResolved(&ctx, env, cwd)
 		if err != nil {
 			mutationCopyNotRegistered(err.Error())
@@ -557,6 +569,7 @@ func registerMutationCopy(env platform.Env, source, dest string) {
 	}
 	registrantOwnerlessLine("mutation-copy", owner, pane, "copy", env)
 	warnLiveCopies(sd, owner, owner, env)
+	return owner, pane
 }
 
 func mutationCopyNotRegistered(cause string) {
@@ -670,18 +683,100 @@ var writeOriginMarker = func(path, content string) error {
 	return nil
 }
 
-// writeCopyOriginMarker writes the copy's origin marker beside it: the
-// source's git common directory (project=, shared by every worktree of the
-// repository), the source root as reported in the result JSON (source=) and
-// the creation time in the registry's created format (created=) — one
-// key=value line per field, in that order.
-func writeCopyOriginMarker(markerPath, source string, env platform.Env) error {
-	project, err := gitCommonDirResolved(source, env)
+// writeCopyLifecycleMarker writes (or, for a reused --dest, replaces) the
+// marker's lifecycle lines beside the copy: the source's git common
+// directory (project=, shared by every worktree of the repository), the
+// source root as reported in the result JSON (source=) and the creation
+// time in the registry's created format (created=) — one key=value line per
+// field, in that order. An existing file is replaced only when it parses as
+// a marker for the same source (this copy's own marker from an earlier run
+// against the same destination and source): an unrelated sibling file is
+// never touched, and the write error is returned for it, as before.
+func writeCopyLifecycleMarker(markerPath, project, source string) error {
+	content := "project=" + project + "\nsource=" + source + "\ncreated=" + core.FrictionISO(platform.Now()) + "\n"
+	err := writeOriginMarker(markerPath, content)
+	if err == nil {
+		return nil
+	}
+	existing, ok := core.ReadCopyOriginMarkerFull(markerPath)
+	if !ok || existing.Source != source {
+		return err
+	}
+	return replaceOriginMarker(markerPath, content)
+}
+
+// finaliseCopyOriginMarker appends the attribution lines (SOH-553): the
+// worker and the terminal that made the copy, after the lifecycle lines,
+// keeping the marker's original created value. It acts only on a marker it
+// recognises as this copy's own (it parses, and its project and source
+// match) or on a marker that never got written (its earlier write failed and
+// nothing unrelated appeared since). An unrelated sibling file is never
+// touched. Every failure is silent here: the pre-copy write already warned
+// when the marker could not be written, and the copy itself succeeded.
+func finaliseCopyOriginMarker(markerPath, project, source, worker, terminal string) {
+	if markerPath == "" || project == "" {
+		return
+	}
+	if worker == "" || strings.ContainsAny(worker, "\r\n") {
+		worker = "-"
+	}
+	if terminal == "" || strings.ContainsAny(terminal, "\r\n") {
+		terminal = "-"
+	}
+	content := func(created string) string {
+		return "project=" + project + "\nsource=" + source + "\ncreated=" + created + "\nworker=" + worker + "\nterminal=" + terminal + "\n"
+	}
+	info, statErr := os.Lstat(markerPath)
+	if statErr == nil && !info.Mode().IsRegular() {
+		return
+	}
+	if statErr == nil {
+		existing, ok := core.ReadCopyOriginMarkerFull(markerPath)
+		if !ok || existing.Project != project || existing.Source != source {
+			return
+		}
+		created := existing.Created
+		if created == "" {
+			created = core.FrictionISO(platform.Now())
+		}
+		_ = replaceOriginMarker(markerPath, content(created))
+		return
+	}
+	if !errors.Is(statErr, fs.ErrNotExist) {
+		return
+	}
+	_ = writeOriginMarker(markerPath, content(core.FrictionISO(platform.Now())))
+}
+
+// replaceOriginMarker rewrites a marker atomically through a temporary file
+// in its own directory, with the marker's mode.
+func replaceOriginMarker(markerPath, content string) error {
+	dir := filepath.Dir(markerPath)
+	tmp, err := os.CreateTemp(dir, ".soho-origin-*.tmp")
 	if err != nil {
 		return err
 	}
-	content := "project=" + project + "\nsource=" + source + "\ncreated=" + core.FrictionISO(platform.Now()) + "\n"
-	return writeOriginMarker(markerPath, content)
+	tmpName := tmp.Name()
+	discard := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return discard(err)
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		return discard(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, markerPath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // gitCommonDirResolved runs git rev-parse --path-format=absolute
