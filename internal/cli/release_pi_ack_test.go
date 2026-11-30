@@ -34,6 +34,7 @@ func piLostAckRules(gone bool) []fakecli.Rule {
 }
 
 func TestReleaseHcManagedPiLostAcknowledgementSucceedsOnGone(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, piLostAckRules(true))
 	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
@@ -54,6 +55,7 @@ func TestReleaseHcManagedPiLostAcknowledgementSucceedsOnGone(t *testing.T) {
 }
 
 func TestReleaseHcManagedPiLostAcknowledgementKeepsStateWhenPresent(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, piLostAckRules(false))
 	setReleaseHcKind(t, f, "pi")
 	report := addReleaseHcReport(t, f, false)

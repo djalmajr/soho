@@ -179,6 +179,7 @@ func assertNoClose(t *testing.T, f *reopenHcFixture) {
 }
 
 func TestReopenHcManagedOMPSuccess(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name     string
 		switched bool
@@ -328,6 +329,7 @@ func TestReopenHcManagedOMPLockHeldByOther(t *testing.T) {
 }
 
 func TestReopenHcManagedOMPWithOpeningReceipt(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name     string
 		switched bool
@@ -363,6 +365,7 @@ func TestReopenHcManagedOMPRejectsWrongReceipt(t *testing.T) {
 }
 
 func TestReopenHcManagedOMPRefusesIdentityDriftDuringPreflight(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newNativeReopenFixture(t, false)
 	healthy := reopenRecord("t7", reopenOldPID, f.policy,
 		filepath.Join(f.sd, "omp-events", reopenOldGen, "observer-v1.ts"), "idle")
@@ -381,6 +384,7 @@ func TestReopenHcManagedOMPRefusesIdentityDriftDuringPreflight(t *testing.T) {
 }
 
 func TestReopenHcManagedOMPInvalidModelPreflight(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newNativeReopenFixture(t, false)
 	code, out, stderr := f.run(t, "reopen", "worker", "--model", "not-a-provider-model")
 	if code != 2 || out != "" {

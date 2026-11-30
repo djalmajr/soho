@@ -566,7 +566,25 @@ func TestLocalFinalExcludeRenameFailureDoesNotClaimSetup(t *testing.T) {
 	if after, err := os.ReadFile(conf); err != nil || !bytes.Equal(after, confBefore) {
 		t.Fatalf("tracked config changed after failed final rename: %q, %v", after, err)
 	}
-	if after := setupFilesystemSnapshot(t, infoDir); !reflect.DeepEqual(after, excludeBefore) {
+	after := setupFilesystemSnapshot(t, infoDir)
+	if runtime.GOOS == "windows" {
+		// The Windows shared metadata lock publishes one stable sidecar
+		// inside the validated info directory and keeps it after release:
+		// core.tryLockSharedMetadata publishes sharedLockTarget(dir) and
+		// release only closes the handle (internal/core/worker_lifecycle_windows.go,
+		// internal/setup/shared_exclude_windows.go). Only that one
+		// product-published name is folded out, and only while the file is
+		// the regular, empty lock the publisher creates; every other entry,
+		// including a filled or replaced sidecar, still fails the comparison.
+		lockRel := filepath.Base(sharedLockTarget(infoDir))
+		lockInfo, statErr := os.Lstat(filepath.Join(infoDir, lockRel))
+		entry, present := after[lockRel]
+		if !present || statErr != nil || !lockInfo.Mode().IsRegular() || entry != lockInfo.Mode().String()+":" {
+			t.Fatalf("the Windows shared-lock sidecar is not the published empty lock: entry=%q statErr=%v", entry, statErr)
+		}
+		delete(after, lockRel)
+	}
+	if !reflect.DeepEqual(after, excludeBefore) {
 		t.Fatalf("Git metadata changed after failed final rename: before=%v after=%v", excludeBefore, after)
 	}
 	if _, err := os.Stat(filepath.Join(root, localInstructionFile)); !os.IsNotExist(err) {

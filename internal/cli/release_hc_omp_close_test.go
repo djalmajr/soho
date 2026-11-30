@@ -196,6 +196,7 @@ func answerOMPShutdown(t *testing.T, f *ompCloseFixture, state, reason string, c
 }
 
 func TestReleaseHcManagedOMPClosesCooperatively(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	ok := 0
 	f := newOMPCloseFixture(t, "")
 	finished := ompCloseRecord(f.argv, "finished", "exited", &ok)
@@ -221,6 +222,7 @@ func TestReleaseHcManagedOMPClosesCooperatively(t *testing.T) {
 }
 
 func TestReleaseHcManagedOMPBusyRefusalKeepsEverything(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCloseFixture(t, "")
 	answerOMPShutdown(t, f, "refused", "busy", nil, nil)
 	code, out, stderr := f.run(t, "worker", "--close")
@@ -243,6 +245,7 @@ func TestReleaseHcManagedOMPBusyRefusalKeepsEverything(t *testing.T) {
 }
 
 func TestReleaseHcManagedOMPTimeoutThenFinishedRetryRemoves(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCloseFixture(t, "")
 	rewriteOMPCloseRules(t, f, f.live)
 	code, out, stderr := f.run(t, "worker", "--close")
@@ -285,6 +288,7 @@ func TestReleaseHcManagedOMPAbnormalExitIsPermanent(t *testing.T) {
 }
 
 func TestReleaseHcManagedOMPSessionPIDAndGenerationDriftRefuse(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	t.Run("pid", func(t *testing.T) {
 		ok := 0
 		finished := ompCloseRecord(nil, "finished", "exited", &ok)
@@ -320,6 +324,7 @@ func TestReleaseHcManagedOMPSessionPIDAndGenerationDriftRefuse(t *testing.T) {
 }
 
 func TestReleaseHcManagedOMPOrphanClosesCooperatively(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	ok := 0
 	f := newOMPCloseFixture(t, "")
 	finished := ompCloseRecord(f.argv, "finished", "exited", &ok)
@@ -342,6 +347,7 @@ func TestReleaseHcManagedOMPOrphanClosesCooperatively(t *testing.T) {
 }
 
 func TestReleaseHcManagedOMPPostsControllerDeadline(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCloseFixture(t, "")
 	rewriteOMPCloseRules(t, f, f.live)
 	capture := make(chan ompevents.ShutdownRequest, 1)
@@ -364,6 +370,7 @@ func TestReleaseHcManagedOMPPostsControllerDeadline(t *testing.T) {
 }
 
 func TestReleaseHcManagedOMPRefusesWrongSessionReceipt(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCloseFixture(t, "")
 	answerOMPShutdown(t, f, "accepted", "", nil, func(receipt *ompevents.ShutdownReceipt) {
 		receipt.Session = "01a21f47-1b84-74f3-b8d8-e034e5987ae9"
@@ -389,6 +396,7 @@ func ompCloseNativeFinishedRecord(argv []string) string {
 }
 
 func TestReleaseHcManagedOMPRetryReconcilesTypedFinished(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCloseFixture(t, "")
 	writeOMPCloseRulesAllGet(t, f, f.live)
 	code, _, stderr := f.run(t, "worker", "--close")
@@ -516,6 +524,7 @@ func writeOMPCloseRulesAbsent(t *testing.T, f *ompCloseFixture) {
 }
 
 func TestReleaseHcManagedOMPAbsentRecordAfterAcceptIsTransient(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCloseFixture(t, "")
 	writeOMPCloseRulesAbsent(t, f)
 	answerOMPShutdown(t, f, "accepted", "", nil, nil)
@@ -532,6 +541,7 @@ func TestReleaseHcManagedOMPAbsentRecordAfterAcceptIsTransient(t *testing.T) {
 }
 
 func TestReleaseHcManagedOMPIdentityChangeAfterAcceptKeepsState(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCloseFixture(t, "")
 	drifted := strings.Replace(f.live, `"created_ms":1795828533311`, `"created_ms":1795828533312`, 1)
 	if drifted == f.live {

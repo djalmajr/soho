@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -24,6 +26,35 @@ const (
 
 func expA() Expectation {
 	return Expectation{Name: "worker", Pane: "w0:p0", Terminal: terminalA, Session: sessionA, Generation: genA}
+}
+
+// skipUnlessNoFollowOpenSupported gates a test of the managed OMP events
+// supported path to the platforms where the product has its primitive: every
+// read path in this package (Open, ReadLaunchState, ReadDecisionFacts,
+// shutdown receipts, model receipts) goes through
+// platform.OpenRegularFileNoFollow, which answers errors.ErrUnsupported where
+// the open carries no atomic no-follow flag
+// (internal/platform/regular_open_other.go, mirrored by
+// internal/platform/regular_open_unix.go //go:build unix). Windows keeps the
+// fail-closed half: the same reads refuse and the writers never claim success
+// without them (TestReadDecisionFactsRefusesSymlinkedGeneration,
+// TestShutdownAssetBytesMatchTemplate and the materialize refusals stay on).
+func skipUnlessNoFollowOpenSupported(t *testing.T) {
+	t.Helper()
+	probe := filepath.Join(t.TempDir(), "no-follow")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := platform.OpenRegularFileNoFollow(probe)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("managed OMP events proof: unsupported on windows (no atomic no-follow open)")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func rec(typ string, ts int64, extra func(*Record)) Record {
@@ -211,6 +242,7 @@ func TestEvaluateCompact(t *testing.T) {
 }
 
 func TestFileBoundedReadAndRefusals(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "events.jsonl")
 	initial := line(t, rec("session_start", 10, nil)) + "\n"
@@ -494,20 +526,26 @@ func TestMaterializeCore(t *testing.T) {
 	if filepath.Dir(dir) != filepath.Join(stateDir, "omp-events") || filepath.Base(observer) != "observer-v1.ts" || events != filepath.Join(dir, "events.jsonl") {
 		t.Fatalf("paths observer=%q events=%q dir=%q", observer, events, dir)
 	}
-	for _, tc := range []struct {
-		path string
-		want os.FileMode
-	}{
-		{dir, 0o700},
-		{observer, 0o600},
-		{events, 0o600},
-	} {
-		info, err := os.Stat(tc.path)
-		if err != nil {
-			t.Fatalf("stat %q: %v", tc.path, err)
-		}
-		if info.Mode().Perm() != tc.want {
-			t.Fatalf("%q perm %o want %o", tc.path, info.Mode().Perm(), tc.want)
+	// The private 0700/0600 modes are POSIX mode bits: Windows reports
+	// ACL-derived pseudo-modes for every file and directory, so the
+	// permission check runs only where the platform stores mode bits. The
+	// path, ownership-shape and content assertions below all still run.
+	if runtime.GOOS != "windows" {
+		for _, tc := range []struct {
+			path string
+			want os.FileMode
+		}{
+			{dir, 0o700},
+			{observer, 0o600},
+			{events, 0o600},
+		} {
+			info, err := os.Stat(tc.path)
+			if err != nil {
+				t.Fatalf("stat %q: %v", tc.path, err)
+			}
+			if info.Mode().Perm() != tc.want {
+				t.Fatalf("%q perm %o want %o", tc.path, info.Mode().Perm(), tc.want)
+			}
 		}
 	}
 	if info, err := os.Stat(events); err != nil || info.Size() != 0 {
@@ -649,6 +687,7 @@ func TestCurrentCoreSession(t *testing.T) {
 // launch starts unbound, the exact verified address can be written once, and
 // a different terminal can never take over the same generation.
 func TestBindCoreTerminal(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	stateDir := t.TempDir()
 	_, eventFile, generation, err := MaterializeCore([]byte(ObserverBytes), stateDir, "worker")
 	if err != nil {

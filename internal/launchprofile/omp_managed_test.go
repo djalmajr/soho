@@ -9,7 +9,17 @@ import (
 func TestOMPNativeManagedProfile(t *testing.T) {
 	const model = "openrouter/anthropic/claude-test"
 	const relativeObserver = "somedir/observer-v1.ts"
-	const policy = "/state/templates/omp-managed-v3.yml"
+	// The managed assets are absolute native paths: the validator admits an
+	// asset only when filepath.IsAbs accepts it and filepath.Join(dir, name)
+	// rebuilds it, so the fixture builds them the way the spawn does on the
+	// running platform (mirrors TestOMPNativeOrderedExtensions).
+	assetRoot, err := filepath.Abs(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(assetRoot, "templates", "omp-managed-v3.yml")
+	observerDir := filepath.Join(assetRoot, "omp-events", "abc")
+	observer := filepath.Join(observerDir, "observer-v1.ts")
 
 	resolved, err := ResolveOMPNativeManaged(model)
 	if err != nil || resolved.Name != OMPNativeManagedProfile ||
@@ -35,7 +45,7 @@ func TestOMPNativeManagedProfile(t *testing.T) {
 
 	base := []string{"--approval-mode", "always-ask", "--model", model, "--thinking", "high"}
 	valid := append(append([]string(nil), base...), "--config", policy)
-	withObserver := append(append([]string(nil), valid...), "-e", "/private/state/omp-events/abc/observer-v1.ts")
+	withObserver := append(append([]string(nil), valid...), "-e", observer)
 	cases := []struct {
 		name string
 		args []string
@@ -49,13 +59,13 @@ func TestOMPNativeManagedProfile(t *testing.T) {
 		{"unknown approval", []string{"--approval-mode", "unsafe", "--model", model, "--thinking", "high", "--config", policy}, nil, false},
 		{"wrong model shape", []string{"--approval-mode", "write", "--model", "no-slash", "--thinking", "high", "--config", policy}, nil, false},
 		{"unknown effort", []string{"--approval-mode", "write", "--model", model, "--thinking", "off", "--config", policy}, nil, false},
-		{"base plus observer pair", []string{"--approval-mode", "write", "--model", model, "--thinking", "high", "-e", "/state/observer-v1.ts"}, nil, true},
-		{"foreign policy name", []string{"--approval-mode", "write", "--model", model, "--thinking", "high", "--config", "/state/other.yml"}, nil, false},
+		{"base plus observer pair", []string{"--approval-mode", "write", "--model", model, "--thinking", "high", "-e", filepath.Join(assetRoot, "observer-v1.ts")}, nil, true},
+		{"foreign policy name", []string{"--approval-mode", "write", "--model", model, "--thinking", "high", "--config", filepath.Join(assetRoot, "other.yml")}, nil, false},
 		{"reordered", []string{"--model", model, "--approval-mode", "write", "--thinking", "high", "--config", policy}, nil, false},
 		{"extra arg", append(append([]string(nil), valid...), "--danger"), nil, false},
 		{"observer not absolute", append(append([]string(nil), valid...), "-e", relativeObserver), nil, false},
-		{"observer wrong name", append(append([]string(nil), valid...), "-e", "/state/other.ts"), nil, false},
-		{"observer line break", append(append([]string(nil), valid...), "-e", "/state/a\nobserver-v1.ts"), nil, false},
+		{"observer wrong name", append(append([]string(nil), valid...), "-e", filepath.Join(observerDir, "other.ts")), nil, false},
+		{"observer line break", append(append([]string(nil), valid...), "-e", filepath.Join(observerDir, "a\nobserver-v1.ts")), nil, false},
 		{"environment override", valid, map[string]string{"HOME": "/tmp"}, false},
 	}
 	for _, tc := range cases {

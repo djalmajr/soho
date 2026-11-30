@@ -12,7 +12,15 @@ import (
 	"github.com/djalmajr/soho/internal/transport"
 )
 
-func managedOMPStart() transport.Start {
+func managedOMPStart(t *testing.T) transport.Start {
+	t.Helper()
+	// The managed assets are absolute native paths: the validator admits an
+	// asset only when filepath.IsAbs accepts it and filepath.Join rebuilds
+	// it exactly (internal/launchprofile/profile.go), so the fixture builds
+	// them the way the native spawn does on the running platform.
+	assetRoot := filepath.Join(t.TempDir(), "state")
+	policy := filepath.Join(assetRoot, "templates", "omp-managed-v3.yml")
+	observer := filepath.Join(assetRoot, "omp-events", "abcdef0123456789abcdef0123456789", "observer-v1.ts")
 	return transport.Start{
 		Name:          "w7",
 		Kind:          "omp",
@@ -22,8 +30,8 @@ func managedOMPStart() transport.Start {
 			"--approval-mode", "always-ask",
 			"--model", "provider/model",
 			"--thinking", "high",
-			"--config", "/state/templates/omp-managed-v3.yml",
-			"-e", "/state/omp-events/abcdef0123456789abcdef0123456789/observer-v1.ts",
+			"--config", policy,
+			"-e", observer,
 		},
 	}
 }
@@ -52,7 +60,7 @@ func TestStartManagedOMP(t *testing.T) {
 	t.Run("qualified ready start", func(t *testing.T) {
 		env, conn, calls := managedOMPEnv(t)
 		b := newBackend(env, conn)
-		rep := b.Start(context.Background(), managedOMPStart(), transport.Call{})
+		rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
 		if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
 			t.Fatalf("rep: %+v", rep)
 		}
@@ -69,7 +77,7 @@ func TestStartManagedOMP(t *testing.T) {
 
 	t.Run("generic OMP start stays unsupported", func(t *testing.T) {
 		env, conn, _ := startEnv(t, nil)
-		start := managedOMPStart()
+		start := managedOMPStart(t)
 		start.LaunchProfile = ""
 		b := newBackend(env, conn)
 		rep := b.Start(context.Background(), start, transport.Call{})
@@ -84,7 +92,7 @@ func TestStartManagedOMP(t *testing.T) {
 
 	t.Run("invalid managed argv refuses before terminal.run", func(t *testing.T) {
 		env, conn, _ := managedOMPEnv(t)
-		start := managedOMPStart()
+		start := managedOMPStart(t)
 		start.Args = append(start.Args, "--danger")
 		b := newBackend(env, conn)
 		rep := b.Start(context.Background(), start, transport.Call{})
@@ -118,7 +126,7 @@ func TestStartManagedOMP(t *testing.T) {
 				installFakeAgentExecutable(t, dir, "omp")
 				env["PATH"] = dir + string(filepath.ListSeparator) + env["PATH"]
 				b := newBackend(env, conn)
-				rep := b.Start(context.Background(), managedOMPStart(), transport.Call{})
+				rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
 				if rep.Err == nil || rep.Err.Kind != transport.FailureProtocol ||
 					rep.Err.Message != "native managed OMP readiness metadata mismatch" {
 					t.Fatalf("rep: %+v", rep)
@@ -135,17 +143,25 @@ func TestStartManagedOMP(t *testing.T) {
 func TestStartManagedOMPRejectsForeignDecisionGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		decision  string
+		foreign   bool
 		reordered bool
 	}{
-		{name: "foreign generation", decision: "/state/omp-events/11111111111111111111111111111111/omp-decision-observer-v1.ts"},
-		{name: "reordered pairs", decision: "/state/omp-events/abcdef0123456789abcdef0123456789/omp-decision-observer-v1.ts", reordered: true},
+		{name: "foreign generation", foreign: true},
+		{name: "reordered pairs", reordered: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, conn, _ := managedOMPEnv(t)
-			start := managedOMPStart()
-			dir := "/state/omp-events/abcdef0123456789abcdef0123456789"
-			start.Args = append(start.Args, "-e", dir+"/omp-shutdown-v1.ts", "-e", tc.decision)
+			start := managedOMPStart(t)
+			// The observer pair is the last argv pair the fixture built;
+			// its directory is the only one allowed to carry the shutdown
+			// and decision assets.
+			dir := filepath.Dir(start.Args[len(start.Args)-1])
+			decisionDir := dir
+			if tc.foreign {
+				decisionDir = filepath.Join(filepath.Dir(dir), "11111111111111111111111111111111")
+			}
+			start.Args = append(start.Args, "-e", filepath.Join(dir, "omp-shutdown-v1.ts"),
+				"-e", filepath.Join(decisionDir, "omp-decision-observer-v1.ts"))
 			if tc.reordered {
 				n := len(start.Args)
 				start.Args[n-1], start.Args[n-3] = start.Args[n-3], start.Args[n-1]

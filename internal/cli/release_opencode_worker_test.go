@@ -21,6 +21,7 @@ func opencodeReleaseRules(code int) []fakecli.Rule {
 }
 
 func TestReleaseHcManagedOpenCodeCooperativeZero(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	f := newReleaseHcFixture(t, opencodeReleaseRules(0))
 	setReleaseHcKind(t, f, "opencode")
 	addReleaseHcReport(t, f, false)
@@ -37,6 +38,7 @@ func TestReleaseHcManagedOpenCodeCooperativeZero(t *testing.T) {
 }
 
 func TestReleaseHcManagedOpenCodeUnprovenAbnormal(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	rules := opencodeReleaseRules(143)
 	for i := range rules {
 		if strings.Contains(rules[i].Stdout, `"exit_code":143`) {

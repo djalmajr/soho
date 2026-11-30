@@ -45,6 +45,7 @@ func TestModelReceiptMatchesExactRequest(t *testing.T) {
 }
 
 func TestQueryModelUsesItsOwnRequestAndClearsIt(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	dir := filepath.Join(state, "omp-events", strings.Repeat("a", 32))
 	if err := os.MkdirAll(dir, 0o700); err != nil {

@@ -10,9 +10,37 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 const testTerminal = "hc-child-address-1"
+
+// skipUnlessNoFollowOpenSupported gates a test of the Pi shutdown channel's
+// supported path to the platforms where its read primitive exists: every
+// channel read (asset, request, receipt, launch index) goes through
+// platform.OpenRegularFileNoFollow, which answers errors.ErrUnsupported where
+// the open carries no atomic no-follow flag
+// (internal/platform/regular_open_other.go, mirrored by
+// internal/platform/regular_open_unix.go //go:build unix). Windows keeps the
+// fail-closed proof in channel_windows_test.go.
+func skipUnlessNoFollowOpenSupported(t *testing.T) {
+	t.Helper()
+	probe := filepath.Join(t.TempDir(), "no-follow")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := platform.OpenRegularFileNoFollow(probe)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("Pi shutdown channel: unsupported on windows (no atomic no-follow open)")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func newLaunch(t *testing.T) *Launch {
 	t.Helper()
@@ -144,6 +172,7 @@ func TestPreparePrivateIsolatedAsset(t *testing.T) {
 }
 
 func TestRequestMatchingCompletes(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	l := newLaunch(t)
 	id := testIdentity(l)
 	writeRecordFile(t, filepath.Join(l.Dir, identityFileName), id)
@@ -190,6 +219,7 @@ func TestRequestMatchingCompletes(t *testing.T) {
 }
 
 func TestRequestRefusedClearsOwnRequest(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	l := newLaunch(t)
 	id := testIdentity(l)
 	writeRecordFile(t, filepath.Join(l.Dir, identityFileName), id)
@@ -235,6 +265,7 @@ func TestRequestRefusedClearsOwnRequest(t *testing.T) {
 }
 
 func TestRequestRejectsMismatchedRequestID(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	l := newLaunch(t)
 	id := testIdentity(l)
 	writeRecordFile(t, filepath.Join(l.Dir, identityFileName), id)
@@ -252,6 +283,7 @@ func TestRequestRejectsMismatchedRequestID(t *testing.T) {
 }
 
 func TestRequestRejectsMismatchedTuple(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	l := newLaunch(t)
 	id := testIdentity(l)
 	writeRecordFile(t, filepath.Join(l.Dir, identityFileName), id)
@@ -342,6 +374,7 @@ func TestRequestUnavailableIdentity(t *testing.T) {
 }
 
 func TestRequestOversizedOrSymlinkedReceiptIsNotSuccess(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	for _, kind := range []string{"oversized", "symlink"} {
 		t.Run(kind, func(t *testing.T) {
 			if kind == "symlink" && runtime.GOOS == "windows" {
@@ -385,6 +418,7 @@ func TestRequestAlreadyElapsedDeadline(t *testing.T) {
 }
 
 func TestCompletedReceiptOutsideDeadlineIsNotSuccess(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	l := newLaunch(t)
 	id := testIdentity(l)
 	reqID := "canceled-request"
@@ -432,6 +466,7 @@ func TestManagedLaunchIDFromArgv(t *testing.T) {
 }
 
 func TestRecoverLaunchVerifiesAssetIdentity(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	launch, err := Prepare(state)
 	if err != nil {
@@ -447,6 +482,7 @@ func TestRecoverLaunchVerifiesAssetIdentity(t *testing.T) {
 }
 
 func TestIndexRecordLookupDiscard(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	sd := t.TempDir()
 	launch, err := Prepare(sd)
 	if err != nil {
@@ -475,12 +511,14 @@ func TestIndexRecordLookupDiscard(t *testing.T) {
 }
 
 func TestIndexMissingIsLegacy(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	if _, err := LookupLaunch(t.TempDir(), testTerminal); !errors.Is(err, ErrNotManaged) {
 		t.Fatalf("err=%v, want ErrNotManaged", err)
 	}
 }
 
 func TestIndexRejectsMalformedAndMismatched(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	sd := t.TempDir()
 	launch, err := Prepare(sd)
 	if err != nil {

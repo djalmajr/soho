@@ -1,3 +1,12 @@
+//go:build unix
+
+// Every test in this file proves the managed native OMP event descriptor's
+// supported path: the proof is armed and read through
+// platform.OpenRegularFileNoFollow, which answers errors.ErrUnsupported where
+// the open carries no no-follow flag (internal/platform/regular_open_other.go
+// //go:build !unix, mirrored by internal/platform/regular_open_unix.go
+// //go:build unix). Windows keeps its fail-closed proof in
+// TestDispatchHcManagedOMPCoreRefusesBeforeWrites.
 package cli
 
 import (

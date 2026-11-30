@@ -188,6 +188,7 @@ func assertOMPCompactCalls(t *testing.T, calls []fakecli.Call, pane string, sent
 // evidence is a session_compact event whose ID matches a new journal entry in
 // the pinned launch generation.
 func TestCompactOMPNativeEventWithoutScreenMarker(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	fakeFastClock(t, 6*time.Second)
 	journal := filepath.Join(t.TempDir(), "2026-11-27T21-46-21-726Z_"+ompEventSession+".jsonl")
 	writeCompactOMPJournal(t, journal, ompEventSession)

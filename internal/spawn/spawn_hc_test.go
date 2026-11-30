@@ -36,6 +36,36 @@ import (
 	"github.com/djalmajr/soho/internal/workerexit"
 )
 
+// skipUnlessPiManagedChannelHost gates a test of the managed Pi shutdown
+// channel's supported path to the hosts where the product arms it: the
+// piManagedLaunch in internal/spawn/spawn.go returns nil unless runtime.GOOS
+// is "darwin" or "linux" (and the channel's reads need the atomic no-follow
+// open, internal/platform/regular_open_unix.go //go:build unix). The Pi
+// fail-closed proof on other platforms is the refusal in
+// internal/pishutdown/channel_windows_test.go and the spawn fallback
+// documented at the arm site.
+func skipUnlessPiManagedChannelHost(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("managed Pi shutdown channel: unsupported on windows (spawn.piManagedLaunch arms only on darwin and linux)")
+	}
+}
+
+// skipUnlessWorkerExitSupervisorBuilt gates a test of the worker-exit
+// supervised-launch supported path: internal/workerexit/workerexit_unix.go
+// carries //go:build (darwin && !ios) || (linux && !android) and
+// internal/workerexit/workerexit_other.go's Supervise answers the fixed
+// ErrUnsupported before parsing anything. The probe calls that same entry
+// with no control arguments: the parse refuses with the fixed malformed
+// error and nothing is claimed, opened or sent. Windows keeps its fail-closed
+// proof in cmd/soho TestWorkerExitEntryRouting.
+func skipUnlessWorkerExitSupervisorBuilt(t *testing.T) {
+	t.Helper()
+	if _, err := workerexit.Supervise(nil); errors.Is(err, workerexit.ErrUnsupported) {
+		t.Skip("worker-exit supervision: unsupported on this platform (workerexit: unsupported on this platform)")
+	}
+}
+
 const (
 	hcCallerTerminal = `{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`
 	hcReadyWorker    = `{"address":"t7","state":"live","reported":true,"status":{"state":"idle"}}`
@@ -516,6 +546,7 @@ func hcRunArgv(t *testing.T, conn *fakeSpawnRPCConn) []string {
 }
 
 func TestSpawnHcPiManagedChannelArgvAndIndex(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>  load extension\n")
 	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
@@ -547,6 +578,7 @@ func TestSpawnHcPiManagedChannelArgvAndIndex(t *testing.T) {
 }
 
 func TestSpawnHcPiWithoutExtensionFlagKeepsLegacyArgv(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  --model <name>\n")
 	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
@@ -568,6 +600,7 @@ func TestSpawnHcPiWithoutExtensionFlagKeepsLegacyArgv(t *testing.T) {
 }
 
 func TestSpawnHcPiHelpProseIsNotAnExtensionDeclaration(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	for _, tc := range []struct{ name, help string }{
 		{"prose", "Use --extension to load a file in a new shell.\n"},
 		{"diagnostic", "wrapper ready\n  --extension is unsupported here\n"},
@@ -595,6 +628,7 @@ func TestSpawnHcPiHelpProseIsNotAnExtensionDeclaration(t *testing.T) {
 }
 
 func TestSpawnHcPiIndexFailureRefusesLiveLaunch(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
 	installPiHelp(t, bin, "Usage: pi [options]\n  -e, --extension <file>  load extension\n")
 	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
@@ -641,6 +675,7 @@ func TestSpawnHcPiIndexFailureRefusesLiveLaunch(t *testing.T) {
 }
 
 func TestSpawnHcPiReopenCreatesNewChannel(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
 	rules := append(hcFixtureRules(),
@@ -1051,6 +1086,7 @@ func managedChannelDirs(t *testing.T, sd string) []string {
 }
 
 func TestSpawnHcBlockedManagedStartPreservesChannelAndIndex(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>  load extension\n")
 	rules := append(hcFixtureRules(),
@@ -1093,6 +1129,7 @@ func TestSpawnHcBlockedManagedStartPreservesChannelAndIndex(t *testing.T) {
 }
 
 func TestSpawnHcBlockedManagedIndexFailureRefusesRegistration(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
 	rules := append(hcFixtureRules(),
@@ -1148,6 +1185,7 @@ func TestSpawnHcManagedFailedReadinessConfirmedCloseDiscardsChannel(t *testing.T
 }
 
 func TestSpawnHcManagedFailedReadinessConfirmedCloseLeavesNoRecoveryRow(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
 	rules := append(hcFixtureRules(),
@@ -1173,6 +1211,7 @@ func TestSpawnHcManagedFailedReadinessConfirmedCloseLeavesNoRecoveryRow(t *testi
 }
 
 func TestSpawnHcManagedFailedReadinessRegistryWriteFailureGivesManualGuidance(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
 	rules := append(hcFixtureRules(),
@@ -1211,6 +1250,7 @@ func TestSpawnHcManagedFailedReadinessRegistryWriteFailureGivesManualGuidance(t 
 }
 
 func TestSpawnHcManagedFailedReadinessFailedCloseRetainsChannel(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
 	rules := append(hcFixtureRules(),
@@ -1253,6 +1293,7 @@ func TestSpawnHcManagedFailedReadinessFailedCloseRetainsChannel(t *testing.T) {
 }
 
 func TestSpawnHcManagedProviderKeyFailureRetainsChannel(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>\n")
 	rules := append(hcFixtureRules(),
@@ -1778,10 +1819,19 @@ func captureSpawn(t *testing.T, bin string, env platform.Env, ctx *core.Config, 
 	return cap.start, out
 }
 
+// TestSpawnOpenCodePrimary covers the opencode profile and the reuse gate
+// under transport=hc. Only the subtests that execute the owned worker-exit
+// supervisor (the wrapper argv and the managed launches through the receipt
+// seam) need the supervisor build: skipUnlessWorkerExitSupervisorBuilt gates
+// exactly those. The subtests that read the submitted transport.Start with
+// the captureStartRuntime never reach the supervisor — workerExitManaged is
+// false wherever the supervisor is not built (spawn_worker_exit.go) — so
+// they run on every platform.
 func TestSpawnOpenCodePrimary(t *testing.T) {
 	gateMsg := "spawn: reusable opencode worker is not a reported primary-profile worker ready for input"
 
 	t.Run("fresh spawn submits the primary profile and standalone argv", func(t *testing.T) {
+		skipUnlessWorkerExitSupervisorBuilt(t) // asserts the supervisor wrapper argv
 		cwd, bin, state, env, ctx := hcSpawnFixture(t, "writer", "opencode")
 		if runtime.GOOS == "windows" {
 			env["PATHEXT"] = ".exe"
@@ -2008,6 +2058,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 	})
 
 	t.Run("unqualified reuse refuses before emit", func(t *testing.T) {
+		skipUnlessWorkerExitSupervisorBuilt(t) // the fresh primary launch runs the supervisor
 		cwd, bin, state, env, ctx := hcSpawnFixture(t, "writer", "opencode")
 		// Per-call scripting on the exact get t7 argv (call numbers are
 		// one-based per argv, not a global call number): the fresh

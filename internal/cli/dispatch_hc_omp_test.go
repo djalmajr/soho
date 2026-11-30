@@ -320,6 +320,7 @@ func ompCoreAsserts(t *testing.T, f *ompCoreFixture, code int, out, stderr, want
 }
 
 func TestDispatchHcManagedOMPCoreReceipt(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name, mode, wantStatus string
 		wantCode               int
@@ -358,6 +359,7 @@ func TestDispatchHcManagedOMPCoreReceipt(t *testing.T) {
 }
 
 func TestDispatchHcManagedOMPCoreNoRepeatAfterSend(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name, mode string
 		changeRow  bool
@@ -386,6 +388,13 @@ func TestDispatchHcManagedOMPCoreNoRepeatAfterSend(t *testing.T) {
 	}
 }
 
+// TestDispatchHcManagedOMPCoreRefusesBeforeWrites is the managed native OMP
+// refusal proof on every platform: each case refuses with its fixed
+// diagnostic (internal/cli/dispatch.go), nothing is sent and nothing is
+// written. On Windows the no-follow open is missing
+// (internal/platform/regular_open_other.go), so the admission itself fails
+// and every live-record case refuses at dispatch.go:443; the cases below
+// name that refusal through wantUnsupported.
 func TestDispatchHcManagedOMPCoreRefusesBeforeWrites(t *testing.T) {
 	healthyGet := func(f *ompCoreFixture) string {
 		return ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv())
@@ -400,15 +409,33 @@ func TestDispatchHcManagedOMPCoreRefusesBeforeWrites(t *testing.T) {
 		}
 		return append(out, flag, value)
 	}
+	// The fixed refusal diagnostics of internal/cli/dispatch.go: the amend
+	// without a prior dispatch (348), the flag gate (433-435), the legacy
+	// reason (440-442), the unproven admission (443) and the pre-send
+	// identity rechecks (765, 1092).
+	const (
+		refuseFlags    = "dispatch: managed native OMP dispatch accepts only an ordinary idle same-role brief; --amend, --resend, --queue and --role overrides are not supported yet; nothing was sent"
+		refuseNoPrior  = "dispatch: --amend needs an earlier dispatch to 'worker' (nothing to amend)"
+		refuseLegacy   = "dispatch: managed OMP workers require the legacy Herdr transport. Use transport=herdr"
+		refuseUnproven = "dispatch: managed native OMP launch identity or policy could not be proven from the live terminal record; nothing was sent"
+		refuseDrift    = "dispatch: managed native OMP identity changed before the send; nothing was sent"
+	)
+	// wantErr is the exact refusal line on the supported path.
+	// wantUnsupported replaces it where the no-follow open is missing
+	// (Windows): the launch-state read fails inside admission, so the cases
+	// that change the live record after admission refuse at the admission
+	// gate itself instead of reaching the pre-send recheck.
 	for _, tc := range []struct {
-		name  string
-		setup func(*testing.T, *ompCoreFixture)
-		args  []string
+		name            string
+		setup           func(*testing.T, *ompCoreFixture)
+		args            []string
+		wantErr         string
+		wantUnsupported string
 	}{
-		{name: "foreign identity before admission", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "foreign identity before admission", wantErr: refuseLegacy, setup: func(t *testing.T, f *ompCoreFixture) {
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, "", f.healthyArgv()))
 		}},
-		{name: "obsolete binding terminal", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "obsolete binding terminal", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			statePath := filepath.Join(f.sd, "omp-events", "worker.json")
 			body, _ := os.ReadFile(statePath)
 			var state ompevents.LaunchState
@@ -417,66 +444,66 @@ func TestDispatchHcManagedOMPCoreRefusesBeforeWrites(t *testing.T) {
 			updated, _ := json.Marshal(state)
 			_ = os.WriteFile(statePath, append(updated, '\n'), 0o600)
 		}},
-		{name: "missing argv", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "missing argv", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, nil))
 		}},
-		{name: "malformed argv", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "malformed argv", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			f.setGetRecord(t, ompCoreGetRaw("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, "", `["omp",7,"--config"]`))
 		}},
-		{name: "missing observer flag value", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "missing observer flag value", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := f.healthyArgv()
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv[:len(argv)-1]))
 		}},
-		{name: "foreign config from live record", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "foreign config from live record", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := withFlagValue(f.healthyArgv(), "--config", f.policyPath+"-other")
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "foreign observer from live record", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "foreign observer from live record", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := withFlagValue(f.healthyArgv(), "-e", f.observer+"-other")
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "foreign shutdown extension", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "foreign shutdown extension", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := f.argvWithShutdown()
 			argv[len(argv)-1] = filepath.Join(filepath.Dir(filepath.Dir(f.eventFile)), ompevents.ShutdownAsset)
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "reordered shutdown extension", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "reordered shutdown extension", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := f.argvWithShutdown()
 			argv[10], argv[12] = argv[12], argv[10]
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "duplicate shutdown extension", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "duplicate shutdown extension", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := f.argvWithShutdown()
 			argv = append(argv, argv[len(argv)-2:]...)
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "conflicting approval flag", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "conflicting approval flag", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := append(f.healthyArgv(), "--yolo")
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "automatic approval override", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "automatic approval override", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := append(f.healthyArgv(), "--auto-approve")
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "changed opening argv between admission and send", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "changed opening argv between admission and send", wantErr: refuseDrift, wantUnsupported: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := withFlagValue(f.healthyArgv(), "--config", f.policyPath+"-other")
 			f.setGetRecords(t, healthyGet(f), ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "changed parent between admission and send", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "changed parent between admission and send", wantErr: refuseDrift, wantUnsupported: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			encoded, _ := json.Marshal(f.healthyArgv())
 			f.setGetRecords(t, healthyGet(f), ompCoreGetRaw("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, "t9", string(encoded)))
 		}},
-		{name: "changed pid between admission and send", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "changed pid between admission and send", wantErr: refuseDrift, wantUnsupported: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			f.setGetRecords(t, healthyGet(f), ompCoreGetArgv("sX", "live", "idle", ompCorePID+1, kinds.OMPNativeManagedProfile, f.healthyArgv()))
 		}},
-		{name: "same-role policy drift", setup: func(t *testing.T, f *ompCoreFixture) {
+		{name: "same-role policy drift", wantErr: refuseUnproven, setup: func(t *testing.T, f *ompCoreFixture) {
 			argv := withFlagValue(f.healthyArgv(), "--config", f.policyPath+"-other")
 			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, argv))
 		}},
-		{name: "amendment refused", args: []string{"--amend"}},
-		{name: "resend refused", args: []string{"--resend"}},
-		{name: "queue refused", args: []string{"--queue"}},
-		{name: "cross-role refused", args: []string{"--role", "reviewer"}},
+		{name: "amendment refused", args: []string{"--amend"}, wantErr: refuseNoPrior},
+		{name: "resend refused", args: []string{"--resend"}, wantErr: refuseFlags},
+		{name: "queue refused", args: []string{"--queue"}, wantErr: refuseFlags},
+		{name: "cross-role refused", args: []string{"--role", "reviewer"}, wantErr: refuseFlags},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newOMPCoreFixture(t)
@@ -496,8 +523,12 @@ func TestDispatchHcManagedOMPCoreRefusesBeforeWrites(t *testing.T) {
 			if code != 2 || out != "" {
 				t.Fatalf("code=%d stdout=%q stderr=%q, want 2 and empty stdout", code, out, stderr)
 			}
-			if stderr == "" {
-				t.Fatal("missing refusal line")
+			want := tc.wantErr
+			if !noFollowOpenSupported(t) && tc.wantUnsupported != "" {
+				want = tc.wantUnsupported
+			}
+			if line := "soho: " + want + "\n"; stderr != line {
+				t.Fatalf("stderr=%q, want the exact refusal line %q", stderr, line)
 			}
 			f.assertHcNeverTouchedHerdr(t)
 			if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
@@ -591,6 +622,7 @@ func ompCoreProviderFixture(t *testing.T, third func(*ompCoreFixture) string) *o
 }
 
 func TestDispatchHcManagedOMPProviderStopAfterReceipt(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	const secret = "Bearer sk-isolated-fixture-secret"
 	f := ompCoreProviderFixture(t, func(f *ompCoreFixture) string { return ompCoreGetError("401 Invalid API key "+secret, f.healthyArgv()) })
 	f.watchOMPCoreReceipt(t, "ok")
@@ -614,6 +646,7 @@ func TestDispatchHcManagedOMPProviderStopAfterReceipt(t *testing.T) {
 }
 
 func TestDispatchHcManagedOMPProviderErrorNeedsReceipt(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name, mode string
 	}{
@@ -640,6 +673,7 @@ func TestDispatchHcManagedOMPProviderErrorNeedsReceipt(t *testing.T) {
 }
 
 func TestDispatchHcManagedOMPReportPrecedesProviderStop(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := ompCoreProviderFixture(t, func(f *ompCoreFixture) string {
 		return ompCoreGetError("401 Invalid API key (isolated fixture)", f.healthyArgv())
 	})
@@ -675,6 +709,7 @@ func TestDispatchHcManagedOMPReportPrecedesProviderStop(t *testing.T) {
 }
 
 func TestDispatchHcManagedOMPRecoveredRateLimitStillSubmits(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := ompCoreProviderFixture(t, func(f *ompCoreFixture) string {
 		return ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv())
 	})
@@ -689,6 +724,7 @@ func TestDispatchHcManagedOMPRecoveredRateLimitStillSubmits(t *testing.T) {
 }
 
 func TestDispatchHcManagedOMPDecisionTail(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name, wantStatus string
 		wantCode         int

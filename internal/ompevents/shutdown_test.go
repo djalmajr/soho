@@ -52,6 +52,7 @@ func TestMaterializeShutdownCoreReplacesExactTokens(t *testing.T) {
 }
 
 func TestShutdownRequestReceiptAndClearAreRequestScoped(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	observer, eventFile, generation, err := MaterializeCore([]byte(ObserverBytes), state, "worker")
 	if err != nil {
@@ -100,6 +101,7 @@ func TestShutdownRequestReceiptAndClearAreRequestScoped(t *testing.T) {
 }
 
 func TestCleanupAcceptsOnlyOwnedGenerationFiles(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	observer, eventFile, generation, err := MaterializeCore([]byte(ObserverBytes), state, "worker")
 	if err != nil {
@@ -123,6 +125,7 @@ func TestCleanupAcceptsOnlyOwnedGenerationFiles(t *testing.T) {
 }
 
 func TestCleanupRefusesExtraOrSymlinkedGenerationFile(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	for _, symlink := range []bool{false, true} {
 		state := t.TempDir()
 		observer, eventFile, generation, err := MaterializeCore([]byte(ObserverBytes), state, "worker")
@@ -187,6 +190,7 @@ func writeReceipt(t *testing.T, dir string, receipt ShutdownReceipt) {
 }
 
 func TestShutdownReceiptRequiresFullRequestIdentity(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	good := func(req ShutdownRequest) ShutdownReceipt {
 		return ShutdownReceipt{V: 1, Generation: req.Generation, Terminal: req.Terminal,
 			Session: req.Session, PID: req.PID, RequestID: req.RequestID, State: "accepted"}
@@ -222,6 +226,7 @@ func TestShutdownReceiptRequiresFullRequestIdentity(t *testing.T) {
 }
 
 func TestShutdownBoundedFilesFailClosed(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	ctx, state, name, dir, request := newShutdownChannelFixture(t)
 	receiptPath := filepath.Join(dir, "shutdown-receipt.json")
 	for _, body := range []string{"{", strings.Repeat("x", shutdownMaxBytes+1) + "\n"} {

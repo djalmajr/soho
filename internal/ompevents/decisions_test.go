@@ -138,6 +138,7 @@ func writeDecisionSidecar(t *testing.T, state, generation, body string) string {
 }
 
 func TestReadDecisionFactsFailClosed(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	good := decisionLine("approval_requested", `{"mode":"write"}`)
 	writeDecisionSidecar(t, state, decisionTestGen, good)
@@ -177,6 +178,7 @@ func TestReadDecisionFactsFailClosed(t *testing.T) {
 }
 
 func TestPendingApprovalRequiresExactLaunchAndMatchingPair(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	expected := DecisionExpectation{Generation: decisionTestGen, Terminal: "t7",
 		Session: decisionTestSession, PID: decisionTestPID}
@@ -245,6 +247,7 @@ func TestParseDecisionFactsRefusesDuplicateKeys(t *testing.T) {
 }
 
 func TestPendingApprovalPairsOnlyInOrder(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	expected := DecisionExpectation{Generation: decisionTestGen, Terminal: "t7",
 		Session: decisionTestSession, PID: decisionTestPID}
@@ -312,6 +315,7 @@ func decisionLineWithIdentity(kind, session, terminal, extra string) string {
 }
 
 func TestDecisionSaturationBoundaryIsUnknown(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	base := decisionLineWithIdentity("approval_requested", "s", "t7", `{"mode":"yolo"}`)
 	var prefix, last string
 	found := false
@@ -361,6 +365,7 @@ func TestDecisionSaturationBoundaryIsUnknown(t *testing.T) {
 }
 
 func TestPendingApprovalNegativeEvidenceIsUnknown(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	expected := DecisionExpectation{Generation: decisionTestGen, Terminal: "t7",
 		Session: decisionTestSession, PID: decisionTestPID}
@@ -442,6 +447,7 @@ func TestDecisionAssetAnswersOneBoundedModelQuery(t *testing.T) {
 }
 
 func TestCleanupRemovesOwnedModelLeavesOnly(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
 	state := t.TempDir()
 	observer, _, generation, err := MaterializeCore([]byte(ObserverBytes), state, "worker")
 	if err != nil {

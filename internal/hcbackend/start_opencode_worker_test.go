@@ -41,6 +41,7 @@ func opencodeWorkerBackend(t *testing.T) (platform.Env, *fakeRPCConn) {
 }
 
 func TestStartOpenCodeOwnedAdapterReplacesStandalone(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
 	env, conn := opencodeWorkerBackend(t)
 	b := newBackend(env, conn)
 	rep := b.Start(context.Background(), opencodeWorkerStart(t, "/tmp/wx-0123456789abcdef", []string{"--standalone"}), transport.Call{})

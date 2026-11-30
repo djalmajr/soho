@@ -182,6 +182,7 @@ func compactCoreSends(t *testing.T, f *ompCoreFixture) []string {
 }
 
 func TestCompactHcManagedOMPStandalone(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCoreFixture(t)
 	unpinCompactNow(t)
 	waitFile := filepath.Join(f.bin, "compact-ready")
@@ -204,6 +205,7 @@ func TestCompactHcManagedOMPStandalone(t *testing.T) {
 }
 
 func TestDispatchHcManagedOMPCompactThenBrief(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	f := newOMPCoreFixture(t)
 	unpinCompactNow(t)
 	waitFile := filepath.Join(f.bin, "compact-ready")
@@ -232,6 +234,7 @@ func TestDispatchHcManagedOMPCompactThenBrief(t *testing.T) {
 }
 
 func TestCompactHcManagedOMPFailClosed(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name, mode string
 		wantCode   int
@@ -354,6 +357,7 @@ func TestCompactHcNonOMPRefusedBeforeInput(t *testing.T) {
 }
 
 func TestCompactHcLifecycleLockSingle(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
 	for _, tc := range []struct {
 		name string
 		want int

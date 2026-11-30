@@ -1,3 +1,15 @@
+//go:build (darwin && !ios) || (linux && !android)
+
+// Every test in this file drives the legacy Gemini launcher preparation,
+// bind or discard path, whose trusted primitives are built only for macOS
+// and Linux: internal/workerexit/legacy_launcher_unix.go and
+// legacy_gemini_unix.go are //go:build (darwin && !ios) ||
+// (linux && !android), and
+// internal/workerexit/workerexit_other.go answers "workerexit: unsupported on
+// this platform" elsewhere. The fail-closed proof on other platforms is the
+// refusal in spawn_legacy_gemini_windows_test.go, and the routing guards
+// that need none of these primitives run ungated in
+// spawn_legacy_gemini_route_test.go.
 package spawn
 
 import (
@@ -47,28 +59,6 @@ func TestPrepareLegacyGeminiLauncherOnlyForNewOwnedPane(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(root, "legacy-launch-v1.json")); err != nil {
 		t.Fatalf("no bound native program: %v", err)
-	}
-
-	other := &spawnOptions{kind: "grok", registryDir: state}
-	otherEnv := env.Clone()
-	prepareLegacyGeminiLauncher(other, env, otherEnv, svc)
-	if other.legacyGemini != nil || otherEnv.Get(workerexit.LegacyGeminiLauncherEnv) != "" {
-		t.Fatal("launcher leaked into another kind")
-	}
-
-	given := &spawnOptions{kind: "gemini", registryDir: state, pane: "w1:p9"}
-	givenEnv := env.Clone()
-	prepareLegacyGeminiLauncher(given, env, givenEnv, svc)
-	if given.legacyGemini != nil || givenEnv.Get(workerexit.LegacyGeminiLauncherEnv) != "" {
-		t.Fatal("launcher leaked into a user-supplied pane")
-	}
-
-	hc := platform.Env{"PATH": bin, "SOHO_TRANSPORT": "hc"}
-	hcOpts := &spawnOptions{kind: "gemini", registryDir: state}
-	hcEnv := hc.Clone()
-	prepareLegacyGeminiLauncher(hcOpts, hc, hcEnv, backend.New(hc))
-	if hcOpts.legacyGemini != nil {
-		t.Fatal("legacy launcher prepared under transport=hc")
 	}
 }
 
