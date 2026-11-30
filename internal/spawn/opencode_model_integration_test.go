@@ -59,8 +59,11 @@ func modelEnvFixture(t *testing.T, sqlite bool, dbOut string, dbCode int) (root 
 }
 
 const (
-	modelFooterMatch    = "Build auto · Test Model Testprovider · high\n"
-	modelFooterMismatch = "Build auto · DeepSeek V4.1 Flash 1017 OpenCode Go · high\n"
+	// Each footer ends with the interactive bar line, so the native readiness
+	// gate (SOH-420) sees opencode ready on platforms that run the primary
+	// profile through the managed worker-exit path (Linux).
+	modelFooterMatch    = "Build auto · Test Model Testprovider · high\n/repo  3.2K (1%)  ctrl+p commands\n"
+	modelFooterMismatch = "Build auto · DeepSeek V4.1 Flash 1017 OpenCode Go · high\n/repo  3.2K (1%)  ctrl+p commands\n"
 )
 
 func TestOpenCodeEffectiveModelSources(t *testing.T) {
@@ -183,7 +186,7 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 		{name: "db mismatch refused", sqlite: true, dbOut: `{"id":"deepseek-v4.1-flash","providerID":"opencode-go"}`, wantFail: true, wantErr: "opened model 'opencode-go/deepseek-v4.1-flash' where 'testprovider/test-model' was asked"},
 		{name: "footer match after unreadable db", sqlite: true, dbCode: 1, footer: modelFooterMatch, wantOut: `"effective_model": "Test Model Testprovider"`},
 		{name: "footer mismatch refused", sqlite: false, footer: modelFooterMismatch, wantFail: true, wantErr: "opened model 'DeepSeek V4.1 Flash 1017 OpenCode Go' where 'testprovider/test-model' was asked"},
-		{name: "both unreadable", sqlite: true, dbCode: 1, footer: "hello\n", wantOut: `"model_verified": false`, wantErr: "could not read the effective model"},
+		{name: "both unreadable", sqlite: true, dbCode: 1, footer: "hello\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: "could not read the effective model"},
 		{name: "other kinds keep the keys away", kind: "pi", sqlite: true, dbCode: 1, footer: "pi model • high\n", gateControl: true},
 	}
 	for _, tc := range cases {
@@ -216,6 +219,8 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 					t.Fatal(err)
 				}
 				rules = append(rules, fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(payload)})
+			} else {
+				rules = append(rules, opencodeInputReadyRead())
 			}
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
@@ -434,6 +439,7 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: getRecord},
 				fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
 				fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`},
+				opencodeInputReadyRead(),
 			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
