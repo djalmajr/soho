@@ -38,7 +38,7 @@ import (
 	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
-var dispatchWaitFiles = []string{"size", "screen", "since", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
+var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
 var dispatchWaitFor = waitpkg.WaitFor
 
 // dispatchPromptBudgets reads the two existing prompt budgets once. Their sum

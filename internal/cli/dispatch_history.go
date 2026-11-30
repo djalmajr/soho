@@ -217,17 +217,25 @@ func findDispatchDuplicate(sd, agent, briefSHA, role string, amend bool) *dispat
 
 // dispatchDuplicateResult ends a dispatch whose brief the agent already has
 // open: nothing is sent, no new composed brief, sidecar, metrics line or
-// prompt is created. It prints the stderr line, then, with the default wait,
-// the same wait (same codes and JSON, plus duplicate_of) on the task's
-// current report; with --no-wait, the JSON with duplicate_of and 0.
+// prompt is created, so the result reports wait_status=duplicate — never a
+// submission it did not make. It prints the stderr line, then, with the
+// default wait, the same wait (its codes and JSON, plus duplicate_of) on the
+// task's current report; with --no-wait, the JSON with duplicate_of and 0.
+// When wait recorded that open task settling without a report (the
+// settled-at marker) and a fresh status read shows the worker not working,
+// it refuses with exit 2 instead: only --resend starts that task again
+// (SOH-547). A still-working worker is never refused: the duplicate stands.
 func dispatchDuplicateResult(agent, role, kind string, dup *dispatchDuplicate, noWait bool, timeoutRaw string, sd string, ctx *core.Config, env platform.Env, cwd string) int {
-	fmt.Fprintf(platform.Stderr, "soho: dispatch: %s already has this brief (%s); waiting on it without sending again (--resend sends it again)\n", agent, dup.duplicateOf)
+	if waitpkg.SettledWithoutReport(sd, agent, env) {
+		core.DieFriction("dispatch: the open task of '"+agent+"' settled without a report; nothing was sent; run: soho dispatch "+agent+" <brief> --resend", 2, frictionLogPath, "dispatch")
+	}
+	fmt.Fprintf(platform.Stderr, "soho: dispatch: '%s' already has this brief open; nothing was sent (use --resend to send it again)\n", agent)
 	approved := 0
 	if raw, e := platform.ReadTextFile(filepath.Join(sd, "wait", agent+".approvals")); e == nil {
 		approved, _ = strconv.Atoi(strings.TrimSpace(raw))
 	}
 	if noWait {
-		obj := jsonjs.O("wait_status", "submitted", "agent", agent, "role", role, "kind", kind, "composed_prompt", dup.composed, "report", dup.report, "task_report", dup.taskReport, "report_exists", nonEmpty(dup.report), "auto_approved", approved, "duplicate_of", dup.duplicateOf)
+		obj := jsonjs.O("wait_status", "duplicate", "agent", agent, "role", role, "kind", kind, "composed_prompt", dup.composed, "report", dup.report, "task_report", dup.taskReport, "report_exists", nonEmpty(dup.report), "auto_approved", approved, "duplicate_of", dup.duplicateOf)
 		markReportVolatile(obj, dup.report, sd)
 		if dup.amendment {
 			obj.Set("amend", true)
@@ -255,10 +263,11 @@ func dispatchDuplicateResult(agent, role, kind string, dup *dispatchDuplicate, n
 }
 
 // emitDuplicateDispatchResult mirrors emitDispatchResult for a dispatch that
-// waited on a member it did not send: the same status, fields and exit codes,
-// plus duplicate_of naming the member's composed brief.
+// waited on a member it did not send: the wait's own status, fields and exit
+// codes, plus duplicate_of naming the member's composed brief. With no wait
+// status at all it reports duplicate, never a submission (SOH-547).
 func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicate, last *jsonjs.Object, waitCode int, sd string) int {
-	status := "submitted"
+	status := "duplicate"
 	if last != nil {
 		if v, ok := last.Get("status"); ok {
 			if s, yes := v.(string); yes {
