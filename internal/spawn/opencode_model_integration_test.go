@@ -300,3 +300,277 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 		})
 	}
 }
+
+// listedModelFixture is the hermetic environment of the pre-spawn listing
+// check: one HOME, a PATH holding only the fixture's bin, a worker cwd, and
+// the fake opencode when install is set.
+func listedModelFixture(t *testing.T, install bool, rule fakecli.Rule) (cwd, bin string, env platform.Env) {
+	t.Helper()
+	root := t.TempDir()
+	bin = filepath.Join(root, "bin")
+	cwd = filepath.Join(root, "repo")
+	for _, dir := range []string{bin, cwd} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env = platform.Env{"HOME": root, "USERPROFILE": root, "TMPDIR": root, "PATH": bin, "SOHO_FAKECLI_CONFIG": bin}
+	if install {
+		if _, err := fakecli.Install(t, bin, "opencode", []fakecli.Rule{rule}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cwd, bin, env
+}
+
+// TestOpenCodeListedModelPreSpawn is the source-level proof of the listing
+// read: the requested provider/model listed by the fake `opencode models`
+// passes; an absent one refuses with the provider's listed models (or none);
+// a list that cannot be obtained (absent CLI, failure, empty output) is
+// unknown. Every obtained case runs exactly one argv-only `models` call in
+// the worker cwd.
+func TestOpenCodeListedModelPreSpawn(t *testing.T) {
+	cases := []struct {
+		name       string
+		install    bool
+		rule       fakecli.Rule
+		requested  string
+		wantState  openCodeListedState
+		wantModels string
+	}{
+		{name: "listed", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/glm-5.3\ntestprovider/test-model\n"}, requested: "testprovider/test-model", wantState: openCodeModelListed},
+		{name: "absent lists the provider models in order", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/deepseek-v4.1-flash\ntestprovider/one\nopencode-go/glm-5.3\ntestprovider/two\n"}, requested: "opencode-go/hy4-flash-free", wantState: openCodeModelNotListed, wantModels: "opencode-go/deepseek-v4.1-flash|opencode-go/glm-5.3"},
+		{name: "same id under another provider is absent", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "otherprovider/test-model\n"}, requested: "testprovider/test-model", wantState: openCodeModelNotListed, wantModels: ""},
+		{name: "provider with no listed models", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "otherprovider/x\n"}, requested: "testprovider/m", wantState: openCodeModelNotListed, wantModels: ""},
+		{name: "provider-less request matches any provider", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "prov/x\n"}, requested: "x", wantState: openCodeModelListed},
+		{name: "provider-less absence lists every model", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "a/b\nc/d\n"}, requested: "z", wantState: openCodeModelNotListed, wantModels: "a/b|c/d"},
+		{name: "failing list is unknown", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Code: 3, Stderr: "boom"}, requested: "p/m", wantState: openCodeModelListUnknown},
+		{name: "empty list is unknown", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "\n"}, requested: "p/m", wantState: openCodeModelListUnknown},
+		{name: "absent opencode is unknown", install: false, requested: "p/m", wantState: openCodeModelListUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, env := listedModelFixture(t, tc.install, tc.rule)
+			check := checkOpenCodeListedModel(env, cwd, tc.requested)
+			if check.state != tc.wantState {
+				t.Fatalf("state=%d reason=%q want %d", check.state, check.reason, tc.wantState)
+			}
+			if tc.wantState != openCodeModelListUnknown && check.reason != "" {
+				t.Fatalf("decided check carries a reason: %q", check.reason)
+			}
+			if tc.wantState == openCodeModelListUnknown && check.reason == "" {
+				t.Fatal("unknown check without a reason")
+			}
+			if got := strings.Join(check.listedModels, "|"); got != tc.wantModels {
+				t.Fatalf("listedModels=%v want %q", check.listedModels, tc.wantModels)
+			}
+			if !tc.install {
+				return
+			}
+			calls, err := fakecli.ReadCalls(filepath.Join(bin, "opencode.calls.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(calls) != 1 || strings.Join(calls[0].Argv, " ") != "models" {
+				t.Fatalf("opencode calls=%v, want one argv-only models call", calls)
+			}
+			if realPath(t, calls[0].Cwd) != realPath(t, cwd) {
+				t.Fatalf("models ran in %q, want the worker cwd %q", calls[0].Cwd, cwd)
+			}
+		})
+	}
+}
+
+// TestHcOpencodeListedModelPreSpawn is the spawn-level proof of the
+// pre-spawn listing check: a model the fake `opencode models` does not list
+// refuses with exit 7 before any terminal.run, sqlite read, worker close or
+// roster row; a listed model lets the spawn reach the post-spawn
+// effective-model check; a failing, empty or timing-out list warns exactly
+// once and the spawn continues; a request without a model and another kind
+// never call opencode or sqlite3.
+func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
+	const model = "testprovider/test-model"
+	warnPrefix := "spawn: could not list the models opencode accepts to check the model '" + model + "' asked for worker 'writer'"
+	cases := []struct {
+		name        string
+		kind        string
+		noModelFlag bool
+		models      *fakecli.Rule // nil: install no rule, so the fake exits 127
+		wantFail    bool
+		wantErr     string
+		wantWarn    string
+		gateControl bool
+	}{
+		{name: "absent model refused before the start", models: &fakecli.Rule{Argv: []string{"models"}, Stdout: "testprovider/one\ntestprovider/two\nopencode-go/deepseek-v4.1-flash\n"}, wantFail: true, wantErr: "spawn: opencode does not list the model 'testprovider/test-model' asked for worker 'writer'; models listed for provider 'testprovider': testprovider/one, testprovider/two; opencode opens another model silently for a name it does not know, so nothing was opened"},
+		{name: "listed model continues to the effective-model check", models: &fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/deepseek-v4.1-flash\n" + model + "\n"}},
+		{name: "failing list warns once and continues", wantWarn: warnPrefix + " ('opencode models' exited with status 127)"},
+		{name: "empty list warns once and continues", models: &fakecli.Rule{Argv: []string{"models"}, Stdout: ""}, wantWarn: warnPrefix + " ('opencode models' printed no models)"},
+		{name: "timing-out list warns once and continues", models: &fakecli.Rule{Argv: []string{"models"}, Delay: 5200, Stdout: "opencode-go/x\n"}, wantWarn: warnPrefix + " ('opencode models' did not answer within 5000ms)"},
+		{name: "no requested model runs nothing", noModelFlag: true},
+		{name: "other kinds run nothing", kind: "pi", gateControl: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind := tc.kind
+			if kind == "" {
+				kind = "opencode"
+			}
+			role := "writer"
+			argv := []string{"writer", "--model", model, "--approvals", "full"}
+			if tc.noModelFlag {
+				argv = []string{"writer", "--approvals", "full"}
+			}
+			if kind == "pi" {
+				role = "worker"
+				argv = []string{"worker", "--model", model}
+			}
+			cwd, bin, state, env, ctx := hcSpawnFixture(t, role, "")
+			argv = append([]string{argv[0], "--kind", kind}, argv[1:]...)
+			getRecord := opencodePrimaryRecord("t7")
+			if kind == "pi" {
+				getRecord = hcReadyWorker
+			}
+			rules := append(hcFixtureRules(),
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: getRecord},
+				fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+				fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`},
+			)
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			agentRules := []fakecli.Rule{}
+			if kind == "pi" {
+				if _, err := fakecli.Install(t, bin, "pi", agentRules); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if tc.models != nil {
+					agentRules = append(agentRules, *tc.models)
+				}
+				if _, err := fakecli.Install(t, bin, "opencode", agentRules); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sqliteRule := fakecli.Rule{Argv: []string{"-readonly"}, ArgvPrefix: true, Stdout: `{"id":"test-model","providerID":"testprovider"}` + "\n"}
+			if _, err := fakecli.Install(t, bin, "sqlite3", []fakecli.Rule{sqliteRule}); err != nil {
+				t.Fatal(err)
+			}
+			conn := seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n")
+			exit, out, stderr, calls := spawnHcExitWithConn(t, bin, argv, ctx, env, cwd, conn)
+			kills, rms := 0, 0
+			for _, c := range calls {
+				if len(c.Argv) > 0 {
+					if c.Argv[0] == "kill" {
+						kills++
+					}
+					if c.Argv[0] == "rm" {
+						rms++
+					}
+				}
+			}
+			sqliteCalls := func() int {
+				logged, err := fakecli.ReadCalls(filepath.Join(bin, "sqlite3.calls.jsonl"))
+				if err != nil {
+					if os.IsNotExist(err) {
+						return 0
+					}
+					t.Fatal(err)
+				}
+				return len(logged)
+			}
+			opencodeCalls := func() []fakecli.Call {
+				logged, err := fakecli.ReadCalls(filepath.Join(bin, "opencode.calls.jsonl"))
+				if err != nil {
+					if os.IsNotExist(err) {
+						return nil
+					}
+					t.Fatal(err)
+				}
+				return logged
+			}
+			assertNoModelCalls := func() {
+				if got := sqliteCalls(); got != 0 {
+					t.Fatalf("sqlite3 calls=%d, want no effective-model read", got)
+				}
+				if got := opencodeCalls(); len(got) != 0 {
+					t.Fatalf("opencode calls=%v, want none", got)
+				}
+			}
+			if tc.wantFail {
+				if exit == nil || exit.Code != 7 {
+					t.Fatalf("exit=%+v out=%q stderr=%q", exit, out, stderr)
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr missing %q: %s", tc.wantErr, stderr)
+				}
+				if run := string(conn.getWritten()); strings.Contains(run, "terminal.run") {
+					t.Fatalf("a refusal must open nothing, the conn saw a start: %s", run)
+				}
+				if kills != 0 || rms != 0 {
+					t.Fatalf("close calls=%v, want nothing opened and nothing closed", calls)
+				}
+				assertHcOnlyReads(t, bin, calls)
+				if got := sqliteCalls(); got != 0 {
+					t.Fatalf("sqlite3 calls=%d, want the pre-spawn refusal to stop before the effective-model read", got)
+				}
+				if logged := opencodeCalls(); len(logged) != 1 || strings.Join(logged[0].Argv, " ") != "models" {
+					t.Fatalf("opencode calls=%v, want the one models call that decided the refusal", logged)
+				}
+				b, err := os.ReadFile(filepath.Join(state, "sX", "agents.tsv"))
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				for _, line := range strings.Split(string(b), "\n") {
+					if line != "" && !strings.HasPrefix(line, "#") {
+						t.Fatalf("surviving roster row %q", line)
+					}
+				}
+				return
+			}
+			if tc.noModelFlag {
+				// The pre-existing native-profile refusal (spawn requires an
+				// explicit model for hc opencode) stays as it was; this case
+				// proves the listing check adds nothing when no model was
+				// requested.
+				if exit == nil || exit.Code != 2 || !strings.Contains(exit.Error()+stderr.String(), "model reference is malformed") {
+					t.Fatalf("exit=%+v stderr=%q, want the existing malformed-model refusal", exit, stderr)
+				}
+				if strings.Contains(stderr.String(), "could not list the models opencode accepts") {
+					t.Fatalf("a model-less spawn warned about the listing: %s", stderr)
+				}
+				assertNoModelCalls()
+				return
+			}
+			if exit != nil {
+				t.Fatalf("unexpected exit: %+v stderr=%s", exit, stderr)
+			}
+			if tc.wantWarn != "" {
+				if got := strings.Count(stderr.String(), tc.wantWarn); got != 1 {
+					t.Fatalf("warning %q seen %d times, want exactly one: %s", tc.wantWarn, got, stderr)
+				}
+			}
+			if tc.gateControl {
+				if spawnJSONHasField(t, out.String(), `"model_verified"`) || spawnJSONHasField(t, out.String(), `"effective_model"`) {
+					t.Fatalf("non-opencode JSON carries the model keys: %s", out)
+				}
+				if strings.Contains(stderr.String(), "could not list the models opencode accepts") {
+					t.Fatalf("a gated spawn warned about the listing: %s", stderr)
+				}
+				assertNoModelCalls()
+				return
+			}
+			if !spawnJSONHasField(t, out.String(), `"status": "ready"`) || !spawnJSONHasField(t, out.String(), `"effective_model": "`+model+`"`) {
+				t.Fatalf("out=%s want ready with effective_model %s", out, model)
+			}
+			if logged := opencodeCalls(); len(logged) != 1 || strings.Join(logged[0].Argv, " ") != "models" {
+				t.Fatalf("opencode calls=%v, want one argv-only models call", logged)
+			}
+			if tc.wantWarn != "" && sqliteCalls() == 0 {
+				t.Fatalf("the post-spawn effective-model check did not run after the warning: %s", stderr)
+			}
+			if kills != 0 || rms != 0 {
+				t.Fatalf("unexpected close: %v", calls)
+			}
+		})
+	}
+}

@@ -78,3 +78,47 @@ func TestOpenCodeFooterModelMatches(t *testing.T) {
 		})
 	}
 }
+
+// TestParseOpenCodeModelsList pins the reader of the `opencode models`
+// output: one provider/model per line, kept in the printed order; blank
+// lines and lines without a provider are not models and are skipped.
+func TestParseOpenCodeModelsList(t *testing.T) {
+	cases := []struct{ name, out, want string }{
+		{name: "listed order kept", out: "opencode-go/glm-5.3\nopencode-go/deepseek-v4.1-flash\n", want: "opencode-go/glm-5.3|opencode-go/deepseek-v4.1-flash"},
+		{name: "crlf, blanks and padding", out: "a/b\r\n\r\n  c/d  \n\n", want: "a/b|c/d"},
+		{name: "provider-less line skipped", out: "opencode models:\nnot-a-model\nx/y\n", want: "x/y"},
+		{name: "empty output", out: "", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := strings.Join(parseOpenCodeModelsList(tc.out), "|"); got != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestOpenCodeModelNotListedMessage pins the refusal line: it names the
+// requested model, the worker name, and the models listed for the requested
+// provider, or "none" when the provider has none; a request without a
+// provider names the whole listing instead.
+func TestOpenCodeModelNotListedMessage(t *testing.T) {
+	if got := openCodeModelNotListedMessage("soh42-impl", "opencode-go/hy4-flash-free", []string{"opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3"}); got != "spawn: opencode does not list the model 'opencode-go/hy4-flash-free' asked for worker 'soh42-impl'; models listed for provider 'opencode-go': opencode-go/deepseek-v4.1-flash, opencode-go/glm-5.3; opencode opens another model silently for a name it does not know, so nothing was opened" {
+		t.Fatalf("got %q", got)
+	}
+	if got := openCodeModelNotListedMessage("writer", "testprovider/x", nil); got != "spawn: opencode does not list the model 'testprovider/x' asked for worker 'writer'; models listed for provider 'testprovider': none; opencode opens another model silently for a name it does not know, so nothing was opened" {
+		t.Fatalf("got %q", got)
+	}
+	if got := openCodeModelNotListedMessage("writer", "solo", []string{"a/b", "c/d"}); got != "spawn: opencode does not list the model 'solo' asked for worker 'writer'; models listed by opencode: a/b, c/d; opencode opens another model silently for a name it does not know, so nothing was opened" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// TestOpenCodeModelListUnknownMessage pins the continue-warning line: it
+// names the requested model, the worker, the reason, and says the effective
+// model is still verified after the start.
+func TestOpenCodeModelListUnknownMessage(t *testing.T) {
+	if got := openCodeModelListUnknownMessage("writer", "testprovider/x", "'opencode models' exited with status 3"); got != "spawn: could not list the models opencode accepts to check the model 'testprovider/x' asked for worker 'writer' ('opencode models' exited with status 3); the spawn continues and the effective model is still verified after the start" {
+		t.Fatalf("got %q", got)
+	}
+}

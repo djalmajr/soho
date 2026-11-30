@@ -1878,6 +1878,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	warnFreshSpawnModelOrigin(o, kind, modelSpec, lane, res, ctx, env, cwd, warn)
+	guardOpenCodeListedModel(&o, ctx, env, kind)
 	if explainMismatch != nil {
 		explainMismatch()
 	}

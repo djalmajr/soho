@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
@@ -249,4 +250,142 @@ func openCodeModelMismatchMessage(name, requested, effective string, env platfor
 
 func openCodeModelUnreadableMessage(name string, env platform.Env) string {
 	return fmt.Sprintf("spawn: could not read the effective model of opencode worker '%s' (no session row in %s and no \"Build auto · <model>\" footer on its screen); the requested model is unverified", name, filepath.Join(opencodeDataDir(env), "opencode", "opencode.db"))
+}
+
+// SOH-548 part 2: opencode does not refuse an unknown --model: it silently
+// opens a model it does list. Before the worker is opened the spawn reads
+// `opencode models` (argv, no shell, in the worker cwd, bounded by the same
+// timeout as the effective-model query) and refuses when the requested
+// provider/model is not among the printed models. A list that cannot be
+// obtained (no opencode on the PATH, a timeout, a nonzero exit, empty
+// output) only warns: the spawn continues and the post-spawn
+// effective-model check still runs.
+
+type openCodeListedState int
+
+const (
+	openCodeModelListed openCodeListedState = iota
+	openCodeModelNotListed
+	openCodeModelListUnknown
+)
+
+// openCodeListedCheck is the verdict of the pre-spawn `opencode models`
+// read. listedModels are the listed models of the requested provider (every
+// listed model when the request named none), filled only on a refusal.
+// reason names why the list could not be read, filled only when unknown.
+type openCodeListedCheck struct {
+	state        openCodeListedState
+	listedModels []string
+	reason       string
+}
+
+// guardOpenCodeListedModel runs the pre-spawn listing check for a fresh
+// opencode worker that asked for a model, before any pane or terminal is
+// opened: a model opencode does not list refuses with exit 7 (the same
+// family as the post-spawn mismatch); an unobtainable list warns once and
+// the spawn continues. Another kind or an unrequested model runs nothing.
+func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.Env, kind string) {
+	if kind != "opencode" || o.model == "" {
+		return
+	}
+	listed := checkOpenCodeListedModel(env, o.cwd, o.model)
+	hc := env.Get("SOHO_TRANSPORT") == "hc"
+	switch listed.state {
+	case openCodeModelNotListed:
+		message := openCodeModelNotListedMessage(o.name, o.model, listed.listedModels)
+		if hc {
+			warnHcStartup(o, env, message)
+			platform.Die("", 7)
+		}
+		core.DieFriction(o.outputText(message), 7, "", "spawn")
+	case openCodeModelListUnknown:
+		message := openCodeModelListUnknownMessage(o.name, o.model, listed.reason)
+		if hc {
+			warnHcStartup(o, env, message)
+		} else {
+			Warn(message, ctx, env, "spawn")
+		}
+	}
+}
+
+// checkOpenCodeListedModel runs `opencode models` in cwd and looks for the
+// requested provider/model among the printed lines. The run is argv-only
+// (no shell), uses the worker env and cwd, and is bounded by
+// openCodeModelQueryTimeoutMS.
+func checkOpenCodeListedModel(env platform.Env, cwd, requested string) openCodeListedCheck {
+	result := platform.RunCli("opencode", []string{"models"}, platform.RunOptions{Env: env, Cwd: cwd, TimeoutMs: openCodeModelQueryTimeoutMS})
+	switch {
+	case result.NotFound:
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode' is not on the PATH"}
+	case result.TimedOut:
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: fmt.Sprintf("'opencode models' did not answer within %dms", openCodeModelQueryTimeoutMS)}
+	case result.Error != "":
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' failed to start: " + result.Error}
+	case result.Signal != "":
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' was killed by signal " + result.Signal}
+	case result.Status == nil || *result.Status != 0:
+		status := -1
+		if result.Status != nil {
+			status = *result.Status
+		}
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: fmt.Sprintf("'opencode models' exited with status %d", status)}
+	}
+	models := parseOpenCodeModelsList(result.Stdout)
+	if len(models) == 0 {
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' printed no models"}
+	}
+	provider, id := splitOpenCodeModelID(requested)
+	for _, model := range models {
+		lineProvider, lineID, _ := strings.Cut(model, "/")
+		if lineID == id && (provider == "" || lineProvider == provider) {
+			return openCodeListedCheck{state: openCodeModelListed}
+		}
+	}
+	var listedModels []string
+	for _, model := range models {
+		lineProvider, _, _ := strings.Cut(model, "/")
+		if provider == "" || lineProvider == provider {
+			listedModels = append(listedModels, model)
+		}
+	}
+	return openCodeListedCheck{state: openCodeModelNotListed, listedModels: listedModels}
+}
+
+// parseOpenCodeModelsList reads the `opencode models` output: one
+// provider/model per line, kept in the printed order. Blank lines and lines
+// without a provider are not models and are skipped.
+func parseOpenCodeModelsList(out string) []string {
+	var models []string
+	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.Contains(line, "/") {
+			continue
+		}
+		models = append(models, line)
+	}
+	return models
+}
+
+// openCodeModelNotListedMessage is the refusal line: it names the requested
+// model, the worker the spawn was about to open, and the models listed for
+// the requested provider (or "none" when it has none; a request without a
+// provider names the whole listing).
+func openCodeModelNotListedMessage(name, requested string, listedModels []string) string {
+	provider, _ := splitOpenCodeModelID(requested)
+	listed := "none"
+	if len(listedModels) > 0 {
+		listed = strings.Join(listedModels, ", ")
+	}
+	scope := "for provider '" + provider + "'"
+	if provider == "" {
+		scope = "by opencode"
+	}
+	return fmt.Sprintf("spawn: opencode does not list the model '%s' asked for worker '%s'; models listed %s: %s; opencode opens another model silently for a name it does not know, so nothing was opened", requested, name, scope, listed)
+}
+
+// openCodeModelListUnknownMessage is the one warning of an unobtainable
+// list: it names what could not be read and says the effective model is
+// still verified after the start.
+func openCodeModelListUnknownMessage(name, requested, reason string) string {
+	return fmt.Sprintf("spawn: could not list the models opencode accepts to check the model '%s' asked for worker '%s' (%s); the spawn continues and the effective model is still verified after the start", requested, name, reason)
 }
