@@ -1217,9 +1217,9 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		since = float64(now)
 	}
 	if float64(now)-since >= grace {
-		// A still screen that counts a background shell or Monitor is an
-		// agent that resumes on its own when the task ends: keep waiting
-		// for its report instead of settling.
+		// A still screen that counts a live background task is an agent that
+		// resumes on its own when it ends (claude) or may stay idle after it
+		// (opencode): keep waiting for the report instead of settling.
 		if snippet := backgroundTaskMatch(rosterKind(sd, agent), visible(), ctx, env); snippet != "" {
 			if _, noted := readWaitFile(sd, agent, "background-noted"); !noted {
 				writeWaitFile(sd, agent, "background-noted", "")
@@ -1242,19 +1242,23 @@ const backgroundTaskSnippetMax = 80
 // backgroundTaskMatch reports the text of the kind's background_patterns
 // match in the last lines of the screen, or "" when the kind has no pattern,
 // the pattern does not compile, or nothing matches. Each line is tried, then
-// that line and the next one joined by a space, so a footer a narrow pane
-// wraps in two still matches; the first match from the top wins.
+// that line and the next one joined by a space (the first match from the top
+// wins), except the shipped opencode default: footerBackgroundTaskMatch below.
 func backgroundTaskMatch(kind, screen string, ctx *core.Config, env platform.Env) string {
 	if kind == "" {
 		return ""
 	}
-	pattern := core.Cfg(ctx, core.BackgroundPatternKey(kind), "", env)
+	key := core.BackgroundPatternKey(kind)
+	pattern := core.Cfg(ctx, key, "", env)
 	if pattern == "" {
 		return ""
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return ""
+	}
+	if kind == "opencode" && core.CfgSource(ctx, key, env) == "defaults" {
+		return footerBackgroundTaskMatch(re, screen)
 	}
 	lines := LastNonEmptyLines(screen, backgroundTaskLines)
 	for i := range lines {
@@ -1267,11 +1271,7 @@ func backgroundTaskMatch(kind, screen string, ctx *core.Config, env platform.Env
 		}
 		for _, text := range candidates {
 			if loc := re.FindStringIndex(text); loc != nil {
-				snippet := []rune(text[loc[0]:loc[1]])
-				if len(snippet) > backgroundTaskSnippetMax {
-					snippet = snippet[:backgroundTaskSnippetMax]
-				}
-				return string(snippet)
+				return backgroundTaskSnippet(text, loc)
 			}
 		}
 	}
@@ -2449,4 +2449,43 @@ func managedApprovalTool(ctx context.Context, sd, agent string, st stateProbe, s
 		return ""
 	}
 	return tool
+}
+
+// footerBackgroundTaskMatch is the anchor of the shipped opencode default
+// (GitHub #549 review, F1): the live child counters only mean a running task
+// on the prompt footer row itself, the last non-empty line of the screen.
+// The row above it is joined to the footer solely so a footer the pane wraps
+// in two still matches, and only when the match itself spans that wrap
+// boundary; a complete counter on a transcript row is quoted text, not a
+// live footer, even immediately above the footer — the same rule the codex
+// dialog check uses for its footer row.
+func footerBackgroundTaskMatch(re *regexp.Regexp, screen string) string {
+	lines := LastNonEmptyLines(screen, 2)
+	if len(lines) == 0 {
+		return ""
+	}
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if loc := re.FindStringIndex(last); loc != nil {
+		return backgroundTaskSnippet(last, loc)
+	}
+	if len(lines) < 2 {
+		return ""
+	}
+	prev := strings.TrimSpace(lines[len(lines)-2])
+	joined := prev + " " + last
+	for _, loc := range re.FindAllStringIndex(joined, -1) {
+		if loc[0] < len(prev) && loc[1] > len(prev)+1 {
+			return backgroundTaskSnippet(joined, loc)
+		}
+	}
+	return ""
+}
+
+// backgroundTaskSnippet cuts one matched span to the notice's cap.
+func backgroundTaskSnippet(text string, loc []int) string {
+	snippet := []rune(text[loc[0]:loc[1]])
+	if len(snippet) > backgroundTaskSnippetMax {
+		snippet = snippet[:backgroundTaskSnippetMax]
+	}
+	return string(snippet)
 }
