@@ -1,0 +1,171 @@
+package dispatch
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/text"
+)
+
+// reviewGuardRoles are the roles whose dispatch must review a change, not a
+// baseline: their dispatch probes the declared worktree before the send.
+// core.ReviewRoles lacks validator and core.ReviewRolesAll adds ui-reviewer
+// and inspector, which this guard keeps out on purpose, so the set is its
+// own list here.
+var reviewGuardRoles = "reviewer security-reviewer validator"
+
+// reviewGuardRole reports whether the review worktree guard covers the role.
+func reviewGuardRole(role string) bool {
+	for _, word := range strings.Fields(reviewGuardRoles) {
+		if word == role {
+			return true
+		}
+	}
+	return false
+}
+
+// ReviewWorktreeFinding is the send-boundary probe of the declared review
+// worktree. Applicable is true only for a covered role with a usable
+// declared tree; then EqualMessage is a refusal that stands regardless of
+// brief_lint (the worktree HEAD is the resolved Baseline, so the review
+// would see the baseline itself), and DirtyMessage is a warning the caller
+// refuses under brief_lint=strict and skips under off. Equality is checked
+// independently of dirtiness and its refusal has precedence: a tree that is
+// both equal and dirty still carries the equality message alone, because
+// committing is the remedy for both.
+type ReviewWorktreeFinding struct {
+	Applicable   bool
+	Brief        string
+	Tree         string
+	Baseline     string
+	mode         string
+	EqualMessage string
+	DirtyMessage string
+}
+
+// ReviewWorktreeGuard probes the effective declared worktree of a review-role
+// dispatch before anything is sent. body is the brief being dispatched;
+// inheritedBody is the open task's composed brief for an amendment (empty for
+// every other route). The effective Worktree: follows ComposeAmendment's
+// precedence exactly: the dispatch's own declaration wins whenever it parses
+// (an explicit absolute path that no longer exists stays the declaration and
+// keeps the guard unapplicable — the composed prompt keeps it too, so a stale
+// explicit tree is never inherited around); only a brief with no parsable
+// Worktree: line at all takes the original's. mode is the brief_lint mode the
+// caller already resolved (the guard reads no config): the dirty probe
+// follows it, the equality refusal does not. An out-of-scope role, a missing,
+// relative or not-existing effective tree, or a Git failure keeps the
+// existing admission behavior: no probe of any other directory, and unknown
+// is never equal.
+func ReviewWorktreeGuard(briefPath, body, inheritedBody, role, mode string, env platform.Env) ReviewWorktreeFinding {
+	finding := ReviewWorktreeFinding{Brief: briefPath, mode: mode}
+	if !reviewGuardRole(role) {
+		return finding
+	}
+	tree := DeclaredWorktree(body)
+	if tree == "" {
+		tree = DeclaredWorktree(inheritedBody)
+	}
+	if tree == "" || !existingReviewTree(tree) {
+		return finding
+	}
+	finding.Applicable, finding.Tree = true, tree
+	// A missing or empty Baseline never proves equality and never blocks the
+	// dirty check: an own line with an empty value falls through to the
+	// inherited one, which is the original's effective declaration.
+	value, found := declaredBaselineValue(body)
+	if !found || value == "" {
+		value, _ = declaredBaselineValue(inheritedBody)
+	}
+	if value != "" {
+		finding.Baseline = value
+		head, headOK := resolveCommitObject(env, tree, "HEAD")
+		base, baseOK := resolveCommitObject(env, tree, value)
+		if headOK && baseOK && head == base {
+			finding.EqualMessage = fmt.Sprintf("dispatch: brief %s declares Worktree: %s whose HEAD is the declared Baseline %s: the review would see the baseline, not a change; commit the change in that worktree or correct the Baseline; nothing was sent.",
+				text.SanitizeCause(briefPath), text.SanitizeCause(tree), text.SanitizeCause(value))
+			return finding
+		}
+	}
+	if mode != "off" && reviewTreeIsDirty(env, tree) {
+		finding.DirtyMessage = fmt.Sprintf("brief %s declares Worktree: %s with staged, unstaged or untracked changes: commit the change so the review sees a recorded tree",
+			text.SanitizeCause(briefPath), text.SanitizeCause(tree))
+	}
+	return finding
+}
+
+// Recheck re-runs the two probes at the send boundary, after a wait that may
+// have moved the tree (the --when-idle loop, the hc idle wait before a
+// retry). It returns (equalMessage, dirtyMessage); each is empty when that
+// check allows the submission. Equality refuses under every brief_lint mode;
+// its message names the restoration the caller performs, so a refusal
+// mid-wait is never read as a no-op. The dirty message is mode-policed by the
+// caller, not here: brief_lint=strict must refuse it, warn must print it once
+// and send, off never probes (f.mode). The probe runs only when the guard
+// point found the tree clean, so an already-warned dirty never duplicates;
+// an equality hit skips it.
+func (f ReviewWorktreeFinding) Recheck(env platform.Env) (string, string) {
+	if !f.Applicable {
+		return "", ""
+	}
+	if f.Baseline != "" {
+		head, headOK := resolveCommitObject(env, f.Tree, "HEAD")
+		base, baseOK := resolveCommitObject(env, f.Tree, f.Baseline)
+		if headOK && baseOK && head == base {
+			return fmt.Sprintf("dispatch: brief %s declares Worktree: %s whose HEAD became the declared Baseline %s while dispatch waited: the review would see the baseline, not a change; commit the change in that worktree or correct the Baseline; the task state was restored and nothing was sent.",
+				text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree), text.SanitizeCause(f.Baseline)), ""
+		}
+	}
+	if f.mode != "off" && f.DirtyMessage == "" && reviewTreeIsDirty(env, f.Tree) {
+		return "", fmt.Sprintf("dispatch: brief %s declares Worktree: %s that became dirty before submission: commit the change so the review sees a recorded tree",
+			text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree))
+	}
+	return "", ""
+}
+
+// existingReviewTree is the existence check of the effective declaration: a
+// tree that does not exist leaves the guard unapplicable — it never falls
+// through to a directory nobody declared.
+func existingReviewTree(tree string) bool {
+	st, err := os.Stat(tree)
+	return err == nil && st.IsDir()
+}
+
+var reviewCommitID = regexp.MustCompile(`^[0-9a-f]{4,64}$`)
+
+// resolveCommitObject resolves a ref to a commit object id through the
+// read-only, environment-cleaned ReferenceGit runner. The ref crosses as one
+// argv operand (no shell) and --end-of-options keeps even a leading-dash
+// value an operand, so the full set of revisions Git itself can name —
+// Unicode branch names included — is decided by Git's resolver, not by a
+// local grammar: an option-like or unknown operand simply fails to resolve.
+// Only a pure hex id counts as resolved; a failed, timed-out, missing or
+// oddly answered probe is unknown, never equal.
+func resolveCommitObject(env platform.Env, tree, ref string) (string, bool) {
+	if ref == "" {
+		return "", false
+	}
+	res := ReferenceGit(env, "-C", tree, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if res.NotFound || res.TimedOut || res.Status == nil || *res.Status != 0 {
+		return "", false
+	}
+	id := strings.TrimSpace(res.Stdout)
+	if !reviewCommitID.MatchString(id) {
+		return "", false
+	}
+	return id, true
+}
+
+// reviewTreeIsDirty is the dirty probe: staged, unstaged or untracked changes
+// answer true; ignored files stay clean; a failed, missing or timed-out git
+// answers false, so a Git failure keeps the existing admission behavior.
+func reviewTreeIsDirty(env platform.Env, tree string) bool {
+	res := ReferenceGit(env, "-C", tree, "status", "--porcelain", "-z", "--untracked-files=normal")
+	if res.NotFound || res.TimedOut || res.Status == nil || *res.Status != 0 {
+		return false
+	}
+	return strings.Trim(res.Stdout, "\x00") != ""
+}

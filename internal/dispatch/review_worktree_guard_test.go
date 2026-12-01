@@ -1,0 +1,341 @@
+package dispatch
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// reviewGuardTree returns a linked worktree whose branch carries two commits:
+// first (the baseline candidate) and second (its HEAD), so a declared
+// Baseline of first is a distinct, resolvable ref while the tree is clean.
+func reviewGuardTree(t *testing.T, env platform.Env) (tree, first, head string) {
+	t.Helper()
+	main := repoTestInit(t, env)
+	if err := os.WriteFile(filepath.Join(main, ".gitignore"), []byte("ignored.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(main, "a.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoTestGit(t, env, main, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "add", "-A")
+	repoTestGit(t, env, main, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "first")
+	first = strings.TrimSpace(repoTestGitOut(t, env, main, "rev-parse", "HEAD"))
+	tree = filepath.Join(t.TempDir(), "wt")
+	repoTestGit(t, env, main, "worktree", "add", "-q", "-b", "wt", tree)
+	repoTestGit(t, env, tree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "second")
+	head = strings.TrimSpace(repoTestGitOut(t, env, tree, "rev-parse", "HEAD"))
+	return tree, first, head
+}
+
+func repoTestGitOut(t *testing.T, env platform.Env, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir, cmd.Env = dir, env.List()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %q in %q: %v", args, dir, err)
+	}
+	return string(out)
+}
+
+func reviewGuardBrief(tree, baseline string) string {
+	body := "Type: review\nWorktree: `" + tree + "`\n"
+	if baseline != "" {
+		body += "Baseline: `" + baseline + "`\n"
+	}
+	return body
+}
+
+func TestReviewGuardRoleSet(t *testing.T) {
+	for role, want := range map[string]bool{
+		"reviewer": true, "security-reviewer": true, "validator": true,
+		"ui-reviewer": false, "inspector": false, "implementer": false, "scouter": false, "": false,
+		"reviewerx": false, "reviewer security-reviewer": false,
+	} {
+		if got := reviewGuardRole(role); got != want {
+			t.Fatalf("reviewGuardRole(%q) = %v, want %v", role, got, want)
+		}
+	}
+}
+
+func TestReviewGuardBaselineEquality(t *testing.T) {
+	env := repoTestEnv(t)
+	tree, first, head := reviewGuardTree(t, env)
+	t.Run("declared HEAD equals the worktree HEAD: refuse under every mode", func(t *testing.T) {
+		for _, mode := range []string{"off", "warn", "strict"} {
+			f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, head), "", "reviewer", mode, env)
+			if !f.Applicable || f.EqualMessage == "" {
+				t.Fatalf("mode %s: not refused: %+v", mode, f)
+			}
+			for _, want := range []string{"declares Worktree:", tree, "Baseline", head, "commit the change", "nothing was sent"} {
+				if !strings.Contains(f.EqualMessage, want) {
+					t.Fatalf("mode %s: message %q lacks %q", mode, f.EqualMessage, want)
+				}
+			}
+		}
+	})
+	t.Run("distinct HEAD is allowed", func(t *testing.T) {
+		f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "security-reviewer", "warn", env)
+		if !f.Applicable || f.EqualMessage != "" || f.DirtyMessage != "" || f.Baseline != first {
+			t.Fatalf("clean distinct HEAD: %+v", f)
+		}
+	})
+	t.Run("named refs git accepts decide, unicode and length included", func(t *testing.T) {
+		unicode := "café-réview-baseline"
+		wide := "复审基线"
+		long := strings.Repeat("wt-guard-", 16) + "end" // 139 bytes: over any local length gate
+		for _, name := range []string{unicode, wide, long} {
+			repoTestGit(t, env, tree, "branch", name, head)
+		}
+		repoTestGit(t, env, tree, "branch", "guard-control", first)
+		t.Cleanup(func() {
+			repoTestGit(t, env, tree, "branch", "-D", unicode, wide, long, "guard-control")
+		})
+		for _, ref := range []string{unicode, wide, long, "refs/heads/" + unicode} {
+			f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, ref), "", "reviewer", "warn", env)
+			if !f.Applicable || f.EqualMessage == "" {
+				t.Fatalf("Baseline: %q must resolve onto the worktree HEAD and refuse: %+v", ref, f)
+			}
+		}
+		// The control proves the resolver is not refusing everything: a
+		// valid named ref for a distinct commit still allows the dispatch.
+		f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, "refs/heads/guard-control"), "", "reviewer", "warn", env)
+		if !f.Applicable || f.EqualMessage != "" {
+			t.Fatalf("a valid independent ref must not refuse: %+v", f)
+		}
+	})
+	t.Run("symbolic ref resolves", func(t *testing.T) {
+		f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, "HEAD"), "", "validator", "warn", env)
+		if !f.Applicable || f.EqualMessage == "" {
+			t.Fatalf("Baseline: HEAD must resolve to HEAD itself and refuse: %+v", f)
+		}
+	})
+	t.Run("equality has precedence over dirt", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(tree, "new.txt"), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(filepath.Join(tree, "new.txt"))
+		f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, head), "", "reviewer", "strict", env)
+		if f.EqualMessage == "" || f.DirtyMessage != "" {
+			t.Fatalf("the equality refusal must stand alone: %+v", f)
+		}
+	})
+}
+
+func TestReviewGuardDirtyProbe(t *testing.T) {
+	env := repoTestEnv(t)
+	tree, first, _ := reviewGuardTree(t, env)
+	for _, tc := range []struct {
+		name   string
+		change func()
+		dirty  bool
+	}{
+		{name: "clean control", change: func() {}, dirty: false},
+		{name: "ignored file stays clean", change: func() { writeFileAt(t, tree, "ignored.txt", "not ignored by git\n") }, dirty: false},
+		{name: "untracked", change: func() { writeFileAt(t, tree, "new.txt", "x\n") }, dirty: true},
+		{name: "unstaged", change: func() { writeFileAt(t, tree, "a.txt", "two\n") }, dirty: true},
+		{name: "staged", change: func() { writeFileAt(t, tree, "s.txt", "y\n"); repoTestGit(t, env, tree, "add", "s.txt") }, dirty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.change()
+			f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "warn", env)
+			if !f.Applicable || f.EqualMessage != "" {
+				t.Fatalf("guard point refused before the dirty check: %+v", f)
+			}
+			if got := f.DirtyMessage != ""; got != tc.dirty {
+				t.Fatalf("dirty=%v, want %v (message %q)", got, tc.dirty, f.DirtyMessage)
+			}
+			if tc.dirty {
+				for _, want := range []string{"staged, unstaged or untracked", tree, "commit the change"} {
+					if !strings.Contains(f.DirtyMessage, want) {
+						t.Fatalf("message %q lacks %q", f.DirtyMessage, want)
+					}
+				}
+			}
+			repoTestGit(t, env, tree, "reset", "-q")
+			for _, name := range []string{"new.txt", "s.txt", "ignored.txt"} {
+				_ = os.Remove(filepath.Join(tree, name))
+			}
+			writeFileAt(t, tree, "a.txt", "one\n")
+			if out := strings.TrimSpace(repoTestGitOut(t, env, tree, "status", "--porcelain")); out != "" {
+				t.Fatalf("fixture cleanup left %s", out)
+			}
+		})
+	}
+	t.Run("mode off skips the dirty probe", func(t *testing.T) {
+		writeFileAt(t, tree, "new.txt", "x\n")
+		defer os.Remove(filepath.Join(tree, "new.txt"))
+		f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "off", env)
+		if !f.Applicable || f.EqualMessage != "" || f.DirtyMessage != "" {
+			t.Fatalf("off must neither refuse nor warn about dirt: %+v", f)
+		}
+	})
+}
+
+func writeFileAt(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReviewGuardScopeAndUnknown(t *testing.T) {
+	env := repoTestEnv(t)
+	tree, first, head := reviewGuardTree(t, env)
+	nongit := t.TempDir()
+	empty := repoTestInit(t, env)
+	missing := filepath.Join(t.TempDir(), "gone")
+	for _, tc := range []struct {
+		name, body, inherited, role string
+		applicable                  bool
+		equal, dirty                bool
+	}{
+		{name: "out-of-scope role", body: reviewGuardBrief(tree, head), role: "inspector", applicable: false},
+		{name: "no Worktree line", body: "Type: review\nBaseline: `" + head + "`\n", role: "reviewer", applicable: false},
+		{name: "relative Worktree", body: "Type: review\nWorktree: wt\nBaseline: `" + head + "`\n", role: "reviewer", applicable: false},
+		{name: "unclosed backtick", body: "Type: review\nWorktree: `" + tree + "\nBaseline: `" + head + "`\n", role: "reviewer", applicable: false},
+		{name: "stale explicit tree is never inherited around", body: reviewGuardBrief(missing, head), inherited: reviewGuardBrief(tree, head), role: "reviewer", applicable: false},
+		{name: "non-git tree is unknown, not equal", body: reviewGuardBrief(nongit, "main"), role: "reviewer", applicable: true},
+		{name: "empty repository is unknown", body: reviewGuardBrief(empty, "HEAD"), role: "validator", applicable: true},
+		{name: "missing Baseline on a clean tree allows", body: reviewGuardBrief(tree, ""), role: "reviewer", applicable: true},
+		{name: "unresolvable Baseline is unknown", body: reviewGuardBrief(tree, "refs/heads/no-such-branch-anywhere"), role: "security-reviewer", applicable: true},
+		{name: "hostile leading-dash operand", body: reviewGuardBrief(tree, "-b"), role: "reviewer", applicable: true},
+		{name: "hostile double-dash operand", body: reviewGuardBrief(tree, "--"), role: "reviewer", applicable: true},
+		{name: "past-history ref stays unknown", body: reviewGuardBrief(tree, first[:7]+"~9"), role: "reviewer", applicable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := ReviewWorktreeGuard("brief.md", tc.body, tc.inherited, tc.role, "warn", env)
+			if f.Applicable != tc.applicable {
+				t.Fatalf("applicable=%v, want %v: %+v", f.Applicable, tc.applicable, f)
+			}
+			if !tc.applicable {
+				if f.EqualMessage != "" || f.DirtyMessage != "" || f.Tree != "" {
+					t.Fatalf("unapplicable finding carries state: %+v", f)
+				}
+				return
+			}
+			if got := f.EqualMessage != ""; got != tc.equal {
+				t.Fatalf("equal=%v, want %v: %q", got, tc.equal, f.EqualMessage)
+			}
+			if got := f.DirtyMessage != ""; got != tc.dirty {
+				t.Fatalf("dirty=%v, want %v: %q", got, tc.dirty, f.DirtyMessage)
+			}
+		})
+	}
+	t.Run("git without the binary is unknown", func(t *testing.T) {
+		noGit := platform.Env{"PATH": t.TempDir()}
+		f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, head), "", "reviewer", "warn", noGit)
+		if !f.Applicable || f.EqualMessage != "" || f.DirtyMessage != "" {
+			t.Fatalf("a missing git must keep admission behavior: %+v", f)
+		}
+	})
+}
+
+func TestReviewGuardAmendmentInheritance(t *testing.T) {
+	env := repoTestEnv(t)
+	tree, first, head := reviewGuardTree(t, env)
+	t.Run("amendment without its own lines inherits the review scope", func(t *testing.T) {
+		f := ReviewWorktreeGuard("amend.md", "# Amendment\nLook again.\n", reviewGuardBrief(tree, head), "reviewer", "warn", env)
+		if !f.Applicable || f.Tree != tree || f.EqualMessage == "" {
+			t.Fatalf("the amendment must inherit the tree and the equal baseline: %+v", f)
+		}
+	})
+	t.Run("own declarations win", func(t *testing.T) {
+		f := ReviewWorktreeGuard("amend.md", reviewGuardBrief(tree, first), reviewGuardBrief(tree, head), "reviewer", "warn", env)
+		if !f.Applicable || f.EqualMessage != "" || f.Baseline != first {
+			t.Fatalf("the amendment's own Baseline must decide: %+v", f)
+		}
+	})
+	t.Run("empty own value falls through to the inherited one", func(t *testing.T) {
+		f := ReviewWorktreeGuard("amend.md", reviewGuardBrief(tree, "")+"Baseline:\n", reviewGuardBrief(tree, head), "validator", "warn", env)
+		if !f.Applicable || f.EqualMessage == "" {
+			t.Fatalf("an empty own Baseline must fall through to the inherited value: %+v", f)
+		}
+	})
+	t.Run("an explicit tree that no longer exists is not inherited around", func(t *testing.T) {
+		f := ReviewWorktreeGuard("amend.md", reviewGuardBrief(filepath.Join(t.TempDir(), "gone"), ""), reviewGuardBrief(tree, head), "reviewer", "warn", env)
+		if f.Applicable || f.EqualMessage != "" || f.DirtyMessage != "" {
+			t.Fatalf("ComposeAmendment keeps the explicit stale Worktree line, so the guard must not inherit the original's tree: %+v", f)
+		}
+	})
+	t.Run("own tree without a baseline is unknown but still dirt-checked", func(t *testing.T) {
+		writeFileAt(t, tree, "new.txt", "x\n")
+		defer os.Remove(filepath.Join(tree, "new.txt"))
+		f := ReviewWorktreeGuard("amend.md", reviewGuardBrief(tree, ""), "Worktree: `/no/such/tree`", "reviewer", "warn", env)
+		if !f.Applicable || f.EqualMessage != "" || f.DirtyMessage == "" {
+			t.Fatalf("missing Baseline must keep the dirty check: %+v", f)
+		}
+	})
+}
+
+func TestReviewGuardRecheck(t *testing.T) {
+	env := repoTestEnv(t)
+	tree, first, head := reviewGuardTree(t, env)
+	allow := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "warn", env)
+	if !allow.Applicable || allow.EqualMessage != "" {
+		t.Fatalf("the recheck fixture must start allowed: %+v", allow)
+	}
+	t.Run("tree moving onto the baseline is refused by the recheck", func(t *testing.T) {
+		repoTestGit(t, env, tree, "reset", "--hard", first)
+		t.Cleanup(func() { repoTestGit(t, env, tree, "reset", "--hard", head) })
+		equal, dirty := allow.Recheck(env)
+		if equal == "" || dirty != "" {
+			t.Fatalf("recheck missed the move: %q %q", equal, dirty)
+		}
+		for _, want := range []string{"while dispatch waited", "the task state was restored", "nothing was sent"} {
+			if !strings.Contains(equal, want) {
+				t.Fatalf("recheck message %q lacks %q", equal, want)
+			}
+		}
+	})
+	allow = ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "warn", env)
+	strict := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "strict", env)
+	off := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "off", env)
+	alreadyWarned := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "warn", env)
+	alreadyWarned.DirtyMessage = "reported at the guard point"
+	t.Run("dirt during the wait is reported once for the caller to police", func(t *testing.T) {
+		writeFileAt(t, tree, "waited.txt", "x\n")
+		t.Cleanup(func() { _ = os.Remove(filepath.Join(tree, "waited.txt")) })
+		equal, dirty := allow.Recheck(env)
+		if equal != "" || !strings.Contains(dirty, "became dirty before submission") {
+			t.Fatalf("a clean-at-guard-point tree that turns dirty must be reported for the send-boundary notice: %q %q", equal, dirty)
+		}
+		if equal, dirty := strict.Recheck(env); equal != "" || dirty == "" {
+			t.Fatalf("strict mode refuses the same report: %q %q", equal, dirty)
+		}
+		if equal, dirty := off.Recheck(env); equal != "" || dirty != "" {
+			t.Fatalf("off must not probe at all: %q %q", equal, dirty)
+		}
+		if equal, dirty := alreadyWarned.Recheck(env); equal != "" || dirty != "" {
+			t.Fatalf("an already-warned dirty must not duplicate: %q %q", equal, dirty)
+		}
+	})
+	t.Run("unapplicable findings never re-probe", func(t *testing.T) {
+		na := ReviewWorktreeGuard("brief.md", "Type: review\n", "", "implementer", "strict", env)
+		if equal, dirty := na.Recheck(env); equal != "" || dirty != "" {
+			t.Fatalf("unapplicable recheck must be empty: %q %q", equal, dirty)
+		}
+	})
+	t.Run("unknown baseline stays allowed", func(t *testing.T) {
+		unknown := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, "-b"), "", "reviewer", "warn", env)
+		if equal, dirty := unknown.Recheck(env); equal != "" || dirty != "" {
+			t.Fatalf("an unresolved baseline never proves equality on recheck: %q %q", equal, dirty)
+		}
+	})
+}
+
+func TestReviewGuardMessagesSanitized(t *testing.T) {
+	f := ReviewWorktreeGuard("brief\npath.md", "Type: review\nWorktree: `/tmp\n`\n", "", "reviewer", "warn", platform.Env{})
+	if f.Applicable {
+		t.Fatalf("newline path must not become a tree: %+v", f)
+	}
+	warn := ReviewWorktreeFinding{Brief: "a\tb.md", Tree: "/x\ny", Baseline: "HEAD", mode: "warn"}
+	if equal, dirty := warn.Recheck(platform.Env{"PATH": string(os.PathSeparator) + "nonexistent"}); equal != "" || dirty != "" {
+		t.Fatalf("git-less recheck must be silent: %q %q", equal, dirty)
+	}
+}

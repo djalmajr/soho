@@ -191,6 +191,13 @@ func cmdDispatch(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 
 type dispatchOptions struct{ noResend bool }
 
+// reviewGuardRecheckProbe is the send-boundary re-probe seam of the review
+// worktree guard: production re-runs the finding's probes, and a test can
+// replace it to move the declared worktree during a wait deterministically.
+var reviewGuardRecheckProbe = func(f dispatch.ReviewWorktreeFinding, env platform.Env) (string, string) {
+	return f.Recheck(env)
+}
+
 func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, cwd string, behavior dispatchOptions) (code int) {
 	// The agent and the brief are the first two arguments that are neither
 	// an option nor an option's value, so options may come before them.
@@ -511,8 +518,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	core.CompactPhaseCheck(sd, agent, at(1), env)
 
 	findings := dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
+	var amendmentBody string
 	if amend {
-		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent)))})
+		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
+		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody)})
 	}
 	if findings.Mode != "off" {
 		for _, w := range findings.Warnings {
@@ -527,6 +536,24 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 			core.Warn(findings.MissingMessage, frictionLogPath, "dispatch")
 		}
+	}
+	// SOH-535: a review-role dispatch whose declared worktree HEAD still is
+	// the declared Baseline sends a review of the baseline itself. The
+	// equality refusal stands under brief_lint=off (the lint block above may
+	// have been skipped) and precedes any prompt, sidecar or pointer write;
+	// the dirty finding is a warn-mode advisory that brief_lint=strict
+	// refuses and off never probes, and it deliberately does not ride the
+	// unseen-path finding. Out-of-scope roles and absent or nonresolving
+	// declarations keep the existing admission behavior.
+	reviewGuard := dispatch.ReviewWorktreeGuard(brief, briefRaw, amendmentBody, role, findings.Mode, env)
+	if reviewGuard.EqualMessage != "" {
+		core.DieFriction(reviewGuard.EqualMessage, 2, frictionLogPath, "dispatch")
+	}
+	if reviewGuard.DirtyMessage != "" {
+		if findings.Mode == "strict" {
+			core.DieFriction(reviewGuard.DirtyMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(reviewGuard.DirtyMessage, frictionLogPath, "dispatch")
 	}
 	if timeoutRaw == "" {
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)
@@ -854,6 +881,32 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	// before and checkOn stand from before the first sidecar write (D25).
 	wasWorking := checkOn && (before.State == "working" || piCompacting())
+	// SOH-535: the declared worktree can move while dispatch waits (the
+	// --when-idle loop, the hc idle wait before a retry). Re-probe at the
+	// send boundary; the attempt was already recorded there, so a refusal
+	// restores the task state like the other late refusals. Equality
+	// refuses under every mode; late dirt refuses under strict and is
+	// printed once under warn (recording it keeps a second send boundary
+	// in the same run from repeating the notice) before the send continues.
+	reviewGuardRecheck := func() {
+		if !reviewGuard.Applicable {
+			return
+		}
+		equal, dirty := reviewGuardRecheckProbe(reviewGuard, env)
+		if equal == "" && dirty == "" {
+			return
+		}
+		if equal == "" && findings.Mode != "strict" {
+			core.Warn(dirty, frictionLogPath, "dispatch")
+			reviewGuard.DirtyMessage = dirty
+			return
+		}
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		if equal != "" {
+			core.DieFriction(equal, 2, frictionLogPath, "dispatch")
+		}
+		core.DieFriction(dirty+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+	}
 	// DJA-604 2b-3a: under hc the send pastes and submits by itself, so every
 	// screen- or key-based step around it is skipped (the settle reads, the
 	// sequence baseline, the transcript arming); the hc arrival below uses
@@ -1092,6 +1145,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 	}
+	// SOH-535: last check before the prompt can reach the worker, after any
+	// wait this dispatch took.
+	reviewGuardRecheck()
 	// Decide at the delivery boundary, even if the earlier sample was working.
 	// The managed Core OMP send is addressed by the roster's own selected
 	// address only: no pane search and no display-name resolution.
@@ -1118,6 +1174,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				promptRep.Err.Message = busyMessage()
 			}
 		} else if hcSettled(svc, agent, timeoutRaw, timeoutGiven, sd, ctx, env, cwd, ceiling) {
+			// SOH-535: the idle wait moved the send boundary; re-probe before
+			// refreshing the baseline and retrying.
+			reviewGuardRecheck()
 			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, false, priorPointer, env)
 			warnSnapshotCap(gitFields)
 			if err := gittree.ReplaceBaseline(sidecar, gitFields); err != nil {
