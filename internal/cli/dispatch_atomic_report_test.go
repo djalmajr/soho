@@ -48,6 +48,9 @@ func TestDispatchHcPointerRecordsAtomicReportContract(t *testing.T) {
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
 		{Argv: []string{"send"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":true}`},
 	}...))
+	// Keep the Core client and guarded-send parser in the path without
+	// tying the pointer assertion to child-process startup time.
+	f.scriptDispatchHc(t)
 	clock := platform.Now
 	var offset time.Duration
 	platform.Now = func() time.Time { return clock().Add(offset) }
