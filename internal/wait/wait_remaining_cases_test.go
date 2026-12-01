@@ -427,7 +427,7 @@ func TestWaitStuckScreenWarningOnceCase(t *testing.T) {
 // wording stays the prefix, the JSON line and exit 9 do not change, and a frame
 // with other output gets no hint and no process action.
 func TestWaitTimeoutCheckpointForegroundProcessHint(t *testing.T) {
-	const hint = "soho: Browser or server output is still visible. If a foreground process is blocking the turn, use soho procs stop <pid> for a verified process you started and registered"
+	const hint = "soho: worker: Browser or server output is still visible. If a foreground process is blocking the turn, use soho procs stop <pid> for a verified process you started and registered"
 	callCounts := map[string]int{}
 	for _, tc := range []struct {
 		name, screen string
