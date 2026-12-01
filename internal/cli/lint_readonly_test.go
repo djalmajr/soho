@@ -181,7 +181,7 @@ func TestLintReadOnlyUIBriefDecision(t *testing.T) {
 	}
 	// A non-review read-only role keeps the Type line as the conflict.
 	rc, out, errText = run("lint", noneUI, "--role", "scouter")
-	if rc != 2 || out != "" || !strings.Contains(errText, "asks for edits (Type: ui) but 'scouter' is a read-only role") || !strings.Contains(errText, "Lint it with --role designer") {
+	if rc != 2 || out != "" || !strings.Contains(errText, "asks for edits (Type: ui) but 'scouter' is a read-only role") || !strings.Contains(errText, "Lint it with --role implementer") {
 		t.Fatalf("scouter typed ui: rc=%d out=%q stderr=%q", rc, out, errText)
 	}
 }

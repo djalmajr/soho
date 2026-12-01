@@ -62,9 +62,9 @@ func TestDispatchRoleEditSignals(t *testing.T) {
 		{name: "roster-backend-owned", body: "Type: backend\n# Owned files\n- app.go\n", signal: "Type: backend, Owned files: line 3: '- app.go'", suggest: "implementer", word: "runs", refuse: true},
 		{name: "explicit-edit", body: "Type: backend\n# Owned files\n- app.go\n", explicit: "implementer"},
 		{name: "explicit-reviewer", body: "# Owned files\n- app.go\n", explicit: "reviewer", signal: "Owned files: line 2: '- app.go'", suggest: "implementer", word: "was given", refuse: true},
-		{name: "ui", body: "Type: ui\n", signal: "Type: ui", suggest: "designer", word: "runs", refuse: true},
-		{name: "docs", body: "Type: docs\n", signal: "Type: docs", suggest: "documenter", word: "runs", refuse: true},
-		{name: "mechanical", body: "Type: mechanical\n", signal: "Type: mechanical", suggest: "tasker", word: "runs", refuse: true},
+		{name: "ui", body: "Type: ui\n", signal: "Type: ui", suggest: "implementer", word: "runs", refuse: true},
+		{name: "docs", body: "Type: docs\n", signal: "Type: docs", suggest: "implementer", word: "runs", refuse: true},
+		{name: "mechanical", body: "Type: mechanical\n", signal: "Type: mechanical", suggest: "implementer", word: "runs", refuse: true},
 		{name: "review", body: "Type: review\n", explicit: "reviewer"},
 		{name: "security", body: "Type: security\n", explicit: "reviewer"},
 		{name: "review-scope", body: "Type: review\n## Scope\n- app.go\n## Escopo\n- other.go\n", explicit: "reviewer"},
@@ -148,27 +148,28 @@ func TestDispatchSecurityBriefUsesRosterRole(t *testing.T) {
 	const security = "Type: security\nCheck the patch.\n"
 	const legacyCustom = "lane.build.roles=implementer\nlane.critical.roles=critical-implementer\nlane.review.roles=security-reviewer\n"
 	for _, tc := range []struct {
-		name, body, role, recordedGroup, conf string
-		warnings                              int
+		name, body, role, recordedGroup, conf, effort string
+		warnings                                      int
 	}{
-		{"builder regardless of recorded group", security, "implementer", "reviewers", "", 1},
-		{"builder at panes two", security, "implementer", "", "panes=2\n", 1},
-		{"builder with groups off", security, "implementer", "", "lanes=off\n", 1},
-		{"critical implementer", security, "critical-implementer", "build", legacyCustom, 0},
-		{"security reviewer", security, "security-reviewer", "build", legacyCustom, 0},
-		// SOH-559 refuses a dispatch whose worker role is outside every lane
-		// before the advisory runs, so the silence cases keep the worker
-		// grouped and leave the other role of the advisory outside.
-		{"builder grouped while critical-implementer is outside every group", security, "implementer", "build", "lane.build.roles=implementer\n", 0},
-		{"critical implementer in a lane stays silent", security, "critical-implementer", "review", "lane.build.roles=implementer\nlane.review.roles=critical-implementer\n", 0},
-		{"backend with security in prose", "Type: backend\nCheck a security issue.\n", "implementer", "build", legacyCustom, 0},
+		{"builder regardless of recorded group", security, "implementer", "reviewers", "", "medium", 1},
+		{"builder at panes two", security, "implementer", "", "panes=2\n", "medium", 1},
+		{"builder with groups off", security, "implementer", "", "lanes=off\n", "medium", 1},
+		{"canonical build lane", security, "implementer", "build", "lane.build.roles=implementer\n", "medium", 1},
+		{"builder at xhigh", security, "implementer", "build", "", "xhigh", 0},
+		{"builder at max", security, "implementer", "build", "", "max", 0},
+		{"critical implementer", security, "critical-implementer", "build", legacyCustom, "medium", 0},
+		{"security reviewer", security, "security-reviewer", "build", legacyCustom, "medium", 0},
+		{"canonical reviewer", security, "reviewer", "review", "", "medium", 0},
+		{"custom team without an implementer", security, "alternate-editor", "build", "lane.build.roles=alternate-editor\n", "medium", 0},
+		{"backend with security in prose", "Type: backend\nCheck a security issue.\n", "implementer", "build", legacyCustom, "medium", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := roleDispatchFixture(t)
 			writeRoleFixture(t, filepath.Join(f.root, "roles", "critical-implementer.md"), "---\nname: critical-implementer\nmode: edit\n---\nEdit role instructions.\n")
+			writeRoleFixture(t, filepath.Join(f.root, "roles", "alternate-editor.md"), "---\nname: alternate-editor\nmode: edit\n---\nEdit role instructions.\n")
 			writeRoleFixture(t, f.brief, tc.body)
 			roster := filepath.Join(f.state, "ws", "agents.tsv")
-			writeRoleFixture(t, roster, "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\nworker\tw0test:p0a\tcodex\t"+tc.role+"\topenai\t0\t\tnow\tgpt-5\ttask\t"+tc.role+"\t"+tc.recordedGroup+"\t\t\thigh\n")
+			writeRoleFixture(t, roster, "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\nworker\tw0test:p0a\tcodex\t"+tc.role+"\topenai\t0\t\tnow\tgpt-5\ttask\t"+tc.role+"\t"+tc.recordedGroup+"\t\t\t"+tc.effort+"\n")
 			if tc.conf != "" {
 				if err := os.MkdirAll(filepath.Join(f.root, ".agents"), 0o700); err != nil {
 					t.Fatal(err)
@@ -180,7 +181,7 @@ func TestDispatchSecurityBriefUsesRosterRole(t *testing.T) {
 				t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 			}
 			count := strings.Count(stderr, "declares Type: security")
-			if count != tc.warnings || (tc.warnings != 0 && !strings.Contains(stderr, "soho spawn critical-implementer")) {
+			if count != tc.warnings || (tc.warnings != 0 && !strings.Contains(stderr, "soho spawn implementer --effort xhigh")) {
 				t.Errorf("security advisory count=%d want=%d stderr=%q", count, tc.warnings, stderr)
 			}
 			calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "herdr.json"))

@@ -41,23 +41,20 @@ func openDispatchRole(sd, agent string) string {
 }
 
 // readOnlyEditSignals returns the signals that make a brief an edit request
-// (the Type line and the literal Owned files items), the edit role to suggest
-// and the remedy text. The dispatch refusal and `lint --role` share it.
+// (the Type line and the literal Owned files items) and the remedy text.
+// The dispatch refusal and `lint --role` share it.
 // SOH-559: a review-classified role (core.IsReviewRole) admits `Type: ui` —
 // a UI review reads the interface without owning files. Every other read-only
 // role keeps the Type-line refusal, and for any role a literal Owned files
 // item still refuses; the accepted UI path runs all later guards as usual.
 func readOnlyEditSignals(body, role string) (signals []string, suggested, remedy string) {
 	typeValue := dispatch.BriefType(body)
-	suggested = "implementer"
 	switch typeValue {
 	case "mechanical", "backend", "docs":
 		signals = append(signals, "Type: "+typeValue)
-		suggested = map[string]string{"mechanical": "tasker", "backend": "implementer", "docs": "documenter"}[typeValue]
 	case "ui":
 		if !core.IsReviewRole(role) {
 			signals = append(signals, "Type: ui")
-			suggested = "designer"
 		}
 	}
 	// DJA-694: the read-only refusal counts only the literal "Owned files"
@@ -80,7 +77,7 @@ func readOnlyEditSignals(body, role string) (signals []string, suggested, remedy
 	if !strings.HasPrefix(signals[0], "Owned files") {
 		remedy = "or drop the '" + signals[0] + "' line and the edit sections from the brief"
 	}
-	return signals, suggested, remedy
+	return signals, "implementer", remedy
 }
 
 // quoteRefusalLine makes one printable line for the refusal: control
@@ -289,18 +286,14 @@ func amendmentRoleHeader(roleFile, role, agent string) string {
 	return fmt.Sprintf("The role instructions below replace the role instructions of your previous dispatch.\n\n# Role: %s\n\nYou are running as the `%s` role, agent name `%s`.\n\n%s\n\n", core.FmGet(roleFile, "name"), role, agent, core.RoleBody(roleFile))
 }
 
-// warnSecurityBrief is advisory and never blocks: a brief that declares
-// Type: security sent to an edit-role worker other than critical-implementer
-// points at that role. It reads only the declared Type value (never free
-// text) and the worker's role. With groups on it stays silent unless both
-// the worker's role and critical-implementer belong to a group (a custom
-// team may have neither); read-only roles review security and are silent.
-func warnSecurityBrief(body, brief, agent, role, cwd string, ctx *core.Config, env platform.Env) {
-	if dispatch.BriefType(body) != "security" || role == "critical-implementer" || !core.RoleIsEdit(role, env, cwd) {
+// warnSecurityBrief advises on the launch effort for a declared security edit.
+// Read-only reviews and existing critical or high-effort assignments are silent.
+func warnSecurityBrief(body, brief, agent, role, effort, cwd string, ctx *core.Config, env platform.Env) {
+	if dispatch.BriefType(body) != "security" || role == "critical-implementer" || effort == "xhigh" || effort == "max" || !core.RoleIsEdit(role, env, cwd) {
 		return
 	}
-	if core.LanesEnabled(ctx, env) && (core.LaneOfRole(ctx, role, env) == "" || core.LaneOfRole(ctx, "critical-implementer", env) == "") {
+	if core.LanesEnabled(ctx, env) && (core.LaneOfRole(ctx, role, env) == "" || core.LaneOfRole(ctx, "implementer", env) == "") {
 		return
 	}
-	core.Warn(fmt.Sprintf("brief %s declares Type: security but '%s' is a %s: security work goes to critical-implementer (soho spawn critical-implementer)", brief, agent, role), frictionLogPath, "dispatch")
+	core.Warn(fmt.Sprintf("brief %s declares Type: security and '%s' runs the %s edit role: use a higher-effort worker for critical implementation (soho spawn implementer --effort xhigh)", brief, agent, role), frictionLogPath, "dispatch")
 }
