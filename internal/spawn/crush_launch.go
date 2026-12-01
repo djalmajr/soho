@@ -166,16 +166,11 @@ func crushLaunchProfile(o spawnOptions, cwd, model, effort string, explicitModel
 // crushGuardConfigSources refuses the launch while a layer crush will read
 // can carry MCP settings, an unsafe lookup or an unverified policy: the
 // system config file, or any project config name between the worker
-// directory and the project boundary. The walk mirrors crush's own bound
-// (git working-tree root, else the working directory itself) and walks the
-// canonicalized worker directory: the child resolves the physical path, so
-// a config in a physical ancestor of a symlinked directory is a layer the
-// child will read even when no lexical ancestor names it. A worker
-// directory whose physical path cannot be resolved refuses before Start
-// rather than guessing which chain the child will walk; the launch keeps
-// the requested cwd and the already-validated config selection untouched.
-// Lstat counts a symlink as presence: crush reads through it, and the
-// guard never follows it.
+// directory and the project boundary. A worker may see the logical or
+// physical working directory. Check both ancestor chains against the
+// same boundary (the git working-tree root, else the working directory).
+// If the physical directory cannot be resolved, refuse before Start.
+// Lstat counts a config symlink as presence without following it.
 func crushGuardConfigSources(env platform.Env, cwd string) error {
 	present, err := crushConfigPresent(crushSystemConfigPath)
 	if err != nil {
@@ -188,12 +183,22 @@ func crushGuardConfigSources(env platform.Env, cwd string) error {
 	if err != nil {
 		abs = filepath.Clean(cwd)
 	}
-	walk, err := filepath.EvalSymlinks(abs)
+	physical, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return fmt.Errorf("spawn: crush refuses to start: the worker directory could not be resolved (%s), so the bounded config walk cannot match the physical path the child will walk; launch without mcp=none", text.SanitizeCause(err.Error()))
 	}
-	boundary := crushProjectBoundary(env, walk)
-	dir := walk
+	boundary := crushProjectBoundary(env, physical)
+	if err := crushGuardProjectChain(physical, boundary); err != nil {
+		return err
+	}
+	if abs != physical {
+		return crushGuardProjectChain(abs, boundary)
+	}
+	return nil
+}
+
+func crushGuardProjectChain(dir, boundary string) error {
+	boundaryInfo, _ := os.Stat(boundary)
 	for {
 		for _, name := range crushProjectConfigNames {
 			present, err := crushConfigPresent(filepath.Join(dir, name))
@@ -205,6 +210,11 @@ func crushGuardConfigSources(env platform.Env, cwd string) error {
 			}
 		}
 		if dir == boundary {
+			return nil
+		}
+		// Crush stops at the same directory even when its spelling differs
+		// through a symlink or the case of a component.
+		if info, err := os.Stat(dir); err == nil && boundaryInfo != nil && os.SameFile(info, boundaryInfo) {
 			return nil
 		}
 		parent := filepath.Dir(dir)

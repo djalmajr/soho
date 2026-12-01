@@ -263,18 +263,19 @@ func TestCrushGuardWalkStopsAtProjectBoundary(t *testing.T) {
 	if _, _, err := crushResolve(t, sub, state, "none", "", "", false, false, env, ctx); err != nil {
 		t.Fatalf("config above the boundary must not refuse: %v", err)
 	}
+	alias := filepath.Join(realRoot, "alias")
+	if err := os.Symlink(repo, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, _, err := crushResolve(t, filepath.Join(alias, "cmd", "sub"), state, "none", "", "", false, false, env, ctx); err != nil {
+		t.Fatalf("config above the symlinked project boundary must not refuse: %v", err)
+	}
 }
 
-func TestCrushGuardSeesPhysicalAncestorConfig(t *testing.T) {
-	// F1: the child resolves the physical path, so a project config in a
-	// physical ancestor of a symlinked worker directory is a layer crush
-	// will read even though no lexical ancestor names it. The guard walks
-	// the canonicalized chain and refuses before Start (the resolver never
-	// reaches terminal.run), and the clean control after removing the file
-	// proves the refusal is the planted file alone.
-	// The symlink must point outside its own lexical parent so the two
-	// chains really diverge: the lexical walk sees <root>/here/link, while
-	// the child walks <root>/elsewhere/repo and its git-bounded ancestors.
+func TestCrushGuardSeesSymlinkAncestorConfigs(t *testing.T) {
+	// Launch can use the physical working directory or retain a valid
+	// logical PWD. Keep the ancestors disjoint so the controls can verify
+	// each lookup independently.
 	root := t.TempDir()
 	repo := filepath.Join(root, "elsewhere", "repo")
 	if err := os.MkdirAll(repo, 0o700); err != nil {
@@ -296,20 +297,25 @@ func TestCrushGuardSeesPhysicalAncestorConfig(t *testing.T) {
 	}
 	_, state, env, ctx := crushUnitFixture(t)
 	env["PATH"] = filepath.Dir(gitPath) + string(os.PathListSeparator) + env["PATH"]
-	// An inert config file at the git root of the physical chain: crush
-	// reads it from the worker, and no lexical ancestor names it.
-	if err := os.WriteFile(filepath.Join(root, "elsewhere", ".crush.json"), []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	p, _, err := crushResolve(t, link, state, "none", "", "", false, false, env, ctx)
-	if err == nil || !strings.Contains(err.Error(), ".crush.json") || !strings.Contains(err.Error(), "refuses to start") {
-		t.Fatalf("config in the physical ancestor: err=%v", err)
-	}
-	if p.Name != "" || len(p.ExtraArgs) != 0 || len(p.EnvOverrides) != 0 {
-		t.Fatalf("refusal must leave no launch profile: %+v", p)
-	}
-	if err := os.Remove(filepath.Join(root, "elsewhere", ".crush.json")); err != nil {
-		t.Fatal(err)
+	for _, parent := range []string{"elsewhere", "here"} {
+		t.Run(parent, func(t *testing.T) {
+			config := filepath.Join(root, parent, ".crush.json")
+			if err := os.WriteFile(config, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Remove(config); err != nil {
+					t.Error(err)
+				}
+			})
+			profile, _, err := crushResolve(t, link, state, "none", "", "", false, false, env, ctx)
+			if err == nil || !strings.Contains(err.Error(), ".crush.json") || !strings.Contains(err.Error(), "refuses to start") {
+				t.Fatalf("config in the %s ancestor: err=%v", parent, err)
+			}
+			if profile.Name != "" || len(profile.ExtraArgs) != 0 || len(profile.EnvOverrides) != 0 {
+				t.Fatalf("refusal must leave no launch profile: %+v", profile)
+			}
+		})
 	}
 	if _, _, err := crushResolve(t, link, state, "none", "", "", false, false, env, ctx); err != nil {
 		t.Fatalf("clean control must resolve: %v", err)
