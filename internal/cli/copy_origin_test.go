@@ -37,7 +37,7 @@ func markerProject(t *testing.T, copyPath string) string {
 		t.Fatalf("no marker beside %s: %v", copyPath, err)
 	}
 	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(lines) != 3 {
+	if len(lines) < 5 || len(lines) > 6 {
 		t.Fatalf("malformed marker beside %s: %q", copyPath, data)
 	}
 	project, ok := strings.CutPrefix(lines[0], "project=")
@@ -102,14 +102,23 @@ func TestOriginMarkerWrittenByMutationCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-		if len(lines) != 3 {
-			t.Fatalf("the marker has %d lines, want 3: %q", len(lines), data)
+		if len(lines) != 6 {
+			t.Fatalf("the marker has %d lines, want 6: %q", len(lines), data)
 		}
 		project, okP := strings.CutPrefix(lines[0], "project=")
 		source, okS := strings.CutPrefix(lines[1], "source=")
 		created, okC := strings.CutPrefix(lines[2], "created=")
-		if !okP || !okS || !okC || project == "" || source == "" || created == "" {
-			t.Fatalf("the marker's lines are not project=/source=/created=: %q", data)
+		worker, okW := strings.CutPrefix(lines[3], "worker=")
+		terminal, okT := strings.CutPrefix(lines[4], "terminal=")
+		workspace, okWS := strings.CutPrefix(lines[5], "workspace=")
+		if !okP || !okS || !okC || !okW || !okT || !okWS || project == "" || source == "" || created == "" || worker == "" || terminal == "" || workspace == "" {
+			t.Fatalf("the marker's lines are not project=/source=/created=/worker=/terminal=/workspace=: %q", data)
+		}
+		// This fixture runs outside Herdr: no roster, so the attribution is
+		// the unattributed "-"/"-" pair, never an empty value; the workspace
+		// line is present and non-empty whatever the id resolution answers.
+		if worker != "-" || terminal != "-" {
+			t.Fatalf("worker=%q terminal=%q; want \"-\"/\"-\" outside Herdr", worker, terminal)
 		}
 		if want := gitCommonDirOf(t, f.source, f.env); project != want {
 			t.Fatalf("project=%q; want the source's git common dir %q", project, want)
@@ -148,7 +157,7 @@ func TestOriginMarkerWrittenByMutationCopy(t *testing.T) {
 		}
 	})
 
-	t.Run("with --dest no marker is written, even when the command creates the destination", func(t *testing.T) {
+	t.Run("with --dest the copy gets its origin marker too (SOH-553)", func(t *testing.T) {
 		f := newMutationCopyFixture(t)
 		dest := filepath.Join(f.root, "dest-created")
 		code, out, errOut := runMutationCopyCmd(t, f, f.source, nil, "--source", f.source, "--dest", dest)
@@ -158,8 +167,13 @@ func TestOriginMarkerWrittenByMutationCopy(t *testing.T) {
 		if got := decodedCopy(t, out); got.Copy != dest {
 			t.Fatalf("copy=%q; want %q", got.Copy, dest)
 		}
-		if _, err := os.Lstat(dest + ".soho-origin"); !os.IsNotExist(err) {
-			t.Fatalf("a marker was written for a --dest copy: %v", err)
+		data, err := os.ReadFile(dest + ".soho-origin")
+		if err != nil {
+			t.Fatalf("no marker beside a --dest copy: %v", err)
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if len(lines) != 6 || !strings.HasPrefix(lines[3], "worker=") || !strings.HasPrefix(lines[4], "terminal=") || !strings.HasPrefix(lines[5], "workspace=") {
+			t.Fatalf("marker=%q; want project/source/created/worker/terminal/workspace lines", data)
 		}
 	})
 

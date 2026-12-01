@@ -94,7 +94,7 @@ func TestMutationCopyHCNativeRun(t *testing.T) {
 				}
 			}
 			marker, err := os.ReadFile(row.Path + ".soho-origin")
-			wantMarker := "project=" + filepath.Join(f.source, ".git") + "\nsource=" + f.source + "\ncreated=" + row.Created + "\n"
+			wantMarker := "project=" + filepath.Join(f.source, ".git") + "\nsource=" + f.source + "\ncreated=" + row.Created + "\nworker=native-worker\nterminal=t-copy\nworkspace=native-session\n"
 			if err != nil || string(marker) != wantMarker {
 				t.Fatalf("marker=%q want=%q err=%v", marker, wantMarker, err)
 			}

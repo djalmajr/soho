@@ -18,6 +18,7 @@ import (
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
 	"github.com/djalmajr/soho/internal/ompevents"
+	"github.com/djalmajr/soho/internal/opencodestate"
 	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
@@ -412,7 +413,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	if err := taskreport.RetireTaskReportPointer(sd, agent); err != nil {
 		core.DieFriction("release: could not retire task pointer: "+err.Error(), 4, frictionLogPath, "release")
 	}
-	if err := releaseCopies(sd, agent, keepCopies || copiesBusy, env, cwd); err != nil {
+	if err := releaseCopies(sd, agent, keepCopies || copiesBusy, env, cwd, svc); err != nil {
 		_, _ = fmt.Fprintln(platform.Stderr, err)
 		return 4
 	}
@@ -428,6 +429,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 				_ = os.Remove(filepath.Join(waitDir, entry.Name()))
 			}
 		}
+	}
+	if closes && kind == "opencode" {
+		releaseOpenCodeState(agent, wdir, field(7), env)
 	}
 
 	// hc has no layout to fix (herdr-app owns it): the regrid and the herd
@@ -691,6 +695,68 @@ func reportEmpty(report string) bool {
 	return err != nil || info.Size() == 0
 }
 
+// releaseOpenCodeState finishes the close of an opencode worker (SOH-516):
+// it deletes the worker's own opencode session and then removes that
+// session's entries from the opencode TUI tab file, so a closed worker
+// leaves no session row and no dead tab behind. The session id is not in
+// the roster, so it is found read-only: `opencode session list` runs in the
+// worker's own directory; the listing covers the whole project, which is
+// coarser than the directory, so only sessions filtered to that directory
+// and created since the roster row's start time, with a slack, are
+// candidates — the worker opens its session when soho spawns it, and a
+// second in-window session makes the pick ambiguous and deletes none. No other project's or worker's session row
+// or tab entry is read or touched, and the tab file is rewritten
+// atomically keeping every unrelated byte. When opencode is not on PATH or
+// neither of its state files exists, this is a silent skip: the worker
+// could not have used them. Any other failure is one stderr warning; the
+// release itself never fails here.
+func releaseOpenCodeState(agent, wdir, started string, env platform.Env) {
+	if wdir == "" {
+		return
+	}
+	dbPath, tabsPath := opencodestate.Paths(env)
+	if !stateFileExists(dbPath) && !stateFileExists(tabsPath) {
+		return
+	}
+	notBefore, err := time.ParseInLocation("20060102T150405", started, time.Local) // core.NowStamp's layout
+	if err != nil {
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not cleaned (its roster start time %q is unreadable); opencode keeps the session and its tab", agent, started), frictionLogPath, "release")
+		return
+	}
+	if info, statErr := os.Stat(wdir); statErr != nil || !info.IsDir() {
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not cleaned (the directory %s is gone); opencode keeps the session and its tab", agent, wdir), frictionLogPath, "release")
+		return
+	}
+	id, found, err := opencodestate.FindWorkerSession(env, wdir, notBefore)
+	if err != nil {
+		var ambiguous *opencodestate.AmbiguousSessionError
+		if errors.As(err, &ambiguous) {
+			core.Warn(fmt.Sprintf("release: %s of '%s': none was deleted; opencode keeps the sessions and their tabs", err, agent), frictionLogPath, "release")
+			return
+		}
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not found (%v); opencode keeps the session and its tab", agent, err), frictionLogPath, "release")
+		return
+	}
+	if !found {
+		return
+	}
+	if err := opencodestate.DeleteSession(env, wdir, id); err != nil {
+		core.Warn(fmt.Sprintf("release: the opencode session %s of '%s' was not deleted (%v); its tab entries were kept", id, agent, err), frictionLogPath, "release")
+		return
+	}
+	if _, err := opencodestate.RemoveTabs(env, id); err != nil {
+		core.Warn(fmt.Sprintf("release: the opencode tab entries of '%s' were not removed (%v); 'soho gc' does not reach them", agent, err), frictionLogPath, "release")
+	}
+}
+
+func stateFileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // collaborationReleaseRefusal refuses to release a participant of an active
 // collaboration: code 10 (the lane is busy) even with --force — the
 // orchestrator stops the collaboration and finalizes it explicitly first,
@@ -725,7 +791,7 @@ func collaborationReleaseRefusal(sd, agent, pane string, ctx *core.Config, env p
 // removals. The roster is already cleaned when this runs, so a registry held
 // by another soho never fails the release: the copies stay registered,
 // with a warning, and become orphans for gc.
-func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd string) error {
+func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd string, svc transport.Services) error {
 	if keepCopies {
 		return nil
 	}
@@ -776,11 +842,129 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 		_, _ = fmt.Fprintf(platform.Stdout, "removed copy %s\n", row.Path)
 	}
 	if len(removed) == 0 {
-		return nil
+		return releaseUnregisteredCopies(sd, agent, env, cwd, svc)
 	}
 	if err := core.DropCopiesLines(sd, removed); err != nil {
 		// The removed copies' lines read as missing and gc drops them.
 		_, _ = fmt.Fprintf(platform.Stderr, "release: could not update the copy registry (%v); 'soho gc' drops the removed lines\n", err)
 	}
+	return releaseUnregisteredCopies(sd, agent, env, cwd, svc)
+}
+
+// releaseUnregisteredCopies removes the unregistered soho-mutation-* copies
+// the scan roots hold whose origin marker attributes them to the released
+// agent (SOH-553). A copy is a candidate only when the marker is readable,
+// names this project's git common dir, names the released agent as worker,
+// and its terminal is not the pane of another roster agent (a copy made by
+// this worker from a terminal that has since closed, or from a terminal the
+// command could not identify, still belongs to the worker). The identity is
+// workspace-bounded too (SOH-553 fix): a marker carrying the workspace line
+// is only this session's when that line names the releasing workspace, and a
+// legacy marker without it is removed only when its terminal is the released
+// agent's own roster pane or one of the unidentified-terminal sentinels
+// ("-", "unverified") and no machine-wide listing names that terminal —
+// worker names repeat across concurrent sessions of one repository and the
+// marker's project is shared by every worktree, so without the workspace a
+// foreign live worker's copy could otherwise read as this worker's. A copy
+// that is registered under any spelling, a copy an earlier marker leaves
+// unattributed (no worker= line), a copy of another worker or another
+// project, and anything outside the scan roots stay exactly as they are.
+// Each candidate still runs the same checks the registered removals run
+// (checkedCopy and copyDeletionGuard), so a copy inside a protected place,
+// an ancestor that is a link, or a copy holding another agent's registered
+// copy is kept with the same kept lines. Like the registry path, a failure
+// never fails the release: each kept line goes to stderr and the copy stays
+// for gc.
+func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, svc transport.Services) error {
+	rows, err := core.ReadCopies(sd)
+	if err != nil {
+		core.Warn(fmt.Sprintf("release: the unregistered copies of '%s' were not checked (%v); run 'soho gc' later", agent, err), frictionLogPath, "release")
+		return nil
+	}
+	registered := map[string]bool{}
+	for _, row := range rows {
+		registered[row.Path] = true
+		if resolved, rErr := filepath.EvalSymlinks(row.Path); rErr == nil {
+			registered[resolved] = true
+		}
+	}
+	current, projectErr := gitCommonDirResolved(cwd, env)
+	core.VisitCopyScanEntries(core.CopiesScanDirs(env, cwd), func(path, resolved string, info os.FileInfo) bool {
+		if registered[path] || registered[resolved] {
+			return true
+		}
+		marker, ok := core.ReadCopyOriginMarkerFull(originMarkerPath(path))
+		if !ok || marker.Worker != agent {
+			return true
+		}
+		if projectErr != nil || !sameOriginProject(marker.Project, current) {
+			return true
+		}
+		if owner := rosterAgentForPane(sd, marker.Terminal); owner != "" && owner != agent {
+			return true
+		}
+		// The worker name is per-workspace and the marker's project is the
+		// git common dir every worktree of this repository shares: without
+		// the workspace gate a concurrent session's live worker copy reads
+		// as this worker's own (SOH-553 fix, F1).
+		if marker.Workspace != "" {
+			if marker.Workspace != filepath.Base(sd) {
+				return true
+			}
+		} else if rosterAgentForPane(sd, marker.Terminal) != agent && marker.Terminal != "-" && marker.Terminal != registrantUnverifiedPane {
+			return true
+		} else if sweepTerminalListed(svc, marker.Terminal) {
+			return true
+		}
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+		copyResolved, parentInfo, cause := checkedCopy(path, env, cwd)
+		if cause != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%s)\n", path, cause)
+			return true
+		}
+		held, guardErr := copyDeletionGuard(path, agent, sd, env, cwd)
+		if guardErr != nil {
+			_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%v)\n", path, guardErr)
+			return true
+		}
+		if held != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, held)
+			return true
+		}
+		if err := removeCopy(copyResolved, parentInfo); err != nil {
+			if errors.Is(err, errCopyChanged) {
+				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", path)
+			} else {
+				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%v)\n", path, err)
+			}
+			return true
+		}
+		_, _ = fmt.Fprintf(platform.Stdout, "removed copy %s\n", path)
+		return true
+	})
 	return nil
+}
+
+// sweepTerminalListed answers whether the machine-wide pane listing — the
+// data `soho roster --scope server` annotates with each pane's workspace —
+// names the given terminal. It is the last-resort check for legacy origin
+// markers written before the workspace line existed: a terminal named in
+// any live session on the machine may belong to another workspace's worker,
+// and a listing whose failure the backend reports (hc) proves nothing, so both answer listed; the legacy herdr backend reports a failed read as an empty listing, which answers not listed.
+func sweepTerminalListed(svc transport.Services, pane string) bool {
+	if svc.Window == nil {
+		return true
+	}
+	rep := svc.Window.ListPanes(context.Background(), transport.Scope{All: true}, transport.Call{Timeout: herdr.Timeout})
+	if rep.Err != nil || !rep.Valid {
+		return true
+	}
+	for _, view := range rep.Value {
+		if view.PaneID == pane {
+			return true
+		}
+	}
+	return false
 }

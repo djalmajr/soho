@@ -38,7 +38,7 @@ import (
 	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
-var dispatchWaitFiles = []string{"size", "screen", "since", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
+var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
 var dispatchWaitFor = waitpkg.WaitFor
 
 // dispatchPromptBudgets reads the two existing prompt budgets once. Their sum
@@ -744,7 +744,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				if cur, ok := ptr.Get("current"); ok {
 					if s, isStr := cur.(string); isStr && s != "" {
 						if nonEmpty(s) {
-							core.DieFriction(fmt.Sprintf("dispatch: '%s' is still working although its report exists at %s (it may be a draft); nothing was sent. Retry once its pane is idle (herdr agent get %s; after report_working_max, soho wait returns done without waiting for the pane), send an amendment (--amend), or pass --queue to type this brief now (its CLI may read it mid-turn), or pass --when-idle to wait for it and send then", agent, s, agent), 10, frictionLogPath, "dispatch")
+							core.DieFriction(fmt.Sprintf("dispatch: '%s' is still working although its report exists at %s (it may be a draft); nothing was sent. Retry once its pane is idle (herdr agent get %s; after report_working_max, or after settled_grace once the report holds its recorded role's complete final shape and stops changing, soho wait returns done without waiting for the pane), send an amendment (--amend), or pass --queue to type this brief now (its CLI may read it mid-turn), or pass --when-idle to wait for it and send then", agent, s, agent), 10, frictionLogPath, "dispatch")
 						}
 						core.DieFriction(fmt.Sprintf("dispatch: '%s' is still working on its open task (no report at %s); wait for it (soho wait %s), send an amendment (--amend), or pass --queue to type this brief now (its CLI may read it mid-turn and drop the open task), or pass --when-idle to wait for it and send then", agent, s, agent), 10, frictionLogPath, "dispatch")
 					}
@@ -2513,11 +2513,47 @@ func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.
 func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking bool, why string, knownSeq ...string) int {
 	_ = lane
 	markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, knownSeq...)
+	// SOH-532: when the worker's screen shows a provider key error, the
+	// not-received result names it: a `cause` field and a stderr line with
+	// the last such line of the screen. One visible read through the same
+	// one-shot backend markNotReceived already uses for the seq. A call site
+	// that passed a known seq holds the worker lifecycle lock and gets no
+	// fresh read (the same rule as markNotReceived's state read); a failed
+	// read, a kind that does not print these lines, or a screen without such
+	// a line leaves the result exactly as it was.
+	cause := ""
+	if kind == "pi" && len(knownSeq) == 0 {
+		cause = notReceivedScreenCause(env, agent)
+	}
 	obj := jsonjs.O("wait_status", "not-received", "agent", agent, "role", role, "kind", kind, "composed_prompt", composed, "report", report, "task_report", taskReport, "report_exists", nonEmpty(report))
+	if cause != "" {
+		obj.Set("cause", cause)
+	}
 	markReportVolatile(obj, report, sd)
 	fmt.Fprintln(platform.Stdout, jsonjs.Stringify(obj))
 	warnNotReceived(agent, why, wasWorking, false, env.Get("SOHO_TRANSPORT") == "hc")
+	if cause != "" {
+		core.Warn(fmt.Sprintf("prompt to '%s' was not received: the terminal shows a provider error: %s", agent, cause), frictionLogPath, "dispatch")
+	}
 	return 15
+}
+
+// notReceivedScreenCause reads the worker's visible screen once and names
+// the last provider key error line on it, sanitized like every other cause.
+// The patterns are the ones the spawn-side pi key startup check reads
+// (internal/spawn: PiKeyErrorLine), so a worker that spawned past a key
+// error that only drew later is still explained at dispatch. "" when the
+// read fails or no line matches.
+func notReceivedScreenCause(env platform.Env, agent string) string {
+	reply := backend.New(env).Runtime.Read(context.Background(), transport.Target{ID: agent}, transport.Read{Source: "visible"}, transport.Call{Timeout: herdr.Timeout})
+	if reply.Err != nil || !reply.Valid {
+		return ""
+	}
+	line := spawn.PiKeyErrorLine(reply.Value)
+	if line == "" {
+		return ""
+	}
+	return text.SanitizeCause(text.RedactSecrets(line))
 }
 
 // markNotReceived records the not-received arrival in the attempt sidecar and

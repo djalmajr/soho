@@ -16,7 +16,13 @@ import (
 	"time"
 )
 
-type experiment struct{ name, marker, invariant string }
+type experiment struct {
+	name, marker, invariant string
+	// flipOld/flipNew name a value mutation instead of a guard removal:
+	// the single line holding the marker keeps its shape and only the
+	// quoted value changes. Exactly one of the two modes is used.
+	flipOld, flipNew string
+}
 
 func must(err error) {
 	if err != nil {
@@ -44,21 +50,24 @@ func main() {
 	must(err)
 	fresh(filepath.Join(evidence, "inputs.sha256"), []byte(fmt.Sprintf("%x  worker_lifecycle.tla\n%x  worker_lifecycle.cfg\n", sha256.Sum256(source), sha256.Sum256(config))))
 	experiments := []experiment{
-		{"control-before", "", ""},
-		{"uncertain", "uncertain-preserved", "UncertainPreserved"},
-		{"name", "name-unique", "UniqueLiveRoster"},
-		{"observed", "dispatch-observed", "DispatchObservedGuard"},
-		{"send", "core-send-guard", "CoreSendGuard"},
-		{"release", "release-observed", "ReleaseObservedGuard"},
-		{"owner", "owned-close", "OwnedCloseOnly"},
-		{"preflight", "reopen-preflight", "ReopenPreflight"},
-		{"report", "wait-report", "WaitHasReport"},
-		{"active-wait", "active-wait", "ActiveAssignmentOwnsCompletion"},
-		{"active-release", "active-release", "ActiveAssignmentOwnsCompletion"},
-		{"fairness", "wait-fairness", "ReportEventuallyObserved"},
-		{"diagnostic-close", "", "NoUnreportedWorkingClose"},
-		{"diagnostic-gap", "", "NoReopenGap"},
-		{"control-after", "", ""},
+		{"control-before", "", "", "", ""},
+		{"uncertain", "uncertain-preserved", "UncertainPreserved", "", ""},
+		{"name", "name-unique", "UniqueLiveRoster", "", ""},
+		{"observed", "dispatch-observed", "DispatchObservedGuard", "", ""},
+		{"send", "core-send-guard", "CoreSendGuard", "", ""},
+		{"release", "release-observed", "ReleaseObservedGuard", "", ""},
+		{"owner", "owned-close", "OwnedCloseOnly", "", ""},
+		{"preflight", "reopen-preflight", "ReopenPreflight", "", ""},
+		{"report", "wait-report", "WaitHasReport", "", ""},
+		{"active-wait", "active-wait", "ActiveAssignmentOwnsCompletion", "", ""},
+		{"active-release", "active-release", "ActiveAssignmentOwnsCompletion", "", ""},
+		{"dup-settled-refusal", "dup-settled-refusal", "SubmittedMeansDelivered", "", ""},
+		{"dup-status-submitted", "dup-status-submitted", "SubmittedMeansDelivered", `"duplicate"`, `"submitted"`},
+		{"stale-report-recheck", "stale-report-recheck", "NoStaleSettlement", "", ""},
+		{"fairness", "wait-fairness", "ReportEventuallyObserved", "", ""},
+		{"diagnostic-close", "", "NoUnreportedWorkingClose", "", ""},
+		{"diagnostic-gap", "", "NoReopenGap", "", ""},
+		{"control-after", "", "", "", ""},
 	}
 	for _, e := range experiments {
 		dir := filepath.Join(evidence, e.name)
@@ -69,8 +78,15 @@ func main() {
 			lines, count := strings.Split(body, "\n"), 0
 			for i, line := range lines {
 				if strings.HasSuffix(line, "\\* MUTATE "+e.marker) {
-					indent := line[:strings.Index(line, "/\\")]
-					lines[i] = indent + "/\\ TRUE \\* removed guard: " + e.marker
+					if e.flipOld != "" {
+						if strings.Count(line, e.flipOld) != 1 {
+							panic(fmt.Sprintf("%s: expected one %s on the marker line, got %d", e.name, e.flipOld, strings.Count(line, e.flipOld)))
+						}
+						lines[i] = strings.Replace(line, e.flipOld, e.flipNew, 1)
+					} else {
+						indent := line[:strings.Index(line, "/\\")]
+						lines[i] = indent + "/\\ TRUE \\* removed guard: " + e.marker
+					}
 					count++
 				}
 			}
@@ -138,5 +154,5 @@ func main() {
 	if string(configAfter) != string(config) {
 		panic("configuration changed during experiment")
 	}
-	fmt.Println("PASS: ten independent guard removals killed for nine invariants; fairness removal killed; two diagnostic expectations witnessed; source and config unchanged; fair temporal controls completed before and after")
+	fmt.Println("PASS: twelve independent guard removals and one reported-status value mutation killed for eleven invariants; fairness removal killed; two diagnostic expectations witnessed; source and config unchanged; fair temporal controls completed before and after")
 }
