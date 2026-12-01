@@ -2052,14 +2052,18 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	// #360: a fresh legacy Pi with an effective --no-mcp must still exist,
-	// under the same identity, after the observation window. This runs before
-	// stale-row cleanup, roster append and the ready result.
+	// under the same identity, after the observation window; without that
+	// flag the exact launched worker is still re-read once, so a departure
+	// between the first screen and registration cannot register a dead
+	// worker. Both checks run before stale-row cleanup, roster append and
+	// the ready result.
 	// gh541 F3: a transport-confirmed blocked start is already a managed
 	// result (screen, live row, exit 7). The ready-only Pi identity gate
 	// must not turn it into an exit-4 refusal when a blocked worker has not
 	// published a session identifier yet. Ready starts keep the check.
 	if !blocked {
 		legacyPiStartupAdmission(o, kind, env, agentArgs, lastScreen)
+		legacyPiDepartureRecheck(o, kind, env, agentArgs, created, lastScreen)
 	}
 	// SOH-548: a fresh opencode must open the model it was asked for, not the
 	// one its recents hold. Like the hc path this runs before the ready
@@ -3187,6 +3191,52 @@ func legacyPiStartupAdmission(o spawnOptions, kind string, env platform.Env, age
 	}
 }
 
+// legacyPiDepartureRecheck covers the fresh legacy Pi path without an
+// effective --no-mcp (#360). Pi can exit after its first observed screen
+// and before registration, so the exact launched worker is read once more
+// after the observation window, before any roster row or ready result.
+// Only Herdr's structured agent_not_found refuses, and then with the
+// shared startup refusal: exit 4, pane inspection, the pane left
+// untouched, no close, kill, prompt or relaunch. An unavailable or
+// inconclusive read, and any identity that merely differs from the
+// stronger gate's expectations, keeps the prior behavior of registering
+// the worker. No session identity is required here: that requirement
+// belongs to the stronger --no-mcp admission above.
+func legacyPiDepartureRecheck(o spawnOptions, kind string, env platform.Env, agentArgs []string, created bool, lastScreen string) {
+	if env.Get("SOHO_TRANSPORT") == "hc" || kind != "pi" || o.launchProfile.Name != "" || legacyPiNoMcpOption(agentArgs) {
+		return
+	}
+	svc := backend.New(env)
+	if _, reason := readLegacyPiIdentity(svc, o, time.Now().Add(startPollWindow)); reason != "gone" {
+		return
+	}
+	refuseGoneAtStart(svc.Runtime, o, kind, created, lastScreen)
+}
+
+// refuseGoneAtStart is the startup departure refusal shared by the
+// observation window and the post-observation Pi recheck (#360). It
+// refreshes the screen from the agent, falls back to reading the pane
+// this spawn opened, keeps the provider-auth diagnosis, and exits 4. It
+// never closes, kills, prompts or relaunches anything.
+func refuseGoneAtStart(rt transport.Transport, o spawnOptions, kind string, created bool, lastScreen string) {
+	if len(strings.TrimSpace(lastScreen)) == 0 {
+		lastScreen = agentReadText(rt, o.name, "visible", intPtr(40))
+	}
+	// DJA-416: still nothing from the agent; read the pane.
+	// Only a pane this spawn opened: a given --pane may show
+	// another occupant's screen.
+	if len(strings.TrimSpace(lastScreen)) == 0 && created && o.pane != "" {
+		if pane, read := paneReadText(rt, o.pane, "recent-unwrapped", intPtr(40)); read {
+			lastScreen = pane
+		}
+	}
+	providerErr := provider.ProviderDetectTextsWithStreamGate("gone", lastScreen, "", "", provider.NoStreamProvenance)
+	if providerErr != nil && providerErr.Status == "provider-error" && providerErr.Auth {
+		core.DieFriction(fmt.Sprintf("agent '%s' (%s) hit a terminal provider authentication error right after start: %s; pane %s stays open for inspection", o.name, kind, providerErr.Cause, o.pane), 14, "", "")
+	}
+	core.DieFriction(fmt.Sprintf("agent '%s' (%s) exited right after start; last screen lines: %s", o.name, kind, lastLines(lastScreen, 5)), 4, "", "")
+}
+
 func checkStartWindow(o spawnOptions, kind string, env platform.Env, created bool, args []string, ctx *core.Config) (string, string, bool) {
 	svc := backend.New(env)
 	if kind == "omp" {
@@ -3217,22 +3267,7 @@ func checkStartWindow(o spawnOptions, kind string, env platform.Env, created boo
 				if canRelaunch && marker {
 					break
 				}
-				if len(strings.TrimSpace(lastScreen)) == 0 {
-					lastScreen = agentReadText(rt, o.name, "visible", intPtr(40))
-				}
-				// DJA-416: still nothing from the agent; read the pane.
-				// Only a pane this spawn opened: a given --pane may show
-				// another occupant's screen.
-				if len(strings.TrimSpace(lastScreen)) == 0 && created && o.pane != "" {
-					if pane, read := paneReadText(rt, o.pane, "recent-unwrapped", intPtr(40)); read {
-						lastScreen = pane
-					}
-				}
-				providerErr := provider.ProviderDetectTextsWithStreamGate("gone", lastScreen, "", "", provider.NoStreamProvenance)
-				if providerErr != nil && providerErr.Status == "provider-error" && providerErr.Auth {
-					core.DieFriction(fmt.Sprintf("agent '%s' (%s) hit a terminal provider authentication error right after start: %s; pane %s stays open for inspection", o.name, kind, providerErr.Cause, o.pane), 14, "", "")
-				}
-				core.DieFriction(fmt.Sprintf("agent '%s' (%s) exited right after start; last screen lines: %s", o.name, kind, lastLines(lastScreen, 5)), 4, "", "")
+				refuseGoneAtStart(rt, o, kind, created, lastScreen)
 			}
 			if marker && canRelaunch {
 				break

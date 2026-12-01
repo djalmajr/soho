@@ -211,15 +211,67 @@ func TestLegacyPiBlockedStartupKeepsManagedResult(t *testing.T) {
 }
 
 func TestLegacyPiNativeArgFlagIsNotStartupGate(t *testing.T) {
-	f := newLegacyPiStartupFixture(t, fakecli.Rule{Argv: legacyPiGetArgv, Call: 2, Stderr: legacyPiGone, Code: 1})
 	// Soho consumes the first delimiter. The second is Pi's delimiter.
+	// #360: the spawn is an ordinary Pi, so the departure recheck reads the
+	// worker once after the screen observation, but the stronger identity
+	// gate must not apply. The discriminating recheck carries no session
+	// identity: the --no-mcp gate would refuse it with exit 4, the ordinary
+	// recheck accepts it, and exactly one get follows the observation.
+	f := newLegacyPiStartupFixture(t, fakecli.Rule{Argv: legacyPiGetArgv, Call: 2,
+		Stdout: `{"result":{"agent":{"name":"worker","pane_id":"p-new","agent":"pi","agent_status":"idle"}}}`})
 	args := []string{"worker", "--kind", "pi", "--effort", "high", "--mcp", "inherit", "--", "--", "--no-mcp"}
 	code, message, stdout, stderr, _ := runCmdSpawnWithExitMessage(t, f, args)
 	if code != 0 {
 		t.Fatalf("exit=%d message=%q stdout=%q stderr=%q", code, message, stdout, stderr)
 	}
-	assertLegacyPiStartupCalls(t, f, 1, []string{"--thinking", "high", "--", "--no-mcp"})
+	assertLegacyPiStartupCalls(t, f, 2, []string{"--thinking", "high", "--", "--no-mcp"})
 	assertLegacyPiSpawnResult(t, f, stdout, true, "inherit")
+}
+
+// TestLegacyPiOrdinaryStartupDepartureRecheck (#360): a fresh ordinary
+// legacy Pi (no effective --no-mcp) can exit after its first observed
+// screen and before registration. Through cmdSpawn and the fake legacy
+// transport, a structured gone re-read after the screen observation must
+// refuse with the existing startup exit 4: no ready JSON, no new roster
+// row, no close, kill, prompt or relaunch. A healthy worker (with or
+// without a session identity) and an unavailable or inconclusive read keep
+// the prior behavior; the session-identity requirement stays exclusive to
+// the stronger --no-mcp gate.
+func TestLegacyPiOrdinaryStartupDepartureRecheck(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		override  fakecli.Rule
+		wantError string
+	}{
+		{name: "departed after the screen observation", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2, Stderr: legacyPiGone, Code: 1},
+			wantError: "exited right after start; last screen lines: model • high"},
+		{name: "gone on raw stdout", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2, Stdout: legacyPiGone, Code: 1},
+			wantError: "exited right after start"},
+		{name: "healthy without a session identity", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2,
+			Stdout: `{"result":{"agent":{"name":"worker","pane_id":"p-new","agent":"pi","agent_status":"idle"}}}`}},
+		{name: "unavailable observation keeps the legacy accept", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2,
+			Stderr: `{"error":{"code":"transport_unavailable","message":"herdr busy"}}`, Code: 1}},
+		{name: "inconclusive error text mentions gone", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2,
+			Stderr: `{"error":{"code":"transport_unavailable","message":"stale agent_not_found cache"}}`, Code: 1}},
+		{name: "non-envelope failure is inconclusive", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2,
+			Stderr: "herdr: socket closed\n", Code: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegacyPiStartupFixture(t, tc.override)
+			code, message, stdout, stderr, _ := runCmdSpawnWithExitMessage(t, f,
+				[]string{"worker", "--kind", "pi", "--effort", "high", "--mcp", "inherit"})
+			ready := tc.wantError == ""
+			wantCode := 4
+			if ready {
+				wantCode = 0
+			}
+			if code != wantCode || !strings.Contains(message, tc.wantError) {
+				t.Fatalf("exit=%d want=%d message=%q want=%q stdout=%q stderr=%q", code, wantCode, message, tc.wantError, stdout, stderr)
+			}
+			assertLegacyPiStartupCalls(t, f, 2, []string{"--thinking", "high"})
+			assertLegacyPiSpawnResult(t, f, stdout, ready, "inherit")
+		})
+	}
 }
 
 // TestSpawnAuthBehindUntrustedStreamLog: an unproven stream-like last log
