@@ -16,7 +16,15 @@ const SORTS = [
 ];
 
 const busy = (app, key) => app.busy.has(key);
-const rowsOf = (app) => Array.isArray(app.data.team?.roles) ? app.data.team.roles : [];
+
+export function teamRoleRows(app, { allowFlat = false } = {}) {
+  const roles = Array.isArray(app.data.team?.roles) ? app.data.team.roles : [];
+  const groups = app.groups();
+  if (allowFlat && !groups.length) return roles;
+  const assigned = new Set(groups.flatMap((group) => group.roles));
+  return roles.filter((role) => assigned.has(role?.role));
+}
+
 // Handlers take the identity a view displayed when it rendered; the lookup
 // happens here, at render time, never when the click arrives (F1, R3-F1).
 const originOf = (app, name) => (typeof app.originOf === "function" ? app.originOf(name) : null);
@@ -70,12 +78,13 @@ function roleRow(app, row, group, t, cx, origin, { narrow = false, list = false 
       .child(controls));
 }
 
-// A lane header is the lane's Edit button. The "Outside lanes" header names no
-// lane, so it stays a header instead of guessing a role (decision 1).
+// A lane header is the lane's Edit button. Every group names a lane: the
+// lane-aware projection omits unassigned roles and groupRoles synthesizes no
+// Outside lanes fallback, so no lane-less header or counter is ever drawn.
 function groupHeader(app, group, t, origin) {
   const editable = Boolean(group.lane);
   const capture = M.laneCapture(origin, group.lane);
-  return h_flex().id(`group-${group.lane || "outside"}`).h(26).px(4).gap(8).items_center()
+  return h_flex().id(`group-${group.lane}`).h(26).px(4).gap(8).items_center()
     .when(editable, (el) => el.cursor_pointer().hover((s) => s.bg(t.raised))
       .on_click((_e, ctx) => app.openEdit(capture, ctx)))
     .child(growText(group.label.toUpperCase(), t.muted, TEXT.caption))
@@ -86,7 +95,10 @@ function groupHeader(app, group, t, origin) {
 export function renderGrouped(app, t, cx) {
   const groups = app.groups();
   if (!groups.length) {
-    return div().py(8).text_size(TEXT.small).text_color(t.dim).child("No roles found.");
+    const message = teamRoleRows(app, { allowFlat: true }).length
+      ? "No lanes configured. Switch to List to see roles."
+      : "No roles found.";
+    return div().py(8).text_size(TEXT.small).text_color(t.dim).child(message);
   }
   const origin = originOf(app, "team");
   const narrow = app.band === "narrow";
@@ -111,7 +123,7 @@ function sortHeader(app, column, label, width, t) {
 // The narrow band also uses the two-line rows and drops the fixed header; its
 // sort control lives in the More menu (F15).
 export function renderList(app, t, cx) {
-  const rows = M.sortRoles(rowsOf(app), app.sort);
+  const rows = M.sortRoles(teamRoleRows(app, { allowFlat: true }), app.sort);
   const layout = M.listLayout(app.band);
   const origin = originOf(app, "team");
   if (!rows.length) {

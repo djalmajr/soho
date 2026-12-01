@@ -213,6 +213,9 @@ function firstValue(roles, field) {
 
 // Groups by the role rows' own `lane` field (or a lane record's explicit role
 // names), never by list position. Old soho has no `lanes`: group by roles[].lane.
+// A role with no lane is not grouped: the lane-aware CLI listing already omits
+// it, and the older-payload fallback must not synthesize an Outside lanes
+// group for it either (SOH-559); `unassigned_roles` is read by no view.
 export function groupRoles(payload, caps) {
   const support = capabilities(caps);
   const roles = Array.isArray(payload?.roles) ? payload.roles.filter((r) => r && r.role) : [];
@@ -249,21 +252,6 @@ export function groupRoles(payload, caps) {
     });
   }
 
-  const named = support.teamJson && Array.isArray(payload?.unassigned_roles)
-    ? payload.unassigned_roles
-    : [];
-  const outside = unique([...named, ...roles.filter((r) => !r.lane).map((r) => r.role)]);
-  if (outside.length) {
-    const members = outside.map((n) => byName.get(n)).filter(Boolean);
-    groups.push({
-      lane: "",
-      label: laneLabel(""),
-      kind: firstValue(members, "kind"),
-      model: firstValue(members, "model"),
-      effort: firstValue(members, "effort"),
-      roles: outside,
-    });
-  }
   return groups;
 }
 

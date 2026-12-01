@@ -522,7 +522,7 @@ test("R1 view: a role row opens Edit for the role named in that row, in Grouped 
   assert.deepEqual(opened, [{ role: "reviewer" }]);
 });
 
-test("R1 view: a lane header opens Edit for that lane, and Outside lanes stays a header", () => {
+test("R1 view: a lane header opens Edit for that lane, and an unassigned role renders no group or row", () => {
   const opened = [];
   const outside = { role: "planner", lane: "", kind: "claude", model: "c", effort: "high", mode: "read-only" };
   const app = teamApp({ opened, roles: [ROLE, outside] });
@@ -531,8 +531,15 @@ test("R1 view: a lane header opens Edit for that lane, and Outside lanes stays a
   assert.equal(typeof lane.handlers.on_click, "function");
   lane.handlers.on_click({}, stopCtx());
   assert.deepEqual(opened, [{ lane: "build" }]);
-  const outsideHeader = findRecord(root, "group-outside");
-  assert.equal(outsideHeader.handlers.on_click, undefined, "no lane to edit, no trigger");
+  const { ids } = flatten(root);
+  assert.equal(ids.includes("role-planner"), false, "no row is synthesized for an unassigned role");
+  const listed = flatten(V.renderList(app, T, fakeCx()));
+  assert.ok(listed.ids.includes("role-implementer"), "the legacy inline lane is recognized in List");
+  assert.equal(listed.ids.includes("role-planner"), false, "the old CLI payload cannot expose an unassigned role in List");
+
+  const flat = flatten(V.renderList(teamApp({ roles: [outside] }), T, fakeCx()));
+  assert.ok(flat.ids.includes("role-planner"), "the flat legacy payload remains visible when there are no lanes");
+  assert.deepEqual(ids.filter((id) => id.startsWith("group-")), ["group-build"], "no Outside lanes header is drawn");
 });
 
 test("R1 view: no row or lane header renders an Edit button", () => {
