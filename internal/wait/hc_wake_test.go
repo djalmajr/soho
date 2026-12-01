@@ -450,3 +450,62 @@ func equalArgv(got, want []string) bool {
 	}
 	return true
 }
+
+// TestWaitHcStagedReportPublishesOnlyOnRename (GH-565): a worker publishing
+// atomically stages the report as the dispatched path plus a `.part` suffix.
+// While only the staging file exists, the wait keeps the existing
+// settled-no-report outcome and exit 6: the lookup wants the exact path, and
+// the renamed-candidate rules accept only files ending in `.md` (the staging
+// file is written after the pointer, so its mtime would qualify — the suffix
+// alone rejects it). The rename is held until that observed wait call proves
+// the staging file alone did not complete the job; after publishing to the
+// exact dispatched path the wait returns done with the existing exit 0 and
+// the dispatched path in report. Status fixtures: phase 1 shows a working
+// poll and then idle (the settle point the wake exists between them), phase 2
+// reports idle directly; both status rows carry reported=true.
+func TestWaitHcStagedReportPublishesOnlyOnRename(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	staged := f.report + ".part"
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("Done: the work is done.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// One fake install covers both waits: the call log is shared, so the
+	// first worker poll answers working and every later poll (phase 1's
+	// settling poll and phase 2's first poll alike) answers idle.
+	f.installHc(t,
+		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Call: 1, Stdout: hcWakeWorking5},
+		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeIdle7},
+		fakecli.Rule{Argv: []string{"wait", "worker"}, ArgvPrefix: true, Stdout: hcWakeWaitTurn(6)},
+	)
+	code, out, stderr := f.runWait(t, true, 0)
+	if code != 6 {
+		t.Fatalf("phase 1: code=%d out=%q stderr=%q, want settled-no-report exit 6 while only the staging file exists", code, out, stderr)
+	}
+	if !strings.Contains(out, `"status":"settled-no-report"`) || !strings.Contains(out, `"report":"`+f.report+`"`) {
+		t.Fatalf("phase 1: out=%q, want settled-no-report naming the dispatched path", out)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("phase 1: the staging file must survive the wait untouched: %v", err)
+	}
+	if _, err := os.Stat(f.report); !os.IsNotExist(err) {
+		t.Fatalf("phase 1: the wait published the report itself (stat err=%v)", err)
+	}
+	if err := os.Rename(staged, f.report); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr = f.runWait(t, true, 0)
+	if code != 0 {
+		t.Fatalf("phase 2: code=%d out=%q stderr=%q, want the done exit after the rename", code, out, stderr)
+	}
+	if !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"report":"`+f.report+`"`) {
+		t.Fatalf("phase 2: out=%q, want done with the dispatched report path", out)
+	}
+	f.assertNoHerdr(t)
+}

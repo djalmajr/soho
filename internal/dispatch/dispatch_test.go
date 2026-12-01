@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
@@ -361,5 +362,43 @@ func TestComposeAmendmentAsksForAFreshCheck(t *testing.T) {
 		"- Check every item again against the files as they are now: rerun the checks it needs, and never copy findings, outputs or states from your earlier report.\n"
 	if !strings.Contains(amend, want) {
 		t.Fatalf("amendment contract without the fresh-check line:\n%s", amend)
+	}
+}
+
+// TestComposePublishesReportAtomically: GH-565. The standard report contract
+// instructs the worker to assemble the complete report in a staging file of the
+// assigned report directory ending in `.part` and to publish it with an atomic
+// rename; the cooperative workflow keeps its own completion contract and does
+// not receive the step.
+func TestComposePublishesReportAtomically(t *testing.T) {
+	role := filepath.Join(t.TempDir(), "implementer.md")
+	if err := os.WriteFile(role, []byte("---\nname: Implementer\n---\n\nRole text.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	brief := ComposePrompt(role, "implementer", "agent", "# Goal\nrun", "/report.md", ctx, composeEnv(t), "codex", "", "", false)
+	amend := ComposeAmendment("# Amend\nfix", "/report.md", "", "implementer", ctx, composeEnv(t), "codex", "", "", false)
+	for name, prompt := range map[string]string{"brief": brief, "amendment": amend} {
+		for _, needle := range []string{"staging file in the report directory whose name ends in `.part`", "atomically rename", "the rename is the publication"} {
+			if got := strings.Count(prompt, needle); got != 1 {
+				t.Errorf("%s: staging instruction %q count=%d, want 1", name, needle, got)
+			}
+		}
+		i := strings.Index(prompt, "staging file in the report directory")
+		if contract := strings.Index(prompt, "# Report contract"); contract < 0 || contract > i || i > strings.Index(prompt, "- Only you write this report") {
+			t.Errorf("%s: the staging instruction sits outside the report contract section", name)
+		}
+	}
+	root := t.TempDir()
+	env := platform.Env{"SOHO_DIR": t.TempDir(), "HERDR_WORKSPACE_ID": "ws", "SOHO_SKILL_DIR": t.TempDir()}
+	sd := core.StateDir(ctx, env, root)
+	core.RosterAppend(sd, []string{"author", "ws:p1", "codex", "implementer", "openai", "0", root, "one", "gpt-5.4", "ask", "implementer", "build"})
+	if _, err := (collaboration.Store{StateDir: sd}).Create(collaboration.Assignment{Author: collaboration.Participant{Name: "author", Pane: "ws:p1", Role: "implementer", Family: "openai", Cwd: root, Started: "one", Session: "a"}, Reviewer: collaboration.Participant{Name: "reviewer", Pane: "ws:p2", Role: "reviewer", Family: "anthropic", Cwd: root, Started: "two", Session: "r"}, Workspace: "ws", Root: root, BriefHash: "brief", Paths: []string{"file.go"}}); err != nil {
+		t.Fatal(err)
+	}
+	for name, prompt := range map[string]string{"assignment brief": ComposePrompt(role, "implementer", "author", "# Goal\nrun", "/report.md", ctx, env, "codex", "", "", false), "assignment amendment": ComposeAmendment("# Amend\nfix", "/report.md", "", "implementer", ctx, env, "codex", "", "", false, "author")} {
+		if strings.Contains(prompt, "staging file") || strings.Contains(prompt, "atomically rename") {
+			t.Errorf("%s: the cooperative prompt carries the standard publish step", name)
+		}
 	}
 }

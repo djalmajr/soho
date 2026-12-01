@@ -51,6 +51,13 @@ const sharedTreeNote = "- Another worker edits this same tree now: run the globa
 
 const mcpNoneNote = "- The orchestrator asked for you to run without MCP servers (mcp: none): project instructions to query MCP services (memory, trackers) do not apply to this task, and an MCP tool you cannot reach is not a gap to report.\n"
 
+// reportPublishNote is the standard report contract's publish step, emitted
+// only when no active collaboration overrides normal completion. The wait
+// loop resolves the report at its exact dispatched path and its renamed
+// candidate rules accept only files ending in `.md`, so a staging file that
+// ends in `.part` is never observed as a report: the rename publishes.
+const reportPublishNote = "- Write the report in one go, as the last action of your work; the orchestrator treats its existence as completion. Publish it atomically: once your gates are done, write the complete Markdown to a staging file in the report directory whose name ends in `.part` (a draft can be assembled in it; the expected name is the authoritative path plus a `.part` suffix), then atomically rename that file to the authoritative report path — the rename is the publication, and wait settles only on the report at that path. Do not message the orchestrator to announce it (no `soho send`, no notice): a busy orchestrator leaves the sender waiting, and the report file is the only signal it needs. Keep the terminal reply path-only.\n"
+
 func workerMcpNote(agent, stateDir string) string {
 	if agent == "" || stateDir == "" {
 		return ""
@@ -83,7 +90,7 @@ func ComposePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
 	if cooperative == "" {
-		out.WriteString("- Write the report in one go, as the last action of your work; the orchestrator treats its existence as completion. Do not message the orchestrator to announce it (no `soho send`, no notice): a busy orchestrator leaves the sender waiting, and the report file is the only signal it needs.\n")
+		out.WriteString(reportPublishNote)
 	}
 	if core.Cfg(ctx, "worker_context", "full", env) == "lean" {
 		out.WriteString("- This brief is self-contained. Do NOT read CLAUDE.md, AGENTS.md, ai-memory rules, wiki pages or other project instruction files unless the brief names them explicitly; the rules that apply are quoted in the brief. Start on the task immediately.\n")
@@ -132,7 +139,7 @@ func ComposeAmendment(raw, report, original, role string, ctx *core.Config, env 
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
 	if cooperative == "" {
-		out.WriteString("- Write the report in one go, as the last action of your work; the orchestrator treats its existence as completion. Do not message the orchestrator to announce it (no `soho send`, no notice): a busy orchestrator leaves the sender waiting, and the report file is the only signal it needs.\n")
+		out.WriteString(reportPublishNote)
 	}
 	for _, n := range SandboxNotesFor(kind, args, approvals, currentPlatform()) {
 		out.WriteString(n)
