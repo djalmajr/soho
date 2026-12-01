@@ -126,7 +126,7 @@ func TestDispatchAuthorScratchPointerHistory(t *testing.T) {
 				if err := writeDispatchSidecarWithTask(authorSide, "pi", "changed-after-freeze", "high", "task", "hash", "accepted", "", "session", "implementer"); err != nil {
 					t.Fatal(err)
 				}
-				markNotReceived("worker", composed, filepath.Join(f.state, "ws"), side, "codex", "reviewer", "high", "task", "session", "hash", f.env, false)
+				markNotReceived("worker", composed, filepath.Join(f.state, "ws"), side, "codex", "reviewer", "high", "task", "session", "hash", f.env, false, false)
 				if after := authorString(authorObject(side), "author_model"); after != want {
 					t.Fatalf("arrival changed frozen author: %q", after)
 				}

@@ -10,6 +10,15 @@ import (
 
 const PromptMarker = "Read the file "
 
+// PromptHoldMarker is the hold value a not-received marker records where a
+// prompt path could otherwise occur when automatic resubmission is held:
+// the review worktree guard refused a further submission, so the prompt may
+// have arrived but no later wait may press Enter for it. The shared parser
+// recognizes the value before the pointer fallback and yields no path, so
+// the held record cannot revive a retry through the legacy last-report-*
+// fallback while keeping its ordinary marker shape and status visibility.
+const PromptHoldMarker = "<review-guard-hold>"
+
 var promptPathMarker = regexp.MustCompile(`^\S+\s+\S+\s+(.+)$`)
 var markerPathShape = regexp.MustCompile(`^\s*\S+\s+\S+\s+.+\s*$`)
 
@@ -66,6 +75,13 @@ func QueuedPromptPath(marker, sd, agent string) string {
 // distinguishes the session brief from the derived report-directory brief.
 func queuedPromptPath(marker, sd string, pointer func() (string, error), exists func(path string, stateBrief bool) (bool, error)) (string, error) {
 	if parts := promptPathMarker.FindStringSubmatch(strings.TrimSpace(marker)); parts != nil {
+		if parts[1] == PromptHoldMarker {
+			// A held record carries the hold value, not a path, where the path
+			// would sit. It resolves to no path here, before the pointer
+			// fallback: falling through would rebuild a retry candidate from
+			// last-report-* and let a later wait send Enter for a held review.
+			return "", nil
+		}
 		return parts[1], nil
 	}
 	report, err := pointer()

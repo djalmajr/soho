@@ -1464,7 +1464,7 @@ func TestDispatchNotReceivedKnownSeqTakesNoFreshRead(t *testing.T) {
 		out := &bytes.Buffer{}
 		oldOut := platform.Stdout
 		platform.Stdout = out
-		code := dispatchNotReceived("worker", "implementer", "pi", "composed.md", report, taskReport, f.sd, sidecar, "", "m", "high", "sX", "sha", f.env, false, "no turn started under hc", knownSeq...)
+		code := dispatchNotReceived("worker", "implementer", "pi", "composed.md", report, taskReport, f.sd, sidecar, "", "m", "high", "sX", "sha", f.env, false, false, "no turn started under hc", knownSeq...)
 		platform.Stdout = oldOut
 		if code != 15 {
 			t.Fatalf("code=%d", code)

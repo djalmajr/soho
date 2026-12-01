@@ -191,6 +191,33 @@ func cmdDispatch(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 
 type dispatchOptions struct{ noResend bool }
 
+// reviewGuardRecheckProbe is the send-boundary re-probe seam of the review
+// worktree guard: production re-runs the finding's probes bounded by the
+// caller's remaining --no-wait window, and a test can replace it to move
+// the declared worktree during a wait deterministically. within follows
+// ReviewWorktreeFinding.RecheckWithin: 0 keeps the default probe bound,
+// > 0 caps each probe, < 0 skips them (unknown, never equal).
+var reviewGuardRecheckProbe = func(f dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+	return f.RecheckWithin(env, within)
+}
+
+// reviewGuardProbeWindow maps the shared --no-wait ceiling onto a recheck:
+// no ceiling keeps the default probe bound (0), a live deadline caps the
+// probes to the remaining time, and an expired one skips them (-1) because
+// the caller's ceiling.abort answers an expired ceiling with the shared
+// exit. This bounds the guard's own Git work by the existing deadline
+// without moving any configured default.
+func reviewGuardProbeWindow(b *dispatchWaitBudget) time.Duration {
+	if b == nil {
+		return 0
+	}
+	left := b.deadline.Sub(dispatchCeilingNow())
+	if left <= 0 {
+		return -1
+	}
+	return left
+}
+
 func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, cwd string, behavior dispatchOptions) (code int) {
 	// The agent and the brief are the first two arguments that are neither
 	// an option nor an option's value, so options may come before them.
@@ -511,8 +538,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	core.CompactPhaseCheck(sd, agent, at(1), env)
 
 	findings := dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
+	var amendmentBody string
 	if amend {
-		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent)))})
+		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
+		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody)})
 	}
 	if findings.Mode != "off" {
 		for _, w := range findings.Warnings {
@@ -527,6 +556,24 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 			core.Warn(findings.MissingMessage, frictionLogPath, "dispatch")
 		}
+	}
+	// SOH-535: a review-role dispatch whose declared worktree HEAD still is
+	// the declared Baseline sends a review of the baseline itself. The
+	// equality refusal stands under brief_lint=off (the lint block above may
+	// have been skipped) and precedes any prompt, sidecar or pointer write;
+	// the dirty finding is a warn-mode advisory that brief_lint=strict
+	// refuses and off never probes, and it deliberately does not ride the
+	// unseen-path finding. Out-of-scope roles and absent or nonresolving
+	// declarations keep the existing admission behavior.
+	reviewGuard := dispatch.ReviewWorktreeGuard(brief, briefRaw, amendmentBody, role, findings.Mode, env)
+	if reviewGuard.EqualMessage != "" {
+		core.DieFriction(reviewGuard.EqualMessage, 2, frictionLogPath, "dispatch")
+	}
+	if reviewGuard.DirtyMessage != "" {
+		if findings.Mode == "strict" {
+			core.DieFriction(reviewGuard.DirtyMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(reviewGuard.DirtyMessage, frictionLogPath, "dispatch")
 	}
 	if timeoutRaw == "" {
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)
@@ -855,6 +902,38 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	// before and checkOn stand from before the first sidecar write (D25).
 	wasWorking := checkOn && (before.State == "working" || piCompacting())
+	// SOH-535: the declared worktree can move while dispatch waits (the
+	// --when-idle loop, the hc idle wait before a retry). Re-probe at the
+	// send boundary; the attempt was already recorded there, so a refusal
+	// restores the task state like the other late refusals. Equality
+	// refuses under every mode; late dirt refuses under strict and is
+	// printed once under warn (recording it keeps a second send boundary
+	// in the same run from repeating the notice) before the send continues.
+	reviewGuardRecheck := func() {
+		if !reviewGuard.Applicable {
+			return
+		}
+		equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
+		if equal == "" && dirty == "" {
+			// SOH-535 amend: the re-probe must not overrun the shared
+			// --no-wait ceiling and then send anyway. Past the deadline this
+			// pre-write boundary takes the shared exit 10, whose recovery
+			// restores the unsubmitted task.
+			ceiling.abort("the review worktree recheck", 10)
+			return
+		}
+		if equal == "" && findings.Mode != "strict" {
+			core.Warn(dirty, frictionLogPath, "dispatch")
+			reviewGuard.DirtyMessage = dirty
+			ceiling.abort("the review worktree recheck", 10)
+			return
+		}
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		if equal != "" {
+			core.DieFriction(equal, 2, frictionLogPath, "dispatch")
+		}
+		core.DieFriction(dirty+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+	}
 	// DJA-604 2b-3a: under hc the send pastes and submits by itself, so every
 	// screen- or key-based step around it is skipped (the settle reads, the
 	// sequence baseline, the transcript arming); the hc arrival below uses
@@ -1032,7 +1111,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// not-received exit: JSON line, marker, sidecar and task state as any 15,
 	// with the already-read sequence instead of a fresh transport read.
 	sendNotReceivedAtCeiling := func() int {
-		return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "the send did not prove receipt before the --no-wait ceiling", before.Seq)
+		return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "the send did not prove receipt before the --no-wait ceiling", before.Seq)
 	}
 	sendReachedCeiling := func(rep transport.Reply[string]) bool {
 		return rep.Err != nil && sendWindow.abort()
@@ -1093,6 +1172,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 	}
+	// SOH-535: last check before the prompt can reach the worker, after any
+	// wait this dispatch took.
+	reviewGuardRecheck()
 	// Decide at the delivery boundary, even if the earlier sample was working.
 	// The managed Core OMP send is addressed by the roster's own selected
 	// address only: no pane search and no display-name resolution.
@@ -1110,6 +1192,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if amend || queue {
 			if queueEligible {
 				queuedHC = true
+				// SOH-535: the busy refusal wrote nothing, so the queued send
+				// is this dispatch's first submission: re-probe before it, with
+				// the same refusal shape as the send boundary above.
+				reviewGuardRecheck()
 				promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text, Queue: true}, sendCall)
 				if sendReachedCeiling(promptRep) {
 					return sendNotReceivedAtCeiling()
@@ -1119,6 +1205,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				promptRep.Err.Message = busyMessage()
 			}
 		} else if hcSettled(svc, agent, timeoutRaw, timeoutGiven, sd, ctx, env, cwd, ceiling) {
+			// SOH-535: the idle wait moved the send boundary; re-probe before
+			// refreshing the baseline and retrying.
+			reviewGuardRecheck()
 			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, false, priorPointer, env)
 			warnSnapshotCap(gitFields)
 			if err := gittree.ReplaceBaseline(sidecar, gitFields); err != nil {
@@ -1144,6 +1233,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if hcMode && promptRep.Err != nil && kind == "codex" && !amend && !queue && !queuedHC && !busyRefusal && !behavior.noResend &&
 		priorPointer == nil && oldReport == "" && hcbackend.SendRefusedBeforeWrite(promptRep.Err) &&
 		firstDispatchResendReady(svc, agent, kind, composed, ceiling) {
+		// SOH-535: the readiness wait moved the send boundary and every send
+		// so far was conclusively refused before it wrote, so the re-probe
+		// refuses with the restoration the other late refusals perform.
+		reviewGuardRecheck()
 		promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, sendCall)
 		if sendReachedCeiling(promptRep) {
 			return sendNotReceivedAtCeiling()
@@ -1261,7 +1354,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return providerStopResult(&provider.Detection{Status: "provider-error", Cause: nativeProviderCause})
 		}
 		if !arrived {
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "no interactive OMP input with a completed native turn under hc")
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "no interactive OMP input with a completed native turn under hc")
 		}
 	} else if hcMode {
 		// An accepted hc send proves arrival with its started flag or
@@ -1271,7 +1364,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if amend && !started {
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			markSubmitFailed()
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "hc did not confirm a started turn; inspect the worker before retrying", before.Seq)
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "hc did not confirm a started turn; inspect the worker before retrying", before.Seq)
 		}
 		if !started && checkOn {
 			// The proof must be read inside the window: each get is capped
@@ -1287,7 +1380,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 						}
 					}
 				}
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "no turn started under hc")
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "no turn started under hc")
 			}
 		}
 	} else if checkOn {
@@ -1296,9 +1389,58 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		notReceived := func(why string) int {
 			finishAgyDelivery()
 			if boundedOMP {
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, why, lastArrivalSeq)
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, why, lastArrivalSeq)
 			}
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, why)
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, why)
+		}
+		// notReceivedHeld is the guard's variant of the same not-received
+		// result: identical JSON, sidecar and pointers, but the marker
+		// records the hold token where a prompt path could occur, so no
+		// later wait rebuilds a retry path from the pointer fallback.
+		notReceivedHeld := func(why string) int {
+			finishAgyDelivery()
+			if boundedOMP {
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, true, why, lastArrivalSeq)
+			}
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, true, why)
+		}
+		// SOH-535: a legacy submission after the arrival wait (the Enter on
+		// a prompt the composer holds, or a repeated prompt) goes out while
+		// the first send's receipt is unknown. The guard may then neither
+		// restore the task state nor claim nothing was sent: a refusal here
+		// suppresses the further submission and keeps the uncertain-delivery
+		// result and pointers exactly as the failed arrival left them, with
+		// the not-received marker recording waitpkg.PromptHoldMarker where a
+		// prompt path could occur, so no later wait rebuilds one from the
+		// pointer fallback and presses Enter for the held review (the hold
+		// covers the post-probe ceiling exits as well as the refusals).
+		// Equality refuses under every mode; late dirt refuses under strict,
+		// warns once under warn and is never probed under off.
+		reviewGuardSuppressRetry := func() (int, bool) {
+			if !reviewGuard.Applicable {
+				return 0, false
+			}
+			equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
+			if equal == "" && dirty == "" {
+				if ceiling.softHit("the review worktree recheck") {
+					return notReceivedHeld("no arrival proof before the --no-wait ceiling"), true
+				}
+				return 0, false
+			}
+			if equal == "" && findings.Mode != "strict" {
+				core.Warn(dirty, frictionLogPath, "dispatch")
+				reviewGuard.DirtyMessage = dirty
+				if ceiling.softHit("the review worktree recheck") {
+					return notReceivedHeld("no arrival proof before the --no-wait ceiling"), true
+				}
+				return 0, false
+			}
+			if equal == "" {
+				core.Warn(dirty+" (brief_lint=strict): the retry was suppressed, delivery stays unconfirmed; the prompt may have arrived, so the task state was left in place", frictionLogPath, "dispatch")
+			} else {
+				core.Warn(reviewGuardEqualSuppression(reviewGuard), frictionLogPath, "dispatch")
+			}
+			return notReceivedHeld("the review worktree guard refusing a further submission"), true
 		}
 		window := time.Duration(checkSecs) * time.Second
 		arrivalState := preState.State
@@ -1386,6 +1528,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					// be its input — no key, delivery not-received.
 					return notReceived("its " + ui + " dialog")
 				}
+				if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+					return code
+				}
 				if sendAgentKey(svc, agent, "enter") {
 					enterSent = true
 					core.Warn(fmt.Sprintf("prompt to '%s' sat in the input box; sent Enter", agent), frictionLogPath, "dispatch")
@@ -1462,6 +1607,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					// This exact composed prompt path is in the recognized
 					// composer: the text landed after the arrival check. Send
 					// only the bounded Enter and never duplicate the text.
+					if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+						return code
+					}
 					if sendAgentKey(svc, agent, "enter") {
 						enterSent = true
 						core.Warn(fmt.Sprintf("prompt to '%s' reached its input after the arrival check; sent Enter without resending", agent), frictionLogPath, "dispatch")
@@ -1491,6 +1639,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					}
 					if behavior.noResend {
 						return notReceived("unconfirmed arrival without a resend")
+					}
+					if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+						return code
 					}
 					core.Warn(fmt.Sprintf("prompt to '%s' did not arrive; sending it once more", agent), frictionLogPath, "dispatch")
 					if svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, transport.Call{}).Err == nil {
@@ -1522,14 +1673,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				// The text was typed: the CLI may run it when the turn ends. Record the
 				// new task before leaving so status, wait and the pane show it.
 				recordDispatchTask(sd, agent, role, brief, amend, env)
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, true, whyWorkingNoEvidence)
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, true, false, whyWorkingNoEvidence)
 			}
 			if !ok {
 				// A target that was already working may have taken the prompt without
 				// showing it (a codex right after spawn --fresh): the blocking dispatch
 				// records the marker and the warning as --no-wait does, then waits for
 				// the report the way soho wait would, which reads that marker.
-				markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, true)
+				markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, true, false)
 				warnNotReceived(agent, whyWorkingNoEvidence, true, true, false)
 			} else if st := readState(svc, agent, transport.Call{Timeout: herdr.Timeout}); !(nonEmpty(report) || ((st.State == "working" || st.State == "blocked") && preSeq != "" && st.Seq != "" && preSeq != st.Seq)) {
 				status = "queued"
@@ -2521,9 +2672,18 @@ func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.
 	core.PaneTaskTitle(sd, agent, &title, env)
 }
 
-func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking bool, why string, knownSeq ...string) int {
+// reviewGuardEqualSuppression names the equality refusal of a legacy retry
+// without the claims a possible receipt forbids: the delivery stays
+// unconfirmed and the task state is left in place, so the message says
+// neither "nothing was sent" nor a restoration.
+func reviewGuardEqualSuppression(f dispatch.ReviewWorktreeFinding) string {
+	return fmt.Sprintf("dispatch: brief %s declares Worktree: %s whose HEAD became the declared Baseline %s while dispatch waited: the review would see the baseline, not a change; commit the change in that worktree or correct the Baseline; the retry was suppressed, delivery stays unconfirmed; the prompt may have arrived, so the task state was left in place",
+		text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree), text.SanitizeCause(f.Baseline))
+}
+
+func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking, held bool, why string, knownSeq ...string) int {
 	_ = lane
-	markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, knownSeq...)
+	markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, held, knownSeq...)
 	// SOH-532: when the worker's screen shows a provider key error, the
 	// not-received result names it: a `cause` field and a stderr line with
 	// the last such line of the screen. One visible read through the same
@@ -2568,8 +2728,12 @@ func notReceivedScreenCause(env platform.Env, agent string) string {
 }
 
 // markNotReceived records the not-received arrival in the attempt sidecar and
-// writes wait/<agent>.not-received, which the next wait reads.
-func markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA string, env platform.Env, wasWorking bool, knownSeq ...string) {
+// writes wait/<agent>.not-received, which the next wait reads. A held record
+// (the review worktree guard refusing a further submission) carries
+// waitpkg.PromptHoldMarker where a prompt path could occur: the shared
+// parser stops there before the pointer fallback, so no later wait sends
+// Enter for the held review while the marker keeps its ordinary shape.
+func markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA string, env platform.Env, wasWorking, held bool, knownSeq ...string) {
 	cwd, _ := os.Getwd()
 	if err := writeDispatchSidecarWithAuthorContext(dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}, sidecar, kind, model, effort, taskReport, briefSHA, "accepted", "not-received", session); err != nil {
 		core.Warn(fmt.Sprintf("could not record the not-received arrival in the attempt sidecar %s: %s; the dispatch result stands", sidecar, dispatchCauseOrUnknown(err)), frictionLogPath, "dispatch")
@@ -2588,7 +2752,15 @@ func markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskRepo
 		seq = readState(backend.New(env), agent, transport.Call{Timeout: herdr.Timeout}).Seq
 	}
 	marker := strconv.FormatInt(platform.Now().Unix(), 10)
-	if wasWorking {
+	if held {
+		// The hold token replaces the prompt path (and stands where one
+		// would otherwise be rebuilt): the retry is forbidden, so the record
+		// must offer the parser no path to resolve.
+		if seq == "" {
+			seq = "-"
+		}
+		marker += " " + seq + " " + waitpkg.PromptHoldMarker
+	} else if wasWorking {
 		// The prompt path goes in the marker (as in .queued): the next wait then
 		// sends Enter only when this prompt sits in the last lines (the input),
 		// never for a path it sees in the scrollback of the earlier turn.

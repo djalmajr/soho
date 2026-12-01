@@ -802,6 +802,18 @@ func exampleSpanMask(line string) string {
 // ReferenceGit removes inherited Git routing/configuration and never relies on
 // the caller's repository selection. All callers supply read-only Git commands.
 func ReferenceGit(env platform.Env, args ...string) platform.RunResult {
+	return ReferenceGitWithin(0, env, args...)
+}
+
+// ReferenceGitWithin is ReferenceGit with a caller-supplied bound for the
+// probe itself: within == 0 keeps the standard five-second timeout (the
+// configured default, unchanged), within > 0 shortens it to the caller's
+// remaining deadline, and within < 0 runs no probe and answers exactly like
+// a timed-out one, so the answer stays unknown and never equal.
+func ReferenceGitWithin(timeout time.Duration, env platform.Env, args ...string) platform.RunResult {
+	if timeout < 0 {
+		return platform.RunResult{TimedOut: true}
+	}
 	clean := env.Clone()
 	for key := range clean {
 		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
@@ -813,7 +825,11 @@ func ReferenceGit(env platform.Env, args ...string) platform.RunResult {
 	if !ok {
 		return platform.RunResult{NotFound: true}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	bound := 5 * time.Second
+	if timeout > 0 && timeout < bound {
+		bound = timeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, resolved, append([]string{"--no-pager", "--literal-pathspecs", "-c", "color.ui=false"}, args...)...)
 	cmd.Env = clean.List()
