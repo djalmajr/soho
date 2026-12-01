@@ -1,7 +1,9 @@
 package kinds
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -109,7 +111,8 @@ func ModelIDs(kind string, env platform.Env) []string {
 }
 
 // ModelListError is a failed CLI-backed model listing. Reason is one of
-// "failed (exit N)", "timed out", "not found" or "listed no models".
+// "failed (exit N)", "timed out", "not found", "listed no models" or
+// "malformed output" (the OMP catalog only).
 type ModelListError struct {
 	Kind    string
 	Command string
@@ -144,18 +147,7 @@ var modelListFallbackMs = 20000
 // only from ListModels: resolution and spawn never call it. No models cache
 // file is read, created or rewritten, even when a stale one is present.
 func listCLIModels(kind string, env platform.Env) ([]string, error) {
-	shortRaw, short := env.Lookup("SOHO_MODELS_TIMEOUT")
-	short = short && shortRaw != ""
-	// An unset, unparsable, non-positive or sub-millisecond override keeps
-	// the fallback: RunCli applies no deadline at all for 0 ms.
-	timeout := modelListFallbackMs
-	if short {
-		if n, err := strconv.ParseFloat(shortRaw, 64); err == nil && n > 0 {
-			if ms := int(n * 1000); ms > 0 {
-				timeout = ms
-			}
-		}
-	}
+	timeout := modelListTimeout(env)
 	fail := func(reason string) ([]string, error) {
 		return nil, &ModelListError{Kind: kind, Command: modelListCommand(kind), Reason: reason}
 	}
@@ -189,6 +181,161 @@ func listCLIModels(kind string, env platform.Env) ([]string, error) {
 	return out, nil
 }
 
+// modelListTimeout is shared by the pi/opencode and OMP explicit listings.
+// An unset, unparsable, non-positive or sub-millisecond override keeps the
+// fallback: RunCli applies no deadline at all for 0 ms.
+func modelListTimeout(env platform.Env) int {
+	shortRaw, short := env.Lookup("SOHO_MODELS_TIMEOUT")
+	short = short && shortRaw != ""
+	timeout := modelListFallbackMs
+	if short {
+		if n, err := strconv.ParseFloat(shortRaw, 64); err == nil && n > 0 {
+			if ms := int(n * 1000); ms > 0 {
+				timeout = ms
+			}
+		}
+	}
+	return timeout
+}
+
+// OMPThinkingState keeps three source states distinct: the field was absent
+// (unknown), present as JSON null (the source reports no ladder), or present
+// as an array (the source reported those exact levels).
+type OMPThinkingState string
+
+const (
+	OMPThinkingUnknown     OMPThinkingState = "unknown"
+	OMPThinkingUnsupported OMPThinkingState = "unsupported"
+	OMPThinkingReported    OMPThinkingState = "reported"
+)
+
+// OMPModel is one chat model from the explicit OMP catalog. Selector is the
+// native selector verbatim and is the identity: project custom names may
+// carry further slash segments, and different providers may expose the same
+// id. Levels are the reported ladder, never filled in between its values.
+type OMPModel struct {
+	Provider       string
+	ID             string
+	Selector       string
+	Reasoning      bool
+	ReasoningKnown bool
+	ThinkingState  OMPThinkingState
+	ThinkingLevels []string
+}
+
+type ompRawModel struct {
+	Provider  *string         `json:"provider"`
+	Kind      *string         `json:"kind"`
+	ID        *string         `json:"id"`
+	Selector  *string         `json:"selector"`
+	Reasoning json.RawMessage `json:"reasoning"`
+	Thinking  json.RawMessage `json:"thinking"`
+}
+
+var (
+	errOMPMalformed = errors.New("malformed output")
+	errOMPNoModels  = errors.New("listed no models")
+)
+
+// ParseOMPModels reads `omp models --json --no-extensions`. Only the typed
+// provider, kind, id, selector, reasoning and thinking fields are used; all
+// other (possibly private) metadata is ignored. A malformed entry rejects
+// the whole response rather than silently dropping it. chat is the only kind
+// displayed, matching the native listing default.
+func ParseOMPModels(stdout string) ([]OMPModel, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil || doc == nil {
+		return nil, errOMPMalformed
+	}
+	raw, ok := doc["models"]
+	if !ok || string(raw) == "null" {
+		return nil, errOMPMalformed
+	}
+	var entries []ompRawModel
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, errOMPMalformed
+	}
+	if len(entries) == 0 {
+		return nil, errOMPNoModels
+	}
+	out := make([]OMPModel, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Provider == nil || entry.Kind == nil || entry.ID == nil || entry.Selector == nil ||
+			*entry.Provider == "" || *entry.Kind == "" || *entry.ID == "" || *entry.Selector == "" {
+			return nil, errOMPMalformed
+		}
+		if *entry.Kind != "chat" {
+			continue
+		}
+		if *entry.Selector != *entry.Provider+"/"+*entry.ID {
+			return nil, errOMPMalformed
+		}
+		model := OMPModel{
+			Provider:      *entry.Provider,
+			ID:            *entry.ID,
+			Selector:      *entry.Selector,
+			ThinkingState: OMPThinkingUnknown,
+		}
+		if len(entry.Reasoning) > 0 && string(entry.Reasoning) != "null" {
+			if err := json.Unmarshal(entry.Reasoning, &model.Reasoning); err != nil {
+				return nil, errOMPMalformed
+			}
+			model.ReasoningKnown = true
+		}
+		if len(entry.Thinking) > 0 {
+			if string(entry.Thinking) == "null" {
+				model.ThinkingState = OMPThinkingUnsupported
+			} else {
+				if err := json.Unmarshal(entry.Thinking, &model.ThinkingLevels); err != nil {
+					return nil, errOMPMalformed
+				}
+				model.ThinkingState = OMPThinkingReported
+			}
+		}
+		out = append(out, model)
+	}
+	if len(out) == 0 {
+		return nil, errOMPNoModels
+	}
+	return out, nil
+}
+
+// ompModelCommand is the exact native invocation and the command reported in
+// value-free listing failures. --no-extensions is passed but does not make
+// the refresh provider-local; the listing is never used outside this command.
+const ompModelCommand = "omp models --json --no-extensions"
+
+// ListOMPModels is the explicit `soho models omp` source. It is always fresh,
+// reads and writes no models cache, and is never called by resolution, spawn,
+// doctor or setup --detect.
+func ListOMPModels(env platform.Env) ([]OMPModel, error) {
+	fail := func(reason string) ([]OMPModel, error) {
+		return nil, &ModelListError{Kind: "omp", Command: ompModelCommand, Reason: reason}
+	}
+	r := platform.RunCli("omp", []string{"models", "--json", "--no-extensions"}, platform.RunOptions{Env: env, TimeoutMs: modelListTimeout(env)})
+	if r.NotFound {
+		return fail("not found")
+	}
+	if r.TimedOut {
+		return fail("timed out")
+	}
+	if r.Status == nil || *r.Status != 0 {
+		code := 1
+		if r.Status != nil {
+			code = *r.Status
+		}
+		return fail(fmt.Sprintf("failed (exit %d)", code))
+	}
+	models, err := ParseOMPModels(r.Stdout)
+	if err != nil {
+		if errors.Is(err, errOMPNoModels) {
+			return fail("listed no models")
+		}
+		return fail("malformed output")
+	}
+	return models, nil
+}
+
 // hasModelSource reports whether the kind's list in modelIDs comes from a
 // source that can change behind the 1-hour copy (the cursor/agy/grok CLI
 // listing). codex reads its source directly (no copy); the other kinds
@@ -202,6 +349,17 @@ func hasModelSource(kind string) bool {
 // ignores the 1-hour copy read (the copy is still rewritten on success);
 // fromCopy reports whether the returned list came from that copy.
 func modelIDs(kind string, env platform.Env, skipCopy bool) ([]string, bool, error) {
+	return lookupModelIDs(kind, env, skipCopy, nil)
+}
+
+const agyModelListTimeout = 30 * time.Second
+
+type agyProbeLookup struct {
+	ctx context.Context
+	run func(string, []string, platform.RunOptions) platform.RunResult
+}
+
+func lookupModelIDs(kind string, env platform.Env, skipCopy bool, probe *agyProbeLookup) ([]string, bool, error) {
 	if kind == "pi" || kind == "opencode" || kind == "omp" {
 		return nil, false, nil
 	}
@@ -245,14 +403,31 @@ func modelIDs(kind string, env platform.Env, skipCopy bool) ([]string, bool, err
 	case "cursor", "agy", "grok":
 		timeout, ok := seconds(20)
 		if kind == "agy" {
-			timeout, ok = seconds(30)
+			timeout, ok = seconds(agyModelListTimeout.Seconds())
 		}
 		if ok {
 			exe, args := kind, []string{"models"}
 			if kind == "cursor" {
 				exe, args = "cursor-agent", []string{"--list-models"}
 			}
-			r := platform.RunCli(exe, args, platform.RunOptions{Env: env, TimeoutMs: timeout})
+			run := platform.RunCli
+			opts := platform.RunOptions{Env: env, TimeoutMs: timeout}
+			if probe != nil {
+				deadline, bounded := probe.ctx.Deadline()
+				remaining := time.Until(deadline).Milliseconds()
+				if !bounded || probe.ctx.Err() != nil || remaining <= 0 {
+					return nil, false, nil
+				}
+				// Zero and sub-millisecond overrides can otherwise
+				// disable RunCli's timeout. Use the bounded default.
+				if timeout <= 0 {
+					timeout = int(agyModelListTimeout.Milliseconds())
+				}
+				run = probe.run
+				opts.Context = probe.ctx
+				opts.TimeoutMs = int(min(int64(timeout), remaining))
+			}
+			r := run(exe, args, opts)
 			if r.Status != nil && *r.Status == 0 {
 				switch kind {
 				case "cursor":
@@ -417,13 +592,32 @@ func asciiFoldPattern(pattern string) string {
 	return b.String()
 }
 func ResolveModel(kind, spec, effort string, env platform.Env, warn WarnFunc) (string, error) {
+	return resolveModel(kind, spec, effort, env, warn, nil)
+}
+
+// ResolveAgyProbeModel passes concrete effort IDs through directly and uses
+// the normal catalog within the probe deadline for other selectors.
+// A bare word is a catalog search. Other selectors match only exact IDs or
+// literal effort bases, so a native ID that is absent stays unchanged.
+func ResolveAgyProbeModel(ctx context.Context, spec string, env platform.Env, run func(string, []string, platform.RunOptions) platform.RunResult) string {
+	if effortSuffixRE.MatchString(spec) {
+		return spec
+	}
+	model, err := resolveModel("agy", spec, "high", env, func(string) {}, &agyProbeLookup{ctx: ctx, run: run})
+	if err != nil || model == "" {
+		return spec
+	}
+	return model
+}
+
+func resolveModel(kind, spec, effort string, env platform.Env, warn WarnFunc, probe *agyProbeLookup) (string, error) {
 	if spec == "" {
 		return "", nil
 	}
 	if warn == nil {
 		warn = DefaultWarn
 	}
-	ids, fromCopy, _ := modelIDs(kind, env, false)
+	ids, fromCopy, _ := lookupModelIDs(kind, env, false, probe)
 	if len(ids) == 0 {
 		if kind == "claude" {
 			if m := claudeDottedAliasRE.FindStringSubmatch(spec); m != nil {
@@ -432,7 +626,11 @@ func ResolveModel(kind, spec, effort string, env platform.Env, warn WarnFunc) (s
 		}
 		return spec, nil
 	}
-	if resolved, matched := resolveModelInList(kind, spec, effort, ids); matched {
+	match := resolveModelInList
+	if probe != nil {
+		match = resolveAgyProbeModelInList
+	}
+	if resolved, matched := match(kind, spec, effort, ids); matched {
 		return resolved, nil
 	}
 	// A list that came from the 1-hour copy may be stale (the source gained
@@ -442,11 +640,11 @@ func ResolveModel(kind, spec, effort string, env platform.Env, warn WarnFunc) (s
 	// one is all the list there is, and a now-empty source passes the spec
 	// through unchanged, as with a cold list.
 	if fromCopy && hasModelSource(kind) {
-		fresh, _, _ := modelIDs(kind, env, true)
+		fresh, _, _ := lookupModelIDs(kind, env, true, probe)
 		if len(fresh) == 0 {
 			return spec, nil
 		}
-		if resolved, matched := resolveModelInList(kind, spec, effort, fresh); matched {
+		if resolved, matched := match(kind, spec, effort, fresh); matched {
 			return resolved, nil
 		}
 	}
@@ -455,6 +653,18 @@ func ResolveModel(kind, spec, effort string, env platform.Env, warn WarnFunc) (s
 	}
 	warn(fmt.Sprintf("no %s model matches '%s'; passing it through unchanged", kind, spec))
 	return spec, nil
+}
+
+func resolveAgyProbeModelInList(kind, spec, effort string, ids []string) (string, bool) {
+	if strings.IndexFunc(spec, func(r rune) bool { return !isASCIILetter(r) }) < 0 {
+		return resolveModelInList(kind, spec, effort, ids)
+	}
+	for _, id := range ids {
+		if id == spec {
+			return id, true
+		}
+	}
+	return resolveModelInList(kind, "^"+regexp.QuoteMeta(spec)+"$", effort, ids)
 }
 
 // resolveModelInList tries the spec against one concrete list — exact id,

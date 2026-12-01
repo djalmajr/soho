@@ -266,17 +266,25 @@ func TestReviewLaneLocksAnEditor(t *testing.T) {
 	// JS: "laneDecide: full lane (busy, --fresh candidate, locked), pending-report, reuse by name"
 	// Mutation captured: removing the edit-history lock would incorrectly allow a reviewer to reuse a worker that wrote code.
 	env, repo := fixture(t)
+	// Hostile real user config (never the real file): the process HOME points
+	// at a temp dir whose .config/soho/config disagrees with the fixture; the
+	// fixture's own keys must win over anything the merge would inherit.
+	hostile := t.TempDir()
+	write(t, filepath.Join(hostile, ".config", "soho", "config"), "lane.review.panes=3\nlane.build.roles=implementer,critical-implementer\n")
+	t.Setenv("HOME", hostile)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(hostile, ".config"))
 	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.review.roles=reviewer\n")
 	bin := t.TempDir()
 	_, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle"}}}`}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	// The fixture's own keys win (HOME, XDG_CONFIG_HOME, SOHO_DIR,
+	// SOHO_SKILL_DIR, HERDR_WORKSPACE_ID, PATH). PATH is handled explicitly
+	// after the merge: the fixture's git-only PATH must stay, and the fake
+	// binary directory goes in front so the fake herdr resolves.
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
+	env["PATH"] = bin + string(os.PathListSeparator) + env["PATH"]
 	ctx := LoadConfig(env, repo)
 	state := StateDir(&ctx, env, repo)
 	RosterAppend(state, []string{"worker", "pane-1", "grok", "implementer", "xai", "pane-1", repo, "now", "grok-4.7", "task", "implementer", "review"})
@@ -335,11 +343,12 @@ func TestReviewLaneLocksAnEditorForTheValidator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	// The fixture's own keys win (HOME, XDG_CONFIG_HOME, SOHO_DIR,
+	// SOHO_SKILL_DIR, HERDR_WORKSPACE_ID, PATH). PATH is handled explicitly
+	// after the merge: the fixture's git-only PATH must stay, and the fake
+	// binary directory goes in front so the fake herdr resolves.
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
+	env["PATH"] = bin + string(os.PathListSeparator) + env["PATH"]
 	ctx := LoadConfig(env, repo)
 	state := StateDir(&ctx, env, repo)
 	RosterAppend(state, []string{"worker", "pane-1", "grok", "implementer", "xai", "pane-1", repo, "now", "grok-4.7", "task", "implementer", "review"})
@@ -459,11 +468,12 @@ func TestReviewLaneLocksACriticalImplementer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, pair := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			env[k] = v
-		}
-	}
+	// The fixture's own keys win (HOME, XDG_CONFIG_HOME, SOHO_DIR,
+	// SOHO_SKILL_DIR, HERDR_WORKSPACE_ID, PATH). PATH is handled explicitly
+	// after the merge: the fixture's git-only PATH must stay, and the fake
+	// binary directory goes in front so the fake herdr resolves.
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
+	env["PATH"] = bin + string(os.PathListSeparator) + env["PATH"]
 	ctx := LoadConfig(env, repo)
 	state := StateDir(&ctx, env, repo)
 	RosterAppend(state, []string{"worker", "pane-1", "codex", "critical-implementer", "openai", "pane-1", repo, "now", "gpt-5", "task", "critical-implementer", "review"})

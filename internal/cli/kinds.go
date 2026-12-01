@@ -14,6 +14,9 @@ func cmdModels(argv []string, env platform.Env) int {
 		_, _ = fmt.Fprintln(platform.Stderr, "soho: 1: kind")
 		return 1
 	}
+	if argv[0] == "omp" {
+		return cmdOMPModels(argv[1:], env)
+	}
 	ids, err := kinds.ListModels(argv[0], env)
 	if err != nil {
 		_, _ = fmt.Fprintln(platform.Stderr, "soho: models: "+argv[0]+": "+err.Error())
@@ -27,6 +30,70 @@ func cmdModels(argv []string, env platform.Env) int {
 	for _, id := range sorted {
 		_, _ = fmt.Fprintln(platform.Stdout, id)
 	}
+	return 0
+}
+
+// cmdOMPModels serves the explicit `soho models omp [--json]` catalog. The
+// native selector is printed verbatim (custom names may contain more slash
+// segments); JSON keeps only the typed fields and omits metadata the source
+// did not report. Listing failures are fixed, value-free one-liners.
+func cmdOMPModels(opts []string, env platform.Env) int {
+	jsonOut := false
+	for _, opt := range opts {
+		if opt == "--json" && !jsonOut {
+			jsonOut = true
+			continue
+		}
+		_, _ = fmt.Fprintln(platform.Stderr, "soho: models: omp: usage: soho models omp [--json]")
+		return 2
+	}
+	models, err := kinds.ListOMPModels(env)
+	if err != nil {
+		_, _ = fmt.Fprintln(platform.Stderr, "soho: models: omp: "+err.Error())
+		return 1
+	}
+	bySelector := make(map[string][]*kinds.OMPModel, len(models))
+	selectors := make([]string, 0, len(models))
+	for i := range models {
+		if _, seen := bySelector[models[i].Selector]; !seen {
+			selectors = append(selectors, models[i].Selector)
+		}
+		bySelector[models[i].Selector] = append(bySelector[models[i].Selector], &models[i])
+	}
+	sorted := make([]*kinds.OMPModel, 0, len(models))
+	for _, selector := range kinds.VersionSortDesc(selectors) {
+		sorted = append(sorted, bySelector[selector]...)
+	}
+	if !jsonOut {
+		for _, model := range sorted {
+			_, _ = fmt.Fprintln(platform.Stdout, model.Selector)
+		}
+		return 0
+	}
+	items := make([]any, 0, len(sorted))
+	for _, model := range sorted {
+		reasoning := any(jsonjs.Undefined)
+		if model.ReasoningKnown {
+			reasoning = model.Reasoning
+		}
+		thinking := any(jsonjs.Undefined)
+		switch model.ThinkingState {
+		case kinds.OMPThinkingReported:
+			thinking = model.ThinkingLevels
+		case kinds.OMPThinkingUnsupported:
+			thinking = nil
+		case kinds.OMPThinkingUnknown:
+			// Absent native metadata stays absent in the output.
+		}
+		items = append(items, jsonjs.O(
+			"provider", model.Provider,
+			"id", model.ID,
+			"selector", model.Selector,
+			"reasoning", reasoning,
+			"thinking", thinking,
+		))
+	}
+	_, _ = platform.Stdout.Write([]byte(jsonjs.StringifyIndent(jsonjs.O("models", items), 2) + "\n"))
 	return 0
 }
 

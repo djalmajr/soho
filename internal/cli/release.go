@@ -8,13 +8,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
+	"github.com/djalmajr/soho/internal/ompevents"
+	"github.com/djalmajr/soho/internal/opencodestate"
+	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -24,6 +29,194 @@ import (
 )
 
 func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
+	return cmdReleaseWithExpectedRow(argv, ctx, env, cwd, releaseTarget{})
+}
+
+type releaseTarget struct {
+	stateDir string
+	row      string
+}
+
+// piCloseBounds returns the single short deadline and poll interval for the
+// managed Pi close. Both are bounded and configurable only as test seams;
+// legacy release paths never read them.
+func piCloseBounds(env platform.Env) (deadline, poll time.Duration) {
+	deadline = 5 * time.Second
+	poll = 50 * time.Millisecond
+	read := func(name string, low, high int, fallback time.Duration) time.Duration {
+		raw := env.Get(name)
+		if raw == "" {
+			return fallback
+		}
+		ms, err := strconv.Atoi(raw)
+		if err != nil || ms < low || ms > high {
+			return fallback
+		}
+		return time.Duration(ms) * time.Millisecond
+	}
+	deadline = read("SOHO_PI_CLOSE_DEADLINE_MS", 1, 60000, deadline)
+	poll = read("SOHO_PI_CLOSE_POLL_MS", 1, 1000, poll)
+	if poll >= deadline {
+		poll = deadline / 2
+		if poll < time.Millisecond {
+			poll = time.Millisecond
+		}
+	}
+	return deadline, poll
+}
+
+// tryManagedPiClose is the Core-local graceful close. It reports handled=false
+// when the exact terminal is a genuine legacy or non-managed worker. A handled attempt
+// never kills, signals or types: every failure keeps the roster, index and
+// report for inspection or retry.
+func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc transport.Services) (handled, closed bool, err error) {
+	mc, ok := svc.Runtime.(transport.ManagedCore)
+	if !ok || kind != "" && kind != "pi" {
+		return false, false, nil
+	}
+
+	deadline, poll := piCloseBounds(env)
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	target := transport.Target{ID: pane}
+	call := transport.Call{Timeout: deadline}
+
+	launch, lookupErr := pishutdown.LookupLaunch(sd, pane)
+	var departure transport.Reply[transport.CoreDeparture]
+	var recoveredLaunch *pishutdown.Launch
+	if lookupErr != nil && !errors.Is(lookupErr, pishutdown.ErrNotManaged) {
+		return true, false, permanentManaged("managed Pi launch index is unusable (%v)", lookupErr)
+	}
+	if errors.Is(lookupErr, pishutdown.ErrNotManaged) {
+		if kind != "pi" {
+			// No managed channel exists for another kind: keep its exact
+			// close path and issue no extra Core reads.
+			return false, false, nil
+		}
+		// An index is not the only authority. One bounded read of the exact
+		// Core record recovers a managed marker from its own argv; only a
+		// fully verified recovery may turn a lost index into a managed
+		// close. A genuine pre-feature Pi has no marker and keeps the legacy
+		// fallback.
+		departure = mc.Departure(ctx, target, call)
+		if departure.Err != nil {
+			return true, false, fmt.Errorf("normal Core departure could not be read (%v)", departure.Err)
+		}
+		if departure.Value.Present && len(departure.Value.Argv) == 0 {
+			return true, false, permanentManaged("terminal %s has no decodable Core argument vector to verify its Pi launch", pane)
+		}
+		id, managed := pishutdown.ManagedLaunchIDFromArgv(departure.Value.Argv, sd)
+		if !managed {
+			return false, false, nil
+		}
+		if id == "" {
+			return true, false, permanentManaged("terminal %s carries an ambiguous managed asset argument; its launch identity could not be verified and it was not closed", pane)
+		}
+		recovered, recoverErr := pishutdown.RecoverLaunch(sd, id)
+		if recoverErr != nil {
+			return true, false, permanentManaged("terminal %s carries managed launch %s but its identity could not be verified (%v); it was not closed", pane, id, recoverErr)
+		}
+		launch = recovered
+		recoveredLaunch = recovered
+	} else {
+		departure = mc.Departure(ctx, target, call)
+		if departure.Err != nil {
+			return true, false, fmt.Errorf("normal Core departure could not be read (%v)", departure.Err)
+		}
+	}
+
+	if !departure.Value.Present {
+		// The exact record is already gone; nothing to remove or claim.
+		_ = pishutdown.DiscardLaunch(sd, pane)
+		return true, true, nil
+	}
+	if departure.Value.Finished() {
+		if !departure.Value.NormalExit() {
+			return true, false, permanentManaged("terminal %s finished before the request with reason %q, exit %s, signal %s; it was not removed; no hook can complete on a finished process", pane, departure.Value.Reason, exitDisplay(departure.Value.ExitCode), departure.Value.SignalDisplay())
+		}
+		return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
+	}
+
+	outcome, requestErr := pishutdown.Request(ctx, launch, pane)
+	if requestErr != nil {
+		return true, false, fmt.Errorf("managed Pi request failed (%v)", requestErr)
+	}
+	if outcome != pishutdown.OutcomeCompleted {
+		return true, false, fmt.Errorf("managed Pi request was %s; terminal %s was left open", outcome, pane)
+	}
+
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for {
+		departure = mc.Departure(ctx, target, call)
+		if departure.Err != nil {
+			return true, false, fmt.Errorf("normal Core departure could not be read (%v)", departure.Err)
+		}
+		if departure.Value.NormalExit() {
+			break
+		}
+		if departure.Value.Finished() {
+			return true, false, permanentManaged("terminal %s exited abnormally without a typed normal exit (reason %q, exit %s, signal %s); it was not removed", pane, departure.Value.Reason, exitDisplay(departure.Value.ExitCode), departure.Value.SignalDisplay())
+		}
+		if !departure.Value.Present {
+			// The exact record may still be settling; a plain retry takes
+			// the already-gone branch and completes idempotently. Keep this
+			// transient instead of escalating to --force.
+			return true, false, fmt.Errorf("the exact terminal record %s disappeared before a normal exit could be proved", pane)
+		}
+		select {
+		case <-ctx.Done():
+			return true, false, fmt.Errorf("managed Pi deadline elapsed before normal Core departure for terminal %s", pane)
+		case <-ticker.C:
+		}
+	}
+	return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
+}
+
+func removeManagedRecord(sd, pane string, ctx context.Context, target transport.Target, call transport.Call, mc transport.ManagedCore, recovered *pishutdown.Launch) (bool, bool, error) {
+	removed := mc.RemoveOnly(ctx, target, call)
+	if removed.Err != nil {
+		return true, false, fmt.Errorf("removal of terminal %s was not proven (%v)", pane, removed.Err)
+	}
+	if recovered != nil {
+		_ = pishutdown.DiscardPrepared(sd, recovered)
+	} else {
+		_ = pishutdown.DiscardLaunch(sd, pane)
+	}
+	return true, true, nil
+}
+
+// permanentManagedError marks a refusal that another release --close cannot
+// clear: the recorded terminal state or the managed identity will not change
+// on retry. Only transient outcomes keep the retry hint.
+type permanentManagedError struct{ message string }
+
+func (e *permanentManagedError) Error() string { return e.message }
+
+func permanentManaged(format string, args ...any) error {
+	return &permanentManagedError{message: fmt.Sprintf(format, args...)}
+}
+
+// managedCloseDiagnostic keeps the existing failure wording for transient
+// outcomes and replaces a useless retry hint with the explicit force path
+// for permanent ones.
+func managedCloseDiagnostic(err error, kept string) string {
+	var permanent *permanentManagedError
+	if errors.As(err, &permanent) {
+		return fmt.Sprintf("release: %s; the %s were kept; inspect it, then release --close --force", err, kept)
+	}
+	return fmt.Sprintf("release: %s; the %s were kept; retry release --close", err, kept)
+}
+
+// exitDisplay prints the numeric exit value, never a pointer address.
+func exitDisplay(code *int) string {
+	if code == nil {
+		return "null"
+	}
+	return strconv.Itoa(*code)
+}
+
+func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env, cwd string, expected releaseTarget) int {
 	if len(argv) == 0 {
 		platform.Die("agent: Parameter not set", 1)
 	}
@@ -48,7 +241,7 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
 
 	sd := core.StateDirPath(ctx, env, cwd)
-	if hcMode {
+	if hcMode && !core.WorkerLifecycleHeld(sd, agent) {
 		unlock, err := workerLifecycleLock(sd, agent)
 		if err != nil {
 			core.DieFriction("release: "+err.Error(), 4, frictionLogPath, "release")
@@ -56,6 +249,9 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 		defer unlock()
 	}
 	line := core.RosterLine(sd, agent)
+	if hcMode && expected.row != "" && (sd != expected.stateDir || line != expected.row) {
+		platform.Die("reopen: worker roster changed after preflight; retry", 4)
+	}
 	if line == "" {
 		if closePane && releaseOrphan(agent, force, ctx, env, cwd, svc) {
 			return 0
@@ -71,7 +267,7 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 		}
 		return fields[index]
 	}
-	pane, created, wdir := field(1), field(5), field(6)
+	pane, kind, created, wdir := field(1), field(2), field(5), field(6)
 	burst := field(12) == "burst"
 	closes := closePane || burst && created == "1"
 	report := core.LastReport(sd, agent)
@@ -140,14 +336,57 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 
 	if closes {
 		if created == "1" {
-			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
-			if !closed && closePane && !hcMode {
-				// A herdr pane already gone counts as closed. Under hc the
-				// close is kill plus rm, and a finished terminal whose record
-				// was not removed is not closed.
-				closed = svc.Terminal.GetGone(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
+			var observer ompevents.LaunchState
+			if kind == "omp" {
+				observer, _ = ompevents.ReadLaunchState(context.Background(), sd, agent)
+			}
+			managedHandled, closed := false, false
+			if hcMode && !force {
+				var managedErr error
+				managedHandled, closed, managedErr = tryManagedOMPClose(sd, agent, pane, kind, env, svc)
+				if managedErr == nil && !managedHandled {
+					managedHandled, closed, managedErr = tryManagedPiClose(sd, agent, pane, kind, env, svc)
+				}
+				if managedErr == nil && !managedHandled {
+					managedHandled, closed, managedErr = tryManagedWorkerExitClose(sd, agent, pane, kind, env, svc)
+				}
+				if managedErr != nil {
+					core.DieFriction(managedCloseDiagnostic(managedErr, "roster and report"), 4, frictionLogPath, "release")
+				}
+			}
+			if !hcMode && !force && !managedHandled {
+				var managedErr error
+				managedHandled, closed, managedErr = tryManagedLegacyGeminiClose(sd, pane, kind, env, svc)
+				if managedErr != nil {
+					core.DieFriction(managedCloseDiagnostic(managedErr, "roster and report"), 4, frictionLogPath, "release")
+				}
+			}
+			if !managedHandled {
+				closed = svc.Runtime.Close(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
+				if !closed && closePane && !hcMode {
+					// A herdr pane already gone counts as closed. Under hc the
+					// close is kill plus rm, and a finished terminal whose record
+					// was not removed is not closed.
+					closed = svc.Terminal.GetGone(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
+				}
 			}
 			if closed {
+				if observer.Generation != "" {
+					ompevents.Cleanup(context.Background(), sd, agent, observer.Generation)
+				}
+				if hcMode && (kind == "pi" || kind == "") {
+					// Only a confirmed removal may clear this launch's own
+					// data, including on the explicit force path.
+					_ = pishutdown.DiscardLaunch(sd, pane)
+				}
+				if hcMode && managedWorkerExitKind(kind) {
+					// Only a confirmed absence may clear this launch's index
+					// and owned leaves, including after an explicit force.
+					discardWorkerExitIfGone(sd, pane, svc)
+				}
+				if !hcMode && kind == "gemini" {
+					discardManagedLegacyByPane(sd, pane)
+				}
 				suffix := ""
 				if burst {
 					suffix = " (temporary)"
@@ -174,7 +413,7 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	if err := taskreport.RetireTaskReportPointer(sd, agent); err != nil {
 		core.DieFriction("release: could not retire task pointer: "+err.Error(), 4, frictionLogPath, "release")
 	}
-	if err := releaseCopies(sd, agent, keepCopies || copiesBusy, env, cwd); err != nil {
+	if err := releaseCopies(sd, agent, keepCopies || copiesBusy, env, cwd, svc); err != nil {
 		_, _ = fmt.Fprintln(platform.Stderr, err)
 		return 4
 	}
@@ -190,6 +429,9 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 				_ = os.Remove(filepath.Join(waitDir, entry.Name()))
 			}
 		}
+	}
+	if closes && kind == "opencode" {
+		releaseOpenCodeState(agent, wdir, field(7), env)
 	}
 
 	// hc has no layout to fix (herdr-app owns it): the regrid and the herd
@@ -267,13 +509,13 @@ func releaseEndedInProviderError(sd, agent, state string, ctx *core.Config, env 
 	}
 	capacityTexts := core.Cfg(ctx, "provider_capacity_texts", "", env)
 	errorTexts := core.Cfg(ctx, "provider_error_texts", "", env)
-	detection := core.ProviderDetectTexts(state, screen, capacityTexts, errorTexts)
+	detection := core.ProviderDetectTextsWithStreamGate(state, screen, capacityTexts, errorTexts, provider.NoStreamProvenance)
 	if detection == nil && state == "working" {
 		// The shared classifier suppresses non-lost detections while the
 		// terminal reports working. That is exactly the field case here:
 		// Herdr/hc still says working while the worker sits at a refusal or
 		// auth error, so classify the fresh screen without that guard.
-		detection = core.ProviderDetectTexts("", screen, capacityTexts, errorTexts)
+		detection = core.ProviderDetectTextsWithStreamGate("", screen, capacityTexts, errorTexts, provider.NoStreamProvenance)
 	}
 	if detection == nil {
 		return "", false
@@ -309,8 +551,64 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 		}
 		core.DieFriction(fmt.Sprintf("agent '%s' is not in the roster and is %s; pass --force to close its pane", name, state), 10, frictionLogPath, "release")
 	}
-	if svc.Runtime.Close(context.Background(), transport.Target{ID: orphan.Pane}, transport.Call{}).Value {
+	sd := core.StateDirPath(ctx, env, cwd)
+	kind := ""
+	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+		if row.Name == name && row.Pane == orphan.Pane {
+			kind = row.Kind
+			break
+		}
+	}
+	var observer ompevents.LaunchState
+	if kind == "omp" {
+		observer, _ = ompevents.ReadLaunchState(context.Background(), sd, name)
+	}
+	closed := false
+	managedHandled := false
+	if hcMode && !force {
+		var managedErr error
+		managedHandled, closed, managedErr = tryManagedOMPClose(sd, name, orphan.Pane, kind, env, svc)
+		if managedErr == nil && !managedHandled {
+			managedHandled, closed, managedErr = tryManagedPiClose(sd, name, orphan.Pane, kind, env, svc)
+		}
+		if managedErr == nil && !managedHandled {
+			// A released managed Claude/Grok worker keeps the same exact
+			// cooperative path as an active-roster worker. It is never
+			// hard-closed while its identity and channel are verifiable.
+			managedHandled, closed, managedErr = tryManagedWorkerExitClose(sd, name, orphan.Pane, kind, env, svc)
+		}
+		if managedErr != nil {
+			core.DieFriction(managedCloseDiagnostic(managedErr, "released-panes row and report"), 4, frictionLogPath, "release")
+		}
+	}
+	if !hcMode && !force && !managedHandled {
+		var legacyErr error
+		managedHandled, closed, legacyErr = tryManagedLegacyGeminiClose(sd, orphan.Pane, kind, env, svc)
+		if legacyErr != nil {
+			core.DieFriction(managedCloseDiagnostic(legacyErr, "released-panes row and report"), 4, frictionLogPath, "release")
+		}
+	}
+	if !managedHandled {
+		closed = svc.Runtime.Close(context.Background(), transport.Target{ID: orphan.Pane}, transport.Call{}).Value
+	}
+	if closed {
+		if hcMode && kind == "pi" && !managedHandled {
+			_ = pishutdown.DiscardLaunch(sd, orphan.Pane)
+		}
+		if hcMode && managedWorkerExitKind(kind) {
+			// Only an exact gone observation may clear this released
+			// worker's owned channel, including after an explicit force.
+			// The cooperative path has already discarded its own state;
+			// this is a second, inode-safe confirmation, not a new action.
+			discardWorkerExitIfGone(sd, orphan.Pane, svc)
+		}
+		if !hcMode && kind == "gemini" {
+			discardManagedLegacyByPane(sd, orphan.Pane)
+		}
 		core.ReleasedPanesForget(ctx, env, cwd, orphan.Pane)
+		if observer.Generation != "" {
+			ompevents.Cleanup(context.Background(), sd, name, observer.Generation)
+		}
 		if hcMode {
 			_, _ = fmt.Fprintf(platform.Stdout, "released %s (terminal %s closed; it was no longer in the roster)\n", name, orphan.Pane)
 		} else {
@@ -397,6 +695,68 @@ func reportEmpty(report string) bool {
 	return err != nil || info.Size() == 0
 }
 
+// releaseOpenCodeState finishes the close of an opencode worker (SOH-516):
+// it deletes the worker's own opencode session and then removes that
+// session's entries from the opencode TUI tab file, so a closed worker
+// leaves no session row and no dead tab behind. The session id is not in
+// the roster, so it is found read-only: `opencode session list` runs in the
+// worker's own directory; the listing covers the whole project, which is
+// coarser than the directory, so only sessions filtered to that directory
+// and created since the roster row's start time, with a slack, are
+// candidates — the worker opens its session when soho spawns it, and a
+// second in-window session makes the pick ambiguous and deletes none. No other project's or worker's session row
+// or tab entry is read or touched, and the tab file is rewritten
+// atomically keeping every unrelated byte. When opencode is not on PATH or
+// neither of its state files exists, this is a silent skip: the worker
+// could not have used them. Any other failure is one stderr warning; the
+// release itself never fails here.
+func releaseOpenCodeState(agent, wdir, started string, env platform.Env) {
+	if wdir == "" {
+		return
+	}
+	dbPath, tabsPath := opencodestate.Paths(env)
+	if !stateFileExists(dbPath) && !stateFileExists(tabsPath) {
+		return
+	}
+	notBefore, err := time.ParseInLocation("20060102T150405", started, time.Local) // core.NowStamp's layout
+	if err != nil {
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not cleaned (its roster start time %q is unreadable); opencode keeps the session and its tab", agent, started), frictionLogPath, "release")
+		return
+	}
+	if info, statErr := os.Stat(wdir); statErr != nil || !info.IsDir() {
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not cleaned (the directory %s is gone); opencode keeps the session and its tab", agent, wdir), frictionLogPath, "release")
+		return
+	}
+	id, found, err := opencodestate.FindWorkerSession(env, wdir, notBefore)
+	if err != nil {
+		var ambiguous *opencodestate.AmbiguousSessionError
+		if errors.As(err, &ambiguous) {
+			core.Warn(fmt.Sprintf("release: %s of '%s': none was deleted; opencode keeps the sessions and their tabs", err, agent), frictionLogPath, "release")
+			return
+		}
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not found (%v); opencode keeps the session and its tab", agent, err), frictionLogPath, "release")
+		return
+	}
+	if !found {
+		return
+	}
+	if err := opencodestate.DeleteSession(env, wdir, id); err != nil {
+		core.Warn(fmt.Sprintf("release: the opencode session %s of '%s' was not deleted (%v); its tab entries were kept", id, agent, err), frictionLogPath, "release")
+		return
+	}
+	if _, err := opencodestate.RemoveTabs(env, id); err != nil {
+		core.Warn(fmt.Sprintf("release: the opencode tab entries of '%s' were not removed (%v); 'soho gc' does not reach them", agent, err), frictionLogPath, "release")
+	}
+}
+
+func stateFileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // collaborationReleaseRefusal refuses to release a participant of an active
 // collaboration: code 10 (the lane is busy) even with --force — the
 // orchestrator stops the collaboration and finalizes it explicitly first,
@@ -431,7 +791,7 @@ func collaborationReleaseRefusal(sd, agent, pane string, ctx *core.Config, env p
 // removals. The roster is already cleaned when this runs, so a registry held
 // by another soho never fails the release: the copies stay registered,
 // with a warning, and become orphans for gc.
-func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd string) error {
+func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd string, svc transport.Services) error {
 	if keepCopies {
 		return nil
 	}
@@ -482,11 +842,129 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 		_, _ = fmt.Fprintf(platform.Stdout, "removed copy %s\n", row.Path)
 	}
 	if len(removed) == 0 {
-		return nil
+		return releaseUnregisteredCopies(sd, agent, env, cwd, svc)
 	}
 	if err := core.DropCopiesLines(sd, removed); err != nil {
 		// The removed copies' lines read as missing and gc drops them.
 		_, _ = fmt.Fprintf(platform.Stderr, "release: could not update the copy registry (%v); 'soho gc' drops the removed lines\n", err)
 	}
+	return releaseUnregisteredCopies(sd, agent, env, cwd, svc)
+}
+
+// releaseUnregisteredCopies removes the unregistered soho-mutation-* copies
+// the scan roots hold whose origin marker attributes them to the released
+// agent (SOH-553). A copy is a candidate only when the marker is readable,
+// names this project's git common dir, names the released agent as worker,
+// and its terminal is not the pane of another roster agent (a copy made by
+// this worker from a terminal that has since closed, or from a terminal the
+// command could not identify, still belongs to the worker). The identity is
+// workspace-bounded too (SOH-553 fix): a marker carrying the workspace line
+// is only this session's when that line names the releasing workspace, and a
+// legacy marker without it is removed only when its terminal is the released
+// agent's own roster pane or one of the unidentified-terminal sentinels
+// ("-", "unverified") and no machine-wide listing names that terminal —
+// worker names repeat across concurrent sessions of one repository and the
+// marker's project is shared by every worktree, so without the workspace a
+// foreign live worker's copy could otherwise read as this worker's. A copy
+// that is registered under any spelling, a copy an earlier marker leaves
+// unattributed (no worker= line), a copy of another worker or another
+// project, and anything outside the scan roots stay exactly as they are.
+// Each candidate still runs the same checks the registered removals run
+// (checkedCopy and copyDeletionGuard), so a copy inside a protected place,
+// an ancestor that is a link, or a copy holding another agent's registered
+// copy is kept with the same kept lines. Like the registry path, a failure
+// never fails the release: each kept line goes to stderr and the copy stays
+// for gc.
+func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, svc transport.Services) error {
+	rows, err := core.ReadCopies(sd)
+	if err != nil {
+		core.Warn(fmt.Sprintf("release: the unregistered copies of '%s' were not checked (%v); run 'soho gc' later", agent, err), frictionLogPath, "release")
+		return nil
+	}
+	registered := map[string]bool{}
+	for _, row := range rows {
+		registered[row.Path] = true
+		if resolved, rErr := filepath.EvalSymlinks(row.Path); rErr == nil {
+			registered[resolved] = true
+		}
+	}
+	current, projectErr := gitCommonDirResolved(cwd, env)
+	core.VisitCopyScanEntries(core.CopiesScanDirs(env, cwd), func(path, resolved string, info os.FileInfo) bool {
+		if registered[path] || registered[resolved] {
+			return true
+		}
+		marker, ok := core.ReadCopyOriginMarkerFull(originMarkerPath(path))
+		if !ok || marker.Worker != agent {
+			return true
+		}
+		if projectErr != nil || !sameOriginProject(marker.Project, current) {
+			return true
+		}
+		if owner := rosterAgentForPane(sd, marker.Terminal); owner != "" && owner != agent {
+			return true
+		}
+		// The worker name is per-workspace and the marker's project is the
+		// git common dir every worktree of this repository shares: without
+		// the workspace gate a concurrent session's live worker copy reads
+		// as this worker's own (SOH-553 fix, F1).
+		if marker.Workspace != "" {
+			if marker.Workspace != filepath.Base(sd) {
+				return true
+			}
+		} else if rosterAgentForPane(sd, marker.Terminal) != agent && marker.Terminal != "-" && marker.Terminal != registrantUnverifiedPane {
+			return true
+		} else if sweepTerminalListed(svc, marker.Terminal) {
+			return true
+		}
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+		copyResolved, parentInfo, cause := checkedCopy(path, env, cwd)
+		if cause != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%s)\n", path, cause)
+			return true
+		}
+		held, guardErr := copyDeletionGuard(path, agent, sd, env, cwd)
+		if guardErr != nil {
+			_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%v)\n", path, guardErr)
+			return true
+		}
+		if held != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, held)
+			return true
+		}
+		if err := removeCopy(copyResolved, parentInfo); err != nil {
+			if errors.Is(err, errCopyChanged) {
+				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", path)
+			} else {
+				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%v)\n", path, err)
+			}
+			return true
+		}
+		_, _ = fmt.Fprintf(platform.Stdout, "removed copy %s\n", path)
+		return true
+	})
 	return nil
+}
+
+// sweepTerminalListed answers whether the machine-wide pane listing — the
+// data `soho roster --scope server` annotates with each pane's workspace —
+// names the given terminal. It is the last-resort check for legacy origin
+// markers written before the workspace line existed: a terminal named in
+// any live session on the machine may belong to another workspace's worker,
+// and a listing whose failure the backend reports (hc) proves nothing, so both answer listed; the legacy herdr backend reports a failed read as an empty listing, which answers not listed.
+func sweepTerminalListed(svc transport.Services, pane string) bool {
+	if svc.Window == nil {
+		return true
+	}
+	rep := svc.Window.ListPanes(context.Background(), transport.Scope{All: true}, transport.Call{Timeout: herdr.Timeout})
+	if rep.Err != nil || !rep.Valid {
+		return true
+	}
+	for _, view := range rep.Value {
+		if view.PaneID == pane {
+			return true
+		}
+	}
+	return false
 }

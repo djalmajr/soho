@@ -44,7 +44,7 @@ var hcRefusedCommands = []string{
 	"send", "stats", "clean",
 	"regrid", "feedback", "tab-label",
 	"layout-plan",
-	"compact", "metrics", "promote",
+	"metrics", "promote",
 	"job", "plugin",
 }
 
@@ -114,7 +114,7 @@ func TestHcGuardRefusesEveryOtherCommand(t *testing.T) {
 	// their positive/refusal behavior is covered by their command tests.
 	allowed := map[string]bool{
 		"": true, "help": true, "-h": true, "--help": true,
-		"status": true, "wait": true, "spawn": true, "dispatch": true, "release": true, "collaborate": true,
+		"status": true, "wait": true, "spawn": true, "dispatch": true, "compact": true, "release": true, "collaborate": true,
 		"doctor": true, "config": true, "explain": true, "capabilities": true,
 		"init": true, "title": true, "inventory": true,
 		"mutation-copy": true, "review-snapshot": true, "session": true,

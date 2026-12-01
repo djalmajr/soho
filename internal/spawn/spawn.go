@@ -17,12 +17,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/layout"
+	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn/codexhooks"
@@ -31,6 +33,7 @@ import (
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 var busyRetryDelay = time.Second
@@ -47,7 +50,140 @@ const (
 	// contextWindowWindow is how long spawn waits for grok's
 	// "Context window set to" line on the visible screen.
 	contextWindowWindow = 10 * time.Second
+	// piExtensionProbeTimeout bounds the local `pi --help` capability
+	// observation; it never reaches a provider or the network.
+	piExtensionProbeTimeout = 2 * time.Second
 )
+
+// piHelpHeading recognizes Pi's own invocation line, not an arbitrary Usage
+// banner from a wrapper. The option block alone is only a structure marker.
+func piHelpHeading(line string) bool {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	if strings.HasPrefix(lower, "usage:") {
+		rest := strings.TrimSpace(strings.TrimPrefix(lower, "usage:"))
+		return rest == "pi" || strings.HasPrefix(rest, "pi ") || strings.HasPrefix(rest, "pi\t") || strings.HasPrefix(rest, "pi[")
+	}
+	return lower == "pi" || strings.HasPrefix(lower, "pi ") || strings.HasPrefix(lower, "pi\t")
+}
+
+// piOptionTokens reads indented option declarations, never prose or an
+// indented diagnostic. The grammar mirrors the kinds Pi capability parser
+// that cannot be edited from this slice.
+func piOptionTokens(line string) []string {
+	if line == "" || line == strings.TrimLeft(line, " \t") {
+		return nil
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return nil
+	}
+	first := strings.Trim(fields[0], ",.;:()[]")
+	if !strings.HasPrefix(first, "-") {
+		return nil
+	}
+	second := strings.ToLower(strings.Trim(fields[1], ",.;:()[]"))
+	for _, diagnostic := range []string{"is", "was", "does", "did", "not", "cannot"} {
+		if second == diagnostic {
+			return nil
+		}
+	}
+	if !strings.HasPrefix(second, "-") {
+		return []string{first}
+	}
+	if !strings.HasPrefix(first, "--") && !strings.HasSuffix(strings.TrimSpace(fields[0]), ",") {
+		return nil
+	}
+	return []string{first, second}
+}
+
+// piSupportsExplicitExtension observes the exact effective Pi executable
+// resolved from the supplied environment, with the supplied environment and
+// one bounded --help run. A real option declaration is required: prose,
+// diagnostics, generic banners and inconclusive help keep the legacy launch.
+func piSupportsExplicitExtension(env platform.Env, cwd string) bool {
+	program, ok := platform.FindExecutable(agentexec.Executable("pi"), env, platform.Current())
+	if !ok {
+		return false
+	}
+	res := platform.RunExecutable(program, []string{"--help"}, platform.RunOptions{
+		Env: env, TimeoutMs: int(piExtensionProbeTimeout.Milliseconds()), Cwd: cwd,
+	})
+	if res.NotFound || res.TimedOut || res.Status == nil || *res.Status != 0 {
+		return false
+	}
+	output := res.Stdout
+	if res.Stderr != "" {
+		if output != "" && !strings.HasSuffix(output, "\n") {
+			output += "\n"
+		}
+		output += res.Stderr
+	}
+	if strings.TrimSpace(output) == "" {
+		return false
+	}
+	piHelp := false
+	for _, line := range strings.Split(output, "\n") {
+		if piHelpHeading(line) {
+			piHelp = true
+		}
+		for _, token := range piOptionTokens(line) {
+			if token == "-e" || token == "--extension" {
+				return true
+			}
+		}
+	}
+	_ = piHelp // a real declaration is decisive; no declaration is inconclusive
+	return false
+}
+
+// recoverUnconfirmedLaunch makes a live launch whose cleanup Close could not
+// be confirmed reachable by the existing released-panes release path. The
+// orphan row is written only after the exact-address index succeeds, and a
+// release hint is returned only when both records actually exist.
+func recoverUnconfirmedLaunch(ctx *core.Config, env platform.Env, cwd, stateDir, name, address string, launch *pishutdown.Launch) string {
+	if launch == nil || address == "" {
+		return ""
+	}
+	manual := fmt.Sprintf("its managed Pi channel at %s was preserved; inspect terminal %s by hand (hc kill %s && hc rm %s)", launch.Dir, address, address, address)
+	if err := pishutdown.RecordLaunch(stateDir, address, launch); err != nil {
+		return manual
+	}
+	if err := core.ReleasedPanesRecordErr(ctx, env, cwd, name, address, "pi"); err != nil {
+		return manual
+	}
+	recorded := false
+	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+		if row.Name == name && row.Pane == address && row.Kind == "pi" {
+			recorded = true
+			break
+		}
+	}
+	if !recorded {
+		return manual
+	}
+	return fmt.Sprintf("its managed Pi channel and orphan row were recorded; release %s --close can recover it by terminal %s", name, address)
+}
+
+// piManagedLaunch returns the prepared channel when this is a fresh local
+// Core Pi launch with a proven extension flag. Preparation happens before
+// terminal.run and never touches the user's argv or settings.
+func piManagedLaunch(ctx *core.Config, env platform.Env, kind, stateDir, cwd string) *pishutdown.Launch {
+	if env.Get("SOHO_TRANSPORT") != "hc" || kind != "pi" || stateDir == "" {
+		return nil
+	}
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return nil
+	}
+	if !piSupportsExplicitExtension(env, cwd) {
+		return nil
+	}
+	launch, err := pishutdown.Prepare(stateDir)
+	if err != nil {
+		Warn(fmt.Sprintf("spawn: managed Pi shutdown channel was not prepared (%v); the launch continues without it", err), ctx, env, "spawn")
+		return nil
+	}
+	return launch
+}
 
 // AgentNameRE is the agent-name rule spawn enforces. The single regexp
 // definition lives in wait, which cannot import spawn (spawn depends on wait
@@ -600,14 +736,42 @@ func mcpMatches(f []string, want string) bool {
 // choice to match wantMcp (DJA-392): a session opened without the user's
 // MCP servers cannot serve a role that needs them, nor the reverse.
 func FindReusableMcp(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort string, ctx *core.Config, env platform.Env, cwd string) (string, string, bool) {
-	return findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, ctx, env, cwd, core.StateDirPath(ctx, env, cwd))
+	policy := ""
+	if kind == "omp" {
+		var err error
+		policy, err = managedOMPPolicy(env, cwd, role)
+		if err != nil {
+			return "", "", false
+		}
+	}
+	row, unavailable, blocked := findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, policy, ctx, env, cwd, core.StateDirPath(ctx, env, cwd))
+	selected, _, _ := strings.Cut(row, "\t")
+	return selected, unavailable, blocked
 }
 
-func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort string, ctx *core.Config, env platform.Env, cwd, sd string) (string, string, bool) {
-	rt := backend.New(env).Runtime
+// Keep the same last row per name as RosterLine, in retained roster order.
+func lastRosterRows(rows []string) []string {
+	last := make(map[string]int, len(rows))
+	for i, row := range rows {
+		name, _, _ := strings.Cut(row, "\t")
+		last[name] = i
+	}
+	retained := rows[:0]
+	for i, row := range rows {
+		name, _, _ := strings.Cut(row, "\t")
+		if last[name] == i {
+			retained = append(retained, row)
+		}
+	}
+	return retained
+}
+
+// Return the exact row that passed selection, so emission can verify it again.
+func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, ompPolicy string, ctx *core.Config, env platform.Env, cwd, sd string) (string, string, bool) {
+	svc := backend.New(env)
 	multi := core.Cfg(ctx, "multi_role", "on", env)
 	blockedName, blockedCause, crossHit := "", "", ""
-	for _, line := range core.RosterRows(sd) {
+	for _, line := range lastRosterRows(core.RosterRows(sd)) {
 		if line == "" {
 			continue
 		}
@@ -619,11 +783,22 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 			return ""
 		}
 		nm := at(0)
-		if nm == "" || name != "" && nm != name || at(2) != kind || at(6) != workerCwd {
+		if nm == "" || name != "" && nm != name || at(2) != kind || at(6) != workerCwd || envDropMarker(f) != "" {
 			continue
 		}
 		if !effortMatches(f, wantEffort) {
 			continue
+		}
+		if kind == "omp" {
+			if nativeOMPManaged(kind, env) {
+				// An exact native row may predate the receipt column; its
+				// identity is proved from the live record below.
+				if at(9) != wantApprovals {
+					continue
+				}
+			} else if !ompPolicyRecorded(f) || at(9) != wantApprovals {
+				continue
+			}
 		}
 		isSame := at(3) == role
 		wModel, wApprovals := "", ""
@@ -670,7 +845,7 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 				continue
 			}
 		}
-		state, cause := agentGetState(rt, nm)
+		state, cause := agentGetState(svc.Runtime, nm)
 		if state == "unavailable" {
 			if isSame && blockedName == "" {
 				blockedName, blockedCause = nm, cause
@@ -678,11 +853,17 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 			continue
 		}
 		if state == "idle" || state == "done" {
+			if kind == "omp" && !ompSelectionReady(kind, svc, sd, f, ompPolicy, env, cwd) {
+				if name != "" {
+					refuseOMPReuse()
+				}
+				continue
+			}
 			if isSame {
-				return nm, "", false
+				return line, "", false
 			}
 			if crossHit == "" {
-				crossHit = nm
+				crossHit = line
 			}
 		}
 	}
@@ -699,21 +880,25 @@ func effortMatches(f []string, want string) bool {
 }
 
 func EmitReuse(name, role, kind string, ctx *core.Config, env platform.Env, cwd string) bool {
-	return emitReuse(name, role, kind, "", "default", ctx, env, cwd)
+	sd := core.StateDirPath(ctx, env, cwd)
+	return emitReuse(sd, core.RosterLine(sd, name), role, kind, "", "default", env, nil)
 }
 
-func emitReuse(name, role, kind, qualifiedProfile, modelChoice string, ctx *core.Config, env platform.Env, cwd string) bool {
-	sd := core.StateDirPath(ctx, env, cwd)
-	line := core.RosterLine(sd, name)
-	if line == "" {
+func emitReuse(sd, line, role, kind, qualifiedProfile, modelChoice string, env platform.Env, verify func()) bool {
+	f := strings.Split(line, "\t")
+	name, prev := fieldAt(f, 0), fieldAt(f, 3)
+	if name == "" || envDropMarker(f) != "" || kind == "omp" && verify == nil {
 		return false
 	}
-	f := strings.Split(line, "\t")
-	prev := fieldAt(f, 3)
-	if prev != role {
-		core.RosterSetRole(sd, name, role)
-		line = core.RosterLine(sd, name)
-		f = strings.Split(line, "\t")
+	if env.Get("SOHO_TRANSPORT") == "hc" && !core.WorkerLifecycleHeld(sd, name) {
+		unlock, err := core.LockWorkerLifecycle(sd, name)
+		if err != nil {
+			core.DieFriction("spawn: "+err.Error(), 4, "", "spawn")
+		}
+		defer unlock()
+	}
+	if !commitReuseRole(sd, name, line, role, verify) {
+		return false
 	}
 	// model, effort and agent_args are the roster columns the spawn recorded
 	// (8, 14, 13); a missing value comes out as "".
@@ -732,6 +917,66 @@ func emitReuse(name, role, kind, qualifiedProfile, modelChoice string, ctx *core
 	}
 	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
 	return true
+}
+
+// Compare and update the last row for the name under the roster lock.
+// Roster writers such as append do not take the worker lifecycle lock.
+func commitReuseRole(sd, name, expected, role string, verify func()) (matched bool) {
+	core.WithRosterLock(sd, func() {
+		path := filepath.Join(sd, "agents.tsv")
+		content, err := platform.ReadTextFile(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				core.DieFriction("spawn: could not read the roster for reuse: "+text.SanitizeCause(err.Error()), 4, "", "spawn")
+			}
+			return
+		}
+		lines := strings.Split(content, "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := lines[i]
+			rowName, _, _ := strings.Cut(line, "\t")
+			if rowName != name || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if line != expected {
+				return
+			}
+			if verify != nil {
+				verify()
+			}
+			f := strings.Split(line, "\t")
+			if previous := fieldAt(f, 3); previous != role {
+				history := fieldAt(f, 10)
+				if history == "" {
+					history = previous
+				} else if !slices.Contains(strings.Split(history, ","), previous) {
+					history += "," + previous
+				}
+				if history != "" {
+					history += ","
+				}
+				for len(f) < 11 {
+					f = append(f, "")
+				}
+				f[3], f[10] = role, history+role
+				lines[i] = strings.Join(f, "\t")
+				updated := strings.Join(lines, "\n")
+				if !strings.HasSuffix(updated, "\n") {
+					updated += "\n"
+				}
+				if err := platform.AtomicWrite(path, updated); err != nil {
+					core.DieFriction("spawn: could not update reused worker role: "+text.SanitizeCause(err.Error()), 4, "", "spawn")
+				}
+			}
+			matched = true
+			return
+		}
+	})
+	return matched
+}
+
+func refuseStaleReuse(name string) {
+	platform.Die(fmt.Sprintf("spawn: roster changed while checking reusable worker '%s'; retry spawn", name), 4)
 }
 
 func fieldAt(values []string, i int) string {
@@ -772,6 +1017,11 @@ func warnStartupBlocked(name, kind, state string, ev startup.Evaluation, ctx *co
 // gateReuse assesses the visible screen before an eligible reuse emits ready.
 // A refusal keeps the existing roster registration and pane.
 func gateReuse(svc transport.Services, name, role, kind string, ctx *core.Config, env platform.Env, cwd string) {
+	sd := core.StateDirPath(ctx, env, cwd)
+	gateReuseRow(svc, name, role, kind, sd, core.RosterLine(sd, name), ctx, env, cwd)
+}
+
+func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx *core.Config, env platform.Env, cwd string) {
 	// SOH-201 phase B: a reusable native opencode worker is qualified by its
 	// own terminal record, never by its display name. One Get on the
 	// roster's terminal id; the record's identity must match the queried
@@ -780,7 +1030,6 @@ func gateReuse(svc transport.Services, name, role, kind string, ctx *core.Config
 	// else refuses the reuse with the fixed exit-4 line, before any role
 	// change, ready emission, input or close.
 	if kind == "opencode" && env.Get("SOHO_TRANSPORT") == "hc" {
-		line := core.RosterLine(core.StateDirPath(ctx, env, cwd), name)
 		queried := transport.Target{ID: fieldAt(strings.Split(line, "\t"), 1)}
 		ready := queried.ID != ""
 		if ready {
@@ -796,8 +1045,6 @@ func gateReuse(svc transport.Services, name, role, kind string, ctx *core.Config
 	if !startup.Enabled(kind) && !agyGate {
 		return
 	}
-	sd := core.StateDirPath(ctx, env, cwd)
-	line := core.RosterLine(sd, name)
 	if line == "" {
 		return
 	}
@@ -812,6 +1059,9 @@ func gateReuse(svc transport.Services, name, role, kind string, ctx *core.Config
 		return
 	}
 	f := strings.Split(line, "\t")
+	if !commitReuseRole(sd, name, line, fieldAt(f, 3), nil) {
+		refuseStaleReuse(name)
+	}
 	out := jsonjs.O("name", name, "pane_id", fieldAt(f, 1), "kind", kind, "role", role, "family", fieldAt(f, 4), "reused", true, "previous_role", fieldAt(f, 3), "effort", fieldAt(f, 14), "model", fieldAt(f, 8), "agent_args", fieldAt(f, 13), "status", "blocked_at_startup")
 	if port := core.RosterE2EPort(f); port != "" {
 		out.Set("e2e_port", port)
@@ -826,14 +1076,41 @@ func gateReuse(svc transport.Services, name, role, kind string, ctx *core.Config
 	platform.Die("", 7)
 }
 
+func reuseSelected(svc transport.Services, sd, line string, o spawnOptions, kind, modelChoice string, configuredArgs []string, ctx *core.Config, env platform.Env, cwd string) {
+	name, _, _ := strings.Cut(line, "\t")
+	if current := core.RosterLine(sd, name); current != line {
+		if envDropMarker(strings.Split(current, "\t")) != "" {
+			refuseSpawnEnvDrop("worker has an environment removal policy; use --fresh")
+		}
+		refuseStaleReuse(name)
+	}
+	qualifiedProfile := gateConfiguredReuse(svc.Terminal, line, o, kind, configuredArgs, env)
+	gateReuseRow(svc, name, o.role, kind, sd, line, ctx, env, cwd)
+	var verify func()
+	if kind == "omp" {
+		fields := strings.Split(line, "\t")
+		verify = func() {
+			if !ompSelectionReady(kind, svc, sd, fields, o.ompPolicyPath, env, cwd) {
+				refuseOMPReuse()
+			}
+		}
+	}
+	if !emitReuse(sd, line, o.role, kind, qualifiedProfile, modelChoice, env, verify) {
+		refuseStaleReuse(name)
+	}
+}
+
 // Qualify the selected worker before any rename or report/role mutation. Reuse
 // keeps its current process/configuration; this observation applies no overrides
 // and does not make the subsequent operations an atomic identity reservation.
 func gateConfiguredReuse(rt transport.Runtime, line string, o spawnOptions, kind string, args []string, env platform.Env) string {
+	f := strings.Split(line, "\t")
+	if envDropMarker(f) != "" {
+		refuseSpawnEnvDrop("worker has an environment removal policy; use --fresh")
+	}
 	if o.launchProfile.Name == "" || env.Get("SOHO_TRANSPORT") == "hc" {
 		return ""
 	}
-	f := strings.Split(line, "\t")
 	s := configuredSpawnRequest(o, kind, args)
 	s.Name, s.PaneID = fieldAt(f, 0), fieldAt(f, 1)
 	if preflight, ok := rt.(transport.ConfiguredLaunchReuse); ok {
@@ -855,10 +1132,11 @@ func defaultValue(value, fallback string) string {
 
 type spawnOptions struct {
 	role, name, kind, direction, ratio, cwd, pane, timeout, effort, model, approvals, reuse, tabLabel, mcp, card string
-	nameSet, cardSet, cwdSet                                                                                     bool
+	nameSet, cardSet, cwdSet, reuseSet, paneSet                                                                  bool
 	force                                                                                                        bool
 	native                                                                                                       []string
 	envFrom                                                                                                      []string
+	envDrop                                                                                                      []string
 	envSnapshot                                                                                                  map[string]string
 	registryDir                                                                                                  string
 	blockedAtStartup                                                                                             bool
@@ -867,17 +1145,33 @@ type spawnOptions struct {
 	launchProfile                                                                                                kinds.LaunchProfile
 	nativeArgsSnapshot                                                                                           string
 	loginShell                                                                                                   string
+	// ompLaunch pins the legacy agent.start terminal until startup confirms
+	// the session. The confirmed observation supplies the reuse receipt.
+	ompLaunch         *ompStartupAgent
+	ompPolicyPath     string
+	launchModel       string
+	effectiveAtLaunch string
+	modelState        string
+	// legacyGemini pins the private launcher root prepared for a newly
+	// allocated legacy Gemini pane until its exact receipt is bound.
+	legacyGemini *workerexit.LegacyLaunch
 	// piStartScreen is hc's post-ready screen read, reused for the thinking
 	// footer so a fresh pi terminal keeps its established single-read start.
 	piStartScreen      string
 	piStartScreenOK    bool
 	piStartScreenTried bool
+	// SOH-548: the effective-model check of a fresh opencode worker.
+	// modelCheckRan gates the spawn JSON keys; modelVerified is false when
+	// neither the database nor the footer could be read.
+	modelCheckRan  bool
+	modelVerified  bool
+	effectiveModel string
 }
 
 // spawnValueOption is the authoritative option/value grammar; values may look like flags.
 func spawnValueOption(arg string) bool {
 	switch arg {
-	case "--env-from", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp":
+	case "--env-from", "--env-drop", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp":
 		return true
 	}
 	return false
@@ -889,7 +1183,7 @@ func hasSpawnEnvOption(argv []string) bool {
 		if arg == "--" {
 			break
 		}
-		if arg == "--env-from" {
+		if arg == "--env-from" || arg == "--env-drop" {
 			return true
 		}
 		if spawnValueOption(arg) {
@@ -911,7 +1205,7 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 		}
 		switch a {
 		case "--reuse":
-			o.reuse = "on"
+			o.reuse, o.reuseSet = "on", true
 			continue
 		case "--fresh":
 			o.reuse = "off"
@@ -927,6 +1221,9 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 			}
 		}
 		if i+1 >= len(argv) {
+			if a == "--env-drop" {
+				refuseSpawnEnvDrop("--env-drop expects a name")
+			}
 			if a == "--env-from" {
 				refuseSpawnEnv()
 			}
@@ -937,6 +1234,8 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 		switch a {
 		case "--env-from":
 			o.envFrom = append(o.envFrom, v)
+		case "--env-drop":
+			o.envDrop = append(o.envDrop, v)
 		case "--tab-label":
 			o.tabLabel = v
 		case "--mcp":
@@ -970,7 +1269,7 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 				o.cwd = filepath.Clean(v)
 			}
 		case "--pane":
-			o.pane = v
+			o.pane, o.paneSet = v, true
 		case "--timeout":
 			o.timeout = v
 		}
@@ -978,19 +1277,7 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 	return o
 }
 
-// The optional approval receipt follows the existing optional E2E port.
-const ompApprovalColumn = 17
-
 var ompModelRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:/@+-]*$`)
-
-// The recorded launch option is required even for historical rows whose
-// approval and MCP labels happen to match the new request.
-func ompReuseVerified(line, approvals, approvalMode string) bool {
-	f := strings.Split(line, "\t")
-	return fieldAt(f, 2) == "omp" && fieldAt(f, 9) == approvals &&
-		fieldAt(f, 13) == "" && fieldAt(f, 15) == "inherit" &&
-		fieldAt(f, ompApprovalColumn) == approvalMode
-}
 
 func approvalsOk(value string) bool {
 	return value == "ask" || value == "edits" || value == "auto" || value == "full" || value == "unsandboxed"
@@ -1033,12 +1320,16 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}()
 	}
 	var o spawnOptions
+	// Only a root prepared for a launch that never started may be retired;
+	// once a pane exists its channel is kept for operator recovery.
+	defer discardPlannedLegacyGemini(&o)
 	modelChoice := "default"
 	// Explicit handoff admission and snapshot precede even warning writes,
 	// caller checks, naming and reuse. The snapshot map itself stays private.
 	explicitEnv := hasSpawnEnvOption(argv)
 	if explicitEnv {
 		o = parseArgs(argv, cwd)
+		prepareSpawnEnvDrop(&o, env)
 		prepareSpawnEnv(&o, ctx, env, cwd)
 	}
 	// Classify and clean up first; only the text handed to the outer CLI
@@ -1126,15 +1417,17 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	core.ResolveRole(o.role, env, cwd)
 	flagModel := o.model
 	res := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
-	if res.Kind == "omp" && env.Get("SOHO_TRANSPORT") == "hc" {
-		core.DieFriction("spawn: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, "", "spawn")
-	}
+	// A managed native OMP spawn is admitted only through the versioned
+	// profile resolved and validated below. An ordinary (empty-profile) OMP
+	// start under hc stays explicitly unsupported in the backend.
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: hc has no rename; the orchestrator keeps its
 		// terminal name and nothing else happens.
 		warnOnce("hc-no-rename", "spawn: transport=hc has no rename; the orchestrator keeps its terminal name", ctx, env, cwd, admissionOnly, warn)
 	}
-	deferRename := res.Kind == "omp"
+	// A managed native OMP launch has no pane to rename: hc has no rename
+	// verb, so it must not enter the legacy OMP deferred-rename path.
+	deferRename := res.Kind == "omp" && env.Get("SOHO_TRANSPORT") != "hc"
 	if res.Kind == "opencode" && env.Get("SOHO_TRANSPORT") != "hc" {
 		selector, err := core.OpenCodeTUIProfile(ctx, env)
 		if err != nil {
@@ -1264,13 +1557,24 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "omp" && (native != "" || len(o.native) != 0) {
 		core.DieFriction("spawn: omp does not accept extra native args; set model, effort and approvals with Soho options", 2, "", "spawn")
 	}
+	if kind == "omp" {
+		policy, err := managedOMPPolicy(env, cwd, o.role)
+		if err != nil {
+			core.DieFriction("spawn: "+err.Error(), 2, "", "spawn")
+		}
+		o.ompPolicyPath = policy
+		if o.reuse == "on" && o.name != "" && o.pane == "" && reuseDir != "" {
+			guardOMPReuseName(svc, reuseDir, o, env, cwd)
+		}
+	}
 	request := newLaneReuseRequest(o, res, reuseDir, native, ctx, env, cwd)
+	request.ompLegacy = svc.Legacy
 	modelSpec, modelChoice := modelForRequest(flagModel, res)
 	request.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, env, func(string) {})
 	var plan laneSpawnPlan
 	var capacity core.WorkerCapacity
 	var refuseParts []string
-	var reused, unavailable string
+	var reuseRow, unavailable string
 	if !admissionOnly {
 		if o.pane == "" && !o.force {
 			refuseParts = core.PressureRefuseParts(ctx, env, cwd)
@@ -1279,7 +1583,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			plan = request.planLaneSpawn(o, res.LaneModels, svc.Runtime)
 		} else if lane == "" && o.reuse == "on" && o.pane == "" && reuseDir != "" {
 			fixed := request.forModel(request.model)
-			reused, unavailable, _ = findReusableMcpAt(o.role, kind, o.cwd, o.name, fixed.model, o.approvals, o.mcp, fixed.effort, ctx, env, cwd, reuseDir)
+			reuseRow, unavailable, _ = findReusableMcpAt(o.role, kind, o.cwd, o.name, fixed.model, o.approvals, o.mcp, fixed.effort, o.ompPolicyPath, ctx, env, cwd, reuseDir)
 		}
 	}
 	// Fixed-model profiles can be validated before taking the global
@@ -1289,7 +1593,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		if admissionOnly {
 			return
 		}
-		if plan.action == "different-name" || (plan.action == "" || plan.action == "open") && reused == "" && unavailable == "" && len(refuseParts) == 0 {
+		if plan.action == "different-name" || (plan.action == "" || plan.action == "open") && reuseRow == "" && unavailable == "" && len(refuseParts) == 0 {
 			capacity = core.WorkerCapacityAt(ctx, env, reuseDir, plan.decision.Gone...)
 		}
 		if plan.action == "different-name" {
@@ -1298,10 +1602,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		if plan.action == "reuse" && plan.candidate.modelSpec != "" {
 			modelSpec = plan.candidate.modelSpec
 		}
-		opens := (plan.action == "" || plan.action == "open") && reused == "" && unavailable == ""
+		opens := (plan.action == "" || plan.action == "open") && reuseRow == "" && unavailable == ""
 		nativeProfile := ""
-		if kind == "opencode" {
+		switch kind {
+		case "opencode":
 			nativeProfile = kinds.OpenCodePrimaryProfile
+		case "omp":
+			if env.Get("SOHO_TRANSPORT") == "hc" {
+				nativeProfile = kinds.OMPNativeManagedProfile
+			}
 		}
 		canStart := env.Get("SOHO_TRANSPORT") != "hc" || kinds.NativeStatusSupported(kind, nativeProfile)
 		if opens && canStart && len(refuseParts) == 0 && !capacity.Full {
@@ -1349,6 +1658,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if profileErr != nil {
 		core.DieFriction(profileErr.Error(), 2, "", "spawn")
 	}
+	preflightSpawnEnvDrop(o, kind, profile, env)
 	var configuredArgs []string
 	if profile.Name != "" {
 		o.launchProfile = profile
@@ -1377,27 +1687,25 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if len(res.LaneModels) == 0 {
 		selectOpenModel()
 	}
-	if kind == "omp" {
-		line := ""
-		name := reused
-		if plan.action == "reuse" {
-			line = plan.candidate.line
-			name = fieldAt(strings.Split(line, "\t"), 0)
+	reused, _, _ := strings.Cut(reuseRow, "\t")
+	finishAdmission := func() {
+		if deferRename {
+			EnsureOrchestratorName(ctx, env, cwd, "spawn")
 		}
-		if name != "" {
-			current := core.RosterLine(reuseDir, name)
-			if (line != "" && current != line) || !ompReuseVerified(current, o.approvals, ompApproval) {
-				core.DieFriction("spawn: omp worker has no matching verified launch approval and MCP record; release it or use --fresh", 2, "", "spawn")
-			}
+		for _, emit := range admittedWarnings {
+			emit()
 		}
 	}
-	if deferRename {
-		EnsureOrchestratorName(ctx, env, cwd, "spawn")
+	// A managed OMP reuse or refusal keeps ancillary writes behind the
+	// identity check and the exact-row commit. Stale rows are pruned when
+	// a later spawn opens a worker.
+	ompReadOnly := kind == "omp" && (reused != "" || unavailable != "" || capacity.Full ||
+		len(refuseParts) > 0 || plan.action != "" && plan.action != "open")
+	sd := reuseDir
+	if !ompReadOnly {
+		finishAdmission()
+		sd = core.StateDir(ctx, env, cwd)
 	}
-	for _, emit := range admittedWarnings {
-		emit()
-	}
-	sd := core.StateDir(ctx, env, cwd)
 	// A native registration hint must be absolute.
 	if filepath.IsAbs(sd) {
 		o.registryDir = sd
@@ -1407,7 +1715,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	var occupiedNames []string
 	if plan.action != "" {
 		d := plan.decision
-		for _, row := range d.GoneRows {
+		goneRows := d.GoneRows
+		if ompReadOnly {
+			goneRows = nil
+		}
+		for _, row := range goneRows {
 			fields := strings.Split(row, "\t")
 			gone := fieldAt(fields, 0)
 			removed, err := core.RosterRemoveIf(sd, fieldAt(fields, 1), row)
@@ -1426,9 +1738,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		selected, actual := fieldAt(f, 0), fieldAt(f, 2)
 		switch plan.action {
 		case "reuse":
-			qualifiedProfile := gateConfiguredReuse(svc.Terminal, line, o, actual, configuredArgs, env)
-			gateReuse(svc, selected, o.role, actual, ctx, env, cwd)
-			emitReuse(selected, o.role, actual, qualifiedProfile, modelChoice, ctx, env, cwd)
+			reuseSelected(svc, sd, line, o, actual, modelChoice, configuredArgs, ctx, env, cwd)
+			if ompReadOnly {
+				finishAdmission()
+			}
 			sameTreeEditors(selected, o.role, fieldAt(f, 6), sd, env, cwd, ctx)
 			Warn(fmt.Sprintf("reusing idle lane '%s' worker '%s' as %s; existing session context is retained", lane, selected, o.role), ctx, env, "spawn")
 			return
@@ -1468,10 +1781,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	if reused != "" {
-		qualifiedProfile := gateConfiguredReuse(svc.Terminal, core.RosterLine(sd, reused), o, kind, configuredArgs, env)
-		previous := fieldAt(strings.Split(core.RosterLine(sd, reused), "\t"), 3)
-		gateReuse(svc, reused, o.role, kind, ctx, env, cwd)
-		emitReuse(reused, o.role, kind, qualifiedProfile, modelChoice, ctx, env, cwd)
+		previous := fieldAt(strings.Split(reuseRow, "\t"), 3)
+		reuseSelected(svc, sd, reuseRow, o, kind, modelChoice, configuredArgs, ctx, env, cwd)
+		if ompReadOnly {
+			finishAdmission()
+		}
 		sameTreeEditors(reused, o.role, o.cwd, sd, env, cwd, ctx)
 		if previous == o.role {
 			Warn(fmt.Sprintf("reusing idle worker '%s' (%s, %s; dispatch to '%s'); existing session context is retained", reused, kind, o.role, reused), ctx, env, "spawn")
@@ -1508,6 +1822,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		return name
 	}
+	if nativeOMPManaged(kind, env) && o.name != "" && nameTaken(o.name) {
+		core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
+	}
 	if o.name != "" {
 		if nameTaken(o.name) {
 			taken := o.name
@@ -1519,6 +1836,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	} else {
 		base := o.role
+		if nativeOMPManaged(kind, env) && nameTaken(base) {
+			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", base), 4, "", "spawn")
+		}
 		o.name = uniqueName(base)
 		if !AgentNameRE.MatchString(o.name) {
 			core.DieFriction(fmt.Sprintf("invalid agent name '%s' (must match [a-z][a-z0-9_-]{0,31})", o.name), 2, "", "")
@@ -1531,8 +1851,34 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			_, _ = fmt.Fprint(platform.Stderr, o.outputText(fmt.Sprintf("soho: spawn: the new worker is '%s' ('%s' is already live); dispatch to '%s'\n", o.name, base, o.name)))
 		}
 	}
+	// The native OMP binding is a single file per worker name. Hold the
+	// lifecycle lock from the final name check through materialization,
+	// launch, and registration so another spawn cannot replace its generation.
+	if nativeOMPManaged(kind, env) {
+		if !core.WorkerLifecycleHeld(sd, o.name) {
+			unlock, err := core.TryLockWorkerLifecycle(sd, o.name)
+			if err != nil {
+				core.DieFriction(fmt.Sprintf("spawn: cannot reserve managed OMP worker '%s': %v", o.name, err), 4, "", "spawn")
+			}
+			defer unlock()
+		}
+		if existing := core.RosterLine(sd, o.name); existing != "" {
+			core.DieFriction(fmt.Sprintf("spawn: managed OMP worker '%s' already has a roster row; reuse or release it before spawning", o.name), 4, "", "spawn")
+		}
+		if nameTaken(o.name) {
+			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
+		}
+	}
 	native, agentArgs := freshSpawnArgs(o, lane, kind, ctx, env, cwd, res, false)
+	if kind == "omp" {
+		if nativeOMPManaged(kind, env) {
+			agentArgs = armOMPEventsCore(&o, env, cwd, sd, agentArgs)
+		} else {
+			agentArgs = armOMPEvents(&o, env, cwd, sd, agentArgs)
+		}
+	}
 	warnFreshSpawnModelOrigin(o, kind, modelSpec, lane, res, ctx, env, cwd, warn)
+	guardOpenCodeListedModel(&o, ctx, env, kind)
 	if explainMismatch != nil {
 		explainMismatch()
 	}
@@ -1614,6 +1960,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			t := layout.HerdTabPane(ctx, o.cwd, o.tabLabel, o.role, paneEnv, cwd, func() {
 				configuredOwned = true
 				reserveForNewShell()
+				prepareLegacyGeminiLauncher(&o, env, paneEnv, svc)
 			})
 			o.pane = t.Pane
 			created = true
@@ -1632,6 +1979,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 				ratio = "0.5"
 			}
 			reserveForNewShell()
+			prepareLegacyGeminiLauncher(&o, env, paneEnv, svc)
 			// The split runs with the pane's registry/E2E env, and its
 			// SOHO_CREATED_E2E_PANE write-back lands in that same env.
 			s := backend.New(paneEnv).Window.Split(context.Background(), transport.Open{Anchor: anchor, Direction: o.direction, Cwd: o.cwd, Ratio: &ratio}, transport.Call{})
@@ -1654,6 +2002,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if err := taskreport.RetireTaskReportPointer(sd, o.name); err != nil {
 		core.DieFriction("spawn: could not retire task pointer: "+err.Error(), 4, "", "")
 	}
+	// Mark the root before submitting the launch. A failure before bind can
+	// occur while the subprocess is already running.
+	markLegacyGeminiStart(&o)
+	launchAt := time.Now()
 	blocked := false
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
@@ -1666,6 +2018,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	} else if o.launchProfile.Name != "" {
 		blocked = startConfiguredSpawn(svc, o, kind, configuredOwned, agentArgs)
 	} else {
+		if kind == "omp" {
+			o.ompLaunch = &ompStartupAgent{}
+		}
 		blocked = startAgent(o, kind, env, created, agentArgs)
 	}
 	layout.RestoreFocusIfStolen(focusBefore, o.pane, o.direction, env)
@@ -1674,6 +2029,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && o.launchProfile.Name == "" {
 		lastState, lastScreen, blocked = checkStartWindow(o, kind, env, created, agentArgs, ctx)
 	}
+	ompSetup := kind == "omp" && isOMPSetupWizard(lastScreen)
+	blocked = blocked || ompSetup
 	if kind == "codex" && !o.blockedAtStartup {
 		if blocked {
 			lastScreen = agentReadText(svc.Runtime, o.name, "visible", intPtr(40))
@@ -1690,28 +2047,71 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	if !blocked && lastState != "unavailable" {
-		if p := provider.ProviderDetect(lastState, lastScreen); p != nil && p.Status == "provider-error" && p.Auth {
+		if p := provider.ProviderDetectTextsWithStreamGate(lastState, lastScreen, "", "", provider.NoStreamProvenance); p != nil && p.Status == "provider-error" && p.Auth {
 			core.DieFriction(fmt.Sprintf("agent '%s' (%s) hit a terminal provider authentication error right after start: %s; pane %s stays open for inspection", o.name, kind, p.Cause, o.pane), 14, "", "")
 		}
 	}
 	// #360: a fresh legacy Pi with an effective --no-mcp must still exist,
 	// under the same identity, after the observation window. This runs before
 	// stale-row cleanup, roster append and the ready result.
-	legacyPiStartupAdmission(o, kind, env, agentArgs, lastScreen)
+	// gh541 F3: a transport-confirmed blocked start is already a managed
+	// result (screen, live row, exit 7). The ready-only Pi identity gate
+	// must not turn it into an exit-4 refusal when a blocked worker has not
+	// published a session identifier yet. Ready starts keep the check.
+	if !blocked {
+		legacyPiStartupAdmission(o, kind, env, agentArgs, lastScreen)
+	}
+	// SOH-548: a fresh opencode must open the model it was asked for, not the
+	// one its recents hold. Like the hc path this runs before the ready
+	// result and before the roster row, so a refusal leaves no live row; the
+	// worker is closed and the spawn exits 7, the same startup family as the
+	// pi key check (legacy only: under hc the start helper already ran it at the terminal address). An unreadable source only warns and marks the model
+	// unverified.
+	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && kind == "opencode" && o.model != "" {
+		o.modelCheckRan = true
+		check := verifyOpenCodeStartModel(svc.Runtime, env, o.name, o.cwd, o.model, launchAt)
+		switch check.state {
+		case openCodeModelMismatch:
+			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.name}, transport.Call{})
+			if closed.Err != nil || !closed.Value {
+				Warn(fmt.Sprintf("spawn: could not close pane %s after the effective-model check refused the start; it may still hold the name '%s'", o.pane, o.name), ctx, env, "spawn")
+			}
+			core.DieFriction(o.outputText(openCodeModelMismatchMessage(o.name, o.model, check.effective, env)), 7, "", "spawn")
+		case openCodeModelUnreadable:
+			Warn(openCodeModelUnreadableMessage(o.name, env), ctx, env, "spawn")
+		default:
+			o.modelVerified = true
+			o.effectiveModel = check.effective
+		}
+	}
+	bindLegacyGeminiLaunch(&o, svc, env, blocked)
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
 		core.RosterRemove(sd, stale[0])
 		Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", stale[0], stale[1]), ctx, env, "spawn")
 	}
 	// DJA-392 fatia 2 R2: the effective MCP choice (inherit, none or a
-	// canonical list, DJA-693) is the
-	// row's last field; reopen reads it and passes --mcp <value> to the
+	// canonical list, DJA-693) has a fixed column. Reopen passes it to the
 	// respawn, so a worker keeps the MCP it was opened with.
 	row := []string{o.name, o.pane, kind, o.role, family, boolInt(created), o.cwd, core.NowStamp(platform.Now()), o.model, defaultValue(o.approvals, "auto"), o.role, lane, boolText(burst), native, o.effort, o.mcp}
-	if e2ePort != "" || ompApproval != "" {
+	if e2ePort != "" || ompApproval != "" || len(o.envDrop) != 0 {
 		row = append(row, e2ePort)
 	}
-	if ompApproval != "" {
+	if ompApproval != "" || len(o.envDrop) != 0 {
 		row = append(row, ompApproval)
+	}
+	envDrop := ""
+	if len(o.envDrop) != 0 {
+		envDrop = envDropPrefix + strings.Join(o.envDrop, ",")
+	}
+	receipt := ""
+	if o.ompLaunch != nil {
+		receipt = ompPolicyReceipt(o.ompPolicyPath, o.approvals, *o.ompLaunch)
+	}
+	if envDrop != "" || receipt != "" {
+		row = append(row, envDrop)
+	}
+	if receipt != "" {
+		row = append(row, receipt)
 	}
 	core.RosterAppend(sd, row)
 	// A spawn that re-rosters a released pane (spawn --pane on it) retires
@@ -1800,6 +2200,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			warnStartupBlocked(o.name, kind, lastState, startupGateEv, ctx, env)
 			blocked = true
 		}
+	}
+	if ompSetup {
+		startupGate, startupGateEv = true, startup.Evaluation{Verdict: startup.VerdictBlocked, Reason: "setup-required", Source: startup.SourceVisible}
+		Warn(fmt.Sprintf("agent '%s' (omp) startup is blocked in pane %s; no input was sent; complete OMP setup in the pane before sending tasks", o.name, o.pane), ctx, env, "spawn")
 	}
 	agyLoginScreen := ""
 	if kind == "agy" && env.Get("SOHO_TRANSPORT") != "hc" {
@@ -1890,6 +2294,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		return "ready"
 	}())
+	if o.modelState != "" {
+		out.Set("launch_model", o.launchModel)
+		if o.effectiveAtLaunch == "" {
+			out.Set("effective_effort_at_launch", nil)
+		} else {
+			out.Set("effective_effort_at_launch", o.effectiveAtLaunch)
+		}
+		out.Set("effective_effort_state", o.modelState)
+	}
 	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile {
 		// SOH-201 phase B: disclose the known launch profile name only; the
 		// profile's environment never reaches the JSON or the roster.
@@ -1903,6 +2316,16 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	if effortEffective != "" {
 		out.Set("effort_effective", effortEffective)
+	}
+	if o.modelCheckRan {
+		// SOH-548: the effective model of a fresh opencode that asked for
+		// one. model_verified is false when neither the database nor the
+		// footer could be read; then effective_model is absent because
+		// nothing was read to name.
+		out.Set("model_verified", o.modelVerified)
+		if o.effectiveModel != "" {
+			out.Set("effective_model", o.effectiveModel)
+		}
 	}
 	if burst {
 		out.Set("burst", true)
@@ -1936,7 +2359,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			lines = nil
 		}
 		var screen string
-		if agyLoginScreen != "" {
+		if ompSetup {
+			// Print the same identity-checked viewport that proved the
+			// refusal. There is no second diagnostic read after the window.
+			screen = o.outputText(lastScreen)
+		} else if agyLoginScreen != "" {
 			screen = agyLoginScreen
 		} else if env.Get("SOHO_TRANSPORT") == "hc" {
 			reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible", Lines: lines}, transport.Call{})
@@ -2151,7 +2578,7 @@ func startAgent(o spawnOptions, kind string, env platform.Env, created bool, arg
 	}
 	rt := svc.Terminal
 	for tries := 0; ; tries++ {
-		if startup.CurrentPlatform() != "win32" && (!created || tries > 0) {
+		if kind != "omp" && startup.CurrentPlatform() != "win32" && (!created || tries > 0) {
 			// Send the raw character as text: a key event can still be
 			// encoded by a departing agent's kitty keyboard mode.
 			_ = rt.SendText(context.Background(), transport.Target{ID: o.pane}, "\x15", transport.Call{})
@@ -2160,6 +2587,9 @@ func startAgent(o spawnOptions, kind string, env platform.Env, created bool, arg
 		out := rep.Value
 		proc := rep.Process
 		if !proc.NotFound && proc.Status != nil && *proc.Status == 0 {
+			if o.ompLaunch != nil {
+				*o.ompLaunch = decodeOMPStartupAgent(out)
+			}
 			return false
 		}
 		if strings.Contains(out, "agent_not_ready") {
@@ -2210,6 +2640,21 @@ func startHcAgent(ctx *core.Config, o *spawnOptions, kind string, env platform.E
 func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string, svc transport.Services) {
 	rt := svc.Terminal
 	base := o.name
+	// A managed channel is prepared before terminal.run, from the caller's
+	// private state dir, and is attached only to this launch's actual argv.
+	// The persisted roster native args and the user's saved argv never see
+	// the generated -e path.
+	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
+	caller := svc.Runtime.Caller()
+	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
+	discardManaged := func() {
+		if managed != nil {
+			_ = pishutdown.DiscardPrepared(o.registryDir, managed)
+			managed = nil
+		}
+		discardWorkerExit(o.registryDir, workerSession)
+		workerSession = nil
+	}
 	for tries := 0; ; tries++ {
 		// SOH-201 phase B: forward the resolved launch profile's name and its
 		// explicit per-child env overrides; the zero profile and nil
@@ -2222,7 +2667,16 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				overrides[name] = value
 			}
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: args, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		attemptArgs := args
+		if managed != nil {
+			// Only the actual argv carries the generated asset; never the
+			// persisted native args or the user's configured argv.
+			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
+		}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		if workerSession != nil {
+			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root, Adapter: workerExitAdapter(kind, env)}
+		}
 		if kind == "codex" {
 			approved := false
 			start.StartupDialog = func(callCtx context.Context, address, screen string) transport.StartupDialogAction {
@@ -2276,43 +2730,144 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				return transport.StartupDialogBlocked
 			}
 		}
+		callerMS, ok := core.ParseTimeoutMS(o.timeout)
+		if !ok || callerMS <= 0 {
+			callerMS = 60_000
+		}
+		startAt := time.Now()
 		rep := rt.Start(context.Background(), start, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
+		remainingAllowance := time.Duration(callerMS)*time.Millisecond - time.Since(startAt)
 		if rep.Err == nil {
-			if kind == "pi" {
-				screen := svc.Runtime.Read(context.Background(), transport.Target{ID: rep.Value}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
-				keyFailure := false
-				o.piStartScreenTried = true
-				if screen.Err == nil {
-					o.piStartScreen, o.piStartScreenOK = screen.Value, true
+			if managed != nil {
+				if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
+					// The terminal is already live. Never discard the only
+					// channel, never downgrade it to a legacy hard close, and
+					// never register a worker without its identity: refuse
+					// with the existing spawn failure code and leave the
+					// channel on disk for inspection.
+					core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for live terminal %s could not be indexed (%v); the channel at %s was preserved; do not release --close until the exact terminal identity is inspected or recovered as an orphan", rep.Value, err, managed.Dir), 4, "", "spawn")
 				}
-				if screen.Err == nil && screen.Valid {
-					for _, line := range strings.Split(screen.Value, "\n") {
-						if strings.Contains(line, "No API key found for") || strings.Contains(line, "Failed to resolve API key") || strings.Contains(line, "API key auth failed for provider") {
-							keyFailure = true
-							break
+			}
+			if kind == "pi" {
+				readScreen := func() transport.Reply[string] {
+					return svc.Runtime.Read(context.Background(), transport.Target{ID: rep.Value}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
+				}
+				o.piStartScreenTried = true
+				observe := func(reply transport.Reply[string]) bool {
+					if reply.Err != nil {
+						return false
+					}
+					o.piStartScreen, o.piStartScreenOK = reply.Value, true
+					return reply.Valid && PiKeyErrorLine(reply.Value) != ""
+				}
+				firstReadAt := time.Now()
+				screen := readScreen()
+				found := observe(screen)
+				if !found && piKeyStartReadInconclusive(screen) {
+					// SOH-548: hc readiness reports a terminal at rest, and
+					// a slow-starting pi can print its key error only after
+					// that. One more read inside the same bounded window
+					// gives the line time to land; a start that already drew
+					// its screen pays nothing here.
+					if remaining := piThinkingReadWindow - time.Since(firstReadAt); remaining > 0 {
+						time.Sleep(remaining)
+						screen = readScreen()
+						found = observe(screen)
+					}
+				}
+				if found {
+					if managed != nil {
+						if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
+							core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for live terminal %s could not be indexed (%v); the channel at %s was preserved; do not release --close until the exact terminal identity is inspected", rep.Value, err, managed.Dir), 4, "", "spawn")
 						}
 					}
-				}
-				if keyFailure {
 					closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
 					if closed.Err != nil || !closed.Value {
-						Warn(o.outputText(fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'", rep.Value, o.name)), ctx, env, "spawn")
+						diag := recoverUnconfirmedLaunch(ctx, env, o.cwd, o.registryDir, o.name, rep.Value, managed)
+						suffix := ""
+						if diag != "" {
+							suffix = "; " + diag
+						}
+						warnHcStartup(o, env, fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'%s", rep.Value, o.name, suffix))
+					} else {
+						_ = pishutdown.DiscardLaunch(o.registryDir, rep.Value)
 					}
-					Warn("spawn: pi worker could not load its provider key from the Core environment; use soho config set login_shell on (or --user), or a key command that starts a shell which loads the profile. Screen follows", ctx, env, "spawn")
+					managed = nil
+					warnHcStartup(o, env, piKeyStartupRefusal(o))
 					_, _ = fmt.Fprint(platform.Stdout, o.outputText(screen.Value))
 					platform.Die("", 7)
 				}
 			}
+			if kind == "opencode" && o.model != "" {
+				// SOH-548: verify before the spawn says ready that opencode
+				// opened the requested model and not the one its recents
+				// hold. A confirmed difference closes the just-opened worker
+				// and exits 7 (the same startup family as the pi key check);
+				// an unreadable source only warns and marks the model
+				// unverified. The refusal runs before the worker-exit join
+				// so it leaves no live registration behind.
+				o.modelCheckRan = true
+				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, o.model, startAt)
+				switch check.state {
+				case openCodeModelMismatch:
+					closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
+					if closed.Err != nil || !closed.Value {
+						warnHcStartup(o, env, fmt.Sprintf("spawn: could not close hc terminal %s after the effective-model check refused the start; it may still hold the name '%s'", rep.Value, o.name))
+					} else {
+						discardWorkerExit(o.registryDir, workerSession)
+						workerSession = nil
+					}
+					warnHcStartup(o, env, openCodeModelMismatchMessage(o.name, o.model, check.effective, env))
+					platform.Die("", 7)
+				case openCodeModelUnreadable:
+					warnHcStartup(o, env, openCodeModelUnreadableMessage(o.name, env))
+				default:
+					o.modelVerified = true
+					o.effectiveModel = check.effective
+				}
+			}
 			o.pane = rep.Value
+			if workerSession != nil {
+				joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
+				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+			}
+			if nativeOMPManaged(kind, env) {
+				joinManagedOMPCore(o, svc, ctx, env, rep.Value)
+				o.projectManagedOMPModel(svc, ctx, env, Warn)
+			}
 			return
 		}
 		if rep.Err.Kind == transport.FailureRunOutcomeUnknown {
+			// An uncertain live launch is preserved for inspection. When an
+			// address was observed, keep the channel indexed so a later
+			// managed release can still find it; without one there is no key
+			// and no safe cleanup, so say so explicitly.
+			if rep.Value != "" && managed != nil {
+				if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
+					core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for uncertain live terminal %s could not be indexed (%v); the channel at %s was preserved; do not hard-close it, inspect its identity or recover it as an orphan", rep.Value, err, managed.Dir), 4, "", "spawn")
+				}
+				managed = nil
+			} else if managed != nil {
+				// No exact address means no index key and no safe cleanup.
+				// Keep the channel and refuse; a managed refusal here keeps
+				// the door open for later orphan identity recovery.
+				core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain and no address was observed; managed Pi channel at %s was preserved for inspection; do not hard-close it", managed.Dir), 4, "", "spawn")
+			}
+			if rep.Value != "" && workerSession != nil {
+				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+			}
 			if rep.Value != "" {
 				core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain; terminal %s preserved for manual inspection", rep.Value), 4, "", "spawn")
 			}
 			core.DieFriction(fmt.Sprintf("spawn: terminal creation outcome is uncertain; requested terminal '%s' preserved for manual inspection", o.name), 4, "", "spawn")
 		}
 		if rep.Err.Kind == transport.FailureConflict {
+			if workerSession != nil {
+				core.DieFriction(fmt.Sprintf("spawn: managed worker-exit terminal name '%s' is already in use; refusing to rename after the private root was prepared", o.name), 4, "", "spawn")
+			}
+			if nativeOMPManaged(kind, env) {
+				core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing to rename after private evidence was materialized; release the name and retry", o.name), 4, "", "spawn")
+			}
 			if tries+1 >= 10 {
 				core.DieFriction(fmt.Sprintf("spawn: no free hc terminal name for '%s' after 10 tries", base), 4, "", "spawn")
 			}
@@ -2327,25 +2882,69 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		}
 		if rep.Err.Kind == transport.FailureBlocked {
 			if rep.Value == "" {
+				if managed != nil {
+					core.DieFriction(fmt.Sprintf("spawn: blocked start has no observed terminal address; managed Pi channel at %s was preserved; do not hard-close it", managed.Dir), 4, "", "spawn")
+				}
 				core.DieFriction(rep.Err.Error(), 4, "", "spawn")
+			}
+			// A blocked start is a registered live worker with an exact Core
+			// address. Keep the channel and its index so the operator can
+			// resolve the dialog and later use the managed release path.
+			if managed != nil {
+				if err := pishutdown.RecordLaunch(o.registryDir, rep.Value, managed); err != nil {
+					core.DieFriction(fmt.Sprintf("spawn: managed Pi channel for blocked live terminal %s could not be indexed (%v); the channel at %s was preserved; do not release --close until the exact terminal identity is inspected", rep.Value, err, managed.Dir), 4, "", "spawn")
+				}
+				managed = nil
+			}
+			if workerSession != nil {
+				if kind == "codex" {
+					// The dialog may block readiness after the supervisor has published its receipt.
+					joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
+				}
+				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
 			o.pane = rep.Value
 			o.blockedAtStartup = true
 			o.startupDiag = rep.Err.Message
 			return
 		}
+		if workerSession != nil {
+			// A managed launch with an observed terminal is never hard-closed
+			// here: its ownership cannot be proved after a failed readiness
+			// poll. Keep the terminal and its private root for inspection.
+			root := workerSession.Root
+			if rep.Value != "" {
+				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+				core.DieFriction(workerExitRefusal(rep.Value, root), 4, "", "spawn")
+			}
+			discardManaged()
+		}
 		if rep.Value != "" {
-			// The readiness failure left a terminal behind; close it before
-			// the die, the way the herdr path closes the pane it opened. A
-			// terminal that survives holds the name, so say which one.
+			// Close the failed terminal before reporting the startup error.
+			// A surviving terminal may hold the name, so report its address
+			// and preserve this launch's owned channel for recovery.
 			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
 			if closed.Err != nil || !closed.Value {
-				Warn(o.outputText(fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'", rep.Value, o.name)), ctx, env, "spawn")
+				diag := ""
+				if managed != nil {
+					diag = recoverUnconfirmedLaunch(ctx, env, o.cwd, o.registryDir, o.name, rep.Value, managed)
+				}
+				suffix := ""
+				if diag != "" {
+					suffix = "; " + diag
+				}
+				warnHcStartup(o, env, fmt.Sprintf("spawn: could not close hc terminal %s after the failed start; it may still hold the name '%s'%s", rep.Value, o.name, suffix))
+			} else {
+				discardManaged()
 			}
+		} else {
+			discardManaged()
 		}
 		message := rep.Err.Error()
-		if rep.Err.Screen != "" && !core.Nowrite(env) {
-			dir := filepath.Join(core.StateDirPath(ctx, env, o.cwd), "spawn-screens")
+		if rep.Err.Screen != "" && !core.Nowrite(env) && o.registryDir != "" {
+			// The caller lookup can fail during startup cleanup. Use the
+			// registry already selected for this launch to retain its error.
+			dir := filepath.Join(o.registryDir, "spawn-screens")
 			if os.MkdirAll(dir, 0o700) == nil {
 				path := filepath.Join(dir, o.name+"-"+time.Now().UTC().Format("20060102T150405Z")+".txt")
 				if f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
@@ -2589,7 +3188,11 @@ func legacyPiStartupAdmission(o spawnOptions, kind string, env platform.Env, age
 }
 
 func checkStartWindow(o spawnOptions, kind string, env platform.Env, created bool, args []string, ctx *core.Config) (string, string, bool) {
-	rt := backend.New(env).Runtime
+	svc := backend.New(env)
+	if kind == "omp" {
+		return observeOMPStart(o, svc, time.Now().Add(startPollWindow))
+	}
+	rt := svc.Runtime
 	poll := time.Duration(PollIntervalMs(env)) * time.Millisecond
 	canRelaunch := true
 	blocked := false
@@ -2625,7 +3228,7 @@ func checkStartWindow(o spawnOptions, kind string, env platform.Env, created boo
 						lastScreen = pane
 					}
 				}
-				providerErr := provider.ProviderDetect("gone", lastScreen)
+				providerErr := provider.ProviderDetectTextsWithStreamGate("gone", lastScreen, "", "", provider.NoStreamProvenance)
 				if providerErr != nil && providerErr.Status == "provider-error" && providerErr.Auth {
 					core.DieFriction(fmt.Sprintf("agent '%s' (%s) hit a terminal provider authentication error right after start: %s; pane %s stays open for inspection", o.name, kind, providerErr.Cause, o.pane), 14, "", "")
 				}
@@ -2893,6 +3496,9 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		warn(msg, ctx, env, "spawn")
 	}
 	args := launchArgs(kind, approvalsForArgs, o.model, o.effort, ctx, env, o.launchProfile, launchWarn)
+	if o.ompPolicyPath != "" {
+		args = append(args, "--config", o.ompPolicyPath)
+	}
 	// DJA-392/DJA-693: the mcp choice translates right after the effort args
 	// (buildArgs ends with them) and before the config and user args; a kind
 	// without a per-process flag warns once and the agent keeps the user's
@@ -3052,4 +3658,54 @@ func laneConfigSuffix(role string, ctx *core.Config, env platform.Env) string {
 		}
 	}
 	return ""
+}
+
+// piKeyErrorPatterns are the provider-key failure lines a pi worker prints
+// when it cannot load its provider key; SOHO_LOGIN_SHELL=off is one way to
+// produce them. The dispatch not-received result (internal/cli/dispatch.go)
+// names the same lines, so the scan is exported for it.
+var piKeyErrorPatterns = []string{"No API key found for", "Failed to resolve API key", "API key auth failed for provider"}
+
+// PiKeyErrorLine is the last provider-key failure line of a worker screen,
+// or "" when no line names one. The text on screen is matched, never echoed
+// by the spawn path itself; the dispatch path sanitizes it like a cause.
+func PiKeyErrorLine(screen string) string {
+	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		for _, pattern := range piKeyErrorPatterns {
+			if strings.Contains(lines[i], pattern) {
+				return lines[i]
+			}
+		}
+	}
+	return ""
+}
+
+// piKeyStartReadInconclusive reports the post-ready screen reads that saw
+// nothing: a failed read, or a terminal that had not drawn yet. Only those
+// earn the one bounded retry of the pi key check; a screen that drew (with
+// or without a key error) is already an observation.
+func piKeyStartReadInconclusive(reply transport.Reply[string]) bool {
+	return reply.Err != nil || strings.TrimSpace(reply.Value) == ""
+}
+
+// piKeyStartupRefusal is the refusal line of the pi key startup check. When
+// no login shell was in effect for this worker it names that first: the
+// keys a login shell would have exported are not loaded.
+func piKeyStartupRefusal(o *spawnOptions) string {
+	message := "spawn: pi worker could not load its provider key from the Core environment"
+	if o.loginShell == "" {
+		message += "; SOHO_LOGIN_SHELL=off is in effect, so keys from the login shell are not loaded"
+	}
+	return message + "; use soho config set login_shell on (or --user), or a key command that starts a shell which loads the profile. Screen follows"
+}
+
+// warnHcStartup reports a failure using the registry already selected for
+// this launch. A fresh caller lookup could replace the original failure.
+func warnHcStartup(o *spawnOptions, env platform.Env, message string) {
+	logFile := ""
+	if o.registryDir != "" && !core.Nowrite(env) {
+		logFile = filepath.Join(o.registryDir, "friction.log")
+	}
+	core.Warn(o.outputText(message), logFile, "spawn")
 }

@@ -64,7 +64,7 @@ func cmdLint(args []string, ctx *core.Config, env platform.Env, cwd string) int 
 	// With --role, lint reports the conflict the dispatch would refuse: a
 	// read-only role and a brief that asks for edits. Without --role the
 	// default edit role would make the check fire on every edit brief.
-	if explicitRole && !core.RoleIsEdit(role, env, cwd) && roleDeclaredReadOnly(role, env, cwd) {
+	if explicitRole && core.RoleDeclaredReadOnly(role, env, cwd) {
 		if body, err := os.ReadFile(brief); err == nil {
 			if signals, suggested, remedy := readOnlyEditSignals(string(body)); len(signals) > 0 {
 				platform.DieFriction(text.QuoteControls(fmt.Sprintf("lint: brief %s asks for edits (%s) but '%s' is a read-only role; the dispatch would refuse it. Lint it with --role %s to check it as an edit role, %s", brief, strings.Join(signals, ", "), role, suggested, remedy)), 2)

@@ -66,21 +66,10 @@ func newGuardFixture(t *testing.T) guardFixture {
 		t.Fatal(err)
 	}
 	env := make(platform.Env)
-	pathValue := ""
-	for _, entry := range testutil.CleanEnv(t) {
-		key, value, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if strings.EqualFold(key, "PATH") {
-			pathValue = value
-			continue
-		}
-		env[key] = value
-	}
-	if pathValue != "" {
-		env["PATH"] = pathValue
-	}
+	// CleanEnv output only, added wholesale: every key is absent from the
+	// fixture, so nothing the host exports can reach the test except what
+	// the fixture sets below.
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["HOME"] = filepath.Join(root, "home")
 	env["XDG_CONFIG_HOME"] = filepath.Join(root, "config")
 	delete(env, "CARGO_TARGET_DIR")

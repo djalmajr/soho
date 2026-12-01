@@ -1,0 +1,11 @@
+retry:
+  modelFallback: false
+contextPromotion:
+  enabled: false
+task:
+  maxRecursionDepth: 0
+tools:
+  approval:
+    write: deny
+    edit: deny
+    ast_edit: deny

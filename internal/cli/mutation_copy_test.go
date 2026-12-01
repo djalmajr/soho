@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 )
@@ -45,12 +46,7 @@ func newMutationCopyFixture(t *testing.T) mutationCopyFixture {
 	}
 
 	env := make(platform.Env)
-	for _, entry := range testutil.CleanEnv(t) {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
 	env["HOME"] = home
 	env["USERPROFILE"] = home
 	env["XDG_CONFIG_HOME"] = filepath.Join(root, "config")
@@ -613,4 +609,29 @@ func TestMutationCopy(t *testing.T) {
 			t.Fatal("the created destination was not removed for a failing guard")
 		}
 	})
+}
+
+// TestMutationCopyWorkspaceLineInjection closes the marker line-injection
+// path of the new workspace line (SOH-553 fix): the workspace id comes from
+// the environment, so a CR or LF inside it must never reach the marker — a
+// second, invented attribution line would attribute the copy to a worker the
+// caller chose. The sanitizer answers the "-" sentinel instead.
+func TestMutationCopyWorkspaceLineInjection(t *testing.T) {
+	f := newMutationCopyFixture(t)
+	dest := filepath.Join(f.root, "injectcopy")
+	code, _, errOut := runMutationCopyCmd(t, f, f.root, platform.Env{"HERDR_WORKSPACE_ID": "ws\nworker=evil"}, "--source", f.source, "--dest", dest)
+	if code != 0 {
+		t.Fatalf("code=%d err=%q", code, errOut)
+	}
+	data, err := os.ReadFile(dest + ".soho-origin")
+	if err != nil {
+		t.Fatalf("no marker: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) != 6 || lines[5] != "workspace=-" {
+		t.Fatalf("marker=%q; want six lines with workspace=- (the injected id sanitized)", data)
+	}
+	if _, ok := core.ReadCopyOriginMarkerFull(dest + ".soho-origin"); !ok {
+		t.Fatalf("the sanitized marker does not read back: %q", data)
+	}
 }

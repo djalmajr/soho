@@ -820,18 +820,26 @@ func TestMutationRunsCarryPerRunTimeout(t *testing.T) {
 	}
 }
 
-// The pre-move embedded tree contained 35 files, references/review-severity.md
-// made 36 and references/recipes.md 37; the count and two representative paths
-// guard the package boundary and embed patterns.
+// The count and required paths guard the embedded package boundary, including
+// the OMP policies and both native lifecycle extensions added after the move.
 func TestEmbeddedTreeBeforePackageMove(t *testing.T) {
 	files, _, err := bundledFiles()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 37 {
-		t.Fatalf("embedded file count = %d, want 37", len(files))
+	if len(files) != 43 {
+		t.Fatalf("embedded file count = %d, want 43", len(files))
 	}
-	found := map[string]bool{"SKILL.md": false, "roles/implementer.md": false}
+	found := map[string]bool{
+		"SKILL.md":                               false,
+		"roles/implementer.md":                   false,
+		"templates/omp-managed-v2.yml":           false,
+		"templates/omp-managed-v3.yml":           false,
+		"templates/omp-managed-read-only-v1.yml": false,
+		"templates/omp-event-observer-v1.ts":     false,
+		"templates/omp-shutdown-v1.ts":           false,
+		"templates/omp-decision-observer-v1.ts":  false,
+	}
 	for _, file := range files {
 		if _, ok := found[file.name]; ok {
 			found[file.name] = true

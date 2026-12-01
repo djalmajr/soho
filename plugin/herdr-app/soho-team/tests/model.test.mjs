@@ -18,11 +18,14 @@ import {
   prefsRead,
   previewCommands,
   previewFromDryRuns,
+  releaseFacts,
+  resolveTab,
   shortModel,
   sortRoles,
   sortedLayers,
   sortedReportItems,
   statusLabel,
+  tabsFor,
   teamExists,
   toggleSort,
   undoPlan,
@@ -158,11 +161,11 @@ test("notice text names the value, key and config file", () => {
 test("every capability is absent until its key is present", () => {
   assert.deepEqual(capabilities({}), {
     teamJson: false, configDryRun: false, configUnset: false, rosterWorkers: false,
-    reportJson: false, assistantsJson: false, healthJson: false,
+    reportJson: false, assistantsJson: false, healthJson: false, releaseJson: false,
   });
-  assert.deepEqual(capabilities({ team_json: true, config_dry_run: true, config_unset: true, roster_workers: true, report_json: true, assistants_json: true, health_json: true }), {
+  assert.deepEqual(capabilities({ team_json: true, config_dry_run: true, config_unset: true, roster_workers: true, report_json: true, assistants_json: true, health_json: true, release_json: true }), {
     teamJson: true, configDryRun: true, configUnset: true, rosterWorkers: true,
-    reportJson: true, assistantsJson: true, healthJson: true,
+    reportJson: true, assistantsJson: true, healthJson: true, releaseJson: true,
   });
 });
 
@@ -232,6 +235,53 @@ test("fallback without report_json and health_json does not invent data", () => 
   assert.equal(caps.healthJson, false);
   assert.deepEqual(sortedReportItems([{ line: 1, mark: "done" }, { line: 2, mark: "partial" }]).map((i) => i.mark), ["partial", "done"]);
   assert.deepEqual(sortedLayers([{ name: "unit", result: "PASS" }, { name: "race", result: "NOT RUN", reason: "host gate" }]).map((l) => l.name), ["race", "unit"]);
+});
+
+test("the Release tab follows the release_json capability", () => {
+  assert.deepEqual(tabsFor({ release_json: true }).map((tab) => tab.id), ["team", "now", "assistants", "release"]);
+  assert.deepEqual(tabsFor({ health_json: true, release_json: true }).map((tab) => tab.id), ["team", "now", "assistants", "health", "release"]);
+  assert.deepEqual(tabsFor({}).map((tab) => tab.id), ["team", "now", "assistants"]);
+  assert.equal(resolveTab("release", { release_json: true }), "release");
+  assert.equal(resolveTab("release", {}), "team");
+  assert.equal(resolveTab("release", { releaseJson: true }), "release");
+});
+
+test("releaseFacts reads the CLI's facts and never invents them", () => {
+  assert.equal(releaseFacts(null), null);
+  assert.equal(releaseFacts("not an object"), null);
+  const facts = releaseFacts({
+    schema: 1,
+    release: "0.4.0",
+    branch: "release/0.4.0",
+    last_tag: "v0.3.1",
+    release_pr: { number: 42, state: "open", draft: true, url: "https://github.com/example/example/pull/42" },
+    features: [{ key: "SOH-524", title: "the release notes", checked: false, state: "merged", pr: 43 }],
+    extra: [{ key: "#45", title: "plain title", pr: 45 }],
+  });
+  assert.equal(facts.release, "0.4.0");
+  assert.equal(facts.branch, "release/0.4.0");
+  assert.equal(facts.lastTag, "v0.3.1");
+  assert.equal(facts.pr.number, 42);
+  assert.equal(facts.pr.draft, true);
+  assert.equal(facts.features[0].state, "merged");
+  assert.equal(facts.features[0].pr, 43);
+  assert.equal(facts.extra[0].key, "#45");
+});
+
+test("releaseFacts strips control sequences and keeps unknown forge facts", () => {
+  const facts = releaseFacts({
+    release: "0.4.0\x1b[31m",
+    branch: "release/0.4.0",
+    last_tag: "",
+    release_pr: null,
+    features: null,
+    extra: null,
+    features_unknown: "gh not found",
+  });
+  assert.equal(facts.release, "0.4.0", "control bytes cannot reach the panel");
+  assert.equal(facts.unknown, "gh not found");
+  assert.equal(facts.features, null);
+  assert.equal(facts.extra, null);
 });
 
 test("helpers for display and preferences", () => {

@@ -511,12 +511,7 @@ func newFake(t *testing.T, name string, rules []fakecli.Rule) platform.Env {
 	}
 	list := fakecli.Env(testutil.CleanEnv(t), dir)
 	env := platform.Env{}
-	for _, item := range list {
-		k, v, ok := strings.Cut(item, "=")
-		if ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, list)
 	env["HERDR_SOCKET_PATH"] = "/tmp/hs-go/build/none.sock"
 	env["TMPDIR"] = t.TempDir()
 	return env

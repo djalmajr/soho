@@ -312,6 +312,7 @@ func TestReleaseHcConcurrentReleasesCloseOnce(t *testing.T) {
 	gate := filepath.Join(f.root, "close-go")
 	writeLifecycleRules(t, f.bin, []fakecli.Rule{
 		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: hcReleaseCaller},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: workerExitLiveRecord("codex")},
 		{Argv: []string{"kill", "t7"}, ArgvPrefix: true, WaitFile: gate, Stdout: `{}`},
 		{Argv: []string{"rm", "t7"}, ArgvPrefix: true, Stdout: `{}`},
 		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},

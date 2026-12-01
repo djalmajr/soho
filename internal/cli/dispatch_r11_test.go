@@ -455,11 +455,7 @@ func newR11Fixture(t *testing.T, tc r11Case) *r11Fixture {
 	}
 	entries := fakecli.Env(testutil.CleanEnv(t), bin)
 	env := platform.Env{}
-	for _, entry := range entries {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			env[k] = v
-		}
-	}
+	testutil.MergeEnv(env, entries)
 	env["HERDR_ENV"], env["SOHO_DIR"], env["HERDR_WORKSPACE_ID"] = "1", state, "ws"
 	env["SOHO_ROLES"], env["SOHO_SKILL_DIR"] = roles, "../../skills/soho"
 	check := tc.check

@@ -38,7 +38,7 @@ import (
 	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
-var dispatchWaitFiles = []string{"size", "screen", "since", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
+var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
 var dispatchWaitFor = waitpkg.WaitFor
 
 // dispatchPromptBudgets reads the two existing prompt budgets once. Their sum
@@ -312,11 +312,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			code = hit.code
 		}()
 	}
-	// DJA-604 2b-3a: the compact step is a later slice under hc; refuse
-	// before anything is sent.
-	if compact && env.Get("SOHO_TRANSPORT") == "hc" {
-		core.DieFriction("dispatch: --compact is not supported under transport=hc yet", 2, frictionLogPath, "dispatch")
-	}
 	explicitRole := role != ""
 	if st, err := os.Stat(brief); err != nil || !st.Mode().IsRegular() {
 		core.DieFriction("brief not found: "+brief, 2, frictionLogPath, "dispatch")
@@ -394,7 +389,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// One transport per dispatch: the herdr backend is built after the
 	// collaboration env clone above, so every herdr call sees the same env
 	// the adapter calls used to receive.
-	svc := backend.New(env)
+	svc := newDispatchServices(env)
 	kind := at(2)
 	// DJA-604 2b-3a fixes: the transport mode is resolved before the first
 	// provider check. Under hc the worker's readiness is the hc state alone
@@ -405,6 +400,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// border, the cursor marker cleanup) are herdr-only: none of them runs
 	// for the five kinds hc accepts.
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
+	// The compact phase under hc is admitted only for the managed native
+	// Core OMP worker; the runner proves it from the private observer and
+	// the live Core record. Every other kind keeps the earlier refusal.
+	if compact && hcMode && kind != "omp" {
+		core.DieFriction("dispatch: --compact is not supported under transport=hc yet", 2, frictionLogPath, "dispatch")
+	}
 	// SOH-201: opencode under hc is admitted only while its roster terminal
 	// actually reports the live primary launch profile. The check reads the
 	// terminal through Get on the roster's own terminal id (never a display
@@ -421,7 +422,27 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		hcProfile = got.Value.LaunchProfile
 	}
-	if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {
+	// A freshly managed native Core OMP worker is the one new hc dispatch
+	// path. It joins the exact roster address to the live managed launch and
+	// its private binding before any brief, sidecar or task pointer is
+	// written; every other OMP record keeps the earlier refusal.
+	managedCoreOMP := false
+	var managedCoreID managedOMPCoreID
+	if hcMode && kind == "omp" {
+		managedCoreOMP = true
+		if amend || resend || queue || (explicitRole && role != at(3)) {
+			core.DieFriction("dispatch: managed native OMP dispatch accepts only an ordinary idle same-role brief; --amend, --resend, --queue and --role overrides are not supported yet; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+		var admitted bool
+		var reason string
+		managedCoreID, reason, admitted = admitManagedOMPCoreDispatch(svc, sd, agent, at(1), rosterFields, role, env, cwd, ceiling)
+		if !admitted {
+			if reason == "legacy" {
+				core.DieFriction("dispatch: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, frictionLogPath, "dispatch")
+			}
+			core.DieFriction("dispatch: managed native OMP launch identity or policy could not be proven from the live terminal record; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+	} else if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {
 		message := fmt.Sprintf("dispatch: kind %s does not report status under transport=hc; use transport=herdr", kind)
 		if kind == "omp" {
 			message = "dispatch: managed OMP workers require the legacy Herdr transport. Use transport=herdr"
@@ -439,7 +460,8 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if err != nil {
 		core.DieFriction("could not read brief: "+brief, 2, frictionLogPath, "dispatch")
 	}
-	refuseReadOnlyEditBrief(briefRaw, brief, agent, role, explicitRole, ctx, env, cwd)
+	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
+	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, ctx, env, cwd)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), cwd, ctx, env)
 	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, env)
 	// The report and the composed prompt follow the state dir only when the
@@ -542,6 +564,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	oldReport := strings.TrimSpace(string(lastData))
 	suffix := dispatch.DispatchPairSuffix(composedAt, reportAt, func(p string) bool { _, e := os.Stat(p); return e == nil }, oldReport)
 	composed, report := composedAt(suffix), reportAt(suffix)
+	// The exact text handed to Send is the digest input for the managed
+	// native OMP receipt. It depends only on these two paths, so it is known
+	// before any task or sidecar write and the observer can be armed there.
+	text := fmt.Sprintf("Read the file %s in full and execute it. It contains your role, your brief, and your report contract. When finished, write your report to %s and reply with exactly that path and nothing else.", composed, report)
 	if err := os.MkdirAll(filepath.Dir(composed), 0o777); err != nil {
 		panic(err)
 	}
@@ -571,6 +597,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// which would skip the note below; compactDispatchStep prints the note
 	// there and re-raises, so the CLI boundary still prints the compact
 	// message and records the friction line.
+	compactFailed := false
 	if compact {
 		// The compact phase's limit, read once: the same value the phase is
 		// given (in place of the former constant) and the one the timeout's
@@ -589,6 +616,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					return dispatchCompactFailure(agent, compactTimeoutMS, result)
 				}
 				core.Warn(fmt.Sprintf("dispatch: compact of '%s' failed (%q); continuing with the brief because the Pi worker is idle with an empty composer", agent, result.PiFailure.Line), frictionLogPath, "dispatch")
+				compactFailed = true
 			}
 		}
 	}
@@ -716,13 +744,27 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				if cur, ok := ptr.Get("current"); ok {
 					if s, isStr := cur.(string); isStr && s != "" {
 						if nonEmpty(s) {
-							core.DieFriction(fmt.Sprintf("dispatch: '%s' is still working although its report exists at %s (it may be a draft); nothing was sent. Retry once its pane is idle (herdr agent get %s; after report_working_max, soho wait returns done without waiting for the pane), send an amendment (--amend), or pass --queue to type this brief now (its CLI may read it mid-turn), or pass --when-idle to wait for it and send then", agent, s, agent), 10, frictionLogPath, "dispatch")
+							core.DieFriction(fmt.Sprintf("dispatch: '%s' is still working although its report exists at %s (it may be a draft); nothing was sent. Retry once its pane is idle (herdr agent get %s; after report_working_max, or after settled_grace once the report holds its recorded role's complete final shape and stops changing, soho wait returns done without waiting for the pane), send an amendment (--amend), or pass --queue to type this brief now (its CLI may read it mid-turn), or pass --when-idle to wait for it and send then", agent, s, agent), 10, frictionLogPath, "dispatch")
 						}
 						core.DieFriction(fmt.Sprintf("dispatch: '%s' is still working on its open task (no report at %s); wait for it (soho wait %s), send an amendment (--amend), or pass --queue to type this brief now (its CLI may read it mid-turn and drop the open task), or pass --when-idle to wait for it and send then", agent, s, agent), 10, frictionLogPath, "dispatch")
 					}
 				}
 			}
 		}
+	}
+	// The managed Core OMP observer and the first admitted identity are
+	// reconfirmed before ANY task or sidecar write. A change here refuses
+	// with exit 2 and leaves the previous pointer, wait marker and sidecar
+	// exactly as they were; no attempt is marked accepted and no not-received
+	// marker is written when no send took place.
+	var managedCoreArrival func() (bool, string)
+	if managedCoreOMP {
+		arrival, cleanup := armManagedOMPCoreArrival(svc, sd, agent, managedCoreID, line, text, cols, role, env, cwd, ceiling)
+		managedCoreArrival = arrival
+		if managedCoreArrival == nil {
+			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+		defer func() { cleanup() }()
 	}
 	sidecar := dispatch.DispatchSidecar(composed)
 	// priorPointer and taskReport are read before the first sidecar write: the
@@ -807,7 +849,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
-	text := fmt.Sprintf("Read the file %s in full and execute it. It contains your role, your brief, and your report contract. When finished, write your report to %s and reply with exactly that path and nothing else.", composed, report)
 	if amend {
 		text = fmt.Sprintf("Read the file %s in full and execute it. It amends the brief you are working on. When finished, write your report to %s and reply with exactly that path and nothing else.", composed, report)
 	}
@@ -909,6 +950,8 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		count, ok := transcriptCount(transcriptPath, transcriptPathMarker(composed))
 		return ok && count > transcriptPre
 	}
+	initialArrival := transcriptArrival
+	ompJournalArmed := false
 	// The dialog can land after the preflight (for example during the
 	// settle): a recheck right before the actual input — no AgentPrompt and
 	// no arrival/retry Enter go to the cursor workspace trust dialog. The
@@ -1018,14 +1061,51 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if code, refused := checkAgyLogin(); refused {
 		return code
 	}
+	if checkOn && !hcMode && kind == "omp" && !wasWorking && !queue && !resend {
+		initialArrival = armOMPDispatchArrival(svc, sd, agent, at(1), line, transcriptPathMarker(composed), ceiling)
+		ompJournalArmed = initialArrival != nil
+		// Native OMP event evidence is an additional arrival proof, never a
+		// replacement for the journal, screen, provider or lifecycle guards.
+		// It is armed before the send like the journal receipt and only reads
+		// appended records bound to this launch generation. Observer absence
+		// or failure leaves the established proof unchanged.
+		if eventArrival, cleanup := armOMPEventArrival(svc, sd, agent, at(1), line, text, ceiling); eventArrival != nil {
+			defer func() { cleanup() }()
+			journalArrival := initialArrival
+			initialArrival = func() bool {
+				if journalArrival != nil && journalArrival() {
+					return true
+				}
+				return eventArrival()
+			}
+		}
+		ceiling.abort("OMP journal preflight", 10)
+	}
+	// Reconfirm the pinned identity and row immediately before the one
+	// guarded send, inside the same bounded observation call. The observer
+	// itself was armed before any write; this read cannot widen the budget.
+	if managedCoreOMP {
+		call, ok := dispatchObservationCall(ceiling)
+		current, currentOK := readManagedOMPCoreID(svc, sd, agent, managedCoreID.address, call)
+		if !ok || !currentOK || !sameManagedCoreID(current, managedCoreID) || core.RosterLine(sd, agent) != line {
+			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+	}
 	// Decide at the delivery boundary, even if the earlier sample was working.
-	promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text, Queue: queue && !hcMode}, sendCall)
+	// The managed Core OMP send is addressed by the roster's own selected
+	// address only: no pane search and no display-name resolution.
+	sendTarget := transport.Target{ID: agent}
+	if managedCoreOMP {
+		sendTarget = transport.Target{ID: at(1)}
+	}
+	promptRep = svc.Runtime.Send(context.Background(), sendTarget, transport.Send{Text: text, Queue: queue && !hcMode}, sendCall)
 	if sendReachedCeiling(promptRep) {
 		finishAgyDelivery()
 		return sendNotReceivedAtCeiling()
 	}
 
-	if hcMode && !queuedHC && !busyRefusal && promptRep.Err != nil && promptRep.Err.Kind == transport.FailureBusy {
+	if hcMode && !managedCoreOMP && !queuedHC && !busyRefusal && promptRep.Err != nil && promptRep.Err.Kind == transport.FailureBusy {
 		if amend || queue {
 			if queueEligible {
 				queuedHC = true
@@ -1163,6 +1243,25 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		_ = writeQueuedMarker(filepath.Join(sd, "wait", agent+".queued"), fmt.Sprintf("%d %s %s\n", platform.Now().Unix(), seq, composed))
 
+	} else if hcMode && managedCoreOMP {
+		// A transport started flag or turn rise alone is not OMP receipt.
+		// The observer receipt proves the exact composed brief reached the
+		// interactive CLI in the pinned generation and completed a turn.
+		// Only after the exact receipt and full identity reconfirmation can a
+		// terminal's typed error be reported as a provider stop. A report
+		// already on the worker takes precedence, and nothing is resent.
+		var nativeProviderCause string
+		arrived := waitDispatchArrival(time.Duration(checkSecs)*time.Second, env, func() bool {
+			var received bool
+			received, nativeProviderCause = managedCoreArrival()
+			return received
+		}, ceiling)
+		if arrived && nativeProviderCause != "" && !nonEmpty(report) {
+			return providerStopResult(&provider.Detection{Status: "provider-error", Cause: nativeProviderCause})
+		}
+		if !arrived {
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "no interactive OMP input with a completed native turn under hc")
+		}
 	} else if hcMode {
 		// An accepted hc send proves arrival with its started flag or
 		// a later turn rise. Only failed arrival allows a narrow visible
@@ -1180,7 +1279,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			arrived, arrivalState := hcTurnArrival(time.Duration(checkSecs)*time.Second, env, svc, agent, sendTurn, sendTurnOK, ceiling)
 			if !arrived {
 				if provider.StartupStopKind(kind) && (arrivalState == "idle" || arrivalState == "done") && !nonEmpty(report) {
-					frame := readDispatchObservation(svc, agent, "visible", nil, ceiling)
+					frame := readDispatchObservation(svc, agent, "visible", nil, ceiling, false)
 					if visible, ok := provider.StartupStopScreen(frame, true); ok {
 						if d := provider.StartupProviderStop(kind, arrivalState, visible); d != nil && !nonEmpty(report) {
 							return providerStopResult(d)
@@ -1191,28 +1290,54 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	} else if checkOn {
+		boundedOMP := ompJournalArmed && ceiling != nil
+		lastArrivalSeq := preSeq
 		notReceived := func(why string) int {
 			finishAgyDelivery()
+			if boundedOMP {
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, why, lastArrivalSeq)
+			}
 			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, why)
 		}
 		window := time.Duration(checkSecs) * time.Second
 		arrivalState := preState.State
+		arrivalStateRead := func() stateProbe {
+			if !boundedOMP {
+				return readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
+			}
+			st := readOMPDispatchState(svc, agent, ceiling)
+			if st.Seq != "" {
+				lastArrivalSeq = st.Seq
+			}
+			return st
+		}
 		arrived := func() bool {
-			if nonEmpty(report) {
+			if boundedOMP && !ompDispatchEvidenceCurrent(context.Background(), ceiling) {
+				return false
+			}
+			reportExists := nonEmpty(report)
+			if boundedOMP && !ompDispatchEvidenceCurrent(context.Background(), ceiling) {
+				return false
+			}
+			if reportExists {
 				return true
 			}
-			st := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
-			arrivalState = st.State
+			st := arrivalStateRead()
+			if !boundedOMP || st.State != "" {
+				arrivalState = st.State
+			}
 			return (st.State == "working" || st.State == "blocked") && preSeq != "" && st.Seq != "" && st.Seq != preSeq
 		}
 		promptEvidence := func() bool {
 			screen, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
 			return provider.PromptEvidence(screen, composed)
 		}
-		if !wasWorking && !waitDispatchArrivalExtra(window, env, arrived, transcriptArrival, ceiling) {
-			frame := readDispatchObservation(svc, agent, "visible", nil, ceiling)
-			if ceiling.softHit("prompt arrival") {
-				return notReceived("no arrival proof before the --no-wait ceiling")
+		if !wasWorking && !waitDispatchArrivalExtra(window, env, arrived, initialArrival, ceiling) {
+			const ceilingReason = "no arrival proof before the --no-wait ceiling"
+			ceilingHit := func() bool { return ceiling.softHit("prompt arrival") }
+			frame := readDispatchObservation(svc, agent, "visible", nil, ceiling, boundedOMP)
+			if ceilingHit() {
+				return notReceived(ceilingReason)
 			}
 			screen := frame.Value
 			if code, refused := refuseAgyLogin(screen, frame.Valid && frame.Err == nil); refused {
@@ -1222,8 +1347,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			// Enter nor a resend can change the subscription's model settings.
 			// Reuse the arrival state and the existing visible frame so this
 			// check does not advance observation before the composer retry.
-			if !nonEmpty(report) {
-				d := core.ProviderDetectTexts(arrivalState, screen, core.Cfg(ctx, "provider_capacity_texts", "", env), core.Cfg(ctx, "provider_error_texts", "", env))
+			reportExists := nonEmpty(report)
+			if boundedOMP && ceilingHit() {
+				return notReceived(ceilingReason)
+			}
+			if !reportExists {
+				d := core.ProviderDetectTextsWithStreamGate(arrivalState, screen, core.Cfg(ctx, "provider_capacity_texts", "", env), core.Cfg(ctx, "provider_error_texts", "", env), provider.NoStreamProvenance)
 				if d != nil {
 					if !core.IsModelPlanError(d.Cause) && d.Status != "provider-refusal" && d.Cause != provider.LostConnectionCause {
 						d = nil
@@ -1231,11 +1360,17 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				} else if visible, ok := provider.StartupStopScreen(frame, false); ok {
 					d = provider.StartupProviderStop(kind, arrivalState, visible, lastVisible, priorRecent)
 				}
+				if boundedOMP && ceilingHit() {
+					return notReceived(ceilingReason)
+				}
 				if d != nil {
 					return providerStopResult(d)
 				}
 			}
-			if firstEnterReady(kind, screen, composed) {
+			if boundedOMP && reportExists {
+				// A timely report already proves arrival, even if no screen
+				// subprocess fit in the remainder of the no-wait budget.
+			} else if firstEnterReady(kind, screen, composed) {
 				// A recognized composer still holds this exact composed prompt
 				// path: the prompt is typed and not sent. A report, a read, the
 				// history or a dialog never authorizes the Enter on an empty or
@@ -1262,18 +1397,36 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					core.Warn(fmt.Sprintf("prompt to '%s' sat in the input box; its Enter failed", agent), frictionLogPath, "dispatch")
 					return notReceived("a failed Enter on the text left in its input box")
 				}
-			} else if staleAuthBlock(agent, svc, H0, preSeq, enterSent, resent) {
-				return notReceived("its block on a provider auth error")
 			} else {
+				readVisible := func() (string, bool) {
+					if !boundedOMP {
+						return readScreen(svc, agent, "visible", nil)
+					}
+					frame := readDispatchObservation(svc, agent, "visible", nil, ceiling, true)
+					return frame.Value, frame.Valid && frame.Err == nil
+				}
+				staleAuth := staleAuthBlock(arrivalStateRead, readVisible, H0, preSeq, enterSent, resent)
+				if boundedOMP && ceilingHit() {
+					return notReceived(ceilingReason)
+				}
+				if staleAuth {
+					return notReceived("its block on a provider auth error")
+				}
 				// The text can land in the composer between the first arrival
 				// check and this retry: re-read the actual input region right
 				// before the retry and act only on a recognized composer.
-				resendScreen, resendScreenOK := readScreen(svc, agent, "visible", nil)
+				resendScreen, resendScreenOK := readVisible()
+				if boundedOMP && ceilingHit() {
+					return notReceived(ceilingReason)
+				}
 				if code, refused := refuseAgyLogin(resendScreen, resendScreenOK); refused {
 					return code
 				}
 				H0 = strconv.FormatUint(uint64(waitpkg.CksumField(resendScreen)), 10)
-				resendState := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
+				resendState := arrivalStateRead()
+				if boundedOMP && ceilingHit() {
+					return notReceived(ceilingReason)
+				}
 				if blocked, ev, st := cursorStartupRefusal(kind, agent, svc); blocked {
 					// The dialog appeared before the resend: the resend would
 					// type into it — refuse with the blocked result.
@@ -1294,10 +1447,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					return notReceived("its block on a dialog")
 				}
 				region, recognized := provider.ComposerRegion(kind, resendScreen)
-				if !resendScreenOK {
+				reportExists := (resendScreenOK || boundedOMP) && nonEmpty(report)
+				if boundedOMP && ceilingHit() {
+					return notReceived(ceilingReason)
+				}
+				if !resendScreenOK && !reportExists {
 					return notReceived("an unreadable input region")
 				}
-				if nonEmpty(report) || transcriptArrival() || ((resendState.State == "working" || resendState.State == "blocked") && preSeq != "" && resendState.Seq != "" && preSeq != resendState.Seq) {
+				if reportExists || transcriptArrival() || ((resendState.State == "working" || resendState.State == "blocked") && preSeq != "" && resendState.Seq != "" && preSeq != resendState.Seq) {
 					// Receipt can arrive between the deadline and this final read.
 					// Preserve the original sequence baseline; never resend it.
 				} else if recognized && provider.ComposerHoldsPathFor(kind, region, composed) {
@@ -1393,7 +1550,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	gittree.Preserve(sidecar, gitFields)
 	var last *jsonjs.Object
 	if noWait && checkOn && !hcMode && status != "queued" {
-		status, last = noWaitObservation(agent, role, kind, lane, model, report, env, svc, ctx, priorAuth, ceiling)
+		status, last = noWaitObservation(agent, role, kind, lane, model, report, env, svc, ctx, priorAuth, ceiling, ompJournalArmed)
 	}
 	// Delivery and pointer restoration are complete. Waiting for a report
 	// must not reserve the worker against release or a later dispatch.
@@ -1429,6 +1586,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				last, _ = value.(*jsonjs.Object)
 			}
 		}
+	}
+	if compactFailed {
+		if last == nil {
+			last = jsonjs.O()
+		}
+		last.Set("compact", "failed")
 	}
 	resultCode := emitDispatchResult(agent, role, kind, composed, report, taskReport, status, amend, last, waitCode, sd, enterSent, resent, resentFirst)
 	return resultCode
@@ -2350,11 +2513,47 @@ func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.
 func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking bool, why string, knownSeq ...string) int {
 	_ = lane
 	markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, knownSeq...)
+	// SOH-532: when the worker's screen shows a provider key error, the
+	// not-received result names it: a `cause` field and a stderr line with
+	// the last such line of the screen. One visible read through the same
+	// one-shot backend markNotReceived already uses for the seq. A call site
+	// that passed a known seq holds the worker lifecycle lock and gets no
+	// fresh read (the same rule as markNotReceived's state read); a failed
+	// read, a kind that does not print these lines, or a screen without such
+	// a line leaves the result exactly as it was.
+	cause := ""
+	if kind == "pi" && len(knownSeq) == 0 {
+		cause = notReceivedScreenCause(env, agent)
+	}
 	obj := jsonjs.O("wait_status", "not-received", "agent", agent, "role", role, "kind", kind, "composed_prompt", composed, "report", report, "task_report", taskReport, "report_exists", nonEmpty(report))
+	if cause != "" {
+		obj.Set("cause", cause)
+	}
 	markReportVolatile(obj, report, sd)
 	fmt.Fprintln(platform.Stdout, jsonjs.Stringify(obj))
 	warnNotReceived(agent, why, wasWorking, false, env.Get("SOHO_TRANSPORT") == "hc")
+	if cause != "" {
+		core.Warn(fmt.Sprintf("prompt to '%s' was not received: the terminal shows a provider error: %s", agent, cause), frictionLogPath, "dispatch")
+	}
 	return 15
+}
+
+// notReceivedScreenCause reads the worker's visible screen once and names
+// the last provider key error line on it, sanitized like every other cause.
+// The patterns are the ones the spawn-side pi key startup check reads
+// (internal/spawn: PiKeyErrorLine), so a worker that spawned past a key
+// error that only drew later is still explained at dispatch. "" when the
+// read fails or no line matches.
+func notReceivedScreenCause(env platform.Env, agent string) string {
+	reply := backend.New(env).Runtime.Read(context.Background(), transport.Target{ID: agent}, transport.Read{Source: "visible"}, transport.Call{Timeout: herdr.Timeout})
+	if reply.Err != nil || !reply.Valid {
+		return ""
+	}
+	line := spawn.PiKeyErrorLine(reply.Value)
+	if line == "" {
+		return ""
+	}
+	return text.SanitizeCause(text.RedactSecrets(line))
 }
 
 // markNotReceived records the not-received arrival in the attempt sidecar and
@@ -2463,7 +2662,7 @@ func emitDispatchResult(agent, role, kind, composed, report, taskReport, status 
 	}
 	out.Set("auto_approved", approved)
 	if last != nil {
-		for _, key := range []string{"question", "lane", "model", "match", "renewal", "cause", "retries", "startup_evidence", "head_moved", "diff_stat", "outside_owned", "cited_unchanged", "committed_during_task"} {
+		for _, key := range []string{"question", "lane", "model", "match", "renewal", "cause", "retries", "compact", "startup_evidence", "head_moved", "diff_stat", "outside_owned", "cited_unchanged", "committed_during_task"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}
@@ -3336,22 +3535,22 @@ func authCauses(screen string) []string {
 	return causes
 }
 
-func staleAuthBlock(agent string, svc transport.Services, h0, preSeq string, enterSent, resent bool) bool {
+func staleAuthBlock(readState func() stateProbe, readVisible func() (string, bool), h0, preSeq string, enterSent, resent bool) bool {
 	if enterSent || resent {
 		return false
 	}
-	st := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
+	st := readState()
 	if st.State != "blocked" {
 		return false
 	}
 	if preSeq != "" && st.Seq != "" && st.Seq != preSeq {
 		return false
 	}
-	screen, _ := readScreen(svc, agent, "visible", nil)
+	screen, _ := readVisible()
 	if strconv.FormatUint(uint64(waitpkg.CksumField(screen)), 10) != h0 {
 		return false
 	}
-	d := provider.ProviderDetect(st.State, screen)
+	d := provider.ProviderDetectTextsWithStreamGate(st.State, screen, "", "", provider.NoStreamProvenance)
 	return d != nil && d.Status == "provider-error" && d.Auth
 }
 
@@ -3365,33 +3564,49 @@ func dispatchObservationCall(ceiling *dispatchWaitBudget) (transport.Call, bool)
 	return transport.Call{Timeout: timeout}, timeout > 0
 }
 
-func readDispatchObservation(svc transport.Services, agent, source string, lines *int, ceiling *dispatchWaitBudget) transport.Reply[string] {
-	call, ok := dispatchObservationCall(ceiling)
+func readDispatchObservation(svc transport.Services, agent, source string, lines *int, ceiling *dispatchWaitBudget, boundedOMP bool) transport.Reply[string] {
+	observationCall := dispatchObservationCall
+	if boundedOMP {
+		observationCall = ompDispatchObservationCall
+	}
+	call, ok := observationCall(ceiling)
 	if !ok {
 		return transport.Reply[string]{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
 	defer cancel()
 	reply := svc.Runtime.Read(ctx, transport.Target{ID: agent}, transport.Read{Source: source, Lines: lines}, call)
-	if _, ok := dispatchObservationCall(ceiling); !ok {
+	checkCtx := context.Background()
+	if boundedOMP {
+		checkCtx = ctx
+	}
+	if !ompDispatchEvidenceCurrent(checkCtx, ceiling) {
 		return transport.Reply[string]{}
 	}
 	return reply
 }
 
-func noWaitObservation(agent, role, kind, lane, model, report string, env platform.Env, svc transport.Services, ctx *core.Config, priorAuth map[string]bool, ceiling *dispatchWaitBudget) (string, *jsonjs.Object) {
+func noWaitObservation(agent, role, kind, lane, model, report string, env platform.Env, svc transport.Services, ctx *core.Config, priorAuth map[string]bool, ceiling *dispatchWaitBudget, ompJournalArmed bool) (string, *jsonjs.Object) {
 	if nonEmpty(report) {
 		return "submitted", nil
 	}
-	call, ok := dispatchObservationCall(ceiling)
-	if !ok {
-		return "submitted", nil
+	var st stateProbe
+	if ompJournalArmed {
+		st = readOMPDispatchState(svc, agent, ceiling)
+		if st.State == "" {
+			return "submitted", nil
+		}
+	} else {
+		call, ok := dispatchObservationCall(ceiling)
+		if !ok {
+			return "submitted", nil
+		}
+		st = readState(svc, agent, call)
 	}
-	st := readState(svc, agent, call)
 	if st.State == "working" || st.State == "unavailable" {
 		return "submitted", nil
 	}
-	visible20 := readDispatchObservation(svc, agent, "visible", intPtr(20), ceiling).Value
+	visible20 := readDispatchObservation(svc, agent, "visible", intPtr(20), ceiling, ompJournalArmed).Value
 	if q := provider.QuotaDetect(st.State, visible20); q != nil {
 		if lane == "" {
 			lane = core.LaneOfRole(ctx, role, env)
@@ -3401,12 +3616,12 @@ func noWaitObservation(agent, role, kind, lane, model, report string, env platfo
 	if line := provider.DiskFullDetect(st.State, visible20); line != "" {
 		fmt.Fprintf(platform.Stderr, "soho: warning: worker '%s' hit a disk error: %s; free space (soho gc removes registered copies) and dispatch again\n", agent, line)
 	}
-	visible40 := readDispatchObservation(svc, agent, "visible", intPtr(40), ceiling).Value
+	visible40 := readDispatchObservation(svc, agent, "visible", intPtr(40), ceiling, ompJournalArmed).Value
 	if provider.DialogKind(kind, visible40) == "question" {
 		return "submitted", nil
 	}
-	recent := readDispatchObservation(svc, agent, "recent-unwrapped", intPtr(40), ceiling).Value
-	d := core.ProviderDetectTexts(st.State, recent, core.Cfg(ctx, "provider_capacity_texts", "", env), core.Cfg(ctx, "provider_error_texts", "", env))
+	recent := readDispatchObservation(svc, agent, "recent-unwrapped", intPtr(40), ceiling, ompJournalArmed).Value
+	d := core.ProviderDetectTextsWithStreamGate(st.State, recent, core.Cfg(ctx, "provider_capacity_texts", "", env), core.Cfg(ctx, "provider_error_texts", "", env), provider.NoStreamProvenance)
 	if d != nil && d.Status == "provider-error" && ((d.Auth && !priorAuth[d.Cause]) || core.IsModelPlanError(d.Cause)) {
 		if lane == "" {
 			lane = core.LaneOfRole(ctx, role, env)
@@ -3534,4 +3749,165 @@ func splitRunArgs(argv []string) ([]string, []string, bool) {
 		}
 	}
 	return spawnArgs, dispatchArgs, noWait
+}
+
+type ompDispatchIdentity struct {
+	Name      string `json:"name"`
+	Kind      string `json:"agent"`
+	Pane      string `json:"pane_id"`
+	Terminal  string `json:"terminal_id"`
+	Workspace string `json:"workspace_id"`
+	Session   struct {
+		Kind string `json:"kind"`
+		Path string `json:"value"`
+	} `json:"agent_session"`
+}
+
+// Legacy Herdr turns integer-millisecond subprocess timeouts of zero off.
+func ompDispatchObservationCall(ceiling *dispatchWaitBudget) (transport.Call, bool) {
+	call, ok := dispatchObservationCall(ceiling)
+	return call, ok && call.Timeout >= time.Millisecond
+}
+
+func ompDispatchEvidenceCurrent(ctx context.Context, ceiling *dispatchWaitBudget) bool {
+	return ctx.Err() == nil && (ceiling == nil || dispatchCeilingNow().Before(ceiling.deadline))
+}
+
+func readOMPDispatchState(svc transport.Services, agent string, ceiling *dispatchWaitBudget) stateProbe {
+	call, ok := ompDispatchObservationCall(ceiling)
+	if !ok {
+		return stateProbe{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
+	defer cancel()
+	st := stateFromReply(svc.Runtime.Get(ctx, transport.Target{ID: agent}, call))
+	if !ompDispatchEvidenceCurrent(ctx, ceiling) {
+		return stateProbe{}
+	}
+	return st
+}
+
+// readOMPDispatchIdentity returns the compared identity fields plus the
+// reported session source, all from the same bounded pane read. The source
+// stays out of ompDispatchIdentity so the established warm comparison is
+// unchanged; only a cold receipt requires it to be "herdr:omp".
+func readOMPDispatchIdentity(svc transport.Services, pane string, ceiling *dispatchWaitBudget) (ompDispatchIdentity, string) {
+	call, ok := ompDispatchObservationCall(ceiling)
+	if !ok {
+		return ompDispatchIdentity{}, ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
+	defer cancel()
+	identity, source := readOMPIdentityCtx(svc, pane, ctx, call)
+	if !ompDispatchEvidenceCurrent(ctx, ceiling) {
+		return ompDispatchIdentity{}, ""
+	}
+	return identity, source
+}
+
+// readOMPIdentityCtx is the shared identity read used by dispatch, compact and
+// the native event consumer. All of them must compare the same live fields
+// from the same bounded pane read.
+func readOMPIdentityCtx(svc transport.Services, pane string, ctx context.Context, call transport.Call) (ompDispatchIdentity, string) {
+	rep := svc.Legacy.AgentGetRaw(ctx, transport.Target{ID: pane}, call)
+	if !rep.Valid || rep.Err != nil || ctx.Err() != nil {
+		return ompDispatchIdentity{}, ""
+	}
+	var response struct {
+		Result struct {
+			Agent struct {
+				Name      string `json:"name"`
+				Kind      string `json:"agent"`
+				Pane      string `json:"pane_id"`
+				Terminal  string `json:"terminal_id"`
+				Workspace string `json:"workspace_id"`
+				Session   struct {
+					Kind   string `json:"kind"`
+					Source string `json:"source"`
+					Path   string `json:"value"`
+				} `json:"agent_session"`
+			} `json:"agent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(rep.Value), &response); err != nil || ctx.Err() != nil {
+		return ompDispatchIdentity{}, ""
+	}
+	full := response.Result.Agent
+	identity := ompDispatchIdentity{Name: full.Name, Kind: full.Kind, Pane: full.Pane, Terminal: full.Terminal, Workspace: full.Workspace}
+	identity.Session.Kind, identity.Session.Path = full.Session.Kind, full.Session.Path
+	return identity, full.Session.Source
+}
+
+// armOMPDispatchArrival samples the journal before input. Only a single
+// added user marker can trigger a bounded post-send identity probe. A legacy
+// herdr:omp session whose announced journal is exactly absent before send
+// gets a cold receipt: its identity is pinned on the first post-send open and
+// the new journal must carry a v3 header bound to the announced filename.
+func armOMPDispatchArrival(svc transport.Services, sd, agent, pane, row, marker string, ceiling *dispatchWaitBudget) func() bool {
+	if pane == "" {
+		return nil
+	}
+	initial, initialSource := readOMPDispatchIdentity(svc, pane, ceiling)
+	path := initial.Session.Path
+	if initial.Name != agent || initial.Kind != "omp" || initial.Pane != pane || initial.Workspace != filepath.Base(sd) ||
+		strings.TrimSpace(initial.Terminal) == "" || initial.Session.Kind != "path" || !filepath.IsAbs(path) ||
+		strings.HasPrefix(filepath.ToSlash(filepath.VolumeName(path)), "//") {
+		return nil
+	}
+	call, ok := dispatchObservationCall(ceiling)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
+	defer cancel()
+	receipt, armed := transcript.OpenOMPReceipt(ctx, path)
+	// The optional cold preflight shares the warm preflight's deadline. Only
+	// a proved legacy herdr:omp session source can use it; a failed warm
+	// probe that could not prove exact ENOENT never promotes an ineligible
+	// state, because OpenOMPColdReceipt checks the path again on that same
+	// context.
+	cold := !armed && initialSource == "herdr:omp"
+	if cold {
+		receipt, armed = transcript.OpenOMPColdReceipt(ctx, path)
+	}
+	if !armed {
+		return nil
+	}
+	if _, ok := dispatchObservationCall(ceiling); !ok {
+		return nil
+	}
+	count := func(confirm func() bool) (int, bool) {
+		call, ok := dispatchObservationCall(ceiling)
+		if !ok {
+			return 0, false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), call.Timeout)
+		defer cancel()
+		var n int
+		var readable bool
+		if cold {
+			n, readable = receipt.CountCold(ctx, marker, confirm)
+		} else {
+			n, readable = receipt.Count(ctx, marker, confirm)
+		}
+		_, withinBudget := dispatchObservationCall(ceiling)
+		return n, readable && withinBudget
+	}
+	probed := false
+	return func() bool {
+		if probed {
+			return false
+		}
+		if current, ok := count(nil); !ok || current != 1 {
+			return false
+		}
+		probed = true
+		if current, source := readOMPDispatchIdentity(svc, pane, ceiling); current != initial || (cold && source != initialSource) {
+			return false
+		}
+		// The same file must still contain exactly one new marker after
+		// observing the live worker. Unrelated append records can race it.
+		current, ok := count(func() bool { return core.RosterLine(sd, agent) == row })
+		return ok && current == 1
+	}
 }

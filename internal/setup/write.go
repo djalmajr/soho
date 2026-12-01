@@ -152,7 +152,10 @@ func markedLines(text string) string {
 }
 
 // Managed hook comparisons use ReadTextFile: CRLF-only differences are unchanged by design.
-func writeHooksSection(root string, env platform.Env, local, guard bool, cache *setupTracking) []string {
+// The migrate flag gates the shared .claude/settings.json migration: `soho
+// setup --local` migrates the shared file's soho hooks into the local one; a
+// project refresh (CmdSetupNoMigration) leaves the shared file alone.
+func writeHooksSection(root string, env platform.Env, local, guard, migrate bool, cache *setupTracking) []string {
 	var ready []string
 	settings := claudeSettingsPath(root, local)
 	if local {
@@ -169,7 +172,7 @@ func writeHooksSection(root string, env platform.Env, local, guard bool, cache *
 		ready = append(ready, claudeLocalHookRel)
 		if skipped {
 			printSharedHooksDestinationSkipped(root, env, cache)
-		} else {
+		} else if migrate {
 			migrateSharedHooks(root, env, cache)
 		}
 		if changed {
@@ -364,6 +367,116 @@ func planExtraHooks(root string, guard, local bool, env platform.Env, cache *set
 // BuildVersion is the version the CLI was built with ("dev" outside a
 // release). The plugin migration installs the soho plugin at this tag.
 var BuildVersion = "dev"
+
+// CmdSetupNoMigration writes only the marked instruction block and the hooks,
+// using the same writers and the same read-only refusals as CmdSetup, for
+// the target setup itself would choose, and performs none of the setup steps
+// beyond them: no former-name migration (no config or state-dir renames, no
+// role moves, no ignore-rule extension), no former-plugin migration (no
+// herdr plugin install/config-dir/reload-config/unlink), no preset or
+// lane/role assignments, no state-dir ignore, no local excludes, no shared
+// hook migration, no config notice. The target decision is setup's own: the
+// configured setup_target, the implicit-local choice and the canonical
+// refusal that would collide with a local block are computed with the same
+// functions and the same inputs as CmdSetup, with no copy of their logic.
+// It is the entry point `update --project` uses: a project refresh must
+// never install, unlink or reload a Herdr plugin, and must never rewrite
+// files outside the block, the hooks and the local block.
+// RefreshTarget is the no-migration refresh target: the project root, the
+// configuration and tracking the decision used, whether the target is local
+// (implicit-local or configured local), and the instruction file the
+// refresh would write.
+type RefreshTarget struct {
+	Root     string
+	Ctx      *core.Config
+	Cache    *setupTracking
+	Implicit bool
+	Local    bool
+	Dest     string
+}
+
+// RefreshTargetFor resolves the no-migration refresh target: the same
+// read-only decision CmdSetupNoMigration uses, without any write or refusal.
+// The configuration is read read-only: the refresh must not require the
+// skill or write a cache, and a broken layer is recorded in the same way
+// setup's load records it (an empty layer contributes nothing), exactly as
+// the setup command's own ctx behaves. The caller performs the refusals and
+// the notices; the returned Ctx, Cache, Root, Implicit, Local and Dest name
+// the decision itself.
+func RefreshTargetFor(env platform.Env, cwd string) RefreshTarget {
+	root := platform.ProjectRoot(env, cwd)
+	cache := &setupTracking{}
+	ctx, _ := core.LoadLocalConfigReadOnly(env, cwd)
+	implicitLocal := implicitLocalSetup(root, nil, &ctx, env, cache)
+	modeLocal := implicitLocal || resolveSetupMode(false, "", &ctx, env, "setup")
+	var dest string
+	if modeLocal {
+		dest = localTarget(root)
+	} else {
+		dest = setupTargetPath(root, canonicalInstructionTarget(root))
+	}
+	return RefreshTarget{Root: root, Ctx: &ctx, Cache: cache, Implicit: implicitLocal, Local: modeLocal, Dest: dest}
+}
+
+// canonicalInstructionTarget picks the canonical instruction file the setup
+// refresh would write: the file that already carries a soho block when one
+// exists, else AGENTS.md, with CLAUDE.md as the fallback when AGENTS.md is
+// absent and CLAUDE.md is a regular non-symlink file.
+func canonicalInstructionTarget(root string) string {
+	if existing := setupTargetExisting(root); existing != "" {
+		return existing
+	}
+	agents, claude := filepath.Join(root, "AGENTS.md"), filepath.Join(root, "CLAUDE.md")
+	if info, err := os.Stat(agents); err == nil && info.Mode().IsRegular() {
+		return agents
+	}
+	if info, err := os.Stat(claude); err == nil && info.Mode().IsRegular() && !setupIsSymlink(claude) {
+		return claude
+	}
+	return agents
+}
+
+func CmdSetupNoMigration(env platform.Env, cwd string) {
+	root := platform.ProjectRoot(env, cwd)
+	if skill := core.StatePathInSkill(env, root); skill != "" {
+		platform.DieFriction(core.StateInSkillMessage("setup", root, skill), 2)
+	}
+	target := RefreshTargetFor(env, cwd)
+	// The refusal must precede any write, the same as CmdSetup.
+	refuseImplicitCanonicalSetup(nil, target.Ctx, env, cwd, target.Implicit)
+	if target.Implicit {
+		_, _ = fmt.Fprintln(platform.Stderr, implicitLocalNotice)
+	}
+	modeLocal := target.Local
+	dest := target.Dest
+	// The same read-only preflight the canonical path runs (the local path
+	// runs the local one): an unreadable destination or settings file, or an
+	// unpaired marker, refuses before anything is written. With no migrations
+	// it can never be preceded by a change.
+	before, preview := setupPreflight(target.Root, target.Ctx, env, cwd, modeLocal, dest, true, false, false, target.Cache)
+	if modeLocal {
+		if _, note := trackedClaudeBlock(target.Root, env, target.Cache); note != "" {
+			_, _ = fmt.Fprintln(platform.Stdout, note)
+		} else if !trackedLocalChange(target.Root, localInstructionFile, env, before, preview, target.Cache) {
+			printBlockResult(dest)
+		}
+		writeHooksSection(target.Root, env, true, false, false, target.Cache)
+		_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code reads CLAUDE.local.md; Claude Code, Codex and pi run the peer checks. Codex, pi, Grok, Cursor and agy need a separate local instruction route.")
+		return
+	}
+	warnTrackedCanonical(target.Root, dest, env, before, preview, target.Cache)
+	printBlockResult(dest)
+	claude := filepath.Join(target.Root, "CLAUDE.md")
+	if info, err := os.Stat(claude); err == nil && info.Mode().IsRegular() && !setupIsSymlink(claude) && dest != claude {
+		text, readErr := platform.ReadTextFile(claude)
+		if readErr == nil && strings.Contains(text, setuptext.LegacySetupStart) && !strings.Contains(text, setuptext.SetupStart) {
+			core.Warn("CLAUDE.md exists separately and still has the legacy herdr-soho block: run 'setup --target CLAUDE.md' too", "", "setup")
+		} else if readErr == nil && !strings.Contains(text, setuptext.SetupStart) {
+			core.Warn("CLAUDE.md exists separately and has no block: run 'setup --target CLAUDE.md' too, or make CLAUDE.md a symlink to AGENTS.md", "", "setup")
+		}
+	}
+	writeHooksSection(target.Root, env, false, false, false, target.Cache)
+}
 
 func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	cache := &setupTracking{}
@@ -639,7 +752,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 		excludeChanged := len(added) > 0
 		if hooks {
-			ready := writeHooksSection(root, env, true, guard, cache)
+			ready := writeHooksSection(root, env, true, guard, true, cache)
 			hookPath, hookAdded := ensureLocalExcludes(root, untrackedLocalHooks(root, ready, env, cache), env, "setup")
 			if len(hookAdded) > 0 {
 				excludeChanged = true
@@ -679,7 +792,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 	}
 	if hooks {
-		writeHooksSection(root, env, false, guard, cache)
+		writeHooksSection(root, env, false, guard, false, cache)
 		if !guard {
 			_, _ = fmt.Fprintln(platform.Stdout, "soho: setup: the versioned Claude Code and Codex hooks call soho; anyone who opens a clone in those assistants without soho installed (a teammate, a contributor, an assistant run in CI) sees a hook error on every prompt; 'soho setup --guard-hooks' (needs sh) keeps those hooks quiet there, and 'soho setup --local' keeps them out of the repository")
 		}

@@ -441,6 +441,9 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 					strings.Count(stderr, "continuing with the brief") != 1 {
 					t.Fatalf("safe result code=%d stdout=%q stderr=%q", code, out, stderr)
 				}
+				if !strings.Contains(out, `"compact":"failed"`) {
+					t.Fatalf("the resumed result omits compact=failed: code=%d stdout=%q", code, out)
+				}
 				if _, err := os.Stat(taskreport.TaskReportPointerPath(f.stateDir, "worker")); err != nil {
 					t.Fatalf("normal dispatch pointer missing: %v", err)
 				}
@@ -456,7 +459,46 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 			if code != 9 || !strings.Contains(out, status) || !strings.Contains(stderr, "the brief was not sent") {
 				t.Fatalf("refused result code=%d stdout=%q stderr=%q", code, out, stderr)
 			}
+			if strings.Contains(out, `"compact"`) {
+				t.Fatalf("a refused dispatch reported a compact outcome: code=%d stdout=%q", code, out)
+			}
 			compactPhaseNoTaskState(t, f)
+		})
+	}
+}
+
+// TestDispatchStreamStopLogKeepsTheOrdinaryResult: dispatch's settled
+// observation keeps a raw tool log from becoming a provider-error result for
+// another kind, and a Claude kind alone is not enough either.
+func TestDispatchStreamStopLogKeepsTheOrdinaryResult(t *testing.T) {
+	for _, tc := range []struct{ name, kind, screen string }{
+		{name: "pi raw tool log", kind: "pi", screen: "Tool output:\nError: The response stopped arriving.\n"},
+		{name: "claude raw tool log", kind: "claude", screen: "Tool output:\nError: The response stopped arriving.\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCompactPhaseDispatchFixture(t, "", 500*time.Millisecond)
+			rosterPath := filepath.Join(f.stateDir, "agents.tsv")
+			row := core.RosterLine(f.stateDir, "worker")
+			row = strings.Replace(row, "\tcodex\t", "\t"+tc.kind+"\t", 1)
+			if err := os.WriteFile(rosterPath, []byte(row+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			state := fmt.Sprintf(`{"result":{"agent":{"name":"worker","pane_id":"p1","agent":%q,"agent_status":"idle","state_change_seq":1}}}`, tc.kind)
+			rules := []fakecli.Rule{
+				{Argv: []string{"agent", "get", "worker"}, Stdout: state},
+				{Argv: []string{"agent", "read", "worker", "--source", "visible", "--lines", "20"}, Stdout: tc.screen},
+				{Argv: []string{"agent", "read", "worker", "--source", "visible", "--lines", "40"}, Stdout: tc.screen},
+				{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"}, Stdout: tc.screen},
+			}
+			f.install(t, append(rules, compactPhasePlainDispatchRules...))
+			code, out, stderrText := f.run(t, "worker", f.brief, "--no-wait")
+			if code != 0 || !strings.Contains(out, `"wait_status":"submitted"`) ||
+				strings.Contains(out, `"status":"provider-error"`) {
+				t.Fatalf("code=%d stdout=%q stderr=%q; want the ordinary submitted result", code, out, stderrText)
+			}
+			if n := countArgvPrefix(f.calls(t), []string{"agent", "prompt"}); n != 1 {
+				t.Fatalf("brief sends=%d, want one", n)
+			}
 		})
 	}
 }
@@ -1342,6 +1384,39 @@ func TestStatusCompactPhaseUnderNowriteWritesNothing(t *testing.T) {
 			after, err := os.ReadFile(marker)
 			if err != nil || string(after) != string(before) {
 				t.Fatalf("the marker changed under NOWRITE: %q err=%v", after, err)
+			}
+		})
+	}
+}
+
+// TestDispatchProviderEvidenceBehindStreamLog: the operational dispatch
+// scans must keep an older auth or model-plan diagnosis when an untrusted
+// stream-like line is the newest diagnostic on the same bounded screen.
+func TestDispatchProviderEvidenceBehindStreamLog(t *testing.T) {
+	const stream = "Error: The response stopped arriving."
+	const plan = "Error: Model unavailable on Plus"
+	for _, tc := range []struct {
+		name, screen, cause string
+		arrival             bool
+	}{
+		{name: "no-wait auth with trailing log", screen: r11Auth + "\n" + stream, cause: r11Auth},
+		{name: "no-wait reversed order", screen: stream + "\n" + r11Auth, cause: r11Auth},
+		{name: "arrival plan with trailing log", screen: plan + "\n" + stream, cause: plan, arrival: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := r11Case{initial: "Welcome to the worker", post: tc.screen, recent: tc.screen, mode: "idle", check: "1", authScreen: true}
+			if tc.arrival {
+				setup = r11Case{initial: tc.screen, mode: "idle", check: "1", cursorPlan: true}
+			}
+			f := newR11Fixture(t, setup)
+			args := []string{"worker", f.brief, "--timeout", "3000"}
+			if !tc.arrival {
+				args = append(args, "--no-wait")
+			}
+			code, out, stderr := f.run(t, args...)
+			if code != 14 || !strings.Contains(out, `"wait_status":"provider-error"`) ||
+				!strings.Contains(out, `"cause":"`+tc.cause+`"`) {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want provider-error with cause %q", code, out, stderr, tc.cause)
 			}
 		})
 	}

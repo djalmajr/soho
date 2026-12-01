@@ -38,12 +38,7 @@ func newSpawnFixture(t *testing.T, rules []fakecli.Rule) spawnFixture {
 	}
 	base := testutil.CleanEnv(t)
 	f.env = platform.Env{}
-	for _, item := range fakecli.Env(base, f.bin) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			f.env[key] = value
-		}
-	}
+	testutil.MergeEnv(f.env, fakecli.Env(base, f.bin))
 	f.env["HOME"] = root
 	f.env["USERPROFILE"] = root
 	f.env["XDG_CONFIG_HOME"] = root

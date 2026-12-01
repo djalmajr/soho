@@ -83,12 +83,7 @@ func newDispatchArrivalFixture(t *testing.T, initialMode string, initialSeq, nex
 	}
 	entries := fakecli.Env(testutil.CleanEnv(t), bin)
 	env := platform.Env{}
-	for _, entry := range entries {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, entries)
 	env["HERDR_ENV"], env["SOHO_DIR"], env["HERDR_WORKSPACE_ID"] = "1", state, "ws"
 	env["SOHO_ROLES"], env["SOHO_SKILL_DIR"] = roles, testSkillDir(t)
 	env["HOME"], env["USERPROFILE"], env["XDG_CONFIG_HOME"] = filepath.Join(root, "home"), filepath.Join(root, "home"), filepath.Join(root, "conf")

@@ -31,10 +31,19 @@ func hcReuseFixture(t *testing.T, lanePanes string) (cwd, bin, state string, env
 	if err := os.WriteFile(filepath.Join(roles, "reviewer.md"), []byte("---\nkind: codex\neffort: high\n---\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A newly started native worker lands on t8. The managed join needs the
+	// exact Core identity for that address, including the requested worker
+	// name; the three renames in this fixture use b, then c, then e.
+	newWorkerRead := func(call int, name string) fakecli.Rule {
+		return fakecli.Rule{Argv: []string{"get", "t8", "--json"}, Call: call, Stdout: managedCoreRecord("t8", name, "codex", "idle")}
+	}
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "a", "--json"}, Stdout: hcIdleReusable},
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcIdleReusable},
-		fakecli.Rule{Argv: []string{"get", "t8", "--json"}, Stdout: hcIdleNewWorker},
+		newWorkerRead(1, "b"), newWorkerRead(2, "b"), newWorkerRead(3, "b"),
+		newWorkerRead(4, "c"), newWorkerRead(5, "c"), newWorkerRead(6, "c"),
+		newWorkerRead(7, "e"), newWorkerRead(8, "e"), newWorkerRead(9, "e"),
+		fakecli.Rule{Argv: []string{"get", "t8", "--json"}, Stdout: managedCoreRecord("t8", "b", "codex", "idle")},
 		fakecli.Rule{Argv: []string{"get", "b", "--json"}, Stdout: hcIdleNewWorker},
 		fakecli.Rule{Argv: []string{"get", "c", "--json"}, Stdout: hcIdleNewWorker},
 		fakecli.Rule{Argv: []string{"get", "t9", "--json"}, Stdout: hcIdleNewWorker},
@@ -69,6 +78,7 @@ func TestSpawnHcLaneReuseNameRule(t *testing.T) {
 	t.Run("a different --name starts a new worker without a rename", func(t *testing.T) {
 		cwd, bin, state, env, ctx := hcReuseFixture(t, "2")
 		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunNewWorker + "\n")
+		seedWorkerExitReceiptAt(conn, "t8")
 		out, stderr, calls := spawnHcWithConn(t, bin, []string{"reviewer", "--name", "b"}, ctx, env, cwd, conn)
 		assertHcOnlyReads(t, bin, calls)
 		if n := hcRenameCalls(calls); n != 0 {
@@ -132,6 +142,7 @@ func TestSpawnHcIdleRenameNoteOncePerLane(t *testing.T) {
 	cwd, bin, state, env, ctx := hcReuseFixture(t, "3")
 	for i, name := range []string{"b", "c"} {
 		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunNewWorker + "\n")
+		seedWorkerExitReceiptAt(conn, "t8")
 		out, stderr, calls := spawnHcWithConn(t, bin, []string{"reviewer", "--name", name}, ctx, env, cwd, conn)
 		if !spawnJSONHasField(t, out.String(), `"name": "`+name+`"`) {
 			t.Fatalf("spawn %d: stdout=%s", i, out.String())
@@ -168,6 +179,7 @@ func TestSpawnHcIdleRenameNoteOncePerLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunNewWorker + "\n")
+	seedWorkerExitReceiptAt(conn, "t8")
 	_, stderr, _ := spawnHcWithConn(t, bin, []string{"writer", "--name", "e"}, ctx, env, cwd, conn)
 	want := "spawn: idle worker 'd' was not reused as 'e' because native Core cannot rename it; starting a new worker 'e'"
 	if n := strings.Count(stderr.String(), want); n != 1 {

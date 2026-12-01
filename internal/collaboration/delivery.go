@@ -16,6 +16,9 @@ func CompleteDelivery(store Store, prepared PreparedEvent, result DeliveryResult
 	switch result.Status {
 	case "submitted", "queued", "received", "uncertain", "refused":
 	default:
+		// A dispatch duplicate is not a delivery (SOH-547): the one-send-once
+		// guard reports wait_status=duplicate because it sent nothing, and a
+		// status that names no submission is not a delivery result.
 		return prepared.Assignment, errors.New("invalid collaboration delivery result")
 	}
 	current, err := store.Read(prepared.Assignment.ID)

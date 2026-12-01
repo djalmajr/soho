@@ -14,7 +14,23 @@ import (
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/text"
+	"github.com/djalmajr/soho/internal/workerexit"
 )
+
+// legacyLauncherEnvArgs forwards the private Gemini bootstrap only when a
+// caller explicitly prepared it for a newly allocated pane. Other kinds and
+// adoptions never carry these variables into a shell.
+func legacyLauncherEnvArgs(env platform.Env) []string {
+	root := env.Get(workerexit.LegacyGeminiLauncherEnv)
+	if root == "" {
+		return nil
+	}
+	args := []string{"--env", workerexit.LegacyGeminiLauncherEnv + "=" + root}
+	if path := env.Get("PATH"); path != "" {
+		args = append(args, "--env", "PATH="+path)
+	}
+	return args
+}
 
 const Timeout = 30 * time.Second
 
@@ -432,6 +448,7 @@ func TabCreate(env platform.Env, ws, cwd, label string) TabCreateResult {
 	if port := env.Get("SOHO_SPAWN_E2E_PORT"); port != "" {
 		args = append(args, "--env", "E2E_PORT="+port)
 	}
+	args = append(args, legacyLauncherEnvArgs(env)...)
 	r := run(args, env)
 	v := parsed(r.Stdout)
 	if env.Get("SOHO_SPAWN_E2E_PORT") != "" && ok(r) {
@@ -450,6 +467,7 @@ func PaneSplit(anchor, direction, cwd string, env platform.Env, ratio *string) P
 	if port := env.Get("SOHO_SPAWN_E2E_PORT"); port != "" {
 		args = append(args, "--env", "E2E_PORT="+port)
 	}
+	args = append(args, legacyLauncherEnvArgs(env)...)
 	r := run(args, env)
 	if env.Get("SOHO_SPAWN_E2E_PORT") != "" && ok(r) {
 		env["SOHO_CREATED_E2E_PANE"] = str(get(parsed(r.Stdout), "result", "pane", "pane_id"))

@@ -365,6 +365,78 @@ export function renderHealth(app, t, cx) {
         { small: true, primary: true, disabled: busy(app, "cleanup") }))));
 }
 
+// The Release tab: one read-only view of the release round. The CLI owns
+// the facts — this function only describes them. A missing answer is only
+// an error when the command failed; a plain loading state carries the
+// rest. The forge facts are never guessed: a missing release PR or unknown
+// features render as their own line.
+export function renderRelease(app, t, cx) {
+  const raw = app.data.release;
+  if (!raw) {
+    return v_flex().flex_1().gap(8)
+      .child(errorBlock(app.errors.release, t))
+      .when(!app.errors.release, (el) => el.child(div().py(8).text_size(TEXT.small).text_color(t.dim)
+        .child(app.firstReadDone ? "Reading release…" : "Reading the team…")));
+  }
+  const facts = M.releaseFacts(raw);
+  if (!facts) {
+    return v_flex().flex_1().gap(8)
+      .child(errorBlock(app.errors.release || "the release-status answer could not be read", t));
+  }
+  const releaseLine = facts.release === "unknown" || facts.release === ""
+    ? "unknown"
+    : facts.release;
+  const prLine = facts.unknown !== ""
+    ? `unknown (${facts.unknown})`
+    : (facts.pr
+      ? `#${facts.pr.number} (${facts.pr.state}${facts.pr.draft ? ", draft" : ""})`
+      : "none");
+  const lastTag = facts.lastTag === "" ? "none" : facts.lastTag;
+  const stateLabel = (state) => (state === "merged" ? "merged" : state === "open" ? "open" : "pending");
+  const rows = [];
+  if (facts.features !== null) {
+    if (facts.features.length === 0) {
+      rows.push(div().px(2).py(3).text_size(TEXT.caption).text_color(t.dim).child("features: none"));
+    } else {
+      for (const feature of facts.features) {
+        const label = `${feature.checked ? "[x]" : "[ ]"} ${feature.key}${feature.title ? ` ${feature.title}` : ""}`;
+        const suffix = feature.state === "merged" ? ` — merged (#${feature.pr})`
+          : feature.state === "open" ? ` — open (#${feature.pr})` : " — pending";
+        rows.push(h_flex().gap(8).items_center().px(8).py(5).rounded(6).bg(t.canvas)
+          .child(div().flex_none().text_size(TEXT.caption).text_color(t.muted).child(label))
+          .child(div().text_size(TEXT.caption).text_color(t.dim).child(`${stateLabel(feature.state)}${suffix}`)));
+      }
+    }
+  } else {
+    rows.push(div().px(2).py(3).text_size(TEXT.small).text_color(t.ansi3).child(`features: unknown (${facts.unknown})`));
+  }
+  const extras = [];
+  if (facts.extra !== null) {
+    if (facts.extra.length === 0) {
+      extras.push(div().px(2).py(2).text_size(TEXT.caption).text_color(t.dim).child("extra merged: none"));
+    } else {
+      for (const extra of facts.extra) {
+        extras.push(h_flex().gap(8).items_center().px(8).py(4).border_1().border_color(t.border)
+          .child(div().flex_none().text_size(TEXT.caption).text_color(t.muted).child(extra.key))
+          .child(growText(`${extra.title}`, t.dim, TEXT.caption))
+          .child(div().flex_none().text_size(TEXT.caption).text_color(t.dim).child(`merged (#${extra.pr})`)));
+      }
+    }
+  }
+  return v_flex().flex_1().min_h(0).gap(6)
+    .child(errorBlock(app.errors.release, t))
+    .child(sectionTitle("Release", t))
+    .child(div().px(2).py(4).text_size(TEXT.small).text_color(t.foreground)
+      .child(`${releaseLine} · ${facts.branch || "unknown"}`))
+    .child(div().px(2).pb(2).text_size(TEXT.caption).text_color(t.muted)
+      .child(`release PR: ${prLine}`))
+    .child(div().px(2).pb(4).text_size(TEXT.caption).text_color(t.muted)
+      .child(`last tag: ${lastTag}`))
+    .child(v_flex().min_h(0).overflow_y_scrollbar().gap(2).children(rows))
+    .when(facts.extra !== null, (el) => el.child(sectionTitle("Extra merged", t)))
+    .when(facts.extra !== null, (el) => el.child(v_flex().min_h(0).overflow_y_scrollbar().gap(2).children(extras)));
+}
+
 export function renderEdit(app, t, cx) {
   const e = app.edit;
   if (!e) return div();

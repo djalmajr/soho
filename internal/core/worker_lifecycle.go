@@ -131,3 +131,39 @@ func tryWorkerLifecycleLock(path string, f *os.File, removeOnRelease bool) (func
 func LockWorkerLifecycle(sd, agent string) (func(), error) {
 	return lockPath(filepath.Join(sd, fmt.Sprintf("worker-%x.lock", sha256.Sum256([]byte(agent)))), "worker "+agent+" lifecycle", 0o600, true)
 }
+
+// lifecycleHeld records, in this process only, a name whose OS lifecycle lock
+// is already owned by a caller that will hand the same boundary to its child
+// commands. Another process still contends on the file lock.
+var lifecycleHeld = struct {
+	sync.Mutex
+	names map[string]int
+}{names: make(map[string]int)}
+
+func lifecycleHoldKey(sd, agent string) string { return sd + "\x00" + agent }
+
+// MarkWorkerLifecycleHeld declares that the caller owns the worker's lock and
+// must call the returned function when it is done. Nested calls in the same
+// process then reuse that ownership instead of deadlocking on a second fd.
+func MarkWorkerLifecycleHeld(sd, agent string) func() {
+	key := lifecycleHoldKey(sd, agent)
+	lifecycleHeld.Lock()
+	lifecycleHeld.names[key]++
+	lifecycleHeld.Unlock()
+	return func() {
+		lifecycleHeld.Lock()
+		lifecycleHeld.names[key]--
+		if lifecycleHeld.names[key] <= 0 {
+			delete(lifecycleHeld.names, key)
+		}
+		lifecycleHeld.Unlock()
+	}
+}
+
+// WorkerLifecycleHeld reports whether this process already holds the named
+// worker's lifecycle lock through a handoff.
+func WorkerLifecycleHeld(sd, agent string) bool {
+	lifecycleHeld.Lock()
+	defer lifecycleHeld.Unlock()
+	return lifecycleHeld.names[lifecycleHoldKey(sd, agent)] > 0
+}

@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
@@ -21,6 +23,19 @@ const codexConfigScreen = "■ Failed to start turn: turn/start failed in TUI: t
 	"in `mcp_servers.old-server`\n" +
 	" (code -32600)\n"
 
+func hcStartupObservedPostSendGet(calls []fakecli.Call) bool {
+	sent := false
+	for _, call := range calls {
+		if isRealSend(call.Argv) {
+			sent = true
+		}
+		if sent && slices.Equal(call.Argv, []string{"get", "worker", "--json"}) {
+			return true
+		}
+	}
+	return false
+}
+
 // TestDispatchHcCodexConfigFailureDiagnosesReopen is the #314 consumer: after
 // one accepted send with no turn rise, the Codex config refusal is the cause
 // and the next command is soho reopen. No second send is issued.
@@ -30,9 +45,45 @@ func TestDispatchHcCodexConfigFailureDiagnosesReopen(t *testing.T) {
 		{Argv: []string{"read", "worker", "--lines", "0", "--json"}, Stdout: startupHcScreen(t, codexConfigScreen, true)},
 		{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`},
 	}...))
+	// Give the fixture subprocess time under -race. Advance logical time
+	// only after accepting one post-send state, so the test reaches the
+	// visible-only diagnostic without depending on host scheduling.
+	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "10"
+	oldNow, oldCeilingNow := platform.Now, dispatchCeilingNow
+	t.Cleanup(func() { platform.Now, dispatchCeilingNow = oldNow, oldCeilingNow })
+	base := oldNow()
+	deadline := base.Add(10 * time.Second)
+	postGetChecked := false
+	platform.Now = func() time.Time {
+		if postGetChecked {
+			return deadline
+		}
+		postGetChecked = hcStartupObservedPostSendGet(f.hcCalls(t))
+		return base
+	}
+	dispatchCeilingNow = func() time.Time { return base }
+
 	code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+	calls := f.hcCalls(t)
+	sends := hcSends(calls)
+	visibleReads := 0
+	sent := false
+	for _, call := range calls {
+		if isRealSend(call.Argv) {
+			sent = true
+		}
+		switch call.Argv[0] {
+		case "keys":
+			t.Fatalf("unexpected key send: %q", call.Argv)
+		case "read":
+			if !sent || !slices.Equal(call.Argv, []string{"read", "worker", "--lines", "0", "--json"}) {
+				t.Fatalf("unexpected screen read: %q", call.Argv)
+			}
+			visibleReads++
+		}
+	}
 	if code != 14 {
-		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+		t.Fatalf("code=%d sends=%d visible reads=%d post-send state observed=%t out=%s stderr=%s", code, len(sends), visibleReads, postGetChecked, out, errText)
 	}
 	if status := dispatchHcOutputStatus(t, out); status != "provider-error" {
 		t.Fatalf("status=%q, want provider-error (out=%s)", status, out)
@@ -40,8 +91,11 @@ func TestDispatchHcCodexConfigFailureDiagnosesReopen(t *testing.T) {
 	if !strings.Contains(out, provider.CodexConfigCause) || !strings.Contains(errText, provider.CodexConfigCause) {
 		t.Fatalf("missing reopen cause: out=%s stderr=%s", out, errText)
 	}
-	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+	if len(sends) != 1 {
 		t.Fatalf("sends=%#v, want exactly one (no retry)", sends)
+	}
+	if visibleReads != 1 || !postGetChecked {
+		t.Fatalf("visible reads=%d, post-send state observed=%t", visibleReads, postGetChecked)
 	}
 	f.assertHcNeverTouchedHerdr(t)
 }
@@ -140,7 +194,12 @@ func TestDispatchHcStartupStopObservation(t *testing.T) {
 		{"stale on screen", "codex", codexConfigScreen + "\nReady for a new turn", "", true, false, 15, 1},
 		{"incomplete", "codex", codexConfigScreen, codexConfigScreen, false, false, 15, 1},
 		{"live draft", "codex", codexConfigScreen + "\n› Continue my draft", codexConfigScreen, true, false, 15, 1},
-		{"other kind", "pi", codexConfigScreen, codexConfigScreen, true, false, 15, 0},
+		{"late idle", "codex", "ready", "", true, false, 15, 0},
+		// pi earns no startup diagnostic (its kind is not a StartupStop
+		// kind), but a pi not-received does take SOH-532's one provider
+		// cause read after the send: one visible read, and this screen
+		// carries no pi key line, so the result stays without a cause.
+		{"other kind", "pi", codexConfigScreen, codexConfigScreen, true, false, 15, 1},
 		{"send confirms arrival", "codex", codexConfigScreen, codexConfigScreen, true, true, 0, 0},
 		{"turn rises", "codex", codexConfigScreen, codexConfigScreen, true, false, 0, 0},
 		{"ceiling exhausted", "codex", codexConfigScreen, codexConfigScreen, true, false, 15, 0},
@@ -168,22 +227,33 @@ func TestDispatchHcStartupStopObservation(t *testing.T) {
 			if err := os.WriteFile(roster, []byte(strings.Replace(string(body), "\tcodex\t", "\t"+tc.kind+"\t", 1)), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if tc.name == "ceiling exhausted" {
-				oldClock := dispatchCeilingNow
-				t.Cleanup(func() { dispatchCeilingNow = oldClock })
-				start := time.Now()
-				dispatchCeilingNow = func() time.Time {
-					sent := false
-					for _, call := range f.hcCalls(t) {
-						if isRealSend(call.Argv) {
-							sent = true
-						}
-						if sent && len(call.Argv) >= 2 && call.Argv[0] == "get" && call.Argv[1] == "worker" {
-							return start.Add(time.Minute)
-						}
-					}
-					return start
+			oldNow, oldCeilingNow := platform.Now, dispatchCeilingNow
+			t.Cleanup(func() { platform.Now, dispatchCeilingNow = oldNow, oldCeilingNow })
+			base := oldNow()
+			deadline := base.Add(time.Second)
+			postGetClockChecked, arrivalClosed, ceilingChecked := false, false, false
+			arrivesWithoutExpiry := tc.arrived || turn > 7
+			platform.Now = func() time.Time {
+				if arrivalClosed {
+					return deadline
 				}
+				if !arrivesWithoutExpiry && hcStartupObservedPostSendGet(f.hcCalls(t)) {
+					// The first post-get clock read decides whether to keep
+					// the result. Close on the next read for an on-time idle.
+					if tc.name == "late idle" || postGetClockChecked {
+						arrivalClosed = true
+						return deadline
+					}
+					postGetClockChecked = true
+				}
+				return base
+			}
+			dispatchCeilingNow = func() time.Time {
+				if tc.name == "ceiling exhausted" && arrivalClosed {
+					ceilingChecked = true
+					return base.Add(time.Minute)
+				}
+				return base
 			}
 			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
 			if code != tc.wantCode || strings.Contains(out+stderr, provider.CodexConfigCause) {
@@ -207,6 +277,12 @@ func TestDispatchHcStartupStopObservation(t *testing.T) {
 			}
 			if reads != tc.wantReads || sends != 1 {
 				t.Errorf("reads=%d want=%d sends=%d want=1", reads, tc.wantReads, sends)
+			}
+			if !arrivesWithoutExpiry && !arrivalClosed {
+				t.Error("the arrival clock never reached the deadline after a worker get")
+			}
+			if tc.name == "ceiling exhausted" && !ceilingChecked {
+				t.Error("the shared ceiling was not checked after the arrival window closed")
 			}
 			f.assertHcNeverTouchedHerdr(t)
 		})

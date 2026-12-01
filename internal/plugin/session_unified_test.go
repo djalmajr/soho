@@ -919,12 +919,7 @@ func TestUnifiedPickerLoopShowsTerminalsWheelAndFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, item := range fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}) {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), dir, fakecli.EnvOptions{IncludeBasePath: true}))
 	env["HERDR_BIN_PATH"] = herdr
 	input, writer, err := os.Pipe()
 	if err != nil {

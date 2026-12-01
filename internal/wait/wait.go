@@ -23,6 +23,8 @@ import (
 	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/launchprofile"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/reportscan"
@@ -51,6 +53,32 @@ func readWaitFile(sd, agent, name string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimRight(data, "\n"), true
+}
+
+// SettledWithoutReport reports whether wait's own records still show the
+// agent settled without a report: the settled-at marker waitFor writes when
+// it reports settled-no-report (the settlement time and the screen hash it
+// was observed with) is on disk, and a fresh state read taken right here
+// proves the worker is not working (SOH-547 F1). The stable-screen
+// sidecars are not consulted: every working poll rewrites that pair, so its
+// age alone never decides a settlement. A state read that shows the worker
+// working, and one that proves nothing (unavailable, unknown), keep the
+// duplicate re-dispatch on its ordinary wait_status=duplicate path.
+func SettledWithoutReport(sd, agent string, env platform.Env) bool {
+	raw, ok := readWaitFile(sd, agent, "settled-at")
+	if !ok {
+		return false
+	}
+	parts := strings.Fields(raw)
+	if len(parts) != 2 || !uintPattern.MatchString(parts[0]) || parts[0] == "0" || !uintPattern.MatchString(parts[1]) {
+		return false
+	}
+	switch readState(backend.New(env), agent).State {
+	case "idle", "blocked", "done", "gone", "error":
+		return true
+	default:
+		return false
+	}
 }
 
 // submitFailureState uses the confined metadata reader for both command and
@@ -570,11 +598,11 @@ func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.
 			if !core.Nowrite(env) {
 				writeWaitFile(sd, agent, "report-stable-at", strconv.FormatInt(now, 10)+"\t"+identity+"\n")
 			}
-		} else if now-at > max {
+		} else if limit, complete := reportWorkingFinalLimit(sd, agent, report, ctx, env, max, now-at); now-at > limit {
 			if !core.Nowrite(env) {
 				writeWaitFile(sd, agent, "report-working-final", identity+"\n")
 			}
-			fmt.Fprintf(platform.Stderr, "soho: wait: '%s' wrote its report but its pane is still working after %ds; treating the report as final\n", agent, now-at)
+			fmt.Fprintf(platform.Stderr, reportWorkingFinalLine(complete), agent, now-at)
 			return done()
 		}
 	}
@@ -582,7 +610,17 @@ func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.
 }
 
 func ProbeAgent(sd, agent, report string, ctx *core.Config, env platform.Env) string {
-	return probeAgent(sd, agent, report, ctx, backend.New(env), env, nil)
+	state, _ := ProbeAgentApproval(sd, agent, report, ctx, env)
+	return state
+}
+
+// ProbeAgentApproval is the per-observation entry point: it returns the state
+// and, only for an exact positive approval fact, the addititve allowlisted
+// category. Legacy ProbeAgent callers keep the previous state-only contract.
+func ProbeAgentApproval(sd, agent, report string, ctx *core.Config, env platform.Env) (string, string) {
+	sample := &probeScreen{}
+	state := probeAgent(sd, agent, report, ctx, backend.New(env), env, sample)
+	return state, sample.approval
 }
 
 // claudeStreamWorker identifies a working observation from raw Herdr metadata.
@@ -669,6 +707,7 @@ type probeScreen struct {
 	read          bool
 	nativeWorking bool
 	claudeStream  claudeStreamProbe
+	approval      string
 }
 
 // waitStartupStop uses the quota viewport as a cheap first check. On
@@ -831,8 +870,15 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		}
 	}
 	if st.State == "blocked" {
+		if tool := managedApprovalTool(context.Background(), sd, agent, st, svc, env, sample); tool != "" {
+			if sample != nil {
+				sample.approval = tool
+			}
+			sendWarning(fmt.Sprintf("agent '%s' is waiting for approval of tool %s; no input is sent — answer it in the terminal", agent, tool))
+			return "blocked"
+		}
 		blockedRecent, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
-		p := provider.ProviderDetectTexts(st.State, blockedRecent, "", "")
+		p := provider.ProviderDetectTextsWithStreamGate(st.State, blockedRecent, "", "", provider.NoStreamProvenance)
 		if p != nil && (p.Status == "provider-refusal" || p.Cause == provider.LostConnectionCause) {
 			_ = os.Remove(queuedFile)
 			_ = os.Remove(retryFile)
@@ -1005,7 +1051,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			}
 		}
 		ptext, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
-		p := core.ProviderDetectTexts(st.State, ptext, core.Cfg(ctx, "provider_capacity_texts", "", env), core.Cfg(ctx, "provider_error_texts", "", env))
+		p := core.ProviderDetectTextsWithStreamGate(st.State, ptext, core.Cfg(ctx, "provider_capacity_texts", "", env), core.Cfg(ctx, "provider_error_texts", "", env), claudeStreamSettledGate(sd, agent, probeRow, report, probeKind, env, visible))
 		immediate := p != nil && ((p.Status == "provider-error" && p.Auth) || p.Status == "provider-refusal" || p.Cause == provider.LostConnectionCause)
 		if p == nil && provider.StartupStopKind(probeKind) {
 			p = waitStartupStop(sd, agent, probeKind, st.State, visible, svc, env.Get("SOHO_TRANSPORT") == "hc")
@@ -1326,6 +1372,11 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 		for _, agent := range remaining {
 			report := core.LastReport(sd, agent)
 			report = observeReport(sd, agent, report, ctx, env, cwd)
+			renamedReport, renameWarn := resolveRenamedReport(sd, agent, report, env)
+			if renameWarn != "" {
+				sendWarning(renameWarn)
+			}
+			report = renamedReport
 			// An active collaboration owns the pane: the stale report is an
 			// artifact only, and the probe is skipped — no retry, no provider
 			// resume, no keys or prompts sent while the pane is idle.
@@ -1434,6 +1485,11 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 			}
 			switch tag {
 			case "done":
+				// SOH-547 F1: a later report that reaches done retires any
+				// settled-at marker still on disk, so the duplicate guard
+				// never refuses a re-dispatch on a settlement the worker
+				// later answered with a report.
+				removeWaitFile(sd, agent, "settled-at")
 				if observe {
 					// The report stays unsettled: no MarkTaskDone, metrics line,
 					// warning marker, mirror, git-tree audit, task-report sync,
@@ -1519,7 +1575,11 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 			case "blocked":
 				blockedVisible, _ := readScreen(svc, agent, "visible", nil)
 				dialog := lastNonEmpty(blockedVisible, 20)
-				jsonLine(jsonjs.O("agent", agent, "status", "blocked", "report", report, "dialog", dialog))
+				blockedLine := jsonjs.O("agent", agent, "status", "blocked", "report", report, "dialog", dialog)
+				if sample.approval != "" {
+					blockedLine.Set("approval", sample.approval)
+				}
+				jsonLine(blockedLine)
 				settle(agent)
 				if WaitRank(7) > WaitRank(rc) {
 					rc = 7
@@ -1539,11 +1599,44 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					rc = 6
 				}
 			case "settled":
+				// SOH-547: the stable-screen grace lives in sidecars that
+				// outlive the process that observed them, so this settlement
+				// may predate a continuation that resumed the worker. Report
+				// it only while it still stands at report time, re-reading the
+				// two facts the probe settled on: the status must still show
+				// the worker not working, and the visible screen must still
+				// hash to the marker it settled with. The read is used the same
+				// way the probe uses it, so a settlement is never reported on a
+				// screen the probe could not have settled on either. Otherwise
+				// the persisted grace is discarded — it restarts on the current
+				// screen — and the wait keeps waiting exactly as it does on a
+				// working poll. The same waitFor runs for `wait --wake`.
+				st := readState(svc, agent)
+				visible, _ := readScreen(svc, agent, "visible", nil)
+				marker, markerOK := readWaitFile(sd, agent, "screen")
+				hash := strconv.FormatUint(uint64(CksumField(visible)), 10)
+				if st.State == "working" || !markerOK || marker != hash {
+					writeWaitFile(sd, agent, "screen", hash+"\n")
+					writeWaitFile(sd, agent, "since", strconv.FormatInt(platform.Now().Unix(), 10)+"\n")
+					// SOH-547 F1: the settlement a previous wait recorded no
+					// longer stands, so its settled-at marker goes with the
+					// discarded grace: a duplicate re-dispatch while the
+					// worker is back must never be refused as settled.
+					removeWaitFile(sd, agent, "settled-at")
+					last[agent] = "working"
+					pending = append(pending, agent)
+					break
+				}
+				// SOH-547 F1: record the settlement this wait reports — the
+				// time and the screen hash it was observed with — so the
+				// dispatch duplicate guard can require a recorded settlement
+				// instead of reading one into existence from the age of the
+				// screen/since pair a working poll leaves behind.
+				writeWaitFile(sd, agent, "settled-at", fmt.Sprintf("%d %s\n", platform.Now().Unix(), hash))
 				// The last lines of the visible screen go in the JSON, as in
 				// the blocked case: an agent that settled without its report
 				// shows why (DJA-434: codex's hooks review screen took the
 				// brief's Enter).
-				visible, _ := readScreen(svc, agent, "visible", nil)
 				line := jsonjs.O("agent", agent, "status", "settled-no-report", "report", report, "screen", lastNonEmpty(visible, 20))
 				workerCwd := field(strings.Split(core.RosterLine(sd, agent), "\t"), 6)
 				if WorkerCwdGone(workerCwd) {
@@ -2288,4 +2381,72 @@ func foregroundProcessHint(screen string) string {
 		}
 	}
 	return ""
+}
+
+// claudeStreamSettledGate authorizes only the built-in stream branch of the
+// existing scan: a Claude roster row with a readable visible frame carrying
+// the exact signed stop, completed-turn footer and bare composer. Auth,
+// configured, capacity and all other diagnoses are selected by the scan
+// without consulting this gate. No extra read or write happens here.
+func claudeStreamSettledGate(sd, agent, row, report, kind string, env platform.Env, frame transport.Reply[string]) func(string) string {
+	return func(string) string {
+		if kind != "claude" || env.Get("SOHO_TRANSPORT") == "hc" || !frame.Valid || frame.Err != nil ||
+			core.RosterLine(sd, agent) != row || reportNonEmpty(report) {
+			return ""
+		}
+		visible := strings.TrimRight(strings.ReplaceAll(frame.Value, "\r\n", "\n"), "\n \t")
+		_, cause := provider.ClaudeStreamStop(visible)
+		return cause
+	}
+}
+
+// managedApprovalTool reads one positive approval fact from the exact Core
+// observation that established a blocked managed native OMP worker. The roster
+// pane, the private binding, the live launch record, the current session and
+// the pending fact must all name the same launch. A recorded category is
+// returned only for that exact observation; it is never an input or readiness
+// decision.
+func managedApprovalTool(ctx context.Context, sd, agent string, st stateProbe, svc transport.Services, env platform.Env, sample *probeScreen) string {
+	if env.Get("SOHO_TRANSPORT") != "hc" || st.State != "blocked" || sample == nil {
+		return ""
+	}
+	fields := strings.Split(core.RosterLine(sd, agent), "\t")
+	if len(fields) < 3 || fields[1] == "" || fields[2] != "omp" {
+		return ""
+	}
+	pane := fields[1]
+	binding, ok := ompevents.ReadLaunchState(ctx, sd, agent)
+	if !ok || binding.Terminal != pane {
+		return ""
+	}
+	observed := svc.Runtime.Get(ctx, transport.Target{ID: pane}, transport.Call{Timeout: herdr.Timeout})
+	if observed.Err != nil || !observed.Valid {
+		return ""
+	}
+	record := observed.Value
+	if record.Target.ID != pane || record.PaneID != pane || record.Name != agent ||
+		record.State != "blocked" || record.NativePID <= 0 ||
+		!launchprofile.OMPNativeManagedObserved(record.LaunchProfile, record.Reported, record.ReporterApp, record.NativeState, record.NativePID) {
+		return ""
+	}
+	caller := svc.Runtime.Caller()
+	if record.WorkspaceID == "" || (caller.WorkspaceID != "" && record.WorkspaceID != caller.WorkspaceID) ||
+		(record.ParentKnown && record.Parent != "" && record.Parent != caller.PaneID) {
+		return ""
+	}
+	records, ok := ompevents.ReadAll(ctx, binding.EventFile, filepath.Dir(binding.EventFile))
+	if !ok {
+		return ""
+	}
+	session, ok := ompevents.CurrentCoreSession(records, pane, record.NativePID, binding.Generation)
+	if !ok || session == "" {
+		return ""
+	}
+	tool, pending, known := ompevents.PendingApproval(ctx, sd, binding.Generation, ompevents.DecisionExpectation{
+		Generation: binding.Generation, Terminal: pane, Session: session, PID: record.NativePID,
+	})
+	if !known || !pending {
+		return ""
+	}
+	return tool
 }

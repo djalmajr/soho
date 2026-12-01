@@ -108,6 +108,190 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 	return &text, claudeLocalHooksNote
 }
 
+// HookFileAction is what a hooks refresh does to one managed file, per the
+// hooks writer's own decision.
+type HookFileAction uint8
+
+const (
+	// HookFileWrites: the refresh creates the file or rewrites it.
+	HookFileWrites HookFileAction = iota
+	// HookFileUnchanged: the file already carries the current text (or the
+	// writer's own warning leaves an unmarked pi extension untouched).
+	HookFileUnchanged
+	// HookFileSkipped: --local leaves the tracked (or unresolvably tracked)
+	// file exactly as it is and prints its note.
+	HookFileSkipped
+	// HookFileRefused: the file cannot be read or merged, and the refresh
+	// refuses it (or warns) and leaves it untouched; Reason names why.
+	HookFileRefused
+)
+
+// HookFileDecision is the hooks writer's per-file decision for one managed
+// file, answered without writing, refusing or printing anything.
+type HookFileDecision struct {
+	// Rel is the project-relative slash path the writer manages.
+	Rel string
+	// File is the absolute path of the managed file.
+	File string
+	// Action is the writer's decision for the file.
+	Action HookFileAction
+	// Reason is the writer's own refusal reason for a Refused decision, or
+	// the skip note without its trailing newline for a Skipped decision;
+	// empty for the other actions.
+	Reason string
+}
+
+// PreviewHooks answers, with no write, no refusal and no printed line, the
+// question the plan, the apply table and doctor ask: what would a hooks
+// refresh do to each managed file. The decisions cover the selected Claude
+// settings file, .codex/hooks.json and .pi/extensions/soho-inbound.ts, in
+// that order, and they are the writer's own decisions, not a re-derivation:
+// the same merges a no-migration refresh performs (never guarded), the same
+// tracking skip --local performs (wouldSkipLocalChange, over the same cache
+// the invocation carries), the same unmarked-pi leave-alone, and the same
+// unreadable/unpaired refusals the row has always named. A merge-unreadable
+// file keeps the row's refusal even where a tracked local file would first
+// hit the writer's skip note: the refusal claims no write, exactly as the
+// rows did before this function existed.
+func PreviewHooks(env platform.Env, root string, local bool, cache *SetupTracking) []HookFileDecision {
+	return []HookFileDecision{
+		previewHooksSettings(root, local, env, cache),
+		previewHooksCodex(root, local, env, cache),
+		previewHooksPi(root, local, env, cache),
+	}
+}
+
+// previewHooksSettings is the writer's decision for the selected Claude
+// settings file. Local mode uses the same SettingsHooksResult merge the
+// local writer performs; canonical mode uses canonicalClaudeHooks,
+// including the split that keeps locally managed events out of the shared
+// file. A missing file is one the refresh creates, so it counts as a write.
+// A file that cannot be read or merged is refused with the writer's own
+// reason.
+func previewHooksSettings(root string, local bool, env platform.Env, cache *SetupTracking) HookFileDecision {
+	rel := ".claude/settings.json"
+	if local {
+		rel = claudeLocalHookRel
+	}
+	file := filepath.Join(root, filepath.FromSlash(rel))
+	refused := func(reason string) HookFileDecision {
+		return HookFileDecision{Rel: rel, File: file, Action: HookFileRefused, Reason: reason}
+	}
+	var before *string
+	raw, err := platform.ReadTextFile(file)
+	if err == nil {
+		before = &raw
+	} else if !os.IsNotExist(err) {
+		return refused("could not read " + file + ": " + err.Error())
+	}
+	if local {
+		merged := setuptext.SettingsHooksResult(before)
+		if merged == nil {
+			return refused("the hooks file is unreadable or unpaired: " + file)
+		}
+		if skip, note := wouldSkipLocalChange(root, rel, env, before, merged, cache); skip {
+			return HookFileDecision{Rel: rel, File: file, Action: HookFileSkipped, Reason: strings.TrimSuffix(note, "\n")}
+		}
+		if before == nil || *merged != *before {
+			return HookFileDecision{Rel: rel, File: file, Action: HookFileWrites}
+		}
+		return HookFileDecision{Rel: rel, File: file, Action: HookFileUnchanged}
+	}
+	// Canonical mode reads the local settings file too; a file that cannot
+	// be read is one the writer's readOrRefuse refuses, so the preview
+	// refuses it without running canonicalClaudeHooks into that refusal.
+	localFile := claudeSettingsPath(root, true)
+	if _, err := platform.ReadTextFile(localFile); err != nil && !os.IsNotExist(err) {
+		return refused("could not read " + localFile + ": " + err.Error())
+	}
+	after, _ := canonicalClaudeHooks(root, before, true)
+	if after == nil {
+		return refused("the hooks file is unreadable or unpaired: " + file)
+	}
+	// The writer writes exactly when the canonical result is text that
+	// differs from the file as it stands; a note with no change (the local
+	// hooks stay where they are, or a duplicate needs manual repair) is a
+	// refresh that changes nothing.
+	if before == nil || *after != *before {
+		return HookFileDecision{Rel: rel, File: file, Action: HookFileWrites}
+	}
+	return HookFileDecision{Rel: rel, File: file, Action: HookFileUnchanged}
+}
+
+// previewHooksCodex is the writer's decision for .codex/hooks.json: the
+// same CodexHooksResult merge, the same tracking skip in local mode, and
+// the same missing-or-changed write.
+func previewHooksCodex(root string, local bool, env platform.Env, cache *SetupTracking) HookFileDecision {
+	file := filepath.Join(root, filepath.FromSlash(codexHookRel))
+	decision := HookFileDecision{Rel: codexHookRel, File: file}
+	var content *string
+	raw, err := platform.ReadTextFile(file)
+	if err == nil {
+		content = &raw
+	} else if !os.IsNotExist(err) {
+		decision.Action = HookFileRefused
+		decision.Reason = err.Error()
+		return decision
+	}
+	merged := setuptext.CodexHooksResult(content)
+	if merged == nil {
+		decision.Action = HookFileRefused
+		decision.Reason = "the hooks file is unreadable or unpaired: " + file
+		return decision
+	}
+	if local {
+		if skip, note := wouldSkipLocalChange(root, codexHookRel, env, content, merged, cache); skip {
+			decision.Action = HookFileSkipped
+			decision.Reason = strings.TrimSuffix(note, "\n")
+			return decision
+		}
+	}
+	if content == nil || *merged != *content {
+		decision.Action = HookFileWrites
+	} else {
+		decision.Action = HookFileUnchanged
+	}
+	return decision
+}
+
+// previewHooksPi is the writer's decision for .pi/extensions/soho-inbound.ts:
+// an unmarked extension is left untouched by the writer's own warning, and
+// a marked one goes through the same tracking skip and the same
+// missing-or-changed write.
+func previewHooksPi(root string, local bool, env platform.Env, cache *SetupTracking) HookFileDecision {
+	file := filepath.Join(root, filepath.FromSlash(piInboundRel))
+	decision := HookFileDecision{Rel: piInboundRel, File: file}
+	var content *string
+	raw, err := platform.ReadTextFile(file)
+	if err == nil {
+		content = &raw
+	} else if !os.IsNotExist(err) {
+		decision.Action = HookFileRefused
+		decision.Reason = err.Error()
+		return decision
+	}
+	next := setuptext.PiInboundResult(content)
+	if next == nil {
+		// An unmarked extension carries no soho marker: the writer warns and
+		// leaves it untouched, so the refresh changes nothing about it.
+		decision.Action = HookFileUnchanged
+		return decision
+	}
+	if local {
+		if skip, note := wouldSkipLocalChange(root, piInboundRel, env, content, next, cache); skip {
+			decision.Action = HookFileSkipped
+			decision.Reason = strings.TrimSuffix(note, "\n")
+			return decision
+		}
+	}
+	if content == nil || *next != *content {
+		decision.Action = HookFileWrites
+	} else {
+		decision.Action = HookFileUnchanged
+	}
+	return decision
+}
+
 // Reuse the merge's exact ownership recognition: its last row is the newly
 // generated hook, and every preceding row is a preserved foreign entry.
 func sharedHooksMigration(root string) (string, *string) {

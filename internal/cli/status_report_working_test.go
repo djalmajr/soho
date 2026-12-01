@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +45,56 @@ func TestWaitStatusReportWorking(t *testing.T) {
 	code, out, stderr = f.runWait(t, "worker", "--timeout", "1000")
 	if code != 0 || !strings.Contains(out, `"status":"done"`) {
 		t.Fatalf("disabled wait code=%d out=%s stderr=%s", code, out, stderr)
+	}
+}
+
+// TestStatusWaitParityAtCompleteReportGrace (SOH-529 F1): `status` and
+// `wait` must give one answer for a complete, byte-stable report whose pane
+// still shows working once settled_grace has passed. `wait` settles it on the
+// grace; `status` (read-only) must report it final too, not a draft, before
+// any wait has written the settlement markers.
+func TestStatusWaitParityAtCompleteReportGrace(t *testing.T) {
+	row := "worker\tp0a\tclaude\treviewer\t\t\t\t\t\t\t\t\n"
+	f := newWaitStatusFixture(t, row, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"working"}}}`}})
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR"} {
+		f.env[key] = t.TempDir()
+	}
+	report := filepath.Join(t.TempDir(), "report.md")
+	if err := os.WriteFile(report, []byte("findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\n\n## Items\n- [done] gate passes\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.state, "last-report-worker"), []byte(report+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := platform.Now
+	clock := time.Unix(2_000_000_000, 0)
+	platform.Now = func() time.Time { r := clock; clock = clock.Add(time.Second); return r }
+	t.Cleanup(func() { platform.Now = old })
+	// Arm the stability clock the ordinary way: one bounded wait pass.
+	if code, out, stderr := f.runWait(t, "worker", "--timeout", "10000"); code != 9 {
+		t.Fatalf("arming wait code=%d, want 9 (timeout): out=%q stderr=%q", code, out, stderr)
+	}
+	raw, err := os.ReadFile(filepath.Join(f.state, "wait", "worker.report-stable-at"))
+	if err != nil {
+		t.Fatalf("no stability clock after the first wait: %v", err)
+	}
+	at, err := strconv.ParseInt(strings.Fields(string(raw))[0], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Move to settled_grace + 1 s from the stable observation. The clock keeps
+	// its one-second step so a pending answer still ends the wait at its
+	// deadline instead of hanging on a frozen clock.
+	clock = time.Unix(at+46, 0)
+	sCode, sOut, sErr := f.run(t, "worker")
+	wCode, wOut, wErr := f.runWait(t, "worker", "--timeout", "1000")
+	statusDone := sCode == 0 && strings.Contains(sOut, "worker\tdone\t"+report+"\t") && !strings.Contains(sOut, "report draft")
+	waitDone := wCode == 0 && strings.Contains(wOut, `"status":"done"`)
+	if !statusDone || !waitDone {
+		t.Fatalf("status/wait parity at the grace: status_done=%v wait_done=%v\nstatus: code=%d out=%q stderr=%q\nwait:   code=%d out=%q stderr=%q", statusDone, waitDone, sCode, sOut, sErr, wCode, wOut, wErr)
+	}
+	if !strings.Contains(wErr, "complete report stable for") || !strings.Contains(wErr, "while the terminal still shows working") {
+		t.Fatalf("wait did not name the grace reason at settle: stderr=%q", wErr)
 	}
 }
 

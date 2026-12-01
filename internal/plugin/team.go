@@ -28,6 +28,7 @@ const (
 	teamViewDoctor    = 2
 	teamViewResources = 3
 	teamViewFriction  = 4
+	teamViewRelease   = 5
 )
 
 var teamViewNames = map[int]string{
@@ -35,6 +36,7 @@ var teamViewNames = map[int]string{
 	teamViewDoctor:    "doctor",
 	teamViewResources: "recursos",
 	teamViewFriction:  "friction",
+	teamViewRelease:   "release",
 }
 
 // teamLoad kinds: what the loader runs for the panel.
@@ -43,6 +45,7 @@ const (
 	teamLoadView2
 	teamLoadView3
 	teamLoadView4
+	teamLoadView5
 	teamLoadCollect
 )
 
@@ -66,24 +69,26 @@ type teamLoad struct {
 type teamLoadResult struct {
 	load teamLoad
 
-	explainLines    []string
-	explainFailure  string
-	workers         []string
-	rosterFailure   string
-	collaborations  map[string]teamCollaboration
-	statusFailure   string
-	doctorLines     []string
-	doctorFailure   string
-	gcLines         []string
-	gcFailure       string
-	frictionLines   []string
-	frictionFailure string
-	collectLines    []string
-	collectFailure  string
-	releaseOut      []string
-	releaseFailure  string
-	gcYesOut        []string
-	gcYesFailure    string
+	explainLines         []string
+	explainFailure       string
+	workers              []string
+	rosterFailure        string
+	collaborations       map[string]teamCollaboration
+	statusFailure        string
+	doctorLines          []string
+	doctorFailure        string
+	gcLines              []string
+	gcFailure            string
+	frictionLines        []string
+	frictionFailure      string
+	releaseStatusLines   []string
+	releaseStatusFailure string
+	collectLines         []string
+	collectFailure       string
+	releaseOut           []string
+	releaseFailure       string
+	gcYesOut             []string
+	gcYesFailure         string
 }
 
 // TeamState is the panel's live state (main goroutine only).
@@ -111,13 +116,15 @@ type TeamState struct {
 	gcFailure    string
 	gcYesOut     []string
 	gcYesFailure string
-	// views 2 and 4
-	doctorLines     []string
-	doctorFailure   string
-	frictionLines   []string
-	frictionFailure string
+	// views 2, 4 and 5
+	doctorLines          []string
+	doctorFailure        string
+	frictionLines        []string
+	frictionFailure      string
+	releaseStatusLines   []string
+	releaseStatusFailure string
 
-	viewLoaded [4]bool
+	viewLoaded [5]bool
 
 	// subviews
 	subview        string // "" | "collect" | "confirm-release" | "confirm-gc"
@@ -149,20 +156,24 @@ func NewTeamState(view int) *TeamState {
 }
 
 // teamInitialView parses the pane's arguments: no flag means the equipe
-// view, and --view accepts only "doctor".
+// view, and --view accepts only "doctor" and "release".
 func teamInitialView(args []string) (int, error) {
 	view := teamViewTeam
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--view" {
 			if i+1 >= len(args) {
-				return 0, fmt.Errorf("team: --view expects a value (only 'doctor' is supported)")
+				return 0, fmt.Errorf("team: --view expects a value (only 'doctor' and 'release' are supported)")
 			}
 			i++
-			if args[i] != "doctor" {
-				return 0, fmt.Errorf("team: unknown --view %q (only 'doctor' is supported)", args[i])
+			switch args[i] {
+			case "doctor":
+				view = teamViewDoctor
+			case "release":
+				view = teamViewRelease
+			default:
+				return 0, fmt.Errorf("team: unknown --view %q (only 'doctor' and 'release' are supported)", args[i])
 			}
-			view = teamViewDoctor
 			continue
 		}
 		return 0, fmt.Errorf("team: unknown argument %q", arg)
@@ -328,6 +339,8 @@ func loadTeamView(ctx contextpkg.Context, exe string, env platform.Env, platform
 		result.gcLines, result.gcFailure = call([]string{"gc"}, true)
 	case teamLoadView4:
 		result.frictionLines, result.frictionFailure = call([]string{"friction", "--summary"}, true)
+	case teamLoadView5:
+		result.releaseStatusLines, result.releaseStatusFailure = call([]string{"release-status"}, true)
 	case teamLoadCollect:
 		result.collectLines, result.collectFailure = call([]string{"collect", load.agent, "--lines", "60"}, true)
 	}
@@ -365,6 +378,9 @@ func applyTeamLoad(state *TeamState, result teamLoadResult) {
 	case teamLoadView4:
 		state.frictionLines, state.frictionFailure = result.frictionLines, result.frictionFailure
 		state.viewLoaded[teamViewFriction-1] = true
+	case teamLoadView5:
+		state.releaseStatusLines, state.releaseStatusFailure = result.releaseStatusLines, result.releaseStatusFailure
+		state.viewLoaded[teamViewRelease-1] = true
 	case teamLoadCollect:
 		state.collectLines, state.collectFailure = result.collectLines, result.collectFailure
 		state.collectLoaded = true
@@ -527,7 +543,7 @@ func teamCut(text string, width int) string {
 
 func teamViewBar(s *TeamState) string {
 	cells := make([]string, 0, 4)
-	for i := teamViewTeam; i <= teamViewFriction; i++ {
+	for i := teamViewTeam; i <= teamViewRelease; i++ {
 		cell := strconv.Itoa(i) + " " + teamViewNames[i]
 		if i == s.view {
 			cell = ">" + cell
@@ -623,10 +639,10 @@ func (s *TeamState) renderContent(width int) ([]string, string) {
 			}
 		}
 		content = scrollLines(content, s.scroll)
-		return content, "↑/↓ escolher · Enter relatório · x release --close · r recarregar · 1-4/Tab vistas · Esc sair"
+		return content, "↑/↓ escolher · Enter relatório · x release --close · r recarregar · 1-5/Tab vistas · Esc sair"
 	case teamViewDoctor:
 		content := teamViewText(s.viewLoaded, teamViewDoctor, s.doctorFailure, s.doctorLines, width, &s.scroll)
-		return content, "↑/↓ PgUp/PgDn rolar · r recarregar · 1-4/Tab vistas · Esc sair"
+		return content, "↑/↓ PgUp/PgDn rolar · r recarregar · 1-5/Tab vistas · Esc sair"
 	case teamViewResources:
 		var content []string
 		if !s.viewLoaded[teamViewResources-1] {
@@ -648,15 +664,18 @@ func (s *TeamState) renderContent(width int) ([]string, string) {
 			}
 		}
 		content = scrollLines(content, s.scroll)
-		return content, "g gc --yes · ↑/↓ PgUp/PgDn rolar · r recarregar · 1-4/Tab vistas · Esc sair"
+		return content, "g gc --yes · ↑/↓ PgUp/PgDn rolar · r recarregar · 1-5/Tab vistas · Esc sair"
 	case teamViewFriction:
 		content := teamViewText(s.viewLoaded, teamViewFriction, s.frictionFailure, s.frictionLines, width, &s.scroll)
-		return content, "↑/↓ PgUp/PgDn rolar · r recarregar · 1-4/Tab vistas · Esc sair"
+		return content, "↑/↓ PgUp/PgDn rolar · r recarregar · 1-5/Tab vistas · Esc sair"
+	case teamViewRelease:
+		content := teamViewText(s.viewLoaded, teamViewRelease, s.releaseStatusFailure, s.releaseStatusLines, width, &s.scroll)
+		return content, "↑/↓ PgUp/PgDn rolar · r recarregar · 1-5/Tab vistas · Esc sair"
 	}
 	return nil, ""
 }
 
-func teamViewText(loaded [4]bool, view int, failure string, lines []string, width int, scroll *int) []string {
+func teamViewText(loaded [5]bool, view int, failure string, lines []string, width int, scroll *int) []string {
 	if !loaded[view-1] {
 		return []string{displaySlice("carregando…", width)}
 	}
@@ -882,7 +901,7 @@ func (s *TeamState) ApplyKey(key string) string {
 			return "load"
 		}
 		return ""
-	case "1", "2", "3", "4":
+	case "1", "2", "3", "4", "5":
 		view, _ := strconv.Atoi(key)
 		if view == s.view {
 			return ""
@@ -891,7 +910,7 @@ func (s *TeamState) ApplyKey(key string) string {
 		return "load"
 	case "tab":
 		next := s.view + 1
-		if next > teamViewFriction {
+		if next > teamViewRelease {
 			next = teamViewTeam
 		}
 		s.switchView(next)

@@ -7,6 +7,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,13 +17,17 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/hc"
+	"github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 const (
@@ -46,13 +51,14 @@ const (
 )
 
 type dispatchHcFixture struct {
-	root  string
-	state string
-	sd    string
-	bin   string
-	brief string
-	env   platform.Env
-	ctx   *core.Config
+	root    string
+	state   string
+	sd      string
+	bin     string
+	brief   string
+	env     platform.Env
+	ctx     *core.Config
+	hcRules []fakecli.Rule
 }
 
 // hcWorkerGet is one state read of the fixture's worker: live, the given
@@ -111,7 +117,180 @@ func newDispatchHcFixture(t *testing.T, rules []fakecli.Rule) *dispatchHcFixture
 		"SOHO_PROMPT_CHECK_SECONDS": "1", "SOHO_WAIT_POLL_MS": "50",
 		"GORACE": fakecli.RaceOptions(testutil.CleanEnv(t)),
 	}
-	return &dispatchHcFixture{root: root, state: state, sd: sd, bin: bin, brief: brief, env: env, ctx: &core.Config{Entries: map[string]core.ConfigEntry{}}}
+	return &dispatchHcFixture{root: root, state: state, sd: sd, bin: bin, brief: brief, env: env, ctx: &core.Config{Entries: map[string]core.ConfigEntry{}}, hcRules: all}
+}
+
+// scriptDispatchHc keeps the client parser and backend in the delivery path
+// while replacing their child launches. The shared ceiling advances with
+// scripted calls, including advisory reads before it starts. Calls still go
+// into the fixture log, in order with any real fake-exec calls from Run.
+func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) {
+	t.Helper()
+	log, err := os.OpenFile(filepath.Join(f.bin, "hc.calls.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldServices, oldClock := newDispatchServices, dispatchCeilingNow
+	t.Cleanup(func() {
+		newDispatchServices, dispatchCeilingNow = oldServices, oldClock
+		if err := log.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	clock := &dispatchHcScriptClock{t: t, now: time.Unix(0, 0)}
+	dispatchCeilingNow = func() time.Time { return clock.now }
+	calls := json.NewEncoder(log)
+	numbers := make(map[string]int)
+	for _, rule := range f.hcRules {
+		if rule.AnyArgs || rule.WaitFile != "" || rule.Signal != "" {
+			t.Fatalf("unsupported scripted dispatch hc rule: %+v", rule)
+		}
+	}
+	newDispatchServices = func(env platform.Env) transport.Services {
+		if env.Get("SOHO_TRANSPORT") != "hc" {
+			t.Fatal("scripted dispatch launcher requires transport=hc")
+		}
+		client := hc.New(env)
+		client.Launch = func(ctx context.Context, _ platform.Env, argv ...string) platform.RunResult {
+			remaining := clock.remaining(ctx)
+			if remaining <= 0 {
+				return platform.RunResult{TimedOut: true}
+			}
+			if err := calls.Encode(fakecli.Call{Argv: argv, Cwd: f.root}); err != nil {
+				t.Fatal(err)
+			}
+			key := strings.Join(argv, "\x00")
+			numbers[key]++
+			for _, rule := range f.hcRules {
+				matches := slices.Equal(argv, rule.Argv) ||
+					(rule.ArgvPrefix && len(argv) >= len(rule.Argv) && slices.Equal(argv[:len(rule.Argv)], rule.Argv))
+				if !matches || (rule.Call != 0 && rule.Call != numbers[key]) {
+					continue
+				}
+				elapsed := time.Duration(max(1, rule.Delay)) * time.Millisecond
+				clock.now = clock.now.Add(min(elapsed, remaining))
+				if elapsed >= remaining {
+					return platform.RunResult{TimedOut: true}
+				}
+				status := rule.Code
+				return platform.RunResult{Status: &status, Stdout: rule.Stdout + string(rule.StdoutBytes), Stderr: rule.Stderr + string(rule.StderrBytes)}
+			}
+			t.Fatalf("no scripted dispatch hc rule for %q", argv)
+			return platform.RunResult{}
+		}
+		svc := hcbackend.NewWithClient(env, client)
+		scripted := dispatchHcScriptTransport{Transport: svc.Runtime, LegacyTransport: svc.Legacy, clock: clock}
+		svc.Runtime, svc.Legacy = scripted, scripted
+		return svc
+	}
+}
+
+type dispatchHcScriptClock struct {
+	t   *testing.T
+	now time.Time
+}
+
+type dispatchHcScriptBudgetKey struct{}
+
+type dispatchHcScriptBudget struct {
+	parent   context.Context
+	launch   context.Context
+	deadline time.Time
+	timeout  time.Duration
+	guarded  bool
+}
+
+func (c *dispatchHcScriptClock) bind(ctx context.Context, call transport.Call, guarded bool) context.Context {
+	c.t.Helper()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// The scripted dispatch paths use deadline-free parents. Explicit
+	// cancellation is observable without consulting the adapter's real timer.
+	if _, ok := ctx.Deadline(); ok {
+		c.t.Fatal("scripted dispatch call has a parent deadline")
+	}
+	timeout := call.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second // Default for an unspecified hc call timeout.
+	}
+	budget := &dispatchHcScriptBudget{parent: ctx, deadline: c.now.Add(timeout), timeout: timeout, guarded: guarded}
+	return context.WithValue(ctx, dispatchHcScriptBudgetKey{}, budget)
+}
+
+func (c *dispatchHcScriptClock) remaining(ctx context.Context) time.Duration {
+	c.t.Helper()
+	budget, ok := ctx.Value(dispatchHcScriptBudgetKey{}).(*dispatchHcScriptBudget)
+	if !ok {
+		c.t.Fatal("scripted dispatch launch has no bound timeout")
+	}
+	if budget.parent.Err() != nil {
+		return 0
+	}
+	if budget.launch != nil && budget.launch != ctx {
+		if budget.guarded {
+			c.t.Fatal("guarded send changed context between launches")
+		}
+		// A raw roster read can resolve the session first, then list
+		// with a new adapter context and its own per-launch timeout.
+		budget.deadline = c.now.Add(budget.timeout)
+	}
+	budget.launch = ctx
+	return max(0, budget.deadline.Sub(c.now))
+}
+
+// The decorator binds the requested timeout before the real backend creates
+// a context or starts a launch. The advisory and delivery paths share only
+// the synthetic clock, never the same allowance.
+type dispatchHcScriptTransport struct {
+	transport.Transport
+	transport.LegacyTransport
+	clock *dispatchHcScriptClock
+}
+
+func (s dispatchHcScriptTransport) Get(ctx context.Context, target transport.Target, call transport.Call) transport.Reply[transport.Terminal] {
+	return s.Transport.Get(s.clock.bind(ctx, call, false), target, call)
+}
+
+func (s dispatchHcScriptTransport) List(ctx context.Context, scope transport.Scope, call transport.Call) transport.Reply[[]transport.Terminal] {
+	return s.Transport.List(s.clock.bind(ctx, call, false), scope, call)
+}
+
+func (s dispatchHcScriptTransport) Send(ctx context.Context, target transport.Target, send transport.Send, call transport.Call) transport.Reply[string] {
+	return s.Transport.Send(s.clock.bind(ctx, call, !send.Queue), target, send, call)
+}
+
+func (s dispatchHcScriptTransport) AgentListRaw(ctx context.Context, call transport.Call) transport.Reply[[]json.RawMessage] {
+	return s.LegacyTransport.AgentListRaw(s.clock.bind(ctx, call, false), call)
+}
+
+func TestDispatchHcScriptBudgetIgnoresHostDeadline(t *testing.T) {
+	clock := &dispatchHcScriptClock{t: t, now: time.Unix(0, 0)}
+	parent, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	call := transport.Call{Timeout: time.Second}
+	bound := clock.bind(parent, call, true)
+	expired, cancel := context.WithDeadline(bound, time.Unix(-1, 0))
+	t.Cleanup(cancel)
+	if expired.Err() != context.DeadlineExceeded {
+		t.Fatal("the adapter deadline stand-in must already be expired")
+	}
+	if got := clock.remaining(expired); got != time.Second {
+		t.Fatalf("allowance at first launch = %s, want 1s", got)
+	}
+	clock.now = clock.now.Add(600 * time.Millisecond)
+	if got := clock.remaining(expired); got != 400*time.Millisecond {
+		t.Fatalf("allowance in the same guarded context = %s, want 400ms", got)
+	}
+	clock.now = clock.now.Add(400 * time.Millisecond)
+	if got := clock.remaining(expired); got != 0 {
+		t.Fatalf("exhausted allowance = %s, want 0", got)
+	}
+	next := clock.bind(parent, call, true)
+	stop()
+	if got := clock.remaining(next); got != 0 {
+		t.Fatalf("cancelled parent allowance = %s, want 0", got)
+	}
 }
 
 // newDispatchHcOpencodeFixture is the hc dispatch fixture with the roster
@@ -1181,4 +1360,142 @@ func TestHCNativeModelProfile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDispatchHcPiNotReceivedNamesScreenProviderError is SOH-532: a pi
+// worker whose provider key error drew only after spawn keeps the dispatch
+// at not-received, but the result now names the last provider error line of
+// the screen: a `cause` field and one stderr line. The control keeps a
+// pi not-received with a clean screen exactly as it was: no cause field, no
+// extra line.
+func TestDispatchHcPiNotReceivedNamesScreenProviderError(t *testing.T) {
+	cases := []struct {
+		name, kind, screen, wantCause string
+		noRead                        bool // the kind must not earn a screen read at all
+	}{
+		{name: "key error on screen", screen: "starting pi\nError: No API key found for opencode-go.\n", wantCause: "Error: No API key found for opencode-go."},
+		{name: "last matching line wins", screen: "Error: No API key found for old.\nx\nError: Failed to resolve API key for provider\n", wantCause: "Error: Failed to resolve API key for provider"},
+		{name: "clean screen unchanged", screen: "pi idle\n"},
+		{name: "read failure unchanged", screen: ""},
+		{name: "secret on the line is redacted", screen: "Error: No API key found for opencode-go api_key=sk-abc123def\n", wantCause: "Error: No API key found for opencode-go api_key=[redacted]"},
+		{name: "other kinds keep no read", kind: "grok", screen: "Error: No API key found for opencode-go.\n", noRead: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind := tc.kind
+			if kind == "" {
+				kind = "pi"
+			}
+			payload, err := json.Marshal(map[string]any{"text": tc.screen, "complete": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := fakecli.Rule{Argv: []string{"read", "worker"}, ArgvPrefix: true, Stdout: string(payload)}
+			if tc.screen == "" {
+				read = fakecli.Rule{Argv: []string{"read", "worker"}, ArgvPrefix: true, Code: 1, Stderr: `{"error":{"kind":"internal","message":"read failed"}}`}
+			}
+			f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
+				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
+				{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`},
+				read,
+			}...))
+			family := "opencode-go"
+			if kind == "grok" {
+				family = "xai"
+			}
+			roster := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\trules\tlane\tmode\targs\teffort\nworker\tt7\t" + kind + "\timplementer\t" + family + "\t0\t\tnow\tgpt-5\ttask\timplementer\t\t\t\thigh\n"
+			if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+			if code != 15 {
+				t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+			}
+			var value map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &value); err != nil {
+				t.Fatalf("dispatch JSON %q: %v", out, err)
+			}
+			if value["wait_status"] != "not-received" {
+				t.Fatalf("wait_status=%v, want not-received (out=%s)", value["wait_status"], out)
+			}
+			cause, _ := value["cause"].(string)
+			if cause != tc.wantCause {
+				t.Fatalf("cause=%q want %q (out=%s)", cause, tc.wantCause, out)
+			}
+			warnLine := "prompt to 'worker' was not received: the terminal shows a provider error: " + tc.wantCause
+			if tc.wantCause == "" {
+				if strings.Contains(errText, warnLine) {
+					t.Fatalf("clean screen added a warning: %s", errText)
+				}
+			} else if !strings.Contains(errText, warnLine) {
+				t.Fatalf("stderr=%q, want %q", errText, warnLine)
+			}
+			if tc.noRead {
+				for _, c := range f.hcCalls(t) {
+					if len(c.Argv) > 0 && c.Argv[0] == "read" && len(c.Argv) > 1 && c.Argv[1] == "worker" {
+						t.Fatalf("not-received read the %s worker's screen: %v", kind, c.Argv)
+					}
+				}
+			}
+			f.assertHcNeverTouchedHerdr(t)
+		})
+	}
+}
+
+// TestDispatchNotReceivedKnownSeqTakesNoFreshRead pins the lock rule inside
+// the not-received result itself: a call site that already read the worker's
+// sequence (it holds the worker lifecycle lock) passes it as knownSeq, and
+// the result then takes NO fresh transport read — neither markNotReceived's
+// state read nor SOH-532's provider-error screen read. Without a known seq
+// the same result reads the screen once and names the line.
+func TestDispatchNotReceivedKnownSeqTakesNoFreshRead(t *testing.T) {
+	f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
+		{Argv: []string{"read", "worker"}, ArgvPrefix: true, Stdout: `{"text":"Error: No API key found for opencode-go.\n","complete":true}`},
+	}...))
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\trules\tlane\tmode\targs\teffort\nworker\tt7\tpi\timplementer\topencode-go\t0\t\tnow\topencode-go/hungerg-free\ttask\timplementer\t\t\t\thigh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sidecar := filepath.Join(f.sd, "briefs", "worker-x.dispatch.json")
+	report := filepath.Join(f.sd, "reports", "worker-x.md")
+	taskReport := filepath.Join(f.sd, "reports", "worker-x.current.md")
+	call := func(knownSeq ...string) map[string]any {
+		t.Helper()
+		out := &bytes.Buffer{}
+		oldOut := platform.Stdout
+		platform.Stdout = out
+		code := dispatchNotReceived("worker", "implementer", "pi", "composed.md", report, taskReport, f.sd, sidecar, "", "m", "high", "sX", "sha", f.env, false, "no turn started under hc", knownSeq...)
+		platform.Stdout = oldOut
+		if code != 15 {
+			t.Fatalf("code=%d", code)
+		}
+		var value map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &value); err != nil {
+			t.Fatalf("JSON %q: %v", out, err)
+		}
+		return value
+	}
+	if value := call("pre-seq"); value["cause"] != nil {
+		t.Fatalf("knownSeq result carries a cause: %v", value["cause"])
+	}
+	reads := func() int {
+		n := 0
+		for _, c := range f.hcCalls(t) {
+			if len(c.Argv) > 1 && c.Argv[0] == "read" && c.Argv[1] == "worker" {
+				n++
+			}
+		}
+		return n
+	}
+	if got := reads(); got != 0 {
+		t.Fatalf("knownSeq result read the screen %d times, want none", got)
+	}
+	value := call()
+	if got, _ := value["cause"].(string); got != "Error: No API key found for opencode-go." {
+		t.Fatalf("cause=%q without a known seq", got)
+	}
+	if got := reads(); got != 1 {
+		t.Fatalf("unknown-seq result read the screen %d times, want exactly one", got)
+	}
+	f.assertHcNeverTouchedHerdr(t)
 }

@@ -70,11 +70,7 @@ func parityTabFixture(t *testing.T, withTab bool) (platform.Env, *core.Config, s
 		t.Fatal(err)
 	}
 	env := platform.Env{}
-	for _, entry := range fakecli.Env(testutil.CleanEnv(t), bin) {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
 	env["HOME"], env["USERPROFILE"] = home, home
 	env["XDG_CONFIG_HOME"], env["SOHO_DIR"], env["HERDR_WORKSPACE_ID"] = conf, state, "ws"
 	env["HERDR_TAB_ID"], env["HERDR_ENV"], env["TMPDIR"] = "caller", "1", tmp
