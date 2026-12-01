@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -133,6 +134,133 @@ func TestSpawnKindFlagControlsDoNotChange(t *testing.T) {
 		code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"reviewer", "--kind", "codex"})
 		if code != 0 || !spawnJSONHasField(t, stdout, `"kind": "codex"`) || strings.Contains(stderr, "whose kind is") {
 			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+}
+
+// lanelessSpawnFixture is a custom-lane configuration (custom lanes replace
+// the preset membership) whose only lane holds implementer, so the fixture's
+// known custom role "worker" belongs to no effective lane.
+func lanelessSpawnFixture(t *testing.T) spawnFixture {
+	t.Helper()
+	f := laneKindFixture(t, "")
+	f.ctx.Entries["lane_build_roles"] = core.ConfigEntry{Value: "implementer", Source: "project"}
+	return f
+}
+
+const lanelessRefusalMessage = "spawn: role 'worker' is not in any lane (panes=4). Add it with lane.<name>.roles, or set lanes=off."
+
+// SOH-559: a known role without a lane is refused before any fallback read.
+// args.grok carries a value the native-argument refusal rejects with exit 2
+// (it reads the codex-style config assignment), so the ordering control
+// fails if the lane check moves after the native-argument or role-settings
+// resolution: the spawn would then report the args error instead. The
+// refusal must also leave the roster and the terminals untouched.
+func TestSpawnRefusesRoleWithoutALaneBeforeFallbackResolution(t *testing.T) {
+	f := lanelessSpawnFixture(t)
+	f.env["SOHO_ARGS_GROK"] = "--config model=x"
+	before := rosterBytes(t, f)
+	code, message, calls := runCmdSpawnExpectError(t, f, []string{"worker"})
+	if code != 3 || message != lanelessRefusalMessage {
+		t.Fatalf("exit=%d message=%q", code, message)
+	}
+	if strings.Contains(message, "codex config") {
+		t.Fatalf("the spawn resolved the fallback args before refusing the lane: %q", message)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("refusal touched herdr: %v", calls)
+	}
+	if rosterBytes(t, f) != before {
+		t.Fatal("refusal changed the roster")
+	}
+}
+
+// The panes=2 review advice and the unknown-role and planner refusals
+// survive the earlier refusal point: planner keeps its exit 12 even when
+// custom lanes hold no planner, and an unknown role keeps the unknown-role
+// error instead of a lane message.
+func TestSpawnRefusesUnknownRoleAndPlannerAsBefore(t *testing.T) {
+	t.Run("panes=2 review advice keeps its wording", func(t *testing.T) {
+		f := lanelessSpawnFixture(t)
+		f.ctx.Entries = map[string]core.ConfigEntry{"panes": {Value: "2", Source: "project"}}
+		f.ctx.Order = []string{"panes"}
+		code, message, calls := runCmdSpawnExpectError(t, f, []string{"reviewer"})
+		want := "spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role 'reviewer' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer."
+		if code != 3 || message != want || len(calls) != 0 {
+			t.Fatalf("exit=%d message=%q calls=%v", code, message, calls)
+		}
+	})
+	t.Run("planner keeps its own refusal", func(t *testing.T) {
+		f := lanelessSpawnFixture(t)
+		code, message, calls := runCmdSpawnExpectError(t, f, []string{"planner"})
+		want := "spawn planner: the orchestrator is the planner and does not open a pane. Plan in this session."
+		if code != 12 || message != want || len(calls) != 0 {
+			t.Fatalf("exit=%d message=%q calls=%v", code, message, calls)
+		}
+	})
+	t.Run("an unknown role keeps the unknown-role refusal", func(t *testing.T) {
+		f := lanelessSpawnFixture(t)
+		f.env["SOHO_ARGS_GROK"] = "--config model=x"
+		code, message, calls := runCmdSpawnExpectError(t, f, []string{"nosuchrole"})
+		// The unknown-role refusal keeps its original point after the
+		// caller gate, so the gate's own read may appear; no pane or agent
+		// call may.
+		if code != 3 || message != "unknown role 'nosuchrole' (run: soho roles)" || len(herdrActs(calls)) != 0 {
+			t.Fatalf("exit=%d message=%q acts=%v", code, message, herdrActs(calls))
+		}
+	})
+}
+
+// The admission preflight shares the spawn preparation, so a reopen refuses
+// the lane-orphan role before it retires the worker: exit 3 without friction
+// bookkeeping, no state effects, no herdr call, roster intact — and it
+// refuses ahead of the fallback args too.
+func TestPreflightSpawnAndReopenRefuseRoleWithoutALane(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(f spawnFixture)
+	}{
+		{"spawn", func(f spawnFixture) { PreflightFreshSpawn([]string{"worker"}, f.ctx, f.env, f.cwd) }},
+		{"reopen", func(f spawnFixture) { PreflightFreshSpawnReopen([]string{"worker"}, f.ctx, f.env, f.cwd) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := lanelessSpawnFixture(t)
+			f.env["SOHO_ARGS_GROK"] = "--config model=x"
+			before := rosterBytes(t, f)
+			value := preflightPanic(func() { tc.run(f) })
+			exit, ok := value.(*platform.ExitError)
+			if !ok || exit == nil || exit.Code != 3 || exit.Msg != lanelessRefusalMessage || exit.Friction {
+				t.Fatalf("preflight metadata=%#v", value)
+			}
+			if rosterBytes(t, f) != before {
+				t.Fatal("preflight changed the roster")
+			}
+			calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))
+			if (err != nil && !os.IsNotExist(err)) || len(calls) != 0 {
+				t.Fatalf("preflight effects=%v err=%v", calls, err)
+			}
+		})
+	}
+}
+
+// Positive and legacy controls: a worker whose role the lane holds spawns
+// normally, and lanes=off for the invocation keeps the lane-less spawn on
+// the legacy path.
+func TestSpawnLanelessGuardKeepsAssignedAndLegacyPaths(t *testing.T) {
+	t.Run("assigned role spawns", func(t *testing.T) {
+		f := laneKindFixture(t, "")
+		f.ctx.Entries["lane_build_roles"] = core.ConfigEntry{Value: "worker", Source: "project"}
+		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"worker"})
+		if code != 0 || !strings.Contains(stdout, `"created_pane":true`) || strings.Contains(stderr, "not in any lane") {
+			t.Fatalf("exit=%d stdout=%q stderr=%q calls=%v", code, stdout, stderr, calls)
+		}
+	})
+	t.Run("lanes off spawns the lane-less role", func(t *testing.T) {
+		f := lanelessSpawnFixture(t)
+		f.env["SOHO_LANES"] = "off"
+		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"worker"})
+		if code != 0 || !strings.Contains(stdout, `"created_pane":true`) || strings.Contains(stderr, "not in any lane") {
+			t.Fatalf("exit=%d stdout=%q stderr=%q calls=%v", code, stdout, stderr, calls)
 		}
 	})
 }

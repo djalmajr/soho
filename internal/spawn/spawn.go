@@ -1357,6 +1357,18 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !explicitEnv {
 		o = parseArgs(argv, cwd)
 	}
+	// SOH-559: a known role that belongs to no effective lane is refused at
+	// the earliest point, ahead of the native-argument and role-settings
+	// fallback reads below and ahead of the caller gate. Unknown roles skip
+	// this check and keep their unknown-role refusal, and planner keeps its
+	// own refusal. The reopen preflight runs through this same preparation,
+	// so a reopen refuses before it retires the worker.
+	if core.LanesEnabled(ctx, env) && o.role != "planner" && core.RoleFile(o.role, env, cwd) != "" && core.LaneOfRole(ctx, o.role, env) == "" {
+		if core.PanesValue(ctx, env) == "2" && core.IsReviewRole(o.role) && !core.CustomLanesPresent(ctx, env) {
+			core.DieFriction(fmt.Sprintf("spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role '%s' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer.", o.role), 3, "", "")
+		}
+		core.DieFriction(fmt.Sprintf("spawn: role '%s' is not in any lane (panes=%s). Add it with lane.<name>.roles, or set lanes=off.", o.role, core.PanesValue(ctx, env)), 3, "", "")
+	}
 	// Refuse invalid native arguments before starting a worker or writing its state.
 	early := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
 	if early.Kind != "" && early.Kind != "codex" {
@@ -1454,12 +1466,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	for _, warning := range core.LegacyPresetGroupWarnings(ctx, env, o.role) {
 		warnBeforeAdmission(func() { warn("spawn: "+warning.Message, ctx, env, "spawn") })
 	}
-	if lane == "" && core.LanesEnabled(ctx, env) {
-		if core.PanesValue(ctx, env) == "2" && core.IsReviewRole(o.role) && !core.CustomLanesPresent(ctx, env) {
-			core.DieFriction(fmt.Sprintf("spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role '%s' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer.", o.role), 3, "", "")
-		}
-		core.DieFriction(fmt.Sprintf("spawn: role '%s' is not in any lane (panes=%s). Add it with lane.<name>.roles, or set lanes=off.", o.role, core.PanesValue(ctx, env)), 3, "", "")
-	}
+	// SOH-559: with lanes on, the early refusal above already guaranteed this
+	// role has a lane; lanes=off is the only way to reach a lane-less spawn.
 	if kind == "" {
 		core.DieFriction(fmt.Sprintf("role %s has no default kind; pass --kind", o.role), 3, "", "")
 	}

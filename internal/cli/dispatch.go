@@ -413,6 +413,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			core.DieFriction("dispatch: "+err.Error(), 4, frictionLogPath, "dispatch")
 		}
 	}
+	// SOH-559: a known role outside every effective lane is refused here,
+	// after the target and the requested role resolve (roster, --role or the
+	// amend's recorded task role) and before the first transport call, task
+	// state write or prompt input.
+	refuseLanelessDispatchRole(agent, at(2), role, at(3), explicitRole, noWait, ctx, env, cwd)
 	// One transport per dispatch: the herdr backend is built after the
 	// collaboration env clone above, so every herdr call sees the same env
 	// the adapter calls used to receive.

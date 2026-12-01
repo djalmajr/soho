@@ -174,6 +174,57 @@ func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit, no
 	core.DieFriction(message, 2, frictionLogPath, "dispatch")
 }
 
+// lanelessRefusalCause is the machine-readable reason a --no-wait consumer
+// reads when dispatch refuses a role that belongs to no effective lane
+// before any send or task write (SOH-559); the human remedy stays on stderr
+// with exit 3.
+const lanelessRefusalCause = "role-without-lane"
+
+// refuseLanelessDispatchRole refuses, before any transport call or task
+// state write, a dispatch whose worker role or effective requested role is a
+// known role outside every effective lane (SOH-559). The worker's persisted
+// role is checked first, so an override to a valid role never makes an
+// unassigned roster worker eligible; the effective requested role (a --role
+// override or an amend's recorded task role) is then checked against the
+// same membership. Unknown roles skip this refusal and keep the existing
+// unknown-role error, and lanes=off keeps the legacy behavior.
+func refuseLanelessDispatchRole(agent, kind, role, rosterRole string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string) {
+	if !core.LanesEnabled(ctx, env) {
+		return
+	}
+	message := ""
+	failed := ""
+	if lanelessDispatchRole(rosterRole, ctx, env, cwd) {
+		failed = rosterRole
+		message = fmt.Sprintf("dispatch: '%s' runs role '%s', which is not in any lane (panes=%s); nothing was sent. Add it with lane.<name>.roles, or set lanes=off", agent, failed, core.PanesValue(ctx, env))
+	} else if role != rosterRole && lanelessDispatchRole(role, ctx, env, cwd) {
+		failed = role
+		source := "recorded on the open task"
+		if explicit {
+			source = "given by --role"
+		}
+		message = fmt.Sprintf("dispatch: role '%s' %s is not in any lane (panes=%s); nothing was sent to '%s'. Add it with lane.<name>.roles, or set lanes=off", failed, source, core.PanesValue(ctx, env), agent)
+	}
+	if failed == "" {
+		return
+	}
+	if noWait {
+		// The refusal runs before the report pointer, the composed prompt
+		// and the task pointer exist, so those fields are empty and
+		// report_exists is false, as in the read-only/edit refusal.
+		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", failed, "kind", kind, "cause", lanelessRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+	}
+	core.DieFriction(message, 3, frictionLogPath, "dispatch")
+}
+
+// lanelessDispatchRole reports whether role is a known role that belongs to
+// no effective lane. An unknown role returns false: the dispatch keeps its
+// existing unknown-role refusal instead of a lane message for a role that
+// does not exist.
+func lanelessDispatchRole(role string, ctx *core.Config, env platform.Env, cwd string) bool {
+	return role != "" && core.RoleFile(role, env, cwd) != "" && core.LaneOfRole(ctx, role, env) == ""
+}
+
 // guardOMPDispatchPolicy verifies the selected role against the opening
 // tool policy before writing task state or sending input. An explicit
 // cross-role or read-only selection requires proof. Legacy dispatch can
