@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // reviewGuardTree returns a linked worktree whose branch carries two commits:
@@ -387,6 +389,176 @@ func TestReviewGuardRecheck(t *testing.T) {
 			t.Fatalf("an unresolved baseline never proves equality on recheck: %q %q", equal, dirty)
 		}
 	})
+}
+
+// reviewGuardFakeGit installs a re-executed Go fake as `git` in bin and
+// returns the environment that finds it: the fake waits in its own process
+// (fakecli delays), records every start before its own delay, and needs no
+// shell. Rules are written for the caller's arguments; the fixed global
+// arguments the runner puts in front of them are added here, and matching
+// is by prefix so the ref operand may follow.
+func reviewGuardFakeGit(t *testing.T, bin string, rules ...fakecli.Rule) platform.Env {
+	t.Helper()
+	prefix := []string{"--no-pager", "--literal-pathspecs", "-c", "color.ui=false"}
+	full := make([]fakecli.Rule, 0, len(rules))
+	for _, rule := range rules {
+		rule.Argv = append(append([]string{}, prefix...), rule.Argv...)
+		rule.ArgvPrefix = true
+		full = append(full, rule)
+	}
+	if _, err := fakecli.Install(t, bin, "git", full); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{}
+	for _, entry := range fakecli.Env([]string{}, bin) {
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			env[key] = value
+		}
+	}
+	return env
+}
+
+// reviewGuardFakeStarts counts the starts the fake recorded; a start is
+// recorded before any delay or rule output, so a call cut off mid-delay
+// still counts as a process that ran.
+func reviewGuardFakeStarts(t *testing.T, bin string) int {
+	t.Helper()
+	calls, err := fakecli.ReadCalls(filepath.Join(bin, "git.calls.jsonl"))
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(calls)
+}
+
+// TestReviewGuardProbeBound proves the probe-bound arithmetic of a shared
+// recheck deadline: no deadline keeps the default five-second cap (0), a
+// passed deadline skips the probe (-1, answered like any timed-out probe),
+// and a live short deadline shortens the bound to the time it leaves
+// instead of restoring the standard cap.
+func TestReviewGuardProbeBound(t *testing.T) {
+	if got := probeBound(time.Time{}); got != 0 {
+		t.Fatalf("zero deadline must keep the default bound, got %s", got)
+	}
+	if got := probeBound(time.Now().Add(-time.Second)); got != -1 {
+		t.Fatalf("passed deadline must skip the probe (-1), got %s", got)
+	}
+	left := probeBound(time.Now().Add(time.Second))
+	if left <= 0 || left > time.Second {
+		t.Fatalf("a live one-second deadline must shorten the bound below the five-second cap, got %s", left)
+	}
+}
+
+// TestReviewGuardRecheckWithinSkipsGitAfterDeadline proves the expired half
+// of RecheckWithin with no timing assertion at all: the fake git on PATH
+// would report equality from the probes it answers (every rev-parse gets one
+// valid commit id) and records every start. On the tree that moved onto its
+// Baseline, a negative window must answer ("", "") with zero starts — not
+// the unknown a failing probe would also produce, and not the equality the
+// same fake reports under a live window.
+func TestReviewGuardRecheckWithinSkipsGitAfterDeadline(t *testing.T) {
+	env := repoTestEnv(t)
+	tree, first, head := reviewGuardTree(t, env)
+	allow := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "warn", env)
+	if !allow.Applicable || allow.EqualMessage != "" {
+		t.Fatalf("the recheck fixture must start allowed: %+v", allow)
+	}
+	bin := t.TempDir()
+	fake := reviewGuardFakeGit(t, bin,
+		fakecli.Rule{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}, Stdout: head + "\n"},
+		fakecli.Rule{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options", first + "^{commit}"}, Stdout: head + "\n"},
+		fakecli.Rule{Argv: []string{"-C", tree, "status", "--porcelain", "-z", "--untracked-files=normal"}},
+	)
+	repoTestGit(t, env, tree, "reset", "--hard", first)
+	t.Cleanup(func() { repoTestGit(t, env, tree, "reset", "--hard", head) })
+	equal, dirty := allow.RecheckWithin(fake, -1)
+	if equal != "" || dirty != "" {
+		t.Fatalf("a recheck past the deadline must answer unknown: %q %q", equal, dirty)
+	}
+	if n := reviewGuardFakeStarts(t, bin); n != 0 {
+		t.Fatalf("an expired recheck started %d git processes, want none", n)
+	}
+	// Control: the same fake on the same moved tree with the default window
+	// does report the equality, so the empty answer above is the skip and
+	// not a fake that answers nothing.
+	equal, dirty = allow.RecheckWithin(fake, 0)
+	if equal == "" || dirty != "" || !strings.Contains(equal, "became the declared Baseline") {
+		t.Fatalf("control: the fake must report the move with a live window: %q %q", equal, dirty)
+	}
+	if n := reviewGuardFakeStarts(t, bin); n != 2 {
+		t.Fatalf("control probes=%d, want the two rev-parse probes", n)
+	}
+}
+
+// TestReviewGuardReferenceGitWithinHonorsBound proves the runner's own bound
+// with a deterministic in-process probe instead of a clock or a shell: a
+// git that answers after three seconds is cut off by a half-second deadline
+// — under the five-second cap that sleep would finish inside, unanswered —
+// while a fast probe completes under the same shortened bound, and a
+// negative bound starts no process at all (the fake records every start).
+func TestReviewGuardReferenceGitWithinHonorsBound(t *testing.T) {
+	bin := t.TempDir()
+	fake := reviewGuardFakeGit(t, bin,
+		fakecli.Rule{Argv: []string{"-C", bin, "slow"}, Delay: 3000},
+		fakecli.Rule{Argv: []string{"-C", bin, "fast"}},
+	)
+	res := ReferenceGitWithin(500*time.Millisecond, fake, "-C", bin, "slow")
+	if !res.TimedOut {
+		t.Fatalf("a three-second answer must be cut off by the half-second deadline, not by the five-second cap the sleep would beat: %+v", res)
+	}
+	if res = (ReferenceGitWithin(500*time.Millisecond, fake, "-C", bin, "fast")); res.TimedOut || res.Status == nil || *res.Status != 0 {
+		t.Fatalf("a fast probe must complete under the shortened bound: %+v", res)
+	}
+	before := reviewGuardFakeStarts(t, bin)
+	if res = (ReferenceGitWithin(-1, fake, "-C", bin, "fast")); !res.TimedOut {
+		t.Fatalf("a negative bound must answer like a timed-out probe: %+v", res)
+	}
+	if got := reviewGuardFakeStarts(t, bin); got != before {
+		t.Fatalf("a negative bound started %d probes, want none", got-before)
+	}
+}
+
+// TestReviewGuardRecheckWithinSharesOneDeadline proves the shared bound is
+// consumed across the probes of one recheck. Every probe takes 1.2 s of
+// in-process fake delay, the batch window is 2 s, and the tree did move
+// onto its Baseline (the fake would answer equal ids to both rev-parse
+// probes): the HEAD probe finishes inside the window, the Baseline probe
+// starts with only the remainder and is cut off, and the status probe sees
+// the passed deadline and never starts. Each probe owning its own window
+// would let both rev-parse answers in and report the real equality.
+func TestReviewGuardRecheckWithinSharesOneDeadline(t *testing.T) {
+	env := repoTestEnv(t)
+	tree, first, head := reviewGuardTree(t, env)
+	allow := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, first), "", "reviewer", "warn", env)
+	if !allow.Applicable || allow.EqualMessage != "" {
+		t.Fatalf("the recheck fixture must start allowed: %+v", allow)
+	}
+	bin := t.TempDir()
+	fake := reviewGuardFakeGit(t, bin,
+		fakecli.Rule{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}, Stdout: head + "\n", Delay: 1200},
+		fakecli.Rule{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options", first + "^{commit}"}, Stdout: head + "\n", Delay: 1200},
+		fakecli.Rule{Argv: []string{"-C", tree, "status", "--porcelain", "-z", "--untracked-files=normal"}, Delay: 1200},
+	)
+	repoTestGit(t, env, tree, "reset", "--hard", first)
+	t.Cleanup(func() { repoTestGit(t, env, tree, "reset", "--hard", head) })
+	equal, dirty := allow.RecheckWithin(fake, 2*time.Second)
+	if equal != "" || dirty != "" {
+		t.Fatalf("the consumed window must deny an equality a fresh per-probe budget would report: %q %q", equal, dirty)
+	}
+	if n := reviewGuardFakeStarts(t, bin); n != 2 {
+		t.Fatalf("probe starts=%d, want the completed HEAD probe and the cut-off Baseline probe with the status probe skipped past the deadline", n)
+	}
+	// Control: the same fake under the default bound completes both probes
+	// and refuses, so the denial above is the shared deadline, not a fake
+	// that breaks the probes.
+	if equal, _ = allow.RecheckWithin(fake, 0); equal == "" {
+		t.Fatal("control: with the default bound the moved tree must refuse")
+	}
+	if n := reviewGuardFakeStarts(t, bin); n != 4 {
+		t.Fatalf("control probes=%d, want two more starts", n)
+	}
 }
 
 func TestReviewGuardMessagesSanitized(t *testing.T) {
