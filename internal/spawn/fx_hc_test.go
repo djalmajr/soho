@@ -297,7 +297,7 @@ func TestFxSpawnProfileGateError(t *testing.T) {
 	// The gate refuses a malformed explicit model as part of profile
 	// resolution, before any other spawn work, with the shared value-free
 	// profile error.
-	_, err := resolveSpawnLaunchProfile("fx", "a\nb", "", "inherit", t.TempDir(), &core.Config{}, platform.Env{"SOHO_TRANSPORT": "hc"})
+	_, err := resolveSpawnLaunchProfile(spawnOptions{mcp: "inherit"}, t.TempDir(), "fx", "a\nb", "", core.RoleSettings{}, &core.Config{}, platform.Env{"SOHO_TRANSPORT": "hc"}, nil)
 	if !errors.Is(err, launchprofile.ErrInvalidNativeProfile) {
 		t.Fatalf("err=%v, want the fixed profile refusal", fmt.Sprint(err))
 	}
