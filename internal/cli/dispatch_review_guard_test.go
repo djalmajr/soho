@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/dispatch"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
@@ -30,7 +34,14 @@ type reviewGuardFixture struct {
 
 func newReviewGuardFixture(t *testing.T) *reviewGuardFixture {
 	t.Helper()
-	f := roleDispatchFixture(t)
+	return newReviewGuardTree(t, roleDispatchFixture(t))
+}
+
+// newReviewGuardTree builds the declared-worktree pair (a main repo at base
+// and a linked worktree one commit ahead) onto an already installed arrival
+// fixture, granting the guard's read-only Git probes the host's git.
+func newReviewGuardTree(t *testing.T, f *dispatchArrivalFixture) *reviewGuardFixture {
+	t.Helper()
 	// The fake bin keeps herdr resolved; git comes from the host so the
 	// guard probes real repositories. Set after the fixture so the test,
 	// not MergeEnv, decides this key.
@@ -61,6 +72,119 @@ func newReviewGuardFixture(t *testing.T) *reviewGuardFixture {
 	git(wt, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "second")
 	head := strings.TrimSpace(git(wt, "rev-parse", "HEAD"))
 	return &reviewGuardFixture{f: f, wt: wt, base: base, head: head}
+}
+
+// newReviewGuardArrivalFixture is the arrival-check variant of the review
+// fixture: an idle target whose arrival window never proves receipt (every
+// state read is idle with a moved-away seq), one-second check window, and
+// the visible-read rules the test names. The declared worktree is clean and
+// its baseline distinct, so the guard point passes and only a re-probe can
+// refuse.
+func newReviewGuardArrivalFixture(t *testing.T, extra ...fakecli.Rule) *reviewGuardFixture {
+	t.Helper()
+	f := newDispatchArrivalFixture(t, "idle", 1, 1, "old output\n", "0", extra...)
+	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "1"
+	for _, role := range []string{"scouter", "reviewer", "security-reviewer", "implementer", "designer", "documenter", "tasker", "tester", "validator"} {
+		mode, body := "edit", "Edit role instructions."
+		if role == "scouter" || role == "reviewer" || role == "security-reviewer" || role == "validator" {
+			mode, body = "read-only", "Read-only. Never write, edit, or modify files."
+		}
+		writeRoleFixture(t, filepath.Join(f.root, "roles", role+".md"), fmt.Sprintf("---\nname: %s\nmode: %s\n---\n%s\n", role, mode, body))
+	}
+	roster := filepath.Join(f.state, "ws", "agents.tsv")
+	writeRoleFixture(t, roster, strings.ReplaceAll(mustRead(t, roster), "\timplementer\t", "\tscouter\t"))
+	return newReviewGuardTree(t, f)
+}
+
+// reviewGuardProbeRecorder counts the send-boundary probe seam and keeps
+// each call's returned (equality, dirty) pair; dirtyOn names the 1-based
+// call at which the declared worktree first turns dirty (0: never).
+type reviewGuardProbeRecorder struct {
+	calls   int
+	results [][2]string
+	withins []time.Duration
+}
+
+func installReviewGuardProbeSeam(t *testing.T, g *reviewGuardFixture, dirtyOn int) *reviewGuardProbeRecorder {
+	t.Helper()
+	rec := &reviewGuardProbeRecorder{}
+	original := reviewGuardRecheckProbe
+	reviewGuardRecheckProbe = func(finding dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+		rec.calls++
+		if rec.calls == dirtyOn {
+			if err := os.WriteFile(filepath.Join(g.wt, "waited.txt"), []byte("x\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		equal, dirty := original(finding, env, within)
+		rec.results = append(rec.results, [2]string{equal, dirty})
+		rec.withins = append(rec.withins, within)
+		return equal, dirty
+	}
+	t.Cleanup(func() { reviewGuardRecheckProbe = original })
+	return rec
+}
+
+// reviewGuardStableComposedPath pins the clock like the arrival fixtures do
+// and returns the composed prompt path with the $ROOT placeholder the
+// arrival fixture replaces, stable at least 300 ms ahead.
+func reviewGuardStableComposedPath(t *testing.T) string {
+	t.Helper()
+	oldNow := platform.Now
+	base := time.Date(2026, 9, 29, 12, 0, 0, 0, time.Local)
+	began := time.Now()
+	platform.Now = func() time.Time { return base.Add(time.Since(began)) }
+	t.Cleanup(func() { platform.Now = oldNow })
+	stamp := ""
+	for {
+		cur := core.NowStamp(platform.Now())
+		if cur != stamp {
+			stamp = cur
+			continue
+		}
+		if core.NowStamp(platform.Now().Add(300*time.Millisecond)) == stamp {
+			return filepath.Join("$ROOT", "state", "ws", "briefs", "worker-"+stamp+".md")
+		}
+		stamp = cur
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// reviewGuardComposerScreen is a recognized codex composer holding the
+// composed prompt line, in the shape the first-resend fixtures read.
+func reviewGuardComposerScreen(path string) string {
+	return "OpenAI Codex\n\n› Read the file " + path + " in full and execute it.\n\n  gpt-5 high · Context 0% used\n"
+}
+
+// assertReviewGuardUncertainKept proves the suppressed legacy retry kept the
+// existing uncertain-delivery state: exit 15 with the not-received marker,
+// the published pointers in place, and an attempt sidecar recorded as an
+// accepted submission whose arrival is not-received.
+func assertReviewGuardUncertainKept(t *testing.T, g *reviewGuardFixture, code int, stderr string) {
+	t.Helper()
+	if code != 15 {
+		t.Fatalf("suppressed retry must keep the not-received result: code=%d stderr=%q", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(g.f.state, "ws", "task-report-worker.json")); err != nil {
+		t.Fatalf("suppression must not restore over a possible receipt (task pointer): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(g.f.state, "ws", "last-report-worker")); err != nil {
+		t.Fatalf("suppression must not restore over a possible receipt (report pointer): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(g.f.state, "ws", "wait", "worker.not-received")); err != nil {
+		t.Fatalf("suppressed dispatch lost the not-received marker: %v", err)
+	}
+	sidecars, err := filepath.Glob(filepath.Join(g.f.state, "ws", "briefs", "*.dispatch.json"))
+	if err != nil || len(sidecars) != 1 {
+		t.Fatalf("attempt sidecars=%q err=%v, want one", sidecars, err)
+	}
+	raw, err := os.ReadFile(sidecars[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"submission":"accepted"`) || !strings.Contains(string(raw), `"arrival":"not-received"`) {
+		t.Fatalf("attempt receipt changed under suppression: %s", raw)
+	}
 }
 
 func (g *reviewGuardFixture) git(t *testing.T, dir string, args ...string) {
@@ -321,12 +445,12 @@ func TestReviewGuardRecheckWarnsLateDirtOnce(t *testing.T) {
 	writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
 	original := reviewGuardRecheckProbe
 	calls := 0
-	reviewGuardRecheckProbe = func(finding dispatch.ReviewWorktreeFinding, env platform.Env) (string, string) {
+	reviewGuardRecheckProbe = func(finding dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
 		calls++
 		if err := os.WriteFile(filepath.Join(g.wt, "waited.txt"), []byte("x\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return original(finding, env)
+		return original(finding, env, within)
 	}
 	t.Cleanup(func() { reviewGuardRecheckProbe = original })
 	code, out, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--when-idle", "--role", "reviewer")
@@ -352,10 +476,10 @@ func TestReviewGuardRecheckAfterWait(t *testing.T) {
 	writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
 	original := reviewGuardRecheckProbe
 	calls := 0
-	reviewGuardRecheckProbe = func(finding dispatch.ReviewWorktreeFinding, env platform.Env) (string, string) {
+	reviewGuardRecheckProbe = func(finding dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
 		calls++
 		g.git(t, g.wt, "reset", "--hard", g.base)
-		return original(finding, env)
+		return original(finding, env, within)
 	}
 	t.Cleanup(func() { reviewGuardRecheckProbe = original })
 	code, out, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--when-idle", "--role", "reviewer")
@@ -378,5 +502,422 @@ func TestReviewGuardRecheckAfterWait(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(g.f.state, "ws", "last-report-worker")); !os.IsNotExist(err) {
 		t.Fatalf("refused dispatch kept the report pointer: %v", err)
+	}
+}
+
+// TestReviewGuardRecheckStrictRefusesLateDirt proves the strict half of the
+// send-boundary re-probe: a worktree clean at the guard point that turns
+// dirty during the --when-idle wait refuses the send under strict, with no
+// prompt at that boundary, the pointers restored and the attempt receipt
+// left as it was written before the send.
+func TestReviewGuardRecheckStrictRefusesLateDirt(t *testing.T) {
+	g := newReviewGuardFixture(t)
+	g.f.env["SOHO_BRIEF_LINT"] = "strict"
+	writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+	rec := installReviewGuardProbeSeam(t, g, 1)
+	code, out, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--when-idle", "--role", "reviewer")
+	if code != 2 {
+		t.Fatalf("late dirt under strict must refuse the send: code=%d out=%s msg=%s", code, out, msg)
+	}
+	if rec.calls != 1 {
+		t.Fatalf("recheck calls = %d, want 1", rec.calls)
+	}
+	for _, want := range []string{"became dirty before submission", "(brief_lint=strict)"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("msg %q lacks %q", msg, want)
+		}
+	}
+	if got := reviewGuardPromptCalls(t, g.f); got != 0 {
+		t.Fatalf("strict recheck refusal still sent a prompt: calls=%d", got)
+	}
+	for _, name := range []string{"task-report-worker.json", "last-report-worker"} {
+		if _, err := os.Stat(filepath.Join(g.f.state, "ws", name)); !os.IsNotExist(err) {
+			t.Fatalf("refused recheck kept %s: %v", name, err)
+		}
+	}
+	sidecars, err := filepath.Glob(filepath.Join(g.f.state, "ws", "briefs", "*.dispatch.json"))
+	if err != nil || len(sidecars) != 1 {
+		t.Fatalf("attempt sidecars=%q err=%v, want one", sidecars, err)
+	}
+	raw, err := os.ReadFile(sidecars[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"submission":"attempted"`) {
+		t.Fatalf("a refused recheck must leave the attempt receipt as attempted: %s", raw)
+	}
+}
+
+// TestReviewGuardHcBusyIdleRecheckRefuses drives the native Core busy-to-idle
+// retry: the guarded send is refused busy, the worker settles, and the tree
+// turns dirty while the idle wait moved the send boundary. The second guard
+// run (the re-probe inside the settle branch) refuses under strict before
+// the retry send, restoring the published pointers.
+func TestReviewGuardHcBusyIdleRecheckRefuses(t *testing.T) {
+	g := newReviewGuardFixture(t)
+	f := newDispatchHcFixture(t, firstResendBaseRules(
+		firstResendSendRule(1, 10, firstResendMismatch),
+	))
+	f.env["PATH"] = f.bin + string(os.PathListSeparator) + testenv.HostPath()
+	f.env["SOHO_BRIEF_LINT"] = "strict"
+	writeRoleFixture(t, filepath.Join(f.env["SOHO_ROLES"], "reviewer.md"), "---\nname: Reviewer\nmode: read-only\n---\nRole body.\n")
+	writeRoleFixture(t, f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+	rec := installReviewGuardProbeSeam(t, g, 2)
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait", "--role", "reviewer")
+	sends := hcSends(f.hcCalls(t))
+	if code != 2 || rec.calls != 2 || len(sends) != 1 {
+		t.Fatalf("the settle-branch recheck must refuse after two probes and one send: code=%d calls=%d sends=%d out=%s stderr=%q", code, rec.calls, len(sends), out, stderr)
+	}
+	for _, want := range []string{"became dirty before submission", "(brief_lint=strict)"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr %q lacks %q", stderr, want)
+		}
+	}
+	for _, name := range []string{"task-report-worker.json", "last-report-worker"} {
+		if _, err := os.Stat(filepath.Join(f.sd, name)); !os.IsNotExist(err) {
+			t.Fatalf("refused settle-branch recheck kept %s: %v", name, err)
+		}
+	}
+}
+
+// TestReviewGuardQueuedRetryRechecksWorktree drives the hc guarded-to-queued
+// retry: the first (guarded) send is refused before writing, and the queued
+// re-send is this dispatch's first submission, so the guard re-probes for it
+// too. The tree turns dirty between the two probes; the refusal restores the
+// task state and no queued send goes out.
+func TestReviewGuardQueuedRetryRechecksWorktree(t *testing.T) {
+	g := newReviewGuardFixture(t)
+	f := newDispatchHcFixture(t, firstResendBaseRules(
+		firstResendSendRule(1, 10, firstResendMismatch),
+	))
+	f.setKind(t, "claude")
+	f.env["PATH"] = f.bin + string(os.PathListSeparator) + testenv.HostPath()
+	f.env["SOHO_BRIEF_LINT"] = "strict"
+	writeRoleFixture(t, filepath.Join(f.env["SOHO_ROLES"], "reviewer.md"), "---\nname: Reviewer\nmode: read-only\n---\nRole body.\n")
+	writeRoleFixture(t, f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+	rec := installReviewGuardProbeSeam(t, g, 2)
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait", "--role", "reviewer", "--queue")
+	sends := hcSends(f.hcCalls(t))
+	if code != 2 || rec.calls != 2 || len(sends) != 1 {
+		t.Fatalf("the queued-retry recheck must refuse after two probes and one send: code=%d calls=%d sends=%d out=%s stderr=%q", code, rec.calls, len(sends), out, stderr)
+	}
+	for _, want := range []string{"became dirty before submission", "(brief_lint=strict)"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr %q lacks %q", stderr, want)
+		}
+	}
+	for _, name := range []string{"task-report-worker.json", "last-report-worker"} {
+		if _, err := os.Stat(filepath.Join(f.sd, name)); !os.IsNotExist(err) {
+			t.Fatalf("refused queued retry kept %s: %v", name, err)
+		}
+	}
+}
+
+// TestReviewGuardFirstCoreResendRechecksWorktree re-runs the orchestrator's
+// consumer proof (t15hq/t15hr, /private/var/tmp/soho-guard-core-retry.Bokv4R):
+// a first codex dispatch whose two guarded sends were refused before writing
+// waits for readiness; the tree moves onto its Baseline during that wait.
+// At the baseline the readiness window resent anyway (exit 0, three sends);
+// the re-probe before the resend must refuse with exit 2, restore the task
+// state, and leave the two pre-write refusals as the only sends.
+func TestReviewGuardFirstCoreResendRechecksWorktree(t *testing.T) {
+	g := newReviewGuardFixture(t)
+	rules := firstResendGets("idle")
+	rules = append([]fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, Call: 6, Stdout: hcWorkerGet(7, "working")},
+		{Argv: []string{"get", "worker", "--json"}, Call: 7, Stdout: hcWorkerGet(7, "working")},
+	}, rules...)
+	rules = append(rules,
+		firstResendSendRule(1, 10, firstResendMismatch),
+		firstResendSendRule(2, 10, firstResendMismatch),
+		firstResendSendRule(3, 0, ""),
+		firstResendReadRule("0", firstResendEmptyScreen),
+		firstResendReadRule("40", ""),
+	)
+	f := newDispatchHcFixture(t, firstResendBaseRules(rules...))
+	f.env["PATH"] = f.bin + string(os.PathListSeparator) + testenv.HostPath()
+	writeRoleFixture(t, filepath.Join(f.env["SOHO_ROLES"], "reviewer.md"), "---\nname: Reviewer\nmode: read-only\n---\nRole body.\n")
+	writeRoleFixture(t, f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+	originalPause := dispatchFirstResendPause
+	t.Cleanup(func() { dispatchFirstResendPause = originalPause })
+	pauses := 0
+	dispatchFirstResendPause = func() {
+		if pauses == 0 {
+			g.git(t, g.wt, "reset", "--hard", g.base)
+		}
+		pauses++
+	}
+
+	code, _, stderr := f.run(t, "worker", f.brief, "--no-wait", "--role", "reviewer")
+	sends := hcSends(f.hcCalls(t))
+	if code != 2 || pauses == 0 || len(sends) != 2 || !strings.Contains(stderr, "nothing was sent") {
+		t.Fatalf("must refuse after the two pre-write refusals: code=%d pauses=%d sends=%d stderr=%q", code, pauses, len(sends), stderr)
+	}
+	for _, path := range []string{"task-report-worker.json", "last-report-worker"} {
+		if _, err := os.Stat(filepath.Join(f.sd, path)); !os.IsNotExist(err) {
+			t.Fatalf("refusing the retry must restore %s: %v", path, err)
+		}
+	}
+}
+
+// installReviewGuardScreenRules prepends screen rules to the fake herdr's
+// rule file. The fake re-reads its rules on every call, so a test can pay
+// for the slow worktree setup first and pin the composed prompt path only
+// then: the stamp the dispatch composes moments later is the same one the
+// rules carry. Rules use the same $ROOT placeholder the arrival fixture
+// expands.
+func installReviewGuardScreenRules(t *testing.T, f *dispatchArrivalFixture, rules ...fakecli.Rule) {
+	t.Helper()
+	var cfg struct {
+		Log          string         `json:"log"`
+		Rules        []fakecli.Rule `json:"rules"`
+		CaptureStdin bool           `json:"capture_stdin,omitempty"`
+		CaptureEnv   []string       `json:"capture_env,omitempty"`
+	}
+	path := filepath.Join(f.bin, "herdr.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for i := range rules {
+		rules[i].Stdout = strings.ReplaceAll(rules[i].Stdout, "$ROOT", f.root)
+	}
+	cfg.Rules = append(rules, cfg.Rules...)
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReviewGuardSuppressesEnterOnInputBoxPrompt: the legacy first Enter
+// follows a wait whose first send went out unconfirmed. With the declared
+// worktree dirty under strict the Enter is suppressed, the prompt stays in
+// the composer untouched, and the uncertain-delivery result and pointers
+// stand; the healthy control sends the Enter.
+func TestReviewGuardSuppressesEnterOnInputBoxPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lint    string
+		dirtyAt int
+		keys    int
+	}{
+		{name: "strict dirt suppresses the Enter", lint: "strict", dirtyAt: 2, keys: 0},
+		{name: "clean control sends the Enter", lint: "strict", dirtyAt: 0, keys: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newReviewGuardArrivalFixture(t)
+			g.f.env["SOHO_BRIEF_LINT"] = tc.lint
+			writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+			rec := installReviewGuardProbeSeam(t, g, tc.dirtyAt)
+			screen := reviewGuardComposerScreen(reviewGuardStableComposedPath(t))
+			installReviewGuardScreenRules(t, g.f,
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 1, ArgvPrefix: true, Stdout: "boot\n"},
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: screen},
+				fakecli.Rule{Argv: []string{"agent", "send-keys", "worker", "enter"}, ArgvPrefix: true},
+			)
+			code, out, stderr := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			calls, err := fakecli.ReadCalls(filepath.Join(g.f.bin, "herdr.calls.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := countDispatchCalls(calls, "prompt"); got != 1 {
+				t.Fatalf("prompt attempts=%d, want the single initial send", got)
+			}
+			if got := countDispatchCalls(calls, "send-keys"); got != tc.keys {
+				t.Fatalf("send-keys calls=%d, want %d", got, tc.keys)
+			}
+			if rec.calls != 2 {
+				t.Fatalf("probe calls=%d, want the pre-send recheck and the suppression probe", rec.calls)
+			}
+			if tc.keys == 0 {
+				assertReviewGuardUncertainKept(t, g, code, stderr)
+				for _, want := range []string{"the retry was suppressed, delivery stays unconfirmed", "may have arrived", "was not received after the review worktree guard"} {
+					if !strings.Contains(stderr, want) {
+						t.Fatalf("stderr %q lacks %q", stderr, want)
+					}
+				}
+				if strings.Contains(stderr, "nothing was sent") || strings.Contains(stderr, "sat in the input box") {
+					t.Fatalf("suppression must not claim a send state it did not perform: %q", stderr)
+				}
+			} else if code != 15 || !strings.Contains(stderr, "sat in the input box; sent Enter") {
+				t.Fatalf("healthy control must send the Enter: code=%d out=%s stderr=%q", code, out, stderr)
+			}
+		})
+	}
+}
+
+// TestReviewGuardSuppressesEnterOnComposerPath: the composed path reached
+// the recognized composer after the arrival check. The guard re-probes
+// before that second Enter too; the suppression leaves the typed text in the
+// composer and the uncertain-delivery state untouched, while the healthy
+// control sends the Enter.
+func TestReviewGuardSuppressesEnterOnComposerPath(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lint    string
+		dirtyAt int
+		keys    int
+	}{
+		{name: "strict dirt suppresses the composer Enter", lint: "strict", dirtyAt: 2, keys: 0},
+		{name: "clean control sends the composer Enter", lint: "strict", dirtyAt: 0, keys: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newReviewGuardArrivalFixture(t)
+			g.f.env["SOHO_BRIEF_LINT"] = tc.lint
+			writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+			rec := installReviewGuardProbeSeam(t, g, tc.dirtyAt)
+			screen := reviewGuardComposerScreen(reviewGuardStableComposedPath(t))
+			installReviewGuardScreenRules(t, g.f,
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 1, ArgvPrefix: true, Stdout: "boot\n"},
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 2, ArgvPrefix: true, Stdout: "boot redraw\n"},
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: screen},
+				fakecli.Rule{Argv: []string{"agent", "send-keys", "worker", "enter"}, ArgvPrefix: true},
+			)
+			code, out, stderr := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			calls, err := fakecli.ReadCalls(filepath.Join(g.f.bin, "herdr.calls.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := countDispatchCalls(calls, "send-keys"); got != tc.keys {
+				t.Fatalf("send-keys calls=%d, want %d (stderr=%q)", got, tc.keys, stderr)
+			}
+			if rec.calls != 2 {
+				t.Fatalf("probe calls=%d, want the pre-send recheck and the suppression probe", rec.calls)
+			}
+			if tc.keys == 0 {
+				assertReviewGuardUncertainKept(t, g, code, stderr)
+				if !strings.Contains(stderr, "the retry was suppressed, delivery stays unconfirmed") || strings.Contains(stderr, "reached its input after the arrival check") {
+					t.Fatalf("stderr %q, want the guard suppression without the Enter claim", stderr)
+				}
+			} else if code != 15 || !strings.Contains(stderr, "reached its input after the arrival check; sent Enter without resending") {
+				t.Fatalf("healthy control must send the composer Enter: code=%d out=%s stderr=%q", code, out, stderr)
+			}
+		})
+	}
+}
+
+// TestReviewGuardSuppressesLateDirtResend covers the retry-text branch: the
+// composer is readable and empty and the arrival stayed unconfirmed, so the
+// resend is the next submission. strict suppresses it and keeps the
+// uncertain-delivery result; warn advises once and resends; off never
+// probes the dirt and resends; a clean strict tree resends.
+func TestReviewGuardSuppressesLateDirtResend(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		lint       string
+		dirtyAt    int
+		prompts    int
+		dirtyLines int
+		suppressed bool
+		offClean   bool // the probe itself must return no dirt despite the dirty tree
+	}{
+		{name: "strict dirt suppresses the resend", lint: "strict", dirtyAt: 2, prompts: 1, dirtyLines: 1, suppressed: true},
+		{name: "warn dirt resends with one notice", lint: "warn", dirtyAt: 2, prompts: 2, dirtyLines: 1},
+		{name: "off never probes the dirt", lint: "off", dirtyAt: 2, prompts: 2, dirtyLines: 0, offClean: true},
+		{name: "clean strict control resends", lint: "strict", dirtyAt: 0, prompts: 2, dirtyLines: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newReviewGuardArrivalFixture(t,
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 1, ArgvPrefix: true, Stdout: "boot before\n"},
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 2, ArgvPrefix: true, Stdout: "boot redraw\n"},
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: "›\n"},
+				fakecli.Rule{Argv: []string{"agent", "send-keys", "worker", "enter"}, ArgvPrefix: true},
+			)
+			g.f.env["SOHO_BRIEF_LINT"] = tc.lint
+			writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+			rec := installReviewGuardProbeSeam(t, g, tc.dirtyAt)
+			code, out, stderr := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			calls, err := fakecli.ReadCalls(filepath.Join(g.f.bin, "herdr.calls.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := countDispatchCalls(calls, "prompt"); got != tc.prompts {
+				t.Fatalf("prompt attempts=%d, want %d (stderr=%q)", got, tc.prompts, stderr)
+			}
+			if got := countDispatchCalls(calls, "send-keys"); got != 0 {
+				t.Fatalf("send-keys calls=%d, want none on this branch", got)
+			}
+			if n := strings.Count(stderr, "became dirty before submission"); n != tc.dirtyLines {
+				t.Fatalf("late dirt notice printed %d times, want %d: %q", n, tc.dirtyLines, stderr)
+			}
+			if rec.calls != 2 {
+				t.Fatalf("probe calls=%d, want the pre-send recheck and the suppression probe", rec.calls)
+			}
+			if tc.offClean && (rec.results[1][0] != "" || rec.results[1][1] != "") {
+				t.Fatalf("off must not probe the dirt at this consumer: %+v", rec.results[1])
+			}
+			if tc.suppressed {
+				assertReviewGuardUncertainKept(t, g, code, stderr)
+				for _, want := range []string{"(brief_lint=strict): the retry was suppressed, delivery stays unconfirmed", "may have arrived", "was not received after the review worktree guard"} {
+					if !strings.Contains(stderr, want) {
+						t.Fatalf("stderr %q lacks %q", stderr, want)
+					}
+				}
+				if strings.Contains(stderr, "nothing was sent") || strings.Contains(stderr, "did not arrive; sending it once more") {
+					t.Fatalf("suppression must not claim a send state it did not perform: %q", stderr)
+				}
+			} else if code != 15 {
+				t.Fatalf("code=%d out=%s stderr=%q, want the not-received result", code, out, stderr)
+			}
+		})
+	}
+}
+
+// TestReviewGuardCoreResendPreservesNoWaitCeiling is the orchestrator's
+// host proof (t15jp/t15jt, /private/var/tmp/soho-guard-core-retry.Bokv4R):
+// a first codex dispatch whose send was refused before writing reaches the
+// readiness retry, and the re-probe consumes the remaining shared --no-wait
+// budget. The retry must then not send: the shared exit 10 fires, the
+// recovery restores the unsubmitted task, and the guard's own Git work is
+// bounded by the remaining deadline (probe 1 carries it). The ceiling clock
+// is faked, so this is the deterministic ceiling branch, not wall-clock
+// coverage of the shared budget.
+func TestReviewGuardCoreResendPreservesNoWaitCeiling(t *testing.T) {
+	g := newReviewGuardFixture(t)
+	firstResendPauses(t)
+	f := newDispatchHcFixture(t, firstResendBaseRules(
+		firstResendSendRule(1, 5, firstResendStarting),
+		firstResendSendRule(2, 0, ""),
+		firstResendReadRule("0", firstResendEmptyScreen),
+		firstResendReadRule("40", ""),
+	))
+	f.env["PATH"] = f.bin + string(os.PathListSeparator) + testenv.HostPath()
+	writeRoleFixture(t, filepath.Join(f.env["SOHO_ROLES"], "reviewer.md"), "---\nname: Reviewer\nmode: read-only\n---\nRole body.\n")
+	writeRoleFixture(t, f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+	clock := time.Unix(2_000_000_000, 0)
+	originalNow := dispatchCeilingNow
+	originalRecheck := reviewGuardRecheckProbe
+	dispatchCeilingNow = func() time.Time { return clock }
+	t.Cleanup(func() { dispatchCeilingNow, reviewGuardRecheckProbe = originalNow, originalRecheck })
+	checks := 0
+	var firstWithin time.Duration
+	reviewGuardRecheckProbe = func(finding dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+		checks++
+		if checks == 1 {
+			firstWithin = within
+		}
+		if checks == 2 {
+			clock = clock.Add(time.Hour)
+		}
+		return originalRecheck(finding, env, within)
+	}
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait", "--role", "reviewer")
+	sends := hcSends(f.hcCalls(t))
+	if code != 10 || out != "" || checks != 2 || len(sends) != 1 || !strings.Contains(stderr, "--no-wait gave up") {
+		t.Fatalf("expired recheck must prevent the Core retry: code=%d checks=%d sends=%d stdout=%q stderr=%q", code, checks, len(sends), out, stderr)
+	}
+	if firstWithin != 31*time.Second {
+		t.Fatalf("the re-probe must carry the remaining ceiling (settle 20 + check 1 + margin 10), got %s", firstWithin)
+	}
+	for _, path := range []string{"task-report-worker.json", "last-report-worker"} {
+		if _, err := os.Stat(filepath.Join(f.sd, path)); !os.IsNotExist(err) {
+			t.Fatalf("abort must restore %s: %v", path, err)
+		}
 	}
 }

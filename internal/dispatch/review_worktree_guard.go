@@ -5,6 +5,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/text"
@@ -108,18 +109,34 @@ func ReviewWorktreeGuard(briefPath, body, inheritedBody, role, mode string, env 
 // point found the tree clean, so an already-warned dirty never duplicates;
 // an equality hit skips it.
 func (f ReviewWorktreeFinding) Recheck(env platform.Env) (string, string) {
-	if !f.Applicable {
+	return f.RecheckWithin(env, 0)
+}
+
+// RecheckWithin is Recheck with a bound for the caller's remaining dispatch
+// deadline, so a send-boundary re-probe cannot overrun the shared --no-wait
+// ceiling with its own Git work: within == 0 keeps the default five-second
+// bound per probe, within > 0 sets one batch deadline that every probe of
+// this call shares — each command keeps the default five-second cap
+// shortened to the time the deadline leaves, so consecutive probes cannot
+// each consume the full remaining time — and within < 0 skips the probes,
+// which then answer like any failed probe: unknown, never equal, never dirt.
+func (f ReviewWorktreeFinding) RecheckWithin(env platform.Env, within time.Duration) (string, string) {
+	if !f.Applicable || within < 0 {
 		return "", ""
 	}
+	deadline := time.Time{}
+	if within > 0 {
+		deadline = time.Now().Add(within)
+	}
 	if f.Baseline != "" {
-		head, headOK := resolveCommitObject(env, f.Tree, "HEAD")
-		base, baseOK := resolveCommitObject(env, f.Tree, f.Baseline)
+		head, headOK := resolveCommitObjectDeadline(env, deadline, f.Tree, "HEAD")
+		base, baseOK := resolveCommitObjectDeadline(env, deadline, f.Tree, f.Baseline)
 		if headOK && baseOK && head == base {
 			return fmt.Sprintf("dispatch: brief %s declares Worktree: %s whose HEAD became the declared Baseline %s while dispatch waited: the review would see the baseline, not a change; commit the change in that worktree or correct the Baseline; the task state was restored and nothing was sent.",
 				text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree), text.SanitizeCause(f.Baseline)), ""
 		}
 	}
-	if f.mode != "off" && f.DirtyMessage == "" && reviewTreeIsDirty(env, f.Tree) {
+	if f.mode != "off" && f.DirtyMessage == "" && reviewTreeIsDirtyDeadline(env, deadline, f.Tree) {
 		return "", fmt.Sprintf("dispatch: brief %s declares Worktree: %s that became dirty before submission: commit the change so the review sees a recorded tree",
 			text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree))
 	}
@@ -145,10 +162,16 @@ var reviewCommitID = regexp.MustCompile(`^[0-9a-f]{4,64}$`)
 // Only a pure hex id counts as resolved; a failed, timed-out, missing or
 // oddly answered probe is unknown, never equal.
 func resolveCommitObject(env platform.Env, tree, ref string) (string, bool) {
+	return resolveCommitObjectDeadline(env, time.Time{}, tree, ref)
+}
+
+// resolveCommitObjectDeadline probes one ref under a shared recheck batch
+// deadline; the zero deadline is the unbounded guard-point probe.
+func resolveCommitObjectDeadline(env platform.Env, deadline time.Time, tree, ref string) (string, bool) {
 	if ref == "" {
 		return "", false
 	}
-	res := ReferenceGit(env, "-C", tree, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	res := ReferenceGitWithin(probeBound(deadline), env, "-C", tree, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 	if res.NotFound || res.TimedOut || res.Status == nil || *res.Status != 0 {
 		return "", false
 	}
@@ -163,9 +186,29 @@ func resolveCommitObject(env platform.Env, tree, ref string) (string, bool) {
 // answer true; ignored files stay clean; a failed, missing or timed-out git
 // answers false, so a Git failure keeps the existing admission behavior.
 func reviewTreeIsDirty(env platform.Env, tree string) bool {
-	res := ReferenceGit(env, "-C", tree, "status", "--porcelain", "-z", "--untracked-files=normal")
+	return reviewTreeIsDirtyDeadline(env, time.Time{}, tree)
+}
+
+func reviewTreeIsDirtyDeadline(env platform.Env, deadline time.Time, tree string) bool {
+	res := ReferenceGitWithin(probeBound(deadline), env, "-C", tree, "status", "--porcelain", "-z", "--untracked-files=normal")
 	if res.NotFound || res.TimedOut || res.Status == nil || *res.Status != 0 {
 		return false
 	}
 	return strings.Trim(res.Stdout, "\x00") != ""
+}
+
+// probeBound converts a recheck batch deadline into the ReferenceGitWithin
+// bound of one probe: the zero deadline keeps the default five-second cap,
+// a live deadline shortens it to the time the deadline leaves (monotonic),
+// and a passed deadline yields -1, which runs no probe and answers like a
+// timed-out one.
+func probeBound(deadline time.Time) time.Duration {
+	if deadline.IsZero() {
+		return 0
+	}
+	left := time.Until(deadline)
+	if left <= 0 {
+		return -1
+	}
+	return left
 }

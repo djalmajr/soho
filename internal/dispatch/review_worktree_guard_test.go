@@ -234,6 +234,66 @@ func TestReviewGuardScopeAndUnknown(t *testing.T) {
 			t.Fatalf("a missing git must keep admission behavior: %+v", f)
 		}
 	})
+	t.Run("a git answering non-hex with status 0 is unknown, never equal", func(t *testing.T) {
+		// The hex gate is the last thing between a git wrapper that exits 0
+		// with odd stdout and a spurious equality refusal: the answer must
+		// not produce the refusal, and under strict it must not refuse the
+		// dispatch either. The args log keeps the read-only operand handling
+		// visible: every probe names the tree with -C and rev-parse crosses
+		// the ref as one operand after --end-of-options.
+		bin := t.TempDir()
+		logPath := filepath.Join(bin, "args.log")
+		script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'" + logPath + "'\nfor a in \"$@\"; do\n  if [ \"$a\" = status ]; then\n    exit 0\n  fi\ndone\nprintf 'not-a-commit\\n'\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		oddGit := platform.Env{"PATH": bin}
+		f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, head), "", "reviewer", "strict", oddGit)
+		if !f.Applicable || f.EqualMessage != "" || f.DirtyMessage != "" {
+			t.Fatalf("a zero-status non-hex answer must stay unknown (no equality refusal, clean status answer): %+v", f)
+		}
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := strings.FieldsFunc(string(raw), func(r rune) bool { return r == '\n' })
+		if len(calls) != 3 {
+			t.Fatalf("probe calls=%q, want two rev-parse probes and one status probe", calls)
+		}
+		for _, line := range calls {
+			marker := "-C " + tree + " "
+			at := strings.Index(line, marker)
+			if at < 0 {
+				t.Fatalf("probe %q does not name the declared tree with -C", line)
+			}
+			switch rest := line[at+len(marker):]; {
+			case strings.HasPrefix(rest, "rev-parse --verify --end-of-options "):
+				ref := strings.TrimPrefix(rest, "rev-parse --verify --end-of-options ")
+				if ref != "HEAD^{commit}" && ref != head+"^{commit}" {
+					t.Fatalf("probe %q crosses an unexpected operand", line)
+				}
+			case rest == "status --porcelain -z --untracked-files=normal":
+			default:
+				t.Fatalf("probe %q is not a read-only rev-parse/status call", line)
+			}
+		}
+	})
+	t.Run("an empty ref is unknown before any probe", func(t *testing.T) {
+		// A git that answers every call with a valid commit id resolves
+		// anything Git is asked about: only the local empty-ref guard can
+		// keep resolveCommitObject("", …) from reporting a resolved id.
+		bin := t.TempDir()
+		script := "#!/bin/sh\nprintf '%s\\n' '" + head + "'\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if id, ok := resolveCommitObject(platform.Env{"PATH": bin}, tree, ""); ok || id != "" {
+			t.Fatalf("an empty ref must be unknown without a probe: id=%q ok=%v", id, ok)
+		}
+		if id, ok := resolveCommitObject(platform.Env{"PATH": bin}, tree, "HEAD"); !ok || id != head {
+			t.Fatalf("control: the same fake must resolve HEAD: id=%q ok=%v", id, ok)
+		}
+	})
 }
 
 func TestReviewGuardAmendmentInheritance(t *testing.T) {

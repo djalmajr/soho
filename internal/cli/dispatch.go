@@ -192,10 +192,30 @@ func cmdDispatch(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 type dispatchOptions struct{ noResend bool }
 
 // reviewGuardRecheckProbe is the send-boundary re-probe seam of the review
-// worktree guard: production re-runs the finding's probes, and a test can
-// replace it to move the declared worktree during a wait deterministically.
-var reviewGuardRecheckProbe = func(f dispatch.ReviewWorktreeFinding, env platform.Env) (string, string) {
-	return f.Recheck(env)
+// worktree guard: production re-runs the finding's probes bounded by the
+// caller's remaining --no-wait window, and a test can replace it to move
+// the declared worktree during a wait deterministically. within follows
+// ReviewWorktreeFinding.RecheckWithin: 0 keeps the default probe bound,
+// > 0 caps each probe, < 0 skips them (unknown, never equal).
+var reviewGuardRecheckProbe = func(f dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+	return f.RecheckWithin(env, within)
+}
+
+// reviewGuardProbeWindow maps the shared --no-wait ceiling onto a recheck:
+// no ceiling keeps the default probe bound (0), a live deadline caps the
+// probes to the remaining time, and an expired one skips them (-1) because
+// the caller's ceiling.abort answers an expired ceiling with the shared
+// exit. This bounds the guard's own Git work by the existing deadline
+// without moving any configured default.
+func reviewGuardProbeWindow(b *dispatchWaitBudget) time.Duration {
+	if b == nil {
+		return 0
+	}
+	left := b.deadline.Sub(dispatchCeilingNow())
+	if left <= 0 {
+		return -1
+	}
+	return left
 }
 
 func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, cwd string, behavior dispatchOptions) (code int) {
@@ -892,13 +912,19 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if !reviewGuard.Applicable {
 			return
 		}
-		equal, dirty := reviewGuardRecheckProbe(reviewGuard, env)
+		equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
 		if equal == "" && dirty == "" {
+			// SOH-535 amend: the re-probe must not overrun the shared
+			// --no-wait ceiling and then send anyway. Past the deadline this
+			// pre-write boundary takes the shared exit 10, whose recovery
+			// restores the unsubmitted task.
+			ceiling.abort("the review worktree recheck", 10)
 			return
 		}
 		if equal == "" && findings.Mode != "strict" {
 			core.Warn(dirty, frictionLogPath, "dispatch")
 			reviewGuard.DirtyMessage = dirty
+			ceiling.abort("the review worktree recheck", 10)
 			return
 		}
 		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
@@ -1165,6 +1191,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if amend || queue {
 			if queueEligible {
 				queuedHC = true
+				// SOH-535: the busy refusal wrote nothing, so the queued send
+				// is this dispatch's first submission: re-probe before it, with
+				// the same refusal shape as the send boundary above.
+				reviewGuardRecheck()
 				promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text, Queue: true}, sendCall)
 				if sendReachedCeiling(promptRep) {
 					return sendNotReceivedAtCeiling()
@@ -1202,6 +1232,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if hcMode && promptRep.Err != nil && kind == "codex" && !amend && !queue && !queuedHC && !busyRefusal && !behavior.noResend &&
 		priorPointer == nil && oldReport == "" && hcbackend.SendRefusedBeforeWrite(promptRep.Err) &&
 		firstDispatchResendReady(svc, agent, kind, composed, ceiling) {
+		// SOH-535: the readiness wait moved the send boundary and every send
+		// so far was conclusively refused before it wrote, so the re-probe
+		// refuses with the restoration the other late refusals perform.
+		reviewGuardRecheck()
 		promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, sendCall)
 		if sendReachedCeiling(promptRep) {
 			return sendNotReceivedAtCeiling()
@@ -1358,6 +1392,42 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, why)
 		}
+		// SOH-535: a legacy submission after the arrival wait (the Enter on
+		// a prompt the composer holds, or a repeated prompt) goes out while
+		// the first send's receipt is unknown. The guard may then neither
+		// restore the task state nor claim nothing was sent: a refusal here
+		// suppresses the further submission and keeps the uncertain-delivery
+		// result and pointers exactly as the failed arrival left them (the
+		// not-received marker of a non-working target carries no prompt
+		// path, so no later wait presses Enter for it). Equality refuses
+		// under every mode; late dirt refuses under strict, warns once
+		// under warn and is never probed under off.
+		reviewGuardSuppressRetry := func() (int, bool) {
+			if !reviewGuard.Applicable {
+				return 0, false
+			}
+			equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
+			if equal == "" && dirty == "" {
+				if ceiling.softHit("the review worktree recheck") {
+					return notReceived("no arrival proof before the --no-wait ceiling"), true
+				}
+				return 0, false
+			}
+			if equal == "" && findings.Mode != "strict" {
+				core.Warn(dirty, frictionLogPath, "dispatch")
+				reviewGuard.DirtyMessage = dirty
+				if ceiling.softHit("the review worktree recheck") {
+					return notReceived("no arrival proof before the --no-wait ceiling"), true
+				}
+				return 0, false
+			}
+			if equal == "" {
+				core.Warn(dirty+" (brief_lint=strict): the retry was suppressed, delivery stays unconfirmed; the prompt may have arrived, so the task state was left in place", frictionLogPath, "dispatch")
+			} else {
+				core.Warn(reviewGuardEqualSuppression(reviewGuard), frictionLogPath, "dispatch")
+			}
+			return notReceived("the review worktree guard refusing a further submission"), true
+		}
 		window := time.Duration(checkSecs) * time.Second
 		arrivalState := preState.State
 		arrivalStateRead := func() stateProbe {
@@ -1444,6 +1514,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					// be its input — no key, delivery not-received.
 					return notReceived("its " + ui + " dialog")
 				}
+				if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+					return code
+				}
 				if sendAgentKey(svc, agent, "enter") {
 					enterSent = true
 					core.Warn(fmt.Sprintf("prompt to '%s' sat in the input box; sent Enter", agent), frictionLogPath, "dispatch")
@@ -1520,6 +1593,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					// This exact composed prompt path is in the recognized
 					// composer: the text landed after the arrival check. Send
 					// only the bounded Enter and never duplicate the text.
+					if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+						return code
+					}
 					if sendAgentKey(svc, agent, "enter") {
 						enterSent = true
 						core.Warn(fmt.Sprintf("prompt to '%s' reached its input after the arrival check; sent Enter without resending", agent), frictionLogPath, "dispatch")
@@ -1549,6 +1625,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					}
 					if behavior.noResend {
 						return notReceived("unconfirmed arrival without a resend")
+					}
+					if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+						return code
 					}
 					core.Warn(fmt.Sprintf("prompt to '%s' did not arrive; sending it once more", agent), frictionLogPath, "dispatch")
 					if svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, transport.Call{}).Err == nil {
@@ -2567,6 +2646,15 @@ func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.
 		panic(err)
 	}
 	core.PaneTaskTitle(sd, agent, &title, env)
+}
+
+// reviewGuardEqualSuppression names the equality refusal of a legacy retry
+// without the claims a possible receipt forbids: the delivery stays
+// unconfirmed and the task state is left in place, so the message says
+// neither "nothing was sent" nor a restoration.
+func reviewGuardEqualSuppression(f dispatch.ReviewWorktreeFinding) string {
+	return fmt.Sprintf("dispatch: brief %s declares Worktree: %s whose HEAD became the declared Baseline %s while dispatch waited: the review would see the baseline, not a change; commit the change in that worktree or correct the Baseline; the retry was suppressed, delivery stays unconfirmed; the prompt may have arrived, so the task state was left in place",
+		text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree), text.SanitizeCause(f.Baseline))
 }
 
 func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking bool, why string, knownSeq ...string) int {
