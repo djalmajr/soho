@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -573,6 +574,90 @@ func TestWaitTimeoutCheckpointForegroundProcessHint(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestWaitHcTimeoutCheckpointForegroundProcessHint(t *testing.T) {
+	const process = "Server listening on http://localhost:8080\n"
+	const ordinary = "Compiling the workspace\n"
+	const advisory = "soho: helper: Browser or server output is still visible. If a foreground process is blocking the turn, use soho procs stop <pid> for a verified process you started and registered\n"
+	for _, tc := range []struct {
+		name       string
+		screen     string
+		checkpoint bool
+	}{
+		{name: "timeout with server output", screen: process},
+		{name: "timeout with ordinary output", screen: ordinary},
+		{name: "checkpoint with server output", screen: process, checkpoint: true},
+		{name: "checkpoint with ordinary output", screen: ordinary, checkpoint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixed := time.Unix(2_000_000_000, 0)
+			f := newQueuedProbeFixture(t, "working", "5", ordinary, nil)
+			rosterPath := filepath.Join(f.sd, "agents.tsv")
+			roster, err := os.ReadFile(rosterPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(rosterPath, append(roster, "helper\tt8\tclaude\timplementer\t\t\t\t\t\t\t\t\n"...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.checkpoint {
+				markers := map[string]string{
+					"stuck-hash":  strconv.FormatUint(uint64(CksumField(NormalizeScreen(tc.screen))), 10) + "\n",
+					"activity-at": "1999999995\n",
+				}
+				for name, contents := range markers {
+					if err := os.WriteFile(filepath.Join(f.sd, "wait", "helper."+name), []byte(contents), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f.env["SOHO_TRANSPORT"] = "hc"
+			rules := []fakecli.Rule{
+				{Argv: []string{"get", "worker", "--json"}, Stdout: `{"state":"live","status":{"state":"working"},"turn":5}`},
+				{Argv: []string{"get", "helper", "--json"}, Stdout: `{"state":"live","status":{"state":"working"},"turn":6}`},
+				{Argv: []string{"read", "worker", "--lines"}, ArgvPrefix: true, Stdout: `{"complete":true,"text":` + strconv.Quote(ordinary) + `}`},
+				{Argv: []string{"read", "helper", "--lines"}, ArgvPrefix: true, Stdout: `{"complete":true,"text":` + strconv.Quote(tc.screen) + `}`},
+			}
+			if _, err := fakecli.Install(t, f.bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			oldNow, oldOut, oldErr := platform.Now, platform.Stdout, platform.Stderr
+			var stdout, stderr strings.Builder
+			platform.Now = func() time.Time { return fixed }
+			platform.Stdout, platform.Stderr = &stdout, &stderr
+			t.Cleanup(func() { platform.Now, platform.Stdout, platform.Stderr = oldNow, oldOut, oldErr })
+
+			code := WaitFor([]string{"worker", "helper"}, f.sd, f.ctx, f.env, math.NaN(), false, "")
+			results := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+			if code != 9 || len(results) != 2 {
+				t.Fatalf("code=%d stdout=%q, want two Core timeout results and exit 9", code, stdout.String())
+			}
+			if !strings.Contains(results[0], `"agent":"worker"`) || !strings.Contains(results[0], `"checkpoint":false`) ||
+				!strings.Contains(results[1], `"agent":"helper"`) || !strings.Contains(results[1], `"checkpoint":`+strconv.FormatBool(tc.checkpoint)) ||
+				strings.Count(stdout.String(), `"status":"timeout"`) != 2 {
+				t.Fatalf("stdout=%q, want the helper timeout with checkpoint=%v and the ordinary worker timeout", stdout.String(), tc.checkpoint)
+			}
+			want := "soho: warning: timeout waiting for 'worker'; it may still be working (state: working)\n"
+			if tc.checkpoint {
+				want += "soho: checkpoint: 'helper' is still working (screen changed 5s ago); wait again: soho wait helper\n"
+			} else {
+				want += "soho: warning: timeout waiting for 'helper'; it may still be working (state: working)\n"
+			}
+			if tc.screen == process {
+				want += advisory
+			}
+			if got := stderr.String(); got != want {
+				t.Fatalf("stderr=%q, want %q", got, want)
+			}
+			if calls := callsFor(t, filepath.Join(f.bin, "hc.calls.jsonl")); !slices.Contains(calls, "read\x00helper\x00--lines\x000\x00--json") {
+				t.Fatalf("Core timeout never read a visible screen: %q", calls)
+			}
+			if calls := f.calls(); len(calls) != 0 {
+				t.Fatalf("Core timeout used legacy Herdr: %q", calls)
+			}
+		})
+	}
 }
 
 // boolCount is 1 for true and 0 for false, for the hint-count assertions above.
