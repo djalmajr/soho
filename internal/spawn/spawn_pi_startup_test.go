@@ -14,6 +14,7 @@ import (
 const legacyPiStartupPane = "p-new"
 const legacyPiSession = "/sessions/worker.jsonl"
 const legacyPiGone = `{"error":{"code":"agent_not_found","message":"no agent"}}`
+const legacyPiGoneRecord = `{"result":{"agent":{"name":"worker","pane_id":"p-new","agent":"pi","agent_status":"gone"}}}`
 
 var legacyPiGetArgv = []string{"agent", "get", "worker"}
 
@@ -25,9 +26,11 @@ func legacyPiIdentityRule(call int, pane, session string) fakecli.Rule {
 
 func newLegacyPiStartupFixture(t *testing.T, overrides ...fakecli.Rule) spawnFixture {
 	t.Helper()
-	// Call 1 is the original state observation. Calls 2 and 3 read the
-	// startup identity. A failure injected at call 3 leaves both earlier
-	// observations and the visible screen successful.
+	// The --no-mcp path spends call 1 on the state observation (before the
+	// visible screen) and calls 2 and 3 on the startup identity reads. The
+	// ordinary path (#360) spends exactly one lookup: call 1, the identity
+	// replacement run after the visible screen. A failure injected at call 3
+	// leaves both earlier observations and the visible screen successful.
 	observation := idleHerdrRule("worker")
 	observation.Call = 1
 	rules := append(overrides,
@@ -75,8 +78,20 @@ func assertLegacyPiStartupCalls(t *testing.T, f spawnFixture, wantGets int, want
 			t.Fatalf("spawn called %q", call.Argv)
 		}
 	}
-	if len(getIndices) != wantGets || start < 0 || getIndices[0] <= start ||
-		observeScreen <= getIndices[0] || wantGets > 1 && getIndices[1] <= observeScreen {
+	if len(getIndices) != wantGets || start < 0 || getIndices[0] <= start || observeScreen < 0 {
+		t.Fatalf("start=%d get=%v visible=%d, want launch, then %d gets and a visible read; calls=%v",
+			start, getIndices, observeScreen, wantGets, calls)
+	}
+	if wantGets == 1 {
+		// #360: the ordinary path's single lookup is the replacement for
+		// the state read and must land after the visible screen read.
+		if observeScreen > getIndices[0] {
+			t.Fatalf("start=%d get=%v visible=%d, want the ordinary replacement lookup after the visible read; calls=%v",
+				start, getIndices, observeScreen, calls)
+		}
+	} else if observeScreen <= getIndices[0] || getIndices[1] <= observeScreen {
+		// The --no-mcp path keeps the state read before the visible screen
+		// and reads the startup identity only after the observation.
 		t.Fatalf("start=%d get=%v visible=%d, want launch, first get and visible read, then %d identity gets; calls=%v",
 			start, getIndices, observeScreen, wantGets-1, calls)
 	}
@@ -118,6 +133,7 @@ func TestLegacyPiNoMcpStartupIdentity(t *testing.T) {
 		{name: "explicit mcp none then gone", override: goneStderr, wantGets: 3, wantError: "exited right after start; last screen lines: model • high"},
 		{name: "role policy then gone", policy: true, override: goneStderr, wantGets: 3, wantError: "exited right after start; last screen lines: model • high"},
 		{name: "gone on raw stdout", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 3, Stdout: legacyPiGone, Code: 1}, wantGets: 3, wantError: "exited right after start"},
+		{name: "gone record without a session", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 3, Stdout: legacyPiGoneRecord}, wantGets: 3, wantError: "exited right after start"},
 		{name: "other transport error mentions gone", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 3, Stderr: `{"error":{"code":"unavailable","message":"no agent_not_found response"}}`, Code: 1},
 			wantGets: 3, wantError: "could not be confirmed after start in pane p-new (unavailable)"},
 		{name: "wrong pane", override: legacyPiIdentityRule(2, "p-other", legacyPiSession), wantGets: 2, wantError: "could not be confirmed after start in pane p-new (mismatch)"},
@@ -211,8 +227,15 @@ func TestLegacyPiBlockedStartupKeepsManagedResult(t *testing.T) {
 }
 
 func TestLegacyPiNativeArgFlagIsNotStartupGate(t *testing.T) {
-	f := newLegacyPiStartupFixture(t, fakecli.Rule{Argv: legacyPiGetArgv, Call: 2, Stderr: legacyPiGone, Code: 1})
 	// Soho consumes the first delimiter. The second is Pi's delimiter.
+	// #360: the spawn is an ordinary Pi, so its single replacement lookup
+	// reads the worker after the screen observation, but the stronger
+	// identity gate must not apply. The discriminating lookup carries no
+	// session identity: the --no-mcp gate would refuse it with exit 4, the
+	// ordinary lookup accepts it, and exactly one get follows the
+	// observation.
+	f := newLegacyPiStartupFixture(t, fakecli.Rule{Argv: legacyPiGetArgv, Call: 1,
+		Stdout: `{"result":{"agent":{"name":"worker","pane_id":"p-new","agent":"pi","agent_status":"idle"}}}`})
 	args := []string{"worker", "--kind", "pi", "--effort", "high", "--mcp", "inherit", "--", "--", "--no-mcp"}
 	code, message, stdout, stderr, _ := runCmdSpawnWithExitMessage(t, f, args)
 	if code != 0 {
@@ -220,6 +243,57 @@ func TestLegacyPiNativeArgFlagIsNotStartupGate(t *testing.T) {
 	}
 	assertLegacyPiStartupCalls(t, f, 1, []string{"--thinking", "high", "--", "--no-mcp"})
 	assertLegacyPiSpawnResult(t, f, stdout, true, "inherit")
+}
+
+// TestLegacyPiOrdinaryStartupDepartureRecheck (#360): a fresh ordinary
+// legacy Pi (no effective --no-mcp) can exit after its first observed
+// screen and before registration. Through cmdSpawn and the fake legacy
+// transport, the single replacement lookup — run after the screen
+// observation and replacing the plain state read — reports a structured
+// gone by refusing with the existing startup exit 4: no ready JSON, no
+// new roster row, no close, kill, prompt or relaunch. A healthy worker
+// (with or without a session identity) and an unavailable or inconclusive
+// read keep the prior behavior; the session-identity requirement stays
+// exclusive to the stronger --no-mcp gate.
+func TestLegacyPiOrdinaryStartupDepartureRecheck(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		override  fakecli.Rule
+		wantError string
+	}{
+		{name: "departed after the screen observation", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 1, Stderr: legacyPiGone, Code: 1},
+			wantError: "exited right after start; last screen lines: model • high"},
+		{name: "gone on raw stdout", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 1, Stdout: legacyPiGone, Code: 1},
+			wantError: "exited right after start"},
+		{name: "gone record without a session", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 1, Stdout: legacyPiGoneRecord},
+			wantError: "exited right after start"},
+		{name: "gone record for another pane is inconclusive", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 1,
+			Stdout: strings.Replace(legacyPiGoneRecord, "p-new", "p-other", 1)}},
+		{name: "healthy without a session identity", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 1,
+			Stdout: `{"result":{"agent":{"name":"worker","pane_id":"p-new","agent":"pi","agent_status":"idle"}}}`}},
+		{name: "unavailable observation keeps the legacy accept", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 1,
+			Stderr: `{"error":{"code":"transport_unavailable","message":"herdr busy"}}`, Code: 1}},
+		{name: "inconclusive error text mentions gone", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 1,
+			Stderr: `{"error":{"code":"transport_unavailable","message":"stale agent_not_found cache"}}`, Code: 1}},
+		{name: "non-envelope failure is inconclusive", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 1,
+			Stderr: "herdr: socket closed\n", Code: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegacyPiStartupFixture(t, tc.override)
+			code, message, stdout, stderr, _ := runCmdSpawnWithExitMessage(t, f,
+				[]string{"worker", "--kind", "pi", "--effort", "high", "--mcp", "inherit"})
+			ready := tc.wantError == ""
+			wantCode := 4
+			if ready {
+				wantCode = 0
+			}
+			if code != wantCode || !strings.Contains(message, tc.wantError) {
+				t.Fatalf("exit=%d want=%d message=%q want=%q stdout=%q stderr=%q", code, wantCode, message, tc.wantError, stdout, stderr)
+			}
+			assertLegacyPiStartupCalls(t, f, 1, []string{"--thinking", "high"})
+			assertLegacyPiSpawnResult(t, f, stdout, ready, "inherit")
+		})
+	}
 }
 
 // TestSpawnAuthBehindUntrustedStreamLog: an unproven stream-like last log
