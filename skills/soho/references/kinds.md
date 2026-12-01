@@ -242,10 +242,13 @@ Fresh Core launches require the same explicit MCP, model, effort, and approval c
 
 On legacy Herdr, a manual `/new` inside an OMP pane starts a different native session in the same terminal. The old launch receipt cannot qualify that session for reuse. Use `soho reopen <agent>` to start a fresh managed worker under the same name and record its new session. Legacy dispatch can confirm arrival from exactly one new composed-brief marker in the same regular OMP journal when the worker identity and roster row still match; the journal observation stays within the dispatch budget.
 
-### Harnesses evaluated and not supported
-- `fx` — Herdr has no `fx` kind; running it would need a per-pane workaround (no `agent prompt`, reported state that outlives the process). Revisit if Herdr gains a native kind.
+### Fx and Crush on native Core
+
+Use `transport=hc` to launch either interactive profile. See the versioned smoke results and per-profile configuration below. [Interactive harness compatibility](#interactive-harness-compatibility)
 
 ## Probing a kind (`setup --probe`)
+
+The aggregate probe skips Fx and Crush. An explicit provider probe for either exits 2 before opening a TUI.
 
 `setup --probe [--kind K --model M] [--timeout SECONDS]` answers "is this kind/model actually usable right now?" with one tiny non-interactive prompt per kind/model — no pane, no Herdr, no TTY, short timeout (`SOHO_PROBE_TIMEOUT` or `--timeout`, whole seconds ≥ 1, default 20 s; codex and agy default to 60 s; 0 is a usage error). Flags confirmed with each CLI's `--help` on 2026-09-23:
 
@@ -301,7 +304,7 @@ Fx opens under `fx-native-v1`. With `mcp=none`, SoHo allocates a fresh `FX_HOME`
 
 Crush opens under `crush-native-v1`. With `mcp=none`, SoHo creates fresh configuration, data and workspace-data directories. A system or project configuration that can override that isolation causes a refusal before launch. A model pin has the form `provider/model`. The effort pin supports `low`, `medium` and `high` for `openai/...` model selections. Its effect at inference depends on the provider path. If Crush asks whether to initialize the project, finish or skip that dialog in the worker terminal and then dispatch again.
 
-Fx and Crush are interactive profiles. The aggregate `soho setup --probe` skips them, and a provider probe explicitly selecting either kind is refused before it starts.
+Each isolated launch stores its harness state under the workspace's SoHo state directory in `fx-home` or `crush-launch`. `release --close` closes the terminal and keeps the session data. To reclaim storage, review the directory for a closed launch and remove it once you no longer need its session artifacts.
 
 ### Exercise the Core flow
 
