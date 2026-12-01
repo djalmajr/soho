@@ -183,8 +183,9 @@ func TestKindMcpOffColumnInKindsTable(t *testing.T) {
 			t.Fatalf("row %q MCP=%q, want %q", kind, mcp, want)
 		}
 	}
-	// The supported set is exactly claude, codex and pi.
-	if !KindMcpOff("claude") || !KindMcpOff("codex") || !KindMcpOff("pi") || KindMcpOff("grok") {
+	// The supported set is claude, codex, pi and fx (fx through a private
+	// launch home, not a static flag, so it carries no per-process args).
+	if !KindMcpOff("claude") || !KindMcpOff("codex") || !KindMcpOff("pi") || !KindMcpOff("fx") || KindMcpOff("grok") {
 		t.Fatalf("KindMcpOff disagrees with the flag translation")
 	}
 }

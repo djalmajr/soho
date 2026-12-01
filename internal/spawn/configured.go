@@ -11,7 +11,10 @@ import (
 	"github.com/djalmajr/soho/internal/transport"
 )
 
-func resolveSpawnLaunchProfile(kind, model, effort string, ctx *core.Config, env platform.Env) (kinds.LaunchProfile, error) {
+func resolveSpawnLaunchProfile(kind, model, effort, mcp, cwd string, ctx *core.Config, env platform.Env) (kinds.LaunchProfile, error) {
+	if kind == "fx" {
+		return resolveFxSpawnLaunchProfile(mcp, cwd, model, env)
+	}
 	if kind == "omp" && env.Get("SOHO_TRANSPORT") == "hc" {
 		// The managed native OMP profile is an inert label plus the exact
 		// validated model pair. Approval and effort keep their existing

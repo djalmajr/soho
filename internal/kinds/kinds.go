@@ -8,7 +8,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-var KnownKinds = []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp"}
+var KnownKinds = []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp", "fx"}
 var families = []string{"anthropic", "openai", "xai", "google", "alibaba"}
 
 func KindFamily(kind string) string {
@@ -27,7 +27,7 @@ func KindFamily(kind string) string {
 }
 
 func KindFamilyDisplay(kind string) string {
-	if kind == "agy" || kind == "cursor" || kind == "pi" || kind == "opencode" || kind == "omp" {
+	if kind == "agy" || kind == "cursor" || kind == "pi" || kind == "opencode" || kind == "omp" || kind == "fx" {
 		return "by model"
 	}
 	return KindFamily(kind)
@@ -138,6 +138,8 @@ func KindEffortArgs(kind, effort, model string, env platform.Env, warn WarnFunc)
 		warn("cursor ignores --effort without --model (pick an id from: cursor-agent --list-models)")
 	case "pi", "omp":
 		return []string{"--thinking", effort}
+	case "fx":
+		return []string{"--effort", effort}
 	case "opencode":
 		warn(fmt.Sprintf("opencode TUI takes no effort flag (--variant is only in 'opencode run'); effort '%s' ignored", effort))
 	default:
@@ -271,10 +273,11 @@ func PiNoMcpCapabilityProgram(env platform.Env, cwd, program string) McpCapabili
 // KindMcpOff reports whether the kind can turn the user's MCP servers off
 // per process (the `soho kinds` table column): claude and pi through a
 // static flag, codex through a per-server override built from its live
-// listing. Both count.
+// listing, fx through a private FX_HOME environment override built by the
+// native launch profile. All count.
 func KindMcpOff(kind string) bool {
 	switch kind {
-	case "claude", "codex", "pi":
+	case "claude", "codex", "pi", "fx":
 		return true
 	default:
 		return false
@@ -289,7 +292,7 @@ func KindModelArgs(kind, model, effort string, warn WarnFunc) []string {
 		warn = DefaultWarn
 	}
 	switch kind {
-	case "claude", "agy", "gemini", "grok", "cursor", "pi", "omp":
+	case "claude", "agy", "gemini", "grok", "cursor", "pi", "omp", "fx":
 		if kind == "cursor" && effort != "" {
 			return nil
 		}
@@ -333,9 +336,33 @@ func OMPApprovalArgs(mode string) ([]string, error) {
 	}
 }
 
+// FxApprovalArgs maps the approval modes with an explicit fx equivalent. fx
+// takes --permission-mode ask, auto or full-access; it has no edits tier, so
+// one refuses rather than launching a process wider than reported. An unset
+// mode passes no flag: fx keeps its own configured default.
+func FxApprovalArgs(mode string) ([]string, error) {
+	switch mode {
+	case "":
+		return nil, nil
+	case "ask":
+		return []string{"--permission-mode", "ask"}, nil
+	case "auto":
+		return []string{"--permission-mode", "auto"}, nil
+	case "full", "unsandboxed":
+		return []string{"--permission-mode", "full-access"}, nil
+	case "edits":
+		return nil, fmt.Errorf("fx has no edits approval mode (ask|auto|full)")
+	default:
+		return nil, fmt.Errorf("invalid approvals '%s' (ask|auto|full)", mode)
+	}
+}
+
 func KindApprovalArgs(kind, mode string, warn WarnFunc) ([]string, error) {
 	if kind == "omp" {
 		return OMPApprovalArgs(mode)
+	}
+	if kind == "fx" {
+		return FxApprovalArgs(mode)
 	}
 	if mode == "" || mode == "ask" {
 		return nil, nil

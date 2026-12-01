@@ -1760,6 +1760,8 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			message = "native launch profile is unsupported under transport=hc"
 		case start.Kind == "omp":
 			message = "managed OMP workers require the legacy Herdr transport. Use transport=herdr"
+		case start.Kind == "fx":
+			message = "fx requires launch profile " + launchprofile.FxNativeProfile + " under transport=hc"
 		}
 		return transport.Reply[string]{Err: &transport.Failure{
 			Kind:    transport.FailureUnsupported,
@@ -1802,7 +1804,7 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 				Message: "native launch profile is invalid",
 			}}
 		}
-	} else if start.Kind == "opencode" {
+	} else if start.Kind == "opencode" || start.Kind == "fx" {
 		if err := launchprofile.ValidateNativeLaunchProfile(start.Kind, start.LaunchProfile, args, envOverrides); err != nil {
 			return transport.Reply[string]{Err: &transport.Failure{
 				Kind:    transport.FailureCommand,
@@ -2093,6 +2095,10 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 						message = "native managed OMP readiness metadata mismatch"
 						qualified = managedOMPReady(out, address, name, expectedSession, expectedCaller)
 					}
+					if expectedProfile == launchprofile.FxNativeProfile {
+						message = "native fx readiness metadata mismatch"
+						qualified = fxNativeReady(out, address)
+					}
 					if !qualified {
 						return transport.Reply[string]{Value: address, Err: &transport.Failure{
 							Kind:    transport.FailureProtocol,
@@ -2271,6 +2277,27 @@ func primaryProfileReady(out, address string) bool {
 		return false
 	}
 	return launchprofile.OpenCodePrimaryReady(
+		launchProfileOf(obj),
+		reportedOf(obj),
+		reporterAppOf(obj),
+		nativeStateOf(obj),
+		stateOf(obj),
+	)
+}
+
+// fxNativeReady reports whether the get record that the ordinary readiness
+// parse decided success is exactly the native fx observation: the record's
+// strict fields — the launch profile label, the top-level reported flag, the
+// status app naming fx itself, the raw native lifecycle and the mapped state
+// word — qualify under launchprofile.FxNativeReady, and the record's address
+// is the created address. A foreign app or any missing field refuses the
+// success on the same record.
+func fxNativeReady(out, address string) bool {
+	obj, ok := terminalObject(out)
+	if !ok || addressOf(obj) != address {
+		return false
+	}
+	return launchprofile.FxNativeReady(
 		launchProfileOf(obj),
 		reportedOf(obj),
 		reporterAppOf(obj),

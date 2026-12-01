@@ -235,7 +235,8 @@ func agentsBuildObject(root map[string]any) (map[string]any, error) {
 // reports the 7501 status the hc backend observes carry the empty
 // (pass-through) profile, opencode carries exactly the primary profile,
 // and omp carries only the explicit managed profile. Every other
-// combination, including an ordinary empty-profile omp, is unsupported.
+// combination, including an ordinary empty-profile omp, is unsupported. fx
+// carries only the fx native profile.
 func NativeStatusSupported(kind, profile string) bool {
 	switch kind {
 	case "claude", "codex", "pi", "grok", "agy":
@@ -244,6 +245,8 @@ func NativeStatusSupported(kind, profile string) bool {
 		return profile == OpenCodePrimaryProfile
 	case "omp":
 		return profile == OMPNativeManagedProfile
+	case "fx":
+		return profile == FxNativeProfile
 	default:
 		return false
 	}
@@ -285,7 +288,11 @@ func ResolveOMPNativeManaged(model string) (Profile, error) {
 // error channel. The managed OMP profile admits only the exact spawn-generated
 // argv — one approval mode, one exact model pair, one effort pair, the verified
 // managed policy pair and at most one appended private observer pair — with no
-// per-child environment override.
+// per-child environment override. The fx native profile admits only the pinned
+// interactive flag grammar of the pinned fx build — recognized flags, separate
+// values, no positional token, no resume flag, at most one permission mode —
+// with either no environment override or exactly the one private FX_HOME
+// directory.
 func ValidateNativeLaunchProfile(kind, profile string, args []string, overrides map[string]string) error {
 	if !NativeStatusSupported(kind, profile) {
 		return ErrInvalidNativeProfile
@@ -295,6 +302,12 @@ func ValidateNativeLaunchProfile(kind, profile string, args []string, overrides 
 			return ErrInvalidNativeProfile
 		}
 		return validateManagedOMPArgs(args)
+	}
+	if kind == "fx" {
+		if err := validateFxArgs(args); err != nil {
+			return err
+		}
+		return validateFxOverrides(overrides)
 	}
 	if kind != "opencode" {
 		return nil

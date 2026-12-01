@@ -625,15 +625,21 @@ func TestConfiguredSpawnProfileRouting(t *testing.T) {
 		{"opencode", "", "legacy", "bad", false, false}, {"opencode", "hc", "invalid", "provider/model", true, false},
 		{"opencode", "", "v2", "provider/model", true, false}, {"opencode", "herdr", "v2", "provider/model", true, false},
 		{"opencode", "unknown", "v2", "provider/model", false, true},
+		// fx resolves its native profile only on native Core; the legacy
+		// transport refuses before any pane or terminal exists.
+		{"fx", "hc", "", "provider/model", true, false}, {"fx", "", "", "", false, true}, {"fx", "herdr", "", "", false, true},
 	} {
 		t.Run(tc.kind+"/"+tc.mode+"/"+tc.selector, func(t *testing.T) {
 			env := platform.Env{"SOHO_TRANSPORT": tc.mode, "SOHO_OPENCODE_TUI_PROFILE": tc.selector}
-			p, err := resolveSpawnLaunchProfile(tc.kind, tc.model, "", ctx, env)
+			p, err := resolveSpawnLaunchProfile(tc.kind, tc.model, "", "inherit", t.TempDir(), ctx, env)
 			if (err != nil) != tc.bad || (p.Name != "") != tc.named {
 				t.Fatalf("profile=%+v err=%v", p, err)
 			}
-			if tc.kind != "opencode" && !reflect.DeepEqual(p, kinds.LaunchProfile{}) {
+			if tc.kind != "opencode" && tc.kind != "fx" && !reflect.DeepEqual(p, kinds.LaunchProfile{}) {
 				t.Fatal("other kind read selector")
+			}
+			if tc.kind == "fx" && tc.named && p.Name != kinds.FxNativeProfile {
+				t.Fatalf("profile=%q, want %q", p.Name, kinds.FxNativeProfile)
 			}
 		})
 	}
