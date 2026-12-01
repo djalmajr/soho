@@ -229,7 +229,13 @@ e2e_port_base=
 # One regular expression (RE2) per kind: a still screen whose last 15
 # non-empty lines match it is not settled. Each line is tried, and also each
 # line joined to the next one by a space, so a footer a narrow pane wraps in
-# two lines still matches. A claude worker that ends its turn with a
+# two lines still matches. The shipped opencode value is the exception: the
+# bundled default is anchored to the footer row, the last non-empty line, or
+# to that row joined with the line above it only when the match itself spans
+# that wrap; a transcript line quoting the counter, even immediately above
+# the footer, does not hold the worker (GitHub #549 review, F1). An explicit
+# override of the key, from any layer or the environment, keeps the general
+# window. A claude worker that ends its turn with a
 # background shell or Monitor ("1 shell still running", "· 2 monitors",
 # "1 shell, 1 monitor still running", "· 1 shell, 1 monitor ·") resumes on its
 # own when the task ends, so `wait` keeps waiting for its report instead of

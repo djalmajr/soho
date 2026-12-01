@@ -87,10 +87,14 @@ func newBackgroundFixture(t *testing.T, screen string, entries map[string]string
 
 // configure installs the entries and the clock, stderr and friction control the
 // background tests share onto a fixture whose herdr fake is already installed.
+// The entries carry source "defaults", the layer that ships the values read
+// from config.defaults, so the anchor of the shipped opencode default applies
+// the way it does in a real run; a test of an override installs its entry
+// with the layer's own source.
 func (f *backgroundFixture) configure(t *testing.T, entries map[string]string) {
 	t.Helper()
 	for key, value := range entries {
-		f.ctx.Entries[key] = core.ConfigEntry{Value: value}
+		f.ctx.Entries[key] = core.ConfigEntry{Value: value, Source: "defaults"}
 	}
 	fixed := time.Unix(2_000_000_000, 0)
 	f.now = &fixed
@@ -452,6 +456,11 @@ func opencodeScreen(footer string) string {
 // the shortcut hint of the same row are left.
 const opencodeIdleFooter = "12.3K (4%) · $0.12  ctrl+p commands"
 
+// opencodeStockFooter is the complete footer row of the live stock 2.4.0
+// capture (screen-during-shell.txt): the path segment, the counter beside the
+// `↓` shortcut, and the shortcut hint, one row.
+const opencodeStockFooter = "/…/tmp/soho-gh549-opencode-live.Wa3wSq/project    ↓ 1 shell  ctrl+p commands"
+
 // newOpenCodeFixture is the still-screen background fixture for an opencode
 // worker: the same clock, stderr and friction control as newBackgroundFixture,
 // with the roster row pointing at the opencode kind.
@@ -521,6 +530,7 @@ func TestBackgroundTaskKeepsAnOpenCodeWorkerWorking(t *testing.T) {
 		{"plural shells with the usage segment beside it", opencodeScreen("↓ 2 shells · 12.3K (4%) · $0.12  ctrl+p commands"), `↓ 2 shells`},
 		{"the script and subagent counters ahead of the shell", opencodeScreen("↓ 1 script · 1 subagent · 2 shells · $0.12"), `↓ 1 script · 1 subagent · 2 shells`},
 		{"the shell counter before the next node of the footer row", opencodeScreen("↓ 1 shell  ctrl+p commands"), `↓ 1 shell`},
+		{"the complete footer row of the live stock capture", opencodeScreen(opencodeStockFooter), `↓ 1 shell`},
 		{"the footer wraps between counters (one-wrap join)", strings.Replace(opencodeShellScreen, "  ↓ 1 shell\n", "  ↓ 1 script ·\n  2 shells · ctrl+p commands\n", 1), `↓ 1 script · 2 shells`},
 	}
 	for _, c := range cases {
@@ -636,6 +646,65 @@ func TestBackgroundTaskOpenCodeCounterRemovalSettles(t *testing.T) {
 	}
 	if n := f.visibleReadCount(); n != 4 {
 		t.Fatalf("visible reads = %d, want one per probe (4)", n)
+	}
+}
+
+// TestBackgroundTaskOpenCodeQuotedFooterSettles proves the anchor of the
+// shipped opencode default (GitHub #549 review, F1): the counter only holds
+// the wait on the footer row itself, so a transcript line quoting the footer
+// does not keep a report-less worker waiting to its timeout. An explicit
+// override of the key keeps the general last-15-lines window.
+func TestBackgroundTaskOpenCodeQuotedFooterSettles(t *testing.T) {
+	// The worker's last output quotes the exact counter and ends with the
+	// idle footer: the live shell is gone, so the verdict is settled.
+	quotedBody := "● The gate ended; earlier the footer read \"↓ 1 shell\". The report is next.\n" + opencodeScreen(opencodeIdleFooter)
+	quotedAbove := strings.Replace(opencodeScreen(opencodeIdleFooter), "  "+opencodeIdleFooter+"\n", "● Done. That live counter above was quoted from the footer: ↓ 1 shell\n  "+opencodeIdleFooter+"\n", 1)
+	for _, c := range []struct {
+		name   string
+		screen string
+	}{
+		{"an exact quoted counter in the body settles", quotedBody},
+		{"the quote on the row immediately above the footer settles", quotedAbove},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newOpenCodeFixture(t, c.screen, opencodePattern(t))
+			if got := f.settleProbe(t); got != "settled" {
+				t.Fatalf("quoted footer = %q, want settled", got)
+			}
+			if lines := f.noticeLines(); len(lines) != 0 {
+				t.Fatalf("notice for a quoted footer: %q", lines)
+			}
+		})
+	}
+	for _, c := range []struct {
+		name     string
+		screen   string
+		override func(f *backgroundFixture, pattern string)
+	}{
+		{
+			"a user-layer override of the shipped value still scans the general window", quotedAbove,
+			func(f *backgroundFixture, pattern string) {
+				f.ctx.Entries["background_patterns_opencode"] = core.ConfigEntry{Value: pattern, Source: "user"}
+			},
+		},
+		{
+			"an environment override of the shipped value still scans the general window", quotedBody,
+			func(f *backgroundFixture, pattern string) {
+				f.env["SOHO_BACKGROUND_PATTERNS_OPENCODE"] = pattern
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newOpenCodeFixture(t, c.screen, opencodePattern(t))
+			c.override(f, shippedPattern(t, "opencode"))
+			if got := f.settleProbe(t); got != "working" {
+				t.Fatalf("quoted footer with the pattern overridden = %q, want working", got)
+			}
+			want := "soho: warning: 'worker' is idle with a background task still running (\"↓ 1 shell\"); waiting for its report"
+			if lines := f.noticeLines(); len(lines) != 1 || lines[0] != want {
+				t.Fatalf("notice lines = %q, want exactly [%q]\nstderr=%q", lines, want, f.stderr.String())
+			}
+		})
 	}
 }
 
