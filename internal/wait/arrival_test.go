@@ -44,6 +44,35 @@ func TestArrivalMarkers(t *testing.T) {
 			t.Fatalf("path=%q, want %q", got, prompt)
 		}
 	})
+	t.Run("held not-received marker yields no path before the pointer fallback", func(t *testing.T) { // SOH-535: a held review must not rebuild a retry path from last-report-*
+		sd := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(sd, "briefs"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sd, "last-report-worker"), []byte("/tmp/reports/task.md\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		prompt := filepath.Join(sd, "briefs", "task.md")
+		if err := os.WriteFile(prompt, []byte("brief"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		held := "123 7 " + PromptHoldMarker + "\n"
+		if got := QueuedPromptPath(held, sd, "worker"); got != "" {
+			t.Fatalf("held marker rebuilt a retry path: %q", got)
+		}
+		if QueuedPromptSitsInInput(held, "Read the file "+prompt+"\n", sd, "worker") {
+			t.Fatal("held marker matched the prompt in the input lines")
+		}
+		// Control: the same shape carrying a real path still resolves it.
+		if got := QueuedPromptPath("123 7 "+prompt, sd, "worker"); got != prompt {
+			t.Fatalf("path=%q, want %q", got, prompt)
+		}
+		// The held marker keeps the ordinary seq grammar: a dash means
+		// absent, a changed numeric seq still settles the hold.
+		if MarkerSeq("123 - "+PromptHoldMarker) != "" || MarkerSeqChanged("123 - "+PromptHoldMarker, 7) || !MarkerSeqChanged(held, 9) {
+			t.Fatal("held marker seq handling changed")
+		}
+	})
 	t.Run("dash seq is absent while a numeric changed seq is stale", func(t *testing.T) { // JS: "status: a dash in the not-received seq field means the seq is absent"
 		if MarkerSeq("123 - /tmp/prompt.md") != "" || MarkerSeqChanged("123 - /tmp/prompt.md", 7) {
 			t.Fatal("dash seq was treated as numeric")

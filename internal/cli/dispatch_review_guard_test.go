@@ -15,6 +15,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/testutil/testenv"
+	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
 // SOH-535: a review-role dispatch must not send a worktree that still sits
@@ -737,6 +738,34 @@ func TestReviewGuardSuppressesEnterOnInputBoxPrompt(t *testing.T) {
 			}
 			if tc.keys == 0 {
 				assertReviewGuardUncertainKept(t, g, code, stderr)
+				var delivery struct {
+					ComposedPrompt string `json:"composed_prompt"`
+					Report         string `json:"report"`
+				}
+				if err := json.Unmarshal([]byte(out), &delivery); err != nil || delivery.ComposedPrompt == "" {
+					t.Fatalf("dispatch result = %s, err=%v", out, err)
+				}
+				installReviewGuardScreenRules(t, g.f, fakecli.Rule{
+					Argv:       []string{"agent", "read", "worker", "--source", "recent-unwrapped"},
+					ArgvPrefix: true,
+					Stdout:     reviewGuardComposerScreen(delivery.ComposedPrompt),
+				})
+				waitAt := platform.Now().Add(time.Minute)
+				previousClock := platform.Now
+				platform.Now = func() time.Time { return waitAt }
+				defer func() { platform.Now = previousClock }()
+				waitStatus := waitpkg.ProbeAgent(filepath.Join(g.f.state, "ws"), "worker", delivery.Report, g.f.config, g.f.env)
+				after, err := fakecli.ReadCalls(filepath.Join(g.f.bin, "herdr.calls.jsonl"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n := countDispatchCalls(after, "send-keys"); waitStatus != "not-received" || n != 0 {
+					t.Fatalf("wait resumed the held review: status=%q send-keys=%d, want not-received and no Enter", waitStatus, n)
+				}
+				rawMark, markErr := os.ReadFile(filepath.Join(g.f.state, "ws", "wait", "worker.not-received"))
+				if markErr != nil || !strings.Contains(string(rawMark), waitpkg.PromptHoldMarker) {
+					t.Fatalf("the held review lost its hold token in the marker: %q, err=%v", rawMark, markErr)
+				}
 				for _, want := range []string{"the retry was suppressed, delivery stays unconfirmed", "may have arrived", "was not received after the review worktree guard"} {
 					if !strings.Contains(stderr, want) {
 						t.Fatalf("stderr %q lacks %q", stderr, want)
