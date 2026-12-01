@@ -265,6 +265,73 @@ func TestCrushGuardWalkStopsAtProjectBoundary(t *testing.T) {
 	}
 }
 
+func TestCrushGuardSeesPhysicalAncestorConfig(t *testing.T) {
+	// F1: the child resolves the physical path, so a project config in a
+	// physical ancestor of a symlinked worker directory is a layer crush
+	// will read even though no lexical ancestor names it. The guard walks
+	// the canonicalized chain and refuses before Start (the resolver never
+	// reaches terminal.run), and the clean control after removing the file
+	// proves the refusal is the planted file alone.
+	// The symlink must point outside its own lexical parent so the two
+	// chains really diverge: the lexical walk sees <root>/here/link, while
+	// the child walks <root>/elsewhere/repo and its git-bounded ancestors.
+	root := t.TempDir()
+	repo := filepath.Join(root, "elsewhere", "repo")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "here"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-q", filepath.Join(root, "elsewhere")).CombinedOutput(); err != nil {
+		t.Skipf("git unavailable: %v %s", err, out)
+	}
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	link := filepath.Join(root, "here", "link")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Fatal(err)
+	}
+	_, state, env, ctx := crushUnitFixture(t)
+	env["PATH"] = filepath.Dir(gitPath) + string(os.PathListSeparator) + env["PATH"]
+	// An inert config file at the git root of the physical chain: crush
+	// reads it from the worker, and no lexical ancestor names it.
+	if err := os.WriteFile(filepath.Join(root, "elsewhere", ".crush.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := crushResolve(t, link, state, "none", "", "", false, false, env, ctx)
+	if err == nil || !strings.Contains(err.Error(), ".crush.json") || !strings.Contains(err.Error(), "refuses to start") {
+		t.Fatalf("config in the physical ancestor: err=%v", err)
+	}
+	if p.Name != "" || len(p.ExtraArgs) != 0 || len(p.EnvOverrides) != 0 {
+		t.Fatalf("refusal must leave no launch profile: %+v", p)
+	}
+	if err := os.Remove(filepath.Join(root, "elsewhere", ".crush.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := crushResolve(t, link, state, "none", "", "", false, false, env, ctx); err != nil {
+		t.Fatalf("clean control must resolve: %v", err)
+	}
+}
+
+func TestCrushGuardUnresolvableCwdRefuses(t *testing.T) {
+	// A worker directory whose physical path cannot be resolved (a dangling
+	// symlink) refuses mcp=none before Start: the guard cannot match the
+	// chain the child would walk, so it refuses instead of guessing the
+	// lexical chain clean.
+	cwd, state, env, ctx := crushUnitFixture(t)
+	dangling := filepath.Join(cwd, "dangling")
+	if err := os.Symlink(filepath.Join(cwd, "never-exists"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := crushResolve(t, dangling, state, "none", "", "", false, false, env, ctx)
+	if err == nil || !strings.Contains(err.Error(), "could not be resolved") {
+		t.Fatalf("dangling cwd: err=%v", err)
+	}
+}
+
 func TestCrushGuardInspectionErrorRefuses(t *testing.T) {
 	// Discriminating control for the guard fix: an inspection error that
 	// is not plain absence (EACCES on the worker directory) refuses

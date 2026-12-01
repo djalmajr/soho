@@ -16,11 +16,13 @@ import (
 // name (the isolated layer paths) and the selection provenance (an explicit
 // flag refuses where an inherited default only warns), so the request
 // travels as the resolved spawn options and role settings; the fx arm takes
-// the MCP choice, working directory and model from the same carrier; every
-// other kind keeps its existing inputs.
+// the MCP choice and the model from the same carrier and inspects the
+// worker's own directory (o.cwd), never the caller's, because the launched
+// fx reads the project file where it runs; every other kind keeps its
+// existing inputs.
 func resolveSpawnLaunchProfile(o spawnOptions, cwd, kind, model, effort string, res core.RoleSettings, ctx *core.Config, env platform.Env, warn func(string)) (kinds.LaunchProfile, error) {
 	if kind == "fx" {
-		return resolveFxSpawnLaunchProfile(o.mcp, cwd, model, env)
+		return resolveFxSpawnLaunchProfile(o.mcp, o.cwd, model, env)
 	}
 	if kind == "crush" {
 		return crushLaunchProfile(o, cwd, model, effort, res.ModelFrom == "flag", res.EffortFrom == "flag", ctx, env, warn)

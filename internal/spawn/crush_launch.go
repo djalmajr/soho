@@ -167,11 +167,15 @@ func crushLaunchProfile(o spawnOptions, cwd, model, effort string, explicitModel
 // can carry MCP settings, an unsafe lookup or an unverified policy: the
 // system config file, or any project config name between the worker
 // directory and the project boundary. The walk mirrors crush's own bound
-// (git working-tree root, else the working directory itself); a symlinked
-// boundary that does not sit on the lexical chain only widens the walk, so
-// the guard stays conservative (it can refuse early, never miss a source
-// on the chain). Lstat counts a symlink as presence: crush reads through
-// it, and the guard never follows it.
+// (git working-tree root, else the working directory itself) and walks the
+// canonicalized worker directory: the child resolves the physical path, so
+// a config in a physical ancestor of a symlinked directory is a layer the
+// child will read even when no lexical ancestor names it. A worker
+// directory whose physical path cannot be resolved refuses before Start
+// rather than guessing which chain the child will walk; the launch keeps
+// the requested cwd and the already-validated config selection untouched.
+// Lstat counts a symlink as presence: crush reads through it, and the
+// guard never follows it.
 func crushGuardConfigSources(env platform.Env, cwd string) error {
 	present, err := crushConfigPresent(crushSystemConfigPath)
 	if err != nil {
@@ -184,8 +188,12 @@ func crushGuardConfigSources(env platform.Env, cwd string) error {
 	if err != nil {
 		abs = filepath.Clean(cwd)
 	}
-	boundary := crushProjectBoundary(env, abs)
-	dir := abs
+	walk, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("spawn: crush refuses to start: the worker directory could not be resolved (%s), so the bounded config walk cannot match the physical path the child will walk; launch without mcp=none", text.SanitizeCause(err.Error()))
+	}
+	boundary := crushProjectBoundary(env, walk)
+	dir := walk
 	for {
 		for _, name := range crushProjectConfigNames {
 			present, err := crushConfigPresent(filepath.Join(dir, name))
