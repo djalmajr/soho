@@ -106,7 +106,7 @@ func TestReadOnlyEditSignalsOwnedLineDetail(t *testing.T) {
 		{name: "control-escaped", text: "- a\tb", want: "Owned files: line 2: '- a\\tb'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			signals, suggested, remedy := readOnlyEditSignals("## Owned files\n" + tc.text + "\n")
+			signals, suggested, remedy := readOnlyEditSignals("## Owned files\n"+tc.text+"\n", "reviewer")
 			want := tc.want
 			if tc.closing {
 				want += "; that line belongs in Forbidden or Report, not in the file list"
@@ -117,24 +117,24 @@ func TestReadOnlyEditSignalsOwnedLineDetail(t *testing.T) {
 		})
 	}
 	// The first counted item wins, even when a real path follows it.
-	signals, _, _ := readOnlyEditSignals("## Owned files\nSem commit.\n- src/app.go\n")
+	signals, _, _ := readOnlyEditSignals("## Owned files\nSem commit.\n- src/app.go\n", "reviewer")
 	if len(signals) != 1 || !strings.HasPrefix(signals[0], "Owned files: line 2: 'Sem commit.'") {
 		t.Fatalf("first counted item was not reported: %q", signals)
 	}
 	// A Type line alone keeps the earlier text, including the remedy.
-	signals, suggested, remedy := readOnlyEditSignals("Type: backend\n## Owned files\nNone.\n## Report\nDone.\n")
+	signals, suggested, remedy := readOnlyEditSignals("Type: backend\n## Owned files\nNone.\n## Report\nDone.\n", "reviewer")
 	if len(signals) != 1 || signals[0] != "Type: backend" || suggested != "implementer" || remedy != "or drop the 'Type: backend' line and the edit sections from the brief" {
 		t.Fatalf("Type-only signals=%q suggested=%q remedy=%q", signals, suggested, remedy)
 	}
 	// Hostile item text is escaped and cut, with the ellipsis marking the cut.
 	long := strings.Repeat("a", 120)
-	signals, _, _ = readOnlyEditSignals("## Owned files\n- " + long + "\x1b[31m\n")
+	signals, _, _ = readOnlyEditSignals("## Owned files\n- "+long+"\x1b[31m\n", "reviewer")
 	if len(signals) != 1 || !strings.HasPrefix(signals[0], "Owned files: line 2: '- "+strings.Repeat("a", 78)+"…'") || strings.Contains(signals[0], "\x1b") {
 		t.Fatalf("hostile text not escaped and cut: %q", signals)
 	}
 	// The cut counts characters: a multibyte character at the boundary
 	// stays whole (78 ASCII after "- ", then é as the 80th character).
-	signals, _, _ = readOnlyEditSignals("## Owned files\n- " + strings.Repeat("b", 77) + "éé" + strings.Repeat("c", 10) + "\n")
+	signals, _, _ = readOnlyEditSignals("## Owned files\n- "+strings.Repeat("b", 77)+"éé"+strings.Repeat("c", 10)+"\n", "reviewer")
 	if len(signals) != 1 || !strings.HasPrefix(signals[0], "Owned files: line 2: '- "+strings.Repeat("b", 77)+"é…'") || !utf8.ValidString(signals[0]) {
 		t.Fatalf("multibyte boundary not kept whole: %q", signals)
 	}
