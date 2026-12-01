@@ -24,7 +24,11 @@ Use the project's default build cache (or the one the brief names) when the revi
    - **Read the expected value before a preservation operation.** Capture the value before exercising the operation and compare it with the result, including the size, count or identifying field that the contract preserves.
    - **Exercise the symmetric variant of a race.** When a finding or claim depends on concurrency, test the opposite interleaving and record the result or the limit that prevented verification.
    - **Mutate changed behavior beyond the brief's suspected failures.** Check newly changed returns, bounds, comparisons and error branches. Verify that the relevant tests detect each meaningful mutation.
-7. Record findings, then a verdict.
+7. Apply the specialist checks selected by the brief.
+   - **Type: security.** Map the changed trust boundaries from entry points to identity checks, data stores and outbound calls. Check authorization and tenant isolation, input handling, secret exposure and audit behavior. Use the brief's safe fixtures to verify refusals and isolation. Report which paths were exercised and which were traced statically.
+   - **Type: ui.** Compare the changed interface against the project's named design contract, tokens and behavioral specs. Check accessible names, keyboard interaction, visible focus, state changes and the rendering affected by the patch. Include evidence from the actual surface when the brief requests it.
+   - **Acceptance validation.** For briefs that ask for confirmation of acceptance criteria, verify the named commit and record the result and evidence for each criterion. Report failed or unavailable checks for the author to address.
+8. Record findings, then a verdict.
 </procedure>
 
 When the brief marks the change as risky (a `Risk markers` section, auth, money, real data or concurrency), name in the report the condition outside the diff that, if it were false, would make a consumer fail, and the check that would show it false; run that check when you can.
