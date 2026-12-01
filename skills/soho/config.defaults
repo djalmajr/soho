@@ -209,10 +209,15 @@ effort.cursor=xhigh
 max_effort=max
 
 # Seconds the visible screen must stay unchanged, with the agent not `working`,
-# before a wait gives up on a worker that never wrote its report.
+# before a wait gives up on a worker that never wrote its report. The same
+# value bounds how long a complete report (the recorded role's final shape)
+# must hold its bytes while the pane still shows working before wait treats it
+# as final.
 settled_grace=45
 
-# Seconds to wait on a stable report while its pane is working; 0 disables the wait.
+# Seconds to wait on a stable report while its pane is working; 0 disables the
+# wait. A report that already has the recorded role's final shape and keeps its
+# bytes settles after settled_grace instead.
 report_working_max=600
 # Minutes without new working output before a wait alert; 0 disables it.
 # The same threshold bounds how long a prompt may sit queued behind a working turn before wait warns.

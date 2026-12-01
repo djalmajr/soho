@@ -203,6 +203,18 @@ func reportObservation(sd, agent, report string, ctx *core.Config, svc transport
 		}
 		return "working", "report draft: files changed after it", st.State
 	default:
+		// SOH-529: the command path applies wait's complete-report grace here
+		// too — a report complete for the recorded role that has held the
+		// same bytes past settled_grace (on the stability clock wait armed)
+		// is final while the pane works, not a draft, and is reported done
+		// without writing anything. The read-only inspection path reads the
+		// report's metadata and never its bytes, so it keeps the cap alone.
+		if atOK && !readOnly && source == nil {
+			elapsed := platform.Now().Unix() - at
+			if limit, _ := reportWorkingFinalLimit(sd, agent, report, ctx, env, max, elapsed); elapsed > limit {
+				return "done", "", st.State
+			}
+		}
 		return "working", "report draft: pane working", st.State
 	}
 }
