@@ -14,6 +14,7 @@ import (
 const legacyPiStartupPane = "p-new"
 const legacyPiSession = "/sessions/worker.jsonl"
 const legacyPiGone = `{"error":{"code":"agent_not_found","message":"no agent"}}`
+const legacyPiGoneRecord = `{"result":{"agent":{"name":"worker","pane_id":"p-new","agent":"pi","agent_status":"gone"}}}`
 
 var legacyPiGetArgv = []string{"agent", "get", "worker"}
 
@@ -118,6 +119,7 @@ func TestLegacyPiNoMcpStartupIdentity(t *testing.T) {
 		{name: "explicit mcp none then gone", override: goneStderr, wantGets: 3, wantError: "exited right after start; last screen lines: model • high"},
 		{name: "role policy then gone", policy: true, override: goneStderr, wantGets: 3, wantError: "exited right after start; last screen lines: model • high"},
 		{name: "gone on raw stdout", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 3, Stdout: legacyPiGone, Code: 1}, wantGets: 3, wantError: "exited right after start"},
+		{name: "gone record without a session", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 3, Stdout: legacyPiGoneRecord}, wantGets: 3, wantError: "exited right after start"},
 		{name: "other transport error mentions gone", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 3, Stderr: `{"error":{"code":"unavailable","message":"no agent_not_found response"}}`, Code: 1},
 			wantGets: 3, wantError: "could not be confirmed after start in pane p-new (unavailable)"},
 		{name: "wrong pane", override: legacyPiIdentityRule(2, "p-other", legacyPiSession), wantGets: 2, wantError: "could not be confirmed after start in pane p-new (mismatch)"},
@@ -247,6 +249,10 @@ func TestLegacyPiOrdinaryStartupDepartureRecheck(t *testing.T) {
 			wantError: "exited right after start; last screen lines: model • high"},
 		{name: "gone on raw stdout", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2, Stdout: legacyPiGone, Code: 1},
 			wantError: "exited right after start"},
+		{name: "gone record without a session", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2, Stdout: legacyPiGoneRecord},
+			wantError: "exited right after start"},
+		{name: "gone record for another pane is inconclusive", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2,
+			Stdout: strings.Replace(legacyPiGoneRecord, "p-new", "p-other", 1)}},
 		{name: "healthy without a session identity", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2,
 			Stdout: `{"result":{"agent":{"name":"worker","pane_id":"p-new","agent":"pi","agent_status":"idle"}}}`}},
 		{name: "unavailable observation keeps the legacy accept", override: fakecli.Rule{Argv: legacyPiGetArgv, Call: 2,

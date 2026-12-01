@@ -3129,6 +3129,7 @@ func readLegacyPiIdentity(svc transport.Services, o spawnOptions, deadline time.
 				Name    string `json:"name"`
 				Pane    string `json:"pane_id"`
 				Kind    string `json:"agent"`
+				Status  string `json:"agent_status"`
 				Session struct {
 					Value string `json:"value"`
 				} `json:"agent_session"`
@@ -3141,6 +3142,9 @@ func readLegacyPiIdentity(svc transport.Services, o spawnOptions, deadline time.
 	live := body.Result.Agent
 	if live.Name != o.name || live.Kind != "pi" || o.pane != "" && live.Pane != o.pane {
 		return id, "mismatch"
+	}
+	if live.Status == "gone" {
+		return id, "gone"
 	}
 	if live.Session.Value == "" {
 		return id, "Herdr reported no Pi session identity. Load the Herdr Pi integration and retry. Install it with 'herdr integration install pi' if needed"
@@ -3195,7 +3199,7 @@ func legacyPiStartupAdmission(o spawnOptions, kind string, env platform.Env, age
 // effective --no-mcp (#360). Pi can exit after its first observed screen
 // and before registration, so the exact launched worker is read once more
 // after the observation window, before any roster row or ready result.
-// Only Herdr's structured agent_not_found refuses, and then with the
+// A structured Herdr departure uses the
 // shared startup refusal: exit 4, pane inspection, the pane left
 // untouched, no close, kill, prompt or relaunch. An unavailable or
 // inconclusive read, and any identity that merely differs from the
