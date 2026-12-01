@@ -95,7 +95,10 @@ function groupHeader(app, group, t, origin) {
 export function renderGrouped(app, t, cx) {
   const groups = app.groups();
   if (!groups.length) {
-    return div().py(8).text_size(TEXT.small).text_color(t.dim).child("No roles found.");
+    const message = teamRoleRows(app, { allowFlat: true }).length
+      ? "No lanes configured. Switch to List to see roles."
+      : "No roles found.";
+    return div().py(8).text_size(TEXT.small).text_color(t.dim).child(message);
   }
   const origin = originOf(app, "team");
   const narrow = app.band === "narrow";
