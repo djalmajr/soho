@@ -1788,6 +1788,9 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 				} else {
 					sendWarning(fmt.Sprintf("timeout waiting for '%s'; it may still be working (state: %s)", agent, tag))
 				}
+				if hint := foregroundProcessHint(screen); hint != "" {
+					_, _ = fmt.Fprintf(platform.Stderr, "soho: %s: %s\n", agent, strings.TrimPrefix(hint, ". "))
+				}
 			}
 			return 9
 		}
