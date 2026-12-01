@@ -660,7 +660,7 @@ The orchestrator is the first to notice when this skill gets in the way: a kind 
 
 ## Testing the skill
 
-Use Go 1.25 or newer from the repository root. Run focused tests while editing, then the integrated gates after changes settle:
+Use Go 1.25 or newer from the repository root. Run focused tests while editing. A card or issue runs only the tests of what it touches (`gofmt`, `go vet` and the affected packages from `go run ./cmd/soho-ci-affected --base <base> --head HEAD`), never the heavy suite. The heavy suite runs only in CI, as the full matrix on the release PR to `main` once it leaves draft:
 
 ```text
 go test ./...
