@@ -191,7 +191,7 @@ export function saveFailureMessage(applied, rejected, notTried, detail) {
 }
 
 export function laneLabel(lane) {
-  if (!lane) return "Outside lanes";
+  if (!lane) return "";
   return LANE_LABELS[lane] ?? lane.charAt(0).toUpperCase() + lane.slice(1);
 }
 

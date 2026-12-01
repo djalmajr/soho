@@ -301,7 +301,7 @@ export default class SohoPanel extends View {
       ? this.data.assistants.assistants
       : M.parseKindsText(this.data.kindsText).filter((a) => a.installed)
         .map((a) => ({ ...a, models: M.parseModelsText(this.data.modelsByKind[a.kind] ?? ""), probe: null }));
-    return M.assistantsWithRoles(assistants, this.data.team?.roles ?? []);
+    return M.assistantsWithRoles(assistants, teamRoleRows(this));
   }
 
   reportWorker() {
