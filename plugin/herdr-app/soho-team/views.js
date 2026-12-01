@@ -17,12 +17,34 @@ const SORTS = [
 
 const busy = (app, key) => app.busy.has(key);
 
-export function teamRoleRows(app, { allowFlat = false } = {}) {
+// The Team tab's active rows (SOH-559): the payload roles that carry a
+// lane, the same membership rule the grouped view and the toolbar
+// counter use. A lane-less role (an older CLI payload's planner or
+// custom role) renders nowhere: no flat fallback shows it, so group,
+// list and counter can never disagree.
+export function teamRoleRows(app) {
   const roles = Array.isArray(app.data.team?.roles) ? app.data.team.roles : [];
-  const groups = app.groups();
-  if (allowFlat && !groups.length) return roles;
-  const assigned = new Set(groups.flatMap((group) => group.roles));
+  const assigned = new Set(app.groups().flatMap((group) => group.roles));
   return roles.filter((role) => assigned.has(role?.role));
+}
+
+// The mod's worker selection (SOH-559): the roster's rows minus the raw
+// lines the CLI marks `not-in-roster` (a role outside the lanes keeps
+// its row in the read, never in the Team's worker surfaces). A payload
+// without the status field (an older CLI) keeps every row. The cards,
+// the counter tiles and the Now selection all read through this filter,
+// so they can never disagree on who is a worker.
+export function teamWorkers(app) {
+  const agents = Array.isArray(app.data.roster?.agents) ? app.data.roster.agents : [];
+  return agents.filter((agent) => agent?.status !== "not-in-roster");
+}
+
+// Distinguish missing lanes from an empty roles payload.
+function rolesEmptyMessage(app) {
+  const raw = Array.isArray(app.data.team?.roles) ? app.data.team.roles : [];
+  return raw.length
+    ? "No lanes configured."
+    : "No roles found.";
 }
 
 // Handlers take the identity a view displayed when it rendered; the lookup
@@ -95,10 +117,7 @@ function groupHeader(app, group, t, origin) {
 export function renderGrouped(app, t, cx) {
   const groups = app.groups();
   if (!groups.length) {
-    const message = teamRoleRows(app, { allowFlat: true }).length
-      ? "No lanes configured. Switch to List to see roles."
-      : "No roles found.";
-    return div().py(8).text_size(TEXT.small).text_color(t.dim).child(message);
+    return div().py(8).text_size(TEXT.small).text_color(t.dim).child(rolesEmptyMessage(app));
   }
   const origin = originOf(app, "team");
   const narrow = app.band === "narrow";
@@ -123,11 +142,11 @@ function sortHeader(app, column, label, width, t) {
 // The narrow band also uses the two-line rows and drops the fixed header; its
 // sort control lives in the More menu (F15).
 export function renderList(app, t, cx) {
-  const rows = M.sortRoles(teamRoleRows(app, { allowFlat: true }), app.sort);
+  const rows = M.sortRoles(teamRoleRows(app), app.sort);
   const layout = M.listLayout(app.band);
   const origin = originOf(app, "team");
   if (!rows.length) {
-    return div().py(8).text_size(TEXT.small).text_color(t.dim).child("No roles found.");
+    return div().py(8).text_size(TEXT.small).text_color(t.dim).child(rolesEmptyMessage(app));
   }
   return v_flex().flex_1().min_h(0).gap(3)
     .when(layout.showHeader, (el) => el.child(h_flex().h(24).px(7).gap(6).items_center()
@@ -151,7 +170,7 @@ export function renderEmpty(app, t) {
 
 function stats(app, t) {
   const roster = app.data.roster ?? {};
-  const s = M.workerStats(roster.agents, roster.settings?.max_workers ?? roster.max_workers);
+  const s = M.workerStats(teamWorkers(app), roster.settings?.max_workers ?? roster.max_workers);
   return h_flex().gap(8)
     .children(M.statTiles(s).map(([number, label]) =>
       v_flex().id(`stat-${label}`).flex_1().gap(2).px(10).py(6).rounded(7).bg(t.canvas)
@@ -197,7 +216,7 @@ function workerCard(app, worker, t, cx, { wide = false } = {}) {
 }
 
 export function renderNow(app, t, cx, { listOnly = false } = {}) {
-  const agents = app.data.roster?.agents ?? [];
+  const agents = teamWorkers(app);
   const note = app.notes?.roster ?? "";
   const content = v_flex().flex_1().min_h(0).gap(8)
     // The tiles need a roster answer; a neutral note replaces them (decision 3).

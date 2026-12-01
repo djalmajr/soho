@@ -8,7 +8,7 @@ import * as M from "./model.js";
 import { button, errorBlock, growText, markdown, notice, TEXT } from "./ui.js";
 import {
   renderAssistants, renderEdit, renderEmpty, renderGrouped, renderHealth,
-  renderRelease, renderList, renderNow, renderReport, sortMenu, teamRoleRows, toolTabs, moreMenu,
+  renderRelease, renderList, renderNow, renderReport, sortMenu, teamRoleRows, teamWorkers, toolTabs, moreMenu,
 } from "./views.js";
 
 const NOTICE_MS = 8000;
@@ -1433,7 +1433,7 @@ export default class SohoPanel extends View {
   }
 
   teamToolbar(t, cx) {
-    const total = teamRoleRows(this, { allowFlat: this.view === "list" }).length;
+    const total = teamRoleRows(this).length;
     return h_flex().h(26).flex_none().gap(8).items_center().justify_between()
       .child(this.band === "narrow" ? div()
         : segmentedView(this, t, cx))
@@ -1459,7 +1459,9 @@ export default class SohoPanel extends View {
     }
     if (this.tab === "now") {
       if (this.band === "wide") {
-        const selected = M.findWorker(this.data.roster?.agents, this.selectedWorker);
+        // The Now selection uses the same worker filter as the cards and the
+        // counter tiles: a not-in-roster row selects nothing (SOH-559).
+        const selected = M.findWorker(teamWorkers(this), this.selectedWorker);
         return h_flex().flex_1().min_h(0).gap(10)
           .child(v_flex().w(280).flex_none().min_h(0).child(renderNow(this, t, cx, { listOnly: true })))
           .child(v_flex().flex_1().min_w(0).min_h(0)

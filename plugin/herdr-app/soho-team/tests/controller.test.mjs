@@ -538,7 +538,7 @@ test("R1 view: a lane header opens Edit for that lane, and an unassigned role re
   assert.equal(listed.ids.includes("role-planner"), false, "the old CLI payload cannot expose an unassigned role in List");
 
   const flat = flatten(V.renderList(teamApp({ roles: [outside] }), T, fakeCx()));
-  assert.ok(flat.ids.includes("role-planner"), "the flat legacy payload remains visible when there are no lanes");
+  assert.equal(flat.ids.includes("role-planner"), false, "the unassigned role stays out of the list when there are no lanes");
   assert.deepEqual(ids.filter((id) => id.startsWith("group-")), ["group-build"], "no Outside lanes header is drawn");
 });
 
