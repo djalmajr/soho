@@ -1779,14 +1779,14 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 						suffix = fmt.Sprintf(" --timeout %s", core.FormatTimeoutMS(int64(timeoutMs)))
 					}
 					if ceiling != nil {
-						_, _ = fmt.Fprintf(platform.Stderr, "soho: checkpoint: '%s' is still working (screen changed within the last %ds); wait again: soho wait %s%s\n", agent, *ceiling, agent, suffix)
+						_, _ = fmt.Fprintf(platform.Stderr, "soho: checkpoint: '%s' is still working (screen changed within the last %ds); wait again: soho wait %s%s%s\n", agent, *ceiling, agent, suffix, foregroundProcessHint(screen))
 					} else {
-						_, _ = fmt.Fprintf(platform.Stderr, "soho: checkpoint: '%s' is still working (screen changed %ds ago); wait again: soho wait %s%s\n", agent, *age, agent, suffix)
+						_, _ = fmt.Fprintf(platform.Stderr, "soho: checkpoint: '%s' is still working (screen changed %ds ago); wait again: soho wait %s%s%s\n", agent, *age, agent, suffix, foregroundProcessHint(screen))
 					}
 				} else if !math.IsNaN(timeoutMs) && !math.IsInf(timeoutMs, 0) {
-					sendWarning(fmt.Sprintf("timeout waiting for '%s'; it may still be working (state: %s). Run: soho wait %s --timeout %s", agent, tag, agent, core.FormatTimeoutMS(int64(timeoutMs*2))))
+					sendWarning(fmt.Sprintf("timeout waiting for '%s'; it may still be working (state: %s). Run: soho wait %s --timeout %s", agent, tag, agent, core.FormatTimeoutMS(int64(timeoutMs*2))) + foregroundProcessHint(screen))
 				} else {
-					sendWarning(fmt.Sprintf("timeout waiting for '%s'; it may still be working (state: %s)", agent, tag))
+					sendWarning(fmt.Sprintf("timeout waiting for '%s'; it may still be working (state: %s)", agent, tag) + foregroundProcessHint(screen))
 				}
 			}
 			return 9
