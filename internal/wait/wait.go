@@ -1217,9 +1217,9 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		since = float64(now)
 	}
 	if float64(now)-since >= grace {
-		// A still screen that counts a background shell or Monitor is an
-		// agent that resumes on its own when the task ends: keep waiting
-		// for its report instead of settling.
+		// A still screen that counts a live background task is an agent that
+		// resumes on its own when it ends (claude) or may stay idle after it
+		// (opencode): keep waiting for the report instead of settling.
 		if snippet := backgroundTaskMatch(rosterKind(sd, agent), visible(), ctx, env); snippet != "" {
 			if _, noted := readWaitFile(sd, agent, "background-noted"); !noted {
 				writeWaitFile(sd, agent, "background-noted", "")

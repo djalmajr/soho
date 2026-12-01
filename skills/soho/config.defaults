@@ -233,9 +233,15 @@ e2e_port_base=
 # background shell or Monitor ("1 shell still running", "· 2 monitors",
 # "1 shell, 1 monitor still running", "· 1 shell, 1 monitor ·") resumes on its
 # own when the task ends, so `wait` keeps waiting for its report instead of
-# ending settled-no-report. No value for a kind (or an empty one) changes
-# nothing for it; a value that does not compile is ignored and `doctor` warns.
+# ending settled-no-report. An opencode worker shows the same case as the live
+# child counters of its prompt footer, beside the `↓` shortcut of the first
+# child session ("↓ 1 shell", with any "↓ 1 script ·" or "↓ 1 subagent ·"
+# counters ahead of it and any following footer segment); OpenCode can stay
+# idle after that shell ends, and then the regular settled-no-report outcome
+# returns. No value for a kind (or an empty one) changes nothing for it; a
+# value that does not compile is ignored and `doctor` warns.
 background_patterns.claude=\d+ (shells?|monitors?)(, \d+ (shells?|monitors?))* still running|· \d+ (shells?|monitors?)(, \d+ (shells?|monitors?))*( ·|$)
+background_patterns.opencode=↓ (?:[1-9]\d* scripts? · )*(?:[1-9]\d* subagents? · )*[1-9]\d* shells?\b
 
 # Milliseconds `spawn` waits for the agent CLI to become interactive. A job's
 # supervisor gives its spawn of the job orchestrator this long (at most
