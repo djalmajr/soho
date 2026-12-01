@@ -80,8 +80,8 @@ func TestDispatchHcPointerRecordsAtomicReportContract(t *testing.T) {
 		t.Fatalf("pointer current=%v, want the dispatched report %s", current, firstReport)
 	}
 	for name, prompt := range composedBriefs(t, f) {
-		if !strings.Contains(prompt, "Publish it atomically:") {
-			t.Fatalf("composed brief %s lacks the publish step while the pointer records the contract", name)
+		if !strings.Contains(prompt, "Publish it atomically:") || !strings.Contains(prompt, "completion marker `<!-- soho:report-complete -->`") {
+			t.Fatalf("composed brief %s lacks the publish step (with the completion marker) while the pointer records the contract", name)
 		}
 	}
 	// The amendment re-emits the contract: the rewritten pointer keeps the
@@ -117,8 +117,8 @@ func TestDispatchHcPointerRecordsAtomicReportContract(t *testing.T) {
 		t.Fatalf("want two composed briefs (dispatch and amendment)")
 	}
 	for name, prompt := range composedBriefs(t, f) {
-		if !strings.Contains(prompt, "Publish it atomically:") {
-			t.Fatalf("composed brief %s lacks the publish step while the amendment pointer records the contract", name)
+		if !strings.Contains(prompt, "Publish it atomically:") || !strings.Contains(prompt, "completion marker `<!-- soho:report-complete -->`") {
+			t.Fatalf("composed brief %s lacks the publish step (with the completion marker) while the amendment pointer records the contract", name)
 		}
 	}
 }

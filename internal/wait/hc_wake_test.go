@@ -453,27 +453,56 @@ func equalArgv(got, want []string) bool {
 
 // GH-565: the atomic-report fast path. A pointer that records the atomic
 // publication contract (taskreport.AtomicReportKey) lets the exact assigned
-// report settle on the first poll that finds it complete, while every poll
+// report settle on the first poll that finds it finished, while every poll
 // reports working: the rename already published the file, so no idle screen
-// and no settled grace is needed. The controls prove each gate: a pointer
-// without the field, a field whose current names another path, the `.part`
-// staging file alone, and a matching submit-failed marker.
+// and no settled grace is needed. Finished means the shared completion
+// marker as the final nonblank line outside any fence, plus the recorded
+// role's shape where one is declared — an unshaped role (scouter) completes
+// on the marker alone. The controls prove each gate: a pointer without the
+// field, a field whose current names another path, the `.part` staging file
+// alone, a missing, fenced, non-final or quoted marker, an unfinished shape,
+// and a matching submit-failed marker.
 
 const (
-	atomicReportBody   = "# Report\n\nDone.\n\n## Files changed\n\n- src/a.go: changed\n"
+	atomicReportBody   = "# Report\n\nDone.\n\n## Files changed\n\n- src/a.go: changed\n\n<!-- soho:report-complete -->\n"
+	atomicScoutBody    = "# Report\n\nScouted.\n\n<!-- soho:report-complete -->\n"
 	atomicReportStable = "worker-run1.stable.md"
 )
 
 // writeAtomicPointer writes the worker pointer: the stable path is always
-// the fixture reports dir, current and the contract field are the case.
-func writeAtomicPointer(t *testing.T, f *hcWakeFixture, current, contract string) string {
+// the fixture reports dir, current, the contract field and (when named) the
+// recorded role are the case; the role defaults to implementer.
+func writeAtomicPointer(t *testing.T, f *hcWakeFixture, current, contract string, role ...string) string {
 	t.Helper()
+	recorded := "implementer"
+	if len(role) != 0 {
+		recorded = role[0]
+	}
 	stable := filepath.Join(f.sd, "reports", atomicReportStable)
-	content := fmt.Sprintf(`{"version":1,"task_report":%q,"current":%q,"history":[],"role":"implementer","pane":"p0a"%s}`+"\n", stable, current, contract)
+	content := fmt.Sprintf(`{"version":1,"task_report":%q,"current":%q,"history":[],"role":%q,"pane":"p0a"%s}`+"\n", stable, current, recorded, contract)
 	if err := os.WriteFile(filepath.Join(f.sd, "task-report-worker.json"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return stable
+}
+
+// assertOnlyPollingCalls proves the fast path never retires or interrupts
+// the pane: the wait spoke to hc exactly once, the one state read, and a
+// plain wait's settlement copies are file writes, not hc calls.
+func assertOnlyPollingCalls(t *testing.T, f *hcWakeFixture) {
+	t.Helper()
+	calls := f.hcCalls(t)
+	if len(calls) != 1 || len(calls[0].Argv) == 0 || calls[0].Argv[0] != "get" {
+		t.Fatalf("calls=%v, want the single state read and no retire/interrupt call", callArgvs(calls))
+	}
+}
+
+func callArgvs(calls []fakecli.Call) []string {
+	out := make([]string, 0, len(calls))
+	for _, c := range calls {
+		out = append(out, strings.Join(c.Argv, " "))
+	}
+	return out
 }
 
 // installAlwaysWorking answers every worker poll with a working frame (no
@@ -530,6 +559,7 @@ func TestWaitHcAtomicReportSettlesWhileWorking(t *testing.T) {
 	if waits := len(f.waitCalls(t)); waits != 0 {
 		t.Fatalf("wakes=%d, want the fast path to leave the loop before any pause", waits)
 	}
+	assertOnlyPollingCalls(t, f)
 	if strings.Contains(stderr, "complete report stable") || strings.Contains(stderr, "still working after") {
 		t.Fatalf("stderr=%q, want no grace-ceiling line on the fast path", stderr)
 	}
@@ -573,6 +603,7 @@ func TestWaitHcAtomicReportObserverSettlesWithoutSideEffects(t *testing.T) {
 	if waits := len(f.waitCalls(t)); waits != 0 {
 		t.Fatalf("wakes=%d, want the observer to exit on the first pass", waits)
 	}
+	assertOnlyPollingCalls(t, f)
 	f.assertNoHerdr(t)
 }
 
@@ -671,10 +702,11 @@ func TestWaitHcAtomicReportStagedFileNeverTakesFastPath(t *testing.T) {
 
 // TestWaitHcAtomicReportIncompleteFileNeverTakesFastPath (GH-565 control):
 // the contract is recorded, the exact path exists and every poll reports
-// working, but the file does not hold the recorded role's complete shape
-// (no Files changed section for an implementer): the existing report
-// validity decides — the fast path stays off and the wait reaches the
-// unchanged timeout instead of settling a half-written report.
+// working, the marker is in place, but the file does not hold the recorded
+// role's complete shape (no Files changed section for an implementer): the
+// established role-shape check still decides on this path — the fast path
+// stays off and the wait reaches the unchanged timeout instead of settling
+// a half-written report.
 func TestWaitHcAtomicReportIncompleteFileNeverTakesFastPath(t *testing.T) {
 	f := newHcWakeFixture(t, "1", "none")
 	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
@@ -682,7 +714,7 @@ func TestWaitHcAtomicReportIncompleteFileNeverTakesFastPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeAtomicPointer(t, f, f.report, `,"atomic_report":1`)
-	if err := os.WriteFile(f.report, []byte("# Report\n\nWork in progress.\n"), 0o600); err != nil {
+	if err := os.WriteFile(f.report, []byte("# Report\n\nWork in progress.\n\n<!-- soho:report-complete -->\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
@@ -758,6 +790,192 @@ func TestWaitHcAtomicReportSubmitFailureKeepsPrecedence(t *testing.T) {
 	}
 	if strings.Contains(out, `"status":"done"`) {
 		t.Fatalf("out=%q, want the fast path to never settle a failed submission", out)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicScouterSettlesWhileWorking (GH-565): the reproduced host
+// case — the assigned role is a scouter, whose contract names no checkable
+// shape, so the role-shape map could never settle it and the working pane
+// timed the wait out. The shared completion marker closes that hole: the
+// marker-final report at the exact contracted path settles the plain wait
+// on the first working poll, with the normal settlement, and the wait
+// never retires or interrupts the still-working pane.
+func TestWaitHcAtomicScouterSettlesWhileWorking(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stable := writeAtomicPointer(t, f, f.report, `,"atomic_report":1`, "scouter")
+	if err := os.WriteFile(f.report, []byte(atomicScoutBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 0)
+	if code != 0 || !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"report":"`+f.report+`"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the done exit for the unshaped role", code, out, stderr)
+	}
+	if !strings.Contains(out, `"task_report":"`+stable+`"`) {
+		t.Fatalf("out=%q, want the task-report settlement", out)
+	}
+	if copied, err := os.ReadFile(stable); err != nil || string(copied) != atomicScoutBody {
+		t.Fatalf("settlement copy=%q err=%v, want the report bytes", copied, err)
+	}
+	if got := f.getPolls(t); got != 1 {
+		t.Fatalf("polls=%d, want one state read on the first working pass", got)
+	}
+	if waits := len(f.waitCalls(t)); waits != 0 {
+		t.Fatalf("wakes=%d, want no pause before the settle", waits)
+	}
+	assertOnlyPollingCalls(t, f)
+	if strings.Contains(stderr, "complete report stable") || strings.Contains(stderr, "still working after") {
+		t.Fatalf("stderr=%q, want no grace-ceiling line on the fast path", stderr)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicScouterObserverSettlesWithoutSideEffects (GH-565): the
+// same unshaped-role report through the `wait --wake` observer: the done
+// observe line on the first working poll, the stable task copy left absent
+// (a later ordinary wait settles the receipt), and no hc call beyond the
+// single state read — the observer never retires or interrupts the pane.
+func TestWaitHcAtomicScouterObserverSettlesWithoutSideEffects(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stable := writeAtomicPointer(t, f, f.report, `,"atomic_report":1`, "scouter")
+	if err := os.WriteFile(f.report, []byte(atomicScoutBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := runObserveWait(t, f)
+	if code != 0 || !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"observe":true`) {
+		t.Fatalf("observer code=%d out=%q stderr=%q, want the observe done line for the unshaped role", code, out, stderr)
+	}
+	if strings.Contains(out, `"task_report"`) {
+		t.Fatalf("observer out=%q, want no settlement fields from the observer", out)
+	}
+	if _, err := os.Stat(stable); !os.IsNotExist(err) {
+		t.Fatalf("the observer settled the task-report copy (stat err=%v)", err)
+	}
+	if got := f.getPolls(t); got != 1 {
+		t.Fatalf("polls=%d, want one state read", got)
+	}
+	assertOnlyPollingCalls(t, f)
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportNoMarkerNeverTakesFastPath (GH-565 control): the
+// contract is recorded and the implementer's report even holds its complete
+// shape, but the completion marker was never appended: on the atomic path
+// the marker is required, so the fast path stays off and the wait reaches
+// the unchanged timeout instead of settling a report the worker did not
+// finish.
+func TestWaitHcAtomicReportNoMarkerNeverTakesFastPath(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, f.report, `,"atomic_report":1`)
+	if err := os.WriteFile(f.report, []byte("# Report\n\nDone.\n\n## Files changed\n\n- src/a.go: changed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 30000)
+	if code != 9 {
+		t.Fatalf("code=%d out=%q stderr=%q, want the unchanged timeout exit without the marker", code, out, stderr)
+	}
+	if strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("out=%q, want no done line without the marker", out)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicScouterMarkerInFenceNeverTakesFastPath (GH-565 control):
+// an unshaped role's report carries the marker inside a fenced block — a
+// quoted example, not the worker's final line — and nothing outside the
+// fence follows the fence: the fence grammar keeps the marker from counting
+// and the timeout stands.
+func TestWaitHcAtomicScouterMarkerInFenceNeverTakesFastPath(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, f.report, `,"atomic_report":1`, "scouter")
+	if err := os.WriteFile(f.report, []byte("# Report\n\nScouted.\n\n```text\n<!-- soho:report-complete -->\n```\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 30000)
+	if code != 9 || strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the timeout for a fenced marker", code, out, stderr)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportMarkerNotFinalNeverTakesFastPath (GH-565 control):
+// the marker line is present and the shape holds, but the worker wrote more
+// after it: the marker only says the report ended where it ended, so a
+// non-final marker keeps the fast path off.
+func TestWaitHcAtomicReportMarkerNotFinalNeverTakesFastPath(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, f.report, `,"atomic_report":1`)
+	if err := os.WriteFile(f.report, []byte("# Report\n\nDone.\n\n<!-- soho:report-complete -->\n\n## Files changed\n\n- src/a.go: changed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 30000)
+	if code != 9 || strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the timeout for a non-final marker", code, out, stderr)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportQuotedMarkerIsContent (GH-565 control, hostile
+// content): a scouter's report quotes the marker mid-sentence in prose, as
+// any worker explaining the contract might: the quotation must not complete
+// the report — only the exact final line does.
+func TestWaitHcAtomicReportQuotedMarkerIsContent(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, f.report, `,"atomic_report":1`, "scouter")
+	if err := os.WriteFile(f.report, []byte("# Report\n\nScouted. The contract says to end with `<!-- soho:report-complete -->` after all proof.\n\nNotes.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 30000)
+	if code != 9 || strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the timeout for a quoted marker", code, out, stderr)
 	}
 	f.assertNoHerdr(t)
 }

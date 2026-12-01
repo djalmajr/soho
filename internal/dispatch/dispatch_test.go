@@ -367,19 +367,28 @@ func TestComposeAmendmentAsksForAFreshCheck(t *testing.T) {
 
 // TestComposePublishesReportAtomically: GH-565. The standard report contract
 // instructs the worker to assemble the complete report in a staging file of the
-// assigned report directory ending in `.part` and to publish it with an atomic
-// rename; the cooperative workflow keeps its own completion contract and does
-// not receive the step.
+// assigned report directory ending in `.part`, end it with the completion
+// marker, and publish it with an atomic rename; the cooperative workflow keeps
+// its own completion contract and does not receive the step. The contract the
+// dispatch records comes from Composition.AtomicReportPublish — the composer's
+// structural decision, never a search of the rendered text: a cooperative
+// amendment whose body quotes the whole standard instruction verbatim is
+// content, and must still report the contract as not emitted (the reproduced
+// host control where a quotation was mistaken for the contract).
 func TestComposePublishesReportAtomically(t *testing.T) {
 	role := filepath.Join(t.TempDir(), "implementer.md")
 	if err := os.WriteFile(role, []byte("---\nname: Implementer\n---\n\nRole text.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
-	brief := ComposePrompt(role, "implementer", "agent", "# Goal\nrun", "/report.md", ctx, composeEnv(t), "codex", "", "", false)
-	amend := ComposeAmendment("# Amend\nfix", "/report.md", "", "implementer", ctx, composeEnv(t), "codex", "", "", false)
-	for name, prompt := range map[string]string{"brief": brief, "amendment": amend} {
-		for _, needle := range []string{"staging file in the report directory whose name ends in `.part`", "atomically rename", "the rename is the publication"} {
+	brief := Compose(role, "implementer", "agent", "# Goal\nrun", "/report.md", ctx, composeEnv(t), "codex", "", "", false)
+	amend := ComposeAmend("# Amend\nfix", "/report.md", "", "implementer", ctx, composeEnv(t), "codex", "", "", false)
+	if !brief.AtomicReportPublish || !amend.AtomicReportPublish {
+		t.Fatalf("standard composition did not report the contract: brief=%v amendment=%v", brief.AtomicReportPublish, amend.AtomicReportPublish)
+	}
+	for name, comp := range map[string]Composition{"brief": brief, "amendment": amend} {
+		prompt := comp.Prompt
+		for _, needle := range []string{"staging file in the report directory whose name ends in `.part`", "atomically rename", "the rename is the publication", "completion marker `<!-- soho:report-complete -->`"} {
 			if got := strings.Count(prompt, needle); got != 1 {
 				t.Errorf("%s: staging instruction %q count=%d, want 1", name, needle, got)
 			}
@@ -396,9 +405,24 @@ func TestComposePublishesReportAtomically(t *testing.T) {
 	if _, err := (collaboration.Store{StateDir: sd}).Create(collaboration.Assignment{Author: collaboration.Participant{Name: "author", Pane: "ws:p1", Role: "implementer", Family: "openai", Cwd: root, Started: "one", Session: "a"}, Reviewer: collaboration.Participant{Name: "reviewer", Pane: "ws:p2", Role: "reviewer", Family: "anthropic", Cwd: root, Started: "two", Session: "r"}, Workspace: "ws", Root: root, BriefHash: "brief", Paths: []string{"file.go"}}); err != nil {
 		t.Fatal(err)
 	}
-	for name, prompt := range map[string]string{"assignment brief": ComposePrompt(role, "implementer", "author", "# Goal\nrun", "/report.md", ctx, env, "codex", "", "", false), "assignment amendment": ComposeAmendment("# Amend\nfix", "/report.md", "", "implementer", ctx, env, "codex", "", "", false, "author")} {
-		if strings.Contains(prompt, "staging file") || strings.Contains(prompt, "atomically rename") {
+	for name, comp := range map[string]Composition{"assignment brief": Compose(role, "implementer", "author", "# Goal\nrun", "/report.md", ctx, env, "codex", "", "", false), "assignment amendment": ComposeAmend("# Amend\nfix", "/report.md", "", "implementer", ctx, env, "codex", "", "", false, "author")} {
+		if comp.AtomicReportPublish {
+			t.Errorf("%s: the cooperative composition reported the contract", name)
+		}
+		if strings.Contains(comp.Prompt, "staging file") || strings.Contains(comp.Prompt, "atomically rename") {
 			t.Errorf("%s: the cooperative prompt carries the standard publish step", name)
 		}
+	}
+	// Red control (the reproduced host case): an active cooperative
+	// amendment whose own body holds a full copy of the standard publish
+	// instruction. The text carries the instruction (as quoted content),
+	// the composition says the contract was not emitted — a search of the
+	// rendered prompt would answer the opposite.
+	quoted := ComposeAmend("# Amend\nfix\n\n> Publish it atomically: once your gates are done, write the complete Markdown to a staging file in the report directory whose name ends in `.part` and rename it.\n", "/report.md", "", "implementer", ctx, env, "codex", "", "", false, "author")
+	if !strings.Contains(quoted.Prompt, "Publish it atomically:") {
+		t.Fatal("the quoted publish instruction vanished from the rendered amendment")
+	}
+	if quoted.AtomicReportPublish {
+		t.Fatal("a quotation in the brief was mistaken for the composer's publication contract")
 	}
 }
