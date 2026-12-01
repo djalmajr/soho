@@ -760,6 +760,32 @@ func TestReviewRolesCarryTheStopCriterion(t *testing.T) {
 	}
 }
 
+func TestReviewRolesCarryTheRecurringChecks(t *testing.T) {
+	checksByRole := map[string][]string{
+		"reviewer.md": {
+			"New assertions and parameters need a discriminating mutation",
+			"New external provider calls must capture or propagate failure",
+			"Read the expected value before a preservation operation",
+			"Exercise the symmetric variant of a race",
+			"Mutate changed behavior beyond the brief's suspected failures",
+		},
+		"security-reviewer.md": {
+			"New external provider calls must capture or propagate failure",
+			"Read the expected value before a preservation operation",
+			"Exercise the symmetric variant of a race",
+		},
+	}
+	for role, checks := range checksByRole {
+		_, procedure, _ := strings.Cut(roleBody(t, role), "<procedure>")
+		procedure, _, _ = strings.Cut(procedure, "</procedure>")
+		for _, check := range checks {
+			if !strings.Contains(procedure, "\n   - **"+check) {
+				t.Errorf("%s: missing recurring check %q", role, check)
+			}
+		}
+	}
+}
+
 // SOH-390: both review roles make their throwaway copies registered, so
 // release and gc remove them; an unregistered clone fills a shared /tmp.
 func TestReviewRolesRegisterTheirCopies(t *testing.T) {
