@@ -757,13 +757,20 @@ func TestReviewGuardSuppressesEnterOnInputBoxPrompt(t *testing.T) {
 		dirtyAt int
 		moveAt  int
 		keys    int
+		noSeq   bool
 	}{
-		{name: "strict dirt suppresses the Enter", lint: "strict", dirtyAt: 2, keys: 0},
+		{name: "strict dirt suppresses the Enter", lint: "strict", dirtyAt: 2, keys: 0, noSeq: true},
 		{name: "clean control sends the Enter", lint: "strict", dirtyAt: 0, keys: 1},
 		{name: "HEAD moving onto the declared Baseline suppresses the Enter with lint off", lint: "off", moveAt: 2, keys: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newReviewGuardArrivalFixture(t)
+			if tc.noSeq {
+				installReviewGuardScreenRules(t, g.f, fakecli.Rule{
+					Argv:   []string{"agent", "get", "worker"},
+					Stdout: `{"result":{"agent":{"agent_status":"idle"}}}`,
+				})
+			}
 			g.f.env["SOHO_BRIEF_LINT"] = tc.lint
 			writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
 			var rec *reviewGuardProbeRecorder
@@ -821,6 +828,9 @@ func TestReviewGuardSuppressesEnterOnInputBoxPrompt(t *testing.T) {
 				rawMark, markErr := os.ReadFile(filepath.Join(g.f.state, "ws", "wait", "worker.not-received"))
 				if markErr != nil || !strings.Contains(string(rawMark), waitpkg.PromptHoldMarker) {
 					t.Fatalf("the held review lost its hold token in the marker: %q, err=%v", rawMark, markErr)
+				}
+				if fields := strings.Fields(string(rawMark)); tc.noSeq && (len(fields) != 3 || fields[1] != "-") {
+					t.Fatalf("held review without a sequence must write epoch, dash, and hold token, got %q", rawMark)
 				}
 				assertReviewGuardHeldMarker(t, g)
 				for _, want := range []string{"the retry was suppressed, delivery stays unconfirmed", "may have arrived", "was not received after the review worktree guard"} {
