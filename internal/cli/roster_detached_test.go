@@ -68,8 +68,38 @@ func newDetachedFixture(t *testing.T, hcRules []fakecli.Rule, withHC bool) *deta
 	return f
 }
 
-func detachedRow(name, address, kind, role, model, effort string) string {
-	return strings.Join([]string{name, address, kind, role, "xai", "0", "/work/" + name, "now", model, "ask", "former-" + role, "build", "", "", effort}, "\t")
+// detachedRowIn builds one roster row whose recorded cwd is the given path.
+// The cwd is the detached lane check's identity input, so tests name it
+// explicitly: f.row pins it to a path inside the fixture tree that never
+// exists (an unverified, historical identity), while detachedRowIn can point
+// a row at a real project directory.
+func detachedRowIn(cwd, name, address, kind, role, model, effort string) string {
+	return strings.Join([]string{name, address, kind, role, "xai", "0", cwd, "now", model, "ask", "former-" + role, "build", "", "", effort}, "\t")
+}
+
+func (f *detachedFixture) row(name, address, kind, role, model, effort string) string {
+	return detachedRowIn(filepath.Join(f.root, "gone-cwd", name), name, address, kind, role, model, effort)
+}
+
+// writeProjectConf writes the project layer of one project directory.
+func (f *detachedFixture) writeProjectConf(t *testing.T, project, content string) {
+	t.Helper()
+	dir := filepath.Join(project, ".agents")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "soho.conf"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newProject creates a sibling project directory inside the fixture tree.
+func (f *detachedFixture) newProject(name string) string {
+	dir := filepath.Join(f.root, name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		panic(err)
+	}
+	return dir
 }
 
 func (f *detachedFixture) writeRows(t *testing.T, workspace string, rows ...string) string {
@@ -191,14 +221,14 @@ func TestDetachedRosterHCJSONTwoWorkspacesAndNowrite(t *testing.T) {
 	f := newDetachedFixture(t, rules, true)
 	task := `say "hello" \\ and $HOME; keep exactly`
 	dirA := f.writeRows(t, "ws-a",
-		detachedRow("build", "t7", "pi", "implementer", "lane-model", "high"),
-		detachedRow("review", "t8", "codex", "reviewer", "review-model", "medium"),
-		detachedRow("legacy", "ws:p1", "pi", "planner", "", ""),
-		detachedRow("addressless", "", "pi", "tasker", "", ""),
+		f.row("build", "t7", "pi", "implementer", "lane-model", "high"),
+		f.row("review", "t8", "codex", "reviewer", "review-model", "medium"),
+		f.row("legacy", "ws:p1", "pi", "planner", "", ""),
+		f.row("addressless", "", "pi", "tasker", "", ""),
 	)
 	f.writeRows(t, "ws-b",
-		detachedRow("scout", "t11", "pi", "scout", "scout-model", "low"),
-		detachedRow("hostile", hostile, "pi", "tasker", "", ""),
+		f.row("scout", "t11", "pi", "scout", "scout-model", "low"),
+		f.row("hostile", hostile, "pi", "tasker", "", ""),
 	)
 	if err := os.WriteFile(filepath.Join(dirA, "task-build"), []byte(task+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -339,8 +369,8 @@ func TestDetachedRosterHerdrTransportCallsNoHerdr(t *testing.T) {
 		{Argv: []string{"get", "t7", "--json"}, Stdout: detachedHCRecord("working")},
 	}, true)
 	f.writeRows(t, "ws-a",
-		detachedRow("build", "t7", "pi", "implementer", "", ""),
-		detachedRow("legacy", "ws:p1", "pi", "planner", "", ""),
+		f.row("build", "t7", "pi", "implementer", "", ""),
+		f.row("legacy", "ws:p1", "pi", "planner", "", ""),
 	)
 	delete(f.env, "SOHO_NOWRITE")
 	before := detachedSnapshot(t, f.project, f.state)
@@ -374,8 +404,8 @@ func TestDetachedRosterHerdrTransportCallsNoHerdr(t *testing.T) {
 func TestDetachedRosterWithoutHcOnPath(t *testing.T) {
 	f := newDetachedFixture(t, nil, false)
 	f.writeRows(t, "ws-a",
-		detachedRow("build", "t7", "pi", "implementer", "", ""),
-		detachedRow("legacy", "ws:p1", "pi", "planner", "", ""),
+		f.row("build", "t7", "pi", "implementer", "", ""),
+		f.row("legacy", "ws:p1", "pi", "planner", "", ""),
 	)
 	env := f.env.Clone()
 	env["SOHO_TRANSPORT"] = "hc"
@@ -407,9 +437,9 @@ func TestDetachedRosterHCFailureAndTimeoutStayUnknown(t *testing.T) {
 		{Argv: []string{"get", "t9", "--json"}, Stdout: detachedHCRecord("working")},
 	}, true)
 	f.writeRows(t, "ws-a",
-		detachedRow("failed", "t7", "pi", "tasker", "", ""),
-		detachedRow("slow", "t8", "pi", "tasker", "", ""),
-		detachedRow("live", "t9", "pi", "tasker", "", ""),
+		f.row("failed", "t7", "pi", "tasker", "", ""),
+		f.row("slow", "t8", "pi", "tasker", "", ""),
+		f.row("live", "t9", "pi", "tasker", "", ""),
 	)
 	env := f.env.Clone()
 	env["SOHO_TRANSPORT"] = "hc"
@@ -442,11 +472,11 @@ func TestDetachedRosterFinishedAndMissingAreGone(t *testing.T) {
 		{Argv: []string{"get", "t5", "--json"}, Stdout: `{"address":"t5","state":"live","status":{"state":"working"}}`},
 	}, true)
 	f.writeRows(t, "ws-a",
-		detachedRow("finished", "t1", "pi", "tasker", "", ""),
-		detachedRow("finished-null", "t2", "pi", "tasker", "", ""),
-		detachedRow("finished-done", "t3", "pi", "tasker", "", ""),
-		detachedRow("not-found", "t4", "pi", "tasker", "", ""),
-		detachedRow("live", "t5", "pi", "tasker", "", ""),
+		f.row("finished", "t1", "pi", "tasker", "", ""),
+		f.row("finished-null", "t2", "pi", "tasker", "", ""),
+		f.row("finished-done", "t3", "pi", "tasker", "", ""),
+		f.row("not-found", "t4", "pi", "tasker", "", ""),
+		f.row("live", "t5", "pi", "tasker", "", ""),
 	)
 	env := f.env.Clone()
 	env["SOHO_TRANSPORT"] = "hc"
@@ -488,7 +518,7 @@ func TestDetachedRosterDropsLaunchLocatorsBeforeHcChild(t *testing.T) {
 	f := newDetachedFixture(t, []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, Stdout: detachedHCRecord("working")},
 	}, true)
-	f.writeRows(t, "ws-a", detachedRow("build", "t7", "pi", "tasker", "", ""))
+	f.writeRows(t, "ws-a", f.row("build", "t7", "pi", "tasker", "", ""))
 	env := f.env.Clone()
 	env["SOHO_TRANSPORT"] = "hc"
 	env["_SOHO_LAUNCH_CONFIG_BASE"] = filepath.Join(f.root, "launch-base")
@@ -584,7 +614,7 @@ func TestDetachedRosterBoundaries(t *testing.T) {
 	})
 	t.Run("resolved project state root without SOHO_DIR", func(t *testing.T) {
 		f := newDetachedFixture(t, nil, false)
-		f.writeRows(t, "ws-a", detachedRow("build", "t7", "pi", "tasker", "", ""))
+		f.writeRows(t, "ws-a", f.row("build", "t7", "pi", "tasker", "", ""))
 		// The fixture project is not a Git repository, so StateProjectRoot
 		// resolves to cwd and the default state root is <project>/.soho.
 		state := filepath.Join(f.project, ".soho")
@@ -629,7 +659,7 @@ func TestDetachedRosterTextFormStillRefuses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDetachedFixture(t, nil, true)
-			f.writeRows(t, "ws-a", detachedRow("build", "t7", "pi", "tasker", "", ""))
+			f.writeRows(t, "ws-a", f.row("build", "t7", "pi", "tasker", "", ""))
 			env := f.env.Clone()
 			if tc.transport != "" {
 				env["SOHO_TRANSPORT"] = tc.transport
@@ -643,5 +673,281 @@ func TestDetachedRosterTextFormStillRefuses(t *testing.T) {
 				t.Fatalf("code=%d out=%q stderr=%q, want %q", code, out, stderr, tc.want)
 			}
 		})
+	}
+}
+
+// TestDetachedRosterLaneMembershipExcludesWithoutProbe is the command-level
+// regression for SOH-559: a verified row whose role no effective lane admits
+// answers status "not-in-roster" with no hc get at all, while admitted rows
+// keep their probed status. The rules answer every address, so a probe the
+// excluded row provoked would show in the recorded calls.
+func TestDetachedRosterLaneMembershipExcludesWithoutProbe(t *testing.T) {
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t8", "--json"}, Stdout: detachedHCRecord("idle")},
+		{Argv: []string{"get", "t9", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t10", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t11", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t12", "--json"}, Stdout: detachedHCRecord("working")},
+	}
+	f := newDetachedFixture(t, rules, true)
+	f.writeProjectConf(t, f.project, "lane.build.roles=implementer,tasker\nlane.review.roles=reviewer\n")
+	wsA := f.writeRows(t, "ws-a",
+		detachedRowIn(f.project, "alias-resolved", "t7", "codex", "security-reviewer", "", ""),
+		detachedRowIn(f.project, "alias-lane", "t8", "pi", "tasker", "", ""),
+		detachedRowIn(f.project, "laneless", "t9", "codex", "laneless-probe", "", ""),
+		detachedRowIn(f.project, "known", "t10", "claude", "planner", "", ""),
+		detachedRowIn(f.project, "unlabeled", "t11", "pi", "", "", ""),
+	)
+	wsB := f.writeRows(t, "ws-b",
+		detachedRowIn(f.project, "lanes-off", "t12", "pi", "laneless-probe", "", ""),
+	)
+	if err := os.WriteFile(filepath.Join(wsB, "session.conf"), []byte("lanes=off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = wsA
+	before := detachedSnapshot(t, f.project, f.state)
+	env := f.env.Clone()
+	env["SOHO_TRANSPORT"] = "hc"
+	code, out, stderr := runIn(t, []string{"roster", "--json"}, env, f.project)
+	if after := detachedSnapshot(t, f.project, f.state); !reflect.DeepEqual(before, after) {
+		t.Fatalf("the lane-filtered detached roster wrote state:\nbefore %v\nafter  %v", before, after)
+	}
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d stderr=%q out=%q", code, stderr, out)
+	}
+	byName := map[string]any{}
+	for _, row := range detachedAgents(t, detachedParse(t, out)) {
+		byName[detachedField(t, row, "name").(string)] = row
+	}
+	for name, want := range map[string]string{
+		"alias-resolved": "working", "alias-lane": "idle", "lanes-off": "working",
+		"laneless": "not-in-roster", "known": "not-in-roster", "unlabeled": "not-in-roster",
+	} {
+		row, found := byName[name]
+		if !found {
+			t.Fatalf("no agent %q: the excluded row must stay in the answer", name)
+		}
+		if got := detachedField(t, row, "status"); got != want {
+			t.Fatalf("agents[%s].status = %#v, want %q", name, got, want)
+		}
+	}
+	// The excluded row keeps its raw fields for the lifecycle consumers.
+	excluded := byName["laneless"]
+	for key, want := range map[string]any{
+		"name": "laneless", "role": "laneless-probe", "pane": "t9", "kind": "codex",
+		"cwd": f.project, "workspace": "ws-a", "state": "unknown", "report": "none",
+	} {
+		if got := detachedField(t, excluded, key); got != want {
+			t.Fatalf("excluded row %s = %#v, want %#v", key, got, want)
+		}
+	}
+	// The two excluded ws-a rows and the unlabeled row provoked no get; the
+	// session layer's lanes=off admitted the ws-b row and it was probed.
+	wantCalls := [][]string{
+		{"get", "t7", "--json"},
+		{"get", "t8", "--json"},
+		{"get", "t12", "--json"},
+	}
+	if got := f.calls(t, "hc"); !reflect.DeepEqual(got, wantCalls) {
+		t.Fatalf("hc calls = %#v, want exactly %#v (no probe for excluded rows)", got, wantCalls)
+	}
+	if got := f.calls(t, "herdr"); len(got) != 0 {
+		t.Fatalf("herdr calls = %#v, want none", got)
+	}
+}
+
+// TestDetachedRosterSharedRootPerProjectLanesAndHistoricalRows walks one
+// state root holding two unrelated projects (no SOHO_DIR: each project's own
+// state_dir names the shared root). Each row is judged by its OWN project's
+// lanes, never by the other project's; a row whose recorded cwd is gone (a
+// historical project) or empty keeps the pre-SOH-559 contract: admitted, and
+// probed like any other hc row.
+func TestDetachedRosterSharedRootPerProjectLanesAndHistoricalRows(t *testing.T) {
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "t21", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t22", "--json"}, Stdout: detachedHCRecord("idle")},
+		{Argv: []string{"get", "t23", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t24", "--json"}, Stdout: detachedHCRecord("idle")},
+		{Argv: []string{"get", "t25", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t26", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t27", "--json"}, Stdout: detachedHCRecord("working")},
+	}
+	f := newDetachedFixture(t, rules, true)
+	projectB := f.newProject("projB")
+	foreign := f.newProject("foreign")
+	f.writeProjectConf(t, f.project, "state_dir="+f.state+"\nlane.build.roles=implementer\n")
+	f.writeProjectConf(t, projectB, "state_dir="+f.state+"\nlane.review.roles=reviewer\n")
+	f.writeRows(t, "ws-a",
+		detachedRowIn(f.project, "a-in", "t21", "pi", "implementer", "", ""),
+		detachedRowIn(f.project, "a-out", "t22", "pi", "reviewer", "", ""),
+	)
+	f.writeRows(t, "ws-b",
+		detachedRowIn(projectB, "b-in", "t23", "pi", "reviewer", "", ""),
+		detachedRowIn(projectB, "b-out", "t24", "pi", "implementer", "", ""),
+		detachedRowIn(filepath.Join(f.root, "gone-cwd", "historical"), "historical", "t25", "pi", "implementer", "", ""),
+		detachedRowIn(foreign, "foreign", "t27", "pi", "implementer", "", ""),
+		detachedRowIn("", "no-cwd", "t26", "pi", "implementer", "", ""),
+	)
+	before := detachedSnapshot(t, f.project, projectB, foreign, f.state)
+	env := f.env.Clone()
+	delete(env, "SOHO_DIR")
+	env["SOHO_TRANSPORT"] = "hc"
+	code, out, stderr := runIn(t, []string{"roster", "--json"}, env, f.project)
+	if after := detachedSnapshot(t, f.project, projectB, foreign, f.state); !reflect.DeepEqual(before, after) {
+		t.Fatalf("the per-project detached roster wrote state:\nbefore %v\nafter  %v", before, after)
+	}
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d stderr=%q out=%q", code, stderr, out)
+	}
+	if root, _ := detachedParse(t, out).Get("state_root"); root != f.state {
+		t.Fatalf("state_root = %#v, want %q", root, f.state)
+	}
+	byName := map[string]any{}
+	for _, row := range detachedAgents(t, detachedParse(t, out)) {
+		byName[detachedField(t, row, "name").(string)] = row
+	}
+	for name, want := range map[string]string{
+		"a-in": "working", "a-out": "not-in-roster",
+		"b-in": "working", "b-out": "not-in-roster",
+		"historical": "working", "foreign": "working", "no-cwd": "working",
+	} {
+		row, found := byName[name]
+		if !found {
+			t.Fatalf("no agent %q", name)
+		}
+		if got := detachedField(t, row, "status"); got != want {
+			t.Fatalf("agents[%s].status = %#v, want %q", name, got, want)
+		}
+	}
+	// reviewer is excluded in ws-a by project A's lanes and admitted in
+	// ws-b by project B's; implementer is the mirror image. The historical
+	// row (cwd gone), the existing FOREIGN project's row (its own state
+	// lives elsewhere, so project A's or B's configuration must never be
+	// applied to it) and the row with an empty cwd keep the pre-SOH-559
+	// contract: admitted, probed, unfiltered. The excluded b-out (t24) and
+	// a-out (t22) provoked no get.
+	wantCalls := [][]string{
+		{"get", "t21", "--json"},
+		{"get", "t23", "--json"},
+		{"get", "t25", "--json"},
+		{"get", "t27", "--json"},
+		{"get", "t26", "--json"},
+	}
+	if got := f.calls(t, "hc"); !reflect.DeepEqual(got, wantCalls) {
+		t.Fatalf("hc calls = %#v, want exactly %#v", got, wantCalls)
+	}
+}
+
+// TestDetachedRosterLinkedWorktreeUsesCanonicalRoot is the consumer proof the
+// orchestrator's isolated Core capture (snapshot 9862aab4, receipts
+// /tmp/s559linked.ghmzbd/) reproduced: a worker row whose cwd is a project
+// SUBDIRECTORY of a LINKED WORKTREE carrying a divergent config (lanes=off,
+// which would hide every exclusion) must be judged by the canonical root's
+// lanes and that workspace's session layer — never by the config below the
+// checkout, and before any hc get. A custom role file at the canonical root
+// also keeps its precedence over the legacy alias, which a subdirectory
+// resolution would miss. The fake git maps every resolution to the main
+// project through a linked worktree's --git-common-dir.
+func TestDetachedRosterLinkedWorktreeUsesCanonicalRoot(t *testing.T) {
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "t31", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t32", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t33", "--json"}, Stdout: detachedHCRecord("working")},
+		{Argv: []string{"get", "t34", "--json"}, Stdout: detachedHCRecord("idle")},
+		{Argv: []string{"get", "t35", "--json"}, Stdout: detachedHCRecord("working")},
+	}
+	f := newDetachedFixture(t, rules, true)
+	if _, err := fakecli.Install(t, f.bin, "git", []fakecli.Rule{
+		{Argv: []string{"rev-parse", "--git-dir"}, Stdout: filepath.Join(f.project, ".git", "worktrees", "linked") + "\n"},
+		{Argv: []string{"rev-parse", "--git-common-dir"}, Stdout: filepath.Join(f.project, ".git") + "\n"},
+		{AnyArgs: true, Code: 128},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The canonical root admits implementer and reviewer, refuses everything
+	// else, and owns the custom role file for the retired name `tester`.
+	f.writeProjectConf(t, f.project, "state_dir="+f.state+"\nlane.build.roles=implementer\nlane.review.roles=reviewer\n")
+	rolesDir := filepath.Join(f.project, ".agents", "soho-roles")
+	if err := os.MkdirAll(rolesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rolesDir, "tester.md"), []byte("---\nname: tester\nmode: edit\n---\nCustom role.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The linked worktree is a separate directory whose own layer says
+	// lanes=off: if any resolution used it, every exclusion would vanish.
+	linked := f.newProject("linked")
+	f.writeProjectConf(t, linked, "lanes=off\n")
+	sub := filepath.Join(linked, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wsSess := f.writeRows(t, "ws-sess",
+		detachedRowIn(sub, "session-off", "t35", "pi", "laneless-probe", "", ""),
+	)
+	if err := os.WriteFile(filepath.Join(wsSess, "session.conf"), []byte("lanes=off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.writeRows(t, "ws-wt",
+		detachedRowIn(sub, "canonical-in", "t31", "pi", "implementer", "", ""),
+		detachedRowIn(sub, "canonical-out", "t32", "pi", "laneless-probe", "", ""),
+		detachedRowIn(sub, "legacy-file", "t33", "pi", "tester", "", ""),
+		detachedRowIn(sub, "legacy-alias", "t34", "codex", "security-reviewer", "", ""),
+	)
+	before := detachedSnapshot(t, f.project, linked, f.state)
+	env := f.env.Clone()
+	delete(env, "SOHO_DIR")
+	env["SOHO_TRANSPORT"] = "hc"
+	code, out, stderr := runIn(t, []string{"roster", "--json"}, env, sub)
+	if after := detachedSnapshot(t, f.project, linked, f.state); !reflect.DeepEqual(before, after) {
+		t.Fatalf("the worktree-rooted detached roster wrote state:\nbefore %v\nafter  %v", before, after)
+	}
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d stderr=%q out=%q", code, stderr, out)
+	}
+	if root, _ := detachedParse(t, out).Get("state_root"); root != f.state {
+		t.Fatalf("state_root = %#v, want the canonical root's %q", root, f.state)
+	}
+	byName := map[string]any{}
+	for _, row := range detachedAgents(t, detachedParse(t, out)) {
+		byName[detachedField(t, row, "name").(string)] = row
+	}
+	// session-off and canonical-in prove the canonical lanes+session admit;
+	// canonical-out proves the worktree's lanes=off was ignored; legacy-file
+	// proves the canonical root's role file outranks the tester→implementer
+	// alias (implementer IS admitted, as canonical-in shows); legacy-alias
+	// shows an unfiled retired name still resolves to its admitted canonical.
+	for name, want := range map[string]string{
+		"session-off": "working", "canonical-in": "working",
+		"canonical-out": "not-in-roster", "legacy-file": "not-in-roster",
+		"legacy-alias": "idle",
+	} {
+		row, found := byName[name]
+		if !found {
+			t.Fatalf("no agent %q", name)
+		}
+		if got := detachedField(t, row, "status"); got != want {
+			t.Fatalf("agents[%s].status = %#v, want %q", name, got, want)
+		}
+	}
+	wantCalls := [][]string{
+		{"get", "t35", "--json"},
+		{"get", "t31", "--json"},
+		{"get", "t34", "--json"},
+	}
+	if got := f.calls(t, "hc"); !reflect.DeepEqual(got, wantCalls) {
+		t.Fatalf("hc calls = %#v, want exactly %#v", got, wantCalls)
+	}
+	// The lane decision went through the canonical Git resolution: the
+	// linked worktree's common dir was asked before the surviving gets.
+	sawCommonDir := false
+	for _, call := range f.calls(t, "git") {
+		if len(call) == 2 && call[0] == "rev-parse" && call[1] == "--git-common-dir" {
+			sawCommonDir = true
+		}
+	}
+	if !sawCommonDir {
+		t.Fatalf("git calls = %#v, want a rev-parse --git-common-dir among them", f.calls(t, "git"))
 	}
 }
