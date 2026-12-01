@@ -706,6 +706,8 @@ func ResumeArg(kind string, args []string) string {
 		bad = []string{"-c", "--continue", "-r", "--resume"}
 	case "cursor":
 		bad = []string{"-c", "--cloud", "--resume"}
+	case "fx":
+		bad = []string{"-c", "--continue", "-r", "--resume"}
 	}
 	for _, arg := range args {
 		for _, b := range bad {
@@ -1611,6 +1613,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			if env.Get("SOHO_TRANSPORT") == "hc" {
 				nativeProfile = kinds.OMPNativeManagedProfile
 			}
+		case "fx":
+			nativeProfile = kinds.FxNativeProfile
 		}
 		canStart := env.Get("SOHO_TRANSPORT") != "hc" || kinds.NativeStatusSupported(kind, nativeProfile)
 		if opens && canStart && len(refuseParts) == 0 && !capacity.Full {
@@ -1654,7 +1658,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// its warnings suppressed here: the fresh path below is the single
 	// source of the canonical context and effort warnings, as for every
 	// other kind.
-	profile, profileErr := resolveSpawnLaunchProfile(kind, o.model, o.effort, ctx, env)
+	profile, profileErr := resolveSpawnLaunchProfile(kind, o.model, o.effort, o.mcp, cwd, ctx, env)
 	if profileErr != nil {
 		core.DieFriction(profileErr.Error(), 2, "", "spawn")
 	}
@@ -1669,6 +1673,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		args = append(args, o.native...)
 		configuredArgs = args
+		if kind == "fx" {
+			preflightFxNativeArgs(o.mcp, args)
+		}
 		if err := kinds.ValidateNativeLaunchProfile(kind, profile.Name, args, profile.EnvOverrides); err != nil {
 			core.DieFriction(err.Error(), 2, "", "spawn")
 		}
@@ -2011,6 +2018,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
 		// the worker's first reported status. Confirmed blocked starts stay
 		// managed; ordinary failures close the terminal before exiting.
+		if kind == "fx" {
+			armFxMcpHome(&o, sd)
+		}
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
 			blocked = true
@@ -3517,6 +3527,9 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 	switch {
 	case o.mcp == "inherit":
 		// inherit changes nothing.
+	case kind == "fx" && o.mcp == "none":
+		// fx turns the user's servers off through the private FX_HOME
+		// launch-profile override, not an argv flag: nothing to append.
 	case kind == "codex" && (o.mcp == "none" || len(core.McpNames(o.mcp)) > 0):
 		keep := core.McpNames(o.mcp) // nil for mcp=none
 		// SOH-253: Apps/connector tools are a source of worker context apart
