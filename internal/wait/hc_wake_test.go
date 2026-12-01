@@ -563,6 +563,12 @@ func TestWaitHcAtomicReportSettlesWhileWorking(t *testing.T) {
 	if strings.Contains(stderr, "complete report stable") || strings.Contains(stderr, "still working after") {
 		t.Fatalf("stderr=%q, want no grace-ceiling line on the fast path", stderr)
 	}
+	statusFixture := statusViewFixture{ctx: f.ctx, env: f.env, cwd: f.base}
+	statusCode, statusOut, statusErr := statusFixture.runStatus(t, []string{"worker"})
+	fields := strings.Split(statusOut, "\t")
+	if statusCode != 0 || len(fields) < 2 || fields[1] != "done" {
+		t.Fatalf("status after atomic settlement: code=%d out=%q stderr=%q, want worker done while the pane is working", statusCode, statusOut, statusErr)
+	}
 	f.assertNoHerdr(t)
 }
 

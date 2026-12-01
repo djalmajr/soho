@@ -594,10 +594,10 @@ func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.
 		}
 	case "working":
 		if atomicFinal {
-			// GH-565: the atomic publication contract's exact assigned
-			// report, complete for the recorded role, is final at once —
-			// a pane that keeps reporting working is expected and holds
-			// nothing back.
+			// Keep status consistent with wait while the pane works.
+			if !core.Nowrite(env) {
+				writeWaitFile(sd, agent, "report-working-final", identity+"\n")
+			}
 			return done()
 		}
 		if !stable && !hasTimer {
