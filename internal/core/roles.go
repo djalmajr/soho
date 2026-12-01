@@ -306,7 +306,9 @@ func stringsToAny(values []string) []any {
 // roleTableRow is one row of the roles table: the role's file and the
 // settings the text table and the JSON output both show. The rows keep the
 // text order: the role dirs in priority order, the names sorted UTF16 per
-// dir, one entry per role name (the first dir wins).
+// dir, one entry per role name (the first dir wins). With lanes enabled the
+// listings are lane-aware (collectRoles): a role whose resolution carries no
+// effective lane is not listed at all.
 type roleTableRow struct {
 	Role   string
 	File   string
@@ -315,11 +317,18 @@ type roleTableRow struct {
 	Source string
 }
 
+// collectRoles builds the rows behind every role listing: the human table,
+// the legacy JSON and the panel read. With lanes enabled the listing is
+// lane-aware: a role whose resolution carries no effective lane is omitted
+// from all three (no listing invents an Outside lanes fallback for it; the
+// later migration slice owns admission and counts). With lanes=off the flat
+// listing is preserved for the legacy operating mode.
 func collectRoles(ctx *Config, env platform.Env, cwd string) []roleTableRow {
 	if ctx == nil {
 		loaded := LoadConfig(env, cwd)
 		ctx = &loaded
 	}
+	lanesOn := LanesEnabled(ctx, env)
 	rows := []roleTableRow{}
 	seen := map[string]bool{}
 	for _, dir := range RoleDirs(env, cwd) {
@@ -344,7 +353,11 @@ func collectRoles(ctx *Config, env platform.Env, cwd string) []roleTableRow {
 				continue
 			}
 			seen[role] = true
-			rows = append(rows, roleTableRow{Role: role, File: file, Res: ResolveRoleSettings(role, ctx, env, cwd, RoleFlags{}), Mode: FmGet(file, "mode"), Source: roleSource(role, file, env, cwd)})
+			res := ResolveRoleSettings(role, ctx, env, cwd, RoleFlags{})
+			if lanesOn && res.Lane == "" {
+				continue
+			}
+			rows = append(rows, roleTableRow{Role: role, File: file, Res: res, Mode: FmGet(file, "mode"), Source: roleSource(role, file, env, cwd)})
 		}
 	}
 	return rows

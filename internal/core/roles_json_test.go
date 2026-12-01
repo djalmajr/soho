@@ -38,12 +38,15 @@ func rolesTextRow(t *testing.T, line string) (name, kind, model, effort, mode, f
 var rolesFromRE = regexp.MustCompile(`^source: (skill(?:\+append)?|project(?:\+append)?); kind: (.+); model: (.+); effort: (.+); file: (.+)$`)
 
 func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
-	// A lane config with roles and a project role that no lane claims: the
-	// JSON must agree with the text table field by field, in the same order,
-	// with empty values as "" (the text shows "-").
+	// A lane config with roles and a project role claimed by its own bare
+	// lane (no lane attributes, so the empty-value pins hold): the JSON must
+	// agree with the text table field by field, in the same order, with
+	// empty values as "" (the text shows "-"). With lanes on the listing is
+	// lane-aware (SOH-559), so every shipped role the lane does not claim is
+	// absent from both outputs.
 	env, repo := fixture(t)
 	conf := filepath.Join(repo, ".agents", "soho.conf")
-	write(t, conf, "lane.build.roles=designer,tasker\nlane.build.kind=pi\nlane.build.model=lane-model\nlane.build.effort=xhigh\n")
+	write(t, conf, "lane.build.roles=designer,tasker\nlane.build.kind=pi\nlane.build.model=lane-model\nlane.build.effort=xhigh\nlane.docs.roles=custom\n")
 	customFile := filepath.Join(repo, ".agents", "soho-roles", "custom.md")
 	write(t, customFile, "---\nmode: edit\n---\n")
 
@@ -85,7 +88,7 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 		t.Fatalf("roles JSON has %d roles, text table has %d rows:\n%s", len(arr), len(textRows), jsonOut)
 	}
 
-	wantFirst := `{"role":"custom","kind":"","model":"","effort":"","mode":"edit","lane":"","kind_from":"default","model_from":"default","effort_from":"default","file":` + jsonjs.Stringify(customFile) + `,"source":"project","approvals":"auto","approvals_from":"approvals (defaults)"}`
+	wantFirst := `{"role":"custom","kind":"","model":"","effort":"","mode":"edit","lane":"docs","kind_from":"default","model_from":"default","effort_from":"default","file":` + jsonjs.Stringify(customFile) + `,"source":"project","approvals":"auto","approvals_from":"approvals (defaults)"}`
 	if !strings.Contains(jsonOut, wantFirst) {
 		t.Fatalf("first JSON role does not pin the key order and the empty values as \"\":\ngot  %s\nwant it to contain %s", jsonOut, wantFirst)
 	}
@@ -138,8 +141,11 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 				i, got("source"), got("kind_from"), got("model_from"), got("effort_from"), got("file"), fromFields[1], fromFields[2], fromFields[3], fromFields[4], fromFields[5])
 		}
 		wantLane := ""
-		if name == "designer" || name == "tasker" {
+		switch name {
+		case "designer", "tasker":
 			wantLane = "build"
+		case "custom":
+			wantLane = "docs"
 		}
 		if got("lane") != wantLane {
 			t.Fatalf("roles[%d] lane = %q, want %q (the lane shows only for the lane's roles)", i, got("lane"), wantLane)

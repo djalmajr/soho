@@ -70,12 +70,13 @@ function roleRow(app, row, group, t, cx, origin, { narrow = false, list = false 
       .child(controls));
 }
 
-// A lane header is the lane's Edit button. The "Outside lanes" header names no
-// lane, so it stays a header instead of guessing a role (decision 1).
+// A lane header is the lane's Edit button. Every group names a lane: the
+// lane-aware projection omits unassigned roles and groupRoles synthesizes no
+// Outside lanes fallback, so no lane-less header or counter is ever drawn.
 function groupHeader(app, group, t, origin) {
   const editable = Boolean(group.lane);
   const capture = M.laneCapture(origin, group.lane);
-  return h_flex().id(`group-${group.lane || "outside"}`).h(26).px(4).gap(8).items_center()
+  return h_flex().id(`group-${group.lane}`).h(26).px(4).gap(8).items_center()
     .when(editable, (el) => el.cursor_pointer().hover((s) => s.bg(t.raised))
       .on_click((_e, ctx) => app.openEdit(capture, ctx)))
     .child(growText(group.label.toUpperCase(), t.muted, TEXT.caption))
