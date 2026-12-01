@@ -109,7 +109,7 @@ func TestKindRules(t *testing.T) {
 		}
 	})
 	t.Run("KNOWN_KINDS exact set", func(t *testing.T) { // JS: "KNOWN_KINDS exact set and kind config values (copilot rejected)"
-		if !reflect.DeepEqual(KnownKinds, []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp", "fx"}) {
+		if !reflect.DeepEqual(KnownKinds, []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp", "fx", "crush"}) {
 			t.Fatal(KnownKinds)
 		}
 		env := platform.Env{}

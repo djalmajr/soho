@@ -193,6 +193,78 @@ func TestSpawnHcFxRefusals(t *testing.T) {
 	}
 }
 
+// TestSpawnHcFxProjectFileUsesWorkerCwd (rev F1): the fx project-file gate
+// inspects the worker's own directory, not the caller's. A caller whose
+// tree carries .mcp.json may still launch a clean worker under --cwd, and
+// a worker directory that carries the file refuses before terminal.run even
+// from a clean caller directory. Both sides use inert fixture files.
+func TestSpawnHcFxProjectFileUsesWorkerCwd(t *testing.T) {
+	t.Run("file only at the worker cwd refuses", func(t *testing.T) {
+		cwd, bin, state, env, ctx := hcSpawnFixture(t, "fx", "fx")
+		worker := filepath.Join(cwd, "worker")
+		if err := os.MkdirAll(worker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(worker, ".mcp.json"), []byte(`{"servers":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: fxReadyRecord})
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+			t.Fatal(err)
+		}
+		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+		exit, _, stderr, calls := spawnHcExitWithConn(t, bin, []string{"fx", "--mcp", "none", "--cwd", "worker"}, ctx, env, cwd, conn)
+		if exit == nil || exit.Code != 2 || !strings.Contains(exit.Msg, ".mcp.json") {
+			t.Fatalf("exit=%+v, want the fx worker-cwd refusal (stderr=%s)", exit, stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(state, "sX", "fx-home")); !os.IsNotExist(err) {
+			t.Fatalf("refused spawn created %s", filepath.Join(state, "sX", "fx-home"))
+		}
+		for _, c := range calls {
+			switch c.Argv[0] {
+			case "get", "ls":
+			default:
+				t.Fatalf("refused spawn left the read boundary: %v", c.Argv)
+			}
+		}
+		if bytes.Contains(conn.getWritten(), []byte("terminal.run")) {
+			t.Fatalf("refused spawn reached terminal.run: %s", conn.getWritten())
+		}
+	})
+	t.Run("file only at the caller cwd launches clean", func(t *testing.T) {
+		cwd, bin, state, env, ctx := hcSpawnFixture(t, "fx", "fx")
+		worker := filepath.Join(cwd, "worker")
+		if err := os.MkdirAll(worker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cwd, ".mcp.json"), []byte(`{"servers":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: fxReadyRecord})
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+			t.Fatal(err)
+		}
+		conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+		out, _, calls := spawnHcWithConn(t, bin, []string{"fx", "--mcp", "none", "--cwd", "worker"}, ctx, env, cwd, conn)
+		assertHcOnlyReads(t, bin, calls)
+		_, params := parseTerminalRunReq(t, conn.getWritten())
+		if params["cwd"] != worker {
+			t.Fatalf("cwd=%v, want the worker directory %s", params["cwd"], worker)
+		}
+		envGot, _ := params["env"].(map[string]any)
+		fxHome, _ := envGot["FX_HOME"].(string)
+		if fxHome == "" {
+			t.Fatalf("mcp=none launch lost FX_HOME: %v", envGot)
+		}
+		if !strings.HasPrefix(fxHome, filepath.Join(state, "sX", "fx-home")+string(os.PathSeparator)) {
+			t.Fatalf("FX_HOME=%s, must live under the caller state directory %s", fxHome, state)
+		}
+		if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+			t.Fatalf("unexpected spawn result: %s", out.String())
+		}
+	})
+}
+
 // TestSpawnHcFxMcpHomeNeverReusesFolder: the pinned fx build fills its
 // FX_HOME with the user layer it then reads back (its own mcp.json among
 // them, verified offline against the pinned binary), so a launch must never
@@ -297,7 +369,7 @@ func TestFxSpawnProfileGateError(t *testing.T) {
 	// The gate refuses a malformed explicit model as part of profile
 	// resolution, before any other spawn work, with the shared value-free
 	// profile error.
-	_, err := resolveSpawnLaunchProfile("fx", "a\nb", "", "inherit", t.TempDir(), &core.Config{}, platform.Env{"SOHO_TRANSPORT": "hc"})
+	_, err := resolveSpawnLaunchProfile(spawnOptions{mcp: "inherit"}, t.TempDir(), "fx", "a\nb", "", core.RoleSettings{}, &core.Config{}, platform.Env{"SOHO_TRANSPORT": "hc"}, nil)
 	if !errors.Is(err, launchprofile.ErrInvalidNativeProfile) {
 		t.Fatalf("err=%v, want the fixed profile refusal", fmt.Sprint(err))
 	}

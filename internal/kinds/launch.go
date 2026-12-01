@@ -33,6 +33,13 @@ const OMPNativeManagedProfile = launchprofile.OMPNativeManagedProfile
 // readiness qualification requires.
 const FxNativeProfile = launchprofile.FxNativeProfile
 
+// CrushNativeProfile is the only profile under which native Core may start
+// an interactive crush worker: the inert label the backend admits and
+// qualifies, carrying at most one approval flag and, for an isolated
+// mcp=none launch, the private --data-dir pair and the two CRUSH_GLOBAL_*
+// overrides.
+const CrushNativeProfile = launchprofile.CrushNativeProfile
+
 // The value-free refusal errors the resolver returns. They are aliases of
 // the neutral launchprofile sentinels, so the existing private names and
 // their identity semantics stay exactly the same: they never carry the

@@ -1615,6 +1615,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			}
 		case "fx":
 			nativeProfile = kinds.FxNativeProfile
+		case "crush":
+			if env.Get("SOHO_TRANSPORT") == "hc" {
+				nativeProfile = kinds.CrushNativeProfile
+			}
 		}
 		canStart := env.Get("SOHO_TRANSPORT") != "hc" || kinds.NativeStatusSupported(kind, nativeProfile)
 		if opens && canStart && len(refuseParts) == 0 && !capacity.Full {
@@ -1658,7 +1662,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// its warnings suppressed here: the fresh path below is the single
 	// source of the canonical context and effort warnings, as for every
 	// other kind.
-	profile, profileErr := resolveSpawnLaunchProfile(kind, o.model, o.effort, o.mcp, cwd, ctx, env)
+	profile, profileErr := resolveSpawnLaunchProfile(o, cwd, kind, o.model, o.effort, res, ctx, env, func(msg string) { warn(msg, ctx, env, "spawn") })
 	if profileErr != nil {
 		core.DieFriction(profileErr.Error(), 2, "", "spawn")
 	}
@@ -2318,9 +2322,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		out.Set("effective_effort_state", o.modelState)
 	}
-	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile {
+	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile || o.launchProfile.Name == kinds.CrushNativeProfile {
 		// SOH-201 phase B: disclose the known launch profile name only; the
-		// profile's environment never reaches the JSON or the roster.
+		// profile's environment never reaches the JSON or the roster. The
+		// crush native profile discloses the same way (issue 565).
 		out.Set("launch_profile", o.launchProfile.Name)
 	}
 	if e2ePort != "" {
@@ -2662,6 +2667,15 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
 	caller := svc.Runtime.Caller()
 	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
+	// The crush isolated layers and the model pin are created here, after
+	// every guard and profile validation has refused what cannot launch and
+	// before the first terminal.run attempt: a refused or reused spawn
+	// never materializes anything.
+	if kind == "crush" {
+		if err := crushMaterializeLaunch(o.launchProfile, o.model, o.effort); err != nil {
+			core.DieFriction(fmt.Sprintf("spawn: crush launch state could not be prepared for '%s'; nothing was launched: %s", o.name, text.SanitizeCause(err.Error())), 4, "", "spawn")
+		}
+	}
 	discardManaged := func() {
 		if managed != nil {
 			_ = pishutdown.DiscardPrepared(o.registryDir, managed)
