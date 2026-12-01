@@ -48,9 +48,23 @@ func TestOpenCodeSessionModelQueryPinsDirectoryAndFloor(t *testing.T) {
 			}
 		})
 	}
-	db := filepath.Join(opencodeDataDir(platform.Env{"HOME": "/home/u", "USERPROFILE": "/home/u"}), "opencode", "opencode.db")
-	if db != "/home/u/.local/share/opencode/opencode.db" {
-		t.Fatalf("db=%q, want the XDG data db under HOME", db)
+	// The fallback database is opencode's XDG data dir under the fixture's
+	// home. The expectation is assembled here from the explicit home fixture
+	// and the literal path segments, so it carries this platform's separators
+	// (filepath.Join turns /home/u into \home\u on Windows) and never reuses
+	// the function under test.
+	const fixtureHome = "/home/u"
+	wantDB := filepath.Join(fixtureHome, ".local", "share", "opencode", "opencode.db")
+	db := filepath.Join(opencodeDataDir(platform.Env{"HOME": fixtureHome, "USERPROFILE": fixtureHome}), "opencode", "opencode.db")
+	if db != wantDB {
+		t.Fatalf("db=%q, want %q (the XDG data db under HOME)", db, wantDB)
+	}
+	// An explicit XDG_DATA_HOME replaces the home fallback, and the database
+	// path still carries it in this platform's native form.
+	const xdgData = "/xdg/data"
+	env := platform.Env{"HOME": fixtureHome, "USERPROFILE": fixtureHome, "XDG_DATA_HOME": xdgData}
+	if db := filepath.Join(opencodeDataDir(env), "opencode", "opencode.db"); db != filepath.Join(xdgData, "opencode", "opencode.db") {
+		t.Fatalf("db=%q, want %q (XDG_DATA_HOME wins over the home fallback)", db, filepath.Join(xdgData, "opencode", "opencode.db"))
 	}
 }
 
