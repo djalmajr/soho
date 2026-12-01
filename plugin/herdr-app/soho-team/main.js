@@ -8,7 +8,7 @@ import * as M from "./model.js";
 import { button, errorBlock, growText, markdown, notice, TEXT } from "./ui.js";
 import {
   renderAssistants, renderEdit, renderEmpty, renderGrouped, renderHealth,
-  renderRelease, renderList, renderNow, renderReport, sortMenu, toolTabs, moreMenu,
+  renderRelease, renderList, renderNow, renderReport, sortMenu, teamRoleRows, toolTabs, moreMenu,
 } from "./views.js";
 
 const NOTICE_MS = 8000;
@@ -1433,7 +1433,7 @@ export default class SohoPanel extends View {
   }
 
   teamToolbar(t, cx) {
-    const total = (this.data.team?.roles ?? []).length;
+    const total = teamRoleRows(this, { allowFlat: this.view === "list" }).length;
     return h_flex().h(26).flex_none().gap(8).items_center().justify_between()
       .child(this.band === "narrow" ? div()
         : segmentedView(this, t, cx))
