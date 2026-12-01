@@ -533,6 +533,12 @@ test("R1 view: a lane header opens Edit for that lane, and an unassigned role re
   assert.deepEqual(opened, [{ lane: "build" }]);
   const { ids } = flatten(root);
   assert.equal(ids.includes("role-planner"), false, "no row is synthesized for an unassigned role");
+  const listed = flatten(V.renderList(app, T, fakeCx()));
+  assert.ok(listed.ids.includes("role-implementer"), "the legacy inline lane is recognized in List");
+  assert.equal(listed.ids.includes("role-planner"), false, "the old CLI payload cannot expose an unassigned role in List");
+
+  const flat = flatten(V.renderList(teamApp({ roles: [outside] }), T, fakeCx()));
+  assert.ok(flat.ids.includes("role-planner"), "the flat legacy payload remains visible when there are no lanes");
   assert.deepEqual(ids.filter((id) => id.startsWith("group-")), ["group-build"], "no Outside lanes header is drawn");
 });
 

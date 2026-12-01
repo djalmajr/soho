@@ -112,7 +112,10 @@ function sortHeader(app, column, label, width, t) {
 // The narrow band also uses the two-line rows and drops the fixed header; its
 // sort control lives in the More menu (F15).
 export function renderList(app, t, cx) {
-  const rows = M.sortRoles(rowsOf(app), app.sort);
+  const groups = app.groups();
+  const assigned = new Set(groups.flatMap((group) => group.roles));
+  const roles = rowsOf(app);
+  const rows = M.sortRoles(groups.length ? roles.filter((role) => assigned.has(role?.role)) : roles, app.sort);
   const layout = M.listLayout(app.band);
   const origin = originOf(app, "team");
   if (!rows.length) {
