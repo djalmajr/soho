@@ -112,3 +112,76 @@ func TestLintReadOnlyRoleReportsEditConflict(t *testing.T) {
 		t.Fatalf("moved closing line: rc=%d out=%q stderr=%q", rc, out, errText)
 	}
 }
+
+// SOH-559: `lint --role` reports exactly the dispatch's decision for a
+// `Type: ui` brief: a review-classified read-only role admits it without a
+// literal Owned files item, a literal owned item is the conflict, and a
+// non-review read-only role still sees the Type line as the conflict.
+func TestLintReadOnlyUIBriefDecision(t *testing.T) {
+	root := t.TempDir()
+	skillDir, err := filepath.Abs(filepath.Join(packageDir, "..", "..", "skills", "soho"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(oldCwd) }()
+	for _, dir := range []string{"home", "config", "state"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := platform.Env{
+		"PATH":            testutil.HostPath(),
+		"HOME":            filepath.Join(root, "home"),
+		"XDG_CONFIG_HOME": filepath.Join(root, "config"),
+		"SOHO_DIR":        filepath.Join(root, "state"),
+		"SOHO_SKILL_DIR":  skillDir,
+		"SOHO_BRIEF_LINT": "warn",
+	}
+	run := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		oldOut, oldErr := platform.Stdout, platform.Stderr
+		platform.Stdout, platform.Stderr = &stdout, &stderr
+		defer func() { platform.Stdout, platform.Stderr = oldOut, oldErr }()
+		rc := Run(args, env)
+		return rc, stdout.String(), stderr.String()
+	}
+	// The Worktree line keeps the review role's measurement advisory out of
+	// the assertions; the owned item is line 8 of the body.
+	write := func(name, owned string) string {
+		p := filepath.Join(root, name)
+		body := "Type: ui\nWorktree: " + root + "\n# Goal\nLook at the panel.\n# Expected result\nFindings.\n# Owned files\n" + owned + "\n# Forbidden\nNo commit/push.\n# Report\nDone.\n"
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	noneUI := write("ui-none.md", "None.")
+	emptyUI := write("ui-empty.md", "")
+	listedUI := write("ui-listed.md", "- internal/x.go")
+
+	for _, role := range []string{"reviewer", "ui-reviewer"} {
+		for _, brief := range []string{noneUI, emptyUI} {
+			rc, out, errText := run("lint", brief, "--role", role)
+			if rc != 0 || out != "brief "+brief+": ok\n" || errText != "" {
+				t.Fatalf("%s %s: rc=%d out=%q stderr=%q", role, brief, rc, out, errText)
+			}
+		}
+	}
+	// The literal owned item is the conflict the dispatch refuses.
+	rc, out, errText := run("lint", listedUI, "--role", "reviewer")
+	if rc != 2 || out != "" || !strings.Contains(errText, "asks for edits (Owned files: line 8: '- internal/x.go') but 'reviewer' is a read-only role") || !strings.Contains(errText, "Lint it with --role implementer") {
+		t.Fatalf("literal owned item: rc=%d out=%q stderr=%q", rc, out, errText)
+	}
+	// A non-review read-only role keeps the Type line as the conflict.
+	rc, out, errText = run("lint", noneUI, "--role", "scouter")
+	if rc != 2 || out != "" || !strings.Contains(errText, "asks for edits (Type: ui) but 'scouter' is a read-only role") || !strings.Contains(errText, "Lint it with --role designer") {
+		t.Fatalf("scouter typed ui: rc=%d out=%q stderr=%q", rc, out, errText)
+	}
+}

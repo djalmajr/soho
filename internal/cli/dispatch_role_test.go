@@ -2,6 +2,7 @@ package cli
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,9 +20,9 @@ func roleDispatchFixture(t *testing.T) *dispatchArrivalFixture {
 	t.Helper()
 	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
-	for _, role := range []string{"scouter", "reviewer", "security-reviewer", "implementer", "designer", "documenter", "tasker", "tester", "validator"} {
+	for _, role := range []string{"scouter", "reviewer", "ui-reviewer", "security-reviewer", "implementer", "designer", "documenter", "tasker", "tester", "validator"} {
 		mode, body := "edit", "Edit role instructions."
-		if role == "scouter" || role == "reviewer" || role == "security-reviewer" || role == "validator" {
+		if role == "scouter" || role == "reviewer" || role == "ui-reviewer" || role == "security-reviewer" || role == "validator" {
 			mode, body = "read-only", "Read-only. Never write, edit, or modify files."
 		}
 		writeRoleFixture(t, filepath.Join(f.root, "roles", role+".md"), fmt.Sprintf("---\nname: %s\nmode: %s\n---\n%s\n", role, mode, body))
@@ -371,6 +372,117 @@ func TestDispatchSecurityAdvisoryTracksPersistedWorker(t *testing.T) {
 			}
 		})
 	}
+}
+
+// SOH-559: a review-classified read-only role (reviewer, ui-reviewer) accepts
+// a `Type: ui` brief with no literal Owned files item and sends exactly once.
+// A non-review read-only role (scouter) still refuses the same brief, and any
+// read-only role still refuses when a literal owned item is present.
+func TestDispatchReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, role, body string
+		sends            int
+	}{
+		{"reviewer-ui-no-owned", "reviewer", "Type: ui\n# Goal\nReview the panel.\n", 1},
+		{"ui-reviewer-ui-no-owned", "ui-reviewer", "Type: ui\n# Goal\nReview the panel.\n", 1},
+		{"reviewer-ui-none-marker", "reviewer", "Type: ui\n# Owned files\n- None\n", 1},
+		{"reviewer-ui-empty-owned", "reviewer", "Type: ui\n# Owned files\n\n# Report\nDone\n", 1},
+		{"scouter-ui-refuses", "scouter", "Type: ui\n# Goal\nReview the panel.\n", 0},
+		{"reviewer-ui-literal-owned-refuses", "reviewer", "Type: ui\n# Owned files\n- app.go\n", 0},
+		{"ui-reviewer-ui-literal-owned-refuses", "ui-reviewer", "Type: ui\n# Owned files\n- panel.css\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := roleDispatchFixture(t)
+			writeRoleFixture(t, f.brief, tc.body)
+			before := mustRead(t, filepath.Join(f.state, "ws", "agents.tsv"))
+			code, out, msg := f.run(t, "worker", f.brief, "--no-wait", "--role", tc.role)
+			calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "herdr.json"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			sends := countArgvPrefix(calls, []string{"agent", "prompt"})
+			if sends != tc.sends {
+				t.Fatalf("%s: sends=%d want=%d code=%d out=%q msg=%q", tc.name, sends, tc.sends, code, out, msg)
+			}
+			if tc.sends == 0 {
+				if code != 2 || !strings.Contains(msg, "asks for edits") || !strings.Contains(msg, "'"+tc.role+"'") {
+					t.Fatalf("refusal expected: code=%d msg=%q", code, msg)
+				}
+				assertRoleNoSend(t, f)
+			} else if code != 0 {
+				t.Fatalf("accept expected: code=%d out=%s msg=%q", code, out, msg)
+			}
+			if mustRead(t, filepath.Join(f.state, "ws", "agents.tsv")) != before {
+				t.Fatal("roster changed")
+			}
+		})
+	}
+}
+
+// SOH-559: a read-only/edit conflict under --no-wait publishes exactly one
+// JSON object on stdout with the existing error vocabulary, the worker
+// identity and the machine-readable cause, keeps exit 2 and the stderr remedy,
+// and creates no report, prompt or task pointer.
+func TestDispatchReadOnlyNoWaitJSON(t *testing.T) {
+	f := roleDispatchFixture(t)
+	writeRoleFixture(t, f.brief, "Type: ui\n# Owned files\n- app.go\n")
+	code, out, msg := f.run(t, "worker", f.brief, "--no-wait", "--role", "reviewer")
+	if code != 2 {
+		t.Fatalf("exit=%d out=%q msg=%q", code, out, msg)
+	}
+	if !strings.Contains(msg, "asks for edits") || !strings.Contains(msg, "'reviewer'") {
+		t.Fatalf("stderr remedy missing: %q", msg)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &fields); err != nil {
+		t.Fatalf("stdout is not one JSON object: %q err=%v", out, err)
+	}
+	if strings.Count(out, "\n") != 1 {
+		t.Fatalf("stdout is not a single line: %q", out)
+	}
+	if got := fields["wait_status"]; got != "error" {
+		t.Fatalf("wait_status=%v want error", got)
+	}
+	if got := fields["agent"]; got != "worker" {
+		t.Fatalf("agent=%v want worker", got)
+	}
+	if got := fields["role"]; got != "reviewer" {
+		t.Fatalf("role=%v want reviewer", got)
+	}
+	if got := fields["kind"]; got != "codex" {
+		t.Fatalf("kind=%v want codex", got)
+	}
+	if got := fields["cause"]; got != "read-only-edit-conflict" {
+		t.Fatalf("cause=%v", got)
+	}
+	if got := fields["report_exists"]; got != false {
+		t.Fatalf("report_exists=%v want false", got)
+	}
+	for _, key := range []string{"composed_prompt", "report", "task_report"} {
+		if got, _ := fields[key].(string); got != "" {
+			t.Fatalf("%s=%v want empty", key, got)
+		}
+	}
+	if raw, _ := fields["raw"].(string); raw == "" || !strings.Contains(raw, "asks for edits") {
+		t.Fatalf("raw=%q", raw)
+	}
+	assertRoleNoSend(t, f)
+}
+
+// The --no-wait JSON is not produced for a foreground (no --no-wait) refusal;
+// the foreground command keeps its normal stdout (no JSON, exit 2, stderr
+// remedy only).
+func TestDispatchReadOnlyForegroundNoJSON(t *testing.T) {
+	f := roleDispatchFixture(t)
+	writeRoleFixture(t, f.brief, "Type: ui\n# Owned files\n- app.go\n")
+	code, out, msg := f.run(t, "worker", f.brief, "--role", "reviewer")
+	if code != 2 || !strings.Contains(msg, "asks for edits") {
+		t.Fatalf("code=%d out=%q msg=%q", code, out, msg)
+	}
+	if strings.Contains(out, "wait_status") {
+		t.Fatalf("foreground stdout carries JSON: %q", out)
+	}
+	assertRoleNoSend(t, f)
 }
 
 // OMP fixtures bind the receipt to one settled pane identity. The hash format

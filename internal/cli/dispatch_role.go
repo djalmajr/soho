@@ -43,13 +43,22 @@ func openDispatchRole(sd, agent string) string {
 // readOnlyEditSignals returns the signals that make a brief an edit request
 // (the Type line and the literal Owned files items), the edit role to suggest
 // and the remedy text. The dispatch refusal and `lint --role` share it.
-func readOnlyEditSignals(body string) (signals []string, suggested, remedy string) {
+// SOH-559: a review-classified role (core.IsReviewRole) admits `Type: ui` —
+// a UI review reads the interface without owning files. Every other read-only
+// role keeps the Type-line refusal, and for any role a literal Owned files
+// item still refuses; the accepted UI path runs all later guards as usual.
+func readOnlyEditSignals(body, role string) (signals []string, suggested, remedy string) {
 	typeValue := dispatch.BriefType(body)
 	suggested = "implementer"
 	switch typeValue {
-	case "mechanical", "backend", "ui", "docs":
+	case "mechanical", "backend", "docs":
 		signals = append(signals, "Type: "+typeValue)
-		suggested = map[string]string{"mechanical": "tasker", "backend": "implementer", "ui": "designer", "docs": "documenter"}[typeValue]
+		suggested = map[string]string{"mechanical": "tasker", "backend": "implementer", "docs": "documenter"}[typeValue]
+	case "ui":
+		if !core.IsReviewRole(role) {
+			signals = append(signals, "Type: ui")
+			suggested = "designer"
+		}
 	}
 	// DJA-694: the read-only refusal counts only the literal "Owned files"
 	// title - a scope list under a synonym like "Arquivos" is not an edit
@@ -129,11 +138,16 @@ func ownedClosingPhrase(text string) bool {
 	return false
 }
 
-func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit bool, ctx *core.Config, env platform.Env, cwd string) {
+// readOnlyEditRefusalCause is the machine-readable reason a --no-wait
+// consumer reads when the dispatch refuses a read-only/edit conflict before
+// any send (SOH-559); the human remedy stays on stderr with exit 2.
+const readOnlyEditRefusalCause = "read-only-edit-conflict"
+
+func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string) {
 	if !core.RoleDeclaredReadOnly(role, env, cwd) {
 		return
 	}
-	signals, suggested, remedy := readOnlyEditSignals(body)
+	signals, suggested, remedy := readOnlyEditSignals(body, role)
 	if len(signals) == 0 {
 		return
 	}
@@ -148,7 +162,16 @@ func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit boo
 	if kind == "omp" {
 		editRole = fmt.Sprintf("spawn an edit-role OMP worker with %s (soho spawn %s --kind omp) and dispatch there", suggested, suggested)
 	}
-	core.DieFriction(fmt.Sprintf("dispatch: brief %s asks for edits (%s) but '%s' %s the read-only role '%s'; nothing was sent. %s, %s", brief, strings.Join(signals, ", "), agent, wording, role, editRole, remedy), 2, frictionLogPath, "dispatch")
+	message := fmt.Sprintf("dispatch: brief %s asks for edits (%s) but '%s' %s the read-only role '%s'; nothing was sent. %s, %s", brief, strings.Join(signals, ", "), agent, wording, role, editRole, remedy)
+	if noWait {
+		// A --no-wait client gets one JSON object on stdout in the existing
+		// error vocabulary: the refusal happens before the report pointer,
+		// the composed prompt and the task pointer exist, so those fields
+		// are empty and report_exists is false. The stderr remedy and exit 2
+		// stay exactly as the foreground command prints them.
+		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "cause", readOnlyEditRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+	}
+	core.DieFriction(message, 2, frictionLogPath, "dispatch")
 }
 
 // guardOMPDispatchPolicy verifies the selected role against the opening

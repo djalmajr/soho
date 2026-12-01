@@ -488,7 +488,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		core.DieFriction("could not read brief: "+brief, 2, frictionLogPath, "dispatch")
 	}
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
-	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, ctx, env, cwd)
+	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), cwd, ctx, env)
 	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, env)
 	// The report and the composed prompt follow the state dir only when the
