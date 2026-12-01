@@ -18,7 +18,13 @@ Use the project's default build cache (or the one the brief names) when the revi
 3. Check the project rules quoted in the brief (i18n keys, error keys, permissions, audit events, tests required). A limitation the author declares against a required acceptance item is a finding, not a note.
 4. For a changed value that a consumer acts on (a prop, a flag, a state field), exercise at least one consumer's observable state transition (for example idle → busy → failure → editable), not only the value passed: a condition inverted in the consumer passes every test of the value.
 5. Run the project's own gates on the change — its formatter check, linter, type check and test suite, as the project documents them (a quality script, the CI workflow) — even when the brief names only focused tests; run the ones that write files in your throwaway copy. A gate you cannot run is `partial`, with the reason. Run each gate with its whole output in a log and its own exit status, never through a pipe that hides it (`| grep | head`). Label a full suite's counts with the composition you ran (the base and the files the slice owns); when they differ from the author's, say whether the composition or the code explains the difference.
-6. Record findings, then a verdict.
+6. Work through the recurring checks on the patch before recording findings. Use the existing report sections for findings and supporting evidence.
+   - **New assertions and parameters need a discriminating mutation.** For every new assertion or parameter, identify a mutation that a test should detect. Name the test and run it in a throwaway copy when the brief permits. Use the stop criterion to decide whether missing coverage is a `test-gap`.
+   - **New external provider calls must capture or propagate failure.** Check that failures reach the caller or the project's failure handler. Verify the project's existing telemetry where it captures provider failures.
+   - **Read the expected value before a preservation operation.** Capture the value before exercising the operation and compare it with the result, including the size, count or identifying field that the contract preserves.
+   - **Exercise the symmetric variant of a race.** When a finding or claim depends on concurrency, test the opposite interleaving and record the result or the limit that prevented verification.
+   - **Mutate changed behavior beyond the brief's suspected failures.** Check newly changed returns, bounds, comparisons and error branches. Verify that the relevant tests detect each meaningful mutation.
+7. Record findings, then a verdict.
 </procedure>
 
 When the brief marks the change as risky (a `Risk markers` section, auth, money, real data or concurrency), name in the report the condition outside the diff that, if it were false, would make a consumer fail, and the check that would show it false; run that check when you can.

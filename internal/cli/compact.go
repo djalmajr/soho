@@ -601,6 +601,11 @@ type compactPiFailure struct {
 	JSON     string
 	Worker   compactPiWorker
 	Deadline time.Time
+	// TerminalFailure carries the same native Pi terminal-error proof that
+	// authorizes the same-worker fallback: true only when compactPiTerminalFailure
+	// recognized the failure line outside the composer region. Loose text
+	// matches on transcript prose never set it.
+	TerminalFailure bool
 }
 
 // compactRunWithScreens carries the local diagnostic path to dispatch without
@@ -1052,8 +1057,15 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	}
 	// The normal compact result keeps its existing matcher. Dispatch recovery
 	// additionally requires an actual Pi error line outside the input box.
-	if inDispatch && kind == "pi" && endStatus == "failed" && !compactPiTerminalFailure(budget.screen, endLine) {
-		piWorker = compactPiWorker{}
+	// One evaluation of that proof is shared with the failure record below, so
+	// the recovery hint can only fire where the same-worker fallback is
+	// authorized; prose that merely matches the text matcher leaves it false.
+	piTerminalFailure := false
+	if inDispatch && kind == "pi" && endStatus == "failed" {
+		piTerminalFailure = compactPiTerminalFailure(budget.screen, endLine)
+		if !piTerminalFailure {
+			piWorker = compactPiWorker{}
+		}
 	}
 	elapsed := platform.Now().Sub(start).Milliseconds()
 	budget.ctx = budgetCtx
@@ -1089,6 +1101,7 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 			return compactStepResult{Code: 9, PiFailure: &compactPiFailure{
 				Line: text.SanitizeCause(text.RedactSecrets(endLine)),
 				JSON: resultJSON(endStatus), Worker: piWorker, Deadline: deadline,
+				TerminalFailure: piTerminalFailure,
 			}}
 		}
 		if endStatus == "failed" {

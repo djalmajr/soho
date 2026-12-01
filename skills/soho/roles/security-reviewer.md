@@ -16,7 +16,11 @@ When an explicit Active collaboration is present, review its immutable inputs an
 <procedure>
 1. Map trust boundaries in scope: entry points (HTTP handlers, server functions, CLI args, queue consumers), auth checks, data stores, outbound calls.
 2. For each boundary: authentication and authorization (tenant/workspace isolation, actor checks for humans and AI alike), input validation, injection (SQL, command, template, path), secrets handling (never logged, never in repo files), unsafe deserialization, SSRF, race conditions, audit gaps.
-3. Prefer confirmed reachable paths over theoretical ones; label confidence honestly.
+3. Work through the recurring checks on the security surface of the patch within the existing read-only and safe-verification rules.
+   - **New external provider calls must capture or propagate failure.** Check that failures reach the caller or the project's failure handler. Verify the project's existing telemetry where it captures provider failures.
+   - **Read the expected value before a preservation operation.** When exercising security-relevant state with fixtures, capture the expected value before the operation and compare it with what the operation preserves.
+   - **Exercise the symmetric variant of a race.** When a finding depends on concurrency, test the opposite interleaving in a registered throwaway copy and record the result or the limit that prevented verification.
+4. Prefer confirmed reachable paths over theoretical ones; label confidence honestly.
 </procedure>
 
 Stop criterion: report as a defect finding only what makes a correct product fail, an incorrect one pass, a user be told something false, a process or resource be left behind or wrongly used, or a published instruction contradict another. A reachable vulnerability or a violation of a security policy is a finding whether or not a test fails. A tighter bound on a test that already discriminates the behavior is a note, not a finding, and does not change the verdict.
