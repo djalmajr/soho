@@ -338,10 +338,12 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 		clockStep                           time.Duration
 		sends                               int
 		replaceAfterScreen                  bool
+		amend                               bool
 	}{
 		{name: "idle", state: idle, screen: empty, ending: compactScreens.piFailed, sends: 1},
 		{name: "busy", state: strings.Replace(idle, `"idle"`, `"working"`, 1), screen: empty, ending: compactScreens.piFailed},
 		{name: "draft", state: idle, screen: strings.Replace(empty, "\n\n", "\nunsent draft\n", 1), ending: compactScreens.piFailed},
+		{name: "amendment keeps the open task", state: idle, screen: strings.Replace(empty, "\n\n", "\nunsent draft\n", 1), ending: compactScreens.piFailed, amend: true},
 		{name: "different session", state: strings.Replace(idle, "session-1", "session-2", 1), screen: empty, ending: compactScreens.piFailed},
 		{name: "different session after screen", state: strings.Replace(idle, "session-1", "session-2", 1), screen: empty, ending: compactScreens.piFailed, replaceAfterScreen: true},
 		{name: "different pane", state: strings.Replace(idle, `"p1"`, `"p2"`, 1), screen: empty, ending: compactScreens.piFailed},
@@ -357,6 +359,25 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 				step = 500 * time.Millisecond
 			}
 			f := newCompactPhaseDispatchFixture(t, "", step)
+			retryBrief := filepath.Join(f.root, "retry brief.md")
+			if err := os.Rename(f.brief, retryBrief); err != nil {
+				t.Fatal(err)
+			}
+			f.brief = retryBrief
+			args := []string{"worker", f.brief, "--compact", "--no-wait"}
+			pointerPath := taskreport.TaskReportPointerPath(f.stateDir, "worker")
+			var previousPointer string
+			if tc.amend {
+				previous := filepath.Join(f.stateDir, "reports", "previous.md")
+				if err := writeReportPointer(filepath.Join(f.stateDir, "last-report-worker"), previous); err != nil {
+					t.Fatal(err)
+				}
+				if err := taskreport.WriteTaskReportPointer(f.stateDir, "worker", jsonjs.O("current", previous, "role", "implementer")); err != nil {
+					t.Fatal(err)
+				}
+				previousPointer = mustRead(t, pointerPath)
+				args = append(args, "--amend")
+			}
 			rosterPath := filepath.Join(f.stateDir, "agents.tsv")
 			row := core.RosterLine(f.stateDir, "worker")
 			row = strings.Replace(row, "\tcodex\t", "\tpi\t", 1)
@@ -396,7 +417,7 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 			var code int
 			var out, stderr string
 			if release != "" {
-				result := f.runAsync(t, "worker", f.brief, "--compact", "--no-wait")
+				result := f.runAsync(t, args...)
 				deadline := time.Now().Add(8 * time.Second)
 				for countArgvPrefix(f.calls(t), visible) == 0 {
 					select {
@@ -425,7 +446,7 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 				got := <-result
 				code, out, stderr = got.code, got.out, got.err
 			} else {
-				code, out, stderr = f.run(t, "worker", f.brief, "--compact", "--no-wait")
+				code, out, stderr = f.run(t, args...)
 			}
 			compactPhaseMarkerAbsent(t, marker)
 			calls := f.calls(t)
@@ -434,6 +455,15 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 			}
 			if n := countArgvPrefix(calls, []string{"agent", "prompt"}); n != tc.sends {
 				t.Fatalf("brief sends=%d, want %d; code=%d stdout=%q stderr=%q", n, tc.sends, code, out, stderr)
+			}
+			recovery := "after the worker settles and you save any draft, run soho reopen worker. Then run soho dispatch worker '" + retryBrief + "' --role implementer."
+			recoveryCount := 0
+			if tc.sends == 0 && tc.ending == compactScreens.piFailed && !tc.amend {
+				recoveryCount = 1
+			}
+			if strings.Count(stderr, recovery) != recoveryCount ||
+				strings.Count(stderr, "run soho reopen worker") != recoveryCount {
+				t.Fatalf("recovery notice count should be %d for %q, stderr=%q", recoveryCount, recovery, stderr)
 			}
 			if tc.sends == 1 {
 				if code != 0 || strings.Count(strings.TrimSpace(out), "\n") != 0 ||
@@ -461,6 +491,13 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 			}
 			if strings.Contains(out, `"compact"`) {
 				t.Fatalf("a refused dispatch reported a compact outcome: code=%d stdout=%q", code, out)
+			}
+			if tc.amend {
+				if !strings.Contains(stderr, "retry the amendment without --compact") ||
+					mustRead(t, pointerPath) != previousPointer {
+					t.Fatalf("amendment must preserve the previous task and offer a retry, stderr=%q", stderr)
+				}
+				return
 			}
 			compactPhaseNoTaskState(t, f)
 		})

@@ -606,14 +606,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if compactProof(kind) == "" {
 			core.Warn(fmt.Sprintf("dispatch: --compact skipped: kind '%s' has no verified compact command", kind), frictionLogPath, "dispatch")
 		} else {
-			result := dispatchCompactPhase(compactPhaseDispatchOptions{
+			options := compactPhaseDispatchOptions{
 				Agent: agent, Pane: at(1), Kind: kind, Role: role, Lane: lane, Model: model,
 				Brief: brief, SD: sd, TimeoutMS: compactTimeoutMS, Ctx: ctx, Env: env, Cwd: cwd,
-			})
+			}
+			result := dispatchCompactPhase(options)
 			if result.Code != 0 {
 				if result.PiFailure == nil || !result.PhaseMarkerRemoved ||
 					!compactPiFallbackReady(result.PiFailure, svc, sd, agent, at(1), line, ceiling) {
-					return dispatchCompactFailure(agent, compactTimeoutMS, result)
+					return dispatchCompactFailure(options, result, amend)
 				}
 				core.Warn(fmt.Sprintf("dispatch: compact of '%s' failed (%q); continuing with the brief because the Pi worker is idle with an empty composer", agent, result.PiFailure.Line), frictionLogPath, "dispatch")
 				compactFailed = true
@@ -1734,12 +1735,22 @@ func compactPhaseDispatch(opts compactPhaseDispatchOptions) compactStepResult {
 	return result
 }
 
-func dispatchCompactFailure(agent string, timeoutMS int64, result compactStepResult) int {
+func dispatchCompactFailure(options compactPhaseDispatchOptions, result compactStepResult, amend bool) int {
+	agent, timeoutMS := options.Agent, options.TimeoutMS
 	if result.PiFailure != nil {
 		core.Warn(fmt.Sprintf("compact: '%s' reported %q; nothing was compacted", agent, result.PiFailure.Line), frictionLogPath, "compact")
 		fmt.Fprintln(platform.Stdout, result.PiFailure.JSON)
 	}
 	fmt.Fprintf(platform.Stderr, "soho: dispatch: the compact step of '%s' did not finish (exit %d); the brief was not sent\n", agent, result.Code)
+	if result.PiFailure != nil && result.PiFailure.TerminalFailure && result.PhaseMarkerRemoved {
+		if amend {
+			fmt.Fprintln(platform.Stderr, "soho: dispatch: keep the current worker to preserve the open task. After it settles, retry the amendment without --compact.")
+		} else {
+			target := reopenShellQuote(agent)
+			fmt.Fprintf(platform.Stderr, "soho: dispatch: after the worker settles and you save any draft, run soho reopen %s. Then run soho dispatch %s %s --role %s.\n",
+				target, target, reopenShellQuote(options.Brief), reopenShellQuote(options.Role))
+		}
+	}
 	if result.Code == 9 && result.PiFailure == nil {
 		warning := fmt.Sprintf("dispatch: compact of '%s' timed out after %ss (compact_timeout=%d); the brief was not sent", agent, compactTimeoutSeconds(timeoutMS), timeoutMS)
 		if result.Screens != "" {
