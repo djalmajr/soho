@@ -752,12 +752,14 @@ func TestDoctorGroupWarningsAndPresetCapacityFallback(t *testing.T) {
 	ctx := tm6DoctorConfig(map[string]string{"lane_build_roles": "implementer", "lane_build_kind": "pi", "lane_reviews_kind": "codex\x1b[0m"}, "project")
 	var out strings.Builder
 	doctorLaneWarnings(ctx, env, root, &Say{Out: &out})
-	for _, want := range []string{"role critical-implementer is outside every group", "role job-orchestrator is outside every group", "lane.<group>.roles", `codex\x1b[0m`} {
+	// SOH-559: a role the operator left out of every group creates no
+	// baseline-presence warning; the quoted orphan key line stays.
+	for _, want := range []string{`codex\x1b[0m`} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in %s", want, out.String())
 		}
 	}
-	for _, forbidden := range []string{"role planner is outside", "role implementer is outside", "lane.build.kind no longer applies", "\x1b"} {
+	for _, forbidden := range []string{"outside every group", "lane.<group>.roles", "role planner is outside", "role implementer is outside", "lane.build.kind no longer applies", "\x1b"} {
 		if strings.Contains(out.String(), forbidden) {
 			t.Errorf("unexpected %q in %s", forbidden, out.String())
 		}

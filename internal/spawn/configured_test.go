@@ -62,7 +62,11 @@ func TestConfiguredSpawnReuseConsumer(t *testing.T) {
 				row := []string{"old", "p-old", "opencode", "scouter", "opencode", "1", f.cwd, "now", "provider/model#variant", "ask", "scouter", "", "", "", "high"}
 				if mode.requestedName != "" {
 					f.env["SOHO_LANES"] = "on"
-					for k, v := range map[string]string{"lane_build_roles": "worker", "lane_build_kind": "opencode", "lane_build_panes": "1"} {
+					// SOH-559: the roster row below sits in the build lane through
+					// its recorded column; the scout lane keeps its scouter role
+					// admitted, which is what keeps that row charged in the
+					// first place.
+					for k, v := range map[string]string{"lane_build_roles": "worker", "lane_build_kind": "opencode", "lane_build_panes": "1", "lane_scout_roles": "scouter"} {
 						f.ctx.Entries[k] = core.ConfigEntry{Value: v, Source: "project"}
 						f.ctx.Order = append(f.ctx.Order, k)
 					}
