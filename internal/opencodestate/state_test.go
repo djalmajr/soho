@@ -275,6 +275,30 @@ func tabsFixtureEnv(t *testing.T, content string) (platform.Env, string) {
 	return env, tabsPath
 }
 
+// observedFixtureMode writes a probe file the way the fixtures create their
+// files and returns the permissions the platform reports for it. Windows
+// stores no mode bits (it keeps the read-only flag alone, so a writable file
+// reports 0666 and a read-only one 0444), while POSIX platforms report the
+// create mode itself. A test that pins the mode of a fixture file takes its
+// expectation from this reading instead of the literal create mode, so the
+// check detects changes to the reported permissions on POSIX and changes to
+// the read-only flag on Windows.
+func observedFixtureMode(t *testing.T, mode os.FileMode) os.FileMode {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(path, []byte("probe"), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode().Perm()
+}
+
 func TestRemoveTabs(t *testing.T) {
 	const full = `{"cwd":{"/work/a":{"tabs":[{"sessionID":"ses_w","title":"mine"},{"sessionID":"ses_keep","title":"yours"}],"unread":{"ses_w":1,"ses_keep":1},"extra":{"keep":true}},"/work/b":{"tabs":[{"sessionID":"ses_w"}],"unread":{}}},"global":{"tabs":[{"sessionID":"ses_w"},{"sessionID":"ses_g"}],"unread":{"ses_w":1}},"unknownSection":[1,2]}`
 
@@ -320,6 +344,18 @@ func TestRemoveTabs(t *testing.T) {
 
 	t.Run("the mode is kept and no temporary file is left", func(t *testing.T) {
 		env, tabsPath := tabsFixtureEnv(t, full)
+		before, err := os.Lstat(tabsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The expectation is the mode this platform reports for a file the
+		// fixture wrote with 0600 (0666 on Windows, which tracks only the
+		// read-only bit), observed on its own probe file and never read back
+		// from the file RemoveTabs rewrote.
+		wantMode := observedFixtureMode(t, 0o600)
+		if got := before.Mode().Perm(); got != wantMode {
+			t.Fatalf("the fixture mode=%v; want %v, the mode this platform reports for a 0600 file", got, wantMode)
+		}
 		if _, err := RemoveTabs(env, "ses_w"); err != nil {
 			t.Fatal(err)
 		}
@@ -327,8 +363,8 @@ func TestRemoveTabs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("mode=%v; want 0600", info.Mode().Perm())
+		if info.Mode().Perm() != wantMode {
+			t.Fatalf("mode=%v; want the mode the fixture was created with (%v) kept", info.Mode().Perm(), wantMode)
 		}
 		entries, err := os.ReadDir(filepath.Dir(tabsPath))
 		if err != nil {

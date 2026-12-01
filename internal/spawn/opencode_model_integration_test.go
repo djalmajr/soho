@@ -204,6 +204,20 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 				argv = []string{"worker", "--model", model}
 			}
 			cwd, bin, state, env, ctx := hcSpawnFixture(t, role, kind)
+			// The refusal names opencode's own recents path, which follows
+			// XDG_STATE_HOME before the effective home. The fixture's state
+			// root is soho's (SOHO_DIR), not opencode's, and the fixture pins
+			// no USERPROFILE, so on Windows the effective home is the
+			// per-process test home rather than the fixture root. This case
+			// therefore pins the hint with its own explicit XDG_STATE_HOME
+			// fixture and an expected path assembled from its literals, never
+			// from OpenCodeRecentsPath itself.
+			xdgState := filepath.Join(t.TempDir(), "opencode-state")
+			if err := os.MkdirAll(xdgState, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			env["XDG_STATE_HOME"] = xdgState
+			wantRecents := filepath.Join(xdgState, "opencode", "model.json")
 			getRecord := opencodePrimaryRecord("t7")
 			if kind == "pi" {
 				getRecord = hcReadyWorker
@@ -254,9 +268,8 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 				if !strings.Contains(stderr.String(), tc.wantErr) {
 					t.Errorf("stderr missing %q: %s", tc.wantErr, stderr)
 				}
-				recents := filepath.Join(filepath.Dir(state), ".local", "state", "opencode", "model.json")
-				if !strings.Contains(stderr.String(), recents) {
-					t.Errorf("stderr missing the recents hint %q: %s", recents, stderr)
+				if !strings.Contains(stderr.String(), wantRecents) {
+					t.Errorf("stderr missing the recents hint %q: %s", wantRecents, stderr)
 				}
 				if kills != 1 || rms != 1 {
 					t.Fatalf("close calls=%v, want the just-opened worker closed", calls)
