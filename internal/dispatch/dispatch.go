@@ -51,6 +51,22 @@ const sharedTreeNote = "- Another worker edits this same tree now: run the globa
 
 const mcpNoneNote = "- The orchestrator asked for you to run without MCP servers (mcp: none): project instructions to query MCP services (memory, trackers) do not apply to this task, and an MCP tool you cannot reach is not a gap to report.\n"
 
+// reportPublishMarker is the distinctive step prefix inside
+// reportPublishNote. A composed prompt carries the atomic publication
+// contract exactly when it holds this text; dispatch records the pointer
+// discriminator from the composed prompt itself (GH-565), so the recorded
+// state can never disagree with what the worker was told. Only a brief
+// quoting the publish step verbatim could add the text by accident.
+const reportPublishMarker = "Publish it atomically:"
+
+// PromptAtomicReportPublish reports whether a composed prompt carries the
+// atomic report publication contract's publish step. Dispatch feeds it the
+// final composed text (brief and amendment alike) and records
+// taskreport.AtomicReportKey in the task pointer when it returns true.
+func PromptAtomicReportPublish(prompt string) bool {
+	return strings.Contains(prompt, reportPublishMarker)
+}
+
 // reportPublishNote is the standard report contract's publish step, emitted
 // only when no active collaboration overrides normal completion. The wait
 // loop resolves the report at its exact dispatched path and its renamed

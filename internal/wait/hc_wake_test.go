@@ -451,6 +451,317 @@ func equalArgv(got, want []string) bool {
 	return true
 }
 
+// GH-565: the atomic-report fast path. A pointer that records the atomic
+// publication contract (taskreport.AtomicReportKey) lets the exact assigned
+// report settle on the first poll that finds it complete, while every poll
+// reports working: the rename already published the file, so no idle screen
+// and no settled grace is needed. The controls prove each gate: a pointer
+// without the field, a field whose current names another path, the `.part`
+// staging file alone, and a matching submit-failed marker.
+
+const (
+	atomicReportBody   = "# Report\n\nDone.\n\n## Files changed\n\n- src/a.go: changed\n"
+	atomicReportStable = "worker-run1.stable.md"
+)
+
+// writeAtomicPointer writes the worker pointer: the stable path is always
+// the fixture reports dir, current and the contract field are the case.
+func writeAtomicPointer(t *testing.T, f *hcWakeFixture, current, contract string) string {
+	t.Helper()
+	stable := filepath.Join(f.sd, "reports", atomicReportStable)
+	content := fmt.Sprintf(`{"version":1,"task_report":%q,"current":%q,"history":[],"role":"implementer","pane":"p0a"%s}`+"\n", stable, current, contract)
+	if err := os.WriteFile(filepath.Join(f.sd, "task-report-worker.json"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return stable
+}
+
+// installAlwaysWorking answers every worker poll with a working frame (no
+// idle frame ever) and every pause with the ended turn.
+func installAlwaysWorking(t *testing.T, f *hcWakeFixture) {
+	t.Helper()
+	f.installHc(t,
+		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeWorking5},
+		fakecli.Rule{Argv: []string{"wait", "worker"}, ArgvPrefix: true, Stdout: hcWakeWaitTurn(6)},
+	)
+}
+
+// TestWaitHcAtomicReportSettlesWhileWorking (GH-565): the pointer records
+// the contract, the exact assigned report holds the recorded role's shape,
+// and the pane reports working on every poll. The plain wait settles on the
+// first poll with the existing done JSON and settlement (the task-report
+// copy runs and the line names the stable path), never seeing an idle
+// frame: the fake hc answers working on every get and is never asked again.
+// The done line is the existing one: status done, the dispatched report,
+// the task_report stable copy, no grace message on stderr.
+func TestWaitHcAtomicReportSettlesWhileWorking(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stable := writeAtomicPointer(t, f, f.report, `,"atomic_report":1`)
+	if err := os.WriteFile(f.report, []byte(atomicReportBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 0)
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q, want the done exit on the first working poll", code, out, stderr)
+	}
+	if !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"report":"`+f.report+`"`) {
+		t.Fatalf("out=%q, want the existing done line with the dispatched path", out)
+	}
+	if !strings.Contains(out, `"task_report":"`+stable+`"`) {
+		t.Fatalf("out=%q, want the task-report settlement copy named by the existing settlement", out)
+	}
+	if copied, err := os.ReadFile(stable); err != nil || string(copied) != atomicReportBody {
+		t.Fatalf("settlement copy=%q err=%v, want the report bytes", copied, err)
+	}
+	// The settlement happens on the loop's first pass: one state read, no
+	// pause and no wake at all (the grace path pauses at least once between
+	// its passes, and its state reads only start on the second pass).
+	if got := f.getPolls(t); got != 1 {
+		t.Fatalf("polls=%d, want one state read on the first working pass", got)
+	}
+	if waits := len(f.waitCalls(t)); waits != 0 {
+		t.Fatalf("wakes=%d, want the fast path to leave the loop before any pause", waits)
+	}
+	if strings.Contains(stderr, "complete report stable") || strings.Contains(stderr, "still working after") {
+		t.Fatalf("stderr=%q, want no grace-ceiling line on the fast path", stderr)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportObserverSettlesWithoutSideEffects (GH-565): the
+// `wait --wake` child runs the same loop under observe, so the same fast
+// path prints the done observe line on the first working poll and leaves
+// the report unsettled: no task-report copy, no settlement fields.
+func TestWaitHcAtomicReportObserverSettlesWithoutSideEffects(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stable := writeAtomicPointer(t, f, f.report, `,"atomic_report":1`)
+	if err := os.WriteFile(f.report, []byte(atomicReportBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := runObserveWait(t, f)
+	if code != 0 {
+		t.Fatalf("observer code=%d out=%q stderr=%q, want the done exit on the first working poll", code, out, stderr)
+	}
+	if !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"observe":true`) {
+		t.Fatalf("observer out=%q, want the observe done line", out)
+	}
+	if strings.Contains(out, `"task_report"`) {
+		t.Fatalf("observer out=%q, want no settlement fields from the observer", out)
+	}
+	if _, err := os.Stat(stable); !os.IsNotExist(err) {
+		t.Fatalf("the observer settled the task-report copy (stat err=%v)", err)
+	}
+	if got := f.getPolls(t); got != 1 {
+		t.Fatalf("polls=%d, want one state read on the first working pass", got)
+	}
+	if waits := len(f.waitCalls(t)); waits != 0 {
+		t.Fatalf("wakes=%d, want the observer to exit on the first pass", waits)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportOldPointerKeepsTheGracePath (GH-565 control): the
+// same working pane and complete report, but the pointer has no contract
+// field — the existing SOH-529 grace decides: not on the first poll, and
+// the settling line names the complete-report grace. The absence of the
+// discriminator, not the shape, is what keeps the old behavior.
+func TestWaitHcAtomicReportOldPointerKeepsTheGracePath(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, f.report, "")
+	if err := os.WriteFile(f.report, []byte(atomicReportBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 0)
+	if code != 0 || !strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the grace-path done", code, out, stderr)
+	}
+	if got := f.getPolls(t); got < 2 || len(f.waitCalls(t)) < 1 {
+		t.Fatalf("polls=%d wakes=%d, want the old pointer to keep the multi-pass grace path (a pause between state reads)", got, len(f.waitCalls(t)))
+	}
+	if !strings.Contains(stderr, "complete report stable") {
+		t.Fatalf("stderr=%q, want the complete-report grace line from the existing ceiling", stderr)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportMismatchedPointerKeepsTheGracePath (GH-565
+// control): the field is present but the pointer's current names the prior
+// report path while the on-disk report is at another path — a prior or
+// rescued report never takes the fast path.
+func TestWaitHcAtomicReportMismatchedPointerKeepsTheGracePath(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	prior := filepath.Join(f.sd, "reports", "worker-run0.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, prior, `,"atomic_report":1`)
+	if err := os.WriteFile(f.report, []byte(atomicReportBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 0)
+	if code != 0 || !strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the grace-path done", code, out, stderr)
+	}
+	if got := f.getPolls(t); got < 2 || len(f.waitCalls(t)) < 1 {
+		t.Fatalf("polls=%d wakes=%d, want the mismatched pointer to keep the multi-pass grace path", got, len(f.waitCalls(t)))
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportStagedFileNeverTakesFastPath (GH-565 control): the
+// contract is recorded but the exact path holds only the `.md.part`
+// staging file, and every poll reports working: the wait stays pending and
+// reaches the existing timeout (exit 9) — the staging file alone never
+// settles, and the fast path adds no new completion signal.
+func TestWaitHcAtomicReportStagedFileNeverTakesFastPath(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, f.report, `,"atomic_report":1`)
+	if err := os.WriteFile(f.report+".part", []byte(atomicReportBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 30000)
+	if code != 9 {
+		t.Fatalf("code=%d out=%q stderr=%q, want the unchanged timeout exit while only the staging file exists", code, out, stderr)
+	}
+	if strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("out=%q, want no done line for the staging file", out)
+	}
+	if _, err := os.Stat(f.report + ".part"); err != nil {
+		t.Fatalf("the staging file must survive the wait untouched: %v", err)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportIncompleteFileNeverTakesFastPath (GH-565 control):
+// the contract is recorded, the exact path exists and every poll reports
+// working, but the file does not hold the recorded role's complete shape
+// (no Files changed section for an implementer): the existing report
+// validity decides — the fast path stays off and the wait reaches the
+// unchanged timeout instead of settling a half-written report.
+func TestWaitHcAtomicReportIncompleteFileNeverTakesFastPath(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, f.report, `,"atomic_report":1`)
+	if err := os.WriteFile(f.report, []byte("# Report\n\nWork in progress.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 30000)
+	if code != 9 {
+		t.Fatalf("code=%d out=%q stderr=%q, want the unchanged timeout exit for an incomplete file", code, out, stderr)
+	}
+	if strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("out=%q, want no done line for an incomplete report", out)
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportPointerToStagedPathKeepsTheGracePath (GH-565
+// control): a pointer whose current itself names a `.part` path (a rescued
+// or hand-planted pointer — dispatch never assigns one) must not take the
+// fast path even while the file at that path holds the complete shape: the
+// staging suffix, not the shape, keeps the existing grace behavior.
+func TestWaitHcAtomicReportPointerToStagedPathKeepsTheGracePath(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	staged := filepath.Join(f.sd, "reports", "worker-run1.md.part")
+	f.report = staged
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicPointer(t, f, staged, `,"atomic_report":1`)
+	if err := os.WriteFile(staged, []byte(atomicReportBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(staged+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 0)
+	if code != 0 || !strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the grace-path done", code, out, stderr)
+	}
+	if got := f.getPolls(t); got < 2 || len(f.waitCalls(t)) < 1 {
+		t.Fatalf("polls=%d wakes=%d, want the staging suffix to keep the multi-pass grace path", got, len(f.waitCalls(t)))
+	}
+	f.assertNoHerdr(t)
+}
+
+// TestWaitHcAtomicReportSubmitFailureKeepsPrecedence (GH-565 control): a
+// matching submit-failed marker for the contracted pointer means the exact
+// report on disk belongs to the previous task: the wait answers the
+// existing submission-failed line (exit 15) and the fast path never probes,
+// so a failed submission cannot be settled away by a complete file.
+func TestWaitHcAtomicReportSubmitFailureKeepsPrecedence(t *testing.T) {
+	f := newHcWakeFixture(t, "1", "none")
+	f.report = filepath.Join(f.sd, "reports", "worker-run1.md")
+	if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stable := writeAtomicPointer(t, f, f.report, `,"atomic_report":1`)
+	if err := os.WriteFile(f.report, []byte(atomicReportBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := fmt.Sprintf("123 %s %s\n", strings.Repeat("a", 64), stable)
+	if err := os.WriteFile(filepath.Join(f.sd, "wait", "worker.submit-failed"), []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAlwaysWorking(t, f)
+	code, out, stderr := f.runWait(t, true, 30000)
+	if code != 15 || !strings.Contains(out, `"cause":"submission-failed"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the existing submission-failed answer", code, out, stderr)
+	}
+	if strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("out=%q, want the fast path to never settle a failed submission", out)
+	}
+	f.assertNoHerdr(t)
+}
+
 // TestWaitHcStagedReportPublishesOnlyOnRename (GH-565): a worker publishing
 // atomically stages the report as the dispatched path plus a `.part` suffix.
 // While only the staging file exists, the wait keeps the existing

@@ -822,6 +822,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 	}
 	pointer := jsonjs.O("version", 1, "task_report", taskReport, "current", report, "history", history, "role", role)
+	// GH-565: record the atomic publication contract in the pointer exactly
+	// when this dispatch's (or amendment's) composed prompt carried its
+	// publish step — the text the worker actually received decides, so an
+	// amendment under an active collaboration, which drops the step, also
+	// drops the discriminator and keeps the old grace behavior.
+	if dispatch.PromptAtomicReportPublish(prompt) {
+		pointer.Set(taskreport.AtomicReportKey, 1)
+	}
 	if err := taskreport.WriteTaskReportPointer(sd, agent, pointer); err != nil {
 		panic(err)
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
+	"github.com/djalmajr/soho/internal/taskreport"
 )
 
 // reportShape is what one role's final report needs, judged by shape.
@@ -137,6 +138,33 @@ func reportCompleteForTask(sd, agent, report string) bool {
 		return false
 	}
 	return reportIsComplete(TaskRole(sd, agent), text)
+}
+
+// atomicAssignedReport is the GH-565 fast path: on the native transport, a
+// task whose pointer records the atomic publication contract (the dispatch
+// or amendment emitted the publish step) is final the moment the pointer's
+// exact current report exists and holds the recorded role's complete final
+// shape — the rename published it, so no idle screen and no settled grace
+// is needed, and a pane that keeps reporting working cannot hold the
+// settlement. The point-of-use check re-reads pointer and file each call: a
+// previous path (LastReport pointing at an older report), a pointer without
+// the discriminator, a `.md.part` staging path, or an incomplete file keeps
+// the existing grace and completeness behavior. Collaboration and failed
+// submissions are decided before the probe runs, so they keep precedence
+// here too.
+func atomicAssignedReport(sd, agent, report string, env platform.Env) bool {
+	if env.Get("SOHO_TRANSPORT") != "hc" || report == "" || strings.HasSuffix(report, ".part") {
+		return false
+	}
+	pointer := taskreport.ReadTaskReportPointer(sd, agent)
+	if !taskreport.PointerAtomicReport(pointer) {
+		return false
+	}
+	current, _ := pointer.Get("current")
+	if path, ok := current.(string); !ok || path == "" || path != report {
+		return false
+	}
+	return reportCompleteForTask(sd, agent, report)
 }
 
 // reportWorkingFinalLine picks the stderr line naming why the stable report

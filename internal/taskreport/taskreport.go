@@ -18,6 +18,38 @@ func TaskReportPointerPath(sd, agent string) string {
 	return filepath.Join(sd, "task-report-"+agent+".json")
 }
 
+// AtomicReportKey is the additive pointer field GH-565 records when the
+// task's dispatch or amendment emitted the atomic report publication
+// contract (the composed prompt's publish step): the worker publishes the
+// final report by renaming a `.part` staging file onto the pointer's
+// current path, so that exact file, once it holds its role's complete
+// final shape, is final without any idle screen. Version 1 stores the
+// integer 1 as the one documented discriminator; pointers written before
+// the contract carry no field and keep the grace and completeness
+// behavior of every existing consumer.
+const AtomicReportKey = "atomic_report"
+
+// PointerAtomicReport reports whether a parsed pointer records version 1 of
+// the atomic publication contract. The number is read the way validPointer
+// reads the pointer version (parsed JSON gives float64, hand-built objects
+// may hold int); any other value, present or not, is no contract.
+func PointerAtomicReport(pointer *jsonjs.Object) bool {
+	if pointer == nil {
+		return false
+	}
+	value, ok := pointer.Get(AtomicReportKey)
+	if !ok {
+		return false
+	}
+	switch number := value.(type) {
+	case float64:
+		return number == 1
+	case int:
+		return number == 1
+	}
+	return false
+}
+
 // ParseTaskReportPointer validates the pointer bytes with the same check
 // ReadTaskReportPointer applies after its path read: a valid version 1
 // pointer, or nil for unreadable or invalid bytes. The read-only
