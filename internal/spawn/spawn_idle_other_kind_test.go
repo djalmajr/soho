@@ -44,7 +44,11 @@ func m1Fixture(t *testing.T, oldKind, oldState string, extraOld ...string) spawn
 	f.ctx.Entries["lane_build_roles"] = core.ConfigEntry{Value: "worker", Source: "project"}
 	f.ctx.Entries["lane_build_kind"] = core.ConfigEntry{Value: "codex", Source: "project"}
 	f.ctx.Entries["lane_build_panes"] = core.ConfigEntry{Value: "2", Source: "project"}
-	f.ctx.Order = []string{"lane_build_roles", "lane_build_kind", "lane_build_panes"}
+	// SOH-559: the rows below sit in the build lane through their recorded
+	// column; the ops lane keeps their tasker role admitted, which is what
+	// keeps those rows charged in the first place.
+	f.ctx.Entries["lane_ops_roles"] = core.ConfigEntry{Value: "tasker", Source: "project"}
+	f.ctx.Order = []string{"lane_build_roles", "lane_build_kind", "lane_build_panes", "lane_ops_roles"}
 	rows := []string{}
 	for _, name := range olds {
 		// name, pane, kind, role, family, created_pane, cwd, started,

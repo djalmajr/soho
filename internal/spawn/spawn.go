@@ -1357,6 +1357,28 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !explicitEnv {
 		o = parseArgs(argv, cwd)
 	}
+	// SOH-559: the one shared legacy-name resolution precedes the lane
+	// refusal, the settings defaults, kind/model/effort, prompt composition
+	// and admission, so a launched alias carries the canonical role's
+	// effective settings and persists the canonical name. A retired name
+	// with a configured role.<name>.* pin refuses before launch: the pin is
+	// never silently dropped for the canonical role's provider or model.
+	// The operator sees the resolution once on stderr, and only when the
+	// command reaches its success path (a later refusal is its own message).
+	if rr := core.ResolveLegacyRoleName(ctx, env, cwd, o.role); rr.Refuses() {
+		core.DieFriction(fmt.Sprintf("spawn: role '%s' is retired and belongs to no lane, but %s are configured (kept on disk); %s", o.role, strings.Join(rr.LegacyKeys, ", "), core.LegacyRoleMigrationHint(o.role, rr.LegacyKeys)), 3, "", "")
+	} else if rr.Alias != "" {
+		aliasNotice := fmt.Sprintf("soho: spawn: role alias '%s' resolved to role '%s'", rr.Alias, rr.Role)
+		o.role = rr.Role
+		if !admissionOnly {
+			defer func() {
+				if value := recover(); value != nil {
+					panic(value)
+				}
+				_, _ = fmt.Fprintln(platform.Stderr, aliasNotice)
+			}()
+		}
+	}
 	// SOH-559: a known role that belongs to no effective lane is refused at
 	// the earliest point, ahead of the native-argument and role-settings
 	// fallback reads below and ahead of the caller gate. Unknown roles skip

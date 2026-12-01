@@ -18,6 +18,126 @@ const ReviewRolesAll = "reviewer security-reviewer ui-reviewer inspector validat
 
 var repeatedSpacesRE = regexp.MustCompile(` +`)
 
+// legacyRoleAliases maps each retired worker role name to the canonical
+// role that carries its work. planner stays in the orchestrator and the
+// orchestrator roles are never aliased; the retired critical work remains
+// available through the explicit effort flag.
+var legacyRoleAliases = map[string]string{
+	"tasker":               "implementer",
+	"documenter":           "implementer",
+	"tester":               "implementer",
+	"designer":             "implementer",
+	"critical-implementer": "implementer",
+	"researcher":           "scouter",
+	"security-reviewer":    "reviewer",
+	"ui-reviewer":          "reviewer",
+	"validator":            "reviewer",
+}
+
+// LegacyRoleAlias reports the canonical role a retired worker name maps to.
+func LegacyRoleAlias(role string) (string, bool) {
+	canonical, ok := legacyRoleAliases[role]
+	return canonical, ok
+}
+
+// LegacyRoleName is the outcome of the one shared legacy-name resolution:
+// the name the command continues with, the retired name when the resolution
+// replaced it (Alias), and the role.<name>.* settings that force a refusal
+// before launch or send. A legacy pin must never be silently ignored in
+// favor of the canonical role's provider or model, so a refused result
+// keeps Role unchanged and carries the dotted setting names in LegacyKeys.
+type LegacyRoleName struct {
+	Role       string
+	Alias      string
+	LegacyKeys []string
+}
+
+// Refuses reports whether the caller must refuse before launch or send.
+func (r LegacyRoleName) Refuses() bool { return len(r.LegacyKeys) > 0 }
+
+// legacyRoleSettingAttrs are the role-scoped settings a legacy pin can hold.
+var legacyRoleSettingAttrs = []string{"kind", "model", "effort", "approvals", "mcp"}
+
+// ResolveLegacyRoleName resolves one requested role name for a launch or an
+// explicit dispatch role, before defaults, kind/model/effort, prompt
+// composition and admission, so an old name never reaches the resolution
+// point with its retired identity. The rules, in order:
+//   - lanes=off keeps the legacy behavior exactly (no aliasing, no refusal);
+//   - a name that is not a retired alias is returned unchanged, including
+//     planner, sub-orchestrator and job-orchestrator;
+//   - a project or SOHO_ROLES role file for the requested name keeps it
+//     authoritative as a custom role;
+//   - a lane entry that explicitly names the old role keeps it functional;
+//   - when the name belongs to no lane but role.<name>.* is configured, the
+//     result Refuses and the caller stops before launch or send;
+//   - otherwise the canonical role's name is returned with Alias set, so
+//     the command runs the canonical role's effective settings and persists
+//     the canonical name.
+func ResolveLegacyRoleName(ctx *Config, env platform.Env, cwd, role string) LegacyRoleName {
+	res := LegacyRoleName{Role: role}
+	if _, ok := legacyRoleAliases[role]; !ok {
+		return res
+	}
+	if ctx == nil {
+		loaded := LoadConfig(env, cwd)
+		ctx = &loaded
+	}
+	if !LanesEnabled(ctx, env) {
+		return res
+	}
+	if legacyCustomRoleFile(role, env, cwd) != "" {
+		return res
+	}
+	if LaneOfRole(ctx, role, env) != "" {
+		return res
+	}
+	if keys := legacyRoleSettings(role, ctx, env); len(keys) > 0 {
+		res.LegacyKeys = keys
+		return res
+	}
+	res.Role, res.Alias = legacyRoleAliases[role], role
+	return res
+}
+
+// legacyCustomRoleFile is the project and SOHO_ROLES authority for a legacy
+// name: only those two dirs make the requested name a live custom role (the
+// shipped skill role dir is the retired name itself and never blocks the
+// alias).
+func legacyCustomRoleFile(role string, env platform.Env, cwd string) string {
+	dirs := []string{filepath.Join(platform.ProjectRoot(env, cwd), ".agents", "soho-roles")}
+	if extra := env.Get("SOHO_ROLES"); extra != "" {
+		dirs = append(dirs, extra)
+	}
+	for _, dir := range dirs {
+		file := filepath.Join(dir, role+".md")
+		if isFile(file) {
+			return file
+		}
+	}
+	return ""
+}
+
+// legacyRoleSettings lists the dotted role.<name>.<attr> settings the caller
+// configured for a retired name, in the attribute order the resolver checks.
+func legacyRoleSettings(role string, ctx *Config, env platform.Env) []string {
+	out := []string{}
+	for _, attr := range legacyRoleSettingAttrs {
+		key := "role_" + strings.ReplaceAll(role, "-", "_") + "_" + attr
+		if Cfg(ctx, key, "", env) != "" {
+			out = append(out, "role."+role+"."+attr)
+		}
+	}
+	return out
+}
+
+// LegacyRoleMigrationHint is the shared migration advice: it names the
+// replacement, the legacy settings and the lane remedy, and states that the
+// settings stay on disk.
+func LegacyRoleMigrationHint(role string, keys []string) string {
+	canonical, _ := legacyRoleAliases[role]
+	return fmt.Sprintf("move %s to role.%s.* and use '%s', or keep the retired name by adding '%s' to lane.<name>.roles; the legacy settings stay on disk", strings.Join(keys, ", "), canonical, canonical, role)
+}
+
 func RoleDirs(env platform.Env, cwd string) []string {
 	dirs := make([]string, 0, 3)
 	project := filepath.Join(platform.ProjectRoot(env, cwd), ".agents", "soho-roles")

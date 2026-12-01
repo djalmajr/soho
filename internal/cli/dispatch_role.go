@@ -180,6 +180,13 @@ func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit, no
 // with exit 3.
 const lanelessRefusalCause = "role-without-lane"
 
+// legacyPinRefusalCause is the machine-readable reason a --no-wait consumer
+// reads when dispatch refuses a retired role name that belongs to no lane
+// while role.<name>.* settings are configured (SOH-559): the legacy pin
+// must never be silently ignored in favor of the canonical role's provider
+// or model, so the send stops with the migration hint instead.
+const legacyPinRefusalCause = "legacy-role-pin"
+
 // refuseLanelessDispatchRole refuses, before any transport call or task
 // state write, a dispatch whose worker role or effective requested role is a
 // known role outside every effective lane (SOH-559). The worker's persisted
@@ -188,21 +195,40 @@ const lanelessRefusalCause = "role-without-lane"
 // override or an amend's recorded task role) is then checked against the
 // same membership. Unknown roles skip this refusal and keep the existing
 // unknown-role error, and lanes=off keeps the legacy behavior.
+//
+// SOH-559 alias route: membership is decided on the name the shared
+// resolver returns, so a retired name whose canonical role the lane holds
+// dispatches (the persisted name itself stays intact), while a retired name
+// left in no lane but carrying role.<name>.* settings refuses with the
+// migration hint before the send.
 func refuseLanelessDispatchRole(agent, kind, role, rosterRole string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string) {
 	if !core.LanesEnabled(ctx, env) {
 		return
 	}
 	message := ""
 	failed := ""
-	if lanelessDispatchRole(rosterRole, ctx, env, cwd) {
+	cause := lanelessRefusalCause
+	resRoster := core.ResolveLegacyRoleName(ctx, env, cwd, rosterRole)
+	resRequested := resRoster
+	if role != rosterRole {
+		resRequested = core.ResolveLegacyRoleName(ctx, env, cwd, role)
+	}
+	source := "recorded on the open task"
+	if explicit {
+		source = "given by --role"
+	}
+	switch {
+	case len(resRoster.LegacyKeys) > 0:
+		failed, cause = rosterRole, legacyPinRefusalCause
+		message = fmt.Sprintf("dispatch: '%s' runs retired role '%s', which is in no lane, but %s are configured (kept on disk); nothing was sent. %s", agent, failed, strings.Join(resRoster.LegacyKeys, ", "), core.LegacyRoleMigrationHint(rosterRole, resRoster.LegacyKeys))
+	case dispatchRoleWithoutLane(resRoster, ctx, env, cwd):
 		failed = rosterRole
 		message = fmt.Sprintf("dispatch: '%s' runs role '%s', which is not in any lane (panes=%s); nothing was sent. Add it with lane.<name>.roles, or set lanes=off", agent, failed, core.PanesValue(ctx, env))
-	} else if role != rosterRole && lanelessDispatchRole(role, ctx, env, cwd) {
+	case role != rosterRole && len(resRequested.LegacyKeys) > 0:
+		failed, cause = role, legacyPinRefusalCause
+		message = fmt.Sprintf("dispatch: retired role '%s' %s is in no lane, but %s are configured (kept on disk); nothing was sent to '%s'. %s", failed, source, strings.Join(resRequested.LegacyKeys, ", "), agent, core.LegacyRoleMigrationHint(role, resRequested.LegacyKeys))
+	case role != rosterRole && dispatchRoleWithoutLane(resRequested, ctx, env, cwd):
 		failed = role
-		source := "recorded on the open task"
-		if explicit {
-			source = "given by --role"
-		}
 		message = fmt.Sprintf("dispatch: role '%s' %s is not in any lane (panes=%s); nothing was sent to '%s'. Add it with lane.<name>.roles, or set lanes=off", failed, source, core.PanesValue(ctx, env), agent)
 	}
 	if failed == "" {
@@ -212,17 +238,20 @@ func refuseLanelessDispatchRole(agent, kind, role, rosterRole string, explicit, 
 		// The refusal runs before the report pointer, the composed prompt
 		// and the task pointer exist, so those fields are empty and
 		// report_exists is false, as in the read-only/edit refusal.
-		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", failed, "kind", kind, "cause", lanelessRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", failed, "kind", kind, "cause", cause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
 	}
 	core.DieFriction(message, 3, frictionLogPath, "dispatch")
 }
 
-// lanelessDispatchRole reports whether role is a known role that belongs to
-// no effective lane. An unknown role returns false: the dispatch keeps its
-// existing unknown-role refusal instead of a lane message for a role that
-// does not exist.
-func lanelessDispatchRole(role string, ctx *core.Config, env platform.Env, cwd string) bool {
-	return role != "" && core.RoleFile(role, env, cwd) != "" && core.LaneOfRole(ctx, role, env) == ""
+// dispatchRoleWithoutLane reports whether the resolved name belongs to a
+// known role that is in no effective lane. An unknown name returns false:
+// the dispatch keeps its existing unknown-role refusal instead of a lane
+// message for a role that does not exist. The name is the shared resolver's
+// outcome, so an aliased retired name is measured as its canonical role
+// (the canonical target outside the lane configuration still hits the
+// normal out-of-lane refusal).
+func dispatchRoleWithoutLane(res core.LegacyRoleName, ctx *core.Config, env platform.Env, cwd string) bool {
+	return res.Role != "" && core.RoleFile(res.Role, env, cwd) != "" && core.LaneOfRole(ctx, res.Role, env) == ""
 }
 
 // guardOMPDispatchPolicy verifies the selected role against the opening

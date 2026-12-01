@@ -386,6 +386,22 @@ func LaneOfRole(ctx *Config, role string, env platform.Env) string {
 	return ""
 }
 
+// RoleAdmitted reports whether the current effective lanes admit role: the
+// role is listed by at least one lane the team has, reading the current
+// config layers so project and session overrides decide. With lanes=off
+// every role is admitted: this compatibility slice keeps the installed
+// behavior there. A roster row whose role is admitted by no lane stays in
+// the roster for deliberate cleanup and migration, but status and
+// lane-capacity accounting neither show it nor charge it against a lane
+// (SOH-559); the row's recorded lane column cannot keep it visible on its
+// own.
+func RoleAdmitted(ctx *Config, role string, env platform.Env) bool {
+	if !LanesEnabled(ctx, env) {
+		return true
+	}
+	return role != "" && LaneOfRole(ctx, role, env) != ""
+}
+
 // RosterLaneName interprets an existing roster column in the current layout.
 // Custom groups retain their configured names and stored membership.
 func RosterLaneName(recorded string, preset bool) string {
@@ -408,6 +424,13 @@ func LaneWorkers(sd, lane string, ctx *Config, env platform.Env) []string {
 			continue
 		}
 		f := strings.Split(line, "\t")
+		role := ""
+		if len(f) > 3 {
+			role = f[3]
+		}
+		if !RoleAdmitted(ctx, role, env) {
+			continue
+		}
 		name := ""
 		col := ""
 		if len(f) > 0 {

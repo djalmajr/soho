@@ -395,6 +395,29 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if role == "" {
 		role = at(3)
 	}
+	// SOH-559: the one shared legacy-name resolution runs after every role
+	// source has settled (--role, an amend's recorded task role, or the
+	// worker's persisted roster role) and before the first consumer of the
+	// role: a retired name continues as the canonical role, so the guards,
+	// the timeout, the composed prompt and the recorded task role all use
+	// the canonical path while the roster row itself keeps its historical
+	// value. A retired name carrying a role.<name>.* pin keeps its name
+	// here so the shared admission below refuses with the migration hint
+	// before any send. The operator sees the resolution once on stderr, and
+	// only when the command reaches its return path (a refusal is a panic
+	// and prints its own message).
+	resolvedAlias := ""
+	if rr := core.ResolveLegacyRoleName(ctx, env, cwd, role); !rr.Refuses() {
+		role, resolvedAlias = rr.Role, rr.Alias
+	}
+	if resolvedAlias != "" {
+		defer func() {
+			if value := recover(); value != nil {
+				panic(value)
+			}
+			fmt.Fprintf(platform.Stderr, "soho: dispatch: role alias '%s' resolved to role '%s'\n", resolvedAlias, role)
+		}()
+	}
 	active, stateErr := (collaboration.Store{StateDir: sd}).ActiveFor(at(1))
 	if stateErr != nil {
 		core.DieFriction("dispatch: collaboration state is unreadable: "+stateErr.Error(), 4, frictionLogPath, "dispatch")

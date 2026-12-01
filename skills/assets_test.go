@@ -768,6 +768,9 @@ func TestReviewRolesCarryTheRecurringChecks(t *testing.T) {
 			"Read the expected value before a preservation operation",
 			"Exercise the symmetric variant of a race",
 			"Mutate changed behavior beyond the brief's suspected failures",
+			"Type: security.",
+			"Type: ui.",
+			"Acceptance validation.",
 		},
 		"security-reviewer.md": {
 			"New external provider calls must capture or propagate failure",

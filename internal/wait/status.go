@@ -95,6 +95,30 @@ func rosterNames(sd string) []string {
 	return names
 }
 
+// laneVisibleNames is the workspace status listing (SOH-559): with lanes on,
+// only rows whose role belongs to an effective lane are probed and shown;
+// the second value counts the rows the listing hid. The omitted rows stay in
+// the roster (soho roster lists them for cleanup and migration) and stay
+// resolvable by an explicit `status <name>`. With lanes off every row is
+// listed and nothing is hidden, as installed.
+func laneVisibleNames(sd string, ctx *core.Config, env platform.Env) ([]string, int) {
+	names := []string{}
+	hidden := 0
+	for _, row := range core.RosterRows(sd) {
+		fields := strings.Split(row, "\t")
+		name := field(fields, 0)
+		if name == "" {
+			continue
+		}
+		if !core.RoleAdmitted(ctx, field(fields, 3), env) {
+			hidden++
+			continue
+		}
+		names = append(names, name)
+	}
+	return names, hidden
+}
+
 func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	sd, exists := core.StateDirExisting(ctx, env, cwd)
 	if exists {
@@ -103,11 +127,19 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	svc := backend.New(env)
 	restartStates := map[string]stateProbe{}
 	if len(argv) == 0 {
-		argv = rosterNames(sd)
+		var hidden int
+		argv, hidden = laneVisibleNames(sd, ctx, env)
 		if len(argv) == 0 {
 			restartNotices(sd, env, platform.Stderr, nil, restartStates, svc)
-			fmt.Fprintf(platform.Stderr, "status: no agents in the roster (state dir: %s)\n", sd)
+			if hidden > 0 {
+				fmt.Fprintf(platform.Stderr, "status: %d roster rows run roles outside every lane (lanes=on); soho roster lists them (state dir: %s)\n", hidden, sd)
+			} else {
+				fmt.Fprintf(platform.Stderr, "status: no agents in the roster (state dir: %s)\n", sd)
+			}
 			return 0
+		}
+		if hidden > 0 {
+			fmt.Fprintf(platform.Stderr, "status: skipped %d roster row(s) whose role is outside every lane (lanes=on); soho roster lists them\n", hidden)
 		}
 	}
 	// The lazy session derivation status always had: the scratch-mirror
@@ -565,7 +597,9 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 				quota = true
 				match, renewal = stop.quotaMatch, stop.quotaRenewal
 				kind, model, lane = field(fields, 2), field(fields, 8), field(fields, 11)
-				if lane == "" {
+				if !core.RoleAdmitted(ctx, field(fields, 3), env) {
+					lane = ""
+				} else if lane == "" {
 					lane = core.LaneOfRole(ctx, taskRoleFor(req, agent, fields), env)
 				}
 				res.quota = true
@@ -654,7 +688,9 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 	} else if p != nil {
 		if p.Status == "provider-refusal" || p.Cause == provider.LostConnectionCause {
 			lane = field(row.Fields, 11)
-			if lane == "" {
+			if !core.RoleAdmitted(ctx, field(row.Fields, 3), env) {
+				lane = ""
+			} else if lane == "" {
 				lane = core.LaneOfRole(ctx, field(row.Fields, 3), env)
 			}
 			res.line = statusJsonLine(agent, p.Status, report, append([]any{"cause", p.Cause, "lane", lane, "kind", field(row.Fields, 2), "model", field(row.Fields, 8)}, ageFields...)...)
