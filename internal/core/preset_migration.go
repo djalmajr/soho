@@ -11,7 +11,7 @@ import (
 	textutil "github.com/djalmajr/soho/internal/text"
 )
 
-// Check the destination-preset builders before promoting a candidate. The
+// Check the destination-preset build lane before promoting a candidate. The
 // role pins being removed, inherited pins, and model rotation all affect
 // whether the resulting setting is equivalent to the per-role defaults.
 func builderPromotionPreservesSettings(file, lane string, roles []string, attr, value string, pending, promote DropLegacyOptions, ctx *Config, env platform.Env, cwd, through string) bool {
@@ -52,7 +52,7 @@ func PresetRepairEnv(env platform.Env) platform.Env {
 		}
 	}
 	if hasKindDependentGroupSettings(func(attr string) string {
-		return env.Get(configEnvName(LaneKey("builders", attr)))
+		return env.Get(configEnvName(LaneKey("build", attr)))
 	}) {
 		repair[repairBuilderGroupSettings] = "1"
 	}
@@ -103,20 +103,28 @@ func configWithRepairDestination(ctx *Config, through, raw string) Config {
 
 var presetLaneKeyRE = regexp.MustCompile(`^lane_([A-Za-z0-9_]+)_(roles|kind|model|models|effort|approvals|panes|args|mcp)$`)
 
+// IsPresetLaneSignature reports a lane role signature the repair treats as
+// stock: an empty one (the shipped preset writes no lane role lines), one of
+// the earlier preset shapes, or the current preset at any supported pane
+// count and mode. The two-lane preset has one signature for every destination,
+// so both pane counts below compare against the same value.
 func IsPresetLaneSignature(signature, mode string) bool {
 	if signature == "" || IsLegacyPresetSignature(signature, mode) || signature == LegacyPresetSignature("3") || signature == LegacyPresetSignature("4") {
 		return true
 	}
-	return signature == PresetSignature("4", "strict") || signature == PresetSignature("2", "strict")
+	return signature == PresetSignature("4", mode) || signature == PresetSignature("2", mode)
 }
 
 // legacyPresetGroup reports the old group's destination and its affected roles.
+// The shipped "build"/"review" groups need no entry: their group keys stay
+// where they are, and dropPresetFileExtras keeps the non-roles keys of a live
+// preset group. The predecessor's plural names move onto the shipped lanes.
 func legacyPresetGroup(group string) (target string, roles []string) {
 	switch group {
-	case "build":
-		return "lane.builders", SplitRoles(PresetLaneRoles("builders", "4", "strict"))
-	case "review":
-		return "lane.reviewers", SplitRoles(PresetLaneRoles("reviewers", "4", "strict"))
+	case "builders":
+		return "lane.build", SplitRoles(PresetLaneRoles("build", "4", "strict"))
+	case "reviewers":
+		return "lane.review", SplitRoles(PresetLaneRoles("review", "4", "strict"))
 	case "critical":
 		return "role.critical-implementer", []string{"critical-implementer"}
 	case "docs":
@@ -134,7 +142,7 @@ func legacyPresetTarget(group, attr, prefix string) string {
 		case "models":
 			return prefix + ".model"
 		case "panes":
-			return "lane.builders.panes"
+			return "lane.build.panes"
 		}
 	}
 	if group == "docs" && (attr == "models" || attr == "panes") {
@@ -290,7 +298,7 @@ func dropPresetFileExtras(file, panes string, lines *[]string, mode string, keep
 		old := "lane." + group + "." + attr
 		prefix, _ := legacyPresetGroup(group)
 		if group == "read" && attr != "roles" {
-			prefix = "lane.reviewers"
+			prefix = "lane.review"
 		}
 		if prefix == "" {
 			if attr != "roles" {
@@ -346,7 +354,7 @@ func dropPresetFileExtras(file, panes string, lines *[]string, mode string, keep
 
 func foldCriticalPanes(entries map[string]ConfigPair, last map[string]int, rawLines []string) string {
 	const old = "lane.critical.panes"
-	const target = "lane.builders.panes"
+	const target = "lane.build.panes"
 	build := NormalizeKey(target)
 	if _, ok := entries[build]; !ok {
 		build = "lane_build_panes"

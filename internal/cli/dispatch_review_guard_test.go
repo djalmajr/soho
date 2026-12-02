@@ -47,6 +47,11 @@ func newReviewGuardTree(t *testing.T, f *dispatchArrivalFixture) *reviewGuardFix
 	// guard probes real repositories. Set after the fixture so the test,
 	// not MergeEnv, decides this key.
 	f.env["PATH"] = f.bin + string(os.PathListSeparator) + testenv.HostPath()
+	// SOH-559: any lane.<name>.roles key replaces the whole preset, so this
+	// fixture carries both lanes: build and review keep the preset members, which the guard still covers, which the guard still covers
+	// through the compatibility path.
+	f.env["SOHO_LANE_BUILD_ROLES"] = "implementer,scouter"
+	f.env["SOHO_LANE_REVIEW_ROLES"] = "reviewer,security-reviewer,validator"
 	gitEnv := platform.Env{"PATH": testenv.HostPath(), "HOME": filepath.Join(f.root, "home"), "USERPROFILE": filepath.Join(f.root, "home"), "XDG_CONFIG_HOME": filepath.Join(f.root, "conf"), "TMPDIR": f.root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull}
 	git := func(dir string, args ...string) string {
 		t.Helper()

@@ -235,13 +235,15 @@ func TestDispatchRemainingCases(t *testing.T) {
 		}
 	})
 	t.Run(`JS: "dispatch: the role comes from column 4 of the roster"`, func(t *testing.T) {
+		// SOH-559: the roster role must sit in a lane to be admitted, so the
+		// fixture rides the preset build-lane member scouter.
 		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
-		role := filepath.Join(f.root, "roles", "researcher.md")
+		role := filepath.Join(f.root, "roles", "scouter.md")
 		writeRoleFixture(t, f.brief, strings.Replace(mustRead(t, f.brief), "# Owned files\n\nnone\n", "# Owned files\n\n", 1))
-		if err := os.WriteFile(role, []byte("---\nname: Researcher\nmode: read\n---\nResearch role.\n"), 0o600); err != nil {
+		if err := os.WriteFile(role, []byte("---\nname: Scouter\nmode: read\n---\nResearch role.\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		roster := "worker\tw0test:p0a\tcodex\tresearcher\topenai\t0\t" + f.root + "\tnow\tgpt-5\ttask\tresearcher\t\t\t\thigh\n"
+		roster := "worker\tw0test:p0a\tcodex\tscouter\topenai\t0\t" + f.root + "\tnow\tgpt-5\ttask\tscouter\t\t\t\thigh\n"
 		if err := os.WriteFile(filepath.Join(f.state, "ws", "agents.tsv"), []byte(roster), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -249,7 +251,7 @@ func TestDispatchRemainingCases(t *testing.T) {
 		code, out, _ := f.run(t, "worker", f.brief, "--no-wait")
 		got, _ := dispatchOutputField(t, out, "role")
 		prompt, _ := dispatchOutputField(t, out, "composed_prompt")
-		if code != 0 || got != "researcher" || !strings.Contains(mustRead(t, prompt), "the `researcher` role, agent name `worker`") {
+		if code != 0 || got != "scouter" || !strings.Contains(mustRead(t, prompt), "the `scouter` role, agent name `worker`") {
 			t.Fatalf("code=%d role=%q", code, got)
 		}
 	})
@@ -822,7 +824,8 @@ func splitRunArgsResult(args []string) (spawnArgs, dispatchArgs []string, panick
 }
 
 func TestDispatchReviewerFamilyIsMetadata(t *testing.T) {
-	for _, role := range []string{"reviewer", "security-reviewer"} {
+	// SOH-559: the preset reviewer family is reviewer and inspector.
+	for _, role := range []string{"reviewer", "inspector"} {
 		t.Run(role, func(t *testing.T) {
 			f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 			writeRoleFixture(t, f.brief, strings.Replace(mustRead(t, f.brief), "# Owned files\n\nnone\n", "# Owned files\n\n", 1))

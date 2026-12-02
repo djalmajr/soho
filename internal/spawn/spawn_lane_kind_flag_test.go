@@ -181,11 +181,14 @@ func TestSpawnRefusesRoleWithoutALaneBeforeFallbackResolution(t *testing.T) {
 // error instead of a lane message.
 func TestSpawnRefusesUnknownRoleAndPlannerAsBefore(t *testing.T) {
 	t.Run("panes=2 review advice keeps its wording", func(t *testing.T) {
+		// SOH-559: the preset reviewers lane exists at panes=2, so a preset
+		// review role spawns. The advice still covers a legacy review role
+		// that rides no lane while no custom lane replaces the preset.
 		f := lanelessSpawnFixture(t)
 		f.ctx.Entries = map[string]core.ConfigEntry{"panes": {Value: "2", Source: "project"}}
 		f.ctx.Order = []string{"panes"}
-		code, message, calls := runCmdSpawnExpectError(t, f, []string{"reviewer"})
-		want := "spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role 'reviewer' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer."
+		code, message, calls := runCmdSpawnExpectError(t, f, []string{"security-reviewer"})
+		want := "spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role 'security-reviewer' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer."
 		if code != 3 || message != want || len(calls) != 0 {
 			t.Fatalf("exit=%d message=%q calls=%v", code, message, calls)
 		}

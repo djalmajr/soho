@@ -1035,11 +1035,11 @@ func TestSetupRunsShippedBuilderProviderExample(t *testing.T) {
 	}
 	conf := filepath.Join(root, ".agents", "soho.conf")
 	for _, attr := range []struct{ key, value string }{{"kind", "pi"}, {"model", "my-provider/my-model"}, {"effort", "high"}} {
-		if got := core.FileKeyValue(conf, "lane.builders."+attr.key); got != attr.value {
-			t.Errorf("lane.builders.%s=%q want=%q", attr.key, got, attr.value)
+		if got := core.FileKeyValue(conf, "lane.build."+attr.key); got != attr.value {
+			t.Errorf("lane.build.%s=%q want=%q", attr.key, got, attr.value)
 		}
-		if got := core.FileKeyValue(conf, "lane.build."+attr.key); got != "" {
-			t.Errorf("obsolete lane.build.%s=%q", attr.key, got)
+		if got := core.FileKeyValue(conf, "lane.builders."+attr.key); got != "" {
+			t.Errorf("obsolete lane.builders.%s=%q", attr.key, got)
 		}
 	}
 }

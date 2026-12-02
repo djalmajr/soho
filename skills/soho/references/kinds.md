@@ -140,12 +140,12 @@ model.pi.worker=my-provider/my-model
 effort.pi=max
 model.opencode.worker=my-provider/my-model
 # defaults for builders (member roles can override them)
-lane.builders.kind=pi
-lane.builders.model=my-provider/my-model
-lane.builders.effort=high
+lane.build.kind=pi
+lane.build.model=my-provider/my-model
+lane.build.effort=high
 ```
 
-`setup --lane builders=pi:my-provider/my-model:high` writes these group defaults in one call. Set a role key to override the corresponding default, or choose a kind at spawn.
+`setup --lane build=pi:my-provider/my-model:high` writes these group defaults in one call. Set a role key to override the corresponding default, or choose a kind at spawn.
 
 ```bash
 $S spawn implementer --kind pi

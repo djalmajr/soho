@@ -28,14 +28,19 @@ func TestLanePresetsCapacityAndNames(t *testing.T) {
 	}
 }
 
-func TestPresetPlannersCapacity(t *testing.T) {
+func TestPresetTwoLaneCapacity(t *testing.T) {
+	// SOH-559: the preset has no on-demand lane: the planner is the calling
+	// orchestrator. Always-open capacity equals max_workers at panes=4.
 	env, repo := fixture(t)
 	ctx := LoadConfig(env, repo)
+	if names := strings.Join(LaneNames(&ctx, env), ","); names != "build,review" {
+		t.Errorf("preset lanes = %s, want build,review", names)
+	}
 	if got := AlwaysOpenLaneCapacitySum(&ctx, env); got != 4 {
 		t.Errorf("always-open capacity = %d, want 4", got)
 	}
-	if got := MaxWorkers(&ctx, env); got != "5" {
-		t.Errorf("max_workers = %s, want 5", got)
+	if got := MaxWorkers(&ctx, env); got != "4" {
+		t.Errorf("max_workers = %s, want 4", got)
 	}
 }
 
@@ -44,12 +49,12 @@ func TestLaneNamesRequireNonOverlappingRoleSuffix(t *testing.T) {
 	env, repo := fixture(t)
 	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.roles=x\n")
 	ctx := LoadConfig(env, repo)
-	if got := LaneNames(&ctx, env); strings.Join(got, ",") != "builders,reviewers,planners" {
+	if got := LaneNames(&ctx, env); strings.Join(got, ",") != "build,review" {
 		t.Fatalf("overlapping file key lanes=%v", got)
 	}
 	env["SOHO_LANE_ROLES"] = "x"
 	ctx = LoadConfig(env, repo)
-	if got := LaneNames(&ctx, env); strings.Join(got, ",") != "builders,reviewers,planners" {
+	if got := LaneNames(&ctx, env); strings.Join(got, ",") != "build,review" {
 		t.Fatalf("overlapping env key lanes=%v", got)
 	}
 	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.build.roles=x\n")
@@ -102,7 +107,7 @@ func TestLaneLayerRulesAndSpecs(t *testing.T) {
 
 func TestLaneFileMigrationAndSignatures(t *testing.T) {
 	// JS: "applyLaneFile: a preset file drops the roles, the old lanes and the derived keys"
-	// JS: "applyLaneFile: lane.read.<attr> moves to lane.reviewers.<attr>, an existing one wins"
+	// JS: "applyLaneFile: lane.read.<attr> moves to lane.review.<attr>, an existing one wins"
 	// JS: "applyLaneFile: a custom file keeps its lanes and aligns max_workers to the capacities"
 	// JS: "applyLaneFile: any other lane outside the preset is removed, comments stay"
 	// JS: "applyLaneFile: the old presets are treated as preset files (not custom)"
@@ -113,7 +118,7 @@ func TestLaneFileMigrationAndSignatures(t *testing.T) {
 	lines := ApplyLaneFile(file, "3", env, repo)
 	raw, _ := os.ReadFile(file)
 	text := string(raw)
-	if FileLaneCount(file) != 0 || FileLaneSignature(file) != "" || !containsString(lines, "set panes=3") || containsText(text, "lane.build.roles=") || !containsText(text, "lane.reviewers.kind=codex") || containsText(text, "max_workers=") || !containsText(text, "# keep") {
+	if FileLaneCount(file) != 0 || FileLaneSignature(file) != "" || !containsString(lines, "set panes=3") || containsText(text, "lane.build.roles=") || !containsText(text, "lane.review.kind=codex") || containsText(text, "max_workers=") || !containsText(text, "# keep") {
 		t.Fatalf("preset migration failed: lines=%v file=%s", lines, text)
 	}
 	write(t, file, "lane.ops.roles=implementer,tasker\nlane.ops.panes=2\n")
@@ -136,13 +141,16 @@ func TestLegacyPresetSignaturesMigrate(t *testing.T) {
 		name, panes, file string
 		keep              []string
 	}{
-		{name: "a: strict old roles", panes: "3", file: "pane_mode=strict\npanes=3\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\nlane.build.kind=grok\nlane.review.kind=codex\n", keep: []string{"lane.builders.kind=grok", "lane.reviewers.kind=codex"}},
+		{name: "a: strict old roles", panes: "3", file: "pane_mode=strict\npanes=3\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\nlane.build.kind=grok\nlane.review.kind=codex\n", keep: []string{"lane.build.kind=grok", "lane.review.kind=codex"}},
 		{name: "a: strict old roles, panes 4", panes: "4", file: "pane_mode=strict\npanes=4\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\n"},
-		{name: "b: strict two-panel shape", panes: "3", file: "pane_mode=strict\npanes=2\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\nlane.build.kind=grok\n", keep: []string{"lane.builders.kind=grok"}},
-		{name: "c: flex old roles", panes: "3", file: "pane_mode=flex\npanes=3\nlane.build.roles=implementer,designer,tasker,scouter,researcher\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\nlane.docs.roles=documenter\nlane.build.kind=grok\nlane.review.kind=codex\n", keep: []string{"lane.builders.kind=grok", "lane.reviewers.kind=codex"}},
-		{name: "d: the pre-critical preset (old fixture)", panes: "3", file: "panes=4\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.read.kind=codex\n", keep: []string{"lane.reviewers.kind=codex"}},
-		{name: "e: flex pre-critical roles", panes: "3", file: "pane_mode=flex\npanes=4\nlane.build.roles=implementer,designer,tasker,scouter,researcher,tester\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.docs.roles=documenter\nlane.build.kind=grok\nlane.review.kind=codex\n", keep: []string{"lane.builders.kind=grok", "lane.reviewers.kind=codex"}},
-		{name: "a: strict old roles with a lane capacity", panes: "3", file: "pane_mode=strict\npanes=3\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\nlane.build.panes=2\n", keep: []string{"lane.builders.panes=2"}},
+		{name: "b: strict two-panel shape", panes: "3", file: "pane_mode=strict\npanes=2\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\nlane.build.kind=grok\n", keep: []string{"lane.build.kind=grok"}},
+		{name: "c: flex old roles", panes: "3", file: "pane_mode=flex\npanes=3\nlane.build.roles=implementer,designer,tasker,scouter,researcher\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\nlane.docs.roles=documenter\nlane.build.kind=grok\nlane.review.kind=codex\n", keep: []string{"lane.build.kind=grok", "lane.review.kind=codex"}},
+		{name: "d: the pre-critical preset (old fixture)", panes: "3", file: "panes=4\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.read.kind=codex\n", keep: []string{"lane.review.kind=codex"}},
+		{name: "e: flex pre-critical roles", panes: "3", file: "pane_mode=flex\npanes=4\nlane.build.roles=implementer,designer,tasker,scouter,researcher,tester\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.docs.roles=documenter\nlane.build.kind=grok\nlane.review.kind=codex\n", keep: []string{"lane.build.kind=grok", "lane.review.kind=codex"}},
+		{name: "a: strict old roles with a lane capacity", panes: "3", file: "pane_mode=strict\npanes=3\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\nlane.build.panes=2\n", keep: []string{"lane.build.panes=2"}},
+		{name: "predecessor: full three-lane preset", panes: "3", file: "pane_mode=strict\npanes=4\nlane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\nlane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.planners.roles=planner,sub-orchestrator,job-orchestrator\nlane.reviewers.kind=codex\nlane.planners.kind=claude\n", keep: []string{"lane.review.kind=codex"}},
+		{name: "predecessor: panes=2 strict without reviewers", panes: "4", file: "pane_mode=strict\npanes=2\nlane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\nlane.planners.roles=planner,sub-orchestrator,job-orchestrator\nlane.builders.kind=grok\n", keep: []string{"lane.build.kind=grok"}},
+		{name: "predecessor: flex three-lane preset", panes: "4", file: "pane_mode=flex\npanes=4\nlane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\nlane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.planners.roles=planner,sub-orchestrator,job-orchestrator\n", keep: []string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, repo := fixture(t)
@@ -173,7 +181,7 @@ func TestLegacyPresetSignaturesMigrate(t *testing.T) {
 				t.Fatalf("panes was not written: lines=%v", lines)
 			}
 			ctx := LoadConfig(env, repo)
-			if got := LaneCapacity(&ctx, "builders", env); got == 0 {
+			if got := LaneCapacity(&ctx, "build", env); got == 0 {
 				t.Fatalf("critical-implementer has no slot after the migration: capacity=%d file=%s", got, text)
 			}
 		})
@@ -193,6 +201,25 @@ func TestLegacyPresetSignaturesMigrate(t *testing.T) {
 		raw, _ := os.ReadFile(file)
 		if !containsText(string(raw), "lane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,qa") {
 			t.Fatalf("the custom roles were not kept: %s", raw)
+		}
+	})
+	t.Run("a partly customized predecessor stays custom with the warning", func(t *testing.T) {
+		// One extra reviewer role on top of the predecessor shape is a
+		// customization: the repair must not treat it as stock.
+		env, repo := fixture(t)
+		file := filepath.Join(repo, ".agents", "soho.conf")
+		write(t, file, "pane_mode=strict\npanes=4\nlane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\nlane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator,sentry\nlane.planners.roles=planner,sub-orchestrator,job-orchestrator\n")
+		oldErr := platform.Stderr
+		var buf strings.Builder
+		platform.Stderr = &buf
+		lines := ApplyLaneFile(file, "4", env, repo)
+		platform.Stderr = oldErr
+		if !strings.Contains(buf.String(), "custom") {
+			t.Fatalf("the custom warning is missing: %q lines=%v", buf.String(), lines)
+		}
+		raw, _ := os.ReadFile(file)
+		if !containsText(string(raw), "lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator,sentry") {
+			t.Fatalf("the customized reviewer roles were not kept: %s", raw)
 		}
 	})
 }
@@ -294,26 +321,36 @@ func TestReviewLaneLocksAnEditor(t *testing.T) {
 	}
 }
 
-func TestLaneOfRoleForTesterAndValidatorPresets(t *testing.T) {
-	// DJA-695: the tester sits in builders and the validator in reviewers of every preset that has those lanes (strict and flex, panes 2/3/4);
-	// the strict 2-panel preset has no review lane, so the validator stays out
-	// of the lanes exactly like the other review roles.
+func TestLaneOfRoleForPresetRoles(t *testing.T) {
+	// SOH-559: the four worker roles sit in the two shipped lanes of every
+	// preset (strict and flex, panes 2/3/4); the smallest preset still admits a
+	// reviewer. The old variant and orchestrator roles belong to no preset lane.
 	env, repo := fixture(t)
 	for _, tc := range []struct {
 		panes, mode, role, want string
 	}{
-		{"4", "strict", "tester", "builders"},
-		{"4", "strict", "validator", "reviewers"},
-		{"3", "strict", "tester", "builders"},
-		{"3", "strict", "validator", "reviewers"},
-		{"2", "strict", "tester", "builders"},
-		{"2", "strict", "validator", ""},
-		{"4", "flex", "tester", "builders"},
-		{"4", "flex", "validator", "reviewers"},
-		{"3", "flex", "tester", "builders"},
-		{"3", "flex", "validator", "reviewers"},
-		{"2", "flex", "tester", "builders"},
-		{"2", "flex", "validator", "reviewers"},
+		{"4", "strict", "implementer", "build"},
+		{"4", "strict", "scouter", "build"},
+		{"4", "strict", "reviewer", "review"},
+		{"4", "strict", "inspector", "review"},
+		{"4", "strict", "tester", ""},
+		{"4", "strict", "validator", ""},
+		{"4", "strict", "critical-implementer", ""},
+		{"4", "strict", "documenter", ""},
+		{"4", "strict", "researcher", ""},
+		{"4", "strict", "security-reviewer", ""},
+		{"4", "strict", "ui-reviewer", ""},
+		{"4", "strict", "planner", ""},
+		{"4", "strict", "sub-orchestrator", ""},
+		{"4", "strict", "job-orchestrator", ""},
+		{"3", "strict", "implementer", "build"},
+		{"3", "strict", "reviewer", "review"},
+		{"2", "strict", "implementer", "build"},
+		{"2", "strict", "reviewer", "review"},
+		{"2", "flex", "implementer", "build"},
+		{"2", "flex", "reviewer", "review"},
+		{"4", "flex", "inspector", "review"},
+		{"3", "flex", "scouter", "build"},
 	} {
 		t.Run(tc.panes+"/"+tc.mode+"/"+tc.role, func(t *testing.T) {
 			conf := "panes=" + tc.panes
@@ -370,12 +407,12 @@ func TestPresetGroupsMatrix(t *testing.T) {
 		builders, reviewers  int
 		names                []string
 	}{
-		{"4", "strict", "5", 3, 1, []string{"builders", "reviewers", "planners"}},
-		{"3", "strict", "4", 2, 1, []string{"builders", "reviewers", "planners"}},
-		{"2", "strict", "2", 1, 0, []string{"builders", "planners"}},
-		{"4", "flex", "6", 3, 1, []string{"builders", "reviewers", "planners"}},
-		{"3", "flex", "5", 2, 1, []string{"builders", "reviewers", "planners"}},
-		{"2", "flex", "3", 1, 0, []string{"builders", "reviewers", "planners"}},
+		{"4", "strict", "4", 3, 1, []string{"build", "review"}},
+		{"3", "strict", "3", 2, 1, []string{"build", "review"}},
+		{"2", "strict", "2", 1, 1, []string{"build", "review"}},
+		{"4", "flex", "5", 3, 1, []string{"build", "review"}},
+		{"3", "flex", "4", 2, 1, []string{"build", "review"}},
+		{"2", "flex", "3", 1, 1, []string{"build", "review"}},
 	} {
 		t.Run(tc.panes+"/"+tc.mode, func(t *testing.T) {
 			write(t, filepath.Join(repo, ".agents", "soho.conf"), "panes="+tc.panes+"\npane_mode="+tc.mode+"\n")
@@ -383,17 +420,13 @@ func TestPresetGroupsMatrix(t *testing.T) {
 			if got := LaneNames(&ctx, env); !slices.Equal(got, tc.names) {
 				t.Fatalf("groups=%v want %v", got, tc.names)
 			}
-			reviewRoles := "reviewer,security-reviewer,ui-reviewer,inspector,validator"
-			if !slices.Contains(tc.names, "reviewers") {
-				reviewRoles = ""
-			}
 			for _, group := range []struct {
 				name, roles string
 				capacity    int
 			}{
-				{"builders", "implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter", tc.builders},
-				{"reviewers", reviewRoles, tc.reviewers},
-				{"planners", "planner,sub-orchestrator,job-orchestrator", 1},
+				{"build", "implementer,scouter", tc.builders},
+				{"review", "reviewer,inspector", tc.reviewers},
+				{"planners", "", 0},
 				{"critical", "", 0},
 				{"docs", "", 0},
 			} {
@@ -447,7 +480,10 @@ func TestCriticalLaneFileMigrationAndKindResolution(t *testing.T) {
 	}
 	ctx := LoadConfig(env, repo)
 	res := ResolveRoleSettings("critical-implementer", &ctx, env, repo, RoleFlags{})
-	if res.Lane != "builders" || res.Kind != "claude" || !strings.HasPrefix(res.KindFrom, "role config (") {
+	// SOH-559: the old variant keeps its role settings through the
+	// compatibility window but belongs to no preset lane, so it resolves
+	// without one while the explicit role pin still wins for the kind.
+	if res.Lane != "" || res.Kind != "claude" || !strings.HasPrefix(res.KindFrom, "role config (") {
 		t.Fatalf("resolved settings=%+v", res)
 	}
 }
@@ -608,15 +644,15 @@ func TestFileKeyPresentNormalizesAndParses(t *testing.T) {
 	}
 }
 
-// R549: lane.read.<attr> moves to lane.reviewers.<attr> as written, so the
+// R549: lane.read.<attr> moves to lane.review.<attr> as written, so the
 // reload decodes the value once (quotes) and an attached comment survives.
 func TestReadLaneMoveKeepsTheWinningAssignment(t *testing.T) {
 	for _, tc := range []struct {
 		name, file, wantLine, wantValue string
 	}{
-		{"quoted value", "lane.read.args=\"\"--example value\"\"\n", "lane.reviewers.args=\"\"--example value\"\"", "\"--example value\""},
-		{"attached comment", "lane.read.args=--example# preserve this comment\n", "lane.reviewers.args=--example# preserve this comment", "--example"},
-		{"last assignment wins", "lane.read.args=--old\nlane.read.args=--new # note\n", "lane.reviewers.args=--new # note", "--new"},
+		{"quoted value", "lane.read.args=\"\"--example value\"\"\n", "lane.review.args=\"\"--example value\"\"", "\"--example value\""},
+		{"attached comment", "lane.read.args=--example# preserve this comment\n", "lane.review.args=--example# preserve this comment", "--example"},
+		{"last assignment wins", "lane.read.args=--old\nlane.read.args=--new # note\n", "lane.review.args=--new # note", "--new"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateConfigAliasTestEnv(t)
@@ -632,7 +668,7 @@ func TestReadLaneMoveKeepsTheWinningAssignment(t *testing.T) {
 			if string(data) != tc.wantLine+"\n" {
 				t.Fatalf("file = %q, want %q", data, tc.wantLine+"\n")
 			}
-			if got := FileKeyValue(file, "lane.reviewers.args"); got != tc.wantValue {
+			if got := FileKeyValue(file, "lane.review.args"); got != tc.wantValue {
 				t.Fatalf("reloaded value = %q, want %q", got, tc.wantValue)
 			}
 		})

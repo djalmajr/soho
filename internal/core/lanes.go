@@ -76,10 +76,7 @@ func laneEnvName(k string) string {
 }
 
 func PresetLaneNamesFor(p, mode string) []string {
-	if p == "2" && mode != "flex" {
-		return []string{"builders", "planners"}
-	}
-	return []string{"builders", "reviewers", "planners"}
+	return []string{"build", "review"}
 }
 func PresetLaneNames(ctx *Config, env platform.Env) []string {
 	return PresetLaneNamesFor(PanesValue(ctx, env), PaneMode(ctx, env))
@@ -87,20 +84,21 @@ func PresetLaneNames(ctx *Config, env platform.Env) []string {
 func PresetLaneCount(p, mode string) int { return len(PresetLaneNamesFor(p, mode)) }
 func PresetLaneRoles(lane, p, mode string) string {
 	switch lane {
-	case "builders":
-		return "implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter"
-	case "reviewers":
-		if p != "2" || mode == "flex" {
-			return "reviewer,security-reviewer,ui-reviewer,inspector,validator"
-		}
-	case "planners":
-		return "planner,sub-orchestrator,job-orchestrator"
+	case "build":
+		return "implementer,scouter"
+	case "review":
+		return "reviewer,inspector"
 	}
 	return ""
 }
+
+// PresetLaneCapacity gives the two shipped lanes panes-1 builder slots and one
+// reviewer slot at every supported pane count and mode, so the smallest
+// preset still admits a reviewer. The planner is the calling orchestrator:
+// it has no lane and no capacity.
 func PresetLaneCapacity(lane, p, mode string) int {
 	switch lane {
-	case "builders":
+	case "build":
 		switch p {
 		case "4":
 			return 3
@@ -109,12 +107,7 @@ func PresetLaneCapacity(lane, p, mode string) int {
 		default:
 			return 1
 		}
-	case "reviewers":
-		if p == "2" {
-			return 0
-		}
-		return 1
-	case "planners":
+	case "review":
 		return 1
 	}
 	return 0
@@ -144,7 +137,11 @@ func LegacyPresetSignature(p string) string {
 
 // legacyPresetShapes are the lane role lists that earlier soho versions wrote
 // as the panes preset. Older shapes retain their mode restriction. The last
-// three entries match the immediate predecessor in either destination mode.
+// two entries match the immediate predecessor: its full three-lane preset (any
+// pane count and mode, including panes=2 flex) and its panes=2 strict shape,
+// which had no reviewer lane. The predecessor shipped its groups under the
+// plural names builders/reviewers/planners; the repair moves their group keys
+// onto the shipped build/review lanes.
 type legacyPresetShape struct {
 	mode  string // Empty permits either destination mode.
 	lanes map[string]string
@@ -159,6 +156,8 @@ var legacyPresetShapes = []legacyPresetShape{
 	{"", map[string]string{"build": "implementer,designer,tasker,scouter,researcher,documenter,tester"}},
 	{"", map[string]string{"build": "implementer,designer,tasker,scouter,researcher,documenter,tester", "critical": "critical-implementer", "review": "reviewer,security-reviewer,ui-reviewer,inspector,validator"}},
 	{"", map[string]string{"build": "implementer,designer,tasker,scouter,researcher,tester", "critical": "critical-implementer", "review": "reviewer,security-reviewer,ui-reviewer,inspector,validator", "docs": "documenter"}},
+	{"", map[string]string{"builders": "implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter", "reviewers": "reviewer,security-reviewer,ui-reviewer,inspector,validator", "planners": "planner,sub-orchestrator,job-orchestrator"}},
+	{"", map[string]string{"builders": "implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter", "planners": "planner,sub-orchestrator,job-orchestrator"}},
 }
 
 func legacyPresetSignature(s legacyPresetShape) string {
@@ -387,14 +386,17 @@ func LaneOfRole(ctx *Config, role string, env platform.Env) string {
 }
 
 // RosterLaneName interprets an existing roster column in the current layout.
-// Custom groups retain their configured names and stored membership.
+// Under the preset, rows recorded under earlier group names project onto the
+// shipped lanes: critical and the predecessor's builders name the build lane,
+// and the predecessor's reviewers names the review lane. Custom groups retain
+// their configured names and stored membership.
 func RosterLaneName(recorded string, preset bool) string {
 	if preset {
 		switch recorded {
-		case "build", "critical":
-			return "builders"
-		case "review":
-			return "reviewers"
+		case "critical", "builders":
+			return "build"
+		case "reviewers":
+			return "review"
 		}
 	}
 	return recorded
@@ -1037,9 +1039,6 @@ func ApplyLaneFileThrough(file, panes string, env platform.Env, cwd, through str
 		}
 	}
 	for _, pair := range pairs {
-		if isPreset && pair[0] == "planners" {
-			continue
-		}
 		kindDecided, modelDecided := false, false
 		for _, lane := range lanes {
 			if lane.Name == pair[0] {
@@ -1047,7 +1046,7 @@ func ApplyLaneFileThrough(file, panes string, env platform.Env, cwd, through str
 				modelDecided = lane.Model != ""
 			}
 		}
-		preserveBuilders := isPreset && pair[0] == "builders"
+		preserveBuilders := isPreset && pair[0] == "build"
 		MigrateLaneAttr(file, pair[0], pair[1], "kind", &acc, env, cwd, through, kindDecided, kindDecided, preserveBuilders)
 		MigrateLaneAttr(file, pair[0], pair[1], "model", &acc, env, cwd, through, modelDecided, kindDecided, preserveBuilders)
 	}

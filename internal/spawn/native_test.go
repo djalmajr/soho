@@ -24,8 +24,8 @@ func TestSpawnGroupRoleArgsOverride(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := mcpListFixture(t, piHerdrIdentityRule("implementer", "p-new", "/sessions/implementer.jsonl"))
 			f.env["SOHO_LANES"] = "on"
-			f.ctx.Entries["lane_builders_kind"] = core.ConfigEntry{Value: "pi", Source: "project"}
-			f.ctx.Entries["lane_builders_args"] = core.ConfigEntry{Value: "--thinking minimal", Source: "project"}
+			f.ctx.Entries["lane_build_kind"] = core.ConfigEntry{Value: "pi", Source: "project"}
+			f.ctx.Entries["lane_build_args"] = core.ConfigEntry{Value: "--thinking minimal", Source: "project"}
 			f.ctx.Entries["role_implementer_args"] = core.ConfigEntry{Value: tc.roleArgs, Source: "user"}
 			code, out, stderr, _ := runCmdSpawn(t, f, append([]string{"implementer"}, tc.native...))
 			if code != 0 {
@@ -42,7 +42,12 @@ func TestSpawnGroupRoleArgsOverride(t *testing.T) {
 
 func TestSpawnUsesMigratedCriticalArgsAndMcp(t *testing.T) {
 	f := mcpListFixture(t, piHerdrIdentityRule("critical-implementer", "p-new", "/sessions/critical-implementer.jsonl"))
-	f.env["SOHO_LANES"] = "on"
+	// SOH-559: critical-implementer is no longer a preset member, and any
+	// lane.roles key would mark this legacy file custom and skip the
+	// migration under test. The migrated-args contract is therefore driven
+	// with lanes off here; custom-lane admission for the role is covered by
+	// the fixtures in spawn_cases_test.go.
+	f.env["SOHO_LANES"] = "off"
 	conf := filepath.Join(f.cwd, ".agents", "soho.conf")
 	if err := os.MkdirAll(filepath.Dir(conf), 0o700); err != nil {
 		t.Fatal(err)
