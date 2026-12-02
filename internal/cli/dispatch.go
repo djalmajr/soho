@@ -371,6 +371,19 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if len(rosterFields) > 6 && waitpkg.WorkerCwdGone(rosterFields[6]) {
 		core.DieFriction(fmt.Sprintf("dispatch: '%s' runs in %s, which no longer exists; nothing was sent. Release it with --close and spawn it again in an existing directory", agent, rosterFields[6]), 4, frictionLogPath, "dispatch")
 	}
+	// SOH-560: the worker's own roster row is the only source of the jail
+	// opt-in — never the brief, a previous pointer or an optional input.
+	// The read runs here, before the amend pre-check, the scratch decision,
+	// the report paths and any task, sidecar or pointer write: a malformed
+	// stored choice refuses the dispatch with the worker untouched and
+	// nothing sent, a row without the column behaves exactly as before the
+	// column existed, and an explicit jailed row sends its report only to
+	// the private directory its spawn staged below this registry (the
+	// target is decided with the report paths below, before the suffix).
+	jailOptIn, jailErr := spawn.RosterAIJail(rosterFields)
+	if jailErr != nil {
+		core.DieFriction(fmt.Sprintf("dispatch: the stored --ai-jail choice on '%s' is malformed; nothing was sent (release it with --close and spawn it again)", agent), 2, frictionLogPath, "dispatch")
+	}
 	if amend {
 		if _, err := os.Stat(filepath.Join(sd, "last-report-"+agent)); err != nil {
 			core.DieFriction(fmt.Sprintf("dispatch: --amend needs an earlier dispatch to '%s' (nothing to amend)", agent), 2, frictionLogPath, "dispatch")
@@ -572,6 +585,27 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// in between leaves no scratch tree.
 	workerCwd := at(6)
 	scratch := at(2) == "codex" && at(9) != "unsandboxed" && workerCwd != "" && !dispatch.PathWithin(sd, workerCwd, platform.Current())
+	// A jailed worker publishes through the write grant attached at spawn,
+	// which covers only its staged private reports dir below the registry:
+	// a jailed row whose dispatch would take the scratch reports dir
+	// refuses here, before any scratch level is checked, created or
+	// narrowed, before any pointer is published and before any send. The
+	// historic scratch behavior is unchanged for every default worker.
+	if jailOptIn != "" && scratch {
+		core.DieFriction(fmt.Sprintf("dispatch: '%s' is a jailed worker: its report can only go to the private report directory its spawn staged below this registry, not to a scratch reports dir; nothing was sent", agent), 2, frictionLogPath, "dispatch")
+	}
+	// The jailed report target is the spawn-staged directory as it already
+	// stands. A missing or unusable target refuses with a clear line
+	// instead of silently creating a replacement under an unknown mount;
+	// dispatch creates nothing below the registry for a jailed worker.
+	jailReportDir := ""
+	if jailOptIn != "" {
+		dir, err := dispatchJailReportDir(sd, agent)
+		if err != nil {
+			core.DieFriction(fmt.Sprintf("dispatch: '%s' is a jailed worker whose private report directory is not staged below this registry; nothing was sent (release it with --close and spawn it again with --ai-jail)", agent), 4, frictionLogPath, "dispatch")
+		}
+		jailReportDir = dir
+	}
 	scratchRefusal := func(err error) {
 		core.DieFriction(fmt.Sprintf("dispatch: the scratch reports dir cannot be used (%v); nothing was sent to '%s'", err, agent), 4, frictionLogPath, "dispatch")
 	}
@@ -655,6 +689,16 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		reportsDir = dir
 		reportDir = reportsDir
+	}
+	// SOH-560: a jailed worker's report target is its staged private
+	// directory, chosen before the suffix, the composed path and every
+	// pointer path derive from reportDir. The composed briefs keep the
+	// existing briefs directory; the report history under the private
+	// directory keeps the existing suffix, overwrite and atomic
+	// publication rules, and the stable task report re-anchors here as it
+	// already does for the flat and scratch targets.
+	if jailReportDir != "" {
+		reportDir = jailReportDir
 	}
 	composedAt := func(s string) string {
 		ext := ".md"
