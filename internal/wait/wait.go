@@ -1384,7 +1384,12 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 		pending := []string{}
 		nextClaudeStreams := map[string]claudeStreamProbe{}
 		for _, agent := range remaining {
-			report := core.LastReport(sd, agent)
+			// SOH-560: a pointer naming a nested state shape that is not the
+			// worker's own (a peer's directory, a planted link, a deeper
+			// path) is the ordinary absence before anything may observe,
+			// rename-resolve or complete on it; every historical form passes
+			// through unchanged.
+			report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
 			report = observeReport(sd, agent, report, ctx, env, cwd)
 			renamedReport, renameWarn := resolveRenamedReport(sd, agent, report, env)
 			if renameWarn != "" {

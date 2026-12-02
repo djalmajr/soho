@@ -422,6 +422,11 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 			return res, rc
 		}
 	} else {
+		// SOH-560: the command path applies the shared pointer decision
+		// before the session observation: an ineligible nested pointer is the
+		// ordinary absence (never report-ready, never done); the inspection
+		// path decides through the source below.
+		report = core.FollowReportPointer(sd, agent, report)
 		report = observeReportSession(sd, agent, report, req.session)
 	}
 	res.report = report

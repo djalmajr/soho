@@ -270,7 +270,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	pane, kind, created, wdir := field(1), field(2), field(5), field(6)
 	burst := field(12) == "burst"
 	closes := closePane || burst && created == "1"
-	report := core.LastReport(sd, agent)
+	// SOH-560: a pointer naming a nested shape that is not this worker's own
+	// counts as no report here: an ineligible nested file never lets release
+	// treat a missing report as delivered (flat and scratch keep their
+	// historical behavior).
+	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
 	// A participant of an active collaboration is never released — not with
 	// --force: the cycle only ends through an explicit stop and finalize
 	// verdict, and a release must not pretend that outcome. Agents outside
