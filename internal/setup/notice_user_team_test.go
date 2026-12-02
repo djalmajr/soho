@@ -54,6 +54,18 @@ func TestSetupTeamNoticeConsidersProjectAndUserFiles(t *testing.T) {
 			if got := strings.Contains(stderr, notice); got != tc.warn {
 				t.Errorf("%s %v: notice printed=%v, want %v\n%s", tc.name, args, got, tc.warn, stderr)
 			}
+			if tc.warn {
+				for _, option := range []string{"--lane build=kind:model:effort", "--lane review=kind:model:effort", "--role scouter=kind:model:effort", "spawn implementer --effort xhigh"} {
+					if !strings.Contains(stderr, option) {
+						t.Errorf("%s %v: setup notice is missing %q", tc.name, args, option)
+					}
+				}
+				for _, retired := range []string{"--role researcher=", "--role critical-implementer="} {
+					if strings.Contains(stderr, retired) {
+						t.Errorf("%s %v: setup notice recommends retired option %q", tc.name, args, retired)
+					}
+				}
+			}
 		}
 	}
 }
