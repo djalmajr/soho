@@ -279,7 +279,7 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if code != 0 || strings.Contains(string(data), "lane.critical") {
+		if code != 0 || strings.Contains(string(data), "lane.critical") || strings.Contains(string(data), "lane.build.kind") {
 			t.Fatalf("code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
 		}
 		code, out, stderr = runIn(t, []string{"doctor"}, env, cwd)

@@ -15,6 +15,15 @@ import (
 // role pins being removed, inherited pins, and model rotation all affect
 // whether the resulting setting is equivalent to the per-role defaults.
 func builderPromotionPreservesSettings(file, lane string, roles []string, attr, value string, pending, promote DropLegacyOptions, ctx *Config, env platform.Env, cwd, through string) bool {
+	if attr == "kind" {
+		// A shared built-in default is not a team choice in the file being repaired.
+		hasKindPin := slices.ContainsFunc(roles, func(role string) bool {
+			return FileKeyValue(file, "role."+role+".kind") != ""
+		})
+		if !hasKindPin {
+			return false
+		}
+	}
 	raw, err := platform.ReadTextFile(file)
 	if err != nil {
 		platform.Die(fmt.Sprintf("could not read %s to compare builder settings (file left untouched): %v", file, err), 4)
