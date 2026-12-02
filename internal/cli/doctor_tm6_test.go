@@ -207,7 +207,7 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		env["SOHO_LANE_REVIEW_PANES"] = "2"
 		code, out, stderr := runIn(t, []string{"doctor", "--fix", "--panes", "4"}, env, cwd)
 		data, err := os.ReadFile(conf)
-		if err != nil || code != 0 || !strings.Contains(string(data), "max_workers=5\n") {
+		if err != nil || code != 0 || !strings.Contains(string(data), "max_workers=4\n") {
 			t.Fatalf("code=%d out=%q stderr=%q conf=%q err=%v", code, out, stderr, data, err)
 		}
 	})
@@ -410,7 +410,7 @@ func TestDoctorCapacityAdviceSessionAndEnvironment(t *testing.T) {
 		file := filepath.Join(base, env.Get("HERDR_WORKSPACE_ID"), "session.conf")
 		tm6Write(t, file, "max_workers=1\nstate_dir=.other-state\n")
 		code, out, stderr := runIn(t, []string{"doctor"}, env, cwd)
-		if code != 0 || !strings.Contains(out, "set max_workers=5 in "+file) || strings.Contains(out, "soho session set max_workers") {
+		if code != 0 || !strings.Contains(out, "set max_workers=4 in "+file) || strings.Contains(out, "soho session set max_workers") {
 			t.Fatalf("code=%d out=%q stderr=%q file=%q", code, out, stderr, file)
 		}
 	})
@@ -419,10 +419,10 @@ func TestDoctorCapacityAdviceSessionAndEnvironment(t *testing.T) {
 		tm6Write(t, filepath.Join(cwd, ".agents", "soho.conf"), "panes=4\nmax_workers=1\n")
 		env["SOHO_MAX_WORKERS"] = "2"
 		code, out, stderr := runIn(t, []string{"doctor"}, env, cwd)
-		if code != 0 || !strings.Contains(out, "SOHO_MAX_WORKERS=2 overrides the files: set it to 5") || strings.Contains(out, "unset SOHO_MAX_WORKERS") {
+		if code != 0 || !strings.Contains(out, "SOHO_MAX_WORKERS=2 overrides the files: set it to 4") || strings.Contains(out, "unset SOHO_MAX_WORKERS") {
 			t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 		}
-		env["SOHO_MAX_WORKERS"] = "5"
+		env["SOHO_MAX_WORKERS"] = "4"
 		code, out, stderr = runIn(t, []string{"doctor"}, env, cwd)
 		if code != 0 || strings.Contains(out, "but the lanes hold") {
 			t.Fatalf("after code=%d out=%q stderr=%q", code, out, stderr)
