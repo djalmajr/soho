@@ -25,7 +25,7 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 	for _, source := range []struct{ name, roles, acceptedModes string }{
 		{"three-lane", predecessorStrict, "strict flex"},
 		{"no-review", predecessorNoReview, "strict flex"},
-		{"flex-with-critical", predecessorFlex, "flex"},
+		{"flex-with-critical", predecessorFlex, "strict flex"},
 		{"older-strict", predecessorOlderStrict, "strict"},
 		{"older-flex", predecessorOlderFlex, "flex"},
 		{"custom-build-only", strings.Replace(predecessorStrict, "scouter,researcher", "researcher,scouter", 1), ""},
@@ -139,13 +139,17 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, user, wantKind, wantModel string
 	}{
-		{"designer only", "role.designer.kind=grok\nrole.documenter.kind=grok\n", "", "", ""},
-		{"critical model only", "role.designer.kind=grok\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "", ""},
-		{"explicit critical kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "", ""},
-		{"inheriting documenter", "role.designer.kind=grok\nrole.critical-implementer.kind=grok\n", "", "", ""},
+		{"designer only", "role.designer.kind=grok\nrole.documenter.kind=grok\n", "", "grok", ""},
+
+		{"critical model only", "role.designer.kind=grok\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "grok", ""},
+
+		{"explicit critical kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "grok", ""},
+
+		{"inheriting documenter", "role.designer.kind=grok\nrole.critical-implementer.kind=grok\n", "", "grok", ""},
+
 		{"model alone would spread", "lane.build.kind=codex\nrole.designer.model=chosen\n", "", "codex", ""},
 		{"removing a pin would enable rotation", "lane.build.kind=codex\nlane.build.models=sol|gpt-5,second\nrole.designer.model=sol|gpt-5\n", "", "codex", ""},
-		{"removing a pin would expose lower kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.documenter.kind=codex\n", "role.designer.kind=codex\n", "", ""},
+		{"removing a pin would expose lower kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.documenter.kind=codex\n", "role.designer.kind=codex\n", "grok", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, cwd := tm6CLIEnv(t)
@@ -182,7 +186,7 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 }
 
 func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
-	custom := strings.Replace(predecessorStrictTwo, "implementer,designer", "designer,implementer", 1)
+	custom := strings.Replace(predecessorStrictTwo, "tasker,tester", "tester,tasker", 1)
 	for _, tc := range []struct {
 		name, project, overlay string
 		eligible               bool
@@ -190,8 +194,8 @@ func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
 		{"custom project masked by session preset", custom, predecessorStrict, false},
 		{"blank project roles masked by session preset", "lane.build.roles=\n", predecessorStrict, false},
 		{"custom project visible", custom, "", false},
-		{"preset project under session preset", predecessorStrictTwo, predecessorStrict, true},
-		{"preset project under custom session", predecessorStrictTwo, custom, true},
+		{"preset project under session preset", predecessorNoReview, predecessorStrict, true},
+		{"preset project under custom session", predecessorNoReview, custom, true},
 		{"no project file", "", predecessorStrict, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -266,7 +270,7 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 		{name: "active session rotation with explicit kind", target: "project", project: explicitKind, sessionKey: "lane.build.models", sessionValue: modelList,
 			wantModel: "grok-4.7", wantModelChoice: "list", wantGroupKind: true},
 		{name: "blank session model rotation", target: "project", session: "lane.build.models=\n", wantGroupKind: true},
-		{name: "environment scalar during explicit kind repair", target: "project", project: explicitKind + "role.designer.model=grok\n",
+		{name: "environment scalar during explicit kind repair", target: "project", project: explicitKind + "role.scouter.model=grok\n",
 			envKey: "SOHO_LANE_BUILD_MODEL", envValue: "grok-4.7", wantModel: "grok-4.7", wantModelChoice: "lane", wantStoredModel: "grok", wantGroupKind: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

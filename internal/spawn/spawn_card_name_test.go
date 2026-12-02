@@ -299,9 +299,9 @@ func TestSpawnReportsActivePredecessorGroupSetting(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := "panes=4\nlane.builders.kind=grok\n" +
-		"lane.builders.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\n" +
-		"lane.critical.roles=critical-implementer\n" +
-		"lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n"
+		"lane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\n" +
+		"lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n" +
+		"lane.planners.roles=planner,sub-orchestrator,job-orchestrator\n"
 	if err := os.WriteFile(filepath.Join(root, "soho.conf"), []byte(input), 0o600); err != nil {
 		t.Fatal(err)
 	}
