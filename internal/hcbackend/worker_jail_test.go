@@ -294,6 +294,24 @@ func TestStartWorkerJailAbsentKeepsOldPathWithoutAiJail(t *testing.T) {
 	if got, _ := params["cwd"].(string); got != cwd {
 		t.Fatalf("opt-out path rewrote the caller cwd: %q want %q", got, cwd)
 	}
+	// A registry handed to a spec-free launch changes nothing either: the
+	// plain path never resolves, probes or runs ai-jail.
+	env2, conn2, _ := startEnv(t, []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"claude-code"}}`},
+	})
+	env2["PATH"] = dir + string(filepath.ListSeparator) + env2["PATH"]
+	startWithRegistry := start
+	startWithRegistry.RegistryDir = cwd
+	rep2 := newBackend(env2, conn2).Start(context.Background(), startWithRegistry, transport.Call{})
+	if rep2.Err != nil || !rep2.Valid {
+		t.Fatalf("registry without a spec failed the plain launch: %+v", rep2)
+	}
+	if *calls != 0 {
+		t.Fatalf("registry without a spec consulted capabilities %d times", *calls)
+	}
+	if tokens2 := jailRunTokens(t, conn2); !reflect.DeepEqual(tokens2, []string{exePath, "--model", "m"}) {
+		t.Fatalf("registry without a spec drifted the plain launch: %q", tokens2)
+	}
 }
 
 // The jail canonicalizes grants, but the launched program keeps the
@@ -524,6 +542,30 @@ func TestStartWorkerJailRefusesInvalidLaunchBeforeTerminal(t *testing.T) {
 	}
 	insideGit := filepath.Join(f.gitDir, "reports")
 	mkdirAll(t, insideGit)
+	// Brief-mount shapes below an otherwise legitimate registry. Every
+	// case below also moves the report grant into the registry slot, so a
+	// refusal can only come from the brief component or its overlap.
+	jailRegistry := func(name string, withBriefs bool) string {
+		root := filepath.Join(base, name)
+		mkdirAll(t, filepath.Join(root, "reports", "w7"))
+		if withBriefs {
+			mkdirAll(t, filepath.Join(root, "briefs"))
+		}
+		return root
+	}
+	noBriefsRegistry := jailRegistry("no-briefs-registry", false)
+	linkedBriefs := filepath.Join(base, "linked-briefs-registry")
+	mkdirAll(t, filepath.Join(linkedBriefs, "reports", "w7"), filepath.Join(linkedBriefs, "inner-briefs"))
+	if err := os.Symlink(filepath.Join(linkedBriefs, "inner-briefs"), filepath.Join(linkedBriefs, "briefs")); err != nil {
+		t.Fatal(err)
+	}
+	fileBriefs := jailRegistry("file-briefs-registry", false)
+	if err := os.WriteFile(filepath.Join(fileBriefs, "briefs"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overlapRegistry := jailRegistry("overlap-registry", true)
+	worktreeInBriefs := filepath.Join(overlapRegistry, "briefs", "wt")
+	mkdirAll(t, filepath.Join(worktreeInBriefs, ".git"))
 	cases := []struct {
 		name string
 		mut  func(*transport.Start)
@@ -542,6 +584,23 @@ func TestStartWorkerJailRefusesInvalidLaunchBeforeTerminal(t *testing.T) {
 		{"worktree swallows the registry", func(s *transport.Start) { s.RegistryDir = registryInWorktree }},
 		{"session swallows the registry", func(s *transport.Start) { s.RegistryDir = registryInSession }},
 		{"report equals the registry", func(s *transport.Start) { s.RegistryDir = f.report }},
+		{"briefs missing below the registry", func(s *transport.Start) {
+			s.RegistryDir = noBriefsRegistry
+			s.WorkerJail.ReportDir = filepath.Join(noBriefsRegistry, "reports", "w7")
+		}},
+		{"briefs symlink resolves inside the registry", func(s *transport.Start) {
+			s.RegistryDir = linkedBriefs
+			s.WorkerJail.ReportDir = filepath.Join(linkedBriefs, "reports", "w7")
+		}},
+		{"briefs is a file", func(s *transport.Start) {
+			s.RegistryDir = fileBriefs
+			s.WorkerJail.ReportDir = filepath.Join(fileBriefs, "reports", "w7")
+		}},
+		{"worktree inside the brief mount", func(s *transport.Start) {
+			s.Cwd = worktreeInBriefs
+			s.RegistryDir = overlapRegistry
+			s.WorkerJail.ReportDir = filepath.Join(overlapRegistry, "reports", "w7")
+		}},
 		{"pointer worktree", func(s *transport.Start) { s.Cwd = pointerWorktree }},
 		{"oversized git pointer", func(s *transport.Start) { s.Cwd = oversizedWorktree }},
 		{"commondir is not a regular file", func(s *transport.Start) { s.Cwd = fifoWorktree }},
@@ -616,9 +675,12 @@ func TestStartWorkerJailLinkedWorktreeMapsPointerMetadata(t *testing.T) {
 	}
 }
 
-// The jail grants physical coordinates: a platform alias is resolved
-// before the grant, and a report directory hosted inside the shared
-// registry keeps both boundaries intact.
+// The jail grants physical coordinates: a platform alias (even one standing
+// above the registry) is resolved before the grant, and a report directory
+// hosted inside the shared registry keeps both boundaries intact. The
+// registry's briefs directory rides the same launch as a read-only mount
+// and never as a writable one, while the registry root itself stays
+// unmapped.
 func TestStartWorkerJailGrantsCanonicalCoordinatesUnderRegistry(t *testing.T) {
 	skipUnlessDarwinJail(t)
 	f := newJailFixture(t)
@@ -629,7 +691,8 @@ func TestStartWorkerJailGrantsCanonicalCoordinatesUnderRegistry(t *testing.T) {
 	}
 	registry := filepath.Join(base, "registry")
 	nestedReport := filepath.Join(registry, "reports", "w7")
-	mkdirAll(t, registry, nestedReport)
+	briefMount := filepath.Join(registry, "briefs")
+	mkdirAll(t, registry, nestedReport, briefMount)
 	stubJailCapabilities(t, func() ([]byte, error) { return []byte(jailCapabilitiesOK), nil })
 	env, conn := f.readyEnv(t)
 	b := newBackend(env, conn)
@@ -642,9 +705,17 @@ func TestStartWorkerJailGrantsCanonicalCoordinatesUnderRegistry(t *testing.T) {
 		t.Fatalf("rep: %+v", rep)
 	}
 	joined := strings.Join(jailRunTokens(t, conn), "\x00")
-	for _, want := range []string{"--rw-map\x00" + f.worktree, "--rw-map\x00" + f.session, "--rw-map\x00" + nestedReport} {
+	for _, want := range []string{"--rw-map\x00" + f.worktree, "--rw-map\x00" + f.session, "--rw-map\x00" + nestedReport, "--map\x00" + briefMount} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing canonical grant %q in %q", want, joined)
+		}
+	}
+	// The brief mount is read-only and the registry root stays outside the
+	// mapping: neither may appear after a --rw-map, and the registry itself
+	// travels as neither kind of grant.
+	for _, banned := range []string{"--rw-map\x00" + briefMount + "\x00", "--map\x00" + registry + "\x00", "--rw-map\x00" + registry + "\x00"} {
+		if strings.Contains(joined, banned) {
+			t.Fatalf("banned grant %q in %q", banned, joined)
 		}
 	}
 	if strings.Contains(joined, "session-alias") {
@@ -654,6 +725,143 @@ func TestStartWorkerJailGrantsCanonicalCoordinatesUnderRegistry(t *testing.T) {
 	childEnv, _ := params["env"].(map[string]any)
 	if childEnv["CLAUDE_CONFIG_DIR"] != f.session || childEnv["SOHO_REGISTRY_DIR"] != registry {
 		t.Fatalf("child env: %v", childEnv)
+	}
+}
+
+// A platform alias standing above the registry is accepted: the caller may
+// hand a /tmp-style linked path as the registry, and every derived grant —
+// the report leaf and the read-only brief mount — still travels in
+// canonical coordinates with no alias token in the jail argv.
+func TestStartWorkerJailAcceptsRegistryAliasAboveGrants(t *testing.T) {
+	skipUnlessDarwinJail(t)
+	f := newJailFixture(t)
+	base := filepath.Dir(f.worktree)
+	registry := filepath.Join(base, "registry")
+	nestedReport := filepath.Join(registry, "reports", "w7")
+	mkdirAll(t, registry, nestedReport, filepath.Join(registry, "briefs"))
+	registryAlias := filepath.Join(base, "registry-alias")
+	if err := os.Symlink(registry, registryAlias); err != nil {
+		t.Fatal(err)
+	}
+	stubJailCapabilities(t, func() ([]byte, error) { return []byte(jailCapabilitiesOK), nil })
+	env, conn := f.readyEnv(t)
+	b := newBackend(env, conn)
+	start := jailStart(f)
+	start.RegistryDir = registryAlias
+	start.WorkerJail.ReportDir = filepath.Join(registryAlias, "reports", "w7")
+	rep := b.Start(context.Background(), start, transport.Call{})
+	if rep.Err != nil || !rep.Valid {
+		t.Fatalf("aliased registry refused: %+v", rep)
+	}
+	joined := strings.Join(jailRunTokens(t, conn), "\x00")
+	for _, want := range []string{"--rw-map\x00" + nestedReport, "--map\x00" + filepath.Join(registry, "briefs")} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing canonical grant %q in %q", want, joined)
+		}
+	}
+	if strings.Contains(joined, "registry-alias") {
+		t.Fatalf("alias path reached the jail argv: %q", joined)
+	}
+}
+
+// The composed brief mount distinguishes the two call sites exactly like
+// the report grant does: the read-only preflight admits a briefs directory
+// the state-tree initialization has not created yet and creates nothing
+// itself, while the final launch requires the directory to stand, because
+// the child can only ever read its brief through a mount that exists. A
+// symlink or a file at the briefs component refuses in both modes, without
+// being followed or adopted, and the admitted launch carries the mount as a
+// read-only mapping and never as a writable one.
+func TestPreflightWorkerJailBriefMountPendingVersusLaunchRequired(t *testing.T) {
+	skipUnlessDarwinJail(t)
+	f := newJailFixture(t)
+	stubJailCapabilities(t, func() ([]byte, error) { return []byte(jailCapabilitiesOK), nil })
+	env, _ := f.readyEnv(t)
+	base := filepath.Dir(f.worktree)
+	registry := filepath.Join(base, "registry")
+	mkdirAll(t, registry)
+	start := jailStart(f)
+	start.RegistryDir = registry
+	start.WorkerJail = &transport.WorkerJailLaunch{SessionDir: f.session, ReportDir: filepath.Join(registry, "reports", "w7")}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure != nil {
+		t.Fatalf("preflight refused pending briefs: %+v", failure)
+	}
+	for _, dir := range []string{filepath.Join(registry, "briefs"), filepath.Join(registry, "reports")} {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the read-only preflight created %s: %v", dir, err)
+		}
+	}
+	// Pending belongs to the preflight alone: with briefs still absent the
+	// launch refuses without reaching the terminal.
+	jailLaunchRefused := func(why string) {
+		t.Helper()
+		env2, conn2 := f.readyEnv(t)
+		b := newBackend(env2, conn2)
+		rep := b.Start(context.Background(), start, transport.Call{})
+		if rep.Err == nil || rep.Err.Kind != transport.FailureCommand || rep.Err.Message != "worker jail launch is invalid" {
+			t.Fatalf("%s: rep: %+v", why, rep)
+		}
+		if conn2.getConnectCount() != 0 {
+			t.Fatalf("%s: refused launch reached terminal.run", why)
+		}
+	}
+	jailLaunchRefused("briefs directory absent at launch")
+	// A symlink at the briefs component is refused in both modes, pointing
+	// anywhere, and is never followed away or adopted.
+	mkdirAll(t, filepath.Join(registry, "reports"))
+	elsewhere := filepath.Join(base, "elsewhere-briefs")
+	mkdirAll(t, elsewhere)
+	if err := os.Symlink(elsewhere, filepath.Join(registry, "briefs")); err != nil {
+		t.Fatal(err)
+	}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure == nil ||
+		failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("symlink at the briefs component: %+v", failure)
+	}
+	jailLaunchRefused("symlink at the briefs component")
+	if info, err := os.Lstat(filepath.Join(registry, "briefs")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the briefs symlink was moved or adopted: %v %+v", err, info)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("the read-only path wrote into the linked briefs tree: %v %v", entries, err)
+	}
+	if err := os.Remove(filepath.Join(registry, "briefs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(registry, "briefs"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure == nil ||
+		failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("file at the briefs component: %+v", failure)
+	}
+	if body, err := os.ReadFile(filepath.Join(registry, "briefs")); err != nil || string(body) != "x" {
+		t.Fatalf("the preflight consumed the briefs file: %q err=%v", body, err)
+	}
+	// Once the directory genuinely stands, preflight and launch bind the
+	// same admission, and the launch maps it read-only.
+	if err := os.Remove(filepath.Join(registry, "briefs")); err != nil {
+		t.Fatal(err)
+	}
+	mkdirAll(t, filepath.Join(registry, "briefs"))
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure != nil {
+		t.Fatalf("preflight refused the standing briefs directory: %+v", failure)
+	}
+	env3, conn3 := f.readyEnv(t)
+	b := newBackend(env3, conn3)
+	if err := os.Mkdir(filepath.Join(registry, "reports", "w7"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rep := b.Start(context.Background(), start, transport.Call{})
+	if rep.Err != nil || !rep.Valid {
+		t.Fatalf("standing briefs launch refused: %+v", rep)
+	}
+	joined := strings.Join(jailRunTokens(t, conn3), "\x00")
+	if !strings.Contains(joined, "--map\x00"+filepath.Join(registry, "briefs")) {
+		t.Fatalf("briefs mount missing from the read-only mappings: %q", joined)
+	}
+	if strings.Contains(joined, "--rw-map\x00"+filepath.Join(registry, "briefs")) {
+		t.Fatalf("the briefs mount added a write grant: %q", joined)
 	}
 }
 

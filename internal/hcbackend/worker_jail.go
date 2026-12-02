@@ -306,6 +306,16 @@ func (b *backend) jailAdmit(ctx context.Context, start transport.Start, program 
 	// the same rules the preflight mirrors) outside the registry subtree.
 	// The parent `reports` and the registry itself stay ungranted. Platform
 	// aliases above the registry are resolved like everywhere else.
+	//
+	// The registry's own `briefs` directory is the one read-only mount a
+	// jailed worker gets inside the registry: the composed brief the worker
+	// is dispatched to read lives there at its existing flat path, and the
+	// child reaches it only through this grant. It is mounted at exactly
+	// <canonical registry>/briefs — a symlink at the component is refused
+	// even when it resolves inside the registry, because the mount must
+	// name the directory the registry itself owns — and it overlaps no
+	// writable grant. Addresses, the socket and the registry root itself
+	// stay outside the mapping, and no write grant is added for briefs.
 	if start.RegistryDir != "" {
 		cRegistry, ok := jailCanonicalDir(start.RegistryDir)
 		if !ok {
@@ -328,6 +338,20 @@ func (b *backend) jailAdmit(ctx context.Context, start transport.Start, program 
 				return none, jailLaunchInvalid()
 			}
 		}
+		cBriefs, ok := jailCanonicalBriefDir(cRegistry, reportMayBePending)
+		if !ok {
+			return none, jailLaunchInvalid()
+		}
+		// The brief mount may not overlap a writable grant in either
+		// direction: a writable scope inside briefs would let the worker
+		// rewrite the briefs it is only allowed to read, and a brief scope
+		// over a writable one would make the read-only mount ambiguous.
+		for _, rw := range writable {
+			if rw == cBriefs || jailPathContains(cBriefs, rw) || jailPathContains(rw, cBriefs) {
+				return none, jailLaunchInvalid()
+			}
+		}
+		readOnly = append(readOnly, cBriefs)
 	}
 	// Environment boundary: no forwarded name may be dropped outside the
 	// jail, and the caller may not pre-empt the session directory with a
@@ -453,6 +477,39 @@ func jailCanonicalReportDir(path string, pending bool) (string, bool) {
 		missing = append(missing, filepath.Base(cur))
 		cur = parent
 	}
+}
+
+// jailCanonicalBriefDir returns the read-only brief mount for an already
+// canonical registry: exactly <cRegistry>/briefs, standing as a real
+// directory in physical coordinates. A symlink at the briefs component is
+// refused even when it resolves inside the registry — the mount follows the
+// one directory the registry itself owns, never a planted pointer — and so
+// are a file or any other shape. The pending mode serves the read-only
+// preflight: a briefs directory the caller has not created yet (state-tree
+// initialization creates it before the launch admits the spec) is admitted
+// at those exact future coordinates; anything already standing there faces
+// the launch's rules, so neither path adopts a symlink or a file.
+func jailCanonicalBriefDir(cRegistry string, pending bool) (string, bool) {
+	path := filepath.Join(cRegistry, "briefs")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if !pending {
+			return "", false
+		}
+		// cRegistry is canonical and the component is one plain name, so
+		// the not-yet-created coordinates are already physical ones.
+		return path, true
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+	// Below a canonical registry a non-symlink directory is its own
+	// physical path; the re-check refuses only a race that changed it.
+	canonical, ok := jailCanonicalDir(path)
+	if !ok || canonical != path {
+		return "", false
+	}
+	return canonical, true
 }
 
 // jailGrantSyntax accepts only an absolute, cleaned path at least two
