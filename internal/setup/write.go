@@ -484,6 +484,10 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		cmdSetupRoles(args, env, cwd)
 		return
 	}
+	// The preview and the write must agree before the migration chooses
+	// which role pins to fold, so the predecessor's lane names are rewritten
+	// once, here, for every path below.
+	args = normalizePredecessorLaneArgs(args, ctx, env, cwd)
 	wantPlan, wantProbe := false, false
 	for _, arg := range args {
 		wantPlan = wantPlan || arg == "--plan"
@@ -866,6 +870,85 @@ func setupPreflight(root string, ctx *core.Config, env platform.Env, cwd string,
 		preflightLocalExcludes(root, rels, env, "setup", active, postMigration)
 	}
 	return before, preview
+}
+
+// predecessorLaneAliases maps the immediate predecessor's lane names onto the
+// shipped preset's names. They are the only names rewritten here.
+var predecessorLaneAliases = map[string]string{"builders": "build", "reviewers": "review"}
+
+// normalizePredecessorLaneArgs rewrites --lane builders=… and --lane
+// reviewers=… onto the canonical build/review keys, but only where the name
+// is not a live lane. A lane that is live after the run keeps its name and
+// the argument lands on it. Without --panes nothing is repaired, so the
+// effective lane names answer. With --panes the reset only rewrites the
+// project file (core.ApplyLaneFileThrough, whose own preset decision over
+// that file's signature under the project layer's pane mode is the one used
+// here), so roles inherited from the user or session layer, or set in the
+// environment, survive the reset and keep their lane alive: the view is the
+// loaded layers in their current order minus the project layer for exactly
+// the normalized core.LaneKey(name, "roles") key, resolved through
+// core.Cfg with the original env, which keeps the layer precedence, the
+// session blanking and the environment without a second resolver. A lane
+// whose only roles sat in the project file dies with the reset and the
+// rewrite proceeds when the project context is a stock preset (empty,
+// current or known legacy).
+// The rewrite is read-only and precedes every write, so the plan, the dry
+// preview and the write all show and apply the same assignment before the
+// migration decides which role pins to fold.
+func normalizePredecessorLaneArgs(args []string, ctx *core.Config, env platform.Env, cwd string) []string {
+	panes := containsSetupArg(args, "--panes")
+	stock := func() bool {
+		ctx := core.LoadConfigThrough(env, cwd, "project")
+		return core.IsPresetLaneSignature(core.FileLaneSignature(core.ConfigFileFor("project", env, cwd)), core.PaneMode(&ctx, env))
+	}
+	active := func(name string) bool {
+		for _, lane := range core.LaneNames(ctx, env) {
+			if lane == name {
+				return true
+			}
+		}
+		return false
+	}
+	survives := func(name string) bool {
+		key := core.LaneKey(name, "roles")
+		view := core.Config{Entries: map[string]core.ConfigEntry{}}
+		for _, layer := range ctx.Layers {
+			if layer.Source == "project" || layer.ReadError != nil {
+				continue
+			}
+			if entry, ok := layer.Entries[key]; ok {
+				view.Entries[key] = entry
+			}
+		}
+		return core.Cfg(&view, key, "", env) != ""
+	}
+	asked := false
+	stockPreset := false
+	out := make([]string, len(args))
+	copy(out, args)
+	for i, a := range out {
+		if a != "--lane" || i+1 >= len(out) || strings.HasPrefix(out[i+1], "--") {
+			continue
+		}
+		name, rest, found := strings.Cut(out[i+1], "=")
+		if !found {
+			continue
+		}
+		canonical, aliased := predecessorLaneAliases[name]
+		if !aliased {
+			continue
+		}
+		if survives(name) || (!panes && active(name)) {
+			continue
+		}
+		if !asked {
+			stockPreset, asked = stock(), true
+		}
+		if stockPreset {
+			out[i+1] = canonical + "=" + rest
+		}
+	}
+	return out
 }
 
 func applySetupPreset(conf, panes string, lanes []core.LaneSpec, env platform.Env, cwd string) {

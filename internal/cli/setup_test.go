@@ -184,3 +184,115 @@ func TestSetupMigrationStillWarnsOnDivergentBuildRoleModels(t *testing.T) {
 		t.Fatalf("config=%s err=%v", data, err)
 	}
 }
+
+// SOH-559: --lane builders=… and --lane reviewers=… are the predecessor's
+// names for the shipped build/review lanes. In a stock-preset context they
+// must land on the canonical keys — in the preview and in the write, before
+// the migration folds role pins — while a custom lane that is really named
+// builders keeps its active name.
+func TestSetupPredecessorLaneArgumentStockPreset(t *testing.T) {
+	predecessor := "panes=4\n" +
+		"lane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\n" +
+		"lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n" +
+		"lane.planners.roles=planner,sub-orchestrator,job-orchestrator\n"
+	pins := "role.implementer.kind=codex\nrole.scouter.kind=codex\n"
+	setupArgs := []string{"setup", "--target", "AGENTS.md", "--no-hooks"}
+	t.Run("legacy argument during known-preset repair", func(t *testing.T) {
+		env, cwd := tm6CLIEnv(t)
+		conf := filepath.Join(cwd, ".agents", "soho.conf")
+		tm6Write(t, conf, predecessor+pins)
+		before := mustRead(t, conf)
+		args := append(append([]string{}, setupArgs...), "--panes", "4", "--lane", "builders=codex")
+		code, plan, stderr := runIn(t, append(append([]string{}, args...), "--plan"), env, cwd)
+		if code != 0 || !strings.Contains(plan, "lane.build.kind") || strings.Contains(plan, "lane.builders.kind") || mustRead(t, conf) != before {
+			t.Fatalf("plan: code=%d plan=%q stderr=%q conf=%q", code, plan, stderr, mustRead(t, conf))
+		}
+		code, out, stderr := runIn(t, args, env, cwd)
+		data := mustRead(t, conf)
+		if code != 0 || !strings.Contains(data, "lane.build.kind=codex") || strings.Contains(data, "lane.builders.") ||
+			!strings.Contains(data, "role.implementer.kind=codex") || !strings.Contains(data, "role.scouter.kind=codex") {
+			t.Fatalf("write: code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
+		}
+	})
+	t.Run("legacy argument in a clean current preset without panes", func(t *testing.T) {
+		env, cwd := tm6CLIEnv(t)
+		conf := filepath.Join(cwd, ".agents", "soho.conf")
+		tm6Write(t, conf, "panes=4\n"+pins)
+		before := mustRead(t, conf)
+		args := append(append([]string{}, setupArgs...), "--lane", "builders=codex")
+		code, plan, stderr := runIn(t, append(append([]string{}, args...), "--plan"), env, cwd)
+		if code != 0 || !strings.Contains(plan, "lane.build.kind") || strings.Contains(plan, "lane.builders.kind") || mustRead(t, conf) != before {
+			t.Fatalf("plan: code=%d plan=%q stderr=%q conf=%q", code, plan, stderr, mustRead(t, conf))
+		}
+		code, out, stderr := runIn(t, args, env, cwd)
+		data := mustRead(t, conf)
+		if code != 0 || !strings.Contains(data, "lane.build.kind=codex") || strings.Contains(data, "lane.builders.kind") {
+			t.Fatalf("write: code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
+		}
+	})
+	t.Run("inherited lane survives the preset reset", func(t *testing.T) {
+		for _, alias := range []string{"builders", "reviewers"} {
+			t.Run(alias, func(t *testing.T) {
+				env, cwd := tm6CLIEnv(t)
+				conf := filepath.Join(cwd, ".agents", "soho.conf")
+				tm6Write(t, conf, "panes=4\n")
+				tm6Write(t, core.ConfigFileFor("user", env, cwd), "lane."+alias+".roles=implementer,scouter\n")
+				before := mustRead(t, conf)
+				args := append(append([]string{}, setupArgs...), "--panes", "4", "--lane", alias+"=codex")
+				code, plan, stderr := runIn(t, append(append([]string{}, args...), "--plan"), env, cwd)
+				if code != 0 || !strings.Contains(plan, "lane."+alias+".kind") || strings.Contains(plan, "lane.build.kind") || mustRead(t, conf) != before {
+					t.Fatalf("plan: code=%d plan=%q stderr=%q conf=%q", code, plan, stderr, mustRead(t, conf))
+				}
+				code, out, stderr := runIn(t, args, env, cwd)
+				data := mustRead(t, conf)
+				if code != 0 || !strings.Contains(data, "lane."+alias+".kind=codex") || strings.Contains(data, "lane.build.kind=") {
+					t.Fatalf("write: code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
+				}
+			})
+		}
+	})
+	t.Run("custom project without the alias lane active keeps the name", func(t *testing.T) {
+		env, cwd := tm6CLIEnv(t)
+		conf := filepath.Join(cwd, ".agents", "soho.conf")
+		tm6Write(t, conf, "panes=4\nlane.custom.roles=implementer\nlane.review.roles=reviewer,inspector\n")
+		code, out, stderr := runIn(t, append(append([]string{}, setupArgs...), "--lane", "builders=codex"), env, cwd)
+		data := mustRead(t, conf)
+		if code != 0 || !strings.Contains(data, "lane.custom.roles=implementer") || !strings.Contains(data, "lane.builders.kind=codex") || strings.Contains(data, "lane.build.kind=") {
+			t.Fatalf("write: code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
+		}
+	})
+	t.Run("custom lane inherited from the user layer keeps the predecessor name", func(t *testing.T) {
+		for _, alias := range []string{"builders", "reviewers"} {
+			t.Run(alias, func(t *testing.T) {
+				env, cwd := tm6CLIEnv(t)
+				conf := filepath.Join(cwd, ".agents", "soho.conf")
+				tm6Write(t, conf, "panes=4\n")
+				tm6Write(t, core.ConfigFileFor("user", env, cwd), "lane."+alias+".roles=implementer,scouter\n")
+				before := mustRead(t, conf)
+				args := append(append([]string{}, setupArgs...), "--lane", alias+"=codex")
+				code, plan, stderr := runIn(t, append(append([]string{}, args...), "--plan"), env, cwd)
+				if code != 0 || !strings.Contains(plan, "lane."+alias+".kind") || strings.Contains(plan, "lane.build.kind") || mustRead(t, conf) != before {
+					t.Fatalf("plan: code=%d plan=%q stderr=%q conf=%q", code, plan, stderr, mustRead(t, conf))
+				}
+				code, out, stderr := runIn(t, args, env, cwd)
+				data := mustRead(t, conf)
+				if code != 0 || !strings.Contains(data, "lane."+alias+".kind=codex") || strings.Contains(data, "lane.build.kind=") {
+					t.Fatalf("write: code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
+				}
+			})
+		}
+	})
+	t.Run("explicit custom lane keeps the predecessor name", func(t *testing.T) {
+		env, cwd := tm6CLIEnv(t)
+		conf := filepath.Join(cwd, ".agents", "soho.conf")
+		tm6Write(t, conf, "panes=4\nlane.build.roles=implementer\nlane.builders.roles=implementer,designer\nlane.reviewers.roles=reviewer,inspector\n")
+		before := mustRead(t, conf)
+		args := append(append([]string{}, setupArgs...), "--lane", "builders=codex")
+		code, out, stderr := runIn(t, args, env, cwd)
+		data := mustRead(t, conf)
+		if code != 0 || !strings.Contains(data, "lane.builders.kind=codex") || strings.Contains(data, "lane.build.kind=") || mustRead(t, conf) == before && strings.Contains(data, "lane.builders.kind") {
+			// The write must land on the active custom lane, not on a canonical key.
+			t.Fatalf("write: code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
+		}
+	})
+}
