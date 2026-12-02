@@ -183,6 +183,51 @@ func classifyNestedComponents(root, agentDir, final string) ReportPointerForm {
 	return ReportPointerOwnNested
 }
 
+// openNestedLeaf is the one anchored walk into the expected agent's nested
+// report directory: opened through the session state dir without following a
+// single link, each intermediate level Lstat'd against its opened parent and
+// identity-verified after the open (a component swapped for a link between
+// the check and the open fails the comparison and the walk refuses). The
+// returned *os.Root is the worker's own directory and the caller closes it;
+// reading the final entry against this root never follows a link either, so
+// an entry replaced after the classification above cannot be read through an
+// unconstrained pathname even when a relative link would land inside the
+// same reports tree.
+func openNestedLeaf(sd, agent string) (*os.Root, error) {
+	root, err := os.OpenRoot(sd)
+	if err != nil {
+		return nil, err
+	}
+	dir := root
+	for _, name := range []string{"reports", agent} {
+		info, err := dir.Lstat(name)
+		if err != nil {
+			_ = dir.Close()
+			return nil, err
+		}
+		if !info.IsDir() {
+			_ = dir.Close()
+			return nil, errors.New("the nested report path is not a real directory; links are not followed")
+		}
+		next, err := dir.OpenRoot(name)
+		if err != nil {
+			_ = dir.Close()
+			return nil, err
+		}
+		opened, err := next.Stat(".")
+		if err != nil || !os.SameFile(info, opened) {
+			_ = next.Close()
+			_ = dir.Close()
+			return nil, errors.New("the nested report path changed while it was being opened; links are not followed")
+		}
+		if dir != root {
+			_ = dir.Close()
+		}
+		dir = next
+	}
+	return dir, nil
+}
+
 // NestedReportTextMax bounds one confined nested report text read: worker
 // reports are small documents, and the bounded state text reads of the
 // source and of the collaboration refuse an overlong file instead of
@@ -204,58 +249,83 @@ func ReadNestedReportText(sd, agent, report string) (string, error) {
 	if ClassifyReportPointer(sd, agent, report) != ReportPointerOwnNested {
 		return "", os.ErrNotExist
 	}
-	root, err := os.OpenRoot(sd)
+	dir, err := openNestedLeaf(sd, agent)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = root.Close() }()
-	dir := root
-	for _, name := range []string{"reports", agent, filepath.Base(filepath.Clean(report))} {
-		info, err := dir.Lstat(name)
-		if err != nil {
-			return "", err
-		}
-		last := name == filepath.Base(filepath.Clean(report))
-		if last {
-			if !info.Mode().IsRegular() {
-				return "", errors.New("the nested report is not a regular file; links are not followed")
-			}
-		} else if !info.IsDir() {
-			return "", errors.New("the nested report path is not a real directory; links are not followed")
-		}
-		if !last {
-			next, err := dir.OpenRoot(name)
-			if err != nil {
-				return "", err
-			}
-			opened, err := next.Stat(".")
-			if err != nil || !os.SameFile(info, opened) {
-				_ = next.Close()
-				return "", errors.New("the nested report path changed while it was being opened; links are not followed")
-			}
-			if dir != root {
-				_ = dir.Close()
-			}
-			dir = next
-			continue
-		}
-		f, err := dir.Open(name)
-		if err != nil {
-			return "", err
-		}
-		defer func() { _ = f.Close() }()
-		opened, err := f.Stat()
-		if err != nil || !os.SameFile(info, opened) {
-			return "", errors.New("the nested report changed while it was being opened; links are not followed")
-		}
-		data, err := io.ReadAll(io.LimitReader(f, NestedReportTextMax+1))
-		if err != nil {
-			return "", err
-		}
-		if int64(len(data)) > NestedReportTextMax {
-			return "", errors.New("the nested report is longer than the confined text limit")
-		}
-		return platform.DecodeText(data), nil
+	defer func() { _ = dir.Close() }()
+	name := filepath.Base(filepath.Clean(report))
+	info, err := dir.Lstat(name)
+	if err != nil {
+		return "", err
 	}
-	return "", os.ErrNotExist
+	if !info.Mode().IsRegular() {
+		return "", errors.New("the nested report is not a regular file; links are not followed")
+	}
+	f, err := dir.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return "", errors.New("the nested report changed while it was being opened; links are not followed")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, NestedReportTextMax+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) > NestedReportTextMax {
+		return "", errors.New("the nested report is longer than the confined text limit")
+	}
+	return platform.DecodeText(data), nil
+}
+
+// StatReport is the anchored metadata decision for one pointer path: every
+// historical form keeps the ordinary os.Stat (flat state reports, approved
+// scratch reports and any path outside the state reports tree are observed
+// exactly as before), a refused path is the ordinary absence, and the
+// expected worker's own nested form is Lstat'd against the worker's opened
+// directory through the same confined walk the text read uses — never
+// through os.Stat, which would follow an entry replaced after the
+// classification. Only a regular file has metadata here: a final entry
+// swapped for a link after some earlier, cheaper check reads as absence (or
+// a refusal), so no settlement, marker clearing or identity record can be
+// built on the linked target.
+func StatReport(sd, agent, report string) (os.FileInfo, error) {
+	switch ClassifyReportPointer(sd, agent, report) {
+	case ReportPointerRefused:
+		return nil, os.ErrNotExist
+	case ReportPointerOwnNested:
+		leaf, err := openNestedLeaf(sd, agent)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = leaf.Close() }()
+		info, err := leaf.Lstat(filepath.Base(filepath.Clean(report)))
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("the nested report is not a regular file; links are not followed")
+		}
+		return info, nil
+	default:
+		return os.Stat(report)
+	}
+}
+
+// ReadReportText is the point-of-use text read for a pointer path: the
+// expected worker's own nested form goes through the confined open (never a
+// pathname re-open of a classified path), a refused form is the ordinary
+// absence, and every historical form keeps the command's direct text read.
+func ReadReportText(sd, agent, report string) (string, error) {
+	switch ClassifyReportPointer(sd, agent, report) {
+	case ReportPointerOwnNested:
+		return ReadNestedReportText(sd, agent, report)
+	case ReportPointerRefused:
+		return "", os.ErrNotExist
+	default:
+		return platform.ReadTextFile(report)
+	}
 }

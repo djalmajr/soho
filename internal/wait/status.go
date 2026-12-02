@@ -855,7 +855,7 @@ func reportNonEmptyFor(req agentStatusRequest, agent, report string) bool {
 		return false
 	}
 	if req.source == nil {
-		return reportNonEmpty(report)
+		return reportNonEmpty(req.stateDir, agent, report)
 	}
 	info, err := observedReportInfo(req, agent, report)
 	if err != nil {
@@ -1348,7 +1348,7 @@ func inspectRestartTask(agent, sd string, boot time.Time, svc transport.Services
 	}
 	current, _ := pointer.Get("current")
 	task.Current, _ = current.(string)
-	if task.Current == "" || reportNonEmpty(task.Current) {
+	if task.Current == "" || reportNonEmpty(sd, agent, task.Current) {
 		return task
 	}
 	stamp := restartReportStamp.FindStringSubmatch(filepath.Base(task.Current))

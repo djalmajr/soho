@@ -38,7 +38,7 @@ func resolveRenamedReport(sd, agent, report string, env platform.Env) (string, s
 	if !nested && core.FollowReportPointer(sd, agent, report) == "" {
 		return "", ""
 	}
-	if reportNonEmpty(report) {
+	if reportNonEmpty(sd, agent, report) {
 		return report, ""
 	}
 	pointer := core.LastReportPath(sd, agent)
@@ -67,7 +67,7 @@ func resolveRenamedReport(sd, agent, report string, env platform.Env) (string, s
 		if path == report {
 			continue
 		}
-		info, err := os.Stat(path)
+		info, err := core.StatReport(sd, agent, path)
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			continue
 		}

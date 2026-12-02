@@ -147,7 +147,12 @@ func writeWaitFile(sd, agent, name, value string) {
 
 func removeWaitFile(sd, agent, name string) { _ = os.Remove(filepath.Join(sd, "wait", agent+"."+name)) }
 
-func reportNonEmpty(file string) bool {
+// reportNonEmpty is the settlement metadata decision: the anchored report
+// stat, so a nested pointer whose final entry was replaced for a link (or
+// that classification refuses) reads as the ordinary absence here and no
+// marker-clearing or done transition runs on the linked target. Flat and
+// scratch paths keep the ordinary stat through core.StatReport.
+func reportNonEmpty(sd, agent, file string) bool {
 	if file == "" {
 		return false
 	}
@@ -763,11 +768,18 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		return text
 	}
 	grace, _ := strconv.ParseFloat(core.Cfg(ctx, "settled_grace", "45", env), 64)
-	if reportNonEmpty(report) {
+	if reportNonEmpty(sd, agent, report) {
 		removeWaitFile(sd, agent, "queued")
 		removeWaitFile(sd, agent, "not-received")
 		removeWaitFile(sd, agent, "enter-retry")
-		info, _ := os.Stat(report)
+		// SOH-560: the settlement metadata is the anchored stat, not a plain
+		// pathname reopen: an entry replaced for a link after the
+		// classification above keeps the pass pending instead of settling the
+		// settled branch on the linked target's size and identity.
+		info, statErr := core.StatReport(sd, agent, report)
+		if statErr != nil || info == nil {
+			return "pending"
+		}
 		size := strconv.FormatInt(info.Size(), 10)
 		prev, ok := readWaitFile(sd, agent, "size")
 		writeWaitFile(sd, agent, "size", wcSize(info.Size())+"\n")
@@ -999,7 +1011,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 				// identity check after each error frame before it can count.
 				if (next.size != 0 || cause != "") &&
 					(!(next.candidate || cause != "") || confirmClaudeStreamWorker(svc, agent, worker)) &&
-					core.RosterLine(sd, agent) == probeRow && !reportNonEmpty(report) {
+					core.RosterLine(sd, agent) == probeRow && !reportNonEmpty(sd, agent, report) {
 					sample.claudeStream = next
 					if cause != "" {
 						writeWaitFile(sd, agent, "provider-cause", cause+"\n")
@@ -1517,7 +1529,7 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					settle(agent)
 					break
 				}
-				text, _ := platform.ReadTextFile(report)
+				text, _ := core.ReadReportText(sd, agent, report)
 				checkReportSize(sd, agent, report)
 				partial := reportscan.PartialCount(text)
 				envCount := reportscan.EnvCount(text)
@@ -2413,7 +2425,7 @@ func foregroundProcessHint(screen string) string {
 func claudeStreamSettledGate(sd, agent, row, report, kind string, env platform.Env, frame transport.Reply[string]) func(string) string {
 	return func(string) string {
 		if kind != "claude" || env.Get("SOHO_TRANSPORT") == "hc" || !frame.Valid || frame.Err != nil ||
-			core.RosterLine(sd, agent) != row || reportNonEmpty(report) {
+			core.RosterLine(sd, agent) != row || reportNonEmpty(sd, agent, report) {
 			return ""
 		}
 		visible := strings.TrimRight(strings.ReplaceAll(frame.Value, "\r\n", "\n"), "\n \t")

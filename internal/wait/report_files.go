@@ -92,7 +92,10 @@ func reportStatus(sd, agent, report string, ctx *core.Config, svc transport.Serv
 // never the report bytes).
 func observedReportInfo(req agentStatusRequest, agent, report string) (fs.FileInfo, error) {
 	if req.source == nil {
-		return os.Stat(report)
+		// SOH-560: the command path decides the nested form through the
+		// anchored stat (a replaced link or refused pointer is the ordinary
+		// absence); flat and scratch paths keep the ordinary stat.
+		return core.StatReport(req.stateDir, agent, report)
 	}
 	return sourceReportInfo(req.source, agent, report)
 }
@@ -157,7 +160,11 @@ func reportObservation(sd, agent, report string, ctx *core.Config, svc transport
 	if source != nil {
 		info, err = sourceReportInfo(source, agent, report)
 	} else {
-		info, err = os.Stat(report)
+		// SOH-560: the same anchored stat as observedReportInfo: a nested
+		// final entry replaced for a link is the ordinary absence here, so
+		// the settled decision and the identity record are never built on a
+		// plain pathname reopen of a refused or linked path.
+		info, err = core.StatReport(sd, agent, report)
 	}
 	if err != nil {
 		return "done", "", ""

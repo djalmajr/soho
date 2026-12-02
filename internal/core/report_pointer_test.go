@@ -199,3 +199,105 @@ func TestReadNestedReportText(t *testing.T) {
 		t.Fatal("flat path through the nested reader succeeded, want a refusal")
 	}
 }
+
+// TestStatReportAnchored: the metadata decision re-anchors at call time. The
+// worker's own nested form is Lstat'd against the opened directory, so a
+// final entry replaced for a link is refused (distinct from absence) even
+// when the relative link would land on another file inside the same reports
+// tree, and an agent directory replaced for a link refuses too. A refused
+// (peer) pointer is the ordinary absence; flat and scratch paths keep the
+// ordinary os.Stat, links followed — the historical surface.
+func TestStatReportAnchored(t *testing.T) {
+	sd := t.TempDir()
+	dir := filepath.Join(sd, "reports", "worker")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(dir, "worker-x.md")
+	if err := os.WriteFile(nested, []byte("body\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := StatReport(sd, "worker", nested)
+	if err != nil || info.Size() != 5 {
+		t.Fatalf("own nested stat=(%v, %v), want the regular file's metadata", info, err)
+	}
+	twin := filepath.Join(dir, "twin.md")
+	if err := os.WriteFile(twin, []byte("body\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(twin, original.ModTime(), original.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(nested); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("twin.md", nested); err != nil {
+		t.Skipf("the test user cannot create symlinks: %v", err)
+	}
+	// A final entry replaced for a link refuses at call time: the
+	// classification re-runs inside StatReport and a linked final is never
+	// eligible, so no metadata (never the twin's size or mtime) is returned
+	// for a relative in-tree link.
+	if _, err := StatReport(sd, "worker", nested); err == nil {
+		t.Fatal("nested link stat succeeded, want a refusal (a relative in-tree link is not followed)")
+	}
+	if _, err := StatReport(sd, "worker", filepath.Join(sd, "reports", "other", "worker-x.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("peer nested stat err=%v, want the ordinary absence", err)
+	}
+	// An agent directory replaced for a link (with a regular file behind it)
+	// is likewise ineligible at call time.
+	sd2 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sd2, "reports"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "worker-x.md"), []byte("outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(sd2, "reports", "worker")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StatReport(sd2, "worker", filepath.Join(sd2, "reports", "worker", "worker-x.md")); err == nil {
+		t.Fatal("linked agent dir stat succeeded, want a refusal")
+	}
+	elseDir := filepath.Join(sd, "reports", "elsewhere.md")
+	if err := os.WriteFile(elseDir, []byte("else\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flatLink := filepath.Join(sd, "reports", "flat-link.md")
+	if err := os.Symlink(elseDir, flatLink); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := StatReport(sd, "worker", flatLink); err != nil || info.Size() != 5 {
+		t.Fatalf("flat symlink stat=(%v, %v), want the historical os.Stat behavior (link followed)", info, err)
+	}
+}
+
+func TestReadReportTextDispatch(t *testing.T) {
+	sd := t.TempDir()
+	dir := filepath.Join(sd, "reports", "worker")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(dir, "worker-x.md")
+	if err := os.WriteFile(nested, []byte("nested\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if text, err := ReadReportText(sd, "worker", nested); err != nil || !strings.Contains(text, "nested") {
+		t.Fatalf("nested read=(%q, %v), want the confined text", text, err)
+	}
+	outside := filepath.Join(t.TempDir(), "flat.md")
+	if err := os.WriteFile(outside, []byte("scratch shaped\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if text, err := ReadReportText(sd, "worker", outside); err != nil || !strings.Contains(text, "scratch") {
+		t.Fatalf("out-of-tree read=(%q, %v), want the historical direct read", text, err)
+	}
+	if _, err := ReadReportText(sd, "worker", filepath.Join(sd, "reports", "other", "worker-x.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("peer nested read err=%v, want the ordinary absence", err)
+	}
+}

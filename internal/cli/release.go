@@ -285,7 +285,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			core.DieFriction(message, code, frictionLogPath, "release")
 		}
 	}
-	if !force && reportEmpty(report) {
+	if !force && reportEmpty(sd, agent, report) {
 		state := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
 		if state.State == "unavailable" {
 			if hcMode {
@@ -691,11 +691,15 @@ func releaseProcs(sd, agent string, keepProcs bool, env platform.Env) {
 	}
 }
 
-func reportEmpty(report string) bool {
+// reportEmpty is the report-delivered gate on the release path: the anchored
+// stat, so a nested final entry replaced for a link (or any refused pointer)
+// counts as no report here — never an os.Stat reopen of the linked target.
+// Flat and scratch pointers keep the ordinary stat through core.StatReport.
+func reportEmpty(sd, agent, report string) bool {
 	if report == "" {
 		return true
 	}
-	info, err := os.Stat(report)
+	info, err := core.StatReport(sd, agent, report)
 	return err != nil || info.Size() == 0
 }
 

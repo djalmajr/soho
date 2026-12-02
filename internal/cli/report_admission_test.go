@@ -95,3 +95,70 @@ func TestReportScratchPointerKeepsRawRead(t *testing.T) {
 		t.Fatalf("path=%q, want the scratch pointer path", got.ReportPath)
 	}
 }
+
+// TestReportEmptyNestedSwap: the release-path delivered gate is the anchored
+// stat: a nested final entry replaced for a relative in-tree link counts as
+// no report, while a flat symlink keeps the historical followed stat.
+func TestReportEmptyNestedSwap(t *testing.T) {
+	_, _, sd, _ := reportFixture(t)
+	dir := filepath.Join(sd, "reports", "worker")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(dir, "worker-x.md")
+	writeReportFixtureFile(t, nested, "# report\n")
+	if reportEmpty(sd, "worker", nested) {
+		t.Fatal("reportEmpty on the regular nested report, want delivered")
+	}
+	twin := filepath.Join(dir, "twin.md")
+	writeReportFixtureFile(t, twin, "# report\n")
+	if err := os.Remove(nested); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("twin.md", nested); err != nil {
+		t.Skipf("the test user cannot create symlinks: %v", err)
+	}
+	if !reportEmpty(sd, "worker", nested) {
+		t.Fatal("reportEmpty accepted an in-tree link swapped into the nested report")
+	}
+	elseFile := filepath.Join(sd, "elsewhere.md")
+	writeReportFixtureFile(t, elseFile, "# elsewhere\n")
+	flatLink := filepath.Join(sd, "reports", "flat-link.md")
+	if err := os.MkdirAll(filepath.Join(sd, "reports"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elseFile, flatLink); err != nil {
+		t.Fatal(err)
+	}
+	if reportEmpty(sd, "worker", flatLink) {
+		t.Fatal("reportEmpty stopped following a flat symlink, changing historical behavior")
+	}
+}
+
+// TestPromoteNestedPointerForms: a pointer whose nested final entry is a link
+// refuses promotion; the worker's own regular nested report promotes as any
+// other delivered report.
+func TestPromoteNestedPointerForms(t *testing.T) {
+	_, _, sd, _ := reportFixture(t)
+	dir := filepath.Join(sd, "reports", "worker")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(dir, "worker-x.md")
+	writeReportFixtureFile(t, nested, "# report\n")
+	writeReportFixtureFile(t, core.LastReportPath(sd, "worker"), nested+"\n")
+	if pointer, refusal, code := promoteReportPointer(sd, "worker"); refusal != "" || code != 0 || pointer != nested {
+		t.Fatalf("promote=(%q, %q, %d), want the regular nested pointer accepted", pointer, refusal, code)
+	}
+	twin := filepath.Join(dir, "twin.md")
+	writeReportFixtureFile(t, twin, "# report\n")
+	if err := os.Remove(nested); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("twin.md", nested); err != nil {
+		t.Skipf("the test user cannot create symlinks: %v", err)
+	}
+	if _, refusal, code := promoteReportPointer(sd, "worker"); refusal == "" || code != promoteRefused {
+		t.Fatalf("promote refusal=%q code=%d, want the linked nested pointer refused", refusal, code)
+	}
+}
