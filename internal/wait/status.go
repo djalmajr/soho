@@ -650,7 +650,7 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 	if pointerInfo != nil {
 		end := platform.Now()
 		if reportNonEmptyFor(req, agent, report) {
-			if reportInfo, e := observedReportInfo(req, report); e == nil {
+			if reportInfo, e := observedReportInfo(req, agent, report); e == nil {
 				end = reportInfo.ModTime()
 			}
 		}
@@ -822,25 +822,18 @@ func observeReportInspect(req agentStatusRequest, agent, report string) (string,
 	}
 	s := req.source
 	name := filepath.Base(report)
-	root, approved := s.ApprovedReportRoot(report)
+	root, approved := s.ApprovedReportRoot(agent, report)
 	if !approved {
 		return "", true
 	}
-	if root == "state" {
-		info, err := s.ObserveStateReport(name)
-		if err == nil && info.Mode().IsRegular() {
-			return report, false
-		}
-		if errors.Is(err, os.ErrNotExist) {
-			return "", false
-		}
-		return "", true
-	}
-	info, err := s.ObserveScratchReport(name)
+	info, err := s.ObserveReport(agent, report)
 	if err == nil && info.Mode().IsRegular() {
 		return report, false
 	}
 	if errors.Is(err, os.ErrNotExist) {
+		if root == "state" {
+			return "", false
+		}
 		// Scratch is gone: the protected mirror, observed under the
 		// source's retained session root (never a raw reopened state
 		// path), else the pointer's own form as the normal absence.
@@ -859,7 +852,7 @@ func reportNonEmptyFor(req agentStatusRequest, agent, report string) bool {
 	if req.source == nil {
 		return reportNonEmpty(report)
 	}
-	info, err := observedReportInfo(req, report)
+	info, err := observedReportInfo(req, agent, report)
 	if err != nil {
 		return false
 	}
@@ -1309,7 +1302,7 @@ func queuedPromptPathFor(req agentStatusRequest, agent, marker string) (string, 
 		if stateBrief {
 			info, err = source.ObserveFile("briefs", filepath.Base(path))
 		} else {
-			info, err = source.ObserveReport(path)
+			info, err = source.ObserveReport(agent, path)
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
@@ -1388,8 +1381,10 @@ func inspectRestartTask(agent, sd string, boot time.Time, svc transport.Services
 	}
 	base := strings.TrimSuffix(filepath.Base(task.Current), ".md")
 	task.Brief = filepath.Join(sd, "briefs", base+".md")
-	if filepath.Clean(filepath.Dir(task.Current)) != filepath.Join(sd, "reports") {
-		// Scratch artifacts may have disappeared with /tmp; retain their path.
+	if !core.ApprovedStateReportParent(sd, agent, task.Current) {
+		// Scratch artifacts may have disappeared with /tmp; retain their
+		// path. The nested state form of the expected worker is a state
+		// brief, not a scratch artifact.
 		task.Brief = filepath.Join(filepath.Dir(task.Current), base+".brief.md")
 	}
 	task.Code = 0

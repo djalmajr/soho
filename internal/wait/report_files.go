@@ -47,7 +47,7 @@ func reportFilesAfterReadOnly(sd, agent, report string, env platform.Env) []stri
 // every other metadata failure.
 func reportFilesAfterSource(source *core.SessionSource) func(sd, agent, report string, env platform.Env) []string {
 	return func(sd, agent, report string, env platform.Env) []string {
-		return reportFilesAfterRead(sd, agent, report, env, source.ObserveReport,
+		return reportFilesAfterRead(sd, agent, report, env, func(path string) (fs.FileInfo, error) { return source.ObserveReport(agent, path) },
 			func(sd, report string) string { return gittree.SidecarInspectSource(source, sd, report) },
 			func(sidecar, agent string, env platform.Env) []gittree.ChangedPath {
 				return gittree.ChangedPathsInspectSource(source, sidecar, agent, env)
@@ -90,18 +90,20 @@ func reportStatus(sd, agent, report string, ctx *core.Config, svc transport.Serv
 // command path (nil source), the confined observation through the
 // approved report root on the inspection path (size/mtime/identity only,
 // never the report bytes).
-func observedReportInfo(req agentStatusRequest, report string) (fs.FileInfo, error) {
+func observedReportInfo(req agentStatusRequest, agent, report string) (fs.FileInfo, error) {
 	if req.source == nil {
 		return os.Stat(report)
 	}
-	return sourceReportInfo(req.source, report)
+	return sourceReportInfo(req.source, agent, report)
 }
 
-// sourceReportInfo is the confined metadata of one approved report path
-// (the state reports dir or the known scratch reports dir, in any base
-// alias); a path that is not an approved one is os.ErrNotExist.
-func sourceReportInfo(source *core.SessionSource, report string) (fs.FileInfo, error) {
-	return source.ObserveReport(report)
+// sourceReportInfo is the confined metadata of one approved report path of
+// the expected agent (the state reports dir, flat or in the worker's own
+// nested dir, or the known scratch reports dir, in any base alias); a path
+// that is not an approved one — including a nested path under another
+// worker's directory — is os.ErrNotExist.
+func sourceReportInfo(source *core.SessionSource, agent, report string) (fs.FileInfo, error) {
+	return source.ObserveReport(agent, report)
 }
 
 // markerForSource is the report observation's marker read: the ordinary
@@ -153,7 +155,7 @@ func reportObservation(sd, agent, report string, ctx *core.Config, svc transport
 	var info fs.FileInfo
 	var err error
 	if source != nil {
-		info, err = sourceReportInfo(source, report)
+		info, err = sourceReportInfo(source, agent, report)
 	} else {
 		info, err = os.Stat(report)
 	}
