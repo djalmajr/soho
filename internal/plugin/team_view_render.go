@@ -4,10 +4,11 @@ package plugin
 // default) and the table, over the CLI's JSON reads (soho roster
 // --json / soho roles --json). The BoardState persists the open form in
 // the team-view preference; the PickerState keeps it in memory for the
-// run. The tree groups the effective roles by lane (lanes in
-// alphabetical order, the uniform lanes by mode) and lists the roles
-// without a lane under OUTSIDE LANES; the table shows every agent and
-// role in its columns, the roles' file paths never reach the display.
+// run. The tree groups the effective roles assigned to lanes by lane
+// (lanes in alphabetical order, the uniform lanes by mode) and omits the
+// roles without a lane (an older CLI payload's planner or custom role
+// included, SOH-559); the table shows the same assigned roles in its
+// columns, the roles' file paths never reach the display.
 
 import (
 	"encoding/json"
@@ -66,7 +67,10 @@ type teamViewRosterSettings struct {
 	AutoApprove  string `json:"auto_approve"`
 }
 
-// teamViewRosterAgent is one team agent of the roster read.
+// teamViewRosterAgent is one team agent of the roster read. The status
+// field is optional: an older read has none, and only the exact
+// "not-in-roster" value (the attached raw line of a role outside the
+// lanes, SOH-559) keeps the row out of the view's worker list and count.
 type teamViewRosterAgent struct {
 	Name         string `json:"name"`
 	Role         string `json:"role"`
@@ -78,6 +82,7 @@ type teamViewRosterAgent struct {
 	Report       string `json:"report"`
 	Cwd          string `json:"cwd"`
 	Task         string `json:"task"`
+	Status       string `json:"status"`
 }
 
 // teamViewRosterOther is a workspace pane that is not the team's.
@@ -232,6 +237,22 @@ func teamViewCauseLine(name, cause string, avail int) string {
 	return teamViewLine(avail, teamViewSeg{"", name + ": " + StripPickerControls(cause)})
 }
 
+// teamViewTeamAgents returns the roster's agents the view lists: the
+// rows the read marks with status "not-in-roster" (the attached raw
+// line of a role outside the lanes) are omitted from the list and from
+// the count; a read without the status field (an older CLI) keeps every
+// row, and the workspace's outside panes are a separate list.
+func teamViewTeamAgents(roster *teamViewRoster) []teamViewRosterAgent {
+	out := make([]teamViewRosterAgent, 0, len(roster.Agents))
+	for _, a := range roster.Agents {
+		if StripPickerControls(a.Status) == "not-in-roster" {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 // teamViewAgentsBlock is the roster's block in the open form: the tree's
 // AGENTS (n) section or the table's AGENTS section, or the one cause
 // line when the roster read failed (the other block keeps its content).
@@ -252,7 +273,8 @@ func teamViewAgentsBlock(v *pickerTeamView, avail int) []string {
 // cut at the width (never wrapped). With no agent at all it shows the
 // placeholder.
 func teamViewAgentsTree(roster *teamViewRoster, avail int) []string {
-	n := len(roster.Agents) + len(roster.Others)
+	agents := teamViewTeamAgents(roster)
+	n := len(agents) + len(roster.Others)
 	lines := []string{teamViewLine(avail, teamViewSeg{sessionStyleBold, fmt.Sprintf("AGENTS (%d)", n)})}
 	if n == 0 {
 		return append(lines, teamViewLine(avail, teamViewSeg{"", "  no agent in this workspace"}))
@@ -262,7 +284,7 @@ func teamViewAgentsTree(roster *teamViewRoster, avail int) []string {
 		outside bool
 	}
 	rows := make([]agentRow, 0, n)
-	for _, a := range roster.Agents {
+	for _, a := range agents {
 		role := StripPickerControls(a.Role)
 		if prev := StripPickerControls(a.PreviousRole); prev != "" {
 			role += " (" + prev + ")"
@@ -317,7 +339,7 @@ func teamViewAgentsTree(roster *teamViewRoster, avail int) []string {
 func teamViewAgentsTable(roster *teamViewRoster, avail int) []string {
 	header := []string{"NAME", "ROLE", "KIND", "PANE", "STATE", "REPORT", "TASK"}
 	var rows [][]string
-	for _, a := range roster.Agents {
+	for _, a := range teamViewTeamAgents(roster) {
 		role := teamViewCell(a.Role)
 		if prev := StripPickerControls(a.PreviousRole); prev != "" {
 			role += " (" + prev + ")"
@@ -342,10 +364,11 @@ func teamViewAgentsTable(roster *teamViewRoster, avail int) []string {
 }
 
 // teamViewRolesBlock is the roles read's block content in the open form,
-// with the blank lines between its own sections (the tree's lanes and
-// OUTSIDE LANES are separate sections; the table's is one): or the one
-// cause line when the roles read failed (the other block keeps its
-// content).
+// with the blank lines between its own sections (the tree's lanes are
+// separate sections; the table's is one): or the one cause line when the
+// roles read failed (the other block keeps its content). A payload whose
+// roles carry no lane (an older CLI's read) yields no section: the
+// block is empty, the AGENTS block keeps its content.
 func teamViewRolesBlock(v *pickerTeamView, avail int) []string {
 	if v.roles == nil {
 		return []string{teamViewCauseLine("roles", v.rolesFailure, avail)}
@@ -363,24 +386,25 @@ func teamViewRolesBlock(v *pickerTeamView, avail int) []string {
 	return out
 }
 
-// teamViewLaneGroups groups the roles by lane: the lane's name (the
-// sanitized value), the lane's roles and the roles without a lane.
-func teamViewLaneGroups(roles *teamViewRoles) (lanes map[string][]teamViewRole, outside []teamViewRole) {
-	lanes = map[string][]teamViewRole{}
+// teamViewLaneAssigned returns the roles that carry a lane (the
+// sanitized lane's name as the map key, the lane's roles in payload
+// order). A role without a lane is filtered out: the lane is the only
+// membership the view knows, and an older CLI payload's lane-less rows
+// (planner, custom roles) render nowhere (SOH-559).
+func teamViewLaneAssigned(roles *teamViewRoles) map[string][]teamViewRole {
+	lanes := map[string][]teamViewRole{}
 	for _, r := range roles.Roles {
 		if lane := StripPickerControls(r.Lane); lane != "" {
 			lanes[lane] = append(lanes[lane], r)
-		} else {
-			outside = append(outside, r)
 		}
 	}
-	return lanes, outside
+	return lanes
 }
 
 // teamViewLaneSections is the tree's lane sections: one section per lane
-// (alphabetical order), then OUTSIDE LANES (absent with no outside role).
+// (alphabetical order). Lane-less roles render in no section.
 func teamViewLaneSections(roles *teamViewRoles, avail int) [][]string {
-	lanes, outside := teamViewLaneGroups(roles)
+	lanes := teamViewLaneAssigned(roles)
 	var names []string
 	for name := range lanes {
 		names = append(names, name)
@@ -389,9 +413,6 @@ func teamViewLaneSections(roles *teamViewRoles, avail int) [][]string {
 	var sections [][]string
 	for _, name := range names {
 		sections = append(sections, teamViewLaneSection(name, lanes[name], avail))
-	}
-	if section := teamViewOutsideSection(outside, avail); section != nil {
-		sections = append(sections, section)
 	}
 	return sections
 }
@@ -421,7 +442,8 @@ func teamViewModeOrder(modes map[string][]string) []string {
 // line per mode (the label padded to the lane's widest mode label, the
 // roles in alphabetical order, the list wrapped between roles with the
 // continuation at the first role's column); a non-uniform lane gives
-// every role one OUTSIDE-LANES format line plus its mode.
+// every role one line (the name padded to the lane's widest name, the
+// chain, the mode).
 func teamViewLaneSection(name string, roles []teamViewRole, avail int) []string {
 	uniform := true
 	for _, r := range roles[1:] {
@@ -481,41 +503,6 @@ func teamViewLaneSection(name string, roles []teamViewRole, avail int) []string 
 		sort.Strings(names)
 		prefix := "  " + mode + strings.Repeat(" ", labelW-displayWidth(mode)) + "  "
 		lines = append(lines, teamViewRoleListLines(prefix, names, avail)...)
-	}
-	return lines
-}
-
-// teamViewOutsideSection is the tree's OUTSIDE LANES section: the bold
-// header, one line per outside role (alphabetical order, the name padded
-// to the section's widest name, two spaces and the chain), the planner
-// gaining the dim "the orchestrator" note. It is nil with no outside
-// role (the section is gone).
-func teamViewOutsideSection(roles []teamViewRole, avail int) []string {
-	if len(roles) == 0 {
-		return nil
-	}
-	nameW := 0
-	for _, r := range roles {
-		if w := displayWidth(StripPickerControls(r.Role)); w > nameW {
-			nameW = w
-		}
-	}
-	sorted := append([]teamViewRole(nil), roles...)
-	sort.Slice(sorted, func(i, j int) bool {
-		return StripPickerControls(sorted[i].Role) < StripPickerControls(sorted[j].Role)
-	})
-	lines := []string{teamViewLine(avail, teamViewSeg{sessionStyleBold, "OUTSIDE LANES"})}
-	for _, r := range sorted {
-		name := StripPickerControls(r.Role)
-		line := "  " + name + strings.Repeat(" ", nameW-displayWidth(name)) + "  " +
-			teamViewChain(r.Kind, r.Model, r.Effort)
-		if name == "planner" {
-			lines = append(lines, teamViewLine(avail,
-				teamViewSeg{"", line},
-				teamViewSeg{sessionStyleDim, "  the orchestrator"}))
-			continue
-		}
-		lines = append(lines, teamViewLine(avail, teamViewSeg{"", line}))
 	}
 	return lines
 }
@@ -643,12 +630,19 @@ func teamViewTableLines(avail int, header []string, rows [][]string) []string {
 }
 
 // teamViewRolesTable is the table's ROLES section: the bold title, the
-// dim header line and one line per effective role (alphabetical order,
-// the empty values as "-", the FROM column the role's origins, never the
-// file path).
+// dim header line and one line per lane-assigned role (alphabetical
+// order, the empty values as "-", the FROM column the role's origins,
+// never the file path). A role without a lane renders no row, the same
+// membership rule as the tree: with an older CLI payload of lane-less
+// rows only, the section is the title and the header.
 func teamViewRolesTable(roles *teamViewRoles, avail int) []string {
 	header := []string{"ROLE", "KIND", "MODEL", "EFFORT", "MODE", "FROM"}
-	sorted := append([]teamViewRole(nil), roles.Roles...)
+	lanes := teamViewLaneAssigned(roles)
+	assigned := make([]teamViewRole, 0, len(roles.Roles))
+	for _, laneRoles := range lanes {
+		assigned = append(assigned, laneRoles...)
+	}
+	sorted := assigned
 	sort.Slice(sorted, func(i, j int) bool {
 		return StripPickerControls(sorted[i].Role) < StripPickerControls(sorted[j].Role)
 	})
@@ -666,8 +660,9 @@ func teamViewRolesTable(roles *teamViewRoles, avail int) []string {
 
 // teamViewTree is the tree form's unscrolled content at avail display
 // columns: the title section, the roster's block (AGENTS or its cause)
-// and the roles' block (the lanes, OUTSIDE LANES or the cause), one
-// blank line between the sections, every line cut at the width.
+// and the roles' block (the lanes or the cause; empty when no role
+// carries a lane), one blank line between the sections, every line cut
+// at the width.
 func teamViewTree(v *pickerTeamView, avail int) []string {
 	lines := teamViewTop(v, avail)
 	lines = append(lines, "")

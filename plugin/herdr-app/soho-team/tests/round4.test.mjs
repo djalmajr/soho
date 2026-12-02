@@ -146,7 +146,7 @@ test("R3-F1: a Save rendered under A cannot write the draft opened after the swi
   const fromA = findRecord(panel.render(cx), "edit-save").handlers.on_click;
   assert.equal(typeof fromA, "function");
 
-  const bRow = { role: "only-b", lane: "", kind: "pi", model: "b-model", effort: "low", mode: "edit" };
+  const bRow = { role: "only-b", lane: "build", kind: "pi", model: "b-model", effort: "low", mode: "edit" };
   H.state.exec = reader({ roles: { roles: [bRow] } });
   useFolder(spaceB(), "/w/b");
   panel.refresh(cx);
@@ -268,7 +268,7 @@ test("R3-F1: an Undo rendered under A runs no plan while B's plan is on screen",
   const cx = fakeCx();
   const caps = { schema: 1, team_json: true, config_dry_run: true };
   const read = reader({ capabilities: caps });
-  const rows = { a: [ROLE], b: [{ role: "only-b", lane: "", kind: "pi", model: "b", effort: "low", mode: "edit" }] };
+  const rows = { a: [ROLE], b: [{ role: "only-b", lane: "build", kind: "pi", model: "b", effort: "low", mode: "edit" }] };
   let team = rows.a;
   H.state.exec = async (name, args) => {
     if (args[0] === "roles") return ok({ roles: team });

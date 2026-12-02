@@ -48,7 +48,12 @@ func pickerTeamFixture(t *testing.T, rules []fakecli.Rule) (platform.Env, string
 // --json and roles --json, exactly.
 const pickerTeamRosterFixture = `{"workspace":"w1","scope":"workspace","settings":{"layout":"split","reuse_workers":"on","multi_role":"on","auto_approve":"off"},"agents":[{"name":"worker-1","role":"implementer","previous_role":"","kind":"codex","pane":"w1:p1","tab":"1","state":"working","report":"pending","cwd":"/x/w1","task":"implement"}],"others":[]}`
 
+// An OLD CLI roles read (SOH-559): the planner and the custom role
+// carry no lane, so the view renders no roles section at all.
 const pickerTeamRolesFixture = `{"roles":[{"role":"planner","kind":"claude","model":"grok","effort":"","mode":"read-only","lane":"","kind_from":"","model_from":"","effort_from":"","file":"/x/planner.md"},{"role":"implementer","kind":"codex","model":"gpt-6","effort":"low","mode":"edit","lane":"","kind_from":"","model_from":"","effort_from":"","file":"/x/implementer.md"}]}`
+
+// The same read from a lane-aware CLI: every role names its lane.
+const pickerTeamRolesLanedFixture = `{"roles":[{"role":"planner","kind":"claude","model":"grok","effort":"","mode":"read-only","lane":"plan","kind_from":"","model_from":"","effort_from":"","file":"/x/planner.md"},{"role":"implementer","kind":"codex","model":"gpt-6","effort":"low","mode":"edit","lane":"build","kind_from":"","model_from":"","effort_from":"","file":"/x/implementer.md"}]}`
 
 func pickerTeamFixtureOK(t *testing.T) (platform.Env, string, string) {
 	return pickerTeamFixture(t, []fakecli.Rule{
@@ -142,10 +147,15 @@ func TestPickerTeamViewIOpensLocalRowWithNowriteReads(t *testing.T) {
 		t.Fatal("the applied load did not mark the view loaded")
 	}
 	frame := renderSessionPopup(pickerTeamViewOptions(s, ""), 80, 24)
-	for _, want := range []string{"TEAM  soho-ws · local", "layout split", "AGENTS (1)", "worker-1", "OUTSIDE LANES", "planner"} {
+	for _, want := range []string{"TEAM  soho-ws · local", "layout split", "AGENTS (1)", "worker-1"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("frame missing %q:\n%s", want, frame)
 		}
+	}
+	// SOH-559: the old payload's lane-less rows render nowhere: no
+	// OUTSIDE LANES section and no role row, the agents block stands.
+	if strings.Contains(frame, "planner") || strings.Contains(frame, "OUTSIDE LANES") {
+		t.Errorf("the legacy lane-less roles reached the frame:\n%s", frame)
 	}
 	// The two reads, exactly, in order, each a NOWRITE read with the
 	// row's target ids (the shell decoys must not leak in).
@@ -221,7 +231,7 @@ func TestPickerTeamViewEmptyRosterShowsInvalidOutput(t *testing.T) {
 	// with the roster) and the roles block keeps its content.
 	env, cli, cwd := pickerTeamFixture(t, []fakecli.Rule{
 		{Argv: []string{"roster", "--json"}, Stdout: ""},
-		{Argv: []string{"roles", "--json"}, Stdout: pickerTeamRolesFixture},
+		{Argv: []string{"roles", "--json"}, Stdout: pickerTeamRolesLanedFixture},
 	})
 	s := pickerTeamTestState(pickerTeamEntries(t, cwd))
 	s.ApplyKey("i")
@@ -231,7 +241,7 @@ func TestPickerTeamViewEmptyRosterShowsInvalidOutput(t *testing.T) {
 		t.Fatalf("view loaded=%v rosterFailure=%q want the failure", v.loaded, v.rosterFailure)
 	}
 	frame := renderSessionPopup(pickerTeamViewOptions(s, ""), 80, 24)
-	for _, want := range []string{"roster: invalid output", "OUTSIDE LANES", "planner"} {
+	for _, want := range []string{"roster: invalid output", "LANE build", "implementer", "planner"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("frame missing %q:\n%s", want, frame)
 		}
@@ -424,8 +434,8 @@ func TestPickerTeamViewFooterDisclosesTheIShortcut(t *testing.T) {
 
 func TestPickerTeamViewScrollsArrowsAndPages(t *testing.T) {
 	// The roster read carries 15 agents: the view's content is the title
-	// section, the AGENTS (15) section (15 lines) and the roles' OUTSIDE
-	// LANES section.
+	// section, the AGENTS (15) section (15 lines) and the roles' lane
+	// sections (build and plan).
 	var roster strings.Builder
 	roster.WriteString(`{"agents":[`)
 	for i := 1; i <= 15; i++ {
@@ -437,7 +447,7 @@ func TestPickerTeamViewScrollsArrowsAndPages(t *testing.T) {
 	roster.WriteString(`],"others":[]}`)
 	env, cli, cwd := pickerTeamFixture(t, []fakecli.Rule{
 		{Argv: []string{"roster", "--json"}, Stdout: roster.String()},
-		{Argv: []string{"roles", "--json"}, Stdout: pickerTeamRolesFixture},
+		{Argv: []string{"roles", "--json"}, Stdout: pickerTeamRolesLanedFixture},
 	})
 	s := pickerTeamTestState(pickerTeamEntries(t, cwd))
 	s.ApplyKey("i")
@@ -456,7 +466,7 @@ func TestPickerTeamViewScrollsArrowsAndPages(t *testing.T) {
 		t.Fatalf("scroll 2 wrong:\n%s", got)
 	}
 	s.ApplyKey("page-down") // scroll 12: the early agents are out, the roles section is in
-	if got := frame(); strings.Contains(got, "r01") || !strings.Contains(got, "r13") || !strings.Contains(got, "OUTSIDE LANES") {
+	if got := frame(); strings.Contains(got, "r01") || !strings.Contains(got, "r13") || !strings.Contains(got, "LANE build") {
 		t.Fatalf("page-down did not jump ten lines:\n%s", got)
 	}
 	s.ApplyKey("page-up") // scroll 2: the first line is back

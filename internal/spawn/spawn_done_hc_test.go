@@ -73,7 +73,7 @@ func TestHcDoneReviewerLaneReuse(t *testing.T) {
 			}
 			request := laneReuseRequest{role: "reviewer", kind: "codex", model: "gpt-5", effort: "high", approvals: "full", mcp: "inherit", workerCwd: cwd, sd: sd, env: env, processCwd: cwd}
 			var gone []string
-			picked := request.pick(core.LaneWorkers(sd, "reviewers", ctx, env), backend.New(env).Runtime, nil, &gone)
+			picked := request.pick(core.LaneWorkers(sd, "review", ctx, env, cwd), backend.New(env).Runtime, nil, &gone)
 			got, _, _ := strings.Cut(picked.line, "\t")
 			if len(picked.differences) != 0 {
 				t.Fatalf("unexpected differences: %+v", picked.differences)

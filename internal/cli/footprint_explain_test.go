@@ -161,7 +161,7 @@ func TestExplainCommandFootprintLine(t *testing.T) {
 		lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 		laneIdx, footIdx := -1, -1
 		for i, line := range lines {
-			if line == "planners: not started" { // the last group line
+			if line == "review: not started" { // the last group line (SOH-559: no planners group)
 				laneIdx = i
 			}
 			if strings.HasPrefix(line, "Footprint: ") {
@@ -240,7 +240,9 @@ func TestExplainCommandFootprintLine(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("explain exit=%d stderr=%q", code, stderr)
 		}
-		want := "Panels: 4.\nbuilders: implementer, grok, model grok-4.7, idle\nreviewers: not started\nplanners: not started\n\nRecommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.\nBuilders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here.\n"
+		// SOH-559: the shipped preset has no planners lane, so the listing
+		// ends with the reviewers group.
+		want := "Panels: 4.\nbuild: implementer, grok, model grok-4.7, idle\nreview: not started\n\nRecommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.\nBuilders write code, research, and document. Reviewers check the work read-only, including visual QA. You lead and plan in this session.\n"
 		if out != want {
 			t.Fatalf("out:\n%s\nwant:\n%s", out, want)
 		}

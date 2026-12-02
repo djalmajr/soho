@@ -39,23 +39,30 @@ const roles = [
   { role: "planner", lane: "", kind: "claude", model: "fable", effort: "high", mode: "read-only" },
 ];
 
-test("grouping by lane uses labels and puts lane-less roles in Outside lanes", () => {
+test("grouping by lane uses labels and omits lane-less roles", () => {
   const groups = groupRoles({ roles, lanes: [
     { name: "build", roles: ["implementer"], kind: "pi", model: "opencode-go/hy4-flash-free", effort: "high" },
     { name: "review", roles: ["reviewer"], kind: "codex", model: "gpt-6.2-sol", effort: "medium" },
     { name: "critical", roles: ["critical-implementer"], kind: "codex", model: "sol", effort: "medium" },
   ] }, { team_json: true });
-  assert.deepEqual(groups.map((g) => g.label), ["Build", "Review", "Risky code", "Outside lanes"]);
+  assert.deepEqual(groups.map((g) => g.label), ["Build", "Review", "Risky code"]);
   assert.deepEqual(groups[0].roles, ["implementer"]);
-  assert.deepEqual(groups[3].roles, ["planner"]);
+  assert.equal(groups.some((g) => g.roles.includes("planner")), false, "no row is grouped for the unassigned role");
+  assert.equal(groups.some((g) => g.lane === "" || g.label === "Outside lanes"), false, "no Outside lanes group is synthesized");
   assert.equal(groups[2].label, "Risky code");
 });
 
-test("grouping without team_json groups by roles[].lane", () => {
+test("older payload with roles[].lane and no lanes array groups by lane and omits lane-less roles", () => {
   const groups = groupRoles({ roles }, {});
-  assert.deepEqual(groups.map((g) => g.label), ["Build", "Review", "Risky code", "Outside lanes"]);
+  assert.deepEqual(groups.map((g) => g.label), ["Build", "Review", "Risky code"]);
+  assert.equal(groups.some((g) => g.lane === "" || g.label === "Outside lanes"), false);
+  assert.equal(groups.some((g) => g.roles.includes("planner")), false, "the fallback must not resurface an unassigned role");
   assert.equal(groups[1].model, "gpt-6.2-sol");
   assert.equal(teamExists({ roles }, {}), true);
+  // A payload that still names unassigned roles must not resurrect them either.
+  const named = groupRoles({ roles, lanes: [], unassigned_roles: ["planner"] }, { team_json: true });
+  assert.deepEqual(named.map((g) => g.label), ["Build", "Review", "Risky code"]);
+  assert.equal(named.some((g) => g.roles.includes("planner")), false);
 });
 
 test("lane labels capitalize unknown lanes, docs is Docs", () => {
@@ -172,7 +179,7 @@ test("every capability is absent until its key is present", () => {
 test("fallback without team_json treats team as existing and groups by row lane", () => {
   assert.equal(teamExists({ roles }, {}), true);
   assert.equal(teamExists({ team_exists: false }, { team_json: true }), false);
-  assert.deepEqual(groupRoles({ roles }, {}).map((g) => g.roles[0]), ["implementer", "reviewer", "critical-implementer", "planner"]);
+  assert.deepEqual(groupRoles({ roles }, {}).map((g) => g.roles[0]), ["implementer", "reviewer", "critical-implementer"]);
 });
 
 test("fallback without config_dry_run composes commands; without config_unset hides undo for null", () => {

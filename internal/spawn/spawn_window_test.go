@@ -409,15 +409,17 @@ func TestSpawnRemainingIntegrationJavaScriptCases(t *testing.T) {
 		}
 	})
 
-	t.Run("spawn: panes=2 — the review roles have no lane (exit 3, the orchestrator reviews)", func(t *testing.T) {
-		// JS: "spawn: panes=2 — the review roles have no lane (exit 3, the orchestrator reviews)"
-		f := newSpawnFixture(t, nil)
+	t.Run("spawn: panes=2 — the preset keeps one reviewer slot (the reviewer spawns)", func(t *testing.T) {
+		// SOH-559 replaces the old "the review roles have no lane at panes=2"
+		// contract: the shipped preset carries a one-slot review lane at
+		// every pane count, so a reviewer is admitted.
+		f := newSpawnFixture(t, freshSpawnRules())
 		configureSpawnFixture(t, &f)
 		f.env["SOHO_LANES"] = "on"
 		f.env["SOHO_PANES"] = "2"
-		code, _, _, _ := runCmdSpawn(t, f, []string{"reviewer"})
-		if code != 3 {
-			t.Fatalf("reviewer exit=%d", code)
+		code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"reviewer", "--kind", "grok", "--pane", "w0test:p0a", "--fresh"})
+		if code != 0 || !strings.Contains(rosterBytes(t, f), "\treviewer\treview\t") {
+			t.Fatalf("reviewer exit=%d stdout=%q stderr=%q roster=%q", code, stdout, stderr, rosterBytes(t, f))
 		}
 	})
 }

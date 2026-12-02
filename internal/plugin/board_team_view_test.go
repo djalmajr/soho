@@ -68,10 +68,15 @@ func TestBoardTeamViewIOpensLocalRowWithNowriteReads(t *testing.T) {
 		t.Fatal("the applied load did not mark the view loaded")
 	}
 	frame := renderSessionModal(s, 80, 24, "")
-	for _, want := range []string{"TEAM  soho-ws · local", "layout split", "AGENTS (1)", "worker-1", "OUTSIDE LANES", "planner"} {
+	for _, want := range []string{"TEAM  soho-ws · local", "layout split", "AGENTS (1)", "worker-1"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("frame missing %q:\n%s", want, frame)
 		}
+	}
+	// SOH-559: the old payload's lane-less rows render nowhere in the
+	// board's team view either (no OUTSIDE LANES group, no role row).
+	if strings.Contains(frame, "planner") || strings.Contains(frame, "OUTSIDE LANES") {
+		t.Errorf("the legacy lane-less roles reached the board frame:\n%s", frame)
 	}
 	// The two reads, exactly, in order, each a NOWRITE read with the
 	// row's target ids (the shell decoys must not leak in).
@@ -388,11 +393,14 @@ func TestBoardTeamViewLoopOpensLoadsAndReturns(t *testing.T) {
 	waitOutput(t, output.Name(), "TEAM  alpha · local")
 	waitOutput(t, output.Name(), "AGENTS (1)")
 	waitOutput(t, output.Name(), "worker-1")
-	waitOutput(t, output.Name(), "OUTSIDE LANES")
-	waitOutput(t, output.Name(), "planner")
 	dat, _ := os.ReadFile(output.Name())
 	if !strings.Contains(lastFrame(t, dat), "TEAM  alpha · local") {
 		t.Fatalf("the last frame is not the team view:\n%s", lastFrame(t, dat))
+	}
+	// SOH-559: the old payload's lane-less rows render nowhere in the
+	// loop's frame: no OUTSIDE LANES group, no role row.
+	if frame := lastFrame(t, dat); strings.Contains(frame, "planner") || strings.Contains(frame, "OUTSIDE LANES") {
+		t.Fatalf("the legacy lane-less roles reached the loop frame:\n%s", frame)
 	}
 	if frameBandedLineContains(t, dat, "orchestrator") {
 		t.Fatalf("the team view frame kept the list's banded row:\n%s", lastFrame(t, dat))

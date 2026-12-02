@@ -48,7 +48,7 @@ func TestSpawnLaneReuseNameValidation(t *testing.T) {
 		if !spawnJSONHasField(t, stdout, `"name": "review-2"`) {
 			t.Fatalf("JSON=%q", stdout)
 		}
-		want := "soho: warning: reusing idle lane 'reviewers' worker 'review-2' as reviewer; existing session context is retained"
+		want := "soho: warning: reusing idle lane 'review' worker 'review-2' as reviewer; existing session context is retained"
 		if !strings.Contains(stderr, want) {
 			t.Fatalf("stderr=%q want %q", stderr, want)
 		}

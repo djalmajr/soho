@@ -53,6 +53,10 @@ func panelConfigSource(ctx *Config, key, value string, env platform.Env) string 
 
 // panelUnassignedRoles lists, in roles order, the roles with no effective
 // lane. The lane comes from each row's resolution, not from a lane loop.
+// collectRoles already omits unassigned rows when lanes are on, so this
+// list is empty in that mode and the key is kept only to preserve the
+// payload shape older panels consume; with lanes=off every row is
+// lane-less and every listed role appears here.
 func panelUnassignedRoles(rows []roleTableRow) []any {
 	out := []any{}
 	for _, row := range rows {

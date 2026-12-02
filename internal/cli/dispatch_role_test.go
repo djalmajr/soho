@@ -2,6 +2,7 @@ package cli
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,9 +20,17 @@ func roleDispatchFixture(t *testing.T) *dispatchArrivalFixture {
 	t.Helper()
 	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
-	for _, role := range []string{"scouter", "reviewer", "security-reviewer", "implementer", "designer", "documenter", "tasker", "tester", "validator"} {
+	// SOH-559: this fixture dispatches legacy roles (validator, ui-reviewer,
+	// security-reviewer, designer, …) that no preset lane carries. Any
+	// lane.<name>.roles key replaces the whole preset, so the fixture
+	// declares both lanes: lanes are named build and review; build keeps the preset members plus the legacy
+	// build roles, and review adds the legacy review family the
+	// read-only and security-advisory cases still exercise.
+	f.env["SOHO_LANE_BUILD_ROLES"] = "implementer,scouter,designer,documenter,tasker,tester"
+	f.env["SOHO_LANE_REVIEW_ROLES"] = "reviewer,inspector,ui-reviewer,security-reviewer,validator"
+	for _, role := range []string{"scouter", "reviewer", "ui-reviewer", "security-reviewer", "implementer", "designer", "documenter", "tasker", "tester", "validator"} {
 		mode, body := "edit", "Edit role instructions."
-		if role == "scouter" || role == "reviewer" || role == "security-reviewer" || role == "validator" {
+		if role == "scouter" || role == "reviewer" || role == "ui-reviewer" || role == "security-reviewer" || role == "validator" {
 			mode, body = "read-only", "Read-only. Never write, edit, or modify files."
 		}
 		writeRoleFixture(t, filepath.Join(f.root, "roles", role+".md"), fmt.Sprintf("---\nname: %s\nmode: %s\n---\n%s\n", role, mode, body))
@@ -61,9 +70,9 @@ func TestDispatchRoleEditSignals(t *testing.T) {
 		{name: "roster-backend-owned", body: "Type: backend\n# Owned files\n- app.go\n", signal: "Type: backend, Owned files: line 3: '- app.go'", suggest: "implementer", word: "runs", refuse: true},
 		{name: "explicit-edit", body: "Type: backend\n# Owned files\n- app.go\n", explicit: "implementer"},
 		{name: "explicit-reviewer", body: "# Owned files\n- app.go\n", explicit: "reviewer", signal: "Owned files: line 2: '- app.go'", suggest: "implementer", word: "was given", refuse: true},
-		{name: "ui", body: "Type: ui\n", signal: "Type: ui", suggest: "designer", word: "runs", refuse: true},
-		{name: "docs", body: "Type: docs\n", signal: "Type: docs", suggest: "documenter", word: "runs", refuse: true},
-		{name: "mechanical", body: "Type: mechanical\n", signal: "Type: mechanical", suggest: "tasker", word: "runs", refuse: true},
+		{name: "ui", body: "Type: ui\n", signal: "Type: ui", suggest: "implementer", word: "runs", refuse: true},
+		{name: "docs", body: "Type: docs\n", signal: "Type: docs", suggest: "implementer", word: "runs", refuse: true},
+		{name: "mechanical", body: "Type: mechanical\n", signal: "Type: mechanical", suggest: "implementer", word: "runs", refuse: true},
 		{name: "review", body: "Type: review\n", explicit: "reviewer"},
 		{name: "security", body: "Type: security\n", explicit: "reviewer"},
 		{name: "review-scope", body: "Type: review\n## Scope\n- app.go\n## Escopo\n- other.go\n", explicit: "reviewer"},
@@ -147,24 +156,30 @@ func TestDispatchSecurityBriefUsesRosterRole(t *testing.T) {
 	const security = "Type: security\nCheck the patch.\n"
 	const legacyCustom = "lane.build.roles=implementer\nlane.critical.roles=critical-implementer\nlane.review.roles=security-reviewer\n"
 	for _, tc := range []struct {
-		name, body, role, recordedGroup, conf string
-		warnings                              int
+		name, body, role, recordedGroup, conf, effort string
+		warnings                                      int
 	}{
-		{"builder regardless of recorded group", security, "implementer", "reviewers", "", 1},
-		{"builder at panes two", security, "implementer", "", "panes=2\n", 1},
-		{"builder with groups off", security, "implementer", "", "lanes=off\n", 1},
-		{"critical implementer", security, "critical-implementer", "build", legacyCustom, 0},
-		{"security reviewer", security, "security-reviewer", "build", legacyCustom, 0},
-		{"builder outside every group", security, "implementer", "build", "lane.critical.roles=critical-implementer\n", 0},
-		{"critical implementer outside every group", security, "implementer", "build", "lane.build.roles=implementer\n", 0},
-		{"backend with security in prose", "Type: backend\nCheck a security issue.\n", "implementer", "build", legacyCustom, 0},
+		{"builder regardless of recorded group", security, "implementer", "reviewers", "", "medium", 1},
+		{"builder at panes two", security, "implementer", "", "panes=2\n", "medium", 1},
+		{"builder with groups off", security, "implementer", "", "lanes=off\n", "medium", 1},
+		{"canonical build lane", security, "implementer", "build", "lane.build.roles=implementer\n", "medium", 1},
+		{"builder at xhigh", security, "implementer", "build", "", "xhigh", 0},
+		{"builder at max", security, "implementer", "build", "", "max", 0},
+		{"critical implementer", security, "critical-implementer", "build", legacyCustom, "medium", 0},
+		{"security reviewer", security, "security-reviewer", "build", legacyCustom, "medium", 0},
+		{"canonical reviewer", security, "reviewer", "review", "", "medium", 0},
+		{"custom team without an implementer", security, "alternate-editor", "build", "lane.build.roles=alternate-editor\n", "medium", 0},
+		{"backend with security in prose", "Type: backend\nCheck a security issue.\n", "implementer", "build", legacyCustom, "medium", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := roleDispatchFixture(t)
+			delete(f.env, "SOHO_LANE_BUILD_ROLES")
+			delete(f.env, "SOHO_LANE_REVIEW_ROLES")
 			writeRoleFixture(t, filepath.Join(f.root, "roles", "critical-implementer.md"), "---\nname: critical-implementer\nmode: edit\n---\nEdit role instructions.\n")
+			writeRoleFixture(t, filepath.Join(f.root, "roles", "alternate-editor.md"), "---\nname: alternate-editor\nmode: edit\n---\nEdit role instructions.\n")
 			writeRoleFixture(t, f.brief, tc.body)
 			roster := filepath.Join(f.state, "ws", "agents.tsv")
-			writeRoleFixture(t, roster, "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\nworker\tw0test:p0a\tcodex\t"+tc.role+"\topenai\t0\t\tnow\tgpt-5\ttask\t"+tc.role+"\t"+tc.recordedGroup+"\t\t\thigh\n")
+			writeRoleFixture(t, roster, "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\nworker\tw0test:p0a\tcodex\t"+tc.role+"\topenai\t0\t\tnow\tgpt-5\ttask\t"+tc.role+"\t"+tc.recordedGroup+"\t\t\t"+tc.effort+"\n")
 			if tc.conf != "" {
 				if err := os.MkdirAll(filepath.Join(f.root, ".agents"), 0o700); err != nil {
 					t.Fatal(err)
@@ -176,7 +191,7 @@ func TestDispatchSecurityBriefUsesRosterRole(t *testing.T) {
 				t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 			}
 			count := strings.Count(stderr, "declares Type: security")
-			if count != tc.warnings || (tc.warnings != 0 && !strings.Contains(stderr, "soho spawn critical-implementer")) {
+			if count != tc.warnings || (tc.warnings != 0 && !strings.Contains(stderr, "soho spawn implementer --effort xhigh")) {
 				t.Errorf("security advisory count=%d want=%d stderr=%q", count, tc.warnings, stderr)
 			}
 			calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "herdr.json"))
@@ -315,8 +330,12 @@ func TestDispatchAmendReadOnlyEditRefusal(t *testing.T) {
 
 // A role without a declared mode (a custom project role) is not read-only for
 // the refusal: an edit brief goes out unchanged.
+// SOH-559: "custom" is a known role, so with lanes on it must sit in a lane
+// for the dispatch to run; the project lane holds the fixture's roster role
+// and the custom role, which changes nothing about the mode refusal under
+// test here.
 func TestDispatchRoleWithoutModeAcceptsEditBrief(t *testing.T) {
-	f := roleDispatchFixture(t)
+	f := laneConfDispatchFixture(t, "lane.build.roles=scouter custom\n")
 	writeRoleFixture(t, filepath.Join(f.root, "roles", "custom.md"), "---\nname: custom\n---\nCustom role instructions.\n")
 	writeRoleFixture(t, f.brief, "Type: backend\n# Owned files\n- app.go\n")
 	code, out, msg := f.run(t, "worker", f.brief, "--no-wait", "--role", "custom")
@@ -371,6 +390,117 @@ func TestDispatchSecurityAdvisoryTracksPersistedWorker(t *testing.T) {
 			}
 		})
 	}
+}
+
+// SOH-559: a review-classified read-only role (reviewer, ui-reviewer) accepts
+// a `Type: ui` brief with no literal Owned files item and sends exactly once.
+// A non-review read-only role (scouter) still refuses the same brief, and any
+// read-only role still refuses when a literal owned item is present.
+func TestDispatchReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, role, body string
+		sends            int
+	}{
+		{"reviewer-ui-no-owned", "reviewer", "Type: ui\n# Goal\nReview the panel.\n", 1},
+		{"ui-reviewer-ui-no-owned", "ui-reviewer", "Type: ui\n# Goal\nReview the panel.\n", 1},
+		{"reviewer-ui-none-marker", "reviewer", "Type: ui\n# Owned files\n- None\n", 1},
+		{"reviewer-ui-empty-owned", "reviewer", "Type: ui\n# Owned files\n\n# Report\nDone\n", 1},
+		{"scouter-ui-refuses", "scouter", "Type: ui\n# Goal\nReview the panel.\n", 0},
+		{"reviewer-ui-literal-owned-refuses", "reviewer", "Type: ui\n# Owned files\n- app.go\n", 0},
+		{"ui-reviewer-ui-literal-owned-refuses", "ui-reviewer", "Type: ui\n# Owned files\n- panel.css\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := roleDispatchFixture(t)
+			writeRoleFixture(t, f.brief, tc.body)
+			before := mustRead(t, filepath.Join(f.state, "ws", "agents.tsv"))
+			code, out, msg := f.run(t, "worker", f.brief, "--no-wait", "--role", tc.role)
+			calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "herdr.json"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			sends := countArgvPrefix(calls, []string{"agent", "prompt"})
+			if sends != tc.sends {
+				t.Fatalf("%s: sends=%d want=%d code=%d out=%q msg=%q", tc.name, sends, tc.sends, code, out, msg)
+			}
+			if tc.sends == 0 {
+				if code != 2 || !strings.Contains(msg, "asks for edits") || !strings.Contains(msg, "'"+tc.role+"'") {
+					t.Fatalf("refusal expected: code=%d msg=%q", code, msg)
+				}
+				assertRoleNoSend(t, f)
+			} else if code != 0 {
+				t.Fatalf("accept expected: code=%d out=%s msg=%q", code, out, msg)
+			}
+			if mustRead(t, filepath.Join(f.state, "ws", "agents.tsv")) != before {
+				t.Fatal("roster changed")
+			}
+		})
+	}
+}
+
+// SOH-559: a read-only/edit conflict under --no-wait publishes exactly one
+// JSON object on stdout with the existing error vocabulary, the worker
+// identity and the machine-readable cause, keeps exit 2 and the stderr remedy,
+// and creates no report, prompt or task pointer.
+func TestDispatchReadOnlyNoWaitJSON(t *testing.T) {
+	f := roleDispatchFixture(t)
+	writeRoleFixture(t, f.brief, "Type: ui\n# Owned files\n- app.go\n")
+	code, out, msg := f.run(t, "worker", f.brief, "--no-wait", "--role", "reviewer")
+	if code != 2 {
+		t.Fatalf("exit=%d out=%q msg=%q", code, out, msg)
+	}
+	if !strings.Contains(msg, "asks for edits") || !strings.Contains(msg, "'reviewer'") {
+		t.Fatalf("stderr remedy missing: %q", msg)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &fields); err != nil {
+		t.Fatalf("stdout is not one JSON object: %q err=%v", out, err)
+	}
+	if strings.Count(out, "\n") != 1 {
+		t.Fatalf("stdout is not a single line: %q", out)
+	}
+	if got := fields["wait_status"]; got != "error" {
+		t.Fatalf("wait_status=%v want error", got)
+	}
+	if got := fields["agent"]; got != "worker" {
+		t.Fatalf("agent=%v want worker", got)
+	}
+	if got := fields["role"]; got != "reviewer" {
+		t.Fatalf("role=%v want reviewer", got)
+	}
+	if got := fields["kind"]; got != "codex" {
+		t.Fatalf("kind=%v want codex", got)
+	}
+	if got := fields["cause"]; got != "read-only-edit-conflict" {
+		t.Fatalf("cause=%v", got)
+	}
+	if got := fields["report_exists"]; got != false {
+		t.Fatalf("report_exists=%v want false", got)
+	}
+	for _, key := range []string{"composed_prompt", "report", "task_report"} {
+		if got, _ := fields[key].(string); got != "" {
+			t.Fatalf("%s=%v want empty", key, got)
+		}
+	}
+	if raw, _ := fields["raw"].(string); raw == "" || !strings.Contains(raw, "asks for edits") {
+		t.Fatalf("raw=%q", raw)
+	}
+	assertRoleNoSend(t, f)
+}
+
+// The --no-wait JSON is not produced for a foreground (no --no-wait) refusal;
+// the foreground command keeps its normal stdout (no JSON, exit 2, stderr
+// remedy only).
+func TestDispatchReadOnlyForegroundNoJSON(t *testing.T) {
+	f := roleDispatchFixture(t)
+	writeRoleFixture(t, f.brief, "Type: ui\n# Owned files\n- app.go\n")
+	code, out, msg := f.run(t, "worker", f.brief, "--role", "reviewer")
+	if code != 2 || !strings.Contains(msg, "asks for edits") {
+		t.Fatalf("code=%d out=%q msg=%q", code, out, msg)
+	}
+	if strings.Contains(out, "wait_status") {
+		t.Fatalf("foreground stdout carries JSON: %q", out)
+	}
+	assertRoleNoSend(t, f)
 }
 
 // OMP fixtures bind the receipt to one settled pane identity. The hash format
@@ -552,4 +682,176 @@ func TestDispatchOMPReadOnlyBriefNamesSpawnRemedy(t *testing.T) {
 	if mustRead(t, filepath.Join(f.state, "ws", "agents.tsv")) != before {
 		t.Fatal("refusal changed the roster")
 	}
+}
+
+// laneConfDispatchFixture points the dispatch at a custom-lane project
+// configuration (custom lanes replace the preset membership entirely) in the
+// fixture's own cwd, the layout TestDispatchSecurityBriefUsesRosterRole uses.
+func laneConfDispatchFixture(t *testing.T, conf string) *dispatchArrivalFixture {
+	t.Helper()
+	f := roleDispatchFixture(t)
+	// The project conf below owns the lane roles: the env custom lanes
+	// would outrank it and keep the legacy families assigned.
+	delete(f.env, "SOHO_LANE_BUILD_ROLES")
+	delete(f.env, "SOHO_LANE_REVIEW_ROLES")
+	if err := os.MkdirAll(filepath.Join(f.root, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeRoleFixture(t, filepath.Join(f.root, ".agents", "soho.conf"), conf)
+	return f
+}
+
+// SOH-559: a known role outside every effective lane is refused before any
+// transport call or task write: exit 3, the exact failed role on stderr, no
+// send, no state, an unchanged roster. An override to a valid role never
+// makes an unassigned roster worker eligible, and an unassigned override on
+// an assigned worker also refuses. An explicit unknown role keeps the
+// unknown-role refusal, and lanes=off keeps the legacy send.
+func TestDispatchRefusesRoleWithoutALane(t *testing.T) {
+	for _, tc := range []struct {
+		name, conf, override, want, notWant string
+		sends                               int
+	}{
+		{name: "roster role outside every lane", conf: "lane.build.roles=implementer\n", want: "dispatch: 'worker' runs role 'scouter', which is not in any lane (panes=4); nothing was sent. Add it with lane.<name>.roles, or set lanes=off"},
+		{name: "valid override does not qualify an unassigned worker", conf: "lane.build.roles=implementer\n", override: "implementer", want: "'worker' runs role 'scouter', which is not in any lane", notWant: "'implementer'"},
+		{name: "unassigned override on an assigned worker", conf: "lane.build.roles=scouter\n", override: "reviewer", want: "dispatch: role 'reviewer' given by --role is not in any lane (panes=4); nothing was sent to 'worker'. Add it with lane.<name>.roles, or set lanes=off"},
+		{name: "preset membership dispatches", conf: "", want: ""},
+		{name: "lanes off keeps the legacy path", conf: "lanes=off\n", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := laneConfDispatchFixture(t, tc.conf)
+			before := mustRead(t, filepath.Join(f.state, "ws", "agents.tsv"))
+			args := []string{"worker", f.brief, "--no-wait"}
+			if tc.override != "" {
+				args = append(args, "--role", tc.override)
+			}
+			code, out, msg := f.run(t, args...)
+			if tc.want == "" {
+				if code != 0 {
+					t.Fatalf("allowed path: code=%d out=%q msg=%q", code, out, msg)
+				}
+				calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "herdr.json"))
+				if err != nil || countArgvPrefix(calls, []string{"agent", "prompt"}) != 1 {
+					t.Fatalf("allowed path did not send once: calls=%v err=%v", calls, err)
+				}
+			} else {
+				if code != 3 || !strings.Contains(msg, tc.want) || (tc.notWant != "" && strings.Contains(msg, tc.notWant)) {
+					t.Fatalf("code=%d out=%q msg=%q want=%q notWant=%q", code, out, msg, tc.want, tc.notWant)
+				}
+				assertRoleNoSend(t, f)
+			}
+			if mustRead(t, filepath.Join(f.state, "ws", "agents.tsv")) != before {
+				t.Fatal("refusal changed the roster")
+			}
+		})
+	}
+}
+
+// An amend without --role takes the role recorded on the open task; when
+// that role leaves every lane (here: a changed project configuration), the
+// amendment refuses without touching the task pointer or sending.
+func TestDispatchAmendRefusesRecordedRoleWithoutALane(t *testing.T) {
+	f := laneConfDispatchFixture(t, "lane.build.roles=scouter,implementer\n")
+	writeRoleFixture(t, f.brief, "Type: review\nRead it.\n")
+	code, out, msg := f.run(t, "worker", f.brief, "--role", "implementer", "--no-wait")
+	if code != 0 {
+		t.Fatalf("first dispatch: code=%d out=%q msg=%q", code, out, msg)
+	}
+	writeRoleFixture(t, filepath.Join(f.root, ".agents", "soho.conf"), "lane.build.roles=scouter\n")
+	state := filepath.Join(f.state, "ws")
+	pointer := filepath.Join(state, "task-report-worker.json")
+	beforePointer := mustRead(t, pointer)
+	beforeSide, _ := filepath.Glob(filepath.Join(state, "briefs", "*.dispatch.json"))
+	before, e := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "herdr.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	amend := filepath.Join(f.root, "amend.md")
+	writeRoleFixture(t, amend, "Type: review\nRead more.\n")
+	code, out, msg = f.run(t, "worker", amend, "--amend", "--no-wait")
+	if code != 3 || !strings.Contains(msg, "role 'implementer' recorded on the open task is not in any lane (panes=4)") || !strings.Contains(msg, "nothing was sent to 'worker'") {
+		t.Fatalf("code=%d out=%q msg=%q", code, out, msg)
+	}
+	after, e := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "herdr.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	afterSide, _ := filepath.Glob(filepath.Join(state, "briefs", "*.dispatch.json"))
+	if countArgvPrefix(after[len(before):], []string{"agent", "prompt"}) != 0 || mustRead(t, pointer) != beforePointer || len(afterSide) != len(beforeSide) {
+		t.Fatal("lane refusal changed dispatch state")
+	}
+}
+
+// The lane refusal is not an unknown-role refusal: an explicit role with no
+// role file keeps the existing unknown-role error, and a --no-wait
+// foreground run keeps no JSON on stdout.
+func TestDispatchLanelessKeepsUnknownRoleRefusal(t *testing.T) {
+	f := laneConfDispatchFixture(t, "lane.build.roles=scouter\n")
+	code, out, msg := f.run(t, "worker", f.brief, "--no-wait", "--role", "nosuchrole")
+	if code != 3 || !strings.Contains(msg, "unknown role 'nosuchrole'") || strings.Contains(msg, "not in any lane") {
+		t.Fatalf("code=%d out=%q msg=%q", code, out, msg)
+	}
+	assertRoleNoSend(t, f)
+}
+
+// SOH-559: the lane refusal under --no-wait publishes exactly one JSON
+// object on stdout with the error vocabulary and the stable cause, keeps
+// exit 3 and the stderr remedy, and claims no prompt, report or task path.
+func TestDispatchLanelessNoWaitJSON(t *testing.T) {
+	f := laneConfDispatchFixture(t, "lane.build.roles=implementer\n")
+	code, out, msg := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 3 {
+		t.Fatalf("exit=%d out=%q msg=%q", code, out, msg)
+	}
+	if !strings.Contains(msg, "'scouter'") || !strings.Contains(msg, "not in any lane") {
+		t.Fatalf("stderr must name the exact failed role: %q", msg)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &fields); err != nil {
+		t.Fatalf("stdout is not one JSON object: %q err=%v", out, err)
+	}
+	if strings.Count(out, "\n") != 1 {
+		t.Fatalf("stdout is not a single line: %q", out)
+	}
+	if got := fields["wait_status"]; got != "error" {
+		t.Fatalf("wait_status=%v want error", got)
+	}
+	if got := fields["agent"]; got != "worker" {
+		t.Fatalf("agent=%v want worker", got)
+	}
+	if got := fields["role"]; got != "scouter" {
+		t.Fatalf("role=%v want scouter", got)
+	}
+	if got := fields["kind"]; got != "codex" {
+		t.Fatalf("kind=%v want codex", got)
+	}
+	if got := fields["cause"]; got != "role-without-lane" {
+		t.Fatalf("cause=%v", got)
+	}
+	if got := fields["report_exists"]; got != false {
+		t.Fatalf("report_exists=%v want false", got)
+	}
+	for _, key := range []string{"composed_prompt", "report", "task_report"} {
+		if got, _ := fields[key].(string); got != "" {
+			t.Fatalf("%s=%v want empty", key, got)
+		}
+	}
+	if raw, _ := fields["raw"].(string); raw == "" || !strings.Contains(raw, "not in any lane") {
+		t.Fatalf("raw=%q", raw)
+	}
+	assertRoleNoSend(t, f)
+}
+
+// The foreground (no --no-wait) lane refusal keeps plain stdout with no
+// JSON, exit 3 and the stderr remedy only.
+func TestDispatchLanelessForegroundNoJSON(t *testing.T) {
+	f := laneConfDispatchFixture(t, "lane.build.roles=implementer\n")
+	code, out, msg := f.run(t, "worker", f.brief)
+	if code != 3 || !strings.Contains(msg, "not in any lane") {
+		t.Fatalf("code=%d out=%q msg=%q", code, out, msg)
+	}
+	if strings.Contains(out, "wait_status") {
+		t.Fatalf("foreground stdout carries JSON: %q", out)
+	}
+	assertRoleNoSend(t, f)
 }

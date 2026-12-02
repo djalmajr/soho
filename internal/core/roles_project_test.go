@@ -64,6 +64,10 @@ func TestProjectRoleResolutionAndAppend(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env, repo := fixture(t)
 			env["SOHO_SKILL_DIR"] = t.TempDir()
+			// The fixture role belongs to no lane, and with lanes enabled the
+			// listings omit unassigned roles (SOH-559): this test pins
+			// resolution and source labels on the flat lanes=off listing.
+			env["SOHO_LANES"] = "off"
 			env["USERPROFILE"] = env["HOME"]
 			env["TMPDIR"] = t.TempDir()
 			base := filepath.Join(env["SOHO_SKILL_DIR"], "roles", "slice-role.md")

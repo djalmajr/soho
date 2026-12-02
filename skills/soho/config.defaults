@@ -18,8 +18,8 @@ layout=split
 
 # Live workers of this skill at once in the workspace; the orchestrator does
 # not count. With lanes on and no value set in a user/project/session/env
-# layer, it is the sum of the lane capacities (4 for panes=4: build x2 +
-# critical + review), plus flex_extra in pane_mode=flex. `spawn` refuses a
+# layer, it is the sum of the lane capacities (4 for panes=4: build x3 +
+# review), plus flex_extra in pane_mode=flex. `spawn` refuses a
 # new pane past it (exit 8): release a finished worker with `release
 # --close` or let `reuse_workers` pick an idle one. 0 = no cap.
 max_workers=3
@@ -95,15 +95,15 @@ herd_label_max=16
 # --reuse / --fresh override per call. Reuse retains the worker's context.
 reuse_workers=on
 
-# Preset: builders takes implementer, critical-implementer, designer, tasker,
-# tester, scouter, researcher and documenter. Reviewers takes reviewer,
-# security-reviewer, ui-reviewer, inspector and validator. Planners takes
-# planner, sub-orchestrator and job-orchestrator. The caller is the planner.
-# panes=4: builders 3 and reviewers 1; panes=3: builders 2 and reviewers 1.
-# panes=2: builders 1; strict leaves out reviewers, flex gives it capacity 0.
-# Planners has one on-demand slot, included in max_workers. The default
+# Preset: build takes implementer and scouter. review takes reviewer
+# and inspector. The caller is the planner: it has no lane and no pane.
+# panes=4: build 3 and review 1; panes=3: build 2 and review 1;
+# panes=2: build 1 and review 1, in either pane mode. max_workers is
+# the lane sum; flex adds flex_extra temporary slots on top. The default
 # split_max_panes counts the caller and the workers, including the flex extra.
-# lanes=off uses multi_role reuse. Workers are named after their roles.
+# The other shipped role files stay usable through a lane.<name>.roles of
+# your own or lanes=off. lanes=off uses multi_role reuse. Workers are named
+# after their roles.
 panes=4
 lanes=on
 
@@ -116,7 +116,8 @@ model_cap=off
 
 # strict (default): each group stays within its capacity.
 # flex: up to flex_extra temporary workers for flex_roles when the role's
-# group is full or has capacity 0. Documenter uses a builders slot first.
+# group is full or has capacity 0. A flex worker only lands where its role
+# has a lane, so a documenter needs a lane that lists it.
 # With one temporary slot, review has priority. A temporary worker is
 # marked burst in the roster, and release closes its pane.
 pane_mode=strict
@@ -124,7 +125,9 @@ flex_extra=1
 flex_roles=reviewer,documenter
 
 # Optional group overrides. Any lane.<name>.roles replaces the preset.
-# Use role.critical-implementer.* for the risky-code role's settings.
+# Use role.implementer.* for a stronger assistant on risky code; legacy
+# roles such as critical-implementer ride a custom lane during the
+# compatibility window.
 # doctor --fix moves old preset group defaults and keeps explicit targets.
 # Lane kind, model, effort and approvals supply defaults for member roles.
 # A role key overrides the matching lane key across configuration layers.
@@ -133,13 +136,13 @@ flex_roles=reviewer,documenter
 # request. When the lane is full, release a worker or raise its capacity.
 # doctor --fix copies a unanimous role.<role>.kind (file, else frontmatter)
 # onto the lane before it deletes those per-role keys.
-# lane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter
-# lane.builders.panes=2          (capacity: workers the lane may hold at once)
-# lane.builders.kind=
-# lane.builders.models=          (comma list in order; wins over lane.<name>.model)
-# lane.builders.model=
-# lane.builders.effort=
-# lane.builders.approvals=      (ask | edits | auto | full | unsandboxed)
+# lane.build.roles=implementer,scouter
+# lane.build.panes=2          (capacity: workers the lane may hold at once)
+# lane.build.kind=
+# lane.build.models=          (comma list in order; wins over lane.<name>.model)
+# lane.build.model=
+# lane.build.effort=
+# lane.build.approvals=      (ask | edits | auto | full | unsandboxed)
 # unsandboxed is the owner's explicit choice; doctor warns about this key.
 
 # One idle worker may also take a different role: on (default) | off. `lanes=off`
@@ -427,7 +430,7 @@ update_check=on
 # Scoped args follow args.<kind> and precede any native args after --.
 # For example, codex accepts -c a=b and claude reads -c as --continue.
 # role.scouter.args=
-# lane.builders.args=
+# lane.build.args=
 # MCP settings follow --mcp, role.<role>.mcp, lane.<name>.mcp, role frontmatter
 # and then inherit, in order from highest to lowest priority.
 
@@ -476,10 +479,10 @@ model.grok.worker=grok
 # model.pi.worker=my-provider/my-model
 # effort.pi=max
 # model.opencode.worker=my-provider/my-model
-# Or point a whole lane at one of them (setup --lane builders=pi:my-provider/my-model:high):
-# lane.builders.kind=pi
-# lane.builders.model=my-provider/my-model
-# lane.builders.effort=high
+# Or point a whole lane at one of them (setup --lane build=pi:my-provider/my-model:high):
+# lane.build.kind=pi
+# lane.build.model=my-provider/my-model
+# lane.build.effort=high
 
 # Ephemeral job settings for this machine. machine_label is compared with brief.maquina when that field is present. job_orgs is the comma-separated list of organizations a job may check out; empty means none. job_repos_root is the checkout root (a leading ~ expands to the home directory, which is %USERPROFILE% on Windows). job_timeout is the default job budget in minutes, from 1 to 1440. job_wake_cmd is an optional wake-hook argv string, split on spaces, with no shell.
 machine_label=

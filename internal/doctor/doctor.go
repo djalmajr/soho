@@ -1157,13 +1157,11 @@ func doctorLaneWarnings(ctx *core.Config, env platform.Env, cwd string, s *Say) 
 	} else {
 		s.Ok("lanes: edit and review roles are separated")
 	}
-	if custom && core.LanesEnabled(ctx, env) {
-		for _, role := range core.SplitRoles(core.PresetRolesFlat("4", "strict")) {
-			if role != "planner" && !seen[role] {
-				s.Warning(fmt.Sprintf("role %s is outside every group. Add it to a group with lane.<group>.roles.", role))
-			}
-		}
-	}
+	// SOH-559: no baseline-presence diagnostic. A role the operator omitted
+	// from every custom group is a choice, not an invalid configuration: the
+	// lane-entry checks above (unknown, duplicate, mixed roles) decide what
+	// doctor warns about, and spawn/dispatch admission refuses the omitted
+	// role where it matters.
 	legacyKeys := map[string]bool{}
 	for _, warning := range core.LegacyPresetGroupWarnings(ctx, env, "") {
 		s.Warning(warning.Message)

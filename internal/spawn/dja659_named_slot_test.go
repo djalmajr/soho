@@ -132,14 +132,22 @@ func TestDJA659NamedSlotFullCapacityRefusal(t *testing.T) {
 				rules = append([]fakecli.Rule{{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"old","pane_id":"p-old","agent_status":"idle"},{"name":"stale","pane_id":"p-stale","agent_status":"idle"}]}}`}}, rules[1:]...)
 			}
 			f := a12Fixture(t, rules, tc.panes)
-			if tc.globalRoom {
+			if tc.globalRoom || tc.extraLive {
 				f.ctx.Entries["lane_review_roles"] = core.ConfigEntry{Value: "reviewer", Source: "project"}
 				f.ctx.Order = append(f.ctx.Order, "lane_review_roles")
 			}
 			rows := []string{a12Row("old", "grok", "grok-4.7", f.cwd)}
 			if tc.extraLive {
+				// The cap stays explicit so the review lane cannot change the
+				// derived worker budget.
+				f.ctx.Entries["max_workers"] = core.ConfigEntry{Value: "2", Source: "project"}
+				f.ctx.Order = append(f.ctx.Order, "max_workers")
 				stale := strings.Split(a12Row("stale", "grok", "grok-4.7", f.cwd), "\t")
-				stale[11] = "gone" // Counts globally but belongs to a retired lane.
+				// SOH-559: the row sits in the review lane through its role,
+				// not the retired lane name it records: it counts globally
+				// against max_workers but not against build's slots.
+				stale[3], stale[10] = "reviewer", "reviewer"
+				stale[11] = "gone"
 				rows = append(rows, strings.Join(stale, "\t"))
 			}
 			f.roster(t, rows...)
