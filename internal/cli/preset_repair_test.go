@@ -11,20 +11,28 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
-const predecessorReview = "lane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n"
+const predecessorReview = "lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n"
 const predecessorCritical = "lane.critical.roles=critical-implementer\n"
-const predecessorStrictTwo = "lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\n"
-const predecessorStrict = predecessorStrictTwo + predecessorCritical + predecessorReview
-const predecessorFlex = "lane.build.roles=implementer,designer,tasker,scouter,researcher,tester\n" + predecessorCritical + predecessorReview + "lane.docs.roles=documenter\n"
+const predecessorPlanners = "lane.planners.roles=planner,sub-orchestrator,job-orchestrator\n"
+const predecessorStrictTwo = "lane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\n"
+const predecessorStrict = predecessorStrictTwo + predecessorReview + predecessorPlanners
+const predecessorNoReview = predecessorStrictTwo + predecessorPlanners
+const predecessorSingularBuild = "lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\n"
+const predecessorSingularReview = "lane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n"
+const predecessorFlex = "lane.build.roles=implementer,designer,tasker,scouter,researcher,tester\n" + predecessorCritical + "lane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.docs.roles=documenter\n"
+const predecessorOlderStrict = "lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\n"
+const predecessorOlderFlex = "lane.build.roles=implementer,designer,tasker,scouter,researcher\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\nlane.docs.roles=documenter\n"
 
 func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
-	const olderStrictTwo = "lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\n"
 	for _, source := range []struct{ name, roles, acceptedModes string }{
-		{"strict-two", predecessorStrictTwo, "strict flex"},
-		{"strict-with-critical", predecessorStrict, "strict flex"},
+		{"three-lane", predecessorStrict, "strict flex"},
+		{"no-review", predecessorNoReview, "strict flex"},
+		{"singular-no-review", predecessorSingularBuild, "strict flex"},
+		{"singular-with-critical", predecessorSingularBuild + predecessorCritical + predecessorSingularReview, "strict flex"},
 		{"flex-with-critical", predecessorFlex, "strict flex"},
-		{"older-strict-two", olderStrictTwo, "strict"},
-		{"custom-build-only", strings.Replace(predecessorStrictTwo, "scouter,researcher", "researcher,scouter", 1), ""},
+		{"older-strict", predecessorOlderStrict, "strict"},
+		{"older-flex", predecessorOlderFlex, "flex"},
+		{"custom-build-only", strings.Replace(predecessorStrict, "scouter,researcher", "researcher,scouter", 1), ""},
 		{"custom-with-critical", strings.Replace(predecessorFlex, "scouter,researcher", "researcher,scouter", 1), ""},
 	} {
 		for _, mode := range []string{"strict", "flex"} {
@@ -36,7 +44,7 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 					if strings.Contains(source.roles, predecessorReview) {
 						savedPanes = "4"
 					}
-					input := "panes=" + savedPanes + "\npane_mode=" + mode + "\nlane.build.kind=pi\nlane.build.panes=3\n" + source.roles
+					input := "panes=" + savedPanes + "\npane_mode=" + mode + "\nlane.builders.kind=pi\nlane.build.panes=3\n" + source.roles
 					wantCapacity := 3
 					if strings.Contains(source.roles, predecessorCritical) {
 						input += "lane.critical.panes=1\n"
@@ -55,7 +63,10 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 						return
 					}
 					ctx := core.LoadConfig(env, cwd)
-					if strings.Contains(got, "lane.critical.") ||
+					if strings.Contains(got, "lane.builders.") || strings.Contains(got, "lane.reviewers.") ||
+						strings.Contains(got, "lane.planners.") || strings.Contains(got, "lane.critical.") ||
+						strings.Contains(got, "lane.docs.") || strings.Contains(got, "lane.build.roles") ||
+						strings.Contains(got, "lane.review.roles") ||
 						core.FileLaneSignature(conf) != "" || core.FileKeyValue(conf, "lane.build.kind") != "pi" ||
 						core.LaneCapacity(&ctx, "build", env) != wantCapacity || core.PanesValue(&ctx, env) != panes || core.PaneMode(&ctx, env) != mode {
 						t.Fatalf("predecessor did not migrate: conf=%q stderr=%q", got, stderr)
@@ -73,13 +84,10 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 }
 
 func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
-	const priorGroupRoles = "lane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\n" +
-		"lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n" +
-		"lane.planners.roles=planner,sub-orchestrator,job-orchestrator\n"
 	for _, tc := range []struct{ name, layer, roles, form, status, command string }{
-		{"active project", "project", priorGroupRoles, "panes=4\n", "still applies", "soho doctor --fix"},
+		{"active project", "project", predecessorStrict, "panes=4\n", "still applies", "soho doctor --fix"},
 		{"ignored user", "user", "", "panes=4\n", "no longer applies", "soho doctor --fix --user"},
-		{"active session", "session", priorGroupRoles, "panes=4\npane_mode=flex\n", "still applies", "soho doctor --fix --session"},
+		{"active session", "session", predecessorStrict, "panes=4\npane_mode=flex\n", "still applies", "soho doctor --fix --session"},
 		{"ignored user without panes", "user", "", "", "no longer applies", "soho doctor --fix --user --panes 4"},
 		{"higher preset beside custom user", "user", "lane.tools.roles=tasker\n", "panes=4\n", "", ""},
 		{"custom project", "project", "lane.tools.roles=tasker\n", "panes=4\n", "", ""},
@@ -124,7 +132,7 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 					strings.Contains(got, "lane.builders.kind=") || strings.Contains(got, "lane.unknown.models=") {
 					t.Fatalf("advertised repair: code=%d out=%q stderr=%q conf=%q", code, out, stderr, got)
 				}
-			} else if groupAdvice == "" || orphanAdvice == "" || strings.Contains(groupAdvice+orphanAdvice, "doctor --fix") {
+			} else if orphanAdvice == "" || strings.Contains(groupAdvice+orphanAdvice, "doctor --fix") {
 				t.Errorf("custom advice: group=%q orphan=%q", groupAdvice, orphanAdvice)
 			}
 		})
@@ -137,7 +145,7 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 	}{
 		{"designer only", "role.designer.kind=grok\nrole.documenter.kind=grok\n", "", "", ""},
 		{"critical model only", "role.designer.kind=grok\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "", ""},
-		{"explicit critical kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "grok", ""},
+		{"explicit critical kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "", ""},
 		{"inheriting documenter", "role.designer.kind=grok\nrole.critical-implementer.kind=grok\n", "", "", ""},
 		{"model alone would spread", "lane.build.kind=codex\nrole.designer.model=chosen\n", "", "codex", ""},
 		{"removing a pin would enable rotation", "lane.build.kind=codex\nlane.build.models=sol|gpt-5,second\nrole.designer.model=sol|gpt-5\n", "", "codex", ""},
@@ -234,7 +242,7 @@ func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
 
 func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 	const groupArgs = "lane.build.args=--reasoning-effort low\n"
-	const roleArgs = "role.critical-implementer.args=--reasoning-effort high\n"
+	const roleArgs = "role.implementer.args=--reasoning-effort high\n"
 	const explicitKind = "lane.build.kind=grok\n"
 	const modelList = "grok-4.7,grok-4.7-build-fast"
 	for _, tc := range []struct {
@@ -298,7 +306,7 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 				"session": filepath.Join(env.Get("SOHO_DIR"), "ws", "session.conf"),
 			}
 			input := map[string]string{"user": tc.user, "project": tc.project, "session": tc.session}
-			input[tc.target] += "panes=4\nrole.designer.kind=grok\nrole.critical-implementer.kind=grok\nrole.documenter.kind=codex\n"
+			input[tc.target] += "panes=4\nrole.designer.kind=grok\nrole.implementer.kind=grok\nrole.documenter.kind=codex\n"
 			for source, body := range input {
 				if body != "" {
 					tm6Write(t, paths[source], body)
@@ -317,7 +325,7 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 			}
 			launch := func(wantStarts int) []string {
 				t.Helper()
-				code, out, stderr := runIn(t, []string{"spawn", "critical-implementer", "--pane", "p1", "--fresh"}, env, cwd)
+				code, out, stderr := runIn(t, []string{"spawn", "implementer", "--pane", "p1", "--fresh"}, env, cwd)
 				var response struct {
 					Kind, Model string
 					ModelChoice string `json:"model_choice"`

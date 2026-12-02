@@ -690,6 +690,8 @@ func TestDispatchOMPReadOnlyBriefNamesSpawnRemedy(t *testing.T) {
 func laneConfDispatchFixture(t *testing.T, conf string) *dispatchArrivalFixture {
 	t.Helper()
 	f := roleDispatchFixture(t)
+	// The project conf below owns the lane roles: the env custom lanes
+	// would outrank it and keep the legacy families assigned.
 	delete(f.env, "SOHO_LANE_BUILD_ROLES")
 	delete(f.env, "SOHO_LANE_REVIEW_ROLES")
 	if err := os.MkdirAll(filepath.Join(f.root, ".agents"), 0o700); err != nil {
