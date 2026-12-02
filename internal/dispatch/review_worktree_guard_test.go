@@ -18,6 +18,14 @@ import (
 func reviewGuardTree(t *testing.T, env platform.Env) (tree, first, head string) {
 	t.Helper()
 	main := repoTestInit(t, env)
+	// The fixture's own path constraint, kept inside the fixture: a 139-byte
+	// ref name under a deep Windows temp root passes MAX_PATH and git refuses
+	// the write with "Filename too long" unless the repository enables long
+	// paths. The fixture turns it on in its repo config (shared by its linked
+	// worktree and read by every later git call, the guard's own probes
+	// included); a no-op elsewhere, so nobody must shorten TMP or set a
+	// global git config.
+	repoTestGit(t, env, main, "config", "core.longpaths", "true")
 	if err := os.WriteFile(filepath.Join(main, ".gitignore"), []byte("ignored.txt\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -244,39 +252,39 @@ func TestReviewGuardScopeAndUnknown(t *testing.T) {
 		// visible: every probe names the tree with -C and rev-parse crosses
 		// the ref as one operand after --end-of-options.
 		bin := t.TempDir()
-		logPath := filepath.Join(bin, "args.log")
-		script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'" + logPath + "'\nfor a in \"$@\"; do\n  if [ \"$a\" = status ]; then\n    exit 0\n  fi\ndone\nprintf 'not-a-commit\\n'\nexit 0\n"
-		if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		oddGit := platform.Env{"PATH": bin}
+		oddGit := reviewGuardFakeGit(t, bin,
+			fakecli.Rule{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options"}, Stdout: "not-a-commit\n"},
+			fakecli.Rule{Argv: []string{"-C", tree, "status", "--porcelain", "-z", "--untracked-files=normal"}},
+		)
 		f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, head), "", "reviewer", "strict", oddGit)
 		if !f.Applicable || f.EqualMessage != "" || f.DirtyMessage != "" {
 			t.Fatalf("a zero-status non-hex answer must stay unknown (no equality refusal, clean status answer): %+v", f)
 		}
-		raw, err := os.ReadFile(logPath)
+		calls, err := fakecli.ReadCalls(filepath.Join(bin, "git.calls.jsonl"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		calls := strings.FieldsFunc(string(raw), func(r rune) bool { return r == '\n' })
 		if len(calls) != 3 {
-			t.Fatalf("probe calls=%q, want two rev-parse probes and one status probe", calls)
+			t.Fatalf("probe calls=%v, want two rev-parse probes and one status probe", calls)
 		}
-		for _, line := range calls {
-			marker := "-C " + tree + " "
-			at := strings.Index(line, marker)
-			if at < 0 {
-				t.Fatalf("probe %q does not name the declared tree with -C", line)
-			}
-			switch rest := line[at+len(marker):]; {
-			case strings.HasPrefix(rest, "rev-parse --verify --end-of-options "):
-				ref := strings.TrimPrefix(rest, "rev-parse --verify --end-of-options ")
-				if ref != "HEAD^{commit}" && ref != head+"^{commit}" {
-					t.Fatalf("probe %q crosses an unexpected operand", line)
+		for _, c := range calls {
+			at := -1
+			for i := 0; i+1 < len(c.Argv); i++ {
+				if c.Argv[i] == "-C" && c.Argv[i+1] == tree {
+					at = i + 2
+					break
 				}
-			case rest == "status --porcelain -z --untracked-files=normal":
+			}
+			if at < 0 {
+				t.Fatalf("probe %q does not name the declared tree with -C", c.Argv)
+			}
+			rest := c.Argv[at:]
+			switch {
+			case len(rest) == 4 && rest[0] == "rev-parse" && rest[1] == "--verify" && rest[2] == "--end-of-options" &&
+				(rest[3] == "HEAD^{commit}" || rest[3] == head+"^{commit}"):
+			case len(rest) == 4 && rest[0] == "status" && rest[1] == "--porcelain" && rest[2] == "-z" && rest[3] == "--untracked-files=normal":
 			default:
-				t.Fatalf("probe %q is not a read-only rev-parse/status call", line)
+				t.Fatalf("probe %q is not a read-only rev-parse/status call", c.Argv)
 			}
 		}
 	})
@@ -285,14 +293,14 @@ func TestReviewGuardScopeAndUnknown(t *testing.T) {
 		// anything Git is asked about: only the local empty-ref guard can
 		// keep resolveCommitObject("", …) from reporting a resolved id.
 		bin := t.TempDir()
-		script := "#!/bin/sh\nprintf '%s\\n' '" + head + "'\nexit 0\n"
-		if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if id, ok := resolveCommitObject(platform.Env{"PATH": bin}, tree, ""); ok || id != "" {
+		everyGit := reviewGuardFakeGit(t, bin, fakecli.Rule{AnyArgs: true, Stdout: head + "\n"})
+		if id, ok := resolveCommitObject(everyGit, tree, ""); ok || id != "" {
 			t.Fatalf("an empty ref must be unknown without a probe: id=%q ok=%v", id, ok)
 		}
-		if id, ok := resolveCommitObject(platform.Env{"PATH": bin}, tree, "HEAD"); !ok || id != head {
+		if n := reviewGuardFakeStarts(t, bin); n != 0 {
+			t.Fatalf("an empty ref started %d git processes, want none before any probe", n)
+		}
+		if id, ok := resolveCommitObject(everyGit, tree, "HEAD"); !ok || id != head {
 			t.Fatalf("control: the same fake must resolve HEAD: id=%q ok=%v", id, ok)
 		}
 	})
