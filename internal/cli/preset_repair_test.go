@@ -249,6 +249,7 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 		name, target, user, project, session, wantNative string
 		envKey, envValue, sessionKey, sessionValue       string
 		wantModel, wantModelChoice, wantStoredModel      string
+		wantLegacyDesignerModel                          string
 		wantGroupKind                                    bool
 	}{
 		{name: "dormant in project", target: "project", project: groupArgs},
@@ -272,6 +273,8 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 		{name: "blank session model rotation", target: "project", session: "lane.build.models=\n", wantGroupKind: true},
 		{name: "environment scalar during explicit kind repair", target: "project", project: explicitKind + "role.scouter.model=grok\n",
 			envKey: "SOHO_LANE_BUILD_MODEL", envValue: "grok-4.7", wantModel: "grok-4.7", wantModelChoice: "lane", wantStoredModel: "grok", wantGroupKind: true},
+		{name: "retired role model stays scoped", target: "project", project: explicitKind + "role.designer.model=designer-model\n",
+			wantLegacyDesignerModel: "designer-model", wantGroupKind: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, cwd := tm6CLIEnv(t)
@@ -389,6 +392,13 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 			}
 			if tc.wantStoredModel != "" && core.FileKeyValue(file, "lane.build.model") != tc.wantStoredModel {
 				t.Errorf("repair missed local model fold: %q", mustRead(t, file))
+			}
+			if tc.wantLegacyDesignerModel != "" {
+				designerModel := core.FileKeyValue(file, "role.designer.model")
+				laneModel := core.FileKeyValue(file, "lane.build.model")
+				if designerModel != tc.wantLegacyDesignerModel || laneModel != "" {
+					t.Errorf("repair moved or removed a retired role model: %q", mustRead(t, file))
+				}
 			}
 			if kind := core.FileKeyValue(file, "lane.build.kind"); (kind == "grok") != tc.wantGroupKind {
 				t.Errorf("unexpected group kind %q for %s repair: %q", kind, tc.target, mustRead(t, file))
