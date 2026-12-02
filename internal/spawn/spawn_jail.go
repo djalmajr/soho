@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -60,8 +61,7 @@ func RosterAIJail(fields []string) (string, error) {
 	}
 	invalid := errors.New("invalid stored --ai-jail session directory")
 	dir, ok := strings.CutPrefix(marker, jailMarkerPrefix)
-	if !ok || dir == "" || len(marker) > jailMarkerMaxSize || !filepath.IsAbs(dir) ||
-		filepath.Clean(dir) != dir || strings.ContainsAny(dir, "\x00\r\n\t") {
+	if !ok || !jailSessionSyntax(dir) {
 		return "", invalid
 	}
 	return dir, nil
@@ -76,6 +76,17 @@ func jailRowMarker(o spawnOptions) string {
 	return jailMarkerPrefix + o.aiJail
 }
 
+// jailSessionSyntax accepts only a plain absolute cleaned path that carries
+// no TSV separators and still fits the roster marker: the choice is stored
+// in one roster field, so a NUL, CR, LF or tab (or an oversized path) is a
+// caller error checked before any state or launch, and refused identically
+// by the roster decoding below.
+func jailSessionSyntax(path string) bool {
+	return path != "" && filepath.IsAbs(path) && filepath.Clean(path) == path &&
+		!strings.ContainsAny(path, "\x00\r\n\t") &&
+		len(jailMarkerPrefix)+len(path) <= jailMarkerMaxSize
+}
+
 // jailSessionDirUsable accepts only an absolute, cleaned path that already
 // stands as a real directory: the session directory is prepared by its
 // owner before the spawn, and a symlink or a file at the path is refused,
@@ -86,6 +97,34 @@ func jailSessionDirUsable(path string) bool {
 	}
 	info, err := os.Lstat(path)
 	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
+}
+
+// jailSessionDirOrdinary reports a session directory that is not a private
+// one at all: the caller's own HOME or the default Claude state directory
+// under it. The comparison runs on fully resolved paths, so a platform
+// alias (a symlinked home or temp root) still names the same directory. A
+// HOME the environment does not carry, or a default directory that does not
+// exist, matches nothing: the ordinary comparison never invents a refusal.
+func jailSessionDirOrdinary(path string, env platform.Env) bool {
+	jailCanonical := func(p string) (string, bool) {
+		resolved, err := filepath.EvalSymlinks(p)
+		return resolved, err == nil
+	}
+	cSession, ok := jailCanonical(path)
+	if !ok {
+		return true // the gate only calls this for a directory that just stood; a race refuses
+	}
+	home := env.Get("HOME")
+	if home == "" {
+		return false
+	}
+	if cHome, ok := jailCanonical(home); ok && cHome == cSession {
+		return true
+	}
+	if cDefault, ok := jailCanonical(filepath.Join(home, ".claude")); ok && cDefault == cSession {
+		return true
+	}
+	return false
 }
 
 // jailNameBounded keeps the derived report directory inside the state
@@ -122,7 +161,7 @@ func preflightSpawnJail(o *spawnOptions, kind string, profile kinds.LaunchProfil
 	if kind != "claude" || runtime.GOOS != "darwin" || env.Get("SOHO_TRANSPORT") != "hc" {
 		refuseSpawnJail(jailUnsupportedMessage)
 	}
-	if !jailSessionDirUsable(o.aiJail) {
+	if !jailSessionSyntax(o.aiJail) || !jailSessionDirUsable(o.aiJail) || jailSessionDirOrdinary(o.aiJail, env) {
 		refuseSpawnJail(jailSessionMessage)
 	}
 	if o.name == "" {
@@ -169,10 +208,14 @@ func preflightSpawnJail(o *spawnOptions, kind string, profile kinds.LaunchProfil
 }
 
 // stageWorkerJail materializes the exact report directory the jailed launch
-// needs, at the coordinates the gate derived from the resolved state
-// directory and the admitted name, and refuses the adoption of anything
-// that already stands there: a file or a symlink at the path keeps the
-// launch from starting. An existing directory is kept whole; no file
+// needs inside the actual registry root, and refuses the adoption of
+// anything else standing in the report path. Both report components — the
+// shared `reports` ancestor and the worker's own leaf — are checked against
+// the opened registry root before anything is created: a symlink or
+// non-directory at either component would redirect staging outside the
+// registry (MkdirAll walks symlinks down), so the launch refuses and no
+// directory appears outside the worker registry. A genuinely missing safe
+// directory is created; an existing directory is kept whole, and no file
 // inside it is moved or removed.
 func stageWorkerJail(o *spawnOptions) *transport.WorkerJailLaunch {
 	if o.aiJail == "" {
@@ -181,18 +224,28 @@ func stageWorkerJail(o *spawnOptions) *transport.WorkerJailLaunch {
 	if o.registryDir == "" || !jailNameBounded(o.name) {
 		platform.Die(jailReportMessage, 4)
 	}
-	reportDir := jailReportDir(o.registryDir, o.name)
-	info, err := os.Lstat(reportDir)
-	switch {
-	case err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0):
+	root, err := os.OpenRoot(o.registryDir)
+	if err != nil {
 		platform.Die(jailReportMessage, 4)
-	case err != nil:
-		if !errors.Is(err, os.ErrNotExist) {
+	}
+	defer root.Close()
+	for _, component := range []string{"reports", path.Join("reports", o.name)} {
+		info, err := root.Lstat(component)
+		switch {
+		case err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0):
 			platform.Die(jailReportMessage, 4)
-		}
-		if mkErr := os.MkdirAll(reportDir, 0o700); mkErr != nil {
+		case err == nil:
+		case !errors.Is(err, os.ErrNotExist):
 			platform.Die(jailReportMessage, 4)
+		default:
+			// A race that put a non-directory here between the check and
+			// the create is caught by the next component's check or, at the
+			// leaf, by the backend's own admission; Mkdir itself never
+			// adopts an existing entry.
+			if mkErr := root.Mkdir(component, 0o700); mkErr != nil {
+				platform.Die(jailReportMessage, 4)
+			}
 		}
 	}
-	return &transport.WorkerJailLaunch{SessionDir: o.aiJail, ReportDir: reportDir}
+	return &transport.WorkerJailLaunch{SessionDir: o.aiJail, ReportDir: jailReportDir(o.registryDir, o.name)}
 }

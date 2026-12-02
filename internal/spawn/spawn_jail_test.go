@@ -256,6 +256,41 @@ func TestSpawnHcAiJailRefusesBeforeAnyLaunchOrState(t *testing.T) {
 			}
 			return []string{"worker", "--fresh", "--name", "w1", "--ai-jail", link}
 		}, false, false, "--ai-jail names a session directory that is not a prepared private directory"},
+		{"session carries a line break", func(f *jailSpawnFixture) []string {
+			// A directory name may legally carry a newline, so only the
+			// marker-syntax rule can refuse it: the choice travels in one
+			// TSV field and must never embed a row separator.
+			linebreak := filepath.Join(filepath.Dir(f.cwd), "session\nbreak")
+			if err := os.MkdirAll(linebreak, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"worker", "--fresh", "--name", "w1", "--ai-jail", linebreak}
+		}, false, false, "--ai-jail names a session directory that is not a prepared private directory"},
+		{"session outgrows the marker", func(f *jailSpawnFixture) []string {
+			return []string{"worker", "--fresh", "--name", "w1", "--ai-jail", "/nowhere/" + strings.Repeat("s", jailMarkerMaxSize)}
+		}, false, false, "--ai-jail names a session directory that is not a prepared private directory"},
+		{"session is the user home", func(f *jailSpawnFixture) []string {
+			return []string{"worker", "--fresh", "--name", "w1", "--ai-jail", f.env["HOME"]}
+		}, false, false, "--ai-jail names a session directory that is not a prepared private directory"},
+		{"session is the default claude directory", func(f *jailSpawnFixture) []string {
+			def := filepath.Join(f.env["HOME"], ".claude")
+			if err := os.MkdirAll(def, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"worker", "--fresh", "--name", "w1", "--ai-jail", def}
+		}, false, false, "--ai-jail names a session directory that is not a prepared private directory"},
+		{"session aliases the default claude directory", func(f *jailSpawnFixture) []string {
+			// The refusal compares resolved directories: a platform alias in
+			// front of the default Claude directory is the same directory.
+			real := filepath.Join(filepath.Dir(f.cwd), "moved-claude")
+			if err := os.MkdirAll(real, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(real, filepath.Join(f.env["HOME"], ".claude")); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"worker", "--fresh", "--name", "w1", "--ai-jail", real}
+		}, false, false, "--ai-jail names a session directory that is not a prepared private directory"},
 		{"tool absent", func(f *jailSpawnFixture) []string {
 			return []string{"worker", "--fresh", "--name", "w1", "--ai-jail", f.session}
 		}, true, false, "worker jail executable is unavailable"},
@@ -462,4 +497,104 @@ func stageWorkerJailMustDie(t *testing.T, o *spawnOptions) string {
 		}
 	}()
 	return fmt.Sprint(stageWorkerJail(o))
+}
+
+// A symlink standing at the registry's shared `reports` component would
+// redirect MkdirAll outside the registry: both report components are
+// checked against the opened registry root before anything is created, the
+// refusal holds with the leaf absent and with the leaf present, and no
+// directory appears outside the worker registry. The legitimate shapes — a
+// real reports tree with the leaf missing or present — stay admitted.
+func TestStageWorkerJailRefusesLinkedReportsAncestor(t *testing.T) {
+	root := t.TempDir()
+	sd := filepath.Join(root, "sX")
+	elsewhere := filepath.Join(root, "elsewhere")
+	for _, dir := range []string{sd, elsewhere} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(sd, "reports")); err != nil {
+		t.Fatal(err)
+	}
+	o := spawnOptions{aiJail: filepath.Join(root, "session"), registryDir: sd, name: "w1"}
+	// Leaf absent: staging must refuse, and may not create the leaf through
+	// the symlink — nothing may appear outside the registry.
+	if spec := stageWorkerJailMustDie(t, &o); spec != "" {
+		t.Fatalf("linked ancestor returned %+v", spec)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("staging created %d entries outside the registry (want 0): %v, %v", len(entries), entries, err)
+	}
+	// Leaf present inside the redirected tree: still refused, and the tree
+	// keeps its files.
+	prior := filepath.Join(elsewhere, "w1")
+	if err := os.MkdirAll(prior, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prior, "old.md"), []byte("# prior\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if spec := stageWorkerJailMustDie(t, &o); spec != "" {
+		t.Fatalf("linked ancestor with a leaf returned %+v", spec)
+	}
+	if _, err := os.Lstat(filepath.Join(prior, "old.md")); err != nil {
+		t.Fatalf("the refusal touched the redirected tree: %v", err)
+	}
+	// Control: a real reports directory keeps both legitimate shapes.
+	if err := os.Remove(filepath.Join(sd, "reports")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sd, "reports"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spec := stageWorkerJail(&o)
+	if spec == nil || spec.ReportDir != filepath.Join(sd, "reports", "w1") {
+		t.Fatalf("staged spec = %+v", spec)
+	}
+	if info, err := os.Lstat(spec.ReportDir); err != nil || !info.IsDir() {
+		t.Fatalf("leaf not staged inside the registry: %v", err)
+	}
+	if spec := stageWorkerJail(&o); spec == nil {
+		t.Fatal("re-staging an existing leaf refused")
+	}
+}
+
+// A jail request whose name is finalized later (auto-naming) defers the
+// backend pass to the launch, so staging is its first jail-aware step. It
+// runs before the short-lived worker-exit root is prepared, so the refusal
+// leaves no orphaned supervisor directory behind.
+func TestSpawnHcAiJailStagingRefusalLeavesNoSupervisorRoot(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("worker jail: the backend admits the launch only on macOS")
+	}
+	f := newJailSpawnFixture(t, "claude")
+	f.hc(t)
+	elsewhere := filepath.Join(filepath.Dir(f.cwd), "elsewhere")
+	if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(f.sd, "reports")); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn()
+	exit, _, stderr, _ := spawnHcExitWithConn(t, f.bin, []string{"worker", "--fresh", "--ai-jail", f.session}, f.ctx, f.env, f.cwd, conn)
+	if exit == nil || exit.Code != 4 {
+		t.Fatalf("exit = %+v, want code 4 (stderr %s)", exit, stderr.String())
+	}
+	if !strings.Contains(exit.Msg, "worker jail report directory could not be prepared") {
+		t.Fatalf("refusal = %q", exit.Msg)
+	}
+	if conn.getConnectCount() != 0 {
+		t.Fatalf("a staging refusal still opened terminal.run: %d connects", conn.getConnectCount())
+	}
+	if _, err := os.Lstat(filepath.Join(f.sd, "workerexit")); !os.IsNotExist(err) {
+		t.Fatalf("the staging refusal orphaned the supervisor index: %v", err)
+	}
+	if info, err := os.Lstat(filepath.Join(f.sd, "reports")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("staging replaced the fixture's symlink: %v %+v", err, info)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("staging wrote outside the registry: %v %v", entries, err)
+	}
 }

@@ -171,6 +171,7 @@ func TestReopenRefusesJailBeforeClosingTheOldWorker(t *testing.T) {
 		args       []string
 		toolAnswer string // "" installs the working tool
 		dropTool   bool
+		seed       func(f *reopenHcFixture) // extra fixture state before the refusal
 		wantMsg    string
 	}{
 		{
@@ -218,12 +219,40 @@ func TestReopenRefusesJailBeforeClosingTheOldWorker(t *testing.T) {
 			dropTool: true,
 			wantMsg:  "spawn: worker jail executable is unavailable",
 		},
+		{
+			// The read-only preflight mirrors staging's boundary: a symlink
+			// at the registry's shared reports component refuses the jail
+			// before the release half, so the old worker is never closed.
+			name:    "stored choice redirects out of the registry",
+			session: func(root string) string { return filepath.Join(root, "session") },
+			marker: func(session string) string {
+				return "ai-jail:v1:" + session
+			},
+			seed: func(f *reopenHcFixture) {
+				elsewhere := filepath.Join(f.root, "elsewhere")
+				if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				// The fixture's own state seeding created a real reports
+				// directory; replace that fixture entry with the symlink.
+				if err := os.RemoveAll(filepath.Join(f.sd, "reports")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(elsewhere, filepath.Join(f.sd, "reports")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantMsg: "spawn: worker jail launch is invalid",
+		},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReopenHcFixture(t)
 			session := tc.session(f.root)
 			jailRow(t, f, session, tc.marker(session))
+			if tc.seed != nil {
+				tc.seed(f)
+			}
 			if !tc.dropTool {
 				answer := reopenJailCapabilitiesOK
 				if tc.toolAnswer != "" {

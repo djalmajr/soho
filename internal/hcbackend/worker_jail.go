@@ -299,12 +299,28 @@ func (b *backend) jailAdmit(ctx context.Context, start transport.Start, program 
 			}
 		}
 	}
-	// The shared registry keeps its own write boundary: a jail may work
-	// inside it (a report directory under the registry is the expected
-	// shape) but no writable grant may swallow it.
+	// The shared registry keeps its own write boundary. The report grant is
+	// the one worker-private directory inside it: its canonical coordinates
+	// must be exactly <canonical registry>/reports/<agent>, so a symlinked
+	// `reports` ancestor can never redirect the grant (or staging through
+	// the same rules the preflight mirrors) outside the registry subtree.
+	// The parent `reports` and the registry itself stay ungranted. Platform
+	// aliases above the registry are resolved like everywhere else.
 	if start.RegistryDir != "" {
 		cRegistry, ok := jailCanonicalDir(start.RegistryDir)
 		if !ok {
+			return none, jailLaunchInvalid()
+		}
+		agent := start.Agent
+		if agent == "" {
+			agent = start.Name
+		}
+		if agent == "" || agent == "." || agent == ".." || strings.ContainsAny(agent, "/\\\x00\r\n\t") ||
+			cReport != filepath.Join(cRegistry, "reports", agent) {
+			return none, jailLaunchInvalid()
+		}
+		if info, err := os.Lstat(filepath.Join(cRegistry, "reports")); err == nil &&
+			(!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
 			return none, jailLaunchInvalid()
 		}
 		for _, rw := range writable {

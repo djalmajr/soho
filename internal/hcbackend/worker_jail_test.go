@@ -756,3 +756,68 @@ func TestPreflightWorkerJailBindsTheLaunchAdmissionReadOnly(t *testing.T) {
 		t.Fatalf("symlink standing at the report path: %+v", failure)
 	}
 }
+
+// The report grant belongs to the registry subtree, not to the path the
+// caller spelled: a report directory that resolves outside
+// <canonical registry>/reports/<agent> — because it stands elsewhere, or
+// because the shared `reports` ancestor inside the registry is a symlink
+// redirecting it — is refused by the same read-only preflight the reopen
+// gate uses, before any worker is closed and without touching the fixture.
+func TestPreflightWorkerJailBindsReportsToTheRegistrySubtree(t *testing.T) {
+	skipUnlessDarwinJail(t)
+	f := newJailFixture(t)
+	calls, _ := stubJailCapabilities(t, func() ([]byte, error) { return []byte(jailCapabilitiesOK), nil })
+	env, _ := f.readyEnv(t)
+	base := filepath.Dir(f.worktree)
+	registry := filepath.Join(base, "registry")
+	mkdirAll(t, registry)
+	start := jailStart(f)
+	start.RegistryDir = registry
+	// A report directory that stands outside the registry subtree is not
+	// the worker's registry-private report slot, however real it is.
+	elsewhere := filepath.Join(base, "elsewhere")
+	mkdirAll(t, filepath.Join(elsewhere, "reports", "w7"))
+	start.WorkerJail = &transport.WorkerJailLaunch{SessionDir: f.session, ReportDir: filepath.Join(elsewhere, "reports", "w7")}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure == nil ||
+		failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("report outside the registry subtree: %+v", failure)
+	}
+	// A symlink standing at the registry's own `reports` component redirects
+	// staging and the grant outside the registry, whether or not the leaf is
+	// already there, and is refused without being followed away.
+	linked := filepath.Join(base, "linked-reports")
+	mkdirAll(t, filepath.Join(linked, "w7"))
+	if err := os.Symlink(linked, filepath.Join(registry, "reports")); err != nil {
+		t.Fatal(err)
+	}
+	start.WorkerJail = &transport.WorkerJailLaunch{SessionDir: f.session, ReportDir: filepath.Join(registry, "reports", "w7")}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure == nil ||
+		failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("linked reports ancestor with the leaf present: %+v", failure)
+	}
+	if err := os.Remove(filepath.Join(linked, "w7")); err != nil {
+		t.Fatal(err)
+	}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure == nil ||
+		failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("linked reports ancestor with the leaf absent: %+v", failure)
+	}
+	if info, err := os.Lstat(filepath.Join(registry, "reports")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the preflight moved the fixture's symlink: %v %+v", err, info)
+	}
+	if entries, err := os.ReadDir(linked); err != nil || len(entries) != 0 {
+		t.Fatalf("the read-only preflight staged inside the redirected tree: %v %v", entries, err)
+	}
+	// The legitimate shape stays admitted: a real `reports` directory with a
+	// not-yet-staged leaf inside the registry.
+	if err := os.Remove(filepath.Join(registry, "reports")); err != nil {
+		t.Fatal(err)
+	}
+	mkdirAll(t, filepath.Join(registry, "reports"))
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure != nil {
+		t.Fatalf("preflight refused a legitimate pending leaf: %+v", failure)
+	}
+	if *calls == 0 {
+		t.Fatal("preflight never probed the tool")
+	}
+}

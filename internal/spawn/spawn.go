@@ -2708,11 +2708,13 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// the generated -e path.
 	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
 	caller := svc.Runtime.Caller()
-	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
 	// The jailed opt-in stages only the worker's own report directory here,
-	// after every gate has refused what cannot launch; the backend admits
-	// the exact spec again below, before the first terminal.run.
+	// after every gate has refused what cannot launch and before the
+	// short-lived worker-exit root is prepared, so a staging refusal leaves
+	// no orphaned supervisor directory; the backend admits the exact spec
+	// again below, before the first terminal.run.
 	workerJail := stageWorkerJail(o)
+	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
 	// The crush isolated layers and the model pin are created here, after
 	// every guard and profile validation has refused what cannot launch and
 	// before the first terminal.run attempt: a refused or reused spawn
