@@ -167,10 +167,10 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		env["HERDR_WORKSPACE_ID"] = "ws"
 		path := filepath.Join(env.Get("SOHO_DIR"), "ws", "session.conf")
 		tm6Write(t, filepath.Join(cwd, ".agents", "soho.conf"), "panes=4\npane_mode=strict\n")
-		tm6Write(t, path, "panes=4\nlane.build.panes=7\nmax_workers=8\nsplit_max_panes=10\n")
+		tm6Write(t, path, "panes=4\nlane.builders.panes=7\nmax_workers=8\nsplit_max_panes=10\n")
 		code, out, stderr := runIn(t, []string{"doctor", "--fix", "--session", "--panes", "4"}, env, cwd)
 		data, err := os.ReadFile(path)
-		if err != nil || code != 0 || !strings.Contains(string(data), "max_workers=9\n") || !strings.Contains(string(data), "lane.builders.panes=7\n") || strings.Contains(string(data), "lane.build.panes=") || !strings.Contains(stderr, "lane.build.panes → lane.builders.panes") {
+		if err != nil || code != 0 || !strings.Contains(string(data), "max_workers=8\n") || !strings.Contains(string(data), "lane.build.panes=7\n") || strings.Contains(string(data), "lane.builders.panes=") || !strings.Contains(stderr, "lane.builders.panes → lane.build.panes") {
 			t.Fatalf("code=%d out=%q stderr=%q conf=%q err=%v", code, out, stderr, data, err)
 		}
 	})
@@ -183,7 +183,7 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		env["SOHO_PANE_MODE"] = "strict"
 		code, out, stderr := runIn(t, []string{"doctor", "--fix", "--panes", "2"}, env, cwd)
 		data, err := os.ReadFile(conf)
-		if err != nil || code != 0 || !strings.Contains(string(data), "lane.reviewers.panes=3\n") || !strings.Contains(string(data), "max_workers=6\n") {
+		if err != nil || code != 0 || !strings.Contains(string(data), "lane.review.panes=3\n") || !strings.Contains(string(data), "max_workers=5\n") {
 			t.Fatalf("code=%d out=%q stderr=%q conf=%q err=%v", code, out, stderr, data, err)
 		}
 	})
@@ -204,7 +204,7 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		conf := filepath.Join(cwd, ".agents", "soho.conf")
 		tm6Write(t, conf, "panes=4\nmax_workers=9\n")
 		env["SOHO_PANES"] = "2"
-		env["SOHO_LANE_BUILDERS_PANES"] = "1"
+		env["SOHO_LANE_REVIEW_PANES"] = "2"
 		code, out, stderr := runIn(t, []string{"doctor", "--fix", "--panes", "4"}, env, cwd)
 		data, err := os.ReadFile(conf)
 		if err != nil || code != 0 || !strings.Contains(string(data), "max_workers=5\n") {
@@ -266,7 +266,7 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if code != 0 || !strings.Contains(stderr, "lane 'reviewers' kinds differ") || !strings.Contains(string(data), "role.reviewer.kind=codex") || !strings.Contains(string(data), "role.security-reviewer.kind=claude") {
+		if code != 0 || !strings.Contains(stderr, "lane 'review' kinds differ") || !strings.Contains(string(data), "role.reviewer.kind=codex") || !strings.Contains(string(data), "role.security-reviewer.kind=claude") {
 			t.Fatalf("code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
 		}
 	})
@@ -291,13 +291,13 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		// Mutation captured: dropping a legacy signature reclassifies the file as custom and keeps its frozen roles.
 		env, cwd := tm6CLIEnv(t)
 		conf := filepath.Join(cwd, ".agents", "soho.conf")
-		tm6Write(t, conf, "panes=4\nlane.build.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.review.kind=codex\n")
+		tm6Write(t, conf, "panes=4\nlane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\nlane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.planners.roles=planner,sub-orchestrator,job-orchestrator\nlane.reviewers.kind=codex\n")
 		code, out, stderr := runIn(t, []string{"doctor", "--fix", "--panes", "3"}, env, cwd)
 		data, err := os.ReadFile(conf)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if code != 0 || strings.Contains(stderr, "custom") || strings.Contains(string(data), "lane.build.roles") || strings.Contains(string(data), "lane.review.roles") || !strings.Contains(string(data), "lane.reviewers.kind=codex") || !strings.Contains(out, "set panes=3") {
+		if code != 0 || strings.Contains(stderr, "custom") || strings.Contains(string(data), "lane.builders.roles") || strings.Contains(string(data), "lane.reviewers.roles") || strings.Contains(string(data), "lane.planners.roles") || !strings.Contains(string(data), "lane.review.kind=codex") || !strings.Contains(out, "set panes=3") {
 			t.Fatalf("code=%d out=%q stderr=%q conf=%q", code, out, stderr, data)
 		}
 	})

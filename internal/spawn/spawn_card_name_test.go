@@ -308,9 +308,9 @@ func TestSpawnReportsActivePredecessorGroupSetting(t *testing.T) {
 	ctx := core.LoadConfig(f.env, f.cwd)
 	f.ctx = &ctx
 	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"implementer"})
-	if code != 0 || !strings.Contains(stderr, "lane.builders.kind no longer applies") ||
+	if code != 0 || !strings.Contains(stderr, "lane.builders.kind still applies") ||
 		!strings.Contains(stderr, "'soho doctor --fix' moves it to lane.build.kind.") ||
-		strings.Contains(stderr, "lane.reviewers.roles") {
+		!spawnJSONHasField(t, stdout, `"kind": "grok"`) {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
