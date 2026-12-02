@@ -25,6 +25,7 @@ import (
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -477,6 +478,36 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		hcProfile = got.Value.LaunchProfile
 	}
+	// Fx and Crush can report idle while a setup dialog owns the input.
+	// Check identity and the visible screen on the roster's exact terminal
+	// before creating the composed brief, sidecar or report pointer.
+	nativeInteractive := hcMode && (kind == "fx" || kind == "crush")
+	if nativeInteractive {
+		target := transport.Target{ID: at(1)}
+		got := svc.Runtime.Get(context.Background(), target, transport.Call{Timeout: herdr.Timeout})
+		record := got.Value
+		app := "Fx"
+		observed := kinds.FxNativeObserved(record)
+		if kind == "crush" {
+			app = "Crush"
+			observed = launchprofile.CrushNativeObserved(record.LaunchProfile, record.Reported, record.ReporterApp, record.NativeState)
+		}
+		if !got.Valid || got.Err != nil || record.Target != target || !observed {
+			core.DieFriction(fmt.Sprintf("dispatch: %s requires a live reported %s native launch profile under transport=hc", kind, kind), 2, frictionLogPath, "dispatch")
+		}
+		screen := readDispatchObservation(svc, target.ID, "visible", nil, ceiling, false)
+		ceiling.abort("interactive worker input screen", 10)
+		if !screen.Valid || screen.Err != nil || strings.TrimSpace(screen.Value) == "" {
+			core.DieFriction(fmt.Sprintf("dispatch: cannot inspect the %s input screen; inspect the worker and retry", app), 2, frictionLogPath, "dispatch")
+		}
+		if kind == "fx" && fxInitialSignInMenu(screen.Value) {
+			core.DieFriction("dispatch: finish Fx provider setup before dispatch; use the worker terminal, then retry", 2, frictionLogPath, "dispatch")
+		}
+		if kind == "crush" && crushProjectInitializationDialog(screen.Value) {
+			core.DieFriction("dispatch: Crush is showing its project initialization dialog; finish or skip project initialization, then retry", 2, frictionLogPath, "dispatch")
+		}
+		hcProfile = record.LaunchProfile
+	}
 	// A freshly managed native Core OMP worker is the one new hc dispatch
 	// path. It joins the exact roster address to the live managed launch and
 	// its private binding before any brief, sidecar or task pointer is
@@ -861,11 +892,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if live := safeLiveAgents(svc); len(live) > 0 {
 		shared = sharedTreeEditor(core.RosterRows(sd), live, agent, workerCwd, env, cwd, sharedTreeBriefs{body: briefRaw, stateDir: sd})
 	}
-	prompt := dispatch.ComposePrompt(roleFile, role, agent, briefRaw, report, ctx, env, kind, args, approvals, shared, sd)
+	composition := dispatch.Compose(roleFile, role, agent, briefRaw, report, ctx, env, kind, args, approvals, shared, sd)
 	if amend {
-		prompt = dispatch.ComposeAmendment(briefRaw, report, amendmentOriginalBrief(sd, priorPointer), role, ctx, env, kind, args, approvals, shared, agent, sd)
-		prompt = strings.Replace(prompt, "# Amendment to your current brief\n\n", "# Amendment to your current brief\n\n"+amendmentRoleHeader(roleFile, role, agent), 1)
+		composition = dispatch.ComposeAmend(briefRaw, report, amendmentOriginalBrief(sd, priorPointer), role, ctx, env, kind, args, approvals, shared, agent, sd)
+		composition.Prompt = strings.Replace(composition.Prompt, "# Amendment to your current brief\n\n", "# Amendment to your current brief\n\n"+amendmentRoleHeader(roleFile, role, agent), 1)
 	}
+	prompt := composition.Prompt
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
 	if port := core.RosterE2EPort(cols); port != "" {
 		prompt += "\nUse E2E_PORT=" + port + " (already exported in your shell) for any local server or e2e run; never the project's default port.\n"
@@ -898,6 +930,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 	}
 	pointer := jsonjs.O("version", 1, "task_report", taskReport, "current", report, "history", history, "role", role)
+	// GH-565: record the atomic publication contract in the pointer from the
+	// composer's own decision (Composition.AtomicReportPublish), never from
+	// a search of the rendered text: a brief or role body quoting the
+	// publish step verbatim is content, not a contract. An amendment under
+	// an active collaboration never gets the step, so it never gets the
+	// discriminator and keeps the old grace behavior.
+	if composition.AtomicReportPublish {
+		pointer.Set(taskreport.AtomicReportKey, 1)
+	}
 	if err := taskreport.WriteTaskReportPointer(sd, agent, pointer); err != nil {
 		panic(err)
 	}
@@ -1204,10 +1245,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// wait this dispatch took.
 	reviewGuardRecheck()
 	// Decide at the delivery boundary, even if the earlier sample was working.
-	// The managed Core OMP send is addressed by the roster's own selected
-	// address only: no pane search and no display-name resolution.
+	// These native profiles authorize only the terminal that passed the
+	// roster identity check. A replacement with the same name is a new target.
 	sendTarget := transport.Target{ID: agent}
-	if managedCoreOMP {
+	if managedCoreOMP || nativeInteractive {
 		sendTarget = transport.Target{ID: at(1)}
 	}
 	promptRep = svc.Runtime.Send(context.Background(), sendTarget, transport.Send{Text: text, Queue: queue && !hcMode}, sendCall)
@@ -1224,7 +1265,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				// is this dispatch's first submission: re-probe before it, with
 				// the same refusal shape as the send boundary above.
 				reviewGuardRecheck()
-				promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text, Queue: true}, sendCall)
+				promptRep = svc.Runtime.Send(context.Background(), sendTarget, transport.Send{Text: text, Queue: true}, sendCall)
 				if sendReachedCeiling(promptRep) {
 					return sendNotReceivedAtCeiling()
 				}
@@ -1241,7 +1282,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			if err := gittree.ReplaceBaseline(sidecar, gitFields); err != nil {
 				promptRep.Err = &transport.Failure{Kind: transport.FailureBusy, Message: "could not persist refreshed Git baseline; the send was not retried"}
 			} else {
-				promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, transport.Call{})
+				promptRep = svc.Runtime.Send(context.Background(), sendTarget, transport.Send{Text: text}, transport.Call{})
 				if sendReachedCeiling(promptRep) {
 					return sendNotReceivedAtCeiling()
 				}
@@ -2510,6 +2551,55 @@ func dispatchStartupScreen(agent string, svc transport.Services) (stateProbe, st
 	st := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
 	screen, screenOK := readScreen(svc, agent, "visible", nil)
 	return st, screen, screenOK
+}
+
+// Fx reports idle while the welcome menu is still handling Enter. These
+// standalone lines belong to the visible controls, outside transcript boxes.
+func fxInitialSignInMenu(screen string) bool {
+	controls := []string{
+		"Welcome to fx",
+		"Choose a sign-in option below, or add your own API key.",
+		"esc to set up later · explore all commands with /help",
+	}
+	for _, line := range strings.Split(screen, "\n") {
+		if strings.TrimSpace(line) == controls[0] {
+			controls = controls[1:]
+			if len(controls) == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Crush reports idle while the project initialization dialog owns Enter.
+// Its buttons end the visible content, optionally above the dialog's short
+// shortcut footer. The editor footer has its own navigation shortcuts.
+func crushProjectInitializationDialog(screen string) bool {
+	lines := strings.Split(strings.TrimSpace(screen), "\n")
+	last := len(lines) - 1
+	footer := strings.Join(strings.Fields(lines[last]), " ")
+	if strings.HasSuffix(footer, "ctrl+c quit • ctrl+g more") && strings.Count(footer, "•") == 1 {
+		last--
+		for last >= 0 && strings.TrimSpace(lines[last]) == "" {
+			last--
+		}
+	}
+	if last < 0 || strings.Join(strings.Fields(lines[last]), " ") != "Yep! Nope" {
+		return false
+	}
+	header := false
+	for _, line := range lines[:last] {
+		switch strings.TrimSpace(line) {
+		case "Would you like to initialize this project?":
+			header = true
+		case "Would you like to initialize now?":
+			if header {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // firstEnterReady reports whether the screen authorizes the first Enter: a

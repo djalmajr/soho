@@ -11,7 +11,22 @@ import (
 	"github.com/djalmajr/soho/internal/transport"
 )
 
-func resolveSpawnLaunchProfile(kind, model, effort string, ctx *core.Config, env platform.Env) (kinds.LaunchProfile, error) {
+// resolveSpawnLaunchProfile resolves the one launch profile this spawn may
+// carry. The crush arm needs the spawn's MCP choice, worker directory and
+// name (the isolated layer paths) and the selection provenance (an explicit
+// flag refuses where an inherited default only warns), so the request
+// travels as the resolved spawn options and role settings; the fx arm takes
+// the MCP choice and the model from the same carrier and inspects the
+// worker's own directory (o.cwd), never the caller's, because the launched
+// fx reads the project file where it runs; every other kind keeps its
+// existing inputs.
+func resolveSpawnLaunchProfile(o spawnOptions, cwd, kind, model, effort string, res core.RoleSettings, ctx *core.Config, env platform.Env, warn func(string)) (kinds.LaunchProfile, error) {
+	if kind == "fx" {
+		return resolveFxSpawnLaunchProfile(o.mcp, o.cwd, model, env)
+	}
+	if kind == "crush" {
+		return crushLaunchProfile(o, cwd, model, effort, res.ModelFrom == "flag", res.EffortFrom == "flag", ctx, env, warn)
+	}
 	if kind == "omp" && env.Get("SOHO_TRANSPORT") == "hc" {
 		// The managed native OMP profile is an inert label plus the exact
 		// validated model pair. Approval and effort keep their existing

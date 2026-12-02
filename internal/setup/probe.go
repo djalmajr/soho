@@ -207,6 +207,9 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		if !found {
 			platform.DieFriction(fmt.Sprintf("setup --probe: unknown kind '%s' (see: kinds)", kind), 2)
 		}
+		if kind == "fx" || kind == "crush" {
+			platform.DieFriction(fmt.Sprintf("setup --probe: kind '%s' does not support provider probing", kind), 2)
+		}
 		if model == "" {
 			model = probeDefaultModel(ctx, kind, env, cwd)
 		}
@@ -218,8 +221,8 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		pairs = append(pairs, pair{kind, model, "configured"})
 	} else {
 		for _, k := range kinds.KnownKinds {
-			// OMP's provider probe requires an explicit kind selection.
-			if k == "omp" {
+			// OMP requires explicit selection; Fx and Crush have no provider probe.
+			if k == "omp" || k == "fx" || k == "crush" {
 				continue
 			}
 			pairs = append(pairs, pair{k, probeDefaultModel(ctx, k, env, cwd), "configured"})

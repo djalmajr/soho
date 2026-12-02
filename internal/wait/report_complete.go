@@ -16,6 +16,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
+	"github.com/djalmajr/soho/internal/taskreport"
 )
 
 // reportShape is what one role's final report needs, judged by shape.
@@ -137,6 +138,106 @@ func reportCompleteForTask(sd, agent, report string) bool {
 		return false
 	}
 	return reportIsComplete(TaskRole(sd, agent), text)
+}
+
+// reportCompleteMarker is the shared completion indication the standard
+// atomic publish step asks the worker to append (after all proof, just
+// before the rename) as the report's final line outside any code fence. It
+// is a completion contract, not a guarantee about how a file got its inode:
+// it tells the wait the worker considered the report done; it does not
+// prove the rename. Only the GH-565 fast path requires it, so old pointers,
+// legacy transport and unrelated reports keep their existing behavior, and
+// a role that declares a final shape keeps that shape check here too — the
+// marker alone completes a role whose contract names no checkable shape
+// (scouter, project roles), which is the case the role-shape map alone
+// could never settle.
+const reportCompleteMarker = "<!-- soho:report-complete -->"
+
+// reportCarriesCompletionMarker reports whether the exact marker line is
+// the report's final nonblank line and sits outside every code fence,
+// using the same fence grammar as hasReportSection. Deliberate decisions:
+// an empty or all-blank report never carries it; a marker inside an open or
+// closed fence never counts; and any nonblank line after the marker —
+// including a fence delimiter that opens after it and leaves the file with
+// an unclosed fence — makes the marker not final. Trailing blank lines and
+// a trailing carriage return or spaces on the marker line are tolerated,
+// leading whitespace is not.
+func reportCarriesCompletionMarker(text string) bool {
+	var fence, last string
+	lastOutside := true
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimRight(line, "\r")
+		blank := strings.TrimSpace(line) == ""
+		if fence != "" {
+			if close := completeFenceClose.FindStringSubmatch(line); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
+				fence = ""
+			}
+			if !blank {
+				last, lastOutside = line, false
+			}
+			continue
+		}
+		if open := completeFenceOpen.FindStringSubmatch(line); open != nil {
+			fence = open[1]
+			if !blank {
+				last, lastOutside = line, false
+			}
+			continue
+		}
+		if !blank {
+			last, lastOutside = line, true
+		}
+	}
+	return lastOutside && strings.TrimRight(last, " \t") == reportCompleteMarker
+}
+
+// atomicReportFinished decides completion for an atomic-contract report
+// from its bytes: the shared marker must be final, and where the recorded
+// role declares a final shape that shape must still hold (the established
+// reportIsComplete check, reused unchanged). A role with no declared shape
+// completes on the marker alone. Unreadable or empty files are unfinished.
+func atomicReportFinished(sd, agent, report string) bool {
+	text, err := platform.ReadTextFile(report)
+	if err != nil || text == "" {
+		return false
+	}
+	if !reportCarriesCompletionMarker(text) {
+		return false
+	}
+	role := TaskRole(sd, agent)
+	if reportShapes[role] == shapeNone {
+		return true
+	}
+	return reportIsComplete(role, text)
+}
+
+// atomicAssignedReport is the GH-565 fast path: on the native transport, a
+// task whose pointer records the atomic publication contract (the composer
+// emitted the publish step, recorded structurally by dispatch) is final the
+// moment the pointer's exact current report exists and is finished in the
+// atomic sense — the shared completion marker is its final line, and the
+// recorded role's shape holds where one is declared. The rename published
+// the file, so no idle screen and no settled grace is needed, and a pane
+// that keeps reporting working cannot hold the settlement. The point-of-use
+// check re-reads pointer and file each call: a previous path (LastReport
+// pointing at an older report), a pointer without the discriminator, a
+// `.md.part` staging path, a marker inside a fence or mid-report, or an
+// unfinished file keeps the existing grace and completeness behavior.
+// Collaboration and failed submissions are decided before the probe runs,
+// so they keep precedence here too.
+func atomicAssignedReport(sd, agent, report string, env platform.Env) bool {
+	if env.Get("SOHO_TRANSPORT") != "hc" || report == "" || strings.HasSuffix(report, ".part") {
+		return false
+	}
+	pointer := taskreport.ReadTaskReportPointer(sd, agent)
+	if !taskreport.PointerAtomicReport(pointer) {
+		return false
+	}
+	current, _ := pointer.Get("current")
+	if path, ok := current.(string); !ok || path == "" || path != report {
+		return false
+	}
+	return atomicReportFinished(sd, agent, report)
 }
 
 // reportWorkingFinalLine picks the stderr line naming why the stable report

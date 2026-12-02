@@ -8,7 +8,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-var KnownKinds = []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp"}
+var KnownKinds = []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp", "fx", "crush"}
 var families = []string{"anthropic", "openai", "xai", "google", "alibaba"}
 
 func KindFamily(kind string) string {
@@ -27,7 +27,7 @@ func KindFamily(kind string) string {
 }
 
 func KindFamilyDisplay(kind string) string {
-	if kind == "agy" || kind == "cursor" || kind == "pi" || kind == "opencode" || kind == "omp" {
+	if kind == "agy" || kind == "cursor" || kind == "pi" || kind == "opencode" || kind == "omp" || kind == "fx" || kind == "crush" {
 		return "by model"
 	}
 	return KindFamily(kind)
@@ -138,6 +138,14 @@ func KindEffortArgs(kind, effort, model string, env platform.Env, warn WarnFunc)
 		warn("cursor ignores --effort without --model (pick an id from: cursor-agent --list-models)")
 	case "pi", "omp":
 		return []string{"--thinking", effort}
+	case "fx":
+		return []string{"--effort", effort}
+	case "crush":
+		// The crush TUI takes no effort flag (--reasoning-effort is
+		// `crush run` syntax only). A supported effort rides the isolated
+		// launch profile's config pin; the spawn's crush profile resolver
+		// has already refused every effort the pin does not carry.
+		return nil
 	case "opencode":
 		warn(fmt.Sprintf("opencode TUI takes no effort flag (--variant is only in 'opencode run'); effort '%s' ignored", effort))
 	default:
@@ -164,6 +172,11 @@ func KindMcpArgs(kind, mcp string) (args []string, ok bool) {
 		return []string{"--strict-mcp-config"}, true
 	case "pi":
 		return []string{"--no-mcp"}, true
+	case "crush":
+		// crush has no MCP-off launch flag; the off switch is the env
+		// profile (CRUSH_GLOBAL_CONFIG + CRUSH_GLOBAL_DATA + a private
+		// --data-dir) the spawn's crush launch profile carries.
+		return nil, true
 	default:
 		return nil, false
 	}
@@ -271,10 +284,12 @@ func PiNoMcpCapabilityProgram(env platform.Env, cwd, program string) McpCapabili
 // KindMcpOff reports whether the kind can turn the user's MCP servers off
 // per process (the `soho kinds` table column): claude and pi through a
 // static flag, codex through a per-server override built from its live
-// listing. Both count.
+// listing, fx through a private FX_HOME environment override built by the
+// native launch profile, and crush through a private config/data environment
+// built by its isolated launch profile. All count.
 func KindMcpOff(kind string) bool {
 	switch kind {
-	case "claude", "codex", "pi":
+	case "claude", "codex", "pi", "fx", "crush":
 		return true
 	default:
 		return false
@@ -289,13 +304,16 @@ func KindModelArgs(kind, model, effort string, warn WarnFunc) []string {
 		warn = DefaultWarn
 	}
 	switch kind {
-	case "claude", "agy", "gemini", "grok", "cursor", "pi", "omp":
+	case "claude", "agy", "gemini", "grok", "cursor", "pi", "omp", "fx":
 		if kind == "cursor" && effort != "" {
 			return nil
 		}
 		return []string{"--model", model}
 	case "codex", "opencode":
 		return []string{"-m", model}
+	case "crush":
+		warn("crush TUI takes no model flag (-m/--model is 'crush run' syntax); a configured model pins through the worker's isolated crush config layer")
+		return nil
 	default:
 		warn(fmt.Sprintf("no model mapping for kind '%s'; model ignored", kind))
 		return nil
@@ -333,9 +351,64 @@ func OMPApprovalArgs(mode string) ([]string, error) {
 	}
 }
 
+// FxApprovalArgs maps the approval modes with an explicit fx equivalent. fx
+// takes --permission-mode ask, auto or full-access; it has no edits tier, so
+// one refuses rather than launching a process wider than reported. An unset
+// mode passes no flag: fx keeps its own configured default.
+func FxApprovalArgs(mode string) ([]string, error) {
+	switch mode {
+	case "":
+		return nil, nil
+	case "ask":
+		return []string{"--permission-mode", "ask"}, nil
+	case "auto":
+		return []string{"--permission-mode", "auto"}, nil
+	case "full", "unsandboxed":
+		return []string{"--permission-mode", "full-access"}, nil
+	case "edits":
+		return nil, fmt.Errorf("fx has no edits approval mode (ask|auto|full)")
+	default:
+		return nil, fmt.Errorf("invalid approvals '%s' (ask|auto|full)", mode)
+	}
+}
+
+// CrushApprovalArgs maps an approval mode onto crush 0.104.0's interactive
+// tiers: ask starts with no flag (the verified default posture), auto maps
+// to the single -y (skip prompts, block dangerous) and full or unsandboxed
+// to -yy (allow them too). crush has no edits tier between ask and -y, so
+// edits refuses rather than silently broadening it to -y; every narrower
+// tier the executable cannot implement refuses the same way.
+func CrushApprovalArgs(mode string, warn WarnFunc) ([]string, error) {
+	if warn == nil {
+		warn = DefaultWarn
+	}
+	if mode == "" || mode == "ask" {
+		return nil, nil
+	}
+	if mode != "edits" && mode != "auto" && mode != "full" && mode != "unsandboxed" {
+		return nil, fmt.Errorf("invalid approvals '%s' (ask|edits|full)", mode)
+	}
+	if mode == "edits" {
+		return nil, fmt.Errorf("crush has no edits approval tier (its interactive tiers are ask, auto with -y and unrestricted with -yy); use ask, auto or full")
+	}
+	if mode == "unsandboxed" {
+		warn("crush has no separate sandbox switch; approvals=unsandboxed runs as full")
+	}
+	if mode == "auto" {
+		return []string{"-y"}, nil
+	}
+	return []string{"-yy"}, nil
+}
+
 func KindApprovalArgs(kind, mode string, warn WarnFunc) ([]string, error) {
 	if kind == "omp" {
 		return OMPApprovalArgs(mode)
+	}
+	if kind == "fx" {
+		return FxApprovalArgs(mode)
+	}
+	if kind == "crush" {
+		return CrushApprovalArgs(mode, warn)
 	}
 	if mode == "" || mode == "ask" {
 		return nil, nil

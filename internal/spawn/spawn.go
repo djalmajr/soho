@@ -706,6 +706,8 @@ func ResumeArg(kind string, args []string) string {
 		bad = []string{"-c", "--continue", "-r", "--resume"}
 	case "cursor":
 		bad = []string{"-c", "--cloud", "--resume"}
+	case "fx":
+		bad = []string{"-c", "--continue", "-r", "--resume"}
 	}
 	for _, arg := range args {
 		for _, b := range bad {
@@ -1641,6 +1643,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			if env.Get("SOHO_TRANSPORT") == "hc" {
 				nativeProfile = kinds.OMPNativeManagedProfile
 			}
+		case "fx":
+			nativeProfile = kinds.FxNativeProfile
+		case "crush":
+			if env.Get("SOHO_TRANSPORT") == "hc" {
+				nativeProfile = kinds.CrushNativeProfile
+			}
 		}
 		canStart := env.Get("SOHO_TRANSPORT") != "hc" || kinds.NativeStatusSupported(kind, nativeProfile)
 		if opens && canStart && len(refuseParts) == 0 && !capacity.Full {
@@ -1684,7 +1692,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// its warnings suppressed here: the fresh path below is the single
 	// source of the canonical context and effort warnings, as for every
 	// other kind.
-	profile, profileErr := resolveSpawnLaunchProfile(kind, o.model, o.effort, ctx, env)
+	profile, profileErr := resolveSpawnLaunchProfile(o, cwd, kind, o.model, o.effort, res, ctx, env, func(msg string) { warn(msg, ctx, env, "spawn") })
 	if profileErr != nil {
 		core.DieFriction(profileErr.Error(), 2, "", "spawn")
 	}
@@ -1699,6 +1707,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		args = append(args, o.native...)
 		configuredArgs = args
+		if kind == "fx" {
+			preflightFxNativeArgs(o.mcp, args)
+		}
 		if err := kinds.ValidateNativeLaunchProfile(kind, profile.Name, args, profile.EnvOverrides); err != nil {
 			core.DieFriction(err.Error(), 2, "", "spawn")
 		}
@@ -2041,6 +2052,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
 		// the worker's first reported status. Confirmed blocked starts stay
 		// managed; ordinary failures close the terminal before exiting.
+		if kind == "fx" {
+			armFxMcpHome(&o, sd)
+		}
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
 			blocked = true
@@ -2338,9 +2352,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		out.Set("effective_effort_state", o.modelState)
 	}
-	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile {
+	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile || o.launchProfile.Name == kinds.CrushNativeProfile {
 		// SOH-201 phase B: disclose the known launch profile name only; the
-		// profile's environment never reaches the JSON or the roster.
+		// profile's environment never reaches the JSON or the roster. The
+		// crush native profile discloses the same way (issue 565).
 		out.Set("launch_profile", o.launchProfile.Name)
 	}
 	if e2ePort != "" {
@@ -2682,6 +2697,15 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
 	caller := svc.Runtime.Caller()
 	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
+	// The crush isolated layers and the model pin are created here, after
+	// every guard and profile validation has refused what cannot launch and
+	// before the first terminal.run attempt: a refused or reused spawn
+	// never materializes anything.
+	if kind == "crush" {
+		if err := crushMaterializeLaunch(o.launchProfile, o.model, o.effort); err != nil {
+			core.DieFriction(fmt.Sprintf("spawn: crush launch state could not be prepared for '%s'; nothing was launched: %s", o.name, text.SanitizeCause(err.Error())), 4, "", "spawn")
+		}
+	}
 	discardManaged := func() {
 		if managed != nil {
 			_ = pishutdown.DiscardPrepared(o.registryDir, managed)
@@ -3618,6 +3642,9 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 	switch {
 	case o.mcp == "inherit":
 		// inherit changes nothing.
+	case kind == "fx" && o.mcp == "none":
+		// fx turns the user's servers off through the private FX_HOME
+		// launch-profile override, not an argv flag: nothing to append.
 	case kind == "codex" && (o.mcp == "none" || len(core.McpNames(o.mcp)) > 0):
 		keep := core.McpNames(o.mcp) // nil for mcp=none
 		// SOH-253: Apps/connector tools are a source of worker context apart

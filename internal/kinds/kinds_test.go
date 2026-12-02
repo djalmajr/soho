@@ -109,7 +109,7 @@ func TestKindRules(t *testing.T) {
 		}
 	})
 	t.Run("KNOWN_KINDS exact set", func(t *testing.T) { // JS: "KNOWN_KINDS exact set and kind config values (copilot rejected)"
-		if !reflect.DeepEqual(KnownKinds, []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp"}) {
+		if !reflect.DeepEqual(KnownKinds, []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp", "fx", "crush"}) {
 			t.Fatal(KnownKinds)
 		}
 		env := platform.Env{}
@@ -475,5 +475,55 @@ func TestOMPKindPolicy(t *testing.T) {
 	}
 	if KindMcpOff("omp") {
 		t.Fatal("OMP advertised interactive MCP isolation")
+	}
+}
+
+func TestFxKindPolicy(t *testing.T) {
+	const model = "vercel/gpt-5"
+	if KindExe("fx") != "fx" || KindFamilyDisplay("fx") != "by model" || KindEffortCeiling("fx") != "" {
+		t.Fatal("unexpected fx executable, family display or effort ceiling (fx takes no clamp)")
+	}
+	env, _ := fakeEnv(t, nil)
+	resolved, err := ResolveModel("fx", model, "high", env, nil)
+	if err != nil || resolved != model {
+		t.Fatalf("fx model resolution = %q, %v (the spec must pass through)", resolved, err)
+	}
+	if got := KindModelArgs("fx", resolved, "high", nil); !reflect.DeepEqual(got, []string{"--model", model}) {
+		t.Fatalf("fx model flags = %q", got)
+	}
+	// Explicit effort travels as its own pair, byte for byte, with no
+	// ladder and no clamp.
+	if got := KindEffortArgs("fx", "medium", resolved, env, nil); !reflect.DeepEqual(got, []string{"--effort", "medium"}) {
+		t.Fatalf("fx effort flags = %q", got)
+	}
+	for mode, value := range map[string]string{"ask": "ask", "auto": "auto", "full": "full-access", "unsandboxed": "full-access"} {
+		for _, resolve := range []func(string) ([]string, error){
+			FxApprovalArgs,
+			func(mode string) ([]string, error) { return KindApprovalArgs("fx", mode, nil) },
+		} {
+			got, err := resolve(mode)
+			if err != nil || !reflect.DeepEqual(got, []string{"--permission-mode", value}) {
+				t.Errorf("fx approval %q = %q, %v", mode, got, err)
+			}
+		}
+	}
+	// An unset mode adds no flag: fx keeps its configured default, and SoHo
+	// never claims a narrower mode than the launched process runs with.
+	if args, err := KindApprovalArgs("fx", "", nil); err != nil || len(args) != 0 {
+		t.Errorf("unset fx approval = %q, %v", args, err)
+	}
+	// fx has no edits tier: the request refuses instead of launching wider.
+	for _, mode := range []string{"edits", "yolo"} {
+		if args, err := KindApprovalArgs("fx", mode, nil); err == nil || len(args) != 0 {
+			t.Errorf("unsupported fx approval %q = %q, %v", mode, args, err)
+		}
+	}
+	if !KindMcpOff("fx") {
+		t.Fatal("fx advertised no MCP isolation: the private launch home is its mechanism")
+	}
+	// The mechanism is an environment override built by the native launch
+	// profile, not a static argv flag, so the static translation stays empty.
+	if args, ok := KindMcpArgs("fx", "none"); ok || len(args) > 0 {
+		t.Fatalf("fx static MCP args = %q ok=%v, want none", args, ok)
 	}
 }

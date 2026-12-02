@@ -250,3 +250,43 @@ func TestTaskReportJSONDifferential(t *testing.T) {
 		})
 	}
 }
+
+func TestPointerAtomicReport(t *testing.T) {
+	cases := []struct {
+		name  string
+		raw   string
+		want  bool
+		valid bool
+	}{
+		{"contract v1 settles fast", `{"version":1,"task_report":"s","current":"c","history":[],"atomic_report":1}`, true, true},
+		{"no field keeps old behavior", `{"version":1,"task_report":"s","current":"c","history":[]}`, false, true},
+		{"unknown version does not", `{"version":1,"task_report":"s","current":"c","history":[],"atomic_report":2}`, false, true},
+		{"non-number does not", `{"version":1,"task_report":"s","current":"c","history":[],"atomic_report":"1"}`, false, true},
+		{"invalid pointer parses nil", `{"version":1,"atomic_report":1}`, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pointer := ParseTaskReportPointer([]byte(tc.raw))
+			if (pointer != nil) != tc.valid {
+				t.Fatalf("parse validity=%v, want valid=%v", pointer != nil, tc.valid)
+			}
+			if got := PointerAtomicReport(pointer); got != tc.want {
+				t.Fatalf("PointerAtomicReport=%v, want %v", got, tc.want)
+			}
+		})
+	}
+	t.Run("hand-built object round trips through the file", func(t *testing.T) {
+		sd := t.TempDir()
+		pointer := jsonjs.O("version", 1, "task_report", "s", "current", "c", "history", []any{})
+		pointer.Set(AtomicReportKey, 1)
+		if !PointerAtomicReport(pointer) {
+			t.Fatal("hand-built pointer with the field is not contract v1")
+		}
+		if err := WriteTaskReportPointer(sd, "build", pointer); err != nil {
+			t.Fatal(err)
+		}
+		if !PointerAtomicReport(ReadTaskReportPointer(sd, "build")) {
+			t.Fatal("the written pointer lost the discriminator")
+		}
+	})
+}

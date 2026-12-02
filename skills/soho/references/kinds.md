@@ -242,10 +242,13 @@ Fresh Core launches require the same explicit MCP, model, effort, and approval c
 
 On legacy Herdr, a manual `/new` inside an OMP pane starts a different native session in the same terminal. The old launch receipt cannot qualify that session for reuse. Use `soho reopen <agent>` to start a fresh managed worker under the same name and record its new session. Legacy dispatch can confirm arrival from exactly one new composed-brief marker in the same regular OMP journal when the worker identity and roster row still match; the journal observation stays within the dispatch budget.
 
-### Harnesses evaluated and not supported
-- `fx` — Herdr has no `fx` kind; running it would need a per-pane workaround (no `agent prompt`, reported state that outlives the process). Revisit if Herdr gains a native kind.
+### Fx and Crush on native Core
+
+Use `transport=hc` to launch either interactive profile. See the versioned smoke results and per-profile configuration below. [Interactive harness compatibility](#interactive-harness-compatibility)
 
 ## Probing a kind (`setup --probe`)
+
+The aggregate probe skips Fx and Crush. An explicit provider probe for either exits 2 before opening a TUI.
 
 `setup --probe [--kind K --model M] [--timeout SECONDS]` answers "is this kind/model actually usable right now?" with one tiny non-interactive prompt per kind/model — no pane, no Herdr, no TTY, short timeout (`SOHO_PROBE_TIMEOUT` or `--timeout`, whole seconds ≥ 1, default 20 s; codex and agy default to 60 s; 0 is a usage error). Flags confirmed with each CLI's `--help` on 2026-09-23:
 
@@ -273,6 +276,49 @@ For the generic kinds, `setup --detect` lists the models the user declared in th
 - **opencode** — `opencode.json`: the project file first (its entries win on duplicate ids), then `$OPENCODE_CONFIG`, then `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json`, then `~/.opencode/opencode.json`; each file is read in both formats — the current `providers.<name>.models.<id>` and the deprecated `provider.<name>.models.<id>` — and a model present in both counts once, with the current format winning. opencode declares no per-model reasoning ladder, so `max_effort` is `""`.
 
 Malformed files degrade to an empty list (not a failure). The probe and spawn pass a `provider/model` straight through to the CLI's model flag; `$S model pi my-provider/my-model` shows how it would resolve.
+
+## Interactive harness compatibility
+
+The matrix covers the ten harnesses in [GitHub #565](https://github.com/djalmajr/soho/issues/565). The Core tests used Herdr Core 0.1.23 on macOS arm64.
+
+| Harness | Version covered by the recorded checks | Transport | Observed capability and limits |
+| --- | --- | --- | --- |
+| Claude Code | 2.1.333 | Core and legacy | Core workers received briefs, published reports and were released. `mcp=none` uses `--strict-mcp-config`. |
+| Codex | 0.172.0 | Core and legacy | The executable and version were verified. Earlier native lifecycle controls covered interactive exit. MCP isolation uses per-server overrides. |
+| OpenCode | 2.4.0 | Core primary profile and legacy | CLI fixtures cover profile identity, the model pin and the configuration directory. A native check covered wait while an OpenCode shell was active. The Core profile has no per-launch MCP-off switch. |
+| Pi | 1.7.0 | Core and legacy | The executable and version were verified. Consumer fixtures cover Core admission and a legacy startup/reopen regression. Pi supports `--no-mcp` on the documented launch path. |
+| Oh My Pi | 19.1.1 | Core managed profile and legacy | Consumer fixtures cover managed launch and dispatch admission. The managed path requires explicit `mcp=inherit`. The normal interactive shutdown controls are described above. |
+| Gemini CLI | 0.71.0 in the earlier lifecycle control | Legacy | The earlier control exercised normal interactive exit. The executable was absent from the Core test environment, and Gemini has no Core worker profile. |
+| Cursor CLI | 2026.10.22-27dcf5f in the earlier startup control | Legacy | Consumer checks cover startup and dispatch refusal. Authenticated interactive lifecycle evidence is pending. Cursor has no Core worker profile. |
+| GitHub Copilot CLI | Executable absent from the Core test environment | No verified worker transport | The documented model, effort and MCP mappings are unavailable. |
+| Fx | 0.0.18 | Core | The live TUI received a brief, published a report and closed through SoHo with `mcp=none`. The launch passed a model and effort flag. The mock confirmed delivery, tool use and publication. |
+| Crush | 0.104.0 | Core | The live TUI received a brief, published a report and closed through SoHo with `mcp=none`. The mock received the pinned model. The configuration contained the effort pin, and the Chat Completions requests omitted `reasoning_effort`. |
+
+The Fx and Crush end-to-end checks used the installed TUI against a loopback provider.
+
+### Configure a project
+
+Select a supported kind through the project's existing SoHo role configuration or with an explicit `--kind` on `spawn`. Use the harness's native provider settings for authentication and keep credential values out of launch arguments and briefs. SoHo sends the working directory, argument list and environment as distinct parts of the Core launch request.
+
+Fx opens under `fx-native-v1`. With `mcp=none`, SoHo allocates a fresh `FX_HOME` for each launch and refuses a project MCP file it cannot isolate. When the startup sign-in menu is active, finish provider setup in the worker terminal before dispatching a brief.
+
+Crush opens under `crush-native-v1`. With `mcp=none`, SoHo creates fresh configuration, data and workspace-data directories. A system or project configuration that can override that isolation causes a refusal before launch. A model pin has the form `provider/model`. The effort pin supports `low`, `medium` and `high` for `openai/...` model selections. Its effect at inference depends on the provider path. If Crush asks whether to initialize the project, finish or skip that dialog in the worker terminal and then dispatch again.
+
+Each isolated launch stores its harness state under the workspace's SoHo state directory in `fx-home` or `crush-launch`. `release --close` closes the terminal and keeps the session data. To reclaim storage, review the directory for a closed launch and remove it once you no longer need its session artifacts.
+
+### Exercise the Core flow
+
+Use a throwaway project and a local provider fixture when repeating the checks. Start an interactive worker, confirm that it is at its input screen and assign a brief with a single verifiable result. The following sequence assumes an Fx worker with a configured provider.
+
+```sh
+soho spawn scouter --name fx-smoke --kind fx --mcp none --fresh
+soho dispatch fx-smoke brief.md --no-wait
+soho wait fx-smoke --wake --timeout 2m
+```
+
+The worker writes the finished report to the adjacent temporary path and renames it onto the path assigned by dispatch. Confirm that the observer stays live while only the `.part` file exists. After the rename, the observer can signal completion while the TUI still reports `working`. Run ordinary `soho wait fx-smoke` to record the task report and compare its bytes to the published file. The completion marker and file belong to the current dispatch.
+
+When the terminal finishes its turn, run `soho release fx-smoke --close`. Verify that the worker's terminal has closed and the orchestrator's terminal is still live. Repeat with `--kind crush` and its own worker name, configuration and report. The legacy transport refuses both profiles before opening a worker pane.
 
 ## Install notes
 

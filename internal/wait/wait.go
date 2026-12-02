@@ -522,8 +522,11 @@ func reportStableAt(sd, agent, identity string) (int64, bool) {
 }
 
 // reportAgentState checks report completion for wait and blocking dispatch.
-// Failed or missing panes preserve the report's authority.
-func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.Services, env platform.Env, stable bool, identity string) string {
+// Failed or missing panes preserve the report's authority. atomicFinal is
+// the caller's pre-computed GH-565 fast-path verdict (atomicAssignedReport):
+// a pane still reporting working then settles at once, on the same done
+// side effects as every other final report.
+func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.Services, env platform.Env, stable bool, identity string, atomicFinal bool) string {
 	max := reportWorkingMax(ctx, env)
 	done := func() string {
 		if !core.Nowrite(env) {
@@ -590,6 +593,13 @@ func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.
 			}
 		}
 	case "working":
+		if atomicFinal {
+			// Keep status consistent with wait while the pane works.
+			if !core.Nowrite(env) {
+				writeWaitFile(sd, agent, "report-working-final", identity+"\n")
+			}
+			return done()
+		}
 		if !stable && !hasTimer {
 			return "pending"
 		}
@@ -765,8 +775,12 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		_, hasTimer := reportStableAt(sd, agent, identity)
 		final, _ := readWaitFile(sd, agent, "report-working-final")
 		settled, _ := readWaitFile(sd, agent, "report-settled")
-		if (ok && strings.TrimSpace(prev) == size) || hasTimer || final == identity || settled == identity {
-			return reportAgentState(sd, agent, report, ctx, svc, env, true, identity)
+		// GH-565: the atomic fast path decides on the first poll that finds
+		// the exact assigned report complete, without the size-stability
+		// pair the grace path needs.
+		atomicFinal := atomicAssignedReport(sd, agent, report, env)
+		if atomicFinal || (ok && strings.TrimSpace(prev) == size) || hasTimer || final == identity || settled == identity {
+			return reportAgentState(sd, agent, report, ctx, svc, env, true, identity, atomicFinal)
 		}
 		removeWaitFile(sd, agent, "report-stable-at")
 		removeWaitFile(sd, agent, "report-working-final")
