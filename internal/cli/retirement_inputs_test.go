@@ -55,7 +55,7 @@ var retirementInvocations = map[string]map[string][]retireStep{
 		},
 		"status-quota": {
 			// SOH-559: the quota warning names the role's effective lane.
-			{Args: []string{"status", "build"}, RC: 11, Err: "PROG: warning: quota: agent 'build' lane=builders kind=grok model=grok-4.7 : Error: quota exceeded for this account\n"},
+			{Args: []string{"status", "build"}, RC: 11, Err: "PROG: warning: quota: agent 'build' lane=build kind=grok model=grok-4.7 : Error: quota exceeded for this account\n"},
 		},
 		"status-report-wins": {
 			{Args: []string{"status", "worker"}, RC: 0, Err: "", Columns: [][]string{{"worker", "done", "<ROOT>/state/ws/reports/worker.md", "0", "-"}}},

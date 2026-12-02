@@ -582,7 +582,7 @@ func retireStatusCase(t *testing.T, name string) retireStatusScenario {
 				{Argv: []string{"agent", "read", "build"}, ArgvPrefix: true, Stdout: "Error: quota exceeded for this account\n"},
 			},
 			seed: func(f *retirementFixture) {
-				retireWriteRoster(t, f, retireR12+"build\tp1\tgrok\timplementer\txai\t1\t/work\t20260101T000000\tgrok-4.7\tfull\timplementer\tbuild\n")
+				retireWriteRoster(t, f, retireR12+"build\tp1\tgrok\timplementer\txai\t1\t/work\t20260101T000000\tgrok-4.7\tfull\timplementer\tbuilders\n")
 			},
 			extra: func(t *testing.T, f *retirementFixture) {
 				log, err := os.ReadFile(filepath.Join(f.ws, "friction.log"))
@@ -592,7 +592,7 @@ func retireStatusCase(t *testing.T, name string) retireStatusScenario {
 				line := normFrictionContent(f.norm(string(log)))
 				// SOH-559: the quota warning names the role's effective lane,
 				// not the legacy spelling the row recorded.
-				want := "TS\twarning\tstatus\tquota: agent 'build' lane=builders kind=grok model=grok-4.7 : Error: quota exceeded for this account\n"
+				want := "TS\twarning\tstatus\tquota: agent 'build' lane=build kind=grok model=grok-4.7 : Error: quota exceeded for this account\n"
 				if line != want {
 					t.Fatalf("friction=%q want %q", line, want)
 				}
