@@ -73,10 +73,13 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 }
 
 func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
+	const priorGroupRoles = "lane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\n" +
+		"lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n" +
+		"lane.planners.roles=planner,sub-orchestrator,job-orchestrator\n"
 	for _, tc := range []struct{ name, layer, roles, form, status, command string }{
-		{"active project", "project", predecessorStrict, "panes=4\n", "still applies", "soho doctor --fix"},
+		{"active project", "project", priorGroupRoles, "panes=4\n", "still applies", "soho doctor --fix"},
 		{"ignored user", "user", "", "panes=4\n", "no longer applies", "soho doctor --fix --user"},
-		{"active session", "session", predecessorFlex, "panes=4\npane_mode=flex\n", "still applies", "soho doctor --fix --session"},
+		{"active session", "session", priorGroupRoles, "panes=4\npane_mode=flex\n", "still applies", "soho doctor --fix --session"},
 		{"ignored user without panes", "user", "", "", "no longer applies", "soho doctor --fix --user --panes 4"},
 		{"higher preset beside custom user", "user", "lane.tools.roles=tasker\n", "panes=4\n", "", ""},
 		{"custom project", "project", "lane.tools.roles=tasker\n", "panes=4\n", "", ""},
