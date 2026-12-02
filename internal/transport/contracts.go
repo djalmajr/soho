@@ -327,6 +327,36 @@ type Start struct {
 	// wrapping, so the final exec order is login shell -> env filter ->
 	// supervisor -> assistant. No user-facing argument is changed.
 	WorkerExit *WorkerExitLaunch
+
+	// WorkerJail, when non-nil, additionally asks the native backend to run
+	// the assistant inside the verified ai-jail PTY proxy, between the
+	// supervisor and the assistant, so the final exec order is login shell ->
+	// env filter -> supervisor -> jail -> assistant. It is opt-in only: with
+	// a nil field the backend never looks up the jail executable and the
+	// launch is exactly the path above. The backend admits it only for a
+	// managed native macOS Claude worker on the plain supervisor and refuses
+	// every unsupported, unavailable or malformed case before the terminal
+	// exists, with a fixed message. The caller owns the directories named
+	// here; the backend never creates them. A caller that must relaunch or
+	// reopen this worker carries the spec, so the opt-in never silently
+	// degrades to the unjailed path.
+	WorkerJail *WorkerJailLaunch
+}
+
+// WorkerJailLaunch carries only what the native backend needs to assemble
+// the jail wrapper for one worker: the two directories the worker writes
+// that the worktree itself does not cover. The worktree is the launch Cwd;
+// the assistant binary and the Git metadata mappings are derived from the
+// launch itself. Both paths are absolute directories the caller prepared;
+// private means no other worker or shared registry writes there.
+type WorkerJailLaunch struct {
+	// SessionDir is the worker's private harness/session directory: the
+	// prearranged Claude session directory (handed to the worker as
+	// CLAUDE_CONFIG_DIR by the backend) and nothing else's store.
+	SessionDir string
+	// ReportDir is the worker's own report directory, never a shared or
+	// another worker's report tree.
+	ReportDir string
 }
 
 // WorkerExitLaunch names the short owned directory that an already prepared

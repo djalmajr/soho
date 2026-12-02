@@ -1784,7 +1784,7 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		return transport.Reply[string]{Err: invalidEnvDrop("environment removal accepts at most 16 names")}
 	}
 	envDrop := append([]string(nil), start.EnvDrop...)
-	if start.Kind == "opencode" || len(envDrop) > 0 {
+	if start.Kind == "opencode" || len(envDrop) > 0 || start.WorkerJail != nil {
 		args = append([]string(nil), start.Args...)
 		envOverrides = make(map[string]string, len(start.EnvOverrides))
 		for name, value := range start.EnvOverrides {
@@ -1869,6 +1869,24 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			return opencodeExecutableUnavailable()
 		}
 		program = abs
+	}
+
+	if start.WorkerJail != nil {
+		// The opt-in write boundary: the verified ai-jail PTY proxy becomes
+		// the supervised child right here, before the supervisor wrap below
+		// and before the env filter and login shell, so the final exec order
+		// is shell -> filter -> supervisor -> jail -> assistant. A nil spec
+		// never reaches this branch: no jail lookup, no capabilities probe,
+		// the old launch exactly. Every refusal is fixed and value-free and
+		// happens before any terminal exists.
+		if cerr := ctx.Err(); cerr != nil {
+			return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCancelled, Message: cerr.Error(), Cause: cerr}}
+		}
+		var failure *transport.Failure
+		program, args, cwd, envOverrides, failure = b.wrapWorkerJail(ctx, start, program, args, cwd, envOverrides)
+		if failure != nil {
+			return transport.Reply[string]{Err: failure}
+		}
 	}
 
 	if start.WorkerExit != nil {
