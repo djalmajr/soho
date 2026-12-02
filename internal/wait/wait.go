@@ -156,7 +156,7 @@ func reportNonEmpty(sd, agent, file string) bool {
 	if file == "" {
 		return false
 	}
-	info, err := os.Stat(file)
+	info, err := core.StatReport(sd, agent, file)
 	return err == nil && info.Size() > 0
 }
 
@@ -769,17 +769,17 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 	}
 	grace, _ := strconv.ParseFloat(core.Cfg(ctx, "settled_grace", "45", env), 64)
 	if reportNonEmpty(sd, agent, report) {
-		removeWaitFile(sd, agent, "queued")
-		removeWaitFile(sd, agent, "not-received")
-		removeWaitFile(sd, agent, "enter-retry")
 		// SOH-560: the settlement metadata is the anchored stat, not a plain
 		// pathname reopen: an entry replaced for a link after the
 		// classification above keeps the pass pending instead of settling the
 		// settled branch on the linked target's size and identity.
 		info, statErr := core.StatReport(sd, agent, report)
-		if statErr != nil || info == nil {
+		if statErr != nil || info == nil || info.Size() == 0 {
 			return "pending"
 		}
+		removeWaitFile(sd, agent, "queued")
+		removeWaitFile(sd, agent, "not-received")
+		removeWaitFile(sd, agent, "enter-retry")
 		size := strconv.FormatInt(info.Size(), 10)
 		prev, ok := readWaitFile(sd, agent, "size")
 		writeWaitFile(sd, agent, "size", wcSize(info.Size())+"\n")
