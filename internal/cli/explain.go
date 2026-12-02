@@ -267,9 +267,9 @@ func explainRecommendation(ctx *core.Config, env platform.Env) []string {
 	p := core.PanesValue(ctx, env)
 	switch p {
 	case "2":
-		out = append(out, "Recommendation: 2 panels - one writes code (research included) and the review happens here. The lightest choice. 3 panels add a reviewer panel.")
+		out = append(out, "Recommendation: 2 panels - one builder and one reviewer. The lightest choice. 3 panels give room for two builders and one reviewer.")
 	case "3":
-		out = append(out, "Recommendation: 3 panels - two builders and one reviewer. With 2 panels the review happens here.")
+		out = append(out, "Recommendation: 3 panels - two builders and one reviewer. With 2 panels there is room for one builder and one reviewer.")
 	default:
 		out = append(out, "Recommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.")
 	}
@@ -277,7 +277,7 @@ func explainRecommendation(ctx *core.Config, env platform.Env) []string {
 		return append(out, "Each agent keeps its own assistant instead of sharing one panel.")
 	}
 	if !core.CustomLanesPresent(ctx, env) {
-		out = append(out, "Builders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here.")
+		out = append(out, "Builders write code, research, and document. Reviewers check the work read-only, including visual QA. You lead and plan in this session.")
 	}
 	capN, capped := core.ModelCap(ctx, env)
 	capNote := ""
@@ -357,5 +357,5 @@ func explainPrintRunning(rows []explainRow, stateDir string, ctx *core.Config, e
 	return out
 }
 func explainIdleParagraph() []string {
-	return []string{"soho runs a small team of agents in Herdr panels. You stay in this panel and lead. Builders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here. The agents never commit or push. You can watch a panel or close it. Each assistant spends the quota of its own account. Nothing is running yet. To start, describe the work here. The first time, you are asked how many panels to open and which assistant each job should use, and nothing opens until you agree. Four panels are recommended: three builders and one reviewer. Three panels give room for two builders and one reviewer. With two panels one builder works and the review happens here."}
+	return []string{"soho runs a small team of agents in Herdr panels. Builders write code, research, and document. Reviewers check the work read-only, including visual QA. You lead and plan in this session. The agents never commit or push. You can watch a panel or close it. Each assistant spends the quota of its own account. Nothing is running yet. To start, describe the work here. The first time, you are asked how many panels to open and which assistant each job should use, and nothing opens until you agree. Four panels are recommended: three builders and one reviewer. Three panels give room for two builders and one reviewer. With two panels there is room for one builder and one reviewer."}
 }

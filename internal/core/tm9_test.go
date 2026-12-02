@@ -85,9 +85,9 @@ func TestTM9CoreCases(t *testing.T) {
 			t.Fatalf("env max workers=%q", got)
 		}
 	})
-	t.Run("maxWorkers: the sum of the lane capacities (5/4/2 for panes 4/3/2)", func(t *testing.T) { // JS: "maxWorkers: the sum of the lane capacities (3/2/1 for panes 4/3/2)"; SOH-497: include the on-demand planners slot
+	t.Run("maxWorkers: the sum of the lane capacities (4/3/2 for panes 4/3/2)", func(t *testing.T) { // JS: "maxWorkers: the sum of the lane capacities (3/2/1 for panes 4/3/2)"; SOH-559: the two shipped lanes give panes-1 builders and one reviewer, and the planner has no lane
 		env, repo := fixture(t)
-		for _, tc := range []struct{ panes, want string }{{"4", "5"}, {"3", "4"}, {"2", "2"}} {
+		for _, tc := range []struct{ panes, want string }{{"4", "4"}, {"3", "3"}, {"2", "2"}} {
 			env["SOHO_PANES"] = tc.panes
 			ctx := LoadConfig(env, repo)
 			if got := MaxWorkers(&ctx, env); got != tc.want {
@@ -140,29 +140,29 @@ func TestTM9CoreCases(t *testing.T) {
 		env["SOHO_FAKECLI_CONFIG"] = bin
 		env["HERDR_SOCKET_PATH"] = filepath.Join(t.TempDir(), "missing.sock")
 		ctx := LoadConfig(env, repo)
-		if got := LaneDecide(&ctx, "builders", "implementer", env, repo, true).Decision; got != "absent" {
+		if got := LaneDecide(&ctx, "build", "implementer", env, repo, true).Decision; got != "absent" {
 			t.Fatalf("empty lane=%q", got)
 		}
 		state := StateDir(&ctx, env, repo)
 		RosterAppend(state, []string{"worker", "p1", "grok", "implementer", "xai", "p1", repo, "now", "grok-4.7", "full", "implementer", "build"})
-		if got := LaneDecide(&ctx, "builders", "implementer", env, repo, true); got.Decision != "reuse" || got.Name != "worker" {
+		if got := LaneDecide(&ctx, "build", "implementer", env, repo, true); got.Decision != "reuse" || got.Name != "worker" {
 			t.Fatalf("idle candidate=%#v", got)
 		}
-		if got := LaneDecide(&ctx, "builders", "implementer", env, repo, false); got.Decision != "open" {
+		if got := LaneDecide(&ctx, "build", "implementer", env, repo, false); got.Decision != "open" {
 			t.Fatalf("capacity open=%#v", got)
 		}
 		rows := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\n" + "gone\tp2\tgrok\timplementer\txai\tp2\t" + repo + "\tnow\tgrok-4.7\tfull\timplementer\tbuild\n"
 		if err := os.WriteFile(filepath.Join(state, "agents.tsv"), []byte(rows), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := LaneDecide(&ctx, "builders", "implementer", env, repo, true); got.Decision != "open" || strings.Join(got.Gone, ",") != "gone" {
+		if got := LaneDecide(&ctx, "build", "implementer", env, repo, true); got.Decision != "open" || strings.Join(got.Gone, ",") != "gone" {
 			t.Fatalf("gone worker decision=%#v", got)
 		}
 		rows = strings.Replace(rows, "gone\tp2", "unavailable\tp2", 1)
 		if err := os.WriteFile(filepath.Join(state, "agents.tsv"), []byte(rows), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := LaneDecide(&ctx, "builders", "implementer", env, repo, true); got.Decision != "unavailable" || got.Name != "unavailable" {
+		if got := LaneDecide(&ctx, "build", "implementer", env, repo, true); got.Decision != "unavailable" || got.Name != "unavailable" {
 			t.Fatalf("unavailable worker decision=%#v", got)
 		}
 	})
@@ -214,7 +214,7 @@ func TestTM9LiveWorkerCases(t *testing.T) {
 		})
 		env["SOHO_MAX_WORKERS"] = "3"
 		ctx := LoadConfig(env, cwd)
-		if got := LiveWorkerNames(state, env); strings.Join(got, ",") != "w1,w2,w3" {
+		if got := LiveWorkerNames(state, &ctx, env, cwd); strings.Join(got, ",") != "w1,w2,w3" {
 			t.Fatalf("live names=%v", got)
 		}
 		var recovered any
@@ -235,35 +235,37 @@ func TestTM9LiveWorkerCases(t *testing.T) {
 	t.Run("enforceWorkerCap: a roster whose workers are all gone counts none live and does not cap", func(t *testing.T) { // JS: "enforceWorkerCap: a roster whose workers are all gone counts none live and does not cap"
 		env, cwd, state := tm9LiveWorkerFixture(t, []string{"w1\tp1\tgrok\timplementer\txai\t1\t/repo\tnow\tgrok-4.7\tfull\timplementer\tbuild"}, []fakecli.Rule{{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[]}}`}})
 		ctx := LoadConfig(env, cwd)
-		if len(LiveWorkerNames(state, env)) != 0 {
+		if len(LiveWorkerNames(state, &ctx, env, cwd)) != 0 {
 			t.Fatal("gone roster row counted as live")
 		}
-		if got := MaxWorkers(&ctx, env); got != "5" {
+		if got := MaxWorkers(&ctx, env); got != "4" {
 			t.Fatalf("default cap=%q", got)
 		}
 	})
 	t.Run("liveBurstWorkers: only the temporary (burst) workers that are live", func(t *testing.T) { // JS: "liveBurstWorkers: only the temporary (burst) workers that are live"
-		env, _, state := tm9LiveWorkerFixture(t, []string{
+		env, cwd, state := tm9LiveWorkerFixture(t, []string{
 			"b1\tp1\tgrok\tdocumenter\txai\t1\t/repo\tnow\tgrok-4.7\tfull\tdocumenter\tdocs\tburst",
 			"w1\tp2\tgrok\timplementer\txai\t1\t/repo\tnow\tgrok-4.7\tfull\timplementer\tbuild",
 		}, []fakecli.Rule{{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"b1","pane_id":"p1"},{"name":"w1","pane_id":"p2"}]}}`}})
-		if got := strings.Join(LiveBurstWorkers(state, env), ","); got != "b1" {
+		ctx := LoadConfig(env, cwd)
+		if got := strings.Join(LiveBurstWorkers(state, &ctx, env, cwd), ","); got != "b1" {
 			t.Fatalf("burst workers=%q", got)
 		}
-		if got := strings.Join(LiveWorkerNames(state, env), ","); got != "b1,w1" {
+		if got := strings.Join(LiveWorkerNames(state, &ctx, env, cwd), ","); got != "b1,w1" {
 			t.Fatalf("all live workers=%q", got)
 		}
 	})
 	t.Run("liveWorkerNames: a row counts only when its name is live in the same pane", func(t *testing.T) { // JS: "liveWorkerNames: a row counts only when its name is live in the same pane"
-		env, _, state := tm9LiveWorkerFixture(t, []string{"same\tp1\tgrok\timplementer\txai\t1\t/repo\tnow\tgrok-4.7\tfull\timplementer\tbuild", "other\tp2\tgrok\timplementer\txai\t1\t/repo\tnow\tgrok-4.7\tfull\timplementer\tbuild"}, []fakecli.Rule{{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"same","pane_id":"p1"},{"name":"other","pane_id":"different"}]}}`}})
-		if got := strings.Join(LiveWorkerNames(state, env), ","); got != "same" {
+		env, cwd, state := tm9LiveWorkerFixture(t, []string{"same\tp1\tgrok\timplementer\txai\t1\t/repo\tnow\tgrok-4.7\tfull\timplementer\tbuild", "other\tp2\tgrok\timplementer\txai\t1\t/repo\tnow\tgrok-4.7\tfull\timplementer\tbuild"}, []fakecli.Rule{{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"same","pane_id":"p1"},{"name":"other","pane_id":"different"}]}}`}})
+		ctx := LoadConfig(env, cwd)
+		if got := strings.Join(LiveWorkerNames(state, &ctx, env, cwd), ","); got != "same" {
 			t.Fatalf("same-pane workers=%q", got)
 		}
 	})
 	t.Run("enforceWorkerCap: a name alive in another pane does not count toward the cap", func(t *testing.T) { // JS: "enforceWorkerCap: a name alive in another pane does not count toward the cap"
 		env, cwd, state := tm9LiveWorkerFixture(t, []string{"w1\tp1\tgrok\timplementer\txai\t1\t/repo\tnow\tgrok-4.7\tfull\timplementer\tbuild", "w2\tp2\tgrok\timplementer\txai\t1\t/repo\tnow\tgrok-4.7\tfull\timplementer\tbuild"}, []fakecli.Rule{{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"w1","pane_id":"p1"},{"name":"w2","pane_id":"elsewhere"}]}}`}})
 		ctx := LoadConfig(env, cwd)
-		if got := strings.Join(LiveWorkerNames(state, env), ","); got != "w1" {
+		if got := strings.Join(LiveWorkerNames(state, &ctx, env, cwd), ","); got != "w1" {
 			t.Fatalf("live names=%q", got)
 		}
 		defer func() {
@@ -274,8 +276,9 @@ func TestTM9LiveWorkerCases(t *testing.T) {
 		EnforceWorkerCap(&ctx, env, cwd)
 	})
 	t.Run("liveBurstWorkers: the same name-and-pane live rule as liveWorkerNames", func(t *testing.T) { // JS: "liveBurstWorkers: the same name-and-pane live rule as liveWorkerNames"
-		env, _, state := tm9LiveWorkerFixture(t, []string{"b1\tp1\tgrok\tdocumenter\txai\t1\t/repo\tnow\tgrok-4.7\tfull\tdocumenter\tdocs\tburst", "b2\tp2\tgrok\tdocumenter\txai\t1\t/repo\tnow\tgrok-4.7\tfull\tdocumenter\tdocs\tburst"}, []fakecli.Rule{{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"b1","pane_id":"p1"},{"name":"b2","pane_id":"elsewhere"}]}}`}})
-		if got := strings.Join(LiveBurstWorkers(state, env), ","); got != "b1" {
+		env, cwd, state := tm9LiveWorkerFixture(t, []string{"b1\tp1\tgrok\tdocumenter\txai\t1\t/repo\tnow\tgrok-4.7\tfull\tdocumenter\tdocs\tburst", "b2\tp2\tgrok\tdocumenter\txai\t1\t/repo\tnow\tgrok-4.7\tfull\tdocumenter\tdocs\tburst"}, []fakecli.Rule{{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"b1","pane_id":"p1"},{"name":"b2","pane_id":"elsewhere"}]}}`}})
+		ctx := LoadConfig(env, cwd)
+		if got := strings.Join(LiveBurstWorkers(state, &ctx, env, cwd), ","); got != "b1" {
 			t.Fatalf("live burst workers=%q", got)
 		}
 	})

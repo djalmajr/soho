@@ -157,6 +157,54 @@ func TestPanelTeamLanesProjection(t *testing.T) {
 	}
 }
 
+func TestPanelTeamLanesOnOmitsUnassignedRoles(t *testing.T) {
+	// SOH-559 display slice: with lanes on, the panel's roles array carries
+	// only lane-assigned roles and unassigned_roles is empty — an arbitrary
+	// unassigned project role must not reappear through either key. The lane
+	// rows keep their configured membership and the payload keys stay as an
+	// older panel consumes them (the key order is pinned elsewhere).
+	env, repo := fixture(t)
+	write(t, filepath.Join(repo, ".agents", "soho-roles", "custom.md"), "---\nmode: edit\n---\n")
+	write(t, filepath.Join(repo, ".agents", "soho.conf"), panelLaneConfig)
+	ctx := LoadConfig(env, repo)
+	out, _ := capture(t, func() { CmdRolesPanelJSON(&ctx, env, repo, true) })
+	obj := panelParseObject(t, out)
+	rolesValue, _ := obj.Get("roles")
+	entries, ok := rolesValue.([]any)
+	if !ok {
+		t.Fatalf("roles = %T, want array", rolesValue)
+	}
+	names := []string{}
+	for _, value := range entries {
+		row := panelObjectField(t, value, "role")
+		lane, _ := row.Get("lane")
+		if lane == "" || lane == nil {
+			name, _ := row.Get("role")
+			t.Fatalf("lane-enabled panel roles carries an unassigned row: %v", name)
+		}
+		name, _ := row.Get("role")
+		names = append(names, name.(string))
+	}
+	if want := []string{"designer", "reviewer", "tasker"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("panel roles = %v, want %v (custom and every unclaimed shipped role omitted)", names, want)
+	}
+	unassigned, _ := obj.Get("unassigned_roles")
+	if jsonjs.Stringify(unassigned) != "[]" {
+		t.Fatalf("unassigned_roles with lanes on = %s, want []", jsonjs.Stringify(unassigned))
+	}
+	// The occupied lane rows are unchanged: the membership they configure is
+	// still reported even though the role rows are filtered.
+	lanes, _ := objValue(obj, "lanes").([]any)
+	if len(lanes) != 2 {
+		t.Fatalf("lanes = %v, want the two configured lanes", lanes)
+	}
+	first := panelObjectField(t, lanes[0], "lanes[0]")
+	firstRoles, _ := first.Get("roles")
+	if got := panelStringArray(t, firstRoles, "lanes[0].roles"); !reflect.DeepEqual(got, []string{"designer", "tasker"}) {
+		t.Fatalf("lanes[0].roles = %v, want [designer tasker]", got)
+	}
+}
+
 func TestPanelTeamLanesOffAndNoTeam(t *testing.T) {
 	env, repo, ctx := panelRolesFixture(t, "lanes=off\n")
 	out, _ := capture(t, func() { CmdRolesPanelJSON(ctx, env, repo, false) })

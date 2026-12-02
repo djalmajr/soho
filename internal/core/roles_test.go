@@ -3,9 +3,11 @@ package core
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -137,6 +139,10 @@ func TestCmdRolesUsesUTF16FilenameOrder(t *testing.T) {
 	write(t, filepath.Join(roles, "\uE000.md"), "---\n---\n")
 	write(t, filepath.Join(roles, "😀.md"), "---\n---\n")
 	env["SOHO_ROLES"] = roles
+	// The two fixture roles belong to no lane, and with lanes enabled the
+	// listing would omit them (SOH-559): the order pin runs on the flat
+	// listing the legacy lanes=off mode keeps.
+	env["SOHO_LANES"] = "off"
 	out, errOut := capture(t, func() { CmdRoles(env, repo) })
 	if errOut != "" {
 		t.Fatalf("roles stderr = %q", errOut)
@@ -217,5 +223,112 @@ func TestResolveGroupModelPairsWithEffectiveKind(t *testing.T) {
 				t.Fatalf("model=%q from %q, want %q (kind=%q)", got.ModelSpec, got.ModelFrom, tc.want, got.Kind)
 			}
 		})
+	}
+}
+
+// rolesTextNames lists the ROLE column of every row of the text table (the
+// column is fixed at 20 columns; the first line is the header).
+func rolesTextNames(out string) []string {
+	names := []string{}
+	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n")[1:] {
+		if len(line) >= 20 {
+			names = append(names, strings.TrimRight(line[:20], " "))
+		}
+	}
+	return names
+}
+
+func TestRolesListingsOmitUnassignedRolesWhenLanesAreOn(t *testing.T) {
+	// SOH-559 display slice: with lanes enabled, the human table and the JSON
+	// projection list only roles whose resolution carries an effective lane.
+	// The project custom role is the arbitrary unassigned role; scouter and
+	// planner are unclaimed shipped roles (a custom lane replaces the
+	// presets). With an explicit lanes=off the flat listing stays as it is:
+	// that operating mode itself belongs to the migration slice.
+	env, repo := fixture(t)
+	conf := filepath.Join(repo, ".agents", "soho.conf")
+	write(t, filepath.Join(repo, ".agents", "soho-roles", "custom.md"), "---\nmode: edit\n---\n")
+	write(t, conf, "lanes=on\nlane.build.roles=implementer,reviewer\nlane.build.kind=pi\nlane.build.model=lane-model\n")
+
+	textOut, textErr := capture(t, func() { CmdRoles(env, repo) })
+	if textErr != "" {
+		t.Fatalf("roles text stderr = %q", textErr)
+	}
+	if got := rolesTextNames(textOut); !reflect.DeepEqual(got, []string{"implementer", "reviewer"}) {
+		t.Fatalf("lane-enabled text table lists %v, want [implementer reviewer] (custom, scouter and planner must not be listed)", got)
+	}
+
+	jsonOut, jsonErr := capture(t, func() { CmdRolesJSON(env, repo) })
+	if jsonErr != "" {
+		t.Fatalf("roles JSON stderr = %q", jsonErr)
+	}
+	parsed, err := jsonjs.Parse([]byte(jsonOut))
+	if err != nil {
+		t.Fatalf("roles JSON does not parse: %v\n%s", err, jsonOut)
+	}
+	root, ok := parsed.(*jsonjs.Object)
+	if !ok {
+		t.Fatalf("roles JSON root is %T, want object", parsed)
+	}
+	rolesValue, _ := root.Get("roles")
+	entries, ok := rolesValue.([]any)
+	if !ok {
+		t.Fatalf("roles JSON roles is %T, want array", rolesValue)
+	}
+	got := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		role, ok := entry.(*jsonjs.Object)
+		if !ok {
+			t.Fatalf("roles entry is %T, want object", entry)
+		}
+		lane, _ := role.Get("lane")
+		name, _ := role.Get("role")
+		if lane == "" || lane == nil {
+			t.Fatalf("lane-enabled JSON lists an unassigned role: %v", name)
+		}
+		got = append(got, name.(string))
+	}
+	if !reflect.DeepEqual(got, []string{"implementer", "reviewer"}) {
+		t.Fatalf("lane-enabled JSON lists %v, want [implementer reviewer]", got)
+	}
+	if strings.Contains(jsonOut, `"role":"custom"`) {
+		t.Fatalf("arbitrary unassigned role reappeared in the JSON: %s", jsonOut)
+	}
+
+	// Control: the same fixture with lanes=off keeps the flat listing — the
+	// project role leads (project dir wins), every lane is empty, and the
+	// shipped roles are back.
+	write(t, conf, "lanes=off\nlane.build.roles=implementer,reviewer\n")
+	textOff, textOffErr := capture(t, func() { CmdRoles(env, repo) })
+	if textOffErr != "" {
+		t.Fatalf("lanes-off roles text stderr = %q", textOffErr)
+	}
+	namesOff := rolesTextNames(textOff)
+	if len(namesOff) == 0 || namesOff[0] != "custom" {
+		t.Fatalf("lanes-off flat listing must lead with the project role: %v", namesOff)
+	}
+	for _, want := range []string{"scouter", "planner", "implementer", "reviewer"} {
+		if !contains(namesOff, want) {
+			t.Fatalf("lanes-off flat listing lost %s: %v", want, namesOff)
+		}
+	}
+	jsonOff, _ := capture(t, func() { CmdRolesJSON(env, repo) })
+	parsedOff, err := jsonjs.Parse([]byte(jsonOff))
+	if err != nil {
+		t.Fatalf("lanes-off roles JSON does not parse: %v", err)
+	}
+	rootOff, _ := parsedOff.(*jsonjs.Object)
+	rolesOffValue, _ := rootOff.Get("roles")
+	entriesOff, _ := rolesOffValue.([]any)
+	if len(entriesOff) != len(namesOff) {
+		t.Fatalf("lanes-off JSON has %d roles, text table has %d rows", len(entriesOff), len(namesOff))
+	}
+	for _, entry := range entriesOff {
+		role, _ := entry.(*jsonjs.Object)
+		lane, _ := role.Get("lane")
+		if lane != "" {
+			name, _ := role.Get("role")
+			t.Fatalf("lanes-off JSON must carry empty lanes: %v has %v", name, lane)
+		}
 	}
 }

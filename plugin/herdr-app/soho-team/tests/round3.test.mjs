@@ -155,7 +155,7 @@ test("R2-F1: a machine switch at the same path reads the new machine and paints 
   H.state.exec = async (name, args, options) => {
     if (args[0] === "roles") {
       if (options?.on === "m1") return new Promise((resolve) => { replyA = resolve; });
-      return ok({ roles: [{ role: "only-on-b", lane: "", kind: "pi", model: "b", effort: "low" }] });
+      return ok({ roles: [{ role: "only-on-b", lane: "build", kind: "pi", model: "b", effort: "low" }] });
     }
     return read(name, args);
   };

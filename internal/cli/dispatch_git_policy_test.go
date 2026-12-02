@@ -38,6 +38,15 @@ func gitPolicyFixture(t *testing.T, rosterRole string) *dispatchArrivalFixture {
 	if err := os.WriteFile(filepath.Join(roles, "implementer.md"), []byte(spoof), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// SOH-559: with lanes on, dispatch refuses a known role that belongs to
+	// no effective lane; these fixture roles are custom files outside the
+	// built-in presets, so a project lane holds them all.
+	if err := os.MkdirAll(filepath.Join(f.root, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, ".agents", "soho.conf"), []byte("lane.build.roles=implementer reviewer sub-orchestrator mystery job-orchestrator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	roster := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n" +
 		"worker\tw0test:p0a\tcodex\t" + rosterRole + "\topenai\t0\t\tnow\tgpt-5\ttask\timplementer\t\t\t\thigh\n" +
 		"job-orchestrator\tw0test:p0b\tcodex\timplementer\topenai\t0\t\tnow\tgpt-5\ttask\timplementer\t\t\t\thigh\n"
@@ -129,7 +138,10 @@ func TestDispatchOtherRolesKeepTheBlanketGitBan(t *testing.T) {
 		{"implementer", "worker", "implementer", "implementer"},
 		{"reviewer", "worker", "reviewer", "implementer"},
 		{"sub-orchestrator", "worker", "sub-orchestrator", "implementer"},
-		{"unknown role", "worker", "mystery", "implementer"},
+		// "mystery" is a known role file (written above), just outside every
+		// policy class and every preset lane, so the project lane above holds
+		// it to keep the dispatch past the SOH-559 lane refusal.
+		{"role unknown to the policy", "worker", "mystery", "implementer"},
 		{"roster role implementer whose display name claims the job role", "worker", "", "implementer"},
 	}
 	for _, tc := range cases {

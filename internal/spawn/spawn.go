@@ -1359,6 +1359,40 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !explicitEnv {
 		o = parseArgs(argv, cwd)
 	}
+	// SOH-559: the one shared legacy-name resolution precedes the lane
+	// refusal, the settings defaults, kind/model/effort, prompt composition
+	// and admission, so a launched alias carries the canonical role's
+	// effective settings and persists the canonical name. A retired name
+	// with a configured role.<name>.* pin refuses before launch: the pin is
+	// never silently dropped for the canonical role's provider or model.
+	// The operator sees the resolution once on stderr, and only when the
+	// command reaches its success path (a later refusal is its own message).
+	if rr := core.ResolveLegacyRoleName(ctx, env, cwd, o.role); rr.Refuses() {
+		core.DieFriction(fmt.Sprintf("spawn: role '%s' is retired and belongs to no lane, but %s are configured (kept on disk); %s", o.role, strings.Join(rr.LegacyKeys, ", "), core.LegacyRoleMigrationHint(o.role, rr.LegacyKeys)), 3, "", "")
+	} else if rr.Alias != "" {
+		aliasNotice := fmt.Sprintf("soho: spawn: role alias '%s' resolved to role '%s'", rr.Alias, rr.Role)
+		o.role = rr.Role
+		if !admissionOnly {
+			defer func() {
+				if value := recover(); value != nil {
+					panic(value)
+				}
+				_, _ = fmt.Fprintln(platform.Stderr, aliasNotice)
+			}()
+		}
+	}
+	// SOH-559: a known role that belongs to no effective lane is refused at
+	// the earliest point, ahead of the native-argument and role-settings
+	// fallback reads below and ahead of the caller gate. Unknown roles skip
+	// this check and keep their unknown-role refusal, and planner keeps its
+	// own refusal. The reopen preflight runs through this same preparation,
+	// so a reopen refuses before it retires the worker.
+	if core.LanesEnabled(ctx, env) && o.role != "planner" && core.RoleFile(o.role, env, cwd) != "" && core.LaneOfRole(ctx, o.role, env) == "" {
+		if core.PanesValue(ctx, env) == "2" && core.IsReviewRole(o.role) && !core.CustomLanesPresent(ctx, env) {
+			core.DieFriction(fmt.Sprintf("spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role '%s' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer.", o.role), 3, "", "")
+		}
+		core.DieFriction(fmt.Sprintf("spawn: role '%s' is not in any lane (panes=%s). Add it with lane.<name>.roles, or set lanes=off.", o.role, core.PanesValue(ctx, env)), 3, "", "")
+	}
 	// Refuse invalid native arguments before starting a worker or writing its state.
 	early := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
 	if early.Kind != "" && early.Kind != "codex" {
@@ -1456,12 +1490,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	for _, warning := range core.LegacyPresetGroupWarnings(ctx, env, o.role) {
 		warnBeforeAdmission(func() { warn("spawn: "+warning.Message, ctx, env, "spawn") })
 	}
-	if lane == "" && core.LanesEnabled(ctx, env) {
-		if core.PanesValue(ctx, env) == "2" && core.IsReviewRole(o.role) && !core.CustomLanesPresent(ctx, env) {
-			core.DieFriction(fmt.Sprintf("spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role '%s' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer.", o.role), 3, "", "")
-		}
-		core.DieFriction(fmt.Sprintf("spawn: role '%s' is not in any lane (panes=%s). Add it with lane.<name>.roles, or set lanes=off.", o.role, core.PanesValue(ctx, env)), 3, "", "")
-	}
+	// SOH-559: with lanes on, the early refusal above already guaranteed this
+	// role has a lane; lanes=off is the only way to reach a lane-less spawn.
 	if kind == "" {
 		core.DieFriction(fmt.Sprintf("role %s has no default kind; pass --kind", o.role), 3, "", "")
 	}
@@ -1596,7 +1626,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			return
 		}
 		if plan.action == "different-name" || (plan.action == "" || plan.action == "open") && reuseRow == "" && unavailable == "" && len(refuseParts) == 0 {
-			capacity = core.WorkerCapacityAt(ctx, env, reuseDir, plan.decision.Gone...)
+			capacity = core.WorkerCapacityAt(ctx, env, cwd, reuseDir, plan.decision.Gone...)
 		}
 		if plan.action == "different-name" {
 			plan.resolveName(capacity)
@@ -1941,7 +1971,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 				orphanLive = liveAgents(env)
 			}
 			if explainMismatch == nil {
-				warnLaneIdleOtherKind(sd, lane, kind, sources.requested("kind", o.role, res), core.LaneAttr(ctx, lane, "kind", nil, env), ctx, env, orphanLive)
+				warnLaneIdleOtherKind(sd, lane, kind, sources.requested("kind", o.role, res), core.LaneAttr(ctx, lane, "kind", nil, env), ctx, env, cwd, orphanLive)
 			}
 			// An idle pane released by this project without --close is not
 			// re-adopted: the spawn only names it (from the released-panes
@@ -2454,7 +2484,7 @@ func warnLaneOrphans(ctx *core.Config, env platform.Env, cwd string, live []tran
 
 // warnLaneIdleOtherKind reports idle workers that occupy a slot and use a
 // different CLI from this spawn. It uses the existing live list when available.
-func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Config, env platform.Env, live []transport.Terminal) {
+func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Config, env platform.Env, cwd string, live []transport.Terminal) {
 	if live == nil {
 		live = liveAgents(env)
 	}
@@ -2462,7 +2492,7 @@ func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Co
 	for _, a := range live {
 		statusByName[a.Name] = a.State
 	}
-	for _, row := range core.LaneWorkers(sd, lane, ctx, env) {
+	for _, row := range core.LaneWorkers(sd, lane, ctx, env, cwd) {
 		f := strings.Split(row, "\t")
 		name, wk := fieldAt(f, 0), fieldAt(f, 2)
 		if name == "" || wk == "" || wk == kind {
@@ -2571,7 +2601,7 @@ func busyLane(lane, name, hint, role string, ctx *core.Config, env platform.Env,
 		if !has(core.SplitRoles(roles), role) {
 			hint = fmt.Sprintf("role '%s' may not use the temporary panel (flex_roles=%s)", role, roles)
 		} else {
-			live := core.LiveBurstWorkers(core.StateDirPath(ctx, env, cwd), env)
+			live := core.LiveBurstWorkers(core.StateDirPath(ctx, env, cwd), ctx, env, cwd)
 			remedy := "Raise flex_extra."
 			if len(live) > 0 {
 				remedy = fmt.Sprintf("Release one (release %s), or raise flex_extra.", live[0])

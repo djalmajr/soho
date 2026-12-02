@@ -22,8 +22,8 @@ func TestSpawnGroupRoleMcpOverride(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := mcpListFixture(t, piHerdrIdentityRule("implementer", "p-new", "/sessions/implementer.jsonl"))
 			f.env["SOHO_LANES"] = "on"
-			f.ctx.Entries["lane_builders_kind"] = core.ConfigEntry{Value: "pi", Source: "project"}
-			f.ctx.Entries["lane_builders_mcp"] = core.ConfigEntry{Value: "inherit", Source: "project"}
+			f.ctx.Entries["lane_build_kind"] = core.ConfigEntry{Value: "pi", Source: "project"}
+			f.ctx.Entries["lane_build_mcp"] = core.ConfigEntry{Value: "inherit", Source: "project"}
 			f.ctx.Entries["role_implementer_mcp"] = core.ConfigEntry{Value: tc.roleMcp, Source: "user"}
 			args := []string{"implementer"}
 			if tc.flag != "" {

@@ -359,6 +359,9 @@ func runRetirementStatusScenario(t *testing.T, invocations map[string][]retireSt
 			if err := json.Unmarshal([]byte(out), &obj); err != nil {
 				t.Fatal(err)
 			}
+			// SOH-559: the JSON lane names the role's effective lane, like the
+			// warning line and the friction record; the recorded column is a
+			// raw-roster fact, not a status annotation.
 			for key, want := range map[string]any{"agent": "build", "status": "quota", "report": "", "lane": "build", "kind": "grok", "model": "grok-4.7", "renewal": "", "task_s": nil, "activity_s": nil} {
 				if v, ok := obj[key]; !ok || !reflect.DeepEqual(v, want) {
 					t.Fatalf("quota %s=%v (present=%t), want %v", key, v, ok, want)
@@ -582,7 +585,7 @@ func retireStatusCase(t *testing.T, name string) retireStatusScenario {
 				{Argv: []string{"agent", "read", "build"}, ArgvPrefix: true, Stdout: "Error: quota exceeded for this account\n"},
 			},
 			seed: func(f *retirementFixture) {
-				retireWriteRoster(t, f, retireR12+"build\tp1\tgrok\timplementer\txai\t1\t/work\t20260101T000000\tgrok-4.7\tfull\timplementer\tbuild\n")
+				retireWriteRoster(t, f, retireR12+"build\tp1\tgrok\timplementer\txai\t1\t/work\t20260101T000000\tgrok-4.7\tfull\timplementer\tbuilders\n")
 			},
 			extra: func(t *testing.T, f *retirementFixture) {
 				log, err := os.ReadFile(filepath.Join(f.ws, "friction.log"))
@@ -590,6 +593,8 @@ func retireStatusCase(t *testing.T, name string) retireStatusScenario {
 					t.Fatalf("friction log: %v", err)
 				}
 				line := normFrictionContent(f.norm(string(log)))
+				// SOH-559: the quota warning names the role's effective lane,
+				// not the legacy spelling the row recorded.
 				want := "TS\twarning\tstatus\tquota: agent 'build' lane=build kind=grok model=grok-4.7 : Error: quota exceeded for this account\n"
 				if line != want {
 					t.Fatalf("friction=%q want %q", line, want)
@@ -970,12 +975,14 @@ func TestRetirementDispatchContract(t *testing.T) {
 		},
 		// test-multi-role.sh — the role of the composed prompt is column 4
 		// of the roster; the composed prompt carries the standing lines.
+		// SOH-559: researcher is no longer a preset member, so the case
+		// carries it on a custom build lane.
 		"dispatch-col4": {
 			rules: []fakecli.Rule{
 				retireAgentGetRule("res", "idle"),
 				retireScreenRule("res", "terminal-fallback"),
 			},
-			stepEnv: []map[string]string{{"SOHO_BRIEF_LINT": "off"}},
+			stepEnv: []map[string]string{{"SOHO_BRIEF_LINT": "off", "SOHO_LANE_BUILD_ROLES": "implementer,scouter,researcher"}},
 			seed: func(f *retirementFixture) {
 				retireWriteRoster(t, f, retireR11+"res\tp3\tgrok\tresearcher\txai\t1\t"+t.TempDir()+"\tnow\tgrok-4.7\task\tresearcher\n")
 				writeBrief(f, "brief.md", retireBriefMR)

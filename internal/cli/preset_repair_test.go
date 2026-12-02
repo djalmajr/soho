@@ -11,20 +11,28 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
-const predecessorReview = "lane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n"
+const predecessorReview = "lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n"
 const predecessorCritical = "lane.critical.roles=critical-implementer\n"
-const predecessorStrictTwo = "lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\n"
-const predecessorStrict = predecessorStrictTwo + predecessorCritical + predecessorReview
-const predecessorFlex = "lane.build.roles=implementer,designer,tasker,scouter,researcher,tester\n" + predecessorCritical + predecessorReview + "lane.docs.roles=documenter\n"
+const predecessorPlanners = "lane.planners.roles=planner,sub-orchestrator,job-orchestrator\n"
+const predecessorStrictTwo = "lane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\n"
+const predecessorStrict = predecessorStrictTwo + predecessorReview + predecessorPlanners
+const predecessorNoReview = predecessorStrictTwo + predecessorPlanners
+const predecessorSingularBuild = "lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\n"
+const predecessorSingularReview = "lane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n"
+const predecessorFlex = "lane.build.roles=implementer,designer,tasker,scouter,researcher,tester\n" + predecessorCritical + "lane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\nlane.docs.roles=documenter\n"
+const predecessorOlderStrict = "lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\n"
+const predecessorOlderFlex = "lane.build.roles=implementer,designer,tasker,scouter,researcher\nlane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector\nlane.docs.roles=documenter\n"
 
 func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
-	const olderStrictTwo = "lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter\n"
 	for _, source := range []struct{ name, roles, acceptedModes string }{
-		{"strict-two", predecessorStrictTwo, "strict flex"},
-		{"strict-with-critical", predecessorStrict, "strict flex"},
+		{"three-lane", predecessorStrict, "strict flex"},
+		{"no-review", predecessorNoReview, "strict flex"},
+		{"singular-no-review", predecessorSingularBuild, "strict flex"},
+		{"singular-with-critical", predecessorSingularBuild + predecessorCritical + predecessorSingularReview, "strict flex"},
 		{"flex-with-critical", predecessorFlex, "strict flex"},
-		{"older-strict-two", olderStrictTwo, "strict"},
-		{"custom-build-only", strings.Replace(predecessorStrictTwo, "scouter,researcher", "researcher,scouter", 1), ""},
+		{"older-strict", predecessorOlderStrict, "strict"},
+		{"older-flex", predecessorOlderFlex, "flex"},
+		{"custom-build-only", strings.Replace(predecessorStrict, "scouter,researcher", "researcher,scouter", 1), ""},
 		{"custom-with-critical", strings.Replace(predecessorFlex, "scouter,researcher", "researcher,scouter", 1), ""},
 	} {
 		for _, mode := range []string{"strict", "flex"} {
@@ -36,7 +44,7 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 					if strings.Contains(source.roles, predecessorReview) {
 						savedPanes = "4"
 					}
-					input := "panes=" + savedPanes + "\npane_mode=" + mode + "\nlane.build.kind=pi\nlane.build.panes=3\n" + source.roles
+					input := "panes=" + savedPanes + "\npane_mode=" + mode + "\nlane.builders.kind=pi\nlane.build.panes=3\n" + source.roles
 					wantCapacity := 3
 					if strings.Contains(source.roles, predecessorCritical) {
 						input += "lane.critical.panes=1\n"
@@ -55,15 +63,17 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 						return
 					}
 					ctx := core.LoadConfig(env, cwd)
-					if strings.Contains(got, "lane.build.") || strings.Contains(got, "lane.critical.") ||
-						core.FileLaneSignature(conf) != "" || core.FileKeyValue(conf, "lane.builders.kind") != "pi" ||
-						core.LaneCapacity(&ctx, "builders", env) != wantCapacity || core.PanesValue(&ctx, env) != panes || core.PaneMode(&ctx, env) != mode {
+					if strings.Contains(got, "lane.builders.") || strings.Contains(got, "lane.reviewers.") ||
+						strings.Contains(got, "lane.planners.") || strings.Contains(got, "lane.critical.") ||
+						strings.Contains(got, "lane.docs.") || strings.Contains(got, "lane.build.roles") ||
+						strings.Contains(got, "lane.review.roles") ||
+						core.FileLaneSignature(conf) != "" || core.FileKeyValue(conf, "lane.build.kind") != "pi" ||
+						core.LaneCapacity(&ctx, "build", env) != wantCapacity || core.PanesValue(&ctx, env) != panes || core.PaneMode(&ctx, env) != mode {
 						t.Fatalf("predecessor did not migrate: conf=%q stderr=%q", got, stderr)
 					}
-					want := []string{"builders", "reviewers", "planners"}
-					if mode == "strict" && panes == "2" {
-						want = []string{"builders", "planners"}
-					}
+					// SOH-559: the repaired destination is the shipped two-lane
+					// preset at every pane count and mode.
+					want := []string{"build", "review"}
 					if lanes := core.LaneNames(&ctx, env); !reflect.DeepEqual(lanes, want) {
 						t.Errorf("destination groups=%v want=%v", lanes, want)
 					}
@@ -77,7 +87,7 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 	for _, tc := range []struct{ name, layer, roles, form, status, command string }{
 		{"active project", "project", predecessorStrict, "panes=4\n", "still applies", "soho doctor --fix"},
 		{"ignored user", "user", "", "panes=4\n", "no longer applies", "soho doctor --fix --user"},
-		{"active session", "session", predecessorFlex, "panes=4\npane_mode=flex\n", "still applies", "soho doctor --fix --session"},
+		{"active session", "session", predecessorStrict, "panes=4\npane_mode=flex\n", "still applies", "soho doctor --fix --session"},
 		{"ignored user without panes", "user", "", "", "no longer applies", "soho doctor --fix --user --panes 4"},
 		{"higher preset beside custom user", "user", "lane.tools.roles=tasker\n", "panes=4\n", "", ""},
 		{"custom project", "project", "lane.tools.roles=tasker\n", "panes=4\n", "", ""},
@@ -92,7 +102,7 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 			case "session":
 				path = filepath.Join(env.Get("SOHO_DIR"), "ws", "session.conf")
 			}
-			input := tc.form + tc.roles + "lane.build.kind=pi\nlane.unknown.models=model\n"
+			input := tc.form + tc.roles + "lane.builders.kind=pi\nlane.unknown.models=model\n"
 			tm6Write(t, path, input)
 			if tc.name == "higher preset beside custom user" {
 				tm6Write(t, project, "panes=4\nlane.tools.roles=\n")
@@ -103,7 +113,7 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 			}
 			var groupAdvice, orphanAdvice string
 			for _, line := range strings.Split(out, "\n") {
-				if strings.Contains(line, "lane.build.kind") && strings.HasPrefix(line, "warn") {
+				if strings.Contains(line, "lane.builders.kind") && strings.HasPrefix(line, "warn") {
 					groupAdvice = line
 				}
 				if strings.Contains(line, "lane.unknown.models") {
@@ -118,11 +128,11 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 					t.Errorf("orphan advice=%q want command %q", orphanAdvice, tc.command)
 				}
 				code, out, stderr = runIn(t, strings.Fields(tc.command)[1:], env, cwd)
-				if got := mustRead(t, path); code != 0 || !strings.Contains(got, "lane.builders.kind=pi") ||
-					strings.Contains(got, "lane.build.kind=") || strings.Contains(got, "lane.unknown.models=") {
+				if got := mustRead(t, path); code != 0 || !strings.Contains(got, "lane.build.kind=pi") ||
+					strings.Contains(got, "lane.builders.kind=") || strings.Contains(got, "lane.unknown.models=") {
 					t.Fatalf("advertised repair: code=%d out=%q stderr=%q conf=%q", code, out, stderr, got)
 				}
-			} else if groupAdvice == "" || orphanAdvice == "" || strings.Contains(groupAdvice+orphanAdvice, "doctor --fix") {
+			} else if orphanAdvice == "" || strings.Contains(groupAdvice+orphanAdvice, "doctor --fix") {
 				t.Errorf("custom advice: group=%q orphan=%q", groupAdvice, orphanAdvice)
 			}
 		})
@@ -135,10 +145,10 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 	}{
 		{"designer only", "role.designer.kind=grok\nrole.documenter.kind=grok\n", "", "", ""},
 		{"critical model only", "role.designer.kind=grok\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "", ""},
-		{"explicit critical kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "grok", ""},
+		{"explicit critical kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "", ""},
 		{"inheriting documenter", "role.designer.kind=grok\nrole.critical-implementer.kind=grok\n", "", "", ""},
-		{"model alone would spread", "lane.builders.kind=codex\nrole.designer.model=chosen\n", "", "codex", ""},
-		{"removing a pin would enable rotation", "lane.builders.kind=codex\nlane.builders.models=sol|gpt-5,second\nrole.designer.model=sol|gpt-5\n", "", "codex", ""},
+		{"model alone would spread", "lane.build.kind=codex\nrole.designer.model=chosen\n", "", "codex", ""},
+		{"removing a pin would enable rotation", "lane.build.kind=codex\nlane.build.models=sol|gpt-5,second\nrole.designer.model=sol|gpt-5\n", "", "codex", ""},
 		{"removing a pin would expose lower kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.documenter.kind=codex\n", "role.designer.kind=codex\n", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,15 +178,31 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 					t.Errorf("%s assistant settings changed: before=%+v after=%+v", role, before[role], got)
 				}
 			}
-			if kind, model := core.FileKeyValue(conf, "lane.builders.kind"), core.FileKeyValue(conf, "lane.builders.model"); kind != tc.wantKind || model != tc.wantModel {
+			if kind, model := core.FileKeyValue(conf, "lane.build.kind"), core.FileKeyValue(conf, "lane.build.model"); kind != tc.wantKind || model != tc.wantModel {
 				t.Errorf("builder defaults after repair: kind=%q model=%q; want kind=%q model=%q; conf=%q", kind, model, tc.wantKind, tc.wantModel, mustRead(t, conf))
 			}
 		})
 	}
 }
 
+func TestDoctorRepairPromotesExplicitBuilderKinds(t *testing.T) {
+	// Mutation captured: refusing every kind promotion leaves the two explicit role pins in place.
+	env, cwd := tm6CLIEnv(t)
+	conf := filepath.Join(cwd, ".agents", "soho.conf")
+	tm6Write(t, conf, "panes=4\nrole.implementer.kind=grok\nrole.scouter.kind=grok\n")
+	code, out, stderr := runIn(t, []string{"doctor", "--fix"}, env, cwd)
+	if code != 0 || !strings.Contains(out, "set lane.build.kind=grok\n") {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if core.FileKeyValue(conf, "lane.build.kind") != "grok" ||
+		core.FileKeyValue(conf, "role.implementer.kind") != "" ||
+		core.FileKeyValue(conf, "role.scouter.kind") != "" {
+		t.Fatalf("repair did not replace the explicit role pins with the lane choice: %q", mustRead(t, conf))
+	}
+}
+
 func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
-	custom := strings.Replace(predecessorStrictTwo, "implementer,designer", "designer,implementer", 1)
+	custom := strings.Replace(predecessorStrictTwo, "tasker,tester", "tester,tasker", 1)
 	for _, tc := range []struct {
 		name, project, overlay string
 		eligible               bool
@@ -184,8 +210,8 @@ func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
 		{"custom project masked by session preset", custom, predecessorStrict, false},
 		{"blank project roles masked by session preset", "lane.build.roles=\n", predecessorStrict, false},
 		{"custom project visible", custom, "", false},
-		{"preset project under session preset", predecessorStrictTwo, predecessorStrict, true},
-		{"preset project under custom session", predecessorStrictTwo, custom, true},
+		{"preset project under session preset", predecessorNoReview, predecessorStrict, true},
+		{"preset project under custom session", predecessorNoReview, custom, true},
 		{"no project file", "", predecessorStrict, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -231,14 +257,15 @@ func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
 }
 
 func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
-	const groupArgs = "lane.builders.args=--reasoning-effort low\n"
-	const roleArgs = "role.critical-implementer.args=--reasoning-effort high\n"
-	const explicitKind = "lane.builders.kind=grok\n"
+	const groupArgs = "lane.build.args=--reasoning-effort low\n"
+	const roleArgs = "role.implementer.args=--reasoning-effort high\n"
+	const explicitKind = "lane.build.kind=grok\n"
 	const modelList = "grok-4.7,grok-4.7-build-fast"
 	for _, tc := range []struct {
 		name, target, user, project, session, wantNative string
 		envKey, envValue, sessionKey, sessionValue       string
 		wantModel, wantModelChoice, wantStoredModel      string
+		wantLegacyDesignerModel                          string
 		wantGroupKind                                    bool
 	}{
 		{name: "dormant in project", target: "project", project: groupArgs},
@@ -247,21 +274,23 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 		{name: "dormant in higher project", target: "user", project: groupArgs},
 		{name: "dormant in higher session", target: "project", session: groupArgs},
 		{name: "dormant in session target", target: "session", session: groupArgs},
-		{name: "dormant environment args", target: "project", envKey: "SOHO_LANE_BUILDERS_ARGS", envValue: "--reasoning-effort low"},
-		{name: "blank session override", target: "session", project: groupArgs, session: "lane.builders.args=\n", wantGroupKind: true},
+		{name: "dormant environment args", target: "project", envKey: "SOHO_LANE_BUILD_ARGS", envValue: "--reasoning-effort low"},
+		{name: "blank session override", target: "session", project: groupArgs, session: "lane.build.args=\n", wantGroupKind: true},
 		{name: "scoped role args", target: "project", project: groupArgs, session: roleArgs, wantNative: "high"},
 		{name: "explicit group kind", target: "project", project: groupArgs + explicitKind, wantNative: "low", wantGroupKind: true},
 		{name: "no group args", target: "project", wantGroupKind: true},
-		{name: "dormant session scalar model", target: "project", sessionKey: "lane.builders.model", sessionValue: "grok-4.7"},
-		{name: "dormant session model rotation", target: "project", sessionKey: "lane.builders.models", sessionValue: modelList},
-		{name: "dormant project rotation during user repair", target: "user", project: "lane.builders.models=" + modelList + "\n"},
-		{name: "dormant environment model rotation", target: "project", envKey: "SOHO_LANE_BUILDERS_MODELS", envValue: modelList},
-		{name: "dormant environment scalar model", target: "project", envKey: "SOHO_LANE_BUILDERS_MODEL", envValue: "grok-4.7"},
-		{name: "active session rotation with explicit kind", target: "project", project: explicitKind, sessionKey: "lane.builders.models", sessionValue: modelList,
+		{name: "dormant session scalar model", target: "project", sessionKey: "lane.build.model", sessionValue: "grok-4.7"},
+		{name: "dormant session model rotation", target: "project", sessionKey: "lane.build.models", sessionValue: modelList},
+		{name: "dormant project rotation during user repair", target: "user", project: "lane.build.models=" + modelList + "\n"},
+		{name: "dormant environment model rotation", target: "project", envKey: "SOHO_LANE_BUILD_MODELS", envValue: modelList},
+		{name: "dormant environment scalar model", target: "project", envKey: "SOHO_LANE_BUILD_MODEL", envValue: "grok-4.7"},
+		{name: "active session rotation with explicit kind", target: "project", project: explicitKind, sessionKey: "lane.build.models", sessionValue: modelList,
 			wantModel: "grok-4.7", wantModelChoice: "list", wantGroupKind: true},
-		{name: "blank session model rotation", target: "project", session: "lane.builders.models=\n", wantGroupKind: true},
-		{name: "environment scalar during explicit kind repair", target: "project", project: explicitKind + "role.designer.model=grok\n",
-			envKey: "SOHO_LANE_BUILDERS_MODEL", envValue: "grok-4.7", wantModel: "grok-4.7", wantModelChoice: "lane", wantStoredModel: "grok", wantGroupKind: true},
+		{name: "blank session model rotation", target: "project", session: "lane.build.models=\n", wantGroupKind: true},
+		{name: "environment scalar during explicit kind repair", target: "project", project: explicitKind + "role.scouter.model=grok\n",
+			envKey: "SOHO_LANE_BUILD_MODEL", envValue: "grok-4.7", wantModel: "grok-4.7", wantModelChoice: "lane", wantStoredModel: "grok", wantGroupKind: true},
+		{name: "retired role model stays scoped", target: "project", project: explicitKind + "role.designer.model=designer-model\n",
+			wantLegacyDesignerModel: "designer-model", wantGroupKind: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, cwd := tm6CLIEnv(t)
@@ -296,7 +325,7 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 				"session": filepath.Join(env.Get("SOHO_DIR"), "ws", "session.conf"),
 			}
 			input := map[string]string{"user": tc.user, "project": tc.project, "session": tc.session}
-			input[tc.target] += "panes=4\nrole.designer.kind=grok\nrole.critical-implementer.kind=grok\nrole.documenter.kind=codex\n"
+			input[tc.target] += "panes=4\nrole.designer.kind=grok\nrole.implementer.kind=grok\nrole.documenter.kind=codex\n"
 			for source, body := range input {
 				if body != "" {
 					tm6Write(t, paths[source], body)
@@ -315,7 +344,7 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 			}
 			launch := func(wantStarts int) []string {
 				t.Helper()
-				code, out, stderr := runIn(t, []string{"spawn", "critical-implementer", "--pane", "p1", "--fresh"}, env, cwd)
+				code, out, stderr := runIn(t, []string{"spawn", "implementer", "--pane", "p1", "--fresh"}, env, cwd)
 				var response struct {
 					Kind, Model string
 					ModelChoice string `json:"model_choice"`
@@ -377,10 +406,17 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 			if tc.envKey != "" && strings.Contains(mustRead(t, file), tc.envValue) {
 				t.Errorf("repair copied an environment value: %q", mustRead(t, file))
 			}
-			if tc.wantStoredModel != "" && core.FileKeyValue(file, "lane.builders.model") != tc.wantStoredModel {
+			if tc.wantStoredModel != "" && core.FileKeyValue(file, "lane.build.model") != tc.wantStoredModel {
 				t.Errorf("repair missed local model fold: %q", mustRead(t, file))
 			}
-			if kind := core.FileKeyValue(file, "lane.builders.kind"); (kind == "grok") != tc.wantGroupKind {
+			if tc.wantLegacyDesignerModel != "" {
+				designerModel := core.FileKeyValue(file, "role.designer.model")
+				laneModel := core.FileKeyValue(file, "lane.build.model")
+				if designerModel != tc.wantLegacyDesignerModel || laneModel != "" {
+					t.Errorf("repair moved or removed a retired role model: %q", mustRead(t, file))
+				}
+			}
+			if kind := core.FileKeyValue(file, "lane.build.kind"); (kind == "grok") != tc.wantGroupKind {
 				t.Errorf("unexpected group kind %q for %s repair: %q", kind, tc.target, mustRead(t, file))
 			}
 			if !tc.wantGroupKind && core.FileKeyValue(file, "role.designer.kind") != "grok" {

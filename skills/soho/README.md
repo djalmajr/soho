@@ -1,6 +1,6 @@
 # soho
 
-A small team of coding agents, each in its own Herdr panel. You stay in your panel and lead. The others research, write code, or review. They never commit, push, or open pull requests.
+A small team of coding agents in Herdr. You lead and plan in your session. Workers research, write code, review or inspect. They never commit, push, or open pull requests.
 
 *soho* stands for **SO**ftware **HO**use: a small software house of role agents run from your panel. The skill was called `herdr-agents` before.
 
@@ -8,11 +8,13 @@ Use it inside Herdr when the work is more than a couple of files: a feature, a s
 
 ## What you see
 
-Up to four panels, counting yours. In flex mode one more may open for a short review or documentation job, and it closes when that job ends.
+Herdr Core opens each worker in its own child terminal. In the legacy Herdr TUI, the default preset counts these worker panels separately from your own.
 
-- **4 panels (recommended).** Yours, plus two that write code in parallel (and research when needed), and one that reviews. Those three can work at the same time. This uses more quota.
-- **3 panels.** Yours, plus one that writes code and one that reviews. Lighter on quota.
-- **2 panels.** Yours, plus one that writes code; the review happens in your own panel. The lightest.
+- **4 worker panels (recommended).** Three builders and one reviewer.
+- **3 worker panels.** Two builders and one reviewer.
+- **2 worker panels.** One builder and one reviewer.
+
+Flex mode can open a temporary reviewer when the review lane is full.
 
 You can watch any panel or close one. Closing a panel stops that agent. The first time, nothing opens until you agree, and you are asked how many agents to open and which assistant each job should use. Before anything is written, you are shown a summary of exactly what changes in which file, and you confirm it. A choice can be saved for this project, for all your projects, or for this session only.
 
