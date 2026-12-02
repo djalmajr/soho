@@ -161,7 +161,7 @@ func detachedRosterAgents(root string, env platform.Env) []any {
 // workspace's session layer through core's read-only seam, and applies them
 // only when the identity verifies: the resolved root must be an existing root
 // whose own state arithmetic lands on the very workspace directory being
-// walked. A row whose cwd is empty, gone (a historical project) or belongs to
+// walked. A row whose cwd is relative, gone or belongs to
 // a project whose state lives elsewhere keeps the detached server roster's
 // contract — no other project's configuration is applied to it, and it stays
 // admitted so its raw fields and probed status are unchanged. Every distinct
@@ -187,7 +187,7 @@ func newDetachedLaneAdmitter(env platform.Env) *detachedLaneAdmitter {
 // admitted reports whether the row's effective lanes admit its role. Rows
 // with an unverified identity are admitted so the pre-SOH-559 answer stands.
 func (a *detachedLaneAdmitter) admitted(workspace, dir, cwd, role string) bool {
-	if cwd == "" {
+	if !filepath.IsAbs(cwd) {
 		return true
 	}
 	root := platform.StateProjectRoot(a.env, cwd)

@@ -951,3 +951,40 @@ func TestDetachedRosterLinkedWorktreeUsesCanonicalRoot(t *testing.T) {
 		t.Fatalf("git calls = %#v, want a rev-parse --git-common-dir among them", f.calls(t, "git"))
 	}
 }
+
+func TestDetachedRosterPreservesUnverifiedRelativeCwd(t *testing.T) {
+	f := newDetachedFixture(t, []fakecli.Rule{
+		{Argv: []string{"get", "t41", "--json"}, Stdout: detachedHCRecord("working")},
+	}, true)
+	gitDir := filepath.Join(f.project, ".git") + "\n"
+	if _, err := fakecli.Install(t, f.bin, "git", []fakecli.Rule{
+		{Argv: []string{"rev-parse", "--git-dir"}, Stdout: gitDir},
+		{Argv: []string{"rev-parse", "--git-common-dir"}, Stdout: gitDir},
+		{Argv: []string{"rev-parse", "--show-toplevel"}, Stdout: f.project + "\n"},
+		{AnyArgs: true, Code: 128},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.writeProjectConf(t, f.project, "state_dir="+f.state+"\nlane.build.roles=implementer\n")
+	f.writeRows(t, "ws",
+		detachedRowIn(".", "historical-relative", "t41", "codex", "unassigned-test-role", "", ""),
+		detachedRowIn(f.project, "verified-absolute", "t42", "codex", "unassigned-test-role", "", ""),
+	)
+	env := f.env.Clone()
+	delete(env, "SOHO_DIR")
+	env["SOHO_TRANSPORT"] = "hc"
+	code, out, stderr := runIn(t, []string{"roster", "--json"}, env, f.project)
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d stderr=%q out=%q", code, stderr, out)
+	}
+	status := map[string]any{}
+	for _, row := range detachedAgents(t, detachedParse(t, out)) {
+		status[detachedField(t, row, "name").(string)] = detachedField(t, row, "status")
+	}
+	if status["historical-relative"] != "working" || status["verified-absolute"] != "not-in-roster" {
+		t.Fatalf("worker status = %#v; want relative working and absolute not-in-roster", status)
+	}
+	if got := f.calls(t, "hc"); !reflect.DeepEqual(got, [][]string{{"get", "t41", "--json"}}) {
+		t.Fatalf("hc calls = %#v; want one get for the unverified relative row", got)
+	}
+}
