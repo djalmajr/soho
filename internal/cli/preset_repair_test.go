@@ -185,6 +185,22 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 	}
 }
 
+func TestDoctorRepairPromotesExplicitBuilderKinds(t *testing.T) {
+	// Mutation captured: refusing every kind promotion leaves the two explicit role pins in place.
+	env, cwd := tm6CLIEnv(t)
+	conf := filepath.Join(cwd, ".agents", "soho.conf")
+	tm6Write(t, conf, "panes=4\nrole.implementer.kind=grok\nrole.scouter.kind=grok\n")
+	code, out, stderr := runIn(t, []string{"doctor", "--fix"}, env, cwd)
+	if code != 0 || !strings.Contains(out, "set lane.build.kind=grok\n") {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if core.FileKeyValue(conf, "lane.build.kind") != "grok" ||
+		core.FileKeyValue(conf, "role.implementer.kind") != "" ||
+		core.FileKeyValue(conf, "role.scouter.kind") != "" {
+		t.Fatalf("repair did not replace the explicit role pins with the lane choice: %q", mustRead(t, conf))
+	}
+}
+
 func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
 	custom := strings.Replace(predecessorStrictTwo, "tasker,tester", "tester,tasker", 1)
 	for _, tc := range []struct {
