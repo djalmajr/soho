@@ -194,7 +194,7 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		tm6Write(t, filepath.Join(cwd, ".agents", "soho.conf"), "panes=2\n")
 		code, out, stderr := runIn(t, []string{"doctor", "--fix", "--user", "--panes", "4"}, env, cwd)
 		data, err := os.ReadFile(user)
-		if err != nil || code != 0 || !strings.Contains(string(data), "max_workers=5\n") {
+		if err != nil || code != 0 || !strings.Contains(string(data), "max_workers=4\n") {
 			t.Fatalf("code=%d out=%q stderr=%q user=%q err=%v", code, out, stderr, data, err)
 		}
 	})
@@ -217,7 +217,7 @@ func TestDoctorTM6FixTargets(t *testing.T) {
 		tm6Write(t, user, "panes=2\nmax_workers=1\n")
 		tm6Write(t, filepath.Join(cwd, ".agents", "soho.conf"), "panes=4\n")
 		code, out, stderr := runIn(t, []string{"doctor"}, env, cwd)
-		command := "soho config set max_workers 5 --user"
+		command := "soho config set max_workers 4 --user"
 		if code != 0 || !strings.Contains(out, "in the user layer ("+command+")") {
 			t.Fatalf("before code=%d out=%q stderr=%q", code, out, stderr)
 		}

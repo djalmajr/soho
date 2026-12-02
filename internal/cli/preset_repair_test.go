@@ -186,7 +186,7 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 }
 
 func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
-	custom := strings.Replace(predecessorStrictTwo, "implementer,designer", "designer,implementer", 1)
+	custom := strings.Replace(predecessorStrictTwo, "tasker,tester", "tester,tasker", 1)
 	for _, tc := range []struct {
 		name, project, overlay string
 		eligible               bool
@@ -194,8 +194,8 @@ func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
 		{"custom project masked by session preset", custom, predecessorStrict, false},
 		{"blank project roles masked by session preset", "lane.build.roles=\n", predecessorStrict, false},
 		{"custom project visible", custom, "", false},
-		{"preset project under session preset", predecessorStrictTwo, predecessorStrict, true},
-		{"preset project under custom session", predecessorStrictTwo, custom, true},
+		{"preset project under session preset", predecessorNoReview, predecessorStrict, true},
+		{"preset project under custom session", predecessorNoReview, custom, true},
 		{"no project file", "", predecessorStrict, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -270,7 +270,7 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 		{name: "active session rotation with explicit kind", target: "project", project: explicitKind, sessionKey: "lane.build.models", sessionValue: modelList,
 			wantModel: "grok-4.7", wantModelChoice: "list", wantGroupKind: true},
 		{name: "blank session model rotation", target: "project", session: "lane.build.models=\n", wantGroupKind: true},
-		{name: "environment scalar during explicit kind repair", target: "project", project: explicitKind + "role.designer.model=grok\n",
+		{name: "environment scalar during explicit kind repair", target: "project", project: explicitKind + "role.scouter.model=grok\n",
 			envKey: "SOHO_LANE_BUILD_MODEL", envValue: "grok-4.7", wantModel: "grok-4.7", wantModelChoice: "lane", wantStoredModel: "grok", wantGroupKind: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

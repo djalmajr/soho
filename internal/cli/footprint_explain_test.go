@@ -242,7 +242,7 @@ func TestExplainCommandFootprintLine(t *testing.T) {
 		}
 		// SOH-559: the shipped preset has no planners lane, so the listing
 		// ends with the reviewers group.
-		want := "Panels: 4.\nbuilders: implementer, grok, model grok-4.7, idle\nreviewers: not started\n\nRecommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.\nBuilders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here.\n"
+		want := "Panels: 4.\nbuild: implementer, grok, model grok-4.7, idle\nreview: not started\n\nRecommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.\nBuilders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here.\n"
 		if out != want {
 			t.Fatalf("out:\n%s\nwant:\n%s", out, want)
 		}
