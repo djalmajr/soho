@@ -359,7 +359,10 @@ func runRetirementStatusScenario(t *testing.T, invocations map[string][]retireSt
 			if err := json.Unmarshal([]byte(out), &obj); err != nil {
 				t.Fatal(err)
 			}
-			for key, want := range map[string]any{"agent": "build", "status": "quota", "report": "", "lane": "build", "kind": "grok", "model": "grok-4.7", "renewal": "", "task_s": nil, "activity_s": nil} {
+			// SOH-559: the JSON lane names the role's effective lane, like the
+			// warning line and the friction record; the recorded column is a
+			// raw-roster fact, not a status annotation.
+			for key, want := range map[string]any{"agent": "build", "status": "quota", "report": "", "lane": "builders", "kind": "grok", "model": "grok-4.7", "renewal": "", "task_s": nil, "activity_s": nil} {
 				if v, ok := obj[key]; !ok || !reflect.DeepEqual(v, want) {
 					t.Fatalf("quota %s=%v (present=%t), want %v", key, v, ok, want)
 				}
