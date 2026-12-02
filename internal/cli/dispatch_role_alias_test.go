@@ -20,16 +20,12 @@ const aliasDispatchConf = "lane.build.roles=implementer,scouter\nlane.review.rol
 // keep the retired name itself.
 func aliasDispatchFixture(t *testing.T, conf string) *dispatchArrivalFixture {
 	t.Helper()
-	f := roleDispatchFixture(t)
+	f := laneConfDispatchFixture(t, conf)
 	for _, retired := range []string{"tasker", "documenter", "tester", "designer", "critical-implementer", "researcher", "security-reviewer", "ui-reviewer", "validator"} {
 		if err := os.Remove(filepath.Join(f.root, "roles", retired+".md")); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Join(f.root, ".agents"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeRoleFixture(t, filepath.Join(f.root, ".agents", "soho.conf"), conf)
 	return f
 }
 
