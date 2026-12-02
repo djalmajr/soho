@@ -111,32 +111,36 @@ func installJailExecutable(t *testing.T, dir, name string) string {
 	return target
 }
 
-// jailReexecRole is the Go-side re-exec routing for the jail's bounded
-// probe tests: the test binary itself answers as the capability tool or
-// holds the inherited stdout through its own Go child. It runs before
-// fakecli routing and only acts when the role marker is set.
-func jailReexecRole() bool {
-	switch os.Getenv("SOHO_HCBACKEND_TEST_ROLE") {
-	case "answer":
+const (
+	jailProbeAnswer = "jail-test-answer"
+	jailProbeHold   = "jail-test-hold"
+	jailHoldArg     = "__soho_jail_hold_stdout"
+)
+
+// jailReexecRole routes the two fixture-local executable names before fakecli.
+// Both accept the real capability query; the hold fixture can also start its
+// own child to keep the inherited stdout pipe open.
+func jailReexecRole() {
+	name := filepath.Base(os.Args[0])
+	if name == jailProbeHold && len(os.Args) == 2 && os.Args[1] == jailHoldArg {
+		time.Sleep(5 * time.Second)
+		os.Exit(0)
+	}
+	if len(os.Args) != 3 || os.Args[1] != "capabilities" || os.Args[2] != "--json" {
+		return
+	}
+	switch name {
+	case jailProbeAnswer:
 		_, _ = os.Stdout.WriteString(jailCapabilitiesOK)
 		os.Exit(0)
-	case "hold":
-		self, err := os.Executable()
-		if err != nil {
-			os.Exit(3)
-		}
-		child := exec.Command(self, "capabilities", "--json")
+	case jailProbeHold:
+		child := exec.Command(os.Args[0], jailHoldArg)
 		child.Stdout = os.Stdout
-		child.Env = append(os.Environ(), "SOHO_HCBACKEND_TEST_ROLE=holder")
 		if err := child.Start(); err != nil {
 			os.Exit(4)
 		}
 		os.Exit(0)
-	case "holder":
-		time.Sleep(5 * time.Second)
-		os.Exit(0)
 	}
-	return false
 }
 
 // linkedTree lays out a linked-worktree pointer at worktree/.git pointing
@@ -660,22 +664,19 @@ func TestStartWorkerJailGrantsCanonicalCoordinatesUnderRegistry(t *testing.T) {
 // probe: without WaitDelay the held pipe blocked cmd.Run ~5.3s.)
 func TestRunJailCapabilitiesProbeNormalAnswerVersusHeldPipe(t *testing.T) {
 	skipUnlessDarwinJail(t)
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SOHO_HCBACKEND_TEST_ROLE", "answer")
+	dir := t.TempDir()
+	answer := installJailExecutable(t, dir, jailProbeAnswer)
+	hold := installJailExecutable(t, dir, jailProbeHold)
 	began := time.Now()
-	raw, err := runJailCapabilities(context.Background(), self)
+	raw, err := runJailCapabilities(context.Background(), answer)
 	if err != nil || !jailCapabilitiesAccepted(raw) {
 		t.Fatalf("answering fixture: raw=%q err=%v", raw, err)
 	}
 	if elapsed := time.Since(began); elapsed > 3*time.Second {
 		t.Fatalf("answering fixture took %s", elapsed)
 	}
-	t.Setenv("SOHO_HCBACKEND_TEST_ROLE", "hold")
 	began = time.Now()
-	raw, err = runJailCapabilities(context.Background(), self)
+	raw, err = runJailCapabilities(context.Background(), hold)
 	elapsed := time.Since(began)
 	t.Logf("held-pipe probe returned after %s (err != nil expected)", elapsed)
 	if err == nil || raw != nil {
