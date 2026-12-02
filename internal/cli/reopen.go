@@ -66,6 +66,15 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if err != nil {
 		platform.Die("reopen: "+err.Error(), 2)
 	}
+	// A stored jail opt-in is read here, before any destructive step: a
+	// malformed choice refuses the reopen with the old worker untouched,
+	// and a well-formed one is re-carried to the replacement below rather
+	// than silently dropped. Rows without the column behave exactly as
+	// before the column existed.
+	jailDir, jailErr := spawn.RosterAIJail(fields)
+	if jailErr != nil {
+		platform.Die("reopen: "+jailErr.Error(), 2)
+	}
 	field := func(index int) string {
 		if index < len(fields) {
 			return fields[index]
@@ -84,6 +93,13 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		}
 	}
 	newModel, newEffort = crushReopenCarry(kind, mcp, newModel, newEffort)
+	// A jail opt-in was admitted for a managed native Claude launch only. A
+	// kind transition away from that shape, in either direction, refuses
+	// before the release half: the opt-in is never discarded to buy a
+	// successful reopen.
+	if jailDir != "" && (wkind != "claude" || kind != "claude") {
+		platform.Die("reopen: the stored worker jail choice is unsupported for this worker", 2)
+	}
 	// Same-kind managed native Core OMP is the only native reopen admitted.
 	// A kind transition involving OMP, another unsupported profile and an
 	// unprovable owner keep the earlier refusal before any destructive step.
@@ -175,6 +191,12 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	for _, name := range envDrop {
 		spawnArgs = append(spawnArgs, "--env-drop", name)
+	}
+	if jailDir != "" {
+		// The exact stored directory, never a re-derived one; the shared
+		// preflight below re-admits it (tool, paths, identity) before the
+		// release half can touch the old worker.
+		spawnArgs = append(spawnArgs, "--ai-jail", jailDir)
 	}
 	if native != "" {
 		spawnArgs = append(spawnArgs, "--")

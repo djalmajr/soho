@@ -689,3 +689,70 @@ func TestRunJailCapabilitiesProbeNormalAnswerVersusHeldPipe(t *testing.T) {
 		t.Fatalf("probe lingered %s with the stdout pipe still held: the drain is not bounded", elapsed)
 	}
 }
+
+// The public preflight seam is what the spawn CLI gate calls before it
+// touches any worker state: it must answer the exact admission the launch
+// applies, read-only, with the same fixed refusals.
+func TestPreflightWorkerJailBindsTheLaunchAdmissionReadOnly(t *testing.T) {
+	skipUnlessDarwinJail(t)
+	f := newJailFixture(t)
+	calls, probedExe := stubJailCapabilities(t, func() ([]byte, error) { return []byte(jailCapabilitiesOK), nil })
+	env, _ := f.readyEnv(t)
+	base := filepath.Dir(f.worktree)
+	registry := filepath.Join(base, "registry")
+	mkdirAll(t, registry)
+	pending := filepath.Join(registry, "reports", "w7")
+	start := jailStart(f)
+	start.RegistryDir = registry
+	start.WorkerJail = &transport.WorkerJailLaunch{SessionDir: f.session, ReportDir: pending}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure != nil {
+		t.Fatalf("preflight refused a pending report directory: %+v", failure)
+	}
+	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("preflight wrote the report directory it only admits: %v", err)
+	}
+	if *calls == 0 || *probedExe != f.aiJail {
+		t.Fatalf("preflight probed %d times, exe=%q", *calls, *probedExe)
+	}
+	bare := start
+	bare.WorkerJail = nil
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, bare); failure == nil ||
+		failure.Kind != transport.FailureCommand || failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("spec-free preflight: %+v", failure)
+	}
+	nested := start
+	nested.WorkerJail = &transport.WorkerJailLaunch{SessionDir: f.session, ReportDir: f.session}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, nested); failure == nil ||
+		failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("report grant nesting the session: %+v", failure)
+	}
+	unsupported := start
+	unsupported.Kind = "codex"
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, unsupported); failure == nil ||
+		failure.Message != "worker jail is unsupported for this launch" {
+		t.Fatalf("unsupported kind: %+v", failure)
+	}
+	mkdirAll(t, filepath.Dir(pending))
+	if err := os.WriteFile(pending, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure == nil ||
+		failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("file standing at the report path: %+v", failure)
+	}
+	if body, err := os.ReadFile(pending); err != nil || string(body) != "x" {
+		t.Fatalf("preflight consumed the file at the report path: %q err=%v", body, err)
+	}
+	symlink := filepath.Join(base, "elsewhere")
+	mkdirAll(t, symlink)
+	if err := os.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symlink, pending); err != nil {
+		t.Fatal(err)
+	}
+	if failure := PreflightWorkerJail(context.Background(), env, f.claude, start); failure == nil ||
+		failure.Message != "worker jail launch is invalid" {
+		t.Fatalf("symlink standing at the report path: %+v", failure)
+	}
+}

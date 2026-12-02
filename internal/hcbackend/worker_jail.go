@@ -190,48 +190,57 @@ func jailVersionAtLeast(version string, major, minor int) bool {
 	return gotMajor > major || (gotMajor == major && gotMinor >= minor)
 }
 
-// wrapWorkerJail turns the resolved assistant launch into the jailed one and
-// returns the jail program, argv, the canonical launch directory terminal.run
-// must carry, and the child-environment map, or the one fixed refusal. It
-// never creates a directory and never touches the filesystem outside stat
-// and the Git metadata reads its grants are built from.
-//
-// The assistant element after "--" stays the launcher's resolved path (its
-// basename is part of how the assistant identifies itself: the orchestrator's
-// t170q receipt shows a versioned physical path behaving differently from
-// the "claude" symlink). Grants, containment and the terminal.run cwd travel
-// only in canonical coordinates.
-func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, program string, args []string, cwd string, envOverrides map[string]string) (string, []string, string, map[string]string, *transport.Failure) {
+// jailAdmitted is the admission result: the canonical jail program, the
+// read-only mappings (the assistant's own directories first, then the Git
+// metadata), the writable mappings in launch order, and the canonical
+// launch directory and session directory the child environment carries.
+type jailAdmitted struct {
+	jailProgram string
+	readOnly    []string
+	writable    []string
+	cwd         string
+	session     string
+}
+
+// jailAdmit applies every gate and path rule of a jailed launch and is the
+// single admission the final launch wrap and the read-only CLI preflight
+// share, so both bind the same canonical paths. It creates and writes
+// nothing. reportMayBePending serves the preflight alone: a report
+// directory the caller has not staged yet is admitted at its resolved
+// future coordinates; every other rule, including the ones on a report
+// directory that already exists, binds exactly as in the launch.
+func (b *backend) jailAdmit(ctx context.Context, start transport.Start, program string, cwd string, envOverrides map[string]string, reportMayBePending bool) (jailAdmitted, *transport.Failure) {
+	var none jailAdmitted
 	jail := start.WorkerJail
 	if runtime.GOOS != "darwin" || start.Kind != "claude" || start.LaunchProfile != "" || start.WorkerExit == nil || start.WorkerExit.Adapter != "" {
-		return "", nil, "", nil, jailUnsupported()
+		return none, jailUnsupported()
 	}
 	resolved, found := platform.FindExecutable(jailExecutableName, b.env, platform.Current())
 	if !found {
-		return "", nil, "", nil, jailExecutableUnavailable()
+		return none, jailExecutableUnavailable()
 	}
 	looked, err := b.absPath(resolved)
 	if err != nil || !filepath.IsAbs(looked) {
-		return "", nil, "", nil, jailExecutableUnavailable()
+		return none, jailExecutableUnavailable()
 	}
 	aiJail, ok := jailCanonicalFile(looked)
 	if !ok {
-		return "", nil, "", nil, jailExecutableUnavailable()
+		return none, jailExecutableUnavailable()
 	}
 	raw, err := runJailCapabilities(ctx, aiJail)
 	if err != nil || !jailCapabilitiesAccepted(raw) {
-		return "", nil, "", nil, jailUnavailable()
+		return none, jailUnavailable()
 	}
 	if !jailGrantSyntax(program) {
-		return "", nil, "", nil, jailLaunchInvalid()
+		return none, jailLaunchInvalid()
 	}
 	cProgram, ok := jailCanonicalFile(program)
 	if !ok {
-		return "", nil, "", nil, jailLaunchInvalid()
+		return none, jailLaunchInvalid()
 	}
 	launcherDir, ok := jailCanonicalDir(filepath.Dir(program))
 	if !ok {
-		return "", nil, "", nil, jailLaunchInvalid()
+		return none, jailLaunchInvalid()
 	}
 	// The launcher directory and the directory of the canonical binary are
 	// both read-only mappings; they differ exactly when the launcher is a
@@ -246,19 +255,19 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	// ancestor can never select a mapping the caller did not grant.
 	cCwd, ok := jailCanonicalDir(cwd)
 	if !ok {
-		return "", nil, "", nil, jailLaunchInvalid()
+		return none, jailLaunchInvalid()
 	}
 	gitDirs, ok := jailGitMetadataDirs(cCwd)
 	if !ok {
-		return "", nil, "", nil, jailLaunchInvalid()
+		return none, jailLaunchInvalid()
 	}
 	cSession, ok := jailCanonicalDir(jail.SessionDir)
 	if !ok {
-		return "", nil, "", nil, jailLaunchInvalid()
+		return none, jailLaunchInvalid()
 	}
-	cReport, ok := jailCanonicalDir(jail.ReportDir)
+	cReport, ok := jailCanonicalReportDir(jail.ReportDir, reportMayBePending)
 	if !ok {
-		return "", nil, "", nil, jailLaunchInvalid()
+		return none, jailLaunchInvalid()
 	}
 	writable := []string{cCwd, cSession, cReport}
 	// Two writable roots that nest (or alias each other) erase the
@@ -267,7 +276,7 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	for i := range writable {
 		for j := i + 1; j < len(writable); j++ {
 			if writable[i] == writable[j] || jailPathContains(writable[i], writable[j]) || jailPathContains(writable[j], writable[i]) {
-				return "", nil, "", nil, jailLaunchInvalid()
+				return none, jailLaunchInvalid()
 			}
 		}
 	}
@@ -277,7 +286,7 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	for _, ro := range append(readOnly, gitDirs...) {
 		for _, rw := range writable {
 			if jailPathContains(ro, rw) || ro == rw {
-				return "", nil, "", nil, jailLaunchInvalid()
+				return none, jailLaunchInvalid()
 			}
 		}
 	}
@@ -286,7 +295,7 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	for _, gitDir := range gitDirs {
 		for _, rw := range []string{cSession, cReport} {
 			if jailPathContains(gitDir, rw) || jailPathContains(rw, gitDir) || gitDir == rw {
-				return "", nil, "", nil, jailLaunchInvalid()
+				return none, jailLaunchInvalid()
 			}
 		}
 	}
@@ -296,11 +305,11 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	if start.RegistryDir != "" {
 		cRegistry, ok := jailCanonicalDir(start.RegistryDir)
 		if !ok {
-			return "", nil, "", nil, jailLaunchInvalid()
+			return none, jailLaunchInvalid()
 		}
 		for _, rw := range writable {
 			if rw == cRegistry || jailPathContains(rw, cRegistry) {
-				return "", nil, "", nil, jailLaunchInvalid()
+				return none, jailLaunchInvalid()
 			}
 		}
 	}
@@ -313,26 +322,48 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	}
 	for _, name := range jailForwardedEnvNames {
 		if dropped[name] {
-			return "", nil, "", nil, jailLaunchInvalid()
+			return none, jailLaunchInvalid()
 		}
 	}
 	if existing, present := envOverrides[jailSessionEnvName]; present && !jailSameDir(existing, cSession) {
-		return "", nil, "", nil, jailLaunchInvalid()
+		return none, jailLaunchInvalid()
 	}
+	admitted := jailAdmitted{jailProgram: aiJail, cwd: cCwd, session: cSession, writable: writable}
+	admitted.readOnly = append(append(make([]string, 0, len(readOnly)+len(gitDirs)), readOnly...), gitDirs...)
+	return admitted, nil
+}
 
+// wrapWorkerJail turns the resolved assistant launch into the jailed one and
+// returns the jail program, argv, the canonical launch directory terminal.run
+// must carry, and the child-environment map, or the one fixed refusal. The
+// grant rules are jailAdmit's; this function only assembles the child
+// environment and the argv from the admitted canonical mappings, so the
+// preflight and the launch bind the same admission. It never creates a
+// directory and never touches the filesystem outside stat and the Git
+// metadata reads its grants are built from.
+//
+// The assistant element after "--" stays the launcher's resolved path (its
+// basename is part of how the assistant identifies itself: the orchestrator's
+// t170q receipt shows a versioned physical path behaving differently from
+// the "claude" symlink). Grants, containment and the terminal.run cwd travel
+// only in canonical coordinates.
+func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, program string, args []string, cwd string, envOverrides map[string]string) (string, []string, string, map[string]string, *transport.Failure) {
+	admitted, failure := b.jailAdmit(ctx, start, program, cwd, envOverrides, false)
+	if failure != nil {
+		return "", nil, "", nil, failure
+	}
 	env := make(map[string]string, len(envOverrides)+1)
 	for name, value := range envOverrides {
 		env[name] = value
 	}
-	env[jailSessionEnvName] = cSession
+	env[jailSessionEnvName] = admitted.session
 
-	roGrants := append(append(make([]string, 0, len(readOnly)+len(gitDirs)), readOnly...), gitDirs...)
-	argv := make([]string, 0, len(jailFixedFlags)+2*len(roGrants)+len(jailForwardedEnvNames)+2+len(args))
+	argv := make([]string, 0, len(jailFixedFlags)+2*len(admitted.readOnly)+len(jailForwardedEnvNames)+2+len(args))
 	argv = append(argv, jailFixedFlags...)
-	for _, ro := range roGrants {
+	for _, ro := range admitted.readOnly {
 		argv = append(argv, "--map", ro)
 	}
-	for _, rw := range writable {
+	for _, rw := range admitted.writable {
 		argv = append(argv, "--rw-map", rw)
 	}
 	for _, name := range jailForwardedEnvNames {
@@ -341,7 +372,71 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	argv = append(argv, "--")
 	argv = append(argv, program)
 	argv = append(argv, args...)
-	return aiJail, argv, cCwd, env, nil
+	return admitted.jailProgram, argv, admitted.cwd, env, nil
+}
+
+// PreflightWorkerJail answers, read-only and with no terminal and no
+// directory of its own, whether the exact jailed launch the caller is about
+// to request is admissible: it binds the same admission the final launch
+// applies, except that a report directory not yet staged is admitted at its
+// resolved future coordinates. Admission is not a reservation: the final
+// launch revalidates, and a caller that stages the report directory must
+// revalidate after staging. The failure is one of this file's fixed,
+// value-free refusals; a spec-free request is a caller error, refused as an
+// invalid launch.
+func PreflightWorkerJail(ctx context.Context, env platform.Env, program string, start transport.Start) *transport.Failure {
+	if start.WorkerJail == nil {
+		return jailLaunchInvalid()
+	}
+	b := &backend{env: env}
+	_, failure := b.jailAdmit(ctx, start, program, start.Cwd, start.EnvOverrides, true)
+	return failure
+}
+
+// jailCanonicalReportDir is jailCanonicalDir for the report grant. The
+// pending mode serves the read-only preflight: a not-yet-staged directory
+// that does not exist is admitted at the coordinates the staging will
+// create, by resolving its nearest existing ancestor and appending the base
+// name; anything that already stands at the path faces the launch's exact
+// rules, so a file or a symlink is never adopted by either path.
+func jailCanonicalReportDir(path string, pending bool) (string, bool) {
+	if !jailGrantSyntax(path) {
+		return "", false
+	}
+	if !pending {
+		return jailCanonicalDir(path)
+	}
+	var missing []string
+	for cur := path; ; {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			// The preflight answers with the staging outcome, and staging
+			// never creates through, nor reuses, a symlink at the report
+			// path itself: the worker's private report subtree is a real
+			// directory the caller owns or nothing at all. Usable
+			// platform aliases remain allowed on the ancestors.
+			if len(missing) == 0 && info.Mode()&os.ModeSymlink != 0 {
+				return "", false
+			}
+			canonical, ok := jailCanonicalDir(cur)
+			if !ok {
+				return "", false
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				canonical = filepath.Join(canonical, missing[i])
+			}
+			return canonical, true
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // jailGrantSyntax accepts only an absolute, cleaned path at least two
