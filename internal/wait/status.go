@@ -422,6 +422,11 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 			return res, rc
 		}
 	} else {
+		// SOH-560: the command path applies the shared pointer decision
+		// before the session observation: an ineligible nested pointer is the
+		// ordinary absence (never report-ready, never done); the inspection
+		// path decides through the source below.
+		report = core.FollowReportPointer(sd, agent, report)
 		report = observeReportSession(sd, agent, report, req.session)
 	}
 	res.report = report
@@ -650,7 +655,7 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 	if pointerInfo != nil {
 		end := platform.Now()
 		if reportNonEmptyFor(req, agent, report) {
-			if reportInfo, e := observedReportInfo(req, report); e == nil {
+			if reportInfo, e := observedReportInfo(req, agent, report); e == nil {
 				end = reportInfo.ModTime()
 			}
 		}
@@ -822,25 +827,18 @@ func observeReportInspect(req agentStatusRequest, agent, report string) (string,
 	}
 	s := req.source
 	name := filepath.Base(report)
-	root, approved := s.ApprovedReportRoot(report)
+	root, approved := s.ApprovedReportRoot(agent, report)
 	if !approved {
 		return "", true
 	}
-	if root == "state" {
-		info, err := s.ObserveStateReport(name)
-		if err == nil && info.Mode().IsRegular() {
-			return report, false
-		}
-		if errors.Is(err, os.ErrNotExist) {
-			return "", false
-		}
-		return "", true
-	}
-	info, err := s.ObserveScratchReport(name)
+	info, err := s.ObserveReport(agent, report)
 	if err == nil && info.Mode().IsRegular() {
 		return report, false
 	}
 	if errors.Is(err, os.ErrNotExist) {
+		if root == "state" {
+			return "", false
+		}
 		// Scratch is gone: the protected mirror, observed under the
 		// source's retained session root (never a raw reopened state
 		// path), else the pointer's own form as the normal absence.
@@ -857,9 +855,9 @@ func reportNonEmptyFor(req agentStatusRequest, agent, report string) bool {
 		return false
 	}
 	if req.source == nil {
-		return reportNonEmpty(report)
+		return reportNonEmpty(req.stateDir, agent, report)
 	}
-	info, err := observedReportInfo(req, report)
+	info, err := observedReportInfo(req, agent, report)
 	if err != nil {
 		return false
 	}
@@ -1309,7 +1307,7 @@ func queuedPromptPathFor(req agentStatusRequest, agent, marker string) (string, 
 		if stateBrief {
 			info, err = source.ObserveFile("briefs", filepath.Base(path))
 		} else {
-			info, err = source.ObserveReport(path)
+			info, err = source.ObserveReport(agent, path)
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
@@ -1350,7 +1348,7 @@ func inspectRestartTask(agent, sd string, boot time.Time, svc transport.Services
 	}
 	current, _ := pointer.Get("current")
 	task.Current, _ = current.(string)
-	if task.Current == "" || reportNonEmpty(task.Current) {
+	if task.Current == "" || reportNonEmpty(sd, agent, task.Current) {
 		return task
 	}
 	stamp := restartReportStamp.FindStringSubmatch(filepath.Base(task.Current))
@@ -1388,8 +1386,10 @@ func inspectRestartTask(agent, sd string, boot time.Time, svc transport.Services
 	}
 	base := strings.TrimSuffix(filepath.Base(task.Current), ".md")
 	task.Brief = filepath.Join(sd, "briefs", base+".md")
-	if filepath.Clean(filepath.Dir(task.Current)) != filepath.Join(sd, "reports") {
-		// Scratch artifacts may have disappeared with /tmp; retain their path.
+	if !core.ApprovedStateReportParent(sd, agent, task.Current) {
+		// Scratch artifacts may have disappeared with /tmp; retain their
+		// path. The nested state form of the expected worker is a state
+		// brief, not a scratch artifact.
 		task.Brief = filepath.Join(filepath.Dir(task.Current), base+".brief.md")
 	}
 	task.Code = 0

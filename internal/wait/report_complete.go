@@ -132,8 +132,11 @@ func reportWorkingFinalLimit(sd, agent, report string, ctx *core.Config, env pla
 
 // reportCompleteForTask judges the report file's current bytes against the
 // shape recorded for the task's role (the recorded role, then the roster).
+// SOH-560: a nested pointer's bytes come through the confined open, never a
+// pathname re-open a replaced link could redirect; flat and scratch reports
+// keep the command's direct text read.
 func reportCompleteForTask(sd, agent, report string) bool {
-	text, err := platform.ReadTextFile(report)
+	text, err := core.ReadReportText(sd, agent, report)
 	if err != nil {
 		return false
 	}
@@ -197,7 +200,11 @@ func reportCarriesCompletionMarker(text string) bool {
 // reportIsComplete check, reused unchanged). A role with no declared shape
 // completes on the marker alone. Unreadable or empty files are unfinished.
 func atomicReportFinished(sd, agent, report string) bool {
-	text, err := platform.ReadTextFile(report)
+	// SOH-560: the atomic fast path reads the assigned report through the
+	// confined open, so an entry replaced for a link after the pointer check
+	// finishes the pass with no bytes instead of finishing the task on the
+	// linked target.
+	text, err := core.ReadReportText(sd, agent, report)
 	if err != nil || text == "" {
 		return false
 	}

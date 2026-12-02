@@ -454,12 +454,35 @@ func promoteReportPointer(sd, agent string) (pointer string, refusal string, cod
 	if !filepath.IsAbs(pointer) {
 		return pointer, fmt.Sprintf("promote: the assigned task '%s' report pointer %q is not an absolute path; deliver the report before promoting", agent, pointer), promoteRefused
 	}
-	info, err := os.Stat(pointer)
-	if err != nil {
+	// SOH-560: a pointer naming a nested state shape that is not this
+	// worker's own (a peer's directory, a planted link, a deeper path) does
+	// not name this worker's report: refused like any other unusable target,
+	// never resolved through the foreign directory. Flat and scratch
+	// pointers keep the historical rules below.
+	if core.FollowReportPointer(sd, agent, pointer) == "" {
+		return pointer, fmt.Sprintf("promote: the assigned task '%s' report pointer %q names a nested report that is not this worker's own; deliver the report before promoting", agent, pointer), promoteRefused
+	}
+	// SOH-560: the existence/regularity decision and the readability probe
+	// are the anchored ones: a nested final entry replaced for a link after
+	// the gate above refuses like any other unusable target, never a read of
+	// the linked target through a plain pathname. Flat and scratch pointers
+	// keep the historical stat, open and one-byte probe.
+	info, err := core.StatReport(sd, agent, pointer)
+	if errors.Is(err, os.ErrNotExist) {
 		return pointer, fmt.Sprintf("promote: the assigned task '%s' report pointer %q does not name an existing file; deliver the report before promoting", agent, pointer), promoteRefused
 	}
-	if !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() {
 		return pointer, fmt.Sprintf("promote: the assigned task '%s' report pointer %q is not a regular file; deliver the report before promoting", agent, pointer), promoteRefused
+	}
+	if core.ClassifyReportPointer(sd, agent, pointer) == core.ReportPointerOwnNested {
+		text, err := core.ReadNestedReportText(sd, agent, pointer)
+		if err != nil {
+			return pointer, fmt.Sprintf("promote: the assigned task '%s' report pointer %q is not readable; deliver the report before promoting", agent, pointer), promoteRefused
+		}
+		if text == "" {
+			return pointer, fmt.Sprintf("promote: the assigned task '%s' report pointer %q names an empty report; deliver the report before promoting", agent, pointer), promoteRefused
+		}
+		return pointer, "", 0
 	}
 	target, err := os.Open(pointer)
 	if err != nil {
