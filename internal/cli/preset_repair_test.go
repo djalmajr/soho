@@ -55,7 +55,7 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 						return
 					}
 					ctx := core.LoadConfig(env, cwd)
-					if strings.Contains(got, "lane.build.") || strings.Contains(got, "lane.critical.") ||
+					if strings.Contains(got, "lane.critical.") ||
 						core.FileLaneSignature(conf) != "" || core.FileKeyValue(conf, "lane.build.kind") != "pi" ||
 						core.LaneCapacity(&ctx, "build", env) != wantCapacity || core.PanesValue(&ctx, env) != panes || core.PaneMode(&ctx, env) != mode {
 						t.Fatalf("predecessor did not migrate: conf=%q stderr=%q", got, stderr)
@@ -91,7 +91,7 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 			case "session":
 				path = filepath.Join(env.Get("SOHO_DIR"), "ws", "session.conf")
 			}
-			input := tc.form + tc.roles + "lane.build.kind=pi\nlane.unknown.models=model\n"
+			input := tc.form + tc.roles + "lane.builders.kind=pi\nlane.unknown.models=model\n"
 			tm6Write(t, path, input)
 			if tc.name == "higher preset beside custom user" {
 				tm6Write(t, project, "panes=4\nlane.tools.roles=\n")
@@ -102,7 +102,7 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 			}
 			var groupAdvice, orphanAdvice string
 			for _, line := range strings.Split(out, "\n") {
-				if strings.Contains(line, "lane.build.kind") && strings.HasPrefix(line, "warn") {
+				if strings.Contains(line, "lane.builders.kind") && strings.HasPrefix(line, "warn") {
 					groupAdvice = line
 				}
 				if strings.Contains(line, "lane.unknown.models") {
@@ -118,7 +118,7 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 				}
 				code, out, stderr = runIn(t, strings.Fields(tc.command)[1:], env, cwd)
 				if got := mustRead(t, path); code != 0 || !strings.Contains(got, "lane.build.kind=pi") ||
-					strings.Contains(got, "lane.build.kind=") || strings.Contains(got, "lane.unknown.models=") {
+					strings.Contains(got, "lane.builders.kind=") || strings.Contains(got, "lane.unknown.models=") {
 					t.Fatalf("advertised repair: code=%d out=%q stderr=%q conf=%q", code, out, stderr, got)
 				}
 			} else if groupAdvice == "" || orphanAdvice == "" || strings.Contains(groupAdvice+orphanAdvice, "doctor --fix") {

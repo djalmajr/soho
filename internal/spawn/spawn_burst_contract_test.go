@@ -359,7 +359,7 @@ func TestSpawnBurstContract(t *testing.T) {
 		if got := burstJSONString(t, obj, "name", "e"); got != "reviewer" {
 			t.Fatalf("name=%q, want the lane occupant; %s", got, stdout)
 		}
-		if !strings.Contains(stderr, "lane 'review' is full (1 of 1: reviewer). Run 'wait reviewer', then dispatch.") {
+		if !strings.Contains(stderr, "lane 'reviewers' is full (1 of 1: reviewer). Run 'wait reviewer', then dispatch.") {
 			t.Fatalf("stderr=%q", stderr)
 		}
 		if rows := burstRosterRows(t, f); len(rows) != 1 {

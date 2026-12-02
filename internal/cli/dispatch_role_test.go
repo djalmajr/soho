@@ -173,6 +173,8 @@ func TestDispatchSecurityBriefUsesRosterRole(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := roleDispatchFixture(t)
+			delete(f.env, "SOHO_LANE_BUILD_ROLES")
+			delete(f.env, "SOHO_LANE_REVIEW_ROLES")
 			writeRoleFixture(t, filepath.Join(f.root, "roles", "critical-implementer.md"), "---\nname: critical-implementer\nmode: edit\n---\nEdit role instructions.\n")
 			writeRoleFixture(t, filepath.Join(f.root, "roles", "alternate-editor.md"), "---\nname: alternate-editor\nmode: edit\n---\nEdit role instructions.\n")
 			writeRoleFixture(t, f.brief, tc.body)
@@ -688,6 +690,8 @@ func TestDispatchOMPReadOnlyBriefNamesSpawnRemedy(t *testing.T) {
 func laneConfDispatchFixture(t *testing.T, conf string) *dispatchArrivalFixture {
 	t.Helper()
 	f := roleDispatchFixture(t)
+	delete(f.env, "SOHO_LANE_BUILD_ROLES")
+	delete(f.env, "SOHO_LANE_REVIEW_ROLES")
 	if err := os.MkdirAll(filepath.Join(f.root, ".agents"), 0o700); err != nil {
 		t.Fatal(err)
 	}
