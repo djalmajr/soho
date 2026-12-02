@@ -89,9 +89,8 @@ func TestLaneWorkersSkipRolesOutsideEveryLane(t *testing.T) {
 }
 
 func TestLaneWorkersPresetKeepsLegacyLaneSpelling(t *testing.T) {
-	// Mutation captured: dropping RosterLaneName loses the legacy spelling
-	// for admitted roles (the rows below stop counting); skipping the
-	// admission check counts the unknown custom role recorded as builders.
+	// With lanes on, role membership governs historical rows. With lanes
+	// off, the preset still maps the stored legacy lane names.
 	env, repo := fixture(t)
 	bin := t.TempDir()
 	if _, err := fakecli.Install(t, bin, "herdr", nil); err != nil {
@@ -101,22 +100,30 @@ func TestLaneWorkersPresetKeepsLegacyLaneSpelling(t *testing.T) {
 	env["PATH"] = bin + string(os.PathListSeparator) + env["PATH"]
 	ctx := LoadConfig(env, repo)
 	state := StateDir(&ctx, env, repo)
-	RosterAppend(state, []string{"old-build", "pane-1", "pi", "implementer", "pi", "pane-1", repo, "now", "m", "task", "implementer", "build"})
-	RosterAppend(state, []string{"old-review", "pane-2", "codex", "reviewer", "openai", "pane-2", repo, "now", "m", "task", "reviewer", "review"})
+	RosterAppend(state, []string{"old-build", "pane-1", "pi", "implementer", "pi", "pane-1", repo, "now", "m", "task", "implementer", "builders"})
+	RosterAppend(state, []string{"old-review", "pane-2", "codex", "reviewer", "openai", "pane-2", repo, "now", "m", "task", "reviewer", "reviewers"})
 	// A custom role the presets never list, recorded with the current
 	// (post-migration) lane name: admitted by no lane, so charged to none.
-	RosterAppend(state, []string{"custom", "pane-3", "pi", "myworker", "pi", "pane-3", repo, "now", "m", "task", "myworker", "builders"})
+	RosterAppend(state, []string{"custom", "pane-3", "pi", "myworker", "pi", "pane-3", repo, "now", "m", "task", "myworker", "build"})
 	// A row without the lane column still sits in its role's effective lane:
 	// the missing column cannot keep it out (SOH-559).
 	RosterAppend(state, []string{"nocol", "pane-4", "pi", "implementer", "pi", "pane-4", repo, "now", "m", "task", "implementer"})
-	if rows := LaneWorkers(state, "builders", &ctx, env, repo); strings.Join(laneMemberNames(rows), " ") != "old-build nocol" {
-		t.Fatalf("builders lane = %v, want the legacy-spelled impl row and the role's no-column row", laneMemberNames(rows))
+	if rows := LaneWorkers(state, "build", &ctx, env, repo); strings.Join(laneMemberNames(rows), " ") != "old-build nocol" {
+		t.Fatalf("build lane = %v, want the legacy-spelled impl row and the role's no-column row", laneMemberNames(rows))
 	}
-	if rows := LaneWorkers(state, "reviewers", &ctx, env, repo); strings.Join(laneMemberNames(rows), " ") != "old-review" {
-		t.Fatalf("reviewers lane = %v, want the legacy-spelled reviewer row", laneMemberNames(rows))
+	if rows := LaneWorkers(state, "review", &ctx, env, repo); strings.Join(laneMemberNames(rows), " ") != "old-review" {
+		t.Fatalf("review lane = %v, want the legacy-spelled reviewer row", laneMemberNames(rows))
 	}
 	if !RoleAdmitted(&ctx, "implementer", env) || RoleAdmitted(&ctx, "myworker", env) || RoleAdmitted(&ctx, "", env) {
 		t.Fatal("RoleAdmitted disagrees with the preset membership")
+	}
+	off := env.Clone()
+	off["SOHO_LANES"] = "off"
+	if rows := LaneWorkers(state, "build", &ctx, off, repo); strings.Join(laneMemberNames(rows), " ") != "old-build custom" {
+		t.Fatalf("lanes=off build lane = %v, want the two recorded rows", laneMemberNames(rows))
+	}
+	if rows := LaneWorkers(state, "review", &ctx, off, repo); strings.Join(laneMemberNames(rows), " ") != "old-review" {
+		t.Fatalf("lanes=off review lane = %v, want the legacy-spelled reviewer row", laneMemberNames(rows))
 	}
 }
 
