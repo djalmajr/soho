@@ -153,11 +153,9 @@ func detachedRosterAgents(root string, env platform.Env) []any {
 // goes through platform.StateProjectRoot — the same canonical-root helper the
 // detached entry and the attached flow use, so a worktree's or a project
 // subdirectory's row is judged by the root that owns the state, never by a
-// divergent config below the checkout. The role then goes through
-// core.ResolveLegacyRoleName (legacy aliases, project role files and
-// lane-named retired roles keep the precedence, resolved at that root) and
-// core.RoleAdmitted (the effective lane set, with lanes=off admitting
-// everything). The decision reads the root's own project layer and that
+// divergent config below the checkout. The same core.RosterRoleAdmitted
+// helper applies alias precedence and the effective lane set, with lanes=off
+// admitting every role. The decision reads the root's own project layer and that
 // workspace's session layer through core's read-only seam, and applies them
 // only when the identity verifies: the resolved root must be an existing root
 // whose own state arithmetic lands on the very workspace directory being
@@ -202,8 +200,7 @@ func (a *detachedLaneAdmitter) admitted(workspace, dir, cwd, role string) bool {
 	if entry.ctx == nil {
 		return true
 	}
-	name := core.ResolveLegacyRoleName(entry.ctx, a.env, entry.root, role)
-	return core.RoleAdmitted(entry.ctx, name.Role, a.env)
+	return core.RosterRoleAdmitted(entry.ctx, a.env, entry.root, role)
 }
 
 func detachedPreviousRole(history, role string) string {

@@ -288,8 +288,7 @@ func cmdRoster(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 			// status to omit workers whose role has no effective lane, even
 			// when the recorded pane is stale or the recorded lane still exists.
 			view := waitpkg.AgentPanelStatus{State: "not-in-roster"}
-			roleName := core.ResolveLegacyRoleName(ctx, env, cwd, role)
-			if core.RoleAdmitted(ctx, roleName.Role, env) {
+			if core.RosterRoleAdmitted(ctx, env, cwd, role) {
 				view = waitpkg.InspectRosterRowPanelStatus(waitpkg.AgentStatusRequest{
 					StateDir: sd, SessionID: ws, Agent: name, Cwd: cwd,
 					Config: ctx, Env: env, Services: svc,

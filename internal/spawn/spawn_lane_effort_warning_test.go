@@ -69,12 +69,11 @@ func TestSpawnLaneEffortPrecedence(t *testing.T) {
 				}
 			}
 			if tc.reuse {
-				// SOH-559: the reuse row sits in the review lane through its
-				// recorded column; a second lane keeps its reviewer role
-				// admitted, which is what keeps that row charged in the first
-				// place.
-				f.ctx.Entries["lane_sec_roles"] = core.ConfigEntry{Value: "reviewer", Source: "project"}
-				f.ctx.Order = append(f.ctx.Order, "lane_sec_roles")
+				// SOH-559: the review lane itself lists both the requested
+				// role and the recorded role of the reuse row, which is what
+				// puts that row in the lane; the recorded column decides
+				// nothing on its own.
+				f.ctx.Entries["lane_review_roles"] = core.ConfigEntry{Value: "security-reviewer,reviewer", Source: "project"}
 				f.roster(t, strings.TrimSuffix(laneReuseRow("audit", f.cwd), "\tnone")+"\tinherit")
 			}
 			args := []string{"security-reviewer", "--name", "audit"}

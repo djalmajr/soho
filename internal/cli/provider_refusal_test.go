@@ -32,7 +32,14 @@ func TestProviderRefusalCommands(t *testing.T) {
 				if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &got); err != nil {
 					t.Fatalf("exit=%d out=%q stderr=%q err=%v", rc, out, stderr, err)
 				}
-				for key, want := range map[string]any{"status": tc.status, "cause": tc.cause, "lane": "build", "kind": "codex", "model": "model-x"} {
+				// SOH-559: the status line carries the role's effective lane
+				// (the preset spelling), the wait line still quotes the
+				// recorded column (the wait lifecycle keeps its contract).
+				wantLane := "build"
+				if cmd == "status" {
+					wantLane = "builders"
+				}
+				for key, want := range map[string]any{"status": tc.status, "cause": tc.cause, "lane": wantLane, "kind": "codex", "model": "model-x"} {
 					if got[key] != want {
 						t.Errorf("%s=%v want=%v output=%s", key, got[key], want, out)
 					}

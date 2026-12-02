@@ -590,7 +590,9 @@ func retireStatusCase(t *testing.T, name string) retireStatusScenario {
 					t.Fatalf("friction log: %v", err)
 				}
 				line := normFrictionContent(f.norm(string(log)))
-				want := "TS\twarning\tstatus\tquota: agent 'build' lane=build kind=grok model=grok-4.7 : Error: quota exceeded for this account\n"
+				// SOH-559: the quota warning names the role's effective lane,
+				// not the legacy spelling the row recorded.
+				want := "TS\twarning\tstatus\tquota: agent 'build' lane=builders kind=grok model=grok-4.7 : Error: quota exceeded for this account\n"
 				if line != want {
 					t.Fatalf("friction=%q want %q", line, want)
 				}
