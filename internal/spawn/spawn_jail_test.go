@@ -173,7 +173,8 @@ func TestSpawnHcAiJailLaunchesJailedAndPersistsTheChoice(t *testing.T) {
 	wantTail := []string{f.canon(f.aiJail)}
 	wantTail = append(wantTail, "--clean", "--no-mise", "--no-worktree", "--no-agent-state", "--no-status-bar", "--terminal-passthrough", "--no-network")
 	wantTail = append(wantTail,
-		"--map", f.canon(f.bin), "--map", f.canon(filepath.Join(f.cwd, ".git")),
+		"--map", f.canon(f.bin), "--map", f.canon(filepath.Join(f.sd, "briefs")),
+		"--map", f.canon(filepath.Join(f.cwd, ".git")),
 		"--rw-map", f.canon(f.cwd), "--rw-map", f.canon(f.session), "--rw-map", f.canon(reportDir),
 		"--env", "TERM_PROGRAM", "--env", "TERM_PROGRAM_VERSION", "--env", "CLAUDE_CONFIG_DIR",
 		"--", filepath.Join(f.bin, "claude"))
