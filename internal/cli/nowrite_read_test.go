@@ -31,7 +31,7 @@ const nowriteRosterTail = "\n# other live agents in workspace ws (not spawned by
 
 const nowriteRosterRow = "worker               implementer        grok     p-worker -                gone      ready            /tmp/work -\n"
 
-const nowriteExplainIdle = "soho runs a small team of agents in Herdr panels. You stay in this panel and lead. Builders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here. The agents never commit or push. You can watch a panel or close it. Each assistant spends the quota of its own account. Nothing is running yet. To start, describe the work here. The first time, you are asked how many panels to open and which assistant each job should use, and nothing opens until you agree. Four panels are recommended: three builders and one reviewer. Three panels give room for two builders and one reviewer. With two panels one builder works and the review happens here.\n"
+const nowriteExplainIdle = "soho runs a small team of agents in Herdr panels. You stay in this panel and lead. Builders write code, research, and document. Reviewers check the work read-only, including visual QA. You lead and plan in this session. The agents never commit or push. You can watch a panel or close it. Each assistant spends the quota of its own account. Nothing is running yet. To start, describe the work here. The first time, you are asked how many panels to open and which assistant each job should use, and nothing opens until you agree. Four panels are recommended: three builders and one reviewer. Three panels give room for two builders and one reviewer. With two panels there is room for one builder and one reviewer.\n"
 
 // nowriteExplainRunning is the explain output of the sample state: the two
 // registered copies on disk make the footprint line due (it sits after the
@@ -40,7 +40,7 @@ const nowriteExplainIdle = "soho runs a small team of agents in Herdr panels. Yo
 // depends on the machine and is matched by nowriteFootprintSizes.
 // SOH-559: the shipped preset has no planners lane, so the explain listing
 // carries only the builders and reviewers group lines.
-const nowriteExplainRunning = "Panels: 4.\nbuild: implementer, grok, model grok-4.7, idle\nreview: not started\nFootprint: <total> logical size (copies 3.0 KB in 2, state <state>, scratch 0 B); no registered process running.\n\nRecommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.\nBuilders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here.\n"
+const nowriteExplainRunning = "Panels: 4.\nbuild: implementer, grok, model grok-4.7, idle\nreview: not started\nFootprint: <total> logical size (copies 3.0 KB in 2, state <state>, scratch 0 B); no registered process running.\n\nRecommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.\nBuilders write code, research, and document. Reviewers check the work read-only, including visual QA. You lead and plan in this session.\n"
 
 // nowriteFootprintSizes replaces the machine-dependent total and state sizes
 // of the footprint line with the placeholders nowriteExplainRunning uses.

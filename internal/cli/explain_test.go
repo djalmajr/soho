@@ -37,8 +37,8 @@ func TestExplainTextAndRecommendation(t *testing.T) {
 			}
 		}
 		want := []string{
-			"Recommendation: 2 panels - one writes code (research included) and the review happens here. The lightest choice. 3 panels add a reviewer panel.",
-			"Recommendation: 3 panels - two builders and one reviewer. With 2 panels the review happens here.",
+			"Recommendation: 2 panels - one builder and one reviewer. The lightest choice. 3 panels give room for two builders and one reviewer.",
+			"Recommendation: 3 panels - two builders and one reviewer. With 2 panels there is room for one builder and one reviewer.",
 			"Recommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.",
 		}
 		for i, panes := range []string{"2", "3", "4"} {
@@ -152,7 +152,7 @@ func TestExplainCommandRosterActivity(t *testing.T) {
 			"review\tp2\tcodex\treviewer\topenai\t1\t/work\tt2\tgpt-5\ttask\treviewer\treview\n")
 		// SOH-559: the shipped preset has no planners lane, so the planners
 		// group line is gone from the explain listing.
-		check("build: implementer, grok, model grok-4.7, working", "review: reviewer, codex, model gpt-5, idle", "Panels: 4.", "Recommendation: 4 panels", "Planners help coordinate on demand")
+		check("build: implementer, grok, model grok-4.7, working", "review: reviewer, codex, model gpt-5, idle", "Panels: 4.", "Recommendation: 4 panels", "You lead and plan in this session.")
 		tm6Write(t, filepath.Join(sd, "agents.tsv"), "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\nqueued\tp1\tgrok\timplementer\txai\t1\t/work\tt1\tgrok-4.7\tfull\timplementer\tbuild\n")
 		tm6Write(t, filepath.Join(sd, "last-report-queued"), filepath.Join(sd, "reports", "queued.md")+"\n")
 		check("build: implementer, grok, model grok-4.7, waiting for report")
@@ -160,6 +160,39 @@ func TestExplainCommandRosterActivity(t *testing.T) {
 			"capped\tp2\tcodex\treviewer\topenai\t1\t/work\tt2\tgpt-5\ttask\treviewer\treview\n")
 		_ = os.Remove(filepath.Join(sd, "last-report-capped"))
 		check("review: reviewer, codex, model gpt-5, out of quota")
+	})
+	t.Run("parity: explain with two panels recommends one builder and one reviewer", func(t *testing.T) { // JS: "parity: explain with two panels recommends one builder and one reviewer"
+		// Mutation captured: restoring the old two-panel sentence ("the review
+		// happens here") fails the recommendation and the absence assertions.
+		env, cwd := tm6CLIEnv(t)
+		bin := env.Get("PATH")
+		if _, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
+			{Argv: []string{"agent", "get", "build"}, Stdout: `{"result":{"agent":{"agent_status":"working"}}}`},
+			{Argv: []string{"agent", "get", "review"}, Stdout: `{"result":{"agent":{"agent_status":"idle"}}}`},
+			{Argv: []string{"agent", "read", "review", "--source", "visible", "--lines", "20"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env = withFakeCLI(env, bin)
+		tm6Write(t, filepath.Join(cwd, ".agents", "soho.conf"), "panes=2\nlane.build.kind=grok\nlane.review.kind=codex\n")
+		sd := filepath.Join(env.Get("SOHO_DIR"), env.Get("HERDR_WORKSPACE_ID"))
+		tm6Write(t, filepath.Join(sd, "agents.tsv"), "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\n"+
+			"build\tp1\tgrok\timplementer\txai\t1\t/work\tt1\tgrok-4.7\tfull\timplementer\tbuild\n"+
+			"review\tp2\tcodex\treviewer\topenai\t1\t/work\tt2\tgpt-5\ttask\treviewer\treview\n")
+		code, out, stderr := runIn(t, []string{"explain"}, env, cwd)
+		if code != 0 || stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+		}
+		for _, text := range []string{"Panels: 2.", "Recommendation: 2 panels - one builder and one reviewer.", "You lead and plan in this session."} {
+			if !strings.Contains(out, text) {
+				t.Fatalf("two-panel explain output missing %q: %s", text, out)
+			}
+		}
+		for _, gone := range []string{"Planners", "review happens"} {
+			if strings.Contains(out, gone) {
+				t.Fatalf("two-panel explain output still mentions %q: %s", gone, out)
+			}
+		}
 	})
 	t.Run("parity: explain --json dies 2 (test-friendly.sh)", func(t *testing.T) { // JS: "parity: explain --json dies 2 (test-friendly.sh)"
 		root := t.TempDir()
