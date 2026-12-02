@@ -2,11 +2,13 @@ package cli
 
 import (
 	"encoding/json"
-	"github.com/djalmajr/soho/internal/provider"
-	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/djalmajr/soho/internal/provider"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 func TestProviderRefusalCommands(t *testing.T) {
@@ -32,14 +34,11 @@ func TestProviderRefusalCommands(t *testing.T) {
 				if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &got); err != nil {
 					t.Fatalf("exit=%d out=%q stderr=%q err=%v", rc, out, stderr, err)
 				}
-				// SOH-559: the status line carries the role's effective lane
-				// (the preset spelling), the wait line still quotes the
-				// recorded column (the wait lifecycle keeps its contract).
-				wantLane := "build"
-				if cmd == "status" {
-					wantLane = "builders"
-				}
-				for key, want := range map[string]any{"status": tc.status, "cause": tc.cause, "lane": wantLane, "kind": "codex", "model": "model-x"} {
+				// SOH-559: both lines carry the role's effective lane (the
+				// preset spelling); the recorded column can neither add nor
+				// deny membership. An explicitly configured legacy lane
+				// keeps its own spelling (the subtest below).
+				for key, want := range map[string]any{"status": tc.status, "cause": tc.cause, "lane": "build", "kind": "codex", "model": "model-x"} {
 					if got[key] != want {
 						t.Errorf("%s=%v want=%v output=%s", key, got[key], want, out)
 					}
@@ -50,6 +49,32 @@ func TestProviderRefusalCommands(t *testing.T) {
 			})
 		}
 	}
+	t.Run("explicit legacy lane keeps its spelling", func(t *testing.T) {
+		// A lane the user explicitly configured under the legacy spelling
+		// keeps that spelling on the status line even when the roster row
+		// still records the previous lane.
+		row := "worker\tp1\tcodex\timplementer\topenai\t1\t/work\tnow\tmodel-x\tfull\timplementer\tbuild\n"
+		screen := "■ We take extra care with some cybersecurity requests"
+		f := newWaitStatusFixture(t, row, []fakecli.Rule{
+			{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Stdout: screen},
+			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle"}}}`},
+			{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"}, Stdout: screen},
+		})
+		if err := os.MkdirAll(filepath.Join(f.root, ".agents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.root, ".agents", "soho.conf"), []byte("lane.builders.roles=implementer,scouter\nlane.review.roles=reviewer\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rc, out, stderr := f.run(t, "worker")
+		var got map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &got); err != nil {
+			t.Fatalf("exit=%d out=%q stderr=%q err=%v", rc, out, stderr, err)
+		}
+		if rc != 14 || got["status"] != "provider-refusal" || got["lane"] != "builders" {
+			t.Fatalf("exit=%d lane=%v status=%v output=%s", rc, got["lane"], got["status"], out)
+		}
+	})
 }
 
 func TestProviderRefusalDispatch(t *testing.T) {

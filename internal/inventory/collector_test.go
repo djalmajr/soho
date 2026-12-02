@@ -815,7 +815,10 @@ func TestInventoryCollectSubOrchestratorReportReadyFalse(t *testing.T) {
 	repo := filepath.Join(fixture, "repo")
 	gitRepo(t, home, repo, "")
 	canon := canonical(t, repo)
-	writeFile(t, filepath.Join(repo, ".agents", "soho.conf"), "inventory=show\n")
+	// SOH-559: the preset ships only build and review, so the sub-orchestrator
+	// row is explicitly admitted through an on-demand planners lane here; an
+	// out-of-lane row would be reported unknown instead of the shared state.
+	writeFile(t, filepath.Join(repo, ".agents", "soho.conf"), "inventory=show\nlane.build.roles=implementer\nlane.planners.roles=planner,sub-orchestrator,job-orchestrator\n")
 	writeState(t, canon, "ws1",
 		rosterRow("assist", "p1", "claude", "sub-orchestrator", startedStamp(), "", "")+"\n"+
 			rosterRow("build", "p2", "claude", "implementer", startedStamp(), "", "")+"\n",

@@ -109,9 +109,9 @@ func TestStatusParityRemainingCases(t *testing.T) {
 		})
 		code, out, stderr := f.run(t, "worker")
 		calls := f.calls(t)
-		// SOH-559: the quota JSON names the role's effective lane, not the
-		// legacy spelling the row recorded.
-		if code != 11 || stderr == "" || !strings.Contains(out, `"status":"quota"`) || !strings.Contains(out, `"lane":"builders"`) || !strings.Contains(out, `"task_s":null,"activity_s":null`) || len(calls) != 3 || strings.Join(calls[0].Argv, " ") != "agent get worker" || strings.Join(calls[2].Argv, " ") != "agent read worker --source visible --lines 20" {
+		// SOH-559: the quota JSON names the role's effective lane (the
+		// preset spelling); the recorded column cannot change it.
+		if code != 11 || stderr == "" || !strings.Contains(out, `"status":"quota"`) || !strings.Contains(out, `"lane":"build"`) || !strings.Contains(out, `"task_s":null,"activity_s":null`) || len(calls) != 3 || strings.Join(calls[0].Argv, " ") != "agent get worker" || strings.Join(calls[2].Argv, " ") != "agent read worker --source visible --lines 20" {
 			t.Fatalf("code=%d out=%q stderr=%q calls=%#v", code, out, stderr, calls)
 		}
 	})

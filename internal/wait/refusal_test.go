@@ -120,7 +120,7 @@ func TestWaitProviderErrorWithoutAMarkerKeepsTheOldLine(t *testing.T) {
 	if code != 14 {
 		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 	}
-	want := `{"agent":"worker","status":"provider-error","report":"","lane":"builders","kind":"claude","model":"","cause":"the assistant reported an error"}` + "\n"
+	want := `{"agent":"worker","status":"provider-error","report":"","lane":"build","kind":"claude","model":"","cause":"the assistant reported an error"}` + "\n"
 	if out != want {
 		t.Fatalf("out=%q\nwant %q", out, want)
 	}

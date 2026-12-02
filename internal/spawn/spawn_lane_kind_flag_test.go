@@ -175,22 +175,43 @@ func TestSpawnRefusesRoleWithoutALaneBeforeFallbackResolution(t *testing.T) {
 	}
 }
 
-// The panes=2 review advice and the unknown-role and planner refusals
-// survive the earlier refusal point: planner keeps its exit 12 even when
+// The two-panel canonical review slot and the unknown-role and planner
+// refusals hold at the earlier refusal point: at panes=2 the preset review
+// lane admits the canonical reviewer, planner keeps its exit 12 even when
 // custom lanes hold no planner, and an unknown role keeps the unknown-role
 // error instead of a lane message.
 func TestSpawnRefusesUnknownRoleAndPlannerAsBefore(t *testing.T) {
-	t.Run("panes=2 review advice keeps its wording", func(t *testing.T) {
-		// SOH-559: the preset reviewers lane exists at panes=2, so a preset
-		// review role spawns. The advice still covers a legacy review role
-		// that rides no lane while no custom lane replaces the preset.
+	t.Run("panes=2 spawns the canonical reviewer slot", func(t *testing.T) {
+		// SOH-559: the default two-panel preset has a reviewer slot, so a
+		// retired review name resolves to the canonical reviewer and takes
+		// that slot; the old "orchestrator reviews" advice no longer fires
+		// because no preset review role rides without a lane.
 		f := lanelessSpawnFixture(t)
 		f.ctx.Entries = map[string]core.ConfigEntry{"panes": {Value: "2", Source: "project"}}
 		f.ctx.Order = []string{"panes"}
-		code, message, calls := runCmdSpawnExpectError(t, f, []string{"security-reviewer"})
-		want := "spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role 'security-reviewer' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer."
-		if code != 3 || message != want || len(calls) != 0 {
-			t.Fatalf("exit=%d message=%q calls=%v", code, message, calls)
+		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"security-reviewer"})
+		if code != 0 || !spawnJSONHasField(t, stdout, `"role": "reviewer"`) || !spawnJSONHasField(t, stdout, `"created_pane": true`) {
+			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "role alias 'security-reviewer' resolved to role 'reviewer'") {
+			t.Fatalf("the alias resolution was not shown: stderr=%q", stderr)
+		}
+		if strings.Contains(stderr, "orchestrator reviews") {
+			t.Fatalf("the retired panes=2 advice still fired: stderr=%q", stderr)
+		}
+		if len(herdrActs(calls)) == 0 {
+			t.Fatalf("no worker started in the review slot: %#v", calls)
+		}
+		rows := core.RosterRows(filepath.Join(f.state, "ws"))
+		recorded := false
+		for _, row := range rows {
+			fields := strings.Split(row, "\t")
+			if fieldAt(fields, 0) == "reviewer" {
+				recorded = fieldAt(fields, 11) == "review"
+			}
+		}
+		if !recorded {
+			t.Fatalf("the reviewer was not recorded in the review lane: roster=%v", rows)
 		}
 	})
 	t.Run("planner keeps its own refusal", func(t *testing.T) {
