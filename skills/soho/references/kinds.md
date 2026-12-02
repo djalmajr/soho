@@ -279,22 +279,30 @@ Malformed files degrade to an empty list (not a failure). The probe and spawn pa
 
 ## Interactive harness compatibility
 
-The matrix covers the ten harnesses in [GitHub #565](https://github.com/djalmajr/soho/issues/565). The Core tests used Herdr Core 0.1.23 on macOS arm64.
+The matrix covers the ten harnesses in [GitHub #565](https://github.com/djalmajr/soho/issues/565). The Core tests used Herdr Core 0.1.23 on macOS arm64. Versions identify the executables used in the recorded checks. Provider observations come from loopback fixtures.
 
 | Harness | Version covered by the recorded checks | Transport | Observed capability and limits |
 | --- | --- | --- | --- |
-| Claude Code | 2.1.333 | Core and legacy | Core workers received briefs, published reports and were released. `mcp=none` uses `--strict-mcp-config`. |
-| Codex | 0.172.0 | Core and legacy | The executable and version were verified. Earlier native lifecycle controls covered interactive exit. MCP isolation uses per-server overrides. |
-| OpenCode | 2.4.0 | Core primary profile and legacy | CLI fixtures cover profile identity, the model pin and the configuration directory. A native check covered wait while an OpenCode shell was active. The Core profile has no per-launch MCP-off switch. |
-| Pi | 1.7.0 | Core and legacy | The executable and version were verified. Consumer fixtures cover Core admission and a legacy startup/reopen regression. Pi supports `--no-mcp` on the documented launch path. |
-| Oh My Pi | 19.1.1 | Core managed profile and legacy | Consumer fixtures cover managed launch and dispatch admission. The managed path requires explicit `mcp=inherit`. The normal interactive shutdown controls are described above. |
+| Claude Code | 2.1.333 | Core and legacy | The Core TUI sent the selected model and dispatch paths to the provider. The wake accepted a controller-published report while the TUI was working. `mcp=none` uses `--strict-mcp-config`. |
+| Codex | 0.172.0 | Core and legacy | The Core TUI sent the dispatch paths, model and `medium` effort to the provider. A controller-published report woke the observer and release closed the worker. `mcp=none` uses per-server overrides. |
+| OpenCode | 2.4.0 | Core primary profile and legacy | The Core TUI used the selected model and submitted the dispatch paths. A controller-published report woke the observer and release closed the worker terminal. The Core profile has no per-launch MCP-off switch or effort flag. |
+| Pi | 1.7.0 | Core and legacy | The Core TUI used `--no-mcp` and sent the selected model and dispatch paths. The launch carried `--thinking high`, and the provider requests contained no `reasoning_effort`. A controller-published report woke the observer and release closed the worker. |
+| Oh My Pi | 19.1.1 | Core managed profile and legacy | The Core TUI wrote and renamed its report, which woke the observer. Release closed the worker. The managed path requires explicit `mcp=inherit`; the fixture used an empty MCP configuration. Launch selected `low` effort. Its inference effect was unmeasured. |
 | Gemini CLI | 0.71.0 in the earlier lifecycle control | Legacy | The earlier control exercised normal interactive exit. The executable was absent from the Core test environment, and Gemini has no Core worker profile. |
 | Cursor CLI | 2026.10.22-27dcf5f in the earlier startup control | Legacy | Consumer checks cover startup and dispatch refusal. Authenticated interactive lifecycle evidence is pending. Cursor has no Core worker profile. |
-| GitHub Copilot CLI | Executable absent from the Core test environment | No verified worker transport | The documented model, effort and MCP mappings are unavailable. |
-| Fx | 0.0.18 | Core | The live TUI received a brief, published a report and closed through SoHo with `mcp=none`. The launch passed a model and effort flag. The mock confirmed delivery, tool use and publication. |
+| GitHub Copilot CLI | Executable absent from the Core test environment | No verified worker transport | `soho kinds` omitted Copilot. Core refused `spawn --kind copilot` before opening a terminal. Standalone CLI behavior remains unverified. |
+| Fx | 0.0.18 | Core | The live TUI read the brief and published its report with `mcp=none`. The session recorded calls to the pinned model. Launch passed `--effort medium`; its inference effect was unmeasured. |
 | Crush | 0.104.0 | Core | The live TUI received a brief, published a report and closed through SoHo with `mcp=none`. The mock received the pinned model. The configuration contained the effort pin, and the Chat Completions requests omitted `reasoning_effort`. |
 
-The Fx and Crush end-to-end checks used the installed TUI against a loopback provider.
+### Native smoke receipts
+
+The combined Fx and Crush smoke used the installed TUIs and the SoHo candidate `ae3109ee` from [PR #576](https://github.com/djalmajr/soho/pull/576). Both TUIs opened in the assigned worktree, read their own briefs and published separate reports by atomic rename. With only `.part` files present, both observers remained live. The Fx wake returned exit 0 while Fx was still working. Ordinary `wait` recorded an identical copy, and `release --close` closed Fx while Crush and its observer remained live. Crush then completed the same sequence.
+
+The Claude Code, Codex, OpenCode and Pi checks also used candidate `ae3109ee`. Their installed TUIs submitted the assigned prompt paths. The controller published a staged report to verify wake, final-file consumption and worker release independently of model-generated file writes.
+
+The OMP smoke used release commit `3ce41352`. The TUI submitted the dispatch paths to the configured provider and renamed the report itself. In a fresh home, the provider onboarding screen could still be active after `spawn` returned `ready`, and `dispatch` reported `not-received`. The positive fixture disabled onboarding with the documented `OMP_SKIP_SETUP=1` setting. Complete provider onboarding before dispatch in a fresh home. [OMP environment reference](https://github.com/can1357/oh-my-pi/blob/v19.1.1/docs/environment-variables.md) · [OMP coverage and follow-up](https://github.com/djalmajr/soho/issues/62).
+
+On the same Core version, Gemini CLI, Cursor CLI and GitHub Copilot CLI were refused before worker creation. The terminal list stayed unchanged. These refusal checks cover the SoHo boundary without claiming an authenticated run for those clients. The legacy Cursor `release --close` check remains tracked in [GitHub #74](https://github.com/djalmajr/soho/issues/74).
 
 ### Configure a project
 
