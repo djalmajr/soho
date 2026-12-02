@@ -142,7 +142,7 @@ func TestSetupPlanLaneMigrationMatchesWrite(t *testing.T) {
 	conf := filepath.Join(cwd, ".agents", "soho.conf")
 	roles := []string{"implementer", "designer", "tasker"}
 	tm6Write(t, conf, "role.implementer.kind=grok\nrole.designer.kind=grok\nrole.tasker.kind=grok\n")
-	args := []string{"setup", "--target", "AGENTS.md", "--no-hooks", "--panes", "4", "--lane", "builders=codex"}
+	args := []string{"setup", "--target", "AGENTS.md", "--no-hooks", "--panes", "4", "--lane", "build=codex"}
 	code, plan, stderr := runIn(t, append(append([]string{}, args...), "--plan"), env, cwd)
 	if code != 0 {
 		t.Fatalf("plan code=%d stderr=%s", code, stderr)
@@ -160,26 +160,27 @@ func TestSetupPlanLaneMigrationMatchesWrite(t *testing.T) {
 			t.Errorf("%s: plan removed=%v write present=%v\nplan=%s\nconfig=%s", key, removed, present, plan, data)
 		}
 	}
-	if !strings.Contains(string(data), "lane.builders.kind=codex") || !strings.Contains(plan, "lane.builders.kind") {
+	if !strings.Contains(string(data), "lane.build.kind=codex") || !strings.Contains(plan, "lane.build.kind") {
 		t.Fatalf("lane missing: plan=%s config=%s", plan, data)
 	}
 }
 
-func TestSetupMigrationStillWarnsOnDivergentLegacyRoleModels(t *testing.T) {
+func TestSetupMigrationStillWarnsOnDivergentBuildRoleModels(t *testing.T) {
 	env, cwd := tm6CLIEnv(t)
 	conf := filepath.Join(cwd, ".agents", "soho.conf")
-	tm6Write(t, conf, "lane.builders.kind=codex\nrole.implementer.model=legacy-one\nrole.designer.model=legacy-two\n")
-	tm6Write(t, core.ConfigFileFor("user", env, cwd), "lane.builders.model=user-model\n")
+	tm6Write(t, conf, "lane.build.kind=codex\nrole.implementer.model=builder-model\nrole.scouter.model=scout-model\nrole.designer.model=legacy-model\n")
+	tm6Write(t, core.ConfigFileFor("user", env, cwd), "lane.build.model=user-model\n")
 	ctx := core.LoadConfig(env, cwd)
-	if got := core.LaneAttr(&ctx, "builders", "model", nil, env); got != "user-model" {
+	if got := core.LaneAttr(&ctx, "build", "model", nil, env); got != "user-model" {
 		t.Fatalf("configured model=%q, want user-model", got)
 	}
 	code, _, stderr := runIn(t, []string{"setup", "--target", "AGENTS.md", "--no-hooks", "--panes", "4"}, env, cwd)
-	if code != 0 || !strings.Contains(stderr, "lane 'builders' models differ") {
+	if code != 0 || !strings.Contains(stderr, "lane 'build' models differ") {
 		t.Fatalf("code=%d stderr=%s", code, stderr)
 	}
 	data, err := os.ReadFile(conf)
-	if err != nil || !strings.Contains(string(data), "role.implementer.model=legacy-one") || !strings.Contains(string(data), "role.designer.model=legacy-two") {
+	if err != nil || !strings.Contains(string(data), "role.implementer.model=builder-model") ||
+		!strings.Contains(string(data), "role.scouter.model=scout-model") || !strings.Contains(string(data), "role.designer.model=legacy-model") {
 		t.Fatalf("config=%s err=%v", data, err)
 	}
 }
