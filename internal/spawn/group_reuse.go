@@ -304,15 +304,13 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 	case "reuse":
 		var rows, gone []string
 		var namedRow string
-		preset := !core.CustomLanesPresent(r.ctx, r.env)
 		for _, row := range lastRosterRows(core.RosterRows(r.sd)) {
 			f := strings.Split(row, "\t")
 			name := fieldAt(f, 0)
-			lane := core.RosterLaneName(fieldAt(f, 11), preset)
-			if lane == "" {
-				lane = name
-			}
-			if lane != r.lane || !has(d.Occupants, name) {
+			// SOH-559: reuse eligibility reads the row's lane through the
+			// shared decision: the recorded column cannot pin a row into this
+			// group when its role sits elsewhere or outside every lane.
+			if core.RosterRowLane(r.ctx, r.env, r.processCwd, f) != r.lane || !has(d.Occupants, name) {
 				continue
 			}
 			if name == o.name {
@@ -366,7 +364,7 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 		p.burst = core.PaneMode(r.ctx, r.env) == "flex" &&
 			has(core.SplitRoles(core.Cfg(r.ctx, "flex_roles", "reviewer,documenter", r.env)), r.role) &&
 			(d.Decision == "busy" || d.Capacity == 0) &&
-			len(core.LiveBurstWorkers(r.sd, r.env)) < core.FlexExtra(r.ctx, r.env)
+			len(core.LiveBurstWorkers(r.sd, r.ctx, r.env, r.processCwd)) < core.FlexExtra(r.ctx, r.env)
 		if p.burst || d.Decision == "absent" && d.Capacity > 0 {
 			p.action = "open"
 			break

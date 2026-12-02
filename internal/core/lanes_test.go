@@ -273,10 +273,10 @@ func TestReviewLaneLocksAnEditor(t *testing.T) {
 	write(t, filepath.Join(hostile, ".config", "soho", "config"), "lane.review.panes=3\nlane.build.roles=implementer,critical-implementer\n")
 	t.Setenv("HOME", hostile)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(hostile, ".config"))
-	// SOH-559: the implementer row sits in the review lane through its recorded
-	// column; the separate build lane keeps the role admitted, which is what
-	// keeps the row charged in the first place.
-	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.review.roles=reviewer\nlane.build.roles=implementer\n")
+	// SOH-559: the implementer row sits in the review lane because the review
+	// lane itself lists the implementer role; its recorded column decides
+	// nothing on its own.
+	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.review.roles=reviewer,implementer\n")
 	bin := t.TempDir()
 	_, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle"}}}`}})
 	if err != nil {
@@ -337,9 +337,9 @@ func TestReviewLaneLocksAnEditorForTheValidator(t *testing.T) {
 	// edit-history lock refuses it on a worker that already wrote code, and a
 	// worker without an edit history is a valid candidate (control).
 	env, repo := fixture(t)
-	// SOH-559: implementer stays admitted through the build lane, so its row
-	// recorded in review still occupies that lane.
-	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.review.roles=reviewer,validator\nlane.build.roles=implementer\n")
+	// SOH-559: the review lane itself lists implementer, so its row occupies
+	// that lane; the recorded column decides nothing on its own.
+	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.review.roles=reviewer,validator,implementer\n")
 	bin := t.TempDir()
 	_, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
 		{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle"}}}`},
@@ -464,9 +464,10 @@ func TestReviewLaneLocksACriticalImplementer(t *testing.T) {
 	// without an edit history stays a valid candidate (control).
 	env, repo := fixture(t)
 	env["SOHO_SKILL_DIR"] = t.TempDir()
-	// SOH-559: critical-implementer is admitted through the build lane, so its
-	// row recorded in review keeps occupying that lane.
-	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.review.roles=reviewer\nlane.build.roles=critical-implementer\n")
+	// SOH-559: the review lane itself lists critical-implementer (a lane entry
+	// keeps the retired name functional), so its row occupies that lane; the
+	// recorded column decides nothing on its own.
+	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lane.review.roles=reviewer,critical-implementer\n")
 	bin := t.TempDir()
 	_, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
 		{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle"}}}`},

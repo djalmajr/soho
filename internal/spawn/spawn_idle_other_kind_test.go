@@ -41,12 +41,13 @@ func m1Fixture(t *testing.T, oldKind, oldState string, extraOld ...string) spawn
 	configureSpawnFixture(t, &f)
 	f.env["HERDR_PANE_ID"] = "p1"
 	f.env["SOHO_LANES"] = "on"
-	f.ctx.Entries["lane_build_roles"] = core.ConfigEntry{Value: "worker", Source: "project"}
+	// SOH-559: the build lane itself lists tasker (a lane entry keeps the
+	// retired name functional), which is what puts the rows below in that
+	// lane; their recorded column decides nothing on its own. The ops lane
+	// keeps a second lane present so lane lookups stay non-degenerate.
+	f.ctx.Entries["lane_build_roles"] = core.ConfigEntry{Value: "worker,tasker", Source: "project"}
 	f.ctx.Entries["lane_build_kind"] = core.ConfigEntry{Value: "codex", Source: "project"}
 	f.ctx.Entries["lane_build_panes"] = core.ConfigEntry{Value: "2", Source: "project"}
-	// SOH-559: the rows below sit in the build lane through their recorded
-	// column; the ops lane keeps their tasker role admitted, which is what
-	// keeps those rows charged in the first place.
 	f.ctx.Entries["lane_ops_roles"] = core.ConfigEntry{Value: "tasker", Source: "project"}
 	f.ctx.Order = []string{"lane_build_roles", "lane_build_kind", "lane_build_panes", "lane_ops_roles"}
 	rows := []string{}

@@ -1624,7 +1624,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			return
 		}
 		if plan.action == "different-name" || (plan.action == "" || plan.action == "open") && reuseRow == "" && unavailable == "" && len(refuseParts) == 0 {
-			capacity = core.WorkerCapacityAt(ctx, env, reuseDir, plan.decision.Gone...)
+			capacity = core.WorkerCapacityAt(ctx, env, cwd, reuseDir, plan.decision.Gone...)
 		}
 		if plan.action == "different-name" {
 			plan.resolveName(capacity)
@@ -1960,7 +1960,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 				orphanLive = liveAgents(env)
 			}
 			if explainMismatch == nil {
-				warnLaneIdleOtherKind(sd, lane, kind, sources.requested("kind", o.role, res), core.LaneAttr(ctx, lane, "kind", nil, env), ctx, env, orphanLive)
+				warnLaneIdleOtherKind(sd, lane, kind, sources.requested("kind", o.role, res), core.LaneAttr(ctx, lane, "kind", nil, env), ctx, env, cwd, orphanLive)
 			}
 			// An idle pane released by this project without --close is not
 			// re-adopted: the spawn only names it (from the released-panes
@@ -2464,7 +2464,7 @@ func warnLaneOrphans(ctx *core.Config, env platform.Env, cwd string, live []tran
 
 // warnLaneIdleOtherKind reports idle workers that occupy a slot and use a
 // different CLI from this spawn. It uses the existing live list when available.
-func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Config, env platform.Env, live []transport.Terminal) {
+func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Config, env platform.Env, cwd string, live []transport.Terminal) {
 	if live == nil {
 		live = liveAgents(env)
 	}
@@ -2472,7 +2472,7 @@ func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Co
 	for _, a := range live {
 		statusByName[a.Name] = a.State
 	}
-	for _, row := range core.LaneWorkers(sd, lane, ctx, env) {
+	for _, row := range core.LaneWorkers(sd, lane, ctx, env, cwd) {
 		f := strings.Split(row, "\t")
 		name, wk := fieldAt(f, 0), fieldAt(f, 2)
 		if name == "" || wk == "" || wk == kind {
@@ -2581,7 +2581,7 @@ func busyLane(lane, name, hint, role string, ctx *core.Config, env platform.Env,
 		if !has(core.SplitRoles(roles), role) {
 			hint = fmt.Sprintf("role '%s' may not use the temporary panel (flex_roles=%s)", role, roles)
 		} else {
-			live := core.LiveBurstWorkers(core.StateDirPath(ctx, env, cwd), env)
+			live := core.LiveBurstWorkers(core.StateDirPath(ctx, env, cwd), ctx, env, cwd)
 			remedy := "Raise flex_extra."
 			if len(live) > 0 {
 				remedy = fmt.Sprintf("Release one (release %s), or raise flex_extra.", live[0])

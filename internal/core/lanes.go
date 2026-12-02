@@ -394,12 +394,76 @@ func LaneOfRole(ctx *Config, role string, env platform.Env) string {
 // the roster for deliberate cleanup and migration, but status and
 // lane-capacity accounting neither show it nor charge it against a lane
 // (SOH-559); the row's recorded lane column cannot keep it visible on its
-// own.
+// own. RosterRoleAdmitted is this check for a roster row's recorded role:
+// it resolves a retired alias through the launch precedence first.
 func RoleAdmitted(ctx *Config, role string, env platform.Env) bool {
 	if !LanesEnabled(ctx, env) {
 		return true
 	}
 	return role != "" && LaneOfRole(ctx, role, env) != ""
+}
+
+// RosterRoleAdmitted reports whether a roster row's recorded role sits in the
+// active lanes. A retired alias resolves first under the launch precedence
+// (ResolveLegacyRoleName), so an eligible historic alias counts as its active
+// canonical lane without rewriting the row, while an explicit legacy role or
+// a user role file keeps the recorded name, and a retired name pinned by a
+// role.<name>.* setting stays unresolved and admitted by no lane. With
+// lanes=off every role is admitted, exactly as RoleAdmitted.
+func RosterRoleAdmitted(ctx *Config, env platform.Env, cwd, role string) bool {
+	if !LanesEnabled(ctx, env) {
+		return true
+	}
+	return role != "" && RosterRoleLane(ctx, env, cwd, role) != ""
+}
+
+// RosterRoleLane is the effective lane a roster row's role sits in under the
+// RosterRoleAdmitted rules, "" when it sits in no lane.
+func RosterRoleLane(ctx *Config, env platform.Env, cwd, role string) string {
+	return LaneOfRole(ctx, ResolveLegacyRoleName(ctx, env, cwd, role).Role, env)
+}
+
+// RosterRowLane is the one lane-membership decision over a roster row: status
+// listings, lane-capacity accounting and reuse selection all read the row's
+// lane through it, so a row cannot show up in one group and be charged to
+// another. With lanes on the row's lane follows its role: the recorded lane
+// column, stale, missing or in a former spelling, can neither add membership
+// nor deny it. With lanes off the recorded column decides as installed (the
+// legacy preset spellings re-read through RosterLaneName, with the
+// worker-name fallback for a row without the column). fields are the row's
+// fields split on tabs.
+func RosterRowLane(ctx *Config, env platform.Env, cwd string, fields []string) string {
+	name, role, recorded := "", "", ""
+	if len(fields) > 0 {
+		name = fields[0]
+	}
+	if len(fields) > 3 {
+		role = fields[3]
+	}
+	if len(fields) > 11 {
+		recorded = fields[11]
+	}
+	if !LanesEnabled(ctx, env) {
+		if lane := RosterLaneName(recorded, !CustomLanesPresent(ctx, env)); lane != "" {
+			return lane
+		}
+		return name
+	}
+	return RosterRoleLane(ctx, env, cwd, role)
+}
+
+// StatusLane is the lane annotation of a roster row for the status and wait
+// lines: the row's effective lane with lanes on ("" when its role sits in no
+// lane), and with lanes off exactly the recorded column the line always
+// printed, falling back to the role's lane only when the row has no column.
+func StatusLane(ctx *Config, env platform.Env, cwd, role, recorded string) string {
+	if !LanesEnabled(ctx, env) {
+		if recorded != "" {
+			return recorded
+		}
+		return LaneOfRole(ctx, role, env)
+	}
+	return RosterRoleLane(ctx, env, cwd, role)
 }
 
 // RosterLaneName interprets an existing roster column in the current layout.
@@ -416,30 +480,18 @@ func RosterLaneName(recorded string, preset bool) string {
 	return recorded
 }
 
-func LaneWorkers(sd, lane string, ctx *Config, env platform.Env) []string {
+// LaneWorkers lists the roster rows whose lane, as RosterRowLane decides it,
+// is the given one: with lanes on a row sits in its role's effective lane
+// whatever its recorded column says, and a role admitted by no lane sits in
+// none (SOH-559); with lanes off the recorded column decides as installed.
+// cwd resolves a recorded retired alias through the launch precedence.
+func LaneWorkers(sd, lane string, ctx *Config, env platform.Env, cwd string) []string {
 	out := []string{}
-	preset := !CustomLanesPresent(ctx, env)
 	for _, line := range RosterRows(sd) {
 		if line == "" {
 			continue
 		}
-		f := strings.Split(line, "\t")
-		role := ""
-		if len(f) > 3 {
-			role = f[3]
-		}
-		if !RoleAdmitted(ctx, role, env) {
-			continue
-		}
-		name := ""
-		col := ""
-		if len(f) > 0 {
-			name = f[0]
-		}
-		if len(f) >= 12 {
-			col = RosterLaneName(f[11], preset)
-		}
-		if col == lane || (col == "" && name == lane) {
+		if RosterRowLane(ctx, env, cwd, strings.Split(line, "\t")) == lane {
 			out = append(out, line)
 		}
 	}
@@ -464,7 +516,7 @@ func LaneDecideAt(ctx *Config, lane, role string, env platform.Env, sd, cwd stri
 	cap := LaneCapacity(ctx, lane, env)
 	var rows []string
 	if sd != "" {
-		rows = LaneWorkers(sd, lane, ctx, env)
+		rows = LaneWorkers(sd, lane, ctx, env, cwd)
 	}
 	d := LaneDecision{Capacity: cap, Gone: []string{}, Occupants: []string{}}
 	unavailableName, unavailableCause := "", ""
@@ -654,7 +706,12 @@ func agentField(a any, key string) string {
 	}
 	return ""
 }
-func LiveWorkerNames(sd string, env platform.Env) []string {
+
+// LiveWorkerNames lists the roster rows whose name is live in its recorded
+// pane. A row whose role sits outside every active lane takes no workspace
+// worker slot (SOH-559): it is not listed, and the workspace capacity check
+// that reads this never charges it.
+func LiveWorkerNames(sd string, ctx *Config, env platform.Env, cwd string) []string {
 	agents := liveAgentsByName(env)
 	out := []string{}
 	seen := map[string]bool{}
@@ -662,13 +719,17 @@ func LiveWorkerNames(sd string, env platform.Env) []string {
 		f := strings.Split(line, "\t")
 		name := ""
 		pane := ""
+		role := ""
 		if len(f) > 0 {
 			name = f[0]
 		}
 		if len(f) > 1 {
 			pane = f[1]
 		}
-		if name == "" || seen[name] {
+		if len(f) > 3 {
+			role = f[3]
+		}
+		if name == "" || seen[name] || !RosterRoleAdmitted(ctx, env, cwd, role) {
 			continue
 		}
 		for _, a := range agents {
@@ -681,23 +742,29 @@ func LiveWorkerNames(sd string, env platform.Env) []string {
 	}
 	return out
 }
-func LiveBurstWorkers(sd string, env platform.Env) []string {
+
+// LiveBurstWorkers lists the live burst rows; like LiveWorkerNames a row whose
+// role sits outside every active lane holds no slot (SOH-559).
+func LiveBurstWorkers(sd string, ctx *Config, env platform.Env, cwd string) []string {
 	agents := liveAgentsByName(env)
 	out := []string{}
 	seen := map[string]bool{}
 	for _, line := range RosterRows(sd) {
 		f := strings.Split(line, "\t")
-		name, pane, marker := "", "", ""
+		name, pane, marker, role := "", "", "", ""
 		if len(f) > 0 {
 			name = f[0]
 		}
 		if len(f) > 1 {
 			pane = f[1]
 		}
+		if len(f) > 3 {
+			role = f[3]
+		}
 		if len(f) > 12 {
 			marker = f[12]
 		}
-		if name == "" || marker != "burst" || seen[name] {
+		if name == "" || marker != "burst" || seen[name] || !RosterRoleAdmitted(ctx, env, cwd, role) {
 			continue
 		}
 		for _, a := range agents {
@@ -727,22 +794,23 @@ func CurrentWorkerCapacity(ctx *Config, env platform.Env, cwd string) WorkerCapa
 	if cap <= 0 {
 		return WorkerCapacity{Limit: limit}
 	}
-	return workerCapacity(limit, cap, env, StateDir(ctx, env, cwd))
+	return workerCapacity(limit, cap, ctx, env, cwd, StateDir(ctx, env, cwd))
 }
 
-// WorkerCapacityAt observes the caller-adjusted cap using a resolved state directory.
-func WorkerCapacityAt(ctx *Config, env platform.Env, sd string, gone ...string) WorkerCapacity {
+// WorkerCapacityAt observes the caller-adjusted cap using a resolved state
+// directory; cwd resolves a recorded retired alias for the membership check.
+func WorkerCapacityAt(ctx *Config, env platform.Env, cwd, sd string, gone ...string) WorkerCapacity {
 	limit := MaxWorkers(ctx, env)
 	cap, _ := strconv.Atoi(limit)
-	return workerCapacity(limit, cap, env, sd, gone...)
+	return workerCapacity(limit, cap, ctx, env, cwd, sd, gone...)
 }
 
-func workerCapacity(limit string, cap int, env platform.Env, sd string, gone ...string) WorkerCapacity {
+func workerCapacity(limit string, cap int, ctx *Config, env platform.Env, cwd, sd string, gone ...string) WorkerCapacity {
 	result := WorkerCapacity{Limit: limit}
 	if cap <= 0 || sd == "" {
 		return result
 	}
-	names := LiveWorkerNames(sd, env)
+	names := LiveWorkerNames(sd, ctx, env, cwd)
 	names = slices.DeleteFunc(names, func(name string) bool { return slices.Contains(gone, name) })
 	result.Count, result.Names = len(names), names
 	if len(names) < cap {
@@ -1206,7 +1274,21 @@ type liveModelRow struct {
 // appending its row is not serialized, so two spawns at the same moment can
 // both see a free slot and exceed model_cap. A row whose runtime state is gone
 // or released, or whose name is in its workspace's released-panes registry, is
-// not live.
+// not live. SOH-559 applies the shared membership check to this project's own
+// rows: a live row of this project whose role sits outside every active lane
+// loads its model's host but occupies no lane, so it holds no model-cap slot.
+// A row belongs to this project when its recorded absolute working directory
+// canonicalizes to the caller's project root — subdirectories and linked
+// worktrees of the same repository are this project. Membership decides under
+// the effective config of the workspace that owns the directory holding the
+// row: the caller's workspace and the legacy root layout keep the caller's
+// session layer, and any other workspace directory is re-read through the
+// read-only loader, trusted only when it verifies as that session's state dir.
+// A row whose identity does not verify (a relative or foreign recorded cwd, or
+// a directory the loader cannot verify) keeps the legacy count — an unverified
+// config must not decide a row it cannot place — and lanes=off counts every
+// row. Identity and membership are path and config reads: no liveness probe
+// runs inside a roster lock.
 func LiveModelCounts(ctx *Config, env platform.Env, cwd string) map[string]int {
 	counts := map[string]int{}
 	root := StateRootPath(ctx, env, cwd)
@@ -1221,6 +1303,9 @@ func LiveModelCounts(ctx *Config, env platform.Env, cwd string) map[string]int {
 			}
 		}
 	}
+	projectRoot := platform.StateProjectRoot(env, cwd)
+	svc := backend.New(env)
+	callerDir := filepath.Join(root, svc.Runtime.Caller().WorkspaceID)
 	snapshot := []liveModelRow{}
 	for _, dir := range dirs {
 		var rows []string
@@ -1231,6 +1316,21 @@ func LiveModelCounts(ctx *Config, env platform.Env, cwd string) map[string]int {
 				released[row.Name] = true
 			}
 		})
+		if len(rows) == 0 {
+			continue
+		}
+		// Membership decides under the owning workspace's effective config:
+		// the caller's workspace and the legacy root layout keep ctx, and a
+		// sibling directory is re-read through the read-only loader only
+		// when it verifies as that session's state dir. Pure file reads,
+		// made after the roster lock was released.
+		workspaceConfig := ctx
+		if dir != root && dir != callerDir {
+			workspaceConfig = nil
+			if local, err := LoadReadOnlyConfig(env, projectRoot, filepath.Base(dir), ctx.User); err == nil && local.StateDir == dir {
+				workspaceConfig = &local.Config
+			}
+		}
 		for _, line := range rows {
 			fields := strings.Split(line, "\t")
 			if len(fields) <= 8 {
@@ -1241,10 +1341,20 @@ func LiveModelCounts(ctx *Config, env platform.Env, cwd string) map[string]int {
 			if model == "" {
 				continue
 			}
+			rowCwd := ""
+			if len(fields) > 6 {
+				rowCwd = fields[6]
+			}
+			// Same canonical project root: absolute recorded cwds inside a
+			// subdirectory or a linked worktree of this repository decide
+			// under this config; anything the identity check cannot place
+			// keeps the legacy count.
+			if workspaceConfig != nil && filepath.IsAbs(rowCwd) && platform.StateProjectRoot(env, rowCwd) == projectRoot && !RosterRoleAdmitted(workspaceConfig, env, projectRoot, fields[3]) {
+				continue
+			}
 			snapshot = append(snapshot, liveModelRow{name: name, model: model, released: released[name]})
 		}
 	}
-	svc := backend.New(env)
 	for _, row := range snapshot {
 		if row.released {
 			continue

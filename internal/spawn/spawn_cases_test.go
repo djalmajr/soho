@@ -806,7 +806,7 @@ func TestSpawnLaneJavaScriptCases(t *testing.T) {
 		f.ctx.Entries["flex_extra"] = core.ConfigEntry{Value: "1", Source: "project"}
 		f.ctx.Order = []string{"pane_mode", "flex_extra"}
 		f.roster(t, strings.Join([]string{"extra", "p-extra", "grok", "reviewer", "xai", "1", "/tmp/work", "now", "grok-4.7", "ask", "reviewer", "", "burst"}, "\t"))
-		got := core.LiveBurstWorkers(filepath.Join(f.state, "ws"), f.env)
+		got := core.LiveBurstWorkers(filepath.Join(f.state, "ws"), f.ctx, f.env, f.cwd)
 		if len(got) != 1 || got[0] != "extra" || core.FlexExtra(f.ctx, f.env) != 1 {
 			t.Fatalf("burst=%v extra=%d", got, core.FlexExtra(f.ctx, f.env))
 		}

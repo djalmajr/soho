@@ -53,7 +53,7 @@ func TestEnforceWorkerCapExcludesTheCallingAgent(t *testing.T) {
 		}, "pc", "sub", &fakecli.Rule{Argv: []string{"agent", "get", "pc"}, Stdout: `{"result":{"agent":{"name":"sub","agent_status":"working"}}}`}, `[{"name":"sub","pane_id":"pc"},{"name":"w1","pane_id":"p1"},{"name":"w2","pane_id":"p2"}]`)
 		ctx := LoadConfig(env, cwd)
 		// The roster row is still a live worker for the general API:
-		if got := LiveWorkerNames(state, env); strings.Join(got, ",") != "sub,w1,w2" {
+		if got := LiveWorkerNames(state, &ctx, env, cwd); strings.Join(got, ",") != "sub,w1,w2" {
 			t.Fatalf("live names=%v, want sub,w1,w2", got)
 		}
 		func() {
