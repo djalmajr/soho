@@ -963,6 +963,9 @@ func TestSpawnCriticalLaneMissingExecutableAndLaneKind(t *testing.T) {
 		})
 		configureSpawnFixture(t, &f)
 		delete(f.env, "SOHO_LANES")
+		// SOH-559: critical-implementer is not a preset member, so the case
+		// puts it on a custom builders lane to reach the PATH warning.
+		f.env["SOHO_LANE_BUILDERS_ROLES"] = "implementer,scouter,critical-implementer"
 		code, _, stderr, _ := runCmdSpawn(t, f, []string{"critical-implementer", "--pane", "w0test:p0a", "--fresh"})
 		want := "soho: warning: executable 'codex' not found in PATH; install it or change kind in the role file for critical-implementer to select another assistant"
 		if code != 4 || !strings.Contains(stderr, want) {
@@ -973,6 +976,8 @@ func TestSpawnCriticalLaneMissingExecutableAndLaneKind(t *testing.T) {
 		f := newSpawnFixture(t, freshSpawnRules())
 		configureSpawnFixture(t, &f)
 		delete(f.env, "SOHO_LANES")
+		// SOH-559: the legacy role rides a custom builders lane (see above).
+		f.env["SOHO_LANE_BUILDERS_ROLES"] = "implementer,scouter,critical-implementer"
 		// The fixture's ctx is what CmdSpawn sees (it does not load repo
 		// files): the project layer's role.critical-implementer.kind enters through the
 		// same key a file would set.

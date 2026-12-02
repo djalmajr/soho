@@ -972,12 +972,14 @@ func TestRetirementDispatchContract(t *testing.T) {
 		},
 		// test-multi-role.sh — the role of the composed prompt is column 4
 		// of the roster; the composed prompt carries the standing lines.
+		// SOH-559: researcher is no longer a preset member, so the case
+		// carries it on a custom build lane.
 		"dispatch-col4": {
 			rules: []fakecli.Rule{
 				retireAgentGetRule("res", "idle"),
 				retireScreenRule("res", "terminal-fallback"),
 			},
-			stepEnv: []map[string]string{{"SOHO_BRIEF_LINT": "off"}},
+			stepEnv: []map[string]string{{"SOHO_BRIEF_LINT": "off", "SOHO_LANE_BUILD_ROLES": "implementer,scouter,researcher"}},
 			seed: func(f *retirementFixture) {
 				retireWriteRoster(t, f, retireR11+"res\tp3\tgrok\tresearcher\txai\t1\t"+t.TempDir()+"\tnow\tgrok-4.7\task\tresearcher\n")
 				writeBrief(f, "brief.md", retireBriefMR)

@@ -520,8 +520,11 @@ func TestDoctorCodexUIWarningsFollowNetworkToken(t *testing.T) {
 			check(map[string]string{"lanes": "off", "role_designer_kind": "codex", "role_inspector_kind": "codex", "args_codex": token}, "")
 		}
 		check(map[string]string{"lanes": "off", "role_designer_kind": "codex", "role_inspector_kind": "codex", "role_designer_args": "-c sandbox_workspace_write.network_access=true"}, exact("inspector", "role.inspector.args"))
-		check(map[string]string{"panes": "4", "lane_builders_kind": "codex", "lane_reviewers_kind": "codex"}, exact("designer", "lane.builders.args")+exact("inspector", "lane.reviewers.args"))
-		check(map[string]string{"panes": "4", "lane_builders_kind": "codex", "lane_reviewers_kind": "codex", "lane_reviewers_args": "-c sandbox_workspace_write.network_access=true", "role_designer_args": "-c sandbox_workspace_write.network_access=true"}, "")
+		// SOH-559: designer is no longer a build member role, so its remedy
+		// is the role key even when the lane kind is codex; inspector is still
+		// a preset reviewer and gets the lane key.
+		check(map[string]string{"panes": "4", "lane_build_kind": "codex", "lane_review_kind": "codex"}, exact("designer", "role.designer.args")+exact("inspector", "lane.review.args"))
+		check(map[string]string{"panes": "4", "lane_build_kind": "codex", "lane_review_kind": "codex", "lane_review_args": "-c sandbox_workspace_write.network_access=true", "role_designer_args": "-c sandbox_workspace_write.network_access=true"}, "")
 	})
 }
 
@@ -552,7 +555,7 @@ func TestDoctorWarnsWhenSplitCapExceedsTheTeam(t *testing.T) { // A9: the refere
 	var out strings.Builder
 	s := &Say{Out: &out}
 	doctorLaneWarnings(&ctx, env, root, s)
-	if !strings.Contains(out.String(), "split_max_panes=8 is greater than 1 + max_workers=4. Set split_max_panes=5.") {
+	if !strings.Contains(out.String(), "split_max_panes=8 is greater than 1 + max_workers=3. Set split_max_panes=4.") {
 		t.Fatalf("split cap mismatch warning missing: %s", out.String())
 	}
 }
@@ -565,15 +568,15 @@ func TestDoctorSplitCapChecksTheWholeTeam(t *testing.T) { // A9: an explicit spl
 		values map[string]string
 		want   string
 	}{
-		{"a team of seven fits under split_max_panes=8 without a split cap warning",
-			map[string]string{"lane_builders_panes": "5", "lane_reviewers_panes": "1", "split_max_panes": "8"},
+		{"a team of eight fits under split_max_panes=9 without a split cap warning",
+			map[string]string{"lane_build_panes": "7", "lane_review_panes": "1", "split_max_panes": "9"},
 			""},
-		{"split_max_panes=9 is greater than 1 + max_workers=7",
-			map[string]string{"lane_builders_panes": "5", "lane_reviewers_panes": "1", "split_max_panes": "9"},
-			"config: split_max_panes=9 is greater than 1 + max_workers=7. Set split_max_panes=8."},
-		{"split_max_panes=3 leaves no room for a team of six",
-			map[string]string{"lane_builders_panes": "4", "lane_reviewers_panes": "1", "split_max_panes": "3"},
-			"config: split_max_panes=3 leaves no room for the whole team (1 + max_workers=6); the last workers will open in a herd tab. Remove split_max_panes or set 7."},
+		{"split_max_panes=10 is greater than 1 + max_workers=8",
+			map[string]string{"lane_build_panes": "7", "lane_review_panes": "1", "split_max_panes": "10"},
+			"config: split_max_panes=10 is greater than 1 + max_workers=8. Set split_max_panes=9."},
+		{"split_max_panes=3 leaves no room for a team of five",
+			map[string]string{"lane_build_panes": "4", "lane_review_panes": "1", "split_max_panes": "3"},
+			"config: split_max_panes=3 leaves no room for the whole team (1 + max_workers=5); the last workers will open in a herd tab. Remove split_max_panes or set 6."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &core.Config{Entries: make(map[string]core.ConfigEntry, len(tc.values))}
@@ -657,26 +660,29 @@ func TestDoctorFixMovesCriticalGroupToRole(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(conf), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// SOH-559: the shipped preset names its groups build and review, so a
+	// predecessor file's lane.builders.* and lane.reviewers.* keys are the
+	// obsolete ones; lane.build.panes is a live key and stays put while the
+	// critical capacity folds into it.
 	before := "panes=4\nlane.build.panes=2\nlane.critical.panes=1\nlane.critical.models= , primary,secondary\nlane.critical.model=old-scalar\n"
-	before += "lane.review.model=old-review\nlane_reviewers_model=kept\n"
-	before += "lane.build.kind=codex\nlane_build_kind=pi # winning alias\n"
+	before += "lane.reviewers.model=old-review\nlane.review.model=kept\n"
+	before += "lane.builders.kind=codex\nlane_builders_kind=pi # winning alias\n"
 	moves := [][3]string{
-		{"lane.build.kind", "lane.builders.kind", "pi"},
-		{"lane.build.panes", "lane.builders.panes", "3"},
-		{"lane.build.model", "lane.builders.model", "builder"},
-		{"lane.build.models", "lane.builders.models", "b1,b2"},
-		{"lane.build.effort", "lane.builders.effort", "high"},
-		{"lane.build.approvals", "lane.builders.approvals", "ask"},
-		{"lane.build.args", "lane.builders.args", "--builder"},
-		{"lane.build.mcp", "lane.builders.mcp", "none"},
-		{"lane.review.kind", "lane.reviewers.kind", "codex"},
-		{"lane.review.model", "lane.reviewers.model", "kept"},
-		{"lane.review.models", "lane.reviewers.models", "r1,r2"},
-		{"lane.review.effort", "lane.reviewers.effort", "medium"},
-		{"lane.review.approvals", "lane.reviewers.approvals", "ask"},
-		{"lane.review.args", "lane.reviewers.args", "--reviewers"},
-		{"lane.review.mcp", "lane.reviewers.mcp", "none"},
-		{"lane.review.panes", "lane.reviewers.panes", "2"},
+		{"lane.builders.kind", "lane.build.kind", "pi"},
+		{"lane.builders.model", "lane.build.model", "builder"},
+		{"lane.builders.models", "lane.build.models", "b1,b2"},
+		{"lane.builders.effort", "lane.build.effort", "high"},
+		{"lane.builders.approvals", "lane.build.approvals", "ask"},
+		{"lane.builders.args", "lane.build.args", "--builder"},
+		{"lane.builders.mcp", "lane.build.mcp", "none"},
+		{"lane.reviewers.kind", "lane.review.kind", "codex"},
+		{"lane.reviewers.model", "lane.review.model", "kept"},
+		{"lane.reviewers.models", "lane.review.models", "r1,r2"},
+		{"lane.reviewers.effort", "lane.review.effort", "medium"},
+		{"lane.reviewers.approvals", "lane.review.approvals", "ask"},
+		{"lane.reviewers.args", "lane.review.args", "--reviewers"},
+		{"lane.reviewers.mcp", "lane.review.mcp", "none"},
+		{"lane.reviewers.panes", "lane.review.panes", "2"},
 		{"lane.critical.kind", "role.critical-implementer.kind", "claude"},
 		{"lane.critical.effort", "role.critical-implementer.effort", "high"},
 		{"lane.critical.approvals", "role.critical-implementer.approvals", "edits"},
@@ -714,7 +720,7 @@ func TestDoctorFixMovesCriticalGroupToRole(t *testing.T) {
 	for _, move := range append(moves,
 		[3]string{"lane.critical.models", "role.critical-implementer.model", "primary"},
 		[3]string{"lane.critical.model", "role.critical-implementer.model", "primary"},
-		[3]string{"lane.critical.panes", "lane.builders.panes", "3"},
+		[3]string{"lane.critical.panes", "lane.build.panes", "3"},
 	) {
 		old, dest, want := move[0], move[1], move[2]
 		if got := core.FileKeyValue(conf, dest); got != want {
@@ -727,13 +733,13 @@ func TestDoctorFixMovesCriticalGroupToRole(t *testing.T) {
 			t.Errorf("missing or repeated %s → %s on stderr", old, dest)
 		}
 	}
-	for _, want := range []string{"rotation lists belong to a group", "lane.review.model → lane.reviewers.model (kept existing target)", "lane.critical.panes → lane.builders.panes (added to explicit capacity)"} {
+	for _, want := range []string{"rotation lists belong to a group", "lane.reviewers.model → lane.review.model (kept existing target)", "lane.critical.panes → lane.build.panes (added to explicit capacity)"} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Errorf("stderr missing %q", want)
 		}
 	}
 	raw, err := os.ReadFile(conf)
-	if err != nil || !strings.Contains(string(raw), "lane.builders.kind=pi # winning alias") {
+	if err != nil || !strings.Contains(string(raw), "lane.build.kind=pi # winning alias") {
 		t.Fatalf("winning assignment not preserved: %s (err=%v)", raw, err)
 	}
 	t.Logf("stderr:\n%s", stderr.String())
@@ -773,8 +779,8 @@ func TestDoctorGroupWarningsAndPresetCapacityFallback(t *testing.T) {
 	}
 	doctorFix("project", "4", ctx, env, root)
 	fresh := core.LoadConfig(env, root)
-	if core.FileKeyValue(conf, "lane.critical.panes") != "" || core.FileKeyValue(conf, "lane.builders.panes") != "" || core.LaneCapacity(&fresh, "builders", env) != 3 {
-		t.Fatalf("critical capacity changed the default builders slot count: %v", core.LaneCapacity(&fresh, "builders", env))
+	if core.FileKeyValue(conf, "lane.critical.panes") != "" || core.FileKeyValue(conf, "lane.builders.panes") != "" || core.FileKeyValue(conf, "lane.build.panes") != "" || core.LaneCapacity(&fresh, "build", env) != 3 {
+		t.Fatalf("critical capacity changed the default build slot count: %v", core.LaneCapacity(&fresh, "build", env))
 	}
 }
 
@@ -783,7 +789,7 @@ func TestDoctorFixTouchesOnlySelectedPresetFile(t *testing.T) {
 	env["SOHO_LIB"] = "1"
 	user := core.ConfigFileFor("user", env, root)
 	project := core.ConfigFileFor("project", env, root)
-	const userBefore = "panes=3\nlane.build.kind=pi\n"
+	const userBefore = "panes=3\nlane.builders.kind=pi\n"
 	const projectBefore = "panes=4\nlane.build.roles=implementer\nlane.build.kind=codex\nlane.critical.mcp=none\nmax_workers=8\n"
 	for file, conf := range map[string]string{user: userBefore, project: projectBefore} {
 		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
@@ -800,8 +806,8 @@ func TestDoctorFixTouchesOnlySelectedPresetFile(t *testing.T) {
 		t.Fatalf("custom project was modified: %s (err=%v)", data, err)
 	}
 	CmdDoctor([]string{"--fix", "--user"}, &ctx, env, root)
-	if got := core.FileKeyValue(user, "lane.builders.kind"); got != "pi" || core.FileKeyValue(user, "lane.build.kind") != "" {
-		t.Fatalf("user preset not moved: lane.builders.kind=%q", got)
+	if got := core.FileKeyValue(user, "lane.build.kind"); got != "pi" || core.FileKeyValue(user, "lane.builders.kind") != "" {
+		t.Fatalf("user preset not moved: lane.build.kind=%q", got)
 	}
 	data, err = os.ReadFile(project)
 	if err != nil || string(data) != projectBefore {

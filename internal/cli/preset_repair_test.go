@@ -56,14 +56,13 @@ func TestDoctorRepairPredecessorAcrossModes(t *testing.T) {
 					}
 					ctx := core.LoadConfig(env, cwd)
 					if strings.Contains(got, "lane.build.") || strings.Contains(got, "lane.critical.") ||
-						core.FileLaneSignature(conf) != "" || core.FileKeyValue(conf, "lane.builders.kind") != "pi" ||
-						core.LaneCapacity(&ctx, "builders", env) != wantCapacity || core.PanesValue(&ctx, env) != panes || core.PaneMode(&ctx, env) != mode {
+						core.FileLaneSignature(conf) != "" || core.FileKeyValue(conf, "lane.build.kind") != "pi" ||
+						core.LaneCapacity(&ctx, "build", env) != wantCapacity || core.PanesValue(&ctx, env) != panes || core.PaneMode(&ctx, env) != mode {
 						t.Fatalf("predecessor did not migrate: conf=%q stderr=%q", got, stderr)
 					}
-					want := []string{"builders", "reviewers", "planners"}
-					if mode == "strict" && panes == "2" {
-						want = []string{"builders", "planners"}
-					}
+					// SOH-559: the repaired destination is the shipped two-lane
+					// preset at every pane count and mode.
+					want := []string{"build", "review"}
 					if lanes := core.LaneNames(&ctx, env); !reflect.DeepEqual(lanes, want) {
 						t.Errorf("destination groups=%v want=%v", lanes, want)
 					}
@@ -118,7 +117,7 @@ func TestDoctorPresetRepairAdviceUsesDefiningLayer(t *testing.T) {
 					t.Errorf("orphan advice=%q want command %q", orphanAdvice, tc.command)
 				}
 				code, out, stderr = runIn(t, strings.Fields(tc.command)[1:], env, cwd)
-				if got := mustRead(t, path); code != 0 || !strings.Contains(got, "lane.builders.kind=pi") ||
+				if got := mustRead(t, path); code != 0 || !strings.Contains(got, "lane.build.kind=pi") ||
 					strings.Contains(got, "lane.build.kind=") || strings.Contains(got, "lane.unknown.models=") {
 					t.Fatalf("advertised repair: code=%d out=%q stderr=%q conf=%q", code, out, stderr, got)
 				}
@@ -137,8 +136,8 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 		{"critical model only", "role.designer.kind=grok\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "", ""},
 		{"explicit critical kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.critical-implementer.model=sol\nrole.documenter.kind=grok\n", "", "grok", ""},
 		{"inheriting documenter", "role.designer.kind=grok\nrole.critical-implementer.kind=grok\n", "", "", ""},
-		{"model alone would spread", "lane.builders.kind=codex\nrole.designer.model=chosen\n", "", "codex", ""},
-		{"removing a pin would enable rotation", "lane.builders.kind=codex\nlane.builders.models=sol|gpt-5,second\nrole.designer.model=sol|gpt-5\n", "", "codex", ""},
+		{"model alone would spread", "lane.build.kind=codex\nrole.designer.model=chosen\n", "", "codex", ""},
+		{"removing a pin would enable rotation", "lane.build.kind=codex\nlane.build.models=sol|gpt-5,second\nrole.designer.model=sol|gpt-5\n", "", "codex", ""},
 		{"removing a pin would expose lower kind", "role.designer.kind=grok\nrole.critical-implementer.kind=codex\nrole.documenter.kind=codex\n", "role.designer.kind=codex\n", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,7 +167,7 @@ func TestDoctorRepairPreservesBuilderAssistantSettings(t *testing.T) {
 					t.Errorf("%s assistant settings changed: before=%+v after=%+v", role, before[role], got)
 				}
 			}
-			if kind, model := core.FileKeyValue(conf, "lane.builders.kind"), core.FileKeyValue(conf, "lane.builders.model"); kind != tc.wantKind || model != tc.wantModel {
+			if kind, model := core.FileKeyValue(conf, "lane.build.kind"), core.FileKeyValue(conf, "lane.build.model"); kind != tc.wantKind || model != tc.wantModel {
 				t.Errorf("builder defaults after repair: kind=%q model=%q; want kind=%q model=%q; conf=%q", kind, model, tc.wantKind, tc.wantModel, mustRead(t, conf))
 			}
 		})
@@ -231,9 +230,9 @@ func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
 }
 
 func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
-	const groupArgs = "lane.builders.args=--reasoning-effort low\n"
+	const groupArgs = "lane.build.args=--reasoning-effort low\n"
 	const roleArgs = "role.critical-implementer.args=--reasoning-effort high\n"
-	const explicitKind = "lane.builders.kind=grok\n"
+	const explicitKind = "lane.build.kind=grok\n"
 	const modelList = "grok-4.7,grok-4.7-build-fast"
 	for _, tc := range []struct {
 		name, target, user, project, session, wantNative string
@@ -247,21 +246,21 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 		{name: "dormant in higher project", target: "user", project: groupArgs},
 		{name: "dormant in higher session", target: "project", session: groupArgs},
 		{name: "dormant in session target", target: "session", session: groupArgs},
-		{name: "dormant environment args", target: "project", envKey: "SOHO_LANE_BUILDERS_ARGS", envValue: "--reasoning-effort low"},
-		{name: "blank session override", target: "session", project: groupArgs, session: "lane.builders.args=\n", wantGroupKind: true},
+		{name: "dormant environment args", target: "project", envKey: "SOHO_LANE_BUILD_ARGS", envValue: "--reasoning-effort low"},
+		{name: "blank session override", target: "session", project: groupArgs, session: "lane.build.args=\n", wantGroupKind: true},
 		{name: "scoped role args", target: "project", project: groupArgs, session: roleArgs, wantNative: "high"},
 		{name: "explicit group kind", target: "project", project: groupArgs + explicitKind, wantNative: "low", wantGroupKind: true},
 		{name: "no group args", target: "project", wantGroupKind: true},
-		{name: "dormant session scalar model", target: "project", sessionKey: "lane.builders.model", sessionValue: "grok-4.7"},
-		{name: "dormant session model rotation", target: "project", sessionKey: "lane.builders.models", sessionValue: modelList},
-		{name: "dormant project rotation during user repair", target: "user", project: "lane.builders.models=" + modelList + "\n"},
-		{name: "dormant environment model rotation", target: "project", envKey: "SOHO_LANE_BUILDERS_MODELS", envValue: modelList},
-		{name: "dormant environment scalar model", target: "project", envKey: "SOHO_LANE_BUILDERS_MODEL", envValue: "grok-4.7"},
-		{name: "active session rotation with explicit kind", target: "project", project: explicitKind, sessionKey: "lane.builders.models", sessionValue: modelList,
+		{name: "dormant session scalar model", target: "project", sessionKey: "lane.build.model", sessionValue: "grok-4.7"},
+		{name: "dormant session model rotation", target: "project", sessionKey: "lane.build.models", sessionValue: modelList},
+		{name: "dormant project rotation during user repair", target: "user", project: "lane.build.models=" + modelList + "\n"},
+		{name: "dormant environment model rotation", target: "project", envKey: "SOHO_LANE_BUILD_MODELS", envValue: modelList},
+		{name: "dormant environment scalar model", target: "project", envKey: "SOHO_LANE_BUILD_MODEL", envValue: "grok-4.7"},
+		{name: "active session rotation with explicit kind", target: "project", project: explicitKind, sessionKey: "lane.build.models", sessionValue: modelList,
 			wantModel: "grok-4.7", wantModelChoice: "list", wantGroupKind: true},
-		{name: "blank session model rotation", target: "project", session: "lane.builders.models=\n", wantGroupKind: true},
+		{name: "blank session model rotation", target: "project", session: "lane.build.models=\n", wantGroupKind: true},
 		{name: "environment scalar during explicit kind repair", target: "project", project: explicitKind + "role.designer.model=grok\n",
-			envKey: "SOHO_LANE_BUILDERS_MODEL", envValue: "grok-4.7", wantModel: "grok-4.7", wantModelChoice: "lane", wantStoredModel: "grok", wantGroupKind: true},
+			envKey: "SOHO_LANE_BUILD_MODEL", envValue: "grok-4.7", wantModel: "grok-4.7", wantModelChoice: "lane", wantStoredModel: "grok", wantGroupKind: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, cwd := tm6CLIEnv(t)
@@ -377,10 +376,10 @@ func TestDoctorRepairKeepsBuilderNativeArgv(t *testing.T) {
 			if tc.envKey != "" && strings.Contains(mustRead(t, file), tc.envValue) {
 				t.Errorf("repair copied an environment value: %q", mustRead(t, file))
 			}
-			if tc.wantStoredModel != "" && core.FileKeyValue(file, "lane.builders.model") != tc.wantStoredModel {
+			if tc.wantStoredModel != "" && core.FileKeyValue(file, "lane.build.model") != tc.wantStoredModel {
 				t.Errorf("repair missed local model fold: %q", mustRead(t, file))
 			}
-			if kind := core.FileKeyValue(file, "lane.builders.kind"); (kind == "grok") != tc.wantGroupKind {
+			if kind := core.FileKeyValue(file, "lane.build.kind"); (kind == "grok") != tc.wantGroupKind {
 				t.Errorf("unexpected group kind %q for %s repair: %q", kind, tc.target, mustRead(t, file))
 			}
 			if !tc.wantGroupKind && core.FileKeyValue(file, "role.designer.kind") != "grok" {

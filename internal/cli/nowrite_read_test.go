@@ -38,7 +38,9 @@ const nowriteExplainIdle = "soho runs a small team of agents in Herdr panels. Yo
 // lane lines and before the blank line). The copies are fixed-length; the
 // state dir holds absolute temporary paths, so its size (and the total)
 // depends on the machine and is matched by nowriteFootprintSizes.
-const nowriteExplainRunning = "Panels: 4.\nbuilders: implementer, grok, model grok-4.7, idle\nreviewers: not started\nplanners: not started\nFootprint: <total> logical size (copies 3.0 KB in 2, state <state>, scratch 0 B); no registered process running.\n\nRecommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.\nBuilders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here.\n"
+// SOH-559: the shipped preset has no planners lane, so the explain listing
+// carries only the builders and reviewers group lines.
+const nowriteExplainRunning = "Panels: 4.\nbuilders: implementer, grok, model grok-4.7, idle\nreviewers: not started\nFootprint: <total> logical size (copies 3.0 KB in 2, state <state>, scratch 0 B); no registered process running.\n\nRecommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.\nBuilders write code, research, and document. Reviewers check the work. Planners help coordinate on demand while you lead and plan here.\n"
 
 // nowriteFootprintSizes replaces the machine-dependent total and state sizes
 // of the footprint line with the placeholders nowriteExplainRunning uses.

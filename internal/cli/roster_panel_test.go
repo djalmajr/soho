@@ -432,7 +432,10 @@ func TestPanelRolesJSONUsesPresetGroups(t *testing.T) {
 		name, _ := lane.(*jsonjs.Object).Get("name")
 		names = append(names, name.(string))
 	}
-	if got := strings.Join(names, " "); got != "builders reviewers planners" {
+	// SOH-559: the shipped preset is the two lanes build and review;
+	// the planner is the calling orchestrator and legacy roles ride custom
+	// lanes, so the listing reports no unassigned preset member role.
+	if got := strings.Join(names, " "); got != "build review" {
 		t.Fatalf("group names=%q", got)
 	}
 	unassigned, _ := obj.Get("unassigned_roles")

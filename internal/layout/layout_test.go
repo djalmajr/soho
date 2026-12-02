@@ -10,12 +10,14 @@ import (
 )
 
 func TestSplitCapIncludesPresetPlanners(t *testing.T) {
+	// SOH-559: the preset team is builders (panes-1) plus one reviewer, with
+	// no planners slot, so the default cap drops by one at panes 3 and 4.
 	for _, tc := range []struct {
 		panes, mode string
 		want        int
 	}{
-		{"2", "strict", 3}, {"3", "strict", 5}, {"4", "strict", 6},
-		{"2", "flex", 4}, {"3", "flex", 6}, {"4", "flex", 7},
+		{"2", "strict", 3}, {"3", "strict", 4}, {"4", "strict", 5},
+		{"2", "flex", 4}, {"3", "flex", 5}, {"4", "flex", 6},
 	} {
 		t.Run(tc.panes+"/"+tc.mode, func(t *testing.T) {
 			ctx := &core.Config{}
@@ -142,17 +144,19 @@ func TestSplitAnchorKeepsInfiniteYForTieBreak(t *testing.T) {
 func TestSplitLimitsFollowConfiguration(t *testing.T) {
 	t.Run(`splitCap/splitMin: validation and the lanes-on follows-panes rule`, func(t *testing.T) { // JS: "splitCap/splitMin: validation and the lanes-on follows-panes rule"
 		ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
-		if got := SplitCap(ctx, platform.Env{}); got != 6 {
-			t.Fatalf("default cap=%d, want 6", got)
+		if got := SplitCap(ctx, platform.Env{}); got != 5 {
+			t.Fatalf("default cap=%d, want 5", got)
 		}
 		if got := SplitMin(ctx, platform.Env{}); got != .18 {
 			t.Fatalf("default minimum=%v, want .18", got)
 		}
-		if got := SplitCap(ctx, platform.Env{"SOHO_PANES": "3"}); got != 5 {
-			t.Fatalf("lanes-on cap=%d, want 5 (1 + the groups sum 4)", got)
+		// SOH-559: at panes=3 the preset team is two builders and one reviewer,
+		// so the cap follows the smaller whole team (1 + 3).
+		if got := SplitCap(ctx, platform.Env{"SOHO_PANES": "3"}); got != 4 {
+			t.Fatalf("lanes-on cap=%d, want 4 (1 + the groups sum 3)", got)
 		}
-		if got := SplitCap(ctx, platform.Env{"SOHO_PANES": "3", "SOHO_PANE_MODE": "flex", "SOHO_FLEX_EXTRA": "2"}); got != 7 {
-			t.Fatalf("flex cap=%d, want 7 (1 + groups 4 + flex 2)", got)
+		if got := SplitCap(ctx, platform.Env{"SOHO_PANES": "3", "SOHO_PANE_MODE": "flex", "SOHO_FLEX_EXTRA": "2"}); got != 6 {
+			t.Fatalf("flex cap=%d, want 6 (1 + groups 3 + flex 2)", got)
 		}
 		if got := SplitCap(ctx, platform.Env{"SOHO_LANES": "off", "SOHO_SPLIT_MAX_PANES": "6"}); got != 6 {
 			t.Fatalf("explicit cap=%d, want 6", got)
@@ -168,14 +172,14 @@ func TestSplitCapFollowsTheWholeTeam(t *testing.T) {
 	// plus the whole team (1 + the effective max_workers), so the team fits in
 	// the caller's tab; max_workers=0 keeps the old panes rule.
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
-	t.Run(`panes=4 strict without max_workers: the groups sum (5) plus the caller`, func(t *testing.T) { // A9: the cap follows the team, not panes
-		if got := SplitCap(ctx, platform.Env{"SOHO_PANES": "4"}); got != 6 {
-			t.Fatalf("cap=%d, want 6 (1 + groups sum 5)", got)
+	t.Run(`panes=4 strict without max_workers: the groups sum (4) plus the caller`, func(t *testing.T) { // A9: the cap follows the team, not panes; SOH-559 preset: 3 builders + 1 reviewer
+		if got := SplitCap(ctx, platform.Env{"SOHO_PANES": "4"}); got != 5 {
+			t.Fatalf("cap=%d, want 5 (1 + groups sum 4)", got)
 		}
 	})
 	t.Run(`flex with flex_extra=1 without max_workers`, func(t *testing.T) {
-		if got := SplitCap(ctx, platform.Env{"SOHO_PANE_MODE": "flex", "SOHO_FLEX_EXTRA": "1"}); got != 7 {
-			t.Fatalf("flex cap=%d, want 7 (1 + groups 5 + flex 1)", got)
+		if got := SplitCap(ctx, platform.Env{"SOHO_PANE_MODE": "flex", "SOHO_FLEX_EXTRA": "1"}); got != 6 {
+			t.Fatalf("flex cap=%d, want 6 (1 + groups 4 + flex 1)", got)
 		}
 	})
 	t.Run(`an explicit max_workers=5 in flex is the whole team`, func(t *testing.T) {

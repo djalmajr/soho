@@ -20,6 +20,14 @@ func roleDispatchFixture(t *testing.T) *dispatchArrivalFixture {
 	t.Helper()
 	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+	// SOH-559: this fixture dispatches legacy roles (validator, ui-reviewer,
+	// security-reviewer, designer, …) that no preset lane carries. Any
+	// lane.<name>.roles key replaces the whole preset, so the fixture
+	// declares both lanes: lanes are named build and review; build keeps the preset members plus the legacy
+	// build roles, and review adds the legacy review family the
+	// read-only and security-advisory cases still exercise.
+	f.env["SOHO_LANE_BUILD_ROLES"] = "implementer,scouter,designer,documenter,tasker,tester"
+	f.env["SOHO_LANE_REVIEW_ROLES"] = "reviewer,inspector,ui-reviewer,security-reviewer,validator"
 	for _, role := range []string{"scouter", "reviewer", "ui-reviewer", "security-reviewer", "implementer", "designer", "documenter", "tasker", "tester", "validator"} {
 		mode, body := "edit", "Edit role instructions."
 		if role == "scouter" || role == "reviewer" || role == "ui-reviewer" || role == "security-reviewer" || role == "validator" {
