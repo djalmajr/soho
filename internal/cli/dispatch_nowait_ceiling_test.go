@@ -376,8 +376,17 @@ func TestDispatchNoWaitCeilingAmendSendAbortKeepsOrdinaryNotReceived(t *testing.
 	if !strings.Contains(side, `"submission":"accepted"`) || !strings.Contains(side, `"arrival":"not-received"`) {
 		t.Fatalf("sidecar=%s", side)
 	}
+	// The amend's stamp comes from the composed artifact, not a timed guess:
+	// the amendment composes exactly one brief, the sidecar must carry that
+	// same name, and every expectation below is built from it. The old
+	// fixture hardcoded one second ahead and failed whenever pre-composition
+	// work crossed the pinned second.
+	stamp := composedStampOf(f, t)
+	if want := filepath.Join(f.sd, "briefs", "worker-"+stamp+".dispatch.json"); sidecars[0] != want {
+		t.Fatalf("sidecar=%s, want the composed brief's own %s", sidecars[0], want)
+	}
 	afterPointer, err := os.ReadFile(pointerPath)
-	newReport := filepath.Join(f.sd, "reports", "worker-20260929T000000.md")
+	newReport := filepath.Join(f.sd, "reports", "worker-"+stamp+".md")
 	if err != nil || !strings.Contains(string(afterPointer), fmt.Sprintf(`"current":%q`, newReport)) || !strings.Contains(string(afterPointer), fmt.Sprintf(`"history":[%q]`, filepath.Join(f.sd, "reports", "worker-previous.md"))) {
 		t.Fatalf("pointer=%q, want the ordinary amend 15 state err=%v", afterPointer, err)
 	}
