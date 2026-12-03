@@ -8,6 +8,7 @@ package launchprofile
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 )
 
@@ -32,7 +33,19 @@ func TestCrushNativeStatusSupported(t *testing.T) {
 }
 
 func TestValidateCrushNativeLaunch(t *testing.T) {
-	bothOverrides := map[string]string{"CRUSH_GLOBAL_CONFIG": "/iso/config", "CRUSH_GLOBAL_DATA": "/iso/data"}
+	// The validator checks every isolation path with filepath.IsAbs, so a
+	// fixture path whose premise is an absolute operand must be absolute on
+	// the platform running the test: the old /iso/... literals are absolute
+	// only on POSIX, which refused both isolated success cases on Windows
+	// and mixed the rejection reasons of the other cases. Each absolute
+	// operand is built independently here; the relative inputs that exercise
+	// a rejection reason stay relative, so every case keeps exactly its
+	// intended reason.
+	root := t.TempDir()
+	ws := filepath.Join(root, "workspace")
+	config := filepath.Join(root, "config")
+	data := filepath.Join(root, "data")
+	bothOverrides := map[string]string{"CRUSH_GLOBAL_CONFIG": config, "CRUSH_GLOBAL_DATA": data}
 	for _, tc := range []struct {
 		name      string
 		args      []string
@@ -42,21 +55,21 @@ func TestValidateCrushNativeLaunch(t *testing.T) {
 		{name: "ask bare", wantOK: true},
 		{name: "auto", args: []string{"-y"}, wantOK: true},
 		{name: "full", args: []string{"-yy"}, wantOK: true},
-		{name: "isolated auto", args: []string{"-y", "--data-dir", "/iso/workspace"}, overrides: bothOverrides, wantOK: true},
-		{name: "isolated ask", args: []string{"--data-dir", "/iso/workspace"}, overrides: bothOverrides, wantOK: true},
+		{name: "isolated auto", args: []string{"-y", "--data-dir", ws}, overrides: bothOverrides, wantOK: true},
+		{name: "isolated ask", args: []string{"--data-dir", ws}, overrides: bothOverrides, wantOK: true},
 		{name: "one-shot model flag refuses", args: []string{"-m", "openai/gpt-5"}},
 		{name: "long model flag refuses", args: []string{"--model", "openai/gpt-5"}},
 		{name: "reasoning effort refuses", args: []string{"--reasoning-effort", "high"}},
 		{name: "both approval tiers refuse", args: []string{"-y", "-yy"}},
 		{name: "data-dir without value", args: []string{"--data-dir"}},
-		{name: "data-dir repeated", args: []string{"--data-dir", "/a", "--data-dir", "/b"}},
+		{name: "data-dir repeated", args: []string{"--data-dir", filepath.Join(root, "a"), "--data-dir", filepath.Join(root, "b")}},
 		{name: "relative data dir", args: []string{"--data-dir", "workspace"}},
 		{name: "empty data dir", args: []string{"--data-dir", ""}},
-		{name: "half override", args: []string{"--data-dir", "/iso/workspace"}, overrides: map[string]string{"CRUSH_GLOBAL_CONFIG": "/iso/config"}},
+		{name: "half override", args: []string{"--data-dir", ws}, overrides: map[string]string{"CRUSH_GLOBAL_CONFIG": config}},
 		{name: "overrides without pair", overrides: bothOverrides},
-		{name: "pair without overrides", args: []string{"--data-dir", "/iso/workspace"}},
-		{name: "foreign override key", args: []string{"--data-dir", "/iso/workspace"}, overrides: map[string]string{"CRUSH_GLOBAL_CONFIG": "/iso/config", "CRUSH_GLOBAL_DATA": "/iso/data", "CRUSH_DATA_DIR": "/iso/data"}},
-		{name: "relative override path", args: []string{"--data-dir", "/iso/workspace"}, overrides: map[string]string{"CRUSH_GLOBAL_CONFIG": "config", "CRUSH_GLOBAL_DATA": "/iso/data"}},
+		{name: "pair without overrides", args: []string{"--data-dir", ws}},
+		{name: "foreign override key", args: []string{"--data-dir", ws}, overrides: map[string]string{"CRUSH_GLOBAL_CONFIG": config, "CRUSH_GLOBAL_DATA": data, "CRUSH_DATA_DIR": data}},
+		{name: "relative override path", args: []string{"--data-dir", ws}, overrides: map[string]string{"CRUSH_GLOBAL_CONFIG": "config", "CRUSH_GLOBAL_DATA": data}},
 		{name: "positional token", args: []string{"resume"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

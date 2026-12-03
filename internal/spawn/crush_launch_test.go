@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -340,9 +341,40 @@ func TestCrushGuardUnresolvableCwdRefuses(t *testing.T) {
 
 func TestCrushGuardInspectionErrorRefuses(t *testing.T) {
 	// Discriminating control for the guard fix: an inspection error that
-	// is not plain absence (EACCES on the worker directory) refuses
-	// mcp=none instead of guessing absence.
+	// is not plain absence refuses mcp=none instead of guessing absence.
 	cwd, state, env, ctx := crushUnitFixture(t)
+	// Go rejects a path containing NUL before passing it to the filesystem.
+	// Unlike a regular file used as a directory on Windows, this fails
+	// with an invalid path error instead of file-not-found.
+	configRoot := t.TempDir()
+	invalid := filepath.Join(configRoot, "bad\x00crush.json")
+	if _, err := os.Lstat(invalid); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid config fixture: got %v, want a non-absence inspection error", err)
+	}
+	crushUseTestSystemConfig(t, invalid)
+	_, _, err := crushResolve(t, cwd, state, "none", "", "", false, false, env, ctx)
+	if err == nil {
+		t.Fatal("uninspectable system config must refuse mcp=none")
+	}
+	if !strings.Contains(err.Error(), "could not be inspected") {
+		t.Fatalf("err=%v, want the inspection-error refusal", err)
+	}
+	crushUseTestSystemConfig(t, filepath.Join(configRoot, "absent-crush.json"))
+	if _, _, err := crushResolve(t, cwd, state, "none", "", "", false, false, env, ctx); err != nil {
+		t.Fatalf("readable system config path must resolve: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		// Only the EACCES leg below is Unix-specific — it needs POSIX search
+		// permission, which Windows chmod cannot take away. The portable leg
+		// above is the inspection-error proof on Windows; nothing here skips
+		// the refusal check on that platform.
+		return
+	}
+	// Unix leg: the permission-denied proof stays on the bounded walk
+	// itself — a worker directory that cannot be inspected must refuse, and
+	// the same directory once readable must resolve. The permission change
+	// is scoped to this fixture directory and restored below and on
+	// cleanup.
 	locked := filepath.Join(cwd, "locked")
 	if err := os.Mkdir(locked, 0o700); err != nil {
 		t.Fatal(err)
@@ -351,7 +383,7 @@ func TestCrushGuardInspectionErrorRefuses(t *testing.T) {
 	if err := os.Chmod(locked, 0o000); err != nil {
 		t.Skipf("chmod 0 unavailable: %v", err)
 	}
-	_, _, err := crushResolve(t, locked, state, "none", "", "", false, false, env, ctx)
+	_, _, err = crushResolve(t, locked, state, "none", "", "", false, false, env, ctx)
 	if err == nil {
 		t.Fatal("unreadable directory must refuse mcp=none")
 	}

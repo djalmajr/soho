@@ -96,8 +96,18 @@ func TestSpawnHcFxNativeLaunch(t *testing.T) {
 					t.Fatalf("FX_HOME=%q, want a fresh directory under %s named after the worker", fxHome, root)
 				}
 				info, err := os.Stat(fxHome)
-				if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+				if err != nil || !info.IsDir() {
 					t.Fatalf("private fx home %s: info=%v err=%v", fxHome, info, err)
+				}
+				if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+					// Windows Mode().Perm() reports the Unix shape of the
+					// single read-only bit, so no Windows mode value can
+					// establish owner-only permission (that guarantee would
+					// live in the ACL, which this test does not read): the
+					// private 0700 mode is proven on the Unix platforms,
+					// while the fresh, empty layer and the containment
+					// check above apply on every platform.
+					t.Fatalf("private fx home %s: mode=%v, want 0700", fxHome, info.Mode().Perm())
 				}
 				if entries, err := os.ReadDir(fxHome); err != nil || len(entries) != 0 {
 					t.Fatalf("private fx home %s is not a pristine layer: entries=%v err=%v", fxHome, entries, err)
