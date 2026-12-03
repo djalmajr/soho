@@ -4,6 +4,8 @@ import (
 	"context"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/launchprofile"
@@ -11,6 +13,21 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/transport"
 )
+
+// fxResolvedExecutable reports whether the resolved first argv names the
+// fixture's fx executable. Anywhere but Windows the path must match exactly.
+// Windows filesystems and path lookups are case-insensitive and the resolved
+// path may come back with the casing the platform holds (the native suite
+// saw the installed fx.exe reported as fx.EXE with the same directory and
+// stem), so there the contract is the same path compared case-insensitively
+// against the candidate the fixture really installed: another executable,
+// another directory or another stem still fails.
+func fxResolvedExecutable(got, want string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(got, want)
+	}
+	return got == want
+}
 
 func fxStart(t *testing.T, home string) transport.Start {
 	t.Helper()
@@ -66,7 +83,11 @@ func TestStartFxNative(t *testing.T) {
 			t.Fatalf("env: %#v, want the marker plus exactly FX_HOME", params["env"])
 		}
 		argv, _ := params["argv"].([]any)
-		if len(argv) == 0 || argv[0] != exePath {
+		first := ""
+		if len(argv) > 0 {
+			first, _ = argv[0].(string)
+		}
+		if len(argv) == 0 || !fxResolvedExecutable(first, exePath) {
 			t.Fatalf("argv: %#v, want the resolved fx executable %q first", argv, exePath)
 		}
 		if !reflect.DeepEqual(argv[1:], toAnySlice([]string{"--permission-mode", "auto", "--model", "vercel/gpt-5", "--effort", "high"})) {

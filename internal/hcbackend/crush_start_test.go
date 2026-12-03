@@ -8,6 +8,7 @@ package hcbackend
 
 import (
 	"context"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -23,23 +24,33 @@ func crushStart(name string, args []string, overrides map[string]string, profile
 }
 
 func TestStartCrushNativeLaunch(t *testing.T) {
+	// The profile pins are validated with filepath.IsAbs, so the fixture
+	// paths must be absolute on the platform running the test: the old
+	// /abs/... literals are absolute only on POSIX and made the profile
+	// refuse the launch on Windows. Each pin gets its own independent
+	// platform-native path; the expected argv and env below are these
+	// fixture inputs verbatim, never derived from what the launch returned.
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "ws")
+	config := filepath.Join(dir, "config")
+	data := filepath.Join(dir, "data")
 	env, conn, calls := startEnv(t, []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, Stdout: crushReadyIdle},
 	})
 	b := newBackend(env, conn)
 	rep := b.Start(context.Background(), crushStart("w7",
-		[]string{"-y", "--data-dir", "/abs/ws"},
-		map[string]string{"CRUSH_GLOBAL_CONFIG": "/abs/config", "CRUSH_GLOBAL_DATA": "/abs/data"},
+		[]string{"-y", "--data-dir", ws},
+		map[string]string{"CRUSH_GLOBAL_CONFIG": config, "CRUSH_GLOBAL_DATA": data},
 		launchprofile.CrushNativeProfile), transport.Call{})
 	if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
 		t.Fatalf("Start: %+v", rep)
 	}
 	wantArgv(t, calls(), [][]string{{"get", "t1", "--json"}, {"get", "t7", "--json"}})
 	_, params := parseTerminalRunReq(t, conn.getWritten())
-	if !reflect.DeepEqual(params["argv"], []any{"crush", "-y", "--data-dir", "/abs/ws"}) {
+	if !reflect.DeepEqual(params["argv"], []any{"crush", "-y", "--data-dir", ws}) {
 		t.Fatalf("argv: %v", params["argv"])
 	}
-	wantEnv := map[string]any{"SOHO_TRANSPORT": "hc", "CRUSH_GLOBAL_CONFIG": "/abs/config", "CRUSH_GLOBAL_DATA": "/abs/data"}
+	wantEnv := map[string]any{"SOHO_TRANSPORT": "hc", "CRUSH_GLOBAL_CONFIG": config, "CRUSH_GLOBAL_DATA": data}
 	if !reflect.DeepEqual(params["env"], wantEnv) {
 		t.Fatalf("env: %v want %v", params["env"], wantEnv)
 	}
@@ -84,7 +95,8 @@ func TestStartCrushRefusalsBeforeRun(t *testing.T) {
 		t.Fatalf("one-shot model flag: %+v", rep.Err)
 	}
 	// A lone CRUSH_GLOBAL_DATA (half an isolation pin) is invalid too.
-	rep = b.Start(context.Background(), crushStart("w7", []string{"--data-dir", "/abs/ws"}, map[string]string{"CRUSH_GLOBAL_DATA": "/abs/data"}, launchprofile.CrushNativeProfile), transport.Call{})
+	root := t.TempDir()
+	rep = b.Start(context.Background(), crushStart("w7", []string{"--data-dir", filepath.Join(root, "ws")}, map[string]string{"CRUSH_GLOBAL_DATA": filepath.Join(root, "data")}, launchprofile.CrushNativeProfile), transport.Call{})
 	if rep.Err == nil || rep.Err.Kind != transport.FailureCommand {
 		t.Fatalf("half pin: %+v", rep.Err)
 	}
