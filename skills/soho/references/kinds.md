@@ -317,6 +317,8 @@ In the Copilot CLI 1.0.119 smoke on macOS arm64, the standalone prompt and TUI s
 
 Select a supported kind through the project's existing SoHo role configuration or with an explicit `--kind` on `spawn`. Use the harness's native provider settings for authentication and keep credential values out of launch arguments and briefs. SoHo sends the working directory, argument list and environment as distinct parts of the Core launch request.
 
+For a custom Grok model, choose an effort from the model's `reasoning_efforts` list. With Grok Build 1.0.100 on macOS Core, SoHo's spawn JSON showed the requested effort. When the list omitted `high`, Grok warned and sent the profile default of `medium` to the provider. Adding `high` to the list made the same dispatch send `high`. The startup footer can still show the profile default when a valid override is in effect. [Observed effort on dispatch](https://github.com/djalmajr/soho/issues/565#issuecomment-7387625569)
+
 Fx opens under `fx-native-v1`. With `mcp=none`, SoHo allocates a fresh `FX_HOME` for each launch and refuses a project MCP file it cannot isolate. When the startup sign-in menu is active, finish provider setup in the worker terminal before dispatching a brief.
 
 Crush opens under `crush-native-v1`. With `mcp=none`, SoHo creates fresh configuration, data and workspace-data directories. A system or project configuration that can override that isolation causes a refusal before launch. A model pin has the form `provider/model`. The effort pin supports `low`, `medium` and `high` for `openai/...` model selections. Its effect at inference depends on the provider path. If Crush asks whether to initialize the project, finish or skip that dialog in the worker terminal and then dispatch again.
