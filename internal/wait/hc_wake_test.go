@@ -23,18 +23,17 @@ import (
 
 func requireHcWaitReport(t *testing.T, out, wantStatus, wantReport string) string {
 	t.Helper()
-	var got struct {
-		Status     string `json:"status"`
-		Report     string `json:"report"`
-		TaskReport string `json:"task_report"`
-	}
+	// Map lookups enforce the output key spelling. A struct decoder also
+	// matches differently cased JSON keys.
+	var got map[string]any
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("decode wait result %q: %v", out, err)
 	}
-	if got.Status != wantStatus || got.Report != wantReport {
-		t.Fatalf("wait result status=%q report=%q, want status=%q report=%q", got.Status, got.Report, wantStatus, wantReport)
+	if got["status"] != wantStatus || got["report"] != wantReport {
+		t.Fatalf("wait result = %v, want status=%q report=%q", got, wantStatus, wantReport)
 	}
-	return got.TaskReport
+	taskReport, _ := got["task_report"].(string)
+	return taskReport
 }
 
 const (
