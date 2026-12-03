@@ -123,7 +123,10 @@ func (f *releaseHcFixture) useControlledHcLaunches(t *testing.T) {
 			t.Fatal("controlled release launcher requires transport=hc")
 		}
 		client := hc.New(env)
-		client.Launch = func(_ context.Context, _ platform.Env, argv ...string) platform.RunResult {
+		client.Launch = func(ctx context.Context, _ platform.Env, argv ...string) platform.RunResult {
+			if err := ctx.Err(); err != nil {
+				return platform.RunResult{Error: err.Error()}
+			}
 			if err := calls.Encode(fakecli.Call{Argv: argv, Cwd: f.root}); err != nil {
 				t.Fatal(err)
 			}
