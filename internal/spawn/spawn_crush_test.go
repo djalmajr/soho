@@ -75,7 +75,12 @@ func TestSpawnCrushMcpNoneIsolatedStart(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
 	}
-	if len(tokens) != 4 || tokens[0] != exe || tokens[1] != "-y" || tokens[2] != "--data-dir" {
+	// The resolver may hand back the executable with the Windows casing of
+	// the extension (.EXE): the comparison folds case only there, so argv
+	// identity stays a per-token assertion on every platform.
+	exeOK := len(tokens) > 0 && (tokens[0] == exe ||
+		(runtime.GOOS == "windows" && strings.EqualFold(tokens[0], exe)))
+	if len(tokens) != 4 || !exeOK || tokens[1] != "-y" || tokens[2] != "--data-dir" {
 		t.Fatalf("argv %q want [%s -y --data-dir <ws>]", tokens, exe)
 	}
 	ws := tokens[3]
