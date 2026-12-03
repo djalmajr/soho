@@ -731,6 +731,17 @@ func TestReleaseFixtureChildOptions(t *testing.T) {
 		f.env["SOHO_FAKECLI_CONFIG"] = bin
 		child(t, bin, f.env)
 	})
+	t.Run("colon-separated", func(t *testing.T) {
+		// The race runtime splits its option list on colons too and honors
+		// the last atexit_sleep_ms it parses, so the helper forwards the
+		// pre-existing value byte-for-byte with the override appended last.
+		t.Setenv("GORACE", "atexit_sleep_ms=230:halt_on_error=1")
+		f := newMutationGuardHcFixture(t)
+		want := "atexit_sleep_ms=230:halt_on_error=1 atexit_sleep_ms=0"
+		if got := fakeChildRaceOptions(t, f.bin, f.env); got != want {
+			t.Fatalf("fixture child GORACE = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestDispatchHcBusyQueuedReceipts(t *testing.T) {
