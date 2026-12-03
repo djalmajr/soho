@@ -358,6 +358,7 @@ func TestSpawnNativeOMPReuseUsesActualFreshRow(t *testing.T) {
 	rules := append(hcFixtureRules(), []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 		{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+		managedOMPReadEditor(),
 	}...)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)

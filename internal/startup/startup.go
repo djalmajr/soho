@@ -1,7 +1,9 @@
-// Package startup assesses legacy agent screens for startup barriers. The
-// Cursor assessment is shared by spawn, dispatch and wait on every platform.
-// Spawn and dispatch also recognize the Agy sign-in selector. Consumers map
-// refusing verdicts onto their existing blocked paths.
+// Package startup assesses agent screens for startup barriers. The Cursor
+// assessment is shared by spawn, dispatch and wait on every platform. Spawn
+// and dispatch also recognize the Agy sign-in selector, and the managed OMP
+// first-use wizard grammar is shared by the legacy spawn observation window
+// and the hc readiness gate. Consumers map refusing verdicts onto their
+// existing blocked paths.
 package startup
 
 import (
@@ -45,6 +47,7 @@ const (
 	ReasonScreenUnavailable = "screen-unavailable"
 	ReasonScreenIncomplete  = "screen-incomplete"
 	ReasonLaunchOnly        = "launch-only"
+	ReasonFirstUseWizard    = "first-use-wizard"
 	ReasonVisibleOutput     = "visible-agent-output"
 	ReasonStateUnavailable  = "agent-state-unavailable"
 )

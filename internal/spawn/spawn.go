@@ -2073,7 +2073,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && o.launchProfile.Name == "" {
 		lastState, lastScreen, blocked = checkStartWindow(o, kind, env, created, agentArgs, ctx)
 	}
-	ompSetup := kind == "omp" && isOMPSetupWizard(lastScreen)
+	ompSetup := kind == "omp" && startup.OMPSetupWizard(lastScreen)
 	blocked = blocked || ompSetup
 	if kind == "codex" && !o.blockedAtStartup {
 		if blocked {

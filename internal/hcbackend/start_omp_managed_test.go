@@ -40,9 +40,21 @@ func managedOMPReadyRecord() string {
 	return `{"address":"t7","name":"w7","state":"live","reported":true,"labels":{"soho.session":"sX","soho.launch_profile":"omp-native-managed-v1"},"status":{"state":"idle","app":"omp"},"pid":54449}`
 }
 
+// managedOMPEditorRead answers the first-use gate's visible read with the
+// live OMP composer: the ordinary editor, no first-use evidence.
+const managedOMPEditorRead = `{"text":"\n            ████████████\n               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▄▀▄ █▀▀▄\n\nπ > ◔ Fixture Model > 🗑 work > ⑂ main ▶── 22% ── 33K─\n╰─ ⇧⇥ to change thinking effort\n","complete":true,"how":"screen"}`
+
+// managedOMPRead answers the first-use gate's visible read of t7.
+func managedOMPRead(screenJSON string, call int) fakecli.Rule {
+	return fakecli.Rule{Argv: []string{"read", "t7"}, ArgvPrefix: true, Call: call, Stdout: screenJSON}
+}
+
 func managedOMPEnv(t *testing.T) (platform.Env, *fakeRPCConn, func() []fakecli.Call) {
 	t.Helper()
-	env, conn, calls := startEnv(t, []fakecli.Rule{{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPReadyRecord()}})
+	env, conn, calls := startEnv(t, []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPReadyRecord()},
+		managedOMPRead(managedOMPEditorRead, 0),
+	})
 	dir := filepath.Join(t.TempDir(), "omp bin")
 	installFakeAgentExecutable(t, dir, "omp")
 	env["PATH"] = dir + string(filepath.ListSeparator) + env["PATH"]
@@ -64,7 +76,9 @@ func TestStartManagedOMP(t *testing.T) {
 		if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
 			t.Fatalf("rep: %+v", rep)
 		}
-		wantArgv(t, calls(), [][]string{{"get", "t1", "--json"}, {"get", "t7", "--json"}})
+		// The gate reads the created terminal once after the qualified
+		// record, on the ordinary success path.
+		wantArgv(t, calls(), [][]string{{"get", "t1", "--json"}, {"get", "t7", "--json"}, {"read", "t7", "--lines", "0", "--json"}})
 		_, params := parseTerminalRunReq(t, conn.getWritten())
 		labels, _ := params["labels"].(map[string]any)
 		if labels["soho.launch_profile"] != launchprofile.OMPNativeManagedProfile || labels["soho.session"] != "sX" {

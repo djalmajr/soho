@@ -35,6 +35,7 @@ import (
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/startup"
 	"github.com/djalmajr/soho/internal/transport"
 	"github.com/djalmajr/soho/internal/workerexit"
 )
@@ -2054,7 +2055,10 @@ func startRunFailure(name string, err error) transport.Reply[string] {
 // shared ready policy, or the reply is the fixed protocol mismatch. No
 // second observation is made, and blocked, exited, cancelled and timeout
 // keep their original priority (the qualification runs only after an
-// ordinary success).
+// ordinary success). On an ordinary success the managed OMP profile's
+// first-use wizard gate then reads the created terminal once (see
+// ompFirstUseScreen), and the opencode primary profile's input gate reads
+// its interactive session bar the same way.
 func (b *backend) waitReady(ctx context.Context, call transport.Call, name, address, expectedProfile, expectedSession, expectedCaller string, deadline time.Duration, dialog func(context.Context, string, string) transport.StartupDialogAction) transport.Reply[string] {
 	deadlineAt := time.Now().Add(deadline)
 	var lastErr *transport.Failure
@@ -2126,6 +2130,26 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 				// gate reads only for an ordinary success.
 				if rep.Err == nil && expectedProfile == launchprofile.OpenCodePrimaryProfile && !b.openCodeInputReady(ctx, call, address, deadlineAt) {
 					lastErr = &transport.Failure{Kind: transport.FailureUnavailable, Message: "opencode input is not ready: its interactive session bar has not been observed"}
+				} else if rep.Err == nil && expectedProfile == launchprofile.OMPNativeManagedProfile {
+					// GitHub #62: managed OMP 19.1.1 reports idle while its
+					// first-use setup wizard (provider sign-in) is still on
+					// the screen, so the qualified record alone is not proof
+					// the editor can take the first dispatch. One bounded
+					// visible read of this very terminal decides on the
+					// shared startup grammar: the waiting wizard is the
+					// blocked failure (the terminal stays; spawn finalizes),
+					// clipped or unavailable first-use evidence is not proof
+					// and keeps polling under the same deadline, and every
+					// other screen — the live editor above wizard history
+					// included — keeps the ordinary ready reply.
+					switch eval := b.ompFirstUseScreen(ctx, call, address, deadlineAt); {
+					case eval.Verdict == startup.VerdictBlocked:
+						return transport.Reply[string]{Value: address, Err: &transport.Failure{Kind: transport.FailureBlocked, Message: "agent " + name + " is blocked during startup: OMP's first-use setup wizard is on its screen; sign in to a provider or press Escape in that terminal to skip the setup, then the worker is ready"}}
+					case eval.Refuses():
+						lastErr = &transport.Failure{Kind: transport.FailureUnavailable, Message: "OMP first-use startup evidence is incomplete: " + eval.Reason}
+					default:
+						return *rep
+					}
 				} else {
 					return *rep
 				}
@@ -2197,6 +2221,33 @@ func (b *backend) openCodeInputReady(ctx context.Context, call transport.Call, a
 		return false
 	}
 	return openCodeInteractiveScreen(screen.Value)
+}
+
+// ompFirstUseScreen is the GitHub #62 first-use gate of the managed native
+// OMP profile: one visible read of the created terminal, bounded by the
+// readiness deadline already running and the backend's screen-read cap,
+// is classified against the shared OMP startup grammar. The gate never
+// waits on its own: the caller's readiness poll re-checks it on the
+// ordinary interval until the deadline, so a wizard the operator clears in
+// the terminal still decides ready and a screen that never resolves
+// answers with the existing startup-timeout failure. A cancelled context
+// is not proof; the caller's next check reports the cancellation.
+func (b *backend) ompFirstUseScreen(ctx context.Context, call transport.Call, address string, deadlineAt time.Time) startup.Evaluation {
+	unverified := startup.Evaluation{Verdict: startup.VerdictUnverified, Reason: startup.ReasonScreenUnavailable, Source: startup.SourceVisible}
+	if b.readinessRemaining(deadlineAt) <= 0 {
+		return unverified
+	}
+	readCall := call
+	if readCall.Timeout <= 0 || readCall.Timeout > timeoutScreenReadCap {
+		readCall.Timeout = timeoutScreenReadCap
+	}
+	readCtx, cancel := context.WithDeadline(ctx, deadlineAt)
+	screen := b.Read(readCtx, transport.Target{ID: address}, transport.Read{Source: "visible"}, readCall)
+	cancel()
+	if ctx.Err() != nil {
+		return unverified
+	}
+	return startup.EvaluateOMPManagedScreen(screen.Value, screen.Err == nil && screen.Valid)
 }
 
 // openCodeInteractiveBar is the right end of OpenCode's interactive session

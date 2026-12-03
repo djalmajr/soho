@@ -99,6 +99,14 @@ func managedOMPEvents(sd, name, terminal string, brokenHistory bool) {
 	_ = os.WriteFile(state.EventFile, []byte(makeLine("session_start", managedOMPSessionA, "", 100)), 0o600)
 }
 
+// managedOMPReadEditor answers the first-use gate's visible read of t7
+// with the live composer footer: the ordinary editor, no first-use
+// evidence, so the managed start's ordinary success stands.
+func managedOMPReadEditor() fakecli.Rule {
+	return fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"},
+		Stdout: `{"text":"π > ◔ Fixture Model > 🗑 work ▶── 22% ── 33K─\n╰─ ⇧⇥ to change thinking effort\n","complete":true,"how":"screen"}`}
+}
+
 func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	args := []string{"worker", "--mcp", "inherit", "--approvals", "ask", "--model", ompFixtureModel, "--effort", "high"}
 	ready := func() []fakecli.Rule {
@@ -106,6 +114,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			{Argv: []string{"get", "t7", "--json"}, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+			managedOMPReadEditor(),
 		}
 	}
 
@@ -259,6 +268,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t8", "worker", "sX", "live", "idle", managedOMPPID)},
+			managedOMPReadEditor(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -281,6 +291,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", 0)},
+			managedOMPReadEditor(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)

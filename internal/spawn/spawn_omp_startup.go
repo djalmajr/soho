@@ -114,7 +114,7 @@ func observeOMPStart(o spawnOptions, svc transport.Services, deadline time.Time)
 			unverified("the visible screen could not be verified")
 		}
 		checkAgent()
-		if waitingForAnimation && (isOMPSetupWizard(screen.Value) || isOMPStartupComposer(screen.Value)) ||
+		if waitingForAnimation && (startup.OMPSetupWizard(screen.Value) || startup.OMPStartupComposer(screen.Value)) ||
 			!waitingForAnimation && !isOMPStartupAnimation(screen.Value) {
 			*o.ompLaunch = before
 			return before.State, screen.Value, false
@@ -132,20 +132,10 @@ func observeOMPStart(o spawnOptions, svc transport.Services, deadline time.Time)
 	}
 }
 
-func ompVisibleLines(screen string) []string {
-	var lines []string
-	for _, line := range strings.Split(screen, "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			lines = append(lines, line)
-		}
-	}
-	return lines
-}
-
 // isOMPStartupAnimation recognizes the full startup splash on its own. The
 // paired beams and columns are the OMP logo in the captured animation.
 func isOMPStartupAnimation(screen string) bool {
-	lines := ompVisibleLines(screen)
+	lines := startup.OMPVisibleLines(screen)
 	if len(lines) < 5 {
 		return false
 	}
@@ -159,7 +149,7 @@ func isOMPStartupAnimation(screen string) bool {
 			return false
 		}
 	}
-	if !isOMPSetupSplash(art) {
+	if !startup.OMPSetupSplash(art) {
 		return false
 	}
 	const beam = "████████████████████████"
@@ -173,69 +163,4 @@ func isOMPStartupAnimation(screen string) bool {
 		}
 	}
 	return false
-}
-
-// isOMPStartupComposer checks the live editor footer, without interpreting
-// the model or any text drawn above it.
-func isOMPStartupComposer(screen string) bool {
-	lines := ompVisibleLines(screen)
-	if len(lines) < 2 {
-		return false
-	}
-	status, hint := lines[len(lines)-2], lines[len(lines)-1]
-	return strings.HasPrefix(status, "π > ") && strings.HasPrefix(hint, "╰─") &&
-		strings.HasSuffix(hint, "⇧⇥ to change thinking effort")
-}
-
-// isOMPSetupWizard requires the captured first-run frame, including the
-// provider selector and setup footer as the last visible content.
-func isOMPSetupWizard(screen string) bool {
-	lines := ompVisibleLines(screen)
-	brand := slices.Index(lines, "omp")
-	if brand < 0 || len(lines)-brand < 5 || lines[brand+1] != "Setup step 1 of 6" || lines[brand+2] != "Sign in to your providers" {
-		return false
-	}
-	for _, line := range lines[:brand] {
-		if strings.Trim(line, " █▒") != "" {
-			return false
-		}
-	}
-	pickerStart := brand + 3
-	footer := len(lines) - 1
-	picker := slices.IndexFunc(lines[pickerStart:footer], func(line string) bool {
-		return strings.HasPrefix(line, "╭─ Select provider to login ") && strings.HasSuffix(line, "╮")
-	})
-	if picker < 0 {
-		return false
-	}
-	switch lines[footer] {
-	case "↑/↓ select · ⏎ confirm · ⎋ skip · ⌃C exit setup", "↑/↓ select · ⏎ confirm · ⎋ skip · Ctrl+C exit setup":
-		return true
-	case "press ⏎ to skip":
-		body := lines[pickerStart+picker+1 : footer]
-		// A partially cleared Linux overlay can leave the selected provider
-		// and ordinary provider rows visible above the artwork.
-		if len(body) > 0 && strings.HasPrefix(body[0], "│ ❯ ") && strings.HasSuffix(body[0], " █ │") {
-			body = body[1:]
-			for len(body) > 0 && strings.HasPrefix(body[0], "│   ") && strings.HasSuffix(body[0], " │ │") {
-				body = body[1:]
-			}
-		}
-		return isOMPSetupSplash(body)
-	default:
-		return false
-	}
-}
-
-// isOMPSetupSplash recognizes artwork made of shaded blocks and sparkles.
-func isOMPSetupSplash(lines []string) bool {
-	var shading, sparkle bool
-	for _, line := range lines {
-		if strings.Trim(line, " ░▒▓█✦✧·") != "" {
-			return false
-		}
-		shading = shading || strings.ContainsAny(line, "░▒▓")
-		sparkle = sparkle || strings.ContainsAny(line, "✦✧")
-	}
-	return shading && sparkle
 }
