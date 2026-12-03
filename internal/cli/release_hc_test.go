@@ -580,15 +580,46 @@ func answerManagedRequest(t *testing.T, launch *pishutdown.Launch) {
 						Nonce: req.Nonce, TerminalID: req.TerminalID, RequestID: req.RequestID,
 						State: "completed",
 					}
-					rb, _ := json.Marshal(receipt)
-					_ = os.WriteFile(filepath.Join(launch.Dir, "receipt.json"), rb, 0600)
-					return
+					rb, err := json.Marshal(receipt)
+					// A failed publish is observed and retried on the
+					// next tick: a release that never sees the receipt
+					// fails its own assertion, never this write.
+					if err == nil && publishManagedReceipt(launch.Dir, rb) == nil {
+						return
+					}
 				}
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 	t.Cleanup(func() { close(stop) })
+}
+
+// publishManagedReceipt models the real extension's publisher
+// (internal/pishutdown/pi_shutdown.ts): the receipt is created exclusively
+// with a restricted mode and renamed over the final entry, so the waiting
+// release never observes a partially written receipt and a failed publish
+// returns an error to the caller instead of leaving a truncated file.
+func publishManagedReceipt(dir string, body []byte) error {
+	tmp, err := os.CreateTemp(dir, "receipt.json.tmp-")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, filepath.Join(dir, "receipt.json")); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
 }
 
 func rewriteHcRuleStdout(t *testing.T, f *releaseHcFixture, index int, stdout string) {
@@ -686,6 +717,9 @@ func shortManagedBounds(f *releaseHcFixture) {
 func TestReleaseHcManagedPiClosesAfterCallbackAndNormalExit(t *testing.T) {
 	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, managedReleaseRules())
+	// Use controlled hc replies within the managed deadline while exercising
+	// the request and receipt on the filesystem.
+	f.useControlledHcLaunches(t)
 	setReleaseHcKind(t, f, "pi")
 	addReleaseHcReport(t, f, false)
 	launch := addManagedPiChannel(t, f, "t7")
