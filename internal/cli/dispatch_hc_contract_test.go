@@ -200,10 +200,21 @@ func TestDispatchHcAmendUnconfirmedSlowGet(t *testing.T) {
 }
 
 func TestDispatchHcAmendSendDeadline(t *testing.T) {
+	// The same 4 s late guarded send is cut at the tested bound on the
+	// scripted clock: production hands the send call a 1 s timeout
+	// (dispatch.go, the "send to be accepted" window sized by
+	// SOHO_PROMPT_CHECK_SECONDS=1 from the fixture env) and the scripted
+	// launcher truncates the 4 s reply at exactly that allowance. The wall
+	// assertion this fixture used before flaked on loaded hosts (3.52 s and
+	// 3.17 s for a dispatch that had already refused the send), because the
+	// budget's real enemy here is host subprocess launch time; the typed
+	// result, the pointer and the marker assertions below stand as before,
+	// and the bound itself is now asserted at the attempted send.
 	f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "working")},
 		{Argv: []string{"send"}, ArgvPrefix: true, Delay: 4000, Stdout: `{"turn":7,"started":true}`},
 	}...))
+	clock := f.scriptDispatchHc(t)
 	old := filepath.Join(f.sd, "reports", "previous.md")
 	pointer := []byte(fmt.Sprintf(`{"version":1,"task_report":%q,"current":%q,"history":[],"role":"implementer","pane":"t7"}`, old, old) + "\n")
 	path := taskreport.TaskReportPointerPath(f.sd, "worker")
@@ -213,11 +224,7 @@ func TestDispatchHcAmendSendDeadline(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(old+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
 	code, out, stderr := f.run(t, "worker", f.brief, "--amend", "--no-wait")
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("dispatch took %v", elapsed)
-	}
 	if code != 4 {
 		t.Fatalf("exit=%d out=%q stderr=%q", code, out, stderr)
 	}
@@ -227,6 +234,22 @@ func TestDispatchHcAmendSendDeadline(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.sd, "wait", "worker.submit-failed")); err != nil {
 		t.Fatal(err)
+	}
+	send, ok := clock.deliverySend()
+	if !ok {
+		t.Fatalf("launches=%v, want exactly one guarded delivery send", clock.launches)
+	}
+	if send.Timeout != time.Second {
+		t.Fatalf("guarded delivery send bound timeout=%v, want the tested 1 s window; a bound of 4 s or more would have admitted the late send", send.Timeout)
+	}
+	// The window was cut only by the scripted guard-probe milliseconds, and
+	// the delivery send is the last launch: the 4 s reply was refused at the
+	// bound, with no retry after the timeout.
+	if send.Remaining > send.Timeout || send.Remaining < send.Timeout-250*time.Millisecond {
+		t.Fatalf("guarded delivery send allowance remaining=%v, want the 1 s window minus the scripted probe milliseconds", send.Remaining)
+	}
+	if last := clock.launches[len(clock.launches)-1]; !last.Guarded || len(last.Argv) < 2 || last.Argv[0] != "send" || last.Argv[1] != "--if" {
+		t.Fatalf("last launch=%v, want the timed-out delivery send to end the dispatch", last.Argv)
 	}
 }
 

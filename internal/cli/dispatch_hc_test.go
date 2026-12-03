@@ -124,7 +124,7 @@ func newDispatchHcFixture(t *testing.T, rules []fakecli.Rule) *dispatchHcFixture
 // while replacing their child launches. The shared ceiling advances with
 // scripted calls, including advisory reads before it starts. Calls still go
 // into the fixture log, in order with any real fake-exec calls from Run.
-func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) {
+func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) *dispatchHcScriptClock {
 	t.Helper()
 	log, err := os.OpenFile(filepath.Join(f.bin, "hc.calls.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -153,6 +153,11 @@ func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) {
 		client := hc.New(env)
 		client.Launch = func(ctx context.Context, _ platform.Env, argv ...string) platform.RunResult {
 			remaining := clock.remaining(ctx)
+			budget, _ := ctx.Value(dispatchHcScriptBudgetKey{}).(*dispatchHcScriptBudget)
+			clock.launches = append(clock.launches, dispatchHcScriptLaunch{
+				Argv: append([]string{}, argv...), Guarded: budget.guarded,
+				Timeout: budget.timeout, Remaining: remaining,
+			})
 			if remaining <= 0 {
 				return platform.RunResult{TimedOut: true}
 			}
@@ -183,11 +188,43 @@ func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) {
 		svc.Runtime, svc.Legacy = scripted, scripted
 		return svc
 	}
+	return clock
 }
 
 type dispatchHcScriptClock struct {
-	t   *testing.T
-	now time.Time
+	t        *testing.T
+	now      time.Time
+	launches []dispatchHcScriptLaunch
+}
+
+// dispatchHcScriptLaunch records what the production call asked the scripted
+// launcher for: the bound (per-call timeout) and the allowance left at the
+// attempt, so a test can assert the exact deadline a send was given instead
+// of measuring host wall time.
+type dispatchHcScriptLaunch struct {
+	Argv      []string
+	Guarded   bool
+	Timeout   time.Duration
+	Remaining time.Duration
+}
+
+// deliverySend returns the single guarded send that carries the prompt text
+// (the delivery send; the send-guard probe argv is send --help), plus
+// whether there was exactly one.
+func (c *dispatchHcScriptClock) deliverySend() (dispatchHcScriptLaunch, bool) {
+	var found *dispatchHcScriptLaunch
+	for i, l := range c.launches {
+		if l.Guarded && len(l.Argv) >= 2 && l.Argv[0] == "send" && l.Argv[1] == "--if" {
+			if found != nil {
+				return dispatchHcScriptLaunch{}, false
+			}
+			found = &c.launches[i]
+		}
+	}
+	if found == nil {
+		return dispatchHcScriptLaunch{}, false
+	}
+	return *found, true
 }
 
 type dispatchHcScriptBudgetKey struct{}
