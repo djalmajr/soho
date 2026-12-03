@@ -666,43 +666,71 @@ func TestDispatchHcBusyRetryIsFinal(t *testing.T) {
 	f.assertHcNeverTouchedHerdr(t)
 }
 
-// TestDispatchHcFixtureAppliesChildRaceOptions verifies that newDispatchHcFixture
-// propagates inherited race detector options to fixture children with
-// atexit_sleep_ms=0.
-func TestDispatchHcFixtureAppliesChildRaceOptions(t *testing.T) {
-	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=700")
-	f := newDispatchHcFixture(t, nil)
-	target, err := fakecli.InstallWithOptions(t, f.bin, "race-env-probe", []fakecli.Rule{{AnyArgs: true}}, fakecli.InstallOptions{
+// fakeChildRaceOptions installs a fake CLI in dir that records its GORACE,
+// runs it once with env as its whole environment, and returns the value the
+// re-executed child observed.
+func fakeChildRaceOptions(t *testing.T, dir string, env platform.Env) string {
+	t.Helper()
+	target, err := fakecli.InstallWithOptions(t, dir, "race-env-probe", []fakecli.Rule{{AnyArgs: true}}, fakecli.InstallOptions{
 		CaptureEnv: []string{"GORACE"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(target, "probe")
-	cmd.Env = f.env.List()
-	out, err := cmd.CombinedOutput()
-	exitCode := 0
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			t.Fatalf("exec probe child: %v: %s", err, out)
-		}
+	cmd.Env = env.List()
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("exec probe child: %v: %s", runErr, out)
 	}
-	if exitCode != 0 {
-		t.Fatalf("probe exit code = %d, want 0 (output=%s)", exitCode, out)
-	}
-	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "race-env-probe.calls.jsonl"))
+	calls, err := fakecli.ReadCalls(filepath.Join(dir, "race-env-probe.calls.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 1 {
 		t.Fatalf("observed probe calls = %d, want 1: %#v", len(calls), calls)
 	}
-	wantOption := "halt_on_error=1 atexit_sleep_ms=0"
-	if got := calls[0].Env["GORACE"]; got != wantOption {
-		t.Fatalf("received GORACE = %q, want %q", got, wantOption)
+	return calls[0].Env["GORACE"]
+}
+
+const wantChildRaceOptions = "halt_on_error=1 atexit_sleep_ms=0"
+
+// TestDispatchHcFixtureAppliesChildRaceOptions verifies that newDispatchHcFixture
+// propagates inherited race detector options to fixture children with
+// atexit_sleep_ms=0.
+func TestDispatchHcFixtureAppliesChildRaceOptions(t *testing.T) {
+	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=700")
+	f := newDispatchHcFixture(t, nil)
+	if got := fakeChildRaceOptions(t, f.bin, f.env); got != wantChildRaceOptions {
+		t.Fatalf("received GORACE = %q, want %q", got, wantChildRaceOptions)
 	}
+}
+
+// TestReleaseFixtureChildOptions verifies that the mutation-guard,
+// detached-roster and snapshot fixture environments hand their real fake
+// children the pre-existing detector options with only the exit delay
+// replaced, so the package needs no exported GORACE override.
+func TestReleaseFixtureChildOptions(t *testing.T) {
+	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=230")
+	child := func(t *testing.T, dir string, env platform.Env) {
+		t.Helper()
+		if got := fakeChildRaceOptions(t, dir, env); got != wantChildRaceOptions {
+			t.Fatalf("fixture child GORACE = %q, want %q", got, wantChildRaceOptions)
+		}
+	}
+	t.Run("mutation_guard", func(t *testing.T) {
+		f := newMutationGuardHcFixture(t)
+		child(t, f.bin, f.env)
+	})
+	t.Run("detached_roster", func(t *testing.T) {
+		f := newDetachedFixture(t, nil, true)
+		child(t, f.bin, f.env)
+	})
+	t.Run("snapshot", func(t *testing.T) {
+		f := newSnapshotFixture(t)
+		bin := filepath.Join(f.root, "bin")
+		f.env["SOHO_FAKECLI_CONFIG"] = bin
+		child(t, bin, f.env)
+	})
 }
 
 func TestDispatchHcBusyQueuedReceipts(t *testing.T) {

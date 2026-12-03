@@ -14,6 +14,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 type mutationCopyFixture struct {
@@ -47,6 +48,10 @@ func newMutationCopyFixture(t *testing.T) mutationCopyFixture {
 
 	env := make(platform.Env)
 	testutil.MergeEnv(env, testutil.CleanEnv(t))
+	// A race-instrumented fake child pauses on exit unless GORACE says
+	// otherwise, so a fixture that launches one carries the inherited
+	// detector options with the exit delay removed.
+	env["GORACE"] = fakecli.RaceOptions(env.List())
 	env["HOME"] = home
 	env["USERPROFILE"] = home
 	env["XDG_CONFIG_HOME"] = filepath.Join(root, "config")
