@@ -27,7 +27,7 @@ func fakeEnv(t *testing.T, rules map[string][]fakecli.Rule) (platform.Env, strin
 }
 func TestKindRules(t *testing.T) {
 	t.Run("effort ceilings and clamp_to", func(t *testing.T) { // JS: "kind effort ceilings and clamp_to"
-		for kind, want := range map[string]string{"claude": "max", "pi": "max", "codex": "max", "cursor": "xhigh", "grok": "xhigh", "agy": "high", "gemini": "high", "opencode": ""} {
+		for kind, want := range map[string]string{"claude": "max", "pi": "max", "codex": "max", "cursor": "xhigh", "grok": "xhigh", "agy": "high", "gemini": "", "opencode": ""} {
 			if got := KindEffortCeiling(kind); got != want {
 				t.Errorf("%s ceiling %q want %q", kind, got, want)
 			}
@@ -52,16 +52,30 @@ func TestKindRules(t *testing.T) {
 			}
 		}
 	})
-	t.Run("agy/gemini: --effort only on empty or gemini ids; suffixed ids carry it", func(t *testing.T) { // JS: "agy/gemini: --effort only on empty or gemini* ids; suffixed ids carry it"
+	t.Run("agy: --effort only on empty or gemini ids; suffixed ids carry it", func(t *testing.T) { // JS: "agy/gemini: --effort only on empty or gemini* ids; suffixed ids carry it"
 		warn := func(string) {}
 		if got := KindEffortArgs("agy", "high", "claude-opus", nil, warn); len(got) != 0 {
 			t.Fatal(got)
 		}
-		if got := KindEffortArgs("gemini", "low", "gemini-3-low", nil, warn); len(got) != 0 {
-			t.Fatal(got)
-		}
 		if got := KindEffortArgs("agy", "low", "", nil, warn); !reflect.DeepEqual(got, []string{"--effort", "low"}) {
 			t.Fatal(got)
+		}
+		if got := KindEffortArgs("agy", "low", "gemini-3-low", nil, warn); len(got) != 0 {
+			t.Fatal(got)
+		}
+	})
+	t.Run("gemini: no effort flag on any model, one warning per request (GitHub #565)", func(t *testing.T) {
+		for _, model := range []string{"", "gemini-3-flash-preview", "gemini-3-low"} {
+			var warnings []string
+			if got := KindEffortArgs("gemini", "high", model, nil, func(s string) { warnings = append(warnings, s) }); len(got) != 0 {
+				t.Fatalf("model %q args=%q, want none (--effort is not an official Gemini flag)", model, got)
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], "effort 'high' ignored") {
+				t.Fatalf("model %q warnings=%q, want one diagnostic naming the ignored effort", model, warnings)
+			}
+		}
+		if KindEffortCeiling("gemini") != "" {
+			t.Fatal("gemini must declare no effort ceiling")
 		}
 	})
 	t.Run("cursor effort rides in the model id and --model is never doubled", func(t *testing.T) { // JS: "cursor: effort rides in the model id and --model is never doubled"

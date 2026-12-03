@@ -66,6 +66,22 @@ func TestKindsCommands(t *testing.T) {
 			}
 		}
 	})
+	t.Run("model translates gemini on the official surface: no effort flag, empty ceiling (GitHub #565)", func(t *testing.T) {
+		env := commandFakeEnv(t, nil)
+		oldOut, oldErr := platform.Stdout, platform.Stderr
+		var out, stderr bytes.Buffer
+		platform.Stdout = &out
+		platform.Stderr = &stderr
+		t.Cleanup(func() { platform.Stdout = oldOut; platform.Stderr = oldErr })
+		if code := cmdModel([]string{"gemini", "gemini-3-flash-preview", "high"}, env); code != 0 {
+			t.Fatalf("code %d", code)
+		}
+		for _, expected := range []string{`"model": "gemini-3-flash-preview"`, `"family": "google"`, `"effort_ceiling": ""`, `"agent_args": "--model gemini-3-flash-preview"`} {
+			if !strings.Contains(out.String(), expected) {
+				t.Fatalf("missing %s in %s", expected, out.String())
+			}
+		}
+	})
 	t.Run("model usage errors return the original status and stderr", func(t *testing.T) { // JS: "model usage errors (missing kind/spec) are rc 1"
 		oldErr := platform.Stderr
 		var stderr bytes.Buffer

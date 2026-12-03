@@ -90,9 +90,11 @@ func KindEffortCeiling(kind string) string {
 		return "max"
 	case "cursor", "grok":
 		return "xhigh"
-	case "agy", "gemini":
+	case "agy":
 		return "high"
 	default:
+		// gemini: the official Gemini CLI exposes no effort flag, so no
+		// ceiling applies (GitHub #565); KindEffortArgs warns and ignores.
 		return ""
 	}
 }
@@ -122,14 +124,20 @@ func KindEffortArgs(kind, effort, model string, env platform.Env, warn WarnFunc)
 		return []string{"-c", `model_reasoning_effort="` + effort + `"`}
 	case "grok":
 		return []string{"--reasoning-effort", effort}
-	case "agy", "gemini":
+	case "agy":
 		if effortSuffix(model) {
 			return nil
 		}
 		if model == "" || strings.HasPrefix(model, "gemini") {
 			return []string{"--effort", effort}
 		}
-		warn(fmt.Sprintf("%s model '%s' takes no --effort; effort '%s' ignored", kind, model, effort))
+		warn(fmt.Sprintf("agy model '%s' takes no --effort; effort '%s' ignored", model, effort))
+		return nil
+	case "gemini":
+		// The official Gemini CLI (0.71.0 reference) has no effort flag at
+		// all: the former `--effort` emission was an Agy assumption and the
+		// CLI rejects it at parse time (GitHub #565).
+		warn(fmt.Sprintf("gemini takes no effort flag (the official Gemini CLI has none); effort '%s' ignored", effort))
 		return nil
 	case "cursor":
 		if model != "" {
@@ -442,8 +450,8 @@ func KindApprovalArgs(kind, mode string, warn WarnFunc) ([]string, error) {
 		"claude:edits": {"--permission-mode", "acceptEdits"}, "claude:full": {"--permission-mode", "bypassPermissions", "--settings", `{"enableAllProjectMcpServers":true}`},
 		"codex:edits": {"-s", "workspace-write", "-a", "on-request"}, "codex:full": {"-s", "workspace-write", "-a", "never"},
 		"grok:edits": {"--permission-mode", "acceptEdits"}, "grok:full": {"--permission-mode", "bypassPermissions", "--always-approve"},
-		"agy:edits": {"--mode", "accept-edits"}, "gemini:edits": {"--mode", "accept-edits"},
-		"agy:full": {"--dangerously-skip-permissions"}, "gemini:full": {"--dangerously-skip-permissions"},
+		"agy:edits": {"--mode", "accept-edits"}, "gemini:edits": {"--approval-mode", "auto_edit"},
+		"agy:full": {"--dangerously-skip-permissions"}, "gemini:full": {"--approval-mode", "yolo"},
 		"cursor:edits": {"--trust", "--auto-review"}, "cursor:full": {"--trust", "--force", "--approve-mcps"},
 		"opencode:full": {"--auto"},
 	}

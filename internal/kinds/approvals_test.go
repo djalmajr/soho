@@ -12,21 +12,21 @@ func TestKindUnsandboxedApprovalArgs(t *testing.T) {
 		"grok":     {"--permission-mode", "bypassPermissions", "--always-approve"},
 		"cursor":   {"--trust", "--force", "--approve-mcps"},
 		"agy":      {"--dangerously-skip-permissions"},
-		"gemini":   {"--dangerously-skip-permissions"},
+		"gemini":   {"--approval-mode", "yolo"},
 		"opencode": {"--auto"}, "pi": nil,
 	}
 	edits := map[string][]string{
 		"claude": {"--permission-mode", "acceptEdits"},
 		"codex":  {"-s", "workspace-write", "-a", "on-request"},
 		"grok":   {"--permission-mode", "acceptEdits"},
-		"agy":    {"--mode", "accept-edits"}, "gemini": {"--mode", "accept-edits"},
+		"agy":    {"--mode", "accept-edits"}, "gemini": {"--approval-mode", "auto_edit"},
 		"cursor": {"--trust", "--auto-review"}, "pi": nil, "opencode": nil,
 	}
 	auto := map[string][]string{
 		"claude": {"--permission-mode", "auto"}, "grok": {"--permission-mode", "auto"},
 		"codex": {"--approve-for-me"}, "cursor": {"--trust", "--auto-review"},
 		"agy": {"--mode", "auto"}, "opencode": {"--auto"}, "pi": nil,
-		"gemini": {"--mode", "accept-edits"},
+		"gemini": {"--approval-mode", "auto_edit"},
 	}
 	for kind, args := range full {
 		t.Run(kind, func(t *testing.T) {

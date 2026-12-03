@@ -16,7 +16,7 @@ After `soho setup`, pi checks peer messages with the managed `.pi/extensions/soh
 | `codex` | `codex` | openai | max, then the model's own levels (`xhigh` when `~/.codex/models_cache.json` does not list the model) | `-c model_reasoning_effort="<level>"` | `-m` | `-s workspace-write -a never` | `-c mcp_servers.<name>.enabled=false` per enabled server (the spawn lists them with `codex mcp list --json`, 10 s timeout; a list keeps the named servers and turns the rest off the same way); for `none` or a list it also adds `-c features.apps=false` (Apps integrations, not an MCP server) |
 | `grok` | `grok` | xai | xhigh | `--reasoning-effort <xhigh|high|medium|low>` (alias `--effort`) | `--model` | `--permission-mode bypassPermissions --always-approve` | — |
 | `agy` | `agy` | by model | high | `--effort <low|medium|high>` | `--model` | `--dangerously-skip-permissions` | — |
-| `gemini` | `gemini` | google | high | `--effort` (assumed like agy) | `--model` | not mapped | — |
+| `gemini` | `gemini` | google | — | none (the official Gemini CLI exposes no effort flag; spawn warns and ignores any effort) | `--model` | `--approval-mode yolo` (edits: `--approval-mode auto_edit`) | — |
 | `cursor` | `cursor-agent` | by model (a family segment `anthropic|openai|xai|google|alibaba` in the id; else the LAST segment's `grok-*` → xai, `gpt-*`/`*codex*` → openai, `claude-*` → anthropic, `gemini-*` → google, `qwen*` → alibaba) | xhigh | none: suffix of the model id (`grok-4.7-xhigh`) | `--model` | `--trust --force --approve-mcps` | — |
 | `pi` | `pi` | by model | max | `--thinking <off…max>` | `--model <provider/id[:thinking]>` | nothing (pi has no approval prompts) | `--no-mcp` (a list adds it only when none of its names is in `pi mcp list --json`). In legacy contexts, doctor warns when the Pi it can inspect omits the flag from its CLI help. The target pane can resolve another version. For a fresh legacy Pi launched without a configured profile, Soho refuses registration if Herdr confirms departure. Effective `--no-mcp` also requires a verified session identity before reporting ready. |
 | `opencode` | `opencode` | by model | — | not mapped on the TUI (`--variant` is only in `opencode run`) | `-m <provider/model>` | `--auto` (edits: not mapped) | — |
@@ -61,10 +61,10 @@ For Codex, `full` keeps the `workspace-write` sandbox (`.git` read-only) and onl
 | `approvals` | `claude` | `codex` | `grok` | `agy` | `gemini` | `cursor` | `pi` | `opencode` |
 |---|---|---|---|---|---|---|---|---|
 | `ask` | no flags | no flags | no flags | no flags | no flags | no flags | no flags | no flags |
-| `edits` | `--permission-mode acceptEdits` | `-s workspace-write -a on-request` | `--permission-mode acceptEdits` | `--mode accept-edits` | `--mode accept-edits` | `--trust --auto-review` | warning, no flags | warning, no flags |
-| `auto` | `--permission-mode auto` | `--approve-for-me` | `--permission-mode auto` | `--mode auto` | warning, runs as edits: `--mode accept-edits` | `--trust --auto-review` | no flags | `--auto` |
-| `full` | `--permission-mode bypassPermissions --settings {"enableAllProjectMcpServers":true}` | `-s workspace-write -a never` | `--permission-mode bypassPermissions --always-approve` | `--dangerously-skip-permissions` | `--dangerously-skip-permissions` | `--trust --force --approve-mcps` | no flags | `--auto` |
-| `unsandboxed` | `--permission-mode bypassPermissions --settings {"enableAllProjectMcpServers":true}` | `-s danger-full-access -a never` | warning, runs as full: `--permission-mode bypassPermissions --always-approve` | warning, runs as full: `--dangerously-skip-permissions` | warning, runs as full: `--dangerously-skip-permissions` | `--trust --force --approve-mcps --sandbox disabled` | warning, runs as full | warning, runs as full: `--auto` |
+| `edits` | `--permission-mode acceptEdits` | `-s workspace-write -a on-request` | `--permission-mode acceptEdits` | `--mode accept-edits` | `--approval-mode auto_edit` | `--trust --auto-review` | warning, no flags | warning, no flags |
+| `auto` | `--permission-mode auto` | `--approve-for-me` | `--permission-mode auto` | `--mode auto` | warning, runs as edits: `--approval-mode auto_edit` | `--trust --auto-review` | no flags | `--auto` |
+| `full` | `--permission-mode bypassPermissions --settings {"enableAllProjectMcpServers":true}` | `-s workspace-write -a never` | `--permission-mode bypassPermissions --always-approve` | `--dangerously-skip-permissions` | `--approval-mode yolo` | `--trust --force --approve-mcps` | no flags | `--auto` |
+| `unsandboxed` | `--permission-mode bypassPermissions --settings {"enableAllProjectMcpServers":true}` | `-s danger-full-access -a never` | warning, runs as full: `--permission-mode bypassPermissions --always-approve` | warning, runs as full: `--dangerously-skip-permissions` | warning, runs as full: `--approval-mode yolo` | `--trust --force --approve-mcps --sandbox disabled` | warning, runs as full | warning, runs as full: `--auto` |
 <!-- approvals-table:end -->
 
 `approvals: edits` maps to claude `--permission-mode acceptEdits`, codex `-s workspace-write -a on-request`, grok `--permission-mode acceptEdits`, agy `--mode accept-edits`, cursor `--trust --auto-review`. `pi` and `opencode` have no edits mode: spawn warns, the mode is a no-op (pi) or refused in the mapping (opencode).
@@ -75,7 +75,7 @@ Not bypassed by the skill (pass after `--` if you accept it): Codex `--dangerous
 
 ## Codex sandbox limits (`-s workspace-write`)
 
-`approvals: auto` selects automatic approval review below `full` in the order `ask < edits < auto < full < unsandboxed`: Claude and Grok `--permission-mode auto`, Codex `--approve-for-me`, Cursor `--trust --auto-review`, agy `--mode auto`, OpenCode `--auto`, and no flag for pi. Gemini uses `--mode accept-edits` and warns `gemini has no verified auto mode; approvals=auto runs as edits`. Codex's flag already selects the `workspace-write` sandbox, so Git, network and Windows runtime sandbox notes still apply. `doctor` warns only about `unsandboxed`, not `auto`. The shipped default is `auto`; choose `approvals=ask` explicitly to use the CLI's normal prompts.
+`approvals: auto` selects automatic approval review below `full` in the order `ask < edits < auto < full < unsandboxed`: Claude and Grok `--permission-mode auto`, Codex `--approve-for-me`, Cursor `--trust --auto-review`, agy `--mode auto`, OpenCode `--auto`, and no flag for pi. Gemini uses `--approval-mode auto_edit` and warns `gemini has no verified auto mode; approvals=auto runs as edits`. Codex's flag already selects the `workspace-write` sandbox, so Git, network and Windows runtime sandbox notes still apply. `doctor` warns only about `unsandboxed`, not `auto`. The shipped default is `auto`; choose `approvals=ask` explicitly to use the CLI's normal prompts.
 
 `auto` (`--approve-for-me`), `edits` (`-s workspace-write -a on-request`) and `full` (`-s workspace-write -a never`) run the Codex worker in the `workspace-write` sandbox, which allows the repo root, `/tmp` and `$TMPDIR` but:
 
@@ -258,7 +258,7 @@ The aggregate probe skips Fx and Crush. An explicit provider probe for either ex
 | `codex` | `codex exec -m M <prompt>` | non-interactive subcommand |
 | `grok` | `grok -p <prompt> --model M` | `-p/--single` prints and exits |
 | `agy` | `agy -p <prompt> --model M` | `-p` = `--print` |
-| `gemini` | `gemini -p <prompt> --model M` | assumed like agy (not installed on the 2026-09-23 test machine) |
+| `gemini` | `gemini -p <prompt> --model M` | `-p` and `--model` are documented in the pinned v0.71.0 CLI reference; no probe run was recorded on the 2026-09-23 test machine |
 | `cursor` | `cursor-agent -p <prompt> --model M` | print mode |
 | `pi` | `pi -p --no-session <prompt> --model M` | `--no-session` keeps the probe ephemeral |
 | `opencode` | `opencode run <prompt> -m M` | non-interactive run |

@@ -152,7 +152,7 @@ func TestFullApprovalsMapForEveryKind(t *testing.T) {
 		"codex":    {"-s", "workspace-write", "-a", "never"},
 		"grok":     {"--permission-mode", "bypassPermissions", "--always-approve"},
 		"agy":      {"--dangerously-skip-permissions"},
-		"gemini":   {"--dangerously-skip-permissions"},
+		"gemini":   {"--approval-mode", "yolo"},
 		"cursor":   {"--trust", "--force", "--approve-mcps"},
 		"pi":       nil,
 		"opencode": {"--auto"},
@@ -161,6 +161,50 @@ func TestFullApprovalsMapForEveryKind(t *testing.T) {
 		if got := buildArgs(kind, "full", "", "", &core.Config{Entries: map[string]core.ConfigEntry{}}, platform.Env{}); strings.Join(got, "\x00") != strings.Join(expected, "\x00") {
 			t.Errorf("%s full approvals argv=%q, want %q", kind, got, expected)
 		}
+	}
+}
+
+func TestLegacyGeminiLaunchArgsUseOfficialFlags(t *testing.T) {
+	// JS: "legacy gemini launch argv: official approval flags, the model once, no effort flag (GitHub #565)"
+	// Mutation captured: restoring the Agy-era --effort or --mode accept-edits
+	// makes the official Gemini CLI 0.71.0 refuse its own startup argv.
+	f := newSpawnFixture(t, nil)
+	cases := []struct {
+		name, approvals, model, effort string
+		want                           []string
+	}{
+		{"edits", "edits", "gemini-3-flash-preview", "high", []string{"--approval-mode", "auto_edit", "--model", "gemini-3-flash-preview"}},
+		{"full", "full", "gemini-3-flash-preview", "high", []string{"--approval-mode", "yolo", "--model", "gemini-3-flash-preview"}},
+		{"ask keeps the CLI default with a resolved model and effort", "ask", "gemini-3-flash-preview", "high", []string{"--model", "gemini-3-flash-preview"}},
+		{"edits without a model", "edits", "", "", []string{"--approval-mode", "auto_edit"}},
+		{"unsandboxed runs as full with the existing warning", "unsandboxed", "", "high", []string{"--approval-mode", "yolo"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildArgs("gemini", tc.approvals, tc.model, tc.effort, f.ctx, f.env)
+			if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
+				t.Fatalf("args=%q want=%q", got, tc.want)
+			}
+			for i, arg := range got {
+				if arg == "--effort" || arg == "--mode" || arg == "--dangerously-skip-permissions" {
+					t.Fatalf("args=%q carries the Agy-era flag %q at %d", got, arg, i)
+				}
+				if arg == "--model" {
+					for j := i + 1; j < len(got); j++ {
+						if got[j] == "--model" {
+							t.Fatalf("--model emitted twice in %q", got)
+						}
+					}
+				}
+			}
+		})
+	}
+	// Agy control: the shared builder keeps agy's effort and model handling byte for byte.
+	if got, want := buildArgs("agy", "full", "gemini-3-flash-preview", "high", f.ctx, f.env), []string{"--dangerously-skip-permissions", "--model", "gemini-3-flash-preview", "--effort", "high"}; strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("agy args=%q want=%q", got, want)
+	}
+	if got := clampSpawnEffort("max", "agy", "max"); got != "high" {
+		t.Fatalf("agy effort ceiling clamp=%q, want high", got)
 	}
 }
 
