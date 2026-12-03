@@ -8,21 +8,26 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/hc"
+	"github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 const (
@@ -37,6 +42,7 @@ type releaseHcFixture struct {
 	bin   string
 	env   platform.Env
 	ctx   *core.Config
+	rules []fakecli.Rule
 }
 
 // newReleaseHcFixture sets up a release for transport=hc in root: the
@@ -80,7 +86,63 @@ func newReleaseHcFixture(t *testing.T, rules []fakecli.Rule) *releaseHcFixture {
 		"SOHO_DIR": state, "SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1",
 		"SOHO_LANES": "off", "SOHO_WAIT_POLL_MS": "50",
 	}
-	return &releaseHcFixture{root: root, state: state, sd: sd, bin: bin, env: env, ctx: &core.Config{Entries: map[string]core.ConfigEntry{}}}
+	return &releaseHcFixture{root: root, state: state, sd: sd, bin: bin, env: env, ctx: &core.Config{Entries: map[string]core.ConfigEntry{}}, rules: all}
+}
+
+// useControlledHcLaunches keeps the real hc client, the record parser and the
+// hc backend in the release delivery path and replaces only the fake-process
+// round trips of this fixture: each hc call is answered in-process from the
+// fixture's own script, with the rules, per-argv call counters, exit codes
+// and streams fakecli applies, and is still logged to hc.calls.jsonl in
+// order. The launch recovery, the request and receipt validation, the files
+// and the roster, index and report assertions are unchanged; only the child
+// launches (whose race-instrumented startup eats the managed-close budget on
+// loaded hosts) are scripted.
+func (f *releaseHcFixture) useControlledHcLaunches(t *testing.T) {
+	t.Helper()
+	for _, rule := range f.rules {
+		if rule.AnyArgs || rule.WaitFile != "" || rule.Signal != "" || rule.Delay != 0 {
+			t.Fatalf("unsupported controlled release hc rule: %+v", rule)
+		}
+	}
+	log, err := os.OpenFile(filepath.Join(f.bin, "hc.calls.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldServices := newReleaseServices
+	t.Cleanup(func() {
+		newReleaseServices = oldServices
+		if err := log.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	calls := json.NewEncoder(log)
+	numbers := make(map[string]int)
+	newReleaseServices = func(env platform.Env) transport.Services {
+		if env.Get("SOHO_TRANSPORT") != "hc" {
+			t.Fatal("controlled release launcher requires transport=hc")
+		}
+		client := hc.New(env)
+		client.Launch = func(_ context.Context, _ platform.Env, argv ...string) platform.RunResult {
+			if err := calls.Encode(fakecli.Call{Argv: argv, Cwd: f.root}); err != nil {
+				t.Fatal(err)
+			}
+			key := strings.Join(argv, "\x00")
+			numbers[key]++
+			for _, rule := range f.rules {
+				matches := slices.Equal(argv, rule.Argv) ||
+					(rule.ArgvPrefix && len(argv) >= len(rule.Argv) && slices.Equal(argv[:len(rule.Argv)], rule.Argv))
+				if !matches || (rule.Call != 0 && rule.Call != numbers[key]) {
+					continue
+				}
+				code := rule.Code
+				return platform.RunResult{Status: &code, Stdout: rule.Stdout + string(rule.StdoutBytes), Stderr: rule.Stderr + string(rule.StderrBytes)}
+			}
+			t.Fatalf("no controlled release hc rule for %q", argv)
+			return platform.RunResult{}
+		}
+		return hcbackend.NewWithClient(env, client)
+	}
 }
 
 func (f *releaseHcFixture) run(t *testing.T, args ...string) (int, string, string) {
@@ -546,6 +608,12 @@ func rewriteHcRuleStdout(t *testing.T, f *releaseHcFixture, index int, stdout st
 		t.Fatalf("hc rule %d is not an object", index)
 	}
 	rule["stdout"] = stdout
+	// Keep the fixture's snapshot (the source of the controlled launcher)
+	// in sync with the on-disk fakecli script.
+	if index >= len(f.rules) {
+		t.Fatalf("fixture rule snapshot has no rule %d", index)
+	}
+	f.rules[index].Stdout = stdout
 	updated, err := json.Marshal(script)
 	if err != nil {
 		t.Fatal(err)
@@ -1002,6 +1070,7 @@ func TestReleaseHcDetachedManagedPiLostIndexStillCloses(t *testing.T) {
 	f := newReleaseHcFixture(t, append([]fakecli.Rule{
 		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, ArgvPrefix: true, Stdout: sessionLS},
 	}, managedReleaseRules()...))
+	f.useControlledHcLaunches(t)
 	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -1115,6 +1184,7 @@ func TestManagedPiRequiresTypedDeparture(t *testing.T) {
 			rules[2].Stdout = tc.observation
 			rules[3].Stdout = tc.confirmation
 			f := newReleaseHcFixture(t, rules)
+			f.useControlledHcLaunches(t)
 			setReleaseHcKind(t, f, "pi")
 			addReleaseHcReport(t, f, false)
 			launch := addManagedPiChannel(t, f, "t7")
