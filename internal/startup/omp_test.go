@@ -243,6 +243,12 @@ func TestOMPStartupAnimationGrammar(t *testing.T) {
 // editor proves the composer with or without the optional effort hint, and
 // the transition frames between wizard and editor do not.
 func TestOMPComposerEvidence(t *testing.T) {
+	// Fixture precondition (review F1): the capture must really lack the
+	// optional effort hint, or the proof silently degrades to the hinted
+	// footer geometry the other fixtures already cover.
+	if hinted := readOMPTestdata(t, "omp-editor-nohint.txt"); strings.Contains(hinted, "⇧⇥ to change thinking effort") {
+		t.Fatal("fixture precondition: the nohint capture must not carry the thinking-effort hint")
+	}
 	if !OMPComposerEvidence(readOMPTestdata(t, "omp-editor-nohint.txt")) {
 		t.Fatal("the captured editor without the effort hint must prove the composer")
 	}

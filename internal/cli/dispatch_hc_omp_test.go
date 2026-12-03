@@ -921,13 +921,18 @@ func ompCapturedScreen(t *testing.T, name string) string {
 // artwork with a "Setup saved" toast, the editor not drawn yet — reads as
 // ordinary output but proves no composer, so the ordinary dispatch refuses
 // before any input or task state and keeps the mark; the very same
-// dispatch is admitted once the captured editor frame (which, at that
-// width, carries no thinking-effort hint) answers the read.
+// dispatch is admitted once the captured editor frame — the real capture
+// with its optional thinking-effort hint removed — answers the read.
 func TestDispatchHcManagedOMPSetupSavedFrameWaitsForComposer(t *testing.T) {
 	skipUnlessManagedOMPEvidence(t)
 	// The fixture chdirs, so the captured frames load before it is built.
 	setupSaved := ompCapturedScreen(t, "omp-setupsaved.txt")
 	editorNoHint := ompCapturedScreen(t, "omp-editor-nohint.txt")
+	// Fixture precondition (review F1): recovery is proven on a frame that
+	// truly lacks the optional hint, never on the hinted footer shape.
+	if strings.Contains(editorNoHint, "⇧⇥ to change thinking effort") {
+		t.Fatal("fixture precondition: the dispatch recovery proof must run with the thinking-effort hint absent")
+	}
 	f := newOMPCoreFixture(t)
 	f.scriptScreenRead(t, ompScreenRead(t, setupSaved, 0))
 	f.bindRecoveryPending(t)
