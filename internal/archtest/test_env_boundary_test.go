@@ -126,6 +126,7 @@ var testEnvExceptions = []testEnvException{
 	{"internal/testutil/fakecli/guard_test.go", "TestGuardSuiteRunRefusesAConfiglessFake", "Getenv", "Select the explicit re-executed guard-probe role to prove an unconfigured fake is refused."},
 	{"internal/testutil/testenv/host_env.go", "HostPath", "Getenv", "Sanctioned fixed-key native tool discovery accessor; never accepts a variable name."},
 	{"internal/testutil/testenv/host_env.go", "HostSystemRoot", "Getenv", "Sanctioned fixed-key Windows loader accessor; never accepts a variable name."},
+	{"internal/testutil/testenv/host_env.go", "HostPublicDir", "Getenv", "Sanctioned fixed-key Windows shared folder accessor for neutral test scratch directories."},
 	{"internal/testutil/testenv/host_env.go", "HostRaceOptions", "Getenv", "Sanctioned fixed-key race detector accessor; never accepts a variable name."},
 	{"internal/testutil/testenv/host_env.go", "HostGoCache", "Getenv", "Sanctioned fixed-key native build cache accessor; never accepts a variable name."},
 	{"internal/testutil/testenv/host_env.go", "HostGoRoot", "Getenv", "Sanctioned fixed-key native toolchain root accessor; never accepts a variable name."},
