@@ -39,18 +39,23 @@ func TestPublishedSkillDiscovery(t *testing.T) {
 	// Compact catalogs show about 80 characters. The longer preview also
 	// gives the caller enough space to identify its own planning role.
 	compact := strings.ToLower(string(chars[:min(80, len(chars))]))
+	var groups []string
 	for _, lane := range core.PresetLaneNamesFor("4", "strict") {
 		roles := core.PresetLaneRoles(lane, "4", "strict")
 		group := lane + " (" + strings.ReplaceAll(roles, ",", ", ") + ")"
+		groups = append(groups, group)
 		if !strings.Contains(compact, group) {
 			t.Errorf("compact preview %q does not show default group %q", compact, group)
 		}
 	}
 	preview := string(chars[:min(250, len(chars))])
-	if !strings.Contains(preview, "The caller plans") {
+	if !strings.Contains(strings.ToLower(preview), strings.Join(groups, " and ")+" are the default worker lanes.") {
+		t.Errorf("preview omits the default lane assignment: %q", preview)
+	}
+	if !strings.Contains(preview, "The caller plans the work.") {
 		t.Errorf("preview omits who plans the work: %q", preview)
 	}
-	for _, hint := range []string{"native Herdr.app/Core", "legacy Herdr TUI", "HERDR_ENV", "SOHO_TRANSPORT"} {
+	for _, hint := range []string{"native Herdr.app/Core", "legacy Herdr TUI", "Verify the invoking backend even when HERDR_ENV and SOHO_TRANSPORT are absent."} {
 		if !strings.Contains(description, hint) {
 			t.Errorf("discovery description omits backend hint %q", hint)
 		}
