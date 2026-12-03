@@ -10,11 +10,11 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
-// The inherited temp directory can be beneath the real user's Codex config.
-// Use the system temp base before t.TempDir creates any fixture directories;
-// another child of the inherited directory would retain the same ancestors.
+// A fixture must have a resolvable temporary directory with no Codex project
+// configuration in its ancestors.
 func isolateCodexMcpTemp(t *testing.T) {
 	t.Helper()
 	// t.TempDir uses GOTMPDIR first, so it must not point at the inherited
@@ -22,18 +22,14 @@ func isolateCodexMcpTemp(t *testing.T) {
 	t.Setenv("GOTMPDIR", "")
 	t.Setenv("TMPDIR", "")
 	if runtime.GOOS == "windows" {
-		root := testutil.HostSystemRoot()
-		if root == "" {
-			t.Fatal("SystemRoot is required to locate a system temporary directory outside the user profile")
-		}
-		base := filepath.Join(root, "Temp")
+		base := windowsCodexMcpTempBase(t)
 		t.Setenv("TMP", base)
 		t.Setenv("TEMP", base)
 		// Prepare the process-wide fake image now, before the redirect to
 		// the test-owned child below: the first fakecli.Install drops the
 		// image under the current TMP, and a later parent relinks from that
 		// file, so the image must outlive this test's temp tree. Prepared
-		// here it lands in the neutral system temp beside the test's parent
+		// here it lands in the neutral base beside the test's parent
 		// tree, stays valid across parents, and keeps fakecli.RunTests as
 		// its only cleanup; the primer's own files stay ordinary t.TempDir
 		// cleanup.
@@ -46,6 +42,34 @@ func isolateCodexMcpTemp(t *testing.T) {
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(key, tmp)
 	}
+}
+
+func windowsCodexMcpTempBase(t *testing.T) string {
+	t.Helper()
+	// Windows can permit creation under system Temp while denying path
+	// resolution for the child. Exercise both operations on each candidate.
+	for _, base := range []string{os.TempDir(), testenv.HostPublicDir(), filepath.Join(testutil.HostSystemRoot(), "Temp")} {
+		if !filepath.IsAbs(base) {
+			continue
+		}
+		probe, err := os.MkdirTemp(base, "soho-spawn-probe-")
+		if err != nil {
+			continue
+		}
+		resolved, resolveErr := filepath.EvalSymlinks(probe)
+		if err := os.Remove(probe); err != nil {
+			t.Fatalf("remove Windows temporary directory probe %q: %v", probe, err)
+		}
+		if resolveErr != nil {
+			continue
+		}
+		canonical := filepath.Dir(resolved)
+		if !codexProjectAbove(canonical, platform.Env{"CODEX_HOME": probe}) {
+			return canonical
+		}
+	}
+	t.Fatal("Windows spawn fixtures require a writable, resolvable temporary directory outside Codex project configuration")
+	return ""
 }
 
 // mkConfig creates dir/.codex/config.toml (empty: only its existence counts).
