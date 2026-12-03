@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -611,6 +614,14 @@ func TestDispatchCopilotSessionReceiptArrival(t *testing.T) {
 		}
 		requireNoEnter(t, f.bin)
 	})
+	copilotPostPromptGets := func(f *copilotDispatchFixture) (int, bool) {
+		calls, _ := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))
+		i := slices.IndexFunc(calls, copilotIsPrompt)
+		if i < 0 {
+			return 0, false
+		}
+		return copilotCount(calls[i+1:], copilotIsGet), true
+	}
 	copilotPostPromptClocks := func(f *copilotDispatchFixture, base time.Time) (func() time.Time, func() time.Time) {
 		// The fake clocks advance on what the call log shows the product
 		// actually asked for after the prompt went out: the poll's own state
@@ -619,16 +630,8 @@ func TestDispatchCopilotSessionReceiptArrival(t *testing.T) {
 		// inside its nominal window while the shared clock crosses the
 		// ceiling the moment the observation's lookup returns; the third
 		// post-prompt get ends the phase so the wait cannot spin.
-		postGets := func() (int, bool) {
-			calls, _ := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))
-			i := slices.IndexFunc(calls, copilotIsPrompt)
-			if i < 0 {
-				return 0, false
-			}
-			return copilotCount(calls[i+1:], copilotIsGet), true
-		}
 		return func() time.Time {
-				n, after := postGets()
+				n, after := copilotPostPromptGets(f)
 				if !after {
 					return base
 				}
@@ -637,7 +640,7 @@ func TestDispatchCopilotSessionReceiptArrival(t *testing.T) {
 				}
 				return base.Add(2 * time.Second)
 			}, func() time.Time {
-				if n, after := postGets(); after && n >= 2 {
+				if n, after := copilotPostPromptGets(f); after && n >= 2 {
 					return base.Add(3 * time.Second)
 				}
 				return base
@@ -656,6 +659,32 @@ func TestDispatchCopilotSessionReceiptArrival(t *testing.T) {
 			t.Fatalf("prompt attempts=%d, want 1 (no duplicate Enter or resend when evidence arrives late): %v", got, errText)
 		}
 	}
+	t.Run("an arrival observation that finishes past the arrival deadline is not accepted", func(t *testing.T) {
+		pinDispatchClock(t)
+		base := time.Date(2026, 9, 29, 0, 0, 0, 0, time.UTC)
+		f := newCopilotColdDispatchFixture(t, "idle", 1, "id", copilotTranscriptSession, copilotSessionHeader(copilotTranscriptSession))
+		appendCopilotReceipt(t, f, copilotReceiptLineOfSent)
+		oldNow, oldCeilingNow := platform.Now, dispatchCeilingNow
+		t.Cleanup(func() { platform.Now, dispatchCeilingNow = oldNow, oldCeilingNow })
+		dispatchCeilingNow = func() time.Time { return base }
+		platform.Now = func() time.Time {
+			// The lookup returns past the arrival cutoff while the shared ceiling still has room.
+			n, after := copilotPostPromptGets(f)
+			if !after {
+				return base
+			}
+			if n >= 2 {
+				return base.Add(5 * time.Second)
+			}
+			return base.Add(2 * time.Second)
+		}
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+		if code != 15 || dispatchOutputStatus(t, out) != "not-received" {
+			t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+		}
+		requireNoEnter(t, f.bin)
+		copilotAssertLateObservation(t, f, errText)
+	})
 	t.Run("a cold observation that finishes past the shared ceiling stays uncertain although the phase still has nominal time", func(t *testing.T) {
 		// First send on the cold path: the arrival probe runs on the first
 		// poll and the record this attempt wrote is already on disk, so the
@@ -725,10 +754,21 @@ func TestDispatchCopilotSessionReceiptArrival(t *testing.T) {
 		f := newCopilotDispatchFixture(t, "idle", 1, copilotTranscriptSession, "", "0")
 		f.seedCopilotEvents(t, copilotSessionHeader(copilotTranscriptSession), copilotReceiptLine(previousPrompt))
 		copilotWithEarlierReport(t, f)
-		pointer := filepath.Join(f.state, "ws", "last-report-worker")
-		before, err := os.ReadFile(pointer)
-		if err != nil {
+		sd := filepath.Join(f.state, "ws")
+		previous := filepath.Join(sd, "reports", "previous.md")
+		stable := filepath.Join(sd, "reports", "previous.current.md")
+		task := jsonjs.O("version", 1, "task_report", stable, "current", previous, "history", []any{}, "role", "implementer", "pane", "w0test:p0a")
+		if err := taskreport.WriteTaskReportPointer(sd, "worker", task); err != nil {
 			t.Fatal(err)
+		}
+		pointers := []string{filepath.Join(sd, "last-report-worker"), taskreport.TaskReportPointerPath(sd, "worker")}
+		before := make([][]byte, len(pointers))
+		for i, path := range pointers {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before[i] = content
 		}
 		// The shared clock crosses the ceiling exactly at the boundary
 		// check: after the arming lookup returns, the copilot pre-send path
@@ -764,9 +804,14 @@ func TestDispatchCopilotSessionReceiptArrival(t *testing.T) {
 			t.Fatalf("prompt calls=%d, want none: the boundary check fires before any input: %v", got, errText)
 		}
 		requireNoEnter(t, f.bin)
-		after, err := os.ReadFile(pointer)
-		if err != nil || string(after) != string(before) {
-			t.Fatalf("the previous task bytes were not preserved: before=%q after=%q err=%v", before, after, err)
+		for i, path := range pointers {
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(after, before[i]) {
+				t.Fatalf("the previous pointer %s was not restored: before=%q after=%q err=%v", filepath.Base(path), before[i], after, err)
+			}
+		}
+		if report, err := os.ReadFile(stable); err != nil || string(report) != "old report\n" {
+			t.Fatalf("the stable copy was not synchronized: report=%q err=%v", report, err)
 		}
 	})
 }
