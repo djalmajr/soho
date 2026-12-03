@@ -540,19 +540,31 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// output) keeps the ordinary dispatch path.
 		screen := readDispatchObservation(svc, managedCoreID.address, "visible", nil, ceiling, true)
 		ceiling.abort("interactive worker input screen", 10)
-		switch ev := startup.EvaluateOMPManagedScreen(screen.Value, screen.Err == nil && screen.Valid); {
+		bound, boundOK := ompevents.ReadLaunchState(context.Background(), sd, agent)
+		recoveryPending := boundOK && bound.RecoveryPending
+		ev := startup.EvaluateOMPManagedScreen(screen.Value, screen.Err == nil && screen.Valid)
+		switch {
 		case ev.Verdict == startup.VerdictBlocked:
 			core.DieFriction("dispatch: OMP's first-use setup wizard owns the input; finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch again; nothing was sent", 2, frictionLogPath, "dispatch")
 		case ev.Refuses():
 			core.DieFriction("dispatch: cannot prove the OMP editor is ready for input (the visible screen evidence is incomplete); inspect the worker terminal and retry; nothing was sent", 2, frictionLogPath, "dispatch")
+		case recoveryPending && !startup.OMPComposerEvidence(screen.Value):
+			// GitHub #62: a first-use-pending launch recovers only on
+			// affirmative composer evidence. The real first-use receipt
+			// carries a transitional frame right after the last Escape —
+			// artwork and a "Setup saved" toast, no composer yet — and the
+			// generic non-empty verdict accepts it. Typing into that frame
+			// would clear the mark and write the task pointer while the
+			// editor still has not drawn, so the mark stays and nothing is
+			// sent until the footer proves itself.
+			core.DieFriction("dispatch: OMP is still pending its first-use setup and this frame does not yet prove the editor footer; dispatch again once the composer is visible in the worker terminal; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 		// The editor takes input: if this launch was registered by a
 		// blocked first-use start, this dispatch is its recovery. The mark
 		// comes off so the read-free compact contract stands again for the
 		// established worker; a mark that survives a failed clear only
 		// keeps independent compact registered, never the reverse.
-		if bound, ok := ompevents.ReadLaunchState(context.Background(), sd, agent); ok && bound.RecoveryPending &&
-			!ompevents.ClearStartupRecovery(context.Background(), sd, agent) {
+		if recoveryPending && !ompevents.ClearStartupRecovery(context.Background(), sd, agent) {
 			core.Warn(fmt.Sprintf("dispatch: the editor is proven but the pending first-use recovery mark of '%s' could not be cleared; independent compact stays registered until a dispatch clears it", agent), frictionLogPath, "dispatch")
 		}
 	} else if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {

@@ -485,3 +485,65 @@ func TestSpawnManagedOMPBlockedStartBindsRetainedOpening(t *testing.T) {
 		}
 	}
 }
+
+// TestSpawnOMPStartupOneSidedFooterKeepsLegacyReady is the GitHub #62
+// review F2 differential, ported from the reviewer's control: the captured
+// gate frame shades the skip hint on one side only, a frame the legacy
+// spawn observation window admitted before the managed gate existed. The
+// legacy window must still admit it immediately — no animation polling —
+// while the managed path holds the same frame through its artwork rule.
+// The inset both-sided hint keeps the animation path it always had and
+// resolves on the settled wizard.
+func TestSpawnOMPStartupOneSidedFooterKeepsLegacyReady(t *testing.T) {
+	frame, err := os.ReadFile("../startup/testdata/omp-splash-gate.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneSided := string(frame)
+	lines := strings.Split(oneSided, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "press ⏎ to skip") {
+			lines[i] = "░░ press ⏎ to skip ░░"
+			break
+		}
+	}
+	bothSided := strings.Join(lines, "\n")
+	for _, tc := range []struct {
+		name, frame string
+		reads       int
+		code        int
+	}{
+		{"one-sided footer admits immediately", oneSided, 1, 0},
+		// The inset hint keeps the animation path: the window polls, the
+		// settled wizard answers the second read, and the legacy window
+		// blocks on the wizard exactly as it did before the managed gate.
+		{"inset both-sided footer polls the animation", bothSided, 2, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const pane = "w1:p2"
+			rules := []fakecli.Rule{{
+				Argv: []string{"agent", "read", pane, "--source", "visible"},
+				Call: 2, Stdout: ompWizardScreen,
+			}}
+			f := newOMPSpawnFixture(t, append(append([]fakecli.Rule{}, rules...), ompStartupRules(pane, tc.frame)...)...)
+			code, _, _, _, calls := runLaneModelSpawn(t, f, ompStartupArgs(pane))
+			observed := ompStartupCalls(t, calls, pane)
+			t.Logf("legacy_spawn_exit=%d observations=%v", code, observed)
+			if code != tc.code {
+				t.Fatalf("legacy spawn must preserve the prior %s behavior, got exit %d want %d", tc.name, code, tc.code)
+			}
+			reads := 0
+			for _, command := range observed {
+				if command == "read" {
+					reads++
+				}
+			}
+			if reads != tc.reads {
+				t.Fatalf("observation reads=%d want %d: %v", reads, tc.reads, observed)
+			}
+			if tc.reads == 1 && strings.Join(observed, " ") != "start get read get" {
+				t.Fatalf("the admitted frame must not trigger animation polling: %v", observed)
+			}
+		})
+	}
+}

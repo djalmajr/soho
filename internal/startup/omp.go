@@ -97,12 +97,15 @@ func OMPSetupSplash(lines []string) bool {
 
 // OMPStartupAnimation recognizes the full startup splash on its own: the
 // splash artwork with the OMP logo beams and the skip hint as the last
-// visible line. The captured frames carry the hint alone, shaded on the
-// left, shaded on the right or shaded on both sides; the shaded parts
-// carry nothing but spaces and light shading, so ordinary output drawn
-// beside or below the hint never matches. GitHub #62: the splash reports
-// idle before the first-use wizard settles, so it is startup evidence, not
-// ordinary output.
+// visible line. The captured frames carry the hint alone or inset in
+// shading on both sides; the shaded parts carry nothing but spaces and
+// light shading, so ordinary output drawn beside or below the hint never
+// matches. GitHub #62: the splash reports idle before the first-use wizard
+// settles, so it is startup evidence, not ordinary output. This is the
+// legacy spawn grammar and the one the legacy observation window runs: a
+// hint shaded on one side only keeps the decision the legacy window made
+// before the managed gate existed, admitting the frame; the managed path
+// holds those frames through ompManagedStartupArtwork instead.
 func OMPStartupAnimation(screen string) bool {
 	lines := OMPVisibleLines(screen)
 	if len(lines) < 5 {
@@ -111,11 +114,11 @@ func OMPStartupAnimation(screen string) bool {
 	art := lines[:len(lines)-1]
 	footer := lines[len(art)]
 	// Linux renders the skip hint on its own line. macOS insets it in
-	// shading on one or both sides.
+	// shading on both sides.
 	if footer != "press ⏎ to skip" {
-		left, right, ok := strings.Cut(footer, "press ⏎ to skip")
+		left, right, ok := strings.Cut(footer, " press ⏎ to skip ")
 		if !ok || strings.Trim(left, " ░") != "" || strings.Trim(right, " ░") != "" ||
-			(!strings.ContainsRune(left, '░') && !strings.ContainsRune(right, '░')) {
+			!strings.ContainsRune(left, '░') || !strings.ContainsRune(right, '░') {
 			return false
 		}
 	}
@@ -154,6 +157,25 @@ func ompManagedStartupArtwork(screen string) bool {
 		strings.Trim(left, " ░▒▓█✦✧·") == "" &&
 		strings.Trim(right, " ░▒▓█✦✧·") == "" &&
 		OMPSetupSplash(lines[:len(lines)-1])
+}
+
+// OMPComposerEvidence is affirmative live-editor evidence: the composer
+// footer drawn directly under the live editor status line. Unlike
+// OMPStartupComposer it does not depend on the thinking-effort hint, which
+// real captures omit when the footer has no room, so the managed check
+// must not hang recovery on an optional decoration; the adjacency of the
+// two shapes is what proves the editor. A starfield, a "Setup saved" toast
+// or any other content that misses the composer shape proves nothing.
+// GitHub #62: recovering a first-use-pending binding requires this evidence
+// before its mark comes off or any input is written; the generic non-empty
+// fallback of EvaluateOMPManagedScreen is not evidence.
+func OMPComposerEvidence(screen string) bool {
+	lines := OMPVisibleLines(screen)
+	if len(lines) < 2 {
+		return false
+	}
+	status, footer := lines[len(lines)-2], lines[len(lines)-1]
+	return strings.HasPrefix(status, "π > ") && strings.HasPrefix(footer, "╰─")
 }
 
 // ompWizardStepLine matches the wizard's own step line and nothing else:

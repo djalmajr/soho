@@ -904,6 +904,71 @@ func TestDispatchHcManagedOMPWizardBlocksUntilEditor(t *testing.T) {
 	}
 }
 
+// ompCapturedScreen reads a sanitized first-use frame captured from the
+// GitHub #62 native receipts, committed under internal/startup/testdata.
+func ompCapturedScreen(t *testing.T, name string) string {
+	t.Helper()
+	input, err := os.ReadFile(filepath.Join(packageDir, "..", "startup", "testdata", name))
+	if err != nil {
+		t.Fatalf("read captured frame %s: %v", name, err)
+	}
+	return string(input)
+}
+
+// TestDispatchHcManagedOMPSetupSavedFrameWaitsForComposer is the captured
+// recovery sequence on one pending generation (GitHub #62 review F1): the
+// frame the real receipt holds right after the operator's last Escape —
+// artwork with a "Setup saved" toast, the editor not drawn yet — reads as
+// ordinary output but proves no composer, so the ordinary dispatch refuses
+// before any input or task state and keeps the mark; the very same
+// dispatch is admitted once the captured editor frame (which, at that
+// width, carries no thinking-effort hint) answers the read.
+func TestDispatchHcManagedOMPSetupSavedFrameWaitsForComposer(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	// The fixture chdirs, so the captured frames load before it is built.
+	setupSaved := ompCapturedScreen(t, "omp-setupsaved.txt")
+	editorNoHint := ompCapturedScreen(t, "omp-editor-nohint.txt")
+	f := newOMPCoreFixture(t)
+	f.scriptScreenRead(t, ompScreenRead(t, setupSaved, 0))
+	f.bindRecoveryPending(t)
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the missing-composer refusal with empty stdout", code, out, stderr)
+	}
+	const refuseNoComposer = "dispatch: OMP is still pending its first-use setup and this frame does not yet prove the editor footer; dispatch again once the composer is visible in the worker terminal; nothing was sent"
+	if line := "soho: " + refuseNoComposer + "\n"; stderr != line {
+		t.Fatalf("stderr=%q, want the exact missing-composer refusal %q", stderr, line)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+		t.Fatalf("sends=%d want zero while the editor has not drawn: %#v", len(sends), sends)
+	}
+	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+		t.Fatalf("task pointer written while the editor had not drawn: %v", err)
+	}
+	if !f.recoveryPending(t) {
+		t.Fatal("a frame without composer evidence must leave the launch marked as pending recovery")
+	}
+
+	// The editor draws: the captured hint-free editor frame answers the
+	// next read and the identical dispatch recovers the launch. The
+	// scripted setup-saved rule is dropped first because a Call 0 rule
+	// answers every matching read.
+	f.clearScriptedScreenReads(t)
+	f.scriptScreenRead(t, ompScreenRead(t, editorNoHint, 0))
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr = f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0 once the composer proves itself: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one after recovery: %#v", len(sends), sends)
+	}
+	if f.recoveryPending(t) {
+		t.Fatal("the admitted dispatch proved the composer and must clear the pending-recovery mark")
+	}
+}
+
 // TestDispatchHcManagedOMPEditorUnprovenRefuses is the negative: an
 // unreadable screen on an otherwise fully proven managed worker is not
 // proof of a ready editor. The dispatch refuses before typing or saving

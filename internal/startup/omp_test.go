@@ -137,6 +137,13 @@ func TestEvaluateOMPManagedScreenCapturedFrames(t *testing.T) {
 		{"mixed transitional frame holds", "omp-splash-mixed11.txt", VerdictUnverified, ReasonScreenIncomplete},
 		{"captured wizard blocks", "omp-wizard-captured.txt", VerdictBlocked, ReasonFirstUseWizard},
 		{"captured editor verifies", "omp-editor-captured.txt", VerdictObserved, ReasonVisibleOutput},
+		// The frame captured right after the operator's last Escape: the
+		// wizard is gone and the editor has not drawn yet, so the generic
+		// verdict reads it as ordinary output. It is exactly one generic
+		// observed that must not recover a pending binding; the dispatch
+		// gate requires OMPComposerEvidence on top of this verdict.
+		{"setup-saved transition frame is settled output", "omp-setupsaved.txt", VerdictObserved, ReasonVisibleOutput},
+		{"captured editor without the effort hint verifies", "omp-editor-nohint.txt", VerdictObserved, ReasonVisibleOutput},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			screen := readOMPTestdata(t, tc.file)
@@ -160,10 +167,46 @@ func TestEvaluateOMPManagedScreenCapturedFrames(t *testing.T) {
 	}
 }
 
+// ompSplashWithFooter rebuilds the captured splash frame with its skip-hint
+// footer line replaced, so the animation grammar can be probed on the
+// footer variants the two transports render.
+func ompSplashWithFooter(t *testing.T, footer string) string {
+	t.Helper()
+	lines := strings.Split(readOMPTestdata(t, "omp-splash-gate.txt"), "\n")
+	at := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "press ⏎ to skip") {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		t.Fatal("fixture lost the skip-hint footer")
+	}
+	lines[at] = footer
+	return strings.Join(lines, "\n")
+}
+
 func TestOMPStartupAnimationGrammar(t *testing.T) {
 	splash := readOMPTestdata(t, "omp-splash-gate.txt")
-	if !OMPStartupAnimation(splash) {
-		t.Fatal("the captured splash frame must classify as the startup animation")
+	// The legacy differential (GitHub #62 review F2): the captured gate
+	// frame shades the hint on one side only. The legacy spawn window
+	// admitted that frame before the managed gate existed, and it still
+	// must: the managed hold covers it through the artwork rule instead.
+	if OMPStartupAnimation(splash) {
+		t.Fatal("a one-sided shaded hint must keep the decision the legacy window made before the managed gate")
+	}
+	if !ompManagedStartupArtwork(splash) {
+		t.Fatal("the managed artwork rule must hold the one-sided splash frame")
+	}
+	// The two hint forms the legacy grammar recognizes on the full-logo
+	// splash: Linux's standalone hint and macOS's inset both-sided hint.
+	if !OMPStartupAnimation(ompSplashWithFooter(t, "press ⏎ to skip")) {
+		t.Fatal("the animation matcher must accept the standalone hint")
+	}
+	bothSided := ompSplashWithFooter(t, "░░ press ⏎ to skip ░░")
+	if !OMPStartupAnimation(bothSided) {
+		t.Fatal("the animation matcher must accept the centered both-sided hint")
 	}
 	// Dropping the skip-hint footer leaves plain shaded output: not the
 	// animation, so an idle screen with leftover art cannot hold forever.
@@ -175,9 +218,6 @@ func TestOMPStartupAnimationGrammar(t *testing.T) {
 			break
 		}
 	}
-	if footer < 0 {
-		t.Fatal("fixture lost the skip-hint footer")
-	}
 	if OMPStartupAnimation(strings.Join(append(lines[:footer], lines[footer+1:]...), "\n")) {
 		t.Fatal("splash art without the skip-hint footer is not the animation")
 	}
@@ -185,25 +225,47 @@ func TestOMPStartupAnimationGrammar(t *testing.T) {
 	if OMPStartupAnimation("some agent output\npress ⏎ to skip\n") {
 		t.Fatal("a skip hint alone is not the startup animation")
 	}
-	// The centered both-sided form of the hint still classifies: rebuild the
-	// same frame with the footer line replaced by the shaded both-sided hint.
-	bothSided := append([]string{}, lines...)
-	bothSided[footer] = "░░ press ⏎ to skip ░░"
-	if !OMPStartupAnimation(strings.Join(bothSided, "\n")) {
-		t.Fatal("the animation matcher must accept the centered both-sided hint")
-	}
 	// The legacy negative grammar is preserved: a sparkle fused INSIDE a
 	// block run splits that run (it is not a column gap), so the frame is
-	// ordinary shaded output, not the animation. Only the captured variant
-	// — sparkles inside the gaps between intact columns — additionally
-	// classifies.
-	splitBeam := strings.Replace(splash, strings.Repeat("█", 24), strings.Repeat("█", 12)+"✧"+strings.Repeat("█", 12), 1)
+	// ordinary shaded output, not the animation. The negatives rebuild on
+	// the both-sided footer so only the logo shapes are under test.
+	splitBeam := strings.Replace(bothSided, strings.Repeat("█", 24), strings.Repeat("█", 12)+"✧"+strings.Repeat("█", 12), 1)
 	if OMPStartupAnimation(splitBeam) {
 		t.Fatal("a sparkle fused inside a beam must not classify as the animation")
 	}
-	splitColumn := strings.Replace(splash, "████    ████", "█████ ✧ ████", 1)
+	splitColumn := strings.Replace(bothSided, "████    ████", "█████ ✧ ████", 1)
 	if OMPStartupAnimation(splitColumn) {
 		t.Fatal("an intact five-block column beside a gap sparkle is not the logo column shape")
+	}
+}
+
+// TestOMPComposerEvidence pins the affirmative recovery proof: the captured
+// editor proves the composer with or without the optional effort hint, and
+// the transition frames between wizard and editor do not.
+func TestOMPComposerEvidence(t *testing.T) {
+	if !OMPComposerEvidence(readOMPTestdata(t, "omp-editor-nohint.txt")) {
+		t.Fatal("the captured editor without the effort hint must prove the composer")
+	}
+	if !OMPComposerEvidence(readOMPTestdata(t, "omp-editor-captured.txt")) {
+		t.Fatal("the captured editor with the effort hint must prove the composer")
+	}
+	if !OMPComposerEvidence(ompEditorScreen) {
+		t.Fatal("the settled editor fixture must prove the composer")
+	}
+	if OMPComposerEvidence(readOMPTestdata(t, "omp-setupsaved.txt")) {
+		t.Fatal("the setup-saved transition frame must not prove the composer")
+	}
+	if OMPComposerEvidence(ompWizardScreen) {
+		t.Fatal("the wizard footer is not the composer")
+	}
+	if OMPComposerEvidence("│   GitHub Copilot                            │ │\n╰───────────────────────────────────────────────╯\n") {
+		t.Fatal("a picker box closing line is not the composer")
+	}
+	if OMPComposerEvidence("π > x\nolder output\n╰─ y\n") {
+		t.Fatal("the status line and the composer footer must be adjacent")
+	}
+	if OMPComposerEvidence("╰─ ⇧⇥ to change thinking effort\n") {
+		t.Fatal("a lone composer footer proves nothing without the live status line")
 	}
 }
 
@@ -228,8 +290,10 @@ func TestOMPManagedStartupArtwork(t *testing.T) {
 	if ompManagedStartupArtwork("press ⏎ to skip\n") {
 		t.Fatal("a bare hint without artwork is not a splash")
 	}
-	// The legacy negative grammar is preserved for the shared classifier.
-	if !OMPStartupAnimation(readOMPTestdata(t, "omp-splash-gate.txt")) {
-		t.Fatal("the legacy classifier must still recognize the full-logo splash")
+	// The legacy grammar recognizes the full-logo splash on its own hint
+	// forms; the captured one-sided gate frame above is deliberately not
+	// one of them (the managed artwork rule holds it instead).
+	if !OMPStartupAnimation(ompSplashWithFooter(t, "░░ press ⏎ to skip ░░")) {
+		t.Fatal("the legacy classifier must still recognize the full-logo splash with the inset hint")
 	}
 }
