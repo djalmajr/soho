@@ -37,6 +37,9 @@ func init() {
 			os.Exit(120)
 		}
 		_, port, _ := net.SplitHostPort(listener.Addr().String())
+		// Arm cleanup before the first line that advertises readiness.
+		done := make(chan os.Signal, 1)
+		signal.Notify(done)
 		fmt.Printf("server listening on http://127.0.0.1:%s\n", port)
 		fmt.Printf("server password %s\n", os.Getenv("SOHO_OC_TEST_PASSWORD"))
 		if mode == "server-flood" {
@@ -45,8 +48,6 @@ func init() {
 				fmt.Println(chunk)
 			}
 		}
-		done := make(chan os.Signal, 1)
-		signal.Notify(done)
 		<-done
 		if mode == "server-raw" {
 			signal.Reset()
