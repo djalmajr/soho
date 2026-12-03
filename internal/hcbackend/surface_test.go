@@ -203,6 +203,18 @@ func TestSurfaceCoversEveryMethod(t *testing.T) {
 			},
 		},
 		{
+			"Legacy.CopilotSessionPath", wantUnsupported, func(b *backend) outcome {
+				rep := b.CopilotSessionPath(context.Background(), transport.Target{ID: "t7"})
+				return outcome{valid: rep.Valid, kind: kind(rep.Err), msg: msg(rep.Err), zero: rep.Value == ""}
+			},
+		},
+		{
+			"Legacy.CopilotReceiptProbe", wantUnsupported, func(b *backend) outcome {
+				rep := b.CopilotReceiptProbe(context.Background(), transport.Target{ID: "t7"}, "/b.md", "/r.md", "soho-attempt-00000000")
+				return outcome{valid: rep.Valid, kind: kind(rep.Err), msg: msg(rep.Err), zero: rep.Value == 0}
+			},
+		},
+		{
 			"Legacy.WorkspaceCreateRaw", wantUnsupported, func(b *backend) outcome {
 				rep := b.WorkspaceCreateRaw(context.Background(), "cwd", "label", nil, transport.Call{})
 				return outcome{valid: rep.Valid, kind: kind(rep.Err), msg: msg(rep.Err), zero: rep.Value == ""}

@@ -622,6 +622,21 @@ func (b *backend) PiSessionPath(ctx context.Context, target transport.Target) tr
 	return transport.Reply[string]{Value: PiSessionPath(target.ID, b.env), Valid: true}
 }
 
+// CopilotSessionPath resolves the target's GitHub Copilot CLI session events
+// file path: the adapter's one agent get (its fixed timeout, the call's
+// context) plus the local file derivation; "" when any data is missing.
+func (b *backend) CopilotSessionPath(ctx context.Context, target transport.Target) transport.Reply[string] {
+	return transport.Reply[string]{Value: CopilotSessionPath(target.ID, b.env, ctxArgs(ctx)...), Valid: true}
+}
+
+// CopilotReceiptProbe runs the first-send receipt probe: the adapter's one
+// agent get (identity recheck included, its fixed timeout, the call's
+// context) plus one bounded local read of the resolved session's events
+// file; a negative Value means the window could not be proved.
+func (b *backend) CopilotReceiptProbe(ctx context.Context, target transport.Target, marker, secondMarker, token string) transport.Reply[int] {
+	return transport.Reply[int]{Value: CopilotReceiptProbe(target.ID, b.env, marker, secondMarker, token, ctxArgs(ctx)...), Valid: true}
+}
+
 // timeoutMsUp is the subprocess deadline in whole milliseconds with the job
 // semantics: a positive duration is rounded up (never truncated) and a zero
 // or negative one stays 0, which the platform reads as "no deadline". It is

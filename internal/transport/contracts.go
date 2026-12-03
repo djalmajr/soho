@@ -596,6 +596,21 @@ type LegacyTransport interface {
 	// backend's path derivation), Value "" when any data is missing. The
 	// backend's call takes no per-call context, so ctx is not forwarded.
 	PiSessionPath(ctx context.Context, target Target) Reply[string]
+	// CopilotSessionPath resolves the GitHub Copilot CLI session events
+	// file path the target's agent get reports (one agent get, the
+	// backend's fixed timeout, the backend's path derivation, the call's
+	// context), Value "" when any data is missing.
+	CopilotSessionPath(ctx context.Context, target Target) Reply[string]
+	// CopilotReceiptProbe re-resolves the target's recorded GitHub Copilot
+	// session and counts, in one pass over one bounded local read (one agent
+	// get, the backend's fixed timeout, the call's context), the user
+	// receipts whose record carries the given locators and attempt token.
+	// Value is negative when no bounded window can be proved — the session
+	// does not resolve, the file is oversized, unreadable, or its header
+	// does not self-attest the resolved session — so a negative value means
+	// "no arrival proof", never a zero, and the caller keeps the
+	// screen-based fallback.
+	CopilotReceiptProbe(ctx context.Context, target Target, marker, secondMarker, token string) Reply[int]
 	// WorkspaceCreateRaw runs one `workspace create --cwd <cwd> --label
 	// <label> [--env KEY=VALUE ...] --no-focus` with the --env pairs sorted
 	// by key, the call's timeout rounded up to whole milliseconds (an

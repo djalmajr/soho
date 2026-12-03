@@ -1588,6 +1588,19 @@ func (b *backend) PiSessionPath(ctx context.Context, target transport.Target) tr
 	return transport.Reply[string]{Err: unsupported("PiSessionPath")}
 }
 
+// CopilotSessionPath is not supported with transport=hc: the hc terminal
+// record carries no session id to derive the session events path from, and
+// Core admits no copilot worker.
+func (b *backend) CopilotSessionPath(ctx context.Context, target transport.Target) transport.Reply[string] {
+	return transport.Reply[string]{Err: unsupported("CopilotSessionPath")}
+}
+
+// CopilotReceiptProbe is not supported with transport=hc: the hc terminal
+// record carries no session id to probe, and Core admits no copilot worker.
+func (b *backend) CopilotReceiptProbe(ctx context.Context, target transport.Target, marker, secondMarker, token string) transport.Reply[int] {
+	return transport.Reply[int]{Err: unsupported("CopilotReceiptProbe")}
+}
+
 // WorkspaceCreateRaw is not supported with transport=hc: hc has no
 // workspaces.
 func (b *backend) WorkspaceCreateRaw(ctx context.Context, cwd, label string, env map[string]string, call transport.Call) transport.Reply[string] {
