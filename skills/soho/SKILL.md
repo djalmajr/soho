@@ -1,7 +1,7 @@
 ---
 name: soho
 description: >
-  Coordinate workers in Herdr. The caller plans the work. By default, Build uses implementer and scouter, and Review uses reviewer and inspector.
+  In Herdr, Build (implementer, scouter) and Review (reviewer, inspector) are the default worker lanes. The caller plans the work.
   Use this skill inside native Herdr.app/Core or the legacy Herdr TUI when the user asks for a team, roles, parallel work, design or review by a worker, or when a task needs research across files, repositories or tools, or changes more than a couple of files. Also use it when the project's AGENTS.md names soho or its former name, herdr-agents.
   Verify the invoking backend even when HERDR_ENV and SOHO_TRANSPORT are absent. The caller opens workers in legacy sibling panes or native child terminals without panels, dispatches briefs, collects reports, integrates changes, runs checks and owns Git. Handle small changes with no product decision directly.
 argument-hint: "<objective> | roles | roster | spawn <role> | run <role> <brief> | release <agent>"
