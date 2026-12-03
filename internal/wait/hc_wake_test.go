@@ -8,6 +8,7 @@ package wait
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,6 +20,22 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
+
+func requireHcWaitReport(t *testing.T, out, wantStatus, wantReport string) string {
+	t.Helper()
+	var got struct {
+		Status     string `json:"status"`
+		Report     string `json:"report"`
+		TaskReport string `json:"task_report"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("decode wait result %q: %v", out, err)
+	}
+	if got.Status != wantStatus || got.Report != wantReport {
+		t.Fatalf("wait result status=%q report=%q, want status=%q report=%q", got.Status, got.Report, wantStatus, wantReport)
+	}
+	return got.TaskReport
+}
 
 const (
 	hcWakeCaller    = `{"address":"t1","state":"live","labels":{"soho.session":"sW"}}`
@@ -541,11 +558,8 @@ func TestWaitHcAtomicReportSettlesWhileWorking(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code=%d out=%q stderr=%q, want the done exit on the first working poll", code, out, stderr)
 	}
-	if !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"report":"`+f.report+`"`) {
-		t.Fatalf("out=%q, want the existing done line with the dispatched path", out)
-	}
-	if !strings.Contains(out, `"task_report":"`+stable+`"`) {
-		t.Fatalf("out=%q, want the task-report settlement copy named by the existing settlement", out)
+	if got := requireHcWaitReport(t, out, "done", f.report); got != stable {
+		t.Fatalf("task_report=%q, want settlement copy %q", got, stable)
 	}
 	if copied, err := os.ReadFile(stable); err != nil || string(copied) != atomicReportBody {
 		t.Fatalf("settlement copy=%q err=%v, want the report bytes", copied, err)
@@ -822,11 +836,11 @@ func TestWaitHcAtomicScouterSettlesWhileWorking(t *testing.T) {
 	}
 	installAlwaysWorking(t, f)
 	code, out, stderr := f.runWait(t, true, 0)
-	if code != 0 || !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"report":"`+f.report+`"`) {
+	if code != 0 {
 		t.Fatalf("code=%d out=%q stderr=%q, want the done exit for the unshaped role", code, out, stderr)
 	}
-	if !strings.Contains(out, `"task_report":"`+stable+`"`) {
-		t.Fatalf("out=%q, want the task-report settlement", out)
+	if got := requireHcWaitReport(t, out, "done", f.report); got != stable {
+		t.Fatalf("task_report=%q, want settlement copy %q", got, stable)
 	}
 	if copied, err := os.ReadFile(stable); err != nil || string(copied) != atomicScoutBody {
 		t.Fatalf("settlement copy=%q err=%v, want the report bytes", copied, err)
@@ -1023,9 +1037,7 @@ func TestWaitHcStagedReportPublishesOnlyOnRename(t *testing.T) {
 	if code != 6 {
 		t.Fatalf("phase 1: code=%d out=%q stderr=%q, want settled-no-report exit 6 while only the staging file exists", code, out, stderr)
 	}
-	if !strings.Contains(out, `"status":"settled-no-report"`) || !strings.Contains(out, `"report":"`+f.report+`"`) {
-		t.Fatalf("phase 1: out=%q, want settled-no-report naming the dispatched path", out)
-	}
+	requireHcWaitReport(t, out, "settled-no-report", f.report)
 	if _, err := os.Stat(staged); err != nil {
 		t.Fatalf("phase 1: the staging file must survive the wait untouched: %v", err)
 	}
@@ -1039,8 +1051,6 @@ func TestWaitHcStagedReportPublishesOnlyOnRename(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("phase 2: code=%d out=%q stderr=%q, want the done exit after the rename", code, out, stderr)
 	}
-	if !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"report":"`+f.report+`"`) {
-		t.Fatalf("phase 2: out=%q, want done with the dispatched report path", out)
-	}
+	requireHcWaitReport(t, out, "done", f.report)
 	f.assertNoHerdr(t)
 }
