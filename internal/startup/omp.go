@@ -95,6 +95,67 @@ func OMPSetupSplash(lines []string) bool {
 	return shading && sparkle
 }
 
+// OMPStartupAnimation recognizes the full startup splash on its own: the
+// splash artwork with the OMP logo beams and the skip hint as the last
+// visible line. The captured frames carry the hint alone, shaded on the
+// left, shaded on the right or shaded on both sides; the shaded parts
+// carry nothing but spaces and light shading, so ordinary output drawn
+// beside or below the hint never matches. GitHub #62: the splash reports
+// idle before the first-use wizard settles, so it is startup evidence, not
+// ordinary output.
+func OMPStartupAnimation(screen string) bool {
+	lines := OMPVisibleLines(screen)
+	if len(lines) < 5 {
+		return false
+	}
+	art := lines[:len(lines)-1]
+	footer := lines[len(art)]
+	// Linux renders the skip hint on its own line. macOS insets it in
+	// shading on one or both sides.
+	if footer != "press ⏎ to skip" {
+		left, right, ok := strings.Cut(footer, "press ⏎ to skip")
+		if !ok || strings.Trim(left, " ░") != "" || strings.Trim(right, " ░") != "" ||
+			(!strings.ContainsRune(left, '░') && !strings.ContainsRune(right, '░')) {
+			return false
+		}
+	}
+	if !OMPSetupSplash(art) {
+		return false
+	}
+	const beam = "████████████████████████"
+	const columns = "████    ████"
+	logo := [...]string{beam, beam, columns, columns}
+	for i := 0; i+len(logo) <= len(art); i++ {
+		if slices.EqualFunc(art[i:i+len(logo)], logo[:], func(line, want string) bool {
+			return strings.Trim(line, " ✦✧·") == want
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+// ompManagedStartupArtwork is the managed-OMP-only startup hold: a frame
+// of pure startup artwork (every line restricted to the observed splash
+// palette) whose last line is the exact skip hint, optionally shaded or
+// sparkling at its sides. Random glow layouts render the beams and columns
+// in arbitrary fragments, so the managed gate does not demand a fully
+// drawn logo; any ordinary text anywhere defeats it. GitHub #62: such
+// frames report idle while setup still owns the screen, and the later
+// wizard or editor decides on the next read. The legacy spawn classifier
+// keeps its stricter logo grammar unchanged.
+func ompManagedStartupArtwork(screen string) bool {
+	lines := OMPVisibleLines(screen)
+	if len(lines) < 5 {
+		return false
+	}
+	left, right, hasHint := strings.Cut(lines[len(lines)-1], "press ⏎ to skip")
+	return hasHint &&
+		strings.Trim(left, " ░▒▓█✦✧·") == "" &&
+		strings.Trim(right, " ░▒▓█✦✧·") == "" &&
+		OMPSetupSplash(lines[:len(lines)-1])
+}
+
 // ompWizardStepLine matches the wizard's own step line and nothing else:
 // a quoted transcript carries a prompt or quote prefix and fails the
 // whole-line match.
@@ -119,11 +180,11 @@ func PartialOMPSetupWizard(screen string) bool {
 // OMP terminal whose record metadata already qualified as an ordinary
 // startup success: the read either proves the live editor (observed),
 // proves the waiting first-use wizard (blocked), or proves nothing (a
-// failed read, a blank frame, or a clipped first-use frame are
-// unverified under the same conservative semantics the cursor gate
-// uses). A visible composer outranks any wizard history drawn above it,
-// and ordinary non-empty output without first-use evidence keeps the
-// established ready policy.
+// failed read, a blank frame, the playing startup animation, or a
+// clipped first-use frame are unverified under the same conservative
+// semantics the cursor gate uses). A visible composer outranks any
+// wizard or splash history drawn above it, and ordinary non-empty output
+// without first-use evidence keeps the established ready policy.
 func EvaluateOMPManagedScreen(screen string, screenOK bool) Evaluation {
 	observed := Evaluation{Verdict: VerdictObserved, Reason: ReasonVisibleOutput, Source: SourceVisible}
 	if !screenOK {
@@ -141,6 +202,15 @@ func EvaluateOMPManagedScreen(screen string, screenOK bool) Evaluation {
 	}
 	if OMPSetupWizard(screen) {
 		return Evaluation{Verdict: VerdictBlocked, Reason: ReasonFirstUseWizard, Source: SourceVisible}
+	}
+	// The settled wizard and the wizard drawn under the splash both match
+	// OMPSetupWizard above; a pure splash is the animation still playing,
+	// and reporting ready in its gap is the same false-ready that would
+	// type into the wizard a frame later. The managed hold does not demand
+	// a fully drawn logo: any pure-artwork frame carrying the skip hint is
+	// the animation mid-render, independent of glow layout.
+	if OMPStartupAnimation(screen) || ompManagedStartupArtwork(screen) {
+		return Evaluation{Verdict: VerdictUnverified, Reason: ReasonStartupAnimation, Source: SourceVisible}
 	}
 	if PartialOMPSetupWizard(screen) {
 		return Evaluation{Verdict: VerdictUnverified, Reason: ReasonScreenIncomplete, Source: SourceVisible}

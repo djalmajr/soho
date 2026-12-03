@@ -16,6 +16,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -688,6 +689,15 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 				core.DieFriction("compact: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, frictionLogPath, "compact")
 			}
 			core.DieFriction("compact: managed native OMP launch identity or policy could not be proven; nothing was sent", 2, frictionLogPath, "compact")
+		}
+		// GitHub #62: a blocked managed start joins its binding so the
+		// operator can recover by dispatching once the wizard is gone, but
+		// the wizard still owns the input while the recovery mark stands.
+		// Independent compact refuses here — before pinning the receipt,
+		// before any send and before any task-state change — with zero
+		// screen reads, keeping the established-worker read-free contract.
+		if bound, ok := ompevents.ReadLaunchState(context.Background(), sd, agent); ok && bound.RecoveryPending {
+			core.DieFriction("compact: OMP is still pending its first-use setup (the setup wizard may own its input); finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch to this worker once its editor is visible; /compact was not sent", 4, frictionLogPath, "compact")
 		}
 		coreArm = armManagedOMPCompact(budget.svc, sd, agent, pane, id, row)
 		if coreArm == nil {

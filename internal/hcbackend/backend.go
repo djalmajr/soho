@@ -2144,7 +2144,7 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 					// included — keeps the ordinary ready reply.
 					switch eval := b.ompFirstUseScreen(ctx, call, address, deadlineAt); {
 					case eval.Verdict == startup.VerdictBlocked:
-						return transport.Reply[string]{Value: address, Err: &transport.Failure{Kind: transport.FailureBlocked, Message: "agent " + name + " is blocked during startup: OMP's first-use setup wizard is on its screen; sign in to a provider or press Escape in that terminal to skip the setup, then the worker is ready"}}
+						return transport.Reply[string]{Value: address, Err: &transport.Failure{Kind: transport.FailureBlocked, Message: "agent " + name + " is blocked during startup: OMP's first-use setup wizard is on its screen; finish the wizard in that terminal or press Escape to skip each remaining step, then dispatch to this worker once its editor is visible"}}
 					case eval.Refuses():
 						lastErr = &transport.Failure{Kind: transport.FailureUnavailable, Message: "OMP first-use startup evidence is incomplete: " + eval.Reason}
 					default:

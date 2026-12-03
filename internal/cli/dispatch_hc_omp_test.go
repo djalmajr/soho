@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -65,18 +66,69 @@ type ompCoreFixture struct {
 	observer   string
 	policyPath string
 	row        string
+	// extraRules answers scripted screens ahead of the settled-editor
+	// default; setGetRecord keeps them so a scripted first-use frame
+	// survives the identity rewrite the fixture constructor performs.
+	extraRules []fakecli.Rule
 }
 
 // newOMPCoreFixture builds a managed native Core OMP worker with the exact
 // private binding, session_start record and verified managed argv. The send
 // reply deliberately has started=false: only the private observer can prove
 // receipt on this path.
+// ompScreenRead is the visible read of t7 that dispatch's editor-proof
+// takes: the given screen answers the read.
+func ompScreenRead(t *testing.T, screen string, call int) fakecli.Rule {
+	t.Helper()
+	rule := ompScreenReadAt(ompCoreAddress, screen)
+	rule.Call = call
+	return rule
+}
+
+// ompScreenReadAt is the visible-read rule for an arbitrary managed address.
+func ompScreenReadAt(address, screen string) fakecli.Rule {
+	body, err := json.Marshal(map[string]any{"text": screen, "complete": true, "how": "screen"})
+	if err != nil {
+		panic(err)
+	}
+	return fakecli.Rule{Argv: []string{"read", address, "--lines", "0", "--json"}, Stdout: string(body)}
+}
+
+// ompEditorScreenText is the live managed composer footer: the settled editor
+// takes input, so dispatch is admitted on it.
+const ompEditorScreenText = "π > ◔ Fixture Model > 🗑 work ▶── 22% ── 33K─\n╰─ ⇧⇥ to change thinking effort\n"
+
+// ompWizardScreenText is a settled first-use setup wizard frame: step line,
+// question, provider picker and the wizard footer as last visible content.
+const ompWizardScreenText = `
+   ████████████
+      ██  ██
+      ▒▒  ██
+      omp
+Setup step 1 of 6
+Sign in to your providers
+╭─ Select provider to login ────────────────────╮
+│ ❯ Anthropic (Claude Pro/Max)                │ │
+╰───────────────────────────────────────────────╯
+↑/↓ select · ⏎ confirm · ⎋ skip · ⌃C exit setup
+`
+
+// ompEditorRead is the default visible-read answer of a managed worker whose
+// editor is settled; a caller rule placed before it can answer a wizard.
+func ompEditorRead() fakecli.Rule {
+	body, _ := json.Marshal(map[string]any{"text": ompEditorScreenText, "complete": true, "how": "screen"})
+	return fakecli.Rule{Argv: []string{"read", ompCoreAddress, "--lines", "0", "--json"}, Stdout: string(body)}
+}
+
 func newOMPCoreFixture(t *testing.T, rules ...fakecli.Rule) *ompCoreFixture {
 	t.Helper()
 	all := append(guardProbeRules(), []fakecli.Rule{
 		{Argv: []string{"send", "--if", "idle", "--json", "--", ompCoreAddress}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`},
 	}...)
 	all = append(all, rules...)
+	// The dispatch editor-proof reads the visible screen after admission;
+	// unless a caller rule answers it first, the editor is settled.
+	all = append(all, ompEditorRead())
 	f := newDispatchHcFixture(t, all)
 	policy, err := spawn.OMPManagedPolicy(f.env, f.root, "implementer")
 	if err != nil {
@@ -151,6 +203,8 @@ func (f *ompCoreFixture) setGetRecords(t *testing.T, first, second string) {
 	}...)
 	all = append(all, gets...)
 	all = append(all, fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", ompCoreAddress}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`})
+	all = append(all, f.extraRules...)
+	all = append(all, ompEditorRead())
 	// The executable is already installed; rewrite only its script config so
 	// the same fake answers with the foreign Core record.
 	body, err := json.Marshal(struct {
@@ -163,6 +217,43 @@ func (f *ompCoreFixture) setGetRecords(t *testing.T, first, second string) {
 	if err := os.WriteFile(filepath.Join(f.bin, "hc.json"), body, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// scriptScreenRead answers the dispatch editor-proof reads with the given
+// rule ahead of the settled-editor default, through any later identity
+// rewrite, so a scripted first-use frame decides phase one of a transition.
+func (f *ompCoreFixture) scriptScreenRead(t *testing.T, rule fakecli.Rule) {
+	t.Helper()
+	f.extraRules = append(f.extraRules, rule)
+	f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv()))
+}
+
+// clearScriptedScreenReads drops the scripted first-use frames — the
+// operator finished or skipped the remaining setup steps — and restores the
+// settled-editor default for every later visible read.
+func (f *ompCoreFixture) clearScriptedScreenReads(t *testing.T) {
+	t.Helper()
+	f.extraRules = nil
+	f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv()))
+}
+
+// bindRecoveryPending marks the fixture binding the way a blocked managed
+// spawn does, so a test can exercise the first-use recovery contract.
+func (f *ompCoreFixture) bindRecoveryPending(t *testing.T) {
+	t.Helper()
+	if !ompevents.MarkStartupRecovery(context.Background(), f.sd, "worker") {
+		t.Fatal("could not mark the fixture binding as pending first-use recovery")
+	}
+}
+
+// recoveryPending reports the persisted first-use recovery mark.
+func (f *ompCoreFixture) recoveryPending(t *testing.T) bool {
+	t.Helper()
+	state, ok := ompevents.ReadLaunchState(context.Background(), f.sd, "worker")
+	if !ok {
+		t.Fatal("the fixture binding is unreadable")
+	}
+	return state.RecoveryPending
 }
 
 // setCompactWait makes the single guarded send wait until the test has
@@ -599,6 +690,8 @@ func (f *ompCoreFixture) setGetSequence(t *testing.T, gets ...string) {
 	}...)
 	all = append(all, rules...)
 	all = append(all, fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", ompCoreAddress}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`})
+	all = append(all, f.extraRules...)
+	all = append(all, ompEditorRead())
 	body, err := json.Marshal(struct {
 		Log   string         `json:"log"`
 		Rules []fakecli.Rule `json:"rules"`
@@ -758,5 +851,79 @@ func TestDispatchHcManagedOMPDecisionTail(t *testing.T) {
 				t.Fatalf("refused without identity diagnostic: %q", stderr)
 			}
 		})
+	}
+}
+
+// TestDispatchHcManagedOMPWizardBlocksUntilEditor is the GitHub #62 consumer
+// recovery: the same simulated managed worker, bound by the blocked spawn,
+// refuses an ordinary dispatch while the first-use wizard owns the screen —
+// nothing is sent and no task pointer is written — and admits the identical
+// dispatch once the operator has finished setup and the editor is the
+// visible frame.
+func TestDispatchHcManagedOMPWizardBlocksUntilEditor(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	// The wizard answers every visible read in phase one: the recovery
+	// model has no screen-marker shortcut, so phase two switches the
+	// scripted screen by dropping this rule through setGetRecord.
+	f.scriptScreenRead(t, ompScreenRead(t, ompWizardScreenText, 0))
+	f.bindRecoveryPending(t)
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the wizard refusal with empty stdout", code, out, stderr)
+	}
+	const refuseWizard = "dispatch: OMP's first-use setup wizard owns the input; finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch again; nothing was sent"
+	if line := "soho: " + refuseWizard + "\n"; stderr != line {
+		t.Fatalf("stderr=%q, want the exact wizard refusal %q", stderr, line)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+		t.Fatalf("sends=%d want zero while the wizard owns the screen: %#v", len(sends), sends)
+	}
+	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+		t.Fatalf("task pointer written while the wizard owned the screen: %v", err)
+	}
+	if !f.recoveryPending(t) {
+		t.Fatal("a refused dispatch must leave the launch marked as pending recovery")
+	}
+
+	// The operator finished or skipped the remaining steps: the scripted
+	// screen becomes the editor and the identical dispatch is admitted.
+	f.clearScriptedScreenReads(t)
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr = f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0 after the editor drew: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one after recovery: %#v", len(sends), sends)
+	}
+	if f.recoveryPending(t) {
+		t.Fatal("the admitted dispatch proved the editor and must clear the pending-recovery mark")
+	}
+}
+
+// TestDispatchHcManagedOMPEditorUnprovenRefuses is the negative: an
+// unreadable screen on an otherwise fully proven managed worker is not
+// proof of a ready editor. The dispatch refuses before typing or saving
+// task state, and the worker and its row stay untouched.
+func TestDispatchHcManagedOMPEditorUnprovenRefuses(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	f.scriptScreenRead(t, fakecli.Rule{Argv: []string{"read", ompCoreAddress, "--lines", "0", "--json"}, Call: 1, Code: 1, Stderr: "terminal is not readable"})
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the unproven-editor refusal", code, out, stderr)
+	}
+	const refuseUnproven = "dispatch: cannot prove the OMP editor is ready for input (the visible screen evidence is incomplete); inspect the worker terminal and retry; nothing was sent"
+	if line := "soho: " + refuseUnproven + "\n"; stderr != line {
+		t.Fatalf("stderr=%q, want the exact unproven refusal %q", stderr, line)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+		t.Fatalf("sends=%d want zero on an unreadable screen: %#v", len(sends), sends)
+	}
+	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+		t.Fatalf("task pointer written on an unreadable screen: %v", err)
 	}
 }

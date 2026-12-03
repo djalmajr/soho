@@ -420,3 +420,68 @@ func TestSpawnManagedOMPRefusesWhileSameNameLifecycleIsLocked(t *testing.T) {
 	}
 	assertHcOnlyReads(t, bin, calls)
 }
+
+// TestSpawnManagedOMPBlockedStartBindsRetainedOpening is the GitHub #62
+// F2 regression: a managed OMP start that the first-use gate blocks (exit
+// 7, blocked_at_startup) is a retained live worker, and dispatch admits
+// only on the bound address. The spawn must run the same post-start join a
+// successful start runs, so the retained roster row already carries the
+// terminal binding the operator's later dispatch requires. Without the
+// join the row keeps an anchored opening and an empty binding, and the
+// first dispatch after the wizard refuses forever.
+func TestSpawnManagedOMPBlockedStartBindsRetainedOpening(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // the join reads the private binding through the no-follow open
+	cwd, bin, state, env, ctx, sd := managedOMPFixture(t)
+	wizard, err := os.ReadFile(filepath.Join("..", "startup", "testdata", "omp-wizard-captured.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wizardBody, err := json.Marshal(map[string]any{"text": string(wizard), "complete": true, "how": "screen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Call: 1, Stdout: string(wizardBody)},
+		managedOMPReadEditor(),
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	conn.beforeRead = func(req []byte) {
+		if strings.Contains(string(req), "terminal.run") {
+			managedOMPEvents(sd, "worker", "t7", false)
+		}
+	}
+	exit, out, stderr, calls := spawnHcExitWithConn(t, bin,
+		[]string{"worker", "--mcp", "inherit", "--approvals", "ask", "--model", ompFixtureModel, "--effort", "high"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v, want exit 7 for the blocked managed start", exit)
+	}
+	if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) || !spawnJSONHasField(t, out.String(), `"pane_id": "t7"`) {
+		t.Fatalf("spawn result: %s", out.String())
+	}
+	row := rosterRow(t, state, "sX")
+	if row[0] != "worker" || row[1] != "t7" || row[2] != "omp" {
+		t.Fatalf("roster row %v, want the retained live row for t7", row)
+	}
+	bound, ok := ompevents.ReadLaunchState(context.Background(), sd, "worker")
+	if !ok || bound.Generation == "" || bound.Terminal != "t7" {
+		t.Fatalf("blocked start left the retained opening unbound: %+v ok=%v; dispatch can never join it", bound, ok)
+	}
+	if !bound.RecoveryPending {
+		t.Fatal("blocked start must mark the bound launch pending first-use recovery; independent compact would type into the wizard")
+	}
+	msg := stderr.String()
+	for _, want := range []string{"first-use setup wizard", "Escape", "dispatch"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("stderr = %q, want the operator guidance naming %q", msg, want)
+		}
+	}
+	for _, c := range calls {
+		if (c.Argv[0] == "kill" || c.Argv[0] == "rm") && len(c.Argv) > 1 && c.Argv[1] == "t7" {
+			t.Fatalf("the blocked start cleaned up the retained terminal: %v", c.Argv)
+		}
+	}
+}

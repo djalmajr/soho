@@ -144,6 +144,11 @@ type LaunchState struct {
 	LaunchModel       string `json:"launch_model,omitempty"`
 	EffectiveAtLaunch string `json:"effective_at_launch,omitempty"`
 	ModelState        string `json:"model_state,omitempty"`
+	// RecoveryPending marks a managed launch whose start was blocked by
+	// OMP's first-use setup wizard: the binding is joined and the terminal
+	// retained, but no input path may type into the worker until a
+	// dispatch has proven the editor and cleared this mark.
+	RecoveryPending bool `json:"recovery_pending,omitempty"`
 }
 
 // StatePath returns the private-state path that holds one worker's binding.
@@ -255,6 +260,35 @@ func WriteLaunchState(ctx context.Context, stateDir, name string, state LaunchSt
 	}
 	read, ok := ReadLaunchState(ctx, stateDir, name)
 	return ok && read == state
+}
+
+// MarkStartupRecovery records that a bound managed launch is still pending
+// its first-use setup, so input-taking paths (independent compact) refuse
+// until a dispatch proves the editor and clears the mark. It only flips the
+// mark on a binding that already exists; it never rewrites an absent or
+// foreign binding.
+func MarkStartupRecovery(ctx context.Context, stateDir, name string) bool {
+	state, ok := ReadLaunchState(ctx, stateDir, name)
+	if !ok || state.Terminal == "" {
+		return false
+	}
+	state.RecoveryPending = true
+	return WriteLaunchState(ctx, stateDir, name, state)
+}
+
+// ClearStartupRecovery confirms first-use recovery after a dispatch proved
+// the editor. A binding without the mark is already confirmed and reports
+// success without rewriting; the generation itself is never touched.
+func ClearStartupRecovery(ctx context.Context, stateDir, name string) bool {
+	state, ok := ReadLaunchState(ctx, stateDir, name)
+	if !ok {
+		return false
+	}
+	if !state.RecoveryPending {
+		return true
+	}
+	state.RecoveryPending = false
+	return WriteLaunchState(ctx, stateDir, name, state)
 }
 
 // BindCoreTerminal records the exact Core terminal address a fresh Get has

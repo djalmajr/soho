@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -115,7 +114,7 @@ func observeOMPStart(o spawnOptions, svc transport.Services, deadline time.Time)
 		}
 		checkAgent()
 		if waitingForAnimation && (startup.OMPSetupWizard(screen.Value) || startup.OMPStartupComposer(screen.Value)) ||
-			!waitingForAnimation && !isOMPStartupAnimation(screen.Value) {
+			!waitingForAnimation && !startup.OMPStartupAnimation(screen.Value) {
 			*o.ompLaunch = before
 			return before.State, screen.Value, false
 		}
@@ -130,37 +129,4 @@ func observeOMPStart(o spawnOptions, svc transport.Services, deadline time.Time)
 		// Recheck after the pause too, before reading the pane again.
 		checkAgent()
 	}
-}
-
-// isOMPStartupAnimation recognizes the full startup splash on its own. The
-// paired beams and columns are the OMP logo in the captured animation.
-func isOMPStartupAnimation(screen string) bool {
-	lines := startup.OMPVisibleLines(screen)
-	if len(lines) < 5 {
-		return false
-	}
-	art := lines[:len(lines)-1]
-	footer := lines[len(art)]
-	// Linux renders the skip hint on its own line. macOS insets it in shading.
-	if footer != "press ⏎ to skip" {
-		left, right, ok := strings.Cut(footer, " press ⏎ to skip ")
-		if !ok || strings.Trim(left, " ░") != "" || strings.Trim(right, " ░") != "" ||
-			!strings.ContainsRune(left, '░') || !strings.ContainsRune(right, '░') {
-			return false
-		}
-	}
-	if !startup.OMPSetupSplash(art) {
-		return false
-	}
-	const beam = "████████████████████████"
-	const columns = "████    ████"
-	logo := [...]string{beam, beam, columns, columns}
-	for i := 0; i+len(logo) <= len(art); i++ {
-		if slices.EqualFunc(art[i:i+len(logo)], logo[:], func(line, want string) bool {
-			return strings.Trim(line, " ✦✧·") == want
-		}) {
-			return true
-		}
-	}
-	return false
 }

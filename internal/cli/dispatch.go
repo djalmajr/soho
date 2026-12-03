@@ -26,6 +26,7 @@ import (
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/launchprofile"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -527,6 +528,32 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				core.DieFriction("dispatch: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, frictionLogPath, "dispatch")
 			}
 			core.DieFriction("dispatch: managed native OMP launch identity or policy could not be proven from the live terminal record; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+		// GitHub #62: a managed OMP that was blocked (or started) with its
+		// first-use setup wizard on screen reports idle while the wizard
+		// still owns the input. Before this dispatch composes, writes or
+		// sends anything, one bounded visible read of the roster's exact
+		// terminal must prove the editor takes input: the waiting wizard is
+		// the block, and a playing animation, blank or clipped frame is
+		// unproven — never permission to type into a partial dialog. An
+		// observed ordinary editor screen (composer drawn or settled
+		// output) keeps the ordinary dispatch path.
+		screen := readDispatchObservation(svc, managedCoreID.address, "visible", nil, ceiling, true)
+		ceiling.abort("interactive worker input screen", 10)
+		switch ev := startup.EvaluateOMPManagedScreen(screen.Value, screen.Err == nil && screen.Valid); {
+		case ev.Verdict == startup.VerdictBlocked:
+			core.DieFriction("dispatch: OMP's first-use setup wizard owns the input; finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch again; nothing was sent", 2, frictionLogPath, "dispatch")
+		case ev.Refuses():
+			core.DieFriction("dispatch: cannot prove the OMP editor is ready for input (the visible screen evidence is incomplete); inspect the worker terminal and retry; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+		// The editor takes input: if this launch was registered by a
+		// blocked first-use start, this dispatch is its recovery. The mark
+		// comes off so the read-free compact contract stands again for the
+		// established worker; a mark that survives a failed clear only
+		// keeps independent compact registered, never the reverse.
+		if bound, ok := ompevents.ReadLaunchState(context.Background(), sd, agent); ok && bound.RecoveryPending &&
+			!ompevents.ClearStartupRecovery(context.Background(), sd, agent) {
+			core.Warn(fmt.Sprintf("dispatch: the editor is proven but the pending first-use recovery mark of '%s' could not be cleared; independent compact stays registered until a dispatch clears it", agent), frictionLogPath, "dispatch")
 		}
 	} else if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {
 		message := fmt.Sprintf("dispatch: kind %s does not report status under transport=hc; use transport=herdr", kind)

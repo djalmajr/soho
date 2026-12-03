@@ -269,7 +269,13 @@ func managedNativeArgv(argv []string, id managedOMPCoreID, policy, approval stri
 // The mapped agent state and turn are allowed to move; address, PID, session,
 // generation, binding and the native identity fields are not.
 func sameManagedCoreID(a, b managedOMPCoreID) bool {
-	return a.address == b.address && a.pid == b.pid && a.session == b.session && a.state == b.state &&
+	// The recovery confirmation a dispatch itself persists between admission
+	// and the pre-send recheck is the dispatch's own proof of the editor,
+	// not another launch: the pending mark is the one binding field that may
+	// differ across the same dispatch's rechecks.
+	stateA, stateB := a.state, b.state
+	stateA.RecoveryPending, stateB.RecoveryPending = false, false
+	return a.address == b.address && a.pid == b.pid && a.session == b.session && stateA == stateB &&
 		a.terminal.Target.ID == b.terminal.Target.ID && a.terminal.PaneID == b.terminal.PaneID &&
 		a.terminal.Name == b.terminal.Name && a.terminal.LaunchProfile == b.terminal.LaunchProfile &&
 		a.terminal.WorkspaceID == b.terminal.WorkspaceID && a.terminal.Parent == b.terminal.Parent &&

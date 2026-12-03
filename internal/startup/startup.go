@@ -48,6 +48,7 @@ const (
 	ReasonScreenIncomplete  = "screen-incomplete"
 	ReasonLaunchOnly        = "launch-only"
 	ReasonFirstUseWizard    = "first-use-wizard"
+	ReasonStartupAnimation  = "startup-animation"
 	ReasonVisibleOutput     = "visible-agent-output"
 	ReasonStateUnavailable  = "agent-state-unavailable"
 )

@@ -2,6 +2,7 @@ package hcbackend
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -209,5 +210,146 @@ func TestStartManagedOMPFirstUseProtocolPriority(t *testing.T) {
 		if len(c.Argv) >= 1 && c.Argv[0] == "read" {
 			t.Fatalf("a screen read was spent for the unqualified record: %#v", c.Argv)
 		}
+	}
+}
+
+// ompFirstUseSplashScreen is the captured macOS startup animation frame of
+// the same managed worker: the splash art, the OMP logo and the one-sided
+// shaded "press ⏎ to skip" footer, before the wizard draws. Committed as
+// the startup package's testdata so the gate and the classifier replay the
+// exact captured bytes.
+func ompFirstUseSplashScreen(t *testing.T) string {
+	t.Helper()
+	input, err := os.ReadFile("../startup/testdata/omp-splash-gate.txt")
+	if err != nil {
+		t.Fatalf("read the captured splash frame: %v", err)
+	}
+	return string(input)
+}
+
+// TestStartManagedOMPFirstUseSplashHoldsThenWizardBlocks: the captured
+// startup animation is not ordinary output. The gate holds ready on it, so
+// the same start observes the wizard when it draws and answers with the
+// blocked failure instead of the premature ready of the original report.
+func TestStartManagedOMPFirstUseSplashHoldsThenWizardBlocks(t *testing.T) {
+	splash := `{"text":` + quoteJSON(ompFirstUseSplashScreen(t)) + `,"complete":true,"how":"screen"}`
+	env, conn, calls := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		managedOMPRead(splash, 1),
+		managedOMPRead(`{"text":`+quoteJSON(ompFirstUseWizardScreen)+`,"complete":true,"how":"screen"}`, 0),
+	})
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
+	if rep.Err == nil || rep.Err.Kind != transport.FailureBlocked || rep.Value != "t7" {
+		t.Fatalf("rep: %+v want the blocked failure after the splash held and the wizard drew", rep)
+	}
+	if !strings.Contains(rep.Err.Message, "first-use setup wizard") {
+		t.Fatalf("rep.Err = %+v, want the wizard named", rep.Err)
+	}
+	reads := 0
+	for _, c := range calls() {
+		if len(c.Argv) >= 2 && c.Argv[0] == "read" && c.Argv[1] == "t7" {
+			reads++
+		}
+	}
+	if reads < 2 {
+		t.Fatalf("reads=%d, want the splash held and the wizard observed", reads)
+	}
+}
+
+// TestStartManagedOMPFirstUseSplashHoldsUntilEditor: the animation resolves
+// to the settled editor (the operator skipped setup on the real machine).
+// The hold is not a stall: the editor inside the same readiness window
+// still answers ready, with the animation frame proven not to have been
+// accepted as the editor.
+func TestStartManagedOMPFirstUseSplashHoldsUntilEditor(t *testing.T) {
+	splash := `{"text":` + quoteJSON(ompFirstUseSplashScreen(t)) + `,"complete":true,"how":"screen"}`
+	env, conn, calls := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		managedOMPRead(splash, 1),
+		managedOMPRead(managedOMPEditorRead, 0),
+	})
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
+	if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
+		t.Fatalf("rep: %+v want ready after the editor drew", rep)
+	}
+	reads := 0
+	for _, c := range calls() {
+		if len(c.Argv) >= 2 && c.Argv[0] == "read" && c.Argv[1] == "t7" {
+			reads++
+		}
+	}
+	if reads < 2 {
+		t.Fatalf("reads=%d, want the splash held before the editor verified", reads)
+	}
+}
+
+// TestStartManagedOMPFirstUseSplashNeverReady: a frame that stays the
+// startup animation past the deadline is never a ready worker; the gate
+// keeps polling and the existing startup-timeout failure decides.
+func TestStartManagedOMPFirstUseSplashNeverReady(t *testing.T) {
+	splash := `{"text":` + quoteJSON(ompFirstUseSplashScreen(t)) + `,"complete":true,"how":"screen"}`
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		managedOMPRead(splash, 0),
+	})
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
+	if rep.Err == nil || rep.Valid {
+		t.Fatalf("start reported ready on the startup animation: %+v", rep)
+	}
+	if rep.Err.Kind != transport.FailureCommand || !strings.Contains(rep.Err.Message, "still not ready") {
+		t.Fatalf("rep.Err = %+v, want the startup-timeout failure", rep.Err)
+	}
+}
+
+// TestStartManagedOMPFirstUsePartialLogoNeverReady: the captured variant
+// where the logo was still rendering (sparkles inside the column spacing,
+// right-shaded skip footer) is the same animation, not ordinary output.
+// The gate holds ready on it; a frame that never resolves past it is never
+// a ready worker.
+func TestStartManagedOMPFirstUsePartialLogoNeverReady(t *testing.T) {
+	input, err := os.ReadFile("../startup/testdata/omp-splash-variant.txt")
+	if err != nil {
+		t.Fatalf("read the captured partial-logo frame: %v", err)
+	}
+	variant := `{"text":` + quoteJSON(string(input)) + `,"complete":true,"how":"screen"}`
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		managedOMPRead(variant, 0),
+	})
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
+	if rep.Err == nil || rep.Valid {
+		t.Fatalf("start reported ready on the partially rendered logo: %+v", rep)
+	}
+	if rep.Err.Kind != transport.FailureCommand || !strings.Contains(rep.Err.Message, "still not ready") {
+		t.Fatalf("rep.Err = %+v, want the startup-timeout failure", rep.Err)
+	}
+}
+
+// TestStartManagedOMPFirstUsePlainArtNeverReady: the captured frame of the
+// retry snapshot — legitimate artwork fragments with no complete logo and
+// the skip hint shaded on both sides (dark shade immediately beside the
+// text) — is the same startup animation for the managed gate. It holds
+// ready; a frame that never resolves is never a ready worker.
+func TestStartManagedOMPFirstUsePlainArtNeverReady(t *testing.T) {
+	input, err := os.ReadFile("../startup/testdata/omp-splash-plainart.txt")
+	if err != nil {
+		t.Fatalf("read the captured plain-artwork frame: %v", err)
+	}
+	frame := `{"text":` + quoteJSON(string(input)) + `,"complete":true,"how":"screen"}`
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		managedOMPRead(frame, 0),
+	})
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
+	if rep.Err == nil || rep.Valid {
+		t.Fatalf("start reported ready on pure startup artwork: %+v", rep)
+	}
+	if rep.Err.Kind != transport.FailureCommand || !strings.Contains(rep.Err.Message, "still not ready") {
+		t.Fatalf("rep.Err = %+v, want the startup-timeout failure", rep.Err)
 	}
 }

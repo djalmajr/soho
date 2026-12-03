@@ -24,6 +24,7 @@ import (
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/layout"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
@@ -2961,6 +2962,29 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 					joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
 				}
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+			}
+			if nativeOMPManaged(kind, env) {
+				// GitHub #62: a blocked managed OMP start finalizes as a
+				// retained live worker, and later dispatch admits only on
+				// the bound address. The retained opening must pass the
+				// same post-start join a successful start runs: a fresh
+				// exact-address Get, the managed metadata, the private
+				// generation with an anchored opening session, and the
+				// terminal binding itself. A refused join is the same
+				// exit-4 preserved-for-inspection refusal as on the
+				// success path, never a row whose binding the operator
+				// cannot satisfy after the wizard.
+				joinManagedOMPCore(o, svc, ctx, env, rep.Value)
+				// The binding is joined, but no input path may type until a
+				// dispatch proves the editor: mark the retained launch as
+				// pending first-use recovery so independent compact refuses
+				// before sending /compact. A mark that cannot be persisted
+				// would silently re-expose that hazard, so the join is
+				// refused and preserved for inspection instead.
+				if !ompevents.MarkStartupRecovery(context.Background(), o.registryDir, o.name) {
+					core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal '%s' is blocked at startup but the pending-recovery mark could not be persisted on its binding; the terminal and its private evidence are preserved for inspection; nothing was registered", rep.Value), 4, "", "spawn")
+				}
+				o.hooksBlocked = rep.Err.Message
 			}
 			o.pane = rep.Value
 			o.blockedAtStartup = true

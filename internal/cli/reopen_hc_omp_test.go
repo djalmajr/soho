@@ -113,6 +113,10 @@ func newNativeReopenFixture(t *testing.T, switched bool) *nativeReopenFixture {
 		{Argv: []string{"rm", reopenNewAddress, "--json"}, Stdout: `{"removed":"t2"}`},
 		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, Stdout: `{"terminals":[]}`},
 		{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: `{"text":"ready\n"}`},
+		// The replacement launch's managed first-use gate reads the new
+		// terminal's screen before reporting ready: the live composer footer
+		// is the editor, so the reopen spawn completes.
+		ompScreenReadAt(reopenNewAddress, ompEditorScreenText),
 	}
 	rules = append(rules, guardProbeRules()...)
 	rules = append(rules, fakecli.Rule{Argv: []string{"send"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`})
