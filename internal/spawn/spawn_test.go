@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -205,6 +206,61 @@ func TestLegacyGeminiLaunchArgsUseOfficialFlags(t *testing.T) {
 	}
 	if got := clampSpawnEffort("max", "agy", "max"); got != "high" {
 		t.Fatalf("agy effort ceiling clamp=%q, want high", got)
+	}
+}
+
+func TestLegacyGeminiSpawnReportsIgnoredEffort(t *testing.T) {
+	const model = "gemini-3-flash-preview"
+	const warning = "gemini takes no effort flag (the official Gemini CLI has none); effort 'high' ignored"
+	for _, tc := range []struct {
+		name         string
+		effortFlags  []string
+		wantWarnings int
+	}{
+		{name: "explicit effort", effortFlags: []string{"--effort", "high"}, wantWarnings: 1},
+		{name: "default effort"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSpawnFixture(t, freshSpawnRules(
+				fakecli.Rule{Argv: []string{"pane", "list"}, ArgvPrefix: true, Stdout: `{"result":{"panes":[{"pane_id":"p2"}]}}`},
+				fakecli.Rule{Argv: []string{"pane", "send-text"}, ArgvPrefix: true},
+			))
+			if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: gemini\n---\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fakecli.Install(t, f.bin, "gemini", nil); err != nil {
+				t.Fatal(err)
+			}
+			f.env["HERDR_ENV"] = "1"
+			f.env["HERDR_PANE_ID"] = "p1"
+			f.env["SOHO_MCP"] = "inherit"
+			flags := append([]string{"worker", "--fresh", "--pane", "p2", "--approvals", "edits", "--model", model}, tc.effortFlags...)
+			code, out, stderr, calls := runCmdSpawn(t, f, flags)
+			if code != 0 || !spawnJSONHasField(t, out, `"status": "ready"`) {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			wantArgs := []string{"--approval-mode", "auto_edit", "--model", model}
+			starts := 0
+			for _, call := range calls {
+				if len(call.Argv) < 2 || call.Argv[0] != "agent" || call.Argv[1] != "start" {
+					continue
+				}
+				starts++
+				divider := slices.Index(call.Argv, "--")
+				if divider < 0 || !slices.Equal(call.Argv[divider+1:], wantArgs) {
+					t.Fatalf("backend argv=%q, want arguments after -- to be %q", call.Argv, wantArgs)
+				}
+			}
+			if starts != 1 {
+				t.Fatalf("agent start calls=%d, want 1", starts)
+			}
+			if count := strings.Count(stderr, "gemini takes no effort flag"); count != tc.wantWarnings {
+				t.Fatalf("ignored effort warnings=%d, want %d, stderr=%q", count, tc.wantWarnings, stderr)
+			}
+			if tc.wantWarnings == 1 && !strings.Contains(stderr, warning) {
+				t.Fatalf("stderr=%q, want warning %q", stderr, warning)
+			}
+		})
 	}
 }
 
