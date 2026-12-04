@@ -57,7 +57,7 @@ func newMutationGuardHcFixture(t *testing.T) mutationGuardHcFixture {
 
 	env := make(platform.Env)
 	testutil.MergeEnv(env, testutil.CleanEnv(t))
-	env["GORACE"] = fakecli.RaceOptions(env.List())
+	fixtureRaceOptions(env)
 	env["HOME"] = home
 	env["USERPROFILE"] = home
 	env["SOHO_DIR"] = state

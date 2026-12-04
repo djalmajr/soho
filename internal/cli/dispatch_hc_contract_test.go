@@ -744,6 +744,94 @@ func TestReleaseFixtureChildOptions(t *testing.T) {
 	})
 }
 
+// TestReleaseFixtureRaceKeyCasePrecedence is the consumer regression for two
+// competing race-key spellings in the parent environment. Where the host API
+// keeps GORACE and gorace as separate entries, the native lookup of the
+// canonical key defines the effective setting (as the detached-roster fixture
+// already assumes), so a fixture child must receive the host's canonical
+// options with only the exit delay replaced, never a merge of both spellings,
+// and the child environment must carry one canonical race entry (the race
+// runtime applies the last GORACE entry it parses, so a leftover differently
+// cased entry would win). An unrelated inherited entry must still reach the
+// child.
+func TestReleaseFixtureRaceKeyCasePrecedence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows treats the two spellings as one key; no competing pair can exist there")
+	}
+	const (
+		hostUpper   = "exitcode=73 halt_on_error=1 atexit_sleep_ms=700"
+		hostLower   = "exitcode=74"
+		wantOptions = "exitcode=73 halt_on_error=1 atexit_sleep_ms=0"
+		probeKey    = "FAKECLI_RACE_PROBE"
+		probeValue  = "keep-me"
+	)
+	t.Setenv(probeKey, probeValue)
+	child := func(t *testing.T, dir string, env platform.Env) {
+		t.Helper()
+		target, err := fakecli.InstallWithOptions(t, dir, "race-case-probe", []fakecli.Rule{{AnyArgs: true}}, fakecli.InstallOptions{
+			CaptureEnv: []string{"GORACE", probeKey},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(target, "probe")
+		cmd.Env = env.List()
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("exec probe child: %v: %s", runErr, out)
+		}
+		calls, err := fakecli.ReadCalls(filepath.Join(dir, "race-case-probe.calls.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("observed probe calls = %d, want 1: %#v", len(calls), calls)
+		}
+		if got := calls[0].Env["GORACE"]; got != wantOptions {
+			t.Errorf("fixture child GORACE = %q, want %q", got, wantOptions)
+		}
+		if got := calls[0].Env[probeKey]; got != probeValue {
+			t.Errorf("fixture child %s = %q, want %q: unrelated entry lost", probeKey, got, probeValue)
+		}
+		var raceKeys []string
+		for _, entry := range env.List() {
+			if key, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(key, "GORACE") {
+				raceKeys = append(raceKeys, key)
+			}
+		}
+		if len(raceKeys) != 1 || raceKeys[0] != "GORACE" {
+			t.Errorf("child environment race keys = %v, want exactly [GORACE]", raceKeys)
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		upper, lower string
+		lowerAbsent  bool
+	}{
+		{"both_spellings", hostUpper, hostLower, false},
+		{"uppercase_alone", hostUpper, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GORACE", tc.upper)
+			t.Setenv("gorace", tc.lower)
+			if tc.lowerAbsent {
+				// t.Setenv above saved any inherited value for cleanup;
+				// unsetting now makes this parent hold no lowercase entry.
+				os.Unsetenv("gorace")
+			}
+			t.Run("mutation_guard", func(t *testing.T) {
+				f := newMutationGuardHcFixture(t)
+				child(t, f.bin, f.env)
+			})
+			t.Run("snapshot", func(t *testing.T) {
+				f := newSnapshotFixture(t)
+				bin := filepath.Join(f.root, "bin")
+				f.env["SOHO_FAKECLI_CONFIG"] = bin
+				child(t, bin, f.env)
+			})
+		})
+	}
+}
+
 func TestDispatchHcBusyQueuedReceipts(t *testing.T) {
 	for _, kind := range []string{"pi", "claude"} {
 		for _, flag := range []string{"--amend", "--queue"} {

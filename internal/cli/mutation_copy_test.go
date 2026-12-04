@@ -48,10 +48,7 @@ func newMutationCopyFixture(t *testing.T) mutationCopyFixture {
 
 	env := make(platform.Env)
 	testutil.MergeEnv(env, testutil.CleanEnv(t))
-	// A race-instrumented fake child pauses on exit unless GORACE says
-	// otherwise, so a fixture that launches one carries the inherited
-	// detector options with the exit delay removed.
-	env["GORACE"] = fakecli.RaceOptions(env.List())
+	fixtureRaceOptions(env)
 	env["HOME"] = home
 	env["USERPROFILE"] = home
 	env["XDG_CONFIG_HOME"] = filepath.Join(root, "config")
@@ -68,6 +65,21 @@ func newMutationCopyFixture(t *testing.T) mutationCopyFixture {
 	fixture := mutationCopyFixture{root: root, source: source, home: home, tmp: tmp, env: env}
 	gitRepoAll(t, fixture, source, ".gitignore", "ignored.txt\n", "tracked.txt", "v1\n", filepath.Join("sub", "deep.txt"), "deep\n")
 	return fixture
+}
+
+// fixtureRaceOptions sets the fixture's canonical GORACE entry from the
+// host's effective detector settings, the lookup the detached-roster
+// fixture uses: os.Getenv applies the platform's key precedence when the
+// process environment holds two race-key spellings on a case-insensitive
+// host, every inherited race entry is removed in any spelling so the child
+// environment carries one canonical entry, and unrelated entries stay.
+func fixtureRaceOptions(env platform.Env) {
+	for key := range env {
+		if strings.EqualFold(key, "GORACE") {
+			delete(env, key)
+		}
+	}
+	env["GORACE"] = fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()})
 }
 
 // gitRepoAll inits a repository at dir and commits the given name/content pairs.
