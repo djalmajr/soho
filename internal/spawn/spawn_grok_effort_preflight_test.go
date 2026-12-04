@@ -260,6 +260,14 @@ func TestSpawnGrokEffortPreflightDispatch(t *testing.T) {
 	worker := grokWorkerEnv(t, f.env, workerDir, "answer", grokReply(t, [][2]any{{"custom/x", []string{"high"}}}), 0)
 	d := &grokProbeDispatch{}
 	stubWorkerExec(t, worker, d, "")
+
+	// Compare the deadline with the clock used to build the request. The
+	// subprocess uses real time and may spend part of its window answering.
+	clock := platform.Now
+	now := clock().Truncate(time.Millisecond)
+	platform.Now = func() time.Time { return now }
+	t.Cleanup(func() { platform.Now = clock })
+
 	code, out, stderr, _ := runCmdSpawn(t, f, []string{"worker", "--model", "custom/x", "--effort", "xhigh"})
 	if code != 0 {
 		t.Fatalf("exit=%d out=%s stderr=%s", code, out, stderr)
@@ -278,8 +286,8 @@ func TestSpawnGrokEffortPreflightDispatch(t *testing.T) {
 	if !ok {
 		t.Fatalf("dispatched argv=%q, want the caller receipt deadline after the bound", d.req.Argv)
 	}
-	if skew := time.Until(deadline); skew < 4*time.Second || skew > 6*time.Second {
-		t.Fatalf("the caller deadline is %s out, want the 5s receipt window", skew)
+	if window := deadline.Sub(now); window != 5*time.Second {
+		t.Fatalf("caller receipt window=%s, want 5s", window)
 	}
 	if d.req.Cwd != f.cwd {
 		t.Fatalf("request cwd=%q, want the worker cwd %q", d.req.Cwd, f.cwd)
