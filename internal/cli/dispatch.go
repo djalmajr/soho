@@ -1521,25 +1521,25 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if managedCoreOMP {
 		call, ok := dispatchObservationCall(ceiling)
 		current, currentOK := readManagedOMPCoreID(svc, sd, agent, managedCoreID.address, call)
-		if !ok || !currentOK || !sameManagedCoreID(current, managedCoreID) || core.RosterLine(sd, agent) != line {
-			// Recheck the real clock here, before the pre-send decision:
-			// the budget can have been spent at entry (dead observation
-			// call) or in flight while the read was blocked, and either
-			// expiry answers with the ceiling — whose deferred handler
-			// restores the task state under the lifecycle lock. A refusal
-			// while time remains still reports real identity drift
-			// (GitHub #62 review F1 and follow-up).
-			ceiling.abort("worker identity reconfirm before the send", 10)
+		identityConfirmed := ok &&
+			currentOK &&
+			sameManagedCoreID(current, managedCoreID) &&
+			core.RosterLine(sd, agent) == line
+
+		// This observation can spend the remaining budget even when
+		// it proves the same terminal, session and roster row. An
+		// inconclusive read can also spend the budget. Check the shared
+		// clock once, after obtaining the evidence and before acting on
+		// either outcome of the identity check.
+		//
+		// On expiry the deferred handler restores the claimed task
+		// while the lifecycle lock is still held.
+		ceiling.abort("worker identity reconfirm before the send", 10)
+
+		if !identityConfirmed {
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
-		// GitHub #62 round-3 follow-up: even a successful last identity read
-		// can be the one after which the shared budget ran out. Recheck the
-		// clock before any input so an expired budget settles at this
-		// ceiling phase (the deferred handler restores the claimed task
-		// under the lifecycle lock) instead of slipping into the guarded
-		// send; the branch above still refuses with 2 while time remains.
-		ceiling.abort("worker identity reconfirm before the send", 10)
 	}
 	// A Copilot dispatch refuses an expired shared ceiling at the actual
 	// first-input boundary too: an ordinary pre-send step after the arming
