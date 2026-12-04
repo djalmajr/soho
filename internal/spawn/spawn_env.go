@@ -93,8 +93,21 @@ func prepareSpawnEnvDrop(o *spawnOptions, env platform.Env) {
 	o.envDrop = names
 }
 
-func preflightSpawnEnvDrop(o spawnOptions, kind string, profile kinds.LaunchProfile, env platform.Env) {
+// preflightSpawnWorkerExe validates the removal list and records the absolute
+// worker executable. A native Grok launch and its catalog probe share this
+// resolution because the caller and Core can have different programs on PATH.
+func preflightSpawnWorkerExe(o *spawnOptions, kind string, profile kinds.LaunchProfile, env platform.Env) {
 	if len(o.envDrop) == 0 {
+		// No removals. On native Core the worker runs what the caller's
+		// environment resolves, while `hc exec` runs the catalog query with the
+		// core's own environment, where the same name can select a different
+		// program. Record the caller's resolution so the query reads the menu of
+		// the worker's harness. A caller environment that resolves nothing leaves
+		// the query on the worker context's own PATH lookup, which stays
+		// inconclusive when that lookup cannot resolve either.
+		if kind == "grok" && env.Get("SOHO_TRANSPORT") == "hc" {
+			o.workerExe = resolveWorkerExe(kind, env)
+		}
 		return
 	}
 	if !kinds.NativeStatusSupported(kind, profile.Name) {
@@ -107,13 +120,28 @@ func preflightSpawnEnvDrop(o spawnOptions, kind string, profile kinds.LaunchProf
 			}
 		}
 	}
+	exe := resolveWorkerExe(kind, env)
+	if exe == "" {
+		refuseSpawnEnvDrop("--env-drop requires a resolved absolute worker executable")
+	}
+	// Resolve before removing variables. Native Grok passes the result to both
+	// the probe and Start so neither has to find Grok again after PATH changes.
+	o.workerExe = exe
+}
+
+// resolveWorkerExe returns the absolute worker program this environment
+// resolves, or "" when the name resolves to nothing or cannot be made
+// absolute.
+func resolveWorkerExe(kind string, env platform.Env) string {
 	exe, found := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current())
 	if !found {
-		refuseSpawnEnvDrop("--env-drop requires a resolved absolute worker executable")
+		return ""
 	}
-	if _, err := filepath.Abs(exe); err != nil {
-		refuseSpawnEnvDrop("--env-drop requires a resolved absolute worker executable")
+	abs, err := filepath.Abs(exe)
+	if err != nil {
+		return ""
 	}
+	return abs
 }
 
 func envDropMarker(fields []string) string { return fieldAt(fields, envDropColumn) }
