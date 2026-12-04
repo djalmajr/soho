@@ -6,6 +6,7 @@ package cli
 // timeout.
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -500,17 +501,21 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 			ceilingDur, ceilingSeconds, wallMargin := time.Second, "1", time.Second
 			f.useInProcessHcFake(t)
 			getRecord := ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision())
-			lateExpired := filepath.Join(f.bin, "late-expired")
 			lateRelease := filepath.Join(f.bin, "late-release")
-			if tc.expire == "latemid" || tc.expire == "latemidsuccess" {
+			if tc.expire == "latemid" {
 				// The pane's get series is the captured sample's observer
 				// read, the receipt arming join and the pre-send recheck:
-				// the third read is the recheck. Its rule waits for the
-				// release file while the fixture goroutine below crosses
-				// the deadline, so the observation call starts inside the
-				// budget and runs out of time in flight (latemid answers
-				// after the caller gave up, latemidsuccess answers while
-				// it still waits but after the deadline marker stands).
+				// the third read is the recheck. Its rule waits for a
+				// release file this fixture never writes, so the
+				// observation call starts inside the budget and is
+				// cancelled in flight by its own deadline (the failed-read
+				// control). The success subcase needs no special rule: the
+				// scripted join answers immediately, the clock's crossing
+				// below is a synchronous function of that call's own
+				// record, and the outcome oracle below proves the reply
+				// completed rather than cancelled (GitHub #62 review
+				// gh62-rev-8-20261204T132338 F1: no sleep races the
+				// scheduler here).
 				f.setGetRecordsWaitedSecond(t, getRecord, getRecord, 3, lateRelease)
 			} else {
 				f.setGetRecord(t, getRecord)
@@ -568,6 +573,15 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 					return -1
 				}
 				seen := func(want []string) bool { return indexOf(want) >= 0 }
+				countGets := func() int {
+					gets := 0
+					for _, call := range calls {
+						if len(call.Argv) >= 3 && slices.Equal(call.Argv[:3], []string{"get", ompCoreAddress, "--json"}) {
+							gets++
+						}
+					}
+					return gets
+				}
 				expired := false
 				switch tc.expire {
 				case "friction":
@@ -580,11 +594,23 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 					// recovery binding read ran.
 					expired = readBinding.Load()
 				case "latemid", "latemidsuccess":
-					// The fixture goroutine raises this marker after the
-					// recheck call has started: the deadline passes while
-					// that read is in flight, not at its entry.
-					_, done := os.Stat(lateExpired)
-					expired = done == nil
+					// The crossing is a synchronous function of fixture
+					// state: the recheck's own call record (the in-process
+					// fake logs every call before it answers or waits)
+					// plus the composed task file, which this flow wrote
+					// before the recheck. Once the third addressed get is
+					// logged, the budget is spent for both the answered
+					// and the cancelled return, whatever the scheduler
+					// does in between — no marker file and no releasing
+					// goroutine are involved (review F1: a slow schedule
+					// can no longer silently turn the success case into a
+					// cancellation that shares the failure case's public
+					// result).
+					if countGets() >= 3 {
+						if matches, err := filepath.Glob(filepath.Join(composed, "worker-*.md")); err == nil && len(matches) > 0 {
+							expired = true
+						}
+					}
 				case "probe":
 					// The arming's own rejoin is the first get after the
 					// editor read; the admission's earlier get must not
@@ -625,55 +651,11 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 						return base.Add(800 * time.Millisecond)
 					}
 				case "latemid", "latemidsuccess":
-					gets := 0
-					for _, call := range calls {
-						if len(call.Argv) >= 3 && slices.Equal(call.Argv[:3], []string{"get", ompCoreAddress, "--json"}) {
-							gets++
-						}
-					}
-					if gets >= 2 {
+					if countGets() >= 2 {
 						return base.Add(500 * time.Millisecond)
 					}
 				}
 				return base
-			}
-			if tc.expire == "latemid" || tc.expire == "latemidsuccess" {
-				// Cross the deadline only after the recheck call itself
-				// started (its start is logged before the wait): the budget
-				// is alive at the call's entry. latemid releases the answer
-				// only after the caller gave up (the read fails in flight);
-				// latemidsuccess releases while the caller still waits
-				// (the read succeeds after the deadline marker, exactly at
-				// the budget's end).
-				releaseAfter := 700 * time.Millisecond // longer than the caller's 500 ms
-				if tc.expire == "latemidsuccess" {
-					releaseAfter = 100 * time.Millisecond
-				}
-				go func() {
-					waitDeadline := time.Now().Add(2 * time.Second)
-					for time.Now().Before(waitDeadline) {
-						startedReads := false
-						if matches, err := filepath.Glob(filepath.Join(composed, "worker-*.md")); err == nil && len(matches) > 0 {
-							calls, err := fakecli.ReadCalls(callsPath)
-							gets := 0
-							if err == nil {
-								for _, call := range calls {
-									if len(call.Argv) >= 3 && slices.Equal(call.Argv[:3], []string{"get", ompCoreAddress, "--json"}) {
-										gets++
-									}
-								}
-							}
-							startedReads = gets >= 3
-						}
-						if startedReads {
-							break
-						}
-						time.Sleep(2 * time.Millisecond)
-					}
-					_ = os.WriteFile(lateExpired, nil, 0o600)
-					time.Sleep(releaseAfter)
-					_ = os.WriteFile(lateRelease, nil, 0o600)
-				}()
 			}
 			var requestSnap observedModelRequest
 			requests := make(chan observedModelRequest, 1)
@@ -708,6 +690,40 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 			}
 			assertWithinCeiling(t, started, ceilingDur, wallMargin)
 			assertNoWaitCeilingLine(t, stderr, ceilingSeconds, tc.wantPhase, "hc get worker && hc read worker")
+			if tc.expire == "latemid" || tc.expire == "latemidsuccess" {
+				// The fixture-side oracle that makes the two in-flight
+				// returns discriminating (review F1): the public exit and
+				// phase are identical for an answered and a cancelled
+				// recheck, so the fake's own outcome log carries the
+				// difference. The third get of the address is the pre-send
+				// identity recheck; the clock's synchronous crossing
+				// includes that call's own record, so a completed reply is
+				// necessarily after the deadline passed. Exit, phase, zero
+				// sends, rollback and state assertions stay as they are.
+				outcomes := readFakeCallOutcomes(t, callsPath+".outcomes")
+				var recheck *fakeCallOutcome
+				for i, outcome := range outcomes {
+					if outcome.Call == 3 && len(outcome.Argv) >= 3 && slices.Equal(outcome.Argv[:3], []string{"get", ompCoreAddress, "--json"}) {
+						recheck = &outcomes[i]
+					}
+				}
+				if recheck == nil {
+					t.Fatal("the pre-send identity recheck recorded no fake call outcome")
+				}
+				if recheck.Started == 0 || recheck.At < recheck.Started {
+					t.Fatalf("the recheck outcome stamps are not ordered: %+v", *recheck)
+				}
+				switch tc.expire {
+				case "latemidsuccess":
+					if recheck.Result != "answered" || recheck.Code != 0 {
+						t.Fatalf("the late identity recheck ended %q (code %d, reason %q): the success subcase ran as a cancelled read, whose public exit and phase are identical", recheck.Result, recheck.Code, recheck.Reason)
+					}
+				case "latemid":
+					if recheck.Result != "cancelled" || !strings.Contains(recheck.Reason, "deadline") {
+						t.Fatalf("the in-flight failed-read control ended %q (reason %q): the recheck must be cancelled by its own budget deadline while in flight", recheck.Result, recheck.Reason)
+					}
+				}
+			}
 			if tc.expire == "friction" {
 				requestSnap = <-requests
 				if len(requestSnap.raw) == 0 {
@@ -771,7 +787,9 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 // matches, one counter per identical argv, stdout and stderr bytes, exit
 // codes and wait files bounded by the call context. The call is logged,
 // with its start stamp, before any wait, so clocks, call counters and send
-// inspections keep the same view as with re-executed fakes. The script
+// inspections keep the same view as with re-executed fakes. Every call
+// also appends one fakeCallOutcome line (answered, cancelled or capped)
+// to <call-log>.outcomes, which the in-flight oracle below reads. The script
 // reloads on every call because the fixture's setGetRecords rewrites it
 // between install and dispatch, exactly as the re-executed fake reads it
 // at each process start.
@@ -798,6 +816,10 @@ func (f *ompCoreFixture) useInProcessHcFake(t *testing.T) {
 		t.Fatal(err)
 	}
 	starts, err := os.OpenFile(cfg.Log+".starts", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes, err := os.OpenFile(cfg.Log+".outcomes", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -830,6 +852,7 @@ func (f *ompCoreFixture) useInProcessHcFake(t *testing.T) {
 		newDispatchServices = oldServices
 		_ = logFile.Close()
 		_ = starts.Close()
+		_ = outcomes.Close()
 	})
 	newDispatchServices = func(env platform.Env) transport.Services {
 		if env.Get("SOHO_TRANSPORT") != "hc" {
@@ -847,9 +870,21 @@ func (f *ompCoreFixture) useInProcessHcFake(t *testing.T) {
 				mu.Unlock()
 				t.Fatal(err)
 			}
-			fmt.Fprintf(starts, "%d\n", time.Now().UnixNano())
+			started := time.Now().UnixNano()
+			fmt.Fprintf(starts, "%d\n", started)
 			numbers[strings.Join(argv, "\x00")]++
 			call := numbers[strings.Join(argv, "\x00")]
+			writeOutcome := func(result, reason string, code int) {
+				body, err := json.Marshal(fakeCallOutcome{Argv: append([]string(nil), argv...), Call: call, Started: started, At: time.Now().UnixNano(), Result: result, Reason: reason, Code: code})
+				mu.Lock()
+				defer mu.Unlock()
+				if err == nil {
+					_, err = outcomes.Write(append(body, '\n'))
+				}
+				if err != nil {
+					t.Errorf("in-process fake hc outcome log: %v", err)
+				}
+			}
 			// Like a re-executed fake, the call is recorded before any
 			// answer; a caller whose context already ran out kills the
 			// child, so the answer is lost and the result is a timeout —
@@ -874,6 +909,7 @@ func (f *ompCoreFixture) useInProcessHcFake(t *testing.T) {
 			}
 			mu.Unlock()
 			if expired {
+				writeOutcome("cancelled", ctx.Err().Error(), 0)
 				return platform.RunResult{TimedOut: errors.Is(ctx.Err(), context.DeadlineExceeded), Error: ctx.Err().Error()}
 			}
 			if waitFile != "" {
@@ -888,16 +924,58 @@ func (f *ompCoreFixture) useInProcessHcFake(t *testing.T) {
 					}
 					select {
 					case <-ctx.Done():
+						writeOutcome("cancelled", ctx.Err().Error(), 0)
 						return platform.RunResult{TimedOut: errors.Is(ctx.Err(), context.DeadlineExceeded), Error: ctx.Err().Error()}
 					case <-cap.C:
 						gone := 124
+						writeOutcome("capped", "wait-file cap", gone)
 						return platform.RunResult{Status: &gone, Stderr: fmt.Sprintf("fakecli: wait file %s: timeout\n", waitFile)}
 					case <-tick.C:
 					}
 				}
 			}
+			writeOutcome("answered", "", code)
 			return platform.RunResult{Status: &code, Stdout: stdout, Stderr: stderr}
 		}
 		return hcbackend.NewWithClient(env, client)
 	}
+}
+
+// fakeCallOutcome is one line of the in-process fake's outcome log written
+// beside its call log: how a call it took ended (answered, cancelled by the
+// caller's context, or capped by the wait-file limit), the per-argv call
+// number, and the call's start and end stamps in ns. The ceiling fixture's
+// in-flight oracle uses it to distinguish the answered late identity reply
+// from a cancellation that produced the same public result (GitHub #62
+// review gh62-rev-8-20261204T132338 F1).
+type fakeCallOutcome struct {
+	Argv    []string `json:"argv"`
+	Call    int      `json:"call"`
+	Started int64    `json:"started_ns"`
+	At      int64    `json:"at_ns"`
+	Result  string   `json:"result"`
+	Reason  string   `json:"reason,omitempty"`
+	Code    int      `json:"code"`
+}
+
+func readFakeCallOutcomes(t *testing.T, path string) []fakeCallOutcome {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	var out []fakeCallOutcome
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		var outcome fakeCallOutcome
+		if err := json.Unmarshal(scanner.Bytes(), &outcome); err != nil {
+			t.Fatalf("fake hc outcome %q: %v", scanner.Text(), err)
+		}
+		out = append(out, outcome)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
