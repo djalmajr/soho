@@ -1152,3 +1152,134 @@ func TestDispatchHcManagedOMPRecoveryOlderGenerationClearsMarkWithoutBaseline(t 
 		t.Fatalf("a generation without the decision handler invented a baseline: %+v", state)
 	}
 }
+
+// TestCompactHcManagedOMPDispatchProofMustMatchIdentity is the GitHub #62
+// review F2 negative: the in-dispatch compact phase overrides the pending
+// first-use mark only on its own admission re-joining the very identity the
+// dispatch proved. A proof naming another launch (or no launch at all) gets
+// the standalone refusal unchanged — exit 4 before any input, with the mark
+// and the task state intact.
+func TestCompactHcManagedOMPDispatchProofMustMatchIdentity(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	foreign := managedOMPCoreID{address: "t9"}
+	for _, tc := range []struct {
+		name  string
+		proof *managedOMPCoreID
+	}{
+		{name: "proof names another launch", proof: &foreign},
+		{name: "no proof was carried", proof: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOMPCoreFixture(t)
+			unpinCompactNow(t)
+			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+			f.bindRecoveryPending(t)
+			waitFile := filepath.Join(f.bin, "compact-ready")
+			f.setCompactWait(t, waitFile)
+			f.watchCompactCoreEvents(t, "ok", false, waitFile)
+			result := func() (result compactStepResult) {
+				defer func() {
+					if value := recover(); value != nil {
+						exitErr, ok := value.(*platform.ExitError)
+						if !ok {
+							panic(value)
+						}
+						result.Code = exitErr.Code
+					}
+				}()
+				return compactRunWithScreens("worker", "t7", "omp", "implementer", "", "", 3000, f.ctx, f.env, f.root, true, tc.proof)
+			}()
+			if result.Code != 4 {
+				t.Fatalf("code=%d want 4 (the pending mark still refuses this phase)", result.Code)
+			}
+			if sends := compactCoreSends(t, f); len(sends) != 0 {
+				t.Fatalf("sends=%d want zero (no /compact input): %#v", len(sends), sends)
+			}
+			if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+				t.Fatalf("refused compact mutated task state: %v", err)
+			}
+			if !f.recoveryPending(t) {
+				t.Fatal("a refused compact must leave the recovery mark for dispatch")
+			}
+		})
+	}
+}
+
+// TestDispatchHcManagedOMPCompactThenBriefPendingRecovery is GitHub #62
+// review F2 at the dispatch entry: the dispatch that proved the editor over
+// a pending first-use mark keeps its compacting variant even when the model
+// sample stays inconclusive — one /compact and then the brief, in order, on
+// the caller's own editor proof. The pending mark describes the missing
+// baseline the next dispatch retries, not the editor the caller proved. The
+// captured and older-generation controls clear the mark inside the same
+// recovery, so their identical compact phase needs no exception at all.
+func TestDispatchHcManagedOMPCompactThenBriefPendingRecovery(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	const warnLine = "dispatch: the editor is proven but the model baseline of 'worker' could not be sampled; the recovery mark stays and independent compact stays registered until a later dispatch captures it"
+	for _, tc := range []struct {
+		name     string
+		decision bool
+		answer   bool
+		wantMark bool
+	}{
+		{name: "inconclusive sample still compacts then sends", decision: true, wantMark: true},
+		{name: "captured baseline compacts then sends", decision: true, answer: true},
+		{name: "older generation compacts then sends"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOMPCoreFixture(t)
+			unpinCompactNow(t)
+			f.env["SOHO_PROMPT_CHECK_SECONDS"] = "5"
+			if tc.decision {
+				f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+			}
+			f.bindRecoveryPending(t)
+			if tc.answer {
+				watchOMPCoreModel(t, f.sd, ompCoreGeneration, "fixture/model", "reported", "high", []string{"low", "high"})
+			}
+			waitFile := filepath.Join(f.bin, "compact-ready")
+			f.setCompactWait(t, waitFile)
+			f.watchCompactCoreEvents(t, "ok", true, waitFile)
+			code, out, stderr := f.run(t, "worker", f.brief, "--compact", "--no-wait")
+			if code != 0 || dispatchHcOutputStatus(t, out) != "submitted" {
+				t.Fatalf("code=%d out=%s stderr=%s, want the brief submitted", code, out, stderr)
+			}
+			if !strings.Contains(stderr, "compacted 'worker' in ") {
+				t.Fatalf("missing compact note: %q", stderr)
+			}
+			sends := compactCoreSends(t, f)
+			if len(sends) != 2 || sends[0] != "/compact" || !strings.HasPrefix(sends[1], "Read the file ") {
+				t.Fatalf("sends=%q, want /compact then one brief, in order", sends)
+			}
+			proofs := 0
+			for _, call := range f.hcCalls(t) {
+				if len(call.Argv) > 0 && call.Argv[0] == "read" {
+					proofs++
+				}
+			}
+			if proofs != 1 {
+				t.Fatalf("editor-proof reads = %d, want exactly one (the compact path stays screen-blind)", proofs)
+			}
+			if got := strings.Contains(stderr, "warning"); got != tc.wantMark {
+				t.Fatalf("warning present=%v want %v: %s", got, tc.wantMark, stderr)
+			}
+			if tc.wantMark && !strings.Contains(stderr, warnLine) {
+				t.Fatalf("stderr=%q, want the retryable-baseline warning", stderr)
+			}
+			state := ompCoreBinding(t, f.sd)
+			if state.RecoveryPending != tc.wantMark {
+				t.Fatalf("recovery mark=%v want %v", state.RecoveryPending, tc.wantMark)
+			}
+			if tc.wantMark && (state.LaunchModel != "" || state.ModelState != "" || state.EffectiveAtLaunch != "") {
+				t.Fatalf("the inconclusive recovery attached a baseline anyway: %+v", state)
+			}
+			if tc.answer && (state.LaunchModel != "fixture/model" || state.ModelState != "reported" || state.EffectiveAtLaunch != "high") {
+				t.Fatalf("the captured baseline did not persist: %+v", state)
+			}
+			if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); err != nil {
+				t.Fatalf("task pointer missing: %v", err)
+			}
+			f.assertHcNeverTouchedHerdr(t)
+		})
+	}
+}

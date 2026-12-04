@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
@@ -424,5 +425,118 @@ func TestDispatchNoWaitCeilingAmendProvenSendBeatsCeiling(t *testing.T) {
 	}
 	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
 		t.Fatalf("sends=%d, want one: %#v", len(sends), sends)
+	}
+}
+
+// TestDispatchNoWaitCeilingManagedOMPRecoveryExpires is GitHub #62 review
+// F1: the recovery binding reads, the model sample and its confirmation run
+// under the remaining shared --no-wait budget, and an expired budget before
+// any input takes the ceiling exit 10 with the shared diagnostic instead of
+// overshooting it or masquerading as an identity change. The ceiling clock
+// is driven by deterministic milestones, never by sleeps: once the editor is
+// proven only 500 ms of the one-second budget remains (strictly below the
+// one-second sample cap), and the budget is exhausted at the sample
+// completion (a silent responder), at the receipt arming (after a captured
+// recovery), and at the late pre-send recheck (after the task writes),
+// giving the checkpoint, the arming and the recheck their own ceiling
+// phases. In every case nothing is sent and the previous task state stands.
+func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	const warnFragment = "could not be sampled"
+	for _, tc := range []struct {
+		name      string
+		answer    bool // a model responder confirms the capture
+		expire    string
+		wantPhase string
+		wantMark  bool // the retryable mark survives
+		wantBase  bool // the captured baseline persisted
+	}{
+		{name: "silent sample exhausts the budget at the checkpoint", expire: "friction", wantPhase: "first-use recovery model sample", wantMark: true},
+		{name: "captured recovery expires the budget at the receipt arming", answer: true, expire: "probe", wantPhase: "worker identity reconfirm before the send", wantBase: true},
+		{name: "captured recovery expires the budget at the late recheck", answer: true, expire: "composed", wantPhase: "worker identity reconfirm before the send", wantBase: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zeroCeilingMargin(t)
+			f := newOMPCoreFixture(t)
+			f.env["SOHO_PROMPT_SETTLE_SECONDS"] = "0"
+			f.env["SOHO_PROMPT_CHECK_SECONDS"] = "1"
+			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+			f.bindRecoveryPending(t)
+			if tc.answer {
+				watchOMPCoreModel(t, f.sd, ompCoreGeneration, "fixture/model", "reported", "high", []string{"low", "high"})
+			}
+			friction := filepath.Join(f.sd, "friction.log")
+			composed := filepath.Join(f.sd, "briefs")
+			callsPath := filepath.Join(f.bin, "hc.calls.jsonl")
+			editorRead := []string{"read", ompCoreAddress, "--lines", "0", "--json"}
+			base := time.Now()
+			oldCeiling := dispatchCeilingNow
+			t.Cleanup(func() { dispatchCeilingNow = oldCeiling })
+			dispatchCeilingNow = func() time.Time {
+				calls, _ := fakecli.ReadCalls(callsPath)
+				indexOf := func(want []string) int {
+					for i, call := range calls {
+						if len(call.Argv) >= len(want) && slices.Equal(call.Argv[:len(want)], want) {
+							return i
+						}
+					}
+					return -1
+				}
+				seen := func(want []string) bool { return indexOf(want) >= 0 }
+				expired := false
+				switch tc.expire {
+				case "friction":
+					if body, err := os.ReadFile(friction); err == nil && strings.Contains(string(body), warnFragment) {
+						expired = true
+					}
+				case "probe":
+					// The arming's own rejoin is the first get after the
+					// editor read; the admission's earlier get must not
+					// expire the budget before the screen proof is taken.
+					if at := indexOf(editorRead); at >= 0 {
+						for _, call := range calls[at+1:] {
+							if len(call.Argv) >= 2 && slices.Equal(call.Argv[:2], []string{"get", "worker"}) {
+								expired = true
+								break
+							}
+						}
+					}
+				case "composed":
+					if matches, err := filepath.Glob(filepath.Join(composed, "worker-*.md")); err == nil && len(matches) > 0 {
+						expired = true
+					}
+				}
+				if expired {
+					return base.Add(time.Second)
+				}
+				if seen(editorRead) {
+					return base.Add(500 * time.Millisecond)
+				}
+				return base
+			}
+			started := time.Now()
+			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+			if code != 10 || out != "" {
+				t.Fatalf("code=%d out=%q stderr=%q, want the pre-send ceiling exit before any input", code, out, stderr)
+			}
+			assertWithinCeiling(t, started, time.Second, time.Second)
+			assertNoWaitCeilingLine(t, stderr, "1", tc.wantPhase, "hc get worker && hc read worker")
+			if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+				t.Fatalf("sends=%d want zero (the ceiling stops before the send): %#v", len(sends), sends)
+			}
+			if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+				t.Fatalf("task pointer written or not restored: %v", err)
+			}
+			state := ompCoreBinding(t, f.sd)
+			if state.RecoveryPending != tc.wantMark {
+				t.Fatalf("recovery mark=%v want %v", state.RecoveryPending, tc.wantMark)
+			}
+			if tc.wantMark && (state.LaunchModel != "" || state.ModelState != "" || state.EffectiveAtLaunch != "") {
+				t.Fatalf("the expired sample attached model state anyway: %+v", state)
+			}
+			if tc.wantBase && (state.LaunchModel != "fixture/model" || state.ModelState != "reported" || state.EffectiveAtLaunch != "high") {
+				t.Fatalf("the confirmed recovery did not persist its baseline across the ceiling: %+v", state)
+			}
+		})
 	}
 }

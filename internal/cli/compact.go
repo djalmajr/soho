@@ -610,8 +610,12 @@ type compactPiFailure struct {
 }
 
 // compactRunWithScreens carries the local diagnostic path to dispatch without
-// changing standalone compact's stderr or JSON contract.
-func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutMS int64, ctx *core.Config, env platform.Env, cwd string, inDispatch bool) (result compactStepResult) {
+// changing standalone compact's stderr or JSON contract. An in-dispatch call
+// may pass the editor proof the dispatch itself just made over a pending
+// first-use recovery (GitHub #62 review F2): the compact phase then runs on
+// that proof when its own admission re-joins the very same core identity.
+// Standalone compact never passes a proof and keeps refusing on the mark.
+func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutMS int64, ctx *core.Config, env platform.Env, cwd string, inDispatch bool, ompRecoveryProof ...*managedOMPCoreID) (result compactStepResult) {
 	// phaseStart is taken before the deadline starts, so the elapsed_ms a
 	// timeout reports is never below the limit (a coarse clock included).
 	phaseStart := time.Now()
@@ -696,8 +700,17 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 		// Independent compact refuses here — before pinning the receipt,
 		// before any send and before any task-state change — with zero
 		// screen reads, keeping the established-worker read-free contract.
+		// A compacting dispatch may pass its own editor proof (review F2):
+		// the mark then stays a retryable baseline note, not a refusal, only
+		// when this phase's admission re-joined the exact proven identity.
+		var proof *managedOMPCoreID
+		if len(ompRecoveryProof) > 0 {
+			proof = ompRecoveryProof[0]
+		}
 		if bound, ok := ompevents.ReadLaunchState(context.Background(), sd, agent); ok && bound.RecoveryPending {
-			core.DieFriction("compact: OMP is still pending its first-use setup (the setup wizard may own its input); finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch to this worker once its editor is visible; /compact was not sent", 4, frictionLogPath, "compact")
+			if !(inDispatch && proof != nil && sameManagedCoreID(id, *proof)) {
+				core.DieFriction("compact: OMP is still pending its first-use setup (the setup wizard may own its input); finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch to this worker once its editor is visible; /compact was not sent", 4, frictionLogPath, "compact")
+			}
 		}
 		coreArm = armManagedOMPCompact(budget.svc, sd, agent, pane, id, row)
 		if coreArm == nil {

@@ -515,6 +515,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// written; every other OMP record keeps the earlier refusal.
 	managedCoreOMP := false
 	var managedCoreID managedOMPCoreID
+	var ompRecoveryProof *managedOMPCoreID
 	if hcMode && kind == "omp" {
 		managedCoreOMP = true
 		if amend || resend || queue || (explicitRole && role != at(3)) {
@@ -540,7 +541,22 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// output) keeps the ordinary dispatch path.
 		screen := readDispatchObservation(svc, managedCoreID.address, "visible", nil, ceiling, true)
 		ceiling.abort("interactive worker input screen", 10)
-		bound, boundOK := ompevents.ReadLaunchState(context.Background(), sd, agent)
+		// GitHub #62 review F1: the recovery binding read, the model sample
+		// and its confirmation share one remaining-budget context derived
+		// from the shared --no-wait ceiling at this point. The sampler keeps
+		// its own one-second cap inside that budget; a ceiling that expires
+		// during the recovery still answers with the pre-send ceiling exit
+		// below instead of overshooting. Without a ceiling (a waiting
+		// dispatch) the reads keep the plain background context.
+		recoveryCtx := context.Background()
+		var cancelRecovery func()
+		if ceiling != nil {
+			recoveryCtx, cancelRecovery = context.WithTimeout(context.Background(), ceiling.deadline.Sub(dispatchCeilingNow()))
+		} else {
+			cancelRecovery = func() {}
+		}
+		defer cancelRecovery()
+		bound, boundOK := ompevents.ReadLaunchState(recoveryCtx, sd, agent)
 		recoveryPending := boundOK && bound.RecoveryPending
 		ev := startup.EvaluateOMPManagedScreen(screen.Value, screen.Err == nil && screen.Valid)
 		switch {
@@ -571,9 +587,17 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// survives a failed capture only keeps independent compact
 		// registered, never the reverse.
 		if recoveryPending {
-			if outcome, confirmed := captureManagedOMPRecoveryModel(sd, agent, managedCoreID); outcome == ompevents.RecoveryCaptured {
+			if outcome, confirmed := captureManagedOMPRecoveryModel(recoveryCtx, sd, agent, managedCoreID); outcome == ompevents.RecoveryCaptured {
 				managedCoreID.state = confirmed
 			}
+			// The editor proof this dispatch just made is what later lets
+			// the compact phase of the same dispatch run /compact over a
+			// mark that stayed pending (GitHub #62 review F2); and when the
+			// bounded sample consumed the remaining shared budget, the
+			// ceiling answers here before any further pre-send work or
+			// submission (GitHub #62 review F1).
+			ompRecoveryProof = &managedCoreID
+			ceiling.abort("first-use recovery model sample", 10)
 		}
 	} else if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {
 		message := fmt.Sprintf("dispatch: kind %s does not report status under transport=hc; use transport=herdr", kind)
@@ -762,6 +786,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			options := compactPhaseDispatchOptions{
 				Agent: agent, Pane: at(1), Kind: kind, Role: role, Lane: lane, Model: model,
 				Brief: brief, SD: sd, TimeoutMS: compactTimeoutMS, Ctx: ctx, Env: env, Cwd: cwd,
+				OMPRecoveryProof: ompRecoveryProof,
 			}
 			result := dispatchCompactPhase(options)
 			if result.Code != 0 {
@@ -916,6 +941,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		arrival, cleanup := armManagedOMPCoreArrival(svc, sd, agent, managedCoreID, line, text, cols, role, env, cwd, ceiling)
 		managedCoreArrival = arrival
 		if managedCoreArrival == nil {
+			// A spent --no-wait budget also stops the receipt arming (its
+			// observation call is already dead): that is the shared ceiling
+			// answering, not a changed worker (GitHub #62 review F1).
+			if _, live := dispatchObservationCall(ceiling); !live {
+				ceiling.abort("worker identity reconfirm before the send", 10)
+			}
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 		defer func() { cleanup() }()
@@ -1284,6 +1315,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		call, ok := dispatchObservationCall(ceiling)
 		current, currentOK := readManagedOMPCoreID(svc, sd, agent, managedCoreID.address, call)
 		if !ok || !currentOK || !sameManagedCoreID(current, managedCoreID) || core.RosterLine(sd, agent) != line {
+			// An exhausted shared budget reappears here as a dead
+			// observation call: report the ceiling, whose deferred handler
+			// restores the task state, instead of blaming the worker
+			// (GitHub #62 review F1).
+			if !ok {
+				ceiling.abort("worker identity reconfirm before the send", 10)
+			}
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
@@ -1895,7 +1933,7 @@ func containsWord(list, word string) bool {
 // note on its way to the CLI boundary; the panic is re-raised only after
 // the note is printed, so the boundary still prints the compact message and
 // records the friction line.
-func compactDispatchStep(agent, pane, kind, role, lane, model string, timeoutMS int64, ctx *core.Config, env platform.Env, cwd string) compactStepResult {
+func compactDispatchStep(agent, pane, kind, role, lane, model string, timeoutMS int64, ctx *core.Config, env platform.Env, cwd string, ompRecoveryProof ...*managedOMPCoreID) compactStepResult {
 	defer func() {
 		value := recover()
 		if value == nil {
@@ -1908,7 +1946,7 @@ func compactDispatchStep(agent, pane, kind, role, lane, model string, timeoutMS 
 		fmt.Fprintf(platform.Stderr, "soho: dispatch: the compact step of '%s' did not finish (exit %d); the brief was not sent\n", agent, exitErr.Code)
 		panic(value)
 	}()
-	return compactRunWithScreens(agent, pane, kind, role, lane, model, timeoutMS, ctx, env, cwd, true)
+	return compactRunWithScreens(agent, pane, kind, role, lane, model, timeoutMS, ctx, env, cwd, true, ompRecoveryProof...)
 }
 
 // compactTimeoutSeconds renders a millisecond count in the numberSeconds
@@ -1936,6 +1974,10 @@ type compactPhaseDispatchOptions struct {
 	Ctx       *core.Config
 	Env       platform.Env
 	Cwd       string
+	// OMPRecoveryProof carries the dispatch's own editor proof over a
+	// pending first-use recovery into the compact phase (GitHub #62
+	// review F2); nil outside the managed OMP recovery path.
+	OMPRecoveryProof *managedOMPCoreID
 }
 
 // compactPhaseDispatch wraps compactDispatchStep with the F11 marker: the
@@ -1982,7 +2024,7 @@ func compactPhaseDispatch(opts compactPhaseDispatchOptions) compactStepResult {
 				panic(r)
 			}
 		}()
-		return compactDispatchStep(opts.Agent, opts.Pane, opts.Kind, opts.Role, opts.Lane, opts.Model, opts.TimeoutMS, opts.Ctx, opts.Env, opts.Cwd)
+		return compactDispatchStep(opts.Agent, opts.Pane, opts.Kind, opts.Role, opts.Lane, opts.Model, opts.TimeoutMS, opts.Ctx, opts.Env, opts.Cwd, opts.OMPRecoveryProof)
 	}()
 	// CompactPhaseRemove treats absence as success for ordinary cleanup.
 	// Recovery requires evidence that our own marker was still present.

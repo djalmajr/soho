@@ -598,6 +598,17 @@ func TestSpawnNativeOMPReuseAfterRecoveryCapture(t *testing.T) {
 				Generation: reuseGeneration, Terminal: reuseAddress, Session: managedOMPSessionA, PID: reusePID,
 			})
 			eventsBefore := mustRead(t, f.eventFile)
+			var bindingBefore string
+			if !tc.answerQuery {
+				// Review F3: the inconclusive capture runs with no responder
+				// at all; the matching responder starts only afterwards, so
+				// the reuse request is answered (the probe really ran) with
+				// the captured launch's model and effort. The refusal then
+				// comes from the empty baseline the inconclusive capture
+				// left behind, not from an unanswered query.
+				bindingBefore = mustRead(t, ompevents.StatePath(f.sd, "worker"))
+				watchModelQuery(t, filepath.Join(f.sd, "omp-events", reuseGeneration), ompFixtureModel, "reported", "low", []string{"low", "high"})
+			}
 			exit, out, stderr := f.runSpawn(t)
 			if tc.answerQuery {
 				if outcome != ompevents.RecoveryCaptured {
@@ -616,6 +627,9 @@ func TestSpawnNativeOMPReuseAfterRecoveryCapture(t *testing.T) {
 				t.Fatalf("reuse proceeded without a baseline: exit=%+v out=%s stderr=%s", exit, out, stderr)
 			}
 			f.assertUnchanged(t, eventsBefore)
+			if after := mustRead(t, ompevents.StatePath(f.sd, "worker")); after != bindingBefore {
+				t.Fatalf("the refused reuse changed the recovery binding:\nbefore=%s\nafter=%s", bindingBefore, after)
+			}
 		})
 	}
 }

@@ -583,24 +583,28 @@ func managedOMPCoreDecisionCapable(id managedOMPCoreID) bool {
 // capture. On success the confirmed binding is returned so the caller's
 // pinned identity carries the recovery's own write into the pre-send
 // recheck; a returned binding that still names the mark means the
-// recovery is not confirmed and stays registered.
-func captureManagedOMPRecoveryModel(sd, agent string, id managedOMPCoreID) (ompevents.RecoveryCapture, ompevents.LaunchState) {
+// recovery is not confirmed and stays registered. The ctx bounds the
+// sample and the binding reads for a caller running under a deadline;
+// without one pass context.Background().
+func captureManagedOMPRecoveryModel(ctx context.Context, sd, agent string, id managedOMPCoreID) (ompevents.RecoveryCapture, ompevents.LaunchState) {
 	warn := func(format string, args ...any) {
 		core.Warn(fmt.Sprintf(format, args...), frictionLogPath, "dispatch")
 	}
 	if !managedOMPCoreDecisionCapable(id) {
-		if ompevents.ClearStartupRecovery(context.Background(), sd, agent) {
+		if ompevents.ClearStartupRecovery(ctx, sd, agent) {
 			return ompevents.RecoveryCaptured, id.state
 		}
 		warn("dispatch: the editor is proven but the pending first-use recovery mark of '%s' could not be cleared; independent compact stays registered until a dispatch clears it", agent)
 		return ompevents.RecoveryCaptureRejected, id.state
 	}
-	outcome := ompevents.CaptureRecoveryModel(context.Background(), sd, agent, ompevents.DecisionExpectation{
+	// QueryModel caps the sample at one second inside this context, so the
+	// sample never outlives the remaining shared budget either.
+	outcome := ompevents.CaptureRecoveryModel(ctx, sd, agent, ompevents.DecisionExpectation{
 		Generation: id.state.Generation, Terminal: id.address, Session: id.session, PID: id.pid,
 	})
 	switch outcome {
 	case ompevents.RecoveryCaptured:
-		if state, ok := ompevents.ReadLaunchState(context.Background(), sd, agent); ok {
+		if state, ok := ompevents.ReadLaunchState(ctx, sd, agent); ok {
 			return outcome, state
 		}
 	case ompevents.RecoveryCaptureInconclusive:
