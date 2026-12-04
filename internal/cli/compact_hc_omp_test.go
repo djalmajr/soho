@@ -48,18 +48,23 @@ func compactCoreRecord(typ string, ts int64) ompevents.Record {
 	return ompevents.Record{V: 1, Type: typ, PID: ompCorePID, Session: ompCoreSession, Terminal: ompCoreAddress, Generation: ompCoreGeneration, TS: ts}
 }
 
-// watchCompactCoreEvents appends the authoritative receipt once the single
-// guarded /compact send is observed. mode selects the one discriminator.
-// withBrief also appends the ordinary brief receipt after the second send.
+// watchCompactCoreEvents appends the authoritative receipts as their guarded
+// sends are observed. The observer runs for the whole operation: it stops
+// when every expected send was observed, and test cleanup stops it otherwise
+// (a failure path included), so a slow gap between the compact phase and the
+// brief send cannot outlive it. The bounded waits live in production code:
+// the fake's guarded send waits on waitFile and the compact loop keeps its
+// own timeout. mode selects the one discriminator. withBrief also appends
+// the ordinary brief receipt after the second send.
 func (f *ompCoreFixture) watchCompactCoreEvents(t *testing.T, mode string, withBrief bool, waitFile string) {
 	t.Helper()
 	done := make(chan struct{})
+	stop := make(chan struct{})
 	go func() {
 		defer close(done)
-		deadline := time.Now().Add(4 * time.Second)
 		seenCompact, seenBrief := false, false
 		callsPath := filepath.Join(f.bin, "hc.calls.jsonl")
-		for time.Now().Before(deadline) {
+		for {
 			calls, err := fakecli.ReadCalls(callsPath)
 			if err == nil {
 				for _, call := range calls {
@@ -89,10 +94,14 @@ func (f *ompCoreFixture) watchCompactCoreEvents(t *testing.T, mode string, withB
 			if seenCompact && (!withBrief || seenBrief) {
 				return
 			}
-			time.Sleep(5 * time.Millisecond)
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
 		}
 	}()
-	t.Cleanup(func() { <-done })
+	t.Cleanup(func() { close(stop); <-done })
 }
 
 func (f *ompCoreFixture) appendEvents(body string) {

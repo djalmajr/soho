@@ -3,9 +3,9 @@ package spawn
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,13 +42,25 @@ func receiptRootOf(req []byte) string {
 	return ""
 }
 
-func scheduleReceipt(conn *fakeSpawnRPCConn, delay time.Duration, mutate func(*workerexit.Receipt)) {
+// scheduleReceipt publishes the observed receipt from a goroutine once the
+// fake Core sees terminal.run. The publish mirrors the real supervisor
+// (workerexit writeReceipt): serialize the body, write a complete private
+// sibling file, rename it onto the final leaf. Publishing straight onto the
+// observed leaf would let the poll in joinWorkerExit read a half-written file
+// (its Lstat has passed) and refuse the launch as malformed. The goroutine is
+// joined from a cleanup registered here, which runs before the fixture's own
+// cleanups, and a serialization or write failure fails the test.
+func scheduleReceipt(t *testing.T, conn *fakeSpawnRPCConn, delay time.Duration, mutate func(*workerexit.Receipt)) {
+	var pending sync.WaitGroup
+	t.Cleanup(pending.Wait)
 	conn.beforeRead = func(req []byte) {
 		root := receiptRootOf(req)
 		if root == "" {
 			return
 		}
+		pending.Add(1)
 		go func() {
+			defer pending.Done()
 			time.Sleep(delay)
 			receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
 				Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
@@ -57,8 +69,14 @@ func scheduleReceipt(conn *fakeSpawnRPCConn, delay time.Duration, mutate func(*w
 			if mutate != nil {
 				mutate(&receipt)
 			}
-			body, _ := json.Marshal(receipt)
-			_ = os.WriteFile(filepath.Join(root, workerexit.ReceiptFile), append(body, '\n'), 0o600)
+			body, err := json.Marshal(receipt)
+			if err != nil {
+				t.Errorf("serialize fixture receipt: %v", err)
+				return
+			}
+			if err := platform.AtomicWrite(filepath.Join(root, workerexit.ReceiptFile), string(append(body, '\n'))); err != nil {
+				t.Errorf("publish fixture receipt: %v", err)
+			}
 		}()
 	}
 }
@@ -84,7 +102,7 @@ func TestSpawnOpenCodeWaitsForLateReceipt(t *testing.T) {
 	skipUnlessWorkerExitSupervisorBuilt(t) // the receipt wait runs inside the managed worker-exit join, armed only where supervision is built
 	cwd, bin, env, ctx := lateReceiptFixture(t, receiptRules(opencodeWorkerRecord("idle")))
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	scheduleReceipt(conn, 800*time.Millisecond, nil)
+	scheduleReceipt(t, conn, 800*time.Millisecond, nil)
 	start := time.Now()
 	out, _, calls := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model", "--timeout", "2s"}, ctx, env, cwd, conn)
 	if elapsed := time.Since(start); elapsed < 700*time.Millisecond {
@@ -120,7 +138,7 @@ func TestSpawnOpenCodeRefusesContradictoryReceipt(t *testing.T) {
 	skipUnlessWorkerExitSupervisorBuilt(t) // the contradictory-receipt refusal is the managed worker-exit join
 	cwd, bin, env, ctx := lateReceiptFixture(t, receiptRules(opencodeWorkerRecord("idle")))
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	scheduleReceipt(conn, 100*time.Millisecond, func(r *workerexit.Receipt) { r.SupervisorPID = 1 })
+	scheduleReceipt(t, conn, 100*time.Millisecond, func(r *workerexit.Receipt) { r.SupervisorPID = 1 })
 	exit, _, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--model", "provider/model", "--timeout", "2s"}, ctx, env, cwd, conn)
 	if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "receipt does not name this terminal and supervisor") {
 		t.Fatalf("exit=%v", exit)
