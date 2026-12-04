@@ -306,12 +306,12 @@ test("F11 controller: the legacy kinds read offers every installed column row", 
     `${kind.padEnd(8)} ${exe.padEnd(13)} ${family.padEnd(10)} ${effort.padEnd(8)} ${installed.padEnd(9)} ${mcp}`;
   const kinds = [
     row("KIND", "EXECUTABLE", "FAMILY", "EFFORT", "INSTALLED", "MCP"),
-    row("cursor", "cursor-agent", "by model", "xhigh", "yes", "yes"),
+    row("omp", "omp", "by model", "max", "yes", "yes"),
     row("pi", "pi", "by model", "max", "yes", "no"),
     row("grok", "grok", "xai", "xhigh", "no", "no"),
   ].join("\n");
   const panel = await boot(cx, { reads: { kinds } });
-  assert.deepEqual(panel.data.choices.assistants.map((a) => a.kind), ["cursor", "pi"]);
+  assert.deepEqual(panel.data.choices.assistants.map((a) => a.kind), ["omp", "pi"]);
 });
 
 test("F12/F14 controller: a malformed capability answer keeps its stderr and the kinds read", async () => {

@@ -164,21 +164,21 @@ const kindsRow = (kind, exe, family, effort, installed, mcp) =>
 test("F11: the real kinds table parses by its header, with a multi-word FAMILY and a blank EFFORT", () => {
   const text = [
     kindsRow("KIND", "EXECUTABLE", "FAMILY", "EFFORT", "INSTALLED", "MCP"),
-    kindsRow("cursor", "cursor-agent", "by model", "xhigh", "yes", "yes"),
+    kindsRow("omp", "omp", "by model", "max", "yes", "yes"),
     kindsRow("pi", "pi", "by model", "max", "yes", "no"),
     kindsRow("codex", "codex", "openai", "max", "yes", "yes"),
     kindsRow("unknown", "unknown-cli", "custom", "", "no", "no"),
     kindsRow("grok", "grok", "xai", "xhigh", "no", "no"),
   ].join("\n");
   const rows = M.parseKindsText(text);
-  assert.deepEqual(rows.map((r) => r.kind), ["cursor", "pi", "codex", "unknown", "grok"]);
+  assert.deepEqual(rows.map((r) => r.kind), ["omp", "pi", "codex", "unknown", "grok"]);
   assert.deepEqual(rows.map((r) => r.installed), [true, true, true, false, false]);
   assert.equal(rows[0].family, "by model");
-  assert.equal(rows[0].effort_ceiling, "xhigh");
+  assert.equal(rows[0].effort_ceiling, "max");
   assert.equal(rows[3].effort_ceiling, "");
   assert.equal(rows[0].mcp, true);
   assert.equal(rows[1].mcp, false);
-  assert.deepEqual(M.assistantChoices(null, text, {}, {}).assistants.map((a) => a.kind), ["cursor", "pi", "codex"]);
+  assert.deepEqual(M.assistantChoices(null, text, {}, {}).assistants.map((a) => a.kind), ["omp", "pi", "codex"]);
 });
 
 test("F12: a failed or malformed capability answer keeps the default and the independent reads", () => {

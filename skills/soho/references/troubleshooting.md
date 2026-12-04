@@ -29,21 +29,14 @@ If a Codex worker opened with `spawn --cwd` registers copies or processes in ano
 - **Now:** `dispatch` keeps polling for the report file until the agent is not `working` **and** the visible screen checksum has been stable for `SOHO_SETTLED_GRACE` seconds (45), or the timeout is spent.
 - **Do:** never `release --close` before the report exists. Closing the pane kills the worker mid-task; two test runs were lost this way.
 
-## `agent start` times out; pane shows a model list and a shell prompt (Cursor)
-
-- **Cause:** `cursor-agent --help` advertises `model[effort=high]` bracket syntax, but for the listed ids it is invalid: the CLI prints the model list and exits, and Herdr times out waiting for an agent that is gone.
-- **Now:** `--model X --effort E` on `cursor` resolves to `X-E` only if `cursor-agent --list-models` lists it; otherwise the plain model with a warning. The Cursor executable is `cursor-agent`, not `cursor`.
-
 ## `agent start` returns `agent_not_ready` (exit 7)
-
-Cursor's active MCP approval dialog — the `MCP Server Approval Required` title (with or without the `⚠ ` prefix) above an option block (`[a] Approve all servers`, `[c] Continue without approval`, `[q] Quit`, the selected option marked with `▶ `; the old shared-line shape is still recognized) at the end of the visible screen — blocks spawn (`blocked_at_startup`) and dispatch/wait (`blocked`) with exit 7; on a short panel where the title scrolled off, the `[a]` option plus the exact footer `Use arrow keys to navigate, Enter to select, or press the key shown` is enough, and a line containing `Applying your selection...` may follow the block. The listed servers come from the workspace `.cursor/mcp.json`. Soho never answers this MCP dialog, even with `auto_approve=on`; the operator answers in the pane. A clipped or wrapped screen that ends like this dialog is inconclusive and refuses input, and an unreadable Cursor worker screen never receives an automatic approval. A later composer or any other line after the options supersedes a quoted dialog. Dispatch checks again before typing and preserves prior delivery markers on refusal; other providers retain their existing approval policies, including `hooks_review=trust|block`.
 
 - **Cause:** a startup dialog: Codex update prompt, login, workspace trust.
 - **Now:** `spawn` records the agent, returns focus to the pane that had it when focus is still on the new pane, prints the visible screen, exits 7. Ask the user, then `herdr agent send-keys <name> …` and `herdr agent wait <name>`. The roster entry is valid; `dispatch` works after the dialog is cleared.
 
-| Recognized dialog | Cursor workspace trust | Grok first-run trust | Codex hooks review |
-| --- | --- | --- | --- |
-| Hint names the key; ask the user first | `a`: Trust this workspace | `y`: Yes, proceed (y) | `2`: Trust all and continue |
+| Recognized dialog | Grok first-run trust | Codex hooks review |
+| --- | --- | --- |
+| Hint names the key; ask the user first | `y`: Yes, proceed (y) | `2`: Trust all and continue |
 
 ## Codex CLI updates itself at start; the pane exits right after `spawn`
 
@@ -89,12 +82,6 @@ An absent artifact path is expected when no screen was available, saving failed 
 ## A worker sandbox cannot run a required external runtime
 
 A runtime that works in the orchestrator shell can still be missing or denied in a sandboxed worker. `full` tool approvals do not lift the Codex `workspace-write` sandbox. Request a minimal capability probe explicitly in the brief, keep the exact command and error, and stop repeating identical denied attempts. Run the blocked gates externally against the same source revision and attach command/hash/log evidence in an amendment. The reviewer must verify that evidence; unresolved `[partial]` gates still fail the effective verdict. A reason-bearing `[env]` item records an environment-only limit and the exact host command without that verdict change; the softer env warning still requires host, CI or native proof, and failing checks remain partial. See [Windows Codex runtime gates](kinds.md#windows-codex-runtime-gates).
-
-## Cursor on Windows has not drawn its interactive UI
-
-Herdr can report Cursor as idle and interactively ready while the pane contains only the PowerShell launch command or a workspace-trust dialog. Inspect `startup_evidence` in the spawn result and read the visible pane. `blocked_at_startup` (exit 7) distinguishes a blocked or unverified startup from a ready session; a launch-only screen is not proof of a vendor crash. Dispatch refuses unsafe startup input before sending a brief, and wait leaves an active trust dialog untouched even with auto-approval enabled. If no actual UI appears, investigate the installed wrapper and version before retrying or choosing another kind. See [Windows startup evidence](kinds.md#windows-startup-evidence); `setup --probe` does not test the interactive TUI.
-
-A short Windows Cursor viewport can clip the trust question while retaining its choices and navigation hint. Such startup evidence is unverified with reason `screen-incomplete`; spawn and dispatch refuse input, and wait will not retry or auto-approve that fragment. Enlarge the panel and inspect the complete question before answering it.
 
 ## Worker spends its first minute reading rules
 
@@ -282,7 +269,7 @@ A stable report with a working pane stays pending in `wait` and blocking `dispat
 
 - **Provider content filter:** a stopped codex pane shows `This content can't be shown` and `We take extra care with some cybersecurity requests`. The latter line alone, starting after its box prefix in the bottom ten non-empty lines, makes `wait`, `status`, or a waiting `dispatch` return `provider-refusal` (exit 14) on the first observation while the pane is not working. This is a provider-side content filter: switch the reviewer's assistant; resending does not help. No automatic retry is sent.
 - **Lost codex server connection:** a pane shows `Server connection could not be restored` or `Automatic reconnect could not restore this session`, possibly with a ticking `Reconnect failed` timer that keeps Herdr's state `working`. A line starting with either terminal message in the bottom ten non-empty lines makes `wait`, `status`, or a waiting `dispatch` return `provider-error` (exit 14) on the first observation, including while working. Run `soho reopen <agent> --force`, then dispatch the task again with a resume note; the worktree keeps its diff. An ordinary `Reconnecting… 2/5` retry is not a terminal stop. No automatic retry is sent.
-- Cursor `Model unavailable on <plan>` in the provider detector's last ten non-empty lines ends `wait` or a waiting `dispatch` with `provider-error` (exit 14), preserving the sanitized line as `cause` without retrying; use the model without an effort suffix on a plan that rejects fixed-setting variants.
+- A `Model unavailable on <plan>` refusal in the provider detector's last ten non-empty lines ends `wait` or a waiting `dispatch` with `provider-error` (exit 14), preserving the sanitized line as `cause` without retrying; the detector is kind-agnostic (the shape was first recorded on Cursor plans, a kind retired in 0.5.0), and on a plan that rejects fixed-setting variants the fix is the model without an effort suffix.
 
 ## `doctor --fix` will not pick 3 or 4
 
@@ -392,10 +379,10 @@ On a scrolled pi screen that hides `Compacted from`, compaction also counts when
 ## A claude worker resumed the orchestrator's conversation
 
 - **Symptom:** a `spawn --kind claude` worker opened the orchestrator's own conversation (same cwd, the worker's approvals) and acted as the orchestrator: release, spawn, dispatch, file edits.
-- **Cause:** a codex flag in `role.reviewer.args` (`-c sandbox_workspace_write.network_access=true`) was appended to whatever kind played the role. To claude, `-c` is `--continue`, which resumes the most recent conversation of the cwd; to cursor it is `--cloud`, and the agent exits. The start also timed out and the pane stayed open with the agent running.
+- **Cause:** a codex flag in `role.reviewer.args` (`-c sandbox_workspace_write.network_access=true`) was appended to whatever kind played the role. To claude, `-c` is `--continue`, which resumes the most recent conversation of the cwd. The start also timed out and the pane stayed open with the agent running.
 - **Now:**
   - scoped args (`role.<role>.args`, `lane.<name>.args`) reach a worker only when the spawn runs the kind configured for that role or lane; otherwise they are dropped, with a warning;
-  - `spawn` refuses resume flags for claude and cursor from any source before a pane opens;
+  - `spawn` refuses resume flags for claude from any source before a pane opens;
   - a start that fails in a pane the spawn opened closes that pane.
 - **Do:** put CLI-specific flags in `args.<kind>` (`args.codex=-c …`). Check any `role.<role>.args` or `lane.<name>.args` against the kind that role or lane runs.
 

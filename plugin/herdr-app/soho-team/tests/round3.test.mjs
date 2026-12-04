@@ -410,29 +410,29 @@ test("R2-F9: a per-kind model error renders beside its kind, not only in the err
     `${kind.padEnd(8)} ${exe.padEnd(13)} ${family.padEnd(10)} ${effort.padEnd(8)} ${installed.padEnd(9)} ${mcp}`;
   const kinds = [
     cell("KIND", "EXECUTABLE", "FAMILY", "EFFORT", "INSTALLED", "MCP"),
-    cell("cursor", "cursor-agent", "by model", "xhigh", "yes", "yes"),
+    cell("omp", "omp", "by model", "max", "yes", "yes"),
     cell("pi", "pi", "by model", "max", "yes", "no"),
   ].join("\n");
   const read = reader({ kinds, capabilities: { schema: 1, team_json: true } });
   const exec = async (name, args) => {
-    if (args[0] === "models" && args[1] === "cursor") {
-      return { code: 2, stdout: "", stderr: "cursor model list failed" };
+    if (args[0] === "models" && args[1] === "omp") {
+      return { code: 2, stdout: "", stderr: "omp model list failed" };
     }
     return read(name, args);
   };
-  const curator = { role: "curator", lane: "", kind: "cursor", model: "c-1", effort: "low", mode: "edit" };
+  const curator = { role: "curator", lane: "", kind: "omp", model: "c-1", effort: "low", mode: "edit" };
   const panel = await boot(cx, { exec, reads: { kinds, capabilities: { schema: 1, team_json: true } }, team: { roles: [curator] } });
-  assert.match(panel.errors[M.modelsErrorKey("cursor")], /cursor model list failed/);
+  assert.match(panel.errors[M.modelsErrorKey("omp")], /omp model list failed/);
   assert.equal(panel.errors[M.modelsErrorKey("pi")], "", "the other kind's lookup succeeded");
 
   const assistants = V.renderAssistants(panel, T, cx);
-  assert.match(textOf(findRecord(assistants, "assistant-cursor")), /cursor model list failed/);
-  assert.doesNotMatch(textOf(findRecord(assistants, "assistant-pi")), /cursor model list failed/,
+  assert.match(textOf(findRecord(assistants, "assistant-omp")), /omp model list failed/);
+  assert.doesNotMatch(textOf(findRecord(assistants, "assistant-pi")), /omp model list failed/,
     "the diagnostic stays beside its own kind");
 
   panel.openEdit(M.rowCapture(panel.originOf("team"), { role: "curator" }), cx);
   await flush(cx);
-  assert.match(textOf(V.renderEdit(panel, T, cx)), /cursor model list failed/);
+  assert.match(textOf(V.renderEdit(panel, T, cx)), /omp model list failed/);
 });
 
 test("R2-F9: a Probe again failure started in Edit renders inside that form", async () => {

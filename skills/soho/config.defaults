@@ -202,11 +202,13 @@ worker_context=full
 
 # Effort per kind, applied when neither the flag nor role.<role>.effort sets
 # one (beats the role file's default). Use it to spend budget where there is
-# headroom: grok 4.7 (and cursor running it) has `xhigh` and a plan that is
-# rarely exhausted, so both run at the top. Roles that want less say so
-# (tasker: low) — role.<role>.effort beats this.
+# headroom: grok 4.7 has `xhigh` and a plan that is rarely exhausted, so it
+# runs at the top. Roles that want less say so (tasker: low) —
+# role.<role>.effort beats this. The `cursor` and `gemini` kinds are retired
+# in 0.5.0: this layer ships no keys for them, and a user or project layer
+# that still selects one should drop the keys (doctor flags a persisted
+# retired kind).
 effort.grok=xhigh
-effort.cursor=xhigh
 
 # Global effort ceiling applied after the kind's own ceiling: low|medium|high|xhigh|max.
 max_effort=max
@@ -421,7 +423,6 @@ update_check=on
 # args.claude=
 # args.grok=
 # args.agy=
-# args.cursor=
 # args.pi=
 # args.opencode=
 
@@ -464,7 +465,6 @@ model.claude.worker=opus
 role.planner.model=fable
 model.codex.orchestrator=astra
 model.codex.worker=sol|gpt-5
-model.cursor.worker=grok|muse
 model.agy.worker=gemini|opus
 # Newest grok (4.7 today). `grok-4.7-build-fast` is the quick variant: a
 # sensible role.tasker.model when volume matters more than depth.
