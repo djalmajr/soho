@@ -43,14 +43,14 @@ var pinnedFixtureEpoch = time.Date(2026, 9, 29, 0, 0, 0, 0, time.UTC)
 // briefs dir), then it advances in real time from that same epoch, so every
 // later wait deadline still moves and no arrival loop spins. The composed
 // stamp is therefore known before the rules naming it are installed.
-func holdComposedStampSecond(t *testing.T, f *dispatchHcFixture, epoch time.Time) string {
+func holdComposedStampSecond(t *testing.T, stateDir string, epoch time.Time) string {
 	t.Helper()
 	old := platform.Now
 	t.Cleanup(func() { platform.Now = old })
 	releasedAt := time.Time{}
 	platform.Now = func() time.Time {
 		if releasedAt.IsZero() {
-			if !composedBriefWaiting(f) {
+			if !composedBriefWaiting(stateDir) {
 				return epoch
 			}
 			releasedAt = time.Now()
@@ -62,8 +62,8 @@ func holdComposedStampSecond(t *testing.T, f *dispatchHcFixture, epoch time.Time
 
 // composedBriefWaiting reports whether the dispatch has written its composed
 // brief into the fixture's briefs dir.
-func composedBriefWaiting(f *dispatchHcFixture) bool {
-	entries, err := os.ReadDir(filepath.Join(f.sd, "briefs"))
+func composedBriefWaiting(stateDir string) bool {
+	entries, err := os.ReadDir(filepath.Join(stateDir, "briefs"))
 	if err != nil {
 		return false
 	}
@@ -617,7 +617,7 @@ func TestDispatchFirstResendPromptPathVisible(t *testing.T) {
 			// Installed after the last pre-composition setup step: from here
 			// the clock cannot leave the held second before the brief is
 			// composed, whatever the host costs the setup in real time.
-			holdComposedStampSecond(t, f, pinnedFixtureEpoch)
+			holdComposedStampSecond(t, f.sd, pinnedFixtureEpoch)
 			code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
 			assertTodaysError(t, f, code, out, errText, 2, "worker worker is not idle")
 			if *pauses != 0 {
