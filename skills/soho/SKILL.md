@@ -1,23 +1,13 @@
 ---
 name: soho
 description: >
-  Run a team of agents in Herdr panes, one pane per job (scouter, planner,
-  designer, implementer, tasker, reviewer, security-reviewer, researcher,
-  inspector). The calling agent stays the orchestrator: it spawns one CLI
-  agent per role in legacy sibling panes or native terminals without a panel, dispatches self-contained briefs, collects
-  file-based reports, and owns integration, gates, and git. Use when running
-  inside native Herdr.app/Core or the legacy Herdr TUI for non-trivial work;
-  detect and verify the invoking backend even without HERDR_ENV or
-  SOHO_TRANSPORT. The user asks for a herd,
-  team, roles, a designer or reviewer agent, parallel workers, or the task
-  needs a survey (several files, another repo, tool conventions), touches more
-  than a couple of files, or the project's AGENTS.md routes work through this
-  skill (or through its former name, herdr-agents). Do not use outside Herdr;
-  a one-or-two-file change with no product decision is done directly.
+  In Herdr, Build (implementer, scouter) and Review (reviewer, inspector) are the default worker lanes. The caller plans the work.
+  Use this skill inside native Herdr.app/Core or the legacy Herdr TUI when the user asks for a team, roles, parallel work, design or review by a worker, or when a task needs research across files, repositories or tools, or changes more than a couple of files. Also use it when the project's AGENTS.md names soho or its former name, herdr-agents.
+  Verify the invoking backend even when HERDR_ENV and SOHO_TRANSPORT are absent. The caller opens workers in legacy sibling panes or native child terminals without panels, dispatches briefs, collects reports, integrates changes, runs checks and owns Git. Handle small changes with no product decision directly.
 argument-hint: "<objective> | roles | roster | spawn <role> | run <role> <brief> | release <agent>"
 user-invocable: true
 metadata:
-  short-description: Role agents (design, review, implement…) orchestrated through Herdr
+  short-description: Coordinate Build and Review workers in Herdr
 ---
 
 # /soho
