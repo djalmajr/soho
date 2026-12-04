@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -65,18 +66,69 @@ type ompCoreFixture struct {
 	observer   string
 	policyPath string
 	row        string
+	// extraRules answers scripted screens ahead of the settled-editor
+	// default; setGetRecord keeps them so a scripted first-use frame
+	// survives the identity rewrite the fixture constructor performs.
+	extraRules []fakecli.Rule
 }
 
 // newOMPCoreFixture builds a managed native Core OMP worker with the exact
 // private binding, session_start record and verified managed argv. The send
 // reply deliberately has started=false: only the private observer can prove
 // receipt on this path.
+// ompScreenRead is the visible read of t7 that dispatch's editor-proof
+// takes: the given screen answers the read.
+func ompScreenRead(t *testing.T, screen string, call int) fakecli.Rule {
+	t.Helper()
+	rule := ompScreenReadAt(ompCoreAddress, screen)
+	rule.Call = call
+	return rule
+}
+
+// ompScreenReadAt is the visible-read rule for an arbitrary managed address.
+func ompScreenReadAt(address, screen string) fakecli.Rule {
+	body, err := json.Marshal(map[string]any{"text": screen, "complete": true, "how": "screen"})
+	if err != nil {
+		panic(err)
+	}
+	return fakecli.Rule{Argv: []string{"read", address, "--lines", "0", "--json"}, Stdout: string(body)}
+}
+
+// ompEditorScreenText is the live managed composer footer: the settled editor
+// takes input, so dispatch is admitted on it.
+const ompEditorScreenText = "π > ◔ Fixture Model > 🗑 work ▶── 22% ── 33K─\n╰─ ⇧⇥ to change thinking effort\n"
+
+// ompWizardScreenText is a settled first-use setup wizard frame: step line,
+// question, provider picker and the wizard footer as last visible content.
+const ompWizardScreenText = `
+   ████████████
+      ██  ██
+      ▒▒  ██
+      omp
+Setup step 1 of 6
+Sign in to your providers
+╭─ Select provider to login ────────────────────╮
+│ ❯ Anthropic (Claude Pro/Max)                │ │
+╰───────────────────────────────────────────────╯
+↑/↓ select · ⏎ confirm · ⎋ skip · ⌃C exit setup
+`
+
+// ompEditorRead is the default visible-read answer of a managed worker whose
+// editor is settled; a caller rule placed before it can answer a wizard.
+func ompEditorRead() fakecli.Rule {
+	body, _ := json.Marshal(map[string]any{"text": ompEditorScreenText, "complete": true, "how": "screen"})
+	return fakecli.Rule{Argv: []string{"read", ompCoreAddress, "--lines", "0", "--json"}, Stdout: string(body)}
+}
+
 func newOMPCoreFixture(t *testing.T, rules ...fakecli.Rule) *ompCoreFixture {
 	t.Helper()
 	all := append(guardProbeRules(), []fakecli.Rule{
 		{Argv: []string{"send", "--if", "idle", "--json", "--", ompCoreAddress}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`},
 	}...)
 	all = append(all, rules...)
+	// The dispatch editor-proof reads the visible screen after admission;
+	// unless a caller rule answers it first, the editor is settled.
+	all = append(all, ompEditorRead())
 	f := newDispatchHcFixture(t, all)
 	policy, err := spawn.OMPManagedPolicy(f.env, f.root, "implementer")
 	if err != nil {
@@ -139,10 +191,22 @@ func (f *ompCoreFixture) setGetRecord(t *testing.T, get string) {
 // setGetRecords scripts a distinct second read of the same address, so a
 // change between admission and the pre-send arm is deterministic.
 func (f *ompCoreFixture) setGetRecords(t *testing.T, first, second string) {
+	f.scriptGetRecords(t, first, second, 2, 0, "")
+}
+
+// setGetRecordsWaitedSecond answers the numbered read of the address only
+// after the wait file exists, so a bounded observation call can run out of
+// time in flight: the caller's own record is already logged, and a fixture
+// goroutine crosses the deadline while that call blocks.
+func (f *ompCoreFixture) setGetRecordsWaitedSecond(t *testing.T, first, second string, call int, waitFile string) {
+	f.scriptGetRecords(t, first, second, call, 0, waitFile)
+}
+
+func (f *ompCoreFixture) scriptGetRecords(t *testing.T, first, second string, call, delayMS int, waitFile string) {
 	t.Helper()
 	gets := []fakecli.Rule{{Argv: []string{"get", ompCoreAddress, "--json"}, ArgvPrefix: true, Stdout: first}}
 	if second != "" {
-		gets = append([]fakecli.Rule{{Argv: []string{"get", ompCoreAddress, "--json"}, ArgvPrefix: true, Call: 2, Stdout: second}}, gets...)
+		gets = append([]fakecli.Rule{{Argv: []string{"get", ompCoreAddress, "--json"}, ArgvPrefix: true, Call: call, Delay: delayMS, WaitFile: waitFile, Stdout: second}}, gets...)
 	}
 	all := append(guardProbeRules(), []fakecli.Rule{
 		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: hcDispatchCaller},
@@ -151,6 +215,8 @@ func (f *ompCoreFixture) setGetRecords(t *testing.T, first, second string) {
 	}...)
 	all = append(all, gets...)
 	all = append(all, fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", ompCoreAddress}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`})
+	all = append(all, f.extraRules...)
+	all = append(all, ompEditorRead())
 	// The executable is already installed; rewrite only its script config so
 	// the same fake answers with the foreign Core record.
 	body, err := json.Marshal(struct {
@@ -163,6 +229,43 @@ func (f *ompCoreFixture) setGetRecords(t *testing.T, first, second string) {
 	if err := os.WriteFile(filepath.Join(f.bin, "hc.json"), body, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// scriptScreenRead answers the dispatch editor-proof reads with the given
+// rule ahead of the settled-editor default, through any later identity
+// rewrite, so a scripted first-use frame decides phase one of a transition.
+func (f *ompCoreFixture) scriptScreenRead(t *testing.T, rule fakecli.Rule) {
+	t.Helper()
+	f.extraRules = append(f.extraRules, rule)
+	f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv()))
+}
+
+// clearScriptedScreenReads drops the scripted first-use frames — the
+// operator finished or skipped the remaining setup steps — and restores the
+// settled-editor default for every later visible read.
+func (f *ompCoreFixture) clearScriptedScreenReads(t *testing.T) {
+	t.Helper()
+	f.extraRules = nil
+	f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv()))
+}
+
+// bindRecoveryPending marks the fixture binding the way a blocked managed
+// spawn does, so a test can exercise the first-use recovery contract.
+func (f *ompCoreFixture) bindRecoveryPending(t *testing.T) {
+	t.Helper()
+	if !ompevents.MarkStartupRecovery(context.Background(), f.sd, "worker") {
+		t.Fatal("could not mark the fixture binding as pending first-use recovery")
+	}
+}
+
+// recoveryPending reports the persisted first-use recovery mark.
+func (f *ompCoreFixture) recoveryPending(t *testing.T) bool {
+	t.Helper()
+	state, ok := ompevents.ReadLaunchState(context.Background(), f.sd, "worker")
+	if !ok {
+		t.Fatal("the fixture binding is unreadable")
+	}
+	return state.RecoveryPending
 }
 
 // setCompactWait makes the single guarded send wait until the test has
@@ -599,6 +702,8 @@ func (f *ompCoreFixture) setGetSequence(t *testing.T, gets ...string) {
 	}...)
 	all = append(all, rules...)
 	all = append(all, fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", ompCoreAddress}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`})
+	all = append(all, f.extraRules...)
+	all = append(all, ompEditorRead())
 	body, err := json.Marshal(struct {
 		Log   string         `json:"log"`
 		Rules []fakecli.Rule `json:"rules"`
@@ -757,6 +862,511 @@ func TestDispatchHcManagedOMPDecisionTail(t *testing.T) {
 			} else if !strings.Contains(stderr, "managed native OMP launch identity or policy could not be proven") {
 				t.Fatalf("refused without identity diagnostic: %q", stderr)
 			}
+		})
+	}
+}
+
+// TestDispatchHcManagedOMPWizardBlocksUntilEditor is the GitHub #62 consumer
+// recovery: the same simulated managed worker, bound by the blocked spawn,
+// refuses an ordinary dispatch while the first-use wizard owns the screen —
+// nothing is sent and no task pointer is written — and admits the identical
+// dispatch once the operator has finished setup and the editor is the
+// visible frame.
+func TestDispatchHcManagedOMPWizardBlocksUntilEditor(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	// The wizard answers every visible read in phase one: the recovery
+	// model has no screen-marker shortcut, so phase two switches the
+	// scripted screen by dropping this rule through setGetRecord.
+	f.scriptScreenRead(t, ompScreenRead(t, ompWizardScreenText, 0))
+	f.bindRecoveryPending(t)
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the wizard refusal with empty stdout", code, out, stderr)
+	}
+	const refuseWizard = "dispatch: OMP's first-use setup wizard owns the input; finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch again; nothing was sent"
+	if line := "soho: " + refuseWizard + "\n"; stderr != line {
+		t.Fatalf("stderr=%q, want the exact wizard refusal %q", stderr, line)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+		t.Fatalf("sends=%d want zero while the wizard owns the screen: %#v", len(sends), sends)
+	}
+	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+		t.Fatalf("task pointer written while the wizard owned the screen: %v", err)
+	}
+	if !f.recoveryPending(t) {
+		t.Fatal("a refused dispatch must leave the launch marked as pending recovery")
+	}
+
+	// The operator finished or skipped the remaining steps: the scripted
+	// screen becomes the editor and the identical dispatch is admitted.
+	f.clearScriptedScreenReads(t)
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr = f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0 after the editor drew: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one after recovery: %#v", len(sends), sends)
+	}
+	if f.recoveryPending(t) {
+		t.Fatal("the admitted dispatch proved the editor and must clear the pending-recovery mark")
+	}
+}
+
+// ompCapturedScreen reads a sanitized first-use frame captured from the
+// GitHub #62 native receipts, committed under internal/startup/testdata.
+func ompCapturedScreen(t *testing.T, name string) string {
+	t.Helper()
+	input, err := os.ReadFile(filepath.Join(packageDir, "..", "startup", "testdata", name))
+	if err != nil {
+		t.Fatalf("read captured frame %s: %v", name, err)
+	}
+	return string(input)
+}
+
+// TestDispatchHcManagedOMPSetupSavedFrameWaitsForComposer is the captured
+// recovery sequence on one pending generation (GitHub #62 review F1): the
+// frame the real receipt holds right after the operator's last Escape —
+// artwork with a "Setup saved" toast, the editor not drawn yet — reads as
+// ordinary output but proves no composer, so the ordinary dispatch refuses
+// before any input or task state and keeps the mark; the very same
+// dispatch is admitted once the captured editor frame — the real capture
+// with its optional thinking-effort hint removed — answers the read.
+func TestDispatchHcManagedOMPSetupSavedFrameWaitsForComposer(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	// The fixture chdirs, so the captured frames load before it is built.
+	setupSaved := ompCapturedScreen(t, "omp-setupsaved.txt")
+	editorNoHint := ompCapturedScreen(t, "omp-editor-nohint.txt")
+	// Fixture precondition (review F1): recovery is proven on a frame that
+	// truly lacks the optional hint, never on the hinted footer shape.
+	if strings.Contains(editorNoHint, "⇧⇥ to change thinking effort") {
+		t.Fatal("fixture precondition: the dispatch recovery proof must run with the thinking-effort hint absent")
+	}
+	f := newOMPCoreFixture(t)
+	f.scriptScreenRead(t, ompScreenRead(t, setupSaved, 0))
+	f.bindRecoveryPending(t)
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the missing-composer refusal with empty stdout", code, out, stderr)
+	}
+	const refuseNoComposer = "dispatch: OMP is still pending its first-use setup and this frame does not yet prove the editor footer; dispatch again once the composer is visible in the worker terminal; nothing was sent"
+	if line := "soho: " + refuseNoComposer + "\n"; stderr != line {
+		t.Fatalf("stderr=%q, want the exact missing-composer refusal %q", stderr, line)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+		t.Fatalf("sends=%d want zero while the editor has not drawn: %#v", len(sends), sends)
+	}
+	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+		t.Fatalf("task pointer written while the editor had not drawn: %v", err)
+	}
+	if !f.recoveryPending(t) {
+		t.Fatal("a frame without composer evidence must leave the launch marked as pending recovery")
+	}
+
+	// The editor draws: the captured hint-free editor frame answers the
+	// next read and the identical dispatch recovers the launch. The
+	// scripted setup-saved rule is dropped first because a Call 0 rule
+	// answers every matching read.
+	f.clearScriptedScreenReads(t)
+	f.scriptScreenRead(t, ompScreenRead(t, editorNoHint, 0))
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr = f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0 once the composer proves itself: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one after recovery: %#v", len(sends), sends)
+	}
+	if f.recoveryPending(t) {
+		t.Fatal("the admitted dispatch proved the composer and must clear the pending-recovery mark")
+	}
+}
+
+// TestDispatchHcManagedOMPEditorUnprovenRefuses is the negative: an
+// unreadable screen on an otherwise fully proven managed worker is not
+// proof of a ready editor. The dispatch refuses before typing or saving
+// task state, and the worker and its row stay untouched.
+func TestDispatchHcManagedOMPEditorUnprovenRefuses(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	f.scriptScreenRead(t, fakecli.Rule{Argv: []string{"read", ompCoreAddress, "--lines", "0", "--json"}, Call: 1, Code: 1, Stderr: "terminal is not readable"})
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the unproven-editor refusal", code, out, stderr)
+	}
+	const refuseUnproven = "dispatch: cannot prove the OMP editor is ready for input (the visible screen evidence is incomplete); inspect the worker terminal and retry; nothing was sent"
+	if line := "soho: " + refuseUnproven + "\n"; stderr != line {
+		t.Fatalf("stderr=%q, want the exact unproven refusal %q", stderr, line)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+		t.Fatalf("sends=%d want zero on an unreadable screen: %#v", len(sends), sends)
+	}
+	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+		t.Fatalf("task pointer written on an unreadable screen: %v", err)
+	}
+}
+
+// watchOMPCoreModel answers every model request of the fixture generation
+// with a receipt carrying the exact request identity, the way the managed
+// decision extension does.
+func watchOMPCoreModel(t *testing.T, sd, generation, model, thinking, effective string, levels []string) {
+	t.Helper()
+	genDir := filepath.Join(sd, "omp-events", generation)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			raw, err := os.ReadFile(filepath.Join(genDir, ompevents.ModelRequestFile))
+			if err != nil {
+				continue
+			}
+			var req map[string]any
+			if json.Unmarshal(raw, &req) != nil {
+				continue
+			}
+			receipt := map[string]any{"v": 1, "generation": req["generation"], "terminal": req["terminal"],
+				"session": req["session"], "pid": req["pid"], "request_id": req["request_id"],
+				"model": model, "thinking": thinking, "effective": effective}
+			if thinking == "reported" {
+				receipt["levels"] = levels
+			} else {
+				receipt["effective"] = nil
+			}
+			body, _ := json.Marshal(receipt)
+			_ = os.WriteFile(filepath.Join(genDir, ompevents.ModelReceiptFile), append(body, '\n'), 0o600)
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+}
+
+func ompCoreBinding(t *testing.T, sd string) ompevents.LaunchState {
+	t.Helper()
+	state, ok := ompevents.ReadLaunchState(context.Background(), sd, "worker")
+	if !ok {
+		t.Fatal("the fixture binding is unreadable")
+	}
+	return state
+}
+
+// TestDispatchHcManagedOMPRecoveryCapturesModelBaseline is GitHub #62
+// review F2 at the dispatch entry: a decision-managed launch retained by
+// the setup wizard never took the spawn-side model sample, so the
+// dispatch that proves the editor over the pending mark takes the same
+// baseline through the decision handler and clears the mark in one write
+// — the shape a later compatible reuse of this worker compares against.
+// The brief is still sent exactly once, and no warning accompanies the
+// confirmed recovery.
+func TestDispatchHcManagedOMPRecoveryCapturesModelBaseline(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	// The confirming capture runs a bounded model query before the send, so
+	// this fast-arrival fixture gives the send-receipt watcher a window that
+	// stays comfortable under race timing.
+	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "5"
+	f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+	f.bindRecoveryPending(t)
+	watchOMPCoreModel(t, f.sd, ompCoreGeneration, "fixture/model", "reported", "high", []string{"low", "high"})
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+	if strings.Contains(stderr, "warning") {
+		t.Fatalf("a confirmed recovery warned: %s", stderr)
+	}
+	state := ompCoreBinding(t, f.sd)
+	if state.RecoveryPending {
+		t.Fatal("the capture must clear the recovery mark")
+	}
+	if state.LaunchModel != "fixture/model" || state.ModelState != "reported" || state.EffectiveAtLaunch != "high" {
+		t.Fatalf("the recovery did not persist the baseline a later reuse compares against: %+v", state)
+	}
+}
+
+// TestDispatchHcManagedOMPRecoveryInconclusiveKeepsBriefAndMark is the
+// retryable half of review F2: when no model receipt answers, the recovery
+// is inconclusive, not a failure. The editor is proven, so the brief still
+// goes out exactly once; the mark stays, independent compact stays
+// registered, the binding gains no model fields, and one warning names the
+// retry.
+func TestDispatchHcManagedOMPRecoveryInconclusiveKeepsBriefAndMark(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	// The inconclusive capture waits out the bounded query timeout before the
+	// send, so this fast-arrival fixture gives the send-receipt watcher a
+	// window that stays comfortable under race timing.
+	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "5"
+	f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+	f.bindRecoveryPending(t)
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0: an unavailable model receipt must not refuse the proven editor: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+	const warnLine = "dispatch: the editor is proven but the model baseline of 'worker' could not be sampled; the recovery mark stays and independent compact stays registered until a later dispatch captures it"
+	if !strings.Contains(stderr, warnLine) {
+		t.Fatalf("stderr=%q, want the retryable-baseline warning", stderr)
+	}
+	state := ompCoreBinding(t, f.sd)
+	if !state.RecoveryPending {
+		t.Fatal("an inconclusive capture must leave the mark set for the next dispatch to retry")
+	}
+	if state.LaunchModel != "" || state.ModelState != "" || state.EffectiveAtLaunch != "" {
+		t.Fatalf("an inconclusive capture attached model state anyway: %+v", state)
+	}
+}
+
+// TestDispatchHcManagedOMPRecoveryOlderGenerationClearsMarkWithoutBaseline
+// is the older-generation control: an 11-token launch without the decision
+// handler cannot answer a model query, so its recovery keeps the plain
+// mark clear — no baseline is invented and no warning is printed.
+func TestDispatchHcManagedOMPRecoveryOlderGenerationClearsMarkWithoutBaseline(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	f.bindRecoveryPending(t)
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+	if strings.Contains(stderr, "warning") {
+		t.Fatalf("the plain mark clear warned: %s", stderr)
+	}
+	state := ompCoreBinding(t, f.sd)
+	if state.RecoveryPending {
+		t.Fatal("the older-generation recovery must still clear the mark")
+	}
+	if state.LaunchModel != "" || state.ModelState != "" || state.EffectiveAtLaunch != "" {
+		t.Fatalf("a generation without the decision handler invented a baseline: %+v", state)
+	}
+}
+
+// TestCompactHcManagedOMPDispatchProofMustMatchIdentity is the GitHub #62
+// review F2 negative: the in-dispatch compact phase overrides the pending
+// first-use mark only on its own admission re-joining the very identity the
+// dispatch proved. A proof naming another launch (or no launch at all) gets
+// the standalone refusal unchanged — exit 4 before any input, with the mark
+// and the task state intact.
+func TestCompactHcManagedOMPDispatchProofMustMatchIdentity(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	foreign := managedOMPCoreID{address: "t9"}
+	for _, tc := range []struct {
+		name  string
+		proof *managedOMPCoreID
+	}{
+		{name: "proof names another launch", proof: &foreign},
+		{name: "no proof was carried", proof: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOMPCoreFixture(t)
+			unpinCompactNow(t)
+			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+			f.bindRecoveryPending(t)
+			waitFile := filepath.Join(f.bin, "compact-ready")
+			f.setCompactWait(t, waitFile)
+			f.watchCompactCoreEvents(t, "ok", false, waitFile)
+			result := func() (result compactStepResult) {
+				defer func() {
+					if value := recover(); value != nil {
+						exitErr, ok := value.(*platform.ExitError)
+						if !ok {
+							panic(value)
+						}
+						result.Code = exitErr.Code
+					}
+				}()
+				return compactRunWithScreens("worker", "t7", "omp", "implementer", "", "", 3000, f.ctx, f.env, f.root, true, tc.proof)
+			}()
+			if result.Code != 4 {
+				t.Fatalf("code=%d want 4 (the pending mark still refuses this phase)", result.Code)
+			}
+			if sends := compactCoreSends(t, f); len(sends) != 0 {
+				t.Fatalf("sends=%d want zero (no /compact input): %#v", len(sends), sends)
+			}
+			if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+				t.Fatalf("refused compact mutated task state: %v", err)
+			}
+			if !f.recoveryPending(t) {
+				t.Fatal("a refused compact must leave the recovery mark for dispatch")
+			}
+		})
+	}
+}
+
+// TestDispatchHcManagedOMPCompactThenBriefPendingRecovery is GitHub #62
+// review F2 at the dispatch entry: the dispatch that proved the editor over
+// a pending first-use mark keeps its compacting variant even when the model
+// sample stays inconclusive — one /compact and then the brief, in order, on
+// the caller's own editor proof. The pending mark describes the missing
+// baseline the next dispatch retries, not the editor the caller proved. The
+// captured and older-generation controls clear the mark inside the same
+// recovery, so their identical compact phase needs no exception at all.
+func TestDispatchHcManagedOMPCompactThenBriefPendingRecovery(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	const warnLine = "dispatch: the editor is proven but the model baseline of 'worker' could not be sampled; the recovery mark stays and independent compact stays registered until a later dispatch captures it"
+	for _, tc := range []struct {
+		name     string
+		decision bool
+		answer   bool
+		wantMark bool
+		flip     bool // the session changes after compact admission, before its input
+		slow     bool // the near-send rejoin read outlives the compact budget
+	}{
+		{name: "inconclusive sample still compacts then sends", decision: true, wantMark: true},
+		{name: "captured baseline compacts then sends", decision: true, answer: true},
+		{name: "older generation compacts then sends"},
+		{name: "session flip after compact admission refuses the input", decision: true, wantMark: true, flip: true},
+		{name: "slow near-send rejoin hits the compact timeout, not a drift refusal", decision: true, wantMark: true, slow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOMPCoreFixture(t)
+			unpinCompactNow(t)
+			f.env["SOHO_PROMPT_CHECK_SECONDS"] = "5"
+			if tc.slow {
+				f.env["SOHO_COMPACT_TIMEOUT"] = "1s"
+				// GitHub #62 round-3 review F1: on the pending-mark bypass
+				// the Core reads are the dispatch admission, the compact
+				// admission identity read and the near-send rejoin (the
+				// silent sample itself answers nothing). The third read
+				// answers only after 4 s while the compact budget is 1 s:
+				// the read must die with its own deadline and the compact
+				// timeout must answer — not a session-change refusal, not
+				// a wait past the limit, and no input.
+				healthy := ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision())
+				f.scriptGetRecords(t, healthy, healthy, 3, 4000, "")
+			} else if tc.decision {
+				f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+			}
+			f.bindRecoveryPending(t)
+			if tc.answer {
+				watchOMPCoreModel(t, f.sd, ompCoreGeneration, "fixture/model", "reported", "high", []string{"low", "high"})
+			}
+			if tc.flip {
+				oldHook := compactRecoveryRejoinHook
+				t.Cleanup(func() { compactRecoveryRejoinHook = oldHook })
+				// A manual /new under the same PID and address lands while
+				// the compact phase runs, after its admission re-joined
+				// the proven session and before the input goes out.
+				compactRecoveryRejoinHook = func() {
+					line := ompCoreSwitchEvent(9_000_000, "01a21f48-0000-4000-8000-000000000001", ompCoreSession)
+					file, err := os.OpenFile(f.eventFile, os.O_APPEND|os.O_WRONLY, 0o600)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer file.Close()
+					if _, err := file.WriteString(line); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			waitFile := filepath.Join(f.bin, "compact-ready")
+			f.setCompactWait(t, waitFile)
+			f.watchCompactCoreEvents(t, "ok", true, waitFile)
+			started := time.Now()
+			code, out, stderr := f.run(t, "worker", f.brief, "--compact", "--no-wait")
+			if tc.slow {
+				if code != 9 || !strings.Contains(out, `"status":"timeout"`) ||
+					!strings.Contains(stderr, "the compact step of 'worker' did not finish (exit 9); the brief was not sent") {
+					t.Fatalf("code=%d out=%q stderr=%q, want the bounded compact timeout", code, out, stderr)
+				}
+				if elapsed := time.Since(started); elapsed > 3*time.Second {
+					t.Fatalf("dispatch took %s; the 1s compact budget must bound the rejoin read itself, not just its classification (the silent sample spends one second before the compact phase; the delayed answer alone would need four)", elapsed)
+				}
+				if sends := compactCoreSends(t, f); len(sends) != 0 {
+					t.Fatalf("sends=%q, want zero input around the slow rejoin", sends)
+				}
+				if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+					t.Fatalf("the compact timeout wrote task state: %v", err)
+				}
+				if entries, err := os.ReadDir(filepath.Join(f.sd, "briefs")); err != nil || len(entries) != 0 {
+					t.Fatalf("briefs=%v err=%v, want none", entries, err)
+				}
+				if !f.recoveryPending(t) {
+					t.Fatal("the compact timeout must leave the recovery mark for dispatch")
+				}
+				f.assertHcNeverTouchedHerdr(t)
+				return
+			}
+			if tc.flip {
+				if code != 4 || out != "" || !strings.Contains(stderr, "changed before the /compact input") {
+					t.Fatalf("code=%d out=%q stderr=%q, want the near-send session refusal", code, out, stderr)
+				}
+				if sends := compactCoreSends(t, f); len(sends) != 0 {
+					t.Fatalf("sends=%q, want zero input after the session flip", sends)
+				}
+				if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+					t.Fatalf("refused compact phase wrote task state: %v", err)
+				}
+				if !f.recoveryPending(t) {
+					t.Fatal("the refused compact phase must leave the recovery mark for dispatch")
+				}
+				f.assertHcNeverTouchedHerdr(t)
+				return
+			}
+			if code != 0 || dispatchHcOutputStatus(t, out) != "submitted" {
+				t.Fatalf("code=%d out=%s stderr=%s, want the brief submitted", code, out, stderr)
+			}
+			if !strings.Contains(stderr, "compacted 'worker' in ") {
+				t.Fatalf("missing compact note: %q", stderr)
+			}
+			sends := compactCoreSends(t, f)
+			if len(sends) != 2 || sends[0] != "/compact" || !strings.HasPrefix(sends[1], "Read the file ") {
+				t.Fatalf("sends=%q, want /compact then one brief, in order", sends)
+			}
+			proofs := 0
+			for _, call := range f.hcCalls(t) {
+				if len(call.Argv) > 0 && call.Argv[0] == "read" {
+					proofs++
+				}
+			}
+			if proofs != 1 {
+				t.Fatalf("editor-proof reads = %d, want exactly one (the compact path stays screen-blind)", proofs)
+			}
+			if got := strings.Contains(stderr, "warning"); got != tc.wantMark {
+				t.Fatalf("warning present=%v want %v: %s", got, tc.wantMark, stderr)
+			}
+			if tc.wantMark && !strings.Contains(stderr, warnLine) {
+				t.Fatalf("stderr=%q, want the retryable-baseline warning", stderr)
+			}
+			state := ompCoreBinding(t, f.sd)
+			if state.RecoveryPending != tc.wantMark {
+				t.Fatalf("recovery mark=%v want %v", state.RecoveryPending, tc.wantMark)
+			}
+			if tc.wantMark && (state.LaunchModel != "" || state.ModelState != "" || state.EffectiveAtLaunch != "") {
+				t.Fatalf("the inconclusive recovery attached a baseline anyway: %+v", state)
+			}
+			if tc.answer && (state.LaunchModel != "fixture/model" || state.ModelState != "reported" || state.EffectiveAtLaunch != "high") {
+				t.Fatalf("the captured baseline did not persist: %+v", state)
+			}
+			if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); err != nil {
+				t.Fatalf("task pointer missing: %v", err)
+			}
+			f.assertHcNeverTouchedHerdr(t)
 		})
 	}
 }

@@ -1,6 +1,7 @@
 package spawn
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -358,6 +359,7 @@ func TestSpawnNativeOMPReuseUsesActualFreshRow(t *testing.T) {
 	rules := append(hcFixtureRules(), []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 		{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+		managedOMPReadEditor(),
 	}...)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
@@ -563,4 +565,71 @@ func TestSpawnNativeOMPReuseModelIdentity(t *testing.T) {
 			t.Fatalf("absent sample was not refused: exit=%+v out=%s stderr=%s", exit, out, stderr)
 		}
 	})
+}
+
+// TestSpawnNativeOMPReuseAfterRecoveryCapture proves the review F2
+// composition through the normal reuse entry: the launch a blocked start
+// retained (mark set, no baseline) takes its model baseline exactly the
+// way the recovering dispatch captures it (ompevents.CaptureRecoveryModel),
+// and the compatible spawn then reuses this same identity with matching
+// model and effort. Its second subtest keeps the reuse gate closed on the
+// inconclusive variant: no baseline was taken, so the reuse still refuses.
+func TestSpawnNativeOMPReuseAfterRecoveryCapture(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // the reuse success path reads the private binding through the no-follow open
+	for _, tc := range []struct {
+		name        string
+		answerQuery bool
+	}{
+		{name: "captured baseline keeps the recovered worker reusable", answerQuery: true},
+		{name: "inconclusive capture leaves reuse refused", answerQuery: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNativeReuseFixture(t, managedOMPSessionA)
+			observer := filepath.Join(filepath.Dir(f.eventFile), "observer-v1.ts")
+			record := nativeReuseRecordArgv(managedOMPSessionA, reusePID, "idle", "t1", nativeReuseArgvWithDecision(f.policy, observer))
+			f.installCoreGets(t, []fakecli.Rule{{Argv: []string{"get", reuseAddress, "--json"}, ArgvPrefix: true, Stdout: record}})
+			if !ompevents.MarkStartupRecovery(context.Background(), f.sd, "worker") {
+				t.Fatal("could not mark the fixture binding as pending first-use recovery")
+			}
+			if tc.answerQuery {
+				watchModelQuery(t, filepath.Join(f.sd, "omp-events", reuseGeneration), ompFixtureModel, "reported", "low", []string{"low", "high"})
+			}
+			outcome := ompevents.CaptureRecoveryModel(context.Background(), f.sd, "worker", ompevents.DecisionExpectation{
+				Generation: reuseGeneration, Terminal: reuseAddress, Session: managedOMPSessionA, PID: reusePID,
+			})
+			eventsBefore := mustRead(t, f.eventFile)
+			var bindingBefore string
+			if !tc.answerQuery {
+				// Review F3: the inconclusive capture runs with no responder
+				// at all; the matching responder starts only afterwards, so
+				// the reuse request is answered (the probe really ran) with
+				// the captured launch's model and effort. The refusal then
+				// comes from the empty baseline the inconclusive capture
+				// left behind, not from an unanswered query.
+				bindingBefore = mustRead(t, ompevents.StatePath(f.sd, "worker"))
+				watchModelQuery(t, filepath.Join(f.sd, "omp-events", reuseGeneration), ompFixtureModel, "reported", "low", []string{"low", "high"})
+			}
+			exit, out, stderr := f.runSpawn(t)
+			if tc.answerQuery {
+				if outcome != ompevents.RecoveryCaptured {
+					t.Fatalf("capture outcome = %v, want captured with the responder active", outcome)
+				}
+				if exit != nil || !spawnJSONHasField(t, out, `"reused": true`) {
+					t.Fatalf("reuse after the recovery capture was refused: exit=%+v out=%s stderr=%s", exit, out, stderr)
+				}
+				f.assertUnchanged(t, eventsBefore)
+				return
+			}
+			if outcome != ompevents.RecoveryCaptureInconclusive {
+				t.Fatalf("capture outcome = %v, want inconclusive with no responder", outcome)
+			}
+			if exit == nil || !strings.Contains(exit.Msg, "no matching verified managed OMP launch") {
+				t.Fatalf("reuse proceeded without a baseline: exit=%+v out=%s stderr=%s", exit, out, stderr)
+			}
+			f.assertUnchanged(t, eventsBefore)
+			if after := mustRead(t, ompevents.StatePath(f.sd, "worker")); after != bindingBefore {
+				t.Fatalf("the refused reuse changed the recovery binding:\nbefore=%s\nafter=%s", bindingBefore, after)
+			}
+		})
+	}
 }

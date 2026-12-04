@@ -16,6 +16,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -608,9 +609,18 @@ type compactPiFailure struct {
 	TerminalFailure bool
 }
 
+// compactRecoveryRejoinHook is a test seam fired immediately before the
+// in-dispatch compact send rejoins the proven first-use session. Production
+// leaves it nil.
+var compactRecoveryRejoinHook func()
+
 // compactRunWithScreens carries the local diagnostic path to dispatch without
-// changing standalone compact's stderr or JSON contract.
-func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutMS int64, ctx *core.Config, env platform.Env, cwd string, inDispatch bool) (result compactStepResult) {
+// changing standalone compact's stderr or JSON contract. An in-dispatch call
+// may pass the editor proof the dispatch itself just made over a pending
+// first-use recovery (GitHub #62 review F2): the compact phase then runs on
+// that proof when its own admission re-joins the very same core identity.
+// Standalone compact never passes a proof and keeps refusing on the mark.
+func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutMS int64, ctx *core.Config, env platform.Env, cwd string, inDispatch bool, ompRecoveryProof ...*managedOMPCoreID) (result compactStepResult) {
 	// phaseStart is taken before the deadline starts, so the elapsed_ms a
 	// timeout reports is never below the limit (a coarse clock included).
 	phaseStart := time.Now()
@@ -672,6 +682,11 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	// the legacy screen/keypress path.
 	managedCoreCompact := false
 	var coreArm *managedOMPCompactArm
+	// ompCompactProof names the dispatch's editor proof once the pending-mark
+	// bypass is taken; the managed send below then rejoins it (GitHub #62
+	// review F2). It stays nil for standalone compact and for a worker whose
+	// recovery already cleared the mark.
+	var ompCompactProof *managedOMPCoreID
 	if kind == "omp" && env.Get("SOHO_TRANSPORT") == "hc" {
 		callTimeout := herdr.Timeout
 		if deadline, ok := budgetCtx.Deadline(); ok {
@@ -688,6 +703,25 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 				core.DieFriction("compact: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, frictionLogPath, "compact")
 			}
 			core.DieFriction("compact: managed native OMP launch identity or policy could not be proven; nothing was sent", 2, frictionLogPath, "compact")
+		}
+		// GitHub #62: a blocked managed start joins its binding so the
+		// operator can recover by dispatching once the wizard is gone, but
+		// the wizard still owns the input while the recovery mark stands.
+		// Independent compact refuses here — before pinning the receipt,
+		// before any send and before any task-state change — with zero
+		// screen reads, keeping the established-worker read-free contract.
+		// A compacting dispatch may pass its own editor proof (review F2):
+		// the mark then stays a retryable baseline note, not a refusal, only
+		// when this phase's admission re-joined the exact proven identity.
+		var proof *managedOMPCoreID
+		if len(ompRecoveryProof) > 0 {
+			proof = ompRecoveryProof[0]
+		}
+		if bound, ok := ompevents.ReadLaunchState(context.Background(), sd, agent); ok && bound.RecoveryPending {
+			if !(inDispatch && proof != nil && sameManagedCoreID(id, *proof)) {
+				core.DieFriction("compact: OMP is still pending its first-use setup (the setup wizard may own its input); finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch to this worker once its editor is visible; /compact was not sent", 4, frictionLogPath, "compact")
+			}
+			ompCompactProof = proof
 		}
 		coreArm = armManagedOMPCompact(budget.svc, sd, agent, pane, id, row)
 		if coreArm == nil {
@@ -879,6 +913,39 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 		}
 	}
 	if managedCoreCompact {
+		if ompCompactProof != nil {
+			// GitHub #62 review F2: the pending-mark bypass rests on the
+			// dispatch's own editor proof, so rejoin the proven binding,
+			// generation and session once more immediately before the Core
+			// write — as close to the send as the existing transport
+			// permits (the guarded send's precondition is terminal status,
+			// not the session). A same-address, same-PID session change
+			// (a manual /new or a binding replacement) refuses here with
+			// zero input; the interval between this rejoin and the Send
+			// below is the residual observation/write window, as the
+			// transport has no atomic session precondition.
+			if compactRecoveryRejoinHook != nil {
+				compactRecoveryRejoinHook()
+			}
+			// GitHub #62 round-3 review F1: this rejoin is a compact-phase
+			// wait, so the compact budget bounds the read and answers after
+			// it. The call is clipped to what the deadline leaves (the same
+			// clipping the admission applies), and once the read returns —
+			// answered or not — an expired budget takes the existing
+			// timeout result before the returned identity is interpreted,
+			// so a slow Core can never turn into a session-change refusal
+			// or a wait past the limit.
+			budget.check()
+			rejoinTimeout := herdr.Timeout
+			if deadline, ok := budgetCtx.Deadline(); ok {
+				rejoinTimeout = min(rejoinTimeout, time.Until(deadline))
+			}
+			current, currentOK := readManagedOMPCoreID(budget.svc, sd, agent, pane, transport.Call{Timeout: rejoinTimeout})
+			budget.check()
+			if !currentOK || !sameManagedCoreID(current, *ompCompactProof) {
+				core.DieFriction(fmt.Sprintf("compact: the proven first-use session of '%s' changed before the /compact input; nothing was sent", agent), 4, frictionLogPath, "compact")
+			}
+		}
 		// The same capability-negotiated, single guarded send as ordinary
 		// managed dispatch, addressed by the roster's own address. A busy or
 		// blocked guard keeps the existing observable compact failure; the

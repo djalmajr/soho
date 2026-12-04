@@ -99,6 +99,14 @@ func managedOMPEvents(sd, name, terminal string, brokenHistory bool) {
 	_ = os.WriteFile(state.EventFile, []byte(makeLine("session_start", managedOMPSessionA, "", 100)), 0o600)
 }
 
+// managedOMPReadEditor answers the first-use gate's visible read of t7
+// with the live composer footer: the ordinary editor, no first-use
+// evidence, so the managed start's ordinary success stands.
+func managedOMPReadEditor() fakecli.Rule {
+	return fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"},
+		Stdout: `{"text":"π > ◔ Fixture Model > 🗑 work ▶── 22% ── 33K─\n╰─ ⇧⇥ to change thinking effort\n","complete":true,"how":"screen"}`}
+}
+
 func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	args := []string{"worker", "--mcp", "inherit", "--approvals", "ask", "--model", ompFixtureModel, "--effort", "high"}
 	ready := func() []fakecli.Rule {
@@ -106,6 +114,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 			{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			{Argv: []string{"get", "t7", "--json"}, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+			managedOMPReadEditor(),
 		}
 	}
 
@@ -259,6 +268,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t8", "worker", "sX", "live", "idle", managedOMPPID)},
+			managedOMPReadEditor(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -281,6 +291,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Call: 2, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", 0)},
+			managedOMPReadEditor(),
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
@@ -408,4 +419,131 @@ func TestSpawnManagedOMPRefusesWhileSameNameLifecycleIsLocked(t *testing.T) {
 		t.Fatalf("refusal requested terminal.run")
 	}
 	assertHcOnlyReads(t, bin, calls)
+}
+
+// TestSpawnManagedOMPBlockedStartBindsRetainedOpening is the GitHub #62
+// F2 regression: a managed OMP start that the first-use gate blocks (exit
+// 7, blocked_at_startup) is a retained live worker, and dispatch admits
+// only on the bound address. The spawn must run the same post-start join a
+// successful start runs, so the retained roster row already carries the
+// terminal binding the operator's later dispatch requires. Without the
+// join the row keeps an anchored opening and an empty binding, and the
+// first dispatch after the wizard refuses forever.
+func TestSpawnManagedOMPBlockedStartBindsRetainedOpening(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // the join reads the private binding through the no-follow open
+	cwd, bin, state, env, ctx, sd := managedOMPFixture(t)
+	wizard, err := os.ReadFile(filepath.Join("..", "startup", "testdata", "omp-wizard-captured.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wizardBody, err := json.Marshal(map[string]any{"text": string(wizard), "complete": true, "how": "screen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedOMPRecord("t7", "worker", "sX", "live", "idle", managedOMPPID)},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Call: 1, Stdout: string(wizardBody)},
+		managedOMPReadEditor(),
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	conn.beforeRead = func(req []byte) {
+		if strings.Contains(string(req), "terminal.run") {
+			managedOMPEvents(sd, "worker", "t7", false)
+		}
+	}
+	exit, out, stderr, calls := spawnHcExitWithConn(t, bin,
+		[]string{"worker", "--mcp", "inherit", "--approvals", "ask", "--model", ompFixtureModel, "--effort", "high"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v, want exit 7 for the blocked managed start", exit)
+	}
+	if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) || !spawnJSONHasField(t, out.String(), `"pane_id": "t7"`) {
+		t.Fatalf("spawn result: %s", out.String())
+	}
+	row := rosterRow(t, state, "sX")
+	if row[0] != "worker" || row[1] != "t7" || row[2] != "omp" {
+		t.Fatalf("roster row %v, want the retained live row for t7", row)
+	}
+	bound, ok := ompevents.ReadLaunchState(context.Background(), sd, "worker")
+	if !ok || bound.Generation == "" || bound.Terminal != "t7" {
+		t.Fatalf("blocked start left the retained opening unbound: %+v ok=%v; dispatch can never join it", bound, ok)
+	}
+	if !bound.RecoveryPending {
+		t.Fatal("blocked start must mark the bound launch pending first-use recovery; independent compact would type into the wizard")
+	}
+	msg := stderr.String()
+	for _, want := range []string{"first-use setup wizard", "Escape", "dispatch"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("stderr = %q, want the operator guidance naming %q", msg, want)
+		}
+	}
+	for _, c := range calls {
+		if (c.Argv[0] == "kill" || c.Argv[0] == "rm") && len(c.Argv) > 1 && c.Argv[1] == "t7" {
+			t.Fatalf("the blocked start cleaned up the retained terminal: %v", c.Argv)
+		}
+	}
+}
+
+// TestSpawnOMPStartupOneSidedFooterKeepsLegacyReady is the GitHub #62
+// review F2 differential, ported from the reviewer's control: the captured
+// gate frame shades the skip hint on one side only, a frame the legacy
+// spawn observation window admitted before the managed gate existed. The
+// legacy window must still admit it immediately — no animation polling —
+// while the managed path holds the same frame through its artwork rule.
+// The inset both-sided hint keeps the animation path it always had and
+// resolves on the settled wizard.
+func TestSpawnOMPStartupOneSidedFooterKeepsLegacyReady(t *testing.T) {
+	frame, err := os.ReadFile("../startup/testdata/omp-splash-gate.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneSided := string(frame)
+	lines := strings.Split(oneSided, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "press ⏎ to skip") {
+			lines[i] = "░░ press ⏎ to skip ░░"
+			break
+		}
+	}
+	bothSided := strings.Join(lines, "\n")
+	for _, tc := range []struct {
+		name, frame string
+		reads       int
+		code        int
+	}{
+		{"one-sided footer admits immediately", oneSided, 1, 0},
+		// The inset hint keeps the animation path: the window polls, the
+		// settled wizard answers the second read, and the legacy window
+		// blocks on the wizard exactly as it did before the managed gate.
+		{"inset both-sided footer polls the animation", bothSided, 2, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const pane = "w1:p2"
+			rules := []fakecli.Rule{{
+				Argv: []string{"agent", "read", pane, "--source", "visible"},
+				Call: 2, Stdout: ompWizardScreen,
+			}}
+			f := newOMPSpawnFixture(t, append(append([]fakecli.Rule{}, rules...), ompStartupRules(pane, tc.frame)...)...)
+			code, _, _, _, calls := runLaneModelSpawn(t, f, ompStartupArgs(pane))
+			observed := ompStartupCalls(t, calls, pane)
+			t.Logf("legacy_spawn_exit=%d observations=%v", code, observed)
+			if code != tc.code {
+				t.Fatalf("legacy spawn must preserve the prior %s behavior, got exit %d want %d", tc.name, code, tc.code)
+			}
+			reads := 0
+			for _, command := range observed {
+				if command == "read" {
+					reads++
+				}
+			}
+			if reads != tc.reads {
+				t.Fatalf("observation reads=%d want %d: %v", reads, tc.reads, observed)
+			}
+			if tc.reads == 1 && strings.Join(observed, " ") != "start get read get" {
+				t.Fatalf("the admitted frame must not trigger animation polling: %v", observed)
+			}
+		})
+	}
 }
