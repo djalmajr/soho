@@ -184,22 +184,14 @@ func SendAssignmentMessage(options AssignmentMessageOptions) (collaboration.Deli
 	if err != nil || !collaboration.SameParticipant(to, current) {
 		return refused(errors.New("recipient session changed before submission"))
 	}
-	// A recipient whose current identity is a retired worker kind takes no
-	// new assignment input: the row stays observable, reportable and
-	// cleanable, but the historical CLI gets no prompt. On the herdr route
-	// the pane's own live agent get decides, so a pane now running an
-	// active kind keeps its routing and a get that reports no kind sends
-	// nothing on inference alone; the hc terminal record reports no kind,
-	// so there the participant kind stands, re-confirmed unchanged
-	// against the current roster row for the same pane by the identity
-	// check above. Without a proven retired kind the delivery is left
-	// alone. The refusal precedes the submission and the delivery log,
-	// so no assignment delivery is recorded for a retired recipient.
-	recipientKind := liveKind
-	if isHc {
-		recipientKind = to.Kind
+	// Herdr's pane lookup can establish retirement directly. The final
+	// participant check also establishes the kind for the same recipient,
+	// including when the pane lookup omits it or the transport is hc.
+	retired := agentexec.RetiredKind(liveKind)
+	if retired == "" {
+		retired = agentexec.RetiredKind(current.Kind)
 	}
-	if retired := agentexec.RetiredKind(recipientKind); retired != "" {
+	if retired != "" {
 		return refused(fmt.Errorf("%s: %s; nothing was sent", to.Name, agentexec.RetiredMessage(retired)))
 	}
 	if time.Now().After(deadline) {

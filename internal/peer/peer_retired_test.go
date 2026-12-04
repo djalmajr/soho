@@ -196,11 +196,10 @@ func TestSendRetiredSwitchAfterResolution(t *testing.T) {
 	}
 }
 
-// hosting the given assistant kind, in the roster and in its live agent
-// get (the participant re-verification requires the two to agree).
-func retiredAssignedFixture(t *testing.T, reviewerKind string) (*fixture, collaboration.Store, collaboration.Assignment) {
+// retiredAssignedFixture keeps the reviewer registration and named live
+// lookup in agreement. The pane-addressed lookup can report a different kind.
+func retiredAssignedFixture(t *testing.T, reviewerKind, addressedKind string) (*fixture, collaboration.Store, collaboration.Assignment) {
 	t.Helper()
-	liveKind := reviewerKind
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -208,8 +207,8 @@ func retiredAssignedFixture(t *testing.T, reviewerKind string) (*fixture, collab
 	skill, _ := filepath.Abs(filepath.Join("..", "..", "skills", "soho"))
 	rules := []fakecli.Rule{
 		{Argv: []string{"agent", "get", "author"}, Stdout: workerAgent("author", "ws:p1", "codex", dir, "a1")},
-		{Argv: []string{"agent", "get", "reviewer"}, Stdout: workerAgent("reviewer", "ws:p2", liveKind, dir, "r1")},
-		{Argv: []string{"agent", "get", "ws:p2"}, Stdout: workerAgent("reviewer", "ws:p2", liveKind, dir, "r1")},
+		{Argv: []string{"agent", "get", "reviewer"}, Stdout: workerAgent("reviewer", "ws:p2", reviewerKind, dir, "r1")},
+		{Argv: []string{"agent", "get", "ws:p2"}, Stdout: workerAgent("reviewer", "ws:p2", addressedKind, dir, "r1")},
 		{Argv: []string{"agent", "get", "ws:p1"}, Stdout: workerAgent("author", "ws:p1", "codex", dir, "a1")},
 		{Argv: []string{"agent", "read"}, ArgvPrefix: true, Stdout: "Worker is editing files\n"},
 		{Argv: []string{"agent", "prompt"}, ArgvPrefix: true},
@@ -247,30 +246,28 @@ func retiredAssignedFixture(t *testing.T, reviewerKind string) (*fixture, collab
 	return f, s, a
 }
 
-// TestAssignedSendRetiredRecipient is the assignment consumer for F1: the
-// assignment input path refuses a recipient whose current identity is a
-// retired kind before submitting and before recording a delivery; the
-// active recipient submits once as before. The herdr route decides from
-// the pane's live agent get; a roster/live kind mismatch never reaches
-// the refusal because the existing participant re-verification already
-// refuses the reused pane ("participant pane, workspace or session no
-// longer matches its registration", internal/collaboration/identity.go),
-// which is why the fixture keeps roster and live kind together.
+// Either live identity read can establish retirement before assignment input
+// or delivery logging. An active recipient still receives exactly one prompt.
 func TestAssignedSendRetiredRecipient(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		kind    string
-		refused bool
+		name          string
+		kind          string
+		addressedKind string
+		retired       string
 	}{
-		{"cursor", "cursor", true},
-		{"gemini", "gemini", true},
-		{"active-claude", "claude", false},
+		{"cursor", "cursor", "cursor", "cursor"},
+		{"gemini", "gemini", "gemini", "gemini"},
+		{"active-claude", "claude", "claude", ""},
+		{"kindless-addressed-cursor", "cursor", "", "cursor"},
+		{"kindless-addressed-gemini", "gemini", "", "gemini"},
+		{"kindless-addressed-active-claude", "claude", "", ""},
+		{"addressed-retirement-with-active-registration", "claude", "cursor", "cursor"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, s, a := retiredAssignedFixture(t, tc.kind)
+			f, s, a := retiredAssignedFixture(t, tc.kind, tc.addressedKind)
 			code, out, stderr := f.run([]string{"send", "reviewer", "question", "--assignment", a.ID, "--type", "review.question"})
 			prompts := assignmentPrompts(t, f)
-			if !tc.refused {
+			if tc.retired == "" {
 				if code != 0 || len(prompts) != 1 || !strings.Contains(out, `"status":"submitted"`) {
 					t.Fatalf("active recipient lost its delivery: code=%d prompts=%d out=%q stderr=%q", code, len(prompts), out, stderr)
 				}
@@ -279,7 +276,7 @@ func TestAssignedSendRetiredRecipient(t *testing.T) {
 			if code != 2 {
 				t.Fatalf("code=%d out=%q stderr=%q, want exit 2", code, out, stderr)
 			}
-			if !strings.Contains(stderr, fmt.Sprintf("worker kind '%s' is retired", tc.kind)) || !strings.Contains(stderr, "nothing was sent") {
+			if !strings.Contains(stderr, fmt.Sprintf("worker kind '%s' is retired", tc.retired)) || !strings.Contains(stderr, "nothing was sent") {
 				t.Fatalf("retirement diagnostic missing: stderr=%q", stderr)
 			}
 			if len(prompts) != 0 {
