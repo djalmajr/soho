@@ -191,10 +191,22 @@ func (f *ompCoreFixture) setGetRecord(t *testing.T, get string) {
 // setGetRecords scripts a distinct second read of the same address, so a
 // change between admission and the pre-send arm is deterministic.
 func (f *ompCoreFixture) setGetRecords(t *testing.T, first, second string) {
+	f.scriptGetRecords(t, first, second, 2, 0, "")
+}
+
+// setGetRecordsWaitedSecond answers the numbered read of the address only
+// after the wait file exists, so a bounded observation call can run out of
+// time in flight: the caller's own record is already logged, and a fixture
+// goroutine crosses the deadline while that call blocks.
+func (f *ompCoreFixture) setGetRecordsWaitedSecond(t *testing.T, first, second string, call int, waitFile string) {
+	f.scriptGetRecords(t, first, second, call, 0, waitFile)
+}
+
+func (f *ompCoreFixture) scriptGetRecords(t *testing.T, first, second string, call, delayMS int, waitFile string) {
 	t.Helper()
 	gets := []fakecli.Rule{{Argv: []string{"get", ompCoreAddress, "--json"}, ArgvPrefix: true, Stdout: first}}
 	if second != "" {
-		gets = append([]fakecli.Rule{{Argv: []string{"get", ompCoreAddress, "--json"}, ArgvPrefix: true, Call: 2, Stdout: second}}, gets...)
+		gets = append([]fakecli.Rule{{Argv: []string{"get", ompCoreAddress, "--json"}, ArgvPrefix: true, Call: call, Delay: delayMS, WaitFile: waitFile, Stdout: second}}, gets...)
 	}
 	all := append(guardProbeRules(), []fakecli.Rule{
 		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: hcDispatchCaller},
@@ -1221,10 +1233,12 @@ func TestDispatchHcManagedOMPCompactThenBriefPendingRecovery(t *testing.T) {
 		decision bool
 		answer   bool
 		wantMark bool
+		flip     bool // the session changes after compact admission, before its input
 	}{
 		{name: "inconclusive sample still compacts then sends", decision: true, wantMark: true},
 		{name: "captured baseline compacts then sends", decision: true, answer: true},
 		{name: "older generation compacts then sends"},
+		{name: "session flip after compact admission refuses the input", decision: true, wantMark: true, flip: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newOMPCoreFixture(t)
@@ -1237,10 +1251,45 @@ func TestDispatchHcManagedOMPCompactThenBriefPendingRecovery(t *testing.T) {
 			if tc.answer {
 				watchOMPCoreModel(t, f.sd, ompCoreGeneration, "fixture/model", "reported", "high", []string{"low", "high"})
 			}
+			if tc.flip {
+				oldHook := compactRecoveryRejoinHook
+				t.Cleanup(func() { compactRecoveryRejoinHook = oldHook })
+				// A manual /new under the same PID and address lands while
+				// the compact phase runs, after its admission re-joined
+				// the proven session and before the input goes out.
+				compactRecoveryRejoinHook = func() {
+					line := ompCoreSwitchEvent(9_000_000, "01a21f48-0000-4000-8000-000000000001", ompCoreSession)
+					file, err := os.OpenFile(f.eventFile, os.O_APPEND|os.O_WRONLY, 0o600)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer file.Close()
+					if _, err := file.WriteString(line); err != nil {
+						t.Error(err)
+					}
+				}
+			}
 			waitFile := filepath.Join(f.bin, "compact-ready")
 			f.setCompactWait(t, waitFile)
 			f.watchCompactCoreEvents(t, "ok", true, waitFile)
 			code, out, stderr := f.run(t, "worker", f.brief, "--compact", "--no-wait")
+			if tc.flip {
+				if code != 4 || out != "" || !strings.Contains(stderr, "changed before the /compact input") {
+					t.Fatalf("code=%d out=%q stderr=%q, want the near-send session refusal", code, out, stderr)
+				}
+				if sends := compactCoreSends(t, f); len(sends) != 0 {
+					t.Fatalf("sends=%q, want zero input after the session flip", sends)
+				}
+				if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+					t.Fatalf("refused compact phase wrote task state: %v", err)
+				}
+				if !f.recoveryPending(t) {
+					t.Fatal("the refused compact phase must leave the recovery mark for dispatch")
+				}
+				f.assertHcNeverTouchedHerdr(t)
+				return
+			}
 			if code != 0 || dispatchHcOutputStatus(t, out) != "submitted" {
 				t.Fatalf("code=%d out=%s stderr=%s, want the brief submitted", code, out, stderr)
 			}

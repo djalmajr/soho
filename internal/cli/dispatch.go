@@ -101,6 +101,16 @@ func (b *dispatchWaitBudget) abort(phase string, code int) {
 	panic(&dispatchCeilingHit{phase: phase, code: code, ceiling: b.total})
 }
 
+// dispatchLifecycleUnlocked is a test seam fired immediately after the
+// worker lifecycle lock is released for a dispatch, with the state dir and
+// agent. Production leaves it nil.
+var dispatchLifecycleUnlocked func(sd, agent string)
+
+// ompRecoveryBindingProbe is a test seam fired immediately before the
+// first-use recovery binding read, so a fixture can move the shared clock
+// past the deadline while that read runs. Production leaves it nil.
+var ompRecoveryBindingProbe func()
+
 // dispatchWaitWindow carries whether the shared ceiling, rather than the
 // wait's own budget, is the binding limit. Only a wait whose own deadline is
 // later than the ceiling is bounded; when both deadlines coincide the wait's
@@ -316,7 +326,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
 	// One shared ceiling for every --no-wait wait. The deferred recovery
 	// prints the required stderr line, sets the exit code and restores an
-	// unsubmitted task so a busy worker keeps its previous brief.
+	// unsubmitted task so a busy worker keeps its previous brief. The defer
+	// itself registers below, after the lifecycle lock, so the restore runs
+	// under that lock (GitHub #62 review F1).
 	settleSecs, checkSecs := dispatchPromptBudgets(ctx, env)
 	var ceiling *dispatchWaitBudget
 	var ceilingSD, ceilingLastPath string
@@ -325,21 +337,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	var ceilingClaimed, ceilingSubmitted bool
 	if noWait {
 		ceiling = newDispatchWaitBudget(settleSecs, checkSecs, agent, env)
-		defer func() {
-			value := recover()
-			hit, ok := value.(*dispatchCeilingHit)
-			if !ok {
-				if value != nil {
-					panic(value)
-				}
-				return
-			}
-			if hit.code == 10 && ceilingClaimed && !ceilingSubmitted {
-				_ = restoreTaskDispatch(ceilingSD, agent, ceilingLastPath, ceilingLastData, ceilingPrior)
-			}
-			fmt.Fprintf(platform.Stderr, "soho: dispatch: --no-wait gave up after %s s waiting for %s; inspect with: %s\n", dispatchCeilingSeconds(hit.ceiling), hit.phase, dispatchInspectCommand(agent, env))
-			code = hit.code
-		}()
 	}
 	explicitRole := role != ""
 	if st, err := os.Stat(brief); err != nil || !st.Mode().IsRegular() {
@@ -356,8 +353,42 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if err != nil {
 			core.DieFriction("dispatch: "+err.Error(), 4, frictionLogPath, "dispatch")
 		}
-		unlockLifecycle = unlock
-		defer unlock()
+		released := false
+		unlockLifecycle = func() {
+			if released {
+				return
+			}
+			released = true
+			unlock()
+			// Test seam: fires right after the lifecycle lock is released,
+			// so a fixture can prove what a successor sees at that moment.
+			if dispatchLifecycleUnlocked != nil {
+				dispatchLifecycleUnlocked(sd, agent)
+			}
+		}
+		defer unlockLifecycle()
+	}
+	if noWait {
+		// GitHub #62 review F1: registered after the lifecycle-unlock defer
+		// so panic unwinding runs it first: an expiry that claimed task
+		// state restores the previous pointer and last-report file while
+		// the same lifecycle lock is still held, before a successor
+		// dispatch, release or reopen can take the lock and publish.
+		defer func() {
+			value := recover()
+			hit, ok := value.(*dispatchCeilingHit)
+			if !ok {
+				if value != nil {
+					panic(value)
+				}
+				return
+			}
+			if hit.code == 10 && ceilingClaimed && !ceilingSubmitted {
+				_ = restoreTaskDispatch(ceilingSD, agent, ceilingLastPath, ceilingLastData, ceilingPrior)
+			}
+			fmt.Fprintf(platform.Stderr, "soho: dispatch: --no-wait gave up after %s s waiting for %s; inspect with: %s\n", dispatchCeilingSeconds(hit.ceiling), hit.phase, dispatchInspectCommand(agent, env))
+			code = hit.code
+		}()
 	}
 	line := core.RosterLine(sd, agent)
 	if line == "" {
@@ -556,7 +587,18 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			cancelRecovery = func() {}
 		}
 		defer cancelRecovery()
+		if ompRecoveryBindingProbe != nil {
+			ompRecoveryBindingProbe()
+		}
 		bound, boundOK := ompevents.ReadLaunchState(recoveryCtx, sd, agent)
+		// GitHub #62 review F1 boundary: once this first recovery read has
+		// run, a spent budget answers with the shared ceiling at this
+		// phase — before the screen branches, before any compact phase and
+		// before the unbound path is taken. With time left, a missing
+		// binding keeps the ordinary path and the abort no-ops.
+		if _, live := dispatchObservationCall(ceiling); !live {
+			ceiling.abort("first-use recovery binding read", 10)
+		}
 		recoveryPending := boundOK && bound.RecoveryPending
 		ev := startup.EvaluateOMPManagedScreen(screen.Value, screen.Err == nil && screen.Valid)
 		switch {
@@ -1315,13 +1357,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		call, ok := dispatchObservationCall(ceiling)
 		current, currentOK := readManagedOMPCoreID(svc, sd, agent, managedCoreID.address, call)
 		if !ok || !currentOK || !sameManagedCoreID(current, managedCoreID) || core.RosterLine(sd, agent) != line {
-			// An exhausted shared budget reappears here as a dead
-			// observation call: report the ceiling, whose deferred handler
-			// restores the task state, instead of blaming the worker
-			// (GitHub #62 review F1).
-			if !ok {
-				ceiling.abort("worker identity reconfirm before the send", 10)
-			}
+			// Recheck the real clock here, before the pre-send decision:
+			// the budget can have been spent at entry (dead observation
+			// call) or in flight while the read was blocked, and either
+			// expiry answers with the ceiling — whose deferred handler
+			// restores the task state under the lifecycle lock. A refusal
+			// while time remains still reports real identity drift
+			// (GitHub #62 review F1 and follow-up).
+			ceiling.abort("worker identity reconfirm before the send", 10)
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}

@@ -6,14 +6,17 @@ package cli
 // timeout.
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -450,20 +453,69 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 		wantPhase string
 		wantMark  bool // the retryable mark survives
 		wantBase  bool // the captured baseline persisted
+		prior     bool // an open task with a prior report pointer stands
+		successor bool // a successor publishes right after the lock release
 	}{
 		{name: "silent sample exhausts the budget at the checkpoint", expire: "friction", wantPhase: "first-use recovery model sample", wantMark: true},
 		{name: "captured recovery expires the budget at the receipt arming", answer: true, expire: "probe", wantPhase: "worker identity reconfirm before the send", wantBase: true},
 		{name: "captured recovery expires the budget at the late recheck", answer: true, expire: "composed", wantPhase: "worker identity reconfirm before the send", wantBase: true},
+		{name: "expiry while the recovery binding read runs stops at that phase", expire: "readbinding", wantPhase: "first-use recovery binding read", wantMark: true},
+		{name: "captured recovery expires the budget while the late recheck read runs", answer: true, expire: "latemid", wantPhase: "worker identity reconfirm before the send", wantBase: true},
+		{name: "an expired late recheck restores the prior task under the lifecycle lock", answer: true, expire: "composed", wantPhase: "worker identity reconfirm before the send", wantBase: true, prior: true, successor: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			zeroCeilingMargin(t)
 			f := newOMPCoreFixture(t)
 			f.env["SOHO_PROMPT_SETTLE_SECONDS"] = "0"
 			f.env["SOHO_PROMPT_CHECK_SECONDS"] = "1"
-			f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+			getRecord := ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision())
+			lateExpired := filepath.Join(f.bin, "late-expired")
+			lateRelease := filepath.Join(f.bin, "late-release")
+			if tc.expire == "latemid" {
+				// The pane's get series is admission, the captured sample's
+				// observer read, the receipt arming and the pre-send
+				// recheck: the fourth read is the recheck. Its rule waits
+				// for the release file while the fixture goroutine below
+				// crosses the deadline, so the observation call starts
+				// inside the budget and runs out of time in flight.
+				f.setGetRecordsWaitedSecond(t, getRecord, getRecord, 3, lateRelease)
+			} else {
+				f.setGetRecord(t, getRecord)
+			}
 			f.bindRecoveryPending(t)
 			if tc.answer {
 				watchOMPCoreModel(t, f.sd, ompCoreGeneration, "fixture/model", "reported", "high", []string{"low", "high"})
+			}
+			var readBinding atomic.Bool
+			if tc.expire == "readbinding" {
+				oldProbe := ompRecoveryBindingProbe
+				t.Cleanup(func() { ompRecoveryBindingProbe = oldProbe })
+				ompRecoveryBindingProbe = func() { readBinding.Store(true) }
+			}
+			if tc.prior {
+				prior := jsonjs.O("version", 1, "task_report", filepath.Join(f.sd, "reports", "worker-prev.md"),
+					"current", "previous task", "history", []any{})
+				if err := taskreport.WriteTaskReportPointer(f.sd, "worker", prior); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte("task-report-worker-prev.md\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.successor {
+				oldUnlock := dispatchLifecycleUnlocked
+				t.Cleanup(func() { dispatchLifecycleUnlocked = oldUnlock })
+				// The seam runs the moment this dispatch releases the
+				// worker's lifecycle lock: whatever a successor publishes
+				// there must stand. A rollback that still runs after the
+				// unlock overwrites it with the prior pointer.
+				dispatchLifecycleUnlocked = func(sd, agent string) {
+					successor := jsonjs.O("version", 1, "task_report", filepath.Join(sd, "reports", "worker-next.md"),
+						"current", "successor task", "history", []any{})
+					if err := taskreport.WriteTaskReportPointer(sd, agent, successor); err != nil {
+						t.Error(err)
+					}
+				}
 			}
 			friction := filepath.Join(f.sd, "friction.log")
 			composed := filepath.Join(f.sd, "briefs")
@@ -489,6 +541,17 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 					if body, err := os.ReadFile(friction); err == nil && strings.Contains(string(body), warnFragment) {
 						expired = true
 					}
+				case "readbinding":
+					// The probe fired between the editor checkpoint and
+					// this clock read: the deadline passed while the first
+					// recovery binding read ran.
+					expired = readBinding.Load()
+				case "latemid":
+					// The fixture goroutine raises this marker after the
+					// recheck call has started: the deadline passes while
+					// that read is in flight, not at its entry.
+					_, done := os.Stat(lateExpired)
+					expired = done == nil
 				case "probe":
 					// The arming's own rejoin is the first get after the
 					// editor read; the admission's earlier get must not
@@ -514,6 +577,37 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 				}
 				return base
 			}
+			if tc.expire == "latemid" {
+				// Cross the deadline only after the recheck call itself
+				// started (its start is logged before the wait): the budget
+				// is alive at the call's entry and spent when the caller
+				// gives up on the blocked read.
+				go func() {
+					waitDeadline := time.Now().Add(2 * time.Second)
+					for time.Now().Before(waitDeadline) {
+						startedReads := false
+						if matches, err := filepath.Glob(filepath.Join(composed, "worker-*.md")); err == nil && len(matches) > 0 {
+							calls, err := fakecli.ReadCalls(callsPath)
+							gets := 0
+							if err == nil {
+								for _, call := range calls {
+									if len(call.Argv) >= 3 && slices.Equal(call.Argv[:3], []string{"get", ompCoreAddress, "--json"}) {
+										gets++
+									}
+								}
+							}
+							startedReads = gets >= 3
+						}
+						if startedReads {
+							break
+						}
+						time.Sleep(2 * time.Millisecond)
+					}
+					_ = os.WriteFile(lateExpired, nil, 0o600)
+					time.Sleep(700 * time.Millisecond) // longer than the caller's 500 ms
+					_ = os.WriteFile(lateRelease, nil, 0o600)
+				}()
+			}
 			started := time.Now()
 			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
 			if code != 10 || out != "" {
@@ -524,8 +618,26 @@ func TestDispatchNoWaitCeilingManagedOMPRecoveryExpires(t *testing.T) {
 			if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
 				t.Fatalf("sends=%d want zero (the ceiling stops before the send): %#v", len(sends), sends)
 			}
-			if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
-				t.Fatalf("task pointer written or not restored: %v", err)
+			pointerBody, pointerErr := os.ReadFile(taskreport.TaskReportPointerPath(f.sd, "worker"))
+			if tc.prior {
+				// The rollback must stand while the lifecycle lock is held:
+				// the prior pointer and the prior last-report file survive,
+				// and whatever the successor published right after the
+				// release is not overwritten by this dispatch.
+				var pointer map[string]any
+				if err := json.Unmarshal(pointerBody, &pointer); err != nil {
+					t.Fatalf("pointer after rollback unreadable: %v (%s)", err, pointerBody)
+				}
+				report, _ := pointer["task_report"].(string)
+				if want := "worker-next.md"; !tc.successor || !strings.HasSuffix(report, want) {
+					t.Fatalf("task_report=%q want the successor's report %q (rollback must precede the lock release)", report, want)
+				}
+				last, err := os.ReadFile(filepath.Join(f.sd, "last-report-worker"))
+				if err != nil || string(last) != "task-report-worker-prev.md\n" {
+					t.Fatalf("last-report after rollback=%q err=%v want the prior file unchanged", last, err)
+				}
+			} else if !os.IsNotExist(pointerErr) {
+				t.Fatalf("task pointer written or not restored: %v", pointerErr)
 			}
 			state := ompCoreBinding(t, f.sd)
 			if state.RecoveryPending != tc.wantMark {

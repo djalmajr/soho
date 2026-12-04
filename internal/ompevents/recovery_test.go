@@ -108,6 +108,51 @@ func TestCaptureRecoveryModelCapturesReportedBaseline(t *testing.T) {
 	}
 }
 
+// GitHub #62 review F3: the recovery sample must obey the caller's deadline,
+// not only its own one-second cap. This fixture hands the capture a
+// sub-second parent budget and a responder that never answers. The request
+// written to disk proves the effective bound: the deadline the query
+// publishes must sit inside the parent budget, and the query must return
+// early. Swapping only the context the sampler passes onward for a
+// background one (the review's mutation) moves the published deadline and
+// the elapsed time to the full one-second cap, failing both assertions.
+func TestCaptureRecoveryModelParentDeadlineCapsTheQueryBound(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
+	f := newRecoveryFixture(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	captured := make(chan modelRequest, 1)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			raw, err := os.ReadFile(filepath.Join(f.genDir, ModelRequestFile))
+			if err == nil {
+				var req modelRequest
+				if json.Unmarshal(raw, &req) == nil {
+					captured <- req
+					return // never answer: the capture must stop on its own deadline
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		captured <- modelRequest{}
+	}()
+	started := time.Now()
+	if got := CaptureRecoveryModel(ctx, f.state, "worker", f.exp); got != RecoveryCaptureInconclusive {
+		t.Fatalf("outcome = %v, want inconclusive (no receipt inside the parent budget)", got)
+	}
+	if elapsed := time.Since(started); elapsed > 600*time.Millisecond {
+		t.Fatalf("elapsed=%s, want the query to stop with the 250ms parent deadline, not its one-second cap", elapsed)
+	}
+	req := <-captured
+	if want := started.Add(400 * time.Millisecond).UnixMilli(); req.DeadlineMS <= 0 || req.DeadlineMS > want {
+		t.Fatalf("published deadline_ms=%d want a positive bound at most %d (the parent budget must bound the query)", req.DeadlineMS, want)
+	}
+	if got := f.binding(t); !got.RecoveryPending {
+		t.Fatal("an expired inconclusive sample must keep the recovery mark")
+	}
+}
+
 func TestCaptureRecoveryModelCapturesUnsupportedBaseline(t *testing.T) {
 	skipUnlessNoFollowOpenSupported(t)
 	f := newRecoveryFixture(t, true)
