@@ -291,6 +291,66 @@ func ClearStartupRecovery(ctx context.Context, stateDir, name string) bool {
 	return WriteLaunchState(ctx, stateDir, name, state)
 }
 
+// RecoveryCapture is the outcome of one recovery model capture.
+type RecoveryCapture int
+
+const (
+	// RecoveryCaptured: the model baseline was sampled on the expected
+	// identity and persisted with the recovery mark cleared in one write.
+	RecoveryCaptured RecoveryCapture = iota
+	// RecoveryCaptureInconclusive: the query produced no receipt, or the
+	// launch moved while it ran. Nothing was written, the mark stays, and
+	// a later dispatch may retry the capture.
+	RecoveryCaptureInconclusive
+	// RecoveryCaptureRejected: the binding is unreadable, foreign to the
+	// expectation, unmarked, or the write was refused. Nothing was written.
+	RecoveryCaptureRejected
+)
+
+// CaptureRecoveryModel restores the model-identity baseline on a launch
+// that a blocked first-use start retained (GitHub #62 review F2): once a
+// dispatch proved the editor, one bounded identity-bound query takes the
+// same sample the ordinary ready start took, and the answer is persisted
+// onto this binding with the recovery mark in the same write, so a later
+// compatible reuse is not refused on the baseline the recovery owes it.
+// The mark must be set: a binding without it is already confirmed and this
+// call never rewrites it. QueryModel answers only for the exact generation,
+// terminal, session and PID of the expectation, and the binding is read
+// again before the write: an observation for a different terminal, PID or
+// generation, or a binding that moved meanwhile, attaches nothing. An
+// unavailable receipt is inconclusive, never a failure: the mark stays for
+// the next dispatch to retry.
+func CaptureRecoveryModel(ctx context.Context, stateDir, name string, expected DecisionExpectation) RecoveryCapture {
+	before, ok := ReadLaunchState(ctx, stateDir, name)
+	if !ok || !before.RecoveryPending ||
+		before.Generation != expected.Generation || before.Terminal != expected.Terminal {
+		return RecoveryCaptureRejected
+	}
+	observation, ok := QueryModel(ctx, stateDir, name, expected)
+	if !ok {
+		return RecoveryCaptureInconclusive
+	}
+	after, ok := ReadLaunchState(ctx, stateDir, name)
+	if !ok || !after.RecoveryPending || after.Generation != before.Generation ||
+		after.Terminal != before.Terminal || after.EventFile != before.EventFile {
+		return RecoveryCaptureRejected
+	}
+	after.LaunchModel = observation.Model
+	switch observation.Thinking {
+	case "unsupported":
+		after.ModelState = "unsupported"
+		after.EffectiveAtLaunch = ""
+	default:
+		after.ModelState = "reported"
+		after.EffectiveAtLaunch = observation.Effective
+	}
+	after.RecoveryPending = false
+	if !WriteLaunchState(ctx, stateDir, name, after) {
+		return RecoveryCaptureRejected
+	}
+	return RecoveryCaptured
+}
+
 // BindCoreTerminal records the exact Core terminal address a fresh Get has
 // joined to the launch generation. It only ever fills an empty binding or
 // repeats the same address, so a different or unconfirmed terminal cannot

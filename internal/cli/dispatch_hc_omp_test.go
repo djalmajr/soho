@@ -997,3 +997,158 @@ func TestDispatchHcManagedOMPEditorUnprovenRefuses(t *testing.T) {
 		t.Fatalf("task pointer written on an unreadable screen: %v", err)
 	}
 }
+
+// watchOMPCoreModel answers every model request of the fixture generation
+// with a receipt carrying the exact request identity, the way the managed
+// decision extension does.
+func watchOMPCoreModel(t *testing.T, sd, generation, model, thinking, effective string, levels []string) {
+	t.Helper()
+	genDir := filepath.Join(sd, "omp-events", generation)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			raw, err := os.ReadFile(filepath.Join(genDir, ompevents.ModelRequestFile))
+			if err != nil {
+				continue
+			}
+			var req map[string]any
+			if json.Unmarshal(raw, &req) != nil {
+				continue
+			}
+			receipt := map[string]any{"v": 1, "generation": req["generation"], "terminal": req["terminal"],
+				"session": req["session"], "pid": req["pid"], "request_id": req["request_id"],
+				"model": model, "thinking": thinking, "effective": effective}
+			if thinking == "reported" {
+				receipt["levels"] = levels
+			} else {
+				receipt["effective"] = nil
+			}
+			body, _ := json.Marshal(receipt)
+			_ = os.WriteFile(filepath.Join(genDir, ompevents.ModelReceiptFile), append(body, '\n'), 0o600)
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+}
+
+func ompCoreBinding(t *testing.T, sd string) ompevents.LaunchState {
+	t.Helper()
+	state, ok := ompevents.ReadLaunchState(context.Background(), sd, "worker")
+	if !ok {
+		t.Fatal("the fixture binding is unreadable")
+	}
+	return state
+}
+
+// TestDispatchHcManagedOMPRecoveryCapturesModelBaseline is GitHub #62
+// review F2 at the dispatch entry: a decision-managed launch retained by
+// the setup wizard never took the spawn-side model sample, so the
+// dispatch that proves the editor over the pending mark takes the same
+// baseline through the decision handler and clears the mark in one write
+// — the shape a later compatible reuse of this worker compares against.
+// The brief is still sent exactly once, and no warning accompanies the
+// confirmed recovery.
+func TestDispatchHcManagedOMPRecoveryCapturesModelBaseline(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	// The confirming capture runs a bounded model query before the send, so
+	// this fast-arrival fixture gives the send-receipt watcher a window that
+	// stays comfortable under race timing.
+	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "5"
+	f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+	f.bindRecoveryPending(t)
+	watchOMPCoreModel(t, f.sd, ompCoreGeneration, "fixture/model", "reported", "high", []string{"low", "high"})
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+	if strings.Contains(stderr, "warning") {
+		t.Fatalf("a confirmed recovery warned: %s", stderr)
+	}
+	state := ompCoreBinding(t, f.sd)
+	if state.RecoveryPending {
+		t.Fatal("the capture must clear the recovery mark")
+	}
+	if state.LaunchModel != "fixture/model" || state.ModelState != "reported" || state.EffectiveAtLaunch != "high" {
+		t.Fatalf("the recovery did not persist the baseline a later reuse compares against: %+v", state)
+	}
+}
+
+// TestDispatchHcManagedOMPRecoveryInconclusiveKeepsBriefAndMark is the
+// retryable half of review F2: when no model receipt answers, the recovery
+// is inconclusive, not a failure. The editor is proven, so the brief still
+// goes out exactly once; the mark stays, independent compact stays
+// registered, the binding gains no model fields, and one warning names the
+// retry.
+func TestDispatchHcManagedOMPRecoveryInconclusiveKeepsBriefAndMark(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	// The inconclusive capture waits out the bounded query timeout before the
+	// send, so this fast-arrival fixture gives the send-receipt watcher a
+	// window that stays comfortable under race timing.
+	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "5"
+	f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
+	f.bindRecoveryPending(t)
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0: an unavailable model receipt must not refuse the proven editor: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+	const warnLine = "dispatch: the editor is proven but the model baseline of 'worker' could not be sampled; the recovery mark stays and independent compact stays registered until a later dispatch captures it"
+	if !strings.Contains(stderr, warnLine) {
+		t.Fatalf("stderr=%q, want the retryable-baseline warning", stderr)
+	}
+	state := ompCoreBinding(t, f.sd)
+	if !state.RecoveryPending {
+		t.Fatal("an inconclusive capture must leave the mark set for the next dispatch to retry")
+	}
+	if state.LaunchModel != "" || state.ModelState != "" || state.EffectiveAtLaunch != "" {
+		t.Fatalf("an inconclusive capture attached model state anyway: %+v", state)
+	}
+}
+
+// TestDispatchHcManagedOMPRecoveryOlderGenerationClearsMarkWithoutBaseline
+// is the older-generation control: an 11-token launch without the decision
+// handler cannot answer a model query, so its recovery keeps the plain
+// mark clear — no baseline is invented and no warning is printed.
+func TestDispatchHcManagedOMPRecoveryOlderGenerationClearsMarkWithoutBaseline(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	f.bindRecoveryPending(t)
+	f.watchOMPCoreReceipt(t, "ok")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 {
+		t.Fatalf("code=%d want 0: out=%s stderr=%s", code, out, stderr)
+	}
+	ompCoreAsserts(t, f, code, out, stderr, "submitted")
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 1 {
+		t.Fatalf("sends=%d want exactly one: %#v", len(sends), sends)
+	}
+	if strings.Contains(stderr, "warning") {
+		t.Fatalf("the plain mark clear warned: %s", stderr)
+	}
+	state := ompCoreBinding(t, f.sd)
+	if state.RecoveryPending {
+		t.Fatal("the older-generation recovery must still clear the mark")
+	}
+	if state.LaunchModel != "" || state.ModelState != "" || state.EffectiveAtLaunch != "" {
+		t.Fatalf("a generation without the decision handler invented a baseline: %+v", state)
+	}
+}

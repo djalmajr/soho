@@ -430,3 +430,55 @@ func rewriteReopenT7Gets(t *testing.T, f *nativeReopenFixture, gets []fakecli.Ru
 		t.Fatal(err)
 	}
 }
+
+// TestReopenHcManagedOMPReplacementHoldsOnSetupSavedFrame proves the reopen
+// replacement inherits the fresh managed start's admission rule (GitHub #62
+// review F1): the replacement launch's first visible read answers the
+// captured setup-saved transition frame — ordinary output with no composer
+// — so the reopen spawn half must hold on it instead of reporting ready,
+// and only the settled editor frame that follows completes the
+// replacement. Without the inherited rule the first frame alone would
+// report the replacement ready.
+func TestReopenHcManagedOMPReplacementHoldsOnSetupSavedFrame(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	setupSaved := ompCapturedScreen(t, "omp-setupsaved.txt")
+	f := newNativeReopenFixture(t, false)
+	rule := ompScreenReadAt(reopenNewAddress, setupSaved)
+	rule.Call = 1
+	cfgPath := filepath.Join(f.bin, "hc.json")
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Log   string         `json:"log"`
+		Rules []fakecli.Rule `json:"rules"`
+	}
+	if json.Unmarshal(data, &cfg) != nil {
+		t.Fatal("bad hc config")
+	}
+	cfg.Rules = append([]fakecli.Rule{rule}, cfg.Rules...)
+	body, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := f.run(t, "reopen", "worker")
+	if code != 0 {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the replacement ready after the editor drew", code, out, stderr)
+	}
+	if !strings.Contains(out, `"pane_id":"t2"`) || !strings.Contains(out, `"status":"ready"`) {
+		t.Fatalf("reopen result=%s", out)
+	}
+	reads := 0
+	for _, c := range reopenCalls(t, f.reopenHcFixture) {
+		if len(c.Argv) >= 2 && c.Argv[0] == "read" && c.Argv[1] == reopenNewAddress {
+			reads++
+		}
+	}
+	if reads < 2 {
+		t.Fatalf("reads=%d, want the setup-saved frame held before the replacement's editor verified", reads)
+	}
+}

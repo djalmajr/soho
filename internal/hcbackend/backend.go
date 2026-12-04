@@ -2136,12 +2136,12 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 					// the screen, so the qualified record alone is not proof
 					// the editor can take the first dispatch. One bounded
 					// visible read of this very terminal decides on the
-					// shared startup grammar: the waiting wizard is the
-					// blocked failure (the terminal stays; spawn finalizes),
-					// clipped or unavailable first-use evidence is not proof
-					// and keeps polling under the same deadline, and every
-					// other screen — the live editor above wizard history
-					// included — keeps the ordinary ready reply.
+					// fresh-start grammar (review F1): the waiting wizard is
+					// the blocked failure (the terminal stays; spawn
+					// finalizes), and every other frame — a clipped or
+					// unavailable read, or ordinary output without the
+					// composer, the captured "Setup saved" transition
+					// included — keeps polling; only composer evidence admits.
 					switch eval := b.ompFirstUseScreen(ctx, call, address, deadlineAt); {
 					case eval.Verdict == startup.VerdictBlocked:
 						return transport.Reply[string]{Value: address, Err: &transport.Failure{Kind: transport.FailureBlocked, Message: "agent " + name + " is blocked during startup: OMP's first-use setup wizard is on its screen; finish the wizard in that terminal or press Escape to skip each remaining step, then dispatch to this worker once its editor is visible"}}
@@ -2223,15 +2223,15 @@ func (b *backend) openCodeInputReady(ctx context.Context, call transport.Call, a
 	return openCodeInteractiveScreen(screen.Value)
 }
 
-// ompFirstUseScreen is the GitHub #62 first-use gate of the managed native
-// OMP profile: one visible read of the created terminal, bounded by the
-// readiness deadline already running and the backend's screen-read cap,
-// is classified against the shared OMP startup grammar. The gate never
-// waits on its own: the caller's readiness poll re-checks it on the
-// ordinary interval until the deadline, so a wizard the operator clears in
-// the terminal still decides ready and a screen that never resolves
-// answers with the existing startup-timeout failure. A cancelled context
-// is not proof; the caller's next check reports the cancellation.
+// ompFirstUseScreen is the GitHub #62 first-use gate of a fresh managed
+// OMP start: one visible read of the created terminal, bounded by the
+// running readiness deadline and the screen-read cap, decides on the
+// fresh-start grammar (EvaluateOMPFreshStartScreen): only affirmative
+// composer evidence admits the editor. The gate never waits on its own:
+// the poll re-checks it on the ordinary interval, so a wizard the operator
+// clears in the terminal still decides ready and a screen that never
+// resolves answers with the existing startup-timeout failure. A cancelled
+// context is not proof; the caller's next check reports the cancellation.
 func (b *backend) ompFirstUseScreen(ctx context.Context, call transport.Call, address string, deadlineAt time.Time) startup.Evaluation {
 	unverified := startup.Evaluation{Verdict: startup.VerdictUnverified, Reason: startup.ReasonScreenUnavailable, Source: startup.SourceVisible}
 	if b.readinessRemaining(deadlineAt) <= 0 {
@@ -2247,7 +2247,7 @@ func (b *backend) ompFirstUseScreen(ctx context.Context, call transport.Call, ad
 	if ctx.Err() != nil {
 		return unverified
 	}
-	return startup.EvaluateOMPManagedScreen(screen.Value, screen.Err == nil && screen.Valid)
+	return startup.EvaluateOMPFreshStartScreen(screen.Value, screen.Err == nil && screen.Valid)
 }
 
 // openCodeInteractiveBar is the right end of OpenCode's interactive session

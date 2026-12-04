@@ -353,3 +353,67 @@ func TestStartManagedOMPFirstUsePlainArtNeverReady(t *testing.T) {
 		t.Fatalf("rep.Err = %+v, want the startup-timeout failure", rep.Err)
 	}
 }
+
+// ompCapturedFrameRead answers the first-use gate's visible read with a
+// captured frame from the startup package's testdata.
+func ompCapturedFrameRead(t *testing.T, name string, call int) fakecli.Rule {
+	t.Helper()
+	input, err := os.ReadFile("../startup/testdata/" + name)
+	if err != nil {
+		t.Fatalf("read the captured frame %s: %v", name, err)
+	}
+	return managedOMPRead(`{"text":`+quoteJSON(string(input))+`,"complete":true,"how":"screen"}`, call)
+}
+
+// TestStartManagedOMPFirstUseSetupSavedHoldsUntilEditor is the fresh-start
+// admission edge of GitHub #62 review F1: the captured frame the real
+// receipt holds right after the operator's last Escape — artwork with a
+// "Setup saved" toast, the editor not drawn yet — classifies as ordinary
+// output, and a fresh managed start that sampled it must NOT report ready:
+// a qualified record with that first frame keeps polling, and only the
+// genuine editor (here the captured hint-free frame, so the admission
+// never leans on the optional effort hint) completes the start inside the
+// same readiness window.
+func TestStartManagedOMPFirstUseSetupSavedHoldsUntilEditor(t *testing.T) {
+	env, conn, calls := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		ompCapturedFrameRead(t, "omp-setupsaved.txt", 1),
+		ompCapturedFrameRead(t, "omp-editor-nohint.txt", 0),
+	})
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
+	if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
+		t.Fatalf("rep: %+v want ready after the editor drew", rep)
+	}
+	reads := 0
+	for _, c := range calls() {
+		if len(c.Argv) >= 2 && c.Argv[0] == "read" && c.Argv[1] == "t7" {
+			reads++
+		}
+	}
+	if reads < 2 {
+		t.Fatalf("reads=%d, want the setup-saved frame held before the editor verified", reads)
+	}
+}
+
+// TestStartManagedOMPFirstUseSetupSavedNeverReady is the control that
+// never draws an editor: the setup-saved transition frame answering every
+// visible read is never a ready worker on a fresh start, and the existing
+// startup-timeout failure answers within the deadline already running.
+func TestStartManagedOMPFirstUseSetupSavedNeverReady(t *testing.T) {
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		ompCapturedFrameRead(t, "omp-setupsaved.txt", 0),
+	})
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
+	if rep.Err == nil || rep.Valid {
+		t.Fatalf("start reported ready on the pre-editor setup-saved frame: %+v", rep)
+	}
+	if rep.Err.Kind != transport.FailureCommand || !strings.Contains(rep.Err.Message, "still not ready") {
+		t.Fatalf("rep.Err = %+v, want the startup-timeout failure", rep.Err)
+	}
+	if !strings.Contains(rep.Err.Message, "composer-unproven") {
+		t.Fatalf("rep.Err = %+v, want the last failure to name the missing composer evidence", rep.Err)
+	}
+}

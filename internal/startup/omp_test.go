@@ -303,3 +303,55 @@ func TestOMPManagedStartupArtwork(t *testing.T) {
 		t.Fatal("the legacy classifier must still recognize the full-logo splash with the inset hint")
 	}
 }
+
+// TestEvaluateOMPFreshStartScreenCapturedFrames pins the fresh managed
+// start's admission (GitHub #62 review F1) on the captured frames: the
+// setup-saved transition frame — ordinary output for the established
+// policy — holds a fresh start as unverified, the editor admits with or
+// without the optional effort hint, and the wizard, animation and clipped
+// holds are the shared grammar unchanged.
+func TestEvaluateOMPFreshStartScreenCapturedFrames(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		file    string
+		verdict string
+		reason  string
+	}{
+		{"setup-saved transition frame holds a fresh start", "omp-setupsaved.txt", VerdictUnverified, ReasonComposerUnproven},
+		{"captured editor admits the fresh start", "omp-editor-captured.txt", VerdictObserved, ReasonVisibleOutput},
+		{"hint-free captured editor admits the fresh start", "omp-editor-nohint.txt", VerdictObserved, ReasonVisibleOutput},
+		{"captured wizard still blocks", "omp-wizard-captured.txt", VerdictBlocked, ReasonFirstUseWizard},
+		{"splash still holds as animation", "omp-splash-gate.txt", VerdictUnverified, ReasonStartupAnimation},
+		{"clipped wizard frame still holds", "omp-splash-mixed11.txt", VerdictUnverified, ReasonScreenIncomplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			screen := readOMPTestdata(t, tc.file)
+			got := EvaluateOMPFreshStartScreen(screen, true)
+			if got.Verdict != tc.verdict || got.Reason != tc.reason {
+				t.Fatalf("EvaluateOMPFreshStartScreen(testdata/%s) = %+v, want verdict %s reason %s", tc.file, got, tc.verdict, tc.reason)
+			}
+			// The fresh rule tightens only the ordinary-observed edge: every
+			// verdict that is not observed stays exactly as the shared
+			// grammar gave it, so the established path and the fresh path
+			// cannot disagree about holds and blocks.
+			if tc.verdict != VerdictObserved && tc.reason != ReasonComposerUnproven {
+				if shared := EvaluateOMPManagedScreen(screen, true); shared != got {
+					t.Fatalf("the fresh rule changed a non-observed verdict: shared %+v fresh %+v", shared, got)
+				}
+			}
+		})
+	}
+	// A failed read stays the same unverified verdict on both paths.
+	if got := EvaluateOMPFreshStartScreen("ignored", false); got.Verdict != VerdictUnverified || got.Reason != ReasonScreenUnavailable {
+		t.Fatalf("failed read under the fresh rule = %+v, want unverified screen-unavailable", got)
+	}
+	// The control that separates the two policies: the exact frame whose
+	// observed verdict the established policy keeps must carry composer
+	// evidence, and the setup-saved frame must be the one that loses it.
+	if !OMPComposerEvidence(readOMPTestdata(t, "omp-editor-nohint.txt")) {
+		t.Fatal("control: the admitted fresh-start frame proves the composer")
+	}
+	if OMPComposerEvidence(readOMPTestdata(t, "omp-setupsaved.txt")) {
+		t.Fatal("control: the held fresh-start frame proves no composer")
+	}
+}

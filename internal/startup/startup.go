@@ -49,6 +49,7 @@ const (
 	ReasonLaunchOnly        = "launch-only"
 	ReasonFirstUseWizard    = "first-use-wizard"
 	ReasonStartupAnimation  = "startup-animation"
+	ReasonComposerUnproven  = "composer-unproven"
 	ReasonVisibleOutput     = "visible-agent-output"
 	ReasonStateUnavailable  = "agent-state-unavailable"
 )

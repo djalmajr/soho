@@ -206,7 +206,10 @@ func PartialOMPSetupWizard(screen string) bool {
 // clipped first-use frame are unverified under the same conservative
 // semantics the cursor gate uses). A visible composer outranks any
 // wizard or splash history drawn above it, and ordinary non-empty output
-// without first-use evidence keeps the established ready policy.
+// without first-use evidence keeps the established ready policy. The
+// fresh managed start applies a stricter admission on top of this
+// grammar (EvaluateOMPFreshStartScreen); this established policy stays
+// what dispatch runs on a worker whose start already completed.
 func EvaluateOMPManagedScreen(screen string, screenOK bool) Evaluation {
 	observed := Evaluation{Verdict: VerdictObserved, Reason: ReasonVisibleOutput, Source: SourceVisible}
 	if !screenOK {
@@ -238,4 +241,25 @@ func EvaluateOMPManagedScreen(screen string, screenOK bool) Evaluation {
 		return Evaluation{Verdict: VerdictUnverified, Reason: ReasonScreenIncomplete, Source: SourceVisible}
 	}
 	return observed
+}
+
+// EvaluateOMPFreshStartScreen is the fresh managed start's admission rule
+// (GitHub #62 review F1), applied on the first managed start of a launch —
+// spawn and the reopen replacement alike. It runs the shared grammar above
+// and then tightens the ordinary-success edge: a frame that classifies as
+// observed without affirmative composer evidence does not complete a fresh
+// start. The captured transitional frame right after the operator's last
+// Escape (the artwork with the "Setup saved" toast, the editor not drawn
+// yet) is exactly such a frame; a fresh start that accepted it would
+// register a ready worker whose composer cannot take input, and the first
+// dispatch could type into it. The wizard hold, the animation hold and the
+// clipped-frame hold are unchanged; the established-worker compatibility
+// policy (ordinary settled output keeps ready) stays in
+// EvaluateOMPManagedScreen.
+func EvaluateOMPFreshStartScreen(screen string, screenOK bool) Evaluation {
+	eval := EvaluateOMPManagedScreen(screen, screenOK)
+	if eval.Verdict == VerdictObserved && !OMPComposerEvidence(screen) {
+		return Evaluation{Verdict: VerdictUnverified, Reason: ReasonComposerUnproven, Source: SourceVisible}
+	}
+	return eval
 }

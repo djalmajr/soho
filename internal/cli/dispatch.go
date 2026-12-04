@@ -560,12 +560,20 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			core.DieFriction("dispatch: OMP is still pending its first-use setup and this frame does not yet prove the editor footer; dispatch again once the composer is visible in the worker terminal; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 		// The editor takes input: if this launch was registered by a
-		// blocked first-use start, this dispatch is its recovery. The mark
-		// comes off so the read-free compact contract stands again for the
-		// established worker; a mark that survives a failed clear only
-		// keeps independent compact registered, never the reverse.
-		if recoveryPending && !ompevents.ClearStartupRecovery(context.Background(), sd, agent) {
-			core.Warn(fmt.Sprintf("dispatch: the editor is proven but the pending first-use recovery mark of '%s' could not be cleared; independent compact stays registered until a dispatch clears it", agent), frictionLogPath, "dispatch")
+		// blocked first-use start, this dispatch is its recovery. The
+		// recovery now also carries the model baseline the blocked spawn
+		// could not sample (GitHub #62 review F2), so a later compatible
+		// reuse of this worker is not refused on the empty baseline; the
+		// confirmed binding replaces the pinned identity because the
+		// recovery's own write is this dispatch's proof of the editor, not
+		// another launch. The mark comes off so the read-free compact
+		// contract stands again for the established worker; a mark that
+		// survives a failed capture only keeps independent compact
+		// registered, never the reverse.
+		if recoveryPending {
+			if outcome, confirmed := captureManagedOMPRecoveryModel(sd, agent, managedCoreID); outcome == ompevents.RecoveryCaptured {
+				managedCoreID.state = confirmed
+			}
 		}
 	} else if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {
 		message := fmt.Sprintf("dispatch: kind %s does not report status under transport=hc; use transport=herdr", kind)
