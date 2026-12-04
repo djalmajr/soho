@@ -327,6 +327,17 @@ type Start struct {
 	// wrapping, so the final exec order is login shell -> env filter ->
 	// supervisor -> assistant. No user-facing argument is changed.
 	WorkerExit *WorkerExitLaunch
+
+	// ResolvedExecutable is the absolute assistant executable path the
+	// caller already resolved and probed for this start ("" when the caller
+	// has none). The hc backend launches that exact path and runs no PATH
+	// lookup of its own: a second lookup could open another assistant than
+	// the one the caller resolved. A relative value is refused with
+	// FailureCommand before any terminal exists. Once the path is no longer
+	// a usable executable the backend refuses with FailureUnavailable and
+	// never falls back to a PATH lookup. Empty keeps the existing lookup.
+	// The herdr backend ignores it.
+	ResolvedExecutable string
 }
 
 // WorkerExitLaunch names the short owned directory that an already prepared
@@ -973,6 +984,62 @@ type ChildRunner interface {
 	// when a record was removed, and false, without an error, when there is
 	// none: no such terminal, a live one, or one of another parent.
 	RemoveFinishedChild(ctx context.Context, name string, call Call) Reply[bool]
+}
+
+// WorkerExec is the optional capability to run one program in the execution
+// context of the worker a spawn is preparing: the context whose environment,
+// profile and working directory the worker's own agent process will run under.
+// A program that reads its environment or asks a CLI for its own configuration
+// therefore answers for the worker, not for the caller. Callers type-assert
+// their backend to it, and a backend that does not implement it cannot confirm
+// that context: the caller keeps its result inconclusive.
+//
+// Each backend owns how it reaches its worker context and how it learns the
+// program's outcome: a native core runs the program and reports its exit status
+// and output directly, while a legacy pane run only reports that it wrote the
+// command, so that backend passes Receipt to the program and reads the file the
+// program publishes. Receipt bytes reach the caller unparsed.
+type WorkerExec interface {
+	// ExecWorker runs one program in the worker's execution context and
+	// reports its outcome. A start that was refused or a run that failed
+	// without producing an outcome is a failure. A program that ran and
+	// exited non-zero is not a failure: its status is the answer.
+	ExecWorker(ctx context.Context, req WorkerExecRequest, call Call) Reply[WorkerExecResult]
+}
+
+// WorkerExecRequest is one worker-context program run.
+type WorkerExecRequest struct {
+	// PaneID names the pane whose shell runs the program. Only the legacy
+	// transport has panes; an hc backend ignores it and runs the program in
+	// the core's context with Cwd.
+	PaneID string
+	// Cwd is the working directory the program runs in.
+	Cwd string
+	// Argv is the program and its arguments; Argv[0] is an absolute path.
+	Argv []string
+	// Receipt, when non-empty, is a path the program is told to publish its
+	// outcome at, in a form the caller and the program agree on outside this
+	// contract. A backend whose run cannot report an outcome hands the program
+	// that path (appended to Argv is the backend's choice), waits for the file
+	// within the call's timeout and returns its bytes; a backend that reports
+	// the outcome itself ignores it.
+	Receipt string
+	// Timeout bounds the run, including a backend's wait for a Receipt.
+	Timeout time.Duration
+}
+
+// WorkerExecResult is one worker-context program run as the backend saw it.
+// Status and Stdout are the program's exit status and output when the backend
+// could read them from its own run; Receipt holds the bytes of the file the
+// program published when the backend had to read it instead. Both are
+// reported: a caller that can judge one can ignore the other.
+type WorkerExecResult struct {
+	Status    *int
+	Stdout    string
+	Receipt   []byte
+	TimedOut  bool
+	NotFound  bool
+	Truncated bool
 }
 
 // ManagedExitCore is the optional scoped removal capability for a managed
