@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/dispatch"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
@@ -180,28 +179,25 @@ func assertReviewGuardHeldMarker(t *testing.T, g *reviewGuardFixture) {
 	}
 }
 
-// reviewGuardStableComposedPath pins the clock like the arrival fixtures do
-// and returns the composed prompt path with the $ROOT placeholder the
-// arrival fixture replaces, stable at least 300 ms ahead.
-func reviewGuardStableComposedPath(t *testing.T) string {
+// holdReviewGuardComposedPath keeps the screen fixture and dispatch on
+// the same composed brief even when pre-send setup spans clock seconds.
+func holdReviewGuardComposedPath(t *testing.T, f *dispatchArrivalFixture) string {
 	t.Helper()
-	oldNow := platform.Now
-	base := time.Date(2026, 9, 29, 12, 0, 0, 0, time.Local)
-	began := time.Now()
-	platform.Now = func() time.Time { return base.Add(time.Since(began)) }
-	t.Cleanup(func() { platform.Now = oldNow })
-	stamp := ""
-	for {
-		cur := core.NowStamp(platform.Now())
-		if cur != stamp {
-			stamp = cur
-			continue
-		}
-		if core.NowStamp(platform.Now().Add(300*time.Millisecond)) == stamp {
-			return filepath.Join("$ROOT", "state", "ws", "briefs", "worker-"+stamp+".md")
-		}
-		stamp = cur
-		time.Sleep(time.Millisecond)
+	sd := filepath.Join(f.state, "ws")
+	stamp := holdComposedStampSecond(t, sd, pinnedFixtureEpoch)
+	return filepath.Join(sd, "briefs", "worker-"+stamp+".md")
+}
+
+func assertReviewGuardComposedPath(t *testing.T, output, want string) {
+	t.Helper()
+	var result struct {
+		ComposedPrompt string `json:"composed_prompt"`
+	}
+	if err := json.Unmarshal([]byte(output), &result); err != nil {
+		t.Fatalf("decode dispatch result: %v", err)
+	}
+	if filepath.Clean(result.ComposedPrompt) != filepath.Clean(want) {
+		t.Fatalf("composed brief %q, want screen brief %q", result.ComposedPrompt, want)
 	}
 }
 
@@ -784,13 +780,15 @@ func TestReviewGuardSuppressesEnterOnInputBoxPrompt(t *testing.T) {
 			} else {
 				rec = installReviewGuardProbeSeam(t, g, tc.dirtyAt)
 			}
-			screen := reviewGuardComposerScreen(reviewGuardStableComposedPath(t))
+			screenPath := holdReviewGuardComposedPath(t, g.f)
+			screen := reviewGuardComposerScreen(screenPath)
 			installReviewGuardScreenRules(t, g.f,
 				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 1, ArgvPrefix: true, Stdout: "boot\n"},
 				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: screen},
 				fakecli.Rule{Argv: []string{"agent", "send-keys", "worker", "enter"}, ArgvPrefix: true},
 			)
 			code, out, stderr := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			assertReviewGuardComposedPath(t, out, screenPath)
 			calls, err := fakecli.ReadCalls(filepath.Join(g.f.bin, "herdr.calls.jsonl"))
 			if err != nil {
 				t.Fatal(err)
@@ -880,7 +878,8 @@ func TestReviewGuardSuppressesEnterOnComposerPath(t *testing.T) {
 			} else {
 				rec = installReviewGuardProbeSeam(t, g, tc.dirtyAt)
 			}
-			screen := reviewGuardComposerScreen(reviewGuardStableComposedPath(t))
+			screenPath := holdReviewGuardComposedPath(t, g.f)
+			screen := reviewGuardComposerScreen(screenPath)
 			installReviewGuardScreenRules(t, g.f,
 				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 1, ArgvPrefix: true, Stdout: "boot\n"},
 				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 2, ArgvPrefix: true, Stdout: "boot redraw\n"},
@@ -888,6 +887,7 @@ func TestReviewGuardSuppressesEnterOnComposerPath(t *testing.T) {
 				fakecli.Rule{Argv: []string{"agent", "send-keys", "worker", "enter"}, ArgvPrefix: true},
 			)
 			code, out, stderr := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			assertReviewGuardComposedPath(t, out, screenPath)
 			calls, err := fakecli.ReadCalls(filepath.Join(g.f.bin, "herdr.calls.jsonl"))
 			if err != nil {
 				t.Fatal(err)
@@ -1082,13 +1082,15 @@ func TestReviewGuardLegacySuppressionPastCeiling(t *testing.T) {
 				return original(finding, env, within)
 			}
 			t.Cleanup(func() { reviewGuardRecheckProbe = original })
-			screen := reviewGuardComposerScreen(reviewGuardStableComposedPath(t))
+			screenPath := holdReviewGuardComposedPath(t, g.f)
+			screen := reviewGuardComposerScreen(screenPath)
 			installReviewGuardScreenRules(t, g.f,
 				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 1, ArgvPrefix: true, Stdout: "boot\n"},
 				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: screen},
 				fakecli.Rule{Argv: []string{"agent", "send-keys", "worker", "enter"}, ArgvPrefix: true},
 			)
 			code, out, stderr := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			assertReviewGuardComposedPath(t, out, screenPath)
 			if calls != 2 {
 				t.Fatalf("probe calls=%d, want the pre-send recheck and the suppression probe", calls)
 			}
