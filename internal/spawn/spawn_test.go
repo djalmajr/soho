@@ -10,12 +10,36 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 func TestMain(m *testing.M) {
+	// The Grok catalog probe consumer tests start the argv the production
+	// probe builds, whose program is this test binary (os.Executable()), so
+	// the private helper mode routes to the same production entry point
+	// cmd/soho routes it to. The dispatch runs before fakecli.Main, which
+	// would otherwise read this process as some other fake's role.
+	if len(os.Args) >= 2 && os.Args[1] == kinds.GrokCatalogProbeMode {
+		code, err := kinds.GrokCatalogProbe(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "soho: "+err.Error())
+		}
+		os.Exit(code)
+	}
+	// A catalog query dispatched with an environment removal list is wrapped in
+	// the same private worker-environment helper the native launch uses, so this
+	// binary routes that mode the way cmd/soho does, before any other startup
+	// work: the consumer tests then exercise the real filter on the real argv.
+	if len(os.Args) >= 2 && os.Args[1] == platform.WorkerEnvExecMode {
+		if err := platform.WorkerEnvExec(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "soho: "+err.Error())
+			os.Exit(4)
+		}
+		return
+	}
 	SetCodexNoDaemonForTest(false)
 	testutil.CalmPressure()
 	fakecli.Main()

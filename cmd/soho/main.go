@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/djalmajr/soho/internal/cli"
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/workerexit"
 )
@@ -21,6 +22,17 @@ func main() {
 	// helper below. It is never a user-facing command.
 	if len(os.Args) >= 2 && os.Args[1] == workerexit.Mode {
 		code, err := workerexit.Supervise(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "soho: "+err.Error())
+		}
+		os.Exit(code)
+	}
+	// The Grok catalog probe helper runs before any configuration, state or
+	// transport work: it is the one program a spawn starts inside the worker's
+	// own execution context to read that profile's model menu, and it stays
+	// limited to that single query. It is never a user-facing command.
+	if len(os.Args) >= 2 && os.Args[1] == kinds.GrokCatalogProbeMode {
+		code, err := kinds.GrokCatalogProbe(os.Args[2:])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "soho: "+err.Error())
 		}
