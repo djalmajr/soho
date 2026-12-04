@@ -371,23 +371,6 @@ func TestSpawnRemainingIntegrationJavaScriptCases(t *testing.T) {
 		}
 	})
 
-	t.Run("spawn: a cursor model that already encodes the effort — silent; another effort — warns", func(t *testing.T) {
-		// JS: "spawn: a cursor model that already encodes the effort — silent; another effort — warns"
-		f := newSpawnFixture(t, nil)
-		oldErr := platform.Stderr
-		var stderr strings.Builder
-		platform.Stderr = &stderr
-		t.Cleanup(func() { platform.Stderr = oldErr })
-		buildArgs("cursor", "ask", "cursor-model-high", "high", f.ctx, f.env)
-		if stderr.Len() != 0 {
-			t.Fatalf("matching suffix warned: %q", stderr.String())
-		}
-		buildArgs("cursor", "ask", "cursor-model-high", "low", f.ctx, f.env)
-		if !strings.Contains(stderr.String(), "already encodes effort 'high'") {
-			t.Fatalf("missing mismatch warning: %q", stderr.String())
-		}
-	})
-
 	t.Run("spawn: a reused name replaces the stale roster lines (name and pane) with a warning", func(t *testing.T) {
 		// JS: "spawn: a reused name replaces the stale roster lines (name and pane) with a warning"
 		f := newSpawnFixture(t, freshSpawnRules())

@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/dispatch"
@@ -495,8 +496,9 @@ func (c *collector) sessionAgents(root, session string, sess *core.ReadOnlyConfi
 		if !cleanIdentity(name) || !cleanIdentity(pane) || !cleanIdentity(role) || !cleanIdentity(kind) {
 			continue
 		}
-		// A recognized catalog kind, never a guess from the name.
-		if !slices.Contains(kinds.KnownKinds, kind) {
+		// A recognized catalog kind, never a guess from the name; retired
+		// kinds keep their existing rows visible for inspection.
+		if !slices.Contains(kinds.KnownKinds, kind) && agentexec.RetiredKind(kind) == "" {
 			continue
 		}
 		// The required started stamp: the writer's column, parsed in the

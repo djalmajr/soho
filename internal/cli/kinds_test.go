@@ -35,8 +35,17 @@ func TestKindsCommands(t *testing.T) {
 		platform.Stdout = &out
 		t.Cleanup(func() { platform.Stdout = old })
 		kinds.CmdKinds(env, platform.Current())
-		if !strings.Contains(out.String(), "KIND     EXECUTABLE    FAMILY     EFFORT   INSTALLED") || !strings.Contains(out.String(), "cursor   cursor-agent  by model   xhigh    yes") {
-			t.Fatal(out.String())
+		table := out.String()
+		if !strings.Contains(table, "KIND     EXECUTABLE    FAMILY     EFFORT   INSTALLED") || !strings.Contains(table, "grok     grok          xai        xhigh") {
+			t.Fatal(table)
+		}
+		// The retired kinds left the table with the catalog, even with
+		// their executables installed: the offering only ever shows what
+		// can be selected.
+		for _, retired := range []string{"cursor", "gemini"} {
+			if strings.Contains(table, retired) {
+				t.Fatalf("the kinds table still lists the retired kind %s:\n%s", retired, table)
+			}
 		}
 	})
 	t.Run("models listing sorts CLI ids newest first", func(t *testing.T) { // JS: "cmd_models lists ids newest first"
@@ -312,5 +321,35 @@ func TestModelOMPResolutionNeverLists(t *testing.T) {
 	}
 	if after := modelsTmpInventory(t, env.Get("TMPDIR")); !reflect.DeepEqual(before, after) {
 		t.Fatalf("cmdModel changed the file tree: before=%v after=%v", before, after)
+	}
+}
+
+// The model inspection refuses a retired kind before its CLI is invoked:
+// the retired kind's own executable is never run for a model list, and the
+// resolver never runs for a retired selector.
+func TestModelsAndModelRefuseRetiredKinds(t *testing.T) {
+	env := commandFakeEnv(t, map[string][]fakecli.Rule{"cursor-agent": nil, "gemini": nil, "grok": nil})
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, errOut strings.Builder
+	platform.Stdout, platform.Stderr = &out, &errOut
+	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
+	for _, retired := range []string{"cursor", "gemini"} {
+		out.Reset()
+		errOut.Reset()
+		if code := cmdModels([]string{retired}, env); code != 2 || !strings.Contains(errOut.String(), "soho: models: worker kind '"+retired+"' is retired") {
+			t.Fatalf("models %s: exit=%d stderr=%q", retired, code, errOut.String())
+		}
+		out.Reset()
+		errOut.Reset()
+		if code := cmdModel([]string{retired, "x"}, env); code != 2 || !strings.Contains(errOut.String(), "soho: model: worker kind '"+retired+"' is retired") {
+			t.Fatalf("model %s: exit=%d stderr=%q", retired, code, errOut.String())
+		}
+	}
+	// Control: an active kind's listing runs normally (the fake grok lists
+	// no models, which is the empty success).
+	out.Reset()
+	errOut.Reset()
+	if code := cmdModels([]string{"grok"}, env); code != 0 {
+		t.Fatalf("models grok: exit=%d stderr=%q", code, errOut.String())
 	}
 }

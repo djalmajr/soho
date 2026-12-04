@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
@@ -363,30 +364,17 @@ func sendAgentKey(svc transport.Services, agent, key string) bool {
 	return svc.Runtime.Keys(context.Background(), transport.Target{ID: agent}, key, false, transport.Call{}).Value
 }
 
-// A fresh full visible read is required after reads that may fall back to
-// visible, and immediately before a wait consumer sends input to Cursor.
-// The screen is also a refusal when it cannot confirm there is no dialog:
-// the recognized approval, a clipped or wrapped approval (inconclusive
-// evidence), or a screen that cannot be read at all — overblocking is
-// preferred to typing into a dialog.
-func cursorMCPBlocked(sd, agent string, svc transport.Services) bool {
-	if rosterKind(sd, agent) != "cursor" {
+// Retired worker kinds take no approval, trust or retry input any more:
+// the guard blocks every wait consumer that would type a key, whatever the
+// screen shows. Observation (reads, captures, the blocked verdict) stays
+// allowed; the operator migrates the row with reopen --kind <active kind>.
+func retiredWorkerBlocked(sd, agent string) bool {
+	retired := agentexec.RetiredKind(rosterKind(sd, agent))
+	if retired == "" {
 		return false
 	}
-	screen, ok := readScreen(svc, agent, "visible", nil)
-	if !ok {
-		sendWarning(fmt.Sprintf("agent '%s' screen cannot be read, so it does not allow confirming there is no dialog; no input was sent", agent))
-		return true
-	}
-	if cursorapproval.CursorMCPApproval(screen) {
-		sendWarning(fmt.Sprintf("agent '%s' requires approval of MCP servers; no input is sent — the operator must answer in the pane", agent))
-		return true
-	}
-	if cursorapproval.PartialMCPDialog(screen) {
-		sendWarning(fmt.Sprintf("agent '%s' screen does not allow confirming there is no dialog; no input was sent", agent))
-		return true
-	}
-	return false
+	sendWarning(fmt.Sprintf("agent '%s' runs the retired worker kind '%s'; no input is sent — release it with --close or reopen it with an active kind (see: soho kinds)", agent, retired))
+	return true
 }
 
 func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
@@ -419,7 +407,7 @@ func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
 	if len(line) > 2 {
 		kind = line[2]
 	}
-	if cursorMCPBlocked(sd, agent, svc) {
+	if retiredWorkerBlocked(sd, agent) {
 		return false
 	}
 	key := "enter"
@@ -455,7 +443,7 @@ func retryNotReceived(sd, agent, marker string, ctx *core.Config, env platform.E
 	}
 	now := platform.Now().Unix()
 	screen, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
-	if cursorMCPBlocked(sd, agent, svc) {
+	if retiredWorkerBlocked(sd, agent) {
 		return "blocked"
 	}
 	// The retry Enter needs the same composer proof as the dispatch: a
@@ -1122,7 +1110,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			}
 			report := core.LastReport(sd, agent)
 			prompt := fmt.Sprintf("The model provider was at capacity and your last request failed. Continue the task from where you stopped; do not redo finished steps. When finished, write your report to %s and reply with only that path.", report)
-			if cursorMCPBlocked(sd, agent, svc) {
+			if retiredWorkerBlocked(sd, agent) {
 				return "blocked"
 			}
 			sent := svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: prompt}, transport.Call{})
@@ -1159,7 +1147,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 	}
 	if queuedPending {
 		recent, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
-		if cursorMCPBlocked(sd, agent, svc) {
+		if retiredWorkerBlocked(sd, agent) {
 			return "blocked"
 		}
 		promptPath := QueuedPromptPath(queuedText, sd, agent)

@@ -83,9 +83,8 @@ func TestSpawnReuseJSONIsOneLine(t *testing.T) {
 }
 
 func TestSpawnBlockedReuseJSONIsOneLine(t *testing.T) {
-	setStartupPlatform(t, "win32")
-	f, _ := cursorReuseFixture(t, cursorNativeTrustScreen(t), false)
-	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"implementer", "--kind", "cursor"})
+	f := agyReuseFixture(t, agySignInScreen)
+	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"implementer", "--kind", "agy"})
 	if code != 7 {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -96,10 +95,10 @@ func TestSpawnBlockedReuseJSONIsOneLine(t *testing.T) {
 	obj := parseSpawnJSONLineText(t, line)
 	spawnOneLineField(t, obj, "name", "implementer")
 	spawnOneLineField(t, obj, "pane_id", "p-implementer")
-	spawnOneLineField(t, obj, "kind", "cursor")
+	spawnOneLineField(t, obj, "kind", "agy")
 	spawnOneLineField(t, obj, "reused", true)
 	spawnOneLineField(t, obj, "status", "blocked_at_startup")
-	if !strings.Contains(screen, "Do you trust the contents of this directory?") {
+	if !strings.Contains(screen, "not signed in") {
 		t.Fatalf("the screen after the JSON line is missing: %q", screen)
 	}
 }

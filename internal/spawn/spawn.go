@@ -34,7 +34,6 @@ import (
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
-	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 var busyRetryDelay = time.Second
@@ -705,8 +704,6 @@ func ResumeArg(kind string, args []string) string {
 	switch kind {
 	case "claude":
 		bad = []string{"-c", "--continue", "-r", "--resume"}
-	case "cursor":
-		bad = []string{"-c", "--cloud", "--resume"}
 	case "fx":
 		bad = []string{"-c", "--continue", "-r", "--resume"}
 	}
@@ -990,31 +987,14 @@ func fieldAt(values []string, i int) string {
 }
 
 // warnStartupBlocked prints the reason the start was refused and leaves the
-// pane open for the operator.
+// pane open for the operator. The retired kinds never reach a start, so the
+// only refusing verdicts here come from the Agy sign-in selector.
 func warnStartupBlocked(name, kind, state string, ev startup.Evaluation, ctx *core.Config, env platform.Env) {
-	what := "the startup is unverified"
-	switch {
-	case ev.Reason == "mcp-approval":
-		what = "Cursor requires approval of MCP servers; the operator must answer in the pane"
-	case ev.Reason == startup.ReasonSignInRequired:
+	if ev.Reason == startup.ReasonSignInRequired {
 		Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: Agy requires Google OAuth sign-in (state %s); no input was sent; complete sign-in in the pane", name, kind, state), ctx, env, "spawn")
 		return
-	case ev.Verdict == startup.VerdictBlocked:
-		what = "it is showing the workspace trust dialog"
-	case ev.Reason == startup.ReasonEmptyScreen:
-		what = "the visible screen is empty (the TUI did not draw)"
-	case ev.Reason == startup.ReasonLaunchOnly:
-		what = "the visible screen shows only the shell prompt/launch line"
-	case ev.Reason == startup.ReasonScreenUnavailable:
-		what = "the visible screen could not be read"
-	case ev.Reason == startup.ReasonStateUnavailable:
-		what = "the agent state could not be read"
 	}
-	if hint := ev.TrustHint(name); hint != "" {
-		Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: %s (state %s); no input was sent — read the pane (herdr agent read %s --source visible); %s", name, kind, what, state, name, hint), ctx, env, "spawn")
-		return
-	}
-	Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: %s (state %s); no input was sent — read the pane (herdr agent read %s --source visible) and answer it yourself (herdr agent send-keys %s <keys>; herdr agent wait %s --timeout 60000)", name, kind, what, state, name, name, name), ctx, env, "spawn")
+	Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: the startup is unverified (state %s); no input was sent — read the pane (herdr agent read %s --source visible) and answer it yourself (herdr agent send-keys %s <keys>; herdr agent wait %s --timeout 60000)", name, kind, state, name, name, name), ctx, env, "spawn")
 }
 
 // gateReuse assesses the visible screen before an eligible reuse emits ready.
@@ -1044,8 +1024,11 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 		}
 		return
 	}
+	// Only Agy runs a reuse startup screen check: the retired Cursor kind is
+	// refused at the spawn entry before reuse, so its assessment no longer
+	// gates a reuse here.
 	agyGate := kind == "agy" && env.Get("SOHO_TRANSPORT") != "hc"
-	if !startup.Enabled(kind) && !agyGate {
+	if !agyGate {
 		return
 	}
 	if line == "" {
@@ -1053,11 +1036,8 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 	}
 	state, _ := agentGetState(svc.Runtime, name)
 	reply := svc.Runtime.Read(context.Background(), transport.Target{ID: name}, transport.Read{Source: "visible"}, transport.Call{})
-	screen, screenOK := reply.Value, reply.Err == nil
-	ev := EvaluateCursorStartup(kind, state, screen, screenOK)
-	if agyGate {
-		ev = startup.EvaluateAgyLogin(screen, screenOK && reply.Valid)
-	}
+	screen, screenOK := reply.Value, reply.Err == nil && reply.Valid
+	ev := startup.EvaluateAgyLogin(screen, screenOK)
 	if !ev.Refuses() {
 		return
 	}
@@ -1072,9 +1052,6 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 	out.Set("startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
 	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
 	warnStartupBlocked(name, kind, state, ev, ctx, env)
-	if !agyGate {
-		screen = agentReadText(svc.Runtime, name, "visible", nil)
-	}
 	_, _ = fmt.Fprint(platform.Stdout, screen)
 	platform.Die("", 7)
 }
@@ -1160,9 +1137,6 @@ type spawnOptions struct {
 	launchModel       string
 	effectiveAtLaunch string
 	modelState        string
-	// legacyGemini pins the private launcher root prepared for a newly
-	// allocated legacy Gemini pane until its exact receipt is bound.
-	legacyGemini *workerexit.LegacyLaunch
 	// piStartScreen is hc's post-ready screen read, reused for the thinking
 	// footer so a fresh pi terminal keeps its established single-read start.
 	piStartScreen      string
@@ -1328,9 +1302,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}()
 	}
 	var o spawnOptions
-	// Only a root prepared for a launch that never started may be retired;
-	// once a pane exists its channel is kept for operator recovery.
-	defer discardPlannedLegacyGemini(&o)
 	modelChoice := "default"
 	// Explicit handoff admission and snapshot precede even warning writes,
 	// caller checks, naming and reuse. The snapshot map itself stays private.
@@ -1401,6 +1372,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	// Refuse invalid native arguments before starting a worker or writing its state.
 	early := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
+	if retired := agentexec.RetiredKind(early.Kind); retired != "" {
+		platform.Die("spawn: "+agentexec.RetiredMessage(retired), 2)
+	}
 	if early.Kind != "" && early.Kind != "codex" {
 		native := strings.Fields(ConfigNativeArgs(early.Kind, early.Lane, o.role, ctx, env, cwd, nil))
 		native = append(native, o.native...)
@@ -2007,7 +1981,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			t := layout.HerdTabPane(ctx, o.cwd, o.tabLabel, o.role, paneEnv, cwd, func() {
 				configuredOwned = true
 				reserveForNewShell()
-				prepareLegacyGeminiLauncher(&o, env, paneEnv, svc)
 			})
 			o.pane = t.Pane
 			created = true
@@ -2026,7 +1999,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 				ratio = "0.5"
 			}
 			reserveForNewShell()
-			prepareLegacyGeminiLauncher(&o, env, paneEnv, svc)
 			// The split runs with the pane's registry/E2E env, and its
 			// SOHO_CREATED_E2E_PANE write-back lands in that same env.
 			s := backend.New(paneEnv).Window.Split(context.Background(), transport.Open{Anchor: anchor, Direction: o.direction, Cwd: o.cwd, Ratio: &ratio}, transport.Call{})
@@ -2067,9 +2039,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			warn(message, ctx, env, "spawn")
 		}
 	}
-	// Mark the root before submitting the launch. A failure before bind can
-	// occur while the subprocess is already running.
-	markLegacyGeminiStart(&o)
 	launchAt := time.Now()
 	blocked := false
 	if env.Get("SOHO_TRANSPORT") == "hc" {
@@ -2157,7 +2126,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			o.effectiveModel = check.effective
 		}
 	}
-	bindLegacyGeminiLaunch(&o, svc, env, blocked)
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
 		core.RosterRemove(sd, stale[0])
 		Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", stale[0], stale[1]), ctx, env, "spawn")
@@ -2247,33 +2215,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			hooksBlocked = codexhooks.BlockedLine("spawn", o.name, mode)
 		}
 	}
-	// The cursor/Windows startup gate (issue #59): herdr reports the agent
-	// ready (idle, interactive_ready) while the TUI never draws — the
-	// verified workspace trust dialog, or historically only the shell
-	// launch line on the screen. The start window observed the screen; the
-	// shared assessment takes the final verdict, and a refusing verdict
-	// (blocked or unverified) takes the existing blocked path —
+	// The startup gate covers the kinds with a launch-screen selector that
+	// can refuse a fresh start: omp's setup screen and Agy's sign-in
+	// selector below. A refusing verdict takes the existing blocked path —
 	// blocked_at_startup, the screen printed, exit 7 — so the spawn never
 	// claims ready for those cases and never types or answers the dialog.
-	// Every other kind or platform keeps the window's verdict and the JSON
-	// without the evidence field.
+	// Every other kind keeps the window's verdict and the JSON without the
+	// evidence field.
 	startupGate := false
 	startupGateEv := startup.Evaluation{}
-	if !blocked && startup.Enabled(kind) {
-		screen, screenOK := lastScreen, true
-		if screen == "" {
-			// The window never saw a non-empty screen: one fresh read tells
-			// an empty screen (the TUI did not draw) from a failed read.
-			reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.name}, transport.Read{Source: "visible"}, transport.Call{})
-			screen, screenOK = reply.Value, reply.Err == nil
-		}
-		startupGateEv = EvaluateCursorStartup(kind, lastState, screen, screenOK)
-		startupGate = true
-		if startupGateEv.Refuses() {
-			warnStartupBlocked(o.name, kind, lastState, startupGateEv, ctx, env)
-			blocked = true
-		}
-	}
 	if ompSetup {
 		startupGate, startupGateEv = true, startup.Evaluation{Verdict: startup.VerdictBlocked, Reason: "setup-required", Source: startup.SourceVisible}
 		Warn(fmt.Sprintf("agent '%s' (omp) startup is blocked in pane %s; no input was sent; complete OMP setup in the pane before sending tasks", o.name, o.pane), ctx, env, "spawn")
@@ -2429,9 +2379,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			}
 		}
 		lines := intPtr(40)
-		if kind == "cursor" {
-			lines = nil
-		}
 		var screen string
 		if ompSetup {
 			// Print the same identity-checked viewport that proved the
@@ -3383,9 +3330,6 @@ func checkStartWindow(o spawnOptions, kind string, env platform.Env, created boo
 		marker := false
 		for {
 			lines := intPtr(40)
-			if kind == "cursor" {
-				lines = nil
-			}
 			var screen string
 			if ordinaryPi {
 				screen = agentReadText(rt, o.name, "visible", lines)
@@ -3412,16 +3356,7 @@ func checkStartWindow(o spawnOptions, kind string, env platform.Env, created boo
 			if marker && canRelaunch {
 				break
 			}
-			// The cursor/Windows startup gate (issue #59): the verified
-			// trust dialog stops the observation immediately, and a blank or
-			// launch-only screen is re-probed until the window ends (the TUI
-			// can draw late) instead of ending it on the first probe; every
-			// other kind or platform returns exactly as before.
-			if startup.Enabled(kind) && startup.ActiveTrustDialog(screen) {
-				return lastState, lastScreen, blocked
-			}
-			hold := startup.Enabled(kind) && (strings.TrimSpace(screen) == "" || startup.LaunchOnly(screen))
-			if (!marker && !hold) || !time.Now().Before(end) {
+			if !marker || !time.Now().Before(end) {
 				return lastState, lastScreen, blocked
 			}
 			time.Sleep(poll)
@@ -3663,9 +3598,7 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 			return
 		}
 		var sources laneReuseSources
-		if strings.HasPrefix(msg, "cursor ignores --effort without --model") {
-			msg += "; set " + sources.changeSetting("model", o.role, res)
-		} else if strings.HasPrefix(msg, "no effort mapping for kind ") {
+		if strings.HasPrefix(msg, "no effort mapping for kind ") {
 			msg += "; requested by " + sources.changeSetting("effort", o.role, res)
 		}
 		warn(msg, ctx, env, "spawn")

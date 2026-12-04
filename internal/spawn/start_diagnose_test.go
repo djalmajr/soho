@@ -19,11 +19,6 @@ import (
 
 const startTimeoutLine = `{"error":{"code":"timeout","message":"agent did not register within 1s"}}`
 
-// cursorWord is cursor-agent's executable name minus its first character
-// (the key an interactive prompt reads before the spawn's typing reaches
-// the shell), derived so it can never drift from cursor-agent.
-var cursorWord = "cursor-agent"[1:] // "ursor-agent"
-
 func consumedLine(word, exe string) string {
 	return "soho: spawn: the pane's shell consumed the start of the agent command ('" + word + "' instead of '" + exe + "'): an interactive prompt when the shell opens (for example oh-my-zsh's update question) read a key; answer or turn off that prompt on this machine, then spawn again"
 }
@@ -55,7 +50,6 @@ func TestStartAgentShellNotFoundDiagnosis(t *testing.T) {
 		{"codex", "the zsh form names the executable itself: the cannot-find line", "zsh: command not found: codex\n", "soho: spawn: the pane's shell cannot find 'codex' (command not found): it is not on that shell's PATH"},
 		{"codex", "a screen without such a line: the diagnosis prints nothing", paneBootstrapScreen, ""},
 		{"codex", "a not-found word that is not a suffix: the diagnosis prints nothing", "zsh: command not found: foo\n", ""},
-		{"cursor", "kind cursor and a suffix of cursor-agent: the consumed line names cursor-agent", "zsh: command not found: " + cursorWord + "\n", consumedLine(cursorWord, "cursor-agent")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSpawnFixture(t, []fakecli.Rule{

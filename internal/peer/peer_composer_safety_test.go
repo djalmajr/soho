@@ -215,10 +215,11 @@ func TestComposerSafetyLegitimateRetry(t *testing.T) {
 			// The stalled read: the message still sits in the box, between
 			// the two last '─' lines.
 			{Argv: []string{"agent", "read", "w0test:p0a", "--source", "visible"}, Call: 2, Stdout: piSendScreen(history, prompt)},
+			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 4, Stdout: agentJSONKind("pi", "idle", "1")},
 			{Argv: []string{"agent", "send-keys", "w0test:p0a", "enter"}, Code: 0},
 			// After the Enter the state goes working: the sequence change
 			// proves the turn.
-			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 4, Stdout: agentJSONKind("pi", "working", "2")},
+			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 5, Stdout: agentJSONKind("pi", "working", "2")},
 			{Argv: []string{"agent", "read", "w0test:p0a", "--source", "visible"}, Call: 3, Stdout: piSendScreen(history+"\n"+prompt, "")},
 		}
 		f := newFixture(t, rules)
@@ -250,10 +251,11 @@ func TestComposerSafetyLegitimateRetry(t *testing.T) {
 			{Argv: []string{"agent", "prompt", "w0test:p0a", prompt, "--wait", "--until", "working", "--until", "blocked", "--until", "idle", "--until", "done", "--timeout", "15000"}, Stderr: stalledPromptErr, Code: 1},
 			// The stalled read: the message still sits in the box.
 			{Argv: []string{"agent", "read", "w0test:p0a", "--source", "visible"}, Call: 2, Stdout: box()},
+			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 5, Stdout: agentJSONKind("claude", "idle", "1")},
 			{Argv: []string{"agent", "send-keys", "w0test:p0a", "enter"}, Code: 0},
 			// After the Enter the state goes working: the sequence change
 			// proves the turn.
-			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 5, Stdout: agentJSONKind("claude", "working", "2")},
+			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 6, Stdout: agentJSONKind("claude", "working", "2")},
 			{Argv: []string{"agent", "read", "w0test:p0a", "--source", "visible"}, Call: 3, Stdout: "✻ Working…\n" + prompt + "\n" + sep + "\n❯\n" + sep + "\n" + foot},
 		}
 		f := newFixture(t, rules)
@@ -285,10 +287,11 @@ func TestComposerSafetyLegitimateRetry(t *testing.T) {
 			{Argv: []string{"agent", "prompt", "w0test:p0a", prompt, "--wait", "--until", "working", "--until", "blocked", "--until", "idle", "--until", "done", "--timeout", "15000"}, Stderr: stalledPromptErr, Code: 1},
 			// The stalled read: the message still sits in the composer.
 			{Argv: []string{"agent", "read", "w0test:p0a", "--source", "visible"}, Call: 2, Stdout: composer},
+			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 4, Stdout: agentJSONKind("codex", "idle", "1")},
 			{Argv: []string{"agent", "send-keys", "w0test:p0a", "enter"}, Code: 0},
 			// After the Enter the state goes working: the sequence change
 			// proves the turn.
-			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 4, Stdout: agentJSONKind("codex", "working", "2")},
+			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 5, Stdout: agentJSONKind("codex", "working", "2")},
 			{Argv: []string{"agent", "read", "w0test:p0a", "--source", "visible"}, Call: 3, Stdout: "history\n" + prompt + "\n• Working (3s)\n› Ask Codex to do anything\n" + status},
 		}
 		f := newFixture(t, rules)

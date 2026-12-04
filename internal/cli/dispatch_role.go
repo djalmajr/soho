@@ -177,6 +177,12 @@ func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit, no
 // with exit 3.
 const lanelessRefusalCause = "role-without-lane"
 
+// retiredKindRefusalCause is the machine-readable reason a --no-wait
+// consumer reads when dispatch refuses a worker whose kind was retired
+// (0.5.0): the pane, the roster row and the open task keep their state and
+// nothing was sent; the human remedy stays on stderr with exit 2.
+const retiredKindRefusalCause = "retired-kind"
+
 // legacyPinRefusalCause is the machine-readable reason a --no-wait consumer
 // reads when dispatch refuses a retired role name that belongs to no lane
 // while role.<name>.* settings are configured (SOH-559): the legacy pin

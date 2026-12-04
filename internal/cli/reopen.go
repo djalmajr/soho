@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/core"
 	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/platform"
@@ -38,6 +39,9 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			value := argv[i]
 			switch arg {
 			case "--kind":
+				if retired := agentexec.RetiredKind(value); retired != "" {
+					core.DieFriction("reopen: "+agentexec.RetiredMessage(retired), 2, frictionLogPath, "reopen")
+				}
 				if !reopenKnownValue(core.KnownKinds, value) {
 					core.DieFriction("reopen: unknown kind "+value, 2, frictionLogPath, "reopen")
 				}
@@ -82,6 +86,14 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		if modelOverride == "" && kind != wkind {
 			newModel = ""
 		}
+	}
+	// The effective kind after the overrides is what the replacement worker
+	// runs, so a retired-kind row without an active --kind override is
+	// refused before the release half: the pane, the roster row and the task
+	// keep their exact state and nothing was closed. Reopening such a row
+	// onto an active kind (--kind <supported>) stays allowed.
+	if retired := agentexec.RetiredKind(kind); retired != "" {
+		core.DieFriction(fmt.Sprintf("reopen: '%s': %s; nothing was closed — reopen it onto an active kind with --kind", agent, agentexec.RetiredMessage(retired)), 2, frictionLogPath, "reopen")
 	}
 	newModel, newEffort = crushReopenCarry(kind, mcp, newModel, newEffort)
 	// Same-kind managed native Core OMP is the only native reopen admitted.

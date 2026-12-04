@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
@@ -55,7 +56,7 @@ func probeDefaultModel(ctx *core.Config, k string, env platform.Env, cwd string)
 	if m == "" {
 		m = core.Cfg(ctx, "model_"+k, "", env)
 	}
-	if m != "" && (k == "codex" || k == "cursor" || k == "agy" || k == "grok") {
+	if m != "" && (k == "codex" || k == "agy" || k == "grok") {
 		resolved, e := kinds.ResolveModel(k, m, "", env, nil)
 		if e != nil {
 			return ""
@@ -83,7 +84,7 @@ func probeArgs(k, m string) []string {
 		return append([]string{"-p", ProbePrompt}, ma...)
 	case "codex":
 		return append(append([]string{"exec"}, ma...), ProbePrompt)
-	case "grok", "agy", "gemini", "cursor":
+	case "grok", "agy":
 		return append(append([]string{"-p", ProbePrompt}, ma...), nil...)
 	case "pi":
 		return append(append([]string{"-p", "--no-session", ProbePrompt}, ma...), nil...)
@@ -198,6 +199,9 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	}
 	explicitAgySelector := kind == "agy" && probeAgySelectorRE.MatchString(model)
 	if kind != "" {
+		if retired := agentexec.RetiredKind(kind); retired != "" {
+			platform.DieFriction("setup --probe: "+agentexec.RetiredMessage(retired), 2)
+		}
 		found := false
 		for _, k := range kinds.KnownKinds {
 			if kind == k {

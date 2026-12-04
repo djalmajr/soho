@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
@@ -16,6 +17,11 @@ func cmdModels(argv []string, env platform.Env) int {
 	}
 	if argv[0] == "omp" {
 		return cmdOMPModels(argv[1:], env)
+	}
+	// A retired kind's own CLI is never invoked for its model list.
+	if retired := agentexec.RetiredKind(argv[0]); retired != "" {
+		_, _ = fmt.Fprintln(platform.Stderr, "soho: models: "+agentexec.RetiredMessage(retired))
+		return 2
 	}
 	ids, err := kinds.ListModels(argv[0], env)
 	if err != nil {
@@ -101,6 +107,11 @@ func cmdModel(argv []string, env platform.Env) int {
 	kind, spec, effort := "", "", ""
 	if len(argv) > 0 {
 		kind = argv[0]
+	}
+	// The retired kind's resolver never runs: the inspection refuses first.
+	if retired := agentexec.RetiredKind(kind); retired != "" {
+		_, _ = fmt.Fprintln(platform.Stderr, "soho: model: "+agentexec.RetiredMessage(retired))
+		return 2
 	}
 	if len(argv) > 1 {
 		spec = argv[1]

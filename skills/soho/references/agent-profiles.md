@@ -27,7 +27,6 @@ More evidence, on 2026-10-01, from four more projects:
 |---|---|---|
 | `codex` (gpt-6-luna xhigh/max; gpt-6.1-sol medium) | Following a closed brief to the letter; test-first with literal RED/GREEN; honest `[partial]`; reviews without false positives; at `medium` (gpt-6.1-sol) findings proved with executed probes and a surviving mutation | Slow at `xhigh`; its sandbox blocks ports and `ps`, and cannot write under `.git`, so UI, e2e and anything that needs a server go unproved; behaviour of a platform it cannot run; at `medium` the reports run to 300+ lines and the suite runs in a copy by default |
 | `grok` (grok-4.7, high/xhigh) | Speed (about 3× codex on the same project); large slices; lean SQL; scripts from a narrow brief; reviews without a false positive and a real P1 caught in review | Reshapes production code to make a test or the type check pass; writes expected values without checking the fixture; security and cleanup gaps in scripts; unusable as a builder on Windows until the first-use trust dialog is worked around |
-| `cursor` (grok-4.7, high/xhigh) | Fast, precise review when it can execute what it reviews; multi-file backend slices; spikes that need a running server | Little rigor when there is nothing to execute; confident claims about runtime behaviour it cannot run; fills its context fast |
 | `claude` (opus, xhigh) | Deepest review of UI, architecture and integration, proved with probes | Small sample (7 reviews) |
 | `agy` (gemini-3.8-flash, medium/high) | Found a real privacy P1 in review; says what a test really proves | Missed a state change across requests with confidence 1.0; hits its quota; small sample |
 | `pi` with a small self-hosted model (~27B, high) | Fast and cheap; no invented names; pastes real output; good with a strict report format (claims table, lookup) | Fixes the instance, not the class; skips validation against real systems; async UI transitions; the end of a stream (tested the first token, not the end) |
@@ -140,6 +139,8 @@ The operator moved the sol reviews to `low` on 2026-10-01. There is no evidence 
   - as a builder on Windows it was unusable until the first-use trust dialog is worked around. The dialog asks whether the contents of the directory are trusted; the spawn types `/context-window 500k` right after ready, and the answer "n" is read as "No, quit", so grok exits; 3 occurrences. The rc.12 backlog plans to detect the dialog (`blocked_at_startup`, exit 7) and not type before it is gone (infra).
 
 ### cursor running grok-4.7
+
+_Retired kind: `cursor` was retired as a worker kind in 0.5.0; the profile below is pre-retirement evidence, kept for harness comparison. It is not a current choice for `role.<role>.kind`._
 
 **As reviewer** (5 projects, about 45 tasks; median or mean 3.8 to 9.4 min per project, max 25). **As security-reviewer** (1 project, 3 tasks; about 17 min, max 26).
 - **Strong:**
@@ -274,18 +275,17 @@ Platform behaviour needs a run on the platform. A reviewer that cannot run it sh
   - `codex` for closed briefs and sensitive correctness (TDD, atomicity, payments, access control); for volume work, small slices and the quality bar of "Cheap implementers" in the first brief;
   - `pi` with Qwen 27B at `high` for volume and coverage: 8 tasks in about 14 min on average, and a good diff without invention (skedly and infra, 2026-10-01) — but with a brief that lists the async scenarios and forbids installing dependencies; the typical misses are the async UI transitions, the end of a stream (it tested the first token, not the end), a forgotten embedded file, and a regression masked by platform failures (2026-10-01);
   - `grok` for speed on well-specified slices and scripts, with a reviewer that looks for design shortcuts and missing cleanup;
-  - `cursor` for multi-file backend slices and spikes that need a server;
   - a small model for closed, low-risk slices;
   - slices on untrusted input need a stronger model, or a brief that lists the hostile variants to test.
 - **designer and UI work with e2e:** a kind that can open a port and run a browser. Not `codex` inside its sandbox.
 - **reviewer:** choose by the checks the slice needs:
   - `claude` for UI, architecture and integration; Sonnet 5.5 medium is a useful static reviewer, but less deep than `codex` on the async transitions (appliance and cinzel, 2026-10-01);
   - `codex` with gpt-6.1-sol at `medium` proved useful: it executes the probes, proves a weak test with a surviving mutation, and is honest about `[partial]` (appliance and skedly, 2026-10-01). Expect long reports and the suite running in a copy by default; the operator moved it to `low` on 2026-10-01, with no evidence at `low` yet;
-  - `cursor`/`grok` for SQL, atomicity and tests;
-  - `codex` when the implementer is `grok` or `cursor`, at `high` effort (`xhigh` for security and large slices);
+  - `grok` for SQL, atomicity and tests;
+  - `codex` when the implementer is `grok`, at `high` effort (`xhigh` for security and large slices);
   - `agy` at `high` for privacy and access-control reviews, with a check for a state change across requests; `agy` at `medium` for bounded UI. Ask it for the exact command and pasted output of every check it says it ran. When its quota is spent, use another available assistant;
   - for platform behaviour, a run on the target machine.
-- **security-reviewer:** `cursor`/`grok` or `codex`, both precise when they could execute their probes.
+- **security-reviewer:** `grok` or `codex`, both precise when they could execute their probes.
 - **scouter and researcher:**
   - `codex` or a small model when the evidence is text in the repository; a small model on `pi` surveyed 173 files usefully (infra, 2026-10-01);
   - fetch before comparing a local clone with the remote: an opus scouter compared without `git fetch` and asserted a wrong state of the fork (infra, 2026-10-01);

@@ -344,16 +344,18 @@ func TestDispatchHcNoPreSendScreenWork(t *testing.T) {
 
 // TestDispatchHcKindRefusedBeforeAnyReadOrSend is the ported
 // CursorScreenStillRefusesHc probe under the decided behavior: a kind whose
-// status hc does not report (cursor) is refused by kind before anything is
-// read or sent — exit 2, the exact generic line, zero gets, zero reads and
-// zero sends, even when the hc state says idle. The native primary's kind
+// status hc does not report (the unlisted legacy Copilot kind) is refused
+// by kind before anything is read or sent — exit 2, the exact generic line,
+// zero gets, zero reads and zero sends, even when the hc state says idle.
+// (Cursor carried this probe until its retirement turned every Cursor
+// dispatch into the retired-kind refusal.) The native primary's kind
 // (opencode) takes the specific refusal instead: a live idle roster record
 // that reports app opencode but carries no primary launch profile is
 // refused before anything is read or sent, after exactly one Get on the
 // roster's own terminal id, with the fixed line and zero screen, input,
 // key or pointer side effect.
 func TestDispatchHcKindRefusedBeforeAnyReadOrSend(t *testing.T) {
-	t.Run("cursor", func(t *testing.T) {
+	t.Run("copilot", func(t *testing.T) {
 		f := newDispatchHcFixture(t, []fakecli.Rule{
 			{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
 			{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
@@ -365,10 +367,10 @@ func TestDispatchHcKindRefusedBeforeAnyReadOrSend(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(roster, []byte(strings.Replace(string(raw), "\tcodex\t", "\tcursor\t", 1)), 0o600); err != nil {
+		if err := os.WriteFile(roster, []byte(strings.Replace(string(raw), "\tcodex\t", "\tcopilot\t", 1)), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		const want = "soho: dispatch: kind cursor does not report status under transport=hc; use transport=herdr\n"
+		const want = "soho: dispatch: kind copilot does not report status under transport=hc; use transport=herdr\n"
 		code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
 		if stderr != want {
 			t.Fatalf("exit=%d stderr=%q, want exactly %q", code, stderr, want)
@@ -397,9 +399,9 @@ func TestDispatchHcKindRefusedBeforeAnyReadOrSend(t *testing.T) {
 				keys++
 			}
 		}
-		t.Logf("authoritative hc idle; kind=cursor; gets=%d reads=%d sends=%d keys=%d exit=%d", gets, reads, sends, keys, code)
+		t.Logf("authoritative hc idle; kind=copilot; gets=%d reads=%d sends=%d keys=%d exit=%d", gets, reads, sends, keys, code)
 		if gets != 0 || reads != 0 || sends != 0 || keys != 0 {
-			t.Error("the cursor refusal got, read or sent something")
+			t.Error("the copilot refusal got, read or sent something")
 		}
 		f.assertHcNeverTouchedHerdr(t)
 	})

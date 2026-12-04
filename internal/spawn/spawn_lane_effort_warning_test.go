@@ -23,7 +23,7 @@ func TestSpawnLaneEffortPrecedence(t *testing.T) {
 		{name: "no-request", wantEffort: "high"},
 		{name: "kind-default-only", kindDefault: "xhigh", wantEffort: "high"},
 		{name: "same-request", front: "high", wantEffort: "high"},
-		{name: "kind-ceiling", front: "xhigh", kind: "gemini", wantEffort: "high"},
+		{name: "kind-ceiling", front: "xhigh", kind: "agy", wantEffort: "high"},
 		{name: "max-effort-ceiling", configured: "xhigh", max: "high", wantEffort: "high"},
 		{name: "codex-model-ceiling", configured: "max", laneEffort: "xhigh", wantEffort: "xhigh"},
 		{name: "opencode-no-effort-mapping", configured: "xhigh", kind: "opencode", wantEffort: "xhigh"},

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
@@ -660,6 +661,9 @@ func setupAssignmentSpec(spec, scope string) (LaneSpec, error) {
 	}
 	if kind == "" {
 		return LaneSpec{}, &platform.ExitError{Code: 2, Msg: fmt.Sprintf("setup: --%s '%s' needs a kind", scope, textutil.QuoteControls(spec))}
+	}
+	if retired := agentexec.RetiredKind(kind); retired != "" {
+		return LaneSpec{}, &platform.ExitError{Code: 2, Msg: fmt.Sprintf("setup: --%s '%s': %s", scope, textutil.QuoteControls(spec), agentexec.RetiredMessage(retired))}
 	}
 	if !contains(KnownKinds, kind) {
 		return LaneSpec{}, &platform.ExitError{Code: 2, Msg: fmt.Sprintf("setup: unknown kind '%s'", textutil.QuoteControls(kind))}

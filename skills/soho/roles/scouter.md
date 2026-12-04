@@ -3,7 +3,7 @@ name: scouter
 description: Fast read-only codebase research. Returns compressed, path-anchored findings another agent can use without re-reading everything.
 kind: grok
 mcp: none
-alternatives: [cursor, agy]
+alternatives: [agy]
 effort: high
 mode: read-only
 timeout: 300000

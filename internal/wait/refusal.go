@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
@@ -54,6 +55,12 @@ func fallbackCommand(agent, kind, configured string) string {
 	}
 	fields := strings.Fields(configured)
 	if len(fields) != 3 {
+		return restart + " --kind " + defaultKind + " --redispatch"
+	}
+	// The historic advice must never propose reopening a retired kind:
+	// a persisted `cursor <model> <effort>` falls back to the default
+	// active kind, exactly like an unset value.
+	if retired := agentexec.RetiredKind(fields[0]); retired != "" {
 		return restart + " --kind " + defaultKind + " --redispatch"
 	}
 	return fmt.Sprintf("%s --kind %s --model %s --effort %s --redispatch", restart, fields[0], fields[1], fields[2])

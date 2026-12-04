@@ -8,7 +8,11 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-var KnownKinds = []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp", "fx", "crush"}
+// KnownKinds is the active worker catalog. Cursor and the Gemini CLI were
+// retired in 0.5.0: they are outside this list and every selection surface
+// refuses them through agentexec.RetiredKind, while existing roster rows
+// stay inspectable and releasable.
+var KnownKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode", "omp", "fx", "crush"}
 var families = []string{"anthropic", "openai", "xai", "google", "alibaba"}
 
 func KindFamily(kind string) string {
@@ -19,7 +23,7 @@ func KindFamily(kind string) string {
 		return "openai"
 	case "grok":
 		return "xai"
-	case "agy", "gemini":
+	case "agy":
 		return "google"
 	default:
 		return "unknown"
@@ -27,7 +31,7 @@ func KindFamily(kind string) string {
 }
 
 func KindFamilyDisplay(kind string) string {
-	if kind == "agy" || kind == "cursor" || kind == "pi" || kind == "opencode" || kind == "omp" || kind == "fx" || kind == "crush" {
+	if kind == "agy" || kind == "pi" || kind == "opencode" || kind == "omp" || kind == "fx" || kind == "crush" {
 		return "by model"
 	}
 	return KindFamily(kind)
@@ -88,9 +92,9 @@ func KindEffortCeiling(kind string) string {
 	switch kind {
 	case "claude", "pi", "codex", "omp":
 		return "max"
-	case "cursor", "grok":
+	case "grok":
 		return "xhigh"
-	case "agy", "gemini":
+	case "agy":
 		return "high"
 	default:
 		return ""
@@ -122,7 +126,7 @@ func KindEffortArgs(kind, effort, model string, env platform.Env, warn WarnFunc)
 		return []string{"-c", `model_reasoning_effort="` + effort + `"`}
 	case "grok":
 		return []string{"--reasoning-effort", effort}
-	case "agy", "gemini":
+	case "agy":
 		if effortSuffix(model) {
 			return nil
 		}
@@ -131,11 +135,6 @@ func KindEffortArgs(kind, effort, model string, env platform.Env, warn WarnFunc)
 		}
 		warn(fmt.Sprintf("%s model '%s' takes no --effort; effort '%s' ignored", kind, model, effort))
 		return nil
-	case "cursor":
-		if model != "" {
-			return []string{"--model", CursorModelWithEffort(model, effort, env, warn)}
-		}
-		warn("cursor ignores --effort without --model (pick an id from: cursor-agent --list-models)")
 	case "pi", "omp":
 		return []string{"--thinking", effort}
 	case "fx":
@@ -304,10 +303,7 @@ func KindModelArgs(kind, model, effort string, warn WarnFunc) []string {
 		warn = DefaultWarn
 	}
 	switch kind {
-	case "claude", "agy", "gemini", "grok", "cursor", "pi", "omp", "fx":
-		if kind == "cursor" && effort != "" {
-			return nil
-		}
+	case "claude", "agy", "grok", "pi", "omp", "fx":
 		return []string{"--model", model}
 	case "codex", "opencode":
 		return []string{"-m", model}
@@ -419,16 +415,10 @@ func KindApprovalArgs(kind, mode string, warn WarnFunc) ([]string, error) {
 	if warn == nil {
 		warn = DefaultWarn
 	}
-	if mode == "auto" && kind == "gemini" {
-		warn("gemini has no verified auto mode; approvals=auto runs as edits")
-		mode = "edits"
-	}
 	if mode == "unsandboxed" {
 		switch kind {
 		case "codex":
 			return []string{"-s", "danger-full-access", "-a", "never"}, nil
-		case "cursor":
-			return []string{"--trust", "--force", "--approve-mcps", "--sandbox", "disabled"}, nil
 		case "claude":
 		default:
 			warn(fmt.Sprintf("%s has no separate sandbox switch; approvals=unsandboxed runs as full", kind))
@@ -437,14 +427,13 @@ func KindApprovalArgs(kind, mode string, warn WarnFunc) ([]string, error) {
 	}
 	values := map[string][]string{
 		"claude:auto": {"--permission-mode", "auto"}, "grok:auto": {"--permission-mode", "auto"},
-		"codex:auto": {"--approve-for-me"}, "cursor:auto": {"--trust", "--auto-review"},
-		"agy:auto": {"--mode", "auto"}, "opencode:auto": {"--auto"},
+		"codex:auto": {"--approve-for-me"},
+		"agy:auto":   {"--mode", "auto"}, "opencode:auto": {"--auto"},
 		"claude:edits": {"--permission-mode", "acceptEdits"}, "claude:full": {"--permission-mode", "bypassPermissions", "--settings", `{"enableAllProjectMcpServers":true}`},
 		"codex:edits": {"-s", "workspace-write", "-a", "on-request"}, "codex:full": {"-s", "workspace-write", "-a", "never"},
 		"grok:edits": {"--permission-mode", "acceptEdits"}, "grok:full": {"--permission-mode", "bypassPermissions", "--always-approve"},
-		"agy:edits": {"--mode", "accept-edits"}, "gemini:edits": {"--mode", "accept-edits"},
-		"agy:full": {"--dangerously-skip-permissions"}, "gemini:full": {"--dangerously-skip-permissions"},
-		"cursor:edits": {"--trust", "--auto-review"}, "cursor:full": {"--trust", "--force", "--approve-mcps"},
+		"agy:edits":     {"--mode", "accept-edits"},
+		"agy:full":      {"--dangerously-skip-permissions"},
 		"opencode:full": {"--auto"},
 	}
 	key := kind + ":" + mode
@@ -482,16 +471,12 @@ func KindSummary(kind string) string {
 	switch kind {
 	case "grok":
 		return "Best at writing code, bulk edits, and research. Recommended for implementation and research."
-	case "cursor":
-		return "Also runs Grok models. Second choice for implementation and research."
 	case "codex":
-		return "Strong at review and judgement. Recommended for review when implementation uses Grok or Cursor."
+		return "Strong at review and judgement. Recommended for review when implementation uses Grok."
 	case "claude":
 		return "Strong at security review and at leading the team. Recommended for security review, and for review when Codex is not installed."
 	case "agy":
 		return "Reads screens well. Recommended for design and visual checks."
-	case "gemini":
-		return "Same screen-reading family as agy. Use for design and visual checks when agy is not installed."
 	case "pi":
 		return "Generic multi-model harness (pi). Set a provider/model id in the config; effort via --thinking; it has no approval prompts."
 	case "omp":

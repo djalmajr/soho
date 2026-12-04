@@ -461,7 +461,7 @@ func CmdSetupNoMigration(env platform.Env, cwd string) {
 			printBlockResult(dest)
 		}
 		writeHooksSection(target.Root, env, true, false, false, target.Cache)
-		_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code reads CLAUDE.local.md; Claude Code, Codex and pi run the peer checks. Codex, pi, Grok, Cursor and agy need a separate local instruction route.")
+		_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code reads CLAUDE.local.md; Claude Code, Codex and pi run the peer checks. Codex, pi, Grok and agy need a separate local instruction route.")
 		return
 	}
 	warnTrackedCanonical(target.Root, dest, env, before, preview, target.Cache)
@@ -780,7 +780,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		} else {
 			_, _ = fmt.Fprintf(platform.Stdout, "state dir outside the repository: %s (no repository Git exclusion is needed)\n", stateShown)
 		}
-		_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code reads CLAUDE.local.md; Claude Code, Codex and pi run the peer checks. Codex, pi, Grok, Cursor and agy need a separate local instruction route.")
+		_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code reads CLAUDE.local.md; Claude Code, Codex and pi run the peer checks. Codex, pi, Grok and agy need a separate local instruction route.")
 		promptConfigNotice(ctx, conf, true)
 		return
 	}
@@ -803,7 +803,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	}
 	writeCanonicalStateIgnore(ctx, env, cwd, cache)
 	_, _ = fmt.Fprintf(platform.Stdout, "state dir ignored: %s/\n", core.StateDirSetting(ctx, env, cwd))
-	_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code, Codex and pi run the peer checks; Grok, Cursor and agy only read the instruction file.")
+	_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code, Codex and pi run the peer checks; Grok and agy only read the instruction file.")
 	promptConfigNotice(ctx, conf, false)
 }
 
