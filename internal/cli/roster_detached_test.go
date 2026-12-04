@@ -12,6 +12,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -61,6 +62,7 @@ func newDetachedFixture(t *testing.T, hcRules []fakecli.Rule, withHC bool) *deta
 		"TMPDIR":              root,
 		"PATH":                f.bin,
 		"SOHO_FAKECLI_CONFIG": f.bin,
+		"GORACE":              fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 		"SOHO_DIR":            f.state,
 		"SOHO_SKILL_DIR":      skill,
 		"SOHO_NOWRITE":        "1",
