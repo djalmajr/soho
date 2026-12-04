@@ -139,6 +139,9 @@ func CmdSessionSet(argv []string, ctx *Config, env platform.Env, cwd string) {
 		if key == "opencode_tui_profile" {
 			platform.Die("session set: "+launchprofile.ErrInvalidTUIProfile.Error(), 2)
 		}
+		if retired := RetiredKindRefusal(key, value); retired != "" {
+			platform.Die("session set: "+retired, 2)
+		}
 		platform.Die("session set: invalid value '"+value+"' for "+key, 2)
 	}
 	if tuiSelector {

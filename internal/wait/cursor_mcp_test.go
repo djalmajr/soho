@@ -143,43 +143,43 @@ func TestWaitCursorMCPPartialScreenNoAutoApprove(t *testing.T) {
 }
 
 func TestWaitCursorMCPTryAutoApprove(t *testing.T) {
-	for _, mcp := range []bool{true, false} {
-		screen := "ordinary approval\n"
-		if mcp {
-			screen = waitMCPScreen
-		}
+	// A retired-kind row takes no approval input at all: neither the old
+	// MCP dialog nor an ordinary approval earns a key, whatever the screen
+	// shows. The observation itself stays allowed; the operator migrates
+	// the row with reopen --kind.
+	for _, screen := range []string{"ordinary approval\n", waitMCPScreen} {
 		f := newQueuedProbeFixture(t, "blocked", "1", screen, map[string]string{"approvals": "2\n"})
 		f.cursorRoster(t, "cursor")
 		f.env["SOHO_AUTO_APPROVE"] = "on"
-		got := TryAutoApprove(f.sd, "worker", f.ctx, f.env)
-		if got == mcp {
-			t.Fatalf("mcp=%v approved=%v calls=%#v", mcp, got, f.calls())
+		if got := TryAutoApprove(f.sd, "worker", f.ctx, f.env); got {
+			t.Fatalf("retired row auto-approved (screen=%q): calls=%#v", screen, f.calls())
 		}
-		if mcp {
-			assertCursorWaitNoInput(t, f)
-		} else {
-			n := 0
-			for _, c := range f.calls() {
-				if len(c.Argv) > 1 && c.Argv[1] == "send-keys" {
-					n++
-				}
-			}
-			if n != 1 {
-				t.Fatalf("control keys=%d", n)
-			}
+		assertCursorWaitNoInput(t, f)
+	}
+	// Control: the same blocked state on an active kind still auto-approves
+	// with exactly one key.
+	f := newQueuedProbeFixture(t, "blocked", "1", "ordinary approval\n", map[string]string{"approvals": "2\n"})
+	f.cursorRoster(t, "grok")
+	f.env["SOHO_AUTO_APPROVE"] = "on"
+	if got := TryAutoApprove(f.sd, "worker", f.ctx, f.env); !got {
+		t.Fatalf("control did not auto-approve: calls=%#v", f.calls())
+	}
+	n := 0
+	for _, c := range f.calls() {
+		if len(c.Argv) > 1 && c.Argv[1] == "send-keys" {
+			n++
 		}
+	}
+	if n != 1 {
+		t.Fatalf("control keys=%d", n)
 	}
 }
 
-func lateCursorMCPFixture(t *testing.T, markers map[string]string, recent string, mcp bool) *queuedProbeFixture {
+func lateCursorMCPFixture(t *testing.T, markers map[string]string, recent, latest, kind string) *queuedProbeFixture {
 	t.Helper()
 	f := newQueuedProbeFixture(t, "idle", "1", "cursor ready\n", markers)
-	f.cursorRoster(t, "cursor")
+	f.cursorRoster(t, kind)
 	visible := []string{"agent", "read", "worker", "--source", "visible"}
-	latest := "cursor ready\n"
-	if mcp {
-		latest = waitMCPScreen
-	}
 	bin := filepath.Join(t.TempDir(), "bin")
 	_, err := fakecli.Install(t, bin, "herdr", []fakecli.Rule{
 		{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle","state_change_seq":1}}}`},
@@ -203,7 +203,7 @@ func lateCursorMCPFixture(t *testing.T, markers map[string]string, recent string
 }
 
 func TestWaitCursorMCPLateNotReceivedRetry(t *testing.T) {
-	f := lateCursorMCPFixture(t, map[string]string{"not-received": "1 1 /brief.md\n"}, "old output\n", true)
+	f := lateCursorMCPFixture(t, map[string]string{"not-received": "1 1 /brief.md\n"}, "old output\n", waitMCPScreen, "cursor")
 	if got := f.probe(""); got != "blocked" {
 		t.Fatalf("probe=%q calls=%#v", got, f.calls())
 	}
@@ -211,7 +211,7 @@ func TestWaitCursorMCPLateNotReceivedRetry(t *testing.T) {
 }
 
 func TestWaitCursorMCPLateQueuedRetry(t *testing.T) {
-	f := lateCursorMCPFixture(t, map[string]string{"queued": "1 1 /brief.md\n"}, "old output\n", true)
+	f := lateCursorMCPFixture(t, map[string]string{"queued": "1 1 /brief.md\n"}, "old output\n", waitMCPScreen, "cursor")
 	if got := f.probe(""); got != "blocked" {
 		t.Fatalf("probe=%q calls=%#v", got, f.calls())
 	}
@@ -223,10 +223,18 @@ func TestWaitCursorMCPLateQueuedRetry(t *testing.T) {
 
 func TestWaitCursorMCPLateCapacityResume(t *testing.T) {
 	text := `API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`
-	for _, mcp := range []bool{true, false} {
-		f := lateCursorMCPFixture(t, map[string]string{"provider": fmt.Sprintf("%d\ncapacity\n", CksumField(text)), "capacity-at": "1\n", "capacity-retries": "0\n"}, text, mcp)
+	// The retired row (cursor) keeps its blocked verdict with no input;
+	// the control on an active kind resumes capacity with its one prompt.
+	for _, tc := range []struct {
+		retired      bool
+		latest, kind string
+	}{
+		{true, waitMCPScreen, "cursor"},
+		{false, "cursor ready\n", "grok"},
+	} {
+		f := lateCursorMCPFixture(t, map[string]string{"provider": fmt.Sprintf("%d\ncapacity\n", CksumField(text)), "capacity-at": "1\n", "capacity-retries": "0\n"}, text, tc.latest, tc.kind)
 		got := f.probe("")
-		if mcp {
+		if tc.retired {
 			if got != "blocked" {
 				t.Fatalf("probe=%q calls=%#v", got, f.calls())
 			}

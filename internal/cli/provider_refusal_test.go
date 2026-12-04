@@ -114,7 +114,7 @@ func TestProviderRefusalArrival(t *testing.T) {
 		t.Run(line, func(t *testing.T) {
 			// No new state sequence acknowledges receipt; the terminal screen
 			// must end dispatch before any composer recovery can resend it.
-			f := newR11Fixture(t, r11Case{initial: line, mode: "idle", check: "1", cursorPlan: true})
+			f := newR11Fixture(t, r11Case{initial: line, mode: "idle", check: "1", plusPlan: true})
 			rc, out, stderr := f.run(t, "worker", f.brief, "--timeout", "3000")
 			want := "provider-refusal"
 			if strings.Contains(line, "Server connection") {

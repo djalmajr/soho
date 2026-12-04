@@ -440,16 +440,13 @@ func TestClaudeMcpListKeepsServersWithWarning(t *testing.T) {
 	}
 }
 
-// Scenario 8: grok and cursor with a list warn with the existing no-flag
+// Scenario 8: grok and agy with a list warn with the existing no-flag
 // warning, as mcp=none does today.
 func TestNoFlagKindsWarnOnMcpList(t *testing.T) {
-	for _, kind := range []string{"grok", "cursor"} {
+	for _, kind := range []string{"grok", "agy"} {
 		t.Run(kind, func(t *testing.T) {
 			f := mcpListFixture(t)
 			args := []string{"worker", "--kind", kind}
-			if kind == "cursor" {
-				args = append(args, "--model", "grok-4.7")
-			}
 			code, _, stderr, _ := runCmdSpawn(t, f, append(args, "--mcp", "alpha"))
 			if code != 0 {
 				t.Fatalf("exit=%d stderr=%q", code, stderr)

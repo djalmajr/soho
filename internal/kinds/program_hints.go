@@ -3,6 +3,8 @@ package kinds
 import (
 	"path/filepath"
 	"strings"
+
+	"github.com/djalmajr/soho/internal/agentexec"
 )
 
 // backslash is the Windows path separator, written as an escape so the
@@ -15,7 +17,9 @@ const backslash = "\u005C"
 // hint takes the executable basename after normalizing both path
 // separators, folds case, removes at most one .exe, .cmd or .bat suffix,
 // and matches the catalog's kind and executable names exactly
-// (KnownKinds/KindExe). When that fails, the same normalized name is
+// (KnownKinds/KindExe), or a retired worker kind (agentexec.RetiredKind, so
+// a worker launched before the retirement keeps its canonical identity).
+// When that fails, the same normalized name is
 // looked up exactly in one small table of reporter-app names
 // (reporterAppKinds), for a program whose self-reported app name is not
 // its kind. Unknown or empty hints return the empty kind; the helper
@@ -55,6 +59,17 @@ func kindFromProgramHint(hint string) string {
 	for _, kind := range KnownKinds {
 		if name == kind || name == KindExe(kind) {
 			return kind
+		}
+	}
+	// Retired kinds keep canonicalizing live program identities: a worker
+	// started before the retirement still reports its old program name, and
+	// status/inventory must keep recognizing it. The retired set is the one
+	// rule in agentexec.RetiredKind; it never matches a model id here. A
+	// name still ending in a stripped-class suffix (the fixture's double
+	// suffix) is not a program identity, exactly as for the active catalog.
+	if !strings.HasSuffix(name, ".exe") && !strings.HasSuffix(name, ".cmd") && !strings.HasSuffix(name, ".bat") {
+		if retired := agentexec.RetiredKind(name); retired != "" {
+			return retired
 		}
 	}
 	return reporterAppKinds[name]

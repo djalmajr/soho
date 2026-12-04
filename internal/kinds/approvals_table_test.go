@@ -3,7 +3,10 @@ package kinds
 // The per-assistant approvals table of skills/soho/references/kinds.md is
 // rendered here from KindApprovalArgs, the mapping spawn uses, and compared to
 // the file between its two markers: a mapping change that leaves the table
-// behind fails this test.
+// behind fails this test. Retired worker kinds are the one exemption: their
+// columns are inert (no consumer asks for their approval args any more), so a
+// column that still lists a retired kind is skipped and the docs slice removes
+// it; a column for any other kind is compared exactly.
 
 import (
 	"os"
@@ -12,6 +15,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/djalmajr/soho/internal/agentexec"
 )
 
 const (
@@ -20,7 +25,7 @@ const (
 )
 
 var (
-	approvalsTableKinds = []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode"}
+	approvalsTableKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode"}
 	approvalsTableModes = []string{"ask", "edits", "auto", "full", "unsandboxed"}
 	runsAsRE            = regexp.MustCompile(`runs as (\w+)`)
 )
@@ -50,21 +55,17 @@ func approvalsCell(kind, mode string) string {
 	return lead + ": " + flags
 }
 
-func renderApprovalsTable() string {
-	var b strings.Builder
-	b.WriteString("| `approvals` |")
-	for _, kind := range approvalsTableKinds {
-		b.WriteString(" `" + kind + "` |")
-	}
-	b.WriteString("\n|---|" + strings.Repeat("---|", len(approvalsTableKinds)) + "\n")
-	for _, mode := range approvalsTableModes {
-		b.WriteString("| `" + mode + "` |")
-		for _, kind := range approvalsTableKinds {
-			b.WriteString(" " + approvalsCell(kind, mode) + " |")
+func tableCells(line string) []string {
+	cells := strings.Split(strings.TrimSpace(line), "|")
+	out := make([]string, 0, len(cells))
+	for _, cell := range cells {
+		cells := strings.TrimSpace(cell)
+		if cells == "" {
+			continue
 		}
-		b.WriteString("\n")
+		out = append(out, cells)
 	}
-	return b.String()
+	return out
 }
 
 func readKindsDoc(t *testing.T) string {
@@ -87,10 +88,37 @@ func TestKindsDocApprovalsTableMatchesTheMapping(t *testing.T) {
 	if start < 0 || end < start {
 		t.Fatalf("skills/soho/references/kinds.md must hold the approvals table between %q and %q", approvalsTableStart, approvalsTableEnd)
 	}
-	got := strings.TrimSpace(doc[start+len(approvalsTableStart) : end])
-	want := strings.TrimSpace(renderApprovalsTable())
-	if got != want {
-		t.Fatalf("the approvals table of kinds.md differs from the mapping.\nfile:\n%s\n\nrendered from KindApprovalArgs:\n%s", got, want)
+	lines := strings.Split(strings.TrimSpace(doc[start+len(approvalsTableStart):end]), "\n")
+	if len(lines) != 1+len(approvalsTableModes)+1 {
+		t.Fatalf("approvals table has %d lines, want %d", len(lines), len(approvalsTableModes)+2)
+	}
+	header := tableCells(lines[0])
+	kinds := make([]string, 0, len(header)-1)
+	for _, cell := range header[1:] {
+		kind := strings.Trim(cell, "` ")
+		if agentexec.RetiredKind(kind) != "" {
+			continue
+		}
+		kinds = append(kinds, kind)
+	}
+	if strings.Join(kinds, ",") != strings.Join(approvalsTableKinds, ",") {
+		t.Fatalf("approvals table columns=%v, want the active mapping kinds %v", kinds, approvalsTableKinds)
+	}
+	for i, mode := range approvalsTableModes {
+		cells := tableCells(lines[i+2])
+		if len(cells) != len(header) {
+			t.Fatalf("mode %q has %d cells, want %d", mode, len(cells), len(header))
+		}
+		for column, cell := range header[1:] {
+			kind := strings.Trim(cell, "` ")
+			if agentexec.RetiredKind(kind) != "" {
+				continue
+			}
+			got := strings.TrimSpace(cells[column+1])
+			if want := approvalsCell(kind, mode); got != want {
+				t.Fatalf("the approvals table of kinds.md differs from the mapping at %s/%s:\nfile:    %s\nmapping: %s", mode, kind, got, want)
+			}
+		}
 	}
 }
 

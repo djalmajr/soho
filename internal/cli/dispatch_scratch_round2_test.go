@@ -72,18 +72,19 @@ func TestDispatchScratchDuplicateVolatile(t *testing.T) {
 	}
 }
 
-func TestDispatchCursorWindowsNoScratchDurablePaths(t *testing.T) {
-	// Twin of the intentional Cursor startup fixture; it remains Cursor.
+func TestDispatchAgyWindowsNoScratchDurablePaths(t *testing.T) {
+	// Same routing on a simulated Windows host for a screen-gated kind:
+	// the Agy startup admission does not move the paths.
 	setDispatchPlatform(t, "win32")
-	f, obj := durableScratchDispatch(t, "cursor", "full")
+	f, obj := durableScratchDispatch(t, "agy", "full")
 	if filepath.Dir(durableField(t, obj, "composed_prompt")) != filepath.Join(f.state, "ws", "briefs") || filepath.Dir(durableField(t, obj, "report")) != filepath.Join(f.state, "ws", "reports") {
 		t.Fatalf("paths=%s", jsonjs.Stringify(obj))
 	}
 	if _, ok := obj.Get("report_volatile"); ok {
-		t.Fatalf("cursor report is volatile: %s", jsonjs.Stringify(obj))
+		t.Fatalf("agy report is volatile: %s", jsonjs.Stringify(obj))
 	}
 	if _, err := os.Stat(filepath.Join(f.env["TMPDIR"], "soho", "ws", "reports")); !os.IsNotExist(err) {
-		t.Fatalf("cursor created scratch: %v", err)
+		t.Fatalf("agy created scratch: %v", err)
 	}
 }
 

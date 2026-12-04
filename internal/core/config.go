@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
@@ -120,7 +121,11 @@ var inventoryKeys = []string{"inventory", "inventory_name"}
 // Fallback assistant keys stay outside the frozen configuration listing order.
 var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 
-var KnownKinds = []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp", "fx", "crush"}
+// KnownKinds mirrors kinds.KnownKinds as the active worker catalog; the
+// retired Cursor and Gemini CLI entries left both lists in 0.5.0, and
+// agentexec.RetiredKind is the single rule that refuses them on config
+// values and selector keys.
+var KnownKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode", "omp", "fx", "crush"}
 var EffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
 
 var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
@@ -610,6 +615,11 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return positiveDecimalRE.MatchString(value)
 	case strings.HasPrefix(key, "role.") && strings.HasSuffix(key, ".kind"), strings.HasPrefix(key, "lane.") && strings.HasSuffix(key, ".kind"):
 		return contains(KnownKinds, value)
+	case perKindSegmentRetired(key):
+		// model.<retired>..., args.<retired>, effort.<retired>,
+		// context_window.<retired>, background_patterns.<retired> select a
+		// retired kind and are no longer valid new selections.
+		return false
 	case strings.HasPrefix(key, "lane.") && strings.HasSuffix(key, ".roles"):
 		return ConfigRolesOk(value, env, cwd)
 	case strings.HasPrefix(key, "lane.") && strings.HasSuffix(key, ".effort"), strings.HasPrefix(key, "role.") && strings.HasSuffix(key, ".effort"):
@@ -647,6 +657,84 @@ func fallbackValueOk(value string) bool {
 		return false
 	}
 	return true
+}
+
+// RetiredKindRefusal returns the stable retirement diagnostic for a config
+// selection a value validation refused: a retired value under a role or lane
+// kind key, a retired kind segment in a per-kind dotted key, or a retired
+// kind in a fallback selector. It returns "" when the refusal has another
+// reason, so callers keep their generic invalid-value wording.
+func RetiredKindRefusal(key, value string) string {
+	if retired := configuredRetiredKind(key, value); retired != "" {
+		return agentexec.RetiredMessage(retired)
+	}
+	return ""
+}
+
+func configuredRetiredKind(key, value string) string {
+	if (strings.HasPrefix(key, "role.") || strings.HasPrefix(key, "lane.")) && strings.HasSuffix(key, ".kind") {
+		return agentexec.RetiredKind(value)
+	}
+	if key == "fallback_edit" || key == "fallback_review" {
+		fields := strings.Fields(value)
+		if len(fields) == 3 {
+			return agentexec.RetiredKind(fields[0])
+		}
+		return ""
+	}
+	if segment, ok := keyKindSegment(key); ok {
+		return agentexec.RetiredKind(segment)
+	}
+	return ""
+}
+
+// keyKindSegment extracts the kind segment of a per-kind dotted key
+// (model.<kind>..., args.<kind>, effort.<kind>, context_window.<kind>,
+// background_patterns.<kind>).
+func keyKindSegment(key string) (string, bool) {
+	for _, prefix := range []string{"model.", "args.", "effort.", "context_window.", "background_patterns."} {
+		if rest, found := strings.CutPrefix(key, prefix); found {
+			if segment, _, _ := strings.Cut(rest, "."); segment != "" {
+				return segment, true
+			}
+		}
+	}
+	return "", false
+}
+
+// perKindSegmentRetired reports whether a per-kind dotted key selects a
+// retired worker kind in its kind segment.
+func perKindSegmentRetired(key string) bool {
+	segment, ok := keyKindSegment(key)
+	return ok && agentexec.RetiredKind(segment) != ""
+}
+
+// PersistedRetiredKindKeys reports the per-kind configuration keys whose
+// kind segment names a retired worker kind. Sources other than defaults and
+// built-in layers mean a persisted selection the operator can act on.
+func PersistedRetiredKindKeys(ctx *Config, env platform.Env) []string {
+	var out []string
+	for _, retired := range []string{"cursor", "gemini"} {
+		for _, template := range []string{"model.%s", "model.%s.worker", "args.%s", "effort.%s", "context_window.%s", "background_patterns.%s"} {
+			key := fmt.Sprintf(template, retired)
+			switch source := CfgSource(ctx, strings.ReplaceAll(key, ".", "_"), env); source {
+			case "", "defaults", "builtin":
+			default:
+				out = append(out, key+" ("+source+")")
+			}
+		}
+	}
+	for _, key := range []string{"fallback_edit", "fallback_review"} {
+		if retired := agentexec.RetiredKind(firstToken(Cfg(ctx, key, "", env))); retired != "" {
+			out = append(out, key+" selects "+retired)
+		}
+	}
+	return out
+}
+
+func firstToken(value string) string {
+	token, _, _ := strings.Cut(value, " ")
+	return token
 }
 
 // jobTimeoutValueOk is the contract range for the default job budget: 1..1440 minutes.
@@ -1488,6 +1576,9 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 	if !ConfigValueOk(key, value, env, cwd) {
 		if key == "opencode_tui_profile" {
 			return fail("config set: " + launchprofile.ErrInvalidTUIProfile.Error())
+		}
+		if retired := RetiredKindRefusal(key, value); retired != "" {
+			return fail("config set: " + retired)
 		}
 		return fail("config set: invalid value '" + value + "' for " + key)
 	}

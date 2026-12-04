@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
@@ -35,7 +36,8 @@ func (c *collector) readRegistration(root, session string, sess *core.ReadOnlyCo
 	if rec.ProjectRoot != root || rec.SessionID != session || rec.StartedMS < 0 {
 		return observation
 	}
-	if !cleanIdentity(rec.Name) || !cleanIdentity(rec.Terminal) || !cleanIdentity(rec.Kind) || !slices.Contains(kinds.KnownKinds, rec.Kind) {
+	// Retired kinds keep their existing registration inspectable.
+	if !cleanIdentity(rec.Name) || !cleanIdentity(rec.Terminal) || !cleanIdentity(rec.Kind) || !slices.Contains(kinds.KnownKinds, rec.Kind) && agentexec.RetiredKind(rec.Kind) == "" {
 		return observation
 	}
 	lt, live := c.terms[rec.Terminal]

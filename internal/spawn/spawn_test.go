@@ -176,8 +176,6 @@ func TestFullApprovalsMapForEveryKind(t *testing.T) {
 		"codex":    {"-s", "workspace-write", "-a", "never"},
 		"grok":     {"--permission-mode", "bypassPermissions", "--always-approve"},
 		"agy":      {"--dangerously-skip-permissions"},
-		"gemini":   {"--dangerously-skip-permissions"},
-		"cursor":   {"--trust", "--force", "--approve-mcps"},
 		"pi":       nil,
 		"opencode": {"--auto"},
 	}

@@ -444,36 +444,35 @@ func TestDispatchIdleQuestionUIGetsNoEnterAndNoResend(t *testing.T) {
 	}
 }
 
-// TestDispatchIdleTrustDialogGetsNoInput: the cursor workspace trust
-// dialog lands before the recheck (state idle, Windows simulated through
-// the shared platform seam): the preflight refusal ends the dispatch
-// blocked before any prompt or key.
-func TestDispatchIdleTrustDialogGetsNoInput(t *testing.T) {
+// TestDispatchRetiredRowIsRefusedBeforeFirstRead: a retired kind (Gemini)
+// on the roster is refused at the dispatch entry on every platform: exit 2,
+// the machine-readable cause under --no-wait, and not even a visible read —
+// the dialog the row may be sitting on is never consulted, and no prompt
+// or key can reach it. (Before retirement this probe simulated a trust
+// dialog landing on a Cursor row at the preflight.)
+func TestDispatchRetiredRowIsRefusedBeforeFirstRead(t *testing.T) {
 	f := newBusyDispatchFixture(t)
-	pasteRoster(t, f, "cursor")
-	setDispatchPlatform(t, "win32")
+	pasteRoster(t, f, "gemini")
 	visible := []string{"agent", "read", "worker", "--source", "visible"}
 	f.install(t, append(append([]fakecli.Rule{
 		{Argv: []string{"agent", "list"}, ArgvPrefix: true, Stdout: `{"result":{"agents":[]}}`},
 	}, pasteGetRules("idle", 1, 0)...),
-		fakecli.Rule{Argv: visible, Call: 1, ArgvPrefix: true, Stdout: "clean screen\n"},
-		fakecli.Rule{Argv: visible, ArgvPrefix: true, Stdout: cursorTrustScreen(t)},
-		fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped"}, ArgvPrefix: true, Stdout: "clean screen\n"},
+		fakecli.Rule{Argv: visible, ArgvPrefix: true, Stdout: "clean screen\n"},
 		fakecli.Rule{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"sent":true}}`},
 	))
 	code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
-	if code != 7 || dispatchOutputStatus(t, out) != "blocked" {
+	if code != 2 || !strings.Contains(out, `"cause":"retired-kind"`) || !strings.Contains(errText, "worker kind 'gemini' is retired") {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
 	}
-	if !strings.Contains(out, `"cause":"cursor-startup-workspace-trust"`) {
-		t.Fatalf("the trust refusal cause is missing: %s", out)
+	calls := dispatchCallsLogged(t, filepath.Join(f.bin, "herdr.calls.jsonl"))
+	if n := countArgvPrefix(calls, []string{"agent", "read"}); n != 0 {
+		t.Fatalf("the retired row got %d read(s); want none; calls=%#v", n, calls)
 	}
-	calls := f.calls(t)
 	if n := countArgvPrefix(calls, []string{"agent", "prompt"}); n != 0 {
-		t.Fatalf("the trust dialog got %d prompt(s); want none; calls=%#v", n, calls)
+		t.Fatalf("the retired row got %d prompt(s); want none; calls=%#v", n, calls)
 	}
 	if n, _ := pasteSendKeys(calls); n != 0 {
-		t.Fatalf("the trust dialog got %d key(s); want none; calls=%#v", n, calls)
+		t.Fatalf("the retired row got %d key(s); want none; calls=%#v", n, calls)
 	}
 }
 

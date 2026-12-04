@@ -1469,7 +1469,7 @@ func TestDispatchProviderEvidenceBehindStreamLog(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setup := r11Case{initial: "Welcome to the worker", post: tc.screen, recent: tc.screen, mode: "idle", check: "1", authScreen: true}
 			if tc.arrival {
-				setup = r11Case{initial: tc.screen, mode: "idle", check: "1", cursorPlan: true}
+				setup = r11Case{initial: tc.screen, mode: "idle", check: "1", plusPlan: true}
 			}
 			f := newR11Fixture(t, setup)
 			args := []string{"worker", f.brief, "--timeout", "3000"}

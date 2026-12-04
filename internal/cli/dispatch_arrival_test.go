@@ -589,10 +589,10 @@ func countDispatchCalls(calls []fakecli.Call, command string) int {
 	return count
 }
 
-// TestDispatchWorkingTargetTakesThePromptAfterItsTurn covers a CLI (Cursor)
-// that holds a prompt sent during a turn in a queue it does not show: the
-// check window sees no evidence, the turn ends later, and the target then
-// starts the prompt. That is not a lost prompt.
+// TestDispatchWorkingTargetTakesThePromptAfterItsTurn covers a CLI
+// (historically Cursor) that holds a prompt sent during a turn in a queue
+// it does not show: the check window sees no evidence, the turn ends
+// later, and the target then starts the prompt. That is not a lost prompt.
 func TestDispatchWorkingTargetTakesThePromptAfterItsTurn(t *testing.T) {
 	state := func(mode string, seq int) string {
 		return fmt.Sprintf(`{"result":{"agent":{"agent_status":"%s","state_change_seq":%d}}}`, mode, seq)

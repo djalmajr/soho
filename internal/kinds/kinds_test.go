@@ -27,9 +27,14 @@ func fakeEnv(t *testing.T, rules map[string][]fakecli.Rule) (platform.Env, strin
 }
 func TestKindRules(t *testing.T) {
 	t.Run("effort ceilings and clamp_to", func(t *testing.T) { // JS: "kind effort ceilings and clamp_to"
-		for kind, want := range map[string]string{"claude": "max", "pi": "max", "codex": "max", "cursor": "xhigh", "grok": "xhigh", "agy": "high", "gemini": "high", "opencode": ""} {
+		for kind, want := range map[string]string{"claude": "max", "pi": "max", "codex": "max", "grok": "xhigh", "agy": "high", "opencode": ""} {
 			if got := KindEffortCeiling(kind); got != want {
 				t.Errorf("%s ceiling %q want %q", kind, got, want)
+			}
+		}
+		for _, retired := range []string{"cursor", "gemini"} {
+			if got := KindEffortCeiling(retired); got != "" {
+				t.Errorf("retired %s ceiling %q want empty", retired, got)
 			}
 		}
 		if got := ClampTo("max", "xhigh"); got != "xhigh" {
@@ -52,25 +57,26 @@ func TestKindRules(t *testing.T) {
 			}
 		}
 	})
-	t.Run("agy/gemini: --effort only on empty or gemini ids; suffixed ids carry it", func(t *testing.T) { // JS: "agy/gemini: --effort only on empty or gemini* ids; suffixed ids carry it"
+	t.Run("agy: --effort only on empty ids; suffixed ids carry it", func(t *testing.T) { // JS: "agy: --effort only on empty or gemini* ids; suffixed ids carry it"
 		warn := func(string) {}
 		if got := KindEffortArgs("agy", "high", "claude-opus", nil, warn); len(got) != 0 {
-			t.Fatal(got)
-		}
-		if got := KindEffortArgs("gemini", "low", "gemini-3-low", nil, warn); len(got) != 0 {
 			t.Fatal(got)
 		}
 		if got := KindEffortArgs("agy", "low", "", nil, warn); !reflect.DeepEqual(got, []string{"--effort", "low"}) {
 			t.Fatal(got)
 		}
 	})
-	t.Run("cursor effort rides in the model id and --model is never doubled", func(t *testing.T) { // JS: "cursor: effort rides in the model id and --model is never doubled"
-		env, _ := fakeEnv(t, map[string][]fakecli.Rule{"cursor-agent": {{Argv: []string{"--list-models"}, Stdout: "grok-4-high - Grok\n"}}})
-		if got := KindEffortArgs("cursor", "high", "grok-4", env, func(string) {}); !reflect.DeepEqual(got, []string{"--model", "grok-4-high"}) {
-			t.Fatal(got)
-		}
-		if got := KindModelArgs("cursor", "grok-4-high", "high", nil); len(got) != 0 {
-			t.Fatal(got)
+	t.Run("retired kinds carry no effort or model args", func(t *testing.T) {
+		// Cursor rode effort in the model id; Gemini mapped --effort only on
+		// gemini* ids. Both left the catalog in 0.5.0, so the arg builders
+		// return nothing for them now (the retired refusal precedes any use).
+		for _, retired := range []string{"cursor", "gemini"} {
+			if got := KindEffortArgs(retired, "high", "grok-4", nil, func(string) {}); len(got) != 0 {
+				t.Fatalf("%s effort args=%v", retired, got)
+			}
+			if got := KindModelArgs(retired, "grok-4-high", "high", nil); len(got) != 0 {
+				t.Fatalf("%s model args=%v", retired, got)
+			}
 		}
 	})
 	t.Run("approval args warn for pi and opencode edits and reject uppercase FULL", func(t *testing.T) { // JS: "approval args per kind/mode (pi and opencode warn, invalid dies 2)"
@@ -109,7 +115,7 @@ func TestKindRules(t *testing.T) {
 		}
 	})
 	t.Run("KNOWN_KINDS exact set", func(t *testing.T) { // JS: "KNOWN_KINDS exact set and kind config values (copilot rejected)"
-		if !reflect.DeepEqual(KnownKinds, []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode", "omp", "fx", "crush"}) {
+		if !reflect.DeepEqual(KnownKinds, []string{"claude", "codex", "grok", "agy", "pi", "opencode", "omp", "fx", "crush"}) {
 			t.Fatal(KnownKinds)
 		}
 		env := platform.Env{}
@@ -247,9 +253,6 @@ func TestKindRules(t *testing.T) {
 
 func TestModelRules(t *testing.T) {
 	t.Run("list parsers strip SGR and parse CLI shapes", func(t *testing.T) { // JS: "list parsers mirror the bash awk/grep pipelines"
-		if got := ParseCursorModels("\x1b[36mgrok-4-high\x1b[0m - Grok\n"); !reflect.DeepEqual(got, []string{"grok-4-high"}) {
-			t.Fatal(got)
-		}
 		if got := ParseAgyModels("gemini-3.8-flash  Google\none-word\n"); !reflect.DeepEqual(got, []string{"gemini-3.8-flash"}) {
 			t.Fatal(got)
 		}
@@ -281,23 +284,6 @@ func TestModelRules(t *testing.T) {
 			t.Fatal(got)
 		}
 	})
-	t.Run("Cursor effort suffix is preserved", func(t *testing.T) { // JS: "cursor: effort rides in the model id and --model is never doubled"
-		var warns []string
-		got := CursorModelWithEffort("grok-4-high", "low", nil, func(msg string) { warns = append(warns, msg) })
-		if got != "grok-4-high" {
-			t.Fatal(got)
-		}
-		if len(warns) != 1 || warns[0] != "cursor model 'grok-4-high' already encodes effort 'high'; --effort low ignored" {
-			t.Fatalf("warnings = %v", warns)
-		}
-	})
-	t.Run("Cursor suffix resolution excludes fast and caps effort rank", func(t *testing.T) { // JS: "resolveModel cursor/agy: effort suffix, rank ceiling, -fast exclusion"
-		env, _ := fakeEnv(t, map[string][]fakecli.Rule{"cursor-agent": {{Argv: []string{"--list-models"}, Stdout: "grok-4-max - maximum\ngrok-4-high - high\n"}}})
-		got, err := ResolveModel("cursor", "grok", "xhigh", env, func(string) {})
-		if err != nil || got != "grok-4-high" {
-			t.Fatalf("%q %v", got, err)
-		}
-	})
 	t.Run("model ids read Codex cache and unknown kinds empty", func(t *testing.T) { // JS: "modelIds per kind via fake CLIs (grok, cursor, agy, codex, pi)"
 		home := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(home, ".codex"), 0700)
@@ -310,29 +296,9 @@ func TestModelRules(t *testing.T) {
 			t.Fatal(got)
 		}
 	})
-	t.Run("cursor missing matches returns error", func(t *testing.T) { // JS: "model cursor with no match dies 2 (strict CLI)"
-		env, _ := fakeEnv(t, map[string][]fakecli.Rule{"cursor-agent": {{Argv: []string{"--list-models"}, Stdout: "grok-4 - Grok\n"}}})
-		_, err := ResolveModel("cursor", "missing", "", env, func(string) {})
-		if err == nil {
-			t.Fatal("expected strict cursor error")
-		}
-	})
 }
 
 func TestTM11KindAndModelCases(t *testing.T) {
-	t.Run(`JS: "cursorModelWithEffort consults --list-models (fake cursor-agent)"`, func(t *testing.T) {
-		env, _ := fakeEnv(t, map[string][]fakecli.Rule{"cursor-agent": {{Argv: []string{"--list-models"}, Stdout: "grok-4.7-max - Grok max\ngrok-4.7-high - Grok high\ngrok-4.7 - Grok default\n"}}})
-		var warnings []string
-		warn := func(value string) { warnings = append(warnings, value) }
-		for effort, want := range map[string]string{"max": "grok-4.7-max", "high": "grok-4.7-high", "low": "grok-4.7"} {
-			if got := CursorModelWithEffort("grok-4.7", effort, env, warn); got != want {
-				t.Errorf("effort %s: got %q want %q", effort, got, want)
-			}
-		}
-		if len(warnings) != 1 || !strings.Contains(warnings[0], "using 'grok-4.7'") {
-			t.Fatalf("fallback warnings=%q", warnings)
-		}
-	})
 	t.Run(`JS: "shipped defaults (config.defaults and role frontmatter)"`, func(t *testing.T) {
 		defaults, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "config.defaults"))
 		if err != nil {
@@ -358,13 +324,16 @@ func TestTM11KindAndModelCases(t *testing.T) {
 			}
 		}
 	})
-	t.Run(`JS: "resolveModel cursor: exact id and early failure (fake cursor-agent)"`, func(t *testing.T) {
+	t.Run(`JS: "resolveModel on a retired kind passes the spec through with no CLI list"`, func(t *testing.T) {
+		// The retired kind has no list source: the resolver never consults
+		// cursor-agent and never fails strictly (the CLI entry refuses the
+		// kind before the resolver runs at all).
 		env, _ := fakeEnv(t, map[string][]fakecli.Rule{"cursor-agent": {{Argv: []string{"--list-models"}, Stdout: "grok-4.7-xhigh - Grok\nclaude-opus-4-8-xhigh - Claude\n"}}})
 		if got, err := ResolveModel("cursor", "grok-4.7-xhigh", "xhigh", env, nil); err != nil || got != "grok-4.7-xhigh" {
 			t.Fatalf("exact model=%q err=%v", got, err)
 		}
-		if _, err := ResolveModel("cursor", "grok-4.7-xhigh[context=500k]", "xhigh", env, nil); err == nil || !strings.Contains(err.Error(), "no cursor model matches") {
-			t.Fatalf("expected strict early failure, got %v", err)
+		if got, err := ResolveModel("cursor", "grok-4.7-xhigh[context=500k]", "xhigh", env, nil); err != nil || got != "grok-4.7-xhigh[context=500k]" {
+			t.Fatalf("retired passthrough model=%q err=%v", got, err)
 		}
 	})
 	t.Run(`JS: "model cache: bash location/format, fresh for 60 minutes, short mode skips the write"`, func(t *testing.T) {

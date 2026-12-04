@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
@@ -494,14 +495,25 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// the adapter calls used to receive.
 	svc := newDispatchServices(env)
 	kind := at(2)
+	// A retired worker kind is refused before the first transport call, task
+	// state write or report pointer: the pane, the roster row and the open
+	// task keep their exact state, so the operator can release or reopen the
+	// worker afterwards. A --no-wait consumer reads the machine-readable
+	// cause in the existing error vocabulary.
+	if retired := agentexec.RetiredKind(kind); retired != "" {
+		message := fmt.Sprintf("dispatch: '%s': %s; nothing was sent", agent, agentexec.RetiredMessage(retired))
+		if noWait {
+			fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "cause", retiredKindRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+		}
+		core.DieFriction(message, 2, frictionLogPath, "dispatch")
+	}
 	// DJA-604 2b-3a fixes: the transport mode is resolved before the first
 	// provider check. Under hc the worker's readiness is the hc state alone
 	// (the 7501 state words) plus the --if idle send guard, so the kinds
 	// outside the native launch policy are refused before anything is read or
-	// sent, and the screen-based pre-send steps below (the cursor startup
-	// and final checks, the pi/opencode context read, the pi compaction
-	// border, the cursor marker cleanup) are herdr-only: none of them runs
-	// for the five kinds hc accepts.
+	// sent, and the screen-based pre-send steps below (the pi/opencode
+	// context read, the pi compaction border) are herdr-only: none of them
+	// runs for the five kinds hc accepts.
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
 	// The compact phase under hc is admitted only for the managed native
 	// Core OMP worker; the runner proves it from the private observer and
@@ -515,7 +527,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// name) before any input, report pointer or sidecar is written and
 	// before any screen or provider read; the known profile then feeds the
 	// shared native policy, which keeps the five kinds on the empty
-	// profile and leaves cursor and the rest unsupported.
+	// profile and leaves the remaining kinds unsupported.
 	var hcProfile string
 	if hcMode && kind == "opencode" {
 		target := transport.Target{ID: at(1)}
@@ -709,16 +721,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 	}
 	// Check the current UI before compaction, task writes or prompt input.
+	// Only the Agy sign-in selector gates here: the retired Cursor kind is
+	// refused at the dispatch entry, so its startup screen no longer needs
+	// an assessment.
 	agyStartupGate := !hcMode && kind == "agy"
 	agyStartupState := ""
-	if startup.Enabled(kind) || agyStartupGate {
+	if agyStartupGate {
 		st, screen, screenOK := dispatchStartupScreen(agent, svc)
-		ev := spawn.EvaluateCursorStartup(kind, st.State, screen, screenOK)
-		if agyStartupGate {
-			agyStartupState = st.State
-			ev = startup.EvaluateAgyLogin(screen, screenOK)
-		}
-		if ev.Refuses() {
+		agyStartupState = st.State
+		if ev := startup.EvaluateAgyLogin(screen, screenOK); ev.Refuses() {
 			return dispatchStartupRefusal(agent, role, kind, "", "", "", st.State, ev, sd)
 		}
 	}
@@ -1088,7 +1099,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			_ = os.Remove(filepath.Join(sd, "wait", agent+"."+name))
 		}
 	}
-	if kind != "cursor" && !agyStartupGate {
+	// The retired Cursor kind is refused at the entry, so only the Agy
+	// retry boundary keeps delivery markers until its last startup decision.
+	if !agyStartupGate {
 		clearDispatchWait()
 	}
 	// Agy may still refuse at a retry boundary. Leave old delivery markers
@@ -1160,7 +1173,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// observation. hcMode is resolved above, before the first provider
 	// check.
 	// The last visible settle/baseline screen is reused for Codex hooks.
-	// Cursor is read again after all reads that can fall back to visible.
 	lastVisible := ""
 	if settleSecs > 0 && !wasWorking && !hcMode {
 		prev, _ := readScreen(svc, agent, "visible", nil)
@@ -1386,16 +1398,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	initialArrival := transcriptArrival
 	ompJournalArmed := false
-	// The dialog can land after the preflight (for example during the
-	// settle): a recheck right before the actual input — no AgentPrompt and
-	// no arrival/retry Enter go to the cursor workspace trust dialog. The
-	// send was already claimed (pointer, last-report, the attempted
-	// sidecar): restore the task state, like the failed-send path, and end
-	// with the blocked result.
-	if blocked, ev, st := cursorStartupRefusal(kind, agent, svc); blocked {
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
-		return dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, st.State, ev, sd)
-	}
 	// Hooks review follows the owner's explicit policy, unlike approval
 	// dialogs that dispatch never answers. Reuse the screen already read.
 	if kind == "codex" && codexhooks.IsReview(lastVisible) {
@@ -1420,11 +1422,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			core.Warn(codexhooks.BlockedLine("dispatch", agent, mode), frictionLogPath, "dispatch")
 			return emitDispatchResult(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "codex-hooks-review"), 0, sd, false, false)
 		}
-	}
-	// Cursor's final visible read above follows every possible fallback.
-	// Clear previous delivery markers only once that latest screen is safe.
-	if kind == "cursor" {
-		clearDispatchWait()
 	}
 	sendCall := transport.Call{}
 	sendWindow := ceiling.window(0, "send to be accepted", 15)
@@ -1896,11 +1893,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				// path: the prompt is typed and not sent. A report, a read, the
 				// history or a dialog never authorizes the Enter on an empty or
 				// unrelated draft; an unrecognized region is not positive proof.
-				if blocked, ev, st := cursorStartupRefusal(kind, agent, svc); blocked {
-					// The dialog appeared after the send: the Enter would be
-					// its input — refuse with the blocked result, no key sent.
-					return dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, st.State, ev, sd)
-				}
 				if ui := provider.DialogUI(kind, screen); ui != "" {
 					// A known trust/approval/question UI is up: the Enter would
 					// be its input — no key, delivery not-received.
@@ -1950,11 +1942,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				resendState := arrivalStateRead()
 				if boundedOMP && ceilingHit() {
 					return notReceived(ceilingReason)
-				}
-				if blocked, ev, st := cursorStartupRefusal(kind, agent, svc); blocked {
-					// The dialog appeared before the resend: the resend would
-					// type into it — refuse with the blocked result.
-					return dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, st.State, ev, sd)
 				}
 				if ui := provider.DialogUI(kind, resendScreen); ui != "" {
 					// A known trust/approval/question UI on the screen: it
@@ -2039,7 +2026,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				return promptEvidence() || transcriptArrival()
 			}, &copilotPhaseDeadline, ceiling)
 			if !ok && settleSecs > 0 {
-				// Some CLIs (Cursor) hold a prompt sent during a turn in a queue they do
+				// Some CLIs hold a prompt sent during a turn in a queue they do
 				// not show: wait up to prompt_settle_seconds for that turn to end, then
 				// look for the arrival once more. After the turn only a new working turn
 				// or the report counts: a path in the scrollback of an idle agent is not
@@ -3034,50 +3021,16 @@ func firstDispatchResendProbe(svc transport.Services, agent, kind, composed stri
 	return firstResendReady
 }
 
-// cursorStartupRefusal reports whether the current visible screen is the
-// cursor workspace trust dialog or unverified startup, under the shared gate (kind and platform
-// checked inside): the recheck right before an actual input (the
-// AgentPrompt or an arrival/retry Enter). A dialog that appears during the
-// settle must receive no input. Non-target kinds or platforms return
-// false without any herdr read.
-func cursorStartupRefusal(kind, agent string, svc transport.Services) (bool, startup.Evaluation, stateProbe) {
-	if !startup.Enabled(kind) {
-		return false, startup.Evaluation{}, stateProbe{}
-	}
-	st, screen, screenOK := dispatchStartupScreen(agent, svc)
-	ev := spawn.EvaluateCursorStartup(kind, st.State, screen, screenOK)
-	return ev.Refuses(), ev, st
-}
-
-// warnDispatchStartupRefusal prints the precise refusal warning: the reason
-// the dispatch was refused before any input (the verified workspace trust
-// dialog, or the unverified screen the assessment ended on) and that
-// nothing was typed or sent — the pane stays open for the user to read
-// and answer.
+// warnDispatchStartupRefusal prints the precise refusal warning: the Agy
+// sign-in selector that refused the dispatch before any input, or the
+// unverified screen the assessment ended on — nothing was typed or sent and
+// the pane stays open for the user to read and answer.
 func warnDispatchStartupRefusal(agent, kind, state string, ev startup.Evaluation) {
-	what := "the startup is unverified"
-	switch {
-	case ev.Reason == "mcp-approval":
-		what = "Cursor requires approval of MCP servers; the operator must answer in the pane"
-	case ev.Reason == startup.ReasonSignInRequired:
+	if ev.Reason == startup.ReasonSignInRequired {
 		core.Warn(fmt.Sprintf("dispatch: '%s' (%s) startup is not ready: Agy requires Google OAuth sign-in; complete sign-in in the pane before dispatching again", agent, kind), frictionLogPath, "dispatch")
 		return
-	case ev.Verdict == startup.VerdictBlocked:
-		what = "it is on the cursor workspace trust dialog"
-	case ev.Reason == startup.ReasonEmptyScreen:
-		what = "the visible screen is empty (the TUI did not draw)"
-	case ev.Reason == startup.ReasonLaunchOnly:
-		what = "the visible screen shows only the shell prompt/launch line"
-	case ev.Reason == startup.ReasonScreenUnavailable:
-		what = "the visible screen could not be read"
-	case ev.Reason == startup.ReasonStateUnavailable:
-		what = "the agent state could not be read"
 	}
-	if hint := ev.TrustHint(agent); hint != "" {
-		core.Warn(fmt.Sprintf("dispatch: '%s' (%s) startup is not ready: %s (state %s); nothing was typed or sent — read the pane (herdr agent read %s --source visible); %s", agent, kind, what, state, agent, hint), frictionLogPath, "dispatch")
-		return
-	}
-	core.Warn(fmt.Sprintf("dispatch: '%s' (%s) startup is not ready: %s (state %s); nothing was typed or sent — read the pane (herdr agent read %s --source visible) and answer it yourself, then dispatch again", agent, kind, what, state, agent), frictionLogPath, "dispatch")
+	core.Warn(fmt.Sprintf("dispatch: '%s' (%s) startup is not ready: the startup is unverified (state %s); nothing was typed or sent — read the pane (herdr agent read %s --source visible) and answer it yourself, then dispatch again", agent, kind, state, agent), frictionLogPath, "dispatch")
 }
 
 // dispatchStartupRefusal ends the dispatch without typing anything:
@@ -3086,14 +3039,11 @@ func warnDispatchStartupRefusal(agent, kind, state string, ev startup.Evaluation
 // state, the reason and the visible source. On the initial preflight
 // refusal the composed prompt, report and task report do not exist yet
 // (empty); the task pointer and last-report are restored by the caller
-// when the send was already claimed.
+// when the send was already claimed. Only the Agy selector gates a
+// dispatch here — the retired Cursor startup gate left with the kind.
 func dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, state string, ev startup.Evaluation, sd string) int {
 	warnDispatchStartupRefusal(agent, kind, state, ev)
-	prefix := startup.EvidencePrefix
-	if ev.Reason == startup.ReasonSignInRequired {
-		prefix = "agy-startup-"
-	}
-	last := jsonjs.O("cause", prefix+ev.Reason, "startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
+	last := jsonjs.O("cause", "agy-startup-"+ev.Reason, "startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
 	return emitDispatchResult(agent, role, kind, composed, report, taskReport, "blocked", false, last, 0, sd, false, false)
 }
 
