@@ -715,7 +715,7 @@ func perKindSegmentRetired(key string) bool {
 func PersistedRetiredKindKeys(ctx *Config, env platform.Env) []string {
 	var out []string
 	for _, retired := range []string{"cursor", "gemini"} {
-		for _, template := range []string{"model.%s", "model.%s.worker", "args.%s", "effort.%s", "context_window.%s", "background_patterns.%s"} {
+		for _, template := range []string{"model.%s", "model.%s.worker", "model.%s.orchestrator", "args.%s", "effort.%s", "context_window.%s", "background_patterns.%s"} {
 			key := fmt.Sprintf(template, retired)
 			switch source := CfgSource(ctx, strings.ReplaceAll(key, ".", "_"), env); source {
 			case "", "defaults", "builtin":

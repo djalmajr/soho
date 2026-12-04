@@ -39,7 +39,11 @@ func TestDoctorNamesRetiredKindsAndPersistedKeys(t *testing.T) {
 		"SOHO_LANES": "off", "SOHO_ROLES": roles, "SOHO_SKILL_DIR": root,
 		"SOHO_ARGS_GEMINI": "--yolo",
 	}
-	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{
+		"model_cursor_orchestrator": {Value: "fixture-model", Source: "project"},
+		"model_gemini_orchestrator": {Value: "fixture-model", Source: "user"},
+		"model_agy_orchestrator":    {Value: "agy/gemini-3.1-pro", Source: "project"},
+	}}
 	var out strings.Builder
 	DoctorCheck(&ctx, env, root, &out)
 	report := out.String()
@@ -54,6 +58,14 @@ func TestDoctorNamesRetiredKindsAndPersistedKeys(t *testing.T) {
 	}
 	if !strings.Contains(report, "retired-kind config kept on disk") || !strings.Contains(report, "args.gemini (env)") {
 		t.Fatalf("the persisted retired-kind key is not listed: %s", report)
+	}
+	for _, key := range []string{"model.cursor.orchestrator (project)", "model.gemini.orchestrator (user)"} {
+		if !strings.Contains(report, key) {
+			t.Errorf("the persisted retired model key %q is not listed: %s", key, report)
+		}
+	}
+	if strings.Contains(report, "model.agy.orchestrator (project)") {
+		t.Fatalf("the active Agy model key is listed as retired: %s", report)
 	}
 	if !strings.Contains(report, "never rewritten automatically") {
 		t.Fatalf("the persisted warning does not promise to keep the file: %s", report)
