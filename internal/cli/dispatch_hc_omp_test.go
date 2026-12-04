@@ -1234,17 +1234,31 @@ func TestDispatchHcManagedOMPCompactThenBriefPendingRecovery(t *testing.T) {
 		answer   bool
 		wantMark bool
 		flip     bool // the session changes after compact admission, before its input
+		slow     bool // the near-send rejoin read outlives the compact budget
 	}{
 		{name: "inconclusive sample still compacts then sends", decision: true, wantMark: true},
 		{name: "captured baseline compacts then sends", decision: true, answer: true},
 		{name: "older generation compacts then sends"},
 		{name: "session flip after compact admission refuses the input", decision: true, wantMark: true, flip: true},
+		{name: "slow near-send rejoin hits the compact timeout, not a drift refusal", decision: true, wantMark: true, slow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newOMPCoreFixture(t)
 			unpinCompactNow(t)
 			f.env["SOHO_PROMPT_CHECK_SECONDS"] = "5"
-			if tc.decision {
+			if tc.slow {
+				f.env["SOHO_COMPACT_TIMEOUT"] = "1s"
+				// GitHub #62 round-3 review F1: on the pending-mark bypass
+				// the Core reads are the dispatch admission, the compact
+				// admission identity read and the near-send rejoin (the
+				// silent sample itself answers nothing). The third read
+				// answers only after 4 s while the compact budget is 1 s:
+				// the read must die with its own deadline and the compact
+				// timeout must answer — not a session-change refusal, not
+				// a wait past the limit, and no input.
+				healthy := ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision())
+				f.scriptGetRecords(t, healthy, healthy, 3, 4000, "")
+			} else if tc.decision {
 				f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
 			}
 			f.bindRecoveryPending(t)
@@ -1273,7 +1287,31 @@ func TestDispatchHcManagedOMPCompactThenBriefPendingRecovery(t *testing.T) {
 			waitFile := filepath.Join(f.bin, "compact-ready")
 			f.setCompactWait(t, waitFile)
 			f.watchCompactCoreEvents(t, "ok", true, waitFile)
+			started := time.Now()
 			code, out, stderr := f.run(t, "worker", f.brief, "--compact", "--no-wait")
+			if tc.slow {
+				if code != 9 || !strings.Contains(out, `"status":"timeout"`) ||
+					!strings.Contains(stderr, "the compact step of 'worker' did not finish (exit 9); the brief was not sent") {
+					t.Fatalf("code=%d out=%q stderr=%q, want the bounded compact timeout", code, out, stderr)
+				}
+				if elapsed := time.Since(started); elapsed > 3*time.Second {
+					t.Fatalf("dispatch took %s; the 1s compact budget must bound the rejoin read itself, not just its classification (the silent sample spends one second before the compact phase; the delayed answer alone would need four)", elapsed)
+				}
+				if sends := compactCoreSends(t, f); len(sends) != 0 {
+					t.Fatalf("sends=%q, want zero input around the slow rejoin", sends)
+				}
+				if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+					t.Fatalf("the compact timeout wrote task state: %v", err)
+				}
+				if entries, err := os.ReadDir(filepath.Join(f.sd, "briefs")); err != nil || len(entries) != 0 {
+					t.Fatalf("briefs=%v err=%v, want none", entries, err)
+				}
+				if !f.recoveryPending(t) {
+					t.Fatal("the compact timeout must leave the recovery mark for dispatch")
+				}
+				f.assertHcNeverTouchedHerdr(t)
+				return
+			}
 			if tc.flip {
 				if code != 4 || out != "" || !strings.Contains(stderr, "changed before the /compact input") {
 					t.Fatalf("code=%d out=%q stderr=%q, want the near-send session refusal", code, out, stderr)

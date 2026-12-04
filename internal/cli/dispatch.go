@@ -1533,6 +1533,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
+		// GitHub #62 round-3 follow-up: even a successful last identity read
+		// can be the one after which the shared budget ran out. Recheck the
+		// clock before any input so an expired budget settles at this
+		// ceiling phase (the deferred handler restores the claimed task
+		// under the lifecycle lock) instead of slipping into the guarded
+		// send; the branch above still refuses with 2 while time remains.
+		ceiling.abort("worker identity reconfirm before the send", 10)
 	}
 	// A Copilot dispatch refuses an expired shared ceiling at the actual
 	// first-input boundary too: an ordinary pre-send step after the arming

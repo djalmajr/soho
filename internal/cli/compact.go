@@ -927,7 +927,21 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 			if compactRecoveryRejoinHook != nil {
 				compactRecoveryRejoinHook()
 			}
-			current, currentOK := readManagedOMPCoreID(budget.svc, sd, agent, pane, transport.Call{Timeout: herdr.Timeout})
+			// GitHub #62 round-3 review F1: this rejoin is a compact-phase
+			// wait, so the compact budget bounds the read and answers after
+			// it. The call is clipped to what the deadline leaves (the same
+			// clipping the admission applies), and once the read returns —
+			// answered or not — an expired budget takes the existing
+			// timeout result before the returned identity is interpreted,
+			// so a slow Core can never turn into a session-change refusal
+			// or a wait past the limit.
+			budget.check()
+			rejoinTimeout := herdr.Timeout
+			if deadline, ok := budgetCtx.Deadline(); ok {
+				rejoinTimeout = min(rejoinTimeout, time.Until(deadline))
+			}
+			current, currentOK := readManagedOMPCoreID(budget.svc, sd, agent, pane, transport.Call{Timeout: rejoinTimeout})
+			budget.check()
 			if !currentOK || !sameManagedCoreID(current, *ompCompactProof) {
 				core.DieFriction(fmt.Sprintf("compact: the proven first-use session of '%s' changed before the /compact input; nothing was sent", agent), 4, frictionLogPath, "compact")
 			}
