@@ -3,6 +3,9 @@ package herdr
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,6 +49,7 @@ var (
 	_ transport.LegacyTransport           = (*backend)(nil)
 	_ transport.Runtime                   = (*backend)(nil)
 	_ transport.ConfiguredLaunchPreflight = (*backend)(nil)
+	_ transport.WorkerExec                = (*backend)(nil)
 )
 
 // timeoutFor returns call.Timeout when it is positive, else the adapter's
@@ -622,6 +626,21 @@ func (b *backend) PiSessionPath(ctx context.Context, target transport.Target) tr
 	return transport.Reply[string]{Value: PiSessionPath(target.ID, b.env), Valid: true}
 }
 
+// CopilotSessionPath resolves the target's GitHub Copilot CLI session events
+// file path: the adapter's one agent get (its fixed timeout, the call's
+// context) plus the local file derivation; "" when any data is missing.
+func (b *backend) CopilotSessionPath(ctx context.Context, target transport.Target) transport.Reply[string] {
+	return transport.Reply[string]{Value: CopilotSessionPath(target.ID, b.env, ctxArgs(ctx)...), Valid: true}
+}
+
+// CopilotReceiptProbe runs the first-send receipt probe: the adapter's one
+// agent get (identity recheck included, its fixed timeout, the call's
+// context) plus one bounded local read of the resolved session's events
+// file; a negative Value means the window could not be proved.
+func (b *backend) CopilotReceiptProbe(ctx context.Context, target transport.Target, marker, secondMarker, token string) transport.Reply[int] {
+	return transport.Reply[int]{Value: CopilotReceiptProbe(target.ID, b.env, marker, secondMarker, token, ctxArgs(ctx)...), Valid: true}
+}
+
 // timeoutMsUp is the subprocess deadline in whole milliseconds with the job
 // semantics: a positive duration is rounded up (never truncated) and a zero
 // or negative one stays 0, which the platform reads as "no deadline". It is
@@ -704,6 +723,97 @@ func (b *backend) PaneRunRaw(ctx context.Context, paneID string, argv []string, 
 	args = append(args, "pane", "run", paneID)
 	args = append(args, argv...)
 	return b.jobStep(args, call, ctx)
+}
+
+// workerExecPaneArg is the admission rule for one `pane run` argument or pane
+// id handed to ExecWorker: a non-empty sequence of letters, digits and
+// . _ / : \ = -, plus the 8.3 short-name tildes Windows uses in executable
+// paths. It matches the rule internal/job applies to its own pane runs (that
+// package cannot share it: job reaches this backend through internal/backend,
+// so this package must not import it back). Whether `pane run` re-reads a
+// command through the pane's shell is unverified, so an argument outside the
+// rule is refused before anything is dispatched, and the caller keeps its
+// inconclusive result.
+var workerExecPaneArg = regexp.MustCompile(`^(?:[A-Za-z0-9._/:\\=-]|[A-Za-z0-9]~[0-9]+)+$`)
+
+// ExecWorker runs one program in the shell of the named worker pane with
+// `pane run <pane> <argv...>`: the pane's own shell resolves the program's
+// environment, so a program that reads its profile answers for the worker that
+// is about to open there. A pane run is typed into the shell and returns at
+// once, and the reply reports only that the command was written, so this
+// backend hands the program the request's Receipt path (appended to its argv)
+// and waits, within the call's timeout, for the file the program publishes: it
+// is the only channel that carries the program's exit status and output out of
+// a pane. A refusal (an unsafe pane id or argument) is a failure the caller
+// keeps as "this context cannot be confirmed".
+func (b *backend) ExecWorker(ctx context.Context, req transport.WorkerExecRequest, call transport.Call) transport.Reply[transport.WorkerExecResult] {
+	failed := func(message string, rep transport.Reply[string]) transport.Reply[transport.WorkerExecResult] {
+		return transport.Reply[transport.WorkerExecResult]{Process: rep.Process, Err: &transport.Failure{Kind: transport.FailureCommand, Message: message}}
+	}
+	if req.PaneID == "" || !workerExecPaneArg.MatchString(req.PaneID) {
+		return failed("pane run refused an unsafe pane id", transport.Reply[string]{})
+	}
+	if len(req.Argv) == 0 || req.Receipt == "" {
+		return failed("worker exec needs a program and a receipt path", transport.Reply[string]{})
+	}
+	argv := append(append([]string{}, req.Argv...), "--receipt", req.Receipt)
+	for _, arg := range argv {
+		if !workerExecPaneArg.MatchString(arg) {
+			return failed("pane run refused an unsafe argument", transport.Reply[string]{})
+		}
+	}
+	rep := b.PaneRunRaw(ctx, req.PaneID, argv, call)
+	if rep.Err != nil {
+		return failed("pane run failed", rep)
+	}
+	body, err := readWorkerExecReceipt(ctx, req.Receipt, workerExecWait(req, call))
+	if err != nil {
+		return transport.Reply[transport.WorkerExecResult]{
+			Value:   transport.WorkerExecResult{TimedOut: errors.Is(err, context.DeadlineExceeded)},
+			Process: rep.Process,
+			Err:     &transport.Failure{Kind: transport.FailureCommand, Message: "the worker-context program published no receipt: " + err.Error(), Cause: err},
+		}
+	}
+	return transport.Reply[transport.WorkerExecResult]{Value: transport.WorkerExecResult{Receipt: body}, Valid: true, Process: rep.Process}
+}
+
+// workerExecWait is how long this backend waits for the receipt: the call's
+// timeout when it names one, else the package default. The program publishes
+// the receipt before it exits, so the window covers the pane's shell starting
+// the program and the file's rename landing.
+func workerExecWait(req transport.WorkerExecRequest, call transport.Call) time.Duration {
+	if call.Timeout > 0 {
+		return call.Timeout
+	}
+	if req.Timeout > 0 {
+		return req.Timeout
+	}
+	return Timeout
+}
+
+// readWorkerExecReceipt polls for the published receipt until it holds bytes,
+// the window ends, or the caller's context is done.
+func readWorkerExecReceipt(ctx context.Context, path string, wait time.Duration) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	var last error = os.ErrNotExist
+	for {
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			return data, nil
+		} else if err != nil {
+			last = err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(ctx.Err(), last)
+		case <-tick.C:
+		}
+	}
 }
 
 // AgentGetMachineRaw runs one `agent get <id>` with the machine prefix the

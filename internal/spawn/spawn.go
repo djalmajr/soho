@@ -1140,14 +1140,19 @@ type spawnOptions struct {
 	native                                                                                                       []string
 	envFrom                                                                                                      []string
 	envDrop                                                                                                      []string
-	envSnapshot                                                                                                  map[string]string
-	registryDir                                                                                                  string
-	blockedAtStartup                                                                                             bool
-	startupDiag                                                                                                  string
-	hooksBlocked                                                                                                 string
-	launchProfile                                                                                                kinds.LaunchProfile
-	nativeArgsSnapshot                                                                                           string
-	loginShell                                                                                                   string
+	// workerExe is the absolute worker executable the native launch will run,
+	// resolved from the caller's environment before any environment removal
+	// applies (the same lookup the transport's Start performs); the catalog
+	// probe reads the menu through this same program.
+	workerExe          string
+	envSnapshot        map[string]string
+	registryDir        string
+	blockedAtStartup   bool
+	startupDiag        string
+	hooksBlocked       string
+	launchProfile      kinds.LaunchProfile
+	nativeArgsSnapshot string
+	loginShell         string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1697,7 +1702,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if profileErr != nil {
 		core.DieFriction(profileErr.Error(), 2, "", "spawn")
 	}
-	preflightSpawnEnvDrop(o, kind, profile, env)
+	preflightSpawnWorkerExe(&o, kind, profile, env)
 	var configuredArgs []string
 	if profile.Name != "" {
 		o.launchProfile = profile
@@ -2043,6 +2048,24 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// fresh spawns reusing an old name whose pointer predates retirement.
 	if err := taskreport.RetireTaskReportPointer(sd, o.name); err != nil {
 		core.DieFriction("spawn: could not retire task pointer: "+err.Error(), 4, "", "")
+	}
+	if kind == "grok" && o.model != "" && o.effort != "" {
+		// Issue #565: one bounded catalog query through the transport, after
+		// placement, so it runs in the execution context this worker is about
+		// to get: the pane shell this spawn created, or the core that will host
+		// the worker's terminal. Fresh path only (reuse and admission returned
+		// above). A determinate worker menu that excludes the requested effort
+		// warns the operator before the launch; the worker still opens with the
+		// requested argument, and every inconclusive path stays silent. The
+		// probe gets this spawn's own login-shell decision and its own removal
+		// list, so what it queries is the context this worker is about to get.
+		// The query also gets the absolute worker executable this spawn
+		// resolved, so the Core's own PATH cannot divert it to a different
+		// harness than the one the worker runs.
+		outcome := grokWorkerCatalog(svc, o.pane, created, o.cwd, sd, env, o.loginShell, o.envDrop, o.workerExe)
+		if message := kinds.GrokEffortCatalogWarning(o.model, o.effort, outcome); message != "" {
+			warn(message, ctx, env, "spawn")
+		}
 	}
 	// Mark the root before submitting the launch. A failure before bind can
 	// occur while the subprocess is already running.
@@ -2734,6 +2757,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
 		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		if kind == "grok" {
+			start.ResolvedExecutable = o.workerExe
+		}
 		if workerSession != nil {
 			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root, Adapter: workerExitAdapter(kind, env)}
 		}

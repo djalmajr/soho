@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -134,6 +136,19 @@ func (b *dispatchWaitBudget) window(duration time.Duration, phase string, code i
 	// moving the clock the wait reads.
 	w.bounded = duration > b.deadline.Sub(dispatchCeilingNow())
 	return w
+}
+
+// remaining is the wall-clock room the shared ceiling still leaves, used to
+// bound a late verification probe inside the delivery budget. A nil budget
+// (no shared ceiling in play) reports the full duration, never negative.
+func (b *dispatchWaitBudget) remaining() time.Duration {
+	if b == nil {
+		return time.Hour * 24
+	}
+	if rest := b.deadline.Sub(dispatchCeilingNow()); rest > 0 {
+		return rest
+	}
+	return 0
 }
 
 // abort returns true when a code-15 wait reached the shared ceiling and the
@@ -1089,6 +1104,21 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if amend {
 		text = fmt.Sprintf("Read the file %s in full and execute it. It amends the brief you are working on. When finished, write your report to %s and reply with exactly that path and nothing else.", composed, report)
 	}
+	// A freshly trusted idle Copilot pane publishes its recorded session
+	// only when the first user prompt is submitted (the stock SessionStart
+	// hook runs around the user.message), so the first managed send has no
+	// agent_session to arm a pinned pre-send read on: any later read starts
+	// with no baseline, and a session file that already exists on disk can
+	// hold a stale or replayed record quoting this dispatch's exact locators
+	// (the pair alone is not an attempt proof — a same-second or replayed
+	// prompt carries it too). One narrow per-attempt discriminator rides in
+	// the sent line itself: a nonce no earlier prompt can hold, which the
+	// receipt probe requires inside the submitted record's decoded content.
+	copilotAttempt := ""
+	if kind == "copilot" {
+		copilotAttempt = "soho-attempt-" + copilotAttemptNonce()
+		text += " " + copilotAttempt
+	}
 	// before and checkOn stand from before the first sidecar write (D25).
 	wasWorking := checkOn && (before.State == "working" || piCompacting())
 	// SOH-535: the declared worktree can move while dispatch waits (the
@@ -1172,52 +1202,187 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			priorAuth[cause] = true
 		}
 	}
-	// A Claude Code or pi target writes every prompt it takes into its local
-	// session transcript as a user line, and a working target can show none
-	// of the prompt on screen (the alternate screen scrolls, and the long
-	// composed path is split over lines): when the transcript resolves, a
-	// rise in the count of those lines holding this prompt's path, read
-	// before the send, is arrival proof within the check window.
-	// ClaudeTranscriptPath and PiSessionPath resolve with a local `agent get`
-	// plus a local file, so a target without a local session file (no
-	// agent_session, a kind that is not a local file, a missing file) resolves
-	// nothing and keeps the screen-based path, with no new warning. The
-	// count is the only thing read from the transcript: no line content is
-	// retained, logged, or returned.
+	// A Claude Code, pi or Copilot CLI target writes every prompt it takes
+	// into its local session transcript as a user line, and a working target
+	// can show none of the prompt on screen (the alternate screen scrolls,
+	// and the long composed path is split over lines): when the transcript
+	// resolves, a rise in the count of those lines holding this prompt's
+	// path, read before the send, is arrival proof within the check window.
+	// ClaudeTranscriptPath, PiSessionPath and CopilotSessionPath resolve with
+	// a local `agent get` plus a local file, so a target without a local
+	// session file (no agent_session, a kind that is not a local file, a
+	// missing file) resolves nothing and keeps the screen-based path, with no
+	// new warning. The count is the only thing read from the transcript: no
+	// line content is retained, logged, or returned. For Copilot the receipt
+	// is the events file of the pane's recorded session id: its header must
+	// self-attest that id, and a new line counts only when it decodes as a
+	// complete user.message holding hasSubmittedTask and both dispatch
+	// locators (the composed brief path and the report path) plus this
+	// attempt's nonce in its decoded content, never on a bare byte match or
+	// a record of another type. A pane that has not published its session yet
+	// (the first send from a freshly trusted idle pane publishes it around
+	// the submission itself) arms nothing here: the arrival loop then probes
+	// with CopilotReceiptProbe, which re-resolves the pane's identity and
+	// reads the window in one bounded pass, so a session that never took
+	// this attempt's nonce never reads as an arrival.
 	transcriptPath := ""
 	transcriptPre := 0
 	transcriptArmed := false
+	copilotCold := false
+	var copilotPhaseDeadline time.Time
+	copilotProbeBudget := func() (time.Duration, bool) {
+		d := time.Duration(checkSecs) * time.Second
+		if ceiling != nil {
+			rest := ceiling.remaining()
+			if rest <= 0 {
+				return 0, false
+			}
+			if rest < d {
+				d = rest
+			}
+		}
+		return d, true
+	}
 	transcriptCount := func(path, marker string) (int, bool) { return 0, false }
-	if checkOn && !hcMode && (kind == "claude" || kind == "pi") {
+	var copilotReceipt *transcript.CopilotReceipt
+	if checkOn && !hcMode && (kind == "claude" || kind == "pi" || kind == "copilot") {
 		if kind == "claude" {
 			transcriptCount = func(path, marker string) (int, bool) {
 				return transcript.CountClaudeUserMarkerLines(path, marker)
 			}
-		} else {
+		} else if kind == "pi" {
 			transcriptCount = func(path, marker string) (int, bool) {
 				return transcript.CountPiUserMarkerLines(path, marker)
 			}
 		}
 		var path string
-		if kind == "claude" {
+		switch kind {
+		case "claude":
 			path = svc.Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
-		} else {
+		case "pi":
 			path = svc.Legacy.PiSessionPath(context.Background(), transport.Target{ID: agent}).Value
+		default:
+			// A pre-send Copilot lookup is an observation, not setup: it runs
+			// inside the dispatch's own budget — a full check interval, capped
+			// by the room the shared ceiling still leaves. A ceiling already
+			// spent leaves it unresolved, which cold-probes after the send.
+			if d, ok := copilotProbeBudget(); ok {
+				probeCtx, cancel := context.WithTimeout(context.Background(), d)
+				path = svc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value
+				cancel()
+			}
 		}
 		if path != "" {
-			if pre, ok := transcriptCount(path, transcriptPathMarker(composed)); ok {
+			if kind == "copilot" {
+				// The session directory's own name is the recorded id the
+				// resolver bound the pane to; the receipt requires the file's
+				// header to equal it, anchors the read to the file object and
+				// its pre-send bytes, and counts only complete user.message
+				// records holding both locators and the attempt nonce. A file
+				// that refuses the pin (mid-write, oversized, foreign header)
+				// falls back to the same bounded probe the first-send path
+				// uses, which asks nothing of a pre-send read.
+				if rcpt, ok := transcript.ArmCopilotReceipt(path, filepath.Base(filepath.Dir(path)), transcriptPathMarker(composed), transcriptPathMarker(report), copilotAttempt); ok {
+					transcriptPath, copilotReceipt, transcriptArmed = path, rcpt, true
+					transcriptPre = rcpt.Baseline()
+				} else {
+					copilotCold = true
+				}
+			} else if pre, ok := transcriptCount(path, transcriptPathMarker(composed)); ok {
 				transcriptPath = path
 				transcriptPre = pre
 				transcriptArmed = true
 			}
+		} else if kind == "copilot" {
+			copilotCold = true
 		}
+	}
+	if kind == "copilot" && checkOn && !hcMode {
+		// The pre-send lookup above already spent time from the shared
+		// ceiling: if it consumed it, take the existing code-10 path here —
+		// the task is restored and NO input is sent, the same as any other
+		// pre-submit ceiling hit (the OMP journal preflight precedent).
+		ceiling.abort("copilot session lookup", 10)
 	}
 	transcriptArrival := func() bool {
 		if !transcriptArmed {
 			return false
 		}
+		if copilotReceipt != nil {
+			return copilotReceipt.Grown()
+		}
 		count, ok := transcriptCount(transcriptPath, transcriptPathMarker(composed))
 		return ok && count > transcriptPre
+	}
+	if kind == "copilot" && (transcriptArmed || copilotCold) {
+		// Acceptance always ends in one bounded probe inside the delivery
+		// budget: it runs at most until the arrival window ends or the shared
+		// ceiling leaves less room, and a ceiling already reached refuses it
+		// outright. When a warm receipt was armed, the growth must stand and
+		// the agent_session must still resolve to exactly the armed file — a
+		// session swap between arming and acceptance (a restart under another
+		// id, a re-pointed session) leaves the growth without a bound pane,
+		// so it proves nothing and the uncertain path stands. When the send
+		// started cold (no typed session before it), the probe is the whole
+		// proof: one call re-resolves the pane's identity and reads the
+		// resolved session's window, and only a record carrying this
+		// attempt's nonce counts, so a session that merely appeared, a
+		// swapped target or a replayed stale locator yields no arrival.
+		boundArrival := transcriptArrival
+		// cutoffPassed is the earlier of the two absolute cutoffs the
+		// dispatch carries: the arrival phase's own deadline (read on the
+		// clock the wait uses) and the shared --no-wait ceiling (read on the
+		// shared clock; a dispatch without one reports the full duration and
+		// never expires here). Either one passing rejects an observation the
+		// same way, so a receipt that arrives after the shared ceiling while
+		// the phase still has nominal time stays uncertain. A regular-file
+		// open or read is a synchronous syscall no caller context cancels:
+		// what started before a cutoff runs to its bounded end (the read
+		// itself carries the byte bound) and its result is judged here.
+		cutoffPassed := func() bool {
+			if !copilotPhaseDeadline.IsZero() && !platform.Now().Before(copilotPhaseDeadline) {
+				return true
+			}
+			return ceiling.remaining() <= 0
+		}
+		transcriptArrival = func() bool {
+			// A probe started after either cutoff proves nothing, and
+			// neither does one whose result lands past either cutoff: late
+			// evidence keeps the uncertain-arrival status. The budget is the
+			// smaller of the check interval and the room both cutoffs still
+			// leave.
+			if cutoffPassed() {
+				return false
+			}
+			if transcriptArmed && !boundArrival() {
+				return false
+			}
+			probeTimeout, ok := copilotProbeBudget()
+			if !ok {
+				return false
+			}
+			if !copilotPhaseDeadline.IsZero() {
+				if room := copilotPhaseDeadline.Sub(platform.Now()); room < probeTimeout {
+					if room <= 0 {
+						return false
+					}
+					probeTimeout = room
+				}
+			}
+			probeCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+			defer cancel()
+			var accepted bool
+			if !transcriptArmed {
+				probe := svc.Legacy.CopilotReceiptProbe(probeCtx, transport.Target{ID: agent}, transcriptPathMarker(composed), transcriptPathMarker(report), copilotAttempt)
+				accepted = probe.Valid && probe.Err == nil && probe.Value > 0
+			} else {
+				accepted = svc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value == transcriptPath
+			}
+			// Re-check after the synchronous work (the growth read and the
+			// identity lookup ran in between): a positive whose result lands
+			// past either cutoff is not accepted.
+			return accepted && !cutoffPassed()
+		}
 	}
 	initialArrival := transcriptArrival
 	ompJournalArmed := false
@@ -1368,6 +1533,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
+	}
+	// A Copilot dispatch refuses an expired shared ceiling at the actual
+	// first-input boundary too: an ordinary pre-send step after the arming
+	// check above (the Git capture is one) can spend the remainder, and the
+	// existing code-10 recovery must restore the task before the input goes
+	// out. The review guard below is not the gate for this — it returns
+	// immediately for a kind or role it does not cover.
+	if kind == "copilot" && checkOn && !hcMode {
+		ceiling.abort("copilot session lookup", 10)
 	}
 	// SOH-535: last check before the prompt can reach the worker, after any
 	// wait this dispatch took.
@@ -1672,7 +1846,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			screen, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
 			return provider.PromptEvidence(screen, composed)
 		}
-		if !wasWorking && !waitDispatchArrivalExtra(window, env, arrived, initialArrival, ceiling) {
+		if !wasWorking && !waitDispatchArrivalExtra(window, env, arrived, initialArrival, &copilotPhaseDeadline, ceiling) {
 			const ceilingReason = "no arrival proof before the --no-wait ceiling"
 			ceilingHit := func() bool { return ceiling.softHit("prompt arrival") }
 			frame := readDispatchObservation(svc, agent, "visible", nil, ceiling, boundedOMP)
@@ -1843,7 +2017,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					core.Warn(fmt.Sprintf("prompt to '%s' did not arrive; sending it once more", agent), frictionLogPath, "dispatch")
 					if svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, transport.Call{}).Err == nil {
 						resent = true
-						if !waitDispatchArrivalExtra(window, env, arrived, transcriptArrival, ceiling) {
+						if !waitDispatchArrivalExtra(window, env, arrived, transcriptArrival, &copilotPhaseDeadline, ceiling) {
 							return notReceived("one resend")
 						}
 					} else {
@@ -1856,7 +2030,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if wasWorking {
 			ok := waitDispatchArrivalExtra(window, env, arrived, func() bool {
 				return promptEvidence() || transcriptArrival()
-			}, ceiling)
+			}, &copilotPhaseDeadline, ceiling)
 			if !ok && settleSecs > 0 {
 				// Some CLIs (Cursor) hold a prompt sent during a turn in a queue they do
 				// not show: wait up to prompt_settle_seconds for that turn to end, then
@@ -2355,15 +2529,24 @@ func parseTimeout(raw string) float64 {
 	return v
 }
 func waitDispatchArrival(window time.Duration, env platform.Env, arrived func() bool, budgets ...*dispatchWaitBudget) bool {
-	return waitDispatchArrivalExtra(window, env, arrived, nil, budgets...)
+	return waitDispatchArrivalExtra(window, env, arrived, nil, nil, budgets...)
 }
-func waitDispatchArrivalExtra(window time.Duration, env platform.Env, arrived, extra func() bool, budgets ...*dispatchWaitBudget) bool {
+
+// waitDispatchArrivalExtra polls until arrived or extra proves the prompt
+// landed, the wait's own deadline passes, or the shared ceiling cuts the wait
+// short. When phaseDeadline is non-nil it receives this phase's absolute
+// deadline, so a caller whose extra probe outlives the phase can refuse its
+// own late observation instead of accepting proof after the phase ended.
+func waitDispatchArrivalExtra(window time.Duration, env platform.Env, arrived, extra func() bool, phaseDeadline *time.Time, budgets ...*dispatchWaitBudget) bool {
 	var budget *dispatchWaitBudget
 	if len(budgets) > 0 {
 		budget = budgets[0]
 	}
 	wait := budget.window(window, "prompt arrival", 15)
 	deadline := platform.Now().Add(wait.duration)
+	if phaseDeadline != nil {
+		*phaseDeadline = deadline
+	}
 	for {
 		if wait.abort() {
 			return false
@@ -2568,6 +2751,19 @@ func transcriptPathMarker(path string) string {
 		}
 	}
 	return out.String()
+}
+
+// copilotAttemptNonce returns eight lowercase hex characters from the system
+// CSPRNG for one Copilot dispatch's attempt token. If the CSPRNG fails the
+// current time stands in: the token still distinguishes this attempt from
+// any prompt written before the dispatch started, which is all the receipt
+// probe asks of it.
+func copilotAttemptNonce() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%08x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // submitFailedWarning is the failed-submission warning. With a message it
