@@ -17,6 +17,7 @@ func seedDiscardSession(t *testing.T, kind string) (stateDir string, session *Se
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.RemoveAll(session.Root) })
 	session.ID = "0123456789abcdef0123456789abcdef"
 	if err := RecordLaunch(stateDir, "t7", session); err != nil {
 		t.Fatal(err)

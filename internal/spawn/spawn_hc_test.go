@@ -476,7 +476,7 @@ func TestSpawnHcWorkersRunWithTheHerdrArgv(t *testing.T) {
 			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 			if tc.kind == "codex" {
 				workerStatus = managedCoreRecord("t7", tc.role, "codex", "idle")
-				seedWorkerExitReceipt(conn)
+				seedWorkerExitReceipt(t, conn)
 			}
 			rules := append(hcFixtureRules(),
 				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerStatus},
@@ -1502,7 +1502,7 @@ func TestSpawnHcGrokContextWindowIsNotTyped(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn()
-	seedWorkerExitReceipt(conn)
+	seedWorkerExitReceipt(t, conn)
 	out, stderr, calls := spawnHcWithConn(t, bin, []string{"worker", "--kind", "grok"}, ctx, env, cwd, conn)
 	assertHcOnlyReads(t, bin, calls)
 	warn := "soho: warning: spawn: transport=hc cannot type /context-window into grok; the context window stays at grok's default"
@@ -1764,6 +1764,7 @@ const opencodePrimaryModel = "testprovider/testmodel"
 // JSON) runs through the real backend services.
 type captureStartRuntime struct {
 	transport.Runtime
+	t     *testing.T
 	start transport.Start
 	got   bool
 }
@@ -1775,6 +1776,7 @@ func (c *captureStartRuntime) Start(ctx context.Context, start transport.Start, 
 	// Publish one here using the root this start actually placed, so the
 	// profile assertions below run through the owned path, not around it.
 	if start.WorkerExit != nil {
+		cleanupWorkerExitRoot(c.t, start.WorkerExit.Root)
 		receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
 			Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
 			SupervisorPID: int(workerExitPID), ChildPID: int(workerExitPID) + 1,
@@ -1825,7 +1827,7 @@ func opencodePrimaryRecord(address string) string {
 func seededPrimaryConn(t *testing.T, responses ...string) *fakeSpawnRPCConn {
 	t.Helper()
 	conn := newFakeSpawnRPCConn(responses...)
-	seedWorkerExitReceipt(conn)
+	seedWorkerExitReceipt(t, conn)
 	return conn
 }
 
@@ -1834,7 +1836,7 @@ func seededPrimaryConn(t *testing.T, responses ...string) *fakeSpawnRPCConn {
 // start and the spawn's stdout.
 func captureSpawn(t *testing.T, bin string, env platform.Env, ctx *core.Config, cwd string, argv []string) (transport.Start, *bytes.Buffer) {
 	t.Helper()
-	cap := &captureStartRuntime{}
+	cap := &captureStartRuntime{t: t}
 	oldOut, oldErr := platform.Stdout, platform.Stderr
 	out, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 	platform.Stdout, platform.Stderr = out, stderr

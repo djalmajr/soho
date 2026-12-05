@@ -28,13 +28,28 @@ func workerExitRecord(app, state string) string {
 // seedWorkerExitReceipt writes the private receipt at the terminal.run seam,
 // using the root this spawn actually placed in the wrapper argv and the PID
 // from the exact Core record. Only bytes this launch could own are written.
-func seedWorkerExitReceipt(conn *fakeSpawnRPCConn) {
-	seedWorkerExitReceiptAt(conn, "t7")
+// cleanupWorkerExitRoot removes the fixture root the wrapper argv carried, and
+// only a real directory named /tmp/wx-*, never a symlink or any other path.
+func cleanupWorkerExitRoot(t *testing.T, root string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if !strings.HasPrefix(root, "/tmp/wx-") {
+			return
+		}
+		if info, err := os.Lstat(root); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return
+		}
+		_ = os.RemoveAll(root)
+	})
+}
+
+func seedWorkerExitReceipt(t *testing.T, conn *fakeSpawnRPCConn) {
+	seedWorkerExitReceiptAt(t, conn, "t7")
 }
 
 // seedWorkerExitReceiptAt binds the receipt to a specific terminal address,
 // for fixtures whose managed worker lands on a new address such as t8.
-func seedWorkerExitReceiptAt(conn *fakeSpawnRPCConn, address string) {
+func seedWorkerExitReceiptAt(t *testing.T, conn *fakeSpawnRPCConn, address string) {
 	conn.beforeRead = func(req []byte) {
 		written := string(req)
 		if !strings.Contains(written, "terminal.run") || !strings.Contains(written, workerexit.Mode) {
@@ -68,6 +83,7 @@ func seedWorkerExitReceiptAt(conn *fakeSpawnRPCConn, address string) {
 				Terminal: address, Nonce: "0123456789abcdef0123456789abcdef",
 				SupervisorPID: int(workerExitPID), ChildPID: int(workerExitPID) + 1,
 			}}
+			cleanupWorkerExitRoot(t, tokens[i+2])
 			body, _ := json.Marshal(receipt)
 			_ = os.WriteFile(filepath.Join(tokens[i+2], workerexit.ReceiptFile), append(body, '\n'), 0o600)
 			return
@@ -87,7 +103,7 @@ func TestSpawnNativeClaudeUsesOwnedSupervisor(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	seedWorkerExitReceipt(conn)
+	seedWorkerExitReceipt(t, conn)
 	out, _, calls := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model"}, ctx, env, cwd, conn)
 	assertHcOnlyReads(t, bin, calls)
 	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) || !spawnJSONHasField(t, out.String(), `"pane_id": "t7"`) {
@@ -129,7 +145,7 @@ func TestSpawnNativeGrokUsesOwnedSupervisor(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	seedWorkerExitReceipt(conn)
+	seedWorkerExitReceipt(t, conn)
 	out, _, _ := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model"}, ctx, env, cwd, conn)
 	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
 		t.Fatalf("spawn result %s", out.String())
@@ -152,7 +168,7 @@ func TestSpawnNativeCodexUsesOwnedAdapter(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	seedWorkerExitReceipt(conn)
+	seedWorkerExitReceipt(t, conn)
 	out, _, calls := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model"}, ctx, env, cwd, conn)
 	assertHcOnlyReads(t, bin, calls)
 	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
@@ -212,6 +228,7 @@ func TestSpawnWorkerExitRefusesMismatchedReceipt(t *testing.T) {
 				continue
 			}
 			root := fmt.Sprint(argv[i+2])
+			cleanupWorkerExitRoot(t, root)
 			receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
 				Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
 				SupervisorPID: 1, ChildPID: int(workerExitPID) + 1,

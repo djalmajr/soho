@@ -58,6 +58,7 @@ func scheduleReceipt(t *testing.T, conn *fakeSpawnRPCConn, delay time.Duration, 
 		if root == "" {
 			return
 		}
+		cleanupWorkerExitRoot(t, root)
 		pending.Add(1)
 		go func() {
 			defer pending.Done()
@@ -200,7 +201,7 @@ func testSpawnOpenCodeRefusesReplacement(t *testing.T, originalPID int64) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn()
-	seedWorkerExitReceipt(conn)
+	seedWorkerExitReceipt(t, conn)
 	publish := conn.beforeRead
 	var launchFrame []byte
 	conn.beforeRead = func(frame []byte) {
