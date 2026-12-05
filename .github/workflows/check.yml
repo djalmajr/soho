@@ -111,8 +111,13 @@ jobs:
       - name: Native tests
         if: matrix.suite == 'native'
         shell: pwsh
+        # The documented local gate keeps the 30-minute package watchdog. The
+        # hosted Windows runner needs more: internal/cli alone reached it there
+        # (killed at 1800s on 2026-12-04 while the race leg passed the same
+        # package in 2475s under 60m), so the watchdog is 60 minutes on the
+        # hosted Windows runner and 30 minutes elsewhere.
         run: |
-          go test -timeout=30m ./...
+          if ($IsWindows) { go test -timeout=60m ./... } else { go test -timeout=30m ./... }
           if ($LASTEXITCODE -ne 0) { throw "go test failed" }
       - name: Race detector
         if: matrix.suite == 'race'
