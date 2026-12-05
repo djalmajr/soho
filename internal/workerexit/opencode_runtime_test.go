@@ -412,6 +412,33 @@ func TestOpenCodePreReadinessExitFinishesPromptly(t *testing.T) {
 	}
 }
 
+// TestOpenCodeStartupDefaultLimitIsFortySeconds proves the zero-Startup
+// default is the 40s budget without waiting for it: a parent deadline that
+// fires first still reports the adapter's own startup limit in the cause, so
+// reverting the constant or the cause text fails this test.
+func TestOpenCodeStartupDefaultLimitIsFortySeconds(t *testing.T) {
+	if opencodeStartupLimit != 40*time.Second {
+		t.Fatalf("opencodeStartupLimit %s, want 40s", opencodeStartupLimit)
+	}
+	root := ocTestRoot(t)
+	launch := ocLaunch(t, root, "tui-no-ready")
+	launch.Startup = 0
+	t.Chdir(launch.Cwd)
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR", "PATH"} {
+		t.Setenv(key, launch.Cwd)
+	}
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "{}")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := StartOpenCode(ctx, launch)
+	if err == nil {
+		t.Fatal("a TUI that never published readiness succeeded")
+	}
+	if want := "opencode TUI readiness receipt not published within 40s"; err.Error() != want {
+		t.Fatalf("startup error %q, want exact %q", err, want)
+	}
+}
+
 func TestOpenCodeConcurrentOwnerTransition(t *testing.T) {
 	root := ocTestRoot(t)
 	launch := ocLaunch(t, root, "tui-ok")

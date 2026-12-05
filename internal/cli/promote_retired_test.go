@@ -87,8 +87,18 @@ func TestPromoteRetiredHelpNamesTheRetirement(t *testing.T) {
 	f := newCopiesFixture(t, nil)
 	for _, args := range [][]string{{"promote", "--help"}, {"promote", "-h"}, {"help", "promote"}} {
 		code, out, errOut := f.run(t, f.env.Clone(), args...)
-		if code != 0 || errOut != "" || !strings.Contains(out, "soho promote") || !strings.Contains(out, "retired") {
+		if code != 0 || errOut != "" {
 			t.Fatalf("%v: code=%d out=%q stderr=%q", args, code, out, errOut)
+		}
+		// The promote line itself names the retirement and the help exit.
+		var line string
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), "soho promote ") {
+				line = l
+			}
+		}
+		if !strings.Contains(line, "# retired: the sub-orchestrator role it promoted is retired") || !strings.Contains(line, "only --help and -h exit 0") {
+			t.Fatalf("%v: the promote help line does not name the retirement and the help exit: %q", args, line)
 		}
 		if calls := retiredCalls(t, f.env); len(calls) != 0 {
 			t.Fatalf("%v called the transport: %#v", args, calls)

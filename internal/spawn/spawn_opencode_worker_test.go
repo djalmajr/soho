@@ -35,7 +35,7 @@ func TestSpawnNativeOpenCodeUsesOwnedAdapter(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	seedWorkerExitReceipt(conn)
+	seedWorkerExitReceipt(t, conn)
 	out, _, calls := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model"}, ctx, env, cwd, conn)
 	assertHcOnlyReads(t, bin, calls)
 	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
