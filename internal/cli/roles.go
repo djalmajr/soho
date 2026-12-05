@@ -15,4 +15,13 @@ func cmdRoles(args []string, env platform.Env, cwd string) {
 	}
 	core.CmdRoles(env, cwd)
 }
-func cmdRole(args []string, env platform.Env, cwd string) { core.CmdRole(args, env, cwd) }
+
+// The retired sub-orchestrator refuses here with the shared retirement
+// diagnostic, before any role file resolution: a project override cannot
+// bring the role back.
+func cmdRole(args []string, env platform.Env, cwd string) {
+	if len(args) > 0 && core.RetiredRole(args[0]) {
+		platform.Die("role: "+core.RetiredRoleMessage(args[0]), 2)
+	}
+	core.CmdRole(args, env, cwd)
+}

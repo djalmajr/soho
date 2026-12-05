@@ -450,20 +450,18 @@ feedback_dir=
 # Pane (<workspace>:<pane>) or agent name that receives the one-line notice; empty = file only.
 feedback_to=
 
-# Models. `model.<kind>.orchestrator` applies to the sub-orchestrator role,
-# `model.<kind>.worker` to every other role, `model.<kind>` to both. A value is
-# an exact id, a CLI alias (claude: fable|opus|sonnet = latest), or a regex over
-# the ids the CLI lists; `a|b` tries alternatives in order. Regexes resolve to
-# the NEWEST matching model at spawn time, so these defaults track new
-# releases without edits. Per role: role.<role>.model / role.<role>.effort /
-# role.<role>.kind. Check with: soho model <kind> <spec> [effort].
-model.claude.orchestrator=fable
+# Models. `model.<kind>.worker` applies to every role, `model.<kind>` is the
+# base underneath it. A value is an exact id, a CLI alias (claude:
+# fable|opus|sonnet = latest), or a regex over the ids the CLI lists; `a|b`
+# tries alternatives in order. Regexes resolve to the NEWEST matching model at
+# spawn time, so these defaults track new releases without edits. Per role:
+# role.<role>.model / role.<role>.effort / role.<role>.kind. Check with:
+# soho model <kind> <spec> [effort].
 model.claude.worker=opus
 # The planner is the orchestrator: `spawn planner` exits 12 and opens no pane.
 # role.planner.model is unused by spawn. doctor --fix removes it from a
 # project or user file when it is set there.
 role.planner.model=fable
-model.codex.orchestrator=astra
 model.codex.worker=sol|gpt-5
 model.agy.worker=gemini|opus
 # Newest grok (4.7 today). `grok-4.7-build-fast` is the quick variant: a
