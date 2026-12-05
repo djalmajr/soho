@@ -442,7 +442,7 @@ Every key defined under `[shell_environment_policy.set]` must also be added to `
 
 ## Caller recovery
 
-`soho promote` is retired with the `sub-orchestrator` role it promoted: the orchestrator plans and runs the team itself. Every invocation exits 2 with the fixed refusal `promote is retired: the sub-orchestrator role it promoted is retired; the orchestrator plans and runs the team itself` (only `--help` and `-h` exit 0); the command reads and writes nothing, and `spawn`, `run` and `reopen` refuse a new opening of the role the same way.
+`soho promote` is retired with the `sub-orchestrator` role it promoted: the orchestrator plans and runs the team itself. Every invocation exits 2 with the fixed refusal `promote is retired: the sub-orchestrator role it promoted is retired; the orchestrator plans and runs the team itself` (only the exact `soho promote --help` and `-h` print the help and exit 0, unless `SOHO_NOWRITE=1`); the command reads and writes nothing, and `spawn`, `run` and `reopen` refuse a new opening of the role the same way.
 
 `regrid` protects the native calling pane even if its roster row still says `sub-orchestrator` (a row opened before the role's retirement): that caller is excluded from worker capacity and is never parked, moved or closed. Other rows, including the retired role's, keep counting as workers until released. It resolves actual caller context before changing topology, retains current worker IDs after successful moves, relists panes after rebuilding the caller grid, and performs bounded recovery after a partial failure. An unsuccessful recovery preserves live workers and reports where they remain; it does not close them to hide the failure.
 
