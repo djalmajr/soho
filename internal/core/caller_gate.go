@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/herdr"
@@ -161,4 +162,28 @@ func callerGateStateless(ctx *Config, env platform.Env, cwd string) bool {
 	}
 	_, _, waiting := FormerStateWaiting(ctx, env, cwd)
 	return waiting
+}
+
+// BackgroundJobLine is the one-line text of the background-job identity
+// gate (the command prefix is part of the line, the `soho: ` prefix belongs
+// to stderr). The inherited id is printed only as diagnostics: it came from
+// the daemon that started the job and nothing proves it for this process.
+// A refusal says nothing was changed; warn says why the command continues.
+func BackgroundJobLine(command, inherited string, refuse bool) string {
+	tail := "continuing because caller_check=warn"
+	if refuse {
+		tail = "nothing was changed"
+	}
+	return command + ": " + BackgroundJobInstruction(inherited) + "; " + tail
+}
+
+// BackgroundJobInstruction is the part of the line the doctor repeats: what
+// the process is, which id it inherited and how to bind it.
+func BackgroundJobInstruction(inherited string) string {
+	shown := inherited
+	if !transport.ValidTerminalName(inherited) {
+		quoted := strconv.Quote(inherited)
+		shown = quoted[1 : len(quoted)-1]
+	}
+	return fmt.Sprintf("this process is a Claude Code background job; HC_TERMINAL_ID='%s' was inherited from the daemon that started it and is not verified; run 'soho bind <terminal>' with the terminal that shows this session", shown)
 }
