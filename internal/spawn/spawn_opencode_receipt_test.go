@@ -118,8 +118,56 @@ func TestSpawnOpenCodeWaitsForLateReceipt(t *testing.T) {
 	}
 }
 
+// TestSpawnOpenCodeJoinBudgetFloorsShortTimeout fails against a join that
+// budgets only the remaining caller allowance: with --timeout 500ms the old
+// budget refuses at ~500ms, but the receipt floor keeps the join alive and
+// the receipt published at 1s binds the launch. The floor is shrunk to 2s so
+// the test never waits out the production 45s floor.
+func TestSpawnOpenCodeJoinBudgetFloorsShortTimeout(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the floored budget is the managed worker-exit join
+	oldFloor := openCodeReceiptFloor
+	openCodeReceiptFloor = 2 * time.Second
+	t.Cleanup(func() { openCodeReceiptFloor = oldFloor })
+	cwd, bin, env, ctx := lateReceiptFixture(t, receiptRules(opencodeWorkerRecord("idle")))
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	scheduleReceipt(t, conn, 1*time.Second, nil)
+	start := time.Now()
+	out, _, calls := spawnHcWithConn(t, bin, []string{"worker", "--model", "provider/model", "--timeout", "500ms"}, ctx, env, cwd, conn)
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+		t.Fatalf("join gave up before the receipt floor: %s", elapsed)
+	}
+	assertHcOnlyReads(t, bin, calls)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn result %s", out.String())
+	}
+}
+
+// TestOpenCodeJoinBudgetKeepsLargerAllowance pins the floor's two directions:
+// an allowance below the floor is raised to it, and one above it is kept
+// whole, so the floor never cuts a larger budget (hostile --timeout markers).
+func TestOpenCodeJoinBudgetKeepsLargerAllowance(t *testing.T) {
+	oldFloor := openCodeReceiptFloor
+	openCodeReceiptFloor = 2 * time.Second
+	t.Cleanup(func() { openCodeReceiptFloor = oldFloor })
+	if got := openCodeJoinBudget(time.Millisecond); got != 2*time.Second {
+		t.Fatalf("tiny allowance %s, want the floor 2s", got)
+	}
+	if got := openCodeJoinBudget(2 * time.Second); got != 2*time.Second {
+		t.Fatalf("equal allowance %s, want the floor 2s", got)
+	}
+	if got := openCodeJoinBudget(5 * time.Second); got != 5*time.Second {
+		t.Fatalf("larger allowance %s, want it kept whole", got)
+	}
+}
+
 func TestSpawnOpenCodeReceiptMissingUntilDeadline(t *testing.T) {
 	skipUnlessWorkerExitSupervisorBuilt(t) // the missing-receipt deadline refusal is the managed worker-exit join
+	// The receipt floor would otherwise hold this 500ms-allowance launch for
+	// the production 45s floor before refusing; shrink it so the deadline
+	// refusal stays prompt while still proving the floored budget expires.
+	oldFloor := openCodeReceiptFloor
+	openCodeReceiptFloor = 700 * time.Millisecond
+	t.Cleanup(func() { openCodeReceiptFloor = oldFloor })
 	cwd, bin, state, env, ctx := func() (string, string, string, platform.Env, *core.Config) {
 		cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "opencode")
 		all := append(hcFixtureRules(), receiptRules(opencodeWorkerRecord("idle"))...)
