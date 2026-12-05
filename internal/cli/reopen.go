@@ -78,6 +78,14 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	role, pane, wkind, model, wdir, native := field(3), field(1), field(2), field(8), field(6), field(13)
 	effort, mcp := field(14), field(15)
+	// The retired role refuses before the release half closes anything: the
+	// row's role is the spawn's own role argument, reopen carries no --role
+	// override, and the spawn half would refuse the role anyway, so an old
+	// sub-orchestrator row can never reopen. The pane, the roster row and
+	// every task marker keep their exact state.
+	if core.RetiredRole(role) {
+		core.DieFriction("reopen: "+core.RetiredRoleMessage(role), 2, frictionLogPath, "reopen")
+	}
 	kind, newModel, newEffort := wkind, model, effort
 	if kindOverride != "" {
 		kind = kindOverride

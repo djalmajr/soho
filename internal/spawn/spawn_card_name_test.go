@@ -97,8 +97,8 @@ func TestSpawnPresetPlannerAndReviewerAdmission(t *testing.T) {
 		t.Fatalf("planner exit=%d message=%q, want 12", code, message)
 	}
 	code, message, _ = runCmdSpawnExpectError(t, f, []string{"sub-orchestrator"})
-	if code != 3 || !strings.Contains(message, "sub-orchestrator' is not in any lane") {
-		t.Fatalf("sub-orchestrator exit=%d message=%q, want 3 / lane refusal", code, message)
+	if code != 2 || !strings.Contains(message, "role 'sub-orchestrator' is retired") {
+		t.Fatalf("sub-orchestrator exit=%d message=%q, want 2 / retirement refusal", code, message)
 	}
 	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"reviewer", "--kind", "grok"})
 	if code != 0 || !spawnJSONHasField(t, stdout, `"name": "reviewer"`) || !strings.Contains(rosterBytes(t, f), "\treviewer\treview\t") {
