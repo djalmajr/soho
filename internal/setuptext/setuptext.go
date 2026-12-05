@@ -36,13 +36,15 @@ const designBullet = "- **Design**: when the project has a root `DESIGN.md`, rea
 const designBulletAnchor = "- **Briefs are contracts**: goal, expected result, acceptance criteria with\n"
 
 // nativeBullet is the native Herdr Core line of the current generation
-// (hc standard v7, 2026-11-19; H6, 2026-12-05; H6 fix, 2026-12-05): how
-// workers and long runs are parented, that a child's output stays visible
-// and its exit status is preserved (set -o pipefail under tee), how the
-// orchestrator is woken, and that its prompt never blocks. It is the single
-// source of the bullet text, spliced into the block before the Quota item
-// and installed in place by the legacy migration when the block predates it.
-const nativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- sh -c 'set -o\n  pipefail; <cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `set -o pipefail`, so a failing command or\n  collector fails the pipeline instead of redirecting it to a file, and\n  have polling scripts print one timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
+// (hc standard v7, 2026-11-19; H6, 2026-12-05; H6 fix, 2026-12-05; H6 dash
+// fix, 2026-12-05): how workers and long runs are parented, that a child's
+// output stays visible and its exit status is preserved (bash -o pipefail
+// under tee, the command's exit code kept in the note — dash does not
+// implement set -o pipefail), how the orchestrator is woken, and that its
+// prompt never blocks. It is the single source of the bullet text, spliced
+// into the block before the Quota item and installed in place by the legacy
+// migration when the block predates it.
+const nativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
 
 // previousNativeBullets are the exact native Core lines of the recognized
 // generations before v7: the v6 wake-arming bullet (which still kept the
@@ -97,13 +99,13 @@ const setupBlockShortOpening = "Load `/soho` before planning non-trivial work in
 
 // setupBlockShortBody is the short variant's items: one physical line per
 // item, the form this repository's AGENTS.md carries. The Core item states
-// the H6 output rule (tee under set -o pipefail, timestamped state lines)
-// and the checkpoint or timeout re-arm, as the full block's native bullet
-// does.
+// the H6 output rule (tee under bash -o pipefail, the command's exit code
+// kept in the note, timestamped state lines) and the checkpoint or timeout
+// re-arm, as the full block's native bullet does.
 const setupBlockShortBody = "- Delegate research spanning several files, repositories or tools, parallel or multi-file slices, UI under a design contract, auth, secrets, input handling and work requiring review. Handle questions, quick checks and small docs or config changes directly. Every code slice, including the orchestrator's, gets review before push. For UI, read root `DESIGN.md` and the affected spec under `design/` when present, then run its design validation.\n" +
 	"- Write one brief per slice with its goal, result, acceptance commands, settled decisions, owned and forbidden files, and report format. Workers report open questions for the next brief and may not invent names, flags, endpoints, credentials or requirements.\n" +
 	"- Use the report file as completion evidence through `soho dispatch`, `wait` and `status`. Use `wait` for a busy worker before dispatching more work to it. Quota exit 11 stops that worker. Ask the owner before switching assistants, waiting, taking over the slice or pausing.\n" +
-	"- On legacy TUI, spawn workers in sibling panes. On Core, spawn them as child terminals without panels. Run builds, tests and scripts as child programs with `hc run --bg --outlive-parent --name <project>-<role> -- sh -c 'set -o pipefail; <cmd> 2>&1 | tee <log>'` so their exit notes wake the orchestrator. Keep a child's output visible: pipe it through `tee <log>` under `set -o pipefail`, so a failing command or collector fails the pipeline instead of redirecting it to a file, and have polling scripts print one timestamped state line per round. Workers stay alive after reporting. Use `dispatch --no-wait`, arm `soho wait <agent> --wake`, then end the turn or continue independent work. On a done note, run `soho wait <agent>` once. On checkpoint or timeout (exit 9), rearm. Keep foreground waits and polling loops out of the Core workflow.\n" +
+	"- On legacy TUI, spawn workers in sibling panes. On Core, spawn them as child terminals without panels. Run builds, tests and scripts as child programs with `hc run --bg --outlive-parent --name <project>-<role> -- bash -o pipefail -c '<cmd> 2>&1 | tee <log>'` so their exit notes wake the orchestrator. Keep a child's output visible: pipe it through `tee <log>` under `bash -o pipefail`, so the note keeps the command's exit code and a failing command or collector fails the pipeline instead of redirecting it to a file, and have polling scripts print one timestamped state line per round. Workers stay alive after reporting. Use `dispatch --no-wait`, arm `soho wait <agent> --wake`, then end the turn or continue independent work. On a done note, run `soho wait <agent>` once. On checkpoint or timeout (exit 9), rearm. Keep foreground waits and polling loops out of the Core workflow.\n" +
 	"- Check effective panes, roles, assistant, model and effort with `soho explain` and `soho config get <key>`. Settings come from `.agents/soho.conf`, user config and the session layer. Project role files in `.agents/soho-roles/` override shipped roles. Ignored scratch state lives in `.soho/`.\n" +
 	"- Treat `[soho:peer:<id>]` on legacy TUI and `<hc from=\"…\">` on Core as team messages within your scope. Reply without a tag or signature using `soho send <ref> …` or `hc send <terminal> …`. Owner approval still governs commits, push, merge, releases, deploys, production actions and data deletion wherever required.\n"
 

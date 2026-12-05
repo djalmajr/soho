@@ -65,6 +65,41 @@ func setupBlockVariant(ctx *core.Config, env platform.Env) string {
 	return setuptext.SetupBlockFull
 }
 
+// refuseUnsupportedMigratedBlock refuses an unsupported setup.block value
+// the former-name migration would bring into the configuration, before the
+// migration renames anything (review F2): the refusal keeps promising that
+// no files were changed. It projects the post-migration project and user
+// layers from the migration's own dry decision — the same decision the real
+// run acts on — and validates the projected value through
+// setupBlockVariantForPlan, with the environment above every file exactly
+// as the write path reads it. A former-name file the migration would keep
+// in place (its soho name already exists) never reaches the configuration
+// and is not projected: an unsupported value sitting in a kept file is not
+// this project's configuration.
+func refuseUnsupportedMigratedBlock(ctx *core.Config, env platform.Env, cwd string) {
+	userFile := core.ConfigFileFor("user", env, cwd)
+	projectFile := core.ConfigFileFor("project", env, cwd)
+	user, project := readOrEmpty(userFile), readOrEmpty(projectFile)
+	for _, step := range migrateNameSteps(ctx, env, cwd, true) {
+		action := step.action
+		if action == nil || action.Kind != FormerNameMove {
+			continue
+		}
+		switch action.To {
+		case userFile:
+			user = readOrEmpty(action.Path)
+		case projectFile:
+			project = readOrEmpty(action.Path)
+		}
+	}
+	setupBlockVariantForPlan([][2]string{
+		{"defaults", readOrEmpty(filepath.Join(platform.SkillDir(env), "config.defaults"))},
+		{"user", user},
+		{"project", project},
+		{"session", readOrEmpty(core.SessionConfPath(ctx, env, cwd))},
+	}, env)
+}
+
 func setupWriteBlock(file, variant string) string {
 	content := readOrRefuse(file, false)
 	result := setuptext.SetupBlockResultFor(content, variant)
@@ -663,11 +698,22 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	// all. The second pass may probe (active=!dry), and only as the last
 	// preflight step, after the destination and settings are validated.
 	before, preview := setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, false, false, cache)
+	// The former-name migration may bring a new setup.block value from a
+	// legacy config (review F2): refuse an unsupported one before the
+	// migration renames anything, so this refusal keeps promising that no
+	// files were changed.
+	refuseUnsupportedMigratedBlock(ctx, env, cwd)
 	// Migrate the herdr-soho and herdr-agents names. Everything after reads
 	// and writes only the soho names.
 	for _, line := range migrateNames(ctx, env, cwd, dry) {
 		_, _ = fmt.Fprintln(platform.Stdout, line)
 	}
+	// The config migration reloads the context (migrateNameSteps): the
+	// block variant is recomputed after the migration and before any write,
+	// so the write assembles the block the migrated configuration selects
+	// (review F2). A dry run moved nothing, so it reloads nothing and the
+	// recomputation changes nothing.
+	variant = setupBlockVariant(ctx, env)
 	for _, line := range migratePlugin(env, BuildVersion, dry) {
 		_, _ = fmt.Fprintln(platform.Stdout, line)
 	}

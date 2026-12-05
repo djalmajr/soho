@@ -251,12 +251,34 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	// The plan shows what the migration would move, without moving it.
 	// Inside the skill the previews never run: they would call herdr, and
 	// the plan's own writes keep the refusal that follows.
+	// The dry migration's moves are captured too (review F2): the block
+	// variant below projects the configuration the migration would leave
+	// behind, so the preview shows the block the write path assembles after
+	// the real migration reloads the context. The config simulation keeps
+	// seeding from the real files: the plan's output carries no former-name
+	// content (TestPlanIgnoresFormerProjectConfig).
+	projectFile := core.ConfigFileFor("project", env, cwd)
+	userFile := core.ConfigFileFor("user", env, cwd)
+	var migratedProjectSrc, migratedUserSrc string
 	if core.StatePathInSkill(env, platform.ProjectRoot(env, cwd)) == "" {
-		for _, line := range migrateNames(ctx, env, cwd, true) {
+		steps := migrateNameSteps(ctx, env, cwd, true)
+		for _, line := range linesOf(steps) {
 			_, _ = fmt.Fprintln(platform.Stdout, line)
 		}
 		for _, line := range migratePlugin(env, BuildVersion, true) {
 			_, _ = fmt.Fprintln(platform.Stdout, line)
+		}
+		for _, step := range steps {
+			action := step.action
+			if action == nil || action.Kind != FormerNameMove {
+				continue
+			}
+			switch action.To {
+			case projectFile:
+				migratedProjectSrc = action.Path
+			case userFile:
+				migratedUserSrc = action.Path
+			}
 		}
 	}
 	var panes, target string
@@ -322,8 +344,6 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 		platform.DieFriction("setup --plan: --panes must be 2, 3 or 4", 2)
 	}
 	root := platform.ProjectRoot(env, cwd)
-	projectFile := core.ConfigFileFor("project", env, cwd)
-	userFile := core.ConfigFileFor("user", env, cwd)
 	sessionFile := core.SessionConfPath(ctx, env, cwd)
 	if len(sess) > 0 && sessionFile == "" {
 		platform.DieFriction("setup --plan: --session-set needs a Herdr workspace (none resolvable here)", 2)
@@ -407,13 +427,16 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	// session — with the environment above every file, exactly as
 	// core.LoadConfig and core.Cfg read them, so the preview shows the
 	// block the write path assembles after the same config and session
-	// writes. An unsupported value in the effective layer refuses with
-	// exit 2 before the target is read or shown.
+	// writes. A layer the dry migration would move a former-name file onto
+	// projects that file's content (review F2, the migration reload), so
+	// the preview shows the block the write path assembles after the
+	// migration too. An unsupported value in the effective layer refuses
+	// with exit 2 before the target is read or shown.
 	layers := [][2]string{
 		{"defaults", readOrEmpty(filepath.Join(platform.SkillDir(env), "config.defaults"))},
-		{"user", planLayerContent(userFile, sections[1].touched, sectionAfter[1])},
-		{"project", planLayerContent(projectFile, sections[0].touched, sectionAfter[0])},
-		{"session", planLayerContent(sessionFile, sections[2].touched, sectionAfter[2])},
+		{"user", planLayerContent(userFile, sections[1].touched, sectionAfter[1], migratedUserSrc)},
+		{"project", planLayerContent(projectFile, sections[0].touched, sectionAfter[0], migratedProjectSrc)},
+		{"session", planLayerContent(sessionFile, sections[2].touched, sectionAfter[2], "")},
 	}
 	variant := setupBlockVariantForPlan(layers, env)
 	var instrBefore *string
@@ -536,11 +559,16 @@ func stringValue(value *string) string {
 }
 
 // planLayerContent is one configuration layer of the plan simulation: the
-// simulated file's content when the simulation touches the layer, the real
-// file's content otherwise.
-func planLayerContent(file string, touched bool, after string) string {
+// simulated file's content when the simulation touches the layer, the
+// content of the former-name file the dry migration would move onto the
+// layer when it projects one (migratedSrc, review F2), and the real file's
+// content otherwise.
+func planLayerContent(file string, touched bool, after, migratedSrc string) string {
 	if touched {
 		return after
+	}
+	if migratedSrc != "" {
+		return readOrEmpty(migratedSrc)
 	}
 	return readOrEmpty(file)
 }

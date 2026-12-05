@@ -391,3 +391,150 @@ func TestTrackedClaudeBlockHintFollowsTheVariant(t *testing.T) {
 		t.Fatalf("the short block under the full variant must be marked older: %q", noteFull)
 	}
 }
+
+// legacyVariantFixture is the write fixture with setup.block only in a
+// former-name project config (.agents/herdr-soho.conf or
+// .agents/herdr-agents.conf), the state the name migration moves to
+// .agents/soho.conf and reloads the context from (review F2).
+func legacyVariantFixture(t *testing.T, legacyName, value string) (string, platform.Env, *core.Config) {
+	t.Helper()
+	root, env, _ := setupWriteFixture(t)
+	if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, ".agents", legacyName)
+	if err := os.WriteFile(file, []byte("setup.block="+value+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := core.LoadConfig(env, root)
+	return root, env, &ctx
+}
+
+// TestSetupBlockLegacyConfigMigrationSelectsTheVariant: the write path
+// recomputes the block variant after the former-name migration reloaded the
+// context and before it writes (review F2): a legacy config holding
+// setup.block=short migrates to .agents/soho.conf and the short block is
+// what lands, byte for byte. The plan projects the same migration: the
+// preview shows the short block while the legacy file stays in place.
+func TestSetupBlockLegacyConfigMigrationSelectsTheVariant(t *testing.T) {
+	const shortOnly = "soho explain` and `soho config get <key>"
+	const fullOnly = "gets a reviewer before push"
+	for _, legacyName := range []string{"herdr-soho.conf", "herdr-agents.conf"} {
+		t.Run(legacyName+" write", func(t *testing.T) {
+			root, env, ctx := legacyVariantFixture(t, legacyName, setuptext.SetupBlockShort)
+			legacy := filepath.Join(root, ".agents", legacyName)
+			code, _, message := runSetupWrite([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+			if code != 0 {
+				t.Fatalf("setup: code=%d message=%q", code, message)
+			}
+			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+				t.Fatalf("the legacy config was not migrated: %v", err)
+			}
+			migrated, err := os.ReadFile(filepath.Join(root, ".agents", "soho.conf"))
+			if err != nil || string(migrated) != "setup.block="+setuptext.SetupBlockShort+"\n" {
+				t.Fatalf("the migrated project config is wrong: %q err=%v", migrated, err)
+			}
+			content, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(content) != setuptext.SetupBlockFor(setuptext.SetupBlockShort) {
+				t.Fatalf("the written block is not the migrated short variant:\n%s", content)
+			}
+		})
+		t.Run(legacyName+" plan", func(t *testing.T) {
+			root, env, ctx := legacyVariantFixture(t, legacyName, setuptext.SetupBlockShort)
+			if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, stdout, message := runPlanResult([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+			if code != 0 || message != "" {
+				t.Fatalf("setup --plan: code=%d message=%q", code, message)
+			}
+			if !strings.Contains(stdout, shortOnly) {
+				t.Fatalf("the plan does not preview the migrated short variant:\n%s", stdout)
+			}
+			if strings.Contains(stdout, fullOnly) {
+				t.Fatalf("the plan previews the full variant although the legacy config selects short:\n%s", stdout)
+			}
+			if _, err := os.Stat(filepath.Join(root, ".agents", legacyName)); err != nil {
+				t.Fatalf("the plan moved the legacy config: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(root, ".agents", "soho.conf")); !os.IsNotExist(err) {
+				t.Fatalf("the plan created the migrated project config: %v", err)
+			}
+		})
+	}
+}
+
+// TestSetupBlockLegacyConfigInvalidValueRefusesBeforeMigration: an
+// unsupported setup.block value the former-name migration would bring
+// refuses before the migration renames anything (review F2, the brief's
+// chosen option): exit 2, the message still says no files were changed,
+// and the legacy file, the migrated name and the instruction file are all
+// absent-or-untouched. The plan refuses the same value the same way.
+func TestSetupBlockLegacyConfigInvalidValueRefusesBeforeMigration(t *testing.T) {
+	root, env, ctx := legacyVariantFixture(t, "herdr-soho.conf", "bogus")
+	legacy := filepath.Join(root, ".agents", "herdr-soho.conf")
+	agents := filepath.Join(root, "AGENTS.md")
+	code, _, message := runSetupWrite([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+	if code != 2 {
+		t.Fatalf("write: code=%d, want 2 (message %q)", code, message)
+	}
+	for _, want := range []string{"setup.block", "full", "short", "no files were changed"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("write refusal %q lacks %q", message, want)
+		}
+	}
+	if kept, err := os.ReadFile(legacy); err != nil || string(kept) != "setup.block=bogus\n" {
+		t.Fatalf("the refused write migrated or touched the legacy config: %q err=%v", kept, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agents", "soho.conf")); !os.IsNotExist(err) {
+		t.Fatalf("the refused write created the migrated project config: %v", err)
+	}
+	if _, err := os.Stat(agents); !os.IsNotExist(err) {
+		t.Fatalf("the refused write created %s: %v", agents, err)
+	}
+	code, _, message = runPlanResult([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+	if code != 2 {
+		t.Fatalf("plan: code=%d, want 2 (message %q)", code, message)
+	}
+	for _, want := range []string{"setup.block", "full", "short", "no files were changed"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("plan refusal %q lacks %q", message, want)
+		}
+	}
+	if kept, err := os.ReadFile(legacy); err != nil || string(kept) != "setup.block=bogus\n" {
+		t.Fatalf("the refused plan touched the legacy config: %q err=%v", kept, err)
+	}
+	if _, err := os.Stat(agents); !os.IsNotExist(err) {
+		t.Fatalf("the refused plan created %s: %v", agents, err)
+	}
+}
+
+// TestSetupBlockKeptLegacyConfigDoesNotRefuse: a former-name config the
+// migration keeps in place (its soho name already exists, merge by hand)
+// never reaches the configuration: an unsupported value sitting in the kept
+// legacy file does not refuse the run, and the write assembles the variant
+// the in-place .agents/soho.conf selects (review F2 projection).
+func TestSetupBlockKeptLegacyConfigDoesNotRefuse(t *testing.T) {
+	root, env, ctx := blockVariantFixture(t, setuptext.SetupBlockShort)
+	legacy := filepath.Join(root, ".agents", "herdr-soho.conf")
+	if err := os.WriteFile(legacy, []byte("setup.block=bogus\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, message := runSetupWrite([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("setup: code=%d message=%q", code, message)
+	}
+	if kept, err := os.ReadFile(legacy); err != nil || string(kept) != "setup.block=bogus\n" {
+		t.Fatalf("the kept legacy config changed: %q err=%v", kept, err)
+	}
+	content, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != setuptext.SetupBlockFor(setuptext.SetupBlockShort) {
+		t.Fatalf("the written block is not the soho.conf short variant:\n%s", content)
+	}
+}
