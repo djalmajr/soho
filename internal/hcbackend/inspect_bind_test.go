@@ -16,11 +16,33 @@ func TestInspectReadsOneTerminalRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (TerminalInfo{Address: "tshow", State: "live", App: "claude-code", CreatedMS: 1234}); info != want {
+	if want := (TerminalInfo{Address: "tshow", State: "live", App: "claude-code", CreatedMS: 1234, Session: "hc-tshow"}); info != want {
 		t.Fatalf("info: %+v want %+v", info, want)
 	}
 	if got := calls(); len(got) != 1 || !reflect.DeepEqual(got[0].Argv, []string{"get", "tshow", "--json"}) {
 		t.Fatalf("calls: %+v", got)
+	}
+}
+
+// TestInspectCarriesTheSessionResolution: the Session field is the record's
+// soho session — the soho.session label when it names one, else the
+// "hc-<address>" fallback.
+func TestInspectCarriesTheSessionResolution(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stdout string
+		want   string
+	}{
+		"labeled":   {`{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`, "sX"},
+		"fallback":  {`{"address":"t1","state":"live"}`, "hc-t1"},
+		"empty-tag": {`{"address":"t1","state":"live","labels":{"soho.session":""}}`, "hc-t1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, _ := fakeHc(t, []fakecli.Rule{{Argv: []string{"get", "t1", "--json"}, Stdout: tc.stdout}})
+			info, err := Inspect(env, "t1")
+			if err != nil || info.Session != tc.want {
+				t.Fatalf("session=%q err=%v want %q", info.Session, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -29,11 +51,11 @@ func TestInspectKeepsStateAndMissingFieldsApart(t *testing.T) {
 		stdout string
 		want   TerminalInfo
 	}{
-		"finished":   {`{"address":"t1","state":"finished","created_ms":9}`, TerminalInfo{Address: "t1", State: "finished", CreatedMS: 9}},
-		"no-status":  {`{"address":"t1","state":"live","created_ms":9}`, TerminalInfo{Address: "t1", State: "live", CreatedMS: 9}},
-		"no-created": {`{"address":"t1","state":"live","status":{"app":"zsh"}}`, TerminalInfo{Address: "t1", State: "live", App: "zsh"}},
-		"fractional": {`{"address":"t1","state":"live","created_ms":1.5}`, TerminalInfo{Address: "t1", State: "live"}},
-		"string":     {`{"address":"t1","state":"live","created_ms":"9"}`, TerminalInfo{Address: "t1", State: "live"}},
+		"finished":   {`{"address":"t1","state":"finished","created_ms":9}`, TerminalInfo{Address: "t1", State: "finished", CreatedMS: 9, Session: "hc-t1"}},
+		"no-status":  {`{"address":"t1","state":"live","created_ms":9}`, TerminalInfo{Address: "t1", State: "live", CreatedMS: 9, Session: "hc-t1"}},
+		"no-created": {`{"address":"t1","state":"live","status":{"app":"zsh"}}`, TerminalInfo{Address: "t1", State: "live", App: "zsh", Session: "hc-t1"}},
+		"fractional": {`{"address":"t1","state":"live","created_ms":1.5}`, TerminalInfo{Address: "t1", State: "live", Session: "hc-t1"}},
+		"string":     {`{"address":"t1","state":"live","created_ms":"9"}`, TerminalInfo{Address: "t1", State: "live", Session: "hc-t1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env, _ := fakeHc(t, []fakecli.Rule{{Argv: []string{"get", "t1", "--json"}, Stdout: tc.stdout}})
