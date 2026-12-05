@@ -1670,7 +1670,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	// after the removals, with the registry's error pattern.
 	removedWorkerExitRoots := []string{}
 	for _, root := range workerExitRoots {
-		if err := gcWorkerExitRemove(root.path); err != nil {
+		if err := gcWorkerExitRemove(root, env); err != nil {
 			_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", root.path, gcWorkerExitCause(err))
 			continue
 		}

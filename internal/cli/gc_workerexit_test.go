@@ -181,13 +181,36 @@ func gcWorkerExitScanPaths(roots []gcWorkerExitRoot) string {
 	return strings.Join(paths, "\n")
 }
 
-// gcWorkerExitFixture is the copies fixture with the given fake herdr
-// rules and the s85 measurements faked the same way gcGuardFixture fakes
-// them, so the golden output stays hermetic.
-func gcWorkerExitFixture(t *testing.T, rules []fakecli.Rule) *copiesFixture {
+// gcWorkerExitFixture is the copies fixture with the gc worker-exit tests'
+// transport: SOHO_TRANSPORT=hc, HC_TERMINAL_ID set, and a fake hc answering
+// the caller's session read (`hc get <id> --json`, the soho.session label
+// the copies fixture's workspace keeps) and the machine-wide listing
+// (`hc ls --json`, the given live terminals). The copies fixture's fake
+// herdr stays installed but unused: under transport=hc the gc path reaches
+// the transport only through the session read and the worker-exit listing
+// (the fixture writes no copy or process rows). The s85 measurements are
+// faked the way gcGuardFixture fakes them, so the golden output stays
+// hermetic.
+func gcWorkerExitFixture(t *testing.T, terminals ...string) *copiesFixture {
 	t.Helper()
-	f := newCopiesFixture(t, rules)
+	f := newCopiesFixture(t, nil)
 	f.stateDir(t)
+	records := make([]string, 0, len(terminals))
+	for _, terminal := range terminals {
+		records = append(records, fmt.Sprintf(`{"address":%q}`, terminal))
+	}
+	listing := `{"terminals":[` + strings.Join(records, ",") + `]}`
+	caller := `{"address":"t1","labels":{"soho.session":"ws"}}`
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "t1", "--json"}, Stdout: caller},
+		{Argv: []string{"ls", "--json"}, Stdout: listing},
+	}
+	fakeDir := f.env["SOHO_FAKECLI_CONFIG"]
+	if _, err := fakecli.Install(t, fakeDir, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	f.env["SOHO_TRANSPORT"] = "hc"
+	f.env["HC_TERMINAL_ID"] = "t1"
 	oldDisk, oldSwap := platform.DiskFree, platform.SwapUsage
 	platform.DiskFree = func(string) (int64, int64, bool) {
 		return int64(60) * 1024 * 1024 * 1024, int64(100) * 1024 * 1024 * 1024, true
@@ -201,7 +224,10 @@ func gcWorkerExitFixture(t *testing.T, rules []fakecli.Rule) *copiesFixture {
 
 // TestGcWorkerExitReceiptRule covers the readable-receipt rule: collect
 // only when both PIDs read proved gone and the successful machine-wide
-// listing lacks the receipt's terminal; every doubt keeps.
+// listing lacks the receipt's terminal; every doubt keeps. The listing is
+// read only under transport=hc — the legacy transport keeps the root
+// (unknown state) — and a request.sock leaf keeps the root under this rule
+// too, whatever the receipt and the PIDs say.
 func TestGcWorkerExitReceiptRule(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	gone := map[int]bool{71001: true, 71002: true}
@@ -209,6 +235,8 @@ func TestGcWorkerExitReceiptRule(t *testing.T) {
 		name     string
 		rep      transport.Reply[[]transport.View]
 		noWindow bool
+		legacy   bool
+		socket   bool
 		supPID   int
 		childPID int
 		want     string
@@ -221,6 +249,8 @@ func TestGcWorkerExitReceiptRule(t *testing.T) {
 		{name: "keeps when the listing failed", rep: transport.Reply[[]transport.View]{Err: &transport.Failure{Kind: transport.FailureCommand, Message: "failed"}}, supPID: 71001, childPID: 71002},
 		{name: "keeps when the listing is not valid", rep: transport.Reply[[]transport.View]{Valid: false}, supPID: 71001, childPID: 71002},
 		{name: "keeps when there is no window service", noWindow: true, supPID: 71001, childPID: 71002},
+		{name: "keeps when the transport is legacy", rep: gcWorkerExitValidListing(), legacy: true, supPID: 71001, childPID: 71002},
+		{name: "keeps when the socket leaf exists", rep: gcWorkerExitValidListing(), socket: true, supPID: 71001, childPID: 71002},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -228,11 +258,18 @@ func TestGcWorkerExitReceiptRule(t *testing.T) {
 			gcWorkerExitSeams(t, parent, gone)
 			root := gcWorkerExitRootFixture(t, parent, "wx-a")
 			gcWorkerExitReceiptFixture(t, root, "t9", tc.supPID, tc.childPID)
+			if tc.socket {
+				gcWorkerExitSocketFixture(t, root)
+			}
+			env := platform.Env{"SOHO_TRANSPORT": "hc"}
+			if tc.legacy {
+				env = platform.Env{}
+			}
 			svc := transport.Services{}
 			if !tc.noWindow {
 				svc = gcWorkerExitSvc(tc.rep)
 			}
-			got := gcWorkerExitScan(svc, platform.Env{}, now)
+			got := gcWorkerExitScan(svc, env, now)
 			if tc.want == "" {
 				if len(got) != 0 {
 					t.Fatalf("scan collected %+v; want kept", got)
@@ -386,7 +423,9 @@ func TestGcWorkerExitUnknownPIDKeeps(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	root := gcWorkerExitRootFixture(t, parent, "wx-u")
 	gcWorkerExitReceiptFixture(t, root, "t9", math.MaxInt32+1, 71002)
-	if got := gcWorkerExitScan(gcWorkerExitSvc(gcWorkerExitValidListing()), platform.Env{}, now); len(got) != 0 {
+	// The hc transport keeps the listing trusted, so the unknown pid is the
+	// only thing that can keep the root here.
+	if got := gcWorkerExitScan(gcWorkerExitSvc(gcWorkerExitValidListing()), platform.Env{"SOHO_TRANSPORT": "hc"}, now); len(got) != 0 {
 		t.Fatalf("an unknown pid collected a root: %+v", got)
 	}
 	if gcWorkerExitPidGone(math.MaxInt32+1, platform.Env{}) {
@@ -444,7 +483,9 @@ func TestGcWorkerExitIndexPrune(t *testing.T) {
 // and its target untouched.
 func TestGcWorkerExitRemove(t *testing.T) {
 	parent := gcWorkerExitScanParent(t)
-	gcWorkerExitSeams(t, parent, nil)
+	gcWorkerExitSeams(t, parent, map[int]bool{71001: true, 71002: true})
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	env := platform.Env{"SOHO_TRANSPORT": "hc"}
 	root := gcWorkerExitRootFixture(t, parent, "wx-r")
 	gcWorkerExitReceiptFixture(t, root, "t9", 71001, 71002)
 	if err := os.MkdirAll(filepath.Join(root, "claim"), 0o700); err != nil {
@@ -453,27 +494,149 @@ func TestGcWorkerExitRemove(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "opencode-request"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := gcWorkerExitRemove(root); err != nil {
+	got := gcWorkerExitScan(gcWorkerExitSvc(gcWorkerExitValidListing()), env, now)
+	if len(got) != 1 || got[0].path != root {
+		t.Fatalf("scan = %+v; want one collected root at %s", got, root)
+	}
+	if err := gcWorkerExitRemove(got[0], env); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(root); !os.IsNotExist(err) {
 		t.Fatalf("the root remains: %v", err)
 	}
+	// A path that is gone is kept with the changed cause.
 	gonePath := filepath.Join(parent, "wx-gone")
-	if err := gcWorkerExitRemove(gonePath); !errors.Is(err, errWorkerExitChanged) {
+	if err := gcWorkerExitRemove(gcWorkerExitRoot{path: gonePath, rule: gcWorkerExitRuleEmpty}, env); !errors.Is(err, errWorkerExitChanged) {
 		t.Fatalf("err = %v; want the changed cause", err)
 	}
+	// A symlink leaf is kept with the changed cause; its target untouched.
 	target := gcWorkerExitRootFixture(t, parent, "wx-target")
 	link := filepath.Join(parent, "wx-sl")
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	if err := gcWorkerExitRemove(link); !errors.Is(err, errWorkerExitChanged) {
+	if err := gcWorkerExitRemove(gcWorkerExitRoot{path: link, rule: gcWorkerExitRuleEmpty}, env); !errors.Is(err, errWorkerExitChanged) {
 		t.Fatalf("err = %v; want the changed cause", err)
 	}
 	if _, err := os.Lstat(target); err != nil {
 		t.Fatalf("the symlink's target was touched: %v", err)
 	}
+}
+
+// TestGcWorkerExitRemoveRevalidates is the discriminating coverage of the
+// removal's revalidation: the socket, the directory's identity and the
+// rule's own conditions are proved again immediately before the removal,
+// and every divergence after the scan keeps the root with the changed
+// cause. Each subtest changes exactly one mechanism: the socket leaf, the
+// directory behind the same name, a pid that is alive again, and a receipt
+// that became legible.
+func TestGcWorkerExitRemoveRevalidates(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	env := platform.Env{"SOHO_TRANSPORT": "hc"}
+
+	t.Run("keeps when the socket appears after the scan", func(t *testing.T) {
+		parent := gcWorkerExitScanParent(t)
+		gcWorkerExitSeams(t, parent, map[int]bool{71001: true, 71002: true})
+		root := gcWorkerExitRootFixture(t, parent, "wx-c")
+		gcWorkerExitReceiptFixture(t, root, "t9", 71001, 71002)
+		got := gcWorkerExitScan(gcWorkerExitSvc(gcWorkerExitValidListing()), env, now)
+		if len(got) != 1 || got[0].rule != gcWorkerExitRulePidsGone {
+			t.Fatalf("scan = %+v; want one pids-gone root", got)
+		}
+		// A socket leaf appears after the scan on a readable-receipt root:
+		// the receipt and the PIDs still prove the rule, so the removal's
+		// socket check is the only guard between the root and the removal.
+		gcWorkerExitSocketFixture(t, root)
+		if err := gcWorkerExitRemove(got[0], env); !errors.Is(err, errWorkerExitChanged) {
+			t.Fatalf("err = %v; want the changed cause", err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, workerexit.SocketFile)); err != nil {
+			t.Fatalf("the kept root lost its socket: %v", err)
+		}
+		if _, err := os.Lstat(root); err != nil {
+			t.Fatalf("the kept root was removed: %v", err)
+		}
+	})
+
+	t.Run("keeps when the directory is replaced", func(t *testing.T) {
+		parent := gcWorkerExitScanParent(t)
+		gcWorkerExitSeams(t, parent, map[int]bool{71001: true, 71002: true})
+		root := gcWorkerExitRootFixture(t, parent, "wx-x")
+		gcWorkerExitAgeFixture(t, root, now, 30*time.Hour)
+		got := gcWorkerExitScan(gcWorkerExitSvc(gcWorkerExitValidListing()), env, now)
+		if len(got) != 1 {
+			t.Fatalf("scan = %+v; want one collected root", got)
+		}
+		// Replace the classified directory with a same-name, same-shape,
+		// same-age directory holding new content: every rule condition
+		// still holds, and only the identity differs. The old directory is
+		// renamed aside instead of removed, so its inode stays allocated
+		// and the replacement cannot inherit it.
+		aside := filepath.Join(parent, "wx-aside")
+		if err := os.Rename(root, aside); err != nil {
+			t.Fatal(err)
+		}
+		replacement := gcWorkerExitRootFixture(t, parent, "wx-x")
+		if replacement != root {
+			t.Fatalf("the replacement path %s differs from %s", replacement, root)
+		}
+		marker := filepath.Join(root, "new-content")
+		if err := os.WriteFile(marker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The age goes last: writing the marker updates the directory's
+		// mtime, and the age revalidation must still pass so the identity
+		// check is the only guard between the replacement and the removal.
+		gcWorkerExitAgeFixture(t, root, now, 30*time.Hour)
+		if err := gcWorkerExitRemove(got[0], env); !errors.Is(err, errWorkerExitChanged) {
+			t.Fatalf("err = %v; want the changed cause", err)
+		}
+		if _, err := os.Lstat(marker); err != nil {
+			t.Fatalf("the replacement was removed: %v", err)
+		}
+	})
+
+	t.Run("keeps when a pid is alive again at removal", func(t *testing.T) {
+		parent := gcWorkerExitScanParent(t)
+		gcWorkerExitSeams(t, parent, map[int]bool{71001: true, 71002: true})
+		root := gcWorkerExitRootFixture(t, parent, "wx-b")
+		gcWorkerExitReceiptFixture(t, root, "t9", 71001, 71002)
+		got := gcWorkerExitScan(gcWorkerExitSvc(gcWorkerExitValidListing()), env, now)
+		if len(got) != 1 || got[0].rule != gcWorkerExitRulePidsGone {
+			t.Fatalf("scan = %+v; want one pids-gone root", got)
+		}
+		// A pid reused by a live process between the scan and the removal:
+		// the liveness read answers running, and the root stays.
+		gcWorkerExitPidGone = func(pid int, env platform.Env) bool { return false }
+		if err := gcWorkerExitRemove(got[0], env); !errors.Is(err, errWorkerExitChanged) {
+			t.Fatalf("err = %v; want the changed cause", err)
+		}
+		if _, err := os.Lstat(root); err != nil {
+			t.Fatalf("the kept root was removed: %v", err)
+		}
+	})
+
+	t.Run("keeps when the receipt becomes legible after the scan", func(t *testing.T) {
+		parent := gcWorkerExitScanParent(t)
+		gcWorkerExitSeams(t, parent, map[int]bool{71001: true, 71002: true})
+		root := gcWorkerExitRootFixture(t, parent, "wx-d")
+		gcWorkerExitAgeFixture(t, root, now, 30*time.Hour)
+		got := gcWorkerExitScan(gcWorkerExitSvc(gcWorkerExitValidListing()), env, now)
+		if len(got) != 1 || got[0].rule != gcWorkerExitRuleEmpty {
+			t.Fatalf("scan = %+v; want one empty-rule root", got)
+		}
+		gcWorkerExitReceiptFixture(t, root, "t9", 71001, 71002)
+		// The age goes last: writing the receipt updates the directory's
+		// mtime, and the age revalidation must still pass so the receipt
+		// legibility is the only guard between the root and the removal.
+		gcWorkerExitAgeFixture(t, root, now, 30*time.Hour)
+		if err := gcWorkerExitRemove(got[0], env); !errors.Is(err, errWorkerExitChanged) {
+			t.Fatalf("err = %v; want the changed cause", err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, workerexit.ReceiptFile)); err != nil {
+			t.Fatalf("the kept root lost its receipt: %v", err)
+		}
+	})
 }
 
 // TestGcWorkerExitPreviewAndYes is the end-to-end contract: the preview
@@ -482,7 +645,7 @@ func TestGcWorkerExitRemove(t *testing.T) {
 // name a removed root and leaves every kept root and the foreign entry
 // alone.
 func TestGcWorkerExitPreviewAndYes(t *testing.T) {
-	f := gcWorkerExitFixture(t, []fakecli.Rule{{Argv: []string{"pane", "list"}, Stdout: `{"result":{"panes":[]}}`}})
+	f := gcWorkerExitFixture(t)
 	sd := f.stateDir(t)
 	parent := gcWorkerExitScanParent(t)
 	gcWorkerExitSeams(t, parent, map[int]bool{71001: true, 71002: true})
@@ -557,7 +720,7 @@ func TestGcWorkerExitPreviewAndYes(t *testing.T) {
 // and a socketed root, every mode says "nothing to remove", --older-than 0
 // does not move the fixed 24 h bound, and no root is touched.
 func TestGcWorkerExitNothingWhenRootsKept(t *testing.T) {
-	f := gcWorkerExitFixture(t, []fakecli.Rule{{Argv: []string{"pane", "list"}, Stdout: `{"result":{"panes":[]}}`}})
+	f := gcWorkerExitFixture(t)
 	parent := gcWorkerExitScanParent(t)
 	gcWorkerExitSeams(t, parent, map[int]bool{71001: true, 71002: true})
 	wxB := gcWorkerExitRootFixture(t, parent, "wx-b")
@@ -583,10 +746,11 @@ func TestGcWorkerExitNothingWhenRootsKept(t *testing.T) {
 }
 
 // TestGcWorkerExitKeepsLiveTerminalRoot is the discriminating control of
-// the listing read end to end: the same receipt and PIDs the collecting
-// test collects stay kept while the successful listing holds the terminal.
+// the listing read end to end under transport=hc: the same receipt and
+// PIDs the collecting test collects stay kept while the successful
+// machine-wide listing holds the terminal.
 func TestGcWorkerExitKeepsLiveTerminalRoot(t *testing.T) {
-	f := gcWorkerExitFixture(t, []fakecli.Rule{{Argv: []string{"pane", "list"}, Stdout: `{"result":{"panes":[{"pane_id":"t9","label":"worker"}]}}`}})
+	f := gcWorkerExitFixture(t, "t9")
 	parent := gcWorkerExitScanParent(t)
 	gcWorkerExitSeams(t, parent, map[int]bool{71001: true, 71002: true})
 	root := gcWorkerExitRootFixture(t, parent, "wx-c")
