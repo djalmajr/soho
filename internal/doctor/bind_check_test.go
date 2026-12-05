@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +43,10 @@ func TestDoctorWarnsStaleBindings(t *testing.T) {
 		fakecli.Rule{Argv: []string{"get", "tlive", "--json"}, Stdout: `{"address":"tlive","state":"live","created_ms":10}`},
 		fakecli.Rule{Argv: []string{"get", "treused", "--json"}, Stdout: `{"address":"treused","state":"live","created_ms":99}`},
 		fakecli.Rule{Argv: []string{"get", "tdead", "--json"}, Stdout: `{"address":"tdead","state":"finished","created_ms":10}`})
+	// The stale-binding diagnosis runs inside a Claude Code background job:
+	// a foreground session makes no external call for a binding at all
+	// (TestDoctorForegroundMakesNoBindingCall).
+	env["CLAUDE_JOB_DIR"] = filepath.Join(root, "job")
 	sessions := map[string]string{
 		"0a1b2c3d-0000-4000-8000-000000000001": "tlive",
 		"0a1b2c3d-0000-4000-8000-000000000002": "treused",
@@ -113,5 +118,35 @@ func TestDoctorBackgroundJobWithValidBindingIsQuiet(t *testing.T) {
 	doctorBackgroundBinding(&core.Config{Entries: map[string]core.ConfigEntry{}}, env, root, &Say{Out: &out})
 	if out.String() != "" {
 		t.Fatalf("expected silence: %q", out.String())
+	}
+}
+
+// A foreground session — no CLAUDE_JOB_DIR — makes no external call for a
+// binding: the fake answers no rule at all, so any hc read both fails and is
+// recorded, and the doctor stays silent about stale, missing and unreadable
+// bindings alike.
+func TestDoctorForegroundMakesNoBindingCall(t *testing.T) {
+	env, root := bindDoctorFixture(t)
+	for session, terminal := range map[string]string{
+		"0a1b2c3d-0000-4000-8000-000000000001": "tdead",
+		"0a1b2c3d-0000-4000-8000-000000000002": "tmissing",
+	} {
+		writeBinding(t, env, session, terminal, 10)
+	}
+	corrupt := filepath.Join(core.BindsDir(env["SOHO_DIR"]), bindDoctorB+".json")
+	if err := os.WriteFile(corrupt, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	doctorBackgroundBinding(&core.Config{Entries: map[string]core.ConfigEntry{}}, env, root, &Say{Out: &out})
+	if out.String() != "" {
+		t.Fatalf("a foreground doctor said about bindings: %q", out.String())
+	}
+	calls, err := fakecli.ReadCalls(filepath.Join(root, "bin", "hc.calls.jsonl"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("a foreground doctor made hc calls: %+v", calls)
 	}
 }

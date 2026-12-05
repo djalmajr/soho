@@ -12,10 +12,15 @@ import (
 // bindings `soho bind` recorded under the state root (a terminal that is
 // gone or was reused, or a file that does not read) and, in a Claude Code
 // background job under transport=hc that has no valid binding, repeats the
-// instruction the refusal gives. Nothing runs outside transport=hc, and the
-// terminal reads happen only when a binding file or a background job exists.
+// instruction the refusal gives. Nothing runs outside transport=hc, and a
+// process without CLAUDE_JOB_DIR — a foreground session — makes no external
+// call for a binding and gets no binding warning: the terminal reads and
+// the expiry warnings run only inside the job they diagnose.
 func doctorBackgroundBinding(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	if core.TransportMode(ctx, env) != "hc" {
+		return
+	}
+	if !core.BackgroundJob(env) {
 		return
 	}
 	root := core.StateRootPath(ctx, env, cwd)
@@ -28,9 +33,6 @@ func doctorBackgroundBinding(ctx *core.Config, env platform.Env, cwd string, s *
 		if !core.BindLive(env, entry.Record) {
 			s.Warning(fmt.Sprintf("bind %s: terminal %s is gone; run soho bind again", session, textutil.SanitizeCause(entry.Record.Terminal)))
 		}
-	}
-	if !core.BackgroundJob(env) {
-		return
 	}
 	inherited := env.Get("HC_TERMINAL_ID")
 	if inherited == "" || core.CallerCheckMode(ctx, env) == "off" {

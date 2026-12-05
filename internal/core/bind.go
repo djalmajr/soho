@@ -193,6 +193,16 @@ func readBindFile(dir, path, session string) (BindRecord, bool, error) {
 	if err := dec.Decode(&rec); err != nil {
 		return BindRecord{}, false, fmt.Errorf("binding file is not valid: %w", err)
 	}
+	// A valid JSON document ends the file: after the object only whitespace
+	// may follow, which is what WriteBind itself leaves. Text or a second
+	// object after it is corruption, and the binding is absent like any
+	// other unreadable file.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return BindRecord{}, false, fmt.Errorf("binding file is not valid: content follows the binding object: %w", err)
+		}
+		return BindRecord{}, false, errors.New("binding file is not valid: content follows the binding object")
+	}
 	if err := rec.check(); err != nil {
 		return BindRecord{}, false, err
 	}

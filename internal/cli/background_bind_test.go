@@ -14,12 +14,27 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
+// bindRPCControlFile is the control file the fixture assigns in the project
+// root: its content is the path the re-executed RPC fake records the
+// terminal.run params to. The role arrives in argv and the control in a
+// file — the fixture pattern copies_release_test.go uses — so the
+// re-executed fake reads nothing from the environment outside the
+// architectural boundary.
+const bindRPCControlFile = ".bind-rpc-log-path"
+
 // This fixture is the test image installed as hc: for `hc connect --json` it
 // answers the handshake, records the terminal.run params (caller and labels)
 // and fails the run, so a spawn leaves its identity on disk without a worker.
 func init() {
-	log := os.Getenv("SOHO_BIND_RPC_LOG")
-	if log == "" || len(os.Args) != 3 || os.Args[1] != "connect" || os.Args[2] != "--json" {
+	if len(os.Args) != 3 || os.Args[1] != "connect" || os.Args[2] != "--json" {
+		return
+	}
+	data, err := os.ReadFile(bindRPCControlFile)
+	if err != nil {
+		return
+	}
+	log := strings.TrimSpace(string(data))
+	if log == "" {
 		return
 	}
 	decoder := json.NewDecoder(os.Stdin)
@@ -43,6 +58,17 @@ func init() {
 	_ = file.Close()
 	fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"stop here","data":{"kind":"internal","hint":"fixture"}}}`)
 	os.Exit(0)
+}
+
+// writeBindRPCControl assigns the RPC fake its log path and returns it: the
+// control file goes in the project root, the cwd the fake inherits.
+func writeBindRPCControl(t *testing.T, root string) string {
+	t.Helper()
+	log := filepath.Join(root, "rpc.log")
+	if err := os.WriteFile(filepath.Join(root, bindRPCControlFile), []byte(log+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return log
 }
 
 const (
@@ -113,6 +139,22 @@ func onlyInherited(t *testing.T, bin string) int {
 	return len(calls)
 }
 
+// assertInheritedOnlyAsSessionRead fails when a call uses the inherited
+// terminal beyond the gate's session-layer read of it: with a valid binding
+// the bound terminal stays the identity, so no roster, label or terminal.run
+// read may name the inherited one.
+func assertInheritedOnlyAsSessionRead(t *testing.T, bin string) {
+	t.Helper()
+	for _, call := range hcCalls(t, bin) {
+		if call == "get "+bgInherit+" --json" {
+			continue
+		}
+		if strings.Contains(call, bgInherit) || strings.Contains(call, "s-"+bgInherit) {
+			t.Fatalf("the inherited terminal was used beyond the session read: %s", call)
+		}
+	}
+}
+
 func bgBind(t *testing.T, f hcGuardFixture, terminal string) {
 	t.Helper()
 	code, out, stderr := f.run(t, "bind", terminal)
@@ -133,9 +175,10 @@ func TestBackgroundJobRefusedWithoutBind(t *testing.T) {
 			if code != 2 || out != "" || stderr != fmt.Sprintf(bgRefusal, args[0]) {
 				t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 			}
-			if calls := hcCalls(t, bin); len(calls) != 0 {
-				t.Fatalf("a refusal must not call hc: %v", calls)
-			}
+			// The gate resolves the effective configuration, the session
+			// layer included, so the only hc traffic a refusal makes is the
+			// inherited session read; nothing else may reach hc.
+			onlyInherited(t, bin)
 			for _, name := range []string{filepath.Join("state", "hc-"+bgInherit), filepath.Join("state", "hc-"+bgShown), "state/friction.log"} {
 				if _, err := os.Lstat(filepath.Join(f.root, name)); !os.IsNotExist(err) {
 					t.Fatalf("%s exists after a refusal: %v", name, err)
@@ -356,12 +399,15 @@ func TestBindRefusesLinkAtBindingFile(t *testing.T) {
 }
 
 func TestBindUnusableFileMeansNoBinding(t *testing.T) {
+	valid := `{"version":1,"session_id":"` + bgSessionA + `","terminal":"tshow","bound_ms":1,"terminal_created_ms":1000}`
 	for name, content := range map[string]string{
-		"corrupt":         "{not json",
-		"unknown-version": `{"version":2,"session_id":"` + bgSessionA + `","terminal":"tshow","bound_ms":1,"terminal_created_ms":1000}`,
-		"other-session":   `{"version":1,"session_id":"` + bgSessionB + `","terminal":"tshow","bound_ms":1,"terminal_created_ms":1000}`,
-		"bad-terminal":    `{"version":1,"session_id":"` + bgSessionA + `","terminal":"../x","bound_ms":1,"terminal_created_ms":1000}`,
-		"extra-field":     `{"version":1,"session_id":"` + bgSessionA + `","terminal":"tshow","bound_ms":1,"terminal_created_ms":1000,"x":1}`,
+		"corrupt":          "{not json",
+		"unknown-version":  `{"version":2,"session_id":"` + bgSessionA + `","terminal":"tshow","bound_ms":1,"terminal_created_ms":1000}`,
+		"other-session":    `{"version":1,"session_id":"` + bgSessionB + `","terminal":"tshow","bound_ms":1,"terminal_created_ms":1000}`,
+		"bad-terminal":     `{"version":1,"session_id":"` + bgSessionA + `","terminal":"../x","bound_ms":1,"terminal_created_ms":1000}`,
+		"extra-field":      `{"version":1,"session_id":"` + bgSessionA + `","terminal":"tshow","bound_ms":1,"terminal_created_ms":1000,"x":1}`,
+		"trailing-garbage": valid + "garbage",
+		"second-object":    valid + `{}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, bin := newBgFixture(t)
@@ -376,16 +422,16 @@ func TestBindUnusableFileMeansNoBinding(t *testing.T) {
 			if code != 2 || stderr != fmt.Sprintf(bgRefusal, "status") {
 				t.Fatalf("code=%d stderr=%q", code, stderr)
 			}
-			for _, call := range hcCalls(t, bin) {
-				t.Fatalf("an unusable binding must not reach hc: %s", call)
-			}
+			// The unusable binding triggers no read of its own; the only hc
+			// traffic is the gate's inherited session-layer read.
+			onlyInherited(t, bin)
 		})
 	}
 }
 
 func TestBindingMakesTheBoundTerminalTheIdentity(t *testing.T) {
 	f, bin := newBgFixture(t)
-	f.env["SOHO_BIND_RPC_LOG"] = filepath.Join(f.root, "rpc.log")
+	rpcLog := writeBindRPCControl(t, f.root)
 	roles := filepath.Join(f.root, "roles")
 	if err := os.MkdirAll(roles, 0o700); err != nil {
 		t.Fatal(err)
@@ -404,7 +450,7 @@ func TestBindingMakesTheBoundTerminalTheIdentity(t *testing.T) {
 	if code == 2 && strings.Contains(stderr, "background job") {
 		t.Fatalf("a bound job was refused: %q", stderr)
 	}
-	raw, err := os.ReadFile(f.env["SOHO_BIND_RPC_LOG"])
+	raw, err := os.ReadFile(rpcLog)
 	if err != nil {
 		t.Fatalf("no terminal.run reached hc: code=%d out=%q stderr=%q", code, out, stderr)
 	}
@@ -418,11 +464,7 @@ func TestBindingMakesTheBoundTerminalTheIdentity(t *testing.T) {
 	if params.Caller != bgShown || params.Labels["soho.session"] != "s-"+bgShown {
 		t.Fatalf("terminal.run identity: caller=%q labels=%v (the inherited terminal is %s)", params.Caller, params.Labels, bgInherit)
 	}
-	for _, call := range hcCalls(t, bin) {
-		if strings.Contains(call, "get "+bgInherit) || strings.Contains(call, "soho.session=s-"+bgInherit) {
-			t.Fatalf("the inherited terminal was read: %s", call)
-		}
-	}
+	assertInheritedOnlyAsSessionRead(t, bin)
 }
 
 func TestBindingStatusReadsTheBoundRoster(t *testing.T) {
@@ -433,9 +475,10 @@ func TestBindingStatusReadsTheBoundRoster(t *testing.T) {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
 	}
 	calls := strings.Join(hcCalls(t, bin), "|")
-	if !strings.Contains(calls, "get "+bgShown+" --json") || strings.Contains(calls, bgInherit) {
+	if !strings.Contains(calls, "get "+bgShown+" --json") {
 		t.Fatalf("hc calls: %s", calls)
 	}
+	assertInheritedOnlyAsSessionRead(t, bin)
 }
 
 func TestBindingInvalidWhenTerminalGoneOrReused(t *testing.T) {
@@ -516,7 +559,10 @@ func TestCallerCheckPolicyAppliesToBackgroundJobs(t *testing.T) {
 				if tc.line == "" && strings.Contains(stderr, "background job") {
 					t.Fatalf("off must say nothing: %q", stderr)
 				}
-				if got, want := onlyInherited(t, bin), baselineStatusCalls(t); got != want {
+				// The gate resolves the effective configuration before it
+				// lets the command pass, so one session-layer read of the
+				// inherited terminal joins the ones status makes itself.
+				if got, want := onlyInherited(t, bin), baselineStatusCalls(t)+1; got != want {
 					t.Fatalf("the inherited identity should be used: %d calls want %d", got, want)
 				}
 			default:
@@ -539,6 +585,69 @@ func TestBackgroundJobGateFollowsConfigFile(t *testing.T) {
 	if code, _, stderr := f.run(t, "status"); code != 0 || strings.Contains(stderr, "background job") {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
 	}
+}
+
+// The gate decides with the same effective configuration the command loads,
+// the session layer included: transport=hc that only session.conf carries
+// still refuses the unbound job, and caller_check=off there lets it continue
+// with the inherited identity.
+func TestBackgroundJobGateReadsTheSessionLayer(t *testing.T) {
+	t.Run("session-transport-hc-refuses-the-unbound-job", func(t *testing.T) {
+		f, bin := newBgFixture(t)
+		delete(f.env, "SOHO_TRANSPORT")
+		f.env["HERDR_WORKSPACE_ID"] = "test-workspace"
+		conf := filepath.Join(f.root, "state", "test-workspace", "session.conf")
+		if err := os.MkdirAll(filepath.Dir(conf), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(conf, []byte("transport=hc\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, out, stderr := f.run(t, "status")
+		if code != 2 || out != "" || stderr != fmt.Sprintf(bgRefusal, "status") {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+		}
+		if calls := hcCalls(t, bin); len(calls) != 0 {
+			t.Fatalf("the refusal called hc: %v", calls)
+		}
+	})
+	t.Run("session-transport-hc-lets-bind-run", func(t *testing.T) {
+		// The refusal tells the job to run soho bind; bind resolves the same
+		// layers, so the advice works with transport=hc only in session.conf.
+		f, _ := newBgFixture(t)
+		delete(f.env, "SOHO_TRANSPORT")
+		f.env["HERDR_WORKSPACE_ID"] = "test-workspace"
+		conf := filepath.Join(f.root, "state", "test-workspace", "session.conf")
+		if err := os.MkdirAll(filepath.Dir(conf), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(conf, []byte("transport=hc\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := f.run(t, "bind", bgShown)
+		if code != 0 || strings.Contains(stderr, "needs transport=hc") {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+	})
+	t.Run("session-caller-check-off-continues", func(t *testing.T) {
+		f, bin := newBgFixture(t)
+		// The session file SessionConfPath names for the inherited terminal:
+		// the hc session label of the fixture's `hc get` answer.
+		conf := filepath.Join(f.root, "state", "s-"+bgInherit, "session.conf")
+		if err := os.MkdirAll(filepath.Dir(conf), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(conf, []byte("caller_check=off\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := f.run(t, "status")
+		if code != 0 || strings.Contains(stderr, "background job") {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+		// The inherited identity is used, and the only hc traffic is the
+		// session-layer reads of it.
+		onlyInherited(t, bin)
+	})
 }
 
 func TestLegacyTransportUnchangedByBackgroundGate(t *testing.T) {
@@ -566,7 +675,7 @@ func TestBindingWakeArmsUnderTheBoundTerminal(t *testing.T) {
 	f, bin := newBgFixture(t,
 		fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[]}`},
 		fakecli.Rule{Argv: []string{"get", "wake-w1", "--json"}, Code: 3})
-	f.env["SOHO_BIND_RPC_LOG"] = filepath.Join(f.root, "rpc.log")
+	rpcLog := writeBindRPCControl(t, f.root)
 	bgBind(t, f, bgShown)
 	// The roster the wake reads is the bound terminal's session, not the inherited one.
 	sd := filepath.Join(f.root, "state", "s-"+bgShown)
@@ -580,7 +689,7 @@ func TestBindingWakeArmsUnderTheBoundTerminal(t *testing.T) {
 	if code == 2 && strings.Contains(stderr, "background job") {
 		t.Fatalf("a bound job was refused: %q", stderr)
 	}
-	raw, err := os.ReadFile(f.env["SOHO_BIND_RPC_LOG"])
+	raw, err := os.ReadFile(rpcLog)
 	if err != nil {
 		t.Fatalf("no terminal.run reached hc: code=%d out=%q stderr=%q calls=%v", code, out, stderr, hcCalls(t, bin))
 	}
@@ -594,11 +703,7 @@ func TestBindingWakeArmsUnderTheBoundTerminal(t *testing.T) {
 	if params.Caller != bgShown || params.Labels["soho.session"] != "s-"+bgShown {
 		t.Fatalf("wake identity: caller=%q labels=%v (the inherited terminal is %s)", params.Caller, params.Labels, bgInherit)
 	}
-	for _, call := range hcCalls(t, bin) {
-		if strings.Contains(call, bgInherit) {
-			t.Fatalf("the inherited terminal was read: %s", call)
-		}
-	}
+	assertInheritedOnlyAsSessionRead(t, bin)
 }
 
 func TestBackgroundJobDoctorGivesTheBindInstruction(t *testing.T) {

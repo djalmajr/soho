@@ -123,6 +123,62 @@ func TestBindReadRefusesUnsafeEntries(t *testing.T) {
 	}
 }
 
+// A valid JSON document ends the file: after the binding object only
+// whitespace may follow. Text or a second object after it is corruption, and
+// the binding is absent like any other unreadable file.
+func TestBindReadRejectsTrailingContent(t *testing.T) {
+	for name, tail := range map[string]string{
+		"garbage":       "garbage",
+		"text":          " more text",
+		"second-object": `{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "state")
+			if err := WriteBind(root, bindTestRecord()); err != nil {
+				t.Fatal(err)
+			}
+			file := BindPath(root, bindTestSession)
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, append(append([]byte{}, raw...), []byte(tail)...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if rec, found, err := ReadBind(root, bindTestSession); err == nil || found {
+				t.Fatalf("trailing %q was accepted: %+v found=%v err=%v", tail, rec, found, err)
+			}
+			var reported bool
+			for _, entry := range ListBinds(root) {
+				if entry.Session == bindTestSession {
+					reported = entry.Err != nil
+				}
+			}
+			if !reported {
+				t.Fatalf("ListBinds did not report the trailing %q", tail)
+			}
+		})
+	}
+	// Whitespace after the object stays accepted: it is what WriteBind
+	// itself leaves behind the record.
+	root := filepath.Join(t.TempDir(), "state")
+	if err := WriteBind(root, bindTestRecord()); err != nil {
+		t.Fatal(err)
+	}
+	file := BindPath(root, bindTestSession)
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, append(append([]byte{}, raw...), []byte(" \t\r\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec, found, err := ReadBind(root, bindTestSession)
+	if err != nil || !found || rec.Terminal != "tshow" {
+		t.Fatalf("trailing whitespace: %+v found=%v err=%v", rec, found, err)
+	}
+}
+
 func TestBindListReportsEachFile(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	if got := ListBinds(root); got != nil {

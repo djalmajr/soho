@@ -62,8 +62,13 @@ func backgroundGateMode(args []string) int {
 // the returned environment carries the bound terminal as HC_TERMINAL_ID,
 // which is the identity the caller, the session and the state directory all
 // derive from; without one the command is refused (caller_check=refuse),
-// continues with a warning (warn) or is left alone (off). Nothing outside
-// the environment and the binding file is read, and nothing is written.
+// continues with a warning (warn) or is left alone (off). The gate decides
+// with the effective configuration the command loads, the session layer
+// included: transport=hc that only session.conf carries still asks for the
+// binding, and caller_check=off there lifts the refusal. Reading the
+// inherited session configuration decides nothing else — the identity swap
+// still comes from the binding file alone — and the gate writes no state of
+// its own.
 func enforceBackgroundJobIdentity(args []string, env platform.Env) platform.Env {
 	if !core.BackgroundJob(env) {
 		return env
@@ -80,7 +85,12 @@ func enforceBackgroundJobIdentity(args []string, env platform.Env) platform.Env 
 	if err != nil {
 		return env
 	}
-	cfg := core.ChildGuardConfig(env, cwd)
+	// The same loader cli.Run gives the command right after this gate
+	// (LoadConfigFor: the defaults, user, project and session layers). The
+	// managed supervisor's user selection is not known here yet; it only
+	// replaces the user layer's file, and this gate decides refuse, warn or
+	// bind, never an effect.
+	cfg := core.LoadConfig(env, cwd)
 	if core.TransportMode(&cfg, env) != "hc" {
 		return env
 	}
@@ -117,6 +127,11 @@ func cmdBind(args []string, env platform.Env, cwd string) int {
 		platform.Die("bind: this process is not a Claude Code background job; nothing to bind", 2)
 	}
 	cfg := core.ChildGuardConfig(env, cwd)
+	if core.TransportMode(&cfg, env) != "hc" {
+		// The gate also reads the session layer: transport=hc set only in
+		// session.conf refuses the job, so bind must accept it too.
+		cfg = core.LoadConfig(env, cwd)
+	}
 	if core.TransportMode(&cfg, env) != "hc" {
 		platform.Die("bind: needs transport=hc; nothing to bind", 2)
 	}
