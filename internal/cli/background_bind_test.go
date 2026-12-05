@@ -256,7 +256,9 @@ func TestBindCommandVerifiesAndRecords(t *testing.T) {
 	if code != 0 || stderr != "" || out != fmt.Sprintf("{\"bound\":%q,\"session_id\":%q}\n", bgShown, bgSessionA) {
 		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 	}
-	if calls := hcCalls(t, bin); strings.Join(calls, "|") != "get "+bgShown+" --json" {
+	// bind reads the shown terminal, then the inherited terminal's session
+	// label to resolve the session layer the gate also reads.
+	if calls := hcCalls(t, bin); strings.Join(calls, "|") != "get "+bgShown+" --json|get "+bgInherit+" --json" {
 		t.Fatalf("hc calls: %v", calls)
 	}
 	root := filepath.Join(f.root, "state")
@@ -717,5 +719,33 @@ func TestBackgroundJobDoctorGivesTheBindInstruction(t *testing.T) {
 	_, out, _ = f.run(t, "doctor")
 	if strings.Contains(out, "warn   bind:") {
 		t.Fatalf("a bound job still got the instruction: %q", out)
+	}
+}
+
+// bind records under the state root the gate reads: with state_dir in the
+// project and a different state_dir in session.conf, the binding bind
+// writes is the one status finds.
+func TestBindRecordsUnderTheSessionStateRoot(t *testing.T) {
+	f, _ := newBgFixture(t)
+	delete(f.env, "SOHO_DIR")
+	agents := filepath.Join(f.root, ".agents")
+	if err := os.MkdirAll(agents, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agents, "soho.conf"), []byte("state_dir=base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(f.root, "base", "s-"+bgInherit, "session.conf")
+	if err := os.MkdirAll(filepath.Dir(conf), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(conf, []byte("state_dir=redirected\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, stderr := f.run(t, "bind", bgShown); code != 0 {
+		t.Fatalf("bind: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if code, out, stderr := f.run(t, "status"); code != 0 || strings.Contains(stderr, "background job") {
+		t.Fatalf("the binding bind recorded was not found: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 }

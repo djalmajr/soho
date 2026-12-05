@@ -152,7 +152,10 @@ func cmdBind(args []string, env platform.Env, cwd string) int {
 	if info.CreatedMS <= 0 {
 		platform.Die("bind: terminal "+terminal+" reports no creation time; nothing was changed", 2)
 	}
-	root := core.StateRootPath(&cfg, env, cwd)
+	// Record under the state root the gate reads: the same layers, session
+	// included, so a state_dir set in session.conf finds this binding.
+	full := core.LoadConfig(env, cwd)
+	root := core.StateRootPath(&full, env, cwd)
 	if err := core.WriteBind(root, core.BindRecord{SessionID: session, Terminal: terminal, TerminalCreatedMS: info.CreatedMS}); err != nil {
 		platform.Die("bind: cannot record the binding: "+err.Error(), 2)
 	}
