@@ -45,7 +45,7 @@ var knownCommands = map[string]bool{
 	"reopen": true, "compact": true, "metrics": true, "copies": true, "gc": true,
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
-	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true,
+	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -375,7 +375,7 @@ func Run(args []string, env platform.Env) (code int) {
 		commandConfig = &ctx
 	}
 	readOnlyRejectedDoctor := command == "doctor" && decisionEnv.Get("SOHO_NOWRITE") == "1" && len(args) > 1
-	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "tab-label" || command == "stats" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set") {
+	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "tab-label" || command == "stats" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set" || command == "handoff") {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		configCtx = &ctx
 	}
@@ -646,6 +646,8 @@ func Run(args []string, env platform.Env) (code int) {
 	case "title":
 		cmdTitle(args[1:], ctx, decisionEnv, commandCwd)
 		return 0
+	case "handoff":
+		return cmdHandoff(args[1:], ctx, decisionEnv, commandCwd)
 	case "clean":
 		cmdClean(args[1:], ctx, decisionEnv, commandCwd)
 		return 0
@@ -796,6 +798,12 @@ func hcCommandAllowed(command string) bool {
 		// The explicit init/title support the private orchestrator record
 		// on the hc transport (DJA-611 D4); their NOWRITE refusal and the
 		// hc validation before any state write keep their boundaries.
+		return true
+	case "handoff":
+		// Handing the session's orchestration to another terminal
+		// (SOH-504): it reads the caller and the target, labels the target,
+		// rewrites the private orchestrator record, lists the live terminals
+		// and closes the caller's recorded wakes through the transport.
 		return true
 	case "hook":
 		// Advisory and never blocking: an exit 2 from a UserPromptSubmit

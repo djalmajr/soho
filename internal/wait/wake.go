@@ -386,6 +386,24 @@ func validWakeAddress(terminal string) bool {
 	return terminal != "" && terminal != "." && terminal != ".." && !strings.ContainsAny(terminal, "/\\\x00\r\n")
 }
 
+// StopCallerWakes is the wake-closing step of a handoff: it closes every
+// wake recorded in the state dir that Core still reports live and parented
+// by the caller — exactly what stopPreviousWakes does for a plain --wake,
+// with the same transport-only Close, the same record removal and the same
+// hands-off rule for wakes of another parent or for unrecorded children. It
+// returns the stopped wakes' addresses and the agents their records named,
+// in record order. When it fails partway through, the terminals and agents
+// stopped so far are returned with the error.
+func StopCallerWakes(svc transport.Services, caller, stateDir string) (terminals, agents []string, err error) {
+	root, err := openWakeStorage(stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = root.Close() }()
+	stopped, err := stopPreviousWakes(svc, caller, root)
+	return stopped.terminals, stopped.agents, err
+}
+
 func recordWake(dir *os.Root, terminal string, agents []string) error {
 	if !validWakeAddress(terminal) {
 		return fmt.Errorf("invalid terminal address %q", terminal)

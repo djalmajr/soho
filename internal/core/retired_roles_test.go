@@ -103,3 +103,27 @@ func TestPersistedRetiredRoleKeys(t *testing.T) {
 		t.Errorf("the file-layer model key disappeared under env: %q", modelEnv)
 	}
 }
+
+func TestRetiredOrchestratorModelKeyIsInertForActiveRoles(t *testing.T) {
+	// A hostile value in the retired position must not reach any active
+	// role's resolution: only the retired role ever read model.<kind>.
+	// orchestrator, and no role resolves that position now.
+	root := t.TempDir()
+	env := platform.Env{
+		"HOME": root, "USERPROFILE": root, "PATH": root,
+		"SOHO_DIR": root + "/state", "SOHO_SKILL_DIR": root + "/skill",
+		"SOHO_ROLES": root + "/roles", "SOHO_LANES": "off",
+	}
+	ctx := &Config{Entries: map[string]ConfigEntry{
+		"role_implementer_kind":     {Value: "claude", Source: "project"},
+		"model_claude_orchestrator": {Value: "weird|value", Source: "project"},
+		"model_claude_worker":       {Value: "opus", Source: "project"},
+	}}
+	got := ResolveRoleSettings("implementer", ctx, env, root, RoleFlags{})
+	if got.ModelSpec != "opus" || !strings.Contains(got.ModelFrom, "model.claude.worker") {
+		t.Errorf("ModelSpec=%q ModelFrom=%q, want opus from model.claude.worker", got.ModelSpec, got.ModelFrom)
+	}
+	if strings.Contains(got.ModelSpec, "weird") {
+		t.Errorf("the retired position leaked into the model: %q", got.ModelSpec)
+	}
+}

@@ -316,6 +316,9 @@ func doctorFix(where, panes string, ctx *core.Config, env platform.Env, cwd stri
 		fmt.Fprintf(platform.Stderr, "doctor --fix: custom group roles in %s; left the file unchanged.\n", textutil.QuoteControls(dest))
 		return
 	}
+	for _, line := range doctorDropRetiredModelKeys(dest) {
+		fmt.Fprintln(platform.Stdout, line)
+	}
 	keepZero := core.LocalUnlimitedWorkers(dest)
 	oldSplit := core.FileKeyValue(dest, "split_max_panes")
 	lines := core.ApplyLaneFileThrough(dest, panes, repairEnv, cwd, where)
