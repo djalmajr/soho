@@ -45,12 +45,16 @@ func TestDoctorNamesRetiredRoleKeys(t *testing.T) {
 	report := out.String()
 	for _, want := range []string{
 		"role.sub-orchestrator.kind: role 'sub-orchestrator' is retired; drop this key",
-		"lane.planners.roles: role 'sub-orchestrator' is retired; drop this key",
+		"lane.planners.roles: role 'sub-orchestrator' is retired; remove it from this list and keep the other roles",
 		"model.claude.orchestrator: the orchestrator model position was used only by the retired role 'sub-orchestrator'; drop this key",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("the warning %q is missing:\n%s", want, report)
 		}
+	}
+	// A lane list can name roles still in use: never advise dropping it whole.
+	if strings.Contains(report, "lane.planners.roles: role 'sub-orchestrator' is retired; drop this key") {
+		t.Errorf("the lane warning advises dropping the whole list:\n%s", report)
 	}
 	// The warning never promises a rewrite: the keys stay on disk.
 	if !strings.Contains(report, "drop this key") {
@@ -73,7 +77,7 @@ func TestDoctorStaysQuietAboutRetiredRoleWithoutPersistedKeys(t *testing.T) {
 	DoctorCheck(&ctx, env, root, &out)
 	report := out.String()
 	for _, not := range []string{
-		"role 'sub-orchestrator' is retired; drop this key",
+		"role 'sub-orchestrator' is retired",
 		"the orchestrator model position was used only by the retired role",
 	} {
 		if strings.Contains(report, not) {

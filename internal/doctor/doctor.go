@@ -531,6 +531,11 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 		s.Warning("retired-kind config kept on disk (inert, never rewritten automatically): " + strings.Join(persisted, ", ") + " — remove those keys or re-point them to an active kind")
 	}
 	for _, key := range core.PersistedRetiredRoleKeys(ctx, env) {
+		if strings.HasPrefix(key, "lane.") {
+			// The list can name roles still in use: drop only the retired one.
+			s.Warning(key + ": role 'sub-orchestrator' is retired; remove it from this list and keep the other roles")
+			continue
+		}
 		s.Warning(key + ": role 'sub-orchestrator' is retired; drop this key")
 	}
 	for _, key := range core.PersistedOrchestratorModelKeys(ctx, env) {
