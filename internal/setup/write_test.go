@@ -99,7 +99,7 @@ func runSetupWrite(args []string, ctx *core.Config, env platform.Env, cwd string
 func TestSetupWriteBlockAndHooks(t *testing.T) {
 	t.Run(`// JS: "setupWriteBlock: written vs updated verb, block replaced in place"`, func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "AGENTS.md")
-		if got := setupWriteBlock(file); got != "written" {
+		if got := setupWriteBlock(file, setuptext.SetupBlockFull); got != "written" {
 			t.Fatalf("fresh write verb=%q, want written", got)
 		}
 		first, err := os.ReadFile(file)
@@ -109,7 +109,7 @@ func TestSetupWriteBlockAndHooks(t *testing.T) {
 		if err := os.WriteFile(file, []byte("head\n"+setuptext.SetupStart+"\nold block\n"+setuptext.SetupEnd+"\ntail\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := setupWriteBlock(file); got != "updated" {
+		if got := setupWriteBlock(file, setuptext.SetupBlockFull); got != "updated" {
 			t.Fatalf("replacement verb=%q, want updated", got)
 		}
 		updated, err := os.ReadFile(file)
@@ -124,7 +124,7 @@ func TestSetupWriteBlockAndHooks(t *testing.T) {
 			t.Fatalf("the generated block lost the design line:\n%s", setuptext.SetupBlock())
 		}
 		file := filepath.Join(t.TempDir(), "AGENTS.md")
-		if got := setupWriteBlock(file); got != "written" {
+		if got := setupWriteBlock(file, setuptext.SetupBlockFull); got != "written" {
 			t.Fatal(got)
 		}
 		content, err := os.ReadFile(file)
@@ -135,7 +135,7 @@ func TestSetupWriteBlockAndHooks(t *testing.T) {
 		if err := os.WriteFile(file, []byte(legacy), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := setupWriteBlock(file); got != "updated" {
+		if got := setupWriteBlock(file, setuptext.SetupBlockFull); got != "updated" {
 			t.Fatal(got)
 		}
 		content, _ = os.ReadFile(file)
@@ -149,7 +149,7 @@ func TestSetupWriteBlockAndHooks(t *testing.T) {
 		if err := os.WriteFile(file, []byte(old), 0o640); err != nil {
 			t.Fatal(err)
 		}
-		if got := setupWriteBlock(file); got != "updated" {
+		if got := setupWriteBlock(file, setuptext.SetupBlockFull); got != "updated" {
 			t.Fatal(got)
 		}
 		content, err := os.ReadFile(file)
@@ -177,7 +177,7 @@ func TestSetupWriteBlockAndHooks(t *testing.T) {
 		if err := os.WriteFile(file, []byte("before\n<!-- herdr-soho:start -->\nold herdr-soho block\n<!-- herdr-soho:end -->\nafter\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := setupWriteBlock(file); got != "updated" {
+		if got := setupWriteBlock(file, setuptext.SetupBlockFull); got != "updated" {
 			t.Fatal(got)
 		}
 		content, _ := os.ReadFile(file)
@@ -190,7 +190,7 @@ func TestSetupWriteBlockAndHooks(t *testing.T) {
 		if err := os.WriteFile(file, []byte("before\n<!-- herdr-agents:start -->\nold herdr-agents block\n<!-- herdr-agents:end -->\nafter\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := setupWriteBlock(file); got != "written" {
+		if got := setupWriteBlock(file, setuptext.SetupBlockFull); got != "written" {
 			t.Fatal(got)
 		}
 		content, _ := os.ReadFile(file)
