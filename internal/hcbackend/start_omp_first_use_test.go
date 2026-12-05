@@ -5,7 +5,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/transport"
 )
@@ -415,5 +417,138 @@ func TestStartManagedOMPFirstUseSetupSavedNeverReady(t *testing.T) {
 	}
 	if !strings.Contains(rep.Err.Message, "composer-unproven") {
 		t.Fatalf("rep.Err = %+v, want the last failure to name the missing composer evidence", rep.Err)
+	}
+}
+
+// The GitHub #574 pair below pins the fix for the Ubuntu race failure of
+// TestStartManagedOMPFirstUseSetupSavedNeverReady: on a loaded host the
+// readiness deadline closes while the first-use gate still holds the
+// pre-editor "Setup saved" frame, and the end-of-window read came back
+// screen-unavailable instead of the established composer-unproven. A read
+// the deadline cancelled is an incomplete cancellation, not proof the screen
+// is unreadable, and it must not replace the last meaningful observation.
+// Both tests drive the window through the readiness seams and one held read,
+// so the regression is proved without relying on host scheduling.
+
+// TestStartManagedOMPFirstUseCanceledReadKeepsDiagnostic: the deadline
+// cancels the gate's read in flight after a meaningful read of the
+// setup-saved frame already held. The cancellation proves neither the frame
+// nor its unavailability, so the timeout failure keeps naming the retained
+// composer-unproven evidence. Against the pre-fix runtime the cancelled read
+// overwrote it with screen-unavailable and this fails.
+func TestStartManagedOMPFirstUseCanceledReadKeepsDiagnostic(t *testing.T) {
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		ompCapturedFrameRead(t, "omp-setupsaved.txt", 0),
+	})
+	b := newBackend(env, conn)
+	// One meaningful poll, then the window closes: call 4 yields the first
+	// poll promptly, calls 5-7 carry the second poll into the gate, and the
+	// wait after it times the start out.
+	remainingCalls := 0
+	b.readyRemaining = func(time.Time) time.Duration {
+		remainingCalls++
+		switch {
+		case remainingCalls == 4:
+			return time.Millisecond
+		case remainingCalls <= 7:
+			return time.Second
+		default:
+			return 0
+		}
+	}
+	b.readyContext = func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		return context.WithCancel(ctx)
+	}
+	launch := b.client.Launch
+	reads := 0
+	b.client.Launch = func(ctx context.Context, env platform.Env, args ...string) platform.RunResult {
+		if len(args) > 0 && args[0] == "read" {
+			reads++
+			switch reads {
+			case 1:
+				// The meaningful read survives host load: take it out from
+				// under the readiness deadline.
+				bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				ctx = bounded
+			case 2:
+				// The read under test: hold it in flight until the
+				// readiness deadline cancels it.
+				<-ctx.Done()
+				return platform.RunResult{Error: "ETIMEDOUT"}
+			}
+			// reads >= 3 is the timeout reply's own diagnostic read: it
+			// runs normally.
+		}
+		return launch(ctx, env, args...)
+	}
+	start := managedOMPStart(t)
+	// A short real deadline is what cancels the held read; the seams above
+	// drive the poll, so this only bounds how long the held read waits.
+	start.Timeout = "100"
+	rep := b.Start(context.Background(), start, transport.Call{})
+	if rep.Err == nil || rep.Valid {
+		t.Fatalf("start reported ready on a window that closed unproven: %+v", rep)
+	}
+	if rep.Err.Kind != transport.FailureCommand || !strings.Contains(rep.Err.Message, "still not ready") {
+		t.Fatalf("rep.Err = %+v, want the startup-timeout failure", rep.Err)
+	}
+	if !strings.Contains(rep.Err.Message, "composer-unproven") {
+		t.Fatalf("rep.Err = %+v, want the retained composer-unproven diagnostic, not the cancelled read", rep.Err)
+	}
+	if reads < 2 {
+		t.Fatalf("reads = %d, want the meaningful read and the cancelled read", reads)
+	}
+}
+
+// TestStartManagedOMPFirstUseClosedWindowKeepsDiagnostic: the second gate
+// entry finds the readiness window already elapsed, so it reads nothing and
+// must not overwrite the composer-unproven evidence the first poll held.
+// This is the entry-side twin of the cancelled read: the deadline elapsed
+// before the gate could observe, which is not a screen-unavailable frame.
+func TestStartManagedOMPFirstUseClosedWindowKeepsDiagnostic(t *testing.T) {
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		managedOMPGet(),
+		ompCapturedFrameRead(t, "omp-setupsaved.txt", 0),
+	})
+	b := newBackend(env, conn)
+	// The first poll holds the meaningful read; the second gate entry (call
+	// 7) finds the window closed, and the wait after it times out.
+	remainingCalls := 0
+	b.readyRemaining = func(time.Time) time.Duration {
+		remainingCalls++
+		switch {
+		case remainingCalls == 4:
+			return time.Millisecond
+		case remainingCalls <= 6:
+			return time.Second
+		default:
+			return 0
+		}
+	}
+	b.readyContext = func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		return context.WithCancel(ctx)
+	}
+	launch := b.client.Launch
+	b.client.Launch = func(ctx context.Context, env platform.Env, args ...string) platform.RunResult {
+		if len(args) > 0 && args[0] == "read" {
+			// Every read here completes: the window closes at the gate
+			// entry, not mid-read, so only host-load protection is needed.
+			bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			ctx = bounded
+		}
+		return launch(ctx, env, args...)
+	}
+	rep := b.Start(context.Background(), managedOMPStart(t), transport.Call{})
+	if rep.Err == nil || rep.Valid {
+		t.Fatalf("start reported ready on a window that closed unproven: %+v", rep)
+	}
+	if rep.Err.Kind != transport.FailureCommand || !strings.Contains(rep.Err.Message, "still not ready") {
+		t.Fatalf("rep.Err = %+v, want the startup-timeout failure", rep.Err)
+	}
+	if !strings.Contains(rep.Err.Message, "composer-unproven") {
+		t.Fatalf("rep.Err = %+v, want the retained composer-unproven diagnostic, not the closed window", rep.Err)
 	}
 }

@@ -2338,9 +2338,17 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 					// unavailable read, or ordinary output without the
 					// composer, the captured "Setup saved" transition
 					// included — keeps polling; only composer evidence admits.
-					switch eval := b.ompFirstUseScreen(ctx, call, address, deadlineAt); {
+					// GitHub #574: a read the readiness deadline cancelled
+					// holds no evidence and must not overwrite the last
+					// meaningful first-use diagnostic the failure names.
+					eval, observed := b.ompFirstUseScreen(ctx, call, address, deadlineAt)
+					switch {
 					case eval.Verdict == startup.VerdictBlocked:
 						return transport.Reply[string]{Value: address, Err: &transport.Failure{Kind: transport.FailureBlocked, Message: "agent " + name + " is blocked during startup: OMP's first-use setup wizard is on its screen; finish the wizard in that terminal or press Escape to skip each remaining step, then dispatch to this worker once its editor is visible"}}
+					case !observed:
+						// The window closed before a read completed: keep
+						// the last meaningful first-use diagnostic instead
+						// of degrading it on a read the deadline cancelled.
 					case eval.Refuses():
 						lastErr = &transport.Failure{Kind: transport.FailureUnavailable, Message: "OMP first-use startup evidence is incomplete: " + eval.Reason}
 					default:
@@ -2428,10 +2436,21 @@ func (b *backend) openCodeInputReady(ctx context.Context, call transport.Call, a
 // clears in the terminal still decides ready and a screen that never
 // resolves answers with the existing startup-timeout failure. A cancelled
 // context is not proof; the caller's next check reports the cancellation.
-func (b *backend) ompFirstUseScreen(ctx context.Context, call transport.Call, address string, deadlineAt time.Time) startup.Evaluation {
+//
+// The bool reports whether the gate observed the screen. It is false only
+// when the readiness window closed before a read could complete — the
+// deadline was already elapsed at entry, or the running read was cancelled
+// by it — so the gate holds no new evidence. A read that ran and failed is
+// still an observation (screen-unavailable). GitHub #574: the two must be
+// told apart, because a read the deadline cancelled is not proof the screen
+// is unreadable and must not overwrite the last meaningful first-use
+// diagnostic. The caller uses the flag to retain that diagnostic; the
+// retained reason is diagnostic only and never grants readiness.
+func (b *backend) ompFirstUseScreen(ctx context.Context, call transport.Call, address string, deadlineAt time.Time) (startup.Evaluation, bool) {
 	unverified := startup.Evaluation{Verdict: startup.VerdictUnverified, Reason: startup.ReasonScreenUnavailable, Source: startup.SourceVisible}
 	if b.readinessRemaining(deadlineAt) <= 0 {
-		return unverified
+		// The window closed before the gate could read: no observation.
+		return unverified, false
 	}
 	readCall := call
 	if readCall.Timeout <= 0 || readCall.Timeout > timeoutScreenReadCap {
@@ -2439,11 +2458,20 @@ func (b *backend) ompFirstUseScreen(ctx context.Context, call transport.Call, ad
 	}
 	readCtx, cancel := context.WithDeadline(ctx, deadlineAt)
 	screen := b.Read(readCtx, transport.Target{ID: address}, transport.Read{Source: "visible"}, readCall)
+	// Capture the read context's state before cancel() masks it: a
+	// DeadlineExceeded here means the readiness deadline, not the caller's
+	// cancel, ended the read.
+	deadlineHit := readCtx.Err() == context.DeadlineExceeded
 	cancel()
 	if ctx.Err() != nil {
-		return unverified
+		return unverified, true
 	}
-	return startup.EvaluateOMPFreshStartScreen(screen.Value, screen.Err == nil && screen.Valid)
+	if deadlineHit && screen.Err != nil {
+		// The deadline cancelled the read in flight: it proved neither the
+		// frame nor the frame's unavailability, so there is no observation.
+		return startup.Evaluation{}, false
+	}
+	return startup.EvaluateOMPFreshStartScreen(screen.Value, screen.Err == nil && screen.Valid), true
 }
 
 // openCodeInteractiveBar is the right end of OpenCode's interactive session
