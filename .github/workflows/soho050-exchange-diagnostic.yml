@@ -1,0 +1,60 @@
+name: SoHo 0.5.0 Windows Exchange proof
+
+on:
+  push:
+    branches: [diag/soho050-exchange-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  focused:
+    name: Windows Exchange native and race
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      GOTOOLCHAIN: auto
+      GOMAXPROCS: 2
+      CGO_ENABLED: 1
+      CHECK_REPO: ${{ github.repository }}
+      CHECK_SHA: bd6ece26cc38008095f657ebf23de7fb9d2f3357
+    steps:
+      - name: Check out and identify the candidate
+        shell: pwsh
+        run: |
+          git init .
+          if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+          git config core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw "git config failed" }
+          git remote add origin "https://github.com/${env:CHECK_REPO}.git"
+          if ($LASTEXITCODE -ne 0) { throw "git remote add failed" }
+          git fetch --depth 1 origin "${env:CHECK_SHA}"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+          git checkout --detach "${env:CHECK_SHA}"
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:CHECK_SHA) { throw "unexpected checkout $head" }
+          $tree = git rev-parse "HEAD^{tree}"
+          if ($LASTEXITCODE -ne 0) { throw "tree unavailable" }
+          if (git status --porcelain) { throw "checkout is dirty" }
+          "CHECKOUT=$head TREE=$tree"
+          go version
+          if ($LASTEXITCODE -ne 0) { throw "go version failed" }
+      - name: Keep Go caches and temp files on the work drive
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'go-build'
+          $tmp = Join-Path $env:RUNNER_TEMP 'go-tmp'
+          $testTmp = Join-Path $env:RUNNER_TEMP 'test-tmp'
+          New-Item -ErrorAction Stop -ItemType Directory -Force -Path $cache, $tmp, $testTmp | Out-Null
+          Add-Content -ErrorAction Stop -Path $env:GITHUB_ENV -Value "GOCACHE=$cache"
+          Add-Content -ErrorAction Stop -Path $env:GITHUB_ENV -Value "GOTMPDIR=$tmp"
+          Add-Content -ErrorAction Stop -Path $env:GITHUB_ENV -Value "TEMP=$testTmp"
+          Add-Content -ErrorAction Stop -Path $env:GITHUB_ENV -Value "TMP=$testTmp"
+      - name: Run focused Exchange tests
+        shell: pwsh
+        run: |
+          go test -count=1 -timeout=5m -v -run "^TestExchange" ./internal/platform
+          if ($LASTEXITCODE -ne 0) { throw "native Exchange cases failed" }
+          go test -race -count=1 -timeout=5m -v -run "^TestExchange" ./internal/platform
+          if ($LASTEXITCODE -ne 0) { throw "race Exchange cases failed" }
