@@ -111,6 +111,14 @@ func seedReopenWorkerExitReceipt(payload, frameLine string) {
 		if err == nil {
 			_ = os.WriteFile(filepath.Join(tokens[i+2], workerexit.ReceiptFile), append(body, '\n'), 0o600)
 		}
+		// The spawn under test created this root; list it so the fixture's
+		// cleanup removes it.
+		if list := os.Getenv("SOHO_REOPEN_WX_ROOTS"); list != "" {
+			if f, err := os.OpenFile(list, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				fmt.Fprintln(f, tokens[i+2])
+				_ = f.Close()
+			}
+		}
 		return
 	}
 }
@@ -175,6 +183,18 @@ func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 		t.Fatal(err)
 	}
 	rpcRequest := filepath.Join(root, "rpc-request.json")
+	wxRoots := filepath.Join(root, "wx-roots.txt")
+	t.Cleanup(func() {
+		data, err := os.ReadFile(wxRoots)
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if err := removeWxRootIfFixture(line); err != nil {
+				t.Errorf("fixture root %s: %v", line, err)
+			}
+		}
+	})
 	env := platform.Env{
 		"PATH": bin, "HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": conf,
 		"TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin, "SOHO_DIR": state,
@@ -183,6 +203,7 @@ func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 		"SOHO_ROLES": roles, "SOHO_PROMPT_CHECK_SECONDS": "0", "SOHO_WAIT_POLL_MS": "50",
 		"SOHO_REOPEN_RPC_FRAME":   `{"jsonrpc":"2.0","id":2,"result":{"address":"t7"}}`,
 		"SOHO_REOPEN_RPC_REQUEST": rpcRequest,
+		"SOHO_REOPEN_WX_ROOTS":    wxRoots,
 	}
 	return &reopenHcFixture{root: root, cwd: cwd, state: state, sd: sd, bin: bin, rpcRequest: rpcRequest, env: env}
 }

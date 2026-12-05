@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -55,6 +56,107 @@ func workerExitRules(app string, code int) []fakecli.Rule {
 	}
 }
 
+// removeFixtureWxRoot registers the cleanup that removes a /tmp/wx-* root a
+// test prepared. It only ever removes a path that still starts with the
+// fixture prefix and is a real, non-symlink directory at cleanup time; a root
+// release already removed is not an error, and anything else is left alone.
+func removeFixtureWxRoot(t *testing.T, root string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := removeWxRootIfFixture(root); err != nil {
+			t.Errorf("fixture root %s: %v", root, err)
+		}
+	})
+}
+
+// removeWxRootIfFixture removes root only when it is under the /tmp/wx-
+// fixture prefix and is a real, non-symlink directory. Every other path, an
+// already-removed root and a symlink are refused or ignored, never removed.
+func removeWxRootIfFixture(root string) error {
+	if !strings.HasPrefix(root, "/tmp/wx-") {
+		return nil
+	}
+	info, err := os.Lstat(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove non-directory or symlink at %s", root)
+	}
+	return os.RemoveAll(root)
+}
+
+// TestRemoveWxRootIfFixtureGuard pins the removal invariant of
+// removeWxRootIfFixture: it removes exactly the /tmp/wx-* fixture directory
+// it owns and refuses every other path, including a symlink that carries the
+// fixture prefix.
+func TestRemoveWxRootIfFixtureGuard(t *testing.T) {
+	uniq := fmt.Sprintf("guard-%d-%d", os.Getpid(), time.Now().UnixNano())
+
+	// Control: a directory outside the fixture prefix is never removed.
+	other := filepath.Join(t.TempDir(), "wx-"+uniq)
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeWxRootIfFixture(other); err != nil {
+		t.Fatalf("non-fixture path returned an error: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("removed a path outside the fixture prefix: %v", err)
+	}
+
+	// Negative: a symlink carrying the fixture prefix is refused and its
+	// target survives.
+	target := t.TempDir()
+	link := filepath.Join("/tmp", "wx-"+uniq+"-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(link) })
+	if err := removeWxRootIfFixture(link); err == nil {
+		t.Fatal("a fixture-prefixed symlink was accepted for removal")
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Fatalf("the refused symlink was removed: %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("the symlink target was touched: %v", err)
+	}
+
+	// A file (not a directory) under the fixture prefix is refused too.
+	file := filepath.Join("/tmp", "wx-"+uniq+"-file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(file) })
+	if err := removeWxRootIfFixture(file); err == nil {
+		t.Fatal("a fixture-prefixed file was accepted for removal")
+	}
+
+	// Positive: the owned fixture directory is removed with its contents.
+	root := filepath.Join("/tmp", "wx-"+uniq+"-root")
+	if err := os.MkdirAll(filepath.Join(root, ".proof"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "bound-v1.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeWxRootIfFixture(root); err != nil {
+		t.Fatalf("owned fixture root returned an error: %v", err)
+	}
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owned fixture root survived: %v", err)
+	}
+
+	// An already-removed root is not an error.
+	if err := removeWxRootIfFixture(filepath.Join("/tmp", "wx-"+uniq+"-gone")); err != nil {
+		t.Fatalf("a missing fixture root returned an error: %v", err)
+	}
+}
+
 type fakeWorkerExitChannel struct {
 	session  *workerexit.Session
 	listener *net.UnixListener
@@ -70,6 +172,7 @@ func addManagedWorkerExit(t *testing.T, f *releaseHcFixture, kind string, superv
 	if err != nil {
 		t.Fatal(err)
 	}
+	removeFixtureWxRoot(t, session.Root)
 	receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
 		Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
 		SupervisorPID: supervisorPID, ChildPID: supervisorPID + 1,
