@@ -808,7 +808,7 @@ func doctorSohoSkill(env platform.Env, s *Say) {
 // refresh writes it.
 func doctorStackParts(_ *core.Config, env platform.Env, cwd string, s *Say) {
 	target := setupcmd.RefreshTargetFor(env, cwd)
-	blockPart := update.MarkedBlockPartFor(target.Dest)
+	blockPart := update.MarkedBlockPartFor(target.Dest, target.Ctx, env)
 	switch blockPart.State {
 	case update.StateDiffers:
 		s.Warning(fmt.Sprintf("marked block differs from the current setup text: %s", blockPart.Detail))

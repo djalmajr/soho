@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setup"
@@ -193,7 +194,7 @@ func TestHomeSkillPartDevBuildMissingSkips(t *testing.T) {
 func TestMarkedBlockPartForStates(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		root := t.TempDir()
-		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"))
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"), setupBlockCtx(""), platform.Env{})
 		if part.Name != PartBlock || part.State != StateMissing {
 			t.Fatalf("part = %+v, want missing", part)
 		}
@@ -204,7 +205,7 @@ func TestMarkedBlockPartForStates(t *testing.T) {
 	t.Run("unchanged", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, "CLAUDE.local.md", "Here is the instructions.\n\n"+setuptext.SetupBlock()+"\n")
-		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"))
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"), setupBlockCtx(""), platform.Env{})
 		if part.State != StateUnchanged {
 			t.Fatalf("part = %+v, want unchanged", part)
 		}
@@ -212,7 +213,7 @@ func TestMarkedBlockPartForStates(t *testing.T) {
 	t.Run("differs", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, "CLAUDE.local.md", "stale block:\n\n<!-- soho:start -->\nstale rules\n<!-- soho:end -->\n")
-		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"))
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"), setupBlockCtx(""), platform.Env{})
 		if part.State != StateDiffers {
 			t.Fatalf("part = %+v, want differs", part)
 		}
@@ -220,11 +221,55 @@ func TestMarkedBlockPartForStates(t *testing.T) {
 	t.Run("refused", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, "CLAUDE.local.md", "<!-- soho:start -->\nno end marker\n")
-		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"))
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"), setupBlockCtx(""), platform.Env{})
 		if part.State != StateRefused {
 			t.Fatalf("part = %+v, want refused", part)
 		}
 	})
+	// G1: the row compares against the configured setup.block variant; an
+	// up-to-date short block reports unchanged, and an unsupported value
+	// refuses the row instead of silently comparing against the full block.
+	t.Run("short block is unchanged when short is configured", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, "CLAUDE.local.md", "Here is the instructions.\n\n"+setuptext.SetupBlockFor(setuptext.SetupBlockShort)+"\n")
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"), setupBlockCtx("short"), platform.Env{})
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged", part)
+		}
+	})
+	t.Run("full block differs when short is configured", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, "CLAUDE.local.md", "Here is the instructions.\n\n"+setuptext.SetupBlock()+"\n")
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"), setupBlockCtx("short"), platform.Env{})
+		if part.State != StateDiffers {
+			t.Fatalf("part = %+v, want differs", part)
+		}
+	})
+	t.Run("unsupported value refuses the row", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, "CLAUDE.local.md", "Here is the instructions.\n\n"+setuptext.SetupBlock()+"\n")
+		part := MarkedBlockPartFor(filepath.Join(root, "CLAUDE.local.md"), setupBlockCtx("algo"), platform.Env{})
+		if part.State != StateRefused {
+			t.Fatalf("part = %+v, want refused", part)
+		}
+		for _, want := range []string{"setup.block", "full", "short"} {
+			if !strings.Contains(part.Detail, want) {
+				t.Fatalf("part.Detail = %q, want it to name %q", part.Detail, want)
+			}
+		}
+	})
+}
+
+// setupBlockCtx builds the configuration a block row reads: the setup.block
+// entry under its normalized key, or an empty configuration when value is
+// empty (the row then falls back to the full variant).
+func setupBlockCtx(value string) *core.Config {
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}, Order: []string{}}
+	if value != "" {
+		ctx.Entries["setup_block"] = core.ConfigEntry{Value: value, Source: "project"}
+		ctx.Order = append(ctx.Order, "setup_block")
+	}
+	return ctx
 }
 
 // settingsWithEvent renders one settings file carrying only the given

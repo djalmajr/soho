@@ -496,6 +496,12 @@ func ConfigKeyOk(key string) bool {
 	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" {
 		return true
 	}
+	// setup.block selects the instruction-block variant (G1): known to the
+	// config entries (config set, session set, setup --set) without joining
+	// the frozen listing order; its file spelling keeps the dot.
+	if key == "setup.block" {
+		return true
+	}
 	for _, scalar := range ConfigScalarKeys {
 		if scalar == key {
 			return true
@@ -581,6 +587,8 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return value == "on" || value == "off"
 	case key == "setup_target":
 		return value == "canonical" || value == "local"
+	case key == "setup.block":
+		return value == "full" || value == "short"
 	case key == "inbound":
 		return value == "auto" || value == "off"
 	case key == "caller_check":
