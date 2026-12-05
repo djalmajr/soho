@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The supervisor validates the TUI argv, so pass the fixture mode through a
@@ -152,5 +154,60 @@ func TestOpenCodeSuperviseRefusalClosesAssets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// ocSuperviseNoReadyFixture prepares the hermetic environment of a supervised
+// launch whose TUI never publishes its readiness receipt, and injects the
+// startup budget through the test seam so the deadline is reached promptly.
+func ocSuperviseNoReadyFixture(t *testing.T, startup time.Duration) (string, OpenCodeLaunch) {
+	t.Helper()
+	root := ocTestRoot(t)
+	spec := ocLaunch(t, root, "tui-no-ready")
+	t.Chdir(spec.Cwd)
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR", "PATH"} {
+		t.Setenv(key, spec.Cwd)
+	}
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "{}")
+	t.Setenv("SOHO_OC_TEST_MODE", "")
+	t.Setenv("SOHO_OC_SUPERVISE_TEST_MODE", "tui-no-ready")
+	t.Setenv("SOHO_OC_TEST_PASSWORD", spec.Env["SOHO_OC_TEST_PASSWORD"])
+	openCodeSuperviseLaunchHook = func(launch *OpenCodeLaunch) { launch.Startup = startup }
+	t.Cleanup(func() { openCodeSuperviseLaunchHook = nil })
+	return root, spec
+}
+
+// TestOpenCodeSuperviseStartupTimeoutKeepsCause fails against the old
+// causeless refusal and passes with the wrapped one: the supervisor's error
+// names the exact timed-out stage, and the fixture password stays out of it.
+func TestOpenCodeSuperviseStartupTimeoutKeepsCause(t *testing.T) {
+	root, spec := ocSuperviseNoReadyFixture(t, 3*time.Second)
+	code, err := superviseOpenCodeRuntime(root, spec.Terminal, Launch{Program: spec.Program})
+	if code != clientExitCode {
+		t.Errorf("supervisor exit code %d, want %d", code, clientExitCode)
+	}
+	if err == nil {
+		t.Fatal("supervisor accepted a TUI that never published readiness")
+	}
+	want := "workerexit: channel unavailable: opencode TUI readiness receipt not published within 3s"
+	if err.Error() != want {
+		t.Errorf("supervisor error %q, want exact %q", err, want)
+	}
+	if strings.Contains(err.Error(), spec.Env["SOHO_OC_TEST_PASSWORD"]) {
+		t.Error("the startup refusal leaked the fixture password")
+	}
+}
+
+// TestOpenCodeSuperviseStartupTimeoutKeepsUnavailableVerdict proves the
+// refusal keeps its typed contract: exit 125 and errors.Is(ErrUnavailable),
+// now behind the preserved cause.
+func TestOpenCodeSuperviseStartupTimeoutKeepsUnavailableVerdict(t *testing.T) {
+	root, spec := ocSuperviseNoReadyFixture(t, 3*time.Second)
+	code, err := superviseOpenCodeRuntime(root, spec.Terminal, Launch{Program: spec.Program})
+	if code != clientExitCode {
+		t.Errorf("supervisor exit code %d, want %d", code, clientExitCode)
+	}
+	if !errors.Is(err, ErrUnavailable) {
+		t.Errorf("supervisor error %v is not ErrUnavailable", err)
 	}
 }
