@@ -3148,14 +3148,17 @@ func managedOMPShutdownPath(path string) bool {
 		len(path) <= 4096 && filepath.Base(path) == "omp-shutdown-v1.ts"
 }
 
-// TerminalInfo is what one `hc get` record says about a terminal, with no
-// soho state mapping: the raw state word, the app the terminal's status
-// reports and the creation timestamp that tells a reused address apart.
+// TerminalInfo is what one `hc get` record says about a terminal: the raw
+// state word, the app the terminal's status reports, the creation timestamp
+// that tells a reused address apart, and the record's soho session
+// resolution (the soho.session label when it names one, else the
+// "hc-<address>" fallback) — the same value the session resolution uses.
 type TerminalInfo struct {
 	Address   string
 	State     string
 	App       string
 	CreatedMS int64
+	Session   string
 }
 
 // Inspect reads one terminal with a single `hc get <address> --json`. The
@@ -3187,5 +3190,26 @@ func Inspect(env platform.Env, address string) (TerminalInfo, error) {
 	if record.Status != nil {
 		info.App = record.Status.App
 	}
+	// The session resolution of the same record: the soho.session label when
+	// it names one, else the "hc-<address>" fallback (the address above is
+	// the requested one, so the fallback is always this terminal's).
+	if obj, ok := terminalObject(out); ok {
+		info.Session = sessionOfRecord(obj)
+	}
 	return info, nil
+}
+
+// Label sets one label on one terminal: `hc label <address> <key>=<value>`.
+// The address is validated like Inspect validates it; the launch error (a
+// missing binary, a non-zero hc exit with its decoded error object) is
+// returned as it is. The caller verifies a set label by reading it back.
+func Label(env platform.Env, address, key, value string) error {
+	if !transport.ValidTerminalName(address) {
+		return errors.New("not a valid Core terminal name")
+	}
+	if key == "" || value == "" || strings.ContainsAny(key+value, "\x00\r\n") {
+		return errors.New("the label key or value is not usable")
+	}
+	b := &backend{env: env, client: hc.New(env)}
+	return b.client.Label(context.Background(), address, key+"="+value)
 }

@@ -111,7 +111,7 @@ One JSON object on stdout.
 |---|---|---|
 | `terminal` | string | The local terminal id, opaque, stable while the terminal lives (today the terminal server's pane id). Never prefixed with a machine. |
 | `name` | string | The agent name (`orchestrator`, `build`, `build-2`, `review`). |
-| `role` | string | `orchestrator`, `sub-orchestrator`, or the worker's role (`implementer`, `reviewer`, …). |
+| `role` | string | `orchestrator`, the worker's role (`implementer`, `reviewer`, …), or `sub-orchestrator` on a roster row opened before that role's retirement. |
 | `kind` | string | The assistant CLI, one of soho's known kinds (`soho kinds`). Nau shows it as given. |
 | `model` | string or null | The model resolved at spawn. `null` when the CLI's own default applies. |
 | `effort` | string or null | `low`, `medium`, `high`, `xhigh` or `max` after clamping; `null` when none was passed. |
