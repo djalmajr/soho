@@ -354,6 +354,9 @@ report_language=
 # ignores it).
 setup_target=canonical
 
+# Variant of the block `setup` writes between the soho markers: full (default) | short.
+setup.block=full
+
 # Peer messages (`soho send`): whether this project accepts messages
 # delivered to its agents by another agent: auto (default) | off. The sending
 # side reads this key in the target's directory — a local target only, with

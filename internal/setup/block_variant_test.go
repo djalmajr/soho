@@ -1,0 +1,295 @@
+package setup
+
+// G1: the setup.block configuration key selects the instruction-block
+// variant the setup assembles (full by default, short for the condensed
+// block). These tests pin the forwarding — the write, the plan and the
+// dry-run all use the configured variant — and the refusal: an unsupported
+// value exits 2 before any write and names the accepted values.
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/setuptext"
+)
+
+// blockVariantFixture is the write fixture with setup.block recorded in the
+// project layer; the returned configuration is the one the commands read.
+func blockVariantFixture(t *testing.T, value string) (string, platform.Env, *core.Config) {
+	t.Helper()
+	root, env, _ := setupWriteFixture(t)
+	if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, ".agents", "soho.conf")
+	if err := os.WriteFile(file, []byte("setup.block="+value+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := core.LoadConfig(env, root)
+	return root, env, &ctx
+}
+
+// TestSetupBlockVariantReadsTheConfiguredValue: the key is read through the
+// usual layers under its normalized name (setup_block, the normalized
+// spelling of setup.block); absent or empty falls back to full; an
+// unsupported value refuses with exit 2 naming both accepted values.
+func TestSetupBlockVariantReadsTheConfiguredValue(t *testing.T) {
+	env := fakeEnv(t, t.TempDir())
+	for _, tc := range []struct {
+		name  string
+		set   bool
+		value string
+		want  string
+	}{
+		{name: "an absent key falls back to full", want: "full"},
+		{name: "an empty value falls back to full", set: true, want: "full"},
+		{name: "full", set: true, value: "full", want: "full"},
+		{name: "short", set: true, value: "short", want: "short"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &core.Config{Entries: map[string]core.ConfigEntry{}, Order: []string{}}
+			if tc.set {
+				ctx.Entries["setup_block"] = core.ConfigEntry{Value: tc.value, Source: "project"}
+				ctx.Order = append(ctx.Order, "setup_block")
+			}
+			if got := setupBlockVariant(ctx, env); got != tc.want {
+				t.Fatalf("variant=%q, want %q", got, tc.want)
+			}
+		})
+	}
+	for _, value := range []string{"algo", "SHORT", "full short"} {
+		ctx := &core.Config{Entries: map[string]core.ConfigEntry{"setup_block": {Value: value, Source: "project"}}, Order: []string{"setup_block"}}
+		func() {
+			defer func() {
+				e, ok := recover().(*platform.ExitError)
+				if !ok {
+					t.Fatalf("value %q: no ExitError", value)
+				}
+				if e.Code != 2 {
+					t.Fatalf("value %q: code=%d, want 2", value, e.Code)
+				}
+				for _, want := range []string{"setup.block", "full", "short"} {
+					if !strings.Contains(e.Msg, want) {
+						t.Fatalf("value %q: message %q lacks %q", value, e.Msg, want)
+					}
+				}
+			}()
+			setupBlockVariant(ctx, env)
+			t.Fatalf("value %q was accepted", value)
+		}()
+	}
+}
+
+// TestSetupBlockShortConfigSelectsTheShortBlock: the write path assembles
+// the configured variant — the file holds the short block byte for byte.
+func TestSetupBlockShortConfigSelectsTheShortBlock(t *testing.T) {
+	root, env, ctx := blockVariantFixture(t, "short")
+	code, _, message := runSetupWrite([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("setup: code=%d message=%q", code, message)
+	}
+	content, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != setuptext.SetupBlockFor(setuptext.SetupBlockShort) {
+		t.Fatalf("the written block is not the configured short variant:\n%s", content)
+	}
+}
+
+// TestSetupBlockDefaultConfigSelectsTheFullBlock: without the key the write
+// path keeps today's behavior — the full block.
+func TestSetupBlockDefaultConfigSelectsTheFullBlock(t *testing.T) {
+	root, env, _ := setupWriteFixture(t)
+	ctx := core.LoadConfig(env, root)
+	ctxPtr := &ctx
+	code, _, message := runSetupWrite([]string{"--target", "AGENTS.md", "--no-hooks"}, ctxPtr, env, root)
+	if code != 0 {
+		t.Fatalf("setup: code=%d message=%q", code, message)
+	}
+	content, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != setuptext.SetupBlock() {
+		t.Fatalf("the written block is not the default full variant:\n%s", content)
+	}
+}
+
+// TestSetupBlockShortConfigPreviewsTheShortBlock: the plan previews the
+// configured variant (the short-only wording appears, the full-only one
+// does not).
+func TestSetupBlockShortConfigPreviewsTheShortBlock(t *testing.T) {
+	root, env, ctx := blockVariantFixture(t, "short")
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, message := runPlanResult([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+	if code != 0 || message != "" {
+		t.Fatalf("setup --plan: code=%d message=%q", code, message)
+	}
+	if !strings.Contains(stdout, "soho explain` and `soho config get <key>") {
+		t.Fatalf("the plan does not preview the short variant:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "gets a reviewer before push") {
+		t.Fatalf("the plan previews the full variant:\n%s", stdout)
+	}
+}
+
+// TestSetupBlockDefaultConfigPreviewsTheFullBlock: without the key the plan
+// previews the full block (plus its own generated text).
+func TestSetupBlockDefaultConfigPreviewsTheFullBlock(t *testing.T) {
+	root, env, _ := setupWriteFixture(t)
+	ctx := core.LoadConfig(env, root)
+	ctxPtr := &ctx
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, message := runPlanResult([]string{"--target", "AGENTS.md", "--no-hooks"}, ctxPtr, env, root)
+	if code != 0 || message != "" {
+		t.Fatalf("setup --plan: code=%d message=%q", code, message)
+	}
+	if !strings.Contains(stdout, "gets a reviewer before push") {
+		t.Fatalf("the plan does not preview the full variant:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "soho config get <key>") {
+		t.Fatalf("the full preview carries short-only wording:\n%s", stdout)
+	}
+}
+
+// TestSetupBlockShortConfigDryRunPreviewsTheShortBlock: the --dry-run print
+// shows the configured variant — the short wording appears, the full-only
+// one does not, and nothing is written.
+func TestSetupBlockShortConfigDryRunPreviewsTheShortBlock(t *testing.T) {
+	root, env, ctx := blockVariantFixture(t, "short")
+	code, stdout, message := runSetupWrite([]string{"--target", "AGENTS.md", "--no-hooks", "--dry-run"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("setup --dry-run: code=%d message=%q", code, message)
+	}
+	if !strings.Contains(stdout, "soho explain` and `soho config get <key>") {
+		t.Fatalf("the dry-run does not preview the short variant:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "gets a reviewer before push") {
+		t.Fatalf("the dry-run previews the full variant:\n%s", stdout)
+	}
+	if _, err := os.Stat(filepath.Join(root, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatalf("the dry-run wrote the instruction file: %v", err)
+	}
+}
+
+// TestSetupBlockUnsupportedValueRefusesBeforeWriting: the write and the plan
+// both refuse an unsupported setup.block with exit 2, the message names the
+// accepted values, and no instruction file is written.
+func TestSetupBlockUnsupportedValueRefusesBeforeWriting(t *testing.T) {
+	root, env, ctx := blockVariantFixture(t, "algo")
+	agents := filepath.Join(root, "AGENTS.md")
+	code, _, message := runSetupWrite([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+	if code != 2 {
+		t.Fatalf("write: code=%d, want 2 (message %q)", code, message)
+	}
+	for _, want := range []string{"setup.block", "full", "short"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("write refusal %q lacks %q", message, want)
+		}
+	}
+	if _, err := os.Stat(agents); !os.IsNotExist(err) {
+		t.Fatalf("the refused write created %s: %v", agents, err)
+	}
+	code, _, message = runPlanResult([]string{"--target", "AGENTS.md", "--no-hooks"}, ctx, env, root)
+	if code != 2 {
+		t.Fatalf("plan: code=%d, want 2 (message %q)", code, message)
+	}
+	for _, want := range []string{"setup.block", "full", "short"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("plan refusal %q lacks %q", message, want)
+		}
+	}
+	if _, err := os.Stat(agents); !os.IsNotExist(err) {
+		t.Fatalf("the refused plan created %s: %v", agents, err)
+	}
+}
+
+// TestSetupSetValidatesTheBlockVariant: setup --set validates setup.block
+// through the core entries (decision 1): full previews, an unsupported
+// value refuses with exit 2 before any write. --set is a --plan option by
+// design (the write path points at `config set`).
+func TestSetupSetValidatesTheBlockVariant(t *testing.T) {
+	root, env, _ := setupWriteFixture(t)
+	ctx := core.LoadConfig(env, root)
+	ctxPtr := &ctx
+	code, _, message := runPlanResult([]string{"--target", "AGENTS.md", "--no-hooks", "--set", "setup.block", "short"}, ctxPtr, env, root)
+	if code != 0 {
+		t.Fatalf("setup --plan --set setup.block short: code=%d message=%q", code, message)
+	}
+	code, _, message = runPlanResult([]string{"--target", "AGENTS.md", "--no-hooks", "--set", "setup.block", "algo"}, ctxPtr, env, root)
+	if code != 2 {
+		t.Fatalf("setup --plan --set setup.block algo: code=%d, want 2 (message %q)", code, message)
+	}
+	if !strings.Contains(message, "invalid value") || !strings.Contains(message, "setup.block") {
+		t.Fatalf("setup --plan --set setup.block algo: message %q lacks the invalid-value reason", message)
+	}
+}
+
+// TestSetupPreflightPreviewsTheConfiguredVariant: the preflight preview is
+// assembled with the configured variant (the setupPreflight site), so the
+// plan and the write agree on the block before anything runs.
+func TestSetupPreflightPreviewsTheConfiguredVariant(t *testing.T) {
+	root, env, _ := setupWriteFixture(t)
+	if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".agents", "soho.conf"), []byte("setup.block=short\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := core.LoadConfig(env, root)
+	before, preview := setupPreflight(root, &ctx, env, root, false, filepath.Join(root, "AGENTS.md"), false, false, false, &setupTracking{})
+	if before != nil {
+		t.Fatalf("the destination does not exist yet: %v", *before)
+	}
+	if preview == nil || *preview != setuptext.SetupBlockFor(setuptext.SetupBlockShort) {
+		t.Fatalf("the preflight preview is not the configured short variant:\n%v", preview)
+	}
+}
+
+// TestTrackedClaudeBlockHintFollowsTheVariant: the tracked-file note marks
+// the block older only against the configured variant (the trackedClaudeBlock
+// site): the current short block draws no hint under setup.block=short, the
+// same block is older under the full variant.
+func TestTrackedClaudeBlockHintFollowsTheVariant(t *testing.T) {
+	root, env, _ := setupWriteFixture(t)
+	if err := os.WriteFile(filepath.Join(root, "CLAUDE.md"), []byte("# Project\n\n"+setuptext.SetupBlockFor(setuptext.SetupBlockShort)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", root, "add", "CLAUDE.md")
+	cmd.Env = env.List()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".agents", "soho.conf"), []byte("setup.block=short\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctxShort := core.LoadConfig(env, root)
+	cache := &setupTracking{}
+	// The production callers hand trackedClaudeBlock the project root as Git
+	// resolves it (platform.ProjectRoot); on macOS t.TempDir sits under the
+	// /var symlink and the EvalSymlinks inside the function needs the
+	// resolved root, exactly as the refresh sees it.
+	projectRoot := platform.ProjectRoot(env, root)
+	_, noteShort := trackedClaudeBlock(projectRoot, &ctxShort, env, cache)
+	if !strings.Contains(noteShort, "soho block already in") || strings.Contains(noteShort, "its block is older") {
+		t.Fatalf("the current short block must not be marked older: %q", noteShort)
+	}
+	ctxFull := &core.Config{Entries: map[string]core.ConfigEntry{}, Order: []string{}}
+	_, noteFull := trackedClaudeBlock(projectRoot, ctxFull, env, cache)
+	if !strings.Contains(noteFull, "its block is older") {
+		t.Fatalf("the short block under the full variant must be marked older: %q", noteFull)
+	}
+}

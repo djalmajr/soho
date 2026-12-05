@@ -321,6 +321,9 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	if panes != "" && panes != "2" && panes != "3" && panes != "4" {
 		platform.DieFriction("setup --plan: --panes must be 2, 3 or 4", 2)
 	}
+	// The plan previews the configured block variant and refuses an
+	// unsupported setup.block before it reads or shows anything.
+	variant := setupBlockVariant(ctx, env)
 	root := platform.ProjectRoot(env, cwd)
 	projectFile := core.ConfigFileFor("project", env, cwd)
 	userFile := core.ConfigFileFor("user", env, cwd)
@@ -335,7 +338,7 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	var localPlan *localExcludePlan
 	if modeLocal {
 		refuseUnignorableStateDir(root, ctx, env, cwd, "setup --plan", false)
-		refuseTrackedLocal(root, env, "setup --plan", cache)
+		refuseTrackedLocal(root, ctx, env, "setup --plan", cache)
 		localPlan = planLocalExcludes(root, ctx, env, cwd, "setup --plan")
 	}
 	if target == "" && modeLocal {
@@ -403,7 +406,7 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	}
 	var instrBefore *string
 	instrBefore = readOrRefuse(target, true)
-	instrAfter := setuptext.SetupBlockResult(instrBefore)
+	instrAfter := setuptext.SetupBlockResultFor(instrBefore, variant)
 	if instrAfter == nil && !(modeLocal && protectedLocalFile(root, localInstructionFile, env, cache)) {
 		platform.DieFriction(fmt.Sprintf("setup --plan: %s has an unpaired soho marker (setup would refuse it and leave the file untouched)", target), 4)
 	}
@@ -436,7 +439,7 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	if !modeLocal {
 		warnTrackedCanonical(root, target, env, instrBefore, instrAfter, cache)
 	}
-	_, trackedNote := trackedClaudeBlock(root, env, cache)
+	_, trackedNote := trackedClaudeBlock(root, ctx, env, cache)
 	if modeLocal && trackedNote != "" {
 		fmt.Fprintln(platform.Stdout, trackedNote)
 	} else if modeLocal && trackedLocalChange(root, localInstructionFile, env, instrBefore, instrAfter, cache) {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setup"
 	"github.com/djalmajr/soho/internal/setuptext"
@@ -110,9 +111,16 @@ func HomeSkillPart(env platform.Env, version string) Part {
 
 // MarkedBlockPartFor computes the marked block row for the one file the
 // no-migration setup refresh would write: that file's block is compared
-// against the current setup text, read-only. A missing file counts as
-// missing, never as the canonical default.
-func MarkedBlockPartFor(file string) Part {
+// against the configured setup.block variant (the same core.Cfg read the
+// setup uses), read-only. A missing file counts as missing, never as the
+// canonical default. An unsupported setup.block refuses the row instead of
+// silently comparing against the full block.
+func MarkedBlockPartFor(file string, ctx *core.Config, env platform.Env) Part {
+	value := core.Cfg(ctx, "setup_block", setuptext.SetupBlockFull, env)
+	if !core.ConfigValueOk("setup.block", value, env, "") {
+		return Part{Name: PartBlock, State: StateRefused,
+			Detail: fmt.Sprintf("setup.block has unsupported value %q; accepted values: %s, %s", value, setuptext.SetupBlockFull, setuptext.SetupBlockShort)}
+	}
 	raw, err := platform.ReadTextFile(file)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -120,13 +128,13 @@ func MarkedBlockPartFor(file string) Part {
 		}
 		return Part{Name: PartBlock, State: StateRefused, Detail: err.Error()}
 	}
-	return markedBlockPart(file, &raw)
+	return markedBlockPart(file, &raw, value)
 }
 
-// markedBlockPart compares the raw text of one file against the current
-// setup text and names it in the row, read-only.
-func markedBlockPart(file string, raw *string) Part {
-	result := setuptext.SetupBlockResult(raw)
+// markedBlockPart compares the raw text of one file against the setup text
+// of the named variant and names the file in the row, read-only.
+func markedBlockPart(file string, raw *string, variant string) Part {
+	result := setuptext.SetupBlockResultFor(raw, variant)
 	if result == nil {
 		return Part{Name: PartBlock, State: StateRefused, Detail: "the marked block is unpaired in " + file}
 	}

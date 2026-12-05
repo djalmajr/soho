@@ -486,8 +486,8 @@ func refuseUnignorableStateDir(root string, ctx *core.Config, env platform.Env, 
 	}
 }
 
-func refuseTrackedLocal(root string, env platform.Env, cmdName string, cache *setupTracking) {
-	if _, note := trackedClaudeBlock(root, env, cache); note != "" {
+func refuseTrackedLocal(root string, ctx *core.Config, env platform.Env, cmdName string, cache *setupTracking) {
+	if _, note := trackedClaudeBlock(root, ctx, env, cache); note != "" {
 		return
 	}
 	file := filepath.Join(root, localInstructionFile)
@@ -858,7 +858,7 @@ func excludeAfterText(current string, entries []string) string {
 }
 
 // trackedClaudeBlock finds the instruction file Claude reads, following its symlink.
-func trackedClaudeBlock(root string, env platform.Env, cache *setupTracking) (string, string) {
+func trackedClaudeBlock(root string, ctx *core.Config, env platform.Env, cache *setupTracking) (string, string) {
 	file := filepath.Join(root, "CLAUDE.md")
 	resolved, err := filepath.EvalSymlinks(file)
 	if err != nil {
@@ -875,7 +875,7 @@ func trackedClaudeBlock(root string, env platform.Env, cache *setupTracking) (st
 	if err != nil || !hasCompleteSetupBlock(raw) {
 		return "", ""
 	}
-	next := setuptext.SetupBlockResult(&raw)
+	next := setuptext.SetupBlockResultFor(&raw, setupBlockVariant(ctx, env))
 	hint := ""
 	if next != nil && *next != raw {
 		hint = " (its block is older: refresh it with 'soho setup' on a work branch)"
