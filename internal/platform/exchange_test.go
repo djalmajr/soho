@@ -93,6 +93,26 @@ func TestExchangeHelperRole(t *testing.T) {
 		publish()
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
+	case "answer-then-close-stdout-then-hang":
+		_, _ = os.Stdout.WriteString(exchangeReplyLine + "\n")
+		rec.Printed = true
+		publish()
+		// The child closes its own stdout and stays alive: the exchange's
+		// read ends at the EOF while the process runs on, so only the
+		// deadline can end it. The focused stand-in for the kept-open reply
+		// pipe, without launching a grandchild to hold it.
+		_ = os.Stdout.Close()
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	case "answer-then-close-stdout-then-exit":
+		_, _ = os.Stdout.WriteString(exchangeReplyLine + "\n")
+		rec.Printed = true
+		publish()
+		// The child closes its own stdout and then exits with its own code:
+		// the exchange's read ends at the EOF and the wait reaps the genuine
+		// exit, well before any deadline.
+		_ = os.Stdout.Close()
+		os.Exit(exitAfterEnv())
 	case "answer-then-overlong":
 		_, _ = os.Stdout.WriteString(exchangeReplyLine + "\n")
 		rec.Printed = true
@@ -271,6 +291,44 @@ func TestExchangeDeadlineEndsHangAfterReply(t *testing.T) {
 	}
 	if elapsed < 350*time.Millisecond || elapsed > 8*time.Second {
 		t.Fatalf("the deadline did not bound the exchange: %s", elapsed)
+	}
+}
+
+// The deadline ends a child that answered, closed its own stdout and stayed
+// alive: the exchange's read already ended at the EOF, so the timeout must be
+// named by the stop path that ended the child, not lost because the read
+// finished first. Without the deadline-stop normalization this reap came back
+// as a bare signal (no ETIMEDOUT on Unix) or as the Windows kill code read as
+// a genuine exit status.
+func TestExchangeDeadlineEndsCloseStdoutChild(t *testing.T) {
+	started := time.Now()
+	res, rec, _ := exchangeHelper(t, "answer-then-close-stdout-then-hang", 0, ExchangeOptions{TimeoutMs: 4000})
+	elapsed := time.Since(started)
+	if !res.Matched || !rec.Printed {
+		t.Fatalf("the reply before the close was not matched: res=%+v rec=%+v", res, rec)
+	}
+	if !res.TimedOut || res.Error != "ETIMEDOUT" || res.Status != nil {
+		t.Fatalf("close-stdout hang outcome=%+v, want the deadline named with no exit status", res)
+	}
+	if elapsed < 3500*time.Millisecond || elapsed > 15*time.Second {
+		t.Fatalf("the exchange did not end at the deadline: %s", elapsed)
+	}
+}
+
+// A child that closes its own stdout and then exits before the deadline is a
+// genuine exchange, not a timeout: the read ends at the EOF and the wait
+// reaps the child's exit code, with no timeout fields. A late clock over a
+// completed exchange is never inferred as a timeout.
+func TestExchangeCloseStdoutGenuineExitKeepsStatus(t *testing.T) {
+	res, rec, _ := exchangeHelper(t, "answer-then-close-stdout-then-exit", 2, ExchangeOptions{})
+	if !res.Matched || !rec.Printed {
+		t.Fatalf("the reply before the close was not matched: res=%+v rec=%+v", res, rec)
+	}
+	if res.Status == nil || *res.Status != 2 {
+		t.Fatalf("status=%v, want the child's own exit 2: %+v", res.Status, res)
+	}
+	if res.TimedOut || res.Error != "" || res.Signal != "" {
+		t.Fatalf("a genuine exit after the stdout close must not read as a timeout: %+v", res)
 	}
 }
 
