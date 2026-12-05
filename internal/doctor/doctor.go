@@ -658,6 +658,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	doctorProjectRoles(env, cwd, s)
 	doctorOrphans(ctx, svc, env, cwd, s)
 	doctorNativeOrphanChildren(ctx, svc, env, cwd, s)
+	doctorBackgroundBinding(ctx, env, cwd, s)
 	doctorDoneOpen(ctx, svc, env, cwd, s)
 	doctorCopiesDirAdvice(ctx, env, s)
 	doctorCopiesPressure(ctx, env, cwd, s)
