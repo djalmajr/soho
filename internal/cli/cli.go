@@ -255,6 +255,15 @@ func Run(args []string, env platform.Env) (code int) {
 		_, _ = io.WriteString(platform.Stdout, commandHelp(args[0]))
 		return 0
 	}
+	// promote is retired: the sub-orchestrator role it promoted is gone, so
+	// every invocation answers with the fixed refusal, before any transport,
+	// NOWRITE or caller gate and before any read or write of its own; the
+	// answer is the same on every path. The name stays registered
+	// (knownCommands and the dispatch case) only to route here; arguments
+	// never change the refusal.
+	if len(args) > 0 && args[0] == "promote" {
+		return cmdPromoteRetired()
+	}
 	// Reject malformed compact help before reaching the generic help shortcut
 	// or consulting a Core terminal. Exact two-token help is handled above.
 	if env.Get("SOHO_TRANSPORT") == "hc" && len(args) > 2 && args[0] == "compact" &&
@@ -358,7 +367,7 @@ func Run(args []string, env platform.Env) (code int) {
 		commandConfig = &ctx
 	}
 	readOnlyRejectedDoctor := command == "doctor" && decisionEnv.Get("SOHO_NOWRITE") == "1" && len(args) > 1
-	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "promote" || command == "tab-label" || command == "stats" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set") {
+	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "tab-label" || command == "stats" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set") {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		configCtx = &ctx
 	}
@@ -467,7 +476,7 @@ func Run(args []string, env platform.Env) (code int) {
 	if command == "hook" {
 		return cmdHook(args[1:], decisionEnv, commandCwd)
 	}
-	if command == "roster" || command == "friction" || command == "title" || command == "clean" || command == "feedback" || command == "regrid" || command == "promote" || command == "tab-label" || command == "release" || command == "reopen" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "collect" || command == "init" || command == "wait" || command == "status" || command == "compact" || command == "model-set" || command == "copies" || command == "gc" || command == "procs" {
+	if command == "roster" || command == "friction" || command == "title" || command == "clean" || command == "feedback" || command == "regrid" || command == "tab-label" || command == "release" || command == "reopen" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "collect" || command == "init" || command == "wait" || command == "status" || command == "compact" || command == "model-set" || command == "copies" || command == "gc" || command == "procs" {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		commandConfig = &ctx
 		// The herdr environment check belongs to the herdr transport: under
@@ -682,7 +691,9 @@ func Run(args []string, env platform.Env) (code int) {
 	case "regrid":
 		return cmdRegrid(args[1:], ctx, decisionEnv, commandCwd)
 	case "promote":
-		return cmdPromote(args[1:], ctx, decisionEnv, commandCwd)
+		// Unreachable behind the early refusal above; the registered route
+		// answers with the same retirement refusal.
+		return cmdPromoteRetired()
 	case "tab-label":
 		return cmdTabLabel(args[1:], ctx, decisionEnv, commandCwd)
 	case "stats":
