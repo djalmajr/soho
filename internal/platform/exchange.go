@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -116,15 +117,24 @@ func exchangeResolved(resolved string, args []string, opts ExchangeOptions) Exch
 	cmd := exec.CommandContext(ctx, resolved, args...)
 	// The stop rule runResolved applies: SIGTERM on Unix so a child with a
 	// handler can reap what it spawned, Kill on Windows where no signal is
-	// delivered.
+	// delivered. Whether the stop was delivered is recorded for the post-Wait
+	// assembly: on Windows a delivered kill is the only evidence that the
+	// reap carries the kill's exit code rather than the child's own.
+	var cancelSucceeded atomic.Bool
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return os.ErrProcessDone
 		}
+		var err error
 		if stopPlatform == "win32" {
-			return cmd.Process.Kill()
+			err = cmd.Process.Kill()
+		} else {
+			err = cmd.Process.Signal(syscall.SIGTERM)
 		}
-		return cmd.Process.Signal(syscall.SIGTERM)
+		if err == nil {
+			cancelSucceeded.Store(true)
+		}
+		return err
 	}
 	cmd.WaitDelay = waitDelay
 	cmd.Env = opts.Env.List()
@@ -255,7 +265,24 @@ func exchangeResolved(resolved string, args []string, opts ExchangeOptions) Exch
 			result.Status = &status
 		}
 		result.TimedOut = timedOut || (result.Status == nil && result.Signal != "")
-		if timedOut {
+		// The deadline ends the exchange in two places: the read above chose
+		// the context (timedOut), or the child closed its stdout and outlived
+		// the read, and the stop fired inside the wait. In both, the reap is
+		// not the child's own exit: on Windows the stop is a
+		// TerminateProcess kill whose exit code the ProcessState carries (no
+		// signal is reported there), and that code would leak into the
+		// timeout as a Status (the #574 shape: ETIMEDOUT with a non-nil
+		// Status), or with the read finished first, read as a plain nonzero
+		// exit with no timeout at all. The contract names the deadline and
+		// leaves Status nil. A late clock alone never normalizes: the stop
+		// must be evidenced — the read path, a signal reap under an elapsed
+		// deadline, or a delivered kill under an elapsed deadline on Windows
+		// — so a genuine exit of a child that ended before the deadline keeps
+		// its status.
+		if timedOut || (errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+			(result.Signal != "" || (stopPlatform == "win32" && cancelSucceeded.Load()))) {
+			result.TimedOut = true
+			result.Status = nil
 			result.Error = "ETIMEDOUT"
 		}
 	} else if timedOut {
