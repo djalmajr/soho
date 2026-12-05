@@ -327,3 +327,14 @@ func TestSpawnOldKindDoesNotWaitForReceipt(t *testing.T) {
 		t.Fatal("old kind inherited the OpenCode receipt wait")
 	}
 }
+
+// The production floor is the supervisor's startup limit plus the 5s margin,
+// read before any test replaces it.
+func TestOpenCodeReceiptFloorIsStartupLimitPlusMargin(t *testing.T) {
+	if want := workerexit.OpenCodeStartupLimit + 5*time.Second; openCodeReceiptFloor != want {
+		t.Fatalf("openCodeReceiptFloor = %s, want %s (startup limit plus 5s)", openCodeReceiptFloor, want)
+	}
+	if openCodeReceiptFloor != 45*time.Second {
+		t.Fatalf("openCodeReceiptFloor = %s, want 45s with the default startup limit", openCodeReceiptFloor)
+	}
+}
