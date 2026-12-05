@@ -76,7 +76,7 @@ func setupBlockVariant(ctx *core.Config, env platform.Env) string {
 // in place (its soho name already exists) never reaches the configuration
 // and is not projected: an unsupported value sitting in a kept file is not
 // this project's configuration.
-func refuseUnsupportedMigratedBlock(ctx *core.Config, env platform.Env, cwd string) {
+func refuseUnsupportedMigratedBlock(ctx *core.Config, env platform.Env, cwd string) string {
 	userFile := core.ConfigFileFor("user", env, cwd)
 	projectFile := core.ConfigFileFor("project", env, cwd)
 	user, project := readOrEmpty(userFile), readOrEmpty(projectFile)
@@ -92,7 +92,7 @@ func refuseUnsupportedMigratedBlock(ctx *core.Config, env platform.Env, cwd stri
 			project = readOrEmpty(action.Path)
 		}
 	}
-	setupBlockVariantForPlan([][2]string{
+	return setupBlockVariantForPlan([][2]string{
 		{"defaults", readOrEmpty(filepath.Join(platform.SkillDir(env), "config.defaults"))},
 		{"user", user},
 		{"project", project},
@@ -702,7 +702,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	// legacy config (review F2): refuse an unsupported one before the
 	// migration renames anything, so this refusal keeps promising that no
 	// files were changed.
-	refuseUnsupportedMigratedBlock(ctx, env, cwd)
+	projectedVariant := refuseUnsupportedMigratedBlock(ctx, env, cwd)
 	// Migrate the herdr-soho and herdr-agents names. Everything after reads
 	// and writes only the soho names.
 	for _, line := range migrateNames(ctx, env, cwd, dry) {
@@ -711,9 +711,13 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	// The config migration reloads the context (migrateNameSteps): the
 	// block variant is recomputed after the migration and before any write,
 	// so the write assembles the block the migrated configuration selects
-	// (review F2). A dry run moved nothing, so it reloads nothing and the
-	// recomputation changes nothing.
+	// (review F2). A dry run moved nothing and reloads nothing, so it shows
+	// the variant projected over the migration instead (review round 3,
+	// F1).
 	variant = setupBlockVariant(ctx, env)
+	if dry {
+		variant = projectedVariant
+	}
 	for _, line := range migratePlugin(env, BuildVersion, dry) {
 		_, _ = fmt.Fprintln(platform.Stdout, line)
 	}

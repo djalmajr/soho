@@ -538,3 +538,44 @@ func TestSetupBlockKeptLegacyConfigDoesNotRefuse(t *testing.T) {
 		t.Fatalf("the written block is not the soho.conf short variant:\n%s", content)
 	}
 }
+
+// TestSetupBlockLegacyConfigTouchedPlanAndDryRunProjectTheMigration: a plan
+// that touches the project layer (--panes, --set) and a --dry-run preview
+// the block the write path assembles after the former-name migration
+// (review round 3, F1): with setup.block=short only in a legacy project
+// config, each preview shows the short block, and nothing moves.
+func TestSetupBlockLegacyConfigTouchedPlanAndDryRunProjectTheMigration(t *testing.T) {
+	const shortOnly = "soho explain` and `soho config get <key>"
+	for _, legacyName := range []string{"herdr-soho.conf", "herdr-agents.conf"} {
+		for _, tc := range []struct {
+			name string
+			opts []string
+			dry  bool
+		}{
+			{"plan --panes", []string{"--panes", "2"}, false},
+			{"plan --set", []string{"--set", "panes", "2"}, false},
+			{"dry-run", []string{"--dry-run"}, true},
+		} {
+			t.Run(legacyName+" "+tc.name, func(t *testing.T) {
+				root, env, ctx := legacyVariantFixture(t, legacyName, setuptext.SetupBlockShort)
+				args := append([]string{"--target", "AGENTS.md", "--no-hooks"}, tc.opts...)
+				var code int
+				var out, message string
+				if tc.dry {
+					code, out, message = runSetupWrite(args, ctx, env, root)
+				} else {
+					code, out, message = runPlanResult(args, ctx, env, root)
+				}
+				if code != 0 || !strings.Contains(out, shortOnly) {
+					t.Fatalf("preview: code=%d short=%v message=%q", code, strings.Contains(out, shortOnly), message)
+				}
+				if _, err := os.Stat(filepath.Join(root, ".agents", legacyName)); err != nil {
+					t.Fatalf("the preview moved the legacy config: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(root, ".agents", "soho.conf")); !os.IsNotExist(err) {
+					t.Fatalf("the preview wrote the new config: %v", err)
+				}
+			})
+		}
+	}
+}

@@ -565,6 +565,13 @@ func stringValue(value *string) string {
 // content otherwise.
 func planLayerContent(file string, touched bool, after, migratedSrc string) string {
 	if touched {
+		// The write path migrates the former-name file first and then
+		// writes the simulated assignments over it (review round 3, F1):
+		// its pairs come first, so a simulated key still wins. The shown
+		// config diff keeps ignoring the former file.
+		if migratedSrc != "" {
+			return readOrEmpty(migratedSrc) + "\n" + after
+		}
 		return after
 	}
 	if migratedSrc != "" {
