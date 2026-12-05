@@ -1336,6 +1336,17 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !explicitEnv {
 		o = parseArgs(argv, cwd)
 	}
+	// The retired role refuses at the earliest point, before the legacy-name
+	// resolution, the lane gate, the settings fallbacks, the caller gate,
+	// every transport call that could create a terminal, pane or agent, and
+	// every roster write: the orchestrator plans and runs the team itself,
+	// and existing roster rows stay readable for status, collect and
+	// release. run delegates to this preparation, so it refuses the same
+	// way, and the reopen preflight runs through it before the release
+	// half closes anything.
+	if core.RetiredRole(o.role) {
+		platform.Die("spawn: "+core.RetiredRoleMessage(o.role), 2)
+	}
 	// SOH-559: the one shared legacy-name resolution precedes the lane
 	// refusal, the settings defaults, kind/model/effort, prompt composition
 	// and admission, so a launched alias carries the canonical role's
