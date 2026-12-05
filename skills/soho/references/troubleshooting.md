@@ -452,3 +452,15 @@ The dedicated refusal says `HERDR_PANE_ID='<id>' cannot identify this Codex exec
 - **Symptom:** `soho doctor`, `soho setup` or a fresh Grok `spawn` prints `grok may execute the same configured Claude hooks; set [compat.claude] hooks=false in Grok config or GROK_CLAUDE_HOOKS_ENABLED=0 to opt out`.
 - **Cause:** xAI documents that Grok scans global and project Claude hooks by default. Soho reads the visible Claude hook files and the documented compatibility setting; it does not launch Grok or read hook commands into the warning.
 - **Do:** set `[compat.claude] hooks=false` in Grok config or `GROK_CLAUDE_HOOKS_ENABLED=0` when those hooks must not also run under Grok. With no configured hooks, an effective opt-out or an unprovable config layer the warning stays quiet; the warning check itself edits neither Grok config nor Claude hook files.
+
+## `doctor` warns: the session's orchestrator record names another terminal
+
+- **Symptom:** `soho doctor` (transport=hc) prints `orchestrator record of session <s> names <A>; this terminal is <B>: an incomplete handoff or a second terminal in the session; run 'soho handoff <B>' from <A>, or close <B>`.
+- **Cause:** the session's private orchestrator record (`<state>/orchestrator.json`) names terminal A, and this doctor runs in terminal B — live and outside the session's worker roster. Either a `soho handoff` left the record behind (the target was labeled but the record was not rewritten), or B is a second terminal opened with the same session.
+- **Do:** from A run `soho handoff <B>` to move the orchestration to B, or close B. A roster worker, a `wake-` child, an orchestrator child that is not an assistant, a finished terminal and a terminal of another project never trigger the warning; a failed terminal listing prints one `unverified` note instead.
+
+## `doctor` warns: the session has two live non-worker terminals
+
+- **Symptom:** `soho doctor` (transport=hc) prints `session <s> has two live non-worker terminals (<caller>, <other>); only one orchestrates: close <other>, or run 'soho handoff <other>' to move the session there`.
+- **Cause:** the session's record names this terminal, and another live terminal resolves the same session — usually the old orchestrator's terminal still open after a handoff, keeping its `soho.session` label. Roster workers, `wake-` children, orchestrator children that are not assistants, finished terminals and terminals of another project never count.
+- **Do:** close `<other>`, or run `soho handoff <other>` from this terminal to move the orchestration there; until then only one terminal should dispatch, wait or release the session.
