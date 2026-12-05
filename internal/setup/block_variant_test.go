@@ -235,6 +235,104 @@ func TestSetupSetValidatesTheBlockVariant(t *testing.T) {
 	}
 }
 
+// TestSetupPlanPreviewsTheSimulatedBlockVariant: the plan previews the
+// variant the simulated configuration selects (review F2): --set, --user-set
+// and --session-set apply to the real layers in the write path's load order
+// — defaults < user < project < session, with SOHO_SETUP_BLOCK above every
+// file (TestLoadConfigPrecedence pins the order: project over user, session
+// over project, env over session) — so the preview shows the block the
+// write path assembles after the same config and session writes.
+func TestSetupPlanPreviewsTheSimulatedBlockVariant(t *testing.T) {
+	const shortOnly = "soho explain` and `soho config get <key>"
+	const fullOnly = "gets a reviewer before push"
+	assertVariant := func(t *testing.T, stdout, want string) {
+		t.Helper()
+		if want == setuptext.SetupBlockShort {
+			if !strings.Contains(stdout, shortOnly) || strings.Contains(stdout, fullOnly) {
+				t.Fatalf("the plan does not preview the short variant:\n%s", stdout)
+			}
+			return
+		}
+		if !strings.Contains(stdout, fullOnly) || strings.Contains(stdout, shortOnly) {
+			t.Fatalf("the plan does not preview the full variant:\n%s", stdout)
+		}
+	}
+	plan := func(t *testing.T, args []string, ctx *core.Config, env platform.Env, root string) string {
+		t.Helper()
+		code, stdout, message := runPlanResult(append([]string{"--target", "AGENTS.md", "--no-hooks"}, args...), ctx, env, root)
+		if code != 0 || message != "" {
+			t.Fatalf("setup --plan %v: code=%d message=%q", args, code, message)
+		}
+		return stdout
+	}
+	writeTarget := func(t *testing.T, root string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Project\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("full to short with --set", func(t *testing.T) {
+		root, env, ctx := blockVariantFixture(t, setuptext.SetupBlockFull)
+		writeTarget(t, root)
+		assertVariant(t, plan(t, []string{"--set", "setup.block", setuptext.SetupBlockShort}, ctx, env, root), setuptext.SetupBlockShort)
+	})
+	t.Run("short to full with --set", func(t *testing.T) {
+		root, env, ctx := blockVariantFixture(t, setuptext.SetupBlockShort)
+		writeTarget(t, root)
+		assertVariant(t, plan(t, []string{"--set", "setup.block", setuptext.SetupBlockFull}, ctx, env, root), setuptext.SetupBlockFull)
+	})
+	t.Run("--user-set simulates the user layer over the defaults", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		ctx := core.LoadConfig(env, root)
+		writeTarget(t, root)
+		assertVariant(t, plan(t, []string{"--user-set", "setup.block", setuptext.SetupBlockShort}, &ctx, env, root), setuptext.SetupBlockShort)
+	})
+	t.Run("the project layer beats a --user-set simulation", func(t *testing.T) {
+		root, env, ctx := blockVariantFixture(t, setuptext.SetupBlockFull)
+		writeTarget(t, root)
+		assertVariant(t, plan(t, []string{"--user-set", "setup.block", setuptext.SetupBlockShort}, ctx, env, root), setuptext.SetupBlockFull)
+	})
+	t.Run("--session-set simulates the session layer", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		env["HERDR_WORKSPACE_ID"] = "fixture-workspace"
+		ctx := core.LoadConfig(env, root)
+		writeTarget(t, root)
+		assertVariant(t, plan(t, []string{"--session-set", "setup.block", setuptext.SetupBlockShort}, &ctx, env, root), setuptext.SetupBlockShort)
+	})
+	t.Run("a stronger layer pins the value against a weaker simulation", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		env["HERDR_WORKSPACE_ID"] = "fixture-workspace"
+		ctx := core.LoadConfig(env, root)
+		sessionFile := core.SessionConfPath(&ctx, env, root)
+		if sessionFile == "" {
+			t.Fatal("the fixture has no session layer to pin the value")
+		}
+		if err := os.MkdirAll(filepath.Dir(sessionFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sessionFile, []byte("setup.block="+setuptext.SetupBlockFull+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx = core.LoadConfig(env, root)
+		writeTarget(t, root)
+		// The session layer pins full; the simulated project --set short is
+		// weaker and does not change the variant.
+		assertVariant(t, plan(t, []string{"--set", "setup.block", setuptext.SetupBlockShort}, &ctx, env, root), setuptext.SetupBlockFull)
+	})
+	t.Run("SOHO_SETUP_BLOCK wins over every simulated layer", func(t *testing.T) {
+		root, env, ctx := blockVariantFixture(t, setuptext.SetupBlockFull)
+		env["SOHO_SETUP_BLOCK"] = setuptext.SetupBlockFull
+		writeTarget(t, root)
+		assertVariant(t, plan(t, []string{"--set", "setup.block", setuptext.SetupBlockShort}, ctx, env, root), setuptext.SetupBlockFull)
+	})
+	t.Run("an unsupported real value yields to a valid --set override", func(t *testing.T) {
+		root, env, ctx := blockVariantFixture(t, "algo")
+		writeTarget(t, root)
+		assertVariant(t, plan(t, []string{"--set", "setup.block", setuptext.SetupBlockShort}, ctx, env, root), setuptext.SetupBlockShort)
+	})
+}
+
 // TestSetupPreflightPreviewsTheConfiguredVariant: the preflight preview is
 // assembled with the configured variant (the setupPreflight site), so the
 // plan and the write agree on the block before anything runs.

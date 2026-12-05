@@ -1,9 +1,10 @@
 package setuptext
 
 // SOH-450: the native Core bullet reaches hc standard v7 — the
-// orchestrator's prompt never blocks. H6 (2026-12-05): the current bullet
-// keeps a child's output visible (tee, timestamped state lines) and re-arms
-// on a checkpoint or timeout. The exact v6 bullet (wake arming next
+// orchestrator's prompt never blocks. H6 (2026-12-05; fix, 2026-12-05): the
+// current bullet keeps a child's output visible and its exit status (tee
+// under set -o pipefail, timestamped state lines) and re-arms on a
+// checkpoint or timeout. The exact v6 bullet (wake arming next
 // to the foreground wait it kept) and the exact pre-wake bullet are replaced
 // in place in a migrated legacy block, an absent one is added, an edited
 // bullet is left as it is, and a second run changes nothing.
@@ -33,7 +34,7 @@ func TestNativeBulletNeverBlocks(t *testing.T) {
 	if strings.Replace(v6NativeBulletText, "so the orchestrator keeps its turn open and\n  waits (`soho wait`) while it depends on one, or arms\n  `soho wait <agent> --wake` and ends its turn: the note wakes it, and it\n  runs `soho wait <agent>` once.\n", "", 1) != strings.Replace(preWakeNativeBulletText, "so the orchestrator keeps its turn open and\n  waits (`soho wait`) while it depends on one.\n", "", 1) {
 		t.Fatal("the two previous fixtures are not the same bullet up to the ending")
 	}
-	if !strings.Contains(nativeBulletText, "its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` instead of redirecting it to a file, and have\n  polling scripts print one timestamped state line per round.") {
+	if !strings.Contains(nativeBulletText, "its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `set -o pipefail`, so a failing command or\n  collector fails the pipeline instead of redirecting it to a file, and\n  have polling scripts print one timestamped state line per round.") {
 		t.Fatal("the current bullet does not carry the H6 visible-output rule")
 	}
 	if !strings.Contains(nativeBulletText, "its exit note wakes the orchestrator.") ||

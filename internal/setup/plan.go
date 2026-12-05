@@ -321,9 +321,6 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	if panes != "" && panes != "2" && panes != "3" && panes != "4" {
 		platform.DieFriction("setup --plan: --panes must be 2, 3 or 4", 2)
 	}
-	// The plan previews the configured block variant and refuses an
-	// unsupported setup.block before it reads or shows anything.
-	variant := setupBlockVariant(ctx, env)
 	root := platform.ProjectRoot(env, cwd)
 	projectFile := core.ConfigFileFor("project", env, cwd)
 	userFile := core.ConfigFileFor("user", env, cwd)
@@ -404,6 +401,21 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 		}
 		sectionAfter[i] = readOrEmpty(tmp)
 	}
+	// The plan previews the block variant the simulated configuration
+	// selects (G1, review F2): the simulated assignments apply to the real
+	// layers in the write path's load order — defaults, user, project,
+	// session — with the environment above every file, exactly as
+	// core.LoadConfig and core.Cfg read them, so the preview shows the
+	// block the write path assembles after the same config and session
+	// writes. An unsupported value in the effective layer refuses with
+	// exit 2 before the target is read or shown.
+	layers := [][2]string{
+		{"defaults", readOrEmpty(filepath.Join(platform.SkillDir(env), "config.defaults"))},
+		{"user", planLayerContent(userFile, sections[1].touched, sectionAfter[1])},
+		{"project", planLayerContent(projectFile, sections[0].touched, sectionAfter[0])},
+		{"session", planLayerContent(sessionFile, sections[2].touched, sectionAfter[2])},
+	}
+	variant := setupBlockVariantForPlan(layers, env)
 	var instrBefore *string
 	instrBefore = readOrRefuse(target, true)
 	instrAfter := setuptext.SetupBlockResultFor(instrBefore, variant)
@@ -521,4 +533,37 @@ func stringValue(value *string) string {
 		return ""
 	}
 	return *value
+}
+
+// planLayerContent is one configuration layer of the plan simulation: the
+// simulated file's content when the simulation touches the layer, the real
+// file's content otherwise.
+func planLayerContent(file string, touched bool, after string) string {
+	if touched {
+		return after
+	}
+	return readOrEmpty(file)
+}
+
+// setupBlockVariantForPlan returns the block variant the plan's simulated
+// configuration selects (G1, review F2): every layer parsed with the shared
+// parser (core.ConfigTextPairs) from its simulated content, applied in the
+// order core.LoadConfig loads it — defaults, user, project, session — and
+// handed to setupBlockVariant, which reads the environment above every file
+// exactly as core.Cfg does. The write path assembles the block from the
+// files after the same config and session writes, so the preview and the
+// write agree on the variant, and an unsupported value in the effective
+// layer refuses with exit 2 before the target is read or shown.
+func setupBlockVariantForPlan(layers [][2]string, env platform.Env) string {
+	sim := &core.Config{Entries: map[string]core.ConfigEntry{}, Order: []string{}, Sources: []string{}}
+	for _, layer := range layers {
+		sim.Sources = append(sim.Sources, layer[0])
+		for _, pair := range core.ConfigTextPairs([]byte(layer[1])) {
+			if _, seen := sim.Entries[pair.Key]; !seen {
+				sim.Order = append(sim.Order, pair.Key)
+			}
+			sim.Entries[pair.Key] = core.ConfigEntry{Value: pair.Value, Source: layer[0], Original: pair.Original}
+		}
+	}
+	return setupBlockVariant(sim, env)
 }
