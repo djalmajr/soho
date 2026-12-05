@@ -481,7 +481,7 @@ func TestSpawnHcGrokEffortPreflight(t *testing.T) {
 			callerGrokListing(t, bin, "grok-4.6", "custom/x")
 			res := core.ResolveRoleSettings("implementer", ctx, env, cwd, core.RoleFlags{Model: "custom/x", Effort: "xhigh"})
 			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-			seedWorkerExitReceipt(conn)
+			seedWorkerExitReceipt(t, conn)
 			out, stderr, calls := spawnHcWithConn(t, bin, []string{"implementer", "--model", "custom/x", "--effort", "xhigh"}, ctx, env, cwd, conn)
 			warnLine := grokPreflightWarningLine("custom/x", "xhigh", []string{"high"})
 			got := strings.Count(stderr.String(), warnLine)
@@ -632,7 +632,7 @@ func TestSpawnHcGrokEffortPreflightLoginShell(t *testing.T) {
 			callerGrokListing(t, bin, "grok-4.6", "custom/x")
 			res := core.ResolveRoleSettings("implementer", ctx, env, cwd, core.RoleFlags{Model: "custom/x", Effort: "xhigh"})
 			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-			seedWorkerExitReceipt(conn)
+			seedWorkerExitReceipt(t, conn)
 			out, stderr, calls := spawnHcWithConn(t, bin, []string{"implementer", "--model", "custom/x", "--effort", "xhigh"}, ctx, env, cwd, conn)
 			warnLine := grokPreflightWarningLine("custom/x", "xhigh", tc.levels)
 			wantWarnings := 0
@@ -1902,7 +1902,7 @@ func TestSpawnHcGrokEffortPreflightEnvDrop(t *testing.T) {
 			}
 			callerGrokListing(t, bin, "grok-4.6", "custom/x")
 			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-			seedWorkerExitReceipt(conn)
+			seedWorkerExitReceipt(t, conn)
 			args := []string{"implementer", "--model", "custom/x", "--effort", "xhigh", "--fresh"}
 			for _, name := range tc.envDrop {
 				args = append(args, "--env-drop", name)
@@ -2172,7 +2172,7 @@ func TestSpawnHcGrokSelectedExecutableVanishesBeforeStart(t *testing.T) {
 			}
 			callerGrokListing(t, bin, "grok-4.6", "custom/x")
 			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-			seedWorkerExitReceipt(conn)
+			seedWorkerExitReceipt(t, conn)
 			// The seam is the catalog-to-start boundary: the real round trip
 			// runs, and the selected install disappears once its answer is
 			// back, before the spawn submits terminal.run.

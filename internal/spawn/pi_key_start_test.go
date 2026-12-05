@@ -68,7 +68,7 @@ func TestHcPiKeyStartup(t *testing.T) {
 			conn := newFakeSpawnRPCConn()
 			if tc.kind == "codex" {
 				workerStatus = workerExitRecord("codex", "idle")
-				seedWorkerExitReceipt(conn)
+				seedWorkerExitReceipt(t, conn)
 			}
 			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerStatus}, read, kill, fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`})
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
