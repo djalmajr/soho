@@ -16,12 +16,12 @@ import (
 // workerExitCloseBounds keeps one short bounded deadline and poll interval for
 // the managed cooperative close; no user configuration is read.
 func workerExitCloseBounds(env platform.Env) (deadline, poll time.Duration) {
-	deadline = 5 * time.Second
+	deadline = 20 * time.Second
 	poll = 50 * time.Millisecond
 	if raw := env.Get("SOHO_WORKEREXIT_CLOSE_DEADLINE_MS"); raw != "" {
 		// Test-only bound: values are accepted only up to the production
 		// default, so a test can shorten the deadline but never lengthen it.
-		if ms, err := strconv.Atoi(raw); err == nil && ms >= 1 && ms <= int(5*time.Second/time.Millisecond) {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 1 && ms <= int(20*time.Second/time.Millisecond) {
 			deadline = time.Duration(ms) * time.Millisecond
 		}
 	}
