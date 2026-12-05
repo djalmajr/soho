@@ -58,7 +58,10 @@ func scheduleReceipt(t *testing.T, conn *fakeSpawnRPCConn, delay time.Duration, 
 		if root == "" {
 			return
 		}
+		// Cleanups run last-registered first: join the publisher before the
+		// root it writes into is removed.
 		cleanupWorkerExitRoot(t, root)
+		t.Cleanup(pending.Wait)
 		pending.Add(1)
 		go func() {
 			defer pending.Done()
