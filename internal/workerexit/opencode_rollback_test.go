@@ -452,7 +452,7 @@ func TestOpenCodeReadyHandleClosedOnValidationFaults(t *testing.T) {
 				launch: launch,
 				tui:    &exec.Cmd{Process: &os.Process{Pid: 1234}},
 			}
-			if err := r.awaitReady(ctx); err != ErrInvalid {
+			if err := r.awaitReady(ctx, context.Background(), time.Now()); err != ErrInvalid {
 				t.Fatalf("validate fault err=%v, want ErrInvalid", err)
 			}
 			if faultErr != nil {
