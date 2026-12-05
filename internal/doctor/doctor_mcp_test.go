@@ -32,7 +32,7 @@ func TestDoctorPiCapabilityWarningScope(t *testing.T) {
 		if transport != "" {
 			env["SOHO_TRANSPORT"] = transport
 		}
-		env["SOHO_LANE_BUILDERS_KIND"] = "pi"
+		env["SOHO_LANE_BUILD_KIND"] = "pi"
 		return env
 	}
 	const oldPi = "Usage: pi [options]\n  --model <id>  Choose a model\n"
@@ -60,7 +60,7 @@ func TestDoctorPiCapabilityWarningScope(t *testing.T) {
 // The advisory must reach the real doctor entry point, not only the helper.
 func TestDoctorCheckPiCapabilityAdvisory(t *testing.T) {
 	env, root := paneContextFixture(t, nil)
-	env["SOHO_LANE_BUILDERS_KIND"] = "pi"
+	env["SOHO_LANE_BUILD_KIND"] = "pi"
 	bin := env.Get("SOHO_FAKECLI_CONFIG")
 	if _, err := fakecli.Install(t, bin, "pi", []fakecli.Rule{
 		{Argv: []string{"--help"}, Stdout: "Usage: pi [options]\n  --model <id>  Choose a model\n"},
@@ -85,7 +85,7 @@ func TestDoctorCheckPiCapabilityAdvisory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	other["SOHO_LANE_BUILDERS_KIND"] = "codex"
+	other["SOHO_LANE_BUILD_KIND"] = "codex"
 	out = doctorCheckOutput(t, other, otherRoot)
 	if strings.Contains(out, "does not document --no-mcp") {
 		t.Fatalf("non-Pi doctor printed the capability advisory: %s", out)
@@ -106,7 +106,7 @@ func TestDoctorCheckPiCapabilityAdvisory(t *testing.T) {
 	}
 	docEnv["SOHO_LANES"] = "off"
 	docEnv["SOHO_ROLE_DOCUMENTER_KIND"] = "pi"
-	delete(docEnv, "SOHO_LANE_BUILDERS_KIND")
+	delete(docEnv, "SOHO_LANE_BUILD_KIND")
 	out = doctorCheckOutput(t, docEnv, docRoot)
 	if !strings.Contains(out, "does not document --no-mcp") {
 		t.Fatalf("lanes-off Pi documenter did not receive the advisory: %s", out)

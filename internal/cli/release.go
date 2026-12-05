@@ -216,6 +216,11 @@ func exitDisplay(code *int) string {
 	return strconv.Itoa(*code)
 }
 
+// newReleaseServices builds the release transport with the same default the
+// command uses; tests can script the launch path through this one seam while
+// the client parser and the backend stay in the delivery path.
+var newReleaseServices = backend.New
+
 func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env, cwd string, expected releaseTarget) int {
 	if len(argv) == 0 {
 		platform.Die("agent: Parameter not set", 1)
@@ -237,7 +242,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	// One transport per release, before the first Herdr call.
-	svc := backend.New(env)
+	svc := newReleaseServices(env)
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
 
 	sd := core.StateDirPath(ctx, env, cwd)

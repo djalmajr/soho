@@ -153,6 +153,7 @@ func TestPanelRosterWorkersFieldsAndNoWrites(t *testing.T) {
 	before := panelTreeDigest(t, f.state)
 	env := f.env.Clone()
 	env["SOHO_NOWRITE"] = "1"
+	env["SOHO_LANES"] = "off"
 	code, out, stderr := f.run(t, env, "roster", "--json")
 	// The no-write check runs first: a mutant that takes CmdStatus's
 	// mirroring path must fail on a changed state file, not only on output.
@@ -227,6 +228,58 @@ func TestPanelRosterWorkersFieldsAndNoWrites(t *testing.T) {
 	// The legacy fields stay intact beside the new ones.
 	if state, _ := panelAgentRow(t, agents, "work").Get("state"); state != "working" {
 		t.Fatalf("work state = %v", state)
+	}
+}
+
+func TestPanelRosterStatusUsesEffectiveLane(t *testing.T) {
+	f := newCopiesFixture(t, []fakecli.Rule{
+		{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"alias","pane_id":"ws:p1","agent":"pi","agent_status":"working"},{"name":"outside","pane_id":"ws:p2","agent":"pi","agent_status":"working"}]}}`},
+		{Argv: []string{"pane", "list", "--workspace", "ws"}, Stdout: `{"result":{"panes":[]}}`},
+		{Argv: []string{"tab", "list", "--workspace", "ws"}, Stdout: `{"result":{"tabs":[]}}`},
+		{Argv: []string{"agent", "get", "alias"}, Stdout: panelStateJSON("working")},
+		{Argv: []string{"agent", "get", "outside"}, Stdout: panelStateJSON("working")},
+		{Argv: []string{"agent", "read", "alias", "--source", "visible"}, Stdout: panelSteadyScreen},
+		{Argv: []string{"agent", "read", "outside", "--source", "visible"}, Stdout: panelSteadyScreen},
+	})
+	panelWrite(t, filepath.Join(f.repo, ".agents", "soho.conf"), "lane.build.roles=implementer\nlane.review.roles=reviewer\n")
+	// The panel resolves roles in the caller's project, even if the worker's
+	// linked worktree has a custom role file at the retired name.
+	panelWrite(t, filepath.Join(f.worktree, ".agents", "soho-roles", "tasker.md"), "---\nname: tasker\nmode: edit\n---\nWorker-local role.\n")
+	row := func(name, pane, role, recordedLane string) string {
+		return strings.Join([]string{name, pane, "pi", role, "anthropic", "0", f.worktree, "now", "", "ask", "", recordedLane}, "\t")
+	}
+	f.writeRoster(t,
+		row("alias", "ws:p1", "tasker", "former-build"),
+		row("outside", "ws:p2", "inspector", "build"),
+		row("stale", "ws:p3", "inspector", "build"),
+	)
+	env := f.env.Clone()
+	env["SOHO_NOWRITE"] = "1"
+	code, out, stderr := f.run(t, env, "roster", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("roster --json code=%d stderr=%q out=%q", code, stderr, out)
+	}
+	value, _ := rosterJSONParse(t, out).Get("agents")
+	agents, ok := value.([]any)
+	if !ok || len(agents) != 3 {
+		t.Fatalf("agents = %#v, want all three roster rows", value)
+	}
+	for name, expected := range map[string]string{"alias": "working", "outside": "not-in-roster", "stale": "not-in-roster"} {
+		if status, _ := panelAgentRow(t, agents, name).Get("status"); status != expected {
+			t.Errorf("agents[%s].status = %#v, want %q", name, status, expected)
+		}
+	}
+	if state, _ := panelAgentRow(t, agents, "outside").Get("state"); state != "working" {
+		t.Fatalf("outside.state = %#v, want the raw working state", state)
+	}
+	calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.env.Get("SOHO_FAKECLI_CONFIG"), "herdr.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countArgvPrefix(calls, []string{"agent", "get", "alias"}) == 0 ||
+		countArgvPrefix(calls, []string{"agent", "get", "outside"}) != 0 ||
+		countArgvPrefix(calls, []string{"agent", "read", "outside"}) != 0 {
+		t.Fatalf("wrong workers probed: %v", calls)
 	}
 }
 
@@ -379,7 +432,10 @@ func TestPanelRolesJSONUsesPresetGroups(t *testing.T) {
 		name, _ := lane.(*jsonjs.Object).Get("name")
 		names = append(names, name.(string))
 	}
-	if got := strings.Join(names, " "); got != "builders reviewers planners" {
+	// SOH-559: the shipped preset is the two lanes build and review;
+	// the planner is the calling orchestrator and legacy roles ride custom
+	// lanes, so the listing reports no unassigned preset member role.
+	if got := strings.Join(names, " "); got != "build review" {
 		t.Fatalf("group names=%q", got)
 	}
 	unassigned, _ := obj.Get("unassigned_roles")

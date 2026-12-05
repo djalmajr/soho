@@ -49,8 +49,11 @@ func TestOpenCodeSessionModelQueryPinsDirectoryAndFloor(t *testing.T) {
 		})
 	}
 	db := filepath.Join(opencodeDataDir(platform.Env{"HOME": "/home/u", "USERPROFILE": "/home/u"}), "opencode", "opencode.db")
-	if db != "/home/u/.local/share/opencode/opencode.db" {
-		t.Fatalf("db=%q, want the XDG data db under HOME", db)
+	// The layout is specified independently of opencodeDataDir; filepath
+	// .Join only renders it with the separator the platform uses (Windows
+	// writes the same layout with backslashes).
+	if want := filepath.Join("/home/u", ".local", "share", "opencode", "opencode.db"); db != want {
+		t.Fatalf("db=%q, want the XDG data db under HOME (%q)", db, want)
 	}
 }
 

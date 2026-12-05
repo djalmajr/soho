@@ -320,6 +320,10 @@ func TestRemoveTabs(t *testing.T) {
 
 	t.Run("the mode is kept and no temporary file is left", func(t *testing.T) {
 		env, tabsPath := tabsFixtureEnv(t, full)
+		before, err := os.Lstat(tabsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := RemoveTabs(env, "ses_w"); err != nil {
 			t.Fatal(err)
 		}
@@ -327,8 +331,11 @@ func TestRemoveTabs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("mode=%v; want 0600", info.Mode().Perm())
+		// The original's observed mode is the bound, not a literal 0600:
+		// Windows reports any writable file as 0666 (only the read-only bit
+		// exists), and the rewrite carries whatever the platform showed.
+		if info.Mode().Perm() != before.Mode().Perm() {
+			t.Fatalf("mode=%v; want the original file's mode %v", info.Mode().Perm(), before.Mode().Perm())
 		}
 		entries, err := os.ReadDir(filepath.Dir(tabsPath))
 		if err != nil {

@@ -200,10 +200,21 @@ func TestDispatchHcAmendUnconfirmedSlowGet(t *testing.T) {
 }
 
 func TestDispatchHcAmendSendDeadline(t *testing.T) {
+	// The same 4 s late guarded send is cut at the tested bound on the
+	// scripted clock: production hands the send call a 1 s timeout
+	// (dispatch.go, the "send to be accepted" window sized by
+	// SOHO_PROMPT_CHECK_SECONDS=1 from the fixture env) and the scripted
+	// launcher truncates the 4 s reply at exactly that allowance. The wall
+	// assertion this fixture used before flaked on loaded hosts (3.52 s and
+	// 3.17 s for a dispatch that had already refused the send), because the
+	// budget's real enemy here is host subprocess launch time; the typed
+	// result, the pointer and the marker assertions below stand as before,
+	// and the bound itself is now asserted at the attempted send.
 	f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "working")},
 		{Argv: []string{"send"}, ArgvPrefix: true, Delay: 4000, Stdout: `{"turn":7,"started":true}`},
 	}...))
+	clock := f.scriptDispatchHc(t)
 	old := filepath.Join(f.sd, "reports", "previous.md")
 	pointer := []byte(fmt.Sprintf(`{"version":1,"task_report":%q,"current":%q,"history":[],"role":"implementer","pane":"t7"}`, old, old) + "\n")
 	path := taskreport.TaskReportPointerPath(f.sd, "worker")
@@ -213,11 +224,7 @@ func TestDispatchHcAmendSendDeadline(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(old+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
 	code, out, stderr := f.run(t, "worker", f.brief, "--amend", "--no-wait")
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("dispatch took %v", elapsed)
-	}
 	if code != 4 {
 		t.Fatalf("exit=%d out=%q stderr=%q", code, out, stderr)
 	}
@@ -227,6 +234,22 @@ func TestDispatchHcAmendSendDeadline(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.sd, "wait", "worker.submit-failed")); err != nil {
 		t.Fatal(err)
+	}
+	send, ok := clock.deliverySend()
+	if !ok {
+		t.Fatalf("launches=%v, want exactly one guarded delivery send", clock.launches)
+	}
+	if send.Timeout != time.Second {
+		t.Fatalf("guarded delivery send bound timeout=%v, want the tested 1 s window; a bound of 4 s or more would have admitted the late send", send.Timeout)
+	}
+	// The window was cut only by the scripted guard-probe milliseconds, and
+	// the delivery send is the last launch: the 4 s reply was refused at the
+	// bound, with no retry after the timeout.
+	if send.Remaining > send.Timeout || send.Remaining < send.Timeout-250*time.Millisecond {
+		t.Fatalf("guarded delivery send allowance remaining=%v, want the 1 s window minus the scripted probe milliseconds", send.Remaining)
+	}
+	if last := clock.launches[len(clock.launches)-1]; !last.Guarded || len(last.Argv) < 2 || last.Argv[0] != "send" || last.Argv[1] != "--if" {
+		t.Fatalf("last launch=%v, want the timed-out delivery send to end the dispatch", last.Argv)
 	}
 }
 
@@ -321,16 +344,18 @@ func TestDispatchHcNoPreSendScreenWork(t *testing.T) {
 
 // TestDispatchHcKindRefusedBeforeAnyReadOrSend is the ported
 // CursorScreenStillRefusesHc probe under the decided behavior: a kind whose
-// status hc does not report (cursor) is refused by kind before anything is
-// read or sent — exit 2, the exact generic line, zero gets, zero reads and
-// zero sends, even when the hc state says idle. The native primary's kind
+// status hc does not report (the unlisted legacy Copilot kind) is refused
+// by kind before anything is read or sent — exit 2, the exact generic line,
+// zero gets, zero reads and zero sends, even when the hc state says idle.
+// (Cursor carried this probe until its retirement turned every Cursor
+// dispatch into the retired-kind refusal.) The native primary's kind
 // (opencode) takes the specific refusal instead: a live idle roster record
 // that reports app opencode but carries no primary launch profile is
 // refused before anything is read or sent, after exactly one Get on the
 // roster's own terminal id, with the fixed line and zero screen, input,
 // key or pointer side effect.
 func TestDispatchHcKindRefusedBeforeAnyReadOrSend(t *testing.T) {
-	t.Run("cursor", func(t *testing.T) {
+	t.Run("copilot", func(t *testing.T) {
 		f := newDispatchHcFixture(t, []fakecli.Rule{
 			{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
 			{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
@@ -342,10 +367,10 @@ func TestDispatchHcKindRefusedBeforeAnyReadOrSend(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(roster, []byte(strings.Replace(string(raw), "\tcodex\t", "\tcursor\t", 1)), 0o600); err != nil {
+		if err := os.WriteFile(roster, []byte(strings.Replace(string(raw), "\tcodex\t", "\tcopilot\t", 1)), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		const want = "soho: dispatch: kind cursor does not report status under transport=hc; use transport=herdr\n"
+		const want = "soho: dispatch: kind copilot does not report status under transport=hc; use transport=herdr\n"
 		code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
 		if stderr != want {
 			t.Fatalf("exit=%d stderr=%q, want exactly %q", code, stderr, want)
@@ -374,9 +399,9 @@ func TestDispatchHcKindRefusedBeforeAnyReadOrSend(t *testing.T) {
 				keys++
 			}
 		}
-		t.Logf("authoritative hc idle; kind=cursor; gets=%d reads=%d sends=%d keys=%d exit=%d", gets, reads, sends, keys, code)
+		t.Logf("authoritative hc idle; kind=copilot; gets=%d reads=%d sends=%d keys=%d exit=%d", gets, reads, sends, keys, code)
 		if gets != 0 || reads != 0 || sends != 0 || keys != 0 {
-			t.Error("the cursor refusal got, read or sent something")
+			t.Error("the copilot refusal got, read or sent something")
 		}
 		f.assertHcNeverTouchedHerdr(t)
 	})
@@ -643,42 +668,169 @@ func TestDispatchHcBusyRetryIsFinal(t *testing.T) {
 	f.assertHcNeverTouchedHerdr(t)
 }
 
-// TestDispatchHcFixtureAppliesChildRaceOptions verifies that newDispatchHcFixture
-// propagates inherited race detector options to fixture children with
-// atexit_sleep_ms=0.
-func TestDispatchHcFixtureAppliesChildRaceOptions(t *testing.T) {
-	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=700")
-	f := newDispatchHcFixture(t, nil)
-	target, err := fakecli.InstallWithOptions(t, f.bin, "race-env-probe", []fakecli.Rule{{AnyArgs: true}}, fakecli.InstallOptions{
+// fakeChildRaceOptions installs a fake CLI in dir that records its GORACE,
+// runs it once with env as its whole environment, and returns the value the
+// re-executed child observed.
+func fakeChildRaceOptions(t *testing.T, dir string, env platform.Env) string {
+	t.Helper()
+	target, err := fakecli.InstallWithOptions(t, dir, "race-env-probe", []fakecli.Rule{{AnyArgs: true}}, fakecli.InstallOptions{
 		CaptureEnv: []string{"GORACE"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(target, "probe")
-	cmd.Env = f.env.List()
-	out, err := cmd.CombinedOutput()
-	exitCode := 0
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			t.Fatalf("exec probe child: %v: %s", err, out)
-		}
+	cmd.Env = env.List()
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("exec probe child: %v: %s", runErr, out)
 	}
-	if exitCode != 0 {
-		t.Fatalf("probe exit code = %d, want 0 (output=%s)", exitCode, out)
-	}
-	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "race-env-probe.calls.jsonl"))
+	calls, err := fakecli.ReadCalls(filepath.Join(dir, "race-env-probe.calls.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 1 {
 		t.Fatalf("observed probe calls = %d, want 1: %#v", len(calls), calls)
 	}
-	wantOption := "halt_on_error=1 atexit_sleep_ms=0"
-	if got := calls[0].Env["GORACE"]; got != wantOption {
-		t.Fatalf("received GORACE = %q, want %q", got, wantOption)
+	return calls[0].Env["GORACE"]
+}
+
+const wantChildRaceOptions = "halt_on_error=1 atexit_sleep_ms=0"
+
+// TestDispatchHcFixtureAppliesChildRaceOptions verifies that newDispatchHcFixture
+// propagates inherited race detector options to fixture children with
+// atexit_sleep_ms=0.
+func TestDispatchHcFixtureAppliesChildRaceOptions(t *testing.T) {
+	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=700")
+	f := newDispatchHcFixture(t, nil)
+	if got := fakeChildRaceOptions(t, f.bin, f.env); got != wantChildRaceOptions {
+		t.Fatalf("received GORACE = %q, want %q", got, wantChildRaceOptions)
+	}
+}
+
+// TestReleaseFixtureChildOptions verifies that the mutation-guard,
+// detached-roster and snapshot fixture environments hand their real fake
+// children the pre-existing detector options with only the exit delay
+// replaced, so the package needs no exported GORACE override.
+func TestReleaseFixtureChildOptions(t *testing.T) {
+	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=230")
+	child := func(t *testing.T, dir string, env platform.Env) {
+		t.Helper()
+		if got := fakeChildRaceOptions(t, dir, env); got != wantChildRaceOptions {
+			t.Fatalf("fixture child GORACE = %q, want %q", got, wantChildRaceOptions)
+		}
+	}
+	t.Run("mutation_guard", func(t *testing.T) {
+		f := newMutationGuardHcFixture(t)
+		child(t, f.bin, f.env)
+	})
+	t.Run("detached_roster", func(t *testing.T) {
+		f := newDetachedFixture(t, nil, true)
+		child(t, f.bin, f.env)
+	})
+	t.Run("snapshot", func(t *testing.T) {
+		f := newSnapshotFixture(t)
+		bin := filepath.Join(f.root, "bin")
+		f.env["SOHO_FAKECLI_CONFIG"] = bin
+		child(t, bin, f.env)
+	})
+	t.Run("colon-separated", func(t *testing.T) {
+		// The race runtime splits its option list on colons too and honors
+		// the last atexit_sleep_ms it parses, so the helper forwards the
+		// pre-existing value byte-for-byte with the override appended last.
+		t.Setenv("GORACE", "atexit_sleep_ms=230:halt_on_error=1")
+		f := newMutationGuardHcFixture(t)
+		want := "atexit_sleep_ms=230:halt_on_error=1 atexit_sleep_ms=0"
+		if got := fakeChildRaceOptions(t, f.bin, f.env); got != want {
+			t.Fatalf("fixture child GORACE = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestReleaseFixtureRaceKeyCasePrecedence is the consumer regression for two
+// competing race-key spellings in the parent environment. Where the host API
+// keeps GORACE and gorace as separate entries, the native lookup of the
+// canonical key defines the effective setting (as the detached-roster fixture
+// already assumes), so a fixture child must receive the host's canonical
+// options with only the exit delay replaced, never a merge of both spellings,
+// and the child environment must carry one canonical race entry (the race
+// runtime applies the last GORACE entry it parses, so a leftover differently
+// cased entry would win). An unrelated inherited entry must still reach the
+// child.
+func TestReleaseFixtureRaceKeyCasePrecedence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows treats the two spellings as one key; no competing pair can exist there")
+	}
+	const (
+		hostUpper   = "exitcode=73 halt_on_error=1 atexit_sleep_ms=700"
+		hostLower   = "exitcode=74"
+		wantOptions = "exitcode=73 halt_on_error=1 atexit_sleep_ms=0"
+		probeKey    = "FAKECLI_RACE_PROBE"
+		probeValue  = "keep-me"
+	)
+	t.Setenv(probeKey, probeValue)
+	child := func(t *testing.T, dir string, env platform.Env) {
+		t.Helper()
+		target, err := fakecli.InstallWithOptions(t, dir, "race-case-probe", []fakecli.Rule{{AnyArgs: true}}, fakecli.InstallOptions{
+			CaptureEnv: []string{"GORACE", probeKey},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(target, "probe")
+		cmd.Env = env.List()
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("exec probe child: %v: %s", runErr, out)
+		}
+		calls, err := fakecli.ReadCalls(filepath.Join(dir, "race-case-probe.calls.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("observed probe calls = %d, want 1: %#v", len(calls), calls)
+		}
+		if got := calls[0].Env["GORACE"]; got != wantOptions {
+			t.Errorf("fixture child GORACE = %q, want %q", got, wantOptions)
+		}
+		if got := calls[0].Env[probeKey]; got != probeValue {
+			t.Errorf("fixture child %s = %q, want %q: unrelated entry lost", probeKey, got, probeValue)
+		}
+		var raceKeys []string
+		for _, entry := range env.List() {
+			if key, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(key, "GORACE") {
+				raceKeys = append(raceKeys, key)
+			}
+		}
+		if len(raceKeys) != 1 || raceKeys[0] != "GORACE" {
+			t.Errorf("child environment race keys = %v, want exactly [GORACE]", raceKeys)
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		upper, lower string
+		lowerAbsent  bool
+	}{
+		{"both_spellings", hostUpper, hostLower, false},
+		{"uppercase_alone", hostUpper, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GORACE", tc.upper)
+			t.Setenv("gorace", tc.lower)
+			if tc.lowerAbsent {
+				// t.Setenv above saved any inherited value for cleanup;
+				// unsetting now makes this parent hold no lowercase entry.
+				os.Unsetenv("gorace")
+			}
+			t.Run("mutation_guard", func(t *testing.T) {
+				f := newMutationGuardHcFixture(t)
+				child(t, f.bin, f.env)
+			})
+			t.Run("snapshot", func(t *testing.T) {
+				f := newSnapshotFixture(t)
+				bin := filepath.Join(f.root, "bin")
+				f.env["SOHO_FAKECLI_CONFIG"] = bin
+				child(t, bin, f.env)
+			})
+		})
 	}
 }
 

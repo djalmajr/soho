@@ -78,8 +78,8 @@ func TestDispatchSubmitFailureRestoredAndAccepted(t *testing.T) {
 	}
 }
 
-func TestDispatchAcceptedCursorClearsMarkerAfterSidecar(t *testing.T) {
-	f := newCursorDispatchFixture(t, "cursor", cursorTUIScreen, "0", false)
+func TestDispatchAcceptedGrokClearsMarkerAfterSidecar(t *testing.T) {
+	f := newDispatchKindFixture(t, "grok", cursorTUIScreen, "0", false)
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
 	marker := filepath.Join(f.state, "ws", "wait", "worker.submit-failed")
 	original := writeDispatchSidecar
@@ -97,6 +97,6 @@ func TestDispatchAcceptedCursorClearsMarkerAfterSidecar(t *testing.T) {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
 	}
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
-		t.Fatalf("cursor accepted marker remains: %v", err)
+		t.Fatalf("grok accepted marker remains: %v", err)
 	}
 }

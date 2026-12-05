@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/communication"
@@ -155,6 +156,7 @@ func SendAssignmentMessage(options AssignmentMessageOptions) (collaboration.Deli
 	// screen read, machine get and dialog refusal.
 	isHc := env.Get("SOHO_TRANSPORT") == "hc"
 	preSubmitScreen := ""
+	liveKind := ""
 	if isHc {
 		rep := svc.Runtime.Get(ctx, transport.Target{ID: to.Pane}, transport.Call{Timeout: time.Duration(remaining()) * time.Millisecond})
 		if rep.Err != nil || rep.Value.State == "gone" || rep.Value.PaneID != to.Pane {
@@ -172,6 +174,7 @@ func SendAssignmentMessage(options AssignmentMessageOptions) (collaboration.Deli
 		if !state.OK || state.PaneID != to.Pane {
 			return refused(errors.New("recipient changed or became unavailable"))
 		}
+		liveKind = state.Kind
 		if isDialogScreen(screen, to.Kind, state.Status) {
 			return refused(errors.New("recipient is showing a dialog; nothing was sent"))
 		}
@@ -180,6 +183,16 @@ func SendAssignmentMessage(options AssignmentMessageOptions) (collaboration.Deli
 	current, err := collaboration.ResolveParticipant(sd, to.Name, env, ctx)
 	if err != nil || !collaboration.SameParticipant(to, current) {
 		return refused(errors.New("recipient session changed before submission"))
+	}
+	// Herdr's pane lookup can establish retirement directly. The final
+	// participant check also establishes the kind for the same recipient,
+	// including when the pane lookup omits it or the transport is hc.
+	retired := agentexec.RetiredKind(liveKind)
+	if retired == "" {
+		retired = agentexec.RetiredKind(current.Kind)
+	}
+	if retired != "" {
+		return refused(fmt.Errorf("%s: %s; nothing was sent", to.Name, agentexec.RetiredMessage(retired)))
 	}
 	if time.Now().After(deadline) {
 		return refused(errors.New("submission deadline reached before delivery"))

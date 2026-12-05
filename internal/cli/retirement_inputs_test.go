@@ -54,6 +54,7 @@ var retirementInvocations = map[string]map[string][]retireStep{
 			{Args: []string{"status", "worker"}, RC: 4, Err: "PROG: warning: agent 'worker': herdr agent get failed: {\"error\":{\"code\":\"agent_not_found\",\"message\":\"agent target \"$target\" not found\"},\"id\":\"cli:agent:get\"}\n", Columns: [][]string{{"worker", "unavailable", "", "{\"error\":{\"code\":\"agent_not_found\",\"message\":\"agent target \"$target\" not found\"},\"id\":\"cli:agent:get\"}", "-", "-"}}},
 		},
 		"status-quota": {
+			// SOH-559: the quota warning names the role's effective lane.
 			{Args: []string{"status", "build"}, RC: 11, Err: "PROG: warning: quota: agent 'build' lane=build kind=grok model=grok-4.7 : Error: quota exceeded for this account\n"},
 		},
 		"status-report-wins": {

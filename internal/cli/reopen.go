@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/core"
 	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/platform"
@@ -38,6 +39,9 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			value := argv[i]
 			switch arg {
 			case "--kind":
+				if retired := agentexec.RetiredKind(value); retired != "" {
+					core.DieFriction("reopen: "+agentexec.RetiredMessage(retired), 2, frictionLogPath, "reopen")
+				}
 				if !reopenKnownValue(core.KnownKinds, value) {
 					core.DieFriction("reopen: unknown kind "+value, 2, frictionLogPath, "reopen")
 				}
@@ -83,6 +87,15 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			newModel = ""
 		}
 	}
+	// The effective kind after the overrides is what the replacement worker
+	// runs, so a retired-kind row without an active --kind override is
+	// refused before the release half: the pane, the roster row and the task
+	// keep their exact state and nothing was closed. Reopening such a row
+	// onto an active kind (--kind <supported>) stays allowed.
+	if retired := agentexec.RetiredKind(kind); retired != "" {
+		core.DieFriction(fmt.Sprintf("reopen: '%s': %s; nothing was closed — reopen it onto an active kind with --kind", agent, agentexec.RetiredMessage(retired)), 2, frictionLogPath, "reopen")
+	}
+	newModel, newEffort = crushReopenCarry(kind, mcp, newModel, newEffort)
 	// Same-kind managed native Core OMP is the only native reopen admitted.
 	// A kind transition involving OMP, another unsupported profile and an
 	// unprovable owner keep the earlier refusal before any destructive step.
@@ -281,6 +294,33 @@ func reopenKnownValue(list []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// crushReopenCarry trims the model and effort a reopen re-injects as
+// explicit spawn flags down to what the crush launch actually pinned. The
+// roster row carries the worker's resolved selection whatever its origin
+// was, and reopen hands it back as flags; crush pinned only an expressible
+// mcp=none selection (an mcp=inherit launch never wrote a pin at all), so a
+// value SoHo merely materialized from an inherited default — a role effort
+// of xhigh, another assistant's model id — must not come back as explicit,
+// or the replacement refuses for the very default the opening spawn only
+// warned about. Explicit reopen --model/--effort overrides are applied
+// after this trim and still refuse when crush cannot express them.
+func crushReopenCarry(kind, mcp, model, effort string) (string, string) {
+	if kind != "crush" {
+		return model, effort
+	}
+	carryModel, carryEffort := false, false
+	if mcp == "none" {
+		carryModel, carryEffort = spawn.CrushReopenCarries(model, effort)
+	}
+	if !carryModel {
+		model = ""
+	}
+	if !carryEffort {
+		effort = ""
+	}
+	return model, effort
 }
 
 func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, ctx *core.Config, env platform.Env, cwd string) {

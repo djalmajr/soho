@@ -341,23 +341,35 @@ func InstallWithOptions(t testing.TB, dir, name string, rules []Rule, options In
 
 // RaceOptions returns the GORACE value a re-executed fake or fixture child
 // should run with: the detector options found in base's GORACE entries
-// (any key case), without any atexit_sleep_ms option, followed by
+// (any key case), with the exit-delay option overridden by a trailing
 // atexit_sleep_ms=0. Race-instrumented test binaries otherwise pause for
-// one second on exit; every other detector option is kept.
+// one second on exit; every other detector option is kept. A value ending
+// in a plain numeric atexit_sleep_ms option (the common spelling) has that
+// option removed here; any other value is forwarded byte-for-byte because
+// the runtime accepts separators and quoting (spaces, colons, tabs,
+// newlines, single and double quotes) that a re-split would corrupt, and
+// the runtime honors the last atexit_sleep_ms option it parses, so the
+// appended override wins over an earlier delay inside an opaque value.
 func RaceOptions(base []string) string {
-	raceOptions := []string{}
-	for _, v := range base {
-		key, value, ok := strings.Cut(v, "=")
-		if !ok || strings.ToUpper(key) != "GORACE" {
+	var options []string
+	for _, entry := range base {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || !strings.EqualFold(key, "GORACE") {
 			continue
 		}
-		for _, option := range strings.Fields(value) {
-			if !strings.HasPrefix(option, "atexit_sleep_ms=") {
-				raceOptions = append(raceOptions, option)
+		// Keep the historical spelling for a simple trailing numeric delay.
+		// Other native input, including quoting and separators, stays opaque.
+		start := strings.LastIndexByte(value, ' ') + 1
+		if number, found := strings.CutPrefix(value[start:], "atexit_sleep_ms="); found {
+			if _, err := strconv.Atoi(number); err == nil {
+				value = strings.TrimRight(value[:start], " ")
 			}
 		}
+		if value != "" {
+			options = append(options, value)
+		}
 	}
-	return strings.Join(append(raceOptions, "atexit_sleep_ms=0"), " ")
+	return strings.Join(append(options, "atexit_sleep_ms=0"), " ")
 }
 
 // Env returns a copy of base with the fake enabled and its directory first on PATH.

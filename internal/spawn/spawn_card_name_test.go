@@ -68,9 +68,9 @@ func TestSpawnPresetNamesWorkerByRole(t *testing.T) {
 
 func TestSpawnPresetCountsLegacyBuilderSlot(t *testing.T) {
 	for _, tc := range []struct{ stored, group, role, panes string }{
-		{"build", "builders", "implementer", "2"},
-		{"critical", "builders", "implementer", "2"},
-		{"review", "reviewers", "reviewer", "3"},
+		{"build", "build", "implementer", "2"},
+		{"critical", "build", "implementer", "2"},
+		{"review", "review", "reviewer", "3"},
 	} {
 		t.Run(tc.stored, func(t *testing.T) {
 			f := cardSpawnFixture(t, "")
@@ -87,34 +87,32 @@ func TestSpawnPresetCountsLegacyBuilderSlot(t *testing.T) {
 }
 
 func TestSpawnPresetPlannerAndReviewerAdmission(t *testing.T) {
+	// SOH-559: the shipped preset is build (panes-1) plus one review slot, so
+	// even panes=2 admits a reviewer; the planner never opens a pane and the
+	// orchestration roles ride no preset lane at all.
 	f := cardSpawnFixture(t, "")
 	f.env["SOHO_LANES"], f.env["SOHO_PANES"] = "on", "2"
-	for _, tc := range []struct {
-		role, message string
-		exit          int
-	}{
-		{"reviewer", "with panes=2 the orchestrator reviews", 3},
-		{"planner", "the orchestrator is the planner and does not open a pane", 12},
-	} {
-		code, message, _ := runCmdSpawnExpectError(t, f, []string{tc.role})
-		if code != tc.exit || !strings.Contains(message, tc.message) {
-			t.Fatalf("%s exit=%d message=%q, want %d / %q", tc.role, code, message, tc.exit, tc.message)
-		}
-		t.Logf("%s exit=%d message=%s", tc.role, code, message)
+	code, message, _ := runCmdSpawnExpectError(t, f, []string{"planner"})
+	if code != 12 || !strings.Contains(message, "the orchestrator is the planner and does not open a pane") {
+		t.Fatalf("planner exit=%d message=%q, want 12", code, message)
 	}
-	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"sub-orchestrator", "--kind", "grok"})
-	if code != 0 || !spawnJSONHasField(t, stdout, `"name": "sub-orchestrator"`) || !strings.Contains(rosterBytes(t, f), "\tsub-orchestrator\tplanners\t") {
-		t.Fatalf("first planner exit=%d stdout=%q stderr=%q roster=%q", code, stdout, stderr, rosterBytes(t, f))
+	code, message, _ = runCmdSpawnExpectError(t, f, []string{"sub-orchestrator"})
+	if code != 3 || !strings.Contains(message, "sub-orchestrator' is not in any lane") {
+		t.Fatalf("sub-orchestrator exit=%d message=%q, want 3 / lane refusal", code, message)
+	}
+	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"reviewer", "--kind", "grok"})
+	if code != 0 || !spawnJSONHasField(t, stdout, `"name": "reviewer"`) || !strings.Contains(rosterBytes(t, f), "\treviewer\treview\t") {
+		t.Fatalf("reviewer exit=%d stdout=%q stderr=%q roster=%q", code, stdout, stderr, rosterBytes(t, f))
 	}
 	code, stdout, stderr, _ = runCmdSpawn(t, f, []string{"implementer", "--kind", "grok"})
-	if code != 0 || !strings.Contains(rosterBytes(t, f), "\timplementer\tbuilders\t") {
+	if code != 0 || !strings.Contains(rosterBytes(t, f), "\timplementer\tbuild\t") {
 		t.Fatalf("builder exit=%d stdout=%q stderr=%q roster=%q", code, stdout, stderr, rosterBytes(t, f))
 	}
-	code, stdout, stderr, _ = runCmdSpawn(t, f, []string{"sub-orchestrator", "--kind", "grok"})
-	if code != 10 || !strings.Contains(stdout, `"lane":"planners"`) {
-		t.Fatalf("second planner exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	code, stdout, stderr, _ = runCmdSpawn(t, f, []string{"implementer", "--kind", "grok"})
+	if code != 10 || !strings.Contains(stdout, `"lane":"build"`) {
+		t.Fatalf("second builder exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	t.Logf("second planner exit=%d stdout=%s", code, stdout)
+	t.Logf("second builder exit=%d stdout=%s", code, stdout)
 }
 
 func TestSpawnWarnsOnlyForAffectedPresetGroupSettings(t *testing.T) {
@@ -124,13 +122,13 @@ func TestSpawnWarnsOnlyForAffectedPresetGroupSettings(t *testing.T) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "soho.conf"), []byte("panes=4\nlane.build.kind=pi\nlane.review.kind=claude\nlane.critical.args=\x1b[0m\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "soho.conf"), []byte("panes=4\nlane.builders.kind=pi\nlane.review.kind=claude\nlane.critical.args=\x1b[0m\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx := core.LoadConfig(f.env, f.cwd)
 	f.ctx = &ctx
 	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"implementer", "--kind", "grok"})
-	if code != 0 || strings.Count(stderr, "lane.build.kind no longer applies. 'soho doctor --fix' moves it to lane.builders.kind.") != 1 ||
+	if code != 0 || strings.Count(stderr, "lane.builders.kind no longer applies. 'soho doctor --fix' moves it to lane.build.kind.") != 1 ||
 		strings.Contains(stderr, "lane.review.kind") || strings.Contains(stderr, "lane.critical.args") || strings.Contains(stderr, "\x1b") {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -300,18 +298,19 @@ func TestSpawnReportsActivePredecessorGroupSetting(t *testing.T) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	input := "panes=4\nlane.build.kind=grok\n" +
-		"lane.build.roles=implementer,designer,tasker,scouter,researcher,documenter,tester\n" +
-		"lane.critical.roles=critical-implementer\n" +
-		"lane.review.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n"
+	input := "panes=4\nlane.builders.kind=grok\n" +
+		"lane.builders.roles=implementer,critical-implementer,designer,tasker,tester,scouter,researcher,documenter\n" +
+		"lane.reviewers.roles=reviewer,security-reviewer,ui-reviewer,inspector,validator\n" +
+		"lane.planners.roles=planner,sub-orchestrator,job-orchestrator\n"
 	if err := os.WriteFile(filepath.Join(root, "soho.conf"), []byte(input), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx := core.LoadConfig(f.env, f.cwd)
 	f.ctx = &ctx
 	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"implementer"})
-	if code != 0 || !strings.Contains(stderr, "lane.build.kind still applies") ||
-		!strings.Contains(stderr, "'soho doctor --fix' moves it to lane.builders.kind.") || !spawnJSONHasField(t, stdout, `"kind": "grok"`) {
+	if code != 0 || !strings.Contains(stderr, "lane.builders.kind still applies") ||
+		!strings.Contains(stderr, "'soho doctor --fix' moves it to lane.build.kind.") ||
+		!spawnJSONHasField(t, stdout, `"kind": "grok"`) {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }

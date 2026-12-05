@@ -174,9 +174,17 @@ func TestSetupProbeJavaScriptCases(t *testing.T) {
 			}
 		}},
 		{"probeCmd: the exact argv per kind (prompt, model flag order, empty model)", func(t *testing.T) {
-			for _, kind := range []string{"claude", "codex", "grok", "agy", "gemini", "cursor", "pi", "opencode"} {
+			for _, kind := range []string{"claude", "codex", "grok", "agy", "pi", "opencode"} {
 				if got := probeArgs(kind, ""); len(got) == 0 || got[len(got)-1] == "" {
 					t.Errorf("%s empty-model argv=%q", kind, got)
+				}
+			}
+			// Retired kinds carry no kind-specific probe command: only the
+			// generic default remains, and the sweep never reaches them
+			// because an explicit --kind is refused.
+			for _, retired := range []string{"cursor", "gemini"} {
+				if got := probeArgs(retired, ""); len(got) != 1 || got[0] != ProbePrompt {
+					t.Errorf("retired %s keeps a kind-specific probe argv=%q", retired, got)
 				}
 			}
 			if got := strings.Join(probeArgs("claude", "m"), " "); got != "-p Reply with exactly ok --model m" {

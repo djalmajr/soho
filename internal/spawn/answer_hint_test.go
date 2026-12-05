@@ -8,29 +8,6 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
-func TestSpawnStartupTrustHintExactNoInput(t *testing.T) {
-	for _, tc := range []struct{ name, screen, want string }{
-		{"cursor", cursorNativeTrustScreen(t), `soho: warning: agent 'implementer' (cursor) startup is not ready: it is showing the workspace trust dialog (state idle); no input was sent — read the pane (herdr agent read implementer --source visible); ask the user before answering; to trust it: herdr agent send-keys implementer a (answers "Trust this workspace"); then herdr agent wait implementer --timeout 60000` + "\n"},
-		{"unknown", "Do you trust the contents of this directory?\nTrust this workspace\nQuit\n", "soho: warning: agent 'implementer' (cursor) startup is not ready: it is showing the workspace trust dialog (state idle); no input was sent — read the pane (herdr agent read implementer --source visible) and answer it yourself (herdr agent send-keys implementer <keys>; herdr agent wait implementer --timeout 60000)\n"},
-		{"mcp", "MCP Server Approval Required\n[a] Approve all\n", "soho: warning: agent 'implementer' (cursor) startup is not ready: Cursor requires approval of MCP servers; the operator must answer in the pane (state idle); no input was sent — read the pane (herdr agent read implementer --source visible) and answer it yourself (herdr agent send-keys implementer <keys>; herdr agent wait implementer --timeout 60000)\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newSpawnFixture(t, append(cursorFreshRules(tc.screen, false), freshSpawnRules()...))
-			configureSpawnFixture(t, &f)
-			f.env["TMPDIR"] = f.root
-			for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR", "PATH"} {
-				t.Setenv(key, f.env[key])
-			}
-			f.env["SOHO_WAIT_POLL_MS"] = "50"
-			code, out, stderr, calls := runCmdSpawn(t, f, []string{"implementer", "--kind", "cursor"})
-			if code != 7 || !strings.Contains(stderr, tc.want) {
-				t.Fatalf("exit=%d stdout=%q stderr=%q want line=%q", code, out, stderr, tc.want)
-			}
-			assertNoInputIntoTheDialog(t, calls)
-		})
-	}
-}
-
 func TestSpawnGrokBlockedTrustHintAndGenericNoInput(t *testing.T) {
 	for _, tc := range []struct{ name, screen, want string }{
 		{"trust", grokTrustDialogScreen, `soho: warning: agent 'worker' is blocked during startup (update prompt, login, trust dialog…). Screen follows; ask the user before answering; to trust it: herdr agent send-keys worker y (answers "Yes, proceed (y)"); then herdr agent wait worker --timeout 60000` + "\n"},

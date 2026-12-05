@@ -27,6 +27,19 @@ const OpenCodePrimaryProfile = launchprofile.OpenCodePrimaryProfile
 // start a managed OMP worker; an ordinary OMP start stays unsupported.
 const OMPNativeManagedProfile = launchprofile.OMPNativeManagedProfile
 
+// FxNativeProfile is the only profile under which native Core may start an
+// fx worker: the label the hc backend's start request carries, the argv and
+// environment contract its validator admits and the record field its
+// readiness qualification requires.
+const FxNativeProfile = launchprofile.FxNativeProfile
+
+// CrushNativeProfile is the only profile under which native Core may start
+// an interactive crush worker: the inert label the backend admits and
+// qualifies, carrying at most one approval flag and, for an isolated
+// mcp=none launch, the private --data-dir pair and the two CRUSH_GLOBAL_*
+// overrides.
+const CrushNativeProfile = launchprofile.CrushNativeProfile
+
 // The value-free refusal errors the resolver returns. They are aliases of
 // the neutral launchprofile sentinels, so the existing private names and
 // their identity semantics stay exactly the same: they never carry the
@@ -179,4 +192,17 @@ func OMPNativeManagedObserved(t transport.Terminal) bool {
 // OMPNativeManagedReady additionally requires settled agent activity.
 func OMPNativeManagedReady(t transport.Terminal) bool {
 	return launchprofile.OMPNativeManagedReady(t.LaunchProfile, t.Reported, t.ReporterApp, t.NativeState, t.State, t.NativePID)
+}
+
+// FxNativeObserved reports whether one terminal observation is exactly the
+// native fx launch: the fx profile label, the record's own reported flag,
+// the reporter application fx and the native lifecycle live.
+func FxNativeObserved(t transport.Terminal) bool {
+	return launchprofile.FxNativeObserved(t.LaunchProfile, t.Reported, t.ReporterApp, t.NativeState)
+}
+
+// FxNativeReady additionally requires settled agent activity: fx reports
+// its own initial idle state when the interactive session is up.
+func FxNativeReady(t transport.Terminal) bool {
+	return launchprofile.FxNativeReady(t.LaunchProfile, t.Reported, t.ReporterApp, t.NativeState, t.State)
 }

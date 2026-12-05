@@ -51,6 +51,49 @@ const sharedTreeNote = "- Another worker edits this same tree now: run the globa
 
 const mcpNoneNote = "- The orchestrator asked for you to run without MCP servers (mcp: none): project instructions to query MCP services (memory, trackers) do not apply to this task, and an MCP tool you cannot reach is not a gap to report.\n"
 
+// Composition is what the composer hands its caller: the rendered prompt
+// plus the decisions made while composing it, carried out structurally so
+// the caller never has to search the rendered text (GH-565). A brief, a
+// role body or an amendment may hold a full copy of any standard
+// instruction as content — a quotation is not a contract — so the only
+// sound source for "what did the composer actually emit" is the composer's
+// own decision, returned here.
+type Composition struct {
+	// Prompt is the rendered worker prompt: what gets written to the
+	// composed file and sent to the worker.
+	Prompt string
+	// AtomicReportPublish is true exactly when the composer appended the
+	// standard report contract's atomic publish step (reportPublishNote),
+	// i.e. no active collaboration replaced normal completion. Dispatch
+	// records the task-report pointer's taskreport.AtomicReportKey
+	// discriminator from this field and from nothing else. The step asks
+	// the worker to end the staged report with the completion marker line
+	// `<!-- soho:report-complete -->` (outside any code fence), which the
+	// wait requires on this fast path only.
+	AtomicReportPublish bool
+}
+
+// Compose builds a Composition from a fresh brief. Callers that only need
+// the text call ComposePrompt.
+func Compose(roleFile, role, agent, briefRaw, report string, ctx *core.Config, env platform.Env, kind, args, approvals string, shared bool, stateDirs ...string) Composition {
+	return composePrompt(roleFile, role, agent, briefRaw, report, ctx, env, kind, args, approvals, shared, stateDirs...)
+}
+
+// ComposeAmend builds a Composition from an amendment. Callers that only
+// need the text call ComposeAmendment.
+func ComposeAmend(raw, report, original, role string, ctx *core.Config, env platform.Env, kind, args, approvals string, shared bool, agents ...string) Composition {
+	return composeAmendment(raw, report, original, role, ctx, env, kind, args, approvals, shared, agents...)
+}
+
+// reportPublishNote is the standard report contract's publish step, emitted
+// only when no active collaboration overrides normal completion;
+// Composition.AtomicReportPublish is how the caller learns it was emitted.
+// The wait loop resolves the report at its exact dispatched path and its
+// renamed candidate rules accept only files ending in `.md`, so a staging
+// file that ends in `.part` is never observed as a report: the rename
+// publishes.
+const reportPublishNote = "- Write the report in one go, as the last action of your work; the orchestrator treats its existence as completion. Publish it atomically: once your gates are done, write the complete Markdown to a staging file in the report directory whose name ends in `.part` (a draft can be assembled in it; the expected name is the authoritative path plus a `.part` suffix), finish it with the completion marker `<!-- soho:report-complete -->` as your report's final line after all proof, then atomically rename that file to the authoritative report path — the rename is the publication, and wait settles only on the report at that path. Do not message the orchestrator to announce it (no `soho send`, no notice): a busy orchestrator leaves the sender waiting, and the report file is the only signal it needs. Keep the terminal reply path-only.\n"
+
 func workerMcpNote(agent, stateDir string) string {
 	if agent == "" || stateDir == "" {
 		return ""
@@ -62,8 +105,15 @@ func workerMcpNote(agent, stateDir string) string {
 	return ""
 }
 
+// ComposePrompt renders the worker prompt text for a fresh brief. Callers
+// that record composition facts use Compose.
 func ComposePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Config, env platform.Env, kind, args, approvals string, shared bool, stateDirs ...string) string {
+	return composePrompt(roleFile, role, agent, briefRaw, report, ctx, env, kind, args, approvals, shared, stateDirs...).Prompt
+}
+
+func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Config, env platform.Env, kind, args, approvals string, shared bool, stateDirs ...string) Composition {
 	var out strings.Builder
+	atomic := false
 	cooperative := cooperativePrompt(agent, report, ctx, env)
 	fmt.Fprintf(&out, "# Role: %s\n\n", core.FmGet(roleFile, "name"))
 	fmt.Fprintf(&out, "You are running as the `%s` role, agent name `%s`, inside a multi-agent run coordinated by an orchestrator that cannot see your terminal.\n\n", role, agent)
@@ -83,7 +133,8 @@ func ComposePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
 	if cooperative == "" {
-		out.WriteString("- Write the report in one go, as the last action of your work; the orchestrator treats its existence as completion. Do not message the orchestrator to announce it (no `soho send`, no notice): a busy orchestrator leaves the sender waiting, and the report file is the only signal it needs.\n")
+		out.WriteString(reportPublishNote)
+		atomic = true
 	}
 	if core.Cfg(ctx, "worker_context", "full", env) == "lean" {
 		out.WriteString("- This brief is self-contained. Do NOT read CLAUDE.md, AGENTS.md, ai-memory rules, wiki pages or other project instruction files unless the brief names them explicitly; the rules that apply are quoted in the brief. Start on the task immediately.\n")
@@ -100,15 +151,21 @@ func ComposePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	}
 	out.WriteString(standingRulesFor(role, cooperative))
 	out.WriteString(cooperative)
-	return out.String()
+	return Composition{Prompt: out.String(), AtomicReportPublish: atomic}
 }
 
-// ComposeAmendment composes the amendment prompt. When the amendment
+// ComposeAmendment composes the amendment prompt text. When the amendment
 // declares no Worktree: line of its own, the original brief's line is kept,
 // outside any fenced block, so the amended task (a review included) stays
-// tied to the declared worktree; the amendment's own line wins.
+// tied to the declared worktree; the amendment's own line wins. Callers
+// that record composition facts use ComposeAmend.
 func ComposeAmendment(raw, report, original, role string, ctx *core.Config, env platform.Env, kind, args, approvals string, shared bool, agents ...string) string {
+	return composeAmendment(raw, report, original, role, ctx, env, kind, args, approvals, shared, agents...).Prompt
+}
+
+func composeAmendment(raw, report, original, role string, ctx *core.Config, env platform.Env, kind, args, approvals string, shared bool, agents ...string) Composition {
 	var out strings.Builder
+	atomic := false
 	cooperative := ""
 	if len(agents) != 0 {
 		cooperative = cooperativePrompt(agents[0], report, ctx, env)
@@ -132,7 +189,8 @@ func ComposeAmendment(raw, report, original, role string, ctx *core.Config, env 
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
 	if cooperative == "" {
-		out.WriteString("- Write the report in one go, as the last action of your work; the orchestrator treats its existence as completion. Do not message the orchestrator to announce it (no `soho send`, no notice): a busy orchestrator leaves the sender waiting, and the report file is the only signal it needs.\n")
+		out.WriteString(reportPublishNote)
+		atomic = true
 	}
 	for _, n := range SandboxNotesFor(kind, args, approvals, currentPlatform()) {
 		out.WriteString(n)
@@ -145,7 +203,7 @@ func ComposeAmendment(raw, report, original, role string, ctx *core.Config, env 
 	}
 	out.WriteString(standingRulesFor(role, cooperative))
 	out.WriteString(cooperative)
-	return out.String()
+	return Composition{Prompt: out.String(), AtomicReportPublish: atomic}
 }
 
 func cooperativePrompt(agent, report string, ctx *core.Config, env platform.Env) string {

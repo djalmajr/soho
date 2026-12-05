@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -269,7 +270,13 @@ func managedNativeArgv(argv []string, id managedOMPCoreID, policy, approval stri
 // The mapped agent state and turn are allowed to move; address, PID, session,
 // generation, binding and the native identity fields are not.
 func sameManagedCoreID(a, b managedOMPCoreID) bool {
-	return a.address == b.address && a.pid == b.pid && a.session == b.session && a.state == b.state &&
+	// The recovery confirmation a dispatch itself persists between admission
+	// and the pre-send recheck is the dispatch's own proof of the editor,
+	// not another launch: the pending mark is the one binding field that may
+	// differ across the same dispatch's rechecks.
+	stateA, stateB := a.state, b.state
+	stateA.RecoveryPending, stateB.RecoveryPending = false, false
+	return a.address == b.address && a.pid == b.pid && a.session == b.session && stateA == stateB &&
 		a.terminal.Target.ID == b.terminal.Target.ID && a.terminal.PaneID == b.terminal.PaneID &&
 		a.terminal.Name == b.terminal.Name && a.terminal.LaunchProfile == b.terminal.LaunchProfile &&
 		a.terminal.WorkspaceID == b.terminal.WorkspaceID && a.terminal.Parent == b.terminal.Parent &&
@@ -545,4 +552,65 @@ func ompEventCompactProof(sd, agent string, exp ompevents.Expectation, journalID
 		return false, res.Reason
 	}
 	return true, res.Reason
+}
+
+// managedOMPCoreDecisionCapable reports the launch shape that carries the
+// model-query handler, mirroring the spawn reuse gate's qualification: the
+// verified argv must load the owned decision extension, or no recovery
+// model query can ever be answered. Older generations keep their
+// opening-only reuse behavior and the plain recovery mark clear.
+func managedOMPCoreDecisionCapable(id managedOMPCoreID) bool {
+	argv := id.terminal.NativeArgv
+	if len(argv) < 10 {
+		return false
+	}
+	extensions, ok := launchprofile.ParseOMPNativeExtensions(argv[9:])
+	return ok && extensions.Decisions != "" &&
+		extensions.Decisions == filepath.Join(filepath.Dir(id.state.EventFile), ompevents.DecisionAsset)
+}
+
+// captureManagedOMPRecoveryModel confirms a first-use recovery this
+// dispatch has proven the editor of (GitHub #62 review F2). The launch a
+// blocked start retained never took the spawn-side model sample, so the
+// confirming dispatch takes the same baseline through the decision handler
+// and clears the recovery mark in one write; without it a later
+// compatible reuse of the recovered worker is refused on the empty
+// baseline the recovery owes it. The capture runs on the identity this
+// dispatch admitted. A launch that predates the decision handler keeps the
+// plain mark clear. An unavailable receipt is inconclusive, never a
+// failure: the brief still goes out on the proven editor, the mark stays,
+// independent compact stays registered, and the next dispatch retries the
+// capture. On success the confirmed binding is returned so the caller's
+// pinned identity carries the recovery's own write into the pre-send
+// recheck; a returned binding that still names the mark means the
+// recovery is not confirmed and stays registered. The ctx bounds the
+// sample and the binding reads for a caller running under a deadline;
+// without one pass context.Background().
+func captureManagedOMPRecoveryModel(ctx context.Context, sd, agent string, id managedOMPCoreID) (ompevents.RecoveryCapture, ompevents.LaunchState) {
+	warn := func(format string, args ...any) {
+		core.Warn(fmt.Sprintf(format, args...), frictionLogPath, "dispatch")
+	}
+	if !managedOMPCoreDecisionCapable(id) {
+		if ompevents.ClearStartupRecovery(ctx, sd, agent) {
+			return ompevents.RecoveryCaptured, id.state
+		}
+		warn("dispatch: the editor is proven but the pending first-use recovery mark of '%s' could not be cleared; independent compact stays registered until a dispatch clears it", agent)
+		return ompevents.RecoveryCaptureRejected, id.state
+	}
+	// QueryModel caps the sample at one second inside this context, so the
+	// sample never outlives the remaining shared budget either.
+	outcome := ompevents.CaptureRecoveryModel(ctx, sd, agent, ompevents.DecisionExpectation{
+		Generation: id.state.Generation, Terminal: id.address, Session: id.session, PID: id.pid,
+	})
+	switch outcome {
+	case ompevents.RecoveryCaptured:
+		if state, ok := ompevents.ReadLaunchState(ctx, sd, agent); ok {
+			return outcome, state
+		}
+	case ompevents.RecoveryCaptureInconclusive:
+		warn("dispatch: the editor is proven but the model baseline of '%s' could not be sampled; the recovery mark stays and independent compact stays registered until a later dispatch captures it", agent)
+	default:
+		warn("dispatch: the editor is proven but the model baseline of '%s' could not be confirmed on its binding; independent compact stays registered until a dispatch clears the mark", agent)
+	}
+	return outcome, id.state
 }

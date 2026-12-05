@@ -158,7 +158,7 @@ func TestWaitJavaScriptStateProbeCases(t *testing.T) {
 		platform.Stdout, platform.Stderr = &out, &errOut
 		t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
 		code := CmdWait([]string{"worker", "--timeout", "100"}, f.ctx, f.env, "")
-		if code != 11 || !strings.Contains(errOut.String(), "warning: quota: agent 'worker' lane=builders kind=claude model=? : Individual quota reached") {
+		if code != 11 || !strings.Contains(errOut.String(), "warning: quota: agent 'worker' lane=build kind=claude model=? : Individual quota reached") {
 			t.Fatalf("wait code=%d stderr=%q", code, errOut.String())
 		}
 		if !strings.Contains(out.String(), `"status":"quota"`) || !strings.Contains(out.String(), `"match":"Individual quota reached"`) {

@@ -41,15 +41,21 @@ func openDispatchRole(sd, agent string) string {
 }
 
 // readOnlyEditSignals returns the signals that make a brief an edit request
-// (the Type line and the literal Owned files items), the edit role to suggest
-// and the remedy text. The dispatch refusal and `lint --role` share it.
-func readOnlyEditSignals(body string) (signals []string, suggested, remedy string) {
+// (the Type line and the literal Owned files items) and the remedy text.
+// The dispatch refusal and `lint --role` share it.
+// SOH-559: a review-classified role (core.IsReviewRole) admits `Type: ui` —
+// a UI review reads the interface without owning files. Every other read-only
+// role keeps the Type-line refusal, and for any role a literal Owned files
+// item still refuses; the accepted UI path runs all later guards as usual.
+func readOnlyEditSignals(body, role string) (signals []string, suggested, remedy string) {
 	typeValue := dispatch.BriefType(body)
-	suggested = "implementer"
 	switch typeValue {
-	case "mechanical", "backend", "ui", "docs":
+	case "mechanical", "backend", "docs":
 		signals = append(signals, "Type: "+typeValue)
-		suggested = map[string]string{"mechanical": "tasker", "backend": "implementer", "ui": "designer", "docs": "documenter"}[typeValue]
+	case "ui":
+		if !core.IsReviewRole(role) {
+			signals = append(signals, "Type: ui")
+		}
 	}
 	// DJA-694: the read-only refusal counts only the literal "Owned files"
 	// title - a scope list under a synonym like "Arquivos" is not an edit
@@ -71,7 +77,7 @@ func readOnlyEditSignals(body string) (signals []string, suggested, remedy strin
 	if !strings.HasPrefix(signals[0], "Owned files") {
 		remedy = "or drop the '" + signals[0] + "' line and the edit sections from the brief"
 	}
-	return signals, suggested, remedy
+	return signals, "implementer", remedy
 }
 
 // quoteRefusalLine makes one printable line for the refusal: control
@@ -129,11 +135,16 @@ func ownedClosingPhrase(text string) bool {
 	return false
 }
 
-func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit bool, ctx *core.Config, env platform.Env, cwd string) {
+// readOnlyEditRefusalCause is the machine-readable reason a --no-wait
+// consumer reads when the dispatch refuses a read-only/edit conflict before
+// any send (SOH-559); the human remedy stays on stderr with exit 2.
+const readOnlyEditRefusalCause = "read-only-edit-conflict"
+
+func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string) {
 	if !core.RoleDeclaredReadOnly(role, env, cwd) {
 		return
 	}
-	signals, suggested, remedy := readOnlyEditSignals(body)
+	signals, suggested, remedy := readOnlyEditSignals(body, role)
 	if len(signals) == 0 {
 		return
 	}
@@ -148,7 +159,102 @@ func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit boo
 	if kind == "omp" {
 		editRole = fmt.Sprintf("spawn an edit-role OMP worker with %s (soho spawn %s --kind omp) and dispatch there", suggested, suggested)
 	}
-	core.DieFriction(fmt.Sprintf("dispatch: brief %s asks for edits (%s) but '%s' %s the read-only role '%s'; nothing was sent. %s, %s", brief, strings.Join(signals, ", "), agent, wording, role, editRole, remedy), 2, frictionLogPath, "dispatch")
+	message := fmt.Sprintf("dispatch: brief %s asks for edits (%s) but '%s' %s the read-only role '%s'; nothing was sent. %s, %s", brief, strings.Join(signals, ", "), agent, wording, role, editRole, remedy)
+	if noWait {
+		// A --no-wait client gets one JSON object on stdout in the existing
+		// error vocabulary: the refusal happens before the report pointer,
+		// the composed prompt and the task pointer exist, so those fields
+		// are empty and report_exists is false. The stderr remedy and exit 2
+		// stay exactly as the foreground command prints them.
+		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "cause", readOnlyEditRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+	}
+	core.DieFriction(message, 2, frictionLogPath, "dispatch")
+}
+
+// lanelessRefusalCause is the machine-readable reason a --no-wait consumer
+// reads when dispatch refuses a role that belongs to no effective lane
+// before any send or task write (SOH-559); the human remedy stays on stderr
+// with exit 3.
+const lanelessRefusalCause = "role-without-lane"
+
+// retiredKindRefusalCause is the machine-readable reason a --no-wait
+// consumer reads when dispatch refuses a worker whose kind was retired
+// (0.5.0): the pane, the roster row and the open task keep their state and
+// nothing was sent; the human remedy stays on stderr with exit 2.
+const retiredKindRefusalCause = "retired-kind"
+
+// legacyPinRefusalCause is the machine-readable reason a --no-wait consumer
+// reads when dispatch refuses a retired role name that belongs to no lane
+// while role.<name>.* settings are configured (SOH-559): the legacy pin
+// must never be silently ignored in favor of the canonical role's provider
+// or model, so the send stops with the migration hint instead.
+const legacyPinRefusalCause = "legacy-role-pin"
+
+// refuseLanelessDispatchRole refuses, before any transport call or task
+// state write, a dispatch whose worker role or effective requested role is a
+// known role outside every effective lane (SOH-559). The worker's persisted
+// role is checked first, so an override to a valid role never makes an
+// unassigned roster worker eligible; the effective requested role (a --role
+// override or an amend's recorded task role) is then checked against the
+// same membership. Unknown roles skip this refusal and keep the existing
+// unknown-role error, and lanes=off keeps the legacy behavior.
+//
+// SOH-559 alias route: membership is decided on the name the shared
+// resolver returns, so a retired name whose canonical role the lane holds
+// dispatches (the persisted name itself stays intact), while a retired name
+// left in no lane but carrying role.<name>.* settings refuses with the
+// migration hint before the send.
+func refuseLanelessDispatchRole(agent, kind, role, rosterRole string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string) {
+	if !core.LanesEnabled(ctx, env) {
+		return
+	}
+	message := ""
+	failed := ""
+	cause := lanelessRefusalCause
+	resRoster := core.ResolveLegacyRoleName(ctx, env, cwd, rosterRole)
+	resRequested := resRoster
+	if role != rosterRole {
+		resRequested = core.ResolveLegacyRoleName(ctx, env, cwd, role)
+	}
+	source := "recorded on the open task"
+	if explicit {
+		source = "given by --role"
+	}
+	switch {
+	case len(resRoster.LegacyKeys) > 0:
+		failed, cause = rosterRole, legacyPinRefusalCause
+		message = fmt.Sprintf("dispatch: '%s' runs retired role '%s', which is in no lane, but %s are configured (kept on disk); nothing was sent. %s", agent, failed, strings.Join(resRoster.LegacyKeys, ", "), core.LegacyRoleMigrationHint(rosterRole, resRoster.LegacyKeys))
+	case dispatchRoleWithoutLane(resRoster, ctx, env, cwd):
+		failed = rosterRole
+		message = fmt.Sprintf("dispatch: '%s' runs role '%s', which is not in any lane (panes=%s); nothing was sent. Add it with lane.<name>.roles, or set lanes=off", agent, failed, core.PanesValue(ctx, env))
+	case role != rosterRole && len(resRequested.LegacyKeys) > 0:
+		failed, cause = role, legacyPinRefusalCause
+		message = fmt.Sprintf("dispatch: retired role '%s' %s is in no lane, but %s are configured (kept on disk); nothing was sent to '%s'. %s", failed, source, strings.Join(resRequested.LegacyKeys, ", "), agent, core.LegacyRoleMigrationHint(role, resRequested.LegacyKeys))
+	case role != rosterRole && dispatchRoleWithoutLane(resRequested, ctx, env, cwd):
+		failed = role
+		message = fmt.Sprintf("dispatch: role '%s' %s is not in any lane (panes=%s); nothing was sent to '%s'. Add it with lane.<name>.roles, or set lanes=off", failed, source, core.PanesValue(ctx, env), agent)
+	}
+	if failed == "" {
+		return
+	}
+	if noWait {
+		// The refusal runs before the report pointer, the composed prompt
+		// and the task pointer exist, so those fields are empty and
+		// report_exists is false, as in the read-only/edit refusal.
+		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", failed, "kind", kind, "cause", cause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+	}
+	core.DieFriction(message, 3, frictionLogPath, "dispatch")
+}
+
+// dispatchRoleWithoutLane reports whether the resolved name belongs to a
+// known role that is in no effective lane. An unknown name returns false:
+// the dispatch keeps its existing unknown-role refusal instead of a lane
+// message for a role that does not exist. The name is the shared resolver's
+// outcome, so an aliased retired name is measured as its canonical role
+// (the canonical target outside the lane configuration still hits the
+// normal out-of-lane refusal).
+func dispatchRoleWithoutLane(res core.LegacyRoleName, ctx *core.Config, env platform.Env, cwd string) bool {
+	return res.Role != "" && core.RoleFile(res.Role, env, cwd) != "" && core.LaneOfRole(ctx, res.Role, env) == ""
 }
 
 // guardOMPDispatchPolicy verifies the selected role against the opening
@@ -186,18 +292,14 @@ func amendmentRoleHeader(roleFile, role, agent string) string {
 	return fmt.Sprintf("The role instructions below replace the role instructions of your previous dispatch.\n\n# Role: %s\n\nYou are running as the `%s` role, agent name `%s`.\n\n%s\n\n", core.FmGet(roleFile, "name"), role, agent, core.RoleBody(roleFile))
 }
 
-// warnSecurityBrief is advisory and never blocks: a brief that declares
-// Type: security sent to an edit-role worker other than critical-implementer
-// points at that role. It reads only the declared Type value (never free
-// text) and the worker's role. With groups on it stays silent unless both
-// the worker's role and critical-implementer belong to a group (a custom
-// team may have neither); read-only roles review security and are silent.
-func warnSecurityBrief(body, brief, agent, role, cwd string, ctx *core.Config, env platform.Env) {
-	if dispatch.BriefType(body) != "security" || role == "critical-implementer" || !core.RoleIsEdit(role, env, cwd) {
+// warnSecurityBrief advises on the launch effort for a declared security edit.
+// Read-only reviews and existing critical or high-effort assignments are silent.
+func warnSecurityBrief(body, brief, agent, role, effort, cwd string, ctx *core.Config, env platform.Env) {
+	if dispatch.BriefType(body) != "security" || role == "critical-implementer" || effort == "xhigh" || effort == "max" || !core.RoleIsEdit(role, env, cwd) {
 		return
 	}
-	if core.LanesEnabled(ctx, env) && (core.LaneOfRole(ctx, role, env) == "" || core.LaneOfRole(ctx, "critical-implementer", env) == "") {
+	if core.LanesEnabled(ctx, env) && (core.LaneOfRole(ctx, role, env) == "" || core.LaneOfRole(ctx, "implementer", env) == "") {
 		return
 	}
-	core.Warn(fmt.Sprintf("brief %s declares Type: security but '%s' is a %s: security work goes to critical-implementer (soho spawn critical-implementer)", brief, agent, role), frictionLogPath, "dispatch")
+	core.Warn(fmt.Sprintf("brief %s declares Type: security and '%s' runs the %s edit role: use a higher-effort worker for critical implementation (soho spawn implementer --effort xhigh)", brief, agent, role), frictionLogPath, "dispatch")
 }

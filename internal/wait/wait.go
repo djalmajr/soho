@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
@@ -363,30 +364,17 @@ func sendAgentKey(svc transport.Services, agent, key string) bool {
 	return svc.Runtime.Keys(context.Background(), transport.Target{ID: agent}, key, false, transport.Call{}).Value
 }
 
-// A fresh full visible read is required after reads that may fall back to
-// visible, and immediately before a wait consumer sends input to Cursor.
-// The screen is also a refusal when it cannot confirm there is no dialog:
-// the recognized approval, a clipped or wrapped approval (inconclusive
-// evidence), or a screen that cannot be read at all — overblocking is
-// preferred to typing into a dialog.
-func cursorMCPBlocked(sd, agent string, svc transport.Services) bool {
-	if rosterKind(sd, agent) != "cursor" {
+// Retired worker kinds take no approval, trust or retry input any more:
+// the guard blocks every wait consumer that would type a key, whatever the
+// screen shows. Observation (reads, captures, the blocked verdict) stays
+// allowed; the operator migrates the row with reopen --kind <active kind>.
+func retiredWorkerBlocked(sd, agent string) bool {
+	retired := agentexec.RetiredKind(rosterKind(sd, agent))
+	if retired == "" {
 		return false
 	}
-	screen, ok := readScreen(svc, agent, "visible", nil)
-	if !ok {
-		sendWarning(fmt.Sprintf("agent '%s' screen cannot be read, so it does not allow confirming there is no dialog; no input was sent", agent))
-		return true
-	}
-	if cursorapproval.CursorMCPApproval(screen) {
-		sendWarning(fmt.Sprintf("agent '%s' requires approval of MCP servers; no input is sent — the operator must answer in the pane", agent))
-		return true
-	}
-	if cursorapproval.PartialMCPDialog(screen) {
-		sendWarning(fmt.Sprintf("agent '%s' screen does not allow confirming there is no dialog; no input was sent", agent))
-		return true
-	}
-	return false
+	sendWarning(fmt.Sprintf("agent '%s' runs the retired worker kind '%s'; no input is sent — release it with --close or reopen it with an active kind (see: soho kinds)", agent, retired))
+	return true
 }
 
 func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
@@ -419,7 +407,7 @@ func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
 	if len(line) > 2 {
 		kind = line[2]
 	}
-	if cursorMCPBlocked(sd, agent, svc) {
+	if retiredWorkerBlocked(sd, agent) {
 		return false
 	}
 	key := "enter"
@@ -455,7 +443,7 @@ func retryNotReceived(sd, agent, marker string, ctx *core.Config, env platform.E
 	}
 	now := platform.Now().Unix()
 	screen, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
-	if cursorMCPBlocked(sd, agent, svc) {
+	if retiredWorkerBlocked(sd, agent) {
 		return "blocked"
 	}
 	// The retry Enter needs the same composer proof as the dispatch: a
@@ -522,8 +510,11 @@ func reportStableAt(sd, agent, identity string) (int64, bool) {
 }
 
 // reportAgentState checks report completion for wait and blocking dispatch.
-// Failed or missing panes preserve the report's authority.
-func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.Services, env platform.Env, stable bool, identity string) string {
+// Failed or missing panes preserve the report's authority. atomicFinal is
+// the caller's pre-computed GH-565 fast-path verdict (atomicAssignedReport):
+// a pane still reporting working then settles at once, on the same done
+// side effects as every other final report.
+func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.Services, env platform.Env, stable bool, identity string, atomicFinal bool) string {
 	max := reportWorkingMax(ctx, env)
 	done := func() string {
 		if !core.Nowrite(env) {
@@ -590,6 +581,13 @@ func reportAgentState(sd, agent, report string, ctx *core.Config, svc transport.
 			}
 		}
 	case "working":
+		if atomicFinal {
+			// Keep status consistent with wait while the pane works.
+			if !core.Nowrite(env) {
+				writeWaitFile(sd, agent, "report-working-final", identity+"\n")
+			}
+			return done()
+		}
 		if !stable && !hasTimer {
 			return "pending"
 		}
@@ -765,8 +763,12 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		_, hasTimer := reportStableAt(sd, agent, identity)
 		final, _ := readWaitFile(sd, agent, "report-working-final")
 		settled, _ := readWaitFile(sd, agent, "report-settled")
-		if (ok && strings.TrimSpace(prev) == size) || hasTimer || final == identity || settled == identity {
-			return reportAgentState(sd, agent, report, ctx, svc, env, true, identity)
+		// GH-565: the atomic fast path decides on the first poll that finds
+		// the exact assigned report complete, without the size-stability
+		// pair the grace path needs.
+		atomicFinal := atomicAssignedReport(sd, agent, report, env)
+		if atomicFinal || (ok && strings.TrimSpace(prev) == size) || hasTimer || final == identity || settled == identity {
+			return reportAgentState(sd, agent, report, ctx, svc, env, true, identity, atomicFinal)
 		}
 		removeWaitFile(sd, agent, "report-stable-at")
 		removeWaitFile(sd, agent, "report-working-final")
@@ -1108,7 +1110,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			}
 			report := core.LastReport(sd, agent)
 			prompt := fmt.Sprintf("The model provider was at capacity and your last request failed. Continue the task from where you stopped; do not redo finished steps. When finished, write your report to %s and reply with only that path.", report)
-			if cursorMCPBlocked(sd, agent, svc) {
+			if retiredWorkerBlocked(sd, agent) {
 				return "blocked"
 			}
 			sent := svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: prompt}, transport.Call{})
@@ -1145,7 +1147,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 	}
 	if queuedPending {
 		recent, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
-		if cursorMCPBlocked(sd, agent, svc) {
+		if retiredWorkerBlocked(sd, agent) {
 			return "blocked"
 		}
 		promptPath := QueuedPromptPath(queuedText, sd, agent)
@@ -1217,9 +1219,9 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		since = float64(now)
 	}
 	if float64(now)-since >= grace {
-		// A still screen that counts a background shell or Monitor is an
-		// agent that resumes on its own when the task ends: keep waiting
-		// for its report instead of settling.
+		// A still screen that counts a live background task is an agent that
+		// resumes on its own when it ends (claude) or may stay idle after it
+		// (opencode): keep waiting for the report instead of settling.
 		if snippet := backgroundTaskMatch(rosterKind(sd, agent), visible(), ctx, env); snippet != "" {
 			if _, noted := readWaitFile(sd, agent, "background-noted"); !noted {
 				writeWaitFile(sd, agent, "background-noted", "")
@@ -1242,19 +1244,23 @@ const backgroundTaskSnippetMax = 80
 // backgroundTaskMatch reports the text of the kind's background_patterns
 // match in the last lines of the screen, or "" when the kind has no pattern,
 // the pattern does not compile, or nothing matches. Each line is tried, then
-// that line and the next one joined by a space, so a footer a narrow pane
-// wraps in two still matches; the first match from the top wins.
+// that line and the next one joined by a space (the first match from the top
+// wins), except the shipped opencode default: footerBackgroundTaskMatch below.
 func backgroundTaskMatch(kind, screen string, ctx *core.Config, env platform.Env) string {
 	if kind == "" {
 		return ""
 	}
-	pattern := core.Cfg(ctx, core.BackgroundPatternKey(kind), "", env)
+	key := core.BackgroundPatternKey(kind)
+	pattern := core.Cfg(ctx, key, "", env)
 	if pattern == "" {
 		return ""
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return ""
+	}
+	if kind == "opencode" && core.CfgSource(ctx, key, env) == "defaults" {
+		return footerBackgroundTaskMatch(re, screen)
 	}
 	lines := LastNonEmptyLines(screen, backgroundTaskLines)
 	for i := range lines {
@@ -1267,11 +1273,7 @@ func backgroundTaskMatch(kind, screen string, ctx *core.Config, env platform.Env
 		}
 		for _, text := range candidates {
 			if loc := re.FindStringIndex(text); loc != nil {
-				snippet := []rune(text[loc[0]:loc[1]])
-				if len(snippet) > backgroundTaskSnippetMax {
-					snippet = snippet[:backgroundTaskSnippetMax]
-				}
-				return string(snippet)
+				return backgroundTaskSnippet(text, loc)
 			}
 		}
 	}
@@ -1787,6 +1789,9 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					sendWarning(fmt.Sprintf("timeout waiting for '%s'; it may still be working (state: %s). Run: soho wait %s --timeout %s", agent, tag, agent, core.FormatTimeoutMS(int64(timeoutMs*2))))
 				} else {
 					sendWarning(fmt.Sprintf("timeout waiting for '%s'; it may still be working (state: %s)", agent, tag))
+				}
+				if hint := foregroundProcessHint(screen); hint != "" {
+					_, _ = fmt.Fprintf(platform.Stderr, "soho: %s: %s\n", agent, strings.TrimPrefix(hint, ". "))
 				}
 			}
 			return 9
@@ -2449,4 +2454,43 @@ func managedApprovalTool(ctx context.Context, sd, agent string, st stateProbe, s
 		return ""
 	}
 	return tool
+}
+
+// footerBackgroundTaskMatch is the anchor of the shipped opencode default
+// (GitHub #549 review, F1): the live child counters only mean a running task
+// on the prompt footer row itself, the last non-empty line of the screen.
+// The row above it is joined to the footer solely so a footer the pane wraps
+// in two still matches, and only when the match itself spans that wrap
+// boundary; a complete counter on a transcript row is quoted text, not a
+// live footer, even immediately above the footer — the same rule the codex
+// dialog check uses for its footer row.
+func footerBackgroundTaskMatch(re *regexp.Regexp, screen string) string {
+	lines := LastNonEmptyLines(screen, 2)
+	if len(lines) == 0 {
+		return ""
+	}
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if loc := re.FindStringIndex(last); loc != nil {
+		return backgroundTaskSnippet(last, loc)
+	}
+	if len(lines) < 2 {
+		return ""
+	}
+	prev := strings.TrimSpace(lines[len(lines)-2])
+	joined := prev + " " + last
+	for _, loc := range re.FindAllStringIndex(joined, -1) {
+		if loc[0] < len(prev) && loc[1] > len(prev)+1 {
+			return backgroundTaskSnippet(joined, loc)
+		}
+	}
+	return ""
+}
+
+// backgroundTaskSnippet cuts one matched span to the notice's cap.
+func backgroundTaskSnippet(text string, loc []int) string {
+	snippet := []rune(text[loc[0]:loc[1]])
+	if len(snippet) > backgroundTaskSnippetMax {
+		snippet = snippet[:backgroundTaskSnippetMax]
+	}
+	return string(snippet)
 }

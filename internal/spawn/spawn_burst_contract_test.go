@@ -63,6 +63,14 @@ func burstConfig(f *spawnFixture, kv ...string) {
 	}
 }
 
+// burstStockLanes injects the SOH-559 shipped preset as explicit lane roles
+// so a case can put a legacy role (for example documenter) on the builders
+// lane while the reviewers lane keeps its one-slot behavior. Any lane.roles
+// key replaces the whole preset, so both lanes are always injected together.
+func burstStockLanes(f *spawnFixture, buildersRoles string) {
+	burstConfig(f, "lane_builders_roles", buildersRoles, "lane_reviewers_roles", "reviewer,inspector")
+}
+
 // burst12Row is the 12-column legacy roster line: a resident lane worker
 // without the burst, args and effort columns. The pane id drops the hyphens
 // of the worker name (the legacy p-build2 / p-review2 shape) so it lines up
@@ -134,8 +142,11 @@ func burstAgentStarts(calls []fakecli.Call) []string {
 func TestSpawnBurstContract(t *testing.T) {
 	t.Run("flex full builders opens a documenter burst with the exact 16-column roster row", func(t *testing.T) {
 		// (a) At panes=2 the busy builder holds the only regular builders slot.
+		// SOH-559: the documenter rides a custom builders lane (the shipped
+		// preset builders only carry implementer and scouter).
 		f := burstFixture(t, []burstLive{{"implementer", "p-implementer", "working"}})
 		burstConfig(&f, "pane_mode", "flex", "panes", "2")
+		burstStockLanes(&f, "implementer,scouter,documenter")
 		f.roster(t, burst12Row("implementer", "implementer", "builders"))
 		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"documenter"})
 		if code != 0 {
@@ -188,6 +199,7 @@ func TestSpawnBurstContract(t *testing.T) {
 	t.Run("flex uses an available builders slot for the documenter", func(t *testing.T) {
 		f := burstFixture(t, nil)
 		burstConfig(&f, "pane_mode", "flex", "panes", "2")
+		burstStockLanes(&f, "implementer,scouter,documenter")
 		f.roster(t)
 		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"documenter"})
 		if code != 0 {
@@ -206,9 +218,12 @@ func TestSpawnBurstContract(t *testing.T) {
 	t.Run("strict full builders refuses 10 with no new row and no start", func(t *testing.T) {
 		// (b) the strict mode (the default) never opens a burst: the
 		// documenter sits in builders, and a full group is busy 10.
+		// SOH-559: a custom builders lane carries the documenter and keeps the
+		// two-slot builders capacity the panes=3 preset had.
 		f := burstFixture(t, []burstLive{{"build", "p-build", "working"}, {"build-2", "p-build2", "working"}})
-		burstConfig(&f, "panes", "3")
-		f.roster(t, burst12Row("build", "implementer", "build"), burst12Row("build-2", "tasker", "build"))
+		burstConfig(&f, "panes", "3", "lane_builders_panes", "2")
+		burstStockLanes(&f, "implementer,scouter,documenter")
+		f.roster(t, burst12Row("build", "implementer", "builders"), burst12Row("build-2", "tasker", "builders"))
 		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"documenter"})
 		if code != 10 {
 			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -257,7 +272,7 @@ func TestSpawnBurstContract(t *testing.T) {
 			t.Fatalf("roster rows=%d, want 2: %v", len(rows), rows)
 		}
 		fields := strings.Split(rows[1], "\t")
-		if fields[0] != "reviewer-2" || fields[12] != "burst" || fields[11] != "reviewers" {
+		if fields[0] != "reviewer-2" || fields[12] != "burst" || fields[11] != "review" {
 			t.Fatalf("the reviewer-2 roster row lacks the burst marker or lane: %q", rows[1])
 		}
 		starts := burstAgentStarts(calls)
@@ -280,13 +295,13 @@ func TestSpawnBurstContract(t *testing.T) {
 		if got := burstJSONString(t, obj, "status", "d"); got != "busy" {
 			t.Fatalf("status=%q, want busy; %s", got, stdout)
 		}
-		if got := burstJSONString(t, obj, "lane", "d"); got != "reviewers" {
-			t.Fatalf("lane=%q, want reviewers; %s", got, stdout)
+		if got := burstJSONString(t, obj, "lane", "d"); got != "review" {
+			t.Fatalf("lane=%q, want review; %s", got, stdout)
 		}
 		if got := burstJSONString(t, obj, "name", "d"); got != "reviewer" {
 			t.Fatalf("name=%q, want reviewer; %s", got, stdout)
 		}
-		if !strings.Contains(stderr, "lane 'reviewers' is full (2 of 1: reviewer reviewer-2)") {
+		if !strings.Contains(stderr, "lane 'review' is full (2 of 1: reviewer reviewer-2)") {
 			t.Fatalf("stderr=%q", stderr)
 		}
 		rows := burstRosterRows(t, f)
@@ -321,12 +336,15 @@ func TestSpawnBurstContract(t *testing.T) {
 		}
 	})
 
-	t.Run("a role outside flex_roles refuses 10 with the role hint", func(t *testing.T) {
-		// (e) a role outside flex_roles may not use the temporary panel: the
-		// capacity-0 reviewers group refuses it with the role message (busy 10).
-		f := burstFixture(t, nil)
+	t.Run("a role outside flex_roles refuses 10 on the full lane", func(t *testing.T) {
+		// (e) a role outside flex_roles may not use the temporary panel.
+		// SOH-559: the review lane has one slot at every pane count, so
+		// the refused burst surfaces as the full-lane refusal naming the
+		// occupant (busy 10).
+		f := burstFixture(t, []burstLive{{"reviewer", "p-reviewer", "working"}})
 		burstConfig(&f, "pane_mode", "flex", "panes", "2", "flex_roles", "documenter")
-		f.roster(t)
+		burstStockLanes(&f, "implementer,scouter,documenter")
+		f.roster(t, burst12Row("reviewer", "reviewer", "reviewers"))
 		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"reviewer"})
 		if code != 10 {
 			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -338,66 +356,67 @@ func TestSpawnBurstContract(t *testing.T) {
 		if got := burstJSONString(t, obj, "lane", "e"); got != "reviewers" {
 			t.Fatalf("lane=%q, want reviewers; %s", got, stdout)
 		}
-		if got := burstJSONString(t, obj, "name", "e"); got != "" {
-			t.Fatalf("name=%q, want empty; %s", got, stdout)
+		if got := burstJSONString(t, obj, "name", "e"); got != "reviewer" {
+			t.Fatalf("name=%q, want the lane occupant; %s", got, stdout)
 		}
-		if !strings.Contains(stderr, "role 'reviewer' may not use the temporary panel (flex_roles=documenter)") {
+		if !strings.Contains(stderr, "lane 'reviewers' is full (1 of 1: reviewer). Run 'wait reviewer', then dispatch.") {
 			t.Fatalf("stderr=%q", stderr)
 		}
-		if rows := burstRosterRows(t, f); len(rows) != 0 {
-			t.Fatalf("the refusal wrote a roster row: %v", rows)
+		if rows := burstRosterRows(t, f); len(rows) != 1 {
+			t.Fatalf("the refusal changed the roster: %v", rows)
 		}
 		if starts := burstAgentStarts(calls); len(starts) != 0 {
 			t.Fatalf("the refusal opened a worker: %v", starts)
 		}
 	})
 
-	t.Run("flex_extra 0 refuses with the none hint", func(t *testing.T) {
-		// (f) flex_extra=0: no temporary panel at all (the lane message with
-		// no live temporary workers).
-		f := burstFixture(t, nil)
+	t.Run("flex_extra 0 refuses on the full lane", func(t *testing.T) {
+		// (f) flex_extra=0: no temporary panel at all. SOH-559: the
+		// review lane has its regular slot at panes=2, so the case fills
+		// it; with no temporary slot the refusal is the full-lane message
+		// naming the occupant.
+		f := burstFixture(t, []burstLive{{"reviewer", "p-reviewer", "working"}})
 		burstConfig(&f, "pane_mode", "flex", "panes", "2", "flex_extra", "0")
-		f.roster(t)
+		f.roster(t, burst12Row("reviewer", "reviewer", "reviewers"))
 		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"reviewer"})
 		if code != 10 {
 			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 		obj := burstJSON(t, stdout, "f")
-		if got := burstJSONString(t, obj, "lane", "f"); got != "reviewers" {
-			t.Fatalf("lane=%q, want reviewers; %s", got, stdout)
+		if got := burstJSONString(t, obj, "lane", "f"); got != "review" {
+			t.Fatalf("lane=%q, want review; %s", got, stdout)
 		}
-		if got := burstJSONString(t, obj, "name", "f"); got != "" {
-			t.Fatalf("name=%q, want empty; %s", got, stdout)
-		}
-		if !strings.Contains(stderr, "lane 'reviewers' only takes a temporary worker (pane_mode=flex) and none is free: flex_extra=0, live temporary workers: none. Raise flex_extra.") {
+		if !strings.Contains(stderr, "lane 'review' is full (1 of 1: reviewer). Run 'wait reviewer', then dispatch.") {
 			t.Fatalf("stderr=%q", stderr)
 		}
-		if rows := burstRosterRows(t, f); len(rows) != 0 {
-			t.Fatalf("the refusal wrote a roster row: %v", rows)
+		if rows := burstRosterRows(t, f); len(rows) != 1 {
+			t.Fatalf("the refusal changed the roster: %v", rows)
 		}
 		if starts := burstAgentStarts(calls); len(starts) != 0 {
 			t.Fatalf("the refusal opened a worker: %v", starts)
 		}
 	})
 
-	t.Run("two live bursts are listed and the remedy names the first", func(t *testing.T) {
-		// (f2) the burst slot is taken by live temporary workers: the lane
-		// message lists them (all lanes) and names the first one for release.
+	t.Run("two live bursts exhaust the temporary slot on the full lane", func(t *testing.T) {
+		// (f2) the burst slots are taken by live temporary workers: the
+		// SOH-559 preset review lane (one slot, panes=2) is held by the
+		// live burst, so the refusal names that occupant (busy 10). The
+		// roster keeps the documenter burst in builders untouched.
 		f := burstFixture(t, []burstLive{{"docs", "p-docs", "working"}, {"review-2", "p-review2", "working"}})
 		burstConfig(&f, "pane_mode", "flex", "panes", "2")
-		f.roster(t, burst13Row("docs", "documenter", "builders"), burst13Row("review-2", "reviewer", "review"))
+		f.roster(t, burst13Row("docs", "documenter", "builders"), burst13Row("review-2", "reviewer", "reviewers"))
 		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"reviewer"})
 		if code != 10 {
 			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 		obj := burstJSON(t, stdout, "f2")
-		if got := burstJSONString(t, obj, "lane", "f2"); got != "reviewers" {
-			t.Fatalf("lane=%q, want reviewers; %s", got, stdout)
+		if got := burstJSONString(t, obj, "lane", "f2"); got != "review" {
+			t.Fatalf("lane=%q, want review; %s", got, stdout)
 		}
 		if got := burstJSONString(t, obj, "name", "f2"); got != "review-2" {
 			t.Fatalf("name=%q, want review-2; %s", got, stdout)
 		}
-		if !strings.Contains(stderr, "lane 'reviewers' only takes a temporary worker (pane_mode=flex) and none is free: flex_extra=1, live temporary workers: docs, review-2. Release one (release docs), or raise flex_extra.") {
+		if !strings.Contains(stderr, "lane 'review' is full (1 of 1: review-2). Run 'wait review-2', then dispatch.") {
 			t.Fatalf("stderr=%q", stderr)
 		}
 		if rows := burstRosterRows(t, f); len(rows) != 2 {
@@ -413,8 +432,10 @@ func TestSpawnBurstContract(t *testing.T) {
 		// with an idle burst documenter reuses it (no new pane, no burst key).
 		// The row makes the compatible cwd, kind, model, effort and approvals
 		// explicit so the reuse gates line up with the request.
+		// SOH-559: the documenter rides a custom builders lane here too.
 		f := burstFixture(t, []burstLive{{"docs", "p-docs", "idle"}})
 		burstConfig(&f, "pane_mode", "flex")
+		burstStockLanes(&f, "implementer,scouter,documenter")
 		f.roster(t, strings.Join([]string{"docs", "p-docs", "grok", "documenter", "xai", "1", f.cwd, "now", "", "auto", "documenter", "builders", "burst", "", "high", "none"}, "\t"))
 		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"documenter", "--kind", "grok"})
 		if code != 0 {

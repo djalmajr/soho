@@ -119,27 +119,26 @@ func TestDoctorTM6LaneWarnings(t *testing.T) {
 	t.Run(`doctor: split_max_panes is checked against 1 + max_workers (greater and no-room warn)`, func(t *testing.T) { // A9: the reference is 1 + the effective max_workers (the frozen JS text was panes-based)
 		// Mutation captured: comparing the split cap to panes alone instead of 1 + max_workers moves both warning boundaries.
 		env, root := tm6DoctorEnv(t)
+		// SOH-559: the two-lane preset gives max_workers=4 (strict) and 5
+		// (flex, +1 temporary), so both warning boundaries move one down.
 		for _, tc := range []struct {
 			values map[string]string
 			want   string
 		}{
 			{map[string]string{"panes": "4", "pane_mode": "flex", "split_max_panes": "4"}, "leaves no room for the whole team"},
 			{map[string]string{"panes": "4", "pane_mode": "flex", "split_max_panes": "5"}, "leaves no room for the whole team"},
-			{map[string]string{"panes": "4", "pane_mode": "flex", "split_max_panes": "7"}, "no split cap diagnostic"},
-			{map[string]string{"panes": "4", "pane_mode": "flex", "split_max_panes": "8"}, "greater than 1 + max_workers=6"},
-			{map[string]string{"panes": "4", "split_max_panes": "6"}, ""},
-			{map[string]string{"panes": "4", "split_max_panes": "7"}, "greater than 1 + max_workers=5"},
+			{map[string]string{"panes": "4", "pane_mode": "flex", "split_max_panes": "6"}, "no split cap diagnostic"},
+			{map[string]string{"panes": "4", "pane_mode": "flex", "split_max_panes": "8"}, "greater than 1 + max_workers=5"},
+			{map[string]string{"panes": "4", "split_max_panes": "5"}, "no split cap diagnostic"},
+			{map[string]string{"panes": "4", "split_max_panes": "7"}, "greater than 1 + max_workers=4"},
 		} {
 			var out strings.Builder
 			doctorLaneWarnings(tm6DoctorConfig(tc.values, "project"), env, root, &Say{Out: &out})
 			if tc.want != "" && tc.want != "no split cap diagnostic" && !strings.Contains(out.String(), tc.want) {
 				t.Fatalf("missing %q in %s", tc.want, out.String())
 			}
-			if tc.want == "no split cap diagnostic" && strings.Contains(out.String(), "split_max_panes=7") {
+			if tc.want == "no split cap diagnostic" && strings.Contains(out.String(), "split_max_panes="+tc.values["split_max_panes"]) {
 				t.Fatalf("unexpected exact-cap warning: %s", out.String())
-			}
-			if tc.want == "" && strings.Contains(out.String(), "leaves no room") {
-				t.Fatalf("unexpected flex warning: %s", out.String())
 			}
 		}
 	})
@@ -168,8 +167,8 @@ func TestDoctorTM6LaneWarnings(t *testing.T) {
 	t.Run(`doctorLaneWarnings: a group effort from a lower layer still applies`, func(t *testing.T) { // JS: "doctorLaneWarnings: a group effort from a lower layer still applies"
 		// Group effort and kind use independent keys.
 		env, root := tm6DoctorEnv(t)
-		ctx := tm6DoctorConfig(map[string]string{"panes": "3", "lane_reviewers_kind": "codex", "lane_reviewers_effort": "low"}, "project")
-		ctx.Entries["lane_reviewers_effort"] = core.ConfigEntry{Value: "low", Source: "user"}
+		ctx := tm6DoctorConfig(map[string]string{"panes": "3", "lane_review_kind": "codex", "lane_review_effort": "low"}, "project")
+		ctx.Entries["lane_review_effort"] = core.ConfigEntry{Value: "low", Source: "user"}
 		var out strings.Builder
 		doctorLaneWarnings(ctx, env, root, &Say{Out: &out})
 		if got := core.ResolveRoleSettings("reviewer", ctx, env, root, core.RoleFlags{}); got.Effort != "low" || strings.Contains(out.String(), "ignored lane effort") {
@@ -372,8 +371,10 @@ func TestDoctorTM6LaneWarnings(t *testing.T) {
 		if got := usedKinds(ctx, env, root); len(got) != 0 {
 			t.Fatalf("planner contributed kinds: %v", got)
 		}
-		ctx = tm6DoctorConfig(map[string]string{"panes": "2", "lane_builders_kind": "grok", "lane_planners_kind": "grok"}, "project")
-		if got := usedKinds(ctx, env, root); len(got) != 1 || got[0] != "grok" {
+		// SOH-559: the preset has build and review, so a planners lane
+		// kind contributes nothing while the two lane kinds win.
+		ctx = tm6DoctorConfig(map[string]string{"panes": "2", "lane_build_kind": "grok", "lane_review_kind": "claude", "lane_planners_kind": "grok"}, "project")
+		if got := strings.Join(usedKinds(ctx, env, root), " "); got != "claude grok" {
 			t.Fatalf("lane kind wins: %v", got)
 		}
 		ctx = tm6DoctorConfig(map[string]string{"lanes": "off"}, "project")

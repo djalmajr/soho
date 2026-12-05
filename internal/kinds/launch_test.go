@@ -398,7 +398,7 @@ func TestResolveLaunchProfile_NonNativePassthrough(t *testing.T) {
 		{"opencode", "prov/model", "", "", []string{"-m", "prov/model"}, ""},
 		{"opencode", "prov/model", "", "HC", []string{"-m", "prov/model"}, ""},
 		{"claude", "", "high", "hc", nil, ""},
-		{"cursor", "grok-x", "high", "hc", nil, ""},
+		{"cursor", "grok-x", "high", "hc", nil, "no model mapping for kind 'cursor'; model ignored"},
 		{"zzz", "prov/model", "", "hc", nil, "no model mapping for kind 'zzz'; model ignored"},
 	}
 	for _, tc := range cases {

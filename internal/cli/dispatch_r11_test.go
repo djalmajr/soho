@@ -32,7 +32,7 @@ type r11Case struct {
 	question, noWait, authScreen bool
 	appendAuth                   bool
 	noRecent                     bool
-	cursorPlan                   bool
+	plusPlan                     bool
 }
 
 func TestDispatchR11D58AuthScreens(t *testing.T) {
@@ -341,8 +341,12 @@ func newR11Fixture(t *testing.T, tc r11Case) *r11Fixture {
 		t.Fatal(err)
 	}
 	model, kind, family := "grok-4.7", "grok", "xai"
-	if tc.cursorPlan {
-		model, kind = "grok-4.7-xhigh", "cursor"
+	if tc.plusPlan {
+		// The captured "Model unavailable on Plus" provider text came from
+		// the retired Cursor kind with an effort-suffixed model; the plan
+		// detection itself is kind-independent, so the fixture replays it
+		// on grok.
+		model, kind = "grok-4.7-xhigh", "grok"
 	}
 	if tc.question || tc.input {
 		model, kind, family = "gpt-5", "codex", "openai"
@@ -411,7 +415,7 @@ func newR11Fixture(t *testing.T, tc r11Case) *r11Fixture {
 		{Argv: []string{"agent", "read", "worker", "--source", "visible", "--lines", "20"}, Stdout: screen},
 		{Argv: []string{"agent", "read", "worker", "--source", "visible", "--lines", "40"}, Stdout: screen},
 	}
-	if tc.cursorPlan {
+	if tc.plusPlan {
 		visible = append(visible, fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Stdout: screen})
 	}
 	if tc.input {

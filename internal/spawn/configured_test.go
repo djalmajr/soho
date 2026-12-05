@@ -62,7 +62,10 @@ func TestConfiguredSpawnReuseConsumer(t *testing.T) {
 				row := []string{"old", "p-old", "opencode", "scouter", "opencode", "1", f.cwd, "now", "provider/model#variant", "ask", "scouter", "", "", "", "high"}
 				if mode.requestedName != "" {
 					f.env["SOHO_LANES"] = "on"
-					for k, v := range map[string]string{"lane_build_roles": "worker", "lane_build_kind": "opencode", "lane_build_panes": "1"} {
+					// SOH-559: the roster row below sits in the build lane
+					// because the build lane itself lists its scouter role;
+					// the recorded column decides nothing on its own.
+					for k, v := range map[string]string{"lane_build_roles": "worker,scouter", "lane_build_kind": "opencode", "lane_build_panes": "1"} {
 						f.ctx.Entries[k] = core.ConfigEntry{Value: v, Source: "project"}
 						f.ctx.Order = append(f.ctx.Order, k)
 					}
@@ -620,20 +623,39 @@ func TestConfiguredSpawnProfileRouting(t *testing.T) {
 		kind, mode, selector, model string
 		named                       bool
 		bad                         bool
+		flagModel                   bool // selection provenance "flag" (the caller asked for it)
 	}{
-		{"grok", "", "invalid", "", false, false}, {"opencode", "", "", "bad", false, false},
-		{"opencode", "", "legacy", "bad", false, false}, {"opencode", "hc", "invalid", "provider/model", true, false},
-		{"opencode", "", "v2", "provider/model", true, false}, {"opencode", "herdr", "v2", "provider/model", true, false},
-		{"opencode", "unknown", "v2", "provider/model", false, true},
+		{"grok", "", "invalid", "", false, false, false}, {"opencode", "", "", "bad", false, false, false},
+		{"opencode", "", "legacy", "bad", false, false, false}, {"opencode", "hc", "invalid", "provider/model", true, false, false},
+		{"opencode", "", "v2", "provider/model", true, false, false}, {"opencode", "herdr", "v2", "provider/model", true, false, false},
+		{"opencode", "unknown", "v2", "provider/model", false, true, false},
+		// fx resolves its native profile only on native Core; the legacy
+		// transport refuses before any pane or terminal exists.
+		{"fx", "hc", "", "provider/model", true, false, false}, {"fx", "", "", "", false, true, false}, {"fx", "herdr", "", "", false, true, false},
+		// crush carries its native profile on hc only: the legacy TUI
+		// refuses (no pane contract yet), and the empty mcp choice behaves
+		// as inherit for the profile name. Under inherit an inherited
+		// selection launches unpinned; an explicit one refuses, because
+		// SoHo never writes the inherited layers.
+		{"crush", "hc", "invalid", "", true, false, false}, {"crush", "", "invalid", "", false, true, false},
+		{"crush", "hc", "invalid", "openai/gpt-5", true, false, false},
+		{"crush", "hc", "invalid", "openai/gpt-5", false, true, true},
 	} {
-		t.Run(tc.kind+"/"+tc.mode+"/"+tc.selector, func(t *testing.T) {
+		t.Run(tc.kind+"/"+tc.mode+"/"+tc.selector+"/"+tc.model, func(t *testing.T) {
 			env := platform.Env{"SOHO_TRANSPORT": tc.mode, "SOHO_OPENCODE_TUI_PROFILE": tc.selector}
-			p, err := resolveSpawnLaunchProfile(tc.kind, tc.model, "", ctx, env)
+			res := core.RoleSettings{}
+			if tc.flagModel {
+				res.ModelFrom = "flag"
+			}
+			p, err := resolveSpawnLaunchProfile(spawnOptions{mcp: "inherit"}, t.TempDir(), tc.kind, tc.model, "", res, ctx, env, nil)
 			if (err != nil) != tc.bad || (p.Name != "") != tc.named {
 				t.Fatalf("profile=%+v err=%v", p, err)
 			}
-			if tc.kind != "opencode" && !reflect.DeepEqual(p, kinds.LaunchProfile{}) {
+			if tc.kind != "opencode" && tc.kind != "fx" && tc.kind != "crush" && !reflect.DeepEqual(p, kinds.LaunchProfile{}) {
 				t.Fatal("other kind read selector")
+			}
+			if tc.kind == "fx" && tc.named && p.Name != kinds.FxNativeProfile {
+				t.Fatalf("profile=%q, want %q", p.Name, kinds.FxNativeProfile)
 			}
 		})
 	}

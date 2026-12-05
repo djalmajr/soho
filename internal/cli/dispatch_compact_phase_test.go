@@ -338,16 +338,20 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 		clockStep                           time.Duration
 		sends                               int
 		replaceAfterScreen                  bool
+		amend                               bool
+		keepForeignMarker                   bool
 	}{
 		{name: "idle", state: idle, screen: empty, ending: compactScreens.piFailed, sends: 1},
 		{name: "busy", state: strings.Replace(idle, `"idle"`, `"working"`, 1), screen: empty, ending: compactScreens.piFailed},
 		{name: "draft", state: idle, screen: strings.Replace(empty, "\n\n", "\nunsent draft\n", 1), ending: compactScreens.piFailed},
+		{name: "amendment keeps the open task", state: idle, screen: strings.Replace(empty, "\n\n", "\nunsent draft\n", 1), ending: compactScreens.piFailed, amend: true},
 		{name: "different session", state: strings.Replace(idle, "session-1", "session-2", 1), screen: empty, ending: compactScreens.piFailed},
 		{name: "different session after screen", state: strings.Replace(idle, "session-1", "session-2", 1), screen: empty, ending: compactScreens.piFailed, replaceAfterScreen: true},
 		{name: "different pane", state: strings.Replace(idle, `"p1"`, `"p2"`, 1), screen: empty, ending: compactScreens.piFailed},
 		{name: "identity unavailable", state: compactPhaseIdleJSON, screen: empty, ending: compactScreens.piFailed},
 		{name: "working border", state: idle, screen: "── Working ──────────────\n\n────────────────────────\n", ending: compactScreens.piFailed},
 		{name: "pending receipt", state: idle, screen: empty, ending: compactScreens.piFailed, marker: "worker.not-received"},
+		{name: "foreign marker", state: idle, screen: empty, ending: compactScreens.piFailed, keepForeignMarker: true},
 		{name: "matching prose", state: idle, screen: empty, ending: "Pi reported Compaction failed: example from the transcript\n"},
 		{name: "timeout", state: idle, screen: empty, ending: "> /compact\n", clockStep: 400 * time.Second},
 	} {
@@ -357,6 +361,25 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 				step = 500 * time.Millisecond
 			}
 			f := newCompactPhaseDispatchFixture(t, "", step)
+			retryBrief := filepath.Join(f.root, "retry brief.md")
+			if err := os.Rename(f.brief, retryBrief); err != nil {
+				t.Fatal(err)
+			}
+			f.brief = retryBrief
+			args := []string{"worker", f.brief, "--compact", "--no-wait"}
+			pointerPath := taskreport.TaskReportPointerPath(f.stateDir, "worker")
+			var previousPointer string
+			if tc.amend {
+				previous := filepath.Join(f.stateDir, "reports", "previous.md")
+				if err := writeReportPointer(filepath.Join(f.stateDir, "last-report-worker"), previous); err != nil {
+					t.Fatal(err)
+				}
+				if err := taskreport.WriteTaskReportPointer(f.stateDir, "worker", jsonjs.O("current", previous, "role", "implementer")); err != nil {
+					t.Fatal(err)
+				}
+				previousPointer = mustRead(t, pointerPath)
+				args = append(args, "--amend")
+			}
 			rosterPath := filepath.Join(f.stateDir, "agents.tsv")
 			row := core.RosterLine(f.stateDir, "worker")
 			row = strings.Replace(row, "\tcodex\t", "\tpi\t", 1)
@@ -374,6 +397,10 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 			if tc.sends == 1 || tc.replaceAfterScreen {
 				release = filepath.Join(f.root, "release")
 			}
+			var compactRelease string
+			if tc.keepForeignMarker {
+				compactRelease = filepath.Join(f.root, "release-compact")
+			}
 			firstFallback := tc.state
 			if tc.replaceAfterScreen {
 				firstFallback = idle
@@ -387,7 +414,7 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 				{Argv: compactReadArgv("worker"), Stdout: tc.ending},
 				{Argv: visible, Stdout: tc.screen, WaitFile: release},
 				{Argv: []string{"pane", "send-text", "p1", "/compact"}, Stdout: `{"result":{}}`},
-				{Argv: []string{"pane", "send-keys", "p1", "Enter"}, Stdout: `{"result":{}}`},
+				{Argv: []string{"pane", "send-keys", "p1", "Enter"}, WaitFile: compactRelease, Stdout: `{"result":{}}`},
 				{Argv: []string{"agent", "list"}, ArgvPrefix: true, Stdout: `{"result":{"agents":[]}}`},
 				{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"sent":true}}`},
 				{Argv: []string{"pane", "title"}, ArgvPrefix: true, Code: 1},
@@ -395,8 +422,26 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 			marker := core.CompactPendingPath(f.stateDir, "worker")
 			var code int
 			var out, stderr string
-			if release != "" {
-				result := f.runAsync(t, "worker", f.brief, "--compact", "--no-wait")
+			if tc.keepForeignMarker {
+				result := f.runAsync(t, args...)
+				claimed := compactPhaseWaitForMarker(t, marker)
+				replacement := jsonjs.Stringify(jsonjs.O(
+					"version", claimed.Version,
+					"token", "foreign-token",
+					"pane", claimed.Pane,
+					"brief", claimed.Brief,
+					"pid", claimed.PID,
+					"started", claimed.Started,
+					"created_at", claimed.CreatedAt,
+				)) + "\n"
+				compactPhaseReplaceMarker(t, f, compactRelease, replacement)
+				got := <-result
+				code, out, stderr = got.code, got.out, got.err
+				if mustRead(t, marker) != replacement || !strings.Contains(stderr, "the compact-phase marker of 'worker' was not removed:") {
+					t.Fatalf("dispatch did not preserve the foreign marker and report the cleanup failure: %q", stderr)
+				}
+			} else if release != "" {
+				result := f.runAsync(t, args...)
 				deadline := time.Now().Add(8 * time.Second)
 				for countArgvPrefix(f.calls(t), visible) == 0 {
 					select {
@@ -425,15 +470,26 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 				got := <-result
 				code, out, stderr = got.code, got.out, got.err
 			} else {
-				code, out, stderr = f.run(t, "worker", f.brief, "--compact", "--no-wait")
+				code, out, stderr = f.run(t, args...)
 			}
-			compactPhaseMarkerAbsent(t, marker)
+			if !tc.keepForeignMarker {
+				compactPhaseMarkerAbsent(t, marker)
+			}
 			calls := f.calls(t)
 			if n := countArgvPrefix(calls, []string{"pane", "send-text", "p1", "/compact"}); n != 1 {
 				t.Fatalf("compact sends=%d, want 1", n)
 			}
 			if n := countArgvPrefix(calls, []string{"agent", "prompt"}); n != tc.sends {
 				t.Fatalf("brief sends=%d, want %d; code=%d stdout=%q stderr=%q", n, tc.sends, code, out, stderr)
+			}
+			recovery := "after the worker settles and you save any draft, run soho reopen worker. Then run soho dispatch worker '" + retryBrief + "' --role implementer."
+			recoveryCount := 0
+			if tc.sends == 0 && tc.ending == compactScreens.piFailed && !tc.amend && !tc.keepForeignMarker {
+				recoveryCount = 1
+			}
+			if strings.Count(stderr, recovery) != recoveryCount ||
+				strings.Count(stderr, "run soho reopen worker") != recoveryCount {
+				t.Fatalf("recovery notice count should be %d for %q, stderr=%q", recoveryCount, recovery, stderr)
 			}
 			if tc.sends == 1 {
 				if code != 0 || strings.Count(strings.TrimSpace(out), "\n") != 0 ||
@@ -461,6 +517,13 @@ func TestDispatchPiCompactFailureReception(t *testing.T) {
 			}
 			if strings.Contains(out, `"compact"`) {
 				t.Fatalf("a refused dispatch reported a compact outcome: code=%d stdout=%q", code, out)
+			}
+			if tc.amend {
+				if !strings.Contains(stderr, "retry the amendment without --compact") ||
+					mustRead(t, pointerPath) != previousPointer {
+					t.Fatalf("amendment must preserve the previous task and offer a retry, stderr=%q", stderr)
+				}
+				return
 			}
 			compactPhaseNoTaskState(t, f)
 		})
@@ -1406,7 +1469,7 @@ func TestDispatchProviderEvidenceBehindStreamLog(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setup := r11Case{initial: "Welcome to the worker", post: tc.screen, recent: tc.screen, mode: "idle", check: "1", authScreen: true}
 			if tc.arrival {
-				setup = r11Case{initial: tc.screen, mode: "idle", check: "1", cursorPlan: true}
+				setup = r11Case{initial: tc.screen, mode: "idle", check: "1", plusPlan: true}
 			}
 			f := newR11Fixture(t, setup)
 			args := []string{"worker", f.brief, "--timeout", "3000"}

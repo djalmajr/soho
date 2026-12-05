@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
@@ -26,9 +27,53 @@ import (
 	"github.com/djalmajr/soho/internal/transport"
 )
 
-// pinnedFixtureStamp is the composed stamp pinComposedStamp holds for the
-// hc fixture (a run that stays inside that second names its files with it).
+// pinnedFixtureStamp is the composed stamp the held clock below names for
+// the hc fixture. The old fixture trusted pinComposedStamp's real-time clock
+// to stay inside that second until composition, and lost the race whenever
+// pre-composition setup crossed the second.
 const pinnedFixtureStamp = "20260929T000000"
+
+// pinnedFixtureEpoch is pinnedFixtureStamp's instant; the held clock names
+// every composed file with its second regardless of real elapsed time.
+var pinnedFixtureEpoch = time.Date(2026, 9, 29, 0, 0, 0, 0, time.UTC)
+
+// holdComposedStampSecond installs a deterministic composition clock over
+// the fixture's pinned clock: platform.Now stays at the held epoch until the
+// dispatch has composed its brief (a worker-*.md appears in the fixture's
+// briefs dir), then it advances in real time from that same epoch, so every
+// later wait deadline still moves and no arrival loop spins. The composed
+// stamp is therefore known before the rules naming it are installed.
+func holdComposedStampSecond(t *testing.T, stateDir string, epoch time.Time) string {
+	t.Helper()
+	old := platform.Now
+	t.Cleanup(func() { platform.Now = old })
+	releasedAt := time.Time{}
+	platform.Now = func() time.Time {
+		if releasedAt.IsZero() {
+			if !composedBriefWaiting(stateDir) {
+				return epoch
+			}
+			releasedAt = time.Now()
+		}
+		return epoch.Add(time.Since(releasedAt))
+	}
+	return epoch.Format("20060102T150405")
+}
+
+// composedBriefWaiting reports whether the dispatch has written its composed
+// brief into the fixture's briefs dir.
+func composedBriefWaiting(stateDir string) bool {
+	entries, err := os.ReadDir(filepath.Join(stateDir, "briefs"))
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasPrefix(name, "worker-") && strings.HasSuffix(name, ".md") && !entry.IsDir() {
+			return true
+		}
+	}
+	return false
+}
 
 const (
 	firstResendEmptyScreen = "OpenAI Codex\n\n› \n\n  gpt-5 high · Context 0% used\n"
@@ -569,6 +614,10 @@ func TestDispatchFirstResendPromptPathVisible(t *testing.T) {
 				firstResendReadRule("40", recent),
 			)
 			f = rebuildFirstResendFixture(t, f, rules)
+			// Installed after the last pre-composition setup step: from here
+			// the clock cannot leave the held second before the brief is
+			// composed, whatever the host costs the setup in real time.
+			holdComposedStampSecond(t, f.sd, pinnedFixtureEpoch)
 			code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
 			assertTodaysError(t, f, code, out, errText, 2, "worker worker is not idle")
 			if *pauses != 0 {
@@ -576,6 +625,9 @@ func TestDispatchFirstResendPromptPathVisible(t *testing.T) {
 			}
 			if _, err := os.Stat(path); err != nil {
 				t.Fatalf("the composed path %s the rule named is not the dispatch's: %v", path, err)
+			}
+			if got := composedStampOf(f, t); got != pinnedFixtureStamp {
+				t.Fatalf("composed stamp %q, want the held second %q the screen carried", got, pinnedFixtureStamp)
 			}
 		})
 	}

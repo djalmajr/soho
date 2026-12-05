@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/communication"
 	"github.com/djalmajr/soho/internal/core"
@@ -1249,6 +1250,33 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 	if t.ResolvedFrom != "" {
 		fmt.Fprintf(platform.Stderr, "soho: send: %s resolved to %s (%s)\n", t.ResolvedFrom, t.RefShown, t.ResolvedName)
 	}
+	// A recipient whose live pane identity is a retired worker kind takes
+	// no new peer input: the row stays readable, reportable and cleanable,
+	// but the historical CLI gets no prompt. The decision keys on the
+	// resolved pane's own agent get kind, so a name or alias that resolves
+	// onto an active pane routes unchanged, a peer whose kind the get does
+	// not report keeps its traffic (no refusal without a proven retired
+	// kind), and only a pane currently hosting a retired CLI is refused.
+	if retired := agentexec.RetiredKind(t.Kind); retired != "" {
+		log(senderRef, t.RefShown, "refused")
+		platform.Die(fmt.Sprintf("send: %s: %s; nothing was sent", t.RefShown, agentexec.RetiredMessage(retired)), 2)
+	}
+	// A later identity re-read of the resolved pane blocks the next input
+	// action with the same refusal: a pane that switched to a retired CLI
+	// after the resolution is refused before the hooks-approval keys,
+	// before another dialog-wait round and before the prompt.
+	retiredRecheck := func(kind, stage string) {
+		if retired := agentexec.RetiredKind(kind); retired != "" {
+			log(senderRef, t.RefShown, "refused")
+			platform.Die(fmt.Sprintf("send: %s: %s; it appeared on the pane %s; nothing was sent", t.RefShown, agentexec.RetiredMessage(retired), stage), 2)
+		}
+	}
+	refuseRetiredEnter := func(kind string) {
+		if retired := agentexec.RetiredKind(kind); retired != "" {
+			log(senderRef, t.RefShown, "refused")
+			platform.Die(fmt.Sprintf("send: %s: %s; it appeared on the pane after the message was typed; no Enter was pressed and the message stays in its input box; %s", t.RefShown, agentexec.RetiredMessage(retired), readPaneHint(t)), 2)
+		}
+	}
 	warnFinishedWorker(stateDir, t)
 	if t.Machine == sessionref.LocalMachine {
 		policyCwd := t.Cwd
@@ -1320,6 +1348,7 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 		log(senderRef, t.RefShown, "error")
 		platform.Die(fmt.Sprintf("send: %s unavailable: %s", t.RefShown, screenGet.Cause), 4)
 	}
+	retiredRecheck(screenGet.Kind, "after the send resolved it")
 	currentStatus = screenGet.Status
 	// codex's hooks review screen (DJA-434) on the pre-send read: the
 	// message's Enter would confirm "1. Review hooks". hooks_review=trust
@@ -1372,6 +1401,7 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 					log(senderRef, t.RefShown, "error")
 					platform.Die(fmt.Sprintf("send: %s unavailable: %s", t.RefShown, g.Cause), 4)
 				}
+				retiredRecheck(g.Kind, "while the send waited for the dialog to clear")
 				currentStatus = g.Status
 			}
 		}
@@ -1383,6 +1413,7 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 	preGet := agentGet(svc, t.Machine, t.TargetArg, HerdrCallTimeoutMS)
 	preSeq, preStatus := "", ""
 	if preGet.OK {
+		retiredRecheck(preGet.Kind, "after the send resolved it")
 		preSeq, preStatus = preGet.Seq, preGet.Status
 		if isDialogScreen(vScreen, t.Kind, preStatus) {
 			log(senderRef, t.RefShown, "dialog")
@@ -1760,6 +1791,8 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 					log(senderRef, t.RefShown, "dialog")
 					platform.Die(fmt.Sprintf("send: %s is showing a dialog after the message was typed; press nothing and %s", t.RefShown, readPaneHint(t)), 17)
 				}
+				current := agentGet(svc, t.Machine, t.TargetArg, min(timeoutMS, HerdrCallTimeoutMS))
+				refuseRetiredEnter(current.Kind)
 				// The key transport reports whether the Enter actually landed
 				// (herdr send-keys exited 0); a failed send is never claimed as
 				// pressed, and no second Enter or resend follows.
@@ -1942,6 +1975,7 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 		}
 		exit15(fmt.Sprintf("send: could not confirm that %s took the message (%s); %s before sending again", t.RefShown, cause, readPaneHint(t)))
 	}
+	refuseRetiredEnter(preEnterGet.Kind)
 	if isDialogScreen(preEnterVis, t.Kind, preEnterGet.Status) {
 		log(senderRef, t.RefShown, "dialog")
 		platform.Die(fmt.Sprintf("send: %s is showing a dialog after the message was typed; press nothing and %s", t.RefShown, readPaneHint(t)), 17)

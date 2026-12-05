@@ -154,6 +154,10 @@ func (a *idleAlert) observe(screen, agent string, now time.Time, minutes int64, 
 		if a.hc {
 			hint = "read its terminal (hc read " + agent + ")"
 		}
-		sendWarning(fmt.Sprintf("'%s' has been working for %d min with no new output; %s — it may be stuck on a long command", agent, elapsed, hint))
+		// GitHub #256: the same bounded, advisory foreground-process hint the
+		// stuck-screen warning carries. The frame is the one already sampled
+		// for this alert, so no extra read happens and the text stays a
+		// suggestion: any stop needs a PID the worker registered itself.
+		sendWarning(fmt.Sprintf("'%s' has been working for %d min with no new output; %s — it may be stuck on a long command", agent, elapsed, hint) + foregroundProcessHint(screen))
 	}
 }

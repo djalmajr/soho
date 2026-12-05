@@ -160,33 +160,37 @@ func TestSpawnNativeModelStillGetsNoModelLineHC(t *testing.T) {
 }
 
 func TestSpawnModelOriginUnresolvedSpec(t *testing.T) {
-	const line = "spawn: the configured model 'unmatched' does not resolve for cursor, so soho passes no model to this worker ('validator'); it starts on the model its native arguments or the assistant's own settings choose"
-	for _, tc := range []struct {
-		name, spec, listing string
-		wantText            string
-	}{
-		{name: "cursor unmatched", spec: "unmatched", listing: "gemini-test-high - Google\n", wantText: line},
-		{name: "cursor exact", spec: "gemini-test-high", listing: "gemini-test-high - Google\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := modelOriginFixture(t)
-			if _, err := fakecli.Install(t, f.bin, "cursor-agent", []fakecli.Rule{{Argv: []string{"--list-models"}, Stdout: tc.listing}}); err != nil {
-				t.Fatal(err)
-			}
-			f.env["SOHO_MODELS_TIMEOUT"] = "5"
-			code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"validator", "--fresh", "--kind", "cursor", "--model", tc.spec, "--effort", "low"})
-			start := modelOriginStartArgs(calls)
-			if code != 0 || len(start) == 0 || !spawnJSONHasField(t, stdout, `"model_choice": "flag"`) {
-				t.Fatalf("exit=%d start=%q stdout=%q stderr=%q", code, start, stdout, stderr)
-			}
-			if tc.wantText != "" && strings.Count(stderr, "soho: warning: "+tc.wantText+"\n") != 1 {
-				t.Fatalf("missing unresolved-model line: %q", stderr)
-			}
-			if modelOriginWarned(stderr) != (tc.wantText != "") {
-				t.Fatalf("warned=%v stderr=%q", modelOriginWarned(stderr), stderr)
-			}
-		})
-	}
+	// The strict "the configured model does not resolve" line died with the
+	// retired Cursor kind: every active kind passes an unmatched spec
+	// through unchanged (with the resolver's own warning), and a retired
+	// kind is refused at the entry before model resolution runs at all.
+	t.Run("grok unmatched passes the spec through", func(t *testing.T) {
+		// The fixture's grok fake lists no models, so the resolver has no
+		// catalog to match against and passes the spec through unchanged.
+		f := modelOriginFixture(t)
+		f.env["SOHO_MODELS_TIMEOUT"] = "5"
+		code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"validator", "--fresh", "--kind", "grok", "--model", "unmatched", "--effort", "low"})
+		start := modelOriginStartArgs(calls)
+		if code != 0 || len(start) == 0 || !spawnJSONHasField(t, stdout, `"model_choice": "flag"`) {
+			t.Fatalf("exit=%d start=%q stdout=%q stderr=%q", code, start, stdout, stderr)
+		}
+		if !spawnJSONHasField(t, stdout, `"model": "unmatched"`) {
+			t.Fatalf("unmatched spec was not passed through: %s", stdout)
+		}
+		if modelOriginWarned(stderr) {
+			t.Fatalf("pass-through warned as unresolved: %q", stderr)
+		}
+	})
+	t.Run("retired cursor is refused before model resolution", func(t *testing.T) {
+		f := modelOriginFixture(t)
+		code, message, calls := runCmdSpawnExpectError(t, f, []string{"validator", "--fresh", "--kind", "cursor", "--model", "unmatched", "--effort", "low"})
+		if code != 2 || !strings.Contains(message, "worker kind 'cursor' is retired") {
+			t.Fatalf("exit=%d message=%q", code, message)
+		}
+		if len(modelOriginStartArgs(calls)) != 0 {
+			t.Fatalf("retired spawn started a worker: %q", message)
+		}
+	})
 }
 
 // The lanes-off suffix is literal configuration, not a prediction: caps,

@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
@@ -25,6 +28,8 @@ import (
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/launchprofile"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -99,6 +104,16 @@ func (b *dispatchWaitBudget) abort(phase string, code int) {
 	panic(&dispatchCeilingHit{phase: phase, code: code, ceiling: b.total})
 }
 
+// dispatchLifecycleUnlocked is a test seam fired immediately after the
+// worker lifecycle lock is released for a dispatch, with the state dir and
+// agent. Production leaves it nil.
+var dispatchLifecycleUnlocked func(sd, agent string)
+
+// ompRecoveryBindingProbe is a test seam fired immediately before the
+// first-use recovery binding read, so a fixture can move the shared clock
+// past the deadline while that read runs. Production leaves it nil.
+var ompRecoveryBindingProbe func()
+
 // dispatchWaitWindow carries whether the shared ceiling, rather than the
 // wait's own budget, is the binding limit. Only a wait whose own deadline is
 // later than the ceiling is bounded; when both deadlines coincide the wait's
@@ -122,6 +137,19 @@ func (b *dispatchWaitBudget) window(duration time.Duration, phase string, code i
 	// moving the clock the wait reads.
 	w.bounded = duration > b.deadline.Sub(dispatchCeilingNow())
 	return w
+}
+
+// remaining is the wall-clock room the shared ceiling still leaves, used to
+// bound a late verification probe inside the delivery budget. A nil budget
+// (no shared ceiling in play) reports the full duration, never negative.
+func (b *dispatchWaitBudget) remaining() time.Duration {
+	if b == nil {
+		return time.Hour * 24
+	}
+	if rest := b.deadline.Sub(dispatchCeilingNow()); rest > 0 {
+		return rest
+	}
+	return 0
 }
 
 // abort returns true when a code-15 wait reached the shared ceiling and the
@@ -190,6 +218,33 @@ func cmdDispatch(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 }
 
 type dispatchOptions struct{ noResend bool }
+
+// reviewGuardRecheckProbe is the send-boundary re-probe seam of the review
+// worktree guard: production re-runs the finding's probes bounded by the
+// caller's remaining --no-wait window, and a test can replace it to move
+// the declared worktree during a wait deterministically. within follows
+// ReviewWorktreeFinding.RecheckWithin: 0 keeps the default probe bound,
+// > 0 caps each probe, < 0 skips them (unknown, never equal).
+var reviewGuardRecheckProbe = func(f dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+	return f.RecheckWithin(env, within)
+}
+
+// reviewGuardProbeWindow maps the shared --no-wait ceiling onto a recheck:
+// no ceiling keeps the default probe bound (0), a live deadline caps the
+// probes to the remaining time, and an expired one skips them (-1) because
+// the caller's ceiling.abort answers an expired ceiling with the shared
+// exit. This bounds the guard's own Git work by the existing deadline
+// without moving any configured default.
+func reviewGuardProbeWindow(b *dispatchWaitBudget) time.Duration {
+	if b == nil {
+		return 0
+	}
+	left := b.deadline.Sub(dispatchCeilingNow())
+	if left <= 0 {
+		return -1
+	}
+	return left
+}
 
 func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, cwd string, behavior dispatchOptions) (code int) {
 	// The agent and the brief are the first two arguments that are neither
@@ -287,7 +342,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
 	// One shared ceiling for every --no-wait wait. The deferred recovery
 	// prints the required stderr line, sets the exit code and restores an
-	// unsubmitted task so a busy worker keeps its previous brief.
+	// unsubmitted task so a busy worker keeps its previous brief. The defer
+	// itself registers below, after the lifecycle lock, so the restore runs
+	// under that lock (GitHub #62 review F1).
 	settleSecs, checkSecs := dispatchPromptBudgets(ctx, env)
 	var ceiling *dispatchWaitBudget
 	var ceilingSD, ceilingLastPath string
@@ -296,21 +353,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	var ceilingClaimed, ceilingSubmitted bool
 	if noWait {
 		ceiling = newDispatchWaitBudget(settleSecs, checkSecs, agent, env)
-		defer func() {
-			value := recover()
-			hit, ok := value.(*dispatchCeilingHit)
-			if !ok {
-				if value != nil {
-					panic(value)
-				}
-				return
-			}
-			if hit.code == 10 && ceilingClaimed && !ceilingSubmitted {
-				_ = restoreTaskDispatch(ceilingSD, agent, ceilingLastPath, ceilingLastData, ceilingPrior)
-			}
-			fmt.Fprintf(platform.Stderr, "soho: dispatch: --no-wait gave up after %s s waiting for %s; inspect with: %s\n", dispatchCeilingSeconds(hit.ceiling), hit.phase, dispatchInspectCommand(agent, env))
-			code = hit.code
-		}()
 	}
 	explicitRole := role != ""
 	if st, err := os.Stat(brief); err != nil || !st.Mode().IsRegular() {
@@ -327,8 +369,42 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if err != nil {
 			core.DieFriction("dispatch: "+err.Error(), 4, frictionLogPath, "dispatch")
 		}
-		unlockLifecycle = unlock
-		defer unlock()
+		released := false
+		unlockLifecycle = func() {
+			if released {
+				return
+			}
+			released = true
+			unlock()
+			// Test seam: fires right after the lifecycle lock is released,
+			// so a fixture can prove what a successor sees at that moment.
+			if dispatchLifecycleUnlocked != nil {
+				dispatchLifecycleUnlocked(sd, agent)
+			}
+		}
+		defer unlockLifecycle()
+	}
+	if noWait {
+		// GitHub #62 review F1: registered after the lifecycle-unlock defer
+		// so panic unwinding runs it first: an expiry that claimed task
+		// state restores the previous pointer and last-report file while
+		// the same lifecycle lock is still held, before a successor
+		// dispatch, release or reopen can take the lock and publish.
+		defer func() {
+			value := recover()
+			hit, ok := value.(*dispatchCeilingHit)
+			if !ok {
+				if value != nil {
+					panic(value)
+				}
+				return
+			}
+			if hit.code == 10 && ceilingClaimed && !ceilingSubmitted {
+				_ = restoreTaskDispatch(ceilingSD, agent, ceilingLastPath, ceilingLastData, ceilingPrior)
+			}
+			fmt.Fprintf(platform.Stderr, "soho: dispatch: --no-wait gave up after %s s waiting for %s; inspect with: %s\n", dispatchCeilingSeconds(hit.ceiling), hit.phase, dispatchInspectCommand(agent, env))
+			code = hit.code
+		}()
 	}
 	line := core.RosterLine(sd, agent)
 	if line == "" {
@@ -368,6 +444,29 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if role == "" {
 		role = at(3)
 	}
+	// SOH-559: the one shared legacy-name resolution runs after every role
+	// source has settled (--role, an amend's recorded task role, or the
+	// worker's persisted roster role) and before the first consumer of the
+	// role: a retired name continues as the canonical role, so the guards,
+	// the timeout, the composed prompt and the recorded task role all use
+	// the canonical path while the roster row itself keeps its historical
+	// value. A retired name carrying a role.<name>.* pin keeps its name
+	// here so the shared admission below refuses with the migration hint
+	// before any send. The operator sees the resolution once on stderr, and
+	// only when the command reaches its return path (a refusal is a panic
+	// and prints its own message).
+	resolvedAlias := ""
+	if rr := core.ResolveLegacyRoleName(ctx, env, cwd, role); !rr.Refuses() {
+		role, resolvedAlias = rr.Role, rr.Alias
+	}
+	if resolvedAlias != "" {
+		defer func() {
+			if value := recover(); value != nil {
+				panic(value)
+			}
+			fmt.Fprintf(platform.Stderr, "soho: dispatch: role alias '%s' resolved to role '%s'\n", resolvedAlias, role)
+		}()
+	}
 	active, stateErr := (collaboration.Store{StateDir: sd}).ActiveFor(at(1))
 	if stateErr != nil {
 		core.DieFriction("dispatch: collaboration state is unreadable: "+stateErr.Error(), 4, frictionLogPath, "dispatch")
@@ -386,19 +485,35 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			core.DieFriction("dispatch: "+err.Error(), 4, frictionLogPath, "dispatch")
 		}
 	}
+	// SOH-559: a known role outside every effective lane is refused here,
+	// after the target and the requested role resolve (roster, --role or the
+	// amend's recorded task role) and before the first transport call, task
+	// state write or prompt input.
+	refuseLanelessDispatchRole(agent, at(2), role, at(3), explicitRole, noWait, ctx, env, cwd)
 	// One transport per dispatch: the herdr backend is built after the
 	// collaboration env clone above, so every herdr call sees the same env
 	// the adapter calls used to receive.
 	svc := newDispatchServices(env)
 	kind := at(2)
+	// A retired worker kind is refused before the first transport call, task
+	// state write or report pointer: the pane, the roster row and the open
+	// task keep their exact state, so the operator can release or reopen the
+	// worker afterwards. A --no-wait consumer reads the machine-readable
+	// cause in the existing error vocabulary.
+	if retired := agentexec.RetiredKind(kind); retired != "" {
+		message := fmt.Sprintf("dispatch: '%s': %s; nothing was sent", agent, agentexec.RetiredMessage(retired))
+		if noWait {
+			fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "cause", retiredKindRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+		}
+		core.DieFriction(message, 2, frictionLogPath, "dispatch")
+	}
 	// DJA-604 2b-3a fixes: the transport mode is resolved before the first
 	// provider check. Under hc the worker's readiness is the hc state alone
 	// (the 7501 state words) plus the --if idle send guard, so the kinds
 	// outside the native launch policy are refused before anything is read or
-	// sent, and the screen-based pre-send steps below (the cursor startup
-	// and final checks, the pi/opencode context read, the pi compaction
-	// border, the cursor marker cleanup) are herdr-only: none of them runs
-	// for the five kinds hc accepts.
+	// sent, and the screen-based pre-send steps below (the pi/opencode
+	// context read, the pi compaction border) are herdr-only: none of them
+	// runs for the five kinds hc accepts.
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
 	// The compact phase under hc is admitted only for the managed native
 	// Core OMP worker; the runner proves it from the private observer and
@@ -412,7 +527,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// name) before any input, report pointer or sidecar is written and
 	// before any screen or provider read; the known profile then feeds the
 	// shared native policy, which keeps the five kinds on the empty
-	// profile and leaves cursor and the rest unsupported.
+	// profile and leaves the remaining kinds unsupported.
 	var hcProfile string
 	if hcMode && kind == "opencode" {
 		target := transport.Target{ID: at(1)}
@@ -422,12 +537,43 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		hcProfile = got.Value.LaunchProfile
 	}
+	// Fx and Crush can report idle while a setup dialog owns the input.
+	// Check identity and the visible screen on the roster's exact terminal
+	// before creating the composed brief, sidecar or report pointer.
+	nativeInteractive := hcMode && (kind == "fx" || kind == "crush")
+	if nativeInteractive {
+		target := transport.Target{ID: at(1)}
+		got := svc.Runtime.Get(context.Background(), target, transport.Call{Timeout: herdr.Timeout})
+		record := got.Value
+		app := "Fx"
+		observed := kinds.FxNativeObserved(record)
+		if kind == "crush" {
+			app = "Crush"
+			observed = launchprofile.CrushNativeObserved(record.LaunchProfile, record.Reported, record.ReporterApp, record.NativeState)
+		}
+		if !got.Valid || got.Err != nil || record.Target != target || !observed {
+			core.DieFriction(fmt.Sprintf("dispatch: %s requires a live reported %s native launch profile under transport=hc", kind, kind), 2, frictionLogPath, "dispatch")
+		}
+		screen := readDispatchObservation(svc, target.ID, "visible", nil, ceiling, false)
+		ceiling.abort("interactive worker input screen", 10)
+		if !screen.Valid || screen.Err != nil || strings.TrimSpace(screen.Value) == "" {
+			core.DieFriction(fmt.Sprintf("dispatch: cannot inspect the %s input screen; inspect the worker and retry", app), 2, frictionLogPath, "dispatch")
+		}
+		if kind == "fx" && fxInitialSignInMenu(screen.Value) {
+			core.DieFriction("dispatch: finish Fx provider setup before dispatch; use the worker terminal, then retry", 2, frictionLogPath, "dispatch")
+		}
+		if kind == "crush" && crushProjectInitializationDialog(screen.Value) {
+			core.DieFriction("dispatch: Crush is showing its project initialization dialog; finish or skip project initialization, then retry", 2, frictionLogPath, "dispatch")
+		}
+		hcProfile = record.LaunchProfile
+	}
 	// A freshly managed native Core OMP worker is the one new hc dispatch
 	// path. It joins the exact roster address to the live managed launch and
 	// its private binding before any brief, sidecar or task pointer is
 	// written; every other OMP record keeps the earlier refusal.
 	managedCoreOMP := false
 	var managedCoreID managedOMPCoreID
+	var ompRecoveryProof *managedOMPCoreID
 	if hcMode && kind == "omp" {
 		managedCoreOMP = true
 		if amend || resend || queue || (explicitRole && role != at(3)) {
@@ -441,6 +587,86 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				core.DieFriction("dispatch: managed OMP workers require the legacy Herdr transport. Use transport=herdr", 2, frictionLogPath, "dispatch")
 			}
 			core.DieFriction("dispatch: managed native OMP launch identity or policy could not be proven from the live terminal record; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+		// GitHub #62: a managed OMP that was blocked (or started) with its
+		// first-use setup wizard on screen reports idle while the wizard
+		// still owns the input. Before this dispatch composes, writes or
+		// sends anything, one bounded visible read of the roster's exact
+		// terminal must prove the editor takes input: the waiting wizard is
+		// the block, and a playing animation, blank or clipped frame is
+		// unproven — never permission to type into a partial dialog. An
+		// observed ordinary editor screen (composer drawn or settled
+		// output) keeps the ordinary dispatch path.
+		screen := readDispatchObservation(svc, managedCoreID.address, "visible", nil, ceiling, true)
+		ceiling.abort("interactive worker input screen", 10)
+		// GitHub #62 review F1: the recovery binding read, the model sample
+		// and its confirmation share one remaining-budget context derived
+		// from the shared --no-wait ceiling at this point. The sampler keeps
+		// its own one-second cap inside that budget; a ceiling that expires
+		// during the recovery still answers with the pre-send ceiling exit
+		// below instead of overshooting. Without a ceiling (a waiting
+		// dispatch) the reads keep the plain background context.
+		recoveryCtx := context.Background()
+		var cancelRecovery func()
+		if ceiling != nil {
+			recoveryCtx, cancelRecovery = context.WithTimeout(context.Background(), ceiling.deadline.Sub(dispatchCeilingNow()))
+		} else {
+			cancelRecovery = func() {}
+		}
+		defer cancelRecovery()
+		if ompRecoveryBindingProbe != nil {
+			ompRecoveryBindingProbe()
+		}
+		bound, boundOK := ompevents.ReadLaunchState(recoveryCtx, sd, agent)
+		// GitHub #62 review F1 boundary: once this first recovery read has
+		// run, a spent budget answers with the shared ceiling at this
+		// phase — before the screen branches, before any compact phase and
+		// before the unbound path is taken. With time left, a missing
+		// binding keeps the ordinary path and the abort no-ops.
+		if _, live := dispatchObservationCall(ceiling); !live {
+			ceiling.abort("first-use recovery binding read", 10)
+		}
+		recoveryPending := boundOK && bound.RecoveryPending
+		ev := startup.EvaluateOMPManagedScreen(screen.Value, screen.Err == nil && screen.Valid)
+		switch {
+		case ev.Verdict == startup.VerdictBlocked:
+			core.DieFriction("dispatch: OMP's first-use setup wizard owns the input; finish the wizard in the worker terminal or press Escape there to skip each remaining step, then dispatch again; nothing was sent", 2, frictionLogPath, "dispatch")
+		case ev.Refuses():
+			core.DieFriction("dispatch: cannot prove the OMP editor is ready for input (the visible screen evidence is incomplete); inspect the worker terminal and retry; nothing was sent", 2, frictionLogPath, "dispatch")
+		case recoveryPending && !startup.OMPComposerEvidence(screen.Value):
+			// GitHub #62: a first-use-pending launch recovers only on
+			// affirmative composer evidence. The real first-use receipt
+			// carries a transitional frame right after the last Escape —
+			// artwork and a "Setup saved" toast, no composer yet — and the
+			// generic non-empty verdict accepts it. Typing into that frame
+			// would clear the mark and write the task pointer while the
+			// editor still has not drawn, so the mark stays and nothing is
+			// sent until the footer proves itself.
+			core.DieFriction("dispatch: OMP is still pending its first-use setup and this frame does not yet prove the editor footer; dispatch again once the composer is visible in the worker terminal; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+		// The editor takes input: if this launch was registered by a
+		// blocked first-use start, this dispatch is its recovery. The
+		// recovery now also carries the model baseline the blocked spawn
+		// could not sample (GitHub #62 review F2), so a later compatible
+		// reuse of this worker is not refused on the empty baseline; the
+		// confirmed binding replaces the pinned identity because the
+		// recovery's own write is this dispatch's proof of the editor, not
+		// another launch. The mark comes off so the read-free compact
+		// contract stands again for the established worker; a mark that
+		// survives a failed capture only keeps independent compact
+		// registered, never the reverse.
+		if recoveryPending {
+			if outcome, confirmed := captureManagedOMPRecoveryModel(recoveryCtx, sd, agent, managedCoreID); outcome == ompevents.RecoveryCaptured {
+				managedCoreID.state = confirmed
+			}
+			// The editor proof this dispatch just made is what later lets
+			// the compact phase of the same dispatch run /compact over a
+			// mark that stayed pending (GitHub #62 review F2); and when the
+			// bounded sample consumed the remaining shared budget, the
+			// ceiling answers here before any further pre-send work or
+			// submission (GitHub #62 review F1).
+			ompRecoveryProof = &managedCoreID
+			ceiling.abort("first-use recovery model sample", 10)
 		}
 	} else if hcMode && !kinds.NativeStatusSupported(kind, hcProfile) {
 		message := fmt.Sprintf("dispatch: kind %s does not report status under transport=hc; use transport=herdr", kind)
@@ -461,8 +687,8 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		core.DieFriction("could not read brief: "+brief, 2, frictionLogPath, "dispatch")
 	}
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
-	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, ctx, env, cwd)
-	warnSecurityBrief(briefRaw, brief, agent, at(3), cwd, ctx, env)
+	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd)
+	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
 	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, env)
 	// The report and the composed prompt follow the state dir only when the
 	// worker can reach it: a sandboxed worker writes inside its own cwd, so
@@ -495,24 +721,25 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 	}
 	// Check the current UI before compaction, task writes or prompt input.
+	// Only the Agy sign-in selector gates here: the retired Cursor kind is
+	// refused at the dispatch entry, so its startup screen no longer needs
+	// an assessment.
 	agyStartupGate := !hcMode && kind == "agy"
 	agyStartupState := ""
-	if startup.Enabled(kind) || agyStartupGate {
+	if agyStartupGate {
 		st, screen, screenOK := dispatchStartupScreen(agent, svc)
-		ev := spawn.EvaluateCursorStartup(kind, st.State, screen, screenOK)
-		if agyStartupGate {
-			agyStartupState = st.State
-			ev = startup.EvaluateAgyLogin(screen, screenOK)
-		}
-		if ev.Refuses() {
+		agyStartupState = st.State
+		if ev := startup.EvaluateAgyLogin(screen, screenOK); ev.Refuses() {
 			return dispatchStartupRefusal(agent, role, kind, "", "", "", st.State, ev, sd)
 		}
 	}
 	core.CompactPhaseCheck(sd, agent, at(1), env)
 
 	findings := dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
+	var amendmentBody string
 	if amend {
-		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent)))})
+		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
+		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody)})
 	}
 	if findings.Mode != "off" {
 		for _, w := range findings.Warnings {
@@ -527,6 +754,24 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 			core.Warn(findings.MissingMessage, frictionLogPath, "dispatch")
 		}
+	}
+	// SOH-535: a review-role dispatch whose declared worktree HEAD still is
+	// the declared Baseline sends a review of the baseline itself. The
+	// equality refusal stands under brief_lint=off (the lint block above may
+	// have been skipped) and precedes any prompt, sidecar or pointer write;
+	// the dirty finding is a warn-mode advisory that brief_lint=strict
+	// refuses and off never probes, and it deliberately does not ride the
+	// unseen-path finding. Out-of-scope roles and absent or nonresolving
+	// declarations keep the existing admission behavior.
+	reviewGuard := dispatch.ReviewWorktreeGuard(brief, briefRaw, amendmentBody, role, findings.Mode, env)
+	if reviewGuard.EqualMessage != "" {
+		core.DieFriction(reviewGuard.EqualMessage, 2, frictionLogPath, "dispatch")
+	}
+	if reviewGuard.DirtyMessage != "" {
+		if findings.Mode == "strict" {
+			core.DieFriction(reviewGuard.DirtyMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(reviewGuard.DirtyMessage, frictionLogPath, "dispatch")
 	}
 	if timeoutRaw == "" {
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)
@@ -606,14 +851,16 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if compactProof(kind) == "" {
 			core.Warn(fmt.Sprintf("dispatch: --compact skipped: kind '%s' has no verified compact command", kind), frictionLogPath, "dispatch")
 		} else {
-			result := dispatchCompactPhase(compactPhaseDispatchOptions{
+			options := compactPhaseDispatchOptions{
 				Agent: agent, Pane: at(1), Kind: kind, Role: role, Lane: lane, Model: model,
 				Brief: brief, SD: sd, TimeoutMS: compactTimeoutMS, Ctx: ctx, Env: env, Cwd: cwd,
-			})
+				OMPRecoveryProof: ompRecoveryProof,
+			}
+			result := dispatchCompactPhase(options)
 			if result.Code != 0 {
 				if result.PiFailure == nil || !result.PhaseMarkerRemoved ||
 					!compactPiFallbackReady(result.PiFailure, svc, sd, agent, at(1), line, ceiling) {
-					return dispatchCompactFailure(agent, compactTimeoutMS, result)
+					return dispatchCompactFailure(options, result, amend)
 				}
 				core.Warn(fmt.Sprintf("dispatch: compact of '%s' failed (%q); continuing with the brief because the Pi worker is idle with an empty composer", agent, result.PiFailure.Line), frictionLogPath, "dispatch")
 				compactFailed = true
@@ -762,6 +1009,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		arrival, cleanup := armManagedOMPCoreArrival(svc, sd, agent, managedCoreID, line, text, cols, role, env, cwd, ceiling)
 		managedCoreArrival = arrival
 		if managedCoreArrival == nil {
+			// A spent --no-wait budget also stops the receipt arming (its
+			// observation call is already dead): that is the shared ceiling
+			// answering, not a changed worker (GitHub #62 review F1).
+			if _, live := dispatchObservationCall(ceiling); !live {
+				ceiling.abort("worker identity reconfirm before the send", 10)
+			}
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 		defer func() { cleanup() }()
@@ -785,11 +1038,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if live := safeLiveAgents(svc); len(live) > 0 {
 		shared = sharedTreeEditor(core.RosterRows(sd), live, agent, workerCwd, env, cwd, sharedTreeBriefs{body: briefRaw, stateDir: sd})
 	}
-	prompt := dispatch.ComposePrompt(roleFile, role, agent, briefRaw, report, ctx, env, kind, args, approvals, shared, sd)
+	composition := dispatch.Compose(roleFile, role, agent, briefRaw, report, ctx, env, kind, args, approvals, shared, sd)
 	if amend {
-		prompt = dispatch.ComposeAmendment(briefRaw, report, amendmentOriginalBrief(sd, priorPointer), role, ctx, env, kind, args, approvals, shared, agent, sd)
-		prompt = strings.Replace(prompt, "# Amendment to your current brief\n\n", "# Amendment to your current brief\n\n"+amendmentRoleHeader(roleFile, role, agent), 1)
+		composition = dispatch.ComposeAmend(briefRaw, report, amendmentOriginalBrief(sd, priorPointer), role, ctx, env, kind, args, approvals, shared, agent, sd)
+		composition.Prompt = strings.Replace(composition.Prompt, "# Amendment to your current brief\n\n", "# Amendment to your current brief\n\n"+amendmentRoleHeader(roleFile, role, agent), 1)
 	}
+	prompt := composition.Prompt
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
 	if port := core.RosterE2EPort(cols); port != "" {
 		prompt += "\nUse E2E_PORT=" + port + " (already exported in your shell) for any local server or e2e run; never the project's default port.\n"
@@ -822,6 +1076,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 	}
 	pointer := jsonjs.O("version", 1, "task_report", taskReport, "current", report, "history", history, "role", role)
+	// GH-565: record the atomic publication contract in the pointer from the
+	// composer's own decision (Composition.AtomicReportPublish), never from
+	// a search of the rendered text: a brief or role body quoting the
+	// publish step verbatim is content, not a contract. An amendment under
+	// an active collaboration never gets the step, so it never gets the
+	// discriminator and keeps the old grace behavior.
+	if composition.AtomicReportPublish {
+		pointer.Set(taskreport.AtomicReportKey, 1)
+	}
 	if err := taskreport.WriteTaskReportPointer(sd, agent, pointer); err != nil {
 		panic(err)
 	}
@@ -836,7 +1099,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			_ = os.Remove(filepath.Join(sd, "wait", agent+"."+name))
 		}
 	}
-	if kind != "cursor" && !agyStartupGate {
+	// The retired Cursor kind is refused at the entry, so only the Agy
+	// retry boundary keeps delivery markers until its last startup decision.
+	if !agyStartupGate {
 		clearDispatchWait()
 	}
 	// Agy may still refuse at a retry boundary. Leave old delivery markers
@@ -852,8 +1117,55 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if amend {
 		text = fmt.Sprintf("Read the file %s in full and execute it. It amends the brief you are working on. When finished, write your report to %s and reply with exactly that path and nothing else.", composed, report)
 	}
+	// A freshly trusted idle Copilot pane publishes its recorded session
+	// only when the first user prompt is submitted (the stock SessionStart
+	// hook runs around the user.message), so the first managed send has no
+	// agent_session to arm a pinned pre-send read on: any later read starts
+	// with no baseline, and a session file that already exists on disk can
+	// hold a stale or replayed record quoting this dispatch's exact locators
+	// (the pair alone is not an attempt proof — a same-second or replayed
+	// prompt carries it too). One narrow per-attempt discriminator rides in
+	// the sent line itself: a nonce no earlier prompt can hold, which the
+	// receipt probe requires inside the submitted record's decoded content.
+	copilotAttempt := ""
+	if kind == "copilot" {
+		copilotAttempt = "soho-attempt-" + copilotAttemptNonce()
+		text += " " + copilotAttempt
+	}
 	// before and checkOn stand from before the first sidecar write (D25).
 	wasWorking := checkOn && (before.State == "working" || piCompacting())
+	// SOH-535: the declared worktree can move while dispatch waits (the
+	// --when-idle loop, the hc idle wait before a retry). Re-probe at the
+	// send boundary; the attempt was already recorded there, so a refusal
+	// restores the task state like the other late refusals. Equality
+	// refuses under every mode; late dirt refuses under strict and is
+	// printed once under warn (recording it keeps a second send boundary
+	// in the same run from repeating the notice) before the send continues.
+	reviewGuardRecheck := func() {
+		if !reviewGuard.Applicable {
+			return
+		}
+		equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
+		if equal == "" && dirty == "" {
+			// SOH-535 amend: the re-probe must not overrun the shared
+			// --no-wait ceiling and then send anyway. Past the deadline this
+			// pre-write boundary takes the shared exit 10, whose recovery
+			// restores the unsubmitted task.
+			ceiling.abort("the review worktree recheck", 10)
+			return
+		}
+		if equal == "" && findings.Mode != "strict" {
+			core.Warn(dirty, frictionLogPath, "dispatch")
+			reviewGuard.DirtyMessage = dirty
+			ceiling.abort("the review worktree recheck", 10)
+			return
+		}
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		if equal != "" {
+			core.DieFriction(equal, 2, frictionLogPath, "dispatch")
+		}
+		core.DieFriction(dirty+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+	}
 	// DJA-604 2b-3a: under hc the send pastes and submits by itself, so every
 	// screen- or key-based step around it is skipped (the settle reads, the
 	// sequence baseline, the transcript arming); the hc arrival below uses
@@ -861,7 +1173,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// observation. hcMode is resolved above, before the first provider
 	// check.
 	// The last visible settle/baseline screen is reused for Codex hooks.
-	// Cursor is read again after all reads that can fall back to visible.
 	lastVisible := ""
 	if settleSecs > 0 && !wasWorking && !hcMode {
 		prev, _ := readScreen(svc, agent, "visible", nil)
@@ -903,65 +1214,190 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			priorAuth[cause] = true
 		}
 	}
-	// A Claude Code or pi target writes every prompt it takes into its local
-	// session transcript as a user line, and a working target can show none
-	// of the prompt on screen (the alternate screen scrolls, and the long
-	// composed path is split over lines): when the transcript resolves, a
-	// rise in the count of those lines holding this prompt's path, read
-	// before the send, is arrival proof within the check window.
-	// ClaudeTranscriptPath and PiSessionPath resolve with a local `agent get`
-	// plus a local file, so a target without a local session file (no
-	// agent_session, a kind that is not a local file, a missing file) resolves
-	// nothing and keeps the screen-based path, with no new warning. The
-	// count is the only thing read from the transcript: no line content is
-	// retained, logged, or returned.
+	// A Claude Code, pi or Copilot CLI target writes every prompt it takes
+	// into its local session transcript as a user line, and a working target
+	// can show none of the prompt on screen (the alternate screen scrolls,
+	// and the long composed path is split over lines): when the transcript
+	// resolves, a rise in the count of those lines holding this prompt's
+	// path, read before the send, is arrival proof within the check window.
+	// ClaudeTranscriptPath, PiSessionPath and CopilotSessionPath resolve with
+	// a local `agent get` plus a local file, so a target without a local
+	// session file (no agent_session, a kind that is not a local file, a
+	// missing file) resolves nothing and keeps the screen-based path, with no
+	// new warning. The count is the only thing read from the transcript: no
+	// line content is retained, logged, or returned. For Copilot the receipt
+	// is the events file of the pane's recorded session id: its header must
+	// self-attest that id, and a new line counts only when it decodes as a
+	// complete user.message holding hasSubmittedTask and both dispatch
+	// locators (the composed brief path and the report path) plus this
+	// attempt's nonce in its decoded content, never on a bare byte match or
+	// a record of another type. A pane that has not published its session yet
+	// (the first send from a freshly trusted idle pane publishes it around
+	// the submission itself) arms nothing here: the arrival loop then probes
+	// with CopilotReceiptProbe, which re-resolves the pane's identity and
+	// reads the window in one bounded pass, so a session that never took
+	// this attempt's nonce never reads as an arrival.
 	transcriptPath := ""
 	transcriptPre := 0
 	transcriptArmed := false
+	copilotCold := false
+	var copilotPhaseDeadline time.Time
+	copilotProbeBudget := func() (time.Duration, bool) {
+		d := time.Duration(checkSecs) * time.Second
+		if ceiling != nil {
+			rest := ceiling.remaining()
+			if rest <= 0 {
+				return 0, false
+			}
+			if rest < d {
+				d = rest
+			}
+		}
+		return d, true
+	}
 	transcriptCount := func(path, marker string) (int, bool) { return 0, false }
-	if checkOn && !hcMode && (kind == "claude" || kind == "pi") {
+	var copilotReceipt *transcript.CopilotReceipt
+	if checkOn && !hcMode && (kind == "claude" || kind == "pi" || kind == "copilot") {
 		if kind == "claude" {
 			transcriptCount = func(path, marker string) (int, bool) {
 				return transcript.CountClaudeUserMarkerLines(path, marker)
 			}
-		} else {
+		} else if kind == "pi" {
 			transcriptCount = func(path, marker string) (int, bool) {
 				return transcript.CountPiUserMarkerLines(path, marker)
 			}
 		}
 		var path string
-		if kind == "claude" {
+		switch kind {
+		case "claude":
 			path = svc.Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
-		} else {
+		case "pi":
 			path = svc.Legacy.PiSessionPath(context.Background(), transport.Target{ID: agent}).Value
+		default:
+			// A pre-send Copilot lookup is an observation, not setup: it runs
+			// inside the dispatch's own budget — a full check interval, capped
+			// by the room the shared ceiling still leaves. A ceiling already
+			// spent leaves it unresolved, which cold-probes after the send.
+			if d, ok := copilotProbeBudget(); ok {
+				probeCtx, cancel := context.WithTimeout(context.Background(), d)
+				path = svc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value
+				cancel()
+			}
 		}
 		if path != "" {
-			if pre, ok := transcriptCount(path, transcriptPathMarker(composed)); ok {
+			if kind == "copilot" {
+				// The session directory's own name is the recorded id the
+				// resolver bound the pane to; the receipt requires the file's
+				// header to equal it, anchors the read to the file object and
+				// its pre-send bytes, and counts only complete user.message
+				// records holding both locators and the attempt nonce. A file
+				// that refuses the pin (mid-write, oversized, foreign header)
+				// falls back to the same bounded probe the first-send path
+				// uses, which asks nothing of a pre-send read.
+				if rcpt, ok := transcript.ArmCopilotReceipt(path, filepath.Base(filepath.Dir(path)), transcriptPathMarker(composed), transcriptPathMarker(report), copilotAttempt); ok {
+					transcriptPath, copilotReceipt, transcriptArmed = path, rcpt, true
+					transcriptPre = rcpt.Baseline()
+				} else {
+					copilotCold = true
+				}
+			} else if pre, ok := transcriptCount(path, transcriptPathMarker(composed)); ok {
 				transcriptPath = path
 				transcriptPre = pre
 				transcriptArmed = true
 			}
+		} else if kind == "copilot" {
+			copilotCold = true
 		}
+	}
+	if kind == "copilot" && checkOn && !hcMode {
+		// The pre-send lookup above already spent time from the shared
+		// ceiling: if it consumed it, take the existing code-10 path here —
+		// the task is restored and NO input is sent, the same as any other
+		// pre-submit ceiling hit (the OMP journal preflight precedent).
+		ceiling.abort("copilot session lookup", 10)
 	}
 	transcriptArrival := func() bool {
 		if !transcriptArmed {
 			return false
 		}
+		if copilotReceipt != nil {
+			return copilotReceipt.Grown()
+		}
 		count, ok := transcriptCount(transcriptPath, transcriptPathMarker(composed))
 		return ok && count > transcriptPre
 	}
+	if kind == "copilot" && (transcriptArmed || copilotCold) {
+		// Acceptance always ends in one bounded probe inside the delivery
+		// budget: it runs at most until the arrival window ends or the shared
+		// ceiling leaves less room, and a ceiling already reached refuses it
+		// outright. When a warm receipt was armed, the growth must stand and
+		// the agent_session must still resolve to exactly the armed file — a
+		// session swap between arming and acceptance (a restart under another
+		// id, a re-pointed session) leaves the growth without a bound pane,
+		// so it proves nothing and the uncertain path stands. When the send
+		// started cold (no typed session before it), the probe is the whole
+		// proof: one call re-resolves the pane's identity and reads the
+		// resolved session's window, and only a record carrying this
+		// attempt's nonce counts, so a session that merely appeared, a
+		// swapped target or a replayed stale locator yields no arrival.
+		boundArrival := transcriptArrival
+		// cutoffPassed is the earlier of the two absolute cutoffs the
+		// dispatch carries: the arrival phase's own deadline (read on the
+		// clock the wait uses) and the shared --no-wait ceiling (read on the
+		// shared clock; a dispatch without one reports the full duration and
+		// never expires here). Either one passing rejects an observation the
+		// same way, so a receipt that arrives after the shared ceiling while
+		// the phase still has nominal time stays uncertain. A regular-file
+		// open or read is a synchronous syscall no caller context cancels:
+		// what started before a cutoff runs to its bounded end (the read
+		// itself carries the byte bound) and its result is judged here.
+		cutoffPassed := func() bool {
+			if !copilotPhaseDeadline.IsZero() && !platform.Now().Before(copilotPhaseDeadline) {
+				return true
+			}
+			return ceiling.remaining() <= 0
+		}
+		transcriptArrival = func() bool {
+			// A probe started after either cutoff proves nothing, and
+			// neither does one whose result lands past either cutoff: late
+			// evidence keeps the uncertain-arrival status. The budget is the
+			// smaller of the check interval and the room both cutoffs still
+			// leave.
+			if cutoffPassed() {
+				return false
+			}
+			if transcriptArmed && !boundArrival() {
+				return false
+			}
+			probeTimeout, ok := copilotProbeBudget()
+			if !ok {
+				return false
+			}
+			if !copilotPhaseDeadline.IsZero() {
+				if room := copilotPhaseDeadline.Sub(platform.Now()); room < probeTimeout {
+					if room <= 0 {
+						return false
+					}
+					probeTimeout = room
+				}
+			}
+			probeCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+			defer cancel()
+			var accepted bool
+			if !transcriptArmed {
+				probe := svc.Legacy.CopilotReceiptProbe(probeCtx, transport.Target{ID: agent}, transcriptPathMarker(composed), transcriptPathMarker(report), copilotAttempt)
+				accepted = probe.Valid && probe.Err == nil && probe.Value > 0
+			} else {
+				accepted = svc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value == transcriptPath
+			}
+			// Re-check after the synchronous work (the growth read and the
+			// identity lookup ran in between): a positive whose result lands
+			// past either cutoff is not accepted.
+			return accepted && !cutoffPassed()
+		}
+	}
 	initialArrival := transcriptArrival
 	ompJournalArmed := false
-	// The dialog can land after the preflight (for example during the
-	// settle): a recheck right before the actual input — no AgentPrompt and
-	// no arrival/retry Enter go to the cursor workspace trust dialog. The
-	// send was already claimed (pointer, last-report, the attempted
-	// sidecar): restore the task state, like the failed-send path, and end
-	// with the blocked result.
-	if blocked, ev, st := cursorStartupRefusal(kind, agent, svc); blocked {
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
-		return dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, st.State, ev, sd)
-	}
 	// Hooks review follows the owner's explicit policy, unlike approval
 	// dialogs that dispatch never answers. Reuse the screen already read.
 	if kind == "codex" && codexhooks.IsReview(lastVisible) {
@@ -986,11 +1422,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			core.Warn(codexhooks.BlockedLine("dispatch", agent, mode), frictionLogPath, "dispatch")
 			return emitDispatchResult(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "codex-hooks-review"), 0, sd, false, false)
 		}
-	}
-	// Cursor's final visible read above follows every possible fallback.
-	// Clear previous delivery markers only once that latest screen is safe.
-	if kind == "cursor" {
-		clearDispatchWait()
 	}
 	sendCall := transport.Call{}
 	sendWindow := ceiling.window(0, "send to be accepted", 15)
@@ -1031,7 +1462,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// not-received exit: JSON line, marker, sidecar and task state as any 15,
 	// with the already-read sequence instead of a fresh transport read.
 	sendNotReceivedAtCeiling := func() int {
-		return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "the send did not prove receipt before the --no-wait ceiling", before.Seq)
+		return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "the send did not prove receipt before the --no-wait ceiling", before.Seq)
 	}
 	sendReachedCeiling := func(rep transport.Reply[string]) bool {
 		return rep.Err != nil && sendWindow.abort()
@@ -1087,16 +1518,43 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if managedCoreOMP {
 		call, ok := dispatchObservationCall(ceiling)
 		current, currentOK := readManagedOMPCoreID(svc, sd, agent, managedCoreID.address, call)
-		if !ok || !currentOK || !sameManagedCoreID(current, managedCoreID) || core.RosterLine(sd, agent) != line {
+		identityConfirmed := ok &&
+			currentOK &&
+			sameManagedCoreID(current, managedCoreID) &&
+			core.RosterLine(sd, agent) == line
+
+		// This observation can spend the remaining budget even when
+		// it proves the same terminal, session and roster row. An
+		// inconclusive read can also spend the budget. Check the shared
+		// clock once, after obtaining the evidence and before acting on
+		// either outcome of the identity check.
+		//
+		// On expiry the deferred handler restores the claimed task
+		// while the lifecycle lock is still held.
+		ceiling.abort("worker identity reconfirm before the send", 10)
+
+		if !identityConfirmed {
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 	}
+	// A Copilot dispatch refuses an expired shared ceiling at the actual
+	// first-input boundary too: an ordinary pre-send step after the arming
+	// check above (the Git capture is one) can spend the remainder, and the
+	// existing code-10 recovery must restore the task before the input goes
+	// out. The review guard below is not the gate for this — it returns
+	// immediately for a kind or role it does not cover.
+	if kind == "copilot" && checkOn && !hcMode {
+		ceiling.abort("copilot session lookup", 10)
+	}
+	// SOH-535: last check before the prompt can reach the worker, after any
+	// wait this dispatch took.
+	reviewGuardRecheck()
 	// Decide at the delivery boundary, even if the earlier sample was working.
-	// The managed Core OMP send is addressed by the roster's own selected
-	// address only: no pane search and no display-name resolution.
+	// These native profiles authorize only the terminal that passed the
+	// roster identity check. A replacement with the same name is a new target.
 	sendTarget := transport.Target{ID: agent}
-	if managedCoreOMP {
+	if managedCoreOMP || nativeInteractive {
 		sendTarget = transport.Target{ID: at(1)}
 	}
 	promptRep = svc.Runtime.Send(context.Background(), sendTarget, transport.Send{Text: text, Queue: queue && !hcMode}, sendCall)
@@ -1109,7 +1567,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if amend || queue {
 			if queueEligible {
 				queuedHC = true
-				promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text, Queue: true}, sendCall)
+				// SOH-535: the busy refusal wrote nothing, so the queued send
+				// is this dispatch's first submission: re-probe before it, with
+				// the same refusal shape as the send boundary above.
+				reviewGuardRecheck()
+				promptRep = svc.Runtime.Send(context.Background(), sendTarget, transport.Send{Text: text, Queue: true}, sendCall)
 				if sendReachedCeiling(promptRep) {
 					return sendNotReceivedAtCeiling()
 				}
@@ -1118,12 +1580,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				promptRep.Err.Message = busyMessage()
 			}
 		} else if hcSettled(svc, agent, timeoutRaw, timeoutGiven, sd, ctx, env, cwd, ceiling) {
+			// SOH-535: the idle wait moved the send boundary; re-probe before
+			// refreshing the baseline and retrying.
+			reviewGuardRecheck()
 			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, false, priorPointer, env)
 			warnSnapshotCap(gitFields)
 			if err := gittree.ReplaceBaseline(sidecar, gitFields); err != nil {
 				promptRep.Err = &transport.Failure{Kind: transport.FailureBusy, Message: "could not persist refreshed Git baseline; the send was not retried"}
 			} else {
-				promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, transport.Call{})
+				promptRep = svc.Runtime.Send(context.Background(), sendTarget, transport.Send{Text: text}, transport.Call{})
 				if sendReachedCeiling(promptRep) {
 					return sendNotReceivedAtCeiling()
 				}
@@ -1143,6 +1608,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if hcMode && promptRep.Err != nil && kind == "codex" && !amend && !queue && !queuedHC && !busyRefusal && !behavior.noResend &&
 		priorPointer == nil && oldReport == "" && hcbackend.SendRefusedBeforeWrite(promptRep.Err) &&
 		firstDispatchResendReady(svc, agent, kind, composed, ceiling) {
+		// SOH-535: the readiness wait moved the send boundary and every send
+		// so far was conclusively refused before it wrote, so the re-probe
+		// refuses with the restoration the other late refusals perform.
+		reviewGuardRecheck()
 		promptRep = svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, sendCall)
 		if sendReachedCeiling(promptRep) {
 			return sendNotReceivedAtCeiling()
@@ -1260,7 +1729,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return providerStopResult(&provider.Detection{Status: "provider-error", Cause: nativeProviderCause})
 		}
 		if !arrived {
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "no interactive OMP input with a completed native turn under hc")
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "no interactive OMP input with a completed native turn under hc")
 		}
 	} else if hcMode {
 		// An accepted hc send proves arrival with its started flag or
@@ -1270,7 +1739,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if amend && !started {
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			markSubmitFailed()
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "hc did not confirm a started turn; inspect the worker before retrying", before.Seq)
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "hc did not confirm a started turn; inspect the worker before retrying", before.Seq)
 		}
 		if !started && checkOn {
 			// The proof must be read inside the window: each get is capped
@@ -1286,7 +1755,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 						}
 					}
 				}
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, "no turn started under hc")
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "no turn started under hc")
 			}
 		}
 	} else if checkOn {
@@ -1295,9 +1764,58 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		notReceived := func(why string) int {
 			finishAgyDelivery()
 			if boundedOMP {
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, why, lastArrivalSeq)
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, why, lastArrivalSeq)
 			}
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, why)
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, why)
+		}
+		// notReceivedHeld is the guard's variant of the same not-received
+		// result: identical JSON, sidecar and pointers, but the marker
+		// records the hold token where a prompt path could occur, so no
+		// later wait rebuilds a retry path from the pointer fallback.
+		notReceivedHeld := func(why string) int {
+			finishAgyDelivery()
+			if boundedOMP {
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, true, why, lastArrivalSeq)
+			}
+			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, true, why)
+		}
+		// SOH-535: a legacy submission after the arrival wait (the Enter on
+		// a prompt the composer holds, or a repeated prompt) goes out while
+		// the first send's receipt is unknown. The guard may then neither
+		// restore the task state nor claim nothing was sent: a refusal here
+		// suppresses the further submission and keeps the uncertain-delivery
+		// result and pointers exactly as the failed arrival left them, with
+		// the not-received marker recording waitpkg.PromptHoldMarker where a
+		// prompt path could occur, so no later wait rebuilds one from the
+		// pointer fallback and presses Enter for the held review (the hold
+		// covers the post-probe ceiling exits as well as the refusals).
+		// Equality refuses under every mode; late dirt refuses under strict,
+		// warns once under warn and is never probed under off.
+		reviewGuardSuppressRetry := func() (int, bool) {
+			if !reviewGuard.Applicable {
+				return 0, false
+			}
+			equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
+			if equal == "" && dirty == "" {
+				if ceiling.softHit("the review worktree recheck") {
+					return notReceivedHeld("no arrival proof before the --no-wait ceiling"), true
+				}
+				return 0, false
+			}
+			if equal == "" && findings.Mode != "strict" {
+				core.Warn(dirty, frictionLogPath, "dispatch")
+				reviewGuard.DirtyMessage = dirty
+				if ceiling.softHit("the review worktree recheck") {
+					return notReceivedHeld("no arrival proof before the --no-wait ceiling"), true
+				}
+				return 0, false
+			}
+			if equal == "" {
+				core.Warn(dirty+" (brief_lint=strict): the retry was suppressed, delivery stays unconfirmed; the prompt may have arrived, so the task state was left in place", frictionLogPath, "dispatch")
+			} else {
+				core.Warn(reviewGuardEqualSuppression(reviewGuard), frictionLogPath, "dispatch")
+			}
+			return notReceivedHeld("the review worktree guard refusing a further submission"), true
 		}
 		window := time.Duration(checkSecs) * time.Second
 		arrivalState := preState.State
@@ -1332,7 +1850,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			screen, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
 			return provider.PromptEvidence(screen, composed)
 		}
-		if !wasWorking && !waitDispatchArrivalExtra(window, env, arrived, initialArrival, ceiling) {
+		if !wasWorking && !waitDispatchArrivalExtra(window, env, arrived, initialArrival, &copilotPhaseDeadline, ceiling) {
 			const ceilingReason = "no arrival proof before the --no-wait ceiling"
 			ceilingHit := func() bool { return ceiling.softHit("prompt arrival") }
 			frame := readDispatchObservation(svc, agent, "visible", nil, ceiling, boundedOMP)
@@ -1375,15 +1893,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				// path: the prompt is typed and not sent. A report, a read, the
 				// history or a dialog never authorizes the Enter on an empty or
 				// unrelated draft; an unrecognized region is not positive proof.
-				if blocked, ev, st := cursorStartupRefusal(kind, agent, svc); blocked {
-					// The dialog appeared after the send: the Enter would be
-					// its input — refuse with the blocked result, no key sent.
-					return dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, st.State, ev, sd)
-				}
 				if ui := provider.DialogUI(kind, screen); ui != "" {
 					// A known trust/approval/question UI is up: the Enter would
 					// be its input — no key, delivery not-received.
 					return notReceived("its " + ui + " dialog")
+				}
+				if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+					return code
 				}
 				if sendAgentKey(svc, agent, "enter") {
 					enterSent = true
@@ -1427,11 +1943,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				if boundedOMP && ceilingHit() {
 					return notReceived(ceilingReason)
 				}
-				if blocked, ev, st := cursorStartupRefusal(kind, agent, svc); blocked {
-					// The dialog appeared before the resend: the resend would
-					// type into it — refuse with the blocked result.
-					return dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, st.State, ev, sd)
-				}
 				if ui := provider.DialogUI(kind, resendScreen); ui != "" {
 					// A known trust/approval/question UI on the screen: it
 					// takes no Enter from here (the Enter would answer it)
@@ -1461,6 +1972,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					// This exact composed prompt path is in the recognized
 					// composer: the text landed after the arrival check. Send
 					// only the bounded Enter and never duplicate the text.
+					if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+						return code
+					}
 					if sendAgentKey(svc, agent, "enter") {
 						enterSent = true
 						core.Warn(fmt.Sprintf("prompt to '%s' reached its input after the arrival check; sent Enter without resending", agent), frictionLogPath, "dispatch")
@@ -1491,10 +2005,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 					if behavior.noResend {
 						return notReceived("unconfirmed arrival without a resend")
 					}
+					if code, suppressed := reviewGuardSuppressRetry(); suppressed {
+						return code
+					}
 					core.Warn(fmt.Sprintf("prompt to '%s' did not arrive; sending it once more", agent), frictionLogPath, "dispatch")
 					if svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: text}, transport.Call{}).Err == nil {
 						resent = true
-						if !waitDispatchArrivalExtra(window, env, arrived, transcriptArrival, ceiling) {
+						if !waitDispatchArrivalExtra(window, env, arrived, transcriptArrival, &copilotPhaseDeadline, ceiling) {
 							return notReceived("one resend")
 						}
 					} else {
@@ -1507,9 +2024,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if wasWorking {
 			ok := waitDispatchArrivalExtra(window, env, arrived, func() bool {
 				return promptEvidence() || transcriptArrival()
-			}, ceiling)
+			}, &copilotPhaseDeadline, ceiling)
 			if !ok && settleSecs > 0 {
-				// Some CLIs (Cursor) hold a prompt sent during a turn in a queue they do
+				// Some CLIs hold a prompt sent during a turn in a queue they do
 				// not show: wait up to prompt_settle_seconds for that turn to end, then
 				// look for the arrival once more. After the turn only a new working turn
 				// or the report counts: a path in the scrollback of an idle agent is not
@@ -1521,14 +2038,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				// The text was typed: the CLI may run it when the turn ends. Record the
 				// new task before leaving so status, wait and the pane show it.
 				recordDispatchTask(sd, agent, role, brief, amend, env)
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, true, whyWorkingNoEvidence)
+				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, true, false, whyWorkingNoEvidence)
 			}
 			if !ok {
 				// A target that was already working may have taken the prompt without
 				// showing it (a codex right after spawn --fresh): the blocking dispatch
 				// records the marker and the warning as --no-wait does, then waits for
 				// the report the way soho wait would, which reads that marker.
-				markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, true)
+				markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, true, false)
 				warnNotReceived(agent, whyWorkingNoEvidence, true, true, false)
 			} else if st := readState(svc, agent, transport.Call{Timeout: herdr.Timeout}); !(nonEmpty(report) || ((st.State == "working" || st.State == "blocked") && preSeq != "" && st.Seq != "" && preSeq != st.Seq)) {
 				status = "queued"
@@ -1627,7 +2144,7 @@ func containsWord(list, word string) bool {
 // note on its way to the CLI boundary; the panic is re-raised only after
 // the note is printed, so the boundary still prints the compact message and
 // records the friction line.
-func compactDispatchStep(agent, pane, kind, role, lane, model string, timeoutMS int64, ctx *core.Config, env platform.Env, cwd string) compactStepResult {
+func compactDispatchStep(agent, pane, kind, role, lane, model string, timeoutMS int64, ctx *core.Config, env platform.Env, cwd string, ompRecoveryProof ...*managedOMPCoreID) compactStepResult {
 	defer func() {
 		value := recover()
 		if value == nil {
@@ -1640,7 +2157,7 @@ func compactDispatchStep(agent, pane, kind, role, lane, model string, timeoutMS 
 		fmt.Fprintf(platform.Stderr, "soho: dispatch: the compact step of '%s' did not finish (exit %d); the brief was not sent\n", agent, exitErr.Code)
 		panic(value)
 	}()
-	return compactRunWithScreens(agent, pane, kind, role, lane, model, timeoutMS, ctx, env, cwd, true)
+	return compactRunWithScreens(agent, pane, kind, role, lane, model, timeoutMS, ctx, env, cwd, true, ompRecoveryProof...)
 }
 
 // compactTimeoutSeconds renders a millisecond count in the numberSeconds
@@ -1668,6 +2185,10 @@ type compactPhaseDispatchOptions struct {
 	Ctx       *core.Config
 	Env       platform.Env
 	Cwd       string
+	// OMPRecoveryProof carries the dispatch's own editor proof over a
+	// pending first-use recovery into the compact phase (GitHub #62
+	// review F2); nil outside the managed OMP recovery path.
+	OMPRecoveryProof *managedOMPCoreID
 }
 
 // compactPhaseDispatch wraps compactDispatchStep with the F11 marker: the
@@ -1714,7 +2235,7 @@ func compactPhaseDispatch(opts compactPhaseDispatchOptions) compactStepResult {
 				panic(r)
 			}
 		}()
-		return compactDispatchStep(opts.Agent, opts.Pane, opts.Kind, opts.Role, opts.Lane, opts.Model, opts.TimeoutMS, opts.Ctx, opts.Env, opts.Cwd)
+		return compactDispatchStep(opts.Agent, opts.Pane, opts.Kind, opts.Role, opts.Lane, opts.Model, opts.TimeoutMS, opts.Ctx, opts.Env, opts.Cwd, opts.OMPRecoveryProof)
 	}()
 	// CompactPhaseRemove treats absence as success for ordinary cleanup.
 	// Recovery requires evidence that our own marker was still present.
@@ -1734,12 +2255,22 @@ func compactPhaseDispatch(opts compactPhaseDispatchOptions) compactStepResult {
 	return result
 }
 
-func dispatchCompactFailure(agent string, timeoutMS int64, result compactStepResult) int {
+func dispatchCompactFailure(options compactPhaseDispatchOptions, result compactStepResult, amend bool) int {
+	agent, timeoutMS := options.Agent, options.TimeoutMS
 	if result.PiFailure != nil {
 		core.Warn(fmt.Sprintf("compact: '%s' reported %q; nothing was compacted", agent, result.PiFailure.Line), frictionLogPath, "compact")
 		fmt.Fprintln(platform.Stdout, result.PiFailure.JSON)
 	}
 	fmt.Fprintf(platform.Stderr, "soho: dispatch: the compact step of '%s' did not finish (exit %d); the brief was not sent\n", agent, result.Code)
+	if result.PiFailure != nil && result.PiFailure.TerminalFailure && result.PhaseMarkerRemoved {
+		if amend {
+			fmt.Fprintln(platform.Stderr, "soho: dispatch: keep the current worker to preserve the open task. After it settles, retry the amendment without --compact.")
+		} else {
+			target := reopenShellQuote(agent)
+			fmt.Fprintf(platform.Stderr, "soho: dispatch: after the worker settles and you save any draft, run soho reopen %s. Then run soho dispatch %s %s --role %s.\n",
+				target, target, reopenShellQuote(options.Brief), reopenShellQuote(options.Role))
+		}
+	}
 	if result.Code == 9 && result.PiFailure == nil {
 		warning := fmt.Sprintf("dispatch: compact of '%s' timed out after %ss (compact_timeout=%d); the brief was not sent", agent, compactTimeoutSeconds(timeoutMS), timeoutMS)
 		if result.Screens != "" {
@@ -1992,15 +2523,24 @@ func parseTimeout(raw string) float64 {
 	return v
 }
 func waitDispatchArrival(window time.Duration, env platform.Env, arrived func() bool, budgets ...*dispatchWaitBudget) bool {
-	return waitDispatchArrivalExtra(window, env, arrived, nil, budgets...)
+	return waitDispatchArrivalExtra(window, env, arrived, nil, nil, budgets...)
 }
-func waitDispatchArrivalExtra(window time.Duration, env platform.Env, arrived, extra func() bool, budgets ...*dispatchWaitBudget) bool {
+
+// waitDispatchArrivalExtra polls until arrived or extra proves the prompt
+// landed, the wait's own deadline passes, or the shared ceiling cuts the wait
+// short. When phaseDeadline is non-nil it receives this phase's absolute
+// deadline, so a caller whose extra probe outlives the phase can refuse its
+// own late observation instead of accepting proof after the phase ended.
+func waitDispatchArrivalExtra(window time.Duration, env platform.Env, arrived, extra func() bool, phaseDeadline *time.Time, budgets ...*dispatchWaitBudget) bool {
 	var budget *dispatchWaitBudget
 	if len(budgets) > 0 {
 		budget = budgets[0]
 	}
 	wait := budget.window(window, "prompt arrival", 15)
 	deadline := platform.Now().Add(wait.duration)
+	if phaseDeadline != nil {
+		*phaseDeadline = deadline
+	}
 	for {
 		if wait.abort() {
 			return false
@@ -2207,6 +2747,19 @@ func transcriptPathMarker(path string) string {
 	return out.String()
 }
 
+// copilotAttemptNonce returns eight lowercase hex characters from the system
+// CSPRNG for one Copilot dispatch's attempt token. If the CSPRNG fails the
+// current time stands in: the token still distinguishes this attempt from
+// any prompt written before the dispatch started, which is all the receipt
+// probe asks of it.
+func copilotAttemptNonce() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%08x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
 // submitFailedWarning is the failed-submission warning. With a message it
 // names the transport error: kind, optional code, message, and the root
 // cause when that says more than the message, escaped and cut at
@@ -2322,6 +2875,55 @@ func dispatchStartupScreen(agent string, svc transport.Services) (stateProbe, st
 	return st, screen, screenOK
 }
 
+// Fx reports idle while the welcome menu is still handling Enter. These
+// standalone lines belong to the visible controls, outside transcript boxes.
+func fxInitialSignInMenu(screen string) bool {
+	controls := []string{
+		"Welcome to fx",
+		"Choose a sign-in option below, or add your own API key.",
+		"esc to set up later · explore all commands with /help",
+	}
+	for _, line := range strings.Split(screen, "\n") {
+		if strings.TrimSpace(line) == controls[0] {
+			controls = controls[1:]
+			if len(controls) == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Crush reports idle while the project initialization dialog owns Enter.
+// Its buttons end the visible content, optionally above the dialog's short
+// shortcut footer. The editor footer has its own navigation shortcuts.
+func crushProjectInitializationDialog(screen string) bool {
+	lines := strings.Split(strings.TrimSpace(screen), "\n")
+	last := len(lines) - 1
+	footer := strings.Join(strings.Fields(lines[last]), " ")
+	if strings.HasSuffix(footer, "ctrl+c quit • ctrl+g more") && strings.Count(footer, "•") == 1 {
+		last--
+		for last >= 0 && strings.TrimSpace(lines[last]) == "" {
+			last--
+		}
+	}
+	if last < 0 || strings.Join(strings.Fields(lines[last]), " ") != "Yep! Nope" {
+		return false
+	}
+	header := false
+	for _, line := range lines[:last] {
+		switch strings.TrimSpace(line) {
+		case "Would you like to initialize this project?":
+			header = true
+		case "Would you like to initialize now?":
+			if header {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // firstEnterReady reports whether the screen authorizes the first Enter: a
 // recognized composer (the roster kind) holding the exact composed prompt
 // path. A report, a read, the history or a dialog never authorizes the
@@ -2419,50 +3021,16 @@ func firstDispatchResendProbe(svc transport.Services, agent, kind, composed stri
 	return firstResendReady
 }
 
-// cursorStartupRefusal reports whether the current visible screen is the
-// cursor workspace trust dialog or unverified startup, under the shared gate (kind and platform
-// checked inside): the recheck right before an actual input (the
-// AgentPrompt or an arrival/retry Enter). A dialog that appears during the
-// settle must receive no input. Non-target kinds or platforms return
-// false without any herdr read.
-func cursorStartupRefusal(kind, agent string, svc transport.Services) (bool, startup.Evaluation, stateProbe) {
-	if !startup.Enabled(kind) {
-		return false, startup.Evaluation{}, stateProbe{}
-	}
-	st, screen, screenOK := dispatchStartupScreen(agent, svc)
-	ev := spawn.EvaluateCursorStartup(kind, st.State, screen, screenOK)
-	return ev.Refuses(), ev, st
-}
-
-// warnDispatchStartupRefusal prints the precise refusal warning: the reason
-// the dispatch was refused before any input (the verified workspace trust
-// dialog, or the unverified screen the assessment ended on) and that
-// nothing was typed or sent — the pane stays open for the user to read
-// and answer.
+// warnDispatchStartupRefusal prints the precise refusal warning: the Agy
+// sign-in selector that refused the dispatch before any input, or the
+// unverified screen the assessment ended on — nothing was typed or sent and
+// the pane stays open for the user to read and answer.
 func warnDispatchStartupRefusal(agent, kind, state string, ev startup.Evaluation) {
-	what := "the startup is unverified"
-	switch {
-	case ev.Reason == "mcp-approval":
-		what = "Cursor requires approval of MCP servers; the operator must answer in the pane"
-	case ev.Reason == startup.ReasonSignInRequired:
+	if ev.Reason == startup.ReasonSignInRequired {
 		core.Warn(fmt.Sprintf("dispatch: '%s' (%s) startup is not ready: Agy requires Google OAuth sign-in; complete sign-in in the pane before dispatching again", agent, kind), frictionLogPath, "dispatch")
 		return
-	case ev.Verdict == startup.VerdictBlocked:
-		what = "it is on the cursor workspace trust dialog"
-	case ev.Reason == startup.ReasonEmptyScreen:
-		what = "the visible screen is empty (the TUI did not draw)"
-	case ev.Reason == startup.ReasonLaunchOnly:
-		what = "the visible screen shows only the shell prompt/launch line"
-	case ev.Reason == startup.ReasonScreenUnavailable:
-		what = "the visible screen could not be read"
-	case ev.Reason == startup.ReasonStateUnavailable:
-		what = "the agent state could not be read"
 	}
-	if hint := ev.TrustHint(agent); hint != "" {
-		core.Warn(fmt.Sprintf("dispatch: '%s' (%s) startup is not ready: %s (state %s); nothing was typed or sent — read the pane (herdr agent read %s --source visible); %s", agent, kind, what, state, agent, hint), frictionLogPath, "dispatch")
-		return
-	}
-	core.Warn(fmt.Sprintf("dispatch: '%s' (%s) startup is not ready: %s (state %s); nothing was typed or sent — read the pane (herdr agent read %s --source visible) and answer it yourself, then dispatch again", agent, kind, what, state, agent), frictionLogPath, "dispatch")
+	core.Warn(fmt.Sprintf("dispatch: '%s' (%s) startup is not ready: the startup is unverified (state %s); nothing was typed or sent — read the pane (herdr agent read %s --source visible) and answer it yourself, then dispatch again", agent, kind, state, agent), frictionLogPath, "dispatch")
 }
 
 // dispatchStartupRefusal ends the dispatch without typing anything:
@@ -2471,14 +3039,11 @@ func warnDispatchStartupRefusal(agent, kind, state string, ev startup.Evaluation
 // state, the reason and the visible source. On the initial preflight
 // refusal the composed prompt, report and task report do not exist yet
 // (empty); the task pointer and last-report are restored by the caller
-// when the send was already claimed.
+// when the send was already claimed. Only the Agy selector gates a
+// dispatch here — the retired Cursor startup gate left with the kind.
 func dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, state string, ev startup.Evaluation, sd string) int {
 	warnDispatchStartupRefusal(agent, kind, state, ev)
-	prefix := startup.EvidencePrefix
-	if ev.Reason == startup.ReasonSignInRequired {
-		prefix = "agy-startup-"
-	}
-	last := jsonjs.O("cause", prefix+ev.Reason, "startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
+	last := jsonjs.O("cause", "agy-startup-"+ev.Reason, "startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
 	return emitDispatchResult(agent, role, kind, composed, report, taskReport, "blocked", false, last, 0, sd, false, false)
 }
 
@@ -2510,9 +3075,18 @@ func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.
 	core.PaneTaskTitle(sd, agent, &title, env)
 }
 
-func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking bool, why string, knownSeq ...string) int {
+// reviewGuardEqualSuppression names the equality refusal of a legacy retry
+// without the claims a possible receipt forbids: the delivery stays
+// unconfirmed and the task state is left in place, so the message says
+// neither "nothing was sent" nor a restoration.
+func reviewGuardEqualSuppression(f dispatch.ReviewWorktreeFinding) string {
+	return fmt.Sprintf("dispatch: brief %s declares Worktree: %s whose HEAD became the declared Baseline %s while dispatch waited: the review would see the baseline, not a change; commit the change in that worktree or correct the Baseline; the retry was suppressed, delivery stays unconfirmed; the prompt may have arrived, so the task state was left in place",
+		text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree), text.SanitizeCause(f.Baseline))
+}
+
+func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking, held bool, why string, knownSeq ...string) int {
 	_ = lane
-	markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, knownSeq...)
+	markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, held, knownSeq...)
 	// SOH-532: when the worker's screen shows a provider key error, the
 	// not-received result names it: a `cause` field and a stderr line with
 	// the last such line of the screen. One visible read through the same
@@ -2557,8 +3131,12 @@ func notReceivedScreenCause(env platform.Env, agent string) string {
 }
 
 // markNotReceived records the not-received arrival in the attempt sidecar and
-// writes wait/<agent>.not-received, which the next wait reads.
-func markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA string, env platform.Env, wasWorking bool, knownSeq ...string) {
+// writes wait/<agent>.not-received, which the next wait reads. A held record
+// (the review worktree guard refusing a further submission) carries
+// waitpkg.PromptHoldMarker where a prompt path could occur: the shared
+// parser stops there before the pointer fallback, so no later wait sends
+// Enter for the held review while the marker keeps its ordinary shape.
+func markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA string, env platform.Env, wasWorking, held bool, knownSeq ...string) {
 	cwd, _ := os.Getwd()
 	if err := writeDispatchSidecarWithAuthorContext(dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}, sidecar, kind, model, effort, taskReport, briefSHA, "accepted", "not-received", session); err != nil {
 		core.Warn(fmt.Sprintf("could not record the not-received arrival in the attempt sidecar %s: %s; the dispatch result stands", sidecar, dispatchCauseOrUnknown(err)), frictionLogPath, "dispatch")
@@ -2577,7 +3155,15 @@ func markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskRepo
 		seq = readState(backend.New(env), agent, transport.Call{Timeout: herdr.Timeout}).Seq
 	}
 	marker := strconv.FormatInt(platform.Now().Unix(), 10)
-	if wasWorking {
+	if held {
+		// The hold token replaces the prompt path (and stands where one
+		// would otherwise be rebuilt): the retry is forbidden, so the record
+		// must offer the parser no path to resolve.
+		if seq == "" {
+			seq = "-"
+		}
+		marker += " " + seq + " " + waitpkg.PromptHoldMarker
+	} else if wasWorking {
 		// The prompt path goes in the marker (as in .queued): the next wait then
 		// sends Enter only when this prompt sits in the last lines (the input),
 		// never for a path it sees in the scrollback of the earlier turn.

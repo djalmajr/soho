@@ -134,6 +134,22 @@ func runProbeContractStep(t *testing.T, step probeStep, env platform.Env, ctx *c
 }
 
 func TestSetupProbeResponseContracts(t *testing.T) {
+	t.Run("Fx has no provider probe", func(t *testing.T) {
+		env, ctx := probeContractContext(t, "fx", "", []fakecli.Rule{{AnyArgs: true, Stdout: "unexpected Fx probe\n"}})
+		runProbeContractStep(t, probeStep{
+			Args: []string{"setup", "--probe", "--kind", "fx"},
+			RC:   2,
+			Err:  "PROG: setup --probe: kind 'fx' does not support provider probing\n",
+		}, env, ctx)
+	})
+	t.Run("Crush has no provider probe", func(t *testing.T) {
+		env, ctx := probeContractContext(t, "crush", "", []fakecli.Rule{{AnyArgs: true, Stdout: "unexpected Crush probe\n"}})
+		runProbeContractStep(t, probeStep{
+			Args: []string{"setup", "--probe", "--kind", "crush"},
+			RC:   2,
+			Err:  "PROG: setup --probe: kind 'crush' does not support provider probing\n",
+		}, env, ctx)
+	})
 	t.Run("// JS: \"parity: setup --probe single kind with an explicit model\"", func(t *testing.T) { // Mutation captured: changing the probe's kind/model/status JSON diverges from the JS golden.
 		golden := probeContracts(t)["probe-one"].Steps[0]
 		env, ctx := probeContractContext(t, "pi", "", []fakecli.Rule{{Argv: []string{"-p", "--no-session", ProbePrompt, "--model", "my-provider/my-model"}, Stdout: "ok\n"}})

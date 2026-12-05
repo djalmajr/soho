@@ -74,11 +74,15 @@ func cmdRosterDetached(cfg core.ReadOnlyConfig, env platform.Env) int {
 
 // detachedRosterAgents reads every workspace directory under root, in readdir
 // order, and projects each roster row into the panel's agent fields with an
-// added workspace field. A missing root, an empty root, a workspace without a
-// roster and a row without an address are all reads of what exists, not
-// errors: nothing is created to make them present.
+// added workspace field. A row whose role no effective lane of the row's own
+// project admits carries status "not-in-roster" and gets no transport probe,
+// the same admission the attached roster applies (SOH-559); its raw fields
+// stay in the answer for the lifecycle consumers. A missing root, an empty
+// root, a workspace without a roster and a row without an address are all
+// reads of what exists, not errors: nothing is created to make them present.
 func detachedRosterAgents(root string, env platform.Env) []any {
 	agents := []any{}
+	admitter := newDetachedLaneAdmitter(env)
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return agents
@@ -102,7 +106,10 @@ func detachedRosterAgents(root string, env platform.Env) []any {
 				continue
 			}
 			status := "unknown"
-			if detachedHCAddress(address) {
+			switch {
+			case !admitter.admitted(workspace, dir, col(6), role):
+				status = "not-in-roster"
+			case detachedHCAddress(address):
 				if state, ok := detachedHCStatus(env, address); ok && state != "" {
 					status = state
 				}
@@ -139,6 +146,61 @@ func detachedRosterAgents(root string, env platform.Env) []any {
 		}
 	}
 	return agents
+}
+
+// detachedLaneAdmitter decides lane membership for the rows of one detached
+// walk with the attached roster's own helpers: the row's recorded cwd first
+// goes through platform.StateProjectRoot — the same canonical-root helper the
+// detached entry and the attached flow use, so a worktree's or a project
+// subdirectory's row is judged by the root that owns the state, never by a
+// divergent config below the checkout. The same core.RosterRoleAdmitted
+// helper applies alias precedence and the effective lane set, with lanes=off
+// admitting every role. The decision reads the root's own project layer and that
+// workspace's session layer through core's read-only seam, and applies them
+// only when the identity verifies: the resolved root must be an existing root
+// whose own state arithmetic lands on the very workspace directory being
+// walked. A row whose cwd is relative, gone or belongs to
+// a project whose state lives elsewhere keeps the detached server roster's
+// contract — no other project's configuration is applied to it, and it stays
+// admitted so its raw fields and probed status are unchanged. Every distinct
+// (workspace, resolved root) pair loads at most once per walk; the seam and
+// the root helper read no terminal, transport or provider.
+type detachedLaneAdmitter struct {
+	env     platform.Env
+	configs map[string]detachedRowConfig
+}
+
+// detachedRowConfig is one verification outcome: ctx nil means the row's
+// project identity did not verify against the walked directory; root is the
+// canonical root the row's cwd resolved to either way.
+type detachedRowConfig struct {
+	ctx  *core.Config
+	root string
+}
+
+func newDetachedLaneAdmitter(env platform.Env) *detachedLaneAdmitter {
+	return &detachedLaneAdmitter{env: env, configs: map[string]detachedRowConfig{}}
+}
+
+// admitted reports whether the row's effective lanes admit its role. Rows
+// with an unverified identity are admitted so the pre-SOH-559 answer stands.
+func (a *detachedLaneAdmitter) admitted(workspace, dir, cwd, role string) bool {
+	if !filepath.IsAbs(cwd) {
+		return true
+	}
+	root := platform.StateProjectRoot(a.env, cwd)
+	entry, loaded := a.configs[workspace+"\x00"+root]
+	if !loaded {
+		entry.root = root
+		if ro, err := core.LoadReadOnlyConfig(a.env, root, workspace, core.UserSelection{}); err == nil && ro.StateDir == dir {
+			entry.ctx = &ro.Config
+		}
+		a.configs[workspace+"\x00"+root] = entry
+	}
+	if entry.ctx == nil {
+		return true
+	}
+	return core.RosterRoleAdmitted(entry.ctx, a.env, entry.root, role)
 }
 
 func detachedPreviousRole(history, role string) string {

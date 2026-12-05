@@ -22,8 +22,8 @@ func TestSpawnGroupRoleMcpOverride(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := mcpListFixture(t, piHerdrIdentityRule("implementer", "p-new", "/sessions/implementer.jsonl"))
 			f.env["SOHO_LANES"] = "on"
-			f.ctx.Entries["lane_builders_kind"] = core.ConfigEntry{Value: "pi", Source: "project"}
-			f.ctx.Entries["lane_builders_mcp"] = core.ConfigEntry{Value: "inherit", Source: "project"}
+			f.ctx.Entries["lane_build_kind"] = core.ConfigEntry{Value: "pi", Source: "project"}
+			f.ctx.Entries["lane_build_mcp"] = core.ConfigEntry{Value: "inherit", Source: "project"}
 			f.ctx.Entries["role_implementer_mcp"] = core.ConfigEntry{Value: tc.roleMcp, Source: "user"}
 			args := []string{"implementer"}
 			if tc.flag != "" {
@@ -440,16 +440,13 @@ func TestClaudeMcpListKeepsServersWithWarning(t *testing.T) {
 	}
 }
 
-// Scenario 8: grok and cursor with a list warn with the existing no-flag
+// Scenario 8: grok and agy with a list warn with the existing no-flag
 // warning, as mcp=none does today.
 func TestNoFlagKindsWarnOnMcpList(t *testing.T) {
-	for _, kind := range []string{"grok", "cursor"} {
+	for _, kind := range []string{"grok", "agy"} {
 		t.Run(kind, func(t *testing.T) {
 			f := mcpListFixture(t)
 			args := []string{"worker", "--kind", kind}
-			if kind == "cursor" {
-				args = append(args, "--model", "grok-4.7")
-			}
 			code, _, stderr, _ := runCmdSpawn(t, f, append(args, "--mcp", "alpha"))
 			if code != 0 {
 				t.Fatalf("exit=%d stderr=%q", code, stderr)

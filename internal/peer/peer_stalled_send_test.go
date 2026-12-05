@@ -81,10 +81,11 @@ func TestSendStalledEnter(t *testing.T) {
 			// The stalled read of the visible screen: the message still sits
 			// in the box, between the two last '─' lines.
 			{Argv: []string{"agent", "read", "w0test:p0a", "--source", "visible"}, Call: 2, Stdout: piSendScreen(history, prompt)},
+			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 4, Stdout: agentJSONKind("pi", "idle", "1")},
 			{Argv: []string{"agent", "send-keys", "w0test:p0a", "enter"}, Code: 0},
 			// After the Enter the state goes working: the sequence change
 			// proves the turn.
-			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 4, Stdout: agentJSONKind("pi", "working", "2")},
+			{Argv: []string{"agent", "get", "w0test:p0a"}, Call: 5, Stdout: agentJSONKind("pi", "working", "2")},
 			{Argv: []string{"agent", "read", "w0test:p0a", "--source", "visible"}, Call: 3, Stdout: piSendScreen(history+"\n"+prompt, "")},
 		}
 		f := newFixture(t, rules)

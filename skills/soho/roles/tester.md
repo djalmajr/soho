@@ -3,7 +3,7 @@ name: tester
 description: Tests and the VALIDATION.md delivery contract for a slice — real commands, each one after running it; production code stays untouched.
 kind: grok
 mcp: none
-alternatives: [cursor, codex, claude]
+alternatives: [codex, claude]
 effort: xhigh
 mode: edit
 timeout: 1800000

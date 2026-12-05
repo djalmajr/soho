@@ -24,6 +24,7 @@ import (
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/layout"
+	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/pishutdown"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
@@ -33,7 +34,6 @@ import (
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
-	"github.com/djalmajr/soho/internal/workerexit"
 )
 
 var busyRetryDelay = time.Second
@@ -704,8 +704,8 @@ func ResumeArg(kind string, args []string) string {
 	switch kind {
 	case "claude":
 		bad = []string{"-c", "--continue", "-r", "--resume"}
-	case "cursor":
-		bad = []string{"-c", "--cloud", "--resume"}
+	case "fx":
+		bad = []string{"-c", "--continue", "-r", "--resume"}
 	}
 	for _, arg := range args {
 		for _, b := range bad {
@@ -987,31 +987,14 @@ func fieldAt(values []string, i int) string {
 }
 
 // warnStartupBlocked prints the reason the start was refused and leaves the
-// pane open for the operator.
+// pane open for the operator. The retired kinds never reach a start, so the
+// only refusing verdicts here come from the Agy sign-in selector.
 func warnStartupBlocked(name, kind, state string, ev startup.Evaluation, ctx *core.Config, env platform.Env) {
-	what := "the startup is unverified"
-	switch {
-	case ev.Reason == "mcp-approval":
-		what = "Cursor requires approval of MCP servers; the operator must answer in the pane"
-	case ev.Reason == startup.ReasonSignInRequired:
+	if ev.Reason == startup.ReasonSignInRequired {
 		Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: Agy requires Google OAuth sign-in (state %s); no input was sent; complete sign-in in the pane", name, kind, state), ctx, env, "spawn")
 		return
-	case ev.Verdict == startup.VerdictBlocked:
-		what = "it is showing the workspace trust dialog"
-	case ev.Reason == startup.ReasonEmptyScreen:
-		what = "the visible screen is empty (the TUI did not draw)"
-	case ev.Reason == startup.ReasonLaunchOnly:
-		what = "the visible screen shows only the shell prompt/launch line"
-	case ev.Reason == startup.ReasonScreenUnavailable:
-		what = "the visible screen could not be read"
-	case ev.Reason == startup.ReasonStateUnavailable:
-		what = "the agent state could not be read"
 	}
-	if hint := ev.TrustHint(name); hint != "" {
-		Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: %s (state %s); no input was sent — read the pane (herdr agent read %s --source visible); %s", name, kind, what, state, name, hint), ctx, env, "spawn")
-		return
-	}
-	Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: %s (state %s); no input was sent — read the pane (herdr agent read %s --source visible) and answer it yourself (herdr agent send-keys %s <keys>; herdr agent wait %s --timeout 60000)", name, kind, what, state, name, name, name), ctx, env, "spawn")
+	Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: the startup is unverified (state %s); no input was sent — read the pane (herdr agent read %s --source visible) and answer it yourself (herdr agent send-keys %s <keys>; herdr agent wait %s --timeout 60000)", name, kind, state, name, name, name), ctx, env, "spawn")
 }
 
 // gateReuse assesses the visible screen before an eligible reuse emits ready.
@@ -1041,8 +1024,11 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 		}
 		return
 	}
+	// Only Agy runs a reuse startup screen check: the retired Cursor kind is
+	// refused at the spawn entry before reuse, so its assessment no longer
+	// gates a reuse here.
 	agyGate := kind == "agy" && env.Get("SOHO_TRANSPORT") != "hc"
-	if !startup.Enabled(kind) && !agyGate {
+	if !agyGate {
 		return
 	}
 	if line == "" {
@@ -1050,11 +1036,8 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 	}
 	state, _ := agentGetState(svc.Runtime, name)
 	reply := svc.Runtime.Read(context.Background(), transport.Target{ID: name}, transport.Read{Source: "visible"}, transport.Call{})
-	screen, screenOK := reply.Value, reply.Err == nil
-	ev := EvaluateCursorStartup(kind, state, screen, screenOK)
-	if agyGate {
-		ev = startup.EvaluateAgyLogin(screen, screenOK && reply.Valid)
-	}
+	screen, screenOK := reply.Value, reply.Err == nil && reply.Valid
+	ev := startup.EvaluateAgyLogin(screen, screenOK)
 	if !ev.Refuses() {
 		return
 	}
@@ -1069,9 +1052,6 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 	out.Set("startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
 	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
 	warnStartupBlocked(name, kind, state, ev, ctx, env)
-	if !agyGate {
-		screen = agentReadText(svc.Runtime, name, "visible", nil)
-	}
 	_, _ = fmt.Fprint(platform.Stdout, screen)
 	platform.Die("", 7)
 }
@@ -1137,14 +1117,19 @@ type spawnOptions struct {
 	native                                                                                                       []string
 	envFrom                                                                                                      []string
 	envDrop                                                                                                      []string
-	envSnapshot                                                                                                  map[string]string
-	registryDir                                                                                                  string
-	blockedAtStartup                                                                                             bool
-	startupDiag                                                                                                  string
-	hooksBlocked                                                                                                 string
-	launchProfile                                                                                                kinds.LaunchProfile
-	nativeArgsSnapshot                                                                                           string
-	loginShell                                                                                                   string
+	// workerExe is the absolute worker executable the native launch will run,
+	// resolved from the caller's environment before any environment removal
+	// applies (the same lookup the transport's Start performs); the catalog
+	// probe reads the menu through this same program.
+	workerExe          string
+	envSnapshot        map[string]string
+	registryDir        string
+	blockedAtStartup   bool
+	startupDiag        string
+	hooksBlocked       string
+	launchProfile      kinds.LaunchProfile
+	nativeArgsSnapshot string
+	loginShell         string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1152,9 +1137,6 @@ type spawnOptions struct {
 	launchModel       string
 	effectiveAtLaunch string
 	modelState        string
-	// legacyGemini pins the private launcher root prepared for a newly
-	// allocated legacy Gemini pane until its exact receipt is bound.
-	legacyGemini *workerexit.LegacyLaunch
 	// piStartScreen is hc's post-ready screen read, reused for the thinking
 	// footer so a fresh pi terminal keeps its established single-read start.
 	piStartScreen      string
@@ -1320,9 +1302,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}()
 	}
 	var o spawnOptions
-	// Only a root prepared for a launch that never started may be retired;
-	// once a pane exists its channel is kept for operator recovery.
-	defer discardPlannedLegacyGemini(&o)
 	modelChoice := "default"
 	// Explicit handoff admission and snapshot precede even warning writes,
 	// caller checks, naming and reuse. The snapshot map itself stays private.
@@ -1357,8 +1336,45 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !explicitEnv {
 		o = parseArgs(argv, cwd)
 	}
+	// SOH-559: the one shared legacy-name resolution precedes the lane
+	// refusal, the settings defaults, kind/model/effort, prompt composition
+	// and admission, so a launched alias carries the canonical role's
+	// effective settings and persists the canonical name. A retired name
+	// with a configured role.<name>.* pin refuses before launch: the pin is
+	// never silently dropped for the canonical role's provider or model.
+	// The operator sees the resolution once on stderr, and only when the
+	// command reaches its success path (a later refusal is its own message).
+	if rr := core.ResolveLegacyRoleName(ctx, env, cwd, o.role); rr.Refuses() {
+		core.DieFriction(fmt.Sprintf("spawn: role '%s' is retired and belongs to no lane, but %s are configured (kept on disk); %s", o.role, strings.Join(rr.LegacyKeys, ", "), core.LegacyRoleMigrationHint(o.role, rr.LegacyKeys)), 3, "", "")
+	} else if rr.Alias != "" {
+		aliasNotice := fmt.Sprintf("soho: spawn: role alias '%s' resolved to role '%s'", rr.Alias, rr.Role)
+		o.role = rr.Role
+		if !admissionOnly {
+			defer func() {
+				if value := recover(); value != nil {
+					panic(value)
+				}
+				_, _ = fmt.Fprintln(platform.Stderr, aliasNotice)
+			}()
+		}
+	}
+	// SOH-559: a known role that belongs to no effective lane is refused at
+	// the earliest point, ahead of the native-argument and role-settings
+	// fallback reads below and ahead of the caller gate. Unknown roles skip
+	// this check and keep their unknown-role refusal, and planner keeps its
+	// own refusal. The reopen preflight runs through this same preparation,
+	// so a reopen refuses before it retires the worker.
+	if core.LanesEnabled(ctx, env) && o.role != "planner" && core.RoleFile(o.role, env, cwd) != "" && core.LaneOfRole(ctx, o.role, env) == "" {
+		if core.PanesValue(ctx, env) == "2" && core.IsReviewRole(o.role) && !core.CustomLanesPresent(ctx, env) {
+			core.DieFriction(fmt.Sprintf("spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role '%s' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer.", o.role), 3, "", "")
+		}
+		core.DieFriction(fmt.Sprintf("spawn: role '%s' is not in any lane (panes=%s). Add it with lane.<name>.roles, or set lanes=off.", o.role, core.PanesValue(ctx, env)), 3, "", "")
+	}
 	// Refuse invalid native arguments before starting a worker or writing its state.
 	early := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
+	if retired := agentexec.RetiredKind(early.Kind); retired != "" {
+		platform.Die("spawn: "+agentexec.RetiredMessage(retired), 2)
+	}
 	if early.Kind != "" && early.Kind != "codex" {
 		native := strings.Fields(ConfigNativeArgs(early.Kind, early.Lane, o.role, ctx, env, cwd, nil))
 		native = append(native, o.native...)
@@ -1454,12 +1470,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	for _, warning := range core.LegacyPresetGroupWarnings(ctx, env, o.role) {
 		warnBeforeAdmission(func() { warn("spawn: "+warning.Message, ctx, env, "spawn") })
 	}
-	if lane == "" && core.LanesEnabled(ctx, env) {
-		if core.PanesValue(ctx, env) == "2" && core.IsReviewRole(o.role) && !core.CustomLanesPresent(ctx, env) {
-			core.DieFriction(fmt.Sprintf("spawn: with panes=2 the orchestrator reviews (pick its model family by hand); role '%s' has no lane. Use panes=3 or 4, or pane_mode=flex for a temporary reviewer.", o.role), 3, "", "")
-		}
-		core.DieFriction(fmt.Sprintf("spawn: role '%s' is not in any lane (panes=%s). Add it with lane.<name>.roles, or set lanes=off.", o.role, core.PanesValue(ctx, env)), 3, "", "")
-	}
+	// SOH-559: with lanes on, the early refusal above already guaranteed this
+	// role has a lane; lanes=off is the only way to reach a lane-less spawn.
 	if kind == "" {
 		core.DieFriction(fmt.Sprintf("role %s has no default kind; pass --kind", o.role), 3, "", "")
 	}
@@ -1594,7 +1606,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			return
 		}
 		if plan.action == "different-name" || (plan.action == "" || plan.action == "open") && reuseRow == "" && unavailable == "" && len(refuseParts) == 0 {
-			capacity = core.WorkerCapacityAt(ctx, env, reuseDir, plan.decision.Gone...)
+			capacity = core.WorkerCapacityAt(ctx, env, cwd, reuseDir, plan.decision.Gone...)
 		}
 		if plan.action == "different-name" {
 			plan.resolveName(capacity)
@@ -1610,6 +1622,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		case "omp":
 			if env.Get("SOHO_TRANSPORT") == "hc" {
 				nativeProfile = kinds.OMPNativeManagedProfile
+			}
+		case "fx":
+			nativeProfile = kinds.FxNativeProfile
+		case "crush":
+			if env.Get("SOHO_TRANSPORT") == "hc" {
+				nativeProfile = kinds.CrushNativeProfile
 			}
 		}
 		canStart := env.Get("SOHO_TRANSPORT") != "hc" || kinds.NativeStatusSupported(kind, nativeProfile)
@@ -1654,11 +1672,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// its warnings suppressed here: the fresh path below is the single
 	// source of the canonical context and effort warnings, as for every
 	// other kind.
-	profile, profileErr := resolveSpawnLaunchProfile(kind, o.model, o.effort, ctx, env)
+	profile, profileErr := resolveSpawnLaunchProfile(o, cwd, kind, o.model, o.effort, res, ctx, env, func(msg string) { warn(msg, ctx, env, "spawn") })
 	if profileErr != nil {
 		core.DieFriction(profileErr.Error(), 2, "", "spawn")
 	}
-	preflightSpawnEnvDrop(o, kind, profile, env)
+	preflightSpawnWorkerExe(&o, kind, profile, env)
 	var configuredArgs []string
 	if profile.Name != "" {
 		o.launchProfile = profile
@@ -1669,6 +1687,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		args = append(args, o.native...)
 		configuredArgs = args
+		if kind == "fx" {
+			preflightFxNativeArgs(o.mcp, args)
+		}
 		if err := kinds.ValidateNativeLaunchProfile(kind, profile.Name, args, profile.EnvOverrides); err != nil {
 			core.DieFriction(err.Error(), 2, "", "spawn")
 		}
@@ -1930,7 +1951,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 				orphanLive = liveAgents(env)
 			}
 			if explainMismatch == nil {
-				warnLaneIdleOtherKind(sd, lane, kind, sources.requested("kind", o.role, res), core.LaneAttr(ctx, lane, "kind", nil, env), ctx, env, orphanLive)
+				warnLaneIdleOtherKind(sd, lane, kind, sources.requested("kind", o.role, res), core.LaneAttr(ctx, lane, "kind", nil, env), ctx, env, cwd, orphanLive)
 			}
 			// An idle pane released by this project without --close is not
 			// re-adopted: the spawn only names it (from the released-panes
@@ -1960,7 +1981,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			t := layout.HerdTabPane(ctx, o.cwd, o.tabLabel, o.role, paneEnv, cwd, func() {
 				configuredOwned = true
 				reserveForNewShell()
-				prepareLegacyGeminiLauncher(&o, env, paneEnv, svc)
 			})
 			o.pane = t.Pane
 			created = true
@@ -1979,7 +1999,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 				ratio = "0.5"
 			}
 			reserveForNewShell()
-			prepareLegacyGeminiLauncher(&o, env, paneEnv, svc)
 			// The split runs with the pane's registry/E2E env, and its
 			// SOHO_CREATED_E2E_PANE write-back lands in that same env.
 			s := backend.New(paneEnv).Window.Split(context.Background(), transport.Open{Anchor: anchor, Direction: o.direction, Cwd: o.cwd, Ratio: &ratio}, transport.Call{})
@@ -2002,15 +2021,33 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if err := taskreport.RetireTaskReportPointer(sd, o.name); err != nil {
 		core.DieFriction("spawn: could not retire task pointer: "+err.Error(), 4, "", "")
 	}
-	// Mark the root before submitting the launch. A failure before bind can
-	// occur while the subprocess is already running.
-	markLegacyGeminiStart(&o)
+	if kind == "grok" && o.model != "" && o.effort != "" {
+		// Issue #565: one bounded catalog query through the transport, after
+		// placement, so it runs in the execution context this worker is about
+		// to get: the pane shell this spawn created, or the core that will host
+		// the worker's terminal. Fresh path only (reuse and admission returned
+		// above). A determinate worker menu that excludes the requested effort
+		// warns the operator before the launch; the worker still opens with the
+		// requested argument, and every inconclusive path stays silent. The
+		// probe gets this spawn's own login-shell decision and its own removal
+		// list, so what it queries is the context this worker is about to get.
+		// The query also gets the absolute worker executable this spawn
+		// resolved, so the Core's own PATH cannot divert it to a different
+		// harness than the one the worker runs.
+		outcome := grokWorkerCatalog(svc, o.pane, created, o.cwd, sd, env, o.loginShell, o.envDrop, o.workerExe)
+		if message := kinds.GrokEffortCatalogWarning(o.model, o.effort, outcome); message != "" {
+			warn(message, ctx, env, "spawn")
+		}
+	}
 	launchAt := time.Now()
 	blocked := false
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
 		// the worker's first reported status. Confirmed blocked starts stay
 		// managed; ordinary failures close the terminal before exiting.
+		if kind == "fx" {
+			armFxMcpHome(&o, sd)
+		}
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
 			blocked = true
@@ -2029,7 +2066,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && o.launchProfile.Name == "" {
 		lastState, lastScreen, blocked = checkStartWindow(o, kind, env, created, agentArgs, ctx)
 	}
-	ompSetup := kind == "omp" && isOMPSetupWizard(lastScreen)
+	ompSetup := kind == "omp" && startup.OMPSetupWizard(lastScreen)
 	blocked = blocked || ompSetup
 	if kind == "codex" && !o.blockedAtStartup {
 		if blocked {
@@ -2052,8 +2089,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	// #360: a fresh legacy Pi with an effective --no-mcp must still exist,
-	// under the same identity, after the observation window. This runs before
-	// stale-row cleanup, roster append and the ready result.
+	// under the same identity, after the observation window; without that
+	// flag the observation window itself carries the single replacement
+	// lookup (legacyPiDepartureRecheck inside checkStartWindow), so a
+	// departure between the first screen and registration cannot register
+	// a dead worker and the path still spends exactly one worker lookup.
+	// Both checks run before stale-row cleanup, roster append and the ready
+	// result.
 	// gh541 F3: a transport-confirmed blocked start is already a managed
 	// result (screen, live row, exit 7). The ready-only Pi identity gate
 	// must not turn it into an exit-4 refusal when a blocked worker has not
@@ -2084,7 +2126,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			o.effectiveModel = check.effective
 		}
 	}
-	bindLegacyGeminiLaunch(&o, svc, env, blocked)
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
 		core.RosterRemove(sd, stale[0])
 		Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", stale[0], stale[1]), ctx, env, "spawn")
@@ -2174,33 +2215,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			hooksBlocked = codexhooks.BlockedLine("spawn", o.name, mode)
 		}
 	}
-	// The cursor/Windows startup gate (issue #59): herdr reports the agent
-	// ready (idle, interactive_ready) while the TUI never draws — the
-	// verified workspace trust dialog, or historically only the shell
-	// launch line on the screen. The start window observed the screen; the
-	// shared assessment takes the final verdict, and a refusing verdict
-	// (blocked or unverified) takes the existing blocked path —
+	// The startup gate covers the kinds with a launch-screen selector that
+	// can refuse a fresh start: omp's setup screen and Agy's sign-in
+	// selector below. A refusing verdict takes the existing blocked path —
 	// blocked_at_startup, the screen printed, exit 7 — so the spawn never
 	// claims ready for those cases and never types or answers the dialog.
-	// Every other kind or platform keeps the window's verdict and the JSON
-	// without the evidence field.
+	// Every other kind keeps the window's verdict and the JSON without the
+	// evidence field.
 	startupGate := false
 	startupGateEv := startup.Evaluation{}
-	if !blocked && startup.Enabled(kind) {
-		screen, screenOK := lastScreen, true
-		if screen == "" {
-			// The window never saw a non-empty screen: one fresh read tells
-			// an empty screen (the TUI did not draw) from a failed read.
-			reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.name}, transport.Read{Source: "visible"}, transport.Call{})
-			screen, screenOK = reply.Value, reply.Err == nil
-		}
-		startupGateEv = EvaluateCursorStartup(kind, lastState, screen, screenOK)
-		startupGate = true
-		if startupGateEv.Refuses() {
-			warnStartupBlocked(o.name, kind, lastState, startupGateEv, ctx, env)
-			blocked = true
-		}
-	}
 	if ompSetup {
 		startupGate, startupGateEv = true, startup.Evaluation{Verdict: startup.VerdictBlocked, Reason: "setup-required", Source: startup.SourceVisible}
 		Warn(fmt.Sprintf("agent '%s' (omp) startup is blocked in pane %s; no input was sent; complete OMP setup in the pane before sending tasks", o.name, o.pane), ctx, env, "spawn")
@@ -2303,9 +2326,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		out.Set("effective_effort_state", o.modelState)
 	}
-	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile {
+	if o.launchProfile.Name == kinds.OpenCodePrimaryProfile || o.launchProfile.Name == kinds.CrushNativeProfile {
 		// SOH-201 phase B: disclose the known launch profile name only; the
-		// profile's environment never reaches the JSON or the roster.
+		// profile's environment never reaches the JSON or the roster. The
+		// crush native profile discloses the same way (issue 565).
 		out.Set("launch_profile", o.launchProfile.Name)
 	}
 	if e2ePort != "" {
@@ -2355,9 +2379,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			}
 		}
 		lines := intPtr(40)
-		if kind == "cursor" {
-			lines = nil
-		}
 		var screen string
 		if ompSetup {
 			// Print the same identity-checked viewport that proved the
@@ -2434,7 +2455,7 @@ func warnLaneOrphans(ctx *core.Config, env platform.Env, cwd string, live []tran
 
 // warnLaneIdleOtherKind reports idle workers that occupy a slot and use a
 // different CLI from this spawn. It uses the existing live list when available.
-func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Config, env platform.Env, live []transport.Terminal) {
+func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Config, env platform.Env, cwd string, live []transport.Terminal) {
 	if live == nil {
 		live = liveAgents(env)
 	}
@@ -2442,7 +2463,7 @@ func warnLaneIdleOtherKind(sd, lane, kind, source, laneKind string, ctx *core.Co
 	for _, a := range live {
 		statusByName[a.Name] = a.State
 	}
-	for _, row := range core.LaneWorkers(sd, lane, ctx, env) {
+	for _, row := range core.LaneWorkers(sd, lane, ctx, env, cwd) {
 		f := strings.Split(row, "\t")
 		name, wk := fieldAt(f, 0), fieldAt(f, 2)
 		if name == "" || wk == "" || wk == kind {
@@ -2551,7 +2572,7 @@ func busyLane(lane, name, hint, role string, ctx *core.Config, env platform.Env,
 		if !has(core.SplitRoles(roles), role) {
 			hint = fmt.Sprintf("role '%s' may not use the temporary panel (flex_roles=%s)", role, roles)
 		} else {
-			live := core.LiveBurstWorkers(core.StateDirPath(ctx, env, cwd), env)
+			live := core.LiveBurstWorkers(core.StateDirPath(ctx, env, cwd), ctx, env, cwd)
 			remedy := "Raise flex_extra."
 			if len(live) > 0 {
 				remedy = fmt.Sprintf("Release one (release %s), or raise flex_extra.", live[0])
@@ -2647,6 +2668,15 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
 	caller := svc.Runtime.Caller()
 	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
+	// The crush isolated layers and the model pin are created here, after
+	// every guard and profile validation has refused what cannot launch and
+	// before the first terminal.run attempt: a refused or reused spawn
+	// never materializes anything.
+	if kind == "crush" {
+		if err := crushMaterializeLaunch(o.launchProfile, o.model, o.effort); err != nil {
+			core.DieFriction(fmt.Sprintf("spawn: crush launch state could not be prepared for '%s'; nothing was launched: %s", o.name, text.SanitizeCause(err.Error())), 4, "", "spawn")
+		}
+	}
 	discardManaged := func() {
 		if managed != nil {
 			_ = pishutdown.DiscardPrepared(o.registryDir, managed)
@@ -2674,6 +2704,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
 		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		if kind == "grok" {
+			start.ResolvedExecutable = o.workerExe
+		}
 		if workerSession != nil {
 			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root, Adapter: workerExitAdapter(kind, env)}
 		}
@@ -2903,6 +2936,29 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				}
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
+			if nativeOMPManaged(kind, env) {
+				// GitHub #62: a blocked managed OMP start finalizes as a
+				// retained live worker, and later dispatch admits only on
+				// the bound address. The retained opening must pass the
+				// same post-start join a successful start runs: a fresh
+				// exact-address Get, the managed metadata, the private
+				// generation with an anchored opening session, and the
+				// terminal binding itself. A refused join is the same
+				// exit-4 preserved-for-inspection refusal as on the
+				// success path, never a row whose binding the operator
+				// cannot satisfy after the wizard.
+				joinManagedOMPCore(o, svc, ctx, env, rep.Value)
+				// The binding is joined, but no input path may type until a
+				// dispatch proves the editor: mark the retained launch as
+				// pending first-use recovery so independent compact refuses
+				// before sending /compact. A mark that cannot be persisted
+				// would silently re-expose that hazard, so the join is
+				// refused and preserved for inspection instead.
+				if !ompevents.MarkStartupRecovery(context.Background(), o.registryDir, o.name) {
+					core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal '%s' is blocked at startup but the pending-recovery mark could not be persisted on its binding; the terminal and its private evidence are preserved for inspection; nothing was registered", rep.Value), 4, "", "spawn")
+				}
+				o.hooksBlocked = rep.Err.Message
+			}
 			o.pane = rep.Value
 			o.blockedAtStartup = true
 			o.startupDiag = rep.Err.Message
@@ -3076,8 +3132,14 @@ func pollMillis(env platform.Env) time.Duration {
 }
 
 type legacyPiIdentity struct {
-	name, pane, kind, session string
+	name, pane, kind, status, session string
 }
+
+// legacyPiNoSessionReason is the structured reason a legacy Pi identity read
+// reports for a matching live worker that published no session identity. The
+// stronger --no-mcp admission refuses with it as the diagnostic; the ordinary
+// path treats any non-gone reason as inconclusive and keeps registering.
+const legacyPiNoSessionReason = "Herdr reported no Pi session identity. Load the Herdr Pi integration and retry. Install it with 'herdr integration install pi' if needed"
 
 // legacyPiNoMcpOption reads the assembled options, stopping at the first
 // end-of-options marker. A literal flag in native args is not an effective
@@ -3125,6 +3187,7 @@ func readLegacyPiIdentity(svc transport.Services, o spawnOptions, deadline time.
 				Name    string `json:"name"`
 				Pane    string `json:"pane_id"`
 				Kind    string `json:"agent"`
+				Status  string `json:"agent_status"`
 				Session struct {
 					Value string `json:"value"`
 				} `json:"agent_session"`
@@ -3138,10 +3201,13 @@ func readLegacyPiIdentity(svc transport.Services, o spawnOptions, deadline time.
 	if live.Name != o.name || live.Kind != "pi" || o.pane != "" && live.Pane != o.pane {
 		return id, "mismatch"
 	}
-	if live.Session.Value == "" {
-		return id, "Herdr reported no Pi session identity. Load the Herdr Pi integration and retry. Install it with 'herdr integration install pi' if needed"
+	if live.Status == "gone" {
+		return id, "gone"
 	}
-	return legacyPiIdentity{name: live.Name, pane: live.Pane, kind: live.Kind, session: live.Session.Value}, ""
+	if live.Session.Value == "" {
+		return legacyPiIdentity{name: live.Name, pane: live.Pane, kind: live.Kind, status: live.Status}, legacyPiNoSessionReason
+	}
+	return legacyPiIdentity{name: live.Name, pane: live.Pane, kind: live.Kind, status: live.Status, session: live.Session.Value}, ""
 }
 
 // legacyPiStartupAdmission is a bounded two-read check of the launched
@@ -3182,9 +3248,64 @@ func legacyPiStartupAdmission(o spawnOptions, kind string, env platform.Env, age
 	if reason != "" {
 		unknown(reason)
 	}
-	if second != first {
+	// The comparison keeps the identity fields only: a worker may change
+	// its reported status between the two reads, and that is not a
+	// different identity.
+	if second.name != first.name || second.pane != first.pane ||
+		second.kind != first.kind || second.session != first.session {
 		unknown("the worker identity changed during the startup check")
 	}
+}
+
+// legacyPiDepartureRecheck is the single replacement lookup of the fresh
+// legacy Pi path without an effective --no-mcp (#360). Pi can exit after
+// its first observed screen and before registration, so checkStartWindow
+// runs this lookup once per observation pass, in place of the plain state
+// read and after that pass's visible screen read: the path still spends
+// exactly one worker lookup, and it is late enough to report a departure
+// that follows the screen observation. The reported state feeds the
+// window's own refusal (refuseGoneAtStart): exit 4, pane inspection, the
+// pane left untouched, no close, kill, prompt or relaunch, no roster row
+// and no ready result. An unavailable read, an ambiguous envelope, a
+// matching record for another pane, kind or name, and a healthy process
+// with no session value are inconclusive and keep the prior behavior of
+// registering the worker. No session identity is required here: that
+// requirement belongs to the stronger --no-mcp admission above.
+func legacyPiDepartureRecheck(svc transport.Services, o spawnOptions) string {
+	id, reason := readLegacyPiIdentity(svc, o, time.Now().Add(startPollWindow))
+	switch reason {
+	case "gone":
+		return "gone"
+	case "", legacyPiNoSessionReason:
+		if id.status != "" {
+			return id.status
+		}
+	}
+	return "unavailable"
+}
+
+// refuseGoneAtStart is the startup departure refusal shared by the
+// observation window and the post-observation Pi recheck (#360). It
+// refreshes the screen from the agent, falls back to reading the pane
+// this spawn opened, keeps the provider-auth diagnosis, and exits 4. It
+// never closes, kills, prompts or relaunches anything.
+func refuseGoneAtStart(rt transport.Transport, o spawnOptions, kind string, created bool, lastScreen string) {
+	if len(strings.TrimSpace(lastScreen)) == 0 {
+		lastScreen = agentReadText(rt, o.name, "visible", intPtr(40))
+	}
+	// DJA-416: still nothing from the agent; read the pane.
+	// Only a pane this spawn opened: a given --pane may show
+	// another occupant's screen.
+	if len(strings.TrimSpace(lastScreen)) == 0 && created && o.pane != "" {
+		if pane, read := paneReadText(rt, o.pane, "recent-unwrapped", intPtr(40)); read {
+			lastScreen = pane
+		}
+	}
+	providerErr := provider.ProviderDetectTextsWithStreamGate("gone", lastScreen, "", "", provider.NoStreamProvenance)
+	if providerErr != nil && providerErr.Status == "provider-error" && providerErr.Auth {
+		core.DieFriction(fmt.Sprintf("agent '%s' (%s) hit a terminal provider authentication error right after start: %s; pane %s stays open for inspection", o.name, kind, providerErr.Cause, o.pane), 14, "", "")
+	}
+	core.DieFriction(fmt.Sprintf("agent '%s' (%s) exited right after start; last screen lines: %s", o.name, kind, lastLines(lastScreen, 5)), 4, "", "")
 }
 
 func checkStartWindow(o spawnOptions, kind string, env platform.Env, created bool, args []string, ctx *core.Config) (string, string, bool) {
@@ -3196,19 +3317,32 @@ func checkStartWindow(o spawnOptions, kind string, env platform.Env, created boo
 	poll := time.Duration(PollIntervalMs(env)) * time.Millisecond
 	canRelaunch := true
 	blocked := false
+	// #360: a fresh ordinary legacy Pi (no effective --no-mcp) reads the
+	// launched worker through the identity lookup below and only after the
+	// pass's visible screen read: the lookup replaces the plain state read
+	// instead of adding to it, so the path spends one lookup in total and
+	// that lookup is late enough to report a departure that follows the
+	// first observed screen. Every other kind keeps the state read first.
+	ordinaryPi := kind == "pi" && !legacyPiNoMcpOption(args)
 	for {
 		end := time.Now().Add(startPollWindow)
 		lastScreen, lastState := "", ""
 		marker := false
 		for {
-			lastState, _ = agentGetState(rt, o.name)
 			lines := intPtr(40)
-			if kind == "cursor" {
-				lines = nil
-			}
-			screen := agentReadText(rt, o.name, "visible", lines)
-			if screen != "" {
-				lastScreen = screen
+			var screen string
+			if ordinaryPi {
+				screen = agentReadText(rt, o.name, "visible", lines)
+				if screen != "" {
+					lastScreen = screen
+				}
+				lastState = legacyPiDepartureRecheck(svc, o)
+			} else {
+				lastState, _ = agentGetState(rt, o.name)
+				screen = agentReadText(rt, o.name, "visible", lines)
+				if screen != "" {
+					lastScreen = screen
+				}
 			}
 			if kind == "codex" && (strings.Contains(screen, "Updating Codex via") || strings.Contains(screen, "Please restart Codex")) {
 				marker = true
@@ -3217,36 +3351,12 @@ func checkStartWindow(o spawnOptions, kind string, env platform.Env, created boo
 				if canRelaunch && marker {
 					break
 				}
-				if len(strings.TrimSpace(lastScreen)) == 0 {
-					lastScreen = agentReadText(rt, o.name, "visible", intPtr(40))
-				}
-				// DJA-416: still nothing from the agent; read the pane.
-				// Only a pane this spawn opened: a given --pane may show
-				// another occupant's screen.
-				if len(strings.TrimSpace(lastScreen)) == 0 && created && o.pane != "" {
-					if pane, read := paneReadText(rt, o.pane, "recent-unwrapped", intPtr(40)); read {
-						lastScreen = pane
-					}
-				}
-				providerErr := provider.ProviderDetectTextsWithStreamGate("gone", lastScreen, "", "", provider.NoStreamProvenance)
-				if providerErr != nil && providerErr.Status == "provider-error" && providerErr.Auth {
-					core.DieFriction(fmt.Sprintf("agent '%s' (%s) hit a terminal provider authentication error right after start: %s; pane %s stays open for inspection", o.name, kind, providerErr.Cause, o.pane), 14, "", "")
-				}
-				core.DieFriction(fmt.Sprintf("agent '%s' (%s) exited right after start; last screen lines: %s", o.name, kind, lastLines(lastScreen, 5)), 4, "", "")
+				refuseGoneAtStart(rt, o, kind, created, lastScreen)
 			}
 			if marker && canRelaunch {
 				break
 			}
-			// The cursor/Windows startup gate (issue #59): the verified
-			// trust dialog stops the observation immediately, and a blank or
-			// launch-only screen is re-probed until the window ends (the TUI
-			// can draw late) instead of ending it on the first probe; every
-			// other kind or platform returns exactly as before.
-			if startup.Enabled(kind) && startup.ActiveTrustDialog(screen) {
-				return lastState, lastScreen, blocked
-			}
-			hold := startup.Enabled(kind) && (strings.TrimSpace(screen) == "" || startup.LaunchOnly(screen))
-			if (!marker && !hold) || !time.Now().Before(end) {
+			if !marker || !time.Now().Before(end) {
 				return lastState, lastScreen, blocked
 			}
 			time.Sleep(poll)
@@ -3488,9 +3598,7 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 			return
 		}
 		var sources laneReuseSources
-		if strings.HasPrefix(msg, "cursor ignores --effort without --model") {
-			msg += "; set " + sources.changeSetting("model", o.role, res)
-		} else if strings.HasPrefix(msg, "no effort mapping for kind ") {
+		if strings.HasPrefix(msg, "no effort mapping for kind ") {
 			msg += "; requested by " + sources.changeSetting("effort", o.role, res)
 		}
 		warn(msg, ctx, env, "spawn")
@@ -3517,6 +3625,9 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 	switch {
 	case o.mcp == "inherit":
 		// inherit changes nothing.
+	case kind == "fx" && o.mcp == "none":
+		// fx turns the user's servers off through the private FX_HOME
+		// launch-profile override, not an argv flag: nothing to append.
 	case kind == "codex" && (o.mcp == "none" || len(core.McpNames(o.mcp)) > 0):
 		keep := core.McpNames(o.mcp) // nil for mcp=none
 		// SOH-253: Apps/connector tools are a source of worker context apart

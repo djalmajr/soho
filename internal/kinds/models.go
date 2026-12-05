@@ -21,16 +21,6 @@ var ansiSGR = regexp.MustCompile("\\x1b\\[[0-9;]*m")
 var effortSuffixRE = regexp.MustCompile("-(minimal|low|medium|high|xhigh|max)(-fast)?$")
 var claudeDottedAliasRE = regexp.MustCompile(`(?i)^(opus|sonnet|haiku|fable)-([0-9]+)\.([0-9]+)$`)
 
-func ParseCursorModels(stdout string) []string {
-	var ids []string
-	re := regexp.MustCompile("^([a-z0-9.-]+) - ")
-	for _, line := range strings.Split(ansiSGR.ReplaceAllString(stdout, ""), "\n") {
-		if m := re.FindStringSubmatch(line); m != nil {
-			ids = append(ids, m[1])
-		}
-	}
-	return ids
-}
 func ParseAgyModels(stdout string) []string {
 	var ids []string
 	valid := regexp.MustCompile("^[a-z0-9.-]+$")
@@ -337,12 +327,12 @@ func ListOMPModels(env platform.Env) ([]OMPModel, error) {
 }
 
 // hasModelSource reports whether the kind's list in modelIDs comes from a
-// source that can change behind the 1-hour copy (the cursor/agy/grok CLI
+// source that can change behind the 1-hour copy (the agy/grok CLI
 // listing). codex reads its source directly (no copy); the other kinds
 // (claude, pi, opencode, ...) have no source here — a copy, when present, is
 // all the list there is, and pi/opencode never read one.
 func hasModelSource(kind string) bool {
-	return kind == "cursor" || kind == "agy" || kind == "grok"
+	return kind == "agy" || kind == "grok"
 }
 
 // modelIDs reads the model list of the kind from its source. skipCopy
@@ -400,16 +390,13 @@ func lookupModelIDs(kind string, env platform.Env, skipCopy bool, probe *agyProb
 				}
 			}
 		}
-	case "cursor", "agy", "grok":
+	case "agy", "grok":
 		timeout, ok := seconds(20)
 		if kind == "agy" {
 			timeout, ok = seconds(agyModelListTimeout.Seconds())
 		}
 		if ok {
 			exe, args := kind, []string{"models"}
-			if kind == "cursor" {
-				exe, args = "cursor-agent", []string{"--list-models"}
-			}
 			run := platform.RunCli
 			opts := platform.RunOptions{Env: env, TimeoutMs: timeout}
 			if probe != nil {
@@ -430,8 +417,6 @@ func lookupModelIDs(kind string, env platform.Env, skipCopy bool, probe *agyProb
 			r := run(exe, args, opts)
 			if r.Status != nil && *r.Status == 0 {
 				switch kind {
-				case "cursor":
-					out = ParseCursorModels(r.Stdout)
 				case "agy":
 					out = ParseAgyModels(r.Stdout)
 				case "grok":
@@ -648,9 +633,6 @@ func resolveModel(kind, spec, effort string, env platform.Env, warn WarnFunc, pr
 			return resolved, nil
 		}
 	}
-	if kind == "cursor" {
-		return "", &platform.ExitError{Code: 2, Msg: fmt.Sprintf("no cursor model matches '%s'; cursor-agent rejects model ids absent from --list-models (context overrides are only usable when that model/account exposes them)", spec)}
-	}
 	warn(fmt.Sprintf("no %s model matches '%s'; passing it through unchanged", kind, spec))
 	return spec, nil
 }
@@ -669,7 +651,7 @@ func resolveAgyProbeModelInList(kind, spec, effort string, ids []string) (string
 
 // resolveModelInList tries the spec against one concrete list — exact id,
 // dotted alias, or case-insensitive ERE over the ids, with `a|b`
-// alternatives in order — and reports whether it matched. For cursor/agy a
+// alternatives in order — and reports whether it matched. For agy a
 // matched base with no listed id resolves to "" (the CLI's own default),
 // which also counts as matched.
 func resolveModelInList(kind, spec, effort string, ids []string) (string, bool) {
@@ -696,7 +678,7 @@ func resolveModelInList(kind, spec, effort string, ids []string) (string, bool) 
 			}
 		}
 		re, ok := ERERegExp(alt)
-		if kind == "cursor" || kind == "agy" {
+		if kind == "agy" {
 			seen := map[string]bool{}
 			var bases []string
 			for _, id := range ids {
@@ -810,34 +792,4 @@ func CodexEffortCeiling(model string, env platform.Env) string {
 	}
 	return "xhigh"
 }
-func CursorModelWithEffort(model, effort string, env platform.Env, warn WarnFunc) string {
-	if warn == nil {
-		warn = DefaultWarn
-	}
-	suffix := regexp.MustCompile("-(low|medium|high|xhigh|max|none)$").FindStringSubmatch(model)
-	if suffix != nil {
-		if suffix[1] == effort || effort == "" {
-			return model
-		}
-		warn(fmt.Sprintf("cursor model '%s' already encodes effort '%s'; --effort %s ignored", model, suffix[1], effort))
-		return model
-	}
-	r := platform.RunCli("cursor-agent", []string{"--list-models"}, platform.RunOptions{Env: env, TimeoutMs: 20000})
-	ids := ParseCursorModels(r.Stdout)
-	target := model + "-" + effort
-	for _, id := range ids {
-		if id == target {
-			return target
-		}
-	}
-	for _, id := range ids {
-		if id == model {
-			warn(fmt.Sprintf("cursor has no '%s'; using '%s' (effort = model default)", target, model))
-			return model
-		}
-	}
-	warn(fmt.Sprintf("cursor model '%s' not in --list-models; passing it through unchanged", model))
-	return model
-}
-
 func isASCIILetter(r rune) bool { return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') }

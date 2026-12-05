@@ -63,7 +63,7 @@ func TestDispatchScratchDurableRouting(t *testing.T) {
 	for _, tc := range []struct {
 		kind, approvals string
 		scratch         bool
-	}{{"pi", "full", false}, {"codex", "full", true}, {"codex", "unsandboxed", false}, {"cursor", "full", false}, {"claude", "full", false}} {
+	}{{"pi", "full", false}, {"codex", "full", true}, {"codex", "unsandboxed", false}, {"agy", "full", false}, {"claude", "full", false}} {
 		t.Run(tc.kind+"-"+tc.approvals, func(t *testing.T) {
 			f, obj := durableScratchDispatch(t, tc.kind, tc.approvals)
 			report, brief, task := durableField(t, obj, "report"), durableField(t, obj, "composed_prompt"), durableField(t, obj, "task_report")

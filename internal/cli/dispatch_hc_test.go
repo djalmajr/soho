@@ -124,7 +124,7 @@ func newDispatchHcFixture(t *testing.T, rules []fakecli.Rule) *dispatchHcFixture
 // while replacing their child launches. The shared ceiling advances with
 // scripted calls, including advisory reads before it starts. Calls still go
 // into the fixture log, in order with any real fake-exec calls from Run.
-func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) {
+func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) *dispatchHcScriptClock {
 	t.Helper()
 	log, err := os.OpenFile(filepath.Join(f.bin, "hc.calls.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -153,6 +153,11 @@ func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) {
 		client := hc.New(env)
 		client.Launch = func(ctx context.Context, _ platform.Env, argv ...string) platform.RunResult {
 			remaining := clock.remaining(ctx)
+			budget, _ := ctx.Value(dispatchHcScriptBudgetKey{}).(*dispatchHcScriptBudget)
+			clock.launches = append(clock.launches, dispatchHcScriptLaunch{
+				Argv: append([]string{}, argv...), Guarded: budget.guarded,
+				Timeout: budget.timeout, Remaining: remaining,
+			})
 			if remaining <= 0 {
 				return platform.RunResult{TimedOut: true}
 			}
@@ -183,11 +188,43 @@ func (f *dispatchHcFixture) scriptDispatchHc(t *testing.T) {
 		svc.Runtime, svc.Legacy = scripted, scripted
 		return svc
 	}
+	return clock
 }
 
 type dispatchHcScriptClock struct {
-	t   *testing.T
-	now time.Time
+	t        *testing.T
+	now      time.Time
+	launches []dispatchHcScriptLaunch
+}
+
+// dispatchHcScriptLaunch records what the production call asked the scripted
+// launcher for: the bound (per-call timeout) and the allowance left at the
+// attempt, so a test can assert the exact deadline a send was given instead
+// of measuring host wall time.
+type dispatchHcScriptLaunch struct {
+	Argv      []string
+	Guarded   bool
+	Timeout   time.Duration
+	Remaining time.Duration
+}
+
+// deliverySend returns the single guarded send that carries the prompt text
+// (the delivery send; the send-guard probe argv is send --help), plus
+// whether there was exactly one.
+func (c *dispatchHcScriptClock) deliverySend() (dispatchHcScriptLaunch, bool) {
+	var found *dispatchHcScriptLaunch
+	for i, l := range c.launches {
+		if l.Guarded && len(l.Argv) >= 2 && l.Argv[0] == "send" && l.Argv[1] == "--if" {
+			if found != nil {
+				return dispatchHcScriptLaunch{}, false
+			}
+			found = &c.launches[i]
+		}
+	}
+	if found == nil {
+		return dispatchHcScriptLaunch{}, false
+	}
+	return *found, true
 }
 
 type dispatchHcScriptBudgetKey struct{}
@@ -1464,7 +1501,7 @@ func TestDispatchNotReceivedKnownSeqTakesNoFreshRead(t *testing.T) {
 		out := &bytes.Buffer{}
 		oldOut := platform.Stdout
 		platform.Stdout = out
-		code := dispatchNotReceived("worker", "implementer", "pi", "composed.md", report, taskReport, f.sd, sidecar, "", "m", "high", "sX", "sha", f.env, false, "no turn started under hc", knownSeq...)
+		code := dispatchNotReceived("worker", "implementer", "pi", "composed.md", report, taskReport, f.sd, sidecar, "", "m", "high", "sX", "sha", f.env, false, false, "no turn started under hc", knownSeq...)
 		platform.Stdout = oldOut
 		if code != 15 {
 			t.Fatalf("code=%d", code)
@@ -1498,4 +1535,384 @@ func TestDispatchNotReceivedKnownSeqTakesNoFreshRead(t *testing.T) {
 		t.Fatalf("unknown-seq result read the screen %d times, want exactly one", got)
 	}
 	f.assertHcNeverTouchedHerdr(t)
+}
+
+// newDispatchHcFxFixture is the hc dispatch fixture with the roster row's
+// kind fx: the caller t1 of session sX, the sd, the roles, the brief, the
+// fakes and the env are the opencode fixture's; only the roster row's kind
+// changes.
+func newDispatchHcFxFixture(t *testing.T, rules []fakecli.Rule) *dispatchHcFixture {
+	t.Helper()
+	f := newDispatchHcOpencodeFixture(t, rules)
+	roster := filepath.Join(f.sd, "agents.tsv")
+	body, err := os.ReadFile(roster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = bytes.Replace(body, []byte("worker\tt7\topencode\t"), []byte("worker\tt7\tfx\t"), 1)
+	if err := os.WriteFile(roster, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// hcFxFxObserved is the exact observation the native fx terminal reports:
+// live, the idle 7501 word, reported, app fx, the fx native profile under
+// the label. The record projection is the opencode fixture's.
+var hcFxObserved = hcOpencodeRecord{
+	address: "t7", nativeState: "live", state: "idle", reported: true,
+	app: "fx", profile: kinds.FxNativeProfile,
+}
+
+// TestDispatchHcFxNative pins the GH-565 hc+fx admission gate: the dispatch
+// reads the roster's own terminal id through Get and admits the send only
+// while the record proves the exact live fx native launch (profile label,
+// reported flag, reporter app fx, native lifecycle live, the roster's own
+// address); every other observation refuses with the fixed line and zero
+// prompt, task-pointer, sidecar or composed-brief side effect. The admitted
+// worker keeps the existing queue and busy semantics and the normal receipt:
+// the exact send text naming the composed brief and the report, and the
+// task-report pointer carrying the atomic publication discriminator for a
+// standard composition.
+func TestDispatchHcFxNative(t *testing.T) {
+	const refuseLine = "soho: dispatch: fx requires a live reported fx native launch profile under transport=hc\n"
+	observations := []struct {
+		name string
+		rec  hcOpencodeRecord
+	}{
+		{"missing-profile", hcOpencodeRecord{address: "t7", nativeState: "live", state: "idle", reported: true, app: "fx"}},
+		{"wrong-profile", hcOpencodeRecord{address: "t7", nativeState: "live", state: "idle", reported: true, app: "fx", profile: "some-other-profile"}},
+		{"not-reported", hcOpencodeRecord{address: "t7", nativeState: "live", state: "idle", reported: false, app: "fx", profile: kinds.FxNativeProfile}},
+		{"not-live", hcOpencodeRecord{address: "t7", nativeState: "finished", state: "idle", reported: true, app: "fx", profile: kinds.FxNativeProfile}},
+		{"wrong-app", hcOpencodeRecord{address: "t7", nativeState: "live", state: "idle", reported: true, app: "codex", profile: kinds.FxNativeProfile}},
+		{"wrong-target", hcOpencodeRecord{address: "t9", nativeState: "live", state: "idle", reported: true, app: "fx", profile: kinds.FxNativeProfile}},
+	}
+	for _, tc := range observations {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDispatchHcFxFixture(t, []fakecli.Rule{
+				{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(tc.rec)},
+			})
+			code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+			if code != 2 {
+				t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+			}
+			if errText != refuseLine {
+				t.Fatalf("stderr=%q, want exactly %q", errText, refuseLine)
+			}
+			if out != "" {
+				t.Fatalf("stdout=%q, want nothing", out)
+			}
+			calls := f.hcCalls(t)
+			if len(hcSends(calls)) != 0 {
+				t.Fatalf("terminal input before the refusal: %#v", hcSends(calls))
+			}
+			gateGets := 0
+			for _, c := range calls {
+				switch {
+				case len(c.Argv) > 0 && c.Argv[0] == "get" && c.Argv[1] == "t7":
+					gateGets++
+				case len(c.Argv) > 0 && c.Argv[0] == "get" && c.Argv[1] == "worker":
+					t.Fatalf("a pre-send state get before the refusal: %#v", c)
+				case len(c.Argv) > 0 && (c.Argv[0] == "read" || c.Argv[0] == "keys"):
+					t.Fatalf("a screen read or key before the refusal: %#v", c)
+				}
+			}
+			if gateGets != 1 {
+				t.Fatalf("gate gets=%d, want the one Get on the roster's own terminal id: %#v", gateGets, calls)
+			}
+			if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); err == nil {
+				t.Fatal("the task report pointer was written before the refusal")
+			}
+			if _, err := os.Stat(filepath.Join(f.sd, "last-report-worker")); err == nil {
+				t.Fatal("the report pointer was written before the refusal")
+			}
+			if files, _ := filepath.Glob(filepath.Join(f.sd, "briefs", "worker-*")); len(files) != 0 {
+				t.Fatalf("a composed brief or sidecar before the refusal: %#v", files)
+			}
+			f.assertHcNeverTouchedHerdr(t)
+		})
+	}
+	t.Run("resend-takes-the-same-gate", func(t *testing.T) {
+		f := newDispatchHcFxFixture(t, []fakecli.Rule{
+			{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(hcOpencodeRecord{address: "t7", nativeState: "live", state: "idle", reported: true, app: "codex", profile: kinds.FxNativeProfile})},
+		})
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait", "--resend")
+		if code != 2 || errText != refuseLine || out != "" {
+			t.Fatalf("code=%d out=%q stderr=%q, want exit 2, empty stdout and %q", code, out, errText, refuseLine)
+		}
+		if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+			t.Fatalf("terminal input before the refusal: %#v", sends)
+		}
+		f.assertHcNeverTouchedHerdr(t)
+	})
+	t.Run("amend-takes-the-same-gate", func(t *testing.T) {
+		f := newDispatchHcFxFixture(t, []fakecli.Rule{
+			{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(hcOpencodeRecord{address: "t7", nativeState: "live", state: "idle", reported: true, app: "codex", profile: kinds.FxNativeProfile})},
+		})
+		openReport := filepath.Join(f.sd, "reports", "worker-open.md")
+		pointer := `{"version":1,"task_report":"` + openReport + `","current":"` + openReport + `","history":[],"role":"implementer","pane":"t7"}` + "\n"
+		if err := os.WriteFile(taskreport.TaskReportPointerPath(f.sd, "worker"), []byte(pointer), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(openReport+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait", "--amend")
+		if code != 2 || errText != refuseLine || out != "" {
+			t.Fatalf("code=%d out=%q stderr=%q, want exit 2, empty stdout and %q", code, out, errText, refuseLine)
+		}
+		if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+			t.Fatalf("terminal input before the refusal: %#v", sends)
+		}
+		if kept, err := os.ReadFile(taskreport.TaskReportPointerPath(f.sd, "worker")); err != nil || string(kept) != pointer {
+			t.Fatalf("the open task pointer changed before the refusal: %q err=%v", kept, err)
+		}
+		if files, _ := filepath.Glob(filepath.Join(f.sd, "briefs", "worker-*")); len(files) != 0 {
+			t.Fatalf("a composed brief or sidecar before the refusal: %#v", files)
+		}
+		f.assertHcNeverTouchedHerdr(t)
+	})
+	t.Run("sign-in-menu-refuses-before-input", func(t *testing.T) {
+		const screen = "{\"text\":\"Welcome to fx\\n\\n   Choose a sign-in option below, or add your own API key.\\n\\n   › Add an API key\\n   esc to set up later · explore all commands with /help\\n\\n────────────────────────\\nask · grok-4.7 · high\\n\",\"complete\":true}"
+		f := newDispatchHcFxFixture(t, append(guardProbeRules(), []fakecli.Rule{
+			{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(hcFxObserved)},
+			{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(hcFxObserved)},
+			{Argv: []string{"read", "t7"}, ArgvPrefix: true, Stdout: screen},
+			{Argv: []string{"send", "--if", "idle", "--json", "--", "t7"}, ArgvPrefix: true, Stdout: `{"turn":8,"started":true}`},
+		}...))
+		code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+		if code != 2 || out != "" || !strings.Contains(stderr, "finish Fx provider setup before dispatch") {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want the sign-in refusal", code, out, stderr)
+		}
+		calls := f.hcCalls(t)
+		if sends := hcSends(calls); len(sends) != 0 {
+			t.Fatalf("refusal sent terminal input: %v", sends)
+		}
+		for _, call := range calls {
+			if len(call.Argv) > 0 && call.Argv[0] == "keys" {
+				t.Fatalf("refusal sent keys: %v", call.Argv)
+			}
+		}
+		for _, path := range []string{taskreport.TaskReportPointerPath(f.sd, "worker"), filepath.Join(f.sd, "last-report-worker")} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("refusal wrote or could not inspect %s: %v", path, err)
+			}
+		}
+		if entries, err := os.ReadDir(filepath.Join(f.sd, "briefs")); err != nil || len(entries) != 0 {
+			t.Fatalf("refusal wrote a composed brief or sidecar: %v (%v)", entries, err)
+		}
+	})
+
+	t.Run("idle-accepted", func(t *testing.T) {
+		f := newDispatchHcFxFixture(t, append(guardProbeRules(), []fakecli.Rule{
+			{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(hcFxObserved)},
+			{Argv: []string{"read", "t7"}, ArgvPrefix: true, Stdout: `{"text":"𝒇x v0.0.18 · Run /help for commands\n┃ Welcome to fx\n┃ Choose a sign-in option below, or add your own API key.\n┃ esc to set up later · explore all commands with /help\nask · grok-4.7 · high\n","complete":true}`},
+			{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(hcFxObserved)},
+			{Argv: []string{"send", "--if", "idle", "--json", "--", "t7"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":true}`},
+			{Argv: []string{"read", "worker"}, ArgvPrefix: true},
+		}...))
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+		if code != 0 {
+			t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
+		}
+		stamp := composedStampOf(f, t)
+		composedPath := filepath.Join(f.sd, "briefs", "worker-"+stamp+".md")
+		reportPath := filepath.Join(f.sd, "reports", "worker-"+stamp+".md")
+		var receipt map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &receipt); err != nil {
+			t.Fatalf("dispatch JSON %q: %v", out, err)
+		}
+		for _, want := range []struct{ key, value string }{
+			{"wait_status", "submitted"}, {"agent", "worker"}, {"role", "implementer"},
+			{"kind", "fx"}, {"composed_prompt", composedPath}, {"report", reportPath},
+		} {
+			if receipt[want.key] != want.value {
+				t.Fatalf("receipt[%q]=%v, want %q (out=%s)", want.key, receipt[want.key], want.value, out)
+			}
+		}
+		if receipt["report_exists"] != false {
+			t.Fatalf("receipt report_exists=%v, want false: the report arrives with the worker's publication (out=%s)", receipt["report_exists"], out)
+		}
+		if stable, _ := receipt["task_report"].(string); stable == "" {
+			t.Fatalf("receipt has no task_report settlement path (out=%s)", out)
+		}
+		sends := hcSends(f.hcCalls(t))
+		if len(sends) != 1 {
+			t.Fatalf("sends=%d, want exactly one: %#v", len(sends), sends)
+		}
+		argv := sends[0].Argv
+		want := []string{"send", "--if", "idle", "--json", "--", "t7"}
+		if len(argv) != len(want)+1 {
+			t.Fatalf("argv=%#v, want %v plus the text", argv, want)
+		}
+		for i := range want {
+			if argv[i] != want[i] {
+				t.Fatalf("argv[%d]=%q, want %q (argv=%#v)", i, argv[i], want[i], argv)
+			}
+		}
+		wantText := fmt.Sprintf("Read the file %s in full and execute it. It contains your role, your brief, and your report contract. When finished, write your report to %s and reply with exactly that path and nothing else.", composedPath, reportPath)
+		if argv[6] != wantText {
+			t.Fatalf("send text = %q, want %q", argv[6], wantText)
+		}
+		if help, schema := guardProbeCalls(f.hcCalls(t)); help != 1 || schema != 1 {
+			t.Fatalf("capability probes help=%d schema=%d, want the one read-only pair", help, schema)
+		}
+		gateGets := 0
+		for _, c := range f.hcCalls(t) {
+			if slices.Equal(c.Argv, []string{"read", "t7", "--lines", "0", "--json"}) {
+				break
+			}
+			if len(c.Argv) > 0 && c.Argv[0] == "get" && c.Argv[1] == "t7" {
+				gateGets++
+			}
+		}
+		if gateGets != 1 {
+			t.Fatalf("profile gets before inspecting the Fx screen=%d, want one on the roster terminal", gateGets)
+		}
+		sidecar, err := os.ReadFile(filepath.Join(f.sd, "briefs", "worker-"+stamp+".dispatch.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(sidecar), `"submission":"accepted"`) {
+			t.Fatalf("sidecar = %s, want submission accepted", sidecar)
+		}
+		pointerRaw, err := os.ReadFile(taskreport.TaskReportPointerPath(f.sd, "worker"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pointer map[string]any
+		if err := json.Unmarshal(pointerRaw, &pointer); err != nil {
+			t.Fatalf("task pointer %q: %v", pointerRaw, err)
+		}
+		if number, ok := pointer[taskreport.AtomicReportKey].(float64); !ok || number != 1 {
+			t.Fatalf("task pointer %s, want the atomic publication discriminator 1", pointerRaw)
+		}
+		if pointer["current"] != reportPath {
+			t.Fatalf("task pointer current=%v, want the dispatched report %s", pointer["current"], reportPath)
+		}
+		var remaining []fakecli.Call
+		checks, sent := 0, false
+		for _, call := range f.hcCalls(t) {
+			sent = sent || isRealSend(call.Argv)
+			if slices.Equal(call.Argv, []string{"read", "t7", "--lines", "0", "--json"}) {
+				if sent {
+					t.Fatalf("Fx input preflight followed the send: %v", call.Argv)
+				}
+				checks++
+				continue
+			}
+			remaining = append(remaining, call)
+		}
+		if checks != 1 {
+			t.Fatalf("Fx input preflight read count=%d, want 1", checks)
+		}
+		assertNoReadsOrKeysAroundTheSend(t, remaining)
+		f.assertHcNeverTouchedHerdr(t)
+	})
+	t.Run("queue-refuses-busy-fx", func(t *testing.T) {
+		working := hcOpencodeRecord{address: "t7", nativeState: "live", state: "working", reported: true, app: "fx", profile: kinds.FxNativeProfile}
+		f := newDispatchHcFxFixture(t, append(guardProbeRules(), []fakecli.Rule{
+			{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(working)},
+			{Argv: []string{"read", "t7"}, ArgvPrefix: true, Stdout: `{"text":"𝒇x v0.0.18 · Run /help for commands\nWorking\n","complete":true}`},
+			{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcOpencodeGet(working)},
+			{Argv: []string{"send", "--if", "idle", "--json", "--", "t7"}, ArgvPrefix: true, Code: 10, Stderr: `{"error":{"kind":"status_mismatch","message":"busy"}}`},
+		}...))
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait", "--queue")
+		if code != 4 || !strings.Contains(errText, "queued dispatch was not sent") || len(hcSends(f.hcCalls(t))) != 1 {
+			t.Fatalf("code=%d out=%s stderr=%s sends=%#v", code, out, errText, hcSends(f.hcCalls(t)))
+		}
+		f.assertHcNeverTouchedHerdr(t)
+	})
+}
+
+func TestDispatchHcCrushInitializationDialog(t *testing.T) {
+	const dialog = "  Would you like to initialize this project?\n\n    /fixture/repo\n\n  When I initialize your codebase I examine the project and\n  put the result into an AGENTS.md file which serves as\n  general context.\n\n  You can also initialize anytime via ctrl+p.\n\n  Would you like to initialize now?\n\n    Yep!     Nope\n    \n"
+	const modalFooter = "  SYSADMIN MODE   ctrl+c quit • ctrl+g more\n"
+	const editor = "  SYSADMIN MODE   tab change focus • / or ctrl+p commands • ctrl+m models • ctrl+c quit • ctrl+g more\n"
+	record := hcOpencodeGet(hcOpencodeRecord{
+		address: "t7", nativeState: "live", state: "idle", reported: true,
+		app: "crush", profile: kinds.CrushNativeProfile,
+	})
+	for _, tc := range []struct {
+		name, screen, refusal string
+		readFails, wrongApp   bool
+	}{
+		{name: "project-initialization", screen: dialog, refusal: "finish or skip project initialization, then retry"},
+		{name: "project-initialization-with-shortcut-footer", screen: dialog + modalFooter, refusal: "finish or skip project initialization, then retry"},
+		{name: "unreadable", readFails: true, refusal: "cannot inspect the Crush input screen"},
+		{name: "blank", refusal: "cannot inspect the Crush input screen"},
+		{name: "wrong-app", wrongApp: true, refusal: "crush requires a live reported crush native launch profile"},
+		{name: "editor", screen: editor},
+		{name: "dialog-quoted-in-transcript-with-editor", screen: dialog + editor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]any{"text": tc.screen, "complete": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := fakecli.Rule{Argv: []string{"read", "t7"}, ArgvPrefix: true, Stdout: string(payload)}
+			if tc.readFails {
+				read.Stdout = ""
+				read.Code = 1
+				read.Stderr = `{"error":{"kind":"internal","message":"test read unavailable"}}`
+			}
+			observation := record
+			if tc.wrongApp {
+				observation = strings.Replace(record, `"app":"crush"`, `"app":"fx"`, 1)
+			}
+			f := newDispatchHcOpencodeFixture(t, append(guardProbeRules(), []fakecli.Rule{
+				{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: observation},
+				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: record},
+				{Argv: []string{"send", "--if", "idle", "--json", "--", "t7"}, ArgvPrefix: true, Stdout: `{"turn":8,"started":true}`},
+				read,
+				{Argv: []string{"read", "worker"}, ArgvPrefix: true, Stdout: string(payload)},
+			}...))
+			roster := filepath.Join(f.sd, "agents.tsv")
+			original, err := os.ReadFile(roster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial := bytes.Replace(original, []byte("worker\tt7\topencode\t"), []byte("worker\tt7\tcrush\t"), 1)
+			if err := os.WriteFile(roster, initial, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+			calls := f.hcCalls(t)
+			sends := hcSends(calls)
+			if tc.refusal == "" {
+				if code != 0 || dispatchHcOutputStatus(t, out) != "submitted" || len(sends) != 1 {
+					t.Fatalf("got exit=%d stdout=%q stderr=%q sends=%d, want one submission", code, out, stderr, len(sends))
+				}
+				want := []string{"send", "--if", "idle", "--json", "--", "t7"}
+				if argv := sends[0].Argv; len(argv) != len(want)+1 || !slices.Equal(argv[:len(want)], want) {
+					t.Fatalf("send argv=%v, want %v followed by the brief", argv, want)
+				}
+				return
+			}
+			if code != 2 || out != "" || !strings.Contains(stderr, tc.refusal) || len(sends) != 0 {
+				t.Fatalf("got exit=%d stdout=%q stderr=%q sends=%d, want exit 2 without input", code, out, stderr, len(sends))
+			}
+			for _, call := range calls {
+				if tc.wrongApp && len(call.Argv) > 0 && call.Argv[0] == "read" {
+					t.Fatalf("read a foreign app screen: %v", call.Argv)
+				}
+				if len(call.Argv) > 0 && call.Argv[0] == "keys" {
+					t.Fatalf("refusal sent keys: %v", call.Argv)
+				}
+			}
+			for _, path := range []string{taskreport.TaskReportPointerPath(f.sd, "worker"), filepath.Join(f.sd, "last-report-worker")} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("refusal created or could not inspect %s: %v", path, err)
+				}
+			}
+			if briefs, err := os.ReadDir(filepath.Join(f.sd, "briefs")); err != nil || len(briefs) != 0 {
+				t.Fatalf("refusal created a composed brief or sidecar: %v (%v)", briefs, err)
+			}
+			if rosterAfter, err := os.ReadFile(roster); err != nil || !bytes.Equal(initial, rosterAfter) {
+				t.Fatalf("refusal changed the roster: %s (%v)", rosterAfter, err)
+			}
+			f.assertHcNeverTouchedHerdr(t)
+		})
+	}
 }

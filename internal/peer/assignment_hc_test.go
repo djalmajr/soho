@@ -34,6 +34,10 @@ type hcDeliverySpec struct {
 	recipientExit  int
 	sendCode       int
 	sendStderr     string
+	// reviewerKind replaces the recipient's kind in the roster row and in
+	// the assignment participant record (empty means "claude"); the hc
+	// terminal record itself reports no kind.
+	reviewerKind string
 }
 
 type hcDeliveryFixture struct {
@@ -76,6 +80,9 @@ func newHcDeliveryFixture(t *testing.T, spec *hcDeliverySpec) *hcDeliveryFixture
 	if spec.recipientState == "" {
 		spec.recipientState = "idle"
 	}
+	if spec.reviewerKind == "" {
+		spec.reviewerKind = "claude"
+	}
 	raw := t.TempDir()
 	root, err := filepath.EvalSymlinks(raw)
 	if err != nil {
@@ -93,7 +100,7 @@ func newHcDeliveryFixture(t *testing.T, spec *hcDeliverySpec) *hcDeliveryFixture
 	}
 	roster := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n" +
 		"author\tt7\tcodex\timplementer\topenai\t0\t" + root + "\tauthor-start\tgpt-5.4\task\timplementer\tbuild\t\t\t\n" +
-		"reviewer\tt8\tclaude\treviewer\tanthropic\t0\t" + root + "\treviewer-start\tclaude-opus-5-5\task\treviewer\treview\t\t\t\n"
+		"reviewer\tt8\t" + spec.reviewerKind + "\treviewer\tanthropic\t0\t" + root + "\treviewer-start\tclaude-opus-5-5\task\treviewer\treview\t\t\t\n"
 	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +150,7 @@ func newHcDeliveryFixture(t *testing.T, spec *hcDeliverySpec) *hcDeliveryFixture
 	// resolution computes (Hash of "hc\x00<address>"), so the delivery's
 	// SameParticipant recheck compares like with like.
 	author := collaboration.Participant{Name: "author", Pane: "t7", Role: "implementer", Lane: "build", Kind: "codex", Model: "gpt-5.4", Family: "openai", Started: "author-start", Session: collaboration.Hash([]byte("hc\x00t7")), Cwd: root}
-	reviewer := collaboration.Participant{Name: "reviewer", Pane: "t8", Role: "reviewer", Lane: "review", Kind: "claude", Model: "claude-opus-5-5", Family: "anthropic", Started: "reviewer-start", Session: collaboration.Hash([]byte("hc\x00t8")), Cwd: root}
+	reviewer := collaboration.Participant{Name: "reviewer", Pane: "t8", Role: "reviewer", Lane: "review", Kind: spec.reviewerKind, Model: "claude-opus-5-5", Family: "anthropic", Started: "reviewer-start", Session: collaboration.Hash([]byte("hc\x00t8")), Cwd: root}
 	briefRaw, err := os.ReadFile(brief)
 	if err != nil {
 		t.Fatal(err)
@@ -239,6 +246,35 @@ func TestPeerHcDeliverySubmitsQueuedSend(t *testing.T) {
 		t.Fatalf("send message=%q, want the assignment metadata", argv[4])
 	}
 	f.assertNoHerdrCall(t)
+}
+
+// TestPeerHcDeliveryRetiredRecipientIsRefusedWithoutSend: a recipient
+// whose current identity (participant record, re-confirmed against the
+// current roster row for the same pane) is a retired worker kind refuses
+// the delivery before the queued hc send and before any delivery record.
+// The hc terminal record reports no kind, so the roster-confirmed kind
+// decides on this route; TestPeerHcDeliverySubmitsQueuedSend above is the
+// active-recipient control.
+func TestPeerHcDeliveryRetiredRecipientIsRefusedWithoutSend(t *testing.T) {
+	for _, kind := range []string{"cursor", "gemini"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newHcDeliveryFixture(t, &hcDeliverySpec{reviewerKind: kind})
+			result, err := f.runReadyDelivery(t)
+			if err == nil || result.Status != "refused" {
+				t.Fatalf("retired recipient accepted input: result=%+v err=%v", result, err)
+			}
+			if !strings.Contains(result.Cause, "worker kind '"+kind+"' is retired") || !strings.Contains(result.Cause, "nothing was sent") {
+				t.Fatalf("result=%+v, want the retirement refusal", result)
+			}
+			if sends := f.hcSendCalls(t); len(sends) != 0 {
+				t.Fatalf("hc sent %#v, want nothing sent", sends)
+			}
+			f.assertNoHerdrCall(t)
+			if raw, err := os.ReadFile(filepath.Join(f.sd, "peer-messages.tsv")); err == nil && strings.Contains(string(raw), "\t"+f.a.ID+"\t") {
+				t.Fatalf("refusal recorded a delivery: %s", raw)
+			}
+		})
+	}
 }
 
 // TestPeerHcDeliveryBlockedRecipientIsRefusedWithoutSend: a recipient

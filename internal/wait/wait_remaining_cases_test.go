@@ -2,8 +2,11 @@ package wait
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -418,6 +421,253 @@ func TestWaitStuckScreenWarningOnceCase(t *testing.T) {
 	}
 }
 
+// GitHub #256: the wait timeout and checkpoint diagnostics reuse the bounded
+// foreground-process hint on the visible frame that branch already reads for the
+// activity age, so a chatty foreground program that keeps the screen moving (and
+// never trips the stuck-screen warning) still points at the known cause. The old
+// wording stays the prefix, the JSON line and exit 9 do not change, and a frame
+// with other output gets no hint and no process action.
+func TestWaitTimeoutCheckpointForegroundProcessHint(t *testing.T) {
+	const hint = "soho: worker: Browser or server output is still visible. If a foreground process is blocking the turn, use soho procs stop <pid> for a verified process you started and registered"
+	callCounts := map[string]int{}
+	for _, tc := range []struct {
+		name, screen string
+		hint         bool
+	}{
+		{name: "checkpoint on a server frame", screen: "Serving the app\nServer listening on http://localhost:8080\n", hint: true},
+		{name: "checkpoint on a chromium frame", screen: "[3694:3700:1124/104140.341:ERROR:bus.cc:23] Failed to connect\n", hint: true},
+		{name: "checkpoint on other output", screen: "Compiling the workspace 42%\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixed := time.Unix(2_000_000_000, 0)
+			oldNow := platform.Now
+			platform.Now = func() time.Time { return fixed }
+			t.Cleanup(func() { platform.Now = oldNow })
+			f := newQueuedProbeFixture(t, "working", "5", tc.screen, map[string]string{
+				"stuck-hash":  strconv.FormatUint(uint64(CksumField(NormalizeScreen(tc.screen))), 10) + "\n",
+				"activity-at": "1999999995\n",
+			})
+			var stdout, stderr strings.Builder
+			oldOut, oldErr := platform.Stdout, platform.Stderr
+			platform.Stdout, platform.Stderr = &stdout, &stderr
+			code := WaitFor([]string{"worker"}, f.sd, &core.Config{Entries: map[string]core.ConfigEntry{}}, f.env, math.NaN(), false, "")
+			platform.Stdout, platform.Stderr = oldOut, oldErr
+			if code != 9 {
+				t.Fatalf("code=%d, want 9; stderr=%q", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), `"status":"timeout"`) || !strings.Contains(stdout.String(), `"checkpoint":true`) {
+				t.Fatalf("stdout=%q, want the unchanged timeout checkpoint line", stdout.String())
+			}
+			want := "soho: checkpoint: 'worker' is still working (screen changed 5s ago); wait again: soho wait worker"
+			if tc.hint {
+				want += "\n" + hint
+			}
+			if got := strings.Count(stderr.String(), want+"\n"); got != 1 {
+				t.Fatalf("checkpoint line count=%d, want 1; stderr=%q", got, stderr.String())
+			}
+			if got := strings.Count(stderr.String(), hint); got != boolCount(tc.hint) {
+				t.Fatalf("foreground hints=%d, want %d; stderr=%q", got, boolCount(tc.hint), stderr.String())
+			}
+			if strings.Contains(stderr.String(), "kill") || strings.Contains(stderr.String(), "soho procs add") {
+				t.Fatalf("stderr=%q, want an advisory hint with no kill or process action", stderr.String())
+			}
+			// The hint rides the visible read this branch already made for the
+			// activity age: a matching frame makes the same transport calls as a
+			// non-matching one.
+			callCounts[tc.name] = len(f.calls())
+		})
+	}
+	for _, pair := range [][2]string{{"checkpoint on a server frame", "checkpoint on other output"}, {"checkpoint on a chromium frame", "checkpoint on other output"}} {
+		if callCounts[pair[0]] != callCounts[pair[1]] {
+			t.Fatalf("%q made %d transport calls, want the %d of %q (the hint adds no read)", pair[0], callCounts[pair[0]], callCounts[pair[1]], pair[1])
+		}
+	}
+	t.Run("wait: a plain timeout reuses the hint on the frame it read", func(t *testing.T) { // JS: "wait: a plain timeout reuses the hint on the frame it read"
+		fixed := time.Unix(2_000_000_000, 0)
+		oldNow := platform.Now
+		platform.Now = func() time.Time { return fixed }
+		t.Cleanup(func() { platform.Now = oldNow })
+		for _, tc := range []struct {
+			name, screen string
+			hint         bool
+		}{
+			{name: "server frame", screen: "DevTools listening on ws://127.0.0.1:9222/devtools/browser\n", hint: true},
+			{name: "other output", screen: "Compiling the workspace 42%\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newQueuedProbeFixture(t, "working", "5", tc.screen, nil)
+				var stdout, stderr strings.Builder
+				oldOut, oldErr := platform.Stdout, platform.Stderr
+				platform.Stdout, platform.Stderr = &stdout, &stderr
+				code := WaitFor([]string{"worker"}, f.sd, &core.Config{Entries: map[string]core.ConfigEntry{}}, f.env, math.NaN(), false, "")
+				platform.Stdout, platform.Stderr = oldOut, oldErr
+				if code != 9 || !strings.Contains(stdout.String(), `"checkpoint":false`) {
+					t.Fatalf("code=%d stdout=%q, want exit 9 with a non-checkpoint timeout line", code, stdout.String())
+				}
+				want := "soho: warning: timeout waiting for 'worker'; it may still be working (state: working)"
+				if tc.hint {
+					want += "\n" + hint
+				}
+				if got := strings.Count(stderr.String(), want+"\n"); got != 1 {
+					t.Fatalf("timeout warning count=%d, want 1; stderr=%q", got, stderr.String())
+				}
+				if got := strings.Count(stderr.String(), hint); got != boolCount(tc.hint) {
+					t.Fatalf("foreground hints=%d, want %d; stderr=%q", got, boolCount(tc.hint), stderr.String())
+				}
+			})
+		}
+	})
+	t.Run("wait: the moved-screen checkpoint and the finite --timeout suggestion reuse the hint", func(t *testing.T) { // JS: "wait: the moved-screen checkpoint and the finite --timeout suggestion reuse the hint"
+		// One case per remaining stderr site. The fake answers the probe's read
+		// with `first` and any later read with `later`: a moved frame makes the
+		// activity_changed checkpoint, an equal frame leaves the plain timeout
+		// warning with its --timeout suggestion. The clock steps 10 s after the
+		// first probe, which is the passed deadline on the finite case.
+		for _, tc := range []struct {
+			name, first, later string
+			hint               bool
+			timeout            float64
+			want               string
+		}{
+			{name: "moved-screen checkpoint", first: "plain frame\n", later: "Linking the binary\nServer listening on http://localhost:8080\n", hint: true, timeout: math.NaN(), want: "soho: checkpoint: 'worker' is still working (screen changed within the last 0s); wait again: soho wait worker"},
+			{name: "moved-screen checkpoint without process output", first: "plain frame\n", later: "Linking the binary\n", timeout: math.NaN(), want: "soho: checkpoint: 'worker' is still working (screen changed within the last 0s); wait again: soho wait worker"},
+			{name: "finite timeout suggestion", first: "Compiling 42%\nServer listening on https://localhost:8443\n", later: "Compiling 42%\nServer listening on https://localhost:8443\n", hint: true, timeout: 5000, want: "soho: warning: timeout waiting for 'worker'; it may still be working (state: working). Run: soho wait worker --timeout 10s"},
+			{name: "finite timeout suggestion without process output", first: "Compiling the workspace 42%\n", later: "Compiling the workspace 42%\n", timeout: 5000, want: "soho: warning: timeout waiting for 'worker'; it may still be working (state: working). Run: soho wait worker --timeout 10s"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := time.Unix(2_000_000_000, 0)
+				f := newQueuedProbeFixture(t, "working", "5", tc.first, nil)
+				probeFile := filepath.Join(f.bin, "herdr.calls.jsonl")
+				oldNow := platform.Now
+				platform.Now = func() time.Time {
+					calls, err := fakecli.ReadCalls(probeFile)
+					if err != nil && !os.IsNotExist(err) {
+						return base
+					}
+					for _, call := range calls {
+						if len(call.Argv) >= 2 && call.Argv[0] == "agent" && call.Argv[1] == "get" {
+							return base.Add(10 * time.Second)
+						}
+					}
+					return base
+				}
+				t.Cleanup(func() { platform.Now = oldNow })
+				writeQueuedProbeRuleFrames(t, f, tc.first, tc.later)
+				var stdout, stderr strings.Builder
+				oldOut, oldErr := platform.Stdout, platform.Stderr
+				platform.Stdout, platform.Stderr = &stdout, &stderr
+				code := WaitFor([]string{"worker"}, f.sd, &core.Config{Entries: map[string]core.ConfigEntry{}}, f.env, tc.timeout, false, "")
+				platform.Stdout, platform.Stderr = oldOut, oldErr
+				if code != 9 {
+					t.Fatalf("code=%d, want 9; stderr=%q", code, stderr.String())
+				}
+				want := tc.want
+				if tc.hint {
+					want += "\n" + hint
+				}
+				if got := strings.Count(stderr.String(), want+"\n"); got != 1 {
+					t.Fatalf("line count=%d, want 1; stderr=%q", got, stderr.String())
+				}
+				if got := strings.Count(stderr.String(), hint); got != boolCount(tc.hint) {
+					t.Fatalf("foreground hints=%d, want %d; stderr=%q", got, boolCount(tc.hint), stderr.String())
+				}
+			})
+		}
+	})
+}
+
+func TestWaitHcTimeoutCheckpointForegroundProcessHint(t *testing.T) {
+	const process = "Server listening on http://localhost:8080\n"
+	const ordinary = "Compiling the workspace\n"
+	const advisory = "soho: helper: Browser or server output is still visible. If a foreground process is blocking the turn, use soho procs stop <pid> for a verified process you started and registered\n"
+	for _, tc := range []struct {
+		name       string
+		screen     string
+		checkpoint bool
+	}{
+		{name: "timeout with server output", screen: process},
+		{name: "timeout with ordinary output", screen: ordinary},
+		{name: "checkpoint with server output", screen: process, checkpoint: true},
+		{name: "checkpoint with ordinary output", screen: ordinary, checkpoint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixed := time.Unix(2_000_000_000, 0)
+			f := newQueuedProbeFixture(t, "working", "5", ordinary, nil)
+			rosterPath := filepath.Join(f.sd, "agents.tsv")
+			roster, err := os.ReadFile(rosterPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(rosterPath, append(roster, "helper\tt8\tclaude\timplementer\t\t\t\t\t\t\t\t\n"...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.checkpoint {
+				markers := map[string]string{
+					"stuck-hash":  strconv.FormatUint(uint64(CksumField(NormalizeScreen(tc.screen))), 10) + "\n",
+					"activity-at": "1999999995\n",
+				}
+				for name, contents := range markers {
+					if err := os.WriteFile(filepath.Join(f.sd, "wait", "helper."+name), []byte(contents), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f.env["SOHO_TRANSPORT"] = "hc"
+			rules := []fakecli.Rule{
+				{Argv: []string{"get", "worker", "--json"}, Stdout: `{"state":"live","status":{"state":"working"},"turn":5}`},
+				{Argv: []string{"get", "helper", "--json"}, Stdout: `{"state":"live","status":{"state":"working"},"turn":6}`},
+				{Argv: []string{"read", "worker", "--lines"}, ArgvPrefix: true, Stdout: `{"complete":true,"text":` + strconv.Quote(ordinary) + `}`},
+				{Argv: []string{"read", "helper", "--lines"}, ArgvPrefix: true, Stdout: `{"complete":true,"text":` + strconv.Quote(tc.screen) + `}`},
+			}
+			if _, err := fakecli.Install(t, f.bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			oldNow, oldOut, oldErr := platform.Now, platform.Stdout, platform.Stderr
+			var stdout, stderr strings.Builder
+			platform.Now = func() time.Time { return fixed }
+			platform.Stdout, platform.Stderr = &stdout, &stderr
+			t.Cleanup(func() { platform.Now, platform.Stdout, platform.Stderr = oldNow, oldOut, oldErr })
+
+			code := WaitFor([]string{"worker", "helper"}, f.sd, f.ctx, f.env, math.NaN(), false, "")
+			results := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+			if code != 9 || len(results) != 2 {
+				t.Fatalf("code=%d stdout=%q, want two Core timeout results and exit 9", code, stdout.String())
+			}
+			if !strings.Contains(results[0], `"agent":"worker"`) || !strings.Contains(results[0], `"checkpoint":false`) ||
+				!strings.Contains(results[1], `"agent":"helper"`) || !strings.Contains(results[1], `"checkpoint":`+strconv.FormatBool(tc.checkpoint)) ||
+				strings.Count(stdout.String(), `"status":"timeout"`) != 2 {
+				t.Fatalf("stdout=%q, want the helper timeout with checkpoint=%v and the ordinary worker timeout", stdout.String(), tc.checkpoint)
+			}
+			want := "soho: warning: timeout waiting for 'worker'; it may still be working (state: working)\n"
+			if tc.checkpoint {
+				want += "soho: checkpoint: 'helper' is still working (screen changed 5s ago); wait again: soho wait helper\n"
+			} else {
+				want += "soho: warning: timeout waiting for 'helper'; it may still be working (state: working)\n"
+			}
+			if tc.screen == process {
+				want += advisory
+			}
+			if got := stderr.String(); got != want {
+				t.Fatalf("stderr=%q, want %q", got, want)
+			}
+			if calls := callsFor(t, filepath.Join(f.bin, "hc.calls.jsonl")); !slices.Contains(calls, "read\x00helper\x00--lines\x000\x00--json") {
+				t.Fatalf("Core timeout never read a visible screen: %q", calls)
+			}
+			if calls := f.calls(); len(calls) != 0 {
+				t.Fatalf("Core timeout used legacy Herdr: %q", calls)
+			}
+		})
+	}
+}
+
+// boolCount is 1 for true and 0 for false, for the hint-count assertions above.
+func boolCount(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
 func TestWaitRemainingProviderCases(t *testing.T) {
 	t.Run("wait: provider-error only on the second equal probe", func(t *testing.T) { // JS: "wait: provider-error only on the second equal probe"
 		f := newQueuedProbeFixture(t, "idle", "5", "Error: Connection error.\n", nil)
@@ -533,6 +783,34 @@ func TestWaitRemainingTaskCases(t *testing.T) {
 			t.Fatalf("calls=%+v err=%v", calls, err)
 		}
 	})
+}
+
+// writeQueuedProbeRuleFrames rewrites the queued-probe fake so every screen
+// read answers `first` on the probe's own read and `later` on any later read
+// (GitHub #256: the timeout branch reads the visible screen again, and that is
+// the frame its hint is written from).
+func writeQueuedProbeRuleFrames(t *testing.T, f *queuedProbeFixture, first, later string) {
+	t.Helper()
+	type fakeScript struct {
+		Log   string         `json:"log"`
+		Rules []fakecli.Rule `json:"rules"`
+	}
+	rules := []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"working","state_change_seq":5}}}`}}
+	for _, source := range [][]string{
+		{"agent", "read", "worker", "--source", "visible", "--lines", "20"},
+		{"agent", "read", "worker", "--source", "visible", "--lines", "40"},
+		{"agent", "read", "worker", "--source", "visible"},
+		{"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"},
+	} {
+		rules = append(rules, fakecli.Rule{Argv: source, Call: 1, Stdout: first}, fakecli.Rule{Argv: source, Stdout: later})
+	}
+	data, err := json.Marshal(fakeScript{Log: f.bin + "/herdr.calls.jsonl", Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.bin+"/herdr.json", data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func writeQueuedProbeRules(t *testing.T, f *queuedProbeFixture, screen string) {

@@ -306,12 +306,12 @@ test("F11 controller: the legacy kinds read offers every installed column row", 
     `${kind.padEnd(8)} ${exe.padEnd(13)} ${family.padEnd(10)} ${effort.padEnd(8)} ${installed.padEnd(9)} ${mcp}`;
   const kinds = [
     row("KIND", "EXECUTABLE", "FAMILY", "EFFORT", "INSTALLED", "MCP"),
-    row("cursor", "cursor-agent", "by model", "xhigh", "yes", "yes"),
+    row("omp", "omp", "by model", "max", "yes", "yes"),
     row("pi", "pi", "by model", "max", "yes", "no"),
     row("grok", "grok", "xai", "xhigh", "no", "no"),
   ].join("\n");
   const panel = await boot(cx, { reads: { kinds } });
-  assert.deepEqual(panel.data.choices.assistants.map((a) => a.kind), ["cursor", "pi"]);
+  assert.deepEqual(panel.data.choices.assistants.map((a) => a.kind), ["omp", "pi"]);
 });
 
 test("F12/F14 controller: a malformed capability answer keeps its stderr and the kinds read", async () => {
@@ -522,7 +522,7 @@ test("R1 view: a role row opens Edit for the role named in that row, in Grouped 
   assert.deepEqual(opened, [{ role: "reviewer" }]);
 });
 
-test("R1 view: a lane header opens Edit for that lane, and Outside lanes stays a header", () => {
+test("R1 view: a lane header opens Edit for that lane, and an unassigned role renders no group or row", () => {
   const opened = [];
   const outside = { role: "planner", lane: "", kind: "claude", model: "c", effort: "high", mode: "read-only" };
   const app = teamApp({ opened, roles: [ROLE, outside] });
@@ -531,8 +531,15 @@ test("R1 view: a lane header opens Edit for that lane, and Outside lanes stays a
   assert.equal(typeof lane.handlers.on_click, "function");
   lane.handlers.on_click({}, stopCtx());
   assert.deepEqual(opened, [{ lane: "build" }]);
-  const outsideHeader = findRecord(root, "group-outside");
-  assert.equal(outsideHeader.handlers.on_click, undefined, "no lane to edit, no trigger");
+  const { ids } = flatten(root);
+  assert.equal(ids.includes("role-planner"), false, "no row is synthesized for an unassigned role");
+  const listed = flatten(V.renderList(app, T, fakeCx()));
+  assert.ok(listed.ids.includes("role-implementer"), "the legacy inline lane is recognized in List");
+  assert.equal(listed.ids.includes("role-planner"), false, "the old CLI payload cannot expose an unassigned role in List");
+
+  const flat = flatten(V.renderList(teamApp({ roles: [outside] }), T, fakeCx()));
+  assert.equal(flat.ids.includes("role-planner"), false, "the unassigned role stays out of the list when there are no lanes");
+  assert.deepEqual(ids.filter((id) => id.startsWith("group-")), ["group-build"], "no Outside lanes header is drawn");
 });
 
 test("R1 view: no row or lane header renders an Edit button", () => {

@@ -204,6 +204,11 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 				argv = []string{"worker", "--model", model}
 			}
 			cwd, bin, state, env, ctx := hcSpawnFixture(t, role, kind)
+			// The fixture pins HOME; on win32 the home resolves through
+			// USERPROFILE, so the recents hint must be pinned to the same
+			// fixture root there (as modelEnvFixture does) or the refusal
+			// would name the real user's home on Windows.
+			env["USERPROFILE"] = env.Get("HOME")
 			getRecord := opencodePrimaryRecord("t7")
 			if kind == "pi" {
 				getRecord = hcReadyWorker

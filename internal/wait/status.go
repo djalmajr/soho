@@ -95,6 +95,33 @@ func rosterNames(sd string) []string {
 	return names
 }
 
+// laneVisibleNames is the workspace status listing (SOH-559): with lanes on,
+// only rows admitted by an active lane are probed and shown, resolved through
+// the shared roster-membership decision (a retired alias resolves to its
+// canonical lane, a recorded lane column decides nothing). The second value
+// only tells apart an empty roster from one whose rows all sit outside the
+// lanes: the listing publishes no separate group, names or count of omitted
+// rows. The omitted rows stay in the roster (soho roster lists them for
+// cleanup and migration) and stay available to release and repair. With
+// lanes off every row is listed and nothing is hidden, as installed.
+func laneVisibleNames(sd string, ctx *core.Config, env platform.Env, cwd string) ([]string, int) {
+	names := []string{}
+	hidden := 0
+	for _, row := range core.RosterRows(sd) {
+		fields := strings.Split(row, "\t")
+		name := field(fields, 0)
+		if name == "" {
+			continue
+		}
+		if !core.RosterRoleAdmitted(ctx, env, cwd, field(fields, 3)) {
+			hidden++
+			continue
+		}
+		names = append(names, name)
+	}
+	return names, hidden
+}
+
 func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	sd, exists := core.StateDirExisting(ctx, env, cwd)
 	if exists {
@@ -103,12 +130,19 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	svc := backend.New(env)
 	restartStates := map[string]stateProbe{}
 	if len(argv) == 0 {
-		argv = rosterNames(sd)
+		var hidden int
+		argv, hidden = laneVisibleNames(sd, ctx, env, cwd)
 		if len(argv) == 0 {
 			restartNotices(sd, env, platform.Stderr, nil, restartStates, svc)
-			fmt.Fprintf(platform.Stderr, "status: no agents in the roster (state dir: %s)\n", sd)
+			if hidden > 0 {
+				fmt.Fprintf(platform.Stderr, "status: no roster row is visible in the current lanes; soho roster lists the raw roster (state dir: %s)\n", sd)
+			} else {
+				fmt.Fprintf(platform.Stderr, "status: no agents in the roster (state dir: %s)\n", sd)
+			}
 			return 0
 		}
+		// Rows outside the lanes are simply not shown: the listing publishes
+		// no separate group, names or count of omitted rows (SOH-559).
 	}
 	// The lazy session derivation status always had: the scratch-mirror
 	// observation and the collaboration workspace context resolve the
@@ -122,6 +156,7 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			stateDir:     sd,
 			session:      session,
 			agent:        agent,
+			cwd:          cwd,
 			config:       ctx,
 			env:          env,
 			services:     svc,
@@ -134,10 +169,12 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		if res.compactUnreadable {
 			core.Warn(fmt.Sprintf("status: the compact-pending marker %s of '%s' is unreadable; it was left in place", res.compactPath, agent), frictionLogFile, "status")
 		}
-		if res.notInRosterCmd != "" {
+		if res.outsideLane {
+			fmt.Fprintf(platform.Stderr, "soho: status: '%s' runs role '%s', which is not in any lane (lanes=on): no status entry. Add it with lane.<name>.roles, or set lanes=off; soho release and soho roster still work on the raw row\n", agent, res.outsideLaneRole)
+		} else if res.notInRosterCmd != "" {
 			fmt.Fprintf(platform.Stderr, "soho: status: '%s' is not a worker of this workspace's team; %s shows its state\n", agent, res.notInRosterCmd)
 		}
-		if res.state == "not-in-roster" || res.state == "unknown-agent" {
+		if !res.outsideLane && (res.state == "not-in-roster" || res.state == "unknown-agent") {
 			if hint := ParentRosterHint("status", agent, env); hint != "" {
 				fmt.Fprintln(platform.Stderr, hint)
 			}
@@ -229,6 +266,7 @@ func inspectAgentStatusRow(request AgentStatusRequest, rosterPane string) agentS
 		stateDir:       request.StateDir,
 		session:        func() string { return request.SessionID },
 		agent:          request.Agent,
+		cwd:            request.Cwd,
 		config:         request.Config,
 		env:            request.Env,
 		services:       request.Services,
@@ -294,6 +332,7 @@ type agentStatusRequest struct {
 	stateDir       string
 	session        func() string
 	agent          string
+	cwd            string // the caller's working dir: lane membership resolves recorded aliases against it
 	config         *core.Config
 	env            platform.Env
 	services       transport.Services
@@ -327,6 +366,8 @@ type agentStatusResult struct {
 	notInRosterCmd    string
 	unavailable       bool
 	unavailableCause  string
+	outsideLane       bool   // the roster row is known but its role sits outside every active lane (SOH-559)
+	outsideLaneRole   string // the row's recorded role, named in the refusal
 	quota             bool
 	quotaLane         string
 	quotaKind         string
@@ -391,6 +432,20 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 	// agent outside the roster, or a roster pane that no longer matches the
 	// record's pane, falls through to the usual state.
 	row, inRoster := rosterRow(req, agent)
+	// SOH-559: a known row whose role sits outside every active lane (its
+	// retired alias resolved under the launch precedence) resolves to an
+	// absence before any worker probe runs: no probe, no status line, no
+	// restart-state reuse; the command wrapper names the refusal. The row
+	// stays raw-roster data for release and repair, an agent that is not in
+	// the roster at all keeps the established not-in-roster and
+	// unknown-agent behavior below, and with lanes off every row resolves
+	// exactly as installed.
+	if inRoster && !core.RosterRoleAdmitted(ctx, env, req.cwd, field(row.Fields, 3)) {
+		res.state = "not-in-roster"
+		res.outsideLane = true
+		res.outsideLaneRole = field(row.Fields, 3)
+		return res, rc
+	}
 	if inRoster {
 		pane := field(row.Fields, 1)
 		if out, code, state, unreadable, ok := compactPhaseStatusFor(pane, sd, agent, env, req.inspect, req.source); ok {
@@ -564,10 +619,10 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 			if stop.quota {
 				quota = true
 				match, renewal = stop.quotaMatch, stop.quotaRenewal
-				kind, model, lane = field(fields, 2), field(fields, 8), field(fields, 11)
-				if lane == "" {
-					lane = core.LaneOfRole(ctx, taskRoleFor(req, agent, fields), env)
-				}
+				kind, model = field(fields, 2), field(fields, 8)
+				// SOH-559: the annotation is the row's effective lane; the
+				// recorded column cannot restore or replace it.
+				lane = core.StatusLane(ctx, env, req.cwd, taskRoleFor(req, agent, fields), field(fields, 11))
 				res.quota = true
 				res.quotaLane, res.quotaKind, res.quotaModel = lane, kind, model
 				res.quotaMatch, res.quotaRenewal = match, renewal
@@ -653,10 +708,7 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 		res.state = "quota"
 	} else if p != nil {
 		if p.Status == "provider-refusal" || p.Cause == provider.LostConnectionCause {
-			lane = field(row.Fields, 11)
-			if lane == "" {
-				lane = core.LaneOfRole(ctx, field(row.Fields, 3), env)
-			}
+			lane = core.StatusLane(ctx, env, req.cwd, field(row.Fields, 3), field(row.Fields, 11))
 			res.line = statusJsonLine(agent, p.Status, report, append([]any{"cause", p.Cause, "lane", lane, "kind", field(row.Fields, 2), "model", field(row.Fields, 8)}, ageFields...)...)
 		} else {
 			res.line = statusJsonLine(agent, p.Status, report, append([]any{"cause", p.Cause}, ageFields...)...)

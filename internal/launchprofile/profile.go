@@ -51,6 +51,18 @@ const OpenCodePrimaryProfile = "opencode-primary-v2"
 // unsupported.
 const OMPNativeManagedProfile = "omp-native-managed-v1"
 
+// CrushNativeProfile is the only launch profile under which native Core may
+// start an interactive crush worker. crush 0.104.0 reports the 7501 status
+// itself (observed app=crush), so the profile carries no model or effort
+// flag: the interactive TUI takes none (those are `crush run` syntax). The
+// profile is an inert label plus a validated argv and environment shape:
+// at most one approval flag (-y or -yy) and, for an isolated mcp=none
+// launch, exactly one private --data-dir pair mirrored by the two
+// CRUSH_GLOBAL_* environment overrides. Model and effort pinning rides the
+// config file inside the redirected layer, never argv, never the error
+// channel.
+const CrushNativeProfile = "crush-native-v1"
+
 // The value-free refusal errors the resolver returns. They never carry the
 // caller's model or inline configuration text, so a bad reference or config
 // cannot be echoed back through the error channel.
@@ -234,8 +246,12 @@ func agentsBuildObject(root map[string]any) (map[string]any, error) {
 // native status under transport=hc: the five kinds whose executable
 // reports the 7501 status the hc backend observes carry the empty
 // (pass-through) profile, opencode carries exactly the primary profile,
-// and omp carries only the explicit managed profile. Every other
-// combination, including an ordinary empty-profile omp, is unsupported.
+// omp carries only the explicit managed profile, fx carries only the fx
+// native profile, and crush carries only the explicit crush native profile
+// (its executable was observed reporting app=crush on the pinned build, and
+// the profile pins the launch policy that the empty profile cannot carry).
+// Every other combination, including an ordinary empty-profile omp or crush,
+// is unsupported.
 func NativeStatusSupported(kind, profile string) bool {
 	switch kind {
 	case "claude", "codex", "pi", "grok", "agy":
@@ -244,6 +260,10 @@ func NativeStatusSupported(kind, profile string) bool {
 		return profile == OpenCodePrimaryProfile
 	case "omp":
 		return profile == OMPNativeManagedProfile
+	case "fx":
+		return profile == FxNativeProfile
+	case "crush":
+		return profile == CrushNativeProfile
 	default:
 		return false
 	}
@@ -285,7 +305,15 @@ func ResolveOMPNativeManaged(model string) (Profile, error) {
 // error channel. The managed OMP profile admits only the exact spawn-generated
 // argv — one approval mode, one exact model pair, one effort pair, the verified
 // managed policy pair and at most one appended private observer pair — with no
-// per-child environment override.
+// per-child environment override. The fx native profile admits only the pinned
+// interactive flag grammar of the pinned fx build — recognized flags, separate
+// values, no positional token, no resume flag, at most one permission mode —
+// with either no environment override or exactly the one private FX_HOME
+// directory. The crush native profile admits only the spawn-generated
+// interactive argv — at most one of -y or -yy, and exactly one --data-dir pair
+// whose absolute path is mirrored by the two absolute CRUSH_GLOBAL_* overrides
+// (or no pair and no override at all) — so a one-shot model or effort flag can
+// never reach the interactive TUI.
 func ValidateNativeLaunchProfile(kind, profile string, args []string, overrides map[string]string) error {
 	if !NativeStatusSupported(kind, profile) {
 		return ErrInvalidNativeProfile
@@ -295,6 +323,15 @@ func ValidateNativeLaunchProfile(kind, profile string, args []string, overrides 
 			return ErrInvalidNativeProfile
 		}
 		return validateManagedOMPArgs(args)
+	}
+	if kind == "fx" {
+		if err := validateFxArgs(args); err != nil {
+			return err
+		}
+		return validateFxOverrides(overrides)
+	}
+	if kind == "crush" {
+		return validateCrushNativeLaunch(args, overrides)
 	}
 	if kind != "opencode" {
 		return nil
@@ -376,6 +413,78 @@ func ValidateNativeLaunchProfile(kind, profile string, args []string, overrides 
 		}
 	}
 	return nil
+}
+
+// validateCrushNativeLaunch admits only the interactive crush argv the spawn
+// builds: at most one approval flag (exactly -y or -yy, never both, never a
+// repeat), and at most one --data-dir pair with a nonempty absolute path.
+// The environment may carry no keys other than CRUSH_GLOBAL_CONFIG and
+// CRUSH_GLOBAL_DATA; both must be present together, both must be nonempty
+// absolute paths, and they are present exactly when the --data-dir pair is
+// (the mcp=none isolation pins all three workspace/user layers together;
+// mcp=inherit carries neither). Every refusal is the one fixed value-free
+// error, so no path or configuration text reaches the error channel.
+func validateCrushNativeLaunch(args []string, overrides map[string]string) error {
+	approval, dataDir := 0, ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-y", "-yy":
+			approval++
+		case "--data-dir":
+			if dataDir != "" || approval > 1 || i+1 >= len(args) {
+				return ErrInvalidNativeProfile
+			}
+			path := args[i+1]
+			if path == "" || !filepath.IsAbs(path) {
+				return ErrInvalidNativeProfile
+			}
+			dataDir = path
+			i++
+		default:
+			return ErrInvalidNativeProfile
+		}
+	}
+	if approval > 1 {
+		return ErrInvalidNativeProfile
+	}
+	globalConfig, hasConfig := overrides["CRUSH_GLOBAL_CONFIG"]
+	globalData, hasData := overrides["CRUSH_GLOBAL_DATA"]
+	for key := range overrides {
+		if key != "CRUSH_GLOBAL_CONFIG" && key != "CRUSH_GLOBAL_DATA" {
+			return ErrInvalidNativeProfile
+		}
+	}
+	if hasConfig != hasData {
+		return ErrInvalidNativeProfile
+	}
+	if (dataDir != "") != hasConfig {
+		return ErrInvalidNativeProfile
+	}
+	if hasConfig && (!filepath.IsAbs(globalConfig) || !filepath.IsAbs(globalData)) {
+		return ErrInvalidNativeProfile
+	}
+	return nil
+}
+
+// CrushNativeObserved reports whether one terminal observation is exactly
+// the one the crush native profile makes: the exact profile label on the
+// record's launch profile label, the record's own reported flag true, the
+// reporter application crush (the app the pinned build self-reports; a
+// foreign app identity never qualifies) and the native lifecycle live.
+func CrushNativeObserved(profile string, reported bool, app, nativeState string) bool {
+	return profile == CrushNativeProfile &&
+		reported &&
+		app == "crush" &&
+		nativeState == "live"
+}
+
+// CrushNativeReady reports whether the observed crush terminal is ready:
+// its reported agent activity is idle or done.
+func CrushNativeReady(profile string, reported bool, app, nativeState, state string) bool {
+	if !CrushNativeObserved(profile, reported, app, nativeState) {
+		return false
+	}
+	return state == "idle" || state == "done"
 }
 
 // validateManagedOMPArgs accepts only the exact managed OMP argv the spawn

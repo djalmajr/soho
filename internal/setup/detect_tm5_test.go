@@ -331,8 +331,8 @@ func TestSetupDetectTM5PolicyCases(t *testing.T) {
 
 func TestSetupDetectMaxWorkersDerived(t *testing.T) {
 	// DJA-686 round 2: config.max_workers reports the derived core.MaxWorkers
-	// (5 on a clean strict four-panel project) instead of the raw config value,
-	// keeping the source the entry comes from.
+	// (4 on a clean strict four-panel project since SOH-559's two-lane preset)
+	// instead of the raw config value, keeping the source the entry comes from.
 	maxWorkers := func(t *testing.T, doc map[string]any) (string, string) {
 		t.Helper()
 		entry := doc["config"].(map[string]any)["max_workers"].(map[string]any)
@@ -341,8 +341,8 @@ func TestSetupDetectMaxWorkersDerived(t *testing.T) {
 	t.Run("clean project: the derived limit", func(t *testing.T) {
 		root, _, env, ctx := tm5DetectFixture(t)
 		value, source := maxWorkers(t, tm5DetectDoc(t, ctx, env, root))
-		if value != "5" || source == "" {
-			t.Fatalf("max_workers value=%q source=%q, want 5 with its source", value, source)
+		if value != "4" || source == "" {
+			t.Fatalf("max_workers value=%q source=%q, want 4 with its source", value, source)
 		}
 	})
 	t.Run("project max_workers=2: the explicit value with the project source", func(t *testing.T) {
@@ -370,16 +370,12 @@ func TestSetupDetectPresetGroups(t *testing.T) {
 			conf := tm5DetectDoc(t, &ctx, env, root)["config"].(map[string]any)
 			presets := conf["presets"].(map[string]any)
 			for _, panes := range []string{"2", "3", "4"} {
-				want := "builders reviewers planners"
-				if panes == "2" && mode == "strict" {
-					want = "builders planners"
-				}
 				got := detectGroupNames(presets[panes])
-				if got != want {
-					t.Errorf("presets[%q]=%q want %q", panes, got, want)
+				if got != "build review" {
+					t.Errorf("presets[%q]=%q want %q", panes, got, "build review")
 				}
 			}
-			if got := detectGroupNames(conf["effective_lanes"]); got != "builders reviewers planners" {
+			if got := detectGroupNames(conf["effective_lanes"]); got != "build review" {
 				t.Fatalf("effective_lanes=%q", got)
 			}
 		})

@@ -28,6 +28,13 @@ const teamViewRosterFixture = `{"workspace":"w6Y","scope":"workspace","settings"
 // The same roster without any agent (the empty-AGENTS cases).
 const teamViewRosterEmptyFixture = `{"workspace":"w6Y","scope":"workspace","settings":{"layout":"split","reuse_workers":"on","multi_role":"on","auto_approve":"off"},"agents":[],"others":[]}`
 
+// The roster read of SOH-559's amendment: the raw rows are attached with
+// their status. An admitted alias row answers "in-roster", the role
+// outside the lanes answers "not-in-roster" (out of the list and the
+// count), an older row carries no status at all (kept), and the outside
+// panes stay their own list.
+const teamViewRosterStatusFixture = `{"workspace":"w6Y","scope":"workspace","settings":{"layout":"split","reuse_workers":"on","multi_role":"on","auto_approve":"off"},"agents":[{"name":"build","role":"implementer","previous_role":"","kind":"pi","pane":"w6Y:p2","tab":"1","state":"working","report":"pending","cwd":"/x/nau","task":"Brief — wake hook","status":"in-roster"},{"name":"builder","role":"builder","previous_role":"","kind":"pi","pane":"w6Y:p5","tab":"1","state":"idle","report":"pending","cwd":"/x/nau","task":"alias task","status":"in-roster"},{"name":"ghost-planner","role":"planner","previous_role":"","kind":"claude","pane":"w6Y:p9","tab":"1","state":"idle","report":"pending","cwd":"/x/nau","task":"","status":"not-in-roster"},{"name":"legacy-worker","role":"scouter","previous_role":"","kind":"pi","pane":"w6Y:p6","tab":"1","state":"idle","report":"pending","cwd":"/x/nau","task":"old row"}],"others":[{"name":"orchestrator-4","kind":"claude","pane":"w6Y:p1","tab":"1","state":"idle","workspace":"w6Y"}]}`
+
 // The brief's 13 roles: role, kind, model, effort, mode, lane,
 // kind_from, model_from, effort_from.
 var teamViewRoleFixture = [][9]string{
@@ -181,11 +188,6 @@ var teamViewTree79Want = []string{
 	"",
 	"LANE review  codex · gpt-6.1-sol · low",
 	"  read-only  inspector, reviewer, security-reviewer, ui-reviewer",
-	"",
-	"OUTSIDE LANES",
-	"  job-orchestrator  claude · opus · high",
-	"  planner           claude · fable · high  the orchestrator",
-	"  sub-orchestrator  claude · fable · medium",
 }
 
 var teamViewTable99Want = []string{
@@ -198,20 +200,17 @@ var teamViewTable99Want = []string{
 	"orchestrator-4  -            claude  w6Y:p1  idle     -        not in the team",
 	"",
 	"ROLES",
-	"ROLE               KIND    MODEL               EFFORT  MODE       FROM",
-	"designer           pi      lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
-	"documenter         pi      lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
-	"implementer        pi      lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
-	"inspector          codex   gpt-6.1-sol         low     read-only  lane review (project)",
-	"job-orchestrator   claude  opus                high    edit       kind: role file; model: model.cla",
-	"planner            claude  fable               high    read-only  kind: role file; model: role conf",
-	"researcher         pi      lbvllm/qwen3.8-27b  xhigh   read-only  lane build (project)",
-	"reviewer           codex   gpt-6.1-sol         low     read-only  lane review (project)",
-	"scouter            pi      lbvllm/qwen3.8-27b  xhigh   read-only  lane build (project)",
-	"security-reviewer  codex   gpt-6.1-sol         low     read-only  lane review (project)",
-	"sub-orchestrator   claude  fable               medium  read-only  kind: role file; model: model.cla",
-	"tasker             pi      lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
-	"ui-reviewer        codex   gpt-6.1-sol         low     read-only  lane review (project)",
+	"ROLE               KIND   MODEL               EFFORT  MODE       FROM",
+	"designer           pi     lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
+	"documenter         pi     lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
+	"implementer        pi     lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
+	"inspector          codex  gpt-6.1-sol         low     read-only  lane review (project)",
+	"researcher         pi     lbvllm/qwen3.8-27b  xhigh   read-only  lane build (project)",
+	"reviewer           codex  gpt-6.1-sol         low     read-only  lane review (project)",
+	"scouter            pi     lbvllm/qwen3.8-27b  xhigh   read-only  lane build (project)",
+	"security-reviewer  codex  gpt-6.1-sol         low     read-only  lane review (project)",
+	"tasker             pi     lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
+	"ui-reviewer        codex  gpt-6.1-sol         low     read-only  lane review (project)",
 }
 
 // The job-orchestrator row before the cut (139 display columns): the
@@ -238,11 +237,6 @@ var teamViewTree39Want = []string{
 	"  read-only  inspector, reviewer",
 	"             security-reviewer",
 	"             ui-reviewer",
-	"",
-	"OUTSIDE LANES",
-	"  job-orchestrator  claude · opus · hig",
-	"  planner           claude · fable · hi",
-	"  sub-orchestrator  claude · fable · me",
 }
 
 var teamViewTable39Want = []string{
@@ -255,25 +249,22 @@ var teamViewTable39Want = []string{
 	"orchestrator-4  -            claude  w6",
 	"",
 	"ROLES",
-	"ROLE               KIND    MODEL       ",
-	"designer           pi      lbvllm/qwen3",
-	"documenter         pi      lbvllm/qwen3",
-	"implementer        pi      lbvllm/qwen3",
-	"inspector          codex   gpt-6.1-sol ",
-	"job-orchestrator   claude  opus        ",
-	"planner            claude  fable       ",
-	"researcher         pi      lbvllm/qwen3",
-	"reviewer           codex   gpt-6.1-sol ",
-	"scouter            pi      lbvllm/qwen3",
-	"security-reviewer  codex   gpt-6.1-sol ",
-	"sub-orchestrator   claude  fable       ",
-	"tasker             pi      lbvllm/qwen3",
-	"ui-reviewer        codex   gpt-6.1-sol ",
+	"ROLE               KIND   MODEL        ",
+	"designer           pi     lbvllm/qwen3.",
+	"documenter         pi     lbvllm/qwen3.",
+	"implementer        pi     lbvllm/qwen3.",
+	"inspector          codex  gpt-6.1-sol  ",
+	"researcher         pi     lbvllm/qwen3.",
+	"reviewer           codex  gpt-6.1-sol  ",
+	"scouter            pi     lbvllm/qwen3.",
+	"security-reviewer  codex  gpt-6.1-sol  ",
+	"tasker             pi     lbvllm/qwen3.",
+	"ui-reviewer        codex  gpt-6.1-sol  ",
 }
 
 // A lane build role with another effort: the lane stops being uniform,
-// its header loses the chain and every role gets one OUTSIDE-LANES
-// format line plus its mode.
+// its header loses the chain and every role gets one line (the name,
+// the chain, the mode).
 var teamViewMixedLane79Want = []string{
 	"TEAM  nau · local",
 	"layout split · reuse workers on · multi-role on · auto-approve off",
@@ -292,11 +283,6 @@ var teamViewMixedLane79Want = []string{
 	"",
 	"LANE review  codex · gpt-6.1-sol · low",
 	"  read-only  inspector, reviewer, security-reviewer, ui-reviewer",
-	"",
-	"OUTSIDE LANES",
-	"  job-orchestrator  claude · opus · high",
-	"  planner           claude · fable · high  the orchestrator",
-	"  sub-orchestrator  claude · fable · medium",
 }
 
 // The empty-AGENTS cases and the failure blocks (the failed call's
@@ -314,11 +300,6 @@ var teamViewEmptyAgentsTreeWant = []string{
 	"",
 	"LANE review  codex · gpt-6.1-sol · low",
 	"  read-only  inspector, reviewer, security-reviewer, ui-reviewer",
-	"",
-	"OUTSIDE LANES",
-	"  job-orchestrator  claude · opus · high",
-	"  planner           claude · fable · high  the orchestrator",
-	"  sub-orchestrator  claude · fable · medium",
 }
 
 var teamViewEmptyAgentsTableWant = []string{
@@ -330,20 +311,17 @@ var teamViewEmptyAgentsTableWant = []string{
 	"no agent in this workspace",
 	"",
 	"ROLES",
-	"ROLE               KIND    MODEL               EFFORT  MODE       FROM",
-	"designer           pi      lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
-	"documenter         pi      lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
-	"implementer        pi      lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
-	"inspector          codex   gpt-6.1-sol         low     read-only  lane review (project)",
-	"job-orchestrator   claude  opus                high    edit       kind: role file; model: model.cla",
-	"planner            claude  fable               high    read-only  kind: role file; model: role conf",
-	"researcher         pi      lbvllm/qwen3.8-27b  xhigh   read-only  lane build (project)",
-	"reviewer           codex   gpt-6.1-sol         low     read-only  lane review (project)",
-	"scouter            pi      lbvllm/qwen3.8-27b  xhigh   read-only  lane build (project)",
-	"security-reviewer  codex   gpt-6.1-sol         low     read-only  lane review (project)",
-	"sub-orchestrator   claude  fable               medium  read-only  kind: role file; model: model.cla",
-	"tasker             pi      lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
-	"ui-reviewer        codex   gpt-6.1-sol         low     read-only  lane review (project)",
+	"ROLE               KIND   MODEL               EFFORT  MODE       FROM",
+	"designer           pi     lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
+	"documenter         pi     lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
+	"implementer        pi     lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
+	"inspector          codex  gpt-6.1-sol         low     read-only  lane review (project)",
+	"researcher         pi     lbvllm/qwen3.8-27b  xhigh   read-only  lane build (project)",
+	"reviewer           codex  gpt-6.1-sol         low     read-only  lane review (project)",
+	"scouter            pi     lbvllm/qwen3.8-27b  xhigh   read-only  lane build (project)",
+	"security-reviewer  codex  gpt-6.1-sol         low     read-only  lane review (project)",
+	"tasker             pi     lbvllm/qwen3.8-27b  xhigh   edit       lane build (project)",
+	"ui-reviewer        codex  gpt-6.1-sol         low     read-only  lane review (project)",
 }
 
 var teamViewRosterInvalidTreeWant = []string{
@@ -357,11 +335,6 @@ var teamViewRosterInvalidTreeWant = []string{
 	"",
 	"LANE review  codex · gpt-6.1-sol · low",
 	"  read-only  inspector, reviewer, security-reviewer, ui-reviewer",
-	"",
-	"OUTSIDE LANES",
-	"  job-orchestrator  claude · opus · high",
-	"  planner           claude · fable · high  the orchestrator",
-	"  sub-orchestrator  claude · fable · medium",
 }
 
 var teamViewRosterFailureTreeWant = []string{
@@ -375,11 +348,6 @@ var teamViewRosterFailureTreeWant = []string{
 	"",
 	"LANE review  codex · gpt-6.1-sol · low",
 	"  read-only  inspector, reviewer, security-reviewer, ui-reviewer",
-	"",
-	"OUTSIDE LANES",
-	"  job-orchestrator  claude · opus · high",
-	"  planner           claude · fable · high  the orchestrator",
-	"  sub-orchestrator  claude · fable · medium",
 }
 
 var teamViewRolesInvalidTreeWant = []string{
@@ -413,25 +381,17 @@ func TestTeamViewTableMatchesTheBriefExampleAtWidth100(t *testing.T) {
 	s := teamViewPickerLoaded(t, teamViewRosterFixture, false, teamViewRolesFixture, false)
 	s.ApplyKey("v") // the brief's table example
 	teamViewContentWant(t, s, 99, teamViewTable99Want)
-	// The ROLES table is complete (all 13 roles) and the long FROM
-	// lines are cut at the width by the teamCut (a true prefix, no
-	// ellipsis, no wrap).
+	// The ROLES table holds the lane-assigned roles only (the fixture's
+	// three lane-less roles render no row) and keeps its last role.
 	lines := teamViewPlainLines(t, s.TeamView, 99)
 	if got := lines[len(lines)-1]; !strings.Contains(got, "ui-reviewer") {
 		t.Fatalf("the ROLES table lost its last role: %q", got)
 	}
-	job := ""
-	for _, line := range lines {
-		if strings.HasPrefix(line, "job-orchestrator") {
-			job = line
-			break
+	joined := strings.Join(lines, "\n")
+	for _, laneless := range []string{"job-orchestrator", "planner", "sub-orchestrator"} {
+		if strings.Contains(joined, laneless) {
+			t.Fatalf("the ROLES table rendered the lane-less role %q:\n%s", laneless, joined)
 		}
-	}
-	if job == "" {
-		t.Fatalf("the ROLES table lost the job-orchestrator row:\n%#v", lines)
-	}
-	if displayWidth(job) != 99 || !strings.HasPrefix(teamViewJobOrchestratorRowFull, job) || strings.Contains(job, "…") {
-		t.Fatalf("job-orchestrator row=%q width=%d want the 99-column cut of %q", job, displayWidth(job), teamViewJobOrchestratorRowFull)
 	}
 }
 
@@ -477,8 +437,10 @@ func TestTeamViewEmptyAgentsTableShowsTheHeaderAndMessage(t *testing.T) {
 	teamViewContentWant(t, s, 99, teamViewEmptyAgentsTableWant)
 }
 
-func TestTeamViewNoOutsideRolesDropsTheOutsideSection(t *testing.T) {
-	// Every role gets a lane: the OUTSIDE LANES section is gone.
+// teamViewAllLanedFixture is the brief's 13 roles with every lane-less
+// role moved into an ops lane: the same read a supported newer CLI gives,
+// where each role carries a lane.
+func teamViewAllLanedFixture() [][9]string {
 	laned := make([][9]string, len(teamViewRoleFixture))
 	copy(laned, teamViewRoleFixture)
 	for i, r := range laned {
@@ -486,14 +448,117 @@ func TestTeamViewNoOutsideRolesDropsTheOutsideSection(t *testing.T) {
 			laned[i][5] = "ops"
 		}
 	}
-	s := teamViewPickerLoaded(t, teamViewRosterFixture, false, teamViewRolesJSON(laned), false)
+	return laned
+}
+
+// SOH-559: the fixture's three lane-less roles render in neither form
+// (no group, no row), while every lane-assigned role keeps its place.
+func TestTeamViewLanelessRolesRenderInNeitherForm(t *testing.T) {
+	s := teamViewPickerLoaded(t, teamViewRosterFixture, false, teamViewRolesFixture, false)
 	lines := teamViewPlainLines(t, s.TeamView, 79)
 	joined := strings.Join(lines, "\n")
-	if strings.Contains(joined, "OUTSIDE LANES") {
-		t.Fatalf("the OUTSIDE LANES section survived with no outside role:\n%s", joined)
+	for _, gone := range []string{"OUTSIDE LANES", "job-orchestrator", "planner", "sub-orchestrator"} {
+		if strings.Contains(joined, gone) {
+			t.Fatalf("the tree rendered %q for a lane-less role:\n%s", gone, joined)
+		}
 	}
-	if !strings.Contains(joined, "LANE ops") {
-		t.Fatalf("the laned roles are missing the LANE ops section:\n%s", joined)
+	if !strings.Contains(joined, "LANE build") || !strings.Contains(joined, "LANE review") {
+		t.Fatalf("the tree lost a lane section:\n%s", joined)
+	}
+	s.ApplyKey("v")
+	joined = strings.Join(teamViewPlainLines(t, s.TeamView, 99), "\n")
+	for _, gone := range []string{"job-orchestrator", "planner", "sub-orchestrator"} {
+		if strings.Contains(joined, gone) {
+			t.Fatalf("the table rendered %q for a lane-less role:\n%s", gone, joined)
+		}
+	}
+}
+
+// SOH-559 [boundary]: a successful OLD CLI payload with lane-less rows
+// only (a planner and a custom role, the picker's legacy read) renders
+// without a roles section in the tree and without rows in the table:
+// the agents block and the failure-free state stand on their own.
+const teamViewLegacyLanelessRoles = `{"roles":[{"role":"planner","kind":"claude","model":"fable","effort":"high","mode":"read-only","lane":"","kind_from":"role file","model_from":"role file","effort_from":"role file","file":"/x/planner.md"},{"role":"job-orchestrator","kind":"claude","model":"opus","effort":"high","mode":"edit","lane":"","kind_from":"role file","model_from":"role file","effort_from":"role file","file":"/x/job-orchestrator.md"}]}`
+
+func TestTeamViewOldPayloadWithOnlyLanelessRolesRendersClean(t *testing.T) {
+	s := teamViewPickerLoaded(t, teamViewRosterFixture, false, teamViewLegacyLanelessRoles, false)
+	if v := s.TeamView; v.rolesFailure != "" || v.rosterFailure != "" {
+		t.Fatalf("the legacy payload read failed: roster=%q roles=%q", v.rosterFailure, v.rolesFailure)
+	}
+	joined := strings.Join(teamViewPlainLines(t, s.TeamView, 79), "\n")
+	if !strings.Contains(joined, "AGENTS (2)") || strings.Contains(joined, "planner") || strings.Contains(joined, "job-orchestrator") {
+		t.Fatalf("the tree did not tolerate the lane-less-only payload:\n%s", joined)
+	}
+	s.ApplyKey("v")
+	lines := teamViewPlainLines(t, s.TeamView, 99)
+	joined = strings.Join(lines, "\n")
+	if !strings.Contains(joined, "ROLES") || strings.Contains(joined, "planner") || strings.Contains(joined, "job-orchestrator") {
+		t.Fatalf("the table did not tolerate the lane-less-only payload:\n%s", joined)
+	}
+	// The table section is the title and the header (widths from the
+	// header cells alone): no role rows.
+	if lines[len(lines)-1] != "ROLE  KIND  MODEL  EFFORT  MODE  FROM" {
+		t.Fatalf("the legacy table rendered rows past the header:\n%#v", lines)
+	}
+}
+
+// With every role laned the read renders in full, and the long FROM
+// lines stay cut at the width by the teamCut (a true prefix, no
+// ellipsis, no wrap) — the cut case the brief's example pinned on the
+// formerly outside-lanes job-orchestrator row.
+func TestTeamViewAllLanedTableCutsTheLongFromRow(t *testing.T) {
+	s := teamViewPickerLoaded(t, teamViewRosterFixture, false, teamViewRolesJSON(teamViewAllLanedFixture()), false)
+	tree := strings.Join(teamViewPlainLines(t, s.TeamView, 99), "\n")
+	if strings.Contains(tree, "OUTSIDE LANES") {
+		t.Fatalf("the OUTSIDE LANES section survived:\n%s", tree)
+	}
+	if !strings.Contains(tree, "LANE ops") {
+		t.Fatalf("the laned roles are missing the LANE ops section:\n%s", tree)
+	}
+	s.ApplyKey("v")
+	joined := strings.Join(teamViewPlainLines(t, s.TeamView, 99), "\n")
+	job := ""
+	for _, line := range strings.Split(joined, "\n") {
+		if strings.HasPrefix(line, "job-orchestrator") {
+			job = line
+			break
+		}
+	}
+	if job == "" {
+		t.Fatalf("the ROLES table lost the laned job-orchestrator row:\n%s", joined)
+	}
+	if displayWidth(job) != 99 || !strings.HasPrefix(teamViewJobOrchestratorRowFull, job) || strings.Contains(job, "…") {
+		t.Fatalf("job-orchestrator row=%q width=%d want the 99-column cut of %q", job, displayWidth(job), teamViewJobOrchestratorRowFull)
+	}
+}
+
+// SOH-559 amendment: the roster's raw rows carry a status. The
+// "not-in-roster" row (a role outside the lanes) is out of the AGENTS
+// list and its count in both forms; the admitted alias row and a row
+// without any status stay, and the outside panes keep their own list.
+func TestTeamViewNotInRosterRowsLeaveTheAgentsList(t *testing.T) {
+	for _, form := range []string{"tree", "table"} {
+		s := teamViewPickerLoaded(t, teamViewRosterStatusFixture, false, teamViewRolesFixture, false)
+		if form == "table" {
+			s.ApplyKey("v")
+		}
+		joined := strings.Join(teamViewPlainLines(t, s.TeamView, 99), "\n")
+		// The tree count carries the roster: build + builder (admitted
+		// alias) + legacy-worker (no status) + the outside pane, without
+		// the ghost row. The table shows no count; its rows are checked
+		// by the presence assertions below.
+		if form == "tree" && !strings.Contains(joined, "AGENTS (4)") {
+			t.Fatalf("the tree count kept the not-in-roster row:\n%s", joined)
+		}
+		if strings.Contains(joined, "ghost-planner") {
+			t.Fatalf("form=%s the not-in-roster row stayed in the list:\n%s", form, joined)
+		}
+		if !strings.Contains(joined, "builder") || !strings.Contains(joined, "legacy-worker") {
+			t.Fatalf("form=%s the admitted alias or the status-less row was dropped:\n%s", form, joined)
+		}
+		if !strings.Contains(joined, "not in the team") {
+			t.Fatalf("form=%s the outside pane list was dropped:\n%s", form, joined)
+		}
 	}
 }
 

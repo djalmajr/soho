@@ -257,6 +257,7 @@ func TestTransportModeForPropagatesToTheCommandEnv(t *testing.T) {
 // soho.session label (the state dir and the ls label filter both use it),
 // and the worker's idle state is read through hc.
 func TestStatusReadsThroughHc(t *testing.T) {
+	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=230")
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	state := filepath.Join(root, "state")
@@ -276,11 +277,11 @@ func TestStatusReadsThroughHc(t *testing.T) {
 	caller := `{"address":"t1","state":"live","labels":{"soho.session":"sX"},"status":{"state":"idle","turn":1}}`
 	worker := `{"address":"worker","state":"live","status":{"state":"idle","turn":4}}`
 	rosterList := `{"terminals":[{"address":"worker","name":"worker","state":"live","status":{"state":"idle","turn":4}}]}`
-	if _, err := fakecli.Install(t, bin, "hc", []fakecli.Rule{
+	if _, err := fakecli.InstallWithOptions(t, bin, "hc", []fakecli.Rule{
 		{Argv: []string{"get", "t1", "--json"}, Stdout: caller},
 		{Argv: []string{"get", "worker", "--json"}, Stdout: worker},
 		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, Stdout: rosterList},
-	}); err != nil {
+	}, fakecli.InstallOptions{CaptureEnv: []string{"GORACE"}}); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(root)
@@ -292,6 +293,7 @@ func TestStatusReadsThroughHc(t *testing.T) {
 		"PATH":                bin,
 		"HC_TERMINAL_ID":      "t1",
 		"SOHO_FAKECLI_CONFIG": bin,
+		"GORACE":              fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 	}
 	oldOut, oldErr := platform.Stdout, platform.Stderr
 	var out, errOut bytes.Buffer
@@ -317,6 +319,9 @@ func TestStatusReadsThroughHc(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, c := range calls {
+		if got := c.Env["GORACE"]; got != "halt_on_error=1 atexit_sleep_ms=0" {
+			t.Fatalf("hc %v received GORACE=%q", c.Argv, got)
+		}
 		argv := fmt.Sprintf("%q", c.Argv)
 		if isWorkerRead(c.Argv) {
 			seen[argv] = true

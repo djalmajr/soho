@@ -17,6 +17,7 @@ package hcbackend
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,6 +36,7 @@ import (
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/startup"
 	"github.com/djalmajr/soho/internal/transport"
 	"github.com/djalmajr/soho/internal/workerexit"
 )
@@ -88,6 +90,10 @@ type backend struct {
 	readyContext      func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	envDropExecutable func() (string, error)
 }
+
+// Compile-time proof of the optional capability the Grok effort preflight
+// (issue #565) asks the runtime for: the worker-context execution above.
+var _ transport.WorkerExec = (*backend)(nil)
 
 func (b *backend) readinessRemaining(deadline time.Time) time.Duration {
 	if b.readyRemaining != nil {
@@ -1588,6 +1594,19 @@ func (b *backend) PiSessionPath(ctx context.Context, target transport.Target) tr
 	return transport.Reply[string]{Err: unsupported("PiSessionPath")}
 }
 
+// CopilotSessionPath is not supported with transport=hc: the hc terminal
+// record carries no session id to derive the session events path from, and
+// Core admits no copilot worker.
+func (b *backend) CopilotSessionPath(ctx context.Context, target transport.Target) transport.Reply[string] {
+	return transport.Reply[string]{Err: unsupported("CopilotSessionPath")}
+}
+
+// CopilotReceiptProbe is not supported with transport=hc: the hc terminal
+// record carries no session id to probe, and Core admits no copilot worker.
+func (b *backend) CopilotReceiptProbe(ctx context.Context, target transport.Target, marker, secondMarker, token string) transport.Reply[int] {
+	return transport.Reply[int]{Err: unsupported("CopilotReceiptProbe")}
+}
+
 // WorkspaceCreateRaw is not supported with transport=hc: hc has no
 // workspaces.
 func (b *backend) WorkspaceCreateRaw(ctx context.Context, cwd, label string, env map[string]string, call transport.Call) transport.Reply[string] {
@@ -1614,6 +1633,131 @@ func (b *backend) PaneListRaw(ctx context.Context, workspaceID string, call tran
 // PaneRunRaw is not supported with transport=hc: hc has no panes.
 func (b *backend) PaneRunRaw(ctx context.Context, paneID string, argv []string, call transport.Call) transport.Reply[string] {
 	return transport.Reply[string]{Err: unsupported("PaneRunRaw")}
+}
+
+// hcExecTimeoutMax is the largest --timeout hc exec accepts (its own default
+// is 60 and its ceiling 600), so the backend clamps instead of being refused.
+const hcExecTimeoutMax = 600
+
+// ExecWorker runs one program with `hc exec --cwd <cwd> --timeout <s> --
+// <argv...>`: the core runs it in the environment a worker of this session
+// gets, so a program that reads its profile answers for the worker rather than
+// for the caller. This transport reports the outcome itself: hc exec prints one
+// record with the program's exit code and its base64 output, so the request's
+// Receipt is not used. hc exits with the program's own code, which is why the
+// record is read from the raw launch rather than through the client's Run: a
+// program that exits non-zero still answers the question. A missing core, a
+// timeout or a refusal to run is a failure the caller keeps as "this context
+// cannot be confirmed".
+func (b *backend) ExecWorker(ctx context.Context, req transport.WorkerExecRequest, call transport.Call) transport.Reply[transport.WorkerExecResult] {
+	unavailable := func(err error) transport.Reply[transport.WorkerExecResult] {
+		return transport.Reply[transport.WorkerExecResult]{Err: &transport.Failure{Kind: transport.FailureUnavailable, Message: "hc exec could not run the worker-context program: " + err.Error(), Cause: err}}
+	}
+	if len(req.Argv) == 0 {
+		return transport.Reply[transport.WorkerExecResult]{Err: &transport.Failure{Kind: transport.FailureCommand, Message: "worker exec names no program"}}
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = call.Timeout
+	}
+	args := []string{"exec", "--json", "--cwd", req.Cwd}
+	if timeout > 0 {
+		seconds := int64(timeout / time.Second)
+		if timeout%time.Second != 0 {
+			seconds++
+		}
+		if seconds > hcExecTimeoutMax {
+			seconds = hcExecTimeoutMax
+		}
+		args = append(args, "--timeout", strconv.FormatInt(seconds, 10))
+	}
+	args = append(args, "--")
+	args = append(args, req.Argv...)
+	runCtx := ctx
+	if timeout+hcExecCallMargin > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, timeout+hcExecCallMargin)
+		defer cancel()
+	}
+	res := b.client.Launch(runCtx, b.client.Env, args...)
+	if res.NotFound {
+		return unavailable(hc.ErrNotInstalled)
+	}
+	out := transport.WorkerExecResult{TimedOut: res.TimedOut}
+	if res.TimedOut {
+		return transport.Reply[transport.WorkerExecResult]{
+			Value:   out,
+			Process: rawProcessResult(res),
+			Err:     &transport.Failure{Kind: transport.FailureCommand, Message: "hc exec ended the worker-context program at its timeout"},
+		}
+	}
+	rec, stdout, err := parseHcExecRecord(res.Stdout)
+	if err != nil {
+		return transport.Reply[transport.WorkerExecResult]{
+			Value:   out,
+			Process: rawProcessResult(res),
+			Err:     &transport.Failure{Kind: transport.FailureProtocol, Message: "hc exec returned no usable exec record: " + err.Error(), Cause: err},
+		}
+	}
+	if rec.TimedOut {
+		// The core ended the program at the timeout it was given: the record's
+		// output is whatever came out before that, not a completed query.
+		out.TimedOut = true
+		return transport.Reply[transport.WorkerExecResult]{
+			Value:   out,
+			Process: rawProcessResult(res),
+			Err:     &transport.Failure{Kind: transport.FailureCommand, Message: "hc exec ended the worker-context program at its timeout"},
+		}
+	}
+	if rec.Code == nil {
+		return transport.Reply[transport.WorkerExecResult]{
+			Value:   out,
+			Process: rawProcessResult(res),
+			Err:     &transport.Failure{Kind: transport.FailureProtocol, Message: "hc exec returned an exec record with no exit code"},
+		}
+	}
+	out.Status = rec.Code
+	out.Stdout = stdout
+	out.Truncated = rec.Truncated
+	return transport.Reply[transport.WorkerExecResult]{Value: out, Valid: true, Process: rawProcessResult(res)}
+}
+
+// rawProcessResult mirrors one raw hc launch onto the reply's process record.
+func rawProcessResult(r platform.RunResult) transport.ProcessResult {
+	return transport.ProcessResult{NotFound: r.NotFound, Resolved: r.Resolved, Status: r.Status, Signal: r.Signal, Stdout: r.Stdout, Stderr: r.Stderr, TimedOut: r.TimedOut, Error: r.Error}
+}
+
+// hcExecCallMargin is the slack this backend gives the exec call over the
+// timeout it passes to hc exec, so the core ends the program and reports its
+// record before the launch itself is cut off.
+const hcExecCallMargin = 5 * time.Second
+
+// hcExecRecord is the one record hc exec --json prints for a run. stdout and
+// stderr are base64; code is the program's exit code.
+type hcExecRecord struct {
+	Code      *int   `json:"code"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	TimedOut  bool   `json:"timed_out"`
+	Truncated bool   `json:"truncated"`
+}
+
+// parseHcExecRecord reads one exec record and decodes its base64 streams. A
+// record whose streams are not base64 is refused: the backend reports an
+// inconclusive result rather than half an answer.
+func parseHcExecRecord(body string) (hcExecRecord, string, error) {
+	var rec hcExecRecord
+	if err := json.Unmarshal([]byte(strings.TrimSpace(body)), &rec); err != nil {
+		return hcExecRecord{}, "", err
+	}
+	out, err := base64.StdEncoding.DecodeString(rec.Stdout)
+	if err != nil {
+		return hcExecRecord{}, "", fmt.Errorf("stdout is not base64: %w", err)
+	}
+	if _, err := base64.StdEncoding.DecodeString(rec.Stderr); err != nil {
+		return hcExecRecord{}, "", fmt.Errorf("stderr is not base64: %w", err)
+	}
+	return rec, string(out), nil
 }
 
 // AgentGetMachineRaw is not supported with transport=hc.
@@ -1756,10 +1900,14 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		switch {
 		case start.Kind == "opencode":
 			message = "opencode requires launch profile " + launchprofile.OpenCodePrimaryProfile + " under transport=hc"
+		case start.Kind == "crush":
+			message = "crush requires launch profile " + launchprofile.CrushNativeProfile + " under transport=hc"
 		case start.LaunchProfile != "":
 			message = "native launch profile is unsupported under transport=hc"
 		case start.Kind == "omp":
 			message = "managed OMP workers require the legacy Herdr transport. Use transport=herdr"
+		case start.Kind == "fx":
+			message = "fx requires launch profile " + launchprofile.FxNativeProfile + " under transport=hc"
 		}
 		return transport.Reply[string]{Err: &transport.Failure{
 			Kind:    transport.FailureUnsupported,
@@ -1802,7 +1950,7 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 				Message: "native launch profile is invalid",
 			}}
 		}
-	} else if start.Kind == "opencode" {
+	} else if start.Kind == "opencode" || start.Kind == "fx" || start.Kind == "crush" {
 		if err := launchprofile.ValidateNativeLaunchProfile(start.Kind, start.LaunchProfile, args, envOverrides); err != nil {
 			return transport.Reply[string]{Err: &transport.Failure{
 				Kind:    transport.FailureCommand,
@@ -1812,6 +1960,9 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 	}
 	if start.LoginShell != "" && !filepath.IsAbs(start.LoginShell) {
 		return loginShellNotAbsolute()
+	}
+	if start.ResolvedExecutable != "" && !filepath.IsAbs(start.ResolvedExecutable) {
+		return resolvedExecutableNotAbsolute()
 	}
 	session, err := b.session(ctx, call)
 	if err != nil {
@@ -1836,35 +1987,51 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 
 	exe := agentexec.Executable(start.Kind)
 	program := exe
-	resolved, found := platform.FindExecutable(exe, b.env, platform.Current())
-	switch {
-	case start.Kind == "opencode" && !found:
-		// The primary profile never launches a bare executable name: a
-		// missing lookup is the fixed value-free refusal before any
-		// terminal exists.
-		if cerr := ctx.Err(); cerr != nil {
-			return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCancelled, Message: cerr.Error(), Cause: cerr}}
-		}
-		return opencodeExecutableUnavailable()
-	case found:
-		abs, err := b.absPath(resolved)
-		if err != nil {
+	if start.ResolvedExecutable != "" {
+		// The caller resolved and probed this exact assistant after its own
+		// lookup, so a second PATH lookup here could open another assistant.
+		// The supplied path is used verbatim; when it no longer names a
+		// usable executable the start is refused before any terminal exists,
+		// with no fallback to a PATH match.
+		if !resolvedExecutableUsable(start.ResolvedExecutable) {
 			if cerr := ctx.Err(); cerr != nil {
 				return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCancelled, Message: cerr.Error(), Cause: cerr}}
 			}
-			if start.Kind == "opencode" {
+			return resolvedExecutableUnavailable()
+		}
+		program = start.ResolvedExecutable
+	}
+	if start.ResolvedExecutable == "" {
+		resolved, found := platform.FindExecutable(exe, b.env, platform.Current())
+		switch {
+		case start.Kind == "opencode" && !found:
+			// The primary profile never launches a bare executable name: a
+			// missing lookup is the fixed value-free refusal before any
+			// terminal exists.
+			if cerr := ctx.Err(); cerr != nil {
+				return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCancelled, Message: cerr.Error(), Cause: cerr}}
+			}
+			return opencodeExecutableUnavailable()
+		case found:
+			abs, err := b.absPath(resolved)
+			if err != nil {
+				if cerr := ctx.Err(); cerr != nil {
+					return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCancelled, Message: cerr.Error(), Cause: cerr}}
+				}
+				if start.Kind == "opencode" {
+					return opencodeExecutableUnavailable()
+				}
+				return transport.Reply[string]{Err: &transport.Failure{
+					Kind:    transport.FailureUnavailable,
+					Message: "abs: " + err.Error(),
+					Cause:   err,
+				}}
+			}
+			if start.Kind == "opencode" && !filepath.IsAbs(abs) {
 				return opencodeExecutableUnavailable()
 			}
-			return transport.Reply[string]{Err: &transport.Failure{
-				Kind:    transport.FailureUnavailable,
-				Message: "abs: " + err.Error(),
-				Cause:   err,
-			}}
+			program = abs
 		}
-		if start.Kind == "opencode" && !filepath.IsAbs(abs) {
-			return opencodeExecutableUnavailable()
-		}
-		program = abs
 	}
 
 	if start.WorkerExit != nil {
@@ -2011,6 +2178,40 @@ func loginShellNotAbsolute() transport.Reply[string] {
 	}}
 }
 
+// resolvedExecutableUsable is the backend's one check of the caller-supplied
+// executable: it must still name a regular executable file. A path the
+// caller probed that later disappeared or lost its exec bit is refused; the
+// start never falls back to another executable.
+func resolvedExecutableUsable(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if platform.Current() != "win32" {
+		return info.Mode().Perm()&0o111 != 0
+	}
+	return true
+}
+
+// resolvedExecutableUnavailable is the fixed value-free refusal for a
+// caller-resolved executable that no longer names a usable file: the path
+// the caller selected is gone and no PATH match replaces it.
+func resolvedExecutableUnavailable() transport.Reply[string] {
+	return transport.Reply[string]{Err: &transport.Failure{
+		Kind:    transport.FailureUnavailable,
+		Message: "resolved worker executable is unavailable",
+	}}
+}
+
+// resolvedExecutableNotAbsolute refuses a supplied resolved executable the
+// caller did not send as an absolute path, before Core is reached.
+func resolvedExecutableNotAbsolute() transport.Reply[string] {
+	return transport.Reply[string]{Err: &transport.Failure{
+		Kind:    transport.FailureCommand,
+		Message: "resolved worker executable must be an absolute path",
+	}}
+}
+
 // opencodeExecutableUnavailable is the primary profile's fixed value-free
 // refusal for its executable requirement: the lookup found no opencode
 // executable, or its absolute normalization failed or returned a path that
@@ -2050,7 +2251,10 @@ func startRunFailure(name string, err error) transport.Reply[string] {
 // shared ready policy, or the reply is the fixed protocol mismatch. No
 // second observation is made, and blocked, exited, cancelled and timeout
 // keep their original priority (the qualification runs only after an
-// ordinary success).
+// ordinary success). On an ordinary success the managed OMP profile's
+// first-use wizard gate then reads the created terminal once (see
+// ompFirstUseScreen), and the opencode primary profile's input gate reads
+// its interactive session bar the same way.
 func (b *backend) waitReady(ctx context.Context, call transport.Call, name, address, expectedProfile, expectedSession, expectedCaller string, deadline time.Duration, dialog func(context.Context, string, string) transport.StartupDialogAction) transport.Reply[string] {
 	deadlineAt := time.Now().Add(deadline)
 	var lastErr *transport.Failure
@@ -2092,6 +2296,13 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 					if expectedProfile == launchprofile.OMPNativeManagedProfile {
 						message = "native managed OMP readiness metadata mismatch"
 						qualified = managedOMPReady(out, address, name, expectedSession, expectedCaller)
+					} else if expectedProfile == launchprofile.CrushNativeProfile {
+						message = "native crush profile readiness metadata mismatch"
+						qualified = crushProfileReady(out, address)
+					}
+					if expectedProfile == launchprofile.FxNativeProfile {
+						message = "native fx readiness metadata mismatch"
+						qualified = fxNativeReady(out, address)
 					}
 					if !qualified {
 						return transport.Reply[string]{Value: address, Err: &transport.Failure{
@@ -2115,6 +2326,34 @@ func (b *backend) waitReady(ctx context.Context, call transport.Call, name, addr
 				// gate reads only for an ordinary success.
 				if rep.Err == nil && expectedProfile == launchprofile.OpenCodePrimaryProfile && !b.openCodeInputReady(ctx, call, address, deadlineAt) {
 					lastErr = &transport.Failure{Kind: transport.FailureUnavailable, Message: "opencode input is not ready: its interactive session bar has not been observed"}
+				} else if rep.Err == nil && expectedProfile == launchprofile.OMPNativeManagedProfile {
+					// GitHub #62: managed OMP 19.1.1 reports idle while its
+					// first-use setup wizard (provider sign-in) is still on
+					// the screen, so the qualified record alone is not proof
+					// the editor can take the first dispatch. One bounded
+					// visible read of this very terminal decides on the
+					// fresh-start grammar (review F1): the waiting wizard is
+					// the blocked failure (the terminal stays; spawn
+					// finalizes), and every other frame — a clipped or
+					// unavailable read, or ordinary output without the
+					// composer, the captured "Setup saved" transition
+					// included — keeps polling; only composer evidence admits.
+					// GitHub #574: a read the readiness deadline cancelled
+					// holds no evidence and must not overwrite the last
+					// meaningful first-use diagnostic the failure names.
+					eval, observed := b.ompFirstUseScreen(ctx, call, address, deadlineAt)
+					switch {
+					case eval.Verdict == startup.VerdictBlocked:
+						return transport.Reply[string]{Value: address, Err: &transport.Failure{Kind: transport.FailureBlocked, Message: "agent " + name + " is blocked during startup: OMP's first-use setup wizard is on its screen; finish the wizard in that terminal or press Escape to skip each remaining step, then dispatch to this worker once its editor is visible"}}
+					case !observed:
+						// The window closed before a read completed: keep
+						// the last meaningful first-use diagnostic instead
+						// of degrading it on a read the deadline cancelled.
+					case eval.Refuses():
+						lastErr = &transport.Failure{Kind: transport.FailureUnavailable, Message: "OMP first-use startup evidence is incomplete: " + eval.Reason}
+					default:
+						return *rep
+					}
 				} else {
 					return *rep
 				}
@@ -2186,6 +2425,53 @@ func (b *backend) openCodeInputReady(ctx context.Context, call transport.Call, a
 		return false
 	}
 	return openCodeInteractiveScreen(screen.Value)
+}
+
+// ompFirstUseScreen is the GitHub #62 first-use gate of a fresh managed
+// OMP start: one visible read of the created terminal, bounded by the
+// running readiness deadline and the screen-read cap, decides on the
+// fresh-start grammar (EvaluateOMPFreshStartScreen): only affirmative
+// composer evidence admits the editor. The gate never waits on its own:
+// the poll re-checks it on the ordinary interval, so a wizard the operator
+// clears in the terminal still decides ready and a screen that never
+// resolves answers with the existing startup-timeout failure. A cancelled
+// context is not proof; the caller's next check reports the cancellation.
+//
+// The bool reports whether the gate observed the screen. It is false only
+// when the readiness window closed before a read could complete — the
+// deadline was already elapsed at entry, or the running read was cancelled
+// by it — so the gate holds no new evidence. A read that ran and failed is
+// still an observation (screen-unavailable). GitHub #574: the two must be
+// told apart, because a read the deadline cancelled is not proof the screen
+// is unreadable and must not overwrite the last meaningful first-use
+// diagnostic. The caller uses the flag to retain that diagnostic; the
+// retained reason is diagnostic only and never grants readiness.
+func (b *backend) ompFirstUseScreen(ctx context.Context, call transport.Call, address string, deadlineAt time.Time) (startup.Evaluation, bool) {
+	unverified := startup.Evaluation{Verdict: startup.VerdictUnverified, Reason: startup.ReasonScreenUnavailable, Source: startup.SourceVisible}
+	if b.readinessRemaining(deadlineAt) <= 0 {
+		// The window closed before the gate could read: no observation.
+		return unverified, false
+	}
+	readCall := call
+	if readCall.Timeout <= 0 || readCall.Timeout > timeoutScreenReadCap {
+		readCall.Timeout = timeoutScreenReadCap
+	}
+	readCtx, cancel := context.WithDeadline(ctx, deadlineAt)
+	screen := b.Read(readCtx, transport.Target{ID: address}, transport.Read{Source: "visible"}, readCall)
+	// Capture the read context's state before cancel() masks it: a
+	// DeadlineExceeded here means the readiness deadline, not the caller's
+	// cancel, ended the read.
+	deadlineHit := readCtx.Err() == context.DeadlineExceeded
+	cancel()
+	if ctx.Err() != nil {
+		return unverified, true
+	}
+	if deadlineHit && screen.Err != nil {
+		// The deadline cancelled the read in flight: it proved neither the
+		// frame nor the frame's unavailability, so there is no observation.
+		return startup.Evaluation{}, false
+	}
+	return startup.EvaluateOMPFreshStartScreen(screen.Value, screen.Err == nil && screen.Valid), true
 }
 
 // openCodeInteractiveBar is the right end of OpenCode's interactive session
@@ -2271,6 +2557,47 @@ func primaryProfileReady(out, address string) bool {
 		return false
 	}
 	return launchprofile.OpenCodePrimaryReady(
+		launchProfileOf(obj),
+		reportedOf(obj),
+		reporterAppOf(obj),
+		nativeStateOf(obj),
+		stateOf(obj),
+	)
+}
+
+// fxNativeReady reports whether the get record that the ordinary readiness
+// parse decided success is exactly the native fx observation: the record's
+// strict fields — the launch profile label, the top-level reported flag, the
+// status app naming fx itself, the raw native lifecycle and the mapped state
+// word — qualify under launchprofile.FxNativeReady, and the record's address
+// is the created address. A foreign app or any missing field refuses the
+// success on the same record.
+func fxNativeReady(out, address string) bool {
+	obj, ok := terminalObject(out)
+	if !ok || addressOf(obj) != address {
+		return false
+	}
+	return launchprofile.FxNativeReady(
+		launchProfileOf(obj),
+		reportedOf(obj),
+		reporterAppOf(obj),
+		nativeStateOf(obj),
+		stateOf(obj),
+	)
+}
+
+// crushProfileReady qualifies the get record that decided ordinary startup
+// success for the crush native profile: the created address, the crush
+// profile label, the record's own reported flag, the self-reported app
+// crush, a live lifecycle and a settled (idle or done) reported activity.
+// A record whose app names another program is a protocol mismatch, never a
+// pass: the app word is the startup identity proof for this kind.
+func crushProfileReady(out, address string) bool {
+	obj, ok := terminalObject(out)
+	if !ok || addressOf(obj) != address {
+		return false
+	}
+	return launchprofile.CrushNativeReady(
 		launchProfileOf(obj),
 		reportedOf(obj),
 		reporterAppOf(obj),

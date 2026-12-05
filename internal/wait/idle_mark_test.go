@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,9 +57,16 @@ func newIdleMarkFixture(t *testing.T, hc bool) *idleMarkFixture {
 // same constant screen.
 func (f *idleMarkFixture) installHerdr(t *testing.T, gets ...fakecli.Rule) {
 	t.Helper()
+	f.installHerdrScreen(t, "command output", gets...)
+}
+
+// installHerdrScreen is installHerdr with the frame every screen read answers
+// with (GitHub #256: the foreground-process hint cases need a chosen frame).
+func (f *idleMarkFixture) installHerdrScreen(t *testing.T, screen string, gets ...fakecli.Rule) {
+	t.Helper()
 	rules := append([]fakecli.Rule{}, gets...)
 	for _, argv := range [][]string{{"agent", "read", "worker", "--source", "visible"}, {"agent", "read", "worker", "--source", "visible", "--lines", "40"}, {"agent", "read", "worker", "--source", "visible", "--lines", "20"}, {"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"}} {
-		rules = append(rules, fakecli.Rule{Argv: argv, Stdout: "command output"})
+		rules = append(rules, fakecli.Rule{Argv: argv, Stdout: screen})
 	}
 	if _, err := fakecli.Install(t, f.bin, "herdr", rules); err != nil {
 		t.Fatal(err)
@@ -69,8 +77,14 @@ func (f *idleMarkFixture) installHerdr(t *testing.T, gets ...fakecli.Rule) {
 // --json placement) and a sentinel fake herdr that must never be called.
 func (f *idleMarkFixture) installHc(t *testing.T, gets ...fakecli.Rule) {
 	t.Helper()
+	f.installHcScreen(t, "command output", gets...)
+}
+
+// installHcScreen is installHc with the frame the visible read answers with.
+func (f *idleMarkFixture) installHcScreen(t *testing.T, screen string, gets ...fakecli.Rule) {
+	t.Helper()
 	rules := append([]fakecli.Rule{}, gets...)
-	rules = append(rules, fakecli.Rule{Argv: []string{"read", "worker", "--lines", "0", "--json"}, Stdout: `{"text":"command output"}`})
+	rules = append(rules, fakecli.Rule{Argv: []string{"read", "worker", "--lines", "0", "--json"}, Stdout: `{"text":` + strconv.Quote(screen) + `}`})
 	if _, err := fakecli.Install(t, f.bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
@@ -217,6 +231,75 @@ func TestWaitHcIdleAlertMarkerAndHint(t *testing.T) {
 	}
 	if calls := callsFor(t, f.callFile); len(calls) != 0 {
 		t.Fatalf("herdr calls=%#v, want none under transport=hc", calls)
+	}
+}
+
+// GitHub #256: the idle alert reuses the bounded foreground-process hint on the
+// frame it already sampled, as a suffix on the byte-identical warning. The
+// marker, its count and the warning's own wording must not move; an ordinary
+// working frame keeps the old text and gets no process action of its own.
+func TestWaitIdleAlertForegroundProcessHint(t *testing.T) {
+	const hint = ". Browser or server output is still visible. If a foreground process is blocking the turn, use soho procs stop <pid> for a verified process you started and registered"
+	readLogs := map[string]string{}
+	for _, tc := range []struct {
+		name, hc, screen, want string
+	}{
+		{"herdr server frame", "", "Server listening on http://localhost:8080\n", "'worker' has been working for 1 min with no new output; read its pane (herdr agent read worker --source visible) — it may be stuck on a long command" + hint},
+		{"herdr chromium frame", "", "Working on the brief\n[3694:3700:1124/104140.341:ERROR:bus.cc:23] Failed to connect\n", "'worker' has been working for 1 min with no new output; read its pane (herdr agent read worker --source visible) — it may be stuck on a long command" + hint},
+		{"herdr devtools frame", "", "Waiting for the app\nDevTools listening on ws://127.0.0.1:9222/devtools/browser\n", "'worker' has been working for 1 min with no new output; read its pane (herdr agent read worker --source visible) — it may be stuck on a long command" + hint},
+		{"herdr other output", "", "Working through the brief 42%\n", "'worker' has been working for 1 min with no new output; read its pane (herdr agent read worker --source visible) — it may be stuck on a long command"},
+		{"hc server frame", "hc", "Server listening on https://localhost:8443\n", "'worker' has been working for 1 min with no new output; read its terminal (hc read worker) — it may be stuck on a long command" + hint},
+		{"hc other output", "hc", "Working through the brief 42%\n", "'worker' has been working for 1 min with no new output; read its terminal (hc read worker) — it may be stuck on a long command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIdleMarkFixture(t, tc.hc == "hc")
+			if tc.hc == "hc" {
+				f.env["SOHO_TRANSPORT"] = "hc"
+				f.installHcScreen(t, tc.screen,
+					fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Call: 1, Stdout: `{"status":{"state":"working"},"turn":1}`},
+					fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Call: 2, Stdout: `{"status":{"state":"working"},"turn":1}`},
+					fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: `{"status":{"state":"idle"},"turn":2}`},
+				)
+			} else {
+				f.installHerdrScreen(t, tc.screen,
+					fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Call: 1, Stdout: `{"result":{"agent":{"agent_status":"working","state_change_seq":1}}}`},
+					fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Call: 2, Stdout: `{"result":{"agent":{"agent_status":"working","state_change_seq":1}}}`},
+					fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle","state_change_seq":2}}}`},
+				)
+			}
+			code, out, stderr := f.runWait(t)
+			if code != 6 {
+				t.Fatalf("code=%d out=%q stderr=%q, want settled-no-report 6", code, out, stderr)
+			}
+			if strings.Count(stderr, tc.want) != 1 {
+				t.Fatalf("stderr=%q, want exactly one alert %q", stderr, tc.want)
+			}
+			if got := strings.Count(stderr, " it may be stuck on a long command"); got != 1 {
+				t.Fatalf("alert count=%d stderr=%q, want 1 (no duplicate warning)", got, stderr)
+			}
+			wantHints := 0
+			if strings.Contains(tc.want, hint) {
+				wantHints = 1
+			}
+			if got := strings.Count(stderr, hint); got != wantHints {
+				t.Fatalf("foreground hints=%d, want %d; stderr=%q", got, wantHints, stderr)
+			}
+			if strings.Contains(stderr, "kill") || strings.Contains(stderr, "soho procs add") {
+				t.Fatalf("stderr=%q, want an advisory hint with no kill or process action", stderr)
+			}
+			if got, err := os.ReadFile(filepath.Join(f.sd, "wait", "worker.idle-alert")); err != nil || string(got) != "\t1\t1700000120\n" {
+				t.Fatalf("marker=%q err=%v, want the unchanged alert marker", string(got), err)
+			}
+			// The hint reuses the frame this alert already sampled: a frame that
+			// matches makes the same transport calls as one that does not, so the
+			// new text costs no read of its own.
+			readLogs[tc.name] = strings.Join(callsFor(t, f.clockFile), " | ")
+		})
+	}
+	for _, pair := range [][2]string{{"herdr server frame", "herdr other output"}, {"herdr chromium frame", "herdr other output"}, {"herdr devtools frame", "herdr other output"}, {"hc server frame", "hc other output"}} {
+		if readLogs[pair[0]] != readLogs[pair[1]] {
+			t.Fatalf("%q calls=%q, want the call sequence of %q (%q)", pair[0], readLogs[pair[0]], pair[1], readLogs[pair[1]])
+		}
 	}
 }
 

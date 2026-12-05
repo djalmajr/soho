@@ -10,6 +10,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // DJA-405: a claude worker that ends its turn with a background shell or
@@ -80,8 +81,20 @@ type backgroundFixture struct {
 func newBackgroundFixture(t *testing.T, screen string, entries map[string]string) *backgroundFixture {
 	t.Helper()
 	f := &backgroundFixture{queuedProbeFixture: newQueuedProbeFixture(t, "idle", "5", screen, nil)}
+	f.configure(t, entries)
+	return f
+}
+
+// configure installs the entries and the clock, stderr and friction control the
+// background tests share onto a fixture whose herdr fake is already installed.
+// The entries carry source "defaults", the layer that ships the values read
+// from config.defaults, so the anchor of the shipped opencode default applies
+// the way it does in a real run; a test of an override installs its entry
+// with the layer's own source.
+func (f *backgroundFixture) configure(t *testing.T, entries map[string]string) {
+	t.Helper()
 	for key, value := range entries {
-		f.ctx.Entries[key] = core.ConfigEntry{Value: value}
+		f.ctx.Entries[key] = core.ConfigEntry{Value: value, Source: "defaults"}
 	}
 	fixed := time.Unix(2_000_000_000, 0)
 	f.now = &fixed
@@ -98,7 +111,16 @@ func newBackgroundFixture(t *testing.T, screen string, entries map[string]string
 		platform.Stderr = oldErr
 		SetFrictionLogFile(oldFriction)
 	})
-	return f
+}
+
+// setRosterKind points the fixture's roster row at another kind, the way a
+// worker spawned under that kind sits in the roster.
+func setRosterKind(t *testing.T, f *backgroundFixture, kind string) {
+	t.Helper()
+	roster := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\nworker\tp0a\t" + kind + "\timplementer\t\t\t\t\t\t\t\t\n"
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // settleProbe takes the first reading, lets the grace pass and probes again,
@@ -122,25 +144,36 @@ func (f *backgroundFixture) noticeLines() []string {
 	return lines
 }
 
-// shippedClaudePattern is the background_patterns.claude value the skill
-// ships, read from config.defaults so the screens test the shipped value.
-func shippedClaudePattern(t *testing.T) string {
+// shippedPattern reads the background_patterns.<kind> value the skill ships,
+// so the screens test the shipped value.
+func shippedPattern(t *testing.T, kind string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "config.defaults"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range strings.Split(string(data), "\n") {
-		if value, ok := strings.CutPrefix(line, "background_patterns.claude="); ok {
+		if value, ok := strings.CutPrefix(line, "background_patterns."+kind+"="); ok {
 			return value
 		}
 	}
-	t.Fatal("config.defaults ships no background_patterns.claude")
+	t.Fatalf("config.defaults ships no background_patterns.%s", kind)
 	return ""
+}
+
+// shippedClaudePattern is the background_patterns.claude value the skill
+// ships, read from config.defaults so the screens test the shipped value.
+func shippedClaudePattern(t *testing.T) string {
+	t.Helper()
+	return shippedPattern(t, "claude")
 }
 
 func claudePattern(t *testing.T) map[string]string {
 	return map[string]string{"background_patterns_claude": shippedClaudePattern(t)}
+}
+
+func opencodePattern(t *testing.T) map[string]string {
+	return map[string]string{"background_patterns_opencode": shippedPattern(t, "opencode")}
 }
 
 func TestBackgroundTaskKeepsAClaudeWorkerWorking(t *testing.T) {
@@ -390,6 +423,362 @@ func TestBackgroundTaskWaitEndToEnd(t *testing.T) {
 			if lines := f.noticeLines(); len(lines) != i {
 				t.Fatalf("after wait %d the notice lines = %q, want %d", i, lines, i)
 			}
+		}
+	})
+}
+
+// GitHub #549: an opencode worker that ends its turn while a gate runs in a
+// background shell shows the live shell counter in its prompt footer, beside
+// the `↓` shortcut of the first child session. OpenCode 2.4.0 renders the
+// positive script, subagent and shell counts in that order joined with an
+// interpunct (packages/cli-rs/crates/tui/src/plugins/prompt_footer.rs), so the
+// footer reads `↓ 1 shell`; the issue quoted that text. Only the footer line
+// below carries meaning for the matcher; the lines above it are the fixture's
+// own layout.
+
+// opencodeShellScreen is the #549 screen: the footer counts one live shell and
+// nothing else.
+const opencodeShellScreen = "● The gate runs in a background shell; the report comes after it.\n" +
+	"\n" +
+	"────────────────────────────────────────────────────────────────────────\n" +
+	"> \n" +
+	"────────────────────────────────────────────────────────────────────────\n" +
+	"  ↓ 1 shell\n"
+
+// opencodeScreen returns the fixture screen with its footer line replaced, so
+// each case differs only in the footer text the matcher reads.
+func opencodeScreen(footer string) string {
+	return strings.Replace(opencodeShellScreen, "  ↓ 1 shell\n", "  "+footer+"\n", 1)
+}
+
+// opencodeIdleFooter is the same footer once the shell has ended: OpenCode
+// renders no zero counter, so the live segment is gone and only the usage and
+// the shortcut hint of the same row are left.
+const opencodeIdleFooter = "12.3K (4%) · $0.12  ctrl+p commands"
+
+// opencodeStockFooter is the complete footer row of the live stock 2.4.0
+// capture (screen-during-shell.txt): the path segment, the counter beside the
+// `↓` shortcut, and the shortcut hint, one row.
+const opencodeStockFooter = "/…/tmp/soho-gh549-opencode-live.Wa3wSq/project    ↓ 1 shell  ctrl+p commands"
+
+// newOpenCodeFixture is the still-screen background fixture for an opencode
+// worker: the same clock, stderr and friction control as newBackgroundFixture,
+// with the roster row pointing at the opencode kind.
+func newOpenCodeFixture(t *testing.T, screen string, entries map[string]string) *backgroundFixture {
+	t.Helper()
+	f := newBackgroundFixture(t, screen, entries)
+	setRosterKind(t, f, "opencode")
+	return f
+}
+
+// newOpenCodeScreenFixture is an opencode worker whose visible screen follows
+// the read count: the screens apply in order and the last one repeats, so a
+// test can watch a footer lose its shell counter while the same wait runs.
+func newOpenCodeScreenFixture(t *testing.T, screens []string, entries map[string]string) *backgroundFixture {
+	t.Helper()
+	root := t.TempDir()
+	f := &backgroundFixture{queuedProbeFixture: &queuedProbeFixture{
+		sd:  filepath.Join(root, "state", "ws"),
+		bin: filepath.Join(root, "bin"),
+		ctx: &core.Config{Entries: map[string]core.ConfigEntry{}},
+	}}
+	if err := os.MkdirAll(filepath.Join(f.sd, "wait"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setRosterKind(t, f, "opencode")
+	var rules []fakecli.Rule
+	rules = append(rules, fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle"}}}`})
+	for _, argv := range [][]string{
+		{"agent", "read", "worker", "--source", "visible"},
+		{"agent", "read", "worker", "--source", "visible", "--lines", "20"},
+		{"agent", "read", "worker", "--source", "visible", "--lines", "40"},
+		{"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"},
+	} {
+		for i, screen := range screens {
+			rules = append(rules, fakecli.Rule{Argv: argv, Call: i + 1, Stdout: screen})
+		}
+		rules = append(rules, fakecli.Rule{Argv: argv, Stdout: screens[len(screens)-1]})
+	}
+	rules = append(rules, fakecli.Rule{Argv: []string{"agent", "send-keys", "worker", "enter"}})
+	if _, err := fakecli.Install(t, f.bin, "herdr", rules); err != nil {
+		t.Fatal(err)
+	}
+	f.env = platform.Env{"PATH": f.bin, "GORACE": "atexit_sleep_ms=0", "SOHO_FAKECLI_CONFIG": f.bin, "HERDR_SOCKET_PATH": filepath.Join(root, "none.sock"), "SOHO_WAIT_POLL_MS": "1"}
+	f.configure(t, entries)
+	return f
+}
+
+// visibleReadCount is how many full visible reads the fake herdr served, which
+// is how many probes reached the screen check.
+func (f *backgroundFixture) visibleReadCount() int {
+	n := 0
+	for _, call := range f.calls() {
+		if strings.Join(call.Argv, " ") == "agent read worker --source visible" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestBackgroundTaskKeepsAnOpenCodeWorkerWorking(t *testing.T) {
+	cases := []struct {
+		name    string
+		screen  string
+		snippet string
+	}{
+		{"the footer counts one shell at the end of the line (issue #549)", opencodeShellScreen, `↓ 1 shell`},
+		{"plural shells with the usage segment beside it", opencodeScreen("↓ 2 shells · 12.3K (4%) · $0.12  ctrl+p commands"), `↓ 2 shells`},
+		{"the script and subagent counters ahead of the shell", opencodeScreen("↓ 1 script · 1 subagent · 2 shells · $0.12"), `↓ 1 script · 1 subagent · 2 shells`},
+		{"the shell counter before the next node of the footer row", opencodeScreen("↓ 1 shell  ctrl+p commands"), `↓ 1 shell`},
+		{"the complete footer row of the live stock capture", opencodeScreen(opencodeStockFooter), `↓ 1 shell`},
+		{"the footer wraps between counters (one-wrap join)", strings.Replace(opencodeShellScreen, "  ↓ 1 shell\n", "  ↓ 1 script ·\n  2 shells · ctrl+p commands\n", 1), `↓ 1 script · 2 shells`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newOpenCodeFixture(t, c.screen, opencodePattern(t))
+			if got := f.settleProbe(t); got != "working" {
+				t.Fatalf("still screen with a live shell = %q, want working", got)
+			}
+			for i := 0; i < 3; i++ {
+				if got := f.probe(""); got != "working" {
+					t.Fatalf("probe %d after the first = %q, want working", i+2, got)
+				}
+			}
+			want := "soho: warning: 'worker' is idle with a background task still running (\"" + c.snippet + "\"); waiting for its report"
+			lines := f.noticeLines()
+			if len(lines) != 1 || lines[0] != want {
+				t.Fatalf("stderr notice lines = %q, want exactly [%q]\nstderr=%q", lines, want, f.stderr.String())
+			}
+			friction, err := os.ReadFile(f.friction)
+			if err != nil || strings.Count(string(friction), "'worker' is idle with a background task still running (\""+c.snippet+"\"); waiting for its report") != 1 {
+				t.Fatalf("friction log = %q err=%v, want the notice once", friction, err)
+			}
+		})
+	}
+}
+
+func TestBackgroundTaskLeavesAnOpenCodeWorkerSettled(t *testing.T) {
+	for _, footer := range []string{
+		"12.3K (4%) · $0.12  ctrl+p commands",
+		"↓ 1 script · 2 subagents · 12.3K (4%)",
+		"↓ 1 script",
+		"↓ 3 subagents · $0.12",
+		"↓ 0 shells",
+		"↓ 1 script · 0 shells",
+		"↓ 135 tokens",
+		"↓ 43k · $0.12",
+		"↓ 1 shellfish count",
+		"↓ shells",
+	} {
+		t.Run("the footer "+footer, func(t *testing.T) {
+			f := newOpenCodeFixture(t, opencodeScreen(footer), opencodePattern(t))
+			if got := f.settleProbe(t); got != "settled" {
+				t.Fatalf("footer %q = %q, want settled", footer, got)
+			}
+			if lines := f.noticeLines(); len(lines) != 0 {
+				t.Fatalf("notice for footer %q: %q", footer, lines)
+			}
+		})
+	}
+	t.Run("prose about shells settles", func(t *testing.T) {
+		screen := "● I ran 2 shells in the background and they are still running.\n" + opencodeScreen(opencodeIdleFooter)
+		f := newOpenCodeFixture(t, screen, opencodePattern(t))
+		if got := f.settleProbe(t); got != "settled" {
+			t.Fatalf("prose mentioning shells = %q, want settled", got)
+		}
+	})
+	t.Run("an empty override changes nothing", func(t *testing.T) {
+		f := newOpenCodeFixture(t, opencodeShellScreen, map[string]string{"background_patterns_opencode": ""})
+		if got := f.settleProbe(t); got != "settled" {
+			t.Fatalf("opencode with an empty pattern = %q, want settled", got)
+		}
+	})
+	t.Run("the opencode kind with only the claude pattern settles", func(t *testing.T) {
+		f := newOpenCodeFixture(t, opencodeShellScreen, claudePattern(t))
+		if got := f.settleProbe(t); got != "settled" {
+			t.Fatalf("opencode with the claude pattern only = %q, want settled", got)
+		}
+		if lines := f.noticeLines(); len(lines) != 0 {
+			t.Fatalf("notice for the opencode kind with the claude pattern: %q", lines)
+		}
+	})
+	t.Run("the claude screen with only the opencode pattern settles", func(t *testing.T) {
+		f := newBackgroundFixture(t, backgroundShellScreen, opencodePattern(t))
+		if got := f.settleProbe(t); got != "settled" {
+			t.Fatalf("claude screen with the opencode pattern only = %q, want settled", got)
+		}
+	})
+}
+
+// TestBackgroundTaskOpenCodeCounterRemovalSettles walks the #549 case through
+// the real probe: the live shell keeps the wait pending with one warning, and
+// once the footer loses its counter with no report the settled verdict is
+// permitted again.
+func TestBackgroundTaskOpenCodeCounterRemovalSettles(t *testing.T) {
+	// The live-shell footer is served twice so the grace can elapse on it; the
+	// third read and every later one show the footer after the shell ended.
+	f := newOpenCodeScreenFixture(t, []string{opencodeShellScreen, opencodeShellScreen, opencodeScreen(opencodeIdleFooter)}, opencodePattern(t))
+	if got := f.probe(""); got != "working" {
+		t.Fatalf("first probe = %q, want working", got)
+	}
+	if lines := f.noticeLines(); len(lines) != 0 {
+		t.Fatalf("notice before the grace: %q", lines)
+	}
+	*f.now = f.now.Add(90 * time.Second)
+	if got := f.probe(""); got != "working" {
+		t.Fatalf("still screen with a live shell = %q, want working", got)
+	}
+	want := `soho: warning: 'worker' is idle with a background task still running ("↓ 1 shell"); waiting for its report`
+	if lines := f.noticeLines(); len(lines) != 1 || lines[0] != want {
+		t.Fatalf("notice lines = %q, want exactly [%q]", lines, want)
+	}
+	// The shell ends and the footer loses its counter: the screen changed, so
+	// the grace restarts once on the new screen.
+	if got := f.probe(""); got != "working" {
+		t.Fatalf("probe after the counter was removed = %q, want working", got)
+	}
+	*f.now = f.now.Add(90 * time.Second)
+	if got := f.probe(""); got != "settled" {
+		t.Fatalf("still screen with the counter gone = %q, want settled", got)
+	}
+	if lines := f.noticeLines(); len(lines) != 1 {
+		t.Fatalf("notice lines over the whole sequence = %q, want 1", lines)
+	}
+	if n := f.visibleReadCount(); n != 4 {
+		t.Fatalf("visible reads = %d, want one per probe (4)", n)
+	}
+}
+
+// TestBackgroundTaskOpenCodeQuotedFooterSettles proves the anchor of the
+// shipped opencode default (GitHub #549 review, F1): the counter only holds
+// the wait on the footer row itself, so a transcript line quoting the footer
+// does not keep a report-less worker waiting to its timeout. An explicit
+// override of the key keeps the general last-15-lines window.
+func TestBackgroundTaskOpenCodeQuotedFooterSettles(t *testing.T) {
+	// The worker's last output quotes the exact counter and ends with the
+	// idle footer: the live shell is gone, so the verdict is settled.
+	quotedBody := "● The gate ended; earlier the footer read \"↓ 1 shell\". The report is next.\n" + opencodeScreen(opencodeIdleFooter)
+	quotedAbove := strings.Replace(opencodeScreen(opencodeIdleFooter), "  "+opencodeIdleFooter+"\n", "● Done. That live counter above was quoted from the footer: ↓ 1 shell\n  "+opencodeIdleFooter+"\n", 1)
+	for _, c := range []struct {
+		name   string
+		screen string
+	}{
+		{"an exact quoted counter in the body settles", quotedBody},
+		{"the quote on the row immediately above the footer settles", quotedAbove},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newOpenCodeFixture(t, c.screen, opencodePattern(t))
+			if got := f.settleProbe(t); got != "settled" {
+				t.Fatalf("quoted footer = %q, want settled", got)
+			}
+			if lines := f.noticeLines(); len(lines) != 0 {
+				t.Fatalf("notice for a quoted footer: %q", lines)
+			}
+		})
+	}
+	for _, c := range []struct {
+		name     string
+		screen   string
+		override func(f *backgroundFixture, pattern string)
+	}{
+		{
+			"a user-layer override of the shipped value still scans the general window", quotedAbove,
+			func(f *backgroundFixture, pattern string) {
+				f.ctx.Entries["background_patterns_opencode"] = core.ConfigEntry{Value: pattern, Source: "user"}
+			},
+		},
+		{
+			"an environment override of the shipped value still scans the general window", quotedBody,
+			func(f *backgroundFixture, pattern string) {
+				f.env["SOHO_BACKGROUND_PATTERNS_OPENCODE"] = pattern
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newOpenCodeFixture(t, c.screen, opencodePattern(t))
+			c.override(f, shippedPattern(t, "opencode"))
+			if got := f.settleProbe(t); got != "working" {
+				t.Fatalf("quoted footer with the pattern overridden = %q, want working", got)
+			}
+			want := "soho: warning: 'worker' is idle with a background task still running (\"↓ 1 shell\"); waiting for its report"
+			if lines := f.noticeLines(); len(lines) != 1 || lines[0] != want {
+				t.Fatalf("notice lines = %q, want exactly [%q]\nstderr=%q", lines, want, f.stderr.String())
+			}
+		})
+	}
+}
+
+func TestBackgroundTaskWaitEndToEndOpenCode(t *testing.T) {
+	t.Run("the report appears after the live shell: done, exit 0", func(t *testing.T) {
+		f := newOpenCodeFixture(t, opencodeShellScreen, opencodePattern(t))
+		platform.Now = time.Now
+		f.ctx.Entries["settled_grace"] = core.ConfigEntry{Value: "0"}
+		report := filepath.Join(f.sd, "reports", "worker.md")
+		if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(report+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.env["HERDR_WORKSPACE_ID"] = "ws"
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			// The report lands only once the wait announced the live shell, so
+			// a slow runner cannot end the wait done before the notice.
+			deadline := time.Now().Add(15 * time.Second)
+			for time.Now().Before(deadline) {
+				if raw, err := os.ReadFile(f.friction); err == nil && strings.Contains(string(raw), "background task still running") {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			tmp := report + ".tmp"
+			_ = os.WriteFile(tmp, []byte("# Report\n"), 0o600)
+			_ = os.Rename(tmp, report)
+		}()
+		code, out := f.waitForRun(t, 20000)
+		<-done
+		if code != 0 || !strings.Contains(out, `"status":"done"`) || strings.Contains(out, "settled-no-report") {
+			t.Fatalf("code=%d out=%q, want done / exit 0", code, out)
+		}
+		if lines := f.noticeLines(); len(lines) != 1 {
+			t.Fatalf("notice lines over the whole wait = %q, want 1", lines)
+		}
+	})
+	t.Run("no pattern for the kind: the same screen ends settled-no-report, exit 6", func(t *testing.T) {
+		f := newOpenCodeFixture(t, opencodeShellScreen, nil)
+		platform.Now = time.Now
+		f.ctx.Entries["settled_grace"] = core.ConfigEntry{Value: "0"}
+		code, out := f.waitForRun(t, 20000)
+		if code != 6 || !strings.Contains(out, `"status":"settled-no-report"`) {
+			t.Fatalf("code=%d out=%q, want settled-no-report / exit 6", code, out)
+		}
+		if lines := f.noticeLines(); len(lines) != 0 {
+			t.Fatalf("notice without a pattern: %q", lines)
+		}
+	})
+}
+
+// TestBackgroundTaskOpenCodeEnvOverride keeps the config layering for the new
+// shipped default: a higher layer replaces it, and the value also works with no
+// file layer at all.
+func TestBackgroundTaskOpenCodeEnvOverride(t *testing.T) {
+	t.Run("the environment replaces the shipped default", func(t *testing.T) {
+		f := newOpenCodeFixture(t, opencodeShellScreen, opencodePattern(t))
+		f.env["SOHO_BACKGROUND_PATTERNS_OPENCODE"] = `↓ 0 script`
+		if got := f.settleProbe(t); got != "settled" {
+			t.Fatalf("live-shell footer with the pattern overridden = %q, want settled", got)
+		}
+	})
+	t.Run("the environment alone carries the pattern", func(t *testing.T) {
+		f := newOpenCodeFixture(t, opencodeShellScreen, nil)
+		f.env["SOHO_BACKGROUND_PATTERNS_OPENCODE"] = shippedPattern(t, "opencode")
+		if got := f.settleProbe(t); got != "working" {
+			t.Fatalf("opencode pattern from the environment only = %q, want working", got)
+		}
+		if lines := f.noticeLines(); len(lines) != 1 {
+			t.Fatalf("notice lines = %q, want 1", lines)
 		}
 	})
 }

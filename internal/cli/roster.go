@@ -284,10 +284,16 @@ func cmdRoster(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 			if agent != nil {
 				livePane = valueString(field(agent, "pane_id"), "")
 			}
-			view := waitpkg.InspectRosterRowPanelStatus(waitpkg.AgentStatusRequest{
-				StateDir: sd, SessionID: ws, Agent: name, Cwd: cwdCol,
-				Config: ctx, Env: env, Services: svc,
-			}, pane, livePane)
+			// Preserve the registered row for cleanup. The Team views use
+			// status to omit workers whose role has no effective lane, even
+			// when the recorded pane is stale or the recorded lane still exists.
+			view := waitpkg.AgentPanelStatus{State: "not-in-roster"}
+			if core.RosterRoleAdmitted(ctx, env, cwd, role) {
+				view = waitpkg.InspectRosterRowPanelStatus(waitpkg.AgentStatusRequest{
+					StateDir: sd, SessionID: ws, Agent: name, Cwd: cwd,
+					Config: ctx, Env: env, Services: svc,
+				}, pane, livePane)
+			}
 			previousRole := ""
 			if history := col(10); history != "" && history != role {
 				previousRole = history

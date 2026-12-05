@@ -8,6 +8,9 @@ func HostPath() string { return os.Getenv("PATH") }
 // HostSystemRoot preserves Windows loader/tool discovery in explicit child environments.
 func HostSystemRoot() string { return os.Getenv("SystemRoot") }
 
+// HostPublicDir locates a Windows fixture root outside the current user's profile.
+func HostPublicDir() string { return os.Getenv("PUBLIC") }
+
 // HostRaceOptions preserves the invoking race detector configuration in child binaries.
 func HostRaceOptions() string { return os.Getenv("GORACE") }
 

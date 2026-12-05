@@ -3,7 +3,7 @@ name: implementer
 description: Production code for exactly one slice — owned files only, tests first when the brief asks, per-item report with three states.
 kind: grok
 mcp: none
-alternatives: [cursor, codex, claude]
+alternatives: [codex, claude]
 effort: xhigh
 mode: edit
 timeout: 1800000

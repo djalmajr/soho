@@ -371,23 +371,6 @@ func TestSpawnRemainingIntegrationJavaScriptCases(t *testing.T) {
 		}
 	})
 
-	t.Run("spawn: a cursor model that already encodes the effort — silent; another effort — warns", func(t *testing.T) {
-		// JS: "spawn: a cursor model that already encodes the effort — silent; another effort — warns"
-		f := newSpawnFixture(t, nil)
-		oldErr := platform.Stderr
-		var stderr strings.Builder
-		platform.Stderr = &stderr
-		t.Cleanup(func() { platform.Stderr = oldErr })
-		buildArgs("cursor", "ask", "cursor-model-high", "high", f.ctx, f.env)
-		if stderr.Len() != 0 {
-			t.Fatalf("matching suffix warned: %q", stderr.String())
-		}
-		buildArgs("cursor", "ask", "cursor-model-high", "low", f.ctx, f.env)
-		if !strings.Contains(stderr.String(), "already encodes effort 'high'") {
-			t.Fatalf("missing mismatch warning: %q", stderr.String())
-		}
-	})
-
 	t.Run("spawn: a reused name replaces the stale roster lines (name and pane) with a warning", func(t *testing.T) {
 		// JS: "spawn: a reused name replaces the stale roster lines (name and pane) with a warning"
 		f := newSpawnFixture(t, freshSpawnRules())
@@ -409,15 +392,17 @@ func TestSpawnRemainingIntegrationJavaScriptCases(t *testing.T) {
 		}
 	})
 
-	t.Run("spawn: panes=2 — the review roles have no lane (exit 3, the orchestrator reviews)", func(t *testing.T) {
-		// JS: "spawn: panes=2 — the review roles have no lane (exit 3, the orchestrator reviews)"
-		f := newSpawnFixture(t, nil)
+	t.Run("spawn: panes=2 — the preset keeps one reviewer slot (the reviewer spawns)", func(t *testing.T) {
+		// SOH-559 replaces the old "the review roles have no lane at panes=2"
+		// contract: the shipped preset carries a one-slot review lane at
+		// every pane count, so a reviewer is admitted.
+		f := newSpawnFixture(t, freshSpawnRules())
 		configureSpawnFixture(t, &f)
 		f.env["SOHO_LANES"] = "on"
 		f.env["SOHO_PANES"] = "2"
-		code, _, _, _ := runCmdSpawn(t, f, []string{"reviewer"})
-		if code != 3 {
-			t.Fatalf("reviewer exit=%d", code)
+		code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"reviewer", "--kind", "grok", "--pane", "w0test:p0a", "--fresh"})
+		if code != 0 || !strings.Contains(rosterBytes(t, f), "\treviewer\treview\t") {
+			t.Fatalf("reviewer exit=%d stdout=%q stderr=%q roster=%q", code, stdout, stderr, rosterBytes(t, f))
 		}
 	})
 }

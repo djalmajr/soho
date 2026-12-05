@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/codexenv"
 	"github.com/djalmajr/soho/internal/core"
@@ -503,18 +504,31 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	if checkCodex {
 		doctorCodexRegistryPolicy(ctx, env, cwd, s)
 	}
-	var missing []string
+	var missing, retired []string
 	for _, k := range used {
+		if isRetired := agentexec.RetiredKind(k); isRetired != "" {
+			retired = append(retired, isRetired)
+			continue
+		}
 		if _, ok := platform.FindExecutable(kindExe(k), env, platform.Current()); !ok {
 			missing = append(missing, k)
 		}
 	}
 	if len(used) == 0 {
 		s.Ok("kinds: none configured (spawn passes --kind)")
-	} else if len(missing) == 0 {
-		s.Ok("kinds in use and installed: " + strings.Join(used, " "))
 	} else {
-		s.Warning("kinds in use but not in PATH: " + strings.Join(missing, " ") + " (roles or lanes using them will fail to start)")
+		if len(retired) > 0 {
+			s.Warning("kinds in use but retired: " + strings.Join(retired, " ") + " (launches are refused; re-point those roles or lanes with 'soho config set role.<role>.kind <kind>', see: soho kinds)")
+		}
+		switch {
+		case len(missing) > 0:
+			s.Warning("kinds in use but not in PATH: " + strings.Join(missing, " ") + " (roles or lanes using them will fail to start)")
+		case len(retired) == 0:
+			s.Ok("kinds in use and installed: " + strings.Join(used, " "))
+		}
+	}
+	if persisted := core.PersistedRetiredKindKeys(ctx, env); len(persisted) > 0 {
+		s.Warning("retired-kind config kept on disk (inert, never rewritten automatically): " + strings.Join(persisted, ", ") + " — remove those keys or re-point them to an active kind")
 	}
 	declared, warnings := kinds.OwnProviderDoctorLines(ctx, env, cwd)
 	for _, w := range warnings {
@@ -1024,14 +1038,10 @@ func kindExe(k string) string {
 		return "grok"
 	case "agy":
 		return "agy"
-	case "cursor":
-		return "cursor-agent"
 	case "pi":
 		return "pi"
 	case "opencode":
 		return "opencode"
-	case "gemini":
-		return "gemini"
 	}
 	return k
 }
@@ -1157,13 +1167,11 @@ func doctorLaneWarnings(ctx *core.Config, env platform.Env, cwd string, s *Say) 
 	} else {
 		s.Ok("lanes: edit and review roles are separated")
 	}
-	if custom && core.LanesEnabled(ctx, env) {
-		for _, role := range core.SplitRoles(core.PresetRolesFlat("4", "strict")) {
-			if role != "planner" && !seen[role] {
-				s.Warning(fmt.Sprintf("role %s is outside every group. Add it to a group with lane.<group>.roles.", role))
-			}
-		}
-	}
+	// SOH-559: no baseline-presence diagnostic. A role the operator omitted
+	// from every custom group is a choice, not an invalid configuration: the
+	// lane-entry checks above (unknown, duplicate, mixed roles) decide what
+	// doctor warns about, and spawn/dispatch admission refuses the omitted
+	// role where it matters.
 	legacyKeys := map[string]bool{}
 	for _, warning := range core.LegacyPresetGroupWarnings(ctx, env, "") {
 		s.Warning(warning.Message)

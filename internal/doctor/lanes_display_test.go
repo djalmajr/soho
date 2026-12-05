@@ -8,11 +8,14 @@ import (
 )
 
 func TestDoctorOnDemandLaneAndFix(t *testing.T) {
+	// SOH-559: the preset has no on-demand lane (the planner has no pane), so
+	// the on-demand note now rides on a custom orchestration lane: one
+	// always-open slot plus one on-demand slot, with max_workers in between.
 	env, root := tm6DoctorEnv(t)
-	ctx := tm6DoctorConfig(map[string]string{"panes": "4", "max_workers": "4"}, "project")
+	ctx := tm6DoctorConfig(map[string]string{"max_workers": "2", "lane_build_roles": "implementer", "lane_build_panes": "1", "lane_plan_roles": "sub-orchestrator", "lane_plan_panes": "2"}, "project")
 	var out strings.Builder
 	doctorLaneWarnings(ctx, env, root, &Say{Out: &out})
-	if strings.Contains(out.String(), "but the lanes hold") || !strings.Contains(out.String(), "note   config: max_workers=4 allows creating a new worker in an on-demand lane only when a slot is free") {
+	if strings.Contains(out.String(), "but the lanes hold") || !strings.Contains(out.String(), "note   config: max_workers=2 allows creating a new worker in an on-demand lane only when a slot is free") {
 		t.Fatalf("unexpected diagnostics: %s", out.String())
 	}
 	file := filepath.Join(root, ".agents", "soho.conf")
@@ -27,7 +30,7 @@ func TestDoctorOnDemandLaneAndFix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "max_workers=5\n") {
+	if !strings.Contains(string(raw), "max_workers=4\n") {
 		t.Fatalf("fix: %s", raw)
 	}
 }
@@ -45,8 +48,8 @@ func TestDoctorUnlimitedOnDemandLane(t *testing.T) {
 
 func TestDoctorCapacityWarningNamesLayer(t *testing.T) {
 	for _, tc := range []struct{ source, fix string }{
-		{"user", "soho config set max_workers 5 --user"},
-		{"project", "soho config set max_workers 5"},
+		{"user", "soho config set max_workers 4 --user"},
+		{"project", "soho config set max_workers 4"},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
 			env, root := tm6DoctorEnv(t)
@@ -86,7 +89,9 @@ func TestDoctorLaneCapacityRange(t *testing.T) {
 
 func TestDoctorFlexExtraIsTemporary(t *testing.T) {
 	env, root := tm6DoctorEnv(t)
-	ctx := tm6DoctorConfig(map[string]string{"panes": "2", "pane_mode": "flex", "flex_extra": "1", "max_workers": "1"}, "project")
+	// SOH-559: panes=2 flex now holds two always-open slots (one builder, one
+	// reviewer) plus the temporary flex slot, so the note sits at max_workers=2.
+	ctx := tm6DoctorConfig(map[string]string{"panes": "2", "pane_mode": "flex", "flex_extra": "1", "max_workers": "2"}, "project")
 	var out strings.Builder
 	doctorLaneWarnings(ctx, env, root, &Say{Out: &out})
 	got := out.String()

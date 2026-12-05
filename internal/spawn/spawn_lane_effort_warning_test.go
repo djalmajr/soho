@@ -23,7 +23,7 @@ func TestSpawnLaneEffortPrecedence(t *testing.T) {
 		{name: "no-request", wantEffort: "high"},
 		{name: "kind-default-only", kindDefault: "xhigh", wantEffort: "high"},
 		{name: "same-request", front: "high", wantEffort: "high"},
-		{name: "kind-ceiling", front: "xhigh", kind: "gemini", wantEffort: "high"},
+		{name: "kind-ceiling", front: "xhigh", kind: "agy", wantEffort: "high"},
 		{name: "max-effort-ceiling", configured: "xhigh", max: "high", wantEffort: "high"},
 		{name: "codex-model-ceiling", configured: "max", laneEffort: "xhigh", wantEffort: "xhigh"},
 		{name: "opencode-no-effort-mapping", configured: "xhigh", kind: "opencode", wantEffort: "xhigh"},
@@ -69,6 +69,11 @@ func TestSpawnLaneEffortPrecedence(t *testing.T) {
 				}
 			}
 			if tc.reuse {
+				// SOH-559: the review lane itself lists both the requested
+				// role and the recorded role of the reuse row, which is what
+				// puts that row in the lane; the recorded column decides
+				// nothing on its own.
+				f.ctx.Entries["lane_review_roles"] = core.ConfigEntry{Value: "security-reviewer,reviewer", Source: "project"}
 				f.roster(t, strings.TrimSuffix(laneReuseRow("audit", f.cwd), "\tnone")+"\tinherit")
 			}
 			args := []string{"security-reviewer", "--name", "audit"}

@@ -48,18 +48,23 @@ func compactCoreRecord(typ string, ts int64) ompevents.Record {
 	return ompevents.Record{V: 1, Type: typ, PID: ompCorePID, Session: ompCoreSession, Terminal: ompCoreAddress, Generation: ompCoreGeneration, TS: ts}
 }
 
-// watchCompactCoreEvents appends the authoritative receipt once the single
-// guarded /compact send is observed. mode selects the one discriminator.
-// withBrief also appends the ordinary brief receipt after the second send.
+// watchCompactCoreEvents appends the authoritative receipts as their guarded
+// sends are observed. The observer runs for the whole operation: it stops
+// when every expected send was observed, and test cleanup stops it otherwise
+// (a failure path included), so a slow gap between the compact phase and the
+// brief send cannot outlive it. The bounded waits live in production code:
+// the fake's guarded send waits on waitFile and the compact loop keeps its
+// own timeout. mode selects the one discriminator. withBrief also appends
+// the ordinary brief receipt after the second send.
 func (f *ompCoreFixture) watchCompactCoreEvents(t *testing.T, mode string, withBrief bool, waitFile string) {
 	t.Helper()
 	done := make(chan struct{})
+	stop := make(chan struct{})
 	go func() {
 		defer close(done)
-		deadline := time.Now().Add(4 * time.Second)
 		seenCompact, seenBrief := false, false
 		callsPath := filepath.Join(f.bin, "hc.calls.jsonl")
-		for time.Now().Before(deadline) {
+		for {
 			calls, err := fakecli.ReadCalls(callsPath)
 			if err == nil {
 				for _, call := range calls {
@@ -89,10 +94,14 @@ func (f *ompCoreFixture) watchCompactCoreEvents(t *testing.T, mode string, withB
 			if seenCompact && (!withBrief || seenBrief) {
 				return
 			}
-			time.Sleep(5 * time.Millisecond)
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
 		}
 	}()
-	t.Cleanup(func() { <-done })
+	t.Cleanup(func() { close(stop); <-done })
 }
 
 func (f *ompCoreFixture) appendEvents(body string) {
@@ -222,10 +231,26 @@ func TestDispatchHcManagedOMPCompactThenBrief(t *testing.T) {
 	if len(sends) != 2 || sends[0] != "/compact" || !strings.HasPrefix(sends[1], "Read the file ") {
 		t.Fatalf("sends=%q, want /compact then one brief", sends)
 	}
+	// GitHub #62: the managed dispatch admits only after one bounded
+	// editor-proof read of the exact terminal; the compact path itself
+	// stays screen-blind, so that proof read is the only screen read.
+	proofs := 0
 	for _, call := range f.hcCalls(t) {
 		if len(call.Argv) > 0 && call.Argv[0] == "read" {
-			t.Fatalf("screen read under managed Core: %q", call.Argv)
+			proofs++
+			if want := []string{"read", ompCoreAddress, "--lines", "0", "--json"}; len(call.Argv) != len(want) {
+				t.Fatalf("unexpected screen read: %q", call.Argv)
+			} else {
+				for i := range want {
+					if call.Argv[i] != want[i] {
+						t.Fatalf("unexpected screen read: %q", call.Argv)
+					}
+				}
+			}
 		}
+	}
+	if proofs != 1 {
+		t.Fatalf("editor-proof reads = %d, want exactly one", proofs)
 	}
 	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); err != nil {
 		t.Fatalf("task pointer missing: %v", err)
@@ -393,4 +418,42 @@ func TestCompactHcLifecycleLockSingle(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCompactHcManagedOMPRecoveryPendingRefuses is the GitHub #62 compact
+// discriminator: a bound managed worker whose start was blocked by the
+// first-use wizard must refuse independent compact before any input and
+// before any task-state change — the recorder sees zero sends and zero
+// screen reads — while explicit release and dispatch recovery stay open.
+func TestCompactHcManagedOMPRecoveryPendingRefuses(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	f.bindRecoveryPending(t)
+	unpinCompactNow(t)
+	// The mark alone must refuse, and the visible read is not answered at all:
+	// the refusal must come from the binding alone, with zero screen reads:
+	// a refusal that had read the screen would answer it with the fixture's
+	// settled editor and type into a wizard that was never seen.
+	code, out, stderr := runStandaloneCompact(t, f, "3000")
+	if code != 4 {
+		t.Fatalf("code=%d want 4, out=%q stderr=%q", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "pending its first-use setup") || !strings.Contains(stderr, "/compact was not sent") {
+		t.Fatalf("stderr = %q, want the recovery-pending refusal naming the wizard path", stderr)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+		t.Fatalf("sends=%d want zero (no /compact input): %#v", len(sends), sends)
+	}
+	for _, call := range f.hcCalls(t) {
+		if len(call.Argv) > 0 && (call.Argv[0] == "read" || call.Argv[0] == "keys") {
+			t.Fatalf("refused compact touched the screen path: %q", call.Argv)
+		}
+	}
+	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.sd, "worker")); !os.IsNotExist(err) {
+		t.Fatalf("refused compact mutated task state: %v", err)
+	}
+	if !f.recoveryPending(t) {
+		t.Fatal("a refused compact must leave the recovery mark for dispatch")
+	}
+	f.assertHcNeverTouchedHerdr(t)
 }
