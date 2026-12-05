@@ -325,7 +325,7 @@ func TestReportWritingRolesBoundLogCitations(t *testing.T) {
 	for _, name := range []string{
 		"implementer.md", "critical-implementer.md", "tester.md", "tasker.md", "designer.md",
 		"documenter.md", "reviewer.md", "security-reviewer.md", "validator.md", "inspector.md",
-		"ui-reviewer.md", "scouter.md", "researcher.md", "sub-orchestrator.md", "job-orchestrator.md", "planner.md",
+		"ui-reviewer.md", "scouter.md", "researcher.md", "job-orchestrator.md", "planner.md",
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := roleBody(t, name)
@@ -568,17 +568,16 @@ func TestResearchRolesCarryTheBugVerdict(t *testing.T) {
 	}
 }
 
-// DJA-693: the shipped mcp choices of the roles. ui-reviewer,
-// sub-orchestrator and planner carry mcp: none; designer carries the
-// open-pencil list and inspector the two browser servers. job-orchestrator
-// keeps inheriting (it reads memory only when the brief lists the scopes).
+// DJA-693: the shipped mcp choices of the roles. ui-reviewer and planner
+// carry mcp: none; designer carries the open-pencil list and inspector the
+// two browser servers. job-orchestrator keeps inheriting (it reads memory
+// only when the brief lists the scopes).
 func TestShippedRolesCarryTheMcpChoice(t *testing.T) {
 	want := map[string]string{
-		"ui-reviewer":      "none",
-		"sub-orchestrator": "none",
-		"planner":          "none",
-		"designer":         "open-pencil",
-		"inspector":        "playwright,chrome-devtools",
+		"ui-reviewer": "none",
+		"planner":     "none",
+		"designer":    "open-pencil",
+		"inspector":   "playwright,chrome-devtools",
 	}
 	for role, value := range want {
 		if got := roleFm(t, role+".md", "mcp"); got != value {
@@ -856,8 +855,8 @@ func TestEmbeddedTreeBeforePackageMove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 43 {
-		t.Fatalf("embedded file count = %d, want 43", len(files))
+	if len(files) != 42 {
+		t.Fatalf("embedded file count = %d, want 42", len(files))
 	}
 	found := map[string]bool{
 		"SKILL.md":                               false,
