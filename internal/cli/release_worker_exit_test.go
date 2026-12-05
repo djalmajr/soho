@@ -725,12 +725,39 @@ func TestReleaseHcManagedWorkerExitUncertainRemoveKeepsState(t *testing.T) {
 func TestWorkerExitCloseTestBoundCannotLengthenProduction(t *testing.T) {
 	env := platform.Env{"SOHO_WORKEREXIT_CLOSE_DEADLINE_MS": "60000"}
 	deadline, poll := workerExitCloseBounds(env)
-	if deadline > 5*time.Second || poll >= deadline {
+	if deadline > 20*time.Second || poll >= deadline {
 		t.Fatalf("test-only bound lengthened production policy: deadline=%s poll=%s", deadline, poll)
 	}
 	env["SOHO_WORKEREXIT_CLOSE_DEADLINE_MS"] = "120"
 	deadline, poll = workerExitCloseBounds(env)
 	if deadline != 120*time.Millisecond || poll >= deadline {
 		t.Fatalf("shortening bound failed: deadline=%s poll=%s", deadline, poll)
+	}
+}
+
+// TestWorkerExitCloseBoundsProductionDefault pins the production ceiling: the
+// managed cooperative close waits up to 20 seconds, longer than the OpenCode
+// supervisor's own 10-second close budget, so a host under heavy swap load
+// does not outlive the wait. The poll interval stays 50 milliseconds.
+func TestWorkerExitCloseBoundsProductionDefault(t *testing.T) {
+	deadline, poll := workerExitCloseBounds(platform.Env{})
+	if deadline != 20*time.Second {
+		t.Fatalf("production deadline=%s; want 20s", deadline)
+	}
+	if poll != 50*time.Millisecond || poll >= deadline {
+		t.Fatalf("poll=%s; want 50ms below the deadline", poll)
+	}
+}
+
+// TestWorkerExitCloseBoundHostileValuesFallBackToDefault pins the hostile
+// class for the test-only bound: invalid, zero, negative and above-ceiling
+// values all fall back to the production default instead of stretching it.
+func TestWorkerExitCloseBoundHostileValuesFallBackToDefault(t *testing.T) {
+	for _, raw := range []string{"20001", "60000", "0", "-5", "abc"} {
+		env := platform.Env{"SOHO_WORKEREXIT_CLOSE_DEADLINE_MS": raw}
+		deadline, poll := workerExitCloseBounds(env)
+		if deadline != 20*time.Second || poll >= deadline {
+			t.Fatalf("raw=%q: deadline=%s poll=%s; want the 20s production default", raw, deadline, poll)
+		}
 	}
 }
