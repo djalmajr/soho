@@ -413,12 +413,13 @@ func TestOpenCodePreReadinessExitFinishesPromptly(t *testing.T) {
 }
 
 // TestOpenCodeStartupDefaultLimitIsFortySeconds proves the zero-Startup
-// default is the 40s budget without waiting for it: a parent deadline that
-// fires first still reports the adapter's own startup limit in the cause, so
-// reverting the constant or the cause text fails this test.
+// default is the 40s budget without waiting for it: the exported constant is
+// 40s, and a caller deadline that fires first reports the caller deadline
+// instead of an adapter message, so a zero or tiny normalization (an adapter
+// budget firing inside the caller deadline) fails this test.
 func TestOpenCodeStartupDefaultLimitIsFortySeconds(t *testing.T) {
-	if opencodeStartupLimit != 40*time.Second {
-		t.Fatalf("opencodeStartupLimit %s, want 40s", opencodeStartupLimit)
+	if OpenCodeStartupLimit != 40*time.Second {
+		t.Fatalf("OpenCodeStartupLimit %s, want 40s", OpenCodeStartupLimit)
 	}
 	root := ocTestRoot(t)
 	launch := ocLaunch(t, root, "tui-no-ready")
@@ -434,8 +435,76 @@ func TestOpenCodeStartupDefaultLimitIsFortySeconds(t *testing.T) {
 	if err == nil {
 		t.Fatal("a TUI that never published readiness succeeded")
 	}
-	if want := "opencode TUI readiness receipt not published within 40s"; err.Error() != want {
-		t.Fatalf("startup error %q, want exact %q", err, want)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("startup error %v, want the caller deadline preserved", err)
+	}
+	if !strings.Contains(err.Error(), "caller deadline exceeded") {
+		t.Fatalf("startup error %q, want the caller deadline cause: a zero or tiny Startup budget fires the adapter message first", err)
+	}
+}
+
+// TestOpenCodeStartupCallerDeadlineBeatsAdapterBudget fails against an
+// awaitReady that ignores the caller context: with the caller deadline
+// expiring long before the adapter's own 30s budget, the error wraps
+// context.DeadlineExceeded and names the caller deadline with the elapsed
+// time instead of the adapter's "within <budget>" text.
+func TestOpenCodeStartupCallerDeadlineBeatsAdapterBudget(t *testing.T) {
+	root := ocTestRoot(t)
+	launch := ocLaunch(t, root, "tui-no-ready")
+	launch.Startup = 30 * time.Second
+	t.Chdir(launch.Cwd)
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR", "PATH"} {
+		t.Setenv(key, launch.Cwd)
+	}
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "{}")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := StartOpenCode(ctx, launch)
+	if err == nil {
+		t.Fatal("a TUI that never published readiness succeeded")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("startup error %v, want errors.Is(err, context.DeadlineExceeded)", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "within 30s") {
+		t.Fatalf("the adapter budget text leaked for a caller deadline: %q", msg)
+	}
+	if !strings.Contains(msg, "caller deadline exceeded") {
+		t.Fatalf("startup error %q, want the caller deadline named", msg)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("caller deadline path took %s, want it to fire at the caller deadline", elapsed)
+	}
+}
+
+// TestOpenCodeStartupCancelKeepsContextErr fails against an awaitReady that
+// turns cancellation into another error: cancelling the caller context while
+// the TUI waits returns ctx.Err(), which satisfies errors.Is(err,
+// context.Canceled) and never the deadline text.
+func TestOpenCodeStartupCancelKeepsContextErr(t *testing.T) {
+	root := ocTestRoot(t)
+	launch := ocLaunch(t, root, "tui-no-ready")
+	t.Chdir(launch.Cwd)
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR", "PATH"} {
+		t.Setenv(key, launch.Cwd)
+	}
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "{}")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	oldWait := opencodeReadyWaitHook
+	opencodeReadyWaitHook = func() { cancel() }
+	t.Cleanup(func() { opencodeReadyWaitHook = oldWait })
+	_, err := StartOpenCode(ctx, launch)
+	if err == nil {
+		t.Fatal("a cancelled wait succeeded")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("startup error %v, want errors.Is(err, context.Canceled)", err)
+	}
+	if strings.Contains(err.Error(), "not published") {
+		t.Fatalf("cancellation reported the deadline text: %q", err.Error())
 	}
 }
 

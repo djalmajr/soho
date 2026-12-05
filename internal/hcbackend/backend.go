@@ -3147,3 +3147,45 @@ func managedOMPShutdownPath(path string) bool {
 	return filepath.IsAbs(path) && !strings.ContainsAny(path, "\t\r\n") &&
 		len(path) <= 4096 && filepath.Base(path) == "omp-shutdown-v1.ts"
 }
+
+// TerminalInfo is what one `hc get` record says about a terminal, with no
+// soho state mapping: the raw state word, the app the terminal's status
+// reports and the creation timestamp that tells a reused address apart.
+type TerminalInfo struct {
+	Address   string
+	State     string
+	App       string
+	CreatedMS int64
+}
+
+// Inspect reads one terminal with a single `hc get <address> --json`. The
+// address is not trusted: a record that names another address is an error,
+// so a bound identity can never be satisfied by a different terminal.
+func Inspect(env platform.Env, address string) (TerminalInfo, error) {
+	if !transport.ValidTerminalName(address) {
+		return TerminalInfo{}, errors.New("not a valid Core terminal name")
+	}
+	b := &backend{env: env, client: hc.New(env)}
+	out, err := b.run(context.Background(), transport.Call{}, "get", address)
+	if err != nil {
+		return TerminalInfo{}, err
+	}
+	var record struct {
+		Address string `json:"address"`
+		State   string `json:"state"`
+		Status  *struct {
+			App string `json:"app"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(out), &record); err != nil {
+		return TerminalInfo{}, errors.New("hc get returned no terminal record")
+	}
+	if record.Address != address {
+		return TerminalInfo{}, errors.New("hc get returned another terminal")
+	}
+	info := TerminalInfo{Address: record.Address, State: record.State, CreatedMS: createdMSOf(out)}
+	if record.Status != nil {
+		info.App = record.Status.App
+	}
+	return info, nil
+}
