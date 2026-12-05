@@ -109,7 +109,7 @@ func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, f
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(launch.Root) })
+	removeFixtureWxRoot(t, launch.Root)
 	launch.Identity = id
 	launch.PGID = id.SupervisorPID
 	launch.ShellPID = 9
