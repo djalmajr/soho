@@ -58,6 +58,10 @@ func scheduleReceipt(t *testing.T, conn *fakeSpawnRPCConn, delay time.Duration, 
 		if root == "" {
 			return
 		}
+		// Cleanups run last-registered first: join the publisher before the
+		// root it writes into is removed.
+		cleanupWorkerExitRoot(t, root)
+		t.Cleanup(pending.Wait)
 		pending.Add(1)
 		go func() {
 			defer pending.Done()
@@ -200,7 +204,7 @@ func testSpawnOpenCodeRefusesReplacement(t *testing.T, originalPID int64) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn()
-	seedWorkerExitReceipt(conn)
+	seedWorkerExitReceipt(t, conn)
 	publish := conn.beforeRead
 	var launchFrame []byte
 	conn.beforeRead = func(frame []byte) {

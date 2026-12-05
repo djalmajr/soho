@@ -63,7 +63,7 @@ func TestSpawnHcPiTrustDialog(t *testing.T) {
 			conn := newFakeSpawnRPCConn()
 			if tc.kind == "codex" {
 				status = managedCoreRecord("t7", "reviewer", "codex", "idle")
-				seedWorkerExitReceipt(conn)
+				seedWorkerExitReceipt(t, conn)
 			}
 			rules := append(hcFixtureRules(),
 				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: status},

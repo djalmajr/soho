@@ -17,6 +17,14 @@ import (
 
 func collaborationFixture(t *testing.T, uncertain bool, sameFamily ...bool) (*copiesFixture, string) {
 	t.Helper()
+	return collaborationFixtureWithCaller(t, uncertain, "orchestrator", sameFamily...)
+}
+
+// collaborationFixtureWithCaller builds the same collaboration fixture with
+// the caller terminal (pane ws:p0) carrying callerName instead of
+// "orchestrator": the orchestrator admission checks the live agent name.
+func collaborationFixtureWithCaller(t *testing.T, uncertain bool, callerName string, sameFamily ...bool) (*copiesFixture, string) {
+	t.Helper()
 	f := newCopiesFixture(t, nil)
 	jsonAgent := func(name, pane, kind string) string {
 		return fmt.Sprintf(`{"result":{"agent":{"name":%q,"pane_id":%q,"agent":%q,"workspace_id":"ws","cwd":%q,"agent_status":"working","agent_session":{"kind":"id","value":%q}}}}`, name, pane, kind, f.repo, name+"-session")
@@ -26,7 +34,7 @@ func collaborationFixture(t *testing.T, uncertain bool, sameFamily ...bool) (*co
 		reviewerKind, reviewerModel, reviewerFamily = "codex", "gpt-5.4", "openai"
 	}
 	rules := []fakecli.Rule{}
-	for _, agent := range []struct{ name, pane, kind string }{{"author", "ws:p1", "codex"}, {"reviewer", "ws:p2", reviewerKind}, {"orchestrator", "ws:p0", "codex"}} {
+	for _, agent := range []struct{ name, pane, kind string }{{"author", "ws:p1", "codex"}, {"reviewer", "ws:p2", reviewerKind}, {callerName, "ws:p0", "codex"}} {
 		for _, id := range []string{agent.name, agent.pane} {
 			rules = append(rules, fakecli.Rule{Argv: []string{"agent", "get", id}, Stdout: jsonAgent(agent.name, agent.pane, agent.kind)})
 		}
