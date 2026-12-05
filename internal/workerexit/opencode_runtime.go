@@ -36,7 +36,7 @@ const (
 	opencodeCleanupFile  = "opencode-cleanup"
 	opencodeTUIReadyFile = "opencode-tui-ready"
 
-	opencodeStartupLimit = 10 * time.Second
+	opencodeStartupLimit = 40 * time.Second
 	opencodeCloseLimit   = 10 * time.Second
 )
 
@@ -610,6 +610,9 @@ func (r *OpenCodeRuntime) awaitReady(ctx context.Context) error {
 			if errors.Is(err, os.ErrNotExist) {
 				select {
 				case <-ctx.Done():
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						return fmt.Errorf("opencode TUI readiness receipt not published within %s", r.launch.Startup)
+					}
 					return ctx.Err()
 				case <-ticker.C:
 				}
