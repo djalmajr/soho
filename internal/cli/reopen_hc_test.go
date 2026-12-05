@@ -113,8 +113,11 @@ func seedReopenWorkerExitReceipt(payload, frameLine string) {
 		}
 		// The spawn under test created this root; list it so the fixture's
 		// cleanup removes it.
-		if list := os.Getenv("SOHO_REOPEN_WX_ROOTS"); list != "" {
-			if f, err := os.OpenFile(list, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		// The fixture creates the list in its root, the fake's working
+		// directory; the fake only appends to a list that already exists, so
+		// it reads nothing from the environment outside the test boundary.
+		if _, err := os.Stat(reopenWxRootsFile); err == nil {
+			if f, err := os.OpenFile(reopenWxRootsFile, os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 				fmt.Fprintln(f, tokens[i+2])
 				_ = f.Close()
 			}
@@ -122,6 +125,10 @@ func seedReopenWorkerExitReceipt(payload, frameLine string) {
 		return
 	}
 }
+
+// reopenWxRootsFile lists, in the fixture root, the worker-exit roots the
+// spawn under test created, so the fixture's cleanup removes them.
+const reopenWxRootsFile = "wx-roots.txt"
 
 type reopenHcFixture struct {
 	root, cwd, state, sd, bin, rpcRequest string
@@ -183,7 +190,10 @@ func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 		t.Fatal(err)
 	}
 	rpcRequest := filepath.Join(root, "rpc-request.json")
-	wxRoots := filepath.Join(root, "wx-roots.txt")
+	wxRoots := filepath.Join(root, reopenWxRootsFile)
+	if err := os.WriteFile(wxRoots, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		data, err := os.ReadFile(wxRoots)
 		if err != nil {
@@ -203,7 +213,6 @@ func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 		"SOHO_ROLES": roles, "SOHO_PROMPT_CHECK_SECONDS": "0", "SOHO_WAIT_POLL_MS": "50",
 		"SOHO_REOPEN_RPC_FRAME":   `{"jsonrpc":"2.0","id":2,"result":{"address":"t7"}}`,
 		"SOHO_REOPEN_RPC_REQUEST": rpcRequest,
-		"SOHO_REOPEN_WX_ROOTS":    wxRoots,
 	}
 	return &reopenHcFixture{root: root, cwd: cwd, state: state, sd: sd, bin: bin, rpcRequest: rpcRequest, env: env}
 }

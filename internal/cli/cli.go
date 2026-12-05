@@ -45,7 +45,7 @@ var knownCommands = map[string]bool{
 	"reopen": true, "compact": true, "metrics": true, "copies": true, "gc": true,
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
-	"report": true, "model-set": true, "evidence": true, "release-status": true,
+	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -248,6 +248,7 @@ func Run(args []string, env platform.Env) (code int) {
 		}
 		code = exitErr.Code
 	}()
+	env = enforceBackgroundJobIdentity(args, env)
 	refuseOrchestratorChild(args, env)
 	// Exact command help does not load configuration, state, or transport.
 	// Keep the existing NOWRITE policy for every invocation.
@@ -319,6 +320,13 @@ func Run(args []string, env platform.Env) (code int) {
 	}
 	core.SetFrictionCommand(command)
 
+	if command == "bind" {
+		if decisionEnv.Get("SOHO_NOWRITE") == "1" {
+			dieNowriteGenericRefusal(command, args)
+		}
+		bindCwd, _ := os.Getwd()
+		return cmdBind(args[1:], decisionEnv, bindCwd)
+	}
 	if command == "mutation-guard" {
 		if decisionEnv.Get("SOHO_NOWRITE") == "1" {
 			dieNowriteGenericRefusal(command, args)
