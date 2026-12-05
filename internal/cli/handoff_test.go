@@ -76,6 +76,7 @@ type handoffFixtureOpts struct {
 	targetApp          string         // the target's status.app (default claude)
 	targetCwd          string         // the cwd the target reads carry (default the repo)
 	targetNoStick      bool           // the read-back label does not stick
+	readbackFinished   bool           // the read-back sees the target finished
 	targetPrecheck     string         // the session label the pre-check read carries
 	targetGets         []fakecli.Rule // replaces the scripted target reads entirely
 	extraRules         []fakecli.Rule // joins the fake hc rule set
@@ -103,6 +104,10 @@ func newHandoffFixture(t *testing.T, opts handoffFixtureOpts) (platform.Env, str
 	targetGets := opts.targetGets
 	if targetGets == nil {
 		targetGets = handoffTargetGets(repo, !opts.targetNoStick, app, opts.targetCwd, opts.targetPrecheck)
+	}
+	if opts.readbackFinished {
+		last := &targetGets[len(targetGets)-1]
+		last.Stdout = strings.Replace(last.Stdout, `"state":"live"`, `"state":"finished"`, 1)
 	}
 	listing := opts.listing
 	if listing == "" {
@@ -548,7 +553,7 @@ func TestHandoffHappyPath(t *testing.T) {
 	}
 	// The rearm carries neither --timeout nor --any: the new orchestrator
 	// rechooses them.
-	if got := parsed["rearm"]; !reflect.DeepEqual(got, []any{"soho wait worker1 --wake"}) {
+	if got := parsed["rearm"]; !reflect.DeepEqual(got, []any{"soho wait worker1 --wake --add"}) {
 		t.Fatalf("rearm: %v", got)
 	}
 	children, ok := parsed["children"].([]any)
@@ -562,7 +567,7 @@ func TestHandoffHappyPath(t *testing.T) {
 	if argv, _ := child["argv"].([]any); !reflect.DeepEqual(argv, []any{"node", "watch.js"}) {
 		t.Fatalf("child argv: %v", child["argv"])
 	}
-	if !strings.Contains(lines[1], summaryPath) || !strings.Contains(lines[1], "soho wait worker1 --wake") {
+	if !strings.Contains(lines[1], summaryPath) || !strings.Contains(lines[1], "soho wait worker1 --wake --add") {
 		t.Fatalf("the guidance line: %q", lines[1])
 	}
 
@@ -601,7 +606,7 @@ func TestHandoffHappyPath(t *testing.T) {
 	if !reflect.DeepEqual(summary.Tasks, []string{"task-report-worker1.json", "task-worker1"}) {
 		t.Fatalf("tasks: %v", summary.Tasks)
 	}
-	if len(summary.Wakes) != 1 || summary.Wakes[0].Terminal != handoffWakeTerm || !reflect.DeepEqual(summary.Wakes[0].Agents, []string{"worker1"}) || summary.Wakes[0].Rearm != "soho wait worker1 --wake" {
+	if len(summary.Wakes) != 1 || summary.Wakes[0].Terminal != handoffWakeTerm || !reflect.DeepEqual(summary.Wakes[0].Agents, []string{"worker1"}) || summary.Wakes[0].Rearm != "soho wait worker1 --wake --add" {
 		t.Fatalf("wakes: %+v", summary.Wakes)
 	}
 	if len(summary.Children) != 1 || summary.Children[0].Name != "prwatch" || summary.Children[0].Address != handoffChildTerm || !reflect.DeepEqual(summary.Children[0].Argv, []string{"node", "watch.js"}) {
@@ -671,6 +676,21 @@ func TestHandoffLabelDoesNotReadBack(t *testing.T) {
 	}
 	assertHandoffPartial(t, env, fakeDir, record)
 	// The wake stays armed: nothing past the label was touched.
+	if _, err := os.Stat(filepath.Join(env["SOHO_DIR"], handoffSession, "wakes", handoffWakeTerm)); err != nil {
+		t.Fatalf("the wake record is gone after the partial: %v", err)
+	}
+}
+
+// TestHandoffTargetEndsBeforeReadBack: a target that was live at the
+// pre-check but reads back finished after the label gets the partial exit 6;
+// the record and the caller's wake stay intact.
+func TestHandoffTargetEndsBeforeReadBack(t *testing.T) {
+	env, _, fakeDir, record := newHandoffFixture(t, handoffFixtureOpts{readbackFinished: true, plantWakes: true})
+	code, out, stderr := runHandoff(t, env, handoffTarget)
+	if code != 6 || out != "" || !strings.Contains(stderr, "terminal "+handoffTarget+" is finished after the label") || !strings.Contains(stderr, "the orchestrator record was not rewritten") {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	assertHandoffPartial(t, env, fakeDir, record)
 	if _, err := os.Stat(filepath.Join(env["SOHO_DIR"], handoffSession, "wakes", handoffWakeTerm)); err != nil {
 		t.Fatalf("the wake record is gone after the partial: %v", err)
 	}

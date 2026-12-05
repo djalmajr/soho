@@ -157,6 +157,11 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 	if verified.Session != session {
 		platform.Die("handoff: the label on "+target+" does not read back as session "+session+"; the orchestrator record was not rewritten", 6)
 	}
+	// The target was live before the label; one that ended since must not
+	// receive the orchestration.
+	if verified.State != "live" {
+		platform.Die("handoff: terminal "+target+" is "+verified.State+" after the label; the orchestrator record was not rewritten", 6)
+	}
 
 	// 2. Rewrite the record with the target's identity. The project root is
 	// the session's (checked), so mergeRecord preserves the recorded start
@@ -419,7 +424,10 @@ func handoffRecordedWakes(stateDir string, listing []transport.Terminal, caller 
 		agents := handoffWakeAgents(filepath.Join(dir, name))
 		wake := handoffWake{Terminal: name, Agents: agents}
 		if len(agents) > 0 {
-			wake.Rearm = "soho wait " + strings.Join(agents, " ") + " --wake"
+			// --add keeps every rearm: a plain --wake replaces the caller's
+			// earlier wake, so a second rearm line would drop the first one's
+			// agents (two wakes of one caller come from an --add arming).
+			wake.Rearm = "soho wait " + strings.Join(agents, " ") + " --wake --add"
 		}
 		wakes = append(wakes, wake)
 	}
