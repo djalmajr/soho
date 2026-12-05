@@ -285,14 +285,15 @@ func collaborationOrchestrator(sd string, cfg *core.Config, env platform.Env, sv
 	if pane == "" {
 		return errors.New("orchestrator requires a verified current pane")
 	}
-	registeredName := ""
+	// A roster row on the caller pane qualifies it only as a worker pane.
+	// The retired sub-orchestrator row no longer qualifies the caller as the
+	// orchestrator: the registered orchestrator name below is the only
+	// admission route left, and the row stays readable for status, collect
+	// and release.
 	for _, row := range core.RosterRows(sd) {
 		fields := strings.Split(row, "\t")
-		if len(fields) >= 4 && fields[1] == pane {
-			if fields[3] != "sub-orchestrator" {
-				return errors.New("operation belongs to the orchestrator, not a worker")
-			}
-			registeredName = fields[0]
+		if len(fields) >= 4 && fields[1] == pane && !core.RetiredRole(fields[3]) {
+			return errors.New("operation belongs to the orchestrator, not a worker")
 		}
 	}
 	// DJA-604 follow-up: under transport=hc the caller terminal is the
@@ -308,12 +309,6 @@ func collaborationOrchestrator(sd string, cfg *core.Config, env platform.Env, sv
 		ag := rep.Value
 		if ag.PaneID != pane || !filepath.IsAbs(ag.Cwd) || platform.StateProjectRoot(env, ag.Cwd) != platform.StateProjectRoot(env, cwd) {
 			return errors.New("current orchestrator context changed")
-		}
-		if registeredName != "" {
-			if ag.Name == registeredName {
-				return nil
-			}
-			return errors.New("sub-orchestrator identity changed")
 		}
 		base := core.Cfg(cfg, "orchestrator_name", "orchestrator", env)
 		if ag.Name == base {
@@ -345,12 +340,6 @@ func collaborationOrchestrator(sd string, cfg *core.Config, env platform.Env, sv
 	ag := response.Result.Agent
 	if ag.Pane != pane || ag.Workspace != svc.Runtime.Caller().WorkspaceID || !filepath.IsAbs(ag.Cwd) || platform.StateProjectRoot(env, ag.Cwd) != platform.StateProjectRoot(env, cwd) {
 		return errors.New("current orchestrator context changed")
-	}
-	if registeredName != "" {
-		if ag.Name == registeredName {
-			return nil
-		}
-		return errors.New("sub-orchestrator identity changed")
 	}
 	base := core.Cfg(cfg, "orchestrator_name", "orchestrator", env)
 	if ag.Name == base {
