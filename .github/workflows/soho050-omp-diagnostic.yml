@@ -1,0 +1,56 @@
+name: SoHo 0.5.0 Ubuntu OMP readiness proof
+
+on:
+  push:
+    branches: [diag/soho050-omp-ubuntu]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soho050-omp-ubuntu
+  cancel-in-progress: true
+
+jobs:
+  focused:
+    name: Focused (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      GOTOOLCHAIN: auto
+      GOMAXPROCS: 2
+      CGO_ENABLED: 1
+      CHECK_REPO: ${{ github.repository }}
+      CHECK_SHA: 'ca1e36fa758888a9e58e8003a1030311e43601ab'
+    steps:
+      - name: Check out and identify the candidate
+        shell: pwsh
+        run: |
+          git init .
+          if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+          git config core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw "git config failed" }
+          git remote add origin "https://github.com/${env:CHECK_REPO}.git"
+          if ($LASTEXITCODE -ne 0) { throw "git remote add failed" }
+          git fetch --depth 1 origin "${env:CHECK_SHA}"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+          git checkout --detach "${env:CHECK_SHA}"
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:CHECK_SHA) { throw "unexpected checkout $head" }
+          $tree = git rev-parse "HEAD^{tree}"
+          if ($LASTEXITCODE -ne 0) { throw "tree unavailable" }
+          if (git status --porcelain) { throw "checkout is dirty" }
+          "CHECKOUT=$head TREE=$tree"
+          go version
+          if ($LASTEXITCODE -ne 0) { throw "go version failed" }
+      - name: Verify managed OMP readiness on Ubuntu
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          go test -race -count=3 -timeout=5m -v -run "^TestStartManagedOMPFirstUse" ./internal/hcbackend
+          if ($LASTEXITCODE -ne 0) { throw "race managed OMP first-use cases failed" }
