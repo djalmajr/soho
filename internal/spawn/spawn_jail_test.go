@@ -396,6 +396,10 @@ func TestRosterAIJailRoundTrip(t *testing.T) {
 		}
 		return row
 	}
+	// A stored choice must be a native absolute cleaned path: the same
+	// fixture works on both path grammars, unlike a Unix-only literal.
+	prepared := filepath.Join(t.TempDir(), "prepared", "session")
+	sep := string(filepath.Separator)
 	for _, tc := range []struct {
 		name string
 		row  []string
@@ -405,12 +409,12 @@ func TestRosterAIJailRoundTrip(t *testing.T) {
 		{"old sixteen-column row", base, "", false},
 		{"row with other optional columns", with("", "", "env-drop:v1:MY"), "", false},
 		{"row with empty jail column", with("", "", "", ""), "", false},
-		{"stored choice", append(with("", "", "", ""), "ai-jail:v1:/prepared/session"), "/prepared/session", false},
-		{"unknown marker", append(with("", "", "", ""), "ai-jail:v2:/prepared/session"), "", true},
+		{"stored choice", append(with("", "", "", ""), "ai-jail:v1:"+prepared), prepared, false},
+		{"unknown marker", append(with("", "", "", ""), "ai-jail:v2:"+prepared), "", true},
 		{"empty value", append(with("", "", "", ""), "ai-jail:v1:"), "", true},
 		{"relative value", append(with("", "", "", ""), "ai-jail:v1:session"), "", true},
-		{"unclean value", append(with("", "", "", ""), "ai-jail:v1:/prepared/../session"), "", true},
-		{"tab in value", append(with("", "", "", ""), "ai-jail:v1:/prepared/two\tsession"), "", true},
+		{"unclean value", append(with("", "", "", ""), "ai-jail:v1:"+prepared+sep+".."+sep+"session"), "", true},
+		{"tab in value", append(with("", "", "", ""), "ai-jail:v1:"+prepared+sep+"two\tsession"), "", true},
 	} {
 		dir, err := RosterAIJail(tc.row)
 		if tc.bad && err == nil {
