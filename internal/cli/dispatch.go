@@ -735,11 +735,17 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	core.CompactPhaseCheck(sd, agent, at(1), env)
 
-	findings := dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
+	// An amendment keeps the original brief's scope (PathsOnly) and is never
+	// measured for slice size, so its lint is chosen before the common one
+	// runs: the common lint would refuse an amendment whose Owned files carry
+	// the original brief's paths (SOH-585 review F1).
+	var findings dispatch.BriefLintResult
 	var amendmentBody string
 	if amend {
 		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
 		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody)})
+	} else {
+		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
 	}
 	if findings.Mode != "off" {
 		for _, w := range findings.Warnings {
