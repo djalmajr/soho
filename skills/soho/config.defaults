@@ -190,6 +190,16 @@ brief_max_owned_dirs=3
 # stages (SOH-585). The wait line then carries slice_minutes. Positive integer.
 slice_max_minutes=120
 
+# Verify: lines of an implementer brief (SOH-587). When the wait settles an
+# implementer or critical-implementer report it runs each line in the task's
+# worktree through soho gate (a visible child terminal on native Core) and
+# adds verify (verified | failed | not-run per line) and verify_log to the
+# wait line, once per report: on | warn | off. Shell syntax is never run.
+verify=on
+# Seconds each Verify: command may run before it is stopped (not-run
+# (timeout)); positive integer, at most 3600.
+verify_timeout_seconds=300
+
 # Default approvals for roles that do not set one: auto. Choices: ask | edits | auto | full | unsandboxed.
 # unsandboxed is the owner's explicit choice to run without a sandbox where mapped; doctor warns about this key, role.<role>.approvals and lane.<lane>.approvals.
 approvals=auto
