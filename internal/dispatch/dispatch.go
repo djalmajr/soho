@@ -143,15 +143,9 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	for _, n := range SandboxNotesFor(kind, args, approvals, currentPlatform()) {
 		out.WriteString(n)
 	}
-	fmt.Fprintf(&out, "- Run every `soho` command this prompt names through the launcher at `%s`, not through PATH.\n", platform.LauncherPath(env))
-	if shared {
-		out.WriteString(sharedTreeNote)
-	}
-	if len(stateDirs) != 0 {
-		out.WriteString(workerMcpNote(agent, stateDirs[0]))
-	}
-	out.WriteString(standingRulesFor(role, cooperative))
-	// SOH-597 (decision 4): the sweep rule of the brief's Sweep: line, for
+	// SOH-597 (decision 4), before the launcher line, so the launcher line
+	// stays right before the standing rules and their closing "reply …
+	// nothing else" line stays last: the sweep rule of the brief's Sweep: line, for
 	// an edit role only: with no Sweep: line or Sweep: report a sweep outside
 	// the Owned files only reports; Sweep: fix-owned may fix what the sweep
 	// finds inside them. SOH-597 stage 2 (decision 1): next to it, the scope
@@ -161,6 +155,14 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 		out.WriteString(sweepRuleFor(briefRaw))
 		out.WriteString(scopeProbeRuleFor(briefRaw))
 	}
+	fmt.Fprintf(&out, "- Run every `soho` command this prompt names through the launcher at `%s`, not through PATH.\n", platform.LauncherPath(env))
+	if shared {
+		out.WriteString(sharedTreeNote)
+	}
+	if len(stateDirs) != 0 {
+		out.WriteString(workerMcpNote(agent, stateDirs[0]))
+	}
+	out.WriteString(standingRulesFor(role, cooperative))
 	out.WriteString(cooperative)
 	return Composition{Prompt: out.String(), AtomicReportPublish: atomic}
 }
