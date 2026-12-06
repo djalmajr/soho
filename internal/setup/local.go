@@ -459,6 +459,12 @@ func localRels(root string, ctx *core.Config, env platform.Env, cwd string) []st
 	return rels
 }
 
+// resourceExcludeRels are the soho resource directories the local setup
+// hides through the git exclude file (SOH-581, decision 6): .tmp/ and
+// .worktrees/ under the project root, with the same idempotency as the
+// state dir line.
+func resourceExcludeRels() []string { return []string{".tmp", ".worktrees"} }
+
 // changedNote is the state clause of the no-effect refusal messages: the
 // pre-migration pass can promise that nothing changed; the post-migration
 // pass, and the write-phase probes, may not, because the name migrations —
@@ -717,7 +723,8 @@ func preflightLocalExcludes(root string, rels []string, env platform.Env, cmdNam
 }
 
 func planLocalExcludes(root string, ctx *core.Config, env platform.Env, cwd, cmdName string) *localExcludePlan {
-	return preflightLocalExcludes(root, localRels(root, ctx, env, cwd), env, cmdName, false, false)
+	rels := append(localRels(root, ctx, env, cwd), resourceExcludeRels()...)
+	return preflightLocalExcludes(root, rels, env, cmdName, false, false)
 }
 
 func localTarget(root string) string { return filepath.Join(root, localInstructionFile) }

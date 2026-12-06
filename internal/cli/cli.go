@@ -46,6 +46,7 @@ var knownCommands = map[string]bool{
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
 	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
+	"tmp": true, "worktree": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -484,7 +485,7 @@ func Run(args []string, env platform.Env) (code int) {
 	if command == "hook" {
 		return cmdHook(args[1:], decisionEnv, commandCwd)
 	}
-	if command == "roster" || command == "friction" || command == "title" || command == "clean" || command == "feedback" || command == "regrid" || command == "tab-label" || command == "release" || command == "reopen" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "collect" || command == "init" || command == "wait" || command == "status" || command == "compact" || command == "model-set" || command == "copies" || command == "gc" || command == "procs" {
+	if command == "roster" || command == "friction" || command == "title" || command == "clean" || command == "feedback" || command == "regrid" || command == "tab-label" || command == "release" || command == "reopen" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "collect" || command == "init" || command == "wait" || command == "status" || command == "compact" || command == "model-set" || command == "copies" || command == "gc" || command == "procs" || command == "tmp" || command == "worktree" {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		commandConfig = &ctx
 		// The herdr environment check belongs to the herdr transport: under
@@ -657,6 +658,10 @@ func Run(args []string, env platform.Env) (code int) {
 		return cmdProcs(args[1:], ctx, decisionEnv, commandCwd)
 	case "gc":
 		return cmdGc(args[1:], ctx, decisionEnv, commandCwd)
+	case "tmp":
+		return cmdTmp(args[1:], ctx, decisionEnv, commandCwd)
+	case "worktree":
+		return cmdWorktree(args[1:], ctx, decisionEnv, commandCwd)
 	case "release":
 		return cmdRelease(args[1:], ctx, decisionEnv, commandCwd)
 	case "reopen":
@@ -786,6 +791,11 @@ func hcCommandAllowed(command string) bool {
 		// state, and reach the transport only through its neutral reads (the
 		// terminal state, the terminal listing, the recent output); gc and
 		// procs never close or signal a terminal.
+		return true
+	case "tmp", "worktree":
+		// The temporary and worktree lifecycle commands (SOH-581): they
+		// create and register resources under the project root and read and
+		// write soho's own state; they never touch the worker transport.
 		return true
 	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup":
 		// validate never touches the worker transport: it reads the project's
