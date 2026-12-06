@@ -1328,6 +1328,10 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 		removeWaitFile(sd, agent, "size")
 		removeWaitFile(sd, agent, "background-noted")
 	}
+	// The nudge keys are read once up front, so an invalid value warns in
+	// every wait run, also one whose workers never settle (SOH-588).
+	nudgeMax(ctx, env)
+	nudgeIdleSeconds(ctx, env)
 	started := platform.Now()
 	deadline := started.Add(time.Duration(timeoutMs * float64(time.Millisecond)))
 	remaining := append([]string(nil), agents...)

@@ -1017,8 +1017,15 @@ func TestNudgeConfigReadersMatchConfigValidation(t *testing.T) {
 	} {
 		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
 			env := platform.Env{"SOHO_" + strings.ToUpper(tc.key): tc.value}
+			id := tc.key + "\x00" + tc.value
+			delete(nudgeConfigWarned, id)
 			if got := tc.read(&core.Config{Entries: map[string]core.ConfigEntry{}}, env); got != tc.want {
 				t.Fatalf("%s=%q read %d, want %d", tc.key, tc.value, got, tc.want)
+			}
+			// A value config set refuses must also warn; an accepted one never.
+			refused := tc.want == nudgeMaxDefault && tc.key == "nudge_max" || tc.want == nudgeIdleSecondsDefault && tc.key == "nudge_idle_seconds"
+			if nudgeConfigWarned[id] != refused {
+				t.Fatalf("%s=%q warned=%v, want %v", tc.key, tc.value, nudgeConfigWarned[id], refused)
 			}
 		})
 	}
@@ -1041,5 +1048,19 @@ func TestNudgeDisabledStillWarnsAnInvalidIdle(t *testing.T) {
 	}
 	if !strings.Contains(stderrOut, "invalid value 'bad' for nudge_idle_seconds; using the default 90") {
 		t.Fatalf("the invalid idle value was not warned with the push off: %q", stderrOut)
+	}
+}
+
+// TestNudgeInvalidKeysWarnEvenWhenNoWorkerSettles: the keys are validated at
+// the start of every wait run, so a run whose worker stays working until the
+// timeout still warns (simplified SOH-588 slice).
+func TestNudgeInvalidKeysWarnEvenWhenNoWorkerSettles(t *testing.T) {
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	env := platform.Env{"SOHO_NUDGE_MAX": "bad-start-max", "SOHO_NUDGE_IDLE_SECONDS": "bad-start-idle"}
+	delete(nudgeConfigWarned, "nudge_max\x00bad-start-max")
+	delete(nudgeConfigWarned, "nudge_idle_seconds\x00bad-start-idle")
+	waitFor(nil, t.TempDir(), ctx, env, 0, false, false, t.TempDir())
+	if !nudgeConfigWarned["nudge_max\x00bad-start-max"] || !nudgeConfigWarned["nudge_idle_seconds\x00bad-start-idle"] {
+		t.Fatalf("a wait run must warn both invalid keys up front: %v", nudgeConfigWarned)
 	}
 }
