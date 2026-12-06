@@ -468,6 +468,10 @@ The **documenter** edits documentation only (README, guides, references, ADRs, C
 
 Decompose into small slices with disjoint files. Dispatch with `--no-wait` and, on the legacy TUI, collect with `wait --any` (which ends on any final state, not only a done report); on native Core, `wait --any --wake`, re-arm the agents the note lists as `unwatched` with the command it prints, and end the turn. While the builders work, plan the next slice and integrate the report that just landed; the reviewer's queue is the slice that blocks the push first. Do not leave a builder idle while there is work. When a full lane has only working workers, spawn reports busy (exit 10). Use `wait`, then dispatch.
 
+A large slice breaks into chained stages, each with a few files, its own proof and its own review; the next stage starts only after the previous one is accepted.
+
+Dispatch enforces the limits: an edit-role brief whose `Owned files` names more than `brief_max_owned` paths (default 8, a glob counting as one) or more than `brief_max_owned_dirs` directories (default 3) is refused with exit 2 and nothing is sent, under any `brief_lint` except `off`, unless the brief carries one `Slice size: large — <reason>` line outside fenced code; an empty reason is still refused, and the exception is recorded. At settle, an `implementer` slice that ran over `slice_max_minutes` (default 120) from dispatch to report warns.
+
 `spawn <role>` resolves the lane. A role with no lane is an error, except under `lanes=off`. Two orchestrators spawning into the same lane at the same moment may pass its capacity by one: nothing reserves a slot before the agent starts.
 
 ## Orchestrator flow — `/soho <objective>`
