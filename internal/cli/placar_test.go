@@ -1,12 +1,17 @@
 package cli
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
-// TestPlacarRegisteredLikeItsNeighbors pins the SOH-584 fatia 1 wiring: the
-// command is in the native inventory, and the hc entry guard admits it, and the
-// NOWRITE gate treats it like stats, its neighbor.
+// TestPlacarRegisteredLikeItsNeighbors pins the SOH-584 wiring: the command
+// is in the native inventory, the hc entry guard admits it (the review F2
+// fix: placar reads only the state dir files and resolves the state dir
+// without the transport's write side), and the NOWRITE gate admits exactly
+// the read-only flag grammar of the command — unlike stats, which the gate
+// still refuses.
 func TestPlacarRegisteredLikeItsNeighbors(t *testing.T) {
 	if !knownCommands["placar"] {
 		t.Fatal("placar is not in knownCommands")
@@ -16,8 +21,39 @@ func TestPlacarRegisteredLikeItsNeighbors(t *testing.T) {
 	if !hcCommandAllowed("placar") {
 		t.Fatal("hc guard refuses placar; it must run under transport=hc")
 	}
-	if nowriteReadInvocation([]string{"placar"}) != nowriteReadInvocation([]string{"stats"}) {
-		t.Fatal("the NOWRITE gate treats placar differently from stats")
+	// The NOWRITE gate admits the read shapes and refuses everything else
+	// before it runs (SOH-584 review F2).
+	for _, args := range [][]string{{"placar"}, {"placar", "--json"}, {"placar", "--since", "1d"}, {"placar", "--from", "2026-12-01"}, {"placar", "--since", "1d", "--json"}} {
+		if !nowriteReadInvocation(args) {
+			t.Fatalf("the NOWRITE gate refuses the read shape %v", args)
+		}
+	}
+	for _, args := range [][]string{{"placar", "extra"}, {"placar", "--frobb"}, {"placar", "--since"}, {"placar", "--since", "--from", "x"}} {
+		if nowriteReadInvocation(args) {
+			t.Fatalf("the NOWRITE gate admits the shape %v placar does not accept", args)
+		}
+	}
+}
+
+// TestPlacarNowriteRunCreatesNothing runs the command end to end under
+// SOHO_NOWRITE=1 with a state dir that does not exist: the invocation is
+// admitted, exits 0 with the empty JSON array, and creates no state — no
+// workspace directory, no roster, no friction log (SOH-584 review F2).
+func TestPlacarNowriteRunCreatesNothing(t *testing.T) {
+	env, cwd := commandFixture(t)
+	env["SOHO_NOWRITE"] = "1"
+	code, out, errOut := runIn(t, []string{"placar", "--json"}, env, cwd)
+	if code != 0 || errOut != "" || out != "[]\n" {
+		t.Fatalf("nowrite placar: code=%d out=%q err=%q; want exit 0 with []", code, out, errOut)
+	}
+	state := env["SOHO_DIR"]
+	for _, p := range []string{filepath.Join(state, "ws"), filepath.Join(state, "ws", "briefs"), filepath.Join(state, "ws", "agents.tsv"), filepath.Join(state, "friction.log")} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("the NOWRITE run created %q: %v", p, err)
+		}
+	}
+	if _, err := os.Stat(cwd); err != nil {
+		t.Fatal(err)
 	}
 }
 

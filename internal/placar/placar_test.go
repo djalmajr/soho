@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 )
 
 // config is the minimal config the command receives from the CLI.
@@ -20,6 +22,11 @@ func config() *core.Config {
 
 // runCmd runs CmdPlacar capturing stdout/stderr and the die panic.
 func runCmd(t *testing.T, f *fixture, args ...string) (code int, out, errMsg string) {
+	return runCmdWith(t, f.env(), f.root, args...)
+}
+
+// runCmdWith is runCmd over an explicit environment and cwd.
+func runCmdWith(t *testing.T, env platform.Env, cwd string, args ...string) (code int, out, errMsg string) {
 	t.Helper()
 	oldOut, oldErr := platform.Stdout, platform.Stderr
 	var stdout, stderr bytes.Buffer
@@ -34,7 +41,7 @@ func runCmd(t *testing.T, f *fixture, args ...string) (code int, out, errMsg str
 			code, errMsg = exitErr.Code, exitErr.Msg
 		}
 	}()
-	code = CmdPlacar(args, CommandContext{Config: config(), Env: f.env(), Cwd: f.root, FrictionLog: ""})
+	code = CmdPlacar(args, CommandContext{Config: config(), Env: env, Cwd: cwd, FrictionLog: ""})
 	return code, stdout.String(), stderr.String()
 }
 
@@ -235,22 +242,142 @@ func TestCmdPlacarOrderIsDataThenSlice(t *testing.T) {
 	}
 }
 
-// TestCmdPlacarStateDirIsResolvedLikeStats: the state dir comes from
-// core.StateDir over SOHO_DIR and the workspace id, the same resolution
-// stats uses (initializeStateDir adds the wait dir and the roster).
-func TestCmdPlacarStateDirIsResolvedLikeStats(t *testing.T) {
-	f := newFixture(t)
-	if _, err := os.Stat(filepath.Join(f.root, ".soho", "ws", "wait")); !os.IsNotExist(err) {
-		t.Fatalf("the fixture already has the wait dir: %v", err)
+// TestCmdPlacarMissingStateDirCreatesNothing (review F2): a state dir that
+// does not exist stays missing — exit 0 with the empty table, and neither
+// the state root, the workspace dir, the roster nor a friction log appears.
+func TestCmdPlacarMissingStateDirCreatesNothing(t *testing.T) {
+	f := newBareFixture(t)
+	code, out, errMsg := runCmd(t, f)
+	if code != 0 || errMsg != "" || out != tableHeader+"\n" {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errMsg)
 	}
+	code, out, errMsg = runCmd(t, f, "--json")
+	if code != 0 || errMsg != "" || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("json code=%d out=%q err=%q", code, out, errMsg)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, ".soho")); !os.IsNotExist(err) {
+		t.Fatalf("the run created the state root: %v", err)
+	}
+}
+
+// TestCmdPlacarCreatesNoState (review F2): even over an existing state dir
+// the command initializes nothing — no wait dir, no roster, no friction log.
+func TestCmdPlacarCreatesNoState(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s922a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer"})
 	code, _, errMsg := runCmd(t, f)
 	if code != 0 || errMsg != "" {
 		t.Fatalf("code=%d err=%q", code, errMsg)
 	}
-	if _, err := os.Stat(filepath.Join(f.root, ".soho", "ws", "wait")); err != nil {
-		t.Fatalf("the state dir was not resolved like stats: %v", err)
+	for _, p := range []string{
+		filepath.Join(f.sd, "wait"),
+		filepath.Join(f.sd, "agents.tsv"),
+		filepath.Join(f.root, ".soho", "friction.log"),
+	} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("the run created %q: %v", p, err)
+		}
 	}
-	if _, err := os.Stat(filepath.Join(f.root, ".soho", "ws", "agents.tsv")); err != nil {
-		t.Fatalf("the roster was not initialized like stats: %v", err)
+}
+
+// gitInit creates a throwaway git repository in dir (the fixture's own).
+func gitInit(t *testing.T, dir string) {
+	t.Helper()
+	cmd := exec.Command("git", "init", "-q")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s: %v", out, err)
+	}
+}
+
+// TestCmdPlacarProjectFromGitRepoRoot (review F3): Projeto is the name of
+// the folder of the Git repository root of the command directory, never a
+// name derived from the state dir: with an absolute SOHO_DIR outside the
+// repository, the row carries the repo name, not a state folder name.
+func TestCmdPlacarProjectFromGitRepoRoot(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	state := filepath.Join(base, "state") // an absolute SOHO_DIR outside the repo
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, repo)
+	f := newFixtureAt(t, repo, state, "ws")
+	f.dispatch("s923a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m", "effort": ""})
+	code, out, errMsg := runCmd(t, f)
+	if code != 0 || errMsg != "" {
+		t.Fatalf("code=%d err=%q", code, errMsg)
+	}
+	if !strings.Contains(out, "| 2026-12-01 | repo | s923a |") {
+		t.Fatalf("the project column is not the repo root name:\n%s", out)
+	}
+}
+
+// TestCmdPlacarProjectIsRepoRootNotCwd (review F3): from a subdirectory of
+// the repository, with the host git on PATH, the project is still the repo
+// root name — the derivation is the root lookup, not the cwd.
+func TestCmdPlacarProjectIsRepoRootNotCwd(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	sub := filepath.Join(repo, "sub")
+	state := filepath.Join(base, "state")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, repo)
+	f := newFixtureAt(t, sub, state, "ws")
+	f.dispatch("s923b-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m", "effort": ""})
+	env := f.env()
+	env["PATH"] = testutil.HostPath() // the git rev-parse resolver needs git
+	code, out, errMsg := runCmdWith(t, env, f.root)
+	if code != 0 || errMsg != "" {
+		t.Fatalf("code=%d err=%q", code, errMsg)
+	}
+	if !strings.Contains(out, "| 2026-12-01 | repo | s923b |") {
+		t.Fatalf("the project column is not the repo root name:\n%s", out)
+	}
+}
+
+// TestCmdPlacarProjectRelativeStateDir (review F3): a relative SOHO_DIR
+// resolves under the project root, and Projeto still names the repository
+// root folder.
+func TestCmdPlacarProjectRelativeStateDir(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, repo)
+	f := newFixtureAt(t, repo, filepath.Join(repo, "state-rel"), "ws")
+	f.sohoDir = "state-rel" // the relative value the command receives
+	f.dispatch("s924a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m", "effort": ""})
+	code, out, errMsg := runCmd(t, f)
+	if code != 0 || errMsg != "" {
+		t.Fatalf("code=%d err=%q", code, errMsg)
+	}
+	if !strings.Contains(out, "| 2026-12-01 | repo | s924a |") {
+		t.Fatalf("the relative state dir did not resolve or the project is wrong:\n%s", out)
+	}
+}
+
+// TestCmdPlacarProjectOutsideRepo (review F3): outside any repository, the
+// project is the name of the current folder.
+func TestCmdPlacarProjectOutsideRepo(t *testing.T) {
+	base := t.TempDir()
+	plain := filepath.Join(base, "plain") // never git-inited
+	state := filepath.Join(base, "state")
+	f := newFixtureAt(t, plain, state, "ws")
+	f.dispatch("s925a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m", "effort": ""})
+	code, out, errMsg := runCmd(t, f)
+	if code != 0 || errMsg != "" {
+		t.Fatalf("code=%d err=%q", code, errMsg)
+	}
+	if !strings.Contains(out, "| 2026-12-01 | plain | s925a |") {
+		t.Fatalf("the project column is not the current folder name:\n%s", out)
 	}
 }

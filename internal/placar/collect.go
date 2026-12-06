@@ -43,6 +43,54 @@ var fenceCloseRE = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})[ \t\r]*$")
 // whose sidecar role is one of these feeds the 1ª revisão column.
 var reviewRoles = []string{"reviewer", "security-reviewer", "validator"}
 
+// maxFileBytes is the per-file read bound of every placar input (SOH-584
+// review F1): a larger file is ignored and the columns that depend on it
+// print the placeholder.
+const maxFileBytes = 1 << 20
+
+// readFileContained reads one placar input under the review F1 rules: a
+// regular file only — os.Lstat, so a symlink at the file is ignored without
+// following it — contained in the state dir through the dispatch's own
+// containment rule (dispatch.PathWithin, which canonicalizes both sides),
+// and at most maxFileBytes. Anything else reads as absent.
+func readFileContained(path, sd string) ([]byte, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	if info.Size() > maxFileBytes {
+		return nil, false
+	}
+	if !dispatch.PathWithin(path, sd, platform.Current()) {
+		return nil, false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || int64(len(b)) > maxFileBytes {
+		return nil, false
+	}
+	return b, true
+}
+
+// statContained is the stat twin of readFileContained for the report mtime
+// scan: the same regular-file and containment rules, no size rule.
+func statContained(path, sd string) (os.FileInfo, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	if !dispatch.PathWithin(path, sd, platform.Current()) {
+		return nil, false
+	}
+	return info, true
+}
+
+// realDir reports whether dir is a real directory: never a symlink (os.Lstat
+// on the entry itself), which could point the scan outside the state dir.
+func realDir(dir string) bool {
+	info, err := os.Lstat(dir)
+	return err == nil && info.IsDir()
+}
+
 // SliceKey is the slice key of one dispatch (SOH-584 decision 1): when the
 // composed brief has a `Slice: <id>` line at column 0, outside a fenced
 // block, the key is <id>; otherwise it is the sidecar agent name without the
@@ -128,6 +176,11 @@ type sidecarInfo struct {
 // <base>.dispatch.json beside it and whose report is <sd>/reports/<base>.md.
 func collectPairs(sd string) []dispatchPair {
 	dir := filepath.Join(sd, "briefs")
+	// The briefs dir itself must be a real directory: a symlink there could
+	// point the scan at files outside the state dir (SOH-584 review F1).
+	if !realDir(dir) {
+		return nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -165,12 +218,13 @@ func collectPairs(sd string) []dispatchPair {
 	return out
 }
 
-// readSidecarFile reads one dispatch sidecar. It is a lenient read: the file
-// must parse as a JSON object, and only submission=="accepted" makes the
-// dispatch count; a missing or wrong-typed field stays the empty value.
-func readSidecarFile(path string) (sidecarInfo, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
+// readSidecarFile reads one dispatch sidecar through the review F1 rules
+// (regular file, contained, bounded). It is a lenient read otherwise: the
+// file must parse as a JSON object, and only submission=="accepted" makes
+// the dispatch count; a missing or wrong-typed field stays the empty value.
+func readSidecarFile(path, sd string) (sidecarInfo, bool) {
+	b, ok := readFileContained(path, sd)
+	if !ok {
 		return sidecarInfo{}, false
 	}
 	v, err := jsonjs.Parse(b)
@@ -209,12 +263,12 @@ func collectSlices(sd string, env platform.Env, cwd string) []row {
 	groups := map[string]*group{}
 	order := []string{}
 	for _, p := range collectPairs(sd) {
-		sc, ok := readSidecarFile(p.sidecarPath)
+		sc, ok := readSidecarFile(p.sidecarPath, sd)
 		if !ok || sc.submission != "accepted" {
 			continue
 		}
-		raw, err := os.ReadFile(p.briefPath)
-		if err != nil {
+		raw, ok := readFileContained(p.briefPath, sd)
+		if !ok {
 			continue
 		}
 		key := SliceKey(p.agent, string(raw))
@@ -263,12 +317,12 @@ func collectSlices(sd string, env platform.Env, cwd string) []row {
 		r.Model = first.model
 		r.Harness = harness(first.kind, first.effort)
 		if editAt, ok := parseStamp(first.ts); ok {
-			if reportM, ok2 := lastReportMtime(edits); ok2 {
+			if reportM, ok2 := lastReportMtime(edits, sd); ok2 {
 				minutes := int((reportM - float64(editAt.UnixNano())/1e6) / 60000)
 				r.Minutes = &minutes
 			}
 		}
-		r.Review = firstReviewCounts(g.dispatches)
+		r.Review = firstReviewCounts(g.dispatches, sd)
 		rows = append(rows, r)
 	}
 	return rows
@@ -284,15 +338,16 @@ func roleIs(role string, roles []string) bool {
 }
 
 // firstReviewCounts reads the report of the first review-role dispatch by ts:
-// its ReviewHeader severity counters, or nil when that report is missing or
-// carries no review header. Later reviews never substitute for it.
-func firstReviewCounts(dispatches []sliceDispatch) *reviewCounts {
+// its ReviewHeader severity counters, or nil when that report is missing,
+// unreadable under the review F1 rules, or carries no review header. Later
+// reviews never substitute for it.
+func firstReviewCounts(dispatches []sliceDispatch, sd string) *reviewCounts {
 	for _, d := range dispatches {
 		if !d.isReview {
 			continue
 		}
-		raw, err := os.ReadFile(d.reportPath)
-		if err != nil {
+		raw, ok := readFileContained(d.reportPath, sd)
+		if !ok {
 			return nil
 		}
 		h := reportscan.ReviewHeader(platform.DecodeText(raw))
@@ -310,12 +365,13 @@ func firstReviewCounts(dispatches []sliceDispatch) *reviewCounts {
 }
 
 // lastReportMtime returns the mtime (in milliseconds) of the newest
-// non-empty report among the given dispatches.
-func lastReportMtime(dispatches []sliceDispatch) (float64, bool) {
+// non-empty report among the given dispatches; only reports the review F1
+// rules admit (regular file, contained, through statContained) count.
+func lastReportMtime(dispatches []sliceDispatch, sd string) (float64, bool) {
 	best, found := float64(0), false
 	for _, d := range dispatches {
-		st, err := os.Stat(d.reportPath)
-		if err != nil || st.Size() == 0 {
+		st, ok := statContained(d.reportPath, sd)
+		if !ok || st.Size() == 0 || st.Size() > maxFileBytes {
 			continue
 		}
 		m := float64(st.ModTime().UnixNano()) / 1e6

@@ -3,6 +3,7 @@ package placar
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,25 +12,36 @@ import (
 )
 
 // fixture is a project directory whose state dir holds composed briefs,
-// dispatch sidecars and reports, assembled by the test: the project root is
-// <root>/proj, so the project column is always "proj".
+// dispatch sidecars and reports, assembled by the test. The project column
+// derives from the command cwd (the repository root), never from the state
+// dir (SOH-584 review F3).
 type fixture struct {
 	t       *testing.T
 	root    string
 	sd      string
 	briefs  string
 	reports string
+	sohoDir string // the SOHO_DIR env value; "" derives <root>/.soho
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "proj")
+	return newFixtureAt(t, root, filepath.Join(root, ".soho"), "ws")
+}
+
+// newFixtureAt builds a fixture with an explicit project directory (the
+// command cwd and HOME base), state root and workspace, creating the state
+// dir's briefs and reports.
+func newFixtureAt(t *testing.T, root, sohoDir, ws string) *fixture {
+	t.Helper()
 	f := &fixture{
 		t:       t,
 		root:    root,
-		sd:      filepath.Join(root, ".soho", "ws"),
-		briefs:  filepath.Join(root, ".soho", "ws", "briefs"),
-		reports: filepath.Join(root, ".soho", "ws", "reports"),
+		sd:      filepath.Join(sohoDir, ws),
+		briefs:  filepath.Join(sohoDir, ws, "briefs"),
+		reports: filepath.Join(sohoDir, ws, "reports"),
+		sohoDir: sohoDir,
 	}
 	for _, dir := range []string{root, f.briefs, f.reports} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -39,12 +51,28 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
+// newBareFixture is a fixture with no state dir at all: the state root does
+// not exist, and nothing may create it (SOH-584 review F2).
+func newBareFixture(t *testing.T) *fixture {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sd := filepath.Join(root, ".soho", "ws")
+	return &fixture{t: t, root: root, sd: sd, briefs: filepath.Join(sd, "briefs"), reports: filepath.Join(sd, "reports")}
+}
+
 // env points HOME, USERPROFILE, XDG_CONFIG_HOME, TMPDIR and PATH at the
 // fixture, so the role lookup reads nothing outside it.
 func (f *fixture) env() platform.Env {
+	sohoDir := f.sohoDir
+	if sohoDir == "" {
+		sohoDir = filepath.Join(f.root, ".soho")
+	}
 	return platform.Env{
 		"HERDR_ENV":          "1",
-		"SOHO_DIR":           filepath.Join(f.root, ".soho"),
+		"SOHO_DIR":           sohoDir,
 		"HERDR_WORKSPACE_ID": "ws",
 		"HOME":               f.root,
 		"USERPROFILE":        f.root,
@@ -285,3 +313,212 @@ func TestCollectSlicesHarnessWithoutEffortAndUnknownValues(t *testing.T) {
 }
 
 func ptr(t time.Time) *time.Time { return &t }
+
+// The review F1 tests: every placar read ignores a symlink at the file or
+// at an intermediate component, ignores a file over the 1 MiB bound, and
+// only reads regular files inside the state dir.
+
+// TestPlacarSymlinkedBriefIgnored: an accepted brief that is a symlink to an
+// outside file is ignored — its content must not control Fatia and Tipo.
+func TestPlacarSymlinkedBriefIgnored(t *testing.T) {
+	f := newFixture(t)
+	outside := filepath.Join(f.root, "outside-brief.md")
+	if err := os.WriteFile(outside, []byte("Slice: escaped\nType: security\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.rawSidecar("s920a-impl", "20261201T100000", `{"version":1,"kind":"claude","model":"m","effort":"high","submission":"accepted","role":"implementer"}`)
+	if err := os.Symlink(outside, filepath.Join(f.briefs, "s920a-impl-20261201T100000.md")); err != nil {
+		t.Fatal(err)
+	}
+	if rows := collectSlices(f.sd, f.env(), f.root); len(rows) != 0 {
+		t.Fatalf("a symlinked brief was followed: %+v", rows)
+	}
+}
+
+// TestPlacarSymlinkedSidecarIgnored: a sidecar that is a symlink to an
+// outside accepted sidecar is ignored, so the dispatch does not count.
+func TestPlacarSymlinkedSidecarIgnored(t *testing.T) {
+	f := newFixture(t)
+	outside := filepath.Join(f.root, "outside-sidecar.json")
+	if err := os.WriteFile(outside, []byte(`{"version":1,"kind":"claude","model":"m","effort":"high","submission":"accepted","role":"implementer"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.dispatch("s920b-impl", "20261201T100000", "Type: backend\n", nil)
+	if err := os.Remove(filepath.Join(f.briefs, "s920b-impl-20261201T100000.dispatch.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(f.briefs, "s920b-impl-20261201T100000.dispatch.json")); err != nil {
+		t.Fatal(err)
+	}
+	if rows := collectSlices(f.sd, f.env(), f.root); len(rows) != 0 {
+		t.Fatalf("a symlinked sidecar was followed: %+v", rows)
+	}
+}
+
+// TestPlacarSymlinkedReportIgnored: an edit report and a review report that
+// are symlinks to outside files are ignored — Min stays nil and the first
+// review stays nil.
+func TestPlacarSymlinkedReportIgnored(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s920c-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer"})
+	outsideReport := filepath.Join(f.root, "outside-report.md")
+	if err := os.WriteFile(outsideReport, []byte("[done] x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideReport, filepath.Join(f.reports, "s920c-impl-20261201T100000.md")); err != nil {
+		t.Fatal(err)
+	}
+	f.dispatch("s920c-rev", "20261201T110000", "# review\n",
+		map[string]any{"role": "reviewer"})
+	outsideReview := filepath.Join(f.root, "outside-review.md")
+	if err := os.WriteFile(outsideReview, []byte("findings: 1 (p0 0, p1 1, p2 0, p3 0) | verdict: pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideReview, filepath.Join(f.reports, "s920c-rev-20261201T110000.md")); err != nil {
+		t.Fatal(err)
+	}
+	rows := collectSlices(f.sd, f.env(), f.root)
+	if len(rows) != 1 {
+		t.Fatalf("rows=%d want 1: %+v", len(rows), rows)
+	}
+	if rows[0].Minutes != nil {
+		t.Errorf("minutes=%v want nil: the symlinked report is ignored", rows[0].Minutes)
+	}
+	if rows[0].Review != nil {
+		t.Errorf("review=%v want nil: the symlinked review report is ignored", rows[0].Review)
+	}
+}
+
+// TestPlacarSymlinkedBriefsDirIgnored: the briefs dir itself a symlink to an
+// outside dir is never scanned, even when the outside dir holds a complete
+// valid pair.
+func TestPlacarSymlinkedBriefsDirIgnored(t *testing.T) {
+	f := newFixture(t)
+	outside := filepath.Join(f.root, "outside-briefs")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "s920d-impl-20261201T100000.md"), []byte("Type: backend\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "s920d-impl-20261201T100000.dispatch.json"), []byte(`{"version":1,"kind":"claude","model":"m","effort":"high","submission":"accepted","role":"implementer"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.briefs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, f.briefs); err != nil {
+		t.Fatal(err)
+	}
+	if rows := collectSlices(f.sd, f.env(), f.root); len(rows) != 0 {
+		t.Fatalf("a symlinked briefs dir was scanned: %+v", rows)
+	}
+}
+
+// TestPlacarSymlinkedReportsDirIgnored: with the reports dir a symlink to an
+// outside dir, the reports resolve outside the state dir and the row keeps
+// Min nil.
+func TestPlacarSymlinkedReportsDirIgnored(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s920e-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer"})
+	outside := filepath.Join(f.root, "outside-reports")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(outside, "s920e-impl-20261201T100000.md")
+	if err := os.WriteFile(report, []byte("[done] x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stamp := at(2026, time.December, 1, 10, 42)
+	if err := os.Chtimes(report, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.reports); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, f.reports); err != nil {
+		t.Fatal(err)
+	}
+	rows := collectSlices(f.sd, f.env(), f.root)
+	if len(rows) != 1 {
+		t.Fatalf("rows=%d want 1: %+v", len(rows), rows)
+	}
+	if rows[0].Minutes != nil {
+		t.Errorf("minutes=%v want nil: the report resolves outside the state dir", rows[0].Minutes)
+	}
+}
+
+// TestPlacarSymlinkInsideTargetIgnored: the regular-file rule is stronger
+// than containment — a symlink is ignored even when its target is a regular
+// file inside the state dir, which is the case the containment layer alone
+// would allow.
+func TestPlacarSymlinkInsideTargetIgnored(t *testing.T) {
+	f := newFixture(t)
+	inside := filepath.Join(f.sd, "inside-target.md")
+	if err := os.WriteFile(inside, []byte("Slice: inside\nType: backend\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.rawSidecar("s926a-impl", "20261201T100000", `{"version":1,"kind":"claude","model":"m","effort":"high","submission":"accepted","role":"implementer"}`)
+	if err := os.Symlink(inside, filepath.Join(f.briefs, "s926a-impl-20261201T100000.md")); err != nil {
+		t.Fatal(err)
+	}
+	if rows := collectSlices(f.sd, f.env(), f.root); len(rows) != 0 {
+		t.Fatalf("an inside-target symlink was followed: %+v", rows)
+	}
+}
+
+// TestPlacarSymlinkedBriefsDirInsideIgnored: the briefs dir symlink is
+// ignored even when it points at a real directory inside the state dir.
+func TestPlacarSymlinkedBriefsDirInsideIgnored(t *testing.T) {
+	f := newFixture(t)
+	inside := filepath.Join(f.sd, "real-briefs")
+	if err := os.MkdirAll(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inside, "s926b-impl-20261201T100000.md"), []byte("Type: backend\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inside, "s926b-impl-20261201T100000.dispatch.json"), []byte(`{"version":1,"kind":"claude","model":"m","effort":"high","submission":"accepted","role":"implementer"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.briefs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inside, f.briefs); err != nil {
+		t.Fatal(err)
+	}
+	if rows := collectSlices(f.sd, f.env(), f.root); len(rows) != 0 {
+		t.Fatalf("an inside-target briefs symlink was scanned: %+v", rows)
+	}
+}
+
+// TestPlacarOversizedFilesIgnored: a brief or sidecar over the 1 MiB bound
+// skips its dispatch; an over-bound report leaves the row, with Min nil.
+func TestPlacarOversizedFilesIgnored(t *testing.T) {
+	f := newFixture(t)
+	padding := strings.Repeat("p", maxFileBytes)
+	// s921a: an oversized brief skips the dispatch.
+	f.dispatch("s921a-impl", "20261201T100000", "Type: backend\n"+padding,
+		map[string]any{"role": "implementer"})
+	// s921b: an oversized sidecar skips the dispatch.
+	if err := os.WriteFile(filepath.Join(f.briefs, "s921b-impl-20261201T101000.md"), []byte("Type: backend\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.rawSidecar("s921b-impl", "20261201T101000", `{"version":1,"kind":"claude","model":"m","effort":"high","submission":"accepted","role":"implementer","note":"`+padding+`"}`)
+	// s921c: an oversized report leaves the row, with Min nil.
+	f.dispatch("s921c-impl", "20261201T102000", "Type: backend\n",
+		map[string]any{"role": "implementer"})
+	report := filepath.Join(f.reports, "s921c-impl-20261201T102000.md")
+	if err := os.WriteFile(report, []byte(strings.Repeat("r", maxFileBytes+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rows := collectSlices(f.sd, f.env(), f.root)
+	if len(rows) != 1 || rows[0].Slice != "s921c" {
+		t.Fatalf("rows=%+v want only s921c", rows)
+	}
+	if rows[0].Minutes != nil {
+		t.Errorf("minutes=%v want nil: the oversized report is ignored", rows[0].Minutes)
+	}
+}

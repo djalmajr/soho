@@ -914,6 +914,12 @@ func nowriteReadInvocation(args []string) bool {
 		return nowriteCollectRead(args[1:])
 	case "gc":
 		return nowriteFlagOnly(args[1:], []string{"--older-than"}, []string{"--include-unregistered", "--verbose"})
+	case "placar":
+		// The scoreboard (SOH-584) reads the state dir's own files only —
+		// sidecars, composed briefs and reports — and resolves the state dir
+		// without creating anything: its exact flag grammar, no positional
+		// argument, is admitted like friction's.
+		return nowriteFlagOnly(args[1:], []string{"--since", "--from"}, []string{"--json"})
 	}
 	return false
 }

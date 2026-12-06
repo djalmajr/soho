@@ -77,8 +77,16 @@ func CmdPlacar(args []string, c CommandContext) int {
 		}
 		bound = at.Format("2006-01-02")
 	}
-	sd := core.StateDir(c.Config, c.Env, c.Cwd)
-	project := projectName(sd)
+	// The state dir resolves read-only, the way friction's log lookup
+	// (internal/cli/cli.go) and report (internal/cli/report.go) resolve it:
+	// a NOWRITE clone of the environment through core.StateDirPath, which
+	// skips the .gitignore append (StateRoot) and never initializes the
+	// directory — a missing state dir stays missing and the table prints
+	// empty (SOH-584 review F2).
+	readEnv := c.Env.Clone()
+	readEnv["SOHO_NOWRITE"] = "1"
+	sd := core.StateDirPath(c.Config, readEnv, c.Cwd)
+	project := projectName(c.Env, c.Cwd)
 	rows := collectSlices(sd, c.Env, c.Cwd)
 	for i := range rows {
 		rows[i].Project = project
@@ -130,12 +138,13 @@ func parseFromDate(value string) (time.Time, bool) {
 	return at, true
 }
 
-// projectName is the name of the folder of the project root that owns the
-// state dir: the directory above the state root, the same derivation the
-// metrics export project label uses for its input (internal/metrics/export.go
-// defaultProjectLabel), kept here as the readable folder name.
-func projectName(sd string) string {
-	return filepath.Base(filepath.Dir(filepath.Dir(sd)))
+// projectName is the name of the folder of the Git repository root of the
+// command's directory: the project's shared root lookup,
+// platform.ProjectRoot (git rev-parse --show-toplevel), which falls back to
+// the directory itself outside a repository (SOH-584 review F3). The state
+// dir never decides it.
+func projectName(env platform.Env, cwd string) string {
+	return filepath.Base(platform.ProjectRoot(env, cwd))
 }
 
 func die(msg, logFile string) {
