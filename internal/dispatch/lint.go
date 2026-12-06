@@ -1148,6 +1148,19 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 	for _, m := range scope.Malformed {
 		missing = append(missing, fmt.Sprintf("malformed %s line %d: %s", m.Kind, m.Line, m.Reason))
 	}
+	// Review F3: an Owned files section that inherits the previous brief
+	// names no files of this brief to compare against — resolving the
+	// inherited scope needs the previous task, which the lint does not
+	// have. Warn once per brief and compare nothing, Scope query and Removes
+	// alike, strict included, instead of refusing work the previous brief
+	// already authorized. '- None.' is not inheritance: it keeps comparing
+	// as the empty scope.
+	if gittree.InheritsPrevious(body) {
+		if len(scope.Queries) > 0 || len(scope.Removes) > 0 {
+			warnings = append(warnings, "Scope query not compared: Owned files inherits the previous brief")
+		}
+		return warnings, missing
+	}
 	if lintTree == "" || (len(scope.Queries) == 0 && len(scope.Removes) == 0) {
 		// Without a known tree there is nowhere to run the queries; the
 		// Owned item warnings stay silent the same way.
@@ -1201,11 +1214,14 @@ func scopeQueryFields(command string) []string {
 
 // runScopeQuery runs one query in the lint tree: the fields are the argv
 // after git, built by the caller, and git starts directly — no shell. The
-// environment loses every inherited GIT_* routing variable the way
-// ReferenceGit does, the bound is scopeQueryTimeout and the output is read
-// entry by entry against the path and byte limits: above either, the query
-// is stopped and the paths found so far are kept — they are real findings,
-// the limit bounds the query, never the comparison.
+// environment loses every inherited GIT_* variable — which subsumes the
+// redirecting ones (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
+// GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_CONFIG* and
+// GIT_EXEC_PATH) — the way ReferenceGit does, keeps GIT_CONFIG_NOSYSTEM=1,
+// the bound is scopeQueryTimeout and the output is read entry by entry
+// against the path and byte limits: above either, the query is stopped and
+// the paths found so far are kept — they are real findings, the limit bounds
+// the query, never the comparison.
 func runScopeQuery(env platform.Env, tree string, fields []string) scopeQueryResult {
 	clean := env.Clone()
 	for key := range clean {
@@ -1220,7 +1236,10 @@ func runScopeQuery(env platform.Env, tree string, fields []string) scopeQueryRes
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), scopeQueryTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, resolved, fields...)
+	// The git-level flags stay before the subcommand: -c core.pager=cat pins
+	// the pager to a harmless program — never the user's core.pager — and
+	// --no-pager turns paging off (review F1/F2).
+	cmd := exec.CommandContext(ctx, resolved, append([]string{"-c", "core.pager=cat", "--no-pager"}, fields...)...)
 	cmd.Dir = tree
 	cmd.Env = clean.List()
 	stdout, err := cmd.StdoutPipe()
@@ -1416,15 +1435,57 @@ func scopeFirstLine(stderr string) string {
 // case-insensitive (decision 4).
 var sweepWordRE = regexp.MustCompile(`(?i)\b(?:varra|varrer|varredura|sweep)\b`)
 
-// briefAsksForSweep reports whether the brief body, outside fenced code,
-// holds one of the sweep words as a whole word.
+// sweepWordNeighbourChars are the immediate neighbours that disqualify a
+// match (review F4): a path like dir/sweep-file.go and a name like
+// sweep_helper are prose, never a request for a sweep.
+const sweepWordNeighbourChars = "/.-_"
+
+// briefAsksForSweep reports whether the brief body asks for a sweep: one of
+// the sweep words as a whole word, outside fenced code and outside backtick
+// spans, with no '/', '.', '-' or '_' as its immediate neighbours (review
+// F4).
 func briefAsksForSweep(body string) bool {
 	lines := strings.Split(body, "\n")
 	fenced := briefFenceMask(lines)
 	for i, line := range lines {
-		if !fenced[i] && sweepWordRE.MatchString(line) {
+		if fenced[i] {
+			continue
+		}
+		masked := maskSweepInlineCode(line)
+		for _, m := range sweepWordRE.FindAllStringIndex(masked, -1) {
+			if m[0] > 0 && strings.ContainsRune(sweepWordNeighbourChars, rune(masked[m[0]-1])) {
+				continue
+			}
+			if m[1] < len(masked) && strings.ContainsRune(sweepWordNeighbourChars, rune(masked[m[1]])) {
+				continue
+			}
 			return true
 		}
 	}
 	return false
+}
+
+// maskSweepInlineCode blanks the text between paired single backticks,
+// keeping every other byte and its position: a word inside an inline code
+// span is a citation, never a request (review F4). An unpaired backtick is
+// prose, the way the Markdown rule reads it, and the line stays as it is.
+func maskSweepInlineCode(line string) string {
+	out := []byte(line)
+	for i := 0; i < len(out); i++ {
+		if out[i] != '`' {
+			continue
+		}
+		j := i + 1
+		for j < len(out) && out[j] != '`' {
+			j++
+		}
+		if j >= len(out) {
+			break
+		}
+		for k := i; k <= j; k++ {
+			out[k] = ' '
+		}
+		i = j
+	}
+	return string(out)
 }

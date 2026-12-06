@@ -6,6 +6,7 @@
 package briefscope
 
 import (
+	"fmt"
 	"strings"
 )
 
@@ -98,8 +99,10 @@ func Parse(body string) Scope {
 
 // parseScopeQuery reads one Scope query: line: the command must start with
 // git grep or git ls-files, hold none of the shell constructs the Verify:
-// gate refuses, and — for git grep — carry neither -O nor
-// --open-files-in-pager, which run a program.
+// gate refuses, and every option and pathspec must stand on the subcommand's
+// whitelist (review F1/F2): the lint runs the query with git directly, and an
+// option outside the list can run a program (-O opens a pager, -nOcat hides
+// it in a group) or read files outside the tree (-f, --exclude-from).
 func parseScopeQuery(line int, value string, scope *Scope) {
 	command := strings.TrimSpace(value)
 	if command == "" {
@@ -117,15 +120,123 @@ func parseScopeQuery(line int, value string, scope *Scope) {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "shell syntax is not allowed (" + token + ")"})
 		return
 	}
-	if isGrep {
-		for _, field := range fields {
-			if strings.HasPrefix(field, "-O") || strings.HasPrefix(field, "--open-files-in-pager") {
-				scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "git grep may not carry -O or --open-files-in-pager: they run a program"})
-				return
-			}
-		}
+	if reason := scopeQueryArgumentsValid(fields[2:], isGrep); reason != "" {
+		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, reason})
+		return
 	}
 	scope.Queries = append(scope.Queries, ScopeQuery{Line: line, Command: command})
+}
+
+// The option whitelist of review F1/F2: a Scope query carries only these
+// options. Everything else — an option that runs a program or reads files
+// outside the tree — is malformed, with the option named in the reason.
+const scopeGrepShortLetters = "iwvFEGPlnI"
+
+var scopeGrepLongOptions = map[string]bool{
+	"--ignore-case":        true,
+	"--word-regexp":        true,
+	"--invert-match":       true,
+	"--fixed-strings":      true,
+	"--extended-regexp":    true,
+	"--basic-regexp":       true,
+	"--perl-regexp":        true,
+	"--files-with-matches": true,
+	"--line-number":        true,
+	"--cached":             true,
+	"--untracked":          true,
+	"--and":                true,
+	"--or":                 true,
+	"--not":                true,
+}
+
+const scopeLsFilesShortLetters = "com"
+
+var scopeLsFilesLongOptions = map[string]bool{
+	"--cached":           true,
+	"--others":           true,
+	"--modified":         true,
+	"--exclude-standard": true,
+}
+
+// scopeQueryArgumentsValid checks the arguments after the subcommand against
+// the whitelist: options must be on the list for the subcommand (a grouped
+// short option only when every letter is allowed; -e takes the next field as
+// its pattern), and every pathspec — a positional after the pattern in a
+// grep, every positional in ls-files, everything after '--' — must be
+// relative and free of pathspec magic. The reason names the first offending
+// token; "" when every argument is allowed.
+func scopeQueryArgumentsValid(args []string, isGrep bool) string {
+	seenSeparator := false
+	patternSet := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if seenSeparator {
+			if reason := scopePathspecReason(arg); reason != "" {
+				return reason
+			}
+			continue
+		}
+		if arg == "--" {
+			seenSeparator = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			allowed := scopeGrepLongOptions
+			if !isGrep {
+				allowed = scopeLsFilesLongOptions
+			}
+			if !allowed[arg] {
+				return fmt.Sprintf("option %s is not allowed in a Scope query", arg)
+			}
+			continue
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			if isGrep && arg == "-e" {
+				i++
+				if i >= len(args) {
+					return "option -e expects a pattern"
+				}
+				patternSet = true
+				continue
+			}
+			allowed := scopeGrepShortLetters
+			if !isGrep {
+				allowed = scopeLsFilesShortLetters
+			}
+			for _, letter := range arg[1:] {
+				if !strings.ContainsRune(allowed, letter) {
+					return fmt.Sprintf("option %s is not allowed in a Scope query", arg)
+				}
+			}
+			continue
+		}
+		// A positional: the grep pattern stands first, the pathspecs after
+		// it; every ls-files positional is a pathspec.
+		if isGrep && !patternSet {
+			patternSet = true
+			continue
+		}
+		if reason := scopePathspecReason(arg); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+// scopePathspecReason rejects a pathspec that is absolute, opens with ':' —
+// the pathspec magic — or carries '..' as a component: "" when the pathspec
+// is allowed. A backslash is a separator where git reads one, so both
+// spellings are checked (review F1/F2).
+func scopePathspecReason(p string) string {
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, ":") || strings.HasPrefix(p, `\`) {
+		return fmt.Sprintf("pathspec %s is not allowed in a Scope query", p)
+	}
+	for _, component := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if component == ".." {
+			return fmt.Sprintf("pathspec %s is not allowed in a Scope query", p)
+		}
+	}
+	return ""
 }
 
 // parseRemoves reads one Removes: line: the identifiers are comma-separated

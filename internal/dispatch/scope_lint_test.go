@@ -324,13 +324,14 @@ func TestScopeLintShellSyntaxNotRun(t *testing.T) {
 	}
 }
 
-// TestScopeLintOpenFilesPagerIsRefused is the brief's "git grep -O é falta".
+// TestScopeLintOpenFilesPagerIsRefused is the brief's "git grep -O é falta",
+// under the review F1/F2 whitelist: the option is named in the reason.
 func TestScopeLintOpenFilesPagerIsRefused(t *testing.T) {
 	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer\n"})
 	env["SOHO_BRIEF_LINT"] = "strict"
 	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{"Scope query: git grep -Oless installer"})
 	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
-	want := fmt.Sprintf("malformed Scope query line %d: git grep may not carry -O or --open-files-in-pager: they run a program", line)
+	want := fmt.Sprintf("malformed Scope query line %d: option -Oless is not allowed in a Scope query", line)
 	if !strings.Contains(got.MissingMessage, want) {
 		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
 	}
@@ -394,6 +395,140 @@ func scopeFixtureEnv(t *testing.T) platform.Env {
 	return platform.Env{"PATH": filepath.Dir(git), "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull}
 }
 
+// TestScopeLintOptionWhitelist is review F1/F2 at the dispatch level: the
+// options that run a program or read files outside the tree are faults and
+// never run, while the allowed options still run and answer with paths.
+func TestScopeLintOptionWhitelist(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"a.txt": "installer a\n",
+		"b.txt": "installer b\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"grouped pager option", "git grep -nOcat installer", "option -nOcat is not allowed in a Scope query"},
+		{"pattern file", "git grep -f /x", "option -f is not allowed in a Scope query"},
+		{"exclude file", "git ls-files --exclude-from=/x", "option --exclude-from=/x is not allowed in a Scope query"},
+		{"recurse submodules", "git grep --recurse-submodules installer", "option --recurse-submodules is not allowed in a Scope query"},
+		{"no-index", "git grep --no-index installer", "option --no-index is not allowed in a Scope query"},
+		{"git-level option after the subcommand", "git grep -C /x installer", "option -C is not allowed in a Scope query"},
+		{"absolute pathspec", "git grep -l installer /x", "pathspec /x is not allowed in a Scope query"},
+		{"parent pathspec", "git grep -l installer ../x", "pathspec ../x is not allowed in a Scope query"},
+		{"pathspec magic", "git grep -l installer :(top)x", "pathspec :(top)x is not allowed in a Scope query"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{"Scope query: " + tc.query})
+			got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+			want := fmt.Sprintf("malformed Scope query line %d: %s", line, tc.want)
+			if !strings.Contains(got.MissingMessage, want) {
+				t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
+			}
+			if strings.Contains(got.MissingMessage, "finds") {
+				t.Errorf("MissingMessage = %q, want no outside-Owned finding: the query never ran", got.MissingMessage)
+			}
+		})
+	}
+	t.Run("allowed grep options still run", func(t *testing.T) {
+		file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{"Scope query: git grep -il installer"})
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		want := fmt.Sprintf("Scope query line %d finds 1 path(s) outside Owned files: b.txt", line)
+		if !strings.Contains(got.MissingMessage, want) {
+			t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
+		}
+	})
+	t.Run("allowed ls-files options still run", func(t *testing.T) {
+		file, _ := scopeFixtureBrief(t, repo, []string{"a.txt", "b.txt"}, []string{"Scope query: git ls-files -c --exclude-standard *.txt"})
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		if got.MissingMessage != "" {
+			t.Errorf("MissingMessage = %q, want empty: both listed files are Owned", got.MissingMessage)
+		}
+	})
+}
+
+// TestScopeLintInheritedScope is review F3: an Owned files section that
+// inherits the previous brief names no files of this brief to compare
+// against; the lint warns once per brief and compares nothing — strict
+// included — while '- None.' keeps comparing as the empty scope.
+func TestScopeLintInheritedScope(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"a.txt": "installer a\n",
+		"b.txt": "installer b\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	const inheritWarning = "Scope query not compared: Owned files inherits the previous brief"
+	countWarnings := func(warnings []string) int {
+		count := 0
+		for _, warning := range warnings {
+			if warning == inheritWarning {
+				count++
+			}
+		}
+		return count
+	}
+	t.Run("inherit skips the queries and warns once", func(t *testing.T) {
+		file, _ := scopeFixtureBrief(t, repo, []string{"inherit: previous brief"}, []string{"Scope query: git grep -l installer", "Removes: installer"})
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		if got.MissingMessage != "" {
+			t.Errorf("MissingMessage = %q, want empty: the inherited scope is not compared", got.MissingMessage)
+		}
+		if count := countWarnings(got.Warnings); count != 1 {
+			t.Errorf("Warnings = %#v, want exactly one %q", got.Warnings, inheritWarning)
+		}
+	})
+	t.Run("inherit with only a Removes line warns once too", func(t *testing.T) {
+		file, _ := scopeFixtureBrief(t, repo, []string{"inherit: previous brief"}, []string{"Removes: installer"})
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		if got.MissingMessage != "" {
+			t.Errorf("MissingMessage = %q, want empty: the inherited scope is not compared", got.MissingMessage)
+		}
+		if count := countWarnings(got.Warnings); count != 1 {
+			t.Errorf("Warnings = %#v, want exactly one %q", got.Warnings, inheritWarning)
+		}
+	})
+	t.Run("None keeps comparing as empty", func(t *testing.T) {
+		file, line := scopeFixtureBrief(t, repo, []string{"None."}, []string{"Scope query: git grep -l installer"})
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		want := fmt.Sprintf("Scope query line %d finds 2 path(s) outside Owned files: a.txt, b.txt", line)
+		if !strings.Contains(got.MissingMessage, want) {
+			t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
+		}
+		if count := countWarnings(got.Warnings); count != 0 {
+			t.Errorf("Warnings = %#v, want no inherit warning: '- None.' is not inheritance", got.Warnings)
+		}
+	})
+	t.Run("inherit without scope lines stays silent", func(t *testing.T) {
+		file, _ := scopeFixtureBrief(t, repo, []string{"inherit: previous brief"}, nil)
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		if got.MissingMessage != "" {
+			t.Errorf("MissingMessage = %q, want empty", got.MissingMessage)
+		}
+		if count := countWarnings(got.Warnings); count != 0 {
+			t.Errorf("Warnings = %#v, want no inherit warning: there is nothing to compare", got.Warnings)
+		}
+	})
+}
+
+// TestScopeLintQueryEnvDropsGIT_DIR is review F1/F2's environment bound: a
+// GIT_DIR pointing at another repository must not redirect the query — the
+// lint runs it in the brief's tree and must answer with its a.txt. If GIT_DIR
+// leaked, the query would answer with the other repository's b.txt or fail;
+// the finding names the path the query really ran against.
+func TestScopeLintQueryEnvDropsGIT_DIR(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer a\n"})
+	other, _ := scopeFixtureRepo(t, map[string]string{"b.txt": "installer b\n"})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	env["GIT_DIR"] = filepath.Join(other, ".git")
+	file, line := scopeFixtureBrief(t, repo, []string{"other.txt"}, []string{"Scope query: git grep -l installer"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	want := fmt.Sprintf("Scope query line %d finds 1 path(s) outside Owned files: a.txt", line)
+	if !strings.Contains(got.MissingMessage, want) {
+		t.Errorf("MissingMessage = %q, Warnings = %#v, want it to contain %q: the query must run in the brief tree, not in GIT_DIR", got.MissingMessage, got.Warnings, want)
+	}
+}
+
 // TestScopeLintSweepWarning is decision 4's lint warning: a brief that asks
 // for a sweep without a Sweep: line warns in every mode — strict included —
 // and the warning never joins the refusal message.
@@ -412,6 +547,8 @@ func TestScopeLintSweepWarning(t *testing.T) {
 		{name: "Sweep: report silences the warning", scope: []string{"Varra a classe.", "Sweep: report"}, want: false, modes: []string{"warn", "strict"}},
 		{name: "Sweep: fix-owned silences the warning", scope: []string{"Varra a classe.", "Sweep: fix-owned"}, want: false, modes: []string{"warn", "strict"}},
 		{name: "sweeping is not the word sweep", scope: []string{"Sweeping covers the class."}, want: false, modes: []string{"warn", "strict"}},
+		{name: "a path, a citation and a name are not requests (review F4)", scope: []string{"Veja dir/sweep-file.go, o `sweep` e sweep_helper."}, want: false, modes: []string{"warn", "strict"}},
+		{name: "Sweep the class warns", scope: []string{"Sweep the class."}, want: true, modes: []string{"warn", "strict"}},
 		{name: "a plain brief stays silent", scope: []string{"Edite o arquivo."}, want: false, modes: []string{"warn", "strict"}},
 	} {
 		for _, mode := range tc.modes {
