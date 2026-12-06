@@ -1302,6 +1302,10 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	// measured values; a metric that could not be measured shows as
 	// "<metric> not measured". No throttle, no stamp.
 	_, _ = fmt.Fprintln(platform.Stdout, gcPressureLine(ctx, env, sd))
+	// The registry sweep (SOH-581b): a tmp.tsv or worktrees.tsv line whose
+	// path is gone leaves the registry; the step reports or drops it and
+	// never changes gc's exit code. The read-only gate skips it.
+	gcRegistryLines(sd, cwd, env, yes)
 	snapshotActivity := sweepReviewSnapshots(sd, yes, env, cwd)
 	incorporatePendingCopies("gc", sd, env, cwd)
 	incorporatePendingProcs("gc", sd, env)
