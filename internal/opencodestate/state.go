@@ -11,8 +11,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,6 +24,24 @@ import (
 // cliTimeoutMs bounds each opencode CLI call. The CLI may start or connect
 // to its background service, so the bound is generous but never open-ended.
 const cliTimeoutMs = 10_000
+
+// sessionRecordMaxBytes bounds the record read: the record is one short
+// line, so anything larger is foreign content and is ignored.
+const sessionRecordMaxBytes = 4 << 10
+
+// sessionIDPattern is the form `opencode session list` shows for a session
+// id (2.4.5). An id outside it is not passed to the delete command.
+var sessionIDPattern = regexp.MustCompile(`^ses_[A-Za-z0-9]{1,128}$`)
+
+// agentNamePattern is the name spawn accepts for a worker. A record is only
+// read or written for such a name: the name becomes part of a file name.
+var agentNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+// ErrOpenCodeNotFound reports that the opencode binary is not on PATH, so
+// the session was neither deleted nor proved absent. Callers that would
+// otherwise read a nil error as a completed delete use it to keep the
+// session's tab entries and say so.
+var ErrOpenCodeNotFound = errors.New("opencode is not on PATH")
 
 // sessionEntry is one object of `opencode session list --format json`.
 type sessionEntry struct {
@@ -154,14 +174,92 @@ func FindWorkerSession(env platform.Env, cwd string, notBefore time.Time) (strin
 	return bestID, true, nil
 }
 
-// DeleteSession deletes one session with the CLI, run in the worker's own
-// directory. A missing binary is a silent skip (nil).
+// DeleteSession deletes one session with the CLI, run in cwd. A missing
+// binary is ErrOpenCodeNotFound, never a completed delete: the session still
+// exists then, so the caller must keep its tab entries instead of dropping
+// them. The `opencode session delete <id>` call does not depend on the
+// directory: the id alone selects the session, and cwd only decides which
+// project's service the CLI talks to.
 func DeleteSession(env platform.Env, cwd, id string) error {
 	_, notFound, err := runOpenCode(env, cwd, "session", "delete", id)
 	if notFound {
-		return nil
+		return ErrOpenCodeNotFound
 	}
 	return err
+}
+
+// SessionRecordPath is where soho records the opencode session of a worker:
+// <state dir>/opencode-session-<agent>, one line "<started>\t<id>". The
+// start stamp ties the id to the worker generation that recorded it, so a
+// later worker reusing the name never inherits it (SOH-619). An empty state
+// dir or a name spawn would not accept yields an empty path.
+func SessionRecordPath(stateDir, agent string) string {
+	if stateDir == "" || !agentNamePattern.MatchString(agent) {
+		return ""
+	}
+	return filepath.Join(stateDir, "opencode-session-"+agent)
+}
+
+// RecordSession writes the session of one worker generation: started is the
+// roster start stamp of the worker and id its opencode session, replacing
+// any earlier record. An empty start, an id outside the opencode ses_ form,
+// an empty state dir or an unacceptable agent name is an error: nothing is
+// written.
+func RecordSession(stateDir, agent, started, id string) error {
+	if started == "" {
+		return errors.New("no start time")
+	}
+	if !sessionIDPattern.MatchString(id) {
+		return fmt.Errorf("session id %q is not in the opencode 'ses_' form", id)
+	}
+	path := SessionRecordPath(stateDir, agent)
+	if path == "" {
+		return errors.New("no state dir or agent")
+	}
+	if err := os.WriteFile(path, []byte(started+"\t"+id+"\n"), 0o600); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SessionRecord is one recorded session: the roster start stamp of the
+// worker generation that wrote it and the opencode session id.
+type SessionRecord struct {
+	Started string
+	ID      string
+}
+
+// ReadSessionRecord returns the session recorded for agent. The read is
+// bounded to 4 KiB (a larger file is not a record) and the content must be
+// "<started>\t<id>" with an id in the opencode ses_ form: an older one-column
+// record, a foreign id or any other content reports found=false, so release
+// drops it instead of deleting an unknown session. A missing record reports
+// found=false with no error; an unreadable one is an error.
+func ReadSessionRecord(stateDir, agent string) (record SessionRecord, found bool, err error) {
+	path := SessionRecordPath(stateDir, agent)
+	if path == "" {
+		return SessionRecord{}, false, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return SessionRecord{}, false, nil
+		}
+		return SessionRecord{}, false, err
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, sessionRecordMaxBytes+1))
+	if err != nil {
+		return SessionRecord{}, false, err
+	}
+	if len(raw) > sessionRecordMaxBytes {
+		return SessionRecord{}, false, nil
+	}
+	started, id, ok := strings.Cut(strings.TrimSpace(string(raw)), "\t")
+	if !ok || started == "" || !sessionIDPattern.MatchString(id) {
+		return SessionRecord{}, false, nil
+	}
+	return SessionRecord{Started: started, ID: id}, true, nil
 }
 
 // RemoveTabs filters one session out of the opencode TUI tab file: the tab

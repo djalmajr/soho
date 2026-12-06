@@ -30,6 +30,7 @@ import (
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/ompevents"
+	"github.com/djalmajr/soho/internal/opencodestate"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -1735,6 +1736,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if err := writeDispatchSidecarWithAuthorContext(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, "accepted", "", session, role); err != nil {
 		core.Warn(fmt.Sprintf("could not record the accepted submission in the attempt sidecar %s: %s; the prompt went out", sidecar, dispatchCauseOrUnknown(err)), frictionLogPath, "dispatch")
 	}
+	// SOH-619: with the send accepted, record the opencode worker's session
+	// id while its directory still exists, so release --close can delete the
+	// session after the worktree is removed. Best effort, like the sidecar
+	// write above: it never fails the dispatch.
+	if kind == "opencode" {
+		recordOpenCodeSession(sd, agent, at(6), at(7), env)
+	}
 	// Only an accepted submission ends the failed-submission protection: a
 	// dispatch that stops before sending (a hooks review block, a restore)
 	// keeps the marker, so wait still refuses the previous report.
@@ -2162,6 +2170,58 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	resultCode := emitDispatchResult(agent, role, kind, composed, report, taskReport, status, amend, last, waitCode, sd, enterSent, resent, resentFirst)
 	return resultCode
+}
+
+// recordOpenCodeSession is the dispatch side of SOH-619: right after an
+// accepted send it resolves the worker's opencode session, while the
+// worker's directory still exists, and records its id for release. The
+// lookup and the write are best effort: an unreadable start time, a gone
+// directory, an absent opencode state, an ambiguous or failed listing or a
+// failed write never fails nor refuses the dispatch. A lookup that finds
+// nothing keeps an id recorded for this same generation; a record left by
+// an earlier generation of the name is removed instead, because release
+// --close would delete that worker's session. Only a failed write warns.
+func recordOpenCodeSession(sd, agent, wdir, started string, env platform.Env) {
+	if wdir == "" {
+		return
+	}
+	if info, err := os.Stat(wdir); err != nil || !info.IsDir() {
+		return
+	}
+	dbPath, tabsPath := opencodestate.Paths(env)
+	if !stateFileExists(dbPath) && !stateFileExists(tabsPath) {
+		return
+	}
+	notBefore, err := time.ParseInLocation("20060102T150405", started, time.Local) // core.NowStamp's layout
+	if err != nil {
+		return
+	}
+	id, found, err := opencodestate.FindWorkerSession(env, wdir, notBefore)
+	if err != nil || !found || id == "" {
+		dropForeignOpenCodeSessionRecord(sd, agent, started)
+		return
+	}
+	if err := opencodestate.RecordSession(sd, agent, started, id); err != nil {
+		core.Warn(fmt.Sprintf("dispatch: the opencode session %s of '%s' was not recorded (%v); release --close will look it up in the worker's directory", id, agent, err), frictionLogPath, "dispatch")
+	}
+}
+
+// dropForeignOpenCodeSessionRecord removes a record the dispatch found but
+// that cannot name this worker's session: an earlier generation wrote it
+// (its start stamp differs), or it is unreadable or in an older format. A
+// record of this same generation stands, so a failed or ambiguous lookup
+// still lets release --close delete the session by id. Best effort and
+// silent: the dispatch only warns about a failed write.
+func dropForeignOpenCodeSessionRecord(sd, agent, started string) {
+	record, found, err := opencodestate.ReadSessionRecord(sd, agent)
+	if err == nil && found && record.Started == started {
+		return
+	}
+	path := opencodestate.SessionRecordPath(sd, agent)
+	if path == "" {
+		return
+	}
+	_ = os.Remove(path)
 }
 
 // dispatchNativeArg reports an option in a roster args column, up to the
