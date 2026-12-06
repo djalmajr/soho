@@ -75,11 +75,12 @@ func tailHasMCPArg(tail []string) bool {
 	return false
 }
 
-// Scenario 1: ui-reviewer, sub-orchestrator and planner carry mcp: none in
-// the shipped frontmatter and open without MCP on claude, codex and pi,
-// exactly like an explicit --mcp none. The planner never opens a pane (it
-// exits 12 before the resolution: the orchestrator is the planner), so its
-// value is proved through ResolveMcp over the shipped file.
+// Scenario 1: ui-reviewer carries mcp: none in the shipped frontmatter and
+// opens without MCP on claude, codex and pi, exactly like an explicit
+// --mcp none. The planner never opens a pane (it exits 12 before the
+// resolution: the orchestrator is the planner); its value is proved through
+// ResolveMcp over the shipped file. The retired sub-orchestrator ships no
+// file anymore: spawn, run and reopen refuse it before any resolution.
 func TestShippedNoneRolesOpenWithoutMcpLikeNone(t *testing.T) {
 	isolateCodexMcpTemp(t)
 	t.Run("the planner's frontmatter resolves to none", func(t *testing.T) {
@@ -88,7 +89,7 @@ func TestShippedNoneRolesOpenWithoutMcpLikeNone(t *testing.T) {
 			t.Fatalf("planner mcp=%q, want none", got)
 		}
 	})
-	roles := []string{"ui-reviewer", "sub-orchestrator"}
+	roles := []string{"ui-reviewer"}
 	listing := `[{"name":"alpha","enabled":true},{"name":"beta","enabled":true}]`
 	for _, role := range roles {
 		for _, kind := range []string{"claude", "codex", "pi"} {

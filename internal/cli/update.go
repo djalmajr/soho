@@ -335,7 +335,7 @@ func cmdUpdatePlan(env platform.Env, versionFlag string, jsonOut bool, effective
 	parts := []update.Part{
 		update.BinaryPart(tag, channel, current, checkErr, named),
 		update.HomeSkillPart(env, version),
-		blockPart(target, former),
+		blockPart(env, target, former),
 		hooksPart(env, target, former),
 		update.PluginPart(tag),
 	}
@@ -525,7 +525,7 @@ func printApplyTable(env platform.Env, cwd, channel, tag string, project, jsonOu
 	parts := []update.Part{
 		{Name: update.PartBinary, State: binaryState, Detail: detail},
 		skillPart,
-		projectPart(project, target),
+		projectPart(env, project, target),
 		projectHooksPart(env, project, target),
 		update.PluginPart(tag),
 	}
@@ -548,11 +548,11 @@ func printApplyTable(env platform.Env, cwd, channel, tag string, project, jsonOu
 
 // projectPart reports the block row: skipped when --project was not asked
 // for, otherwise the selected target's post-apply state.
-func projectPart(project bool, target setup.RefreshTarget) update.Part {
+func projectPart(env platform.Env, project bool, target setup.RefreshTarget) update.Part {
 	if !project {
 		return update.Part{Name: update.PartBlock, State: update.StateSkipped, Detail: "no --project"}
 	}
-	return blockPart(target, nil)
+	return blockPart(env, target, nil)
 }
 
 // projectHooksPart reports the hooks row: skipped when --project was not
@@ -566,12 +566,13 @@ func projectHooksPart(env platform.Env, project bool, target setup.RefreshTarget
 
 // blockPart reports the marked block row for the selected target: refused
 // with the former-names reason when the migration would move or remove a
-// former-name artifact, else the target file's post-apply state.
-func blockPart(target setup.RefreshTarget, former []string) update.Part {
+// former-name artifact, else the target file's post-apply state under the
+// configured setup.block variant.
+func blockPart(env platform.Env, target setup.RefreshTarget, former []string) update.Part {
 	if len(former) > 0 {
 		return update.Part{Name: update.PartBlock, State: update.StateRefused, Detail: formerNamesReason(former)}
 	}
-	return update.MarkedBlockPartFor(target.Dest)
+	return update.MarkedBlockPartFor(target.Dest, target.Ctx, env)
 }
 
 // hooksPart reports the hooks row for the selected target: refused with the

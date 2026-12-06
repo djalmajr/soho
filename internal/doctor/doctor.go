@@ -3,6 +3,7 @@ package doctor
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -316,6 +317,9 @@ func doctorFix(where, panes string, ctx *core.Config, env platform.Env, cwd stri
 		fmt.Fprintf(platform.Stderr, "doctor --fix: custom group roles in %s; left the file unchanged.\n", textutil.QuoteControls(dest))
 		return
 	}
+	for _, line := range doctorDropRetiredModelKeys(dest) {
+		fmt.Fprintln(platform.Stdout, line)
+	}
 	keepZero := core.LocalUnlimitedWorkers(dest)
 	oldSplit := core.FileKeyValue(dest, "split_max_panes")
 	lines := core.ApplyLaneFileThrough(dest, panes, repairEnv, cwd, where)
@@ -527,8 +531,20 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 			s.Ok("kinds in use and installed: " + strings.Join(used, " "))
 		}
 	}
+	doctorOpenCodeTabs(ctx, env, used, s)
 	if persisted := core.PersistedRetiredKindKeys(ctx, env); len(persisted) > 0 {
 		s.Warning("retired-kind config kept on disk (inert, never rewritten automatically): " + strings.Join(persisted, ", ") + " — remove those keys or re-point them to an active kind")
+	}
+	for _, key := range core.PersistedRetiredRoleKeys(ctx, env) {
+		if strings.HasPrefix(key, "lane.") {
+			// The list can name roles still in use: drop only the retired one.
+			s.Warning(key + ": role 'sub-orchestrator' is retired; remove it from this list and keep the other roles")
+			continue
+		}
+		s.Warning(key + ": role 'sub-orchestrator' is retired; drop this key")
+	}
+	for _, key := range core.PersistedOrchestratorModelKeys(ctx, env) {
+		s.Warning(key + ": the orchestrator model position was used only by the retired role 'sub-orchestrator'; drop this key")
 	}
 	declared, warnings := kinds.OwnProviderDoctorLines(ctx, env, cwd)
 	for _, w := range warnings {
@@ -658,10 +674,13 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	doctorProjectRoles(env, cwd, s)
 	doctorOrphans(ctx, svc, env, cwd, s)
 	doctorNativeOrphanChildren(ctx, svc, env, cwd, s)
+	doctorHandoffOrchestrators(ctx, svc, env, cwd, s)
+	doctorBackgroundBinding(ctx, env, cwd, s)
 	doctorDoneOpen(ctx, svc, env, cwd, s)
 	doctorCopiesDirAdvice(ctx, env, s)
 	doctorCopiesPressure(ctx, env, cwd, s)
 	doctorCopyProcesses(ctx, env, cwd, s)
+	doctorLeftovers(ctx, env, cwd, s)
 	doctorWorkerCwds(ctx, svc, env, cwd, s)
 	doctorNativeParentless(ctx, svc, env, cwd, s)
 	doctorDiscardedModels(ctx, env, cwd, s)
@@ -792,7 +811,7 @@ func doctorSohoSkill(env platform.Env, s *Say) {
 // refresh writes it.
 func doctorStackParts(_ *core.Config, env platform.Env, cwd string, s *Say) {
 	target := setupcmd.RefreshTargetFor(env, cwd)
-	blockPart := update.MarkedBlockPartFor(target.Dest)
+	blockPart := update.MarkedBlockPartFor(target.Dest, target.Ctx, env)
 	switch blockPart.State {
 	case update.StateDiffers:
 		s.Warning(fmt.Sprintf("marked block differs from the current setup text: %s", blockPart.Detail))
@@ -845,6 +864,141 @@ func doctorHcTransport(env platform.Env, s *Say) {
 		s.Ok(fmt.Sprintf("hc %s, core %s running, protocol generation 1", probe.Version, probe.CoreName))
 	}
 	s.Warning("transport=hc is experimental: status, wait, spawn, dispatch and release run through hc")
+}
+
+// openCodeTabsVerifiedVersion is the opencode release the
+// OPENCODE_CLI_CONFIG_CONTENT tabs-off mechanism was verified on (2.4.5,
+// confirmed against the installed binary); an older build may ignore the
+// variable the Core launch injects, so the doctor treats it as risk when
+// the user's cli.json does not turn the TUI tabs off itself.
+const openCodeTabsVerifiedVersion = "2.4.5"
+
+// openCodeTabsVersionRE picks the first dotted triple out of the
+// 'opencode --version' output ('opencode v2.4.5' carries the v prefix).
+var openCodeTabsVersionRE = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+`)
+
+// openCodeTabsVersionProbeTimeoutMs bounds the 'opencode --version' probe
+// like the other doctor process probes (10 s); a probe that does not answer
+// in time counts as an unreadable version.
+const openCodeTabsVersionProbeTimeoutMs = 10000
+
+// doctorOpenCodeTabs warns when a managed Core worker may leave TUI tabs:
+// the transport is hc, a role in use carries the opencode kind and the
+// executable is in PATH (the same criteria the kind checks above apply:
+// usedKinds and FindExecutable), the user's opencode cli.json does not set
+// the TUI tabs mode off itself, and the installed opencode predates
+// openCodeTabsVerifiedVersion or its version cannot be read (an unknown
+// version may mean the OPENCODE_CLI_CONFIG_CONTENT the Core launch injects
+// is ignored). The warning is one line naming the version (or "unknown"),
+// the effective tabs mode and the cli.json path to set. The check reads the
+// cli.json and runs 'opencode --version' through the platform executor; it
+// writes nothing to the cli.json or any other user file.
+func doctorOpenCodeTabs(ctx *core.Config, env platform.Env, used []string, s *Say) {
+	if core.TransportMode(ctx, env) != "hc" {
+		return
+	}
+	opencodeUsed := false
+	for _, kind := range used {
+		if kind == "opencode" {
+			opencodeUsed = true
+			break
+		}
+	}
+	if !opencodeUsed {
+		return
+	}
+	if _, ok := platform.FindExecutable(kindExe("opencode"), env, platform.Current()); !ok {
+		return
+	}
+	xdg := env.Get("XDG_CONFIG_HOME")
+	if xdg == "" {
+		xdg = filepath.Join(platform.HomeDir(platform.Current(), env), ".config")
+	}
+	cliPath := filepath.Join(xdg, "opencode", "cli.json")
+	mode := openCodeTabsMode(cliPath)
+	if mode == "off" {
+		return
+	}
+	version := ""
+	res := platform.RunCli(kindExe("opencode"), []string{"--version"}, platform.RunOptions{Context: context.Background(), Env: env, TimeoutMs: openCodeTabsVersionProbeTimeoutMs})
+	if res.Error == "" && res.Status != nil && *res.Status == 0 {
+		version = openCodeTabsVersionRE.FindString(res.Stdout)
+	}
+	if version != "" && openCodeTabsVersionAtLeast(version, openCodeTabsVerifiedVersion) {
+		return
+	}
+	shown := version
+	if shown == "" {
+		shown = "unknown"
+	}
+	s.Warning(fmt.Sprintf(`opencode %s may ignore OPENCODE_CLI_CONFIG_CONTENT (verified from %s) and cli.json tabs.mode is %s: workers on Core may leave TUI tabs; upgrade opencode or set {"tabs":{"mode":"off"}} in %s`, shown, openCodeTabsVerifiedVersion, mode, cliPath))
+}
+
+// openCodeTabsMode reads the user's opencode cli.json and returns the
+// effective TUI tabs mode. opencode validates the document against its
+// cli.json schema, so every known tabs field must carry a value the schema
+// admits — mode the string auto, on or off, enabled a boolean — or the whole
+// document invalidates and the effective mode falls to the schema default,
+// auto: a valid mode does not mask an invalid enabled. When both known
+// fields are valid, mode wins; the legacy tabs.enabled boolean reads as "on"
+// or "off" only when the mode key is absent. Unknown tabs fields change
+// nothing. An absent file, an unreadable one, a document that is not a JSON
+// object, a missing tabs object or no known field at all also read as auto.
+// It writes nothing.
+func openCodeTabsMode(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "auto"
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return "auto"
+	}
+	tabs, ok := root["tabs"].(map[string]any)
+	if !ok {
+		return "auto"
+	}
+	modeValue, hasMode := tabs["mode"]
+	enabledValue, hasEnabled := tabs["enabled"]
+	mode, isModeString := modeValue.(string)
+	if hasMode && (!isModeString || (mode != "auto" && mode != "on" && mode != "off")) {
+		return "auto"
+	}
+	enabled, isEnabledBool := enabledValue.(bool)
+	if hasEnabled && !isEnabledBool {
+		return "auto"
+	}
+	if hasMode {
+		return mode
+	}
+	if hasEnabled {
+		if enabled {
+			return "on"
+		}
+		return "off"
+	}
+	return "auto"
+}
+
+// openCodeTabsVersionAtLeast reports whether the dotted version is at least
+// min, element by element, missing elements counting as 0 (the same
+// semantics the hc probe applies to its own version floor).
+func openCodeTabsVersionAtLeast(version, min string) bool {
+	a := strings.Split(version, ".")
+	b := strings.Split(min, ".")
+	for i := 0; i < len(a) || i < len(b); i++ {
+		var av, bv int
+		if i < len(a) {
+			av, _ = strconv.Atoi(a[i])
+		}
+		if i < len(b) {
+			bv, _ = strconv.Atoi(b[i])
+		}
+		if av != bv {
+			return av > bv
+		}
+	}
+	return true
 }
 
 // doctorFootprint warns when the team's total on-disk footprint (the

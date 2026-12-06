@@ -2,6 +2,7 @@ package opencodestate
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -245,10 +246,10 @@ func TestDeleteSession(t *testing.T) {
 			t.Fatal("want an error")
 		}
 	})
-	t.Run("a missing opencode CLI is a silent skip", func(t *testing.T) {
+	t.Run("a missing opencode CLI is ErrOpenCodeNotFound", func(t *testing.T) {
 		env := platform.Env{"PATH": t.TempDir(), "HOME": t.TempDir()}
-		if err := DeleteSession(env, cwd, "ses_w"); err != nil {
-			t.Fatalf("want the silent skip, got %v", err)
+		if err := DeleteSession(env, cwd, "ses_w"); !errors.Is(err, ErrOpenCodeNotFound) {
+			t.Fatalf("err=%v; want the not-found sentinel instead of a silent skip", err)
 		}
 	})
 }
@@ -413,6 +414,129 @@ func TestRemoveTabs(t *testing.T) {
 		changed, err := RemoveTabs(platform.Env{}, "ses_w")
 		if err != nil || changed {
 			t.Fatalf("changed=%t err=%v", changed, err)
+		}
+	})
+}
+
+func TestSessionRecord(t *testing.T) {
+	t.Run("the path is one file per agent under the state dir", func(t *testing.T) {
+		if got, want := SessionRecordPath("/state", "impl"), filepath.Join("/state", "opencode-session-impl"); got != want {
+			t.Fatalf("path=%q want %q", got, want)
+		}
+		if got := SessionRecordPath("", "impl"); got != "" {
+			t.Fatalf("path=%q; want empty without a state dir", got)
+		}
+		if got := SessionRecordPath("/state", ""); got != "" {
+			t.Fatalf("path=%q; want empty without an agent", got)
+		}
+		for _, name := range []string{"Impl", "9impl", "impl!", "a/b", "impl.name", strings.Repeat("a", 33)} {
+			if got := SessionRecordPath("/state", name); got != "" {
+				t.Fatalf("path=%q for agent %q; want empty outside the spawn name pattern", got, name)
+			}
+		}
+		if got := SessionRecordPath("/state", "impl-2_x"); got == "" {
+			t.Fatal("a name the spawn pattern accepts must have a record path")
+		}
+	})
+
+	t.Run("a recorded id reads back with its start stamp", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := RecordSession(sd, "impl", "20261206T120505", "ses_abc"); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(SessionRecordPath(sd, "impl"))
+		if err != nil || string(raw) != "20261206T120505\tses_abc\n" {
+			t.Fatalf("record=%q err=%v; want the start stamp, a tab and the id", raw, err)
+		}
+		record, found, err := ReadSessionRecord(sd, "impl")
+		if err != nil || !found || record != (SessionRecord{Started: "20261206T120505", ID: "ses_abc"}) {
+			t.Fatalf("record=%+v found=%t err=%v", record, found, err)
+		}
+	})
+
+	t.Run("recording again replaces the earlier record", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := RecordSession(sd, "impl", "20261206T100000", "ses_old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecordSession(sd, "impl", "20261206T120505", "ses_new"); err != nil {
+			t.Fatal(err)
+		}
+		if record, found, _ := ReadSessionRecord(sd, "impl"); !found || record.ID != "ses_new" || record.Started != "20261206T120505" {
+			t.Fatalf("record=%+v found=%t; want the newest id and its generation", record, found)
+		}
+	})
+
+	t.Run("a missing record is not an error", func(t *testing.T) {
+		record, found, err := ReadSessionRecord(t.TempDir(), "impl")
+		if err != nil || found || record.ID != "" {
+			t.Fatalf("record=%+v found=%t err=%v; want no record and no error", record, found, err)
+		}
+	})
+
+	t.Run("an empty record counts as none", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := os.WriteFile(SessionRecordPath(sd, "impl"), []byte(" \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if record, found, err := ReadSessionRecord(sd, "impl"); err != nil || found || record.ID != "" {
+			t.Fatalf("record=%+v found=%t err=%v; want an empty record to count as none", record, found, err)
+		}
+	})
+
+	t.Run("an older one-column record is ignored", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := os.WriteFile(SessionRecordPath(sd, "impl"), []byte("ses_abc\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if record, found, err := ReadSessionRecord(sd, "impl"); err != nil || found || record.ID != "" {
+			t.Fatalf("record=%+v found=%t err=%v; want the old format ignored", record, found, err)
+		}
+	})
+
+	t.Run("an id outside the opencode form is ignored", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := os.WriteFile(SessionRecordPath(sd, "impl"), []byte("20261206T120505\tses_bad!\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if record, found, err := ReadSessionRecord(sd, "impl"); err != nil || found || record.ID != "" {
+			t.Fatalf("record=%+v found=%t err=%v; want the foreign id ignored", record, found, err)
+		}
+	})
+
+	t.Run("a record larger than 4 KiB is ignored", func(t *testing.T) {
+		sd := t.TempDir()
+		// A valid record pushed past the read limit by leading spaces:
+		// without the limit TrimSpace would still parse it.
+		content := strings.Repeat(" ", 5<<10) + "20261206T120505\tses_abc"
+		if err := os.WriteFile(SessionRecordPath(sd, "impl"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if record, found, err := ReadSessionRecord(sd, "impl"); err != nil || found || record.ID != "" {
+			t.Fatalf("record=%+v found=%t err=%v; want a record over 4 KiB ignored", record, found, err)
+		}
+	})
+
+	t.Run("an empty start, state dir, agent or foreign id writes nothing", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := RecordSession(sd, "impl", "", "ses_abc"); err == nil {
+			t.Fatal("want an error for an empty start time")
+		}
+		if err := RecordSession(sd, "impl", "20261206T120505", ""); err == nil {
+			t.Fatal("want an error for an empty id")
+		}
+		if err := RecordSession(sd, "impl", "20261206T120505", "ses_bad!"); err == nil {
+			t.Fatal("want an error for an id outside the opencode form")
+		}
+		if err := RecordSession("", "impl", "20261206T120505", "ses_abc"); err == nil {
+			t.Fatal("want an error without a state dir")
+		}
+		if err := RecordSession(sd, "", "20261206T120505", "ses_abc"); err == nil {
+			t.Fatal("want an error without an agent")
+		}
+		entries, err := os.ReadDir(sd)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("entries=%v err=%v; want nothing written", entries, err)
 		}
 	})
 }

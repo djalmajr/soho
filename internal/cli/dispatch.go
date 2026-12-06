@@ -30,6 +30,7 @@ import (
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/ompevents"
+	"github.com/djalmajr/soho/internal/opencodestate"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -419,6 +420,19 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if len(rosterFields) > 6 && waitpkg.WorkerCwdGone(rosterFields[6]) {
 		core.DieFriction(fmt.Sprintf("dispatch: '%s' runs in %s, which no longer exists; nothing was sent. Release it with --close and spawn it again in an existing directory", agent, rosterFields[6]), 4, frictionLogPath, "dispatch")
 	}
+	// SOH-560: the worker's own roster row is the only source of the jail
+	// opt-in — never the brief, a previous pointer or an optional input.
+	// The read runs here, before the amend pre-check, the scratch decision,
+	// the report paths and any task, sidecar or pointer write: a malformed
+	// stored choice refuses the dispatch with the worker untouched and
+	// nothing sent, a row without the column behaves exactly as before the
+	// column existed, and an explicit jailed row sends its report only to
+	// the private directory its spawn staged below this registry (the
+	// target is decided with the report paths below, before the suffix).
+	jailOptIn, jailErr := spawn.RosterAIJail(rosterFields)
+	if jailErr != nil {
+		core.DieFriction(fmt.Sprintf("dispatch: the stored --ai-jail choice on '%s' is malformed; nothing was sent (release it with --close and spawn it again)", agent), 2, frictionLogPath, "dispatch")
+	}
 	if amend {
 		if _, err := os.Stat(filepath.Join(sd, "last-report-"+agent)); err != nil {
 			core.DieFriction(fmt.Sprintf("dispatch: --amend needs an earlier dispatch to '%s' (nothing to amend)", agent), 2, frictionLogPath, "dispatch")
@@ -712,6 +726,27 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// in between leaves no scratch tree.
 	workerCwd := at(6)
 	scratch := at(2) == "codex" && at(9) != "unsandboxed" && workerCwd != "" && !dispatch.PathWithin(sd, workerCwd, platform.Current())
+	// A jailed worker publishes through the write grant attached at spawn,
+	// which covers only its staged private reports dir below the registry:
+	// a jailed row whose dispatch would take the scratch reports dir
+	// refuses here, before any scratch level is checked, created or
+	// narrowed, before any pointer is published and before any send. The
+	// historic scratch behavior is unchanged for every default worker.
+	if jailOptIn != "" && scratch {
+		core.DieFriction(fmt.Sprintf("dispatch: '%s' is a jailed worker: its report can only go to the private report directory its spawn staged below this registry, not to a scratch reports dir; nothing was sent", agent), 2, frictionLogPath, "dispatch")
+	}
+	// The jailed report target is the spawn-staged directory as it already
+	// stands. A missing or unusable target refuses with a clear line
+	// instead of silently creating a replacement under an unknown mount;
+	// dispatch creates nothing below the registry for a jailed worker.
+	jailReportDir := ""
+	if jailOptIn != "" {
+		dir, err := dispatchJailReportDir(sd, agent)
+		if err != nil {
+			core.DieFriction(fmt.Sprintf("dispatch: '%s' is a jailed worker whose private report directory is not staged below this registry; nothing was sent (release it with --close and spawn it again with --ai-jail)", agent), 4, frictionLogPath, "dispatch")
+		}
+		jailReportDir = dir
+	}
 	scratchRefusal := func(err error) {
 		core.DieFriction(fmt.Sprintf("dispatch: the scratch reports dir cannot be used (%v); nothing was sent to '%s'", err, agent), 4, frictionLogPath, "dispatch")
 	}
@@ -735,11 +770,17 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	core.CompactPhaseCheck(sd, agent, at(1), env)
 
-	findings := dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
+	// An amendment keeps the original brief's scope (PathsOnly) and is never
+	// measured for slice size, so its lint is chosen before the common one
+	// runs: the common lint would refuse an amendment whose Owned files carry
+	// the original brief's paths (SOH-585 review F1).
+	var findings dispatch.BriefLintResult
 	var amendmentBody string
 	if amend {
 		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
 		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody)})
+	} else {
+		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
 	}
 	if findings.Mode != "off" {
 		for _, w := range findings.Warnings {
@@ -794,6 +835,16 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		reportsDir = dir
 		reportDir = reportsDir
+	}
+	// SOH-560: a jailed worker's report target is its staged private
+	// directory, chosen before the suffix, the composed path and every
+	// pointer path derive from reportDir. The composed briefs keep the
+	// existing briefs directory; the report history under the private
+	// directory keeps the existing suffix, overwrite and atomic
+	// publication rules, and the stable task report re-anchors here as it
+	// already does for the flat and scratch targets.
+	if jailReportDir != "" {
+		reportDir = jailReportDir
 	}
 	composedAt := func(s string) string {
 		ext := ".md"
@@ -1685,6 +1736,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if err := writeDispatchSidecarWithAuthorContext(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, "accepted", "", session, role); err != nil {
 		core.Warn(fmt.Sprintf("could not record the accepted submission in the attempt sidecar %s: %s; the prompt went out", sidecar, dispatchCauseOrUnknown(err)), frictionLogPath, "dispatch")
 	}
+	// SOH-619: with the send accepted, record the opencode worker's session
+	// id while its directory still exists, so release --close can delete the
+	// session after the worktree is removed. Best effort, like the sidecar
+	// write above: it never fails the dispatch.
+	if kind == "opencode" {
+		recordOpenCodeSession(sd, agent, at(6), at(7), env)
+	}
 	// Only an accepted submission ends the failed-submission protection: a
 	// dispatch that stops before sending (a hooks review block, a restore)
 	// keeps the marker, so wait still refuses the previous report.
@@ -2112,6 +2170,58 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	resultCode := emitDispatchResult(agent, role, kind, composed, report, taskReport, status, amend, last, waitCode, sd, enterSent, resent, resentFirst)
 	return resultCode
+}
+
+// recordOpenCodeSession is the dispatch side of SOH-619: right after an
+// accepted send it resolves the worker's opencode session, while the
+// worker's directory still exists, and records its id for release. The
+// lookup and the write are best effort: an unreadable start time, a gone
+// directory, an absent opencode state, an ambiguous or failed listing or a
+// failed write never fails nor refuses the dispatch. A lookup that finds
+// nothing keeps an id recorded for this same generation; a record left by
+// an earlier generation of the name is removed instead, because release
+// --close would delete that worker's session. Only a failed write warns.
+func recordOpenCodeSession(sd, agent, wdir, started string, env platform.Env) {
+	if wdir == "" {
+		return
+	}
+	if info, err := os.Stat(wdir); err != nil || !info.IsDir() {
+		return
+	}
+	dbPath, tabsPath := opencodestate.Paths(env)
+	if !stateFileExists(dbPath) && !stateFileExists(tabsPath) {
+		return
+	}
+	notBefore, err := time.ParseInLocation("20060102T150405", started, time.Local) // core.NowStamp's layout
+	if err != nil {
+		return
+	}
+	id, found, err := opencodestate.FindWorkerSession(env, wdir, notBefore)
+	if err != nil || !found || id == "" {
+		dropForeignOpenCodeSessionRecord(sd, agent, started)
+		return
+	}
+	if err := opencodestate.RecordSession(sd, agent, started, id); err != nil {
+		core.Warn(fmt.Sprintf("dispatch: the opencode session %s of '%s' was not recorded (%v); release --close will look it up in the worker's directory", id, agent, err), frictionLogPath, "dispatch")
+	}
+}
+
+// dropForeignOpenCodeSessionRecord removes a record the dispatch found but
+// that cannot name this worker's session: an earlier generation wrote it
+// (its start stamp differs), or it is unreadable or in an older format. A
+// record of this same generation stands, so a failed or ambiguous lookup
+// still lets release --close delete the session by id. Best effort and
+// silent: the dispatch only warns about a failed write.
+func dropForeignOpenCodeSessionRecord(sd, agent, started string) {
+	record, found, err := opencodestate.ReadSessionRecord(sd, agent)
+	if err == nil && found && record.Started == started {
+		return
+	}
+	path := opencodestate.SessionRecordPath(sd, agent)
+	if path == "" {
+		return
+	}
+	_ = os.Remove(path)
 }
 
 // dispatchNativeArg reports an option in a roster args column, up to the

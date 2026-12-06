@@ -177,6 +177,25 @@ brief_lint_aliases=Expected result=Aceite,Owned files=Arquivos próprios|Arquivo
 # Example: brief_lint_placeholders=MY_SLOT
 brief_lint_placeholders=
 
+# Slice size limits for an edit-role brief (SOH-585): the Owned files section
+# may name at most brief_max_owned paths (a glob counts as one) in at most
+# brief_max_owned_dirs distinct directories. Over either limit dispatch exits 2
+# and sends nothing (any brief_lint value but off), unless the brief has one
+# 'Slice size: large — <reason>' line outside fenced code. Positive integers.
+brief_max_owned=8
+brief_max_owned_dirs=3
+
+# Minutes from dispatch to report after which the settle of an implementer
+# report warns that the slice was large and the next one should be split into
+# stages (SOH-585). The wait line then carries slice_minutes. Positive integer.
+slice_max_minutes=120
+
+# Verify: lines of an implementer brief (SOH-587). When the wait settles an implementer or critical-implementer report it runs each line in the task's worktree through soho gate (a visible child terminal on native Core) and adds verify (verified | failed | not-run per line) and verify_log to the wait line, once per report. on | warn | off: on warns once per report when a Verify line failed (verify-failed), warns once more that the report and the run disagree when the report admits no partial, env or skipped item (verify-diverged) and counts the failed lines as partial items in the metrics; warn gives only the warnings; off runs nothing. Shell syntax is never run.
+verify=on
+# Seconds each Verify: command may run before it is stopped (not-run
+# (timeout)); positive integer, a larger value runs as 3600.
+verify_timeout_seconds=300
+
 # Default approvals for roles that do not set one: auto. Choices: ask | edits | auto | full | unsandboxed.
 # unsandboxed is the owner's explicit choice to run without a sandbox where mapped; doctor warns about this key, role.<role>.approvals and lane.<lane>.approvals.
 approvals=auto
@@ -227,6 +246,10 @@ report_working_max=600
 # Minutes without new working output before a wait alert; 0 disables it.
 # The same threshold bounds how long a prompt may sit queued behind a working turn before wait warns.
 idle_alert_minutes=20
+# Accepted pushes of the fixed no-report message to a stopped worker that still owns an open task, per task; 0 disables the push.
+nudge_max=2
+# Seconds the stopped worker must stay still — and its .part staging file stale — before each push.
+nudge_idle_seconds=90
 
 # Optional first per-worker E2E port (1024..65000); empty disables reservation.
 e2e_port_base=
@@ -331,6 +354,9 @@ pressure_refuse_swap_percent=95
 # Total team footprint (registered copies on disk + state dir + workspace scratch) at which `doctor` warns. 1 GB = 1024^3 bytes; 0 = off.
 footprint_warn_gb=5
 
+# Total size of the project's `.tmp/` directory at which `doctor` warns. Positive integer, MB (1 MB = 1024^2 bytes); the measurement stops after 2 s or 200000 entries and the warning then says "at least".
+tmp_max_size_mb=2048
+
 # Native transport (transport=hc) only: on = `spawn` starts the worker through the caller's login shell (SHELL: an absolute path to zsh, bash, ksh or sh; not on Windows; not for opencode) so the shell profile runs first, then the agent replaces the shell. Use it when the profile provides the worker's PATH or provider keys. off = the worker starts from Core's own environment. Ignored on the legacy transport.
 login_shell=off
 
@@ -353,6 +379,9 @@ report_language=
 # after the first `setup --local` (a project config only when the fork already
 # ignores it).
 setup_target=canonical
+
+# Variant of the block `setup` writes between the soho markers: full (default) | short.
+setup.block=full
 
 # Peer messages (`soho send`): whether this project accepts messages
 # delivered to its agents by another agent: auto (default) | off. The sending
@@ -450,20 +479,18 @@ feedback_dir=
 # Pane (<workspace>:<pane>) or agent name that receives the one-line notice; empty = file only.
 feedback_to=
 
-# Models. `model.<kind>.orchestrator` applies to the sub-orchestrator role,
-# `model.<kind>.worker` to every other role, `model.<kind>` to both. A value is
-# an exact id, a CLI alias (claude: fable|opus|sonnet = latest), or a regex over
-# the ids the CLI lists; `a|b` tries alternatives in order. Regexes resolve to
-# the NEWEST matching model at spawn time, so these defaults track new
-# releases without edits. Per role: role.<role>.model / role.<role>.effort /
-# role.<role>.kind. Check with: soho model <kind> <spec> [effort].
-model.claude.orchestrator=fable
+# Models. `model.<kind>.worker` applies to every role, `model.<kind>` is the
+# base underneath it. A value is an exact id, a CLI alias (claude:
+# fable|opus|sonnet = latest), or a regex over the ids the CLI lists; `a|b`
+# tries alternatives in order. Regexes resolve to the NEWEST matching model at
+# spawn time, so these defaults track new releases without edits. Per role:
+# role.<role>.model / role.<role>.effort / role.<role>.kind. Check with:
+# soho model <kind> <spec> [effort].
 model.claude.worker=opus
 # The planner is the orchestrator: `spawn planner` exits 12 and opens no pane.
 # role.planner.model is unused by spawn. doctor --fix removes it from a
 # project or user file when it is set there.
 role.planner.model=fable
-model.codex.orchestrator=astra
 model.codex.worker=sol|gpt-5
 model.agy.worker=gemini|opus
 # Newest grok (4.7 today). `grok-4.7-build-fast` is the quick variant: a

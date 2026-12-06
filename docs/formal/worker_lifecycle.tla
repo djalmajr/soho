@@ -6,7 +6,7 @@ EXTENDS Naturals, FiniteSets, TLC
 \* No transition-count constraint: terminal states stutter for temporal checks.
 \*
 \* The "reopen" mode (the Reopen* paths of Read, Admit, Submit, Retire) models
-\* the internal helper cmdReopen (internal/cli/reopen.go:18). On the native
+\* the internal helper cmdReopen (internal/cli/reopen.go:19). On the native
 \* transport the CLI entry guard refuses `reopen` before that helper runs
 \* (internal/cli/cli.go:256-258; the allowed list at cli.go:530-556 omits it),
 \* so no native command reaches this scenario today. It is a model of that

@@ -15,11 +15,13 @@ import (
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/doctor"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
 	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/opencodestate"
 	"github.com/djalmajr/soho/internal/pishutdown"
+	"github.com/djalmajr/soho/internal/placar"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -273,9 +275,16 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		return fields[index]
 	}
 	pane, kind, created, wdir := field(1), field(2), field(5), field(6)
+	// The roster role is kept before core.RosterRemove retires the row: the
+	// placar reminder of a closing release reads it (SOH-584 fatia 3).
+	role := field(3)
 	burst := field(12) == "burst"
 	closes := closePane || burst && created == "1"
-	report := core.LastReport(sd, agent)
+	// SOH-560: a pointer naming a nested shape that is not this worker's own
+	// counts as no report here: an ineligible nested file never lets release
+	// treat a missing report as delivered (flat and scratch keep their
+	// historical behavior).
+	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
 	// A participant of an active collaboration is never released — not with
 	// --force: the cycle only ends through an explicit stop and finalize
 	// verdict, and a release must not pretend that outcome. Agents outside
@@ -286,7 +295,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			core.DieFriction(message, code, frictionLogPath, "release")
 		}
 	}
-	if !force && reportEmpty(report) {
+	if !force && reportEmpty(sd, agent, report) {
 		state := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
 		if state.State == "unavailable" {
 			if hcMode {
@@ -423,6 +432,13 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		return 4
 	}
 	core.RosterRemove(sd, agent)
+	// Every release drops the recorded opencode session id: without --close
+	// nothing else consumes it, and a record left behind could only be read
+	// as a later worker's session (SOH-619). The closed opencode path below
+	// reads it first and drops it itself.
+	if !closes || kind != "opencode" {
+		removeOpenCodeSessionRecord(sd, agent)
+	}
 	releaseReviewSnapshots(sd, agent, keepCopies, env, cwd)
 	releaseProcs(sd, agent, keepProcs, env)
 	_ = os.Remove(core.LastReportPath(sd, agent))
@@ -436,7 +452,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	if closes && kind == "opencode" {
-		releaseOpenCodeState(agent, wdir, field(7), env)
+		releaseOpenCodeState(sd, agent, wdir, field(7), env)
 	}
 
 	// hc has no layout to fix (herdr-app owns it): the regrid and the herd
@@ -468,24 +484,34 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
-	worktrees := exec.Command("git", "-C", wdir, "worktree", "list")
-	worktrees.Env = env.List()
-	if output, err := worktrees.Output(); err == nil {
-		leftovers := []string{}
-		for _, row := range strings.Split(string(output), "\n") {
-			if strings.Contains(row, "/.worktrees/") {
-				leftovers = append(leftovers, row)
-			}
-		}
-		if len(leftovers) > 0 {
-			_, _ = fmt.Fprintln(platform.Stdout, "leftover worktrees (not removed):")
-			for _, row := range leftovers {
-				_, _ = fmt.Fprintln(platform.Stdout, row)
-			}
-		}
-	}
+	releaseLeftoverWorktrees(wdir, env)
 	_, _ = fmt.Fprintf(platform.Stdout, "released %s\n", agent)
+	if closePane || force {
+		releasePlacarReminder(sd, agent, role, env, cwd)
+	}
 	return 0
+}
+
+// releasePlacarReminder prints the scoreboard line of the released agent's
+// slice after a closing release (SOH-584 fatia 3): exactly two stdout lines
+// when the roster role is an edit role and the slice has a row, nothing
+// otherwise. It is advisory: it never changes the exit code, never fails the
+// release and never prints to stderr — a read error is silence, and the
+// recover keeps even an unexpected panic inside the reminder from touching
+// the release outcome. The state dir is the one the release already resolved.
+func releasePlacarReminder(sd, agent, role string, env platform.Env, cwd string) {
+	defer func() {
+		_ = recover()
+	}()
+	if role == "" || !core.RoleIsEdit(role, env, cwd) {
+		return
+	}
+	line, ok := placar.SliceLineFor(sd, env, cwd, agent)
+	if !ok {
+		return
+	}
+	_, _ = fmt.Fprintf(platform.Stdout, "placar: %s\n", line)
+	_, _ = fmt.Fprintf(platform.Stdout, "placar: record this slice in the scoreboard this turn (soho placar prints all of them)\n")
 }
 
 // releaseEndedInProviderError reads only the released worker's own wait
@@ -692,11 +718,15 @@ func releaseProcs(sd, agent string, keepProcs bool, env platform.Env) {
 	}
 }
 
-func reportEmpty(report string) bool {
+// reportEmpty is the report-delivered gate on the release path: the anchored
+// stat, so a nested final entry replaced for a link (or any refused pointer)
+// counts as no report here — never an os.Stat reopen of the linked target.
+// Flat and scratch pointers keep the ordinary stat through core.StatReport.
+func reportEmpty(sd, agent, report string) bool {
 	if report == "" {
 		return true
 	}
-	info, err := os.Stat(report)
+	info, err := core.StatReport(sd, agent, report)
 	return err != nil || info.Size() == 0
 }
 
@@ -704,23 +734,58 @@ func reportEmpty(report string) bool {
 // it deletes the worker's own opencode session and then removes that
 // session's entries from the opencode TUI tab file, so a closed worker
 // leaves no session row and no dead tab behind. The session id is not in
-// the roster, so it is found read-only: `opencode session list` runs in the
+// the roster: dispatch records it under the state directory while the
+// worker's directory still exists (SOH-619), together with the roster start
+// stamp of the generation that recorded it, and the record deletes the
+// session even after the worktree is gone, running the CLI in the state
+// directory then. The record is used only when its stamp equals this
+// worker's start (started): a record left by an earlier worker of the name
+// names that worker's session, never this one's. Without a record of this
+// generation the id is found read-only: `opencode session list` runs in the
 // worker's own directory; the listing covers the whole project, which is
 // coarser than the directory, so only sessions filtered to that directory
 // and created since the roster row's start time, with a slack, are
 // candidates — the worker opens its session when soho spawns it, and a
-// second in-window session makes the pick ambiguous and deletes none. No other project's or worker's session row
-// or tab entry is read or touched, and the tab file is rewritten
-// atomically keeping every unrelated byte. When opencode is not on PATH or
-// neither of its state files exists, this is a silent skip: the worker
-// could not have used them. Any other failure is one stderr warning; the
-// release itself never fails here.
-func releaseOpenCodeState(agent, wdir, started string, env platform.Env) {
-	if wdir == "" {
-		return
-	}
+// second in-window session makes the pick ambiguous and deletes none. No
+// other project's or worker's session row or tab entry is read or touched,
+// and the tab file is rewritten atomically keeping every unrelated byte.
+// When neither of opencode's state files exists this is a silent skip: the
+// worker could not have used them. With a recorded id, a missing binary is
+// one warning and the tab entries are kept, because the session was not
+// deleted. Any other failure is one stderr warning (a worker with no record
+// and no directory gets the manual commands in it); the release itself
+// never fails here, and the record is dropped on every path because the
+// release is terminal.
+func releaseOpenCodeState(sd, agent, wdir, started string, env platform.Env) {
+	defer removeOpenCodeSessionRecord(sd, agent)
 	dbPath, tabsPath := opencodestate.Paths(env)
 	if !stateFileExists(dbPath) && !stateFileExists(tabsPath) {
+		return
+	}
+	if id, recorded := recordedOpenCodeSession(sd, agent, started); recorded {
+		// `opencode session delete` selects the session by id alone, so
+		// the worker's directory is only the preferred place to run it;
+		// after a worktree removal the state directory (which exists) is
+		// enough.
+		dir := wdir
+		if info, statErr := os.Stat(dir); dir == "" || statErr != nil || !info.IsDir() {
+			dir = sd
+		}
+		err := opencodestate.DeleteSession(env, dir, id)
+		if errors.Is(err, opencodestate.ErrOpenCodeNotFound) {
+			core.Warn(fmt.Sprintf("release: the opencode session %s of '%s' was not deleted (opencode is not on PATH); its tab entries were kept", id, agent), frictionLogPath, "release")
+			return
+		}
+		if err != nil {
+			core.Warn(fmt.Sprintf("release: the opencode session %s of '%s' was not deleted (%v); its tab entries were kept", id, agent, err), frictionLogPath, "release")
+			return
+		}
+		if _, err := opencodestate.RemoveTabs(env, id); err != nil {
+			core.Warn(fmt.Sprintf("release: the opencode tab entries of '%s' were not removed (%v); 'soho gc' does not reach them", agent, err), frictionLogPath, "release")
+		}
+		return
+	}
+	if wdir == "" {
 		return
 	}
 	notBefore, err := time.ParseInLocation("20060102T150405", started, time.Local) // core.NowStamp's layout
@@ -729,7 +794,7 @@ func releaseOpenCodeState(agent, wdir, started string, env platform.Env) {
 		return
 	}
 	if info, statErr := os.Stat(wdir); statErr != nil || !info.IsDir() {
-		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not cleaned (the directory %s is gone); opencode keeps the session and its tab", agent, wdir), frictionLogPath, "release")
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not cleaned (the directory %s is gone); run 'opencode session list' in a directory of that project and 'opencode session delete <id>'", agent, wdir), frictionLogPath, "release")
 		return
 	}
 	id, found, err := opencodestate.FindWorkerSession(env, wdir, notBefore)
@@ -745,12 +810,43 @@ func releaseOpenCodeState(agent, wdir, started string, env platform.Env) {
 	if !found {
 		return
 	}
-	if err := opencodestate.DeleteSession(env, wdir, id); err != nil {
+	err = opencodestate.DeleteSession(env, wdir, id)
+	if errors.Is(err, opencodestate.ErrOpenCodeNotFound) {
+		// The listing just ran, so this is a binary that left PATH in
+		// between; the lookup path keeps today's silent skip.
+		return
+	}
+	if err != nil {
 		core.Warn(fmt.Sprintf("release: the opencode session %s of '%s' was not deleted (%v); its tab entries were kept", id, agent, err), frictionLogPath, "release")
 		return
 	}
 	if _, err := opencodestate.RemoveTabs(env, id); err != nil {
 		core.Warn(fmt.Sprintf("release: the opencode tab entries of '%s' were not removed (%v); 'soho gc' does not reach them", agent, err), frictionLogPath, "release")
+	}
+}
+
+// recordedOpenCodeSession returns the id dispatch recorded for this worker
+// generation, if any. A record of an earlier generation, an older
+// one-column record and an unreadable one all count as none: release falls
+// back to the read-only lookup and drops the record.
+func recordedOpenCodeSession(sd, agent, started string) (string, bool) {
+	record, found, err := opencodestate.ReadSessionRecord(sd, agent)
+	if err != nil || !found || record.Started != started {
+		return "", false
+	}
+	return record.ID, true
+}
+
+// removeOpenCodeSessionRecord drops the recorded id once the worker is
+// released. The release is terminal, so a kept record could only ever be
+// read as a later worker's session.
+func removeOpenCodeSessionRecord(sd, agent string) {
+	path := opencodestate.SessionRecordPath(sd, agent)
+	if path == "" {
+		return
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		core.Warn(fmt.Sprintf("release: the recorded opencode session id of '%s' was not removed (%v); a later worker of that name would start from it", agent, err), frictionLogPath, "release")
 	}
 }
 
@@ -972,4 +1068,124 @@ func sweepTerminalListed(svc transport.Services, pane string) bool {
 		}
 	}
 	return false
+}
+
+// releaseWorktreeEntry is one entry of the NUL-separated porcelain worktree
+// listing, formatted the way `git worktree list` prints it.
+type releaseWorktreeEntry struct {
+	path   string
+	head   string
+	branch string
+	bare   bool
+}
+
+// row formats the entry: the path, two spaces, the abbreviated HEAD and the
+// branch, detached or bare fact.
+func (e releaseWorktreeEntry) row() string {
+	head := e.head
+	if len(head) > 7 {
+		head = head[:7]
+	}
+	fact := "(detached HEAD)"
+	switch {
+	case e.bare:
+		fact = "(bare)"
+	case e.branch != "":
+		fact = "[" + e.branch + "]"
+	}
+	return e.path + "  " + head + " " + fact
+}
+
+// releaseWorktreeList runs `git worktree list --porcelain -z` in wdir and
+// returns the rows of the worktrees whose path lives under a .worktrees/
+// directory, in the listing's order. The NUL-separated fields keep every path
+// raw — spaces, non-ASCII characters and newlines included — so the rows
+// carry the real path. A failing Git read returns none, as before.
+func releaseWorktreeList(wdir string, env platform.Env) []string {
+	cmd := exec.Command("git", "-C", wdir, "worktree", "list", "--porcelain", "-z")
+	cmd.Env = env.List()
+	output, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	rows := []string{}
+	cur := releaseWorktreeEntry{}
+	flush := func() {
+		if cur.path != "" && strings.Contains(cur.path, "/.worktrees/") {
+			rows = append(rows, cur.row())
+		}
+		cur = releaseWorktreeEntry{}
+	}
+	for _, field := range strings.Split(string(output), "\x00") {
+		if field == "" {
+			flush()
+			continue
+		}
+		switch {
+		case strings.HasPrefix(field, "worktree "):
+			flush()
+			cur.path = strings.TrimPrefix(field, "worktree ")
+		case strings.HasPrefix(field, "HEAD "):
+			cur.head = strings.TrimPrefix(field, "HEAD ")
+		case strings.HasPrefix(field, "branch "):
+			cur.branch = strings.TrimPrefix(strings.TrimPrefix(field, "branch "), "refs/heads/")
+		case field == "bare":
+			cur.bare = true
+		}
+	}
+	flush()
+	return rows
+}
+
+// releaseLeftoverWorktrees lists the worktrees of the released worker's
+// repository that live under a .worktrees/ directory, exactly as before, with
+// one separation: the worktrees whose HEAD is already integrated (the doctor
+// rule — clean and an ancestor of a published reference) are listed apart,
+// each with its removal command, the path quoted for a POSIX shell. Nothing
+// is removed; a failing Git read lists nothing, as before.
+func releaseLeftoverWorktrees(wdir string, env platform.Env) {
+	leftovers := releaseWorktreeList(wdir, env)
+	if len(leftovers) == 0 {
+		return
+	}
+	integrated := map[string]bool{}
+	for _, worktree := range doctor.DoctorWorktrees(wdir, env) {
+		if worktree.Integrated {
+			integrated[worktree.Path] = true
+		}
+	}
+	plain, merged := []string{}, []string{}
+	for _, row := range leftovers {
+		if path := releaseLeftoverRowPath(row, integrated); path != "" {
+			merged = append(merged, row+"  "+doctor.RemovalHint(path))
+			continue
+		}
+		plain = append(plain, row)
+	}
+	if len(plain) > 0 {
+		_, _ = fmt.Fprintln(platform.Stdout, "leftover worktrees (not removed):")
+		for _, row := range plain {
+			_, _ = fmt.Fprintln(platform.Stdout, row)
+		}
+	}
+	if len(merged) > 0 {
+		_, _ = fmt.Fprintln(platform.Stdout, "integrated leftover worktrees (not removed):")
+		for _, row := range merged {
+			_, _ = fmt.Fprintln(platform.Stdout, row)
+		}
+	}
+}
+
+// releaseLeftoverRowPath is the integrated worktree path a leftover row
+// belongs to — the row starts with the path and the character after it is a
+// space, so /wt2 is not /wt — or "" when no integrated path starts the row.
+// The longest match wins.
+func releaseLeftoverRowPath(row string, integrated map[string]bool) string {
+	best := ""
+	for path := range integrated {
+		if strings.HasPrefix(row, path) && len(row) > len(path) && row[len(path)] == ' ' && len(path) > len(best) {
+			best = path
+		}
+	}
+	return best
 }

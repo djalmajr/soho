@@ -35,12 +35,60 @@ const designBullet = "- **Design**: when the project has a root `DESIGN.md`, rea
 // peer-bullet upgrade.
 const designBulletAnchor = "- **Briefs are contracts**: goal, expected result, acceptance criteria with\n"
 
-// nativeBullet is the native Herdr Core line of the current generation (hc
-// standard v7, 2026-11-19): how workers and long runs are parented, how the
-// orchestrator is woken, and that its prompt never blocks. It is the single
-// source of the bullet text, spliced into the block before the Quota item and
-// installed in place by the legacy migration when the block predates it.
-const nativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- sh -c '<cmd>'`):\n  its exit note wakes the orchestrator. The orchestrator's prompt never\n  blocks: a soho worker stays alive after its report and sends no note, so\n  dispatch with `--no-wait`, arm `soho wait <agent> --wake` and end the\n  turn. When the note says done, run `soho wait <agent>` once; on a\n  checkpoint (exit 9), arm `--wake` again. No foreground\n  `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
+// sliceSizeBullet is the small-slice rule text of SOH-585 stage b2: it
+// describes what the tool already enforces — the chained stages (each with
+// a few files, its own proof and review, the next starting only after the
+// previous one is accepted) and the dispatch refusal of an oversized
+// edit-role brief (internal/dispatch/slice_size.go) with its
+// 'Slice size: large — <reason>' exception line. It is the single source of
+// the full block's item, spliced after the "Briefs are contracts" item;
+// the short variant carries the same rule as one physical line
+// (setupBlockShortBody).
+const sliceSizeBullet = "- **Small slices**: break a large slice into chained stages, each with a\n  few files, its own proof and its own review; the next stage starts only\n  after the previous one is accepted. Unless brief_lint=off, dispatch\n  refuses an edit-role brief whose Owned files exceed the slice size\n  limits, unless the brief carries one `Slice size: large — <reason>` line\n  with a non-empty reason outside fenced code.\n"
+
+// sliceSizeBulletAnchor is the exact opening line of the generated
+// "Workers never commit" item, the line the Small slices bullet precedes:
+// the in-place installation only fires on the unedited generated line,
+// exactly like the design bullet's.
+const sliceSizeBulletAnchor = "- Workers never commit, push or open PRs; the orchestrator owns git.\n"
+
+// tmpWorktreeRule is the owner's temporaries and worktrees rule (SOH-582),
+// the sentence the current generation appends to the scratch-state item:
+// work temporaries (gate, log, copy, script, verification worktree) live in
+// the project's `.tmp/<task>/` and worktrees in the project's `.worktrees/`,
+// never in the system temp directory unless the report declares a concrete
+// reason (a `soho mutation-copy` copy, registered for `soho gc`, may use
+// TMPDIR), an integrated worktree is removed in the merge turn, and a
+// candidate or trial is finished or discarded before moving on. It is the
+// single source of the sentence: setupBlockRest splices it into the block,
+// and the legacy migration installs it in place (installTmpWorktreeRule)
+// when the block predates it.
+const tmpWorktreeRule = " Work temporaries (gate, log, copy, script,\n  verification worktree) live in the project's `.tmp/<task>/` and\n  worktrees in the project's `.worktrees/`, never in the system temp\n  directory unless the report declares a concrete reason (a short Unix\n  socket path); a `soho mutation-copy` copy may use `TMPDIR` (it is\n  registered and `soho gc` removes it); an integrated worktree is\n  removed in the merge turn, and a candidate or trial is finished or\n  discarded before moving on."
+
+// scratchRuleItem is the exact generated scratch-state item the temporaries
+// rule appends to (SOH-582): the whole item from its opening line to the
+// generated tail. It is the single source both setupBlockRest splices into
+// the block and the legacy migration compares against
+// (installTmpWorktreeRule), which only fires on the whole, unedited item:
+// the item is compared up to the next item or the end of the block, so any
+// continuation or change leaves the edited item as it is.
+const scratchRuleItem = "- How many panes, which assistant and model run each role, and their effort\n" +
+	"  come from the configuration (`.agents/soho.conf`, the user file,\n" +
+	"  the session layer), not from this block: the skill's `explain` and\n" +
+	"  `config` commands show what is in effect. Project roles override the\n" +
+	"  skill's in `.agents/soho-roles/<role>.md`; scratch state lives in\n" +
+	"  `.soho/` (git-ignored)."
+
+// nativeBullet is the native Herdr Core line of the current generation
+// (hc standard v7, 2026-11-19; H6, 2026-12-05; H6 fix, 2026-12-05; H6 dash
+// fix, 2026-12-05): how workers and long runs are parented, that a child's
+// output stays visible and its exit status is preserved (bash -o pipefail
+// under tee, the command's exit code kept in the note — dash does not
+// implement set -o pipefail), how the orchestrator is woken, and that its
+// prompt never blocks. It is the single source of the bullet text, spliced
+// into the block before the Quota item and installed in place by the legacy
+// migration when the block predates it.
+const nativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
 
 // previousNativeBullets are the exact native Core lines of the recognized
 // generations before v7: the v6 wake-arming bullet (which still kept the
@@ -65,7 +113,7 @@ const previousNativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers a
 // the line the native bullet precedes.
 const nativeBulletAnchor = "- Quota (exit 11) stops that worker. Ask the user before switching the\n"
 
-const setupBlockRest = "- **Briefs are contracts**: goal, expected result, acceptance criteria with\n  the command that proves each one, decisions already made, owned and\n  forbidden files, report format. Workers never invent names, flags,\n  endpoints, credentials or requirements; what the brief leaves open comes\n  back as an open question and is answered in the next brief.\n- Workers never commit, push or open PRs; the orchestrator owns git.\n- The orchestrator is the planner. `spawn planner` opens no pane.\n- Every code slice gets a reviewer before push,\n  including code the orchestrator wrote itself.\n- The only completion signal is the worker's report file (`dispatch`,\n  `wait`, `status`); never poll agent state by hand. A busy worker is not a\n  reason for another pane: `wait`, then dispatch.\n" + nativeBullet + "- Quota (exit 11) stops that worker. Ask the user before switching the\n  assistant, waiting, taking the slice, or pausing.\n- How many panes, which assistant and model run each role, and their effort\n  come from the configuration (`.agents/soho.conf`, the user file,\n  the session layer), not from this block: the skill's `explain` and\n  `config` commands show what is in effect. Project roles override the\n  skill's in `.agents/soho-roles/<role>.md`; scratch state lives in\n  `.soho/` (git-ignored).\n"
+const setupBlockRest = "- **Briefs are contracts**: goal, expected result, acceptance criteria with\n  the command that proves each one, decisions already made, owned and\n  forbidden files, report format. Workers never invent names, flags,\n  endpoints, credentials or requirements; what the brief leaves open comes\n  back as an open question and is answered in the next brief.\n" + sliceSizeBullet + "- Workers never commit, push or open PRs; the orchestrator owns git.\n- The orchestrator is the planner. `spawn planner` opens no pane.\n- Every code slice gets a reviewer before push,\n  including code the orchestrator wrote itself.\n- The only completion signal is the worker's report file (`dispatch`,\n  `wait`, `status`); never poll agent state by hand. A busy worker is not a\n  reason for another pane: `wait`, then dispatch.\n" + nativeBullet + "- Quota (exit 11) stops that worker. Ask the user before switching the\n  assistant, waiting, taking the slice, or pausing.\n" + scratchRuleItem + tmpWorktreeRule + "\n"
 
 // compactPeerBullet is the generated "Peer messages" item of the current
 // generation: the compact opening line (the message id inside the tag) plus
@@ -78,6 +126,41 @@ const compactPeerBullet = "- **Peer messages**: text that starts with the openin
 const setupBlockTail = "- Refresh this block and the hooks by loading `/soho` and running its\n  `setup` command from the project root.\n<!-- soho:end -->\n"
 
 var setupBlockText = setupBlockHead + designBullet + setupBlockRest + compactPeerBullet + setupBlockTail
+
+// The setup.block configuration key selects the instruction-block variant
+// (G1): full, the generated contract block every project gets by default,
+// or short, the condensed block this repository's AGENTS.md carries. The
+// setup layer validates the configured value (setupBlockVariant) before it
+// assembles a block, so an unsupported value never reaches a write.
+const (
+	SetupBlockFull  = "full"
+	SetupBlockShort = "short"
+)
+
+// setupBlockShortOpening is the short variant's opening paragraph: the same
+// rules as the full block's opening, condensed, one physical line.
+const setupBlockShortOpening = "Load `/soho` before planning non-trivial work inside Herdr (`HERDR_ENV=1` on legacy TUI, `SOHO_TRANSPORT=hc` on native Core). The calling agent plans, briefs, dispatches, collects reports, integrates, runs gates and owns Git. Workers never commit, push or open PRs. `spawn planner` opens no pane.\n"
+
+// setupBlockShortBody is the short variant's items: one physical line per
+// item, the form this repository's AGENTS.md carries. The Core item states
+// the H6 output rule (tee under bash -o pipefail, the command's exit code
+// kept in the note, timestamped state lines) and the checkpoint or timeout
+// re-arm, as the full block's native bullet does.
+const setupBlockShortBody = "- Delegate research spanning several files, repositories or tools, parallel or multi-file slices, UI under a design contract, auth, secrets, input handling and work requiring review. Handle questions, quick checks and small docs or config changes directly. Every code slice, including the orchestrator's, gets review before push. For UI, read root `DESIGN.md` and the affected spec under `design/` when present, then run its design validation.\n" +
+	"- Write one brief per slice with its goal, result, acceptance commands, settled decisions, owned and forbidden files, and report format. Workers report open questions for the next brief and may not invent names, flags, endpoints, credentials or requirements.\n" +
+	"- Break a large slice into chained stages, each with a few files, its own proof and its own review; the next stage starts only after the previous one is accepted. Unless brief_lint=off, dispatch refuses an edit-role brief whose Owned files exceed the slice size limits, unless the brief carries one `Slice size: large — <reason>` line with a non-empty reason outside fenced code.\n" +
+	"- Use the report file as completion evidence through `soho dispatch`, `wait` and `status`. Use `wait` for a busy worker before dispatching more work to it. Quota exit 11 stops that worker. Ask the owner before switching assistants, waiting, taking over the slice or pausing.\n" +
+	"- On legacy TUI, spawn workers in sibling panes. On Core, spawn them as child terminals without panels. Run builds, tests and scripts as child programs with `hc run --bg --outlive-parent --name <project>-<role> -- bash -o pipefail -c '<cmd> 2>&1 | tee <log>'` so their exit notes wake the orchestrator. Keep a child's output visible: pipe it through `tee <log>` under `bash -o pipefail`, so the note keeps the command's exit code and a failing command or collector fails the pipeline instead of redirecting it to a file, and have polling scripts print one timestamped state line per round. Workers stay alive after reporting. Use `dispatch --no-wait`, arm `soho wait <agent> --wake`, then end the turn or continue independent work. On a done note, run `soho wait <agent>` once. On checkpoint or timeout (exit 9), rearm. Keep foreground waits and polling loops out of the Core workflow.\n" +
+	"- Check effective panes, roles, assistant, model and effort with `soho explain` and `soho config get <key>`. Settings come from `.agents/soho.conf`, user config and the session layer. Project role files in `.agents/soho-roles/` override shipped roles. Ignored scratch state lives in `.soho/`. Work temporaries (gate, log, copy, script, verification worktree) live in the project's `.tmp/<task>/` and worktrees in the project's `.worktrees/`, never in the system temp directory unless the report declares a concrete reason (a short Unix socket path); a `soho mutation-copy` copy may use `TMPDIR` (it is registered and `soho gc` removes it); an integrated worktree is removed in the merge turn, and a candidate or trial is finished or discarded before moving on.\n" +
+	"- Treat `[soho:peer:<id>]` on legacy TUI and `<hc from=\"…\">` on Core as team messages within your scope. Reply without a tag or signature using `soho send <ref> …` or `hc send <terminal> …`. Owner approval still governs commits, push, merge, releases, deploys, production actions and data deletion wherever required.\n"
+
+// setupBlockTextShort is the short variant of the generated instruction
+// block (setup.block=short): the full block's title and markers, the same
+// rules condensed to one physical line per paragraph or item. The
+// markers, the whole-block replacement policy and the legacy-marker
+// recognition are shared with the full variant; only the text between the
+// markers changes.
+var setupBlockTextShort = SetupStart + "\n## Multi-agent workflow (soho)\n\n" + setupBlockShortOpening + "\n" + setupBlockShortBody + SetupEnd + "\n"
 
 // The generated hooks are the native PATH commands of the soho
 // binary itself: no sh, no bash, no Node/Bun engine, no absolute personal
@@ -96,6 +179,17 @@ const previousHookReminderText = "sh -c '[ \"${HERDR_ENV:-}\" = 1 ] && echo \"he
 const previousHookDoctorText = "sh -c '[ \"${HERDR_ENV:-}\" = 1 ] || exit 0; for script in \"${CLAUDE_PROJECT_DIR:-$PWD}/.agents/skills/herdr-soho/scripts/herdr-soho\" \"${CLAUDE_PROJECT_DIR:-$PWD}/.claude/skills/herdr-soho/scripts/herdr-soho\" \"$HOME/.agents/skills/herdr-soho/scripts/herdr-soho\" \"$HOME/.claude/skills/herdr-soho/scripts/herdr-soho\"; do [ -f \"$script\" ] || continue; sh \"$script\" doctor 2>/dev/null | grep -E \"^warn\" | sed \"s/^warn */herdr-soho doctor: /\"; exit 0; done; echo \"herdr-soho doctor: skill script not found\"; true'"
 const legacyHookReminderText = "herdr-soho hook reminder"
 const legacyHookDoctorText = "herdr-soho hook doctor"
+
+// SetupBlockFor returns the instruction block of the named variant
+// (setup.block): SetupBlockShort selects the condensed block, any other
+// value the full generated block. The setup layer validates the configured
+// value before it calls this.
+func SetupBlockFor(variant string) string {
+	if variant == SetupBlockShort {
+		return setupBlockTextShort
+	}
+	return setupBlockText
+}
 
 func SetupBlock() string        { return setupBlockText }
 func SetupHookReminder() string { return setupHookReminderText }
@@ -157,15 +251,24 @@ func LegacyHookDoctor() string      { return legacyHookDoctorText }
 // block, a cross-kind close, or a line holding both markers refuses, so a
 // broken block can never truncate the file or be silently rewritten.
 func SetupBlockResult(content *string) *string {
+	return SetupBlockResultFor(content, SetupBlockFull)
+}
+
+// SetupBlockResultFor is SetupBlockResult with the block variant: the
+// named variant replaces everything between the markers and is the block
+// appended to a file that holds no marker line. The legacy-marker
+// recognition (renameLegacyBlock) is variant-independent: it upgrades a
+// herdr-soho block in place and stays as it is.
+func SetupBlockResultFor(content *string, variant string) *string {
 	if content == nil {
-		block := SetupBlock()
+		block := SetupBlockFor(variant)
 		return &block
 	}
 	text := *content
 	if strings.Contains(text, LegacySetupStart) && !strings.Contains(text, SetupStart) && !strings.Contains(text, SetupEnd) {
 		return renameLegacyBlock(text)
 	}
-	blockNoNewline := strings.TrimSuffix(SetupBlock(), "\n")
+	blockNoNewline := strings.TrimSuffix(SetupBlockFor(variant), "\n")
 	lines := strings.Split(text, "\n")
 	if strings.HasSuffix(text, "\n") {
 		lines = lines[:len(lines)-1]
@@ -231,7 +334,7 @@ func SetupBlockResult(content *string) *string {
 		if value != "" && !strings.HasSuffix(value, "\n") {
 			value += "\n"
 		}
-		result := value + "\n" + SetupBlock()
+		result := value + "\n" + SetupBlockFor(variant)
 		return &result
 	}
 	result := ""
@@ -295,7 +398,9 @@ func renameLegacyBlock(content string) *string {
 	result = upgradeTransportBlock(result)
 	result = upgradeNativeBullet(result)
 	result = installDesignBullet(result)
+	result = installSliceSizeBullet(result)
 	result = installNativeBullet(result)
+	result = installTmpWorktreeRule(result)
 	return &result
 }
 
@@ -330,7 +435,10 @@ func upgradeTransportBlock(content string) string {
 	if at >= 0 {
 		at++
 		after := at + len(previousCompactPeerBullet)
-		if !strings.HasPrefix(block[after:], "  ") {
+		// A continuation line the project added (any leading whitespace, a
+		// space or a tab — continuedItem, SOH-586) makes the item an edited
+		// one, left as it is.
+		if !continuedItem(block[after:]) {
 			block = block[:at] + compactPeerBullet + block[after:]
 		}
 	}
@@ -350,9 +458,10 @@ func upgradePeerBullet(content string) string {
 	}
 	at++
 	// The whole item must be the previous bullet: a continuation line the
-	// project added (two-space indent) makes it an edited bullet.
+	// project added (any leading whitespace, a space or a tab —
+	// continuedItem, SOH-586) makes it an edited bullet.
 	after := at + len(previousPeerBullet)
-	if strings.HasPrefix(block[after:], "  ") {
+	if continuedItem(block[after:]) {
 		return content
 	}
 	block = block[:at] + compactPeerBullet + block[after:]
@@ -364,22 +473,50 @@ func upgradePeerBullet(content string) string {
 // the peer bullet: the legacy generation predates the line, so the exact
 // unedited generated block gains it in place, right before the generated
 // "Briefs are contracts" item it precedes. A block that already carries the
-// line, or one whose anchor line the project edited, is left as it is, and
-// the next setup replaces the whole block as usual.
+// line inside its markers, or one whose anchor line the project edited, is
+// left as it is, and the next setup replaces the whole block as usual. The
+// "already carries the line" check stays inside the marker-delimited block
+// (SOH-586): a copy of the bullet elsewhere in the file never suppresses the
+// installation, the way installTmpWorktreeRule's check does.
 func installDesignBullet(content string) string {
-	if strings.Contains(content, designBullet) {
-		return content
-	}
 	start, end := strings.Index(content, SetupStart), strings.Index(content, SetupEnd)
 	if start < 0 || end < start {
 		return content
 	}
 	block := content[start:end]
+	if strings.Contains(block, designBullet) {
+		return content
+	}
 	at := strings.Index(block, designBulletAnchor)
 	if at < 0 {
 		return content
 	}
 	block = block[:at] + designBullet + block[at:]
+	return content[:start] + block + content[end:]
+}
+
+// installSliceSizeBullet installs the current generation's Small slices
+// item (SOH-585 stage b2) in a migrated legacy block, the way
+// installDesignBullet installs the design bullet: the legacy generation
+// predates the item, so the exact unedited generated block gains it in
+// place, right before the generated "Workers never commit" item it
+// precedes. A block that already carries the item inside its markers, or
+// whose anchor line the project edited, is left as it is, and the next
+// setup replaces the whole block as usual.
+func installSliceSizeBullet(content string) string {
+	start, end := strings.Index(content, SetupStart), strings.Index(content, SetupEnd)
+	if start < 0 || end < start {
+		return content
+	}
+	block := content[start:end]
+	if strings.Contains(block, sliceSizeBullet) {
+		return content
+	}
+	at := strings.Index(block, sliceSizeBulletAnchor)
+	if at < 0 {
+		return content
+	}
+	block = block[:at] + sliceSizeBullet + block[at:]
 	return content[:start] + block + content[end:]
 }
 
@@ -419,18 +556,20 @@ func upgradeNativeBullet(content string) string {
 }
 
 // installNativeBullet adds the native Core bullet before the Quota item of a
-// migrated legacy block that predates it; a block that already holds it, or
-// an item of that name the project edited, or has no exact Quota line, is
-// left as it is.
+// migrated legacy block that predates it; a block that already holds it
+// inside its markers, or an item of that name the project edited, or has no
+// exact Quota line, is left as it is. The "already holds it" checks stay
+// inside the marker-delimited block (SOH-586): a copy of the bullet
+// elsewhere in the file never suppresses the installation.
 func installNativeBullet(content string) string {
-	if strings.Contains(content, nativeBullet) {
-		return content
-	}
 	start, end := strings.Index(content, SetupStart), strings.Index(content, SetupEnd)
 	if start < 0 || end < start {
 		return content
 	}
 	block := content[start:end]
+	if strings.Contains(block, nativeBullet) {
+		return content
+	}
 	if strings.Contains(block, "\n- **Native Core**") {
 		return content
 	}
@@ -440,6 +579,42 @@ func installNativeBullet(content string) string {
 	}
 	at++
 	block = block[:at] + nativeBullet + block[at:]
+	return content[:start] + block + content[end:]
+}
+
+// installTmpWorktreeRule appends the owner's temporaries and worktrees
+// sentence (tmpWorktreeRule) to the exact generated scratch-state item of a
+// migrated legacy block that predates it: the installation only fires when
+// the legacy item is whole and identical to the generated text, compared up
+// to the next item, the end of the block or the item's own final newline, so
+// an item the project edited (any continuation or change) is left as it is.
+// The "already carries the sentence" check stays inside the marker-delimited
+// block: a copy of the sentence elsewhere in the file never suppresses the
+// installation, and the next setup replaces the whole block as usual.
+func installTmpWorktreeRule(content string) string {
+	start, end := strings.Index(content, SetupStart), strings.Index(content, SetupEnd)
+	if start < 0 || end < start {
+		return content
+	}
+	block := content[start:end]
+	if strings.Contains(block, tmpWorktreeRule) {
+		return content
+	}
+	at := strings.Index(block, scratchRuleItem)
+	if at < 0 {
+		return content
+	}
+	// The item ends at the generated tail: what follows is the next item or
+	// the end of the block. When the item is the last one, the rest up to
+	// the end marker is only its final newline, and that isolated newline
+	// ends the item too (SOH-586). A continuation line, a blank line or any
+	// appended text makes the item an edited one, left as it is.
+	rest := block[at+len(scratchRuleItem):]
+	if rest != "" && rest != "\n" && !strings.HasPrefix(rest, "\n- ") {
+		return content
+	}
+	at += len(scratchRuleItem)
+	block = block[:at] + tmpWorktreeRule + block[at:]
 	return content[:start] + block + content[end:]
 }
 

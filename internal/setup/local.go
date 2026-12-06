@@ -459,6 +459,12 @@ func localRels(root string, ctx *core.Config, env platform.Env, cwd string) []st
 	return rels
 }
 
+// resourceExcludeRels are the soho resource directories the local setup
+// hides through the git exclude file (SOH-581, decision 6): .tmp/ and
+// .worktrees/ under the project root, with the same idempotency as the
+// state dir line.
+func resourceExcludeRels() []string { return []string{".tmp", ".worktrees"} }
+
 // changedNote is the state clause of the no-effect refusal messages: the
 // pre-migration pass can promise that nothing changed; the post-migration
 // pass, and the write-phase probes, may not, because the name migrations —
@@ -486,8 +492,8 @@ func refuseUnignorableStateDir(root string, ctx *core.Config, env platform.Env, 
 	}
 }
 
-func refuseTrackedLocal(root string, env platform.Env, cmdName string, cache *setupTracking) {
-	if _, note := trackedClaudeBlock(root, env, cache); note != "" {
+func refuseTrackedLocal(root string, ctx *core.Config, env platform.Env, cmdName string, cache *setupTracking) {
+	if _, note := trackedClaudeBlock(root, ctx, env, cache); note != "" {
 		return
 	}
 	file := filepath.Join(root, localInstructionFile)
@@ -717,7 +723,8 @@ func preflightLocalExcludes(root string, rels []string, env platform.Env, cmdNam
 }
 
 func planLocalExcludes(root string, ctx *core.Config, env platform.Env, cwd, cmdName string) *localExcludePlan {
-	return preflightLocalExcludes(root, localRels(root, ctx, env, cwd), env, cmdName, false, false)
+	rels := append(localRels(root, ctx, env, cwd), resourceExcludeRels()...)
+	return preflightLocalExcludes(root, rels, env, cmdName, false, false)
 }
 
 func localTarget(root string) string { return filepath.Join(root, localInstructionFile) }
@@ -858,7 +865,7 @@ func excludeAfterText(current string, entries []string) string {
 }
 
 // trackedClaudeBlock finds the instruction file Claude reads, following its symlink.
-func trackedClaudeBlock(root string, env platform.Env, cache *setupTracking) (string, string) {
+func trackedClaudeBlock(root string, ctx *core.Config, env platform.Env, cache *setupTracking) (string, string) {
 	file := filepath.Join(root, "CLAUDE.md")
 	resolved, err := filepath.EvalSymlinks(file)
 	if err != nil {
@@ -875,7 +882,7 @@ func trackedClaudeBlock(root string, env platform.Env, cache *setupTracking) (st
 	if err != nil || !hasCompleteSetupBlock(raw) {
 		return "", ""
 	}
-	next := setuptext.SetupBlockResult(&raw)
+	next := setuptext.SetupBlockResultFor(&raw, setupBlockVariant(ctx, env))
 	hint := ""
 	if next != nil && *next != raw {
 		hint = " (its block is older: refresh it with 'soho setup' on a work branch)"

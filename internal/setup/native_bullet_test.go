@@ -27,7 +27,7 @@ func TestSetupWriteBlockMigratesTheNativeBullet(t *testing.T) {
 	current := setuptext.SetupBlock()
 	bullet := current[strings.Index(current, "- **Native Core**"):]
 	bullet = bullet[:strings.Index(bullet, "- Quota")]
-	if !strings.Contains(bullet, "The orchestrator's prompt never\n  blocks") || !strings.Contains(v6NativeBullet, "keeps its turn open") || strings.Contains(preWakeNativeBullet, "--wake") {
+	if !strings.Contains(bullet, "orchestrator's prompt never blocks:") || !strings.Contains(v6NativeBullet, "keeps its turn open") || strings.Contains(preWakeNativeBullet, "--wake") {
 		t.Fatalf("fixtures: current bullet %q", bullet)
 	}
 	legacy := func(block string) string { return strings.ReplaceAll(block, "soho", "herdr-soho") }
@@ -39,7 +39,7 @@ func TestSetupWriteBlockMigratesTheNativeBullet(t *testing.T) {
 		return legacy(strings.Replace(current, bullet, previous+tabContinuation, 1))
 	}
 	keptTab := func(c string) bool {
-		return strings.Contains(c, tabContinuation) && strings.Count(c, "- **Native Core**") == 1 && !strings.Contains(c, "prompt never\n  blocks")
+		return strings.Contains(c, tabContinuation) && strings.Count(c, "- **Native Core**") == 1 && !strings.Contains(c, "orchestrator's prompt never blocks:")
 	}
 	cases := []struct {
 		name       string
@@ -55,7 +55,7 @@ func TestSetupWriteBlockMigratesTheNativeBullet(t *testing.T) {
 		// A current-marker block is managed text: the edit survives the
 		// migration and the next setup replaces the block as usual.
 		{"edited bullet is kept", legacy(strings.Replace(current, bullet, strings.Replace(v6NativeBullet, "keeps its turn open", "never closes its turn", 1), 1)), func(c string) bool {
-			return strings.Contains(c, "never closes its turn") && strings.Count(c, "- **Native Core**") == 1 && !strings.Contains(c, "prompt never\n  blocks")
+			return strings.Contains(c, "never closes its turn") && strings.Count(c, "- **Native Core**") == 1 && !strings.Contains(c, "orchestrator's prompt never blocks:")
 		}, "updated"},
 	}
 	// The canonical instruction file and the --local one use one writer.
@@ -66,14 +66,14 @@ func TestSetupWriteBlockMigratesTheNativeBullet(t *testing.T) {
 				if err := os.WriteFile(file, []byte("before\n"+tc.block+"after\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if verb := setupWriteBlock(file); verb != "updated" {
+				if verb := setupWriteBlock(file, setuptext.SetupBlockFull); verb != "updated" {
 					t.Fatalf("verb %q, want updated", verb)
 				}
 				got, err := os.ReadFile(file)
 				if err != nil || !tc.want(string(got)) {
 					t.Fatalf("content after setup (err=%v):\n%s", err, got)
 				}
-				if verb := setupWriteBlock(file); verb != tc.secondVerb {
+				if verb := setupWriteBlock(file, setuptext.SetupBlockFull); verb != tc.secondVerb {
 					t.Fatalf("second setup run: verb %q, want %q", verb, tc.secondVerb)
 				}
 			})

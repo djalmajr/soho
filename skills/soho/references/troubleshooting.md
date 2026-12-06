@@ -435,6 +435,12 @@ The dedicated refusal says `HERDR_PANE_ID='<id>' cannot identify this Codex exec
 - **What is checked:** only when the tree misses the shell, `soho` compares sessions. `S` is this process's `CLAUDE_CODE_SESSION_ID` (a lower-case UUID, otherwise nothing changes). `A` is the pane's `agent_session` from `herdr pane get <pane>` (agent `claude`, kind `id`, a lower-case UUID). `A == S`, or the transcript of `A` (`<claude dir>/projects/*/<A>.jsonl`, exactly one file; `CLAUDE_CONFIG_DIR`, else `<home>/.claude`) ending in a `continued-in` record whose `continuedInSessionId` is `S` (at most 2 hops, the last 64 KiB, at most 4 destinations per hop), makes the pane verified: the command acts and writes no line. Only record types and session ids are read, never message content. Anything else — no `S`, `pane get` failing, a missing or ambiguous transcript, a longer chain — keeps the refusal. The check is a guard against an id inherited by accident, not a security boundary: a process that sets its own environment can set `CLAUDE_CODE_SESSION_ID` too. The `continued-in` record and `CLAUDE_CODE_SESSION_ID` are Claude Code internals, measured on Claude Code 2.1.302 and 2.1.303.
 - **Do:** run the command from the pane that shows this session (the line names it when it is the only one), or with `HERDR_PANE_ID=<that pane>`; soho never switches pane by itself. A new `soho init` in the pane that hosts this agent fixes the inherited environment. Or set `caller_check=warn` to keep acting with the warning logged, or `off` to disable the check. Deliberate delegation by another pane is `SOHO_DELEGATED_PANE=<pane>` (the panel plugin sets it itself for the focused pane); an unreadable `shell_pid` or a failed ancestry read never refuses.
 
+## A command from a Claude Code background job refuses: `HC_TERMINAL_ID` was inherited from the daemon
+
+- **Symptom:** `soho: <command>: this process is a Claude Code background job; HC_TERMINAL_ID='<id>' was inherited from the daemon that started it and is not verified; run 'soho bind <terminal>' with the terminal that shows this session`, exit 2.
+- **Cause:** under `transport=hc` the job runs with the terminal id of the process that started the Claude Code daemon. Acting with it would spawn, dispatch or record state in the name of another terminal, so `caller_check=refuse` stops the command before any effect.
+- **Do:** from the job, run `soho bind <terminal>` with the terminal that shows this session (the one the desktop shows for the job), then repeat the command. `soho doctor` lists the bindings. `caller_check=warn` keeps acting with the warning, and `off` disables the gate.
+
 ## `settled-no-report` after removing a worktree
 
 - **Symptom:** a worker settles without a report after its worktree was removed, and Codex hooks fail with `No such file or directory`.
@@ -446,3 +452,15 @@ The dedicated refusal says `HERDR_PANE_ID='<id>' cannot identify this Codex exec
 - **Symptom:** `soho doctor`, `soho setup` or a fresh Grok `spawn` prints `grok may execute the same configured Claude hooks; set [compat.claude] hooks=false in Grok config or GROK_CLAUDE_HOOKS_ENABLED=0 to opt out`.
 - **Cause:** xAI documents that Grok scans global and project Claude hooks by default. Soho reads the visible Claude hook files and the documented compatibility setting; it does not launch Grok or read hook commands into the warning.
 - **Do:** set `[compat.claude] hooks=false` in Grok config or `GROK_CLAUDE_HOOKS_ENABLED=0` when those hooks must not also run under Grok. With no configured hooks, an effective opt-out or an unprovable config layer the warning stays quiet; the warning check itself edits neither Grok config nor Claude hook files.
+
+## `doctor` warns: the session's orchestrator record names another terminal
+
+- **Symptom:** `soho doctor` (transport=hc) prints `orchestrator record of session <s> names <A>; this terminal is <B>: an incomplete handoff or a second terminal in the session; run 'soho handoff <B>' from <A>, or close <B>`.
+- **Cause:** the session's private orchestrator record (`<state>/orchestrator.json`) names terminal A, and this doctor runs in terminal B — live and outside the session's worker roster. Either a `soho handoff` left the record behind (the target was labeled but the record was not rewritten), or B is a second terminal opened with the same session.
+- **Do:** from A run `soho handoff <B>` to move the orchestration to B, or close B. A roster worker, a `wake-` child, an orchestrator child that is not an assistant, a finished terminal and a terminal of another project never trigger the warning; a failed terminal listing prints one `unverified` note instead.
+
+## `doctor` warns: the session has two live non-worker terminals
+
+- **Symptom:** `soho doctor` (transport=hc) prints `session <s> has two live non-worker terminals (<caller>, <other>); only one orchestrates: close <other>, or run 'soho handoff <other>' to move the session there`.
+- **Cause:** the session's record names this terminal, and another live terminal resolves the same session — usually the old orchestrator's terminal still open after a handoff, keeping its `soho.session` label. Roster workers, `wake-` children, orchestrator children that are not assistants, finished terminals and terminals of another project never count.
+- **Do:** close `<other>`, or run `soho handoff <other>` from this terminal to move the orchestration there; until then only one terminal should dispatch, wait or release the session.

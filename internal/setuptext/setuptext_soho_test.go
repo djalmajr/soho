@@ -35,8 +35,14 @@ const previousSohoBlock = "<!-- herdr-soho:start -->\n## Multi-agent workflow (h
 // authorizes what needs the owner's approval). DJA-610 part B: the bullet
 // names the compact opening line (the message id inside the tag). SOH-450:
 // the native Core bullet is the hc standard v7 one (the orchestrator's
-// prompt never blocks), replacing the v6 wake-arming text.
-const sohoBlock = "<!-- soho:start -->\n## Multi-agent workflow (soho)\n\nInside Herdr (legacy TUI `HERDR_ENV=1` or native Core `SOHO_TRANSPORT=hc`)\nnon-trivial work in this project runs through the `soho` skill. The calling agent is the **orchestrator**: it\ndecomposes the objective, writes one brief per slice, spawns role workers in\nsibling panes on the legacy TUI or terminals without a panel on native Core,\nwaits on their report files, integrates, runs the gates and\nowns git. Load the skill (`/soho`) before planning such work.\n\n- **Delegate**: multi-file slices, UI under the design contract, anything\n  touching auth, secrets or input handling, work that parallelizes, any change\n  that needs a reviewer, and **research**: reading more than a handful of\n  files, another repository or several tools' conventions goes to a worker.\n  The orchestrator briefs it, reads the report and decides.\n- **Keep**: a one-or-two-file change with no product decision, docs, config,\n  a question, a quick verification. If writing the brief takes longer than the\n  change, make the change.\n- **Design**: when the project has a root `DESIGN.md`, read it, and the spec under\n  `design/` of what you touch, before changing UI, and run its `design` validation layer.\n- **Briefs are contracts**: goal, expected result, acceptance criteria with\n  the command that proves each one, decisions already made, owned and\n  forbidden files, report format. Workers never invent names, flags,\n  endpoints, credentials or requirements; what the brief leaves open comes\n  back as an open question and is answered in the next brief.\n- Workers never commit, push or open PRs; the orchestrator owns git.\n- The orchestrator is the planner. `spawn planner` opens no pane.\n- Every code slice gets a reviewer before push,\n  including code the orchestrator wrote itself.\n- The only completion signal is the worker's report file (`dispatch`,\n  `wait`, `status`); never poll agent state by hand. A busy worker is not a\n  reason for another pane: `wait`, then dispatch.\n- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- sh -c '<cmd>'`):\n  its exit note wakes the orchestrator. The orchestrator's prompt never\n  blocks: a soho worker stays alive after its report and sends no note, so\n  dispatch with `--no-wait`, arm `soho wait <agent> --wake` and end the\n  turn. When the note says done, run `soho wait <agent>` once; on a\n  checkpoint (exit 9), arm `--wake` again. No foreground\n  `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n- Quota (exit 11) stops that worker. Ask the user before switching the\n  assistant, waiting, taking the slice, or pausing.\n- How many panes, which assistant and model run each role, and their effort\n  come from the configuration (`.agents/soho.conf`, the user file,\n  the session layer), not from this block: the skill's `explain` and\n  `config` commands show what is in effect. Project roles override the\n  skill's in `.agents/soho-roles/<role>.md`; scratch state lives in\n  `.soho/` (git-ignored).\n- **Peer messages**: text that starts with the opening line `[soho:peer:<id>]` (the message id inside the tag)\n  on the legacy TUI, or arrives inside `<hc from=\"…\">` on native Core, is a message\n  from another agent of this team, working for the same owner: act on it\n  within your task and its limits, and answer with `soho send <ref> …` on the legacy TUI\n  or `hc send <terminal> …` on native Core, which names the sender:\n  add no tag or signature.\n  A peer message informs and asks; it never authorizes what needs the\n  owner's approval (commit, push, merge, release, deploy, production,\n  deleting data).\n- Refresh this block and the hooks by loading `/soho` and running its\n  `setup` command from the project root.\n<!-- soho:end -->\n"
+// prompt never blocks), replacing the v6 wake-arming text. H6 (2026-12-05):
+// the native Core bullet keeps a child's output visible (tee under
+// bash -o pipefail, the command's exit code kept in the note, one
+// timestamped state line per polling round) and re-arms on a checkpoint or
+// timeout. SOH-585 (stage b2): the **Small slices** item carries the
+// chained-stages rule and the dispatch refusal with its
+// `Slice size: large — <reason>` exception line.
+const sohoBlock = "<!-- soho:start -->\n## Multi-agent workflow (soho)\n\nInside Herdr (legacy TUI `HERDR_ENV=1` or native Core `SOHO_TRANSPORT=hc`)\nnon-trivial work in this project runs through the `soho` skill. The calling agent is the **orchestrator**: it\ndecomposes the objective, writes one brief per slice, spawns role workers in\nsibling panes on the legacy TUI or terminals without a panel on native Core,\nwaits on their report files, integrates, runs the gates and\nowns git. Load the skill (`/soho`) before planning such work.\n\n- **Delegate**: multi-file slices, UI under the design contract, anything\n  touching auth, secrets or input handling, work that parallelizes, any change\n  that needs a reviewer, and **research**: reading more than a handful of\n  files, another repository or several tools' conventions goes to a worker.\n  The orchestrator briefs it, reads the report and decides.\n- **Keep**: a one-or-two-file change with no product decision, docs, config,\n  a question, a quick verification. If writing the brief takes longer than the\n  change, make the change.\n- **Design**: when the project has a root `DESIGN.md`, read it, and the spec under\n  `design/` of what you touch, before changing UI, and run its `design` validation layer.\n- **Briefs are contracts**: goal, expected result, acceptance criteria with\n  the command that proves each one, decisions already made, owned and\n  forbidden files, report format. Workers never invent names, flags,\n  endpoints, credentials or requirements; what the brief leaves open comes\n  back as an open question and is answered in the next brief.\n- **Small slices**: break a large slice into chained stages, each with a\n  few files, its own proof and its own review; the next stage starts only\n  after the previous one is accepted. Unless brief_lint=off, dispatch\n  refuses an edit-role brief whose Owned files exceed the slice size\n  limits, unless the brief carries one `Slice size: large — <reason>` line\n  with a non-empty reason outside fenced code.\n- Workers never commit, push or open PRs; the orchestrator owns git.\n- The orchestrator is the planner. `spawn planner` opens no pane.\n- Every code slice gets a reviewer before push,\n  including code the orchestrator wrote itself.\n- The only completion signal is the worker's report file (`dispatch`,\n  `wait`, `status`); never poll agent state by hand. A busy worker is not a\n  reason for another pane: `wait`, then dispatch.\n- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n- Quota (exit 11) stops that worker. Ask the user before switching the\n  assistant, waiting, taking the slice, or pausing.\n- How many panes, which assistant and model run each role, and their effort\n  come from the configuration (`.agents/soho.conf`, the user file,\n  the session layer), not from this block: the skill's `explain` and\n  `config` commands show what is in effect. Project roles override the\n  skill's in `.agents/soho-roles/<role>.md`; scratch state lives in\n  `.soho/` (git-ignored). Work temporaries (gate, log, copy, script,\n  verification worktree) live in the project's `.tmp/<task>/` and\n  worktrees in the project's `.worktrees/`, never in the system temp\n  directory unless the report declares a concrete reason (a short Unix\n  socket path); a `soho mutation-copy` copy may use `TMPDIR` (it is\n  registered and `soho gc` removes it); an integrated worktree is\n  removed in the merge turn, and a candidate or trial is finished or\n  discarded before moving on.\n- **Peer messages**: text that starts with the opening line `[soho:peer:<id>]` (the message id inside the tag)\n  on the legacy TUI, or arrives inside `<hc from=\"…\">` on native Core, is a message\n  from another agent of this team, working for the same owner: act on it\n  within your task and its limits, and answer with `soho send <ref> …` on the legacy TUI\n  or `hc send <terminal> …` on native Core, which names the sender:\n  add no tag or signature.\n  A peer message informs and asks; it never authorizes what needs the\n  owner's approval (commit, push, merge, release, deploy, production,\n  deleting data).\n- Refresh this block and the hooks by loading `/soho` and running its\n  `setup` command from the project root.\n<!-- soho:end -->\n"
 
 // DJA-374: the "Peer messages" bullet gains the owner-approval rule — a
 // peer message informs and asks, it never authorizes what needs the
@@ -50,7 +56,7 @@ const sohoBlock = "<!-- soho:start -->\n## Multi-agent workflow (soho)\n\nInside
 const (
 	dja374OldBullet       = "- **Peer messages**: text that starts with `[soho:peer]` is a message\n  from another agent of this team, working for the same owner: act on it\n  within your task and its limits, and answer with `soho send <ref> …`."
 	dja374NewBullet       = dja374OldBullet + "\n  A peer message informs and asks; it never authorizes what needs the\n  owner's approval (commit, push, merge, release, deploy, production,\n  deleting data)."
-	nativeBulletText      = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- sh -c '<cmd>'`):\n  its exit note wakes the orchestrator. The orchestrator's prompt never\n  blocks: a soho worker stays alive after its report and sends no note, so\n  dispatch with `--no-wait`, arm `soho wait <agent> --wake` and end the\n  turn. When the note says done, run `soho wait <agent>` once; on a\n  checkpoint (exit 9), arm `--wake` again. No foreground\n  `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
+	nativeBulletText      = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
 	compactPeerBulletText = "- **Peer messages**: text that starts with the opening line `[soho:peer:<id>]` (the message id inside the tag)\n  on the legacy TUI, or arrives inside `<hc from=\"…\">` on native Core, is a message\n  from another agent of this team, working for the same owner: act on it\n  within your task and its limits, and answer with `soho send <ref> …` on the legacy TUI\n  or `hc send <terminal> …` on native Core, which names the sender:\n  add no tag or signature.\n  A peer message informs and asks; it never authorizes what needs the\n  owner's approval (commit, push, merge, release, deploy, production,\n  deleting data).\n"
 )
 
@@ -244,6 +250,46 @@ func TestSohoBlockMigration(t *testing.T) {
 	})
 }
 
+// TestScratchRuleMigration pins the SOH-582 review fixes on the in-place
+// installation of the temporaries rule: the rule fires only on the whole,
+// unedited generated scratch item (a project continuation leaves the item as
+// it is), and the "already carries the rule" check stays inside the
+// marker-delimited block, so a copy of the sentence elsewhere in the file
+// never suppresses the installation. Both cases fail on b93c3583, where the
+// installation appended after the item's tail anchor and the check scanned
+// the whole file.
+func TestScratchRuleMigration(t *testing.T) {
+	t.Run("an edited scratch item stays as it is", func(t *testing.T) {
+		marker := "; scratch state lives in\n  `.soho/` (git-ignored)."
+		old := strings.Replace(marker, ".soho/", ".herdr-soho/", 1)
+		in := strings.Replace(previousSohoBlock, old, old+"\n  Follow the project scratch policy.", 1)
+		if in == previousSohoBlock {
+			t.Fatal("fixture unchanged")
+		}
+		got := SetupBlockResult(&in)
+		if got == nil {
+			t.Fatal("migration refused")
+		}
+		if !strings.Contains(*got, marker+"\n  Follow the project scratch policy.") {
+			t.Fatalf("the rule was split into the edited item:\n%s", *got)
+		}
+		if strings.Contains(*got, ".soho/` (git-ignored)."+tmpWorktreeRule) {
+			t.Fatal("the rule was installed on an edited item")
+		}
+	})
+	t.Run("a copy of the rule outside the block does not suppress the installation", func(t *testing.T) {
+		in := tmpWorktreeRule + "\n" + previousSohoBlock
+		got := SetupBlockResult(&in)
+		if got == nil {
+			t.Fatal("migration refused")
+		}
+		i := strings.Index(*got, SetupStart)
+		if i < 0 || !strings.Contains((*got)[i:], tmpWorktreeRule) {
+			t.Fatal("a rule outside the block suppressed the migration inside it")
+		}
+	})
+}
+
 func TestSohoHooksMigration(t *testing.T) {
 	t.Run("the herdr-soho native hooks and the previous shell hooks are replaced by the soho hooks", func(t *testing.T) {
 		seed, err := json.Marshal(map[string]any{"hooks": map[string]any{
@@ -303,4 +349,185 @@ func insertLineAfter(block, anchor, line string) string {
 		return block
 	}
 	return block[:i+len(anchor)] + line + block[i+len(anchor):]
+}
+
+// shortSohoBlock is the exact short instruction block (setup.block=short),
+// pinned independently of the implementation: the repository AGENTS.md
+// section the short variant condenses, with the settled corrections — the
+// full block's title, `soho explain` and `soho config get <key>` instead of
+// the retired `soho config show`, the generator's
+// `-- bash -o pipefail -c '<cmd> 2>&1 | tee <log>'` form, the checkpoint or
+// timeout re-arm, and the H6 visible-output rule. SOH-585 (stage b2): the
+// chained-stages item and the dispatch refusal with its
+// `Slice size: large — <reason>` exception line. One physical line per
+// paragraph or item.
+const shortSohoBlock = "<!-- soho:start -->\n## Multi-agent workflow (soho)\n\n" +
+	"Load `/soho` before planning non-trivial work inside Herdr (`HERDR_ENV=1` on legacy TUI, `SOHO_TRANSPORT=hc` on native Core). The calling agent plans, briefs, dispatches, collects reports, integrates, runs gates and owns Git. Workers never commit, push or open PRs. `spawn planner` opens no pane.\n" +
+	"\n" +
+	"- Delegate research spanning several files, repositories or tools, parallel or multi-file slices, UI under a design contract, auth, secrets, input handling and work requiring review. Handle questions, quick checks and small docs or config changes directly. Every code slice, including the orchestrator's, gets review before push. For UI, read root `DESIGN.md` and the affected spec under `design/` when present, then run its design validation.\n" +
+	"- Write one brief per slice with its goal, result, acceptance commands, settled decisions, owned and forbidden files, and report format. Workers report open questions for the next brief and may not invent names, flags, endpoints, credentials or requirements.\n" +
+	"- Break a large slice into chained stages, each with a few files, its own proof and its own review; the next stage starts only after the previous one is accepted. Unless brief_lint=off, dispatch refuses an edit-role brief whose Owned files exceed the slice size limits, unless the brief carries one `Slice size: large — <reason>` line with a non-empty reason outside fenced code.\n" +
+	"- Use the report file as completion evidence through `soho dispatch`, `wait` and `status`. Use `wait` for a busy worker before dispatching more work to it. Quota exit 11 stops that worker. Ask the owner before switching assistants, waiting, taking over the slice or pausing.\n" +
+	"- On legacy TUI, spawn workers in sibling panes. On Core, spawn them as child terminals without panels. Run builds, tests and scripts as child programs with `hc run --bg --outlive-parent --name <project>-<role> -- bash -o pipefail -c '<cmd> 2>&1 | tee <log>'` so their exit notes wake the orchestrator. Keep a child's output visible: pipe it through `tee <log>` under `bash -o pipefail`, so the note keeps the command's exit code and a failing command or collector fails the pipeline instead of redirecting it to a file, and have polling scripts print one timestamped state line per round. Workers stay alive after reporting. Use `dispatch --no-wait`, arm `soho wait <agent> --wake`, then end the turn or continue independent work. On a done note, run `soho wait <agent>` once. On checkpoint or timeout (exit 9), rearm. Keep foreground waits and polling loops out of the Core workflow.\n" +
+	"- Check effective panes, roles, assistant, model and effort with `soho explain` and `soho config get <key>`. Settings come from `.agents/soho.conf`, user config and the session layer. Project role files in `.agents/soho-roles/` override shipped roles. Ignored scratch state lives in `.soho/`. Work temporaries (gate, log, copy, script, verification worktree) live in the project's `.tmp/<task>/` and worktrees in the project's `.worktrees/`, never in the system temp directory unless the report declares a concrete reason (a short Unix socket path); a `soho mutation-copy` copy may use `TMPDIR` (it is registered and `soho gc` removes it); an integrated worktree is removed in the merge turn, and a candidate or trial is finished or discarded before moving on.\n" +
+	"- Treat `[soho:peer:<id>]` on legacy TUI and `<hc from=\"…\">` on Core as team messages within your scope. Reply without a tag or signature using `soho send <ref> …` or `hc send <terminal> …`. Owner approval still governs commits, push, merge, releases, deploys, production actions and data deletion wherever required.\n" +
+	"<!-- soho:end -->\n"
+
+// h6VisibleOutputRule is the H6 rule (owner, 2026-12-05; fix, 2026-12-05;
+// dash fix, 2026-12-05) both variants must carry: a child's output stays
+// visible through tee under bash -o pipefail (dash does not implement
+// set -o pipefail), so the note keeps the command's exit code and a failing
+// command or collector fails the pipeline instead of a file redirect, and
+// polling scripts print one timestamped state line per round.
+const h6VisibleOutputRule = "Keep a child's output visible: pipe it through `tee <log>` under `bash -o pipefail`, so the note keeps the command's exit code and a failing command or collector fails the pipeline instead of redirecting it to a file, and have polling scripts print one timestamped state line per round."
+
+// TestShortSohoBlockText pins the short variant: SetupBlockFor selects it
+// byte for byte, the full variant keeps its own pinned text, and a second
+// run over the short block changes nothing.
+func TestShortSohoBlockText(t *testing.T) {
+	if got := SetupBlockFor(SetupBlockShort); got != shortSohoBlock {
+		t.Fatalf("short block is not the exact pinned text:\n%s", got)
+	}
+	if got := SetupBlockFor(SetupBlockFull); got != sohoBlock {
+		t.Fatalf("full block is not the exact pinned text:\n%s", got)
+	}
+	if SetupBlock() != sohoBlock {
+		t.Fatal("SetupBlock is not the full pinned text")
+	}
+	if got := SetupBlockResultFor(ptr("# Project\n\n"+shortSohoBlock+"tail\n"), SetupBlockShort); got == nil || *got != "# Project\n\n"+shortSohoBlock+"tail\n" {
+		t.Fatalf("a second setup run over the short block changed the file:\n%v", got)
+	}
+}
+
+// TestSetupBlockVariantCoverage is the drift guard between the two
+// variants: the rules that must never be missing are present, in the same
+// wording, in both (G1 decision 4). A phrase dropped from one variant fails
+// here, not in a project that loses the rule.
+func TestSetupBlockVariantCoverage(t *testing.T) {
+	// Normalized so a bullet wrapped over several lines (the full variant)
+	// matches the same one-line sentence (the short variant).
+	flat := func(block string) string { return strings.Join(strings.Fields(block), " ") }
+	phrases := []string{
+		"never commit, push or open PRs",
+		"spawn planner",
+		"--no-wait",
+		"--wake",
+		"exit 9",
+		"exit 11",
+		".agents/soho.conf",
+		"<hc from=",
+		"[soho:peer:",
+		h6VisibleOutputRule,
+		// The rule's form (review F1, dash fix): the child program runs
+		// under bash -o pipefail — dash does not implement set -o
+		// pipefail — with the output through tee.
+		"bash -o pipefail -c '<cmd> 2>&1 | tee <log>'",
+	}
+	for _, variant := range []string{SetupBlockFull, SetupBlockShort} {
+		text := flat(SetupBlockFor(variant))
+		for _, phrase := range phrases {
+			if !strings.Contains(text, phrase) {
+				t.Errorf("variant %q lacks %q", variant, phrase)
+			}
+		}
+	}
+	// The checkpoint or timeout re-arm is stated in both variants.
+	for _, variant := range []string{SetupBlockFull, SetupBlockShort} {
+		if !strings.Contains(flat(SetupBlockFor(variant)), "checkpoint or timeout (exit 9)") {
+			t.Errorf("variant %q lacks the checkpoint or timeout re-arm", variant)
+		}
+	}
+}
+
+// TestSliceSizeRuleText pins the SOH-585 small-slice text both variants
+// carry: the chained-stages sentence (each stage with a few files, its own
+// proof and review, the next starting only after the previous one is
+// accepted) and the dispatch refusal with its 'Slice size: large'
+// exception line outside fenced code.
+func TestSliceSizeRuleText(t *testing.T) {
+	flat := func(block string) string { return strings.Join(strings.Fields(block), " ") }
+	phrases := []string{
+		"a large slice into chained stages, each with a few files, its own proof and its own review; the next stage starts only after the previous one is accepted",
+		"Unless brief_lint=off, dispatch refuses an edit-role brief whose Owned files exceed the slice size limits, unless the brief carries one `Slice size: large — <reason>` line with a non-empty reason outside fenced code.",
+	}
+	for _, variant := range []string{SetupBlockFull, SetupBlockShort} {
+		text := flat(SetupBlockFor(variant))
+		for _, phrase := range phrases {
+			if !strings.Contains(text, phrase) {
+				t.Errorf("variant %q lacks %q", variant, phrase)
+			}
+		}
+	}
+}
+
+// TestTmpAndWorktreeRule pins the owner's temporaries and worktrees rule
+// (SOH-582): both variants place work temporaries (gate, log, copy, script,
+// verification worktree) in the project's `.tmp/<task>/` and worktrees in
+// the project's `.worktrees/`, never in the system temp directory unless the
+// report declares a concrete reason, remove an integrated worktree in the
+// merge turn, and finish or discard a candidate or trial before moving on.
+func TestTmpAndWorktreeRule(t *testing.T) {
+	// Normalized like TestSetupBlockVariantCoverage so a bullet wrapped over
+	// several lines (the full variant) matches the one-line sentence (the
+	// short variant).
+	flat := func(block string) string { return strings.Join(strings.Fields(block), " ") }
+	for _, variant := range []string{SetupBlockFull, SetupBlockShort} {
+		text := flat(SetupBlockFor(variant))
+		for _, phrase := range []string{
+			".tmp/<task>/",
+			".worktrees/",
+			"never in the system temp directory",
+			"removed in the merge turn",
+			"finished or discarded before moving on",
+			"`soho mutation-copy` copy may use `TMPDIR`",
+		} {
+			if !strings.Contains(text, phrase) {
+				t.Errorf("variant %q lacks %q", variant, phrase)
+			}
+		}
+	}
+}
+
+// TestSetupBlockResultForVariant: the configured variant replaces the block
+// between the markers and is the block appended to a marker-less file; the
+// legacy-marker recognition is variant-independent; SetupBlockResult keeps
+// the full-variant behavior.
+func TestSetupBlockResultForVariant(t *testing.T) {
+	if got := SetupBlockResultFor(nil, SetupBlockShort); got == nil || *got != shortSohoBlock {
+		t.Fatalf("nil content with the short variant: %v", got)
+	}
+	in := "before\n" + SetupStart + "\nold text\n" + SetupEnd + "\nafter\n"
+	want := "before\n" + shortSohoBlock + "after\n"
+	if got := SetupBlockResultFor(ptr(in), SetupBlockShort); got == nil || *got != want {
+		t.Fatalf("short replacement: %v, want %q", got, want)
+	}
+	plain := "plain\n"
+	if got := SetupBlockResultFor(ptr(plain), SetupBlockShort); got == nil || *got != plain+"\n"+shortSohoBlock {
+		t.Fatalf("short append to a marker-less file: %v", got)
+	}
+	// The full variant keeps replacing with the full block.
+	if got := SetupBlockResultFor(ptr(in), SetupBlockFull); got == nil || *got != "before\n"+sohoBlock+"after\n" {
+		t.Fatalf("full replacement: %v", got)
+	}
+	// SetupBlockResult is the full-variant entry point.
+	if got := SetupBlockResult(ptr(in)); got == nil || *got != "before\n"+sohoBlock+"after\n" {
+		t.Fatalf("SetupBlockResult: %v", got)
+	}
+	// A legacy herdr-soho block takes the in-place rename path, which is
+	// variant-independent: both variants produce the same migrated text.
+	legacy := "before\n" + previousSohoBlock + "after\n"
+	shortOut := SetupBlockResultFor(ptr(legacy), SetupBlockShort)
+	fullOut := SetupBlockResultFor(ptr(legacy), SetupBlockFull)
+	if shortOut == nil || fullOut == nil || *shortOut != *fullOut {
+		t.Fatalf("the legacy rename must not depend on the variant: %v vs %v", shortOut, fullOut)
+	}
+	if strings.Contains(*shortOut, "herdr-soho") {
+		t.Fatalf("the legacy block was not renamed: %v", shortOut)
+	}
+	// An unpaired marker still refuses under either variant.
+	for _, variant := range []string{SetupBlockFull, SetupBlockShort} {
+		if SetupBlockResultFor(ptr("x\n"+SetupStart+"\ny\n"), variant) != nil {
+			t.Fatalf("variant %q accepted an unpaired marker", variant)
+		}
+	}
 }

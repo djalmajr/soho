@@ -43,7 +43,7 @@ func TestMain(m *testing.M) {
 	SetCodexNoDaemonForTest(false)
 	testutil.CalmPressure()
 	fakecli.Main()
-	home, err := os.MkdirTemp("", "soho-test-home-")
+	home, homeCleanup, err := testutil.NewTestHome()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -51,7 +51,7 @@ func TestMain(m *testing.M) {
 	restore := platform.SetCurrentUserHomeForTest(func() (string, error) { return home, nil })
 	fakecli.RunTests(m, func() {
 		restore()
-		os.RemoveAll(home)
+		homeCleanup()
 	})
 }
 
