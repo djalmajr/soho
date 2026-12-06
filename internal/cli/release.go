@@ -276,7 +276,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	pane, kind, created, wdir := field(1), field(2), field(5), field(6)
 	burst := field(12) == "burst"
 	closes := closePane || burst && created == "1"
-	report := core.LastReport(sd, agent)
+	// SOH-560: a pointer naming a nested shape that is not this worker's own
+	// counts as no report here: an ineligible nested file never lets release
+	// treat a missing report as delivered (flat and scratch keep their
+	// historical behavior).
+	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
 	// A participant of an active collaboration is never released — not with
 	// --force: the cycle only ends through an explicit stop and finalize
 	// verdict, and a release must not pretend that outcome. Agents outside
@@ -287,7 +291,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			core.DieFriction(message, code, frictionLogPath, "release")
 		}
 	}
-	if !force && reportEmpty(report) {
+	if !force && reportEmpty(sd, agent, report) {
 		state := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
 		if state.State == "unavailable" {
 			if hcMode {
@@ -678,11 +682,15 @@ func releaseProcs(sd, agent string, keepProcs bool, env platform.Env) {
 	}
 }
 
-func reportEmpty(report string) bool {
+// reportEmpty is the report-delivered gate on the release path: the anchored
+// stat, so a nested final entry replaced for a link (or any refused pointer)
+// counts as no report here — never an os.Stat reopen of the linked target.
+// Flat and scratch pointers keep the ordinary stat through core.StatReport.
+func reportEmpty(sd, agent, report string) bool {
 	if report == "" {
 		return true
 	}
-	info, err := os.Stat(report)
+	info, err := core.StatReport(sd, agent, report)
 	return err != nil || info.Size() == 0
 }
 

@@ -18,7 +18,10 @@ import (
 	"github.com/djalmajr/soho/internal/transport"
 )
 
-func TestMain(m *testing.M) { fakecli.RunTests(m) }
+func TestMain(m *testing.M) {
+	jailReexecRole()
+	fakecli.RunTests(m)
+}
 
 // StatusOfRecord exposes stateOf without changing it: the exported word
 // must equal the rule every backend caller already uses, including the

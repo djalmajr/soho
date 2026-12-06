@@ -186,16 +186,53 @@ func (s *SessionSource) ScratchReportPath(name string) string {
 	return filepath.Join(s.scratchBase, "soho", s.session, "reports", name)
 }
 
+// stateReportForm is one approved state reports path with the confined
+// components that observe it under the session root.
+type stateReportForm struct {
+	path       string
+	components []string
+}
+
 // stateReportForms is the approved state reports path of one report name
-// in every base alias: the configured string and the canonical
-// directory (a pointer written by a process that knows the base under a
-// different alias still names the same confined root).
-func (s *SessionSource) stateReportForms(name string) []string {
-	forms := []string{filepath.Join(s.stateBase, s.session, "reports", name)}
+// in every base alias — the configured string and the canonical directory
+// (a pointer written by a process that knows the base under a different
+// alias still names the same confined root) — in the flat form and, when
+// the caller supplies a safe expected worker, in that worker's nested form
+// reports/<agent>/<name>. The nested form is built from the caller's
+// expected agent, never from the pointer's value, so a pointer naming
+// another worker's subdirectory matches no form here and authorizes no
+// nested read. The shapes come from stateReportComponents, shared with the
+// raw-path classifier ApprovedStateReportParent.
+func (s *SessionSource) stateReportForms(agent, name string) []stateReportForm {
+	bases := []string{s.stateBase}
 	if canon, err := filepath.EvalSymlinks(s.stateBase); err == nil && canon != s.stateBase {
-		forms = append(forms, filepath.Join(canon, s.session, "reports", name))
+		bases = append(bases, canon)
+	}
+	forms := make([]stateReportForm, 0, 2*len(bases))
+	for _, base := range bases {
+		for _, level := range stateReportComponents(agent) {
+			path := append(append([]string{base, s.session}, level...), name)
+			forms = append(forms, stateReportForm{
+				path:       filepath.Join(path...),
+				components: append(append([]string{}, level...), name),
+			})
+		}
 	}
 	return forms
+}
+
+// matchStateReport reports whether the cleaned report path names one
+// approved state form of the expected agent, and the confined components
+// of that form's observation under the session root.
+func (s *SessionSource) matchStateReport(agent, report string) ([]string, bool) {
+	name := filepath.Base(report)
+	clean := filepath.Clean(report)
+	for _, form := range s.stateReportForms(agent, name) {
+		if clean == form.path {
+			return form.components, true
+		}
+	}
+	return nil, false
 }
 
 // scratchReportForms is the approved scratch reports path of one report
@@ -211,18 +248,19 @@ func (s *SessionSource) scratchReportForms(name string) []string {
 	return forms
 }
 
-// ObserveReport observes one report entry through its approved root: the
-// state reports dir when the path is an approved state form, the scratch
-// reports dir when it is an approved scratch form, os.ErrNotExist when
-// the path is approved nowhere. The metadata is the confined observation
-// (size, mtime, identity) — never the report bytes.
-func (s *SessionSource) ObserveReport(report string) (fs.FileInfo, error) {
-	name := filepath.Base(report)
-	for _, form := range s.stateReportForms(name) {
-		if filepath.Clean(report) == form {
-			return s.ObserveStateReport(name)
-		}
+// ObserveReport observes one report entry of the expected agent through
+// its approved root: the state reports dir (flat, or the expected worker's
+// own nested reports/<agent> dir) when the path is an approved state form,
+// the scratch reports dir when it is an approved scratch form,
+// os.ErrNotExist when the path is approved nowhere — including a nested
+// path under another worker's directory, which matches no form of the
+// expected agent. The metadata is the confined observation (size, mtime,
+// identity) — never the report bytes.
+func (s *SessionSource) ObserveReport(agent, report string) (fs.FileInfo, error) {
+	if components, ok := s.matchStateReport(agent, report); ok {
+		return confinedObserve(s.root, s.openDirectory, components...)
 	}
+	name := filepath.Base(report)
 	for _, form := range s.scratchReportForms(name) {
 		if filepath.Clean(report) == form {
 			return s.ObserveScratchReport(name)
@@ -231,17 +269,16 @@ func (s *SessionSource) ObserveReport(report string) (fs.FileInfo, error) {
 	return nil, os.ErrNotExist
 }
 
-// ApprovedReportRoot reports which approved root one report path names —
-// "state" or "scratch" — for the observation's absent/unsafe decision
-// (the protected mirror applies only to the scratch root), or ok=false
-// when the path is approved nowhere.
-func (s *SessionSource) ApprovedReportRoot(report string) (string, bool) {
-	name := filepath.Base(report)
-	for _, form := range s.stateReportForms(name) {
-		if filepath.Clean(report) == form {
-			return "state", true
-		}
+// ApprovedReportRoot reports which approved root one report path of the
+// expected agent names — "state" or "scratch" — for the observation's
+// absent/unsafe decision (the protected mirror applies only to the scratch
+// root), or ok=false when the path is approved nowhere. The nested state
+// form reports "state": it is never a scratch artifact and never mirrored.
+func (s *SessionSource) ApprovedReportRoot(agent, report string) (string, bool) {
+	if _, ok := s.matchStateReport(agent, report); ok {
+		return "state", true
 	}
+	name := filepath.Base(report)
 	for _, form := range s.scratchReportForms(name) {
 		if filepath.Clean(report) == form {
 			return "scratch", true
@@ -299,10 +336,17 @@ func (s *SessionSource) ObserveFile(components ...string) (fs.FileInfo, error) {
 	return confinedObserve(s.root, s.openDirectory, components...)
 }
 
-// ObserveStateReport observes one entry of the exact session's state
-// reports dir.
-func (s *SessionSource) ObserveStateReport(name string) (fs.FileInfo, error) {
-	return confinedObserve(s.root, s.openDirectory, "reports", name)
+// ObserveStateReport observes one state report entry of the exact session
+// through the approved state forms of the expected agent: the path must
+// name one of them (flat, or the nested reports/<agent> dir), and the
+// observation is that form's confined metadata; a path that names no
+// approved state form is os.ErrNotExist.
+func (s *SessionSource) ObserveStateReport(agent, report string) (fs.FileInfo, error) {
+	components, ok := s.matchStateReport(agent, report)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return confinedObserve(s.root, s.openDirectory, components...)
 }
 
 // ObserveScratchReport observes one entry of the approved scratch

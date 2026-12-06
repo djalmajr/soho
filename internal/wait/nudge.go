@@ -173,7 +173,7 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 	if !nudgeTaskActive(sd, agent) {
 		return false, 0, false
 	}
-	if report == "" || reportNonEmpty(report) {
+	if report == "" || reportNonEmpty(sd, agent, report) {
 		return false, 0, false
 	}
 	unlock, err := core.TryLockPath(filepath.Join(sd, "wait", agent+".nudges.lock"))
@@ -252,7 +252,7 @@ func nudgeStalled(sd, agent, report string, idleSeconds int64, lastSend int64) b
 	if !nudgeTaskActive(sd, agent) {
 		return false
 	}
-	if report == "" || reportNonEmpty(report) {
+	if report == "" || reportNonEmpty(sd, agent, report) {
 		return false
 	}
 	// A .part staging file touched within the threshold is the worker
