@@ -93,6 +93,7 @@ var ConfigScalarKeys = []string{
 	"pressure_disk_free_percent", "pressure_disk_free_min_gb", "pressure_swap_percent",
 	"pressure_refuse_disk_free_percent", "pressure_refuse_disk_free_min_gb", "pressure_refuse_swap_percent",
 	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap", "tmp_max_size_mb",
+	"verify", "verify_timeout_seconds",
 }
 
 // jobMachineKeys are known to ConfigKeyOk. They stay out of ConfigScalarKeys
@@ -585,6 +586,14 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 	case key == "brief_max_owned" || key == "brief_max_owned_dirs" || key == "slice_max_minutes":
 		// The slice size limits (SOH-585): positive integers; the readers
 		// keep the default with a warning on any other value.
+		return positiveDecimalRE.MatchString(value)
+	case key == "verify":
+		// The settle-time verification mode (SOH-587): off runs nothing,
+		// on verifies, warn verifies too in this stage.
+		return value == "off" || value == "on" || value == "warn"
+	case key == "verify_timeout_seconds":
+		// The verification time limit (SOH-587): a positive integer of
+		// seconds; the reader keeps the default with a warning otherwise.
 		return positiveDecimalRE.MatchString(value)
 	case key == "e2e_port_base":
 		if value == "" {
