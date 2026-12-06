@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/backend"
+	"github.com/djalmajr/soho/internal/briefscope"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
@@ -142,6 +143,18 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	for _, n := range SandboxNotesFor(kind, args, approvals, currentPlatform()) {
 		out.WriteString(n)
 	}
+	// SOH-597 (decision 4), before the launcher line, so the launcher line
+	// stays right before the standing rules and their closing "reply …
+	// nothing else" line stays last: the sweep rule of the brief's Sweep: line, for
+	// an edit role only: with no Sweep: line or Sweep: report a sweep outside
+	// the Owned files only reports; Sweep: fix-owned may fix what the sweep
+	// finds inside them. SOH-597 stage 2 (decision 1): next to it, the scope
+	// probe for an edit role whose brief carries at least one Scope query: or
+	// Removes: line — the worker runs the queries before editing.
+	if cwd, err := os.Getwd(); err == nil && core.RoleIsEdit(role, env, cwd) {
+		out.WriteString(sweepRuleFor(briefRaw))
+		out.WriteString(scopeProbeRuleFor(briefRaw))
+	}
 	fmt.Fprintf(&out, "- Run every `soho` command this prompt names through the launcher at `%s`, not through PATH.\n", platform.LauncherPath(env))
 	if shared {
 		out.WriteString(sharedTreeNote)
@@ -152,6 +165,39 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	out.WriteString(standingRulesFor(role, cooperative))
 	out.WriteString(cooperative)
 	return Composition{Prompt: out.String(), AtomicReportPublish: atomic}
+}
+
+// scopeProbeRuleFor is the worker scope probe of the composed prompt (SOH-597
+// stage 2, decision 1; review F2): when the brief carries well-formed Scope
+// query: or Removes: lines, an edit role runs exactly those checks as its
+// first step before editing — each query exactly as written, each valid
+// Removes identifier as `git grep -n -F -e <ident>`. Malformed lines never
+// enter the probe, and without any valid line the prompt is unchanged.
+func scopeProbeRuleFor(briefRaw string) string {
+	scope := briefscope.Parse(briefRaw)
+	checks := make([]string, 0, len(scope.Queries)+len(scope.Removes))
+	for _, q := range scope.Queries {
+		checks = append(checks, q.Command)
+	}
+	for _, r := range scope.Removes {
+		for _, ident := range r.Identifiers {
+			checks = append(checks, "git grep -n -F -e "+ident)
+		}
+	}
+	if len(checks) == 0 {
+		return ""
+	}
+	return "- Before editing, run these scope checks: " + strings.Join(checks, "; ") + "; if a result falls outside your Owned files, stop within 5 minutes and report blocked-by-scope: <path>:<line> — <why> for each, without running long suites first.\n"
+}
+
+// sweepRuleFor is the sweep rule line the composed prompt adds for an edit
+// role (SOH-597 decision 4): the report rule when no Sweep: line declares a
+// value — the default — and the fix-owned rule when one does.
+func sweepRuleFor(briefRaw string) string {
+	if scope := briefscope.Parse(briefRaw); scope.Sweep != nil && scope.Sweep.Value == briefscope.SweepFixOwned {
+		return "- A sweep may fix what it finds inside the Owned files; anything outside them is only reported.\n"
+	}
+	return "- A sweep outside the Owned files only reports: list what it finds in the report and edit nothing outside them.\n"
 }
 
 // ComposeAmendment composes the amendment prompt text. When the amendment
