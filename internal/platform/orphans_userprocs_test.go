@@ -4,6 +4,7 @@ package platform
 
 import (
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
@@ -53,6 +54,37 @@ func TestCollectUserProcsSkipsVanishedPids(t *testing.T) {
 		t.Fatalf("a vanished pid must be left out, not fail the list: %v", err)
 	}
 	if len(out) != 1 || out[0].Pid != 4243 || out[0].Cwd != "/worktrees/w1" {
+		t.Fatalf("out=%v; want only the readable pid kept", out)
+	}
+}
+
+// TestCollectUserProcsSkipsUninspectablePids: a process of the user whose cwd
+// the kernel will not show (EACCES or EPERM, a non-dumpable process such as
+// ssh-agent) is left out instead of failing the list; on a Linux host where
+// one always runs, failing would refuse every worktree removal (found by the
+// Linux CI runner on PR #629).
+func TestCollectUserProcsSkipsUninspectablePids(t *testing.T) {
+	entries := []orphanEntry{
+		{pid: 4242, identity: "i1", name: "agent", started: time.Now()},
+		{pid: 4243, identity: "i2", name: "setgid", started: time.Now()},
+		{pid: 4244, identity: "i3", name: "alive", started: time.Now()},
+	}
+	out, err := collectUserProcs(entries, func(pid int) (string, error) {
+		switch pid {
+		case 4242:
+			return "", &os.PathError{Op: "readlink", Path: "/proc/4242/cwd", Err: syscall.EACCES}
+		case 4243:
+			return "", syscall.EPERM
+		case 4244:
+			return "/worktrees/w1", nil
+		default:
+			return "", errors.New("unexpected pid")
+		}
+	})
+	if err != nil {
+		t.Fatalf("an uninspectable pid must be left out, not fail the list: %v", err)
+	}
+	if len(out) != 1 || out[0].Pid != 4244 {
 		t.Fatalf("out=%v; want only the readable pid kept", out)
 	}
 }
