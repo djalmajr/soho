@@ -1582,7 +1582,8 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					line.Set("verdict_effective", effective)
 				}
 				checkSliceTime(sd, agent, report, line, ctx, env)
-				checkVerify(sd, agent, report, role, line, ctx, env)
+				// SOH-587 stage b3: the verify result feeds the warnings and the metrics below.
+				verifyRes := checkVerify(sd, agent, report, role, line, ctx, env)
 				jsonLine(line)
 				for _, warning := range PartialWarnings(agent, partial, envCount) {
 					marker := warning.Kind + "-warned"
@@ -1592,7 +1593,23 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 						writeWaitFile(sd, agent, marker, report+"\n")
 					}
 				}
-				recordMetrics(sd, agent, report, text, header, partial, ctx, env)
+				// SOH-587 stage b3: the failed and divergence warnings, once per report.
+				for _, warning := range verifySettleWarnings(agent, verifyRes, text, partial, envCount) {
+					marker := warning.Kind + "-warned"
+					prev, _ := readWaitFile(sd, agent, marker)
+					if prev != report {
+						sendWarning(warning.Message)
+						writeWaitFile(sd, agent, marker, report+"\n")
+					}
+				}
+				// SOH-587 stage b3 (decision 4): with verify=on the failed lines
+				// join the partial count the metrics record; the report's own
+				// partial warning above counts only what the report marked.
+				metricsPartial := partial
+				if verifyRes.Ran && verifyMode(ctx, env) == "on" {
+					metricsPartial += verifyRes.Failed
+				}
+				recordMetrics(sd, agent, report, text, header, metricsPartial, verifyRes, ctx, env)
 				for _, warning := range HeaderWarnings(agent, header, core.IsReviewRole(role)) {
 					sendWarning(warning.Message)
 				}

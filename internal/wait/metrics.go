@@ -43,8 +43,11 @@ var (
 // metrics=on. One line per report: the metrics-recorded marker works like
 // partial-warned, so a second wait on the same report appends nothing. The
 // marker is only written after a successful append; a write failure is a
-// core.Warn and never changes the wait result.
-func recordMetrics(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, partial int, ctx *core.Config, env platform.Env) {
+// core.Warn and never changes the wait result. The summary carries the
+// settle-time verification result (SOH-587 stage b3): the caller adds the
+// failed verify lines to partial under verify=on, and the line gains the
+// three verify counts when the run happened.
+func recordMetrics(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, partial int, summary verifySummary, ctx *core.Config, env platform.Env) {
 	if core.Cfg(ctx, "metrics", "off", env) != "on" {
 		return
 	}
@@ -54,7 +57,7 @@ func recordMetrics(sd, agent, report, text string, header *reportscan.ReviewHead
 	}
 	f, err := os.OpenFile(filepath.Join(sd, "metrics.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o666)
 	if err == nil {
-		_, werr := f.WriteString(metricsLine(sd, agent, report, text, header, partial) + "\n")
+		_, werr := f.WriteString(metricsLine(sd, agent, report, text, header, partial, summary) + "\n")
 		cerr := f.Close()
 		if werr != nil || cerr != nil {
 			if werr != nil {
@@ -75,8 +78,12 @@ func recordMetrics(sd, agent, report, text string, header *reportscan.ReviewHead
 // metricsLine builds the one JSON line for a settled report. Every field is
 // optional except ts, agent and report: a value that does not exist (no
 // sidecar, no Type line, empty roster column) stays out of the line. The
-// report field is the report's file name (filepath.Base), never a path.
-func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, partial int) string {
+// report field is the report's file name (filepath.Base), never a path. The
+// summary carries the settle-time verification result (SOH-587 stage b3):
+// its three counts join the line when the run happened, and the partial it
+// records is the one the caller passed — under verify=on (decision 4) the
+// failed verify lines are added to it there.
+func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, partial int, summary verifySummary) string {
 	line := jsonjs.O("ts", platform.Now().UTC().Format(time.RFC3339), "agent", agent, "report", filepath.Base(report))
 	roster := strings.Split(core.RosterLine(sd, agent), "\t")
 	role := TaskRole(sd, agent)
@@ -130,6 +137,14 @@ func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeader
 		}
 	}
 	line.Set("items", items)
+	// SOH-587 stage b3 (decision 5): the verify run's outcome counts, only
+	// when the run happened. Counts only — no command, no path (package
+	// contract): the evidence directory stays out of the line.
+	if summary.Ran {
+		line.Set("verify_verified", summary.Verified)
+		line.Set("verify_failed", summary.Failed)
+		line.Set("verify_not_run", summary.NotRun)
+	}
 	// The review roles take the review fields with exactly the values the
 	// wait line prints (verdict/findings/severity from the header, the
 	// effective verdict from the header or a partial item). The "for" field
