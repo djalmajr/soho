@@ -227,6 +227,10 @@ report_working_max=600
 # Minutes without new working output before a wait alert; 0 disables it.
 # The same threshold bounds how long a prompt may sit queued behind a working turn before wait warns.
 idle_alert_minutes=20
+# Accepted pushes of the fixed no-report message to a stopped worker that still owns an open task, per task; 0 disables the push.
+nudge_max=2
+# Seconds the stopped worker must stay still — and its .part staging file stale — before each push.
+nudge_idle_seconds=90
 
 # Optional first per-worker E2E port (1024..65000); empty disables reservation.
 e2e_port_base=
