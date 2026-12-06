@@ -1456,14 +1456,32 @@ func briefAsksForSweep(body string) bool {
 			if m[0] > 0 && strings.ContainsRune(sweepWordNeighbourChars, rune(masked[m[0]-1])) {
 				continue
 			}
-			// A following neighbour disqualifies only inside a token: the
-			// '.' of "Please sweep." ends a sentence, while the '.' or '-' of
-			// sweep.go or sweep-file is part of a path (second review F1).
-			if m[1]+1 < len(masked) && strings.ContainsRune(sweepWordNeighbourChars, rune(masked[m[1]])) && !unicode.IsSpace(rune(masked[m[1]+1])) {
+			if sweepWordFollowedByPath(masked, m[1]) {
 				continue
 			}
 			return true
 		}
+	}
+	return false
+}
+
+// sweepWordFollowedByPath reports whether the byte at end continues a path
+// or a code name: '/', '-' and '_' always do (sweep/, sweep-file,
+// sweep_helper); a '.' does only when a letter or digit follows it
+// (sweep.go), so the '.' that ends a sentence — before a space, a quote, a
+// parenthesis or the end of the line — still asks for a sweep (second and
+// third review F1). The rune after the '.' is decoded whole, so a non-ASCII
+// space or quote is read as one character.
+func sweepWordFollowedByPath(text string, end int) bool {
+	if end >= len(text) {
+		return false
+	}
+	switch text[end] {
+	case '/', '-', '_':
+		return true
+	case '.':
+		next, _ := utf8.DecodeRuneInString(text[end+1:])
+		return end+1 < len(text) && (unicode.IsLetter(next) || unicode.IsDigit(next))
 	}
 	return false
 }
