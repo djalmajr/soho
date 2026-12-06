@@ -289,7 +289,10 @@ func TestDoctorOpenCodeTabsHomeConfigFallback(t *testing.T) {
 // TestOpenCodeTabsModeTable pins the effective-mode table: the legacy
 // tabs.enabled decides only when the mode key is absent; a mode the cli.json
 // schema does not admit (any other value or type, the empty string included)
-// reads as auto and never falls through to the legacy key.
+// reads as auto and never falls through to the legacy key. Any known tabs
+// field with an out-of-schema type (enabled of a non-boolean type included)
+// invalidates the whole document, so the effective mode reads as auto even
+// when the other known field is valid; unknown tabs fields change nothing.
 func TestOpenCodeTabsModeTable(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -313,6 +316,21 @@ func TestOpenCodeTabsModeTable(t *testing.T) {
 		{"mode 23 number", `{"tabs":{"mode":23,"enabled":false}}`, "auto"},
 		{"mode empty string", `{"tabs":{"mode":"","enabled":false}}`, "auto"},
 		{"mode OFF wrong case", `{"tabs":{"mode":"OFF","enabled":false}}`, "auto"},
+		// A known field with an out-of-schema type invalidates the whole
+		// document even when the other known field is valid: enabled of a
+		// non-boolean type reads as auto whatever the mode says.
+		{"mode off with enabled string", `{"tabs":{"mode":"off","enabled":"false"}}`, "auto"},
+		{"mode off with enabled number", `{"tabs":{"mode":"off","enabled":0}}`, "auto"},
+		{"mode on with enabled null", `{"tabs":{"mode":"on","enabled":null}}`, "auto"},
+		// Control: both known fields valid keep mode winning.
+		{"mode off with enabled false", `{"tabs":{"mode":"off","enabled":false}}`, "off"},
+		{"mode on with enabled true", `{"tabs":{"mode":"on","enabled":true}}`, "on"},
+		// mode of the wrong type on its own reads as auto.
+		{"mode 1 number alone", `{"tabs":{"mode":1}}`, "auto"},
+		// Unknown tabs fields change nothing, valid values or not.
+		{"unknown field with mode off", `{"tabs":{"mode":"off","future":true}}`, "off"},
+		{"unknown field wrong type with mode on", `{"tabs":{"mode":"on","theme":123}}`, "on"},
+		{"unknown field only", `{"tabs":{"theme":"x"}}`, "auto"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cli.json")
@@ -334,6 +352,26 @@ func TestDoctorOpenCodeTabsWarnsInvalidModeWithLegacyOff(t *testing.T) {
 	env, root, _ := openCodeTabsFixture(t, true, []fakecli.Rule{
 		{Argv: []string{"--version"}, Stdout: "opencode v2.4.4\n"},
 	}, `{"tabs":{"mode":false,"enabled":false}}`)
+	var out strings.Builder
+	DoctorCheck(openCodeTabsCtx("hc"), env, root, &out)
+	lines := openCodeTabsLines(out.String())
+	if len(lines) != 1 {
+		t.Fatalf("tabs lines = %d, want 1: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "opencode 2.4.4 may ignore") || !strings.Contains(lines[0], "tabs.mode is auto:") {
+		t.Fatalf("line = %q, want mode auto", lines[0])
+	}
+}
+
+// TestDoctorOpenCodeTabsWarnsInvalidEnabledWithModeOff is the warning-level
+// proof of the enabled fix: tabs.enabled of a non-boolean type invalidates
+// the cli.json document even with a valid tabs.mode off, so the effective
+// mode reads as auto and an opencode older than the verified version warns
+// with the existing auto message.
+func TestDoctorOpenCodeTabsWarnsInvalidEnabledWithModeOff(t *testing.T) {
+	env, root, _ := openCodeTabsFixture(t, true, []fakecli.Rule{
+		{Argv: []string{"--version"}, Stdout: "opencode v2.4.4\n"},
+	}, `{"tabs":{"mode":"off","enabled":"false"}}`)
 	var out strings.Builder
 	DoctorCheck(openCodeTabsCtx("hc"), env, root, &out)
 	lines := openCodeTabsLines(out.String())
