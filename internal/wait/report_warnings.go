@@ -468,3 +468,27 @@ func markerEntry(kind string) (marker, key string) {
 	}
 	return "", ""
 }
+
+// Warning kinds of the settle-time Verify: results (SOH-587 stage b3): the
+// wait warns once per report through the <kind>-warned marker, like the
+// PartialWarnings kinds. Both are wait-only — the verification runs at the
+// settle, so the read-only projection never builds them and they carry no
+// markerEntry here.
+const (
+	WarningVerifyFailed   = "verify-failed"
+	WarningVerifyDiverged = "verify-diverged"
+)
+
+// VerifyFailedWarning builds the warning of the failed Verify: lines: of the
+// ran lines — the verified and the failed ones; a not-run item counts toward
+// neither — F failed, with the run's evidence directory.
+func VerifyFailedWarning(agent string, failed, ran int, logDir string) ReportWarning {
+	return ReportWarning{WarningVerifyFailed, fmt.Sprintf("Verify of '%s': %d of %d line(s) failed when soho ran them (%s): a failed line is not a pass; read them before commit, push or release", agent, failed, ran, logDir)}
+}
+
+// VerifyDivergedWarning builds the warning of a report that admits no gap —
+// no [partial], [env] or [skipped] item — while the run failed: the report
+// and the run disagree.
+func VerifyDivergedWarning(agent string, failed int) ReportWarning {
+	return ReportWarning{WarningVerifyDiverged, fmt.Sprintf("report of '%s' says ok (no partial, env or skipped item) but %d Verify line(s) failed when soho ran them: the report and the run disagree", agent, failed)}
+}
