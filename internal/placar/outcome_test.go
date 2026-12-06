@@ -618,3 +618,36 @@ func TestPlacarJSONLAtomicWriteInjectsFailureBeforeRename(t *testing.T) {
 		}
 	}
 }
+
+// Updating one record rewrites only its own line: the neighbouring records,
+// a blank line and an invalid trailing line keep their bytes, for outcome
+// and for --jsonl (SOH-584 fatia 2, second review F1).
+func TestPlacarUpdateRewritesOnlyTheRecordLine(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s950a-impl", "20261201T100000", "Type: backend\n", map[string]any{"role": "implementer"})
+	project := filepath.Base(f.root)
+	recB := `{"project":"` + project + `","slice":"s950b","outcome":"merged"}`
+	recC := `{"project":"` + project + `","slice":"s950c","outcome":null}`
+	recA := `{"project":"` + project + `","slice":"s950a","outcome":null}`
+	original := recA + "\n" + recB + "\n\n" + recC + "\n" + "{not json\n"
+	if err := os.WriteFile(f.jsonlPath(), []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"outcome", "s950a", "merged"}, {"--jsonl"}} {
+		code, _, _, errMsg := runCmdFull(t, f, args...)
+		if code != 0 || errMsg != "" {
+			t.Fatalf("%v: code=%d err=%q", args, code, errMsg)
+		}
+		raw, err := os.ReadFile(f.jsonlPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(raw), "\n")
+		if len(lines) != 6 || lines[1] != recB || lines[2] != "" || lines[3] != recC || lines[4] != "{not json" || lines[5] != "" {
+			t.Fatalf("%v: neighbours changed:\n%s", args, raw)
+		}
+		if !strings.Contains(lines[0], `"slice":"s950a"`) || !strings.Contains(lines[0], `"outcome":"merged"`) {
+			t.Fatalf("%v: first line is not the updated s950a record: %q", args, lines[0])
+		}
+	}
+}

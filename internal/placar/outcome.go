@@ -113,7 +113,7 @@ func loadJSONL(path string) (jsonlLoad, string) {
 			continue
 		}
 		load.records[recordID{project: project, slice: slice}] = &jsonlRecord{
-			line: len(load.lines) - 1,
+			line: i, // the record's own line, not the last one (second review F1)
 			obj:  obj,
 		}
 	}
