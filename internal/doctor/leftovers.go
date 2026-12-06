@@ -227,20 +227,21 @@ func DoctorWorktrees(dir string, env platform.Env) []DoctorWorktree {
 	return out
 }
 
-// ShellQuotePath quotes a path for the shell of the host the command is
-// printed on (shellQuotePathFor).
+// ShellQuotePath renders the path for the removal hint on the host the hint
+// is printed on (removalPathFor).
 func ShellQuotePath(path string) string {
-	return shellQuotePathFor(runtime.GOOS, path)
+	return removalPathFor(runtime.GOOS, path)
 }
 
-// shellQuotePathFor quotes a path as one copy-pastable argument. On Windows
-// it is wrapped in double quotes, which cmd.exe and PowerShell both accept
-// and which a Windows path cannot contain. Elsewhere it is POSIX quoting:
-// single quotes around it, each embedded single quote closed and re-opened
-// with '\”, so spaces, quotes and a dollar sign stay literal.
-func shellQuotePathFor(goos, path string) string {
+// removalPathFor renders a path for the "git worktree remove" hint. On
+// Windows no quoting is literal in both cmd.exe (%VAR%) and PowerShell ($VAR,
+// $(...)), so the path is named apart, "(path: <path>)", never built into a
+// command line. Elsewhere it is POSIX quoting: single quotes around it, each
+// embedded single quote closed and re-opened with '\”, so spaces, quotes
+// and a dollar sign stay literal.
+func removalPathFor(goos, path string) string {
 	if goos == "windows" {
-		return `"` + path + `"`
+		return "(path: " + path + ")"
 	}
 	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }
@@ -468,7 +469,15 @@ func doctorTmpEntriesWarning(env platform.Env, cwd string, s *Say) {
 			break
 		}
 	}
+	// A listing the budget stopped is incomplete (review 2 F1): with no
+	// match yet the warning says the scan did not finish, and with matches
+	// the count is a lower bound too.
+	listingBounded := measure.bounded
+	tmpTarget := filepath.Join(root, ".tmp", "<task>")
 	if len(matches) == 0 {
+		if listingBounded {
+			s.Warning(fmt.Sprintf("leftover /tmp entries of project '%s': the scan stopped at its limit before reading every entry; leftovers may exist; task temporaries belong under %s", name, tmpTarget))
+		}
 		return
 	}
 	for _, path := range matches {
@@ -483,12 +492,16 @@ func doctorTmpEntriesWarning(env platform.Env, cwd string, s *Say) {
 	if measure.bounded {
 		atLeast = "at least "
 	}
+	countAtLeast := ""
+	if listingBounded {
+		countAtLeast = "at least "
+	}
 	noun := "entries"
 	if len(matches) == 1 {
 		noun = "entry"
 	}
-	s.Warning(fmt.Sprintf("leftover /tmp entries of project '%s': %d %s, %s%s (mtime 24h+); task temporaries belong under %s",
-		name, len(matches), noun, atLeast, platform.HumanSize(measure.size), filepath.Join(root, ".tmp", "<task>")))
+	s.Warning(fmt.Sprintf("leftover /tmp entries of project '%s': %s%d %s, %s%s (mtime 24h+); task temporaries belong under %s",
+		name, countAtLeast, len(matches), noun, atLeast, platform.HumanSize(measure.size), tmpTarget))
 }
 
 // doctorTmpEntryOwned reports whether info belongs to the current user. The

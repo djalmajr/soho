@@ -254,15 +254,15 @@ func TestDoctorShellQuotePath(t *testing.T) {
 		{"only a single quote", "'", `''\'''`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := shellQuotePathFor("linux", tc.in); got != tc.want {
-				t.Fatalf("shellQuotePathFor(linux, %q) = %q, want %q", tc.in, got, tc.want)
+			if got := removalPathFor("linux", tc.in); got != tc.want {
+				t.Fatalf("removalPathFor(linux, %q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
-	// On Windows the command is pasted into cmd.exe or PowerShell, where
-	// single quotes are not delimiters: the path goes in double quotes.
-	if got := shellQuotePathFor("windows", `C:\Users\a b\.worktrees\w1`); got != `"C:\Users\a b\.worktrees\w1"` {
-		t.Fatalf("windows quoting = %q", got)
+	// On Windows no quoting is literal in both cmd.exe and PowerShell: the
+	// path is named apart, with $ and % kept as they are (review 2 F2).
+	if got := removalPathFor("windows", `C:\Users\a$b %c%\.worktrees\w1`); got != `(path: C:\Users\a$b %c%\.worktrees\w1)` {
+		t.Fatalf("windows rendering = %q", got)
 	}
 }
 
@@ -737,6 +737,43 @@ func TestDoctorTmpEntriesWarning(t *testing.T) {
 		}
 		if strings.Contains(got, "2 entries") {
 			t.Fatalf("the listing read the whole scan root outside the budget, got:\n%s", got)
+		}
+	})
+
+	t.Run("a bounded listing says the count is a lower bound", func(t *testing.T) {
+		env, proj := setUp(t)
+		fakeTmp := doctorTmpScanRoots[0]
+		oldEntry(t, fakeTmp, "projeto-x-one", 48*time.Hour)
+		oldEntry(t, fakeTmp, "projeto-x-two", 48*time.Hour)
+		oldCap := doctorTmpScanMaxEntries
+		doctorTmpScanMaxEntries = 0
+		t.Cleanup(func() { doctorTmpScanMaxEntries = oldCap })
+		var out strings.Builder
+		doctorTmpEntriesWarning(env, proj, &Say{Out: &out})
+		if got := out.String(); !strings.Contains(got, "at least 1 entry") {
+			t.Fatalf("a bounded listing must qualify the count, got:\n%s", got)
+		}
+	})
+
+	t.Run("a listing stopped before any match says the scan did not finish", func(t *testing.T) {
+		// Review 2 F1: the budget ends in the first scan root, on an
+		// unrelated entry, before the root holding the project's leftover is
+		// read; silence would claim there are none.
+		env, proj := setUp(t)
+		first := t.TempDir()
+		oldEntry(t, first, "unrelated-entry", 48*time.Hour)
+		second := doctorTmpScanRoots[0]
+		oldEntry(t, second, "projeto-x-late", 48*time.Hour)
+		oldRoots := doctorTmpScanRoots
+		doctorTmpScanRoots = []string{first, second}
+		t.Cleanup(func() { doctorTmpScanRoots = oldRoots })
+		oldCap := doctorTmpScanMaxEntries
+		doctorTmpScanMaxEntries = 0
+		t.Cleanup(func() { doctorTmpScanMaxEntries = oldCap })
+		var out strings.Builder
+		doctorTmpEntriesWarning(env, proj, &Say{Out: &out})
+		if got := out.String(); !strings.Contains(got, "the scan stopped at its limit before reading every entry") {
+			t.Fatalf("a listing stopped before any match must say so, got:\n%s", got)
 		}
 	})
 
