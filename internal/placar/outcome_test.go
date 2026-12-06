@@ -1,14 +1,19 @@
 package placar
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -358,5 +363,258 @@ func TestPlacarJSONLExclusiveWithJSON(t *testing.T) {
 	code, _, _, errMsg := runCmdFull(t, f, "--json", "--jsonl")
 	if code != 2 || errMsg != "placar: --json and --jsonl are exclusive" {
 		t.Fatalf("code=%d err=%q want exit 2 with the exclusivity message", code, errMsg)
+	}
+}
+
+// The review fix tests (SOH-584 fatia 2, s584a-rev F1..F4): every line is
+// kept byte for byte, the whole transaction runs under the scoreboard lock,
+// an over-limit content is refused before the temporary file, and the
+// atomicity of the write is proven with an injected failure.
+
+// TestPlacarJSONLKeepsEveryByteAsWritten (review F1): the rewrite keeps every
+// line as written — a BOM line, a CRLF record, a whitespace-only line,
+// invalid UTF-8 bytes and a blank line all survive byte for byte; the invalid
+// lines are warned and numbered on stderr, and the appended record follows
+// the untouched seed.
+func TestPlacarJSONLKeepsEveryByteAsWritten(t *testing.T) {
+	f := newFixture(t)
+	valid := `{"date":"2026-11-01","project":"proj","slice":"crlf","type":"docs","model":"m","harness":"claude","minutes":null,"rounds":1,"first_review":null,"outcome":null,"outcome_ref":null,"updated_at":"2026-11-02T00:00:00Z"}`
+	seed := []byte(
+		"\xef\xbb\xbf{\"project\":\"proj\",\"slice\":\"bom\"}\n" + // a BOM line: invalid, kept
+			valid + "\r\n" + // a CRLF record: kept with its carriage return
+			"   \t \n" + // a whitespace-only line: structural, kept
+			"\xff\xba\xad\n" + // invalid UTF-8 bytes: kept as written
+			"\n") // a blank line: structural, kept
+	if err := os.MkdirAll(filepath.Dir(f.jsonlPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.jsonlPath(), seed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Phase 1: no dispatches, so nothing is appended: the file must come
+	// back byte for byte, with the two invalid lines warned by number.
+	code, _, stderr, errMsg := runCmdFull(t, f, "--jsonl")
+	if code != 0 || errMsg != "" {
+		t.Fatalf("jsonl code=%d err=%q", code, errMsg)
+	}
+	raw, err := os.ReadFile(f.jsonlPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, seed) {
+		t.Errorf("the rewrite changed the bytes:\ngot  %x\nwant %x", raw, seed)
+	}
+	for _, want := range []string{"line 1: invalid JSON, kept as is", "line 4: invalid JSON, kept as is"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr=%q want the warning %q", stderr, want)
+		}
+	}
+	// Phase 2: one dispatched record is appended; every seeded line is
+	// still kept as written.
+	f.dispatch("s947a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "m", "effort": ""})
+	code, _, _, errMsg = runCmdFull(t, f, "--jsonl")
+	if code != 0 || errMsg != "" {
+		t.Fatalf("jsonl code=%d err=%q", code, errMsg)
+	}
+	raw, err = os.ReadFile(f.jsonlPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, seed) {
+		t.Errorf("the seeded lines changed:\ngot  %q\nwant %q", raw, seed)
+	}
+	var rec map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(raw[len(seed):]), &rec); err != nil {
+		t.Fatalf("the appended record %q: %v", raw[len(seed):], err)
+	}
+	if rec["slice"] != "s947a" {
+		t.Errorf("the new record=%v", rec)
+	}
+}
+
+// TestPlacarScoreboardLockCoversTheTransaction (review F2): the lock is taken
+// before the read and held through the change — a second acquisition from
+// inside the transaction is busy — and released after it.
+func TestPlacarScoreboardLockCoversTheTransaction(t *testing.T) {
+	f := newFixture(t)
+	lock := scoreboardLockPath(f.jsonlPath())
+	if _, err := scoreboardTransaction(f.jsonlPath(), func(l *jsonlLoad) error {
+		if unexpected, lockErr := core.TryLockPath(lock); !errors.Is(lockErr, core.ErrWorkerLifecycleBusy) {
+			t.Errorf("the transaction lock does not cover the change: a second acquisition returned %v", lockErr)
+			if unexpected != nil {
+				unexpected()
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("transaction: %v", err)
+	}
+	// After the transaction the lock is free again.
+	unlock, err := core.TryLockPath(lock)
+	if err != nil {
+		t.Fatalf("the lock was not released after the transaction: %v", err)
+	}
+	unlock()
+}
+
+// TestPlacarConcurrentTransactionsKeepEveryRecord (review F2): eight
+// goroutines appending a unique record through the transaction, ten rounds,
+// keep every record — no two writers interleave a read with the other's
+// write. The review probe's forced order (both loads before both writes) is
+// exactly what the lock forbids: with it, only serialized transactions run.
+func TestPlacarConcurrentTransactionsKeepEveryRecord(t *testing.T) {
+	f := newFixture(t)
+	const goroutines, rounds = 8, 10
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				slice := fmt.Sprintf("s948g%d-r%d", g, r)
+				if _, err := scoreboardTransaction(f.jsonlPath(), func(l *jsonlLoad) error {
+					appendRecord(l, row{Project: "proj", Slice: slice}, "merged", "", platform.Now())
+					return nil
+				}); err != nil {
+					t.Errorf("round %d of goroutine %d: %v", r, g, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	recs := readJSONLRecords(t, f.jsonlPath())
+	if len(recs) != goroutines*rounds {
+		t.Fatalf("records=%d want %d: concurrent transactions lost records", len(recs), goroutines*rounds)
+	}
+	seen := map[string]bool{}
+	for _, r := range recs {
+		s, _ := r["slice"].(string)
+		if seen[s] {
+			t.Errorf("duplicate record %q", s)
+		}
+		seen[s] = true
+		if r["outcome"] != "merged" {
+			t.Errorf("record %q outcome=%v want merged", s, r["outcome"])
+		}
+	}
+}
+
+// TestPlacarScoreboardBusyLockRefuses (review F2): while another writer holds
+// the lock, both placar --jsonl and placar outcome retry for the window and
+// then exit 4 with the fixed message, without writing and without leaving a
+// temporary file.
+func TestPlacarScoreboardBusyLockRefuses(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s949a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "m", "effort": ""})
+	unlock, err := core.TryLockPath(scoreboardLockPath(f.jsonlPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(unlock)
+	oldWindow := scoreboardLockRetry
+	scoreboardLockRetry = 150 * time.Millisecond
+	t.Cleanup(func() { scoreboardLockRetry = oldWindow })
+	want := "placar: another placar write holds " + scoreboardLockPath(f.jsonlPath()) + "; try again"
+	for _, args := range [][]string{{"--jsonl"}, {"outcome", "s949a", "merged"}} {
+		code, _, _, errMsg := runCmdFull(t, f, args...)
+		if code != 4 || errMsg != want {
+			t.Errorf("%v: code=%d err=%q want exit 4 %q", args, code, errMsg, want)
+		}
+	}
+	if _, err := os.Stat(f.jsonlPath()); !os.IsNotExist(err) {
+		t.Fatalf("the refused writes created the file: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(f.jsonlPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".placar.jsonl-") {
+			t.Errorf("the refused write left a temporary file: %s", e.Name())
+		}
+	}
+}
+
+// TestPlacarJSONLRefusesOverLimitWrite (review F3): a write whose serialized
+// content passes the 4 MiB bound is refused with exit 4 and the fixed message
+// before the temporary file is created: the destination keeps its bytes and
+// no temporary file is left behind.
+func TestPlacarJSONLRefusesOverLimitWrite(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s950a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "m", "effort": ""})
+	// An invalid line kept as is brings the file close to the bound; the
+	// appended record would pass it (the review probe's fixture).
+	before := strings.Repeat("x", maxJSONLBytes-2) + "\n"
+	if err := os.MkdirAll(filepath.Dir(f.jsonlPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.jsonlPath(), []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _, errMsg := runCmdFull(t, f, "--jsonl")
+	want := "placar: " + f.jsonlPath() + " would exceed 4 MiB; trim it before writing"
+	if code != 4 || errMsg != want {
+		t.Fatalf("code=%d err=%q want exit 4 %q", code, errMsg, want)
+	}
+	raw, err := os.ReadFile(f.jsonlPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != before {
+		t.Errorf("the refused write changed the file: len=%d want %d", len(raw), len(before))
+	}
+	entries, err := os.ReadDir(filepath.Dir(f.jsonlPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".placar.jsonl-") {
+			t.Errorf("the refused write left a temporary file: %s", e.Name())
+		}
+	}
+}
+
+// TestPlacarJSONLAtomicWriteInjectsFailureBeforeRename (review F4): a failure
+// injected between the temporary write and the rename leaves the destination
+// with its previous bytes and no temporary file in the directory. The direct-
+// write mutant (os.WriteFile plus Chmod) fails here: it never reaches the
+// injection point and the destination changes.
+func TestPlacarJSONLAtomicWriteInjectsFailureBeforeRename(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s951a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "m", "effort": ""})
+	original := `{"project":"proj","slice":"old","outcome":"merged"}` + "\n"
+	if err := os.MkdirAll(filepath.Dir(f.jsonlPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.jsonlPath(), []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	realRename := renameScoreboard
+	renameScoreboard = func(string, string) error { return errors.New("injected failure before the rename") }
+	t.Cleanup(func() { renameScoreboard = realRename })
+	code, _, _, errMsg := runCmdFull(t, f, "--jsonl")
+	if code != 4 || !strings.Contains(errMsg, "cannot write") {
+		t.Fatalf("code=%d err=%q want exit 4 cannot-write", code, errMsg)
+	}
+	raw, err := os.ReadFile(f.jsonlPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != original {
+		t.Errorf("the destination changed after the injected failure:\ngot  %q\nwant %q", raw, original)
+	}
+	entries, err := os.ReadDir(filepath.Dir(f.jsonlPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".placar.jsonl-") {
+			t.Errorf("the failed write left a temporary file: %s", e.Name())
+		}
 	}
 }

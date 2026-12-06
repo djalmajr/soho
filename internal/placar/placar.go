@@ -5,6 +5,7 @@
 package placar
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -102,26 +103,25 @@ func CmdPlacar(args []string, c CommandContext) int {
 	readEnv := c.Env.Clone()
 	readEnv["SOHO_NOWRITE"] = "1"
 	sd := core.StateDirPath(c.Config, readEnv, c.Cwd)
-	// The scoreboard file is checked before any collection or output: a
-	// symlink or an over-bound file is an exit-4 refusal without writing
-	// (SOH-584 fatia 2 decision 5).
+	// The scoreboard file resolves under the same read-only state root; its
+	// whole transaction — lock, read, change and rename — runs under the
+	// scoreboard lock before any output: a symlink or an over-bound file is
+	// an exit-4 refusal without writing (SOH-584 fatia 2 decision 5, review
+	// F2).
 	jsonlPath := ""
-	var load jsonlLoad
 	if asJSONL {
 		jsonlPath = filepath.Join(core.StateRootPath(c.Config, readEnv, c.Cwd), jsonlFileName)
-		var refusal string
-		load, refusal = loadJSONL(jsonlPath)
-		if refusal != "" {
-			dieCode(refusal, 4, c.FrictionLog)
-		}
 	}
 	rows := placarRows(c, sd, bound)
 	if asJSONL {
-		upsertRows(&load, rows, platform.Now())
-		if err := writeJSONLAtomic(jsonlPath, load.lines); err != nil {
-			dieCode("placar: cannot write "+jsonlPath+": "+err.Error(), 4, c.FrictionLog)
+		loaded, err := scoreboardTransaction(jsonlPath, func(l *jsonlLoad) error {
+			upsertRows(l, rows, platform.Now())
+			return nil
+		})
+		if err != nil {
+			dieScoreboardWrite(jsonlPath, err, c.FrictionLog)
 		}
-		warnInvalidLines(load)
+		warnInvalidLines(loaded)
 		output(tableHeader + "\n")
 		for _, r := range rows {
 			output(r.text() + "\n")
@@ -207,29 +207,31 @@ func cmdOutcome(args []string, c CommandContext) int {
 	readEnv := c.Env.Clone()
 	readEnv["SOHO_NOWRITE"] = "1"
 	path := filepath.Join(core.StateRootPath(c.Config, readEnv, c.Cwd), jsonlFileName)
-	load, refusal := loadJSONL(path)
-	if refusal != "" {
-		dieCode(refusal, 4, c.FrictionLog)
-	}
 	now := platform.Now()
 	id := recordID{project: projectName(c.Env, c.Cwd), slice: fatia}
-	if !setOutcome(&load, id, outcome, ref, now) {
-		found := false
-		for _, r := range collectSlices(core.StateDirPath(c.Config, readEnv, c.Cwd), c.Env, c.Cwd) {
-			if r.Slice == fatia && r.Project == id.project {
-				appendRecord(&load, r, outcome, ref, now)
-				found = true
-				break
+	// The whole transaction runs under the scoreboard lock (review F2). The
+	// no-slice refusal panics out of fn: the transaction unwinds without
+	// writing and the exit stays 3.
+	loaded, err := scoreboardTransaction(path, func(l *jsonlLoad) error {
+		if !setOutcome(l, id, outcome, ref, now) {
+			found := false
+			for _, r := range collectSlices(core.StateDirPath(c.Config, readEnv, c.Cwd), c.Env, c.Cwd) {
+				if r.Slice == fatia && r.Project == id.project {
+					appendRecord(l, r, outcome, ref, now)
+					found = true
+					break
+				}
+			}
+			if !found {
+				dieCode("placar outcome: no slice "+fatia+" in this workspace", 3, c.FrictionLog)
 			}
 		}
-		if !found {
-			dieCode("placar outcome: no slice "+fatia+" in this workspace", 3, c.FrictionLog)
-		}
+		return nil
+	})
+	if err != nil {
+		dieScoreboardWrite(path, err, c.FrictionLog)
 	}
-	if err := writeJSONLAtomic(path, load.lines); err != nil {
-		dieCode("placar: cannot write "+path+": "+err.Error(), 4, c.FrictionLog)
-	}
-	warnInvalidLines(load)
+	warnInvalidLines(loaded)
 	_, _ = fmt.Fprintf(platform.Stderr, "placar: recorded %s for %s in %s\n", outcome, fatia, path)
 	return 0
 }
@@ -272,6 +274,25 @@ func projectName(env platform.Env, cwd string) string {
 
 func die(msg, logFile string) {
 	dieCode(msg, 2, logFile)
+}
+
+// dieScoreboardWrite turns a scoreboard transaction error into the exit-4
+// refusal: the held lock and the over-limit content keep their fixed
+// messages, a load refusal its own, and every other failure the
+// cannot-write shape (SOH-584 fatia 2 decision 5; review F2, F3).
+func dieScoreboardWrite(path string, err error, logFile string) {
+	var refusal *scoreboardRefusal
+	var over *jsonlOverLimitError
+	switch {
+	case errors.Is(err, core.ErrWorkerLifecycleBusy):
+		dieCode("placar: another placar write holds "+scoreboardLockPath(path)+"; try again", 4, logFile)
+	case errors.As(err, &refusal):
+		dieCode(refusal.msg, 4, logFile)
+	case errors.As(err, &over):
+		dieCode(over.Error(), 4, logFile)
+	default:
+		dieCode("placar: cannot write "+path+": "+err.Error(), 4, logFile)
+	}
 }
 
 func dieCode(msg string, code int, logFile string) {
