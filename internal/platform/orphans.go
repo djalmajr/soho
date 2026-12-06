@@ -2,6 +2,7 @@ package platform
 
 import (
 	"errors"
+	"syscall"
 	"time"
 )
 
@@ -70,6 +71,43 @@ func selectOrphans(entries []orphanEntry, uid int, self int, isReaper func(ppid 
 // and no command line or environment is read.
 func UserOrphanProcesses() ([]OrphanProc, error) {
 	return userOrphanProcesses()
+}
+
+// UserProcessCwds lists every process of the current user — not only the
+// orphans — with its working directory, on the same enumeration
+// UserOrphanProcesses uses (darwinUserProcs on macOS, the /proc scan on
+// Linux) minus this process. A worktree removal gate reads it, because a
+// shell or an editor normally has a live parent and the orphan filter never
+// sees it (SOH-581a, review fix F1). A process that exits or whose cwd
+// vanishes mid-scan (ESRCH, ENOENT) is left out; any other error reading a
+// cwd fails the whole list, so the gate refuses instead of removing under a
+// process it could not see. Other platforms return ErrOrphansNotDetected.
+// No cgo, and no command line or environment is read.
+func UserProcessCwds() ([]OrphanProc, error) {
+	return userProcessCwds()
+}
+
+// collectUserProcs reads the working directory of each entry with readCwd
+// and builds the listing. A pid whose cwd cannot be read because it is gone
+// (ESRCH, ENOENT) is left out; any other read error fails the whole list, so
+// the caller refuses instead of acting on a partial view. An empty cwd is
+// left out like a vanished pid.
+func collectUserProcs(entries []orphanEntry, readCwd func(pid int) (string, error)) ([]OrphanProc, error) {
+	out := []OrphanProc{}
+	for _, entry := range entries {
+		cwd, err := readCwd(entry.pid)
+		if err != nil {
+			if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT) {
+				continue // gone mid-scan: left out
+			}
+			return nil, err
+		}
+		if cwd == "" {
+			continue
+		}
+		out = append(out, OrphanProc{Pid: entry.pid, Identity: entry.identity, Name: entry.name, Cwd: cwd, Started: entry.started})
+	}
+	return out, nil
 }
 
 // ProcCwd reads the working directory of one process as the kernel

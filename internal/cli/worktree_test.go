@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -27,14 +30,15 @@ func worktreeBranchExists(t *testing.T, f *copiesFixture, branch string) bool {
 	return cmd.Run() == nil
 }
 
-// swapOrphanProcesses replaces the process listing the worktree rm gate
-// reads, and restores it: every rm test runs on a controlled listing, so no
-// test depends on the real process table.
-func swapOrphanProcesses(t *testing.T, list func() ([]platform.OrphanProc, error)) {
+// swapWorktreeProcessCwds replaces the process listing the worktree rm gate
+// reads (every live process of the user, SOH-581a review fix F1), and
+// restores it: every rm test runs on a controlled listing, so no test
+// depends on the real process table.
+func swapWorktreeProcessCwds(t *testing.T, list func() ([]platform.OrphanProc, error)) {
 	t.Helper()
-	old := orphanProcesses
-	orphanProcesses = list
-	t.Cleanup(func() { orphanProcesses = old })
+	old := worktreeProcessCwds
+	worktreeProcessCwds = list
+	t.Cleanup(func() { worktreeProcessCwds = old })
 }
 
 // TestWorktreeAdd covers the `soho worktree add` lines of the SOH-581
@@ -164,7 +168,7 @@ func TestWorktreeAdd(t *testing.T) {
 func TestWorktreeRm(t *testing.T) {
 	t.Run("removes a clean registered worktree and deletes the merged branch", func(t *testing.T) {
 		f := newCopiesFixture(t, []fakecli.Rule{})
-		swapOrphanProcesses(t, func() ([]platform.OrphanProc, error) { return nil, nil })
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) { return nil, nil })
 		f.git(t, f.repo, "branch", "release/0.6.0")
 		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1", "--branch", "soho/w1", "--base", "release/0.6.0"); code != 0 {
 			t.Fatalf("add exited %d", code)
@@ -191,7 +195,7 @@ func TestWorktreeRm(t *testing.T) {
 
 	t.Run("an unmerged branch stays and the output says so", func(t *testing.T) {
 		f := newCopiesFixture(t, []fakecli.Rule{})
-		swapOrphanProcesses(t, func() ([]platform.OrphanProc, error) { return nil, nil })
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) { return nil, nil })
 		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1", "--branch", "soho/w1"); code != 0 {
 			t.Fatalf("add exited %d", code)
 		}
@@ -214,7 +218,7 @@ func TestWorktreeRm(t *testing.T) {
 
 	t.Run("a dirty worktree refuses without --force and removes with it", func(t *testing.T) {
 		f := newCopiesFixture(t, []fakecli.Rule{})
-		swapOrphanProcesses(t, func() ([]platform.OrphanProc, error) { return nil, nil })
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) { return nil, nil })
 		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
 			t.Fatalf("add exited %d", code)
 		}
@@ -252,14 +256,14 @@ func TestWorktreeRm(t *testing.T) {
 			t.Fatal(err)
 		}
 		// A nested cwd counts: the component rule holds the whole subtree.
-		swapOrphanProcesses(t, func() ([]platform.OrphanProc, error) {
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
 			return []platform.OrphanProc{{Pid: 4242, Name: "sleep", Cwd: inside}}, nil
 		})
 		code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1", "--force")
 		if code != 2 || out != "" || !strings.Contains(errOut, "process 4242") {
 			t.Fatalf("nested cwd: code=%d out=%q err=%q", code, out, errOut)
 		}
-		swapOrphanProcesses(t, func() ([]platform.OrphanProc, error) {
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
 			return []platform.OrphanProc{{Pid: 4243, Name: "sleep", Cwd: filepath.Join(f.repo, ".worktrees", "other")}}, nil
 		})
 		// A cwd outside the worktree does not refuse; the dirty file does,
@@ -283,12 +287,40 @@ func TestWorktreeRm(t *testing.T) {
 			t.Fatalf("add exited %d", code)
 		}
 		dir := filepath.Join(f.repo, ".worktrees", "w1")
-		swapOrphanProcesses(t, func() ([]platform.OrphanProc, error) {
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
+			return nil, errors.New("the scan failed")
+		})
+		code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1")
+		if code != 2 || out != "" || !strings.Contains(errOut, "cannot be read") || !strings.Contains(errOut, "nothing removed") {
+			t.Fatalf("code=%d out=%q err=%q; want the failed-read refusal", code, out, errOut)
+		}
+		if _, err := os.Lstat(dir); err != nil {
+			t.Fatalf("the refused rm removed the worktree: %v", err)
+		}
+	})
+
+	// The review fix F3: on a platform that cannot read another process's cwd
+	// (Windows), every rm refuses fail-closed, and the refusal must give the
+	// operational way out — close the programs inside, remove with git, and
+	// let gc drop the registry line once the path is gone — naming the path.
+	t.Run("an unreadable process listing gives the way out and the path", func(t *testing.T) {
+		f := newCopiesFixture(t, []fakecli.Rule{})
+		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
+			t.Fatalf("add exited %d", code)
+		}
+		dir := filepath.Join(f.repo, ".worktrees", "w1")
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
 			return nil, platform.ErrOrphansNotDetected
 		})
 		code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1")
-		if code != 2 || out != "" || !strings.Contains(errOut, "cannot be read") {
-			t.Fatalf("code=%d out=%q err=%q; want the failed-read refusal", code, out, errOut)
+		if code != 2 || out != "" {
+			t.Fatalf("code=%d out=%q; want the exit-2 refusal", code, out)
+		}
+		if !strings.Contains(errOut, "git worktree remove") || !strings.Contains(errOut, dir) {
+			t.Fatalf("err=%q; want the way out naming 'git worktree remove' and the path %q", errOut, dir)
+		}
+		if !strings.Contains(errOut, "the registry line is dropped by `soho gc`") {
+			t.Fatalf("err=%q; want the registry-line note", errOut)
 		}
 		if _, err := os.Lstat(dir); err != nil {
 			t.Fatalf("the refused rm removed the worktree: %v", err)
@@ -297,7 +329,7 @@ func TestWorktreeRm(t *testing.T) {
 
 	t.Run("an unregistered worktree refuses even when it exists on disk", func(t *testing.T) {
 		f := newCopiesFixture(t, []fakecli.Rule{})
-		swapOrphanProcesses(t, func() ([]platform.OrphanProc, error) { return nil, nil })
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) { return nil, nil })
 		manual := filepath.Join(f.repo, ".worktrees", "manual")
 		f.git(t, f.repo, "worktree", "add", "-q", manual)
 		code, out, errOut := f.run(t, f.env, "worktree", "rm", "manual")
@@ -317,7 +349,7 @@ func TestWorktreeRm(t *testing.T) {
 
 	t.Run("ignores malformed and outside registry lines with a warning", func(t *testing.T) {
 		f := newCopiesFixture(t, []fakecli.Rule{})
-		swapOrphanProcesses(t, func() ([]platform.OrphanProc, error) { return nil, nil })
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) { return nil, nil })
 		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
 			t.Fatalf("add exited %d", code)
 		}
@@ -347,6 +379,119 @@ func TestWorktreeRm(t *testing.T) {
 			t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
 		}
 	})
+}
+
+// TestWorktreeRmRefusesLiveNonOrphanProcess is the real review fix F1 proof:
+// a shell or an editor with a live parent is not an orphan, and the orphan
+// scan never sees it. The gate reads every live process of the user, so a
+// real sleep child of this test — parent alive, therefore not an orphan —
+// with its cwd inside the worktree refuses the removal with exit 2, naming
+// the pid. The child is stopped in the cleanup, also when an assertion fails.
+func TestWorktreeRmRefusesLiveNonOrphanProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process cwds are not readable on Windows; the gate refuses every removal there")
+	}
+	f := newCopiesFixture(t, []fakecli.Rule{})
+	if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
+		t.Fatalf("add exited %d", code)
+	}
+	dir := filepath.Join(f.repo, ".worktrees", "w1")
+	// A live child of this test with its cwd inside the worktree: its parent
+	// is alive, so it is not an orphan and the old orphan-only gate missed it.
+	child := exec.Command("sleep", "600")
+	child.Dir = dir
+	if err := child.Start(); err != nil {
+		t.Fatalf("starting the child: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	// Wait until the child's cwd is readable, so the scan cannot miss it.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		cwd, err := platform.ProcCwd(child.Process.Pid)
+		if err == nil && cwd == dir {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the child %d cwd never became readable: %v", child.Process.Pid, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1")
+	if code != 2 || out != "" || !strings.Contains(errOut, "process "+strconv.Itoa(child.Process.Pid)) {
+		t.Fatalf("code=%d out=%q err=%q; want the exit-2 refusal naming pid %d", code, out, errOut, child.Process.Pid)
+	}
+	if _, err := os.Lstat(dir); err != nil {
+		t.Fatalf("the refused rm removed the worktree: %v", err)
+	}
+}
+
+// TestWorktreeAddRefusesSymlinkedBoundary is the review fix F2 proof for
+// add: when .worktrees is a symlink pointing outside the project root, add
+// refuses with exit 2 and creates nothing outside. The fixture's real
+// .worktrees/wt worktree is dropped first so the boundary can become the
+// link.
+func TestWorktreeAddRefusesSymlinkedBoundary(t *testing.T) {
+	f := newCopiesFixture(t, []fakecli.Rule{})
+	f.git(t, f.repo, "worktree", "remove", f.worktree)
+	if err := os.Remove(filepath.Join(f.repo, ".worktrees")); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(f.root, "outside-worktrees")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(f.repo, ".worktrees")); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := f.run(t, f.env, "worktree", "add", "w1")
+	if code != 2 || out != "" || !strings.Contains(errOut, "not a real directory") {
+		t.Fatalf("code=%d out=%q err=%q; want the exit-2 symlink refusal", code, out, errOut)
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("the refused add created %d entries outside the project root", len(entries))
+	}
+}
+
+// TestWorktreeRmRefusesSymlinkedBoundary is the review fix F2 proof for rm:
+// when .worktrees is a symlink pointing outside the project root, rm refuses
+// with exit 2 and removes nothing outside. The real worktree lives outside,
+// reachable through the link; the boundary check runs before any git call.
+func TestWorktreeRmRefusesSymlinkedBoundary(t *testing.T) {
+	f := newCopiesFixture(t, []fakecli.Rule{})
+	f.git(t, f.repo, "worktree", "remove", f.worktree)
+	if err := os.Remove(filepath.Join(f.repo, ".worktrees")); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(f.root, "outside-worktrees")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideWT := filepath.Join(outside, "w1")
+	f.git(t, f.repo, "worktree", "add", "-q", "--detach", outsideWT)
+	if err := os.Symlink(outside, filepath.Join(f.repo, ".worktrees")); err != nil {
+		t.Fatal(err)
+	}
+	sd := f.stateDir(t)
+	raw := "path\towner\tpane\tcreated\tbranch\tbase\n" +
+		filepath.Join(f.repo, ".worktrees", "w1") + "\tworker\tp-worker\t2026-01-01T00:00:00Z\t\tHEAD\n"
+	if err := os.WriteFile(core.WorktreesFile(sd), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) { return nil, nil })
+	code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1")
+	if code != 2 || out != "" || !strings.Contains(errOut, "not a real directory") {
+		t.Fatalf("code=%d out=%q err=%q; want the exit-2 symlink refusal", code, out, errOut)
+	}
+	if _, err := os.Lstat(outsideWT); err != nil {
+		t.Fatalf("the refused rm removed the worktree outside the project root: %v", err)
+	}
 }
 
 // TestWorktreeEmptyLeftover is the decision-7 Windows rule: a git refusal

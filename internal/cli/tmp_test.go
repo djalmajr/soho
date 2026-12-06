@@ -109,6 +109,35 @@ func TestTmpCommand(t *testing.T) {
 		})
 	}
 
+	// The review fix F2: when .tmp is a symlink pointing outside the project
+	// root, tmp refuses with exit 2 and creates nothing outside.
+	if runtime.GOOS != "windows" {
+		t.Run("a .tmp symlink refuses and creates nothing outside", func(t *testing.T) {
+			f := newCopiesFixture(t, []fakecli.Rule{})
+			outside := filepath.Join(f.root, "outside-tmp")
+			if err := os.MkdirAll(outside, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(f.repo, ".tmp")); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errOut := f.run(t, f.env, "tmp", "gate-1")
+			if code != 2 || out != "" || !strings.Contains(errOut, "not a real directory") {
+				t.Fatalf("code=%d out=%q err=%q; want the exit-2 symlink refusal", code, out, errOut)
+			}
+			entries, err := os.ReadDir(outside)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("the refused tmp created %d entries outside the project root", len(entries))
+			}
+			if _, err := os.Stat(core.TmpFile(f.stateDir(t))); !os.IsNotExist(err) {
+				t.Fatalf("the refused tmp wrote the registry: %v", err)
+			}
+		})
+	}
+
 	t.Run("ignores malformed and outside registry lines with a warning", func(t *testing.T) {
 		f := newCopiesFixture(t, []fakecli.Rule{})
 		sd := f.stateDir(t)

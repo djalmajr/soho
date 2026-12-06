@@ -18,6 +18,12 @@ const worktreeUsage = "usage: soho worktree add <name> [--branch <b>] [--base <r
 // the same 60 s the job's local git steps use (internal/job/gitsync.go).
 const worktreeGitTimeout = 60_000
 
+// worktreeProcessCwds is the process scan the rm gate reads (SOH-581a,
+// review fix F1): every live process of the user, not only the orphans, so a
+// shell or an editor with a live parent is seen and the removal refuses. It
+// is platform.UserProcessCwds; tests swap it to run on a controlled listing.
+var worktreeProcessCwds = platform.UserProcessCwds
+
 // cmdWorktree runs the soho worktree lifecycle (SOH-581, decisions 2 and 3):
 // `add` creates <project root>/.worktrees/<name> with git worktree add and
 // registers it, `rm` removes a worktree soho registered in this project and
@@ -76,8 +82,12 @@ func worktreeAdd(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 	if name == "" || !resourceDirNamePattern.MatchString(name) {
 		return worktreeUsageError()
 	}
-	root := platform.ProjectRoot(env, cwd)
-	dir := filepath.Join(root, ".worktrees", name)
+	root := resolveResourceRoot("worktree add", env, cwd)
+	boundary, code := checkResourceBoundary("worktree add", root, ".worktrees", true)
+	if code != 0 {
+		return code
+	}
+	dir := filepath.Join(boundary, name)
 	if _, err := os.Lstat(dir); err == nil {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree add: refusing '%s': %s already exists (nothing created)\n", name, dir)
 		return 2
@@ -152,8 +162,22 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	if !nameSeen || !resourceDirNamePattern.MatchString(name) {
 		return worktreeUsageError()
 	}
-	root := platform.ProjectRoot(env, cwd)
-	dir := filepath.Join(root, ".worktrees", name)
+	root := resolveResourceRoot("worktree rm", env, cwd)
+	boundary, code := checkResourceBoundary("worktree rm", root, ".worktrees", false)
+	if code != 0 {
+		return code
+	}
+	dir := filepath.Join(boundary, name)
+	// The final entry is re-checked before any removal (SOH-581a, review fix
+	// F2): a link there would hand git a path outside the project root.
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': %s exists and is a symbolic link (nothing removed)\n", name, dir)
+			return 2
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		core.DieFriction(fmt.Sprintf("worktree rm: cannot inspect %s (%v)", dir, err), 4, frictionLogPath, "worktree")
+	}
 	sd := registryDestination(env)
 	if sd == "" {
 		sd = core.StateDir(ctx, env, cwd)
@@ -176,13 +200,19 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': it is not a worktree soho registered in this project (nothing removed)\n", name)
 		return 2
 	}
-	// The live-process gate: the same orphan listing procs lists, with its
-	// cwd compared by path component. A failed read refuses too (decision
-	// 3); on a platform that cannot read process cwds (Windows) that is
-	// every removal, which the emptyLeftover rule below cannot replace.
-	list, procErr := orphanProcesses()
+	// The live-process gate: every live process of the user, not only the
+	// orphans (SOH-581a, review fix F1), with its cwd compared by path
+	// component. A failed read refuses too (decision 3); on a platform that
+	// cannot read process cwds (Windows) that is every removal, which the
+	// emptyLeftover rule below cannot replace, so the refusal gives the
+	// operational way out (review fix F3).
+	list, procErr := worktreeProcessCwds()
 	if procErr != nil {
-		_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read (%v); nothing removed\n", name, procErr)
+		if errors.Is(procErr, platform.ErrOrphansNotDetected) {
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read on this platform (%v); close every program running inside it, then remove it with `git worktree remove %s`; the registry line is dropped by `soho gc` once the path is gone\n", name, procErr, dir)
+		} else {
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read (%v); nothing removed\n", name, procErr)
+		}
 		return 2
 	}
 	for _, proc := range list {
