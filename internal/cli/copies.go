@@ -1302,6 +1302,11 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	// measured values; a metric that could not be measured shows as
 	// "<metric> not measured". No throttle, no stamp.
 	_, _ = fmt.Fprintln(platform.Stdout, gcPressureLine(ctx, env, sd))
+	// The registry sweep (SOH-581b): a tmp.tsv or worktrees.tsv line whose
+	// path is gone leaves the registry; the step reports or drops it, never
+	// changes gc's exit code, and its count of reported/dropped lines keeps
+	// the closing lines below honest. The read-only gate skips it.
+	registryActivity := gcRegistryLines(sd, cwd, env, yes)
 	snapshotActivity := sweepReviewSnapshots(sd, yes, env, cwd)
 	incorporatePendingCopies("gc", sd, env, cwd)
 	incorporatePendingProcs("gc", sd, env)
@@ -1425,8 +1430,9 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		orphan := gcOrphanProcs(procRows, sd, env, svc)
 		unverifiedProcs := gcProcsInState(procRows, stateUnverified, sd, env, svc)
 		// Nothing to remove or stop: only the line itself, no total and no
-		// hint (G1).
-		if !snapshotActivity && len(candidates) == 0 && len(unregistered) == 0 && len(orphan) == 0 && len(workerExitRoots) == 0 && !gcOrphansWouldStop(orphanProcs, threshold, now) {
+		// hint (G1). Registry activity counts: the sweep's own lines above
+		// are work gc did, so the closing line would contradict them.
+		if !snapshotActivity && registryActivity == 0 && len(candidates) == 0 && len(unregistered) == 0 && len(orphan) == 0 && len(workerExitRoots) == 0 && !gcOrphansWouldStop(orphanProcs, threshold, now) {
 			_, _ = fmt.Fprintln(platform.Stdout, "nothing to remove")
 			printInUse()
 			gcPrintOrphanProcs(orphanProcs, threshold, now)
@@ -1796,8 +1802,9 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	if procsHandled > 0 {
 		_, _ = fmt.Fprintf(platform.Stdout, "process lines handled: %d\n", procsHandled)
 	}
-	if !snapshotActivity && !removedAny && procsHandled == 0 && orphansStopped == 0 {
+	if !snapshotActivity && registryActivity == 0 && !removedAny && procsHandled == 0 && orphansStopped == 0 {
 		// --yes with nothing removed or stopped: the dry run's closing line.
+		// Registry activity counts, as in the dry run.
 		_, _ = fmt.Fprintln(platform.Stdout, "nothing to remove")
 	}
 	gcPrintUnverified(unverifiedCopies, unverifiedProcs)
