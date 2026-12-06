@@ -560,3 +560,39 @@ func TestVerifyCoreGateFallback(t *testing.T) { // mutation: the gate path runs 
 		}
 	})
 }
+
+func TestVerifyInvalidLauncherLeavesNoClaim(t *testing.T) { // mutation: the Core path resolves after the claim
+	resetVerifyConfigWarned(t)
+	dir := t.TempDir()
+	brief := verifyBrief(dir, "Verify: true → ok")
+	f := newVerifyFixture(t, metricsImplementerRoster, metricsImplementerReport, brief)
+	runner := &fakeVerifyRunner{address: "addr-1"}
+	installVerifyCoreServices(t, runner)
+	f.env["HC_TERMINAL_ID"] = "t1"
+	// An invalid SOHO_BIN ends the run while the launcher resolves: the run
+	// must end before the report is claimed, so fixing the configuration and
+	// settling the same report again still verifies it.
+	f.env["SOHO_BIN"] = "relative-soho"
+	func() {
+		defer func() {
+			r := recover()
+			if _, ok := r.(*platform.ExitError); !ok {
+				t.Fatalf("invalid SOHO_BIN: recovered %v, want *platform.ExitError", r)
+			}
+		}()
+		checkVerify(f.sd, "worker", f.report, "implementer", jsonjs.O("agent", "worker"), f.ctx, f.env)
+	}()
+	if _, err := os.Stat(verifyClaimFile(f.sd, "worker", f.report)); !os.IsNotExist(err) {
+		t.Fatalf("claim after the launcher failure: stat err = %v, want not exist", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.env["SOHO_BIN"] = exe
+	obj := jsonjs.O("agent", "worker")
+	checkVerify(f.sd, "worker", f.report, "implementer", obj, f.ctx, f.env)
+	if _, ok := obj.Get("verify"); !ok {
+		t.Fatalf("after fixing SOHO_BIN the report was not verified: %v", obj)
+	}
+}

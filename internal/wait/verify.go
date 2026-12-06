@@ -121,6 +121,11 @@ func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.
 	if len(verifies) == 0 {
 		return
 	}
+	// The Core path resolves before the claim (third review F1): resolving
+	// the launcher or the state root can end the run (an invalid SOHO_BIN),
+	// and a run that ended after claiming would leave the report unverified
+	// for good once the configuration is fixed.
+	child := verifyCorePath(ctx, env)
 	// One run per report, claimed before running (decision 8, race sweep):
 	// the claim is created with O_CREATE|O_EXCL, so two waits racing on the
 	// same report leave exactly one running the commands. Accepted
@@ -133,7 +138,7 @@ func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.
 		}
 		return
 	}
-	items, logDir := runVerifyItems(sd, agent, body, verifies, ctx, env)
+	items, logDir := runVerifyItems(sd, agent, body, verifies, child, ctx, env)
 	line.Set("verify", items)
 	if logDir != "" {
 		line.Set("verify_log", logDir)
@@ -176,7 +181,7 @@ func verifyClaimFile(sd, agent, report string) string {
 // otherwise each command runs — as a visible child terminal when the Core
 // path resolves (SOH-587 stage b2), else through the gate — and the evidence
 // of item n lands in logDir under the name n (decision 5).
-func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, ctx *core.Config, env platform.Env) ([]any, string) {
+func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, child *verifyCore, ctx *core.Config, env platform.Env) ([]any, string) {
 	logDir, err := makeVerifyLogDir(sd, agent)
 	if err != nil {
 		return allVerifyItems(verifies, fmt.Sprintf("verify log could not be created: %v", err)), ""
@@ -188,7 +193,6 @@ func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, ctx *
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return allVerifyItems(verifies, fmt.Sprintf("worktree %s does not exist", dir)), logDir
 	}
-	child := verifyCorePath(ctx, env)
 	timeout := verifyBound(verifyTimeoutSeconds(ctx, env))
 	items := make([]any, 0, len(verifies))
 	for n, v := range verifies {
