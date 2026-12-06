@@ -1,0 +1,594 @@
+package doctor
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// leftoverEnv builds a hermetic environment: HOME, USERPROFILE,
+// XDG_CONFIG_HOME and TMPDIR point at fixture directories and PATH carries
+// only the system git, so the leftover checks run against real git repos
+// without herdr and without the user's configuration.
+func leftoverEnv(t *testing.T) platform.Env {
+	t.Helper()
+	home := t.TempDir()
+	return platform.Env{
+		"HOME":            home,
+		"USERPROFILE":     home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"TMPDIR":          home,
+		"PATH":            a13GitOnlyPath(t),
+	}
+}
+
+// leftoverRepoFixture builds a git repository with two commits: the first is
+// the origin/main ref, the second carries a release/0.1.0 branch (local and
+// origin/). It returns the repo path (the canonical spelling git reports)
+// and the two commit shas.
+func leftoverRepoFixture(t *testing.T) (string, string, string) {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "projeto-x")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a13Git(t, repo, "init", "-q")
+	a13Git(t, repo, "config", "user.email", "test@example.invalid")
+	a13Git(t, repo, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "tracked"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a13Git(t, repo, "add", "tracked")
+	a13Git(t, repo, "commit", "-qm", "initial")
+	first := a13Git(t, repo, "rev-parse", "HEAD")
+	a13Git(t, repo, "update-ref", "refs/remotes/origin/main", first)
+	if err := os.WriteFile(filepath.Join(repo, "tracked"), []byte("xy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a13Git(t, repo, "add", "tracked")
+	a13Git(t, repo, "commit", "-qm", "second")
+	second := a13Git(t, repo, "rev-parse", "HEAD")
+	a13Git(t, repo, "update-ref", "refs/heads/release/0.1.0", second)
+	a13Git(t, repo, "update-ref", "refs/remotes/origin/release/0.1.0", second)
+	return repo, first, second
+}
+
+// leftoverWorktree adds a detached worktree of repo at base/<name> on sha and
+// returns the worktree path.
+func leftoverWorktree(t *testing.T, repo, base, name, sha string) string {
+	t.Helper()
+	path := filepath.Join(base, name)
+	a13Git(t, repo, "worktree", "add", "-q", "--detach", path, sha)
+	return path
+}
+
+func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
+	repo, first, second := leftoverRepoFixture(t)
+	base := filepath.Dir(repo)
+	env := leftoverEnv(t)
+
+	run := func() string {
+		t.Helper()
+		var out strings.Builder
+		doctorWorktreesWarning(env, repo, &Say{Out: &out})
+		return out.String()
+	}
+
+	t.Run("a clean worktree whose HEAD is on origin/main is named", func(t *testing.T) {
+		wt := leftoverWorktree(t, repo, base, "wt-main", first)
+		want := fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove %s", wt, wt)
+		if got := run(); !strings.Contains(got, want) {
+			t.Fatalf("missing warning %q:\n%s", want, got)
+		}
+	})
+
+	t.Run("a clean worktree whose HEAD is only on the release is named", func(t *testing.T) {
+		// The HEAD is an ancestor of release/0.1.0 but not of origin/main:
+		// the release ref must decide this warning too.
+		wt := leftoverWorktree(t, repo, base, "wt-release", second)
+		want := fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove %s", wt, wt)
+		if got := run(); !strings.Contains(got, want) {
+			t.Fatalf("missing release-only warning %q:\n%s", want, got)
+		}
+	})
+
+	t.Run("a dirty worktree with an integrated HEAD is not named", func(t *testing.T) {
+		wt := leftoverWorktree(t, repo, base, "wt-dirty", first)
+		if err := os.WriteFile(filepath.Join(wt, "junk"), []byte("dirty"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := run(); strings.Contains(got, wt) {
+			t.Fatalf("the dirty worktree %s was named:\n%s", wt, got)
+		}
+	})
+
+	t.Run("a worktree with its own commit is not named", func(t *testing.T) {
+		wt := filepath.Join(base, "wt-own")
+		a13Git(t, repo, "worktree", "add", "-q", "-b", "own-branch", wt, first)
+		if err := os.WriteFile(filepath.Join(wt, "own"), []byte("own"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a13Git(t, wt, "add", "own")
+		a13Git(t, wt, "commit", "-qm", "own commit")
+		if got := run(); strings.Contains(got, wt) {
+			t.Fatalf("the worktree with its own commit %s was named:\n%s", wt, got)
+		}
+	})
+
+	t.Run("the main checkout is never named", func(t *testing.T) {
+		// The repo itself is clean and integrated (HEAD is the release
+		// branch's commit): it is the main checkout, never a candidate.
+		if got := run(); strings.Contains(got, "worktree "+repo+" is integrated") {
+			t.Fatalf("the main checkout %s was named:\n%s", repo, got)
+		}
+	})
+
+	t.Run("a failing git read is silent", func(t *testing.T) {
+		plain := t.TempDir()
+		var out strings.Builder
+		doctorWorktreesWarning(env, plain, &Say{Out: &out})
+		if out.Len() != 0 {
+			t.Fatalf("a non-repository warned:\n%s", out.String())
+		}
+	})
+
+	t.Run("without origin/main and without a release branch nothing is named", func(t *testing.T) {
+		// The rule only reads origin/main and the resolved release branch:
+		// a repository with neither warns nothing, even for a clean worktree.
+		bare, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		noRefs := filepath.Join(bare, "sem-refs")
+		if err := os.MkdirAll(noRefs, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		a13Git(t, noRefs, "init", "-q")
+		a13Git(t, noRefs, "config", "user.email", "test@example.invalid")
+		a13Git(t, noRefs, "config", "user.name", "Test")
+		if err := os.WriteFile(filepath.Join(noRefs, "tracked"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a13Git(t, noRefs, "add", "tracked")
+		a13Git(t, noRefs, "commit", "-qm", "initial")
+		head := a13Git(t, noRefs, "rev-parse", "HEAD")
+		wt := leftoverWorktree(t, noRefs, bare, "wt-noref", head)
+		var out strings.Builder
+		doctorWorktreesWarning(env, noRefs, &Say{Out: &out})
+		if strings.Contains(out.String(), wt) {
+			t.Fatalf("a worktree without integrated refs was named:\n%s", out.String())
+		}
+	})
+}
+
+func TestDoctorLeftoverWorktreeWarningLimit(t *testing.T) {
+	repo, first, _ := leftoverRepoFixture(t)
+	base := filepath.Dir(repo)
+	env := leftoverEnv(t)
+	for i := 1; i <= 12; i++ {
+		leftoverWorktree(t, repo, base, fmt.Sprintf("wt-many-%02d", i), first)
+	}
+	var out strings.Builder
+	doctorWorktreesWarning(env, repo, &Say{Out: &out})
+	got := out.String()
+	if n := strings.Count(got, "is integrated and clean"); n != doctorWorktreeWarningLimit {
+		t.Fatalf("worktree warning lines = %d, want %d:\n%s", n, doctorWorktreeWarningLimit, got)
+	}
+	if !strings.Contains(got, fmt.Sprintf("and %d more integrated worktrees", 12-doctorWorktreeWarningLimit)) {
+		t.Fatalf("missing the count line:\n%s", got)
+	}
+}
+
+// leftoverSparseFile creates a sparse file of the given logical size: the
+// measurement reads logical sizes, and the fixture never writes the bytes.
+func leftoverSparseFile(t *testing.T, path string, size int64) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDoctorTmpSizeWarning(t *testing.T) {
+	mib := int64(1024 * 1024)
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+
+	// envWith copies the hermetic environment and overrides one key.
+	envWith := func(t *testing.T, key, value string) platform.Env {
+		t.Helper()
+		env := leftoverEnv(t)
+		if key != "" {
+			env[key] = value
+		}
+		return env
+	}
+
+	t.Run("a .tmp/ above the limit warns with the size and the limit", func(t *testing.T) {
+		proj := t.TempDir()
+		leftoverSparseFile(t, filepath.Join(proj, ".tmp", "task", "data"), mib+1)
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, envWith(t, "SOHO_TMP_MAX_SIZE_MB", "1"), proj, &Say{Out: &out})
+		got := out.String()
+		if !strings.Contains(got, "above tmp_max_size_mb=1") || !strings.Contains(got, "1 MB") {
+			t.Fatalf("missing the size or the limit in:\n%s", got)
+		}
+		if strings.Contains(got, "at least") {
+			t.Fatalf("an unbounded measurement must not say at least:\n%s", got)
+		}
+	})
+
+	t.Run("a .tmp/ of 3 GB warns with the default limit", func(t *testing.T) {
+		proj := t.TempDir()
+		leftoverSparseFile(t, filepath.Join(proj, ".tmp", "task", "big"), 3<<30)
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, leftoverEnv(t), proj, &Say{Out: &out})
+		got := out.String()
+		if !strings.Contains(got, "above tmp_max_size_mb=2048") || !strings.Contains(got, "3 GB") {
+			t.Fatalf("missing the size or the default limit in:\n%s", got)
+		}
+	})
+
+	t.Run("a .tmp/ exactly at the limit does not warn", func(t *testing.T) {
+		proj := t.TempDir()
+		leftoverSparseFile(t, filepath.Join(proj, ".tmp", "task", "data"), mib)
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, envWith(t, "SOHO_TMP_MAX_SIZE_MB", "1"), proj, &Say{Out: &out})
+		if out.String() != "" {
+			t.Fatalf("at the limit the warning must stay silent, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("an invalid value warns on stderr and uses the default", func(t *testing.T) {
+		proj := t.TempDir()
+		leftoverSparseFile(t, filepath.Join(proj, ".tmp", "task", "data"), int64(2048)*mib+1)
+		oldStderr := platform.Stderr
+		var stderr bytes.Buffer
+		platform.Stderr = &stderr
+		t.Cleanup(func() { platform.Stderr = oldStderr })
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, envWith(t, "SOHO_TMP_MAX_SIZE_MB", "abc"), proj, &Say{Out: &out})
+		want := "soho: warning: invalid value 'abc' for tmp_max_size_mb; using the default 2048\n"
+		if stderr.String() != want {
+			t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+		}
+		if !strings.Contains(out.String(), "above tmp_max_size_mb=2048") {
+			t.Fatalf("the default limit must decide:\n%s", out.String())
+		}
+	})
+
+	t.Run("the entry budget stops the measurement and the warning says at least", func(t *testing.T) {
+		proj := t.TempDir()
+		leftoverSparseFile(t, filepath.Join(proj, ".tmp", "task", "a"), mib+1)
+		leftoverSparseFile(t, filepath.Join(proj, ".tmp", "task", "b"), 1)
+		oldCap := doctorTmpScanMaxEntries
+		doctorTmpScanMaxEntries = 2
+		t.Cleanup(func() { doctorTmpScanMaxEntries = oldCap })
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, envWith(t, "SOHO_TMP_MAX_SIZE_MB", "1"), proj, &Say{Out: &out})
+		if !strings.Contains(out.String(), "at least") {
+			t.Fatalf("a bounded measurement must say at least:\n%s", out.String())
+		}
+	})
+
+	t.Run("the time budget stops the measurement", func(t *testing.T) {
+		proj := t.TempDir()
+		leftoverSparseFile(t, filepath.Join(proj, ".tmp", "task", "a"), mib+1)
+		stopped := &doctorSizeMeasure{deadline: time.Now().Add(-time.Second)}
+		stopped.walk(filepath.Join(proj, ".tmp"))
+		if !stopped.bounded {
+			t.Fatal("an expired deadline must bound the measurement")
+		}
+		fresh := newDoctorSizeMeasure()
+		fresh.walk(filepath.Join(proj, ".tmp"))
+		if fresh.bounded {
+			t.Fatalf("an unexpired budget must not bound the measurement: size=%d", fresh.size)
+		}
+		if fresh.size != mib+1 {
+			t.Fatalf("unbounded size = %d, want %d", fresh.size, mib+1)
+		}
+	})
+
+	t.Run("symlinks are never followed", func(t *testing.T) {
+		proj := t.TempDir()
+		outside := t.TempDir()
+		leftoverSparseFile(t, filepath.Join(outside, "big"), mib+1)
+		if err := os.MkdirAll(filepath.Join(proj, ".tmp"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "big"), filepath.Join(proj, ".tmp", "link")); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, envWith(t, "SOHO_TMP_MAX_SIZE_MB", "1"), proj, &Say{Out: &out})
+		if out.String() != "" {
+			t.Fatalf("a symlink must not carry the target's size, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("an absent or empty .tmp/ warns nothing", func(t *testing.T) {
+		proj := t.TempDir()
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, leftoverEnv(t), proj, &Say{Out: &out})
+		if out.String() != "" {
+			t.Fatalf("absent .tmp must stay silent, got:\n%s", out.String())
+		}
+		if err := os.MkdirAll(filepath.Join(proj, ".tmp", "task"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		doctorTmpSizeWarning(&ctx, leftoverEnv(t), proj, &Say{Out: &out})
+		if out.String() != "" {
+			t.Fatalf("empty .tmp must stay silent, got:\n%s", out.String())
+		}
+	})
+}
+
+// leftoverFakeStat is the stat payload of the ownership fixture: a Uid field
+// the reflection of doctorTmpEntryOwned reads by name.
+type leftoverFakeStat struct{ Uid uint32 }
+
+// leftoverFakeInfo is an os.FileInfo carrying only what the ownership check
+// reads: the Sys() payload.
+type leftoverFakeInfo struct{ sys any }
+
+func (i leftoverFakeInfo) Name() string       { return "entry" }
+func (i leftoverFakeInfo) Size() int64        { return 0 }
+func (i leftoverFakeInfo) Mode() os.FileMode  { return 0o600 }
+func (i leftoverFakeInfo) ModTime() time.Time { return time.Time{} }
+func (i leftoverFakeInfo) IsDir() bool        { return false }
+func (i leftoverFakeInfo) Sys() any           { return i.sys }
+
+func TestDoctorTmpEntryOwned(t *testing.T) {
+	uid := uint32(os.Getuid())
+	for _, tc := range []struct {
+		name string
+		info os.FileInfo
+		want bool
+	}{
+		{"the current user", leftoverFakeInfo{sys: &leftoverFakeStat{Uid: uid}}, true},
+		{"another user", leftoverFakeInfo{sys: &leftoverFakeStat{Uid: uid + 1}}, false},
+		{"a stat without a Uid", leftoverFakeInfo{sys: &struct{ Other uint32 }{}}, false},
+		{"no stat at all", leftoverFakeInfo{sys: nil}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := doctorTmpEntryOwned(tc.info); got != tc.want {
+				t.Fatalf("doctorTmpEntryOwned = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDoctorTmpEntriesWarning(t *testing.T) {
+	// setUp injects the scanned roots (two temporary directories: no test
+	// creates anything in the real /tmp) and returns the hermetic environment
+	// and the project root (a non-repository directory, so ProjectRoot falls
+	// back to it and its base name is the project name).
+	setUp := func(t *testing.T) (platform.Env, string) {
+		t.Helper()
+		fakeTmp := t.TempDir()
+		second := t.TempDir()
+		oldRoots := doctorTmpScanRoots
+		doctorTmpScanRoots = []string{fakeTmp, second}
+		t.Cleanup(func() { doctorTmpScanRoots = oldRoots })
+		proj := filepath.Join(t.TempDir(), "projeto-x")
+		if err := os.MkdirAll(proj, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return leftoverEnv(t), proj
+	}
+
+	// oldEntry creates a directory entry of the current user aged `age`.
+	oldEntry := func(t *testing.T, root, name string, age time.Duration) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stamp := time.Now().Add(-age)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("old entries of the current user warn with count, size and the rule", func(t *testing.T) {
+		env, proj := setUp(t)
+		fakeTmp, second := doctorTmpScanRoots[0], doctorTmpScanRoots[1]
+		old := oldEntry(t, fakeTmp, "projeto-x-old", 48*time.Hour)
+		if err := os.WriteFile(filepath.Join(old, "data"), make([]byte, 2048), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Writing inside the entry refreshed its mtime: age it again.
+		stamp := time.Now().Add(-48 * time.Hour)
+		if err := os.Chtimes(old, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		two := filepath.Join(second, "projeto-x-two")
+		if err := os.WriteFile(two, make([]byte, 1024), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(two, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		// Excluded from the count: fresh, worker-exit, and no project name.
+		if err := os.MkdirAll(filepath.Join(fakeTmp, "projeto-x-fresh"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldEntry(t, fakeTmp, "wx-projeto-x", 48*time.Hour)
+		other := filepath.Join(fakeTmp, "projeto")
+		if err := os.WriteFile(other, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(other, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		doctorTmpEntriesWarning(env, proj, &Say{Out: &out})
+		got := out.String()
+		if !strings.Contains(got, "2 entries") || !strings.Contains(got, "3 KB") {
+			t.Fatalf("missing the count or the size in:\n%s", got)
+		}
+		if !strings.Contains(got, "task temporaries belong under "+filepath.Join(proj, ".tmp", "<task>")) {
+			t.Fatalf("missing the rule in:\n%s", got)
+		}
+	})
+
+	t.Run("an entry exactly 24h old is included", func(t *testing.T) {
+		env, proj := setUp(t)
+		oldEntry(t, doctorTmpScanRoots[0], "projeto-x-boundary", 24*time.Hour)
+		var out strings.Builder
+		doctorTmpEntriesWarning(env, proj, &Say{Out: &out})
+		if !strings.Contains(out.String(), "1 entry,") {
+			t.Fatalf("the 24h boundary must be included:\n%s", out.String())
+		}
+	})
+
+	t.Run("a project name shorter than four runes does not run the warning", func(t *testing.T) {
+		fakeTmp := t.TempDir()
+		oldRoots := doctorTmpScanRoots
+		doctorTmpScanRoots = []string{fakeTmp}
+		t.Cleanup(func() { doctorTmpScanRoots = oldRoots })
+		oldEntry(t, fakeTmp, "pav-old", 48*time.Hour)
+		proj := filepath.Join(t.TempDir(), "pav")
+		if err := os.MkdirAll(proj, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		doctorTmpEntriesWarning(leftoverEnv(t), proj, &Say{Out: &out})
+		if out.String() != "" {
+			t.Fatalf("a three-character project name must stay silent, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("the platform gate keeps the warning off other platforms", func(t *testing.T) {
+		env, proj := setUp(t)
+		oldEntry(t, doctorTmpScanRoots[0], "projeto-x-old", 48*time.Hour)
+		oldAllowed := doctorTmpEntriesAllowed
+		doctorTmpEntriesAllowed = false
+		t.Cleanup(func() { doctorTmpEntriesAllowed = oldAllowed })
+		var out strings.Builder
+		doctorTmpEntriesWarning(env, proj, &Say{Out: &out})
+		if out.String() != "" {
+			t.Fatalf("the platform gate must silence the warning, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("the project root itself is never an entry", func(t *testing.T) {
+		fakeTmp := t.TempDir()
+		oldRoots := doctorTmpScanRoots
+		doctorTmpScanRoots = []string{fakeTmp}
+		t.Cleanup(func() { doctorTmpScanRoots = oldRoots })
+		proj := filepath.Join(fakeTmp, "projeto-x")
+		if err := os.MkdirAll(proj, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stamp := time.Now().Add(-48 * time.Hour)
+		if err := os.Chtimes(proj, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		oldEntry(t, fakeTmp, "projeto-x-old", 48*time.Hour)
+		var out strings.Builder
+		doctorTmpEntriesWarning(leftoverEnv(t), proj, &Say{Out: &out})
+		if !strings.Contains(out.String(), "1 entry,") {
+			t.Fatalf("only the leftover entry may count:\n%s", out.String())
+		}
+	})
+
+	t.Run("a symlinked entry is counted but its target is never followed", func(t *testing.T) {
+		env, proj := setUp(t)
+		fakeTmp := doctorTmpScanRoots[0]
+		target := filepath.Join(t.TempDir(), "target.bin")
+		leftoverSparseFile(t, target, 5<<20)
+		link := filepath.Join(fakeTmp, "projeto-x-link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		// Age the check's clock instead of the link: os.Chtimes follows a
+		// symlink (it would age the target, not the link's own mtime), and
+		// the entry must be counted as a leftover of the current user.
+		oldNow := platform.Now
+		platform.Now = func() time.Time { return time.Now().Add(48 * time.Hour) }
+		t.Cleanup(func() { platform.Now = oldNow })
+		var out strings.Builder
+		doctorTmpEntriesWarning(env, proj, &Say{Out: &out})
+		got := out.String()
+		if !strings.Contains(got, "1 entry") {
+			t.Fatalf("the symlinked entry was not counted:\n%s", got)
+		}
+		if !strings.Contains(got, "0 B") {
+			t.Fatalf("the symlink target was followed or measured:\n%s", got)
+		}
+	})
+
+	t.Run("an unreadable scan root warns nothing", func(t *testing.T) {
+		env, proj := setUp(t)
+		oldRoots := doctorTmpScanRoots
+		doctorTmpScanRoots = []string{filepath.Join(t.TempDir(), "missing")}
+		t.Cleanup(func() { doctorTmpScanRoots = oldRoots })
+		var out strings.Builder
+		doctorTmpEntriesWarning(env, proj, &Say{Out: &out})
+		if out.String() != "" {
+			t.Fatalf("an unreadable scan root must stay silent, got:\n%s", out.String())
+		}
+	})
+}
+
+func TestDoctorLeftoversWiredIntoDoctorCheck(t *testing.T) {
+	repo, first, _ := leftoverRepoFixture(t)
+	base := filepath.Dir(repo)
+	wt := leftoverWorktree(t, repo, base, "wt-wired", first)
+	// The /tmp scan roots go to an empty fixture directory so the full doctor
+	// run never reads the real /tmp.
+	empty := t.TempDir()
+	oldRoots := doctorTmpScanRoots
+	doctorTmpScanRoots = []string{empty}
+	t.Cleanup(func() { doctorTmpScanRoots = oldRoots })
+
+	env := leftoverEnv(t)
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+	var out strings.Builder
+	DoctorCheck(&ctx, env, repo, &out)
+	want := "worktree " + wt + " is integrated and clean; remove it with: git worktree remove " + wt
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("doctor output lacks the worktree warning %q:\n%s", want, out.String())
+	}
+}
+
+func TestDoctorLeftoversSilentWithoutLeftovers(t *testing.T) {
+	repo, _, _ := leftoverRepoFixture(t)
+	empty := t.TempDir()
+	oldRoots := doctorTmpScanRoots
+	doctorTmpScanRoots = []string{empty}
+	t.Cleanup(func() { doctorTmpScanRoots = oldRoots })
+
+	env := leftoverEnv(t)
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+	var out strings.Builder
+	DoctorCheck(&ctx, env, repo, &out)
+	if strings.Contains(out.String(), "is integrated and clean") {
+		t.Fatalf("a repository without leftovers warned:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "leftover /tmp entries") {
+		t.Fatalf("a repository without /tmp leftovers warned:\n%s", out.String())
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/doctor"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
 	"github.com/djalmajr/soho/internal/ompevents"
@@ -468,22 +469,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
-	worktrees := exec.Command("git", "-C", wdir, "worktree", "list")
-	worktrees.Env = env.List()
-	if output, err := worktrees.Output(); err == nil {
-		leftovers := []string{}
-		for _, row := range strings.Split(string(output), "\n") {
-			if strings.Contains(row, "/.worktrees/") {
-				leftovers = append(leftovers, row)
-			}
-		}
-		if len(leftovers) > 0 {
-			_, _ = fmt.Fprintln(platform.Stdout, "leftover worktrees (not removed):")
-			for _, row := range leftovers {
-				_, _ = fmt.Fprintln(platform.Stdout, row)
-			}
-		}
-	}
+	releaseLeftoverWorktrees(wdir, env)
 	_, _ = fmt.Fprintf(platform.Stdout, "released %s\n", agent)
 	return 0
 }
@@ -972,4 +958,68 @@ func sweepTerminalListed(svc transport.Services, pane string) bool {
 		}
 	}
 	return false
+}
+
+// releaseLeftoverWorktrees lists the worktrees of the released worker's
+// repository that live under a .worktrees/ directory, exactly as before, with
+// one separation: the worktrees whose HEAD is already integrated (the doctor
+// rule — clean and an ancestor of origin/main or of the release branch
+// resolveReleaseBranch picks) are listed apart, each with its removal
+// command. Nothing is removed; a failing Git read lists nothing, as before.
+func releaseLeftoverWorktrees(wdir string, env platform.Env) {
+	worktrees := exec.Command("git", "-C", wdir, "worktree", "list")
+	worktrees.Env = env.List()
+	output, err := worktrees.Output()
+	if err != nil {
+		return
+	}
+	leftovers := []string{}
+	for _, row := range strings.Split(string(output), "\n") {
+		if strings.Contains(row, "/.worktrees/") {
+			leftovers = append(leftovers, row)
+		}
+	}
+	if len(leftovers) == 0 {
+		return
+	}
+	integrated := map[string]bool{}
+	for _, worktree := range doctor.DoctorWorktrees(wdir, env) {
+		if worktree.Integrated {
+			integrated[worktree.Path] = true
+		}
+	}
+	plain, merged := []string{}, []string{}
+	for _, row := range leftovers {
+		if path := releaseLeftoverRowPath(row, integrated); path != "" {
+			merged = append(merged, row+"  remove with: git worktree remove "+path)
+			continue
+		}
+		plain = append(plain, row)
+	}
+	if len(plain) > 0 {
+		_, _ = fmt.Fprintln(platform.Stdout, "leftover worktrees (not removed):")
+		for _, row := range plain {
+			_, _ = fmt.Fprintln(platform.Stdout, row)
+		}
+	}
+	if len(merged) > 0 {
+		_, _ = fmt.Fprintln(platform.Stdout, "integrated leftover worktrees (not removed):")
+		for _, row := range merged {
+			_, _ = fmt.Fprintln(platform.Stdout, row)
+		}
+	}
+}
+
+// releaseLeftoverRowPath is the integrated worktree path a plain
+// `git worktree list` row belongs to — the row starts with the path and the
+// padding after it is a space, so /wt2 is not /wt — or "" when no integrated
+// path starts the row. The longest match wins.
+func releaseLeftoverRowPath(row string, integrated map[string]bool) string {
+	best := ""
+	for path := range integrated {
+		if strings.HasPrefix(row, path) && len(row) > len(path) && row[len(path)] == ' ' && len(path) > len(best) {
+			best = path
+		}
+	}
+	return best
 }

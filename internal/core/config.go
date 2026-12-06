@@ -92,7 +92,7 @@ var ConfigScalarKeys = []string{
 	"setup_target", "inbound", "caller_check", "worker_messages", "metrics",
 	"pressure_disk_free_percent", "pressure_disk_free_min_gb", "pressure_swap_percent",
 	"pressure_refuse_disk_free_percent", "pressure_refuse_disk_free_min_gb", "pressure_refuse_swap_percent",
-	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap",
+	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap", "tmp_max_size_mb",
 }
 
 // jobMachineKeys are known to ConfigKeyOk. They stay out of ConfigScalarKeys
@@ -575,6 +575,10 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 	case key == "pressure_disk_free_min_gb" || key == "pressure_refuse_disk_free_min_gb":
 		_, ok := pressureDiskFloorValue(value)
 		return ok
+	case key == "tmp_max_size_mb":
+		// The .tmp/ size limit of the doctor warning: a positive decimal
+		// integer in MB; 0 has no off state and is invalid.
+		return positiveDecimalRE.MatchString(value)
 	case key == "report_working_max" || key == "idle_alert_minutes":
 		// The wait readers parse int64 values: refuse values they cannot honor.
 		_, err := strconv.ParseInt(value, 10, 64)
