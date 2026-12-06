@@ -2177,8 +2177,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 // worker's directory still exists, and records its id for release. The
 // lookup and the write are best effort: an unreadable start time, a gone
 // directory, an absent opencode state, an ambiguous or failed listing or a
-// failed write never fails nor refuses the dispatch, and a lookup that
-// finds nothing keeps any id recorded earlier. Only a failed write warns.
+// failed write never fails nor refuses the dispatch. A lookup that finds
+// nothing keeps an id recorded for this same generation; a record left by
+// an earlier generation of the name is removed instead, because release
+// --close would delete that worker's session. Only a failed write warns.
 func recordOpenCodeSession(sd, agent, wdir, started string, env platform.Env) {
 	if wdir == "" {
 		return
@@ -2196,11 +2198,30 @@ func recordOpenCodeSession(sd, agent, wdir, started string, env platform.Env) {
 	}
 	id, found, err := opencodestate.FindWorkerSession(env, wdir, notBefore)
 	if err != nil || !found || id == "" {
+		dropForeignOpenCodeSessionRecord(sd, agent, started)
 		return
 	}
-	if err := opencodestate.RecordSession(sd, agent, id); err != nil {
+	if err := opencodestate.RecordSession(sd, agent, started, id); err != nil {
 		core.Warn(fmt.Sprintf("dispatch: the opencode session %s of '%s' was not recorded (%v); release --close will look it up in the worker's directory", id, agent, err), frictionLogPath, "dispatch")
 	}
+}
+
+// dropForeignOpenCodeSessionRecord removes a record the dispatch found but
+// that cannot name this worker's session: an earlier generation wrote it
+// (its start stamp differs), or it is unreadable or in an older format. A
+// record of this same generation stands, so a failed or ambiguous lookup
+// still lets release --close delete the session by id. Best effort and
+// silent: the dispatch only warns about a failed write.
+func dropForeignOpenCodeSessionRecord(sd, agent, started string) {
+	record, found, err := opencodestate.ReadSessionRecord(sd, agent)
+	if err == nil && found && record.Started == started {
+		return
+	}
+	path := opencodestate.SessionRecordPath(sd, agent)
+	if path == "" {
+		return
+	}
+	_ = os.Remove(path)
 }
 
 // dispatchNativeArg reports an option in a roster args column, up to the

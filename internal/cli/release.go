@@ -432,6 +432,13 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		return 4
 	}
 	core.RosterRemove(sd, agent)
+	// Every release drops the recorded opencode session id: without --close
+	// nothing else consumes it, and a record left behind could only be read
+	// as a later worker's session (SOH-619). The closed opencode path below
+	// reads it first and drops it itself.
+	if !closes || kind != "opencode" {
+		removeOpenCodeSessionRecord(sd, agent)
+	}
 	releaseReviewSnapshots(sd, agent, keepCopies, env, cwd)
 	releaseProcs(sd, agent, keepProcs, env)
 	_ = os.Remove(core.LastReportPath(sd, agent))
@@ -728,30 +735,34 @@ func reportEmpty(sd, agent, report string) bool {
 // session's entries from the opencode TUI tab file, so a closed worker
 // leaves no session row and no dead tab behind. The session id is not in
 // the roster: dispatch records it under the state directory while the
-// worker's directory still exists (SOH-619), and the record deletes the
+// worker's directory still exists (SOH-619), together with the roster start
+// stamp of the generation that recorded it, and the record deletes the
 // session even after the worktree is gone, running the CLI in the state
-// directory then. Without a record the id is found read-only: `opencode
-// session list` runs in the worker's own directory; the listing covers the
-// whole project, which is coarser than the directory, so only sessions
-// filtered to that directory and created since the roster row's start time,
-// with a slack, are candidates — the worker opens its session when soho
-// spawns it, and a second in-window session makes the pick ambiguous and
-// deletes none. No other project's or worker's session row or tab entry is
-// read or touched, and the tab file is rewritten atomically keeping every
-// unrelated byte. When opencode is not on PATH or neither of its state
-// files exists, this is a silent skip: the worker could not have used them.
-// Any other failure is one stderr warning (a worker with no record and no
-// directory gets the manual commands in it); the release itself never
-// fails here, and the record is dropped either way because the release is
-// terminal.
+// directory then. The record is used only when its stamp equals this
+// worker's start (started): a record left by an earlier worker of the name
+// names that worker's session, never this one's. Without a record of this
+// generation the id is found read-only: `opencode session list` runs in the
+// worker's own directory; the listing covers the whole project, which is
+// coarser than the directory, so only sessions filtered to that directory
+// and created since the roster row's start time, with a slack, are
+// candidates — the worker opens its session when soho spawns it, and a
+// second in-window session makes the pick ambiguous and deletes none. No
+// other project's or worker's session row or tab entry is read or touched,
+// and the tab file is rewritten atomically keeping every unrelated byte.
+// When neither of opencode's state files exists this is a silent skip: the
+// worker could not have used them. With a recorded id, a missing binary is
+// one warning and the tab entries are kept, because the session was not
+// deleted. Any other failure is one stderr warning (a worker with no record
+// and no directory gets the manual commands in it); the release itself
+// never fails here, and the record is dropped on every path because the
+// release is terminal.
 func releaseOpenCodeState(sd, agent, wdir, started string, env platform.Env) {
+	defer removeOpenCodeSessionRecord(sd, agent)
 	dbPath, tabsPath := opencodestate.Paths(env)
 	if !stateFileExists(dbPath) && !stateFileExists(tabsPath) {
-		removeOpenCodeSessionRecord(sd, agent)
 		return
 	}
-	if id, recorded := recordedOpenCodeSession(sd, agent); recorded {
-		defer removeOpenCodeSessionRecord(sd, agent)
+	if id, recorded := recordedOpenCodeSession(sd, agent, started); recorded {
 		// `opencode session delete` selects the session by id alone, so
 		// the worker's directory is only the preferred place to run it;
 		// after a worktree removal the state directory (which exists) is
@@ -760,7 +771,12 @@ func releaseOpenCodeState(sd, agent, wdir, started string, env platform.Env) {
 		if info, statErr := os.Stat(dir); dir == "" || statErr != nil || !info.IsDir() {
 			dir = sd
 		}
-		if err := opencodestate.DeleteSession(env, dir, id); err != nil {
+		err := opencodestate.DeleteSession(env, dir, id)
+		if errors.Is(err, opencodestate.ErrOpenCodeNotFound) {
+			core.Warn(fmt.Sprintf("release: the opencode session %s of '%s' was not deleted (opencode is not on PATH); its tab entries were kept", id, agent), frictionLogPath, "release")
+			return
+		}
+		if err != nil {
 			core.Warn(fmt.Sprintf("release: the opencode session %s of '%s' was not deleted (%v); its tab entries were kept", id, agent, err), frictionLogPath, "release")
 			return
 		}
@@ -794,7 +810,13 @@ func releaseOpenCodeState(sd, agent, wdir, started string, env platform.Env) {
 	if !found {
 		return
 	}
-	if err := opencodestate.DeleteSession(env, wdir, id); err != nil {
+	err = opencodestate.DeleteSession(env, wdir, id)
+	if errors.Is(err, opencodestate.ErrOpenCodeNotFound) {
+		// The listing just ran, so this is a binary that left PATH in
+		// between; the lookup path keeps today's silent skip.
+		return
+	}
+	if err != nil {
 		core.Warn(fmt.Sprintf("release: the opencode session %s of '%s' was not deleted (%v); its tab entries were kept", id, agent, err), frictionLogPath, "release")
 		return
 	}
@@ -803,15 +825,16 @@ func releaseOpenCodeState(sd, agent, wdir, started string, env platform.Env) {
 	}
 }
 
-// recordedOpenCodeSession returns the id dispatch recorded for the worker,
-// if any. An unreadable record counts as none: release falls back to the
-// read-only lookup.
-func recordedOpenCodeSession(sd, agent string) (string, bool) {
-	id, found, err := opencodestate.ReadSessionRecord(sd, agent)
-	if err != nil || !found {
+// recordedOpenCodeSession returns the id dispatch recorded for this worker
+// generation, if any. A record of an earlier generation, an older
+// one-column record and an unreadable one all count as none: release falls
+// back to the read-only lookup and drops the record.
+func recordedOpenCodeSession(sd, agent, started string) (string, bool) {
+	record, found, err := opencodestate.ReadSessionRecord(sd, agent)
+	if err != nil || !found || record.Started != started {
 		return "", false
 	}
-	return id, true
+	return record.ID, true
 }
 
 // removeOpenCodeSessionRecord drops the recorded id once the worker is

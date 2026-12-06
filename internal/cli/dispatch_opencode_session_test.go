@@ -16,15 +16,17 @@ import (
 // the fixture root, started five minutes ago, and the opencode state file the
 // record gate reads. The dispatch PATH holds only the fake bin dir.
 type opencodeDispatchFixture struct {
-	f      *dispatchArrivalFixture
-	config string
+	f       *dispatchArrivalFixture
+	started string
+	config  string
 }
 
 func newOpenCodeDispatchFixture(t *testing.T) opencodeDispatchFixture {
 	t.Helper()
 	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	started := time.Now().Add(-5 * time.Minute)
-	row := strings.Join([]string{"worker", "w0test:p0a", "opencode", "implementer", "opencode", "0", f.root, core.NowStamp(started), "anthropic/claude-sonnet-4", "full", "implementer", "build"}, "\t")
+	startedStamp := core.NowStamp(started)
+	row := strings.Join([]string{"worker", "w0test:p0a", "opencode", "implementer", "opencode", "0", f.root, startedStamp, "anthropic/claude-sonnet-4", "full", "implementer", "build"}, "\t")
 	if err := os.WriteFile(filepath.Join(f.state, "ws", "agents.tsv"), []byte("# header\n"+row+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +42,7 @@ func newOpenCodeDispatchFixture(t *testing.T) opencodeDispatchFixture {
 	// No arrival observation: these cases prove the record written right
 	// after an accepted send, not the herdr input region.
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
-	return opencodeDispatchFixture{f: f, config: filepath.Join(f.bin, "opencode.json")}
+	return opencodeDispatchFixture{f: f, started: startedStamp, config: filepath.Join(f.bin, "opencode.json")}
 }
 
 func (of opencodeDispatchFixture) installOpenCodeFake(t *testing.T, rules []fakecli.Rule) {
@@ -104,12 +106,12 @@ func TestDispatchOpenCodeSessionRecorded(t *testing.T) {
 		if len(calls) != 1 || strings.Join(calls[0].Argv, " ") != "session list --format json --max-count 10000" || calls[0].Cwd != of.f.root {
 			t.Fatalf("calls=%#v; want one listing run in the worker directory", calls)
 		}
-		of.assertNoIdRecorded(t, "ses_worker\n")
+		of.assertNoIdRecorded(t, of.started+"\tses_worker\n")
 	})
 
-	t.Run("an ambiguous lookup keeps the earlier record and stays silent", func(t *testing.T) {
+	t.Run("an ambiguous lookup keeps the earlier record of this generation and stays silent", func(t *testing.T) {
 		of := newOpenCodeDispatchFixture(t)
-		if err := opencodestate.RecordSession(of.stateDir(), "worker", "ses_recorded"); err != nil {
+		if err := opencodestate.RecordSession(of.stateDir(), "worker", of.started, "ses_recorded"); err != nil {
 			t.Fatal(err)
 		}
 		now := time.Now()
@@ -124,12 +126,12 @@ func TestDispatchOpenCodeSessionRecorded(t *testing.T) {
 		if code != 0 || !strings.Contains(out, `"wait_status":"submitted"`) || stderr != "" {
 			t.Fatalf("code=%d out=%q stderr=%q; the ambiguity must neither fail nor warn the dispatch", code, out, stderr)
 		}
-		of.assertNoIdRecorded(t, "ses_recorded\n")
+		of.assertNoIdRecorded(t, of.started+"\tses_recorded\n")
 	})
 
-	t.Run("a failed lookup keeps the earlier record and stays silent", func(t *testing.T) {
+	t.Run("a failed lookup keeps the earlier record of this generation and stays silent", func(t *testing.T) {
 		of := newOpenCodeDispatchFixture(t)
-		if err := opencodestate.RecordSession(of.stateDir(), "worker", "ses_recorded"); err != nil {
+		if err := opencodestate.RecordSession(of.stateDir(), "worker", of.started, "ses_recorded"); err != nil {
 			t.Fatal(err)
 		}
 		of.installOpenCodeFake(t, []fakecli.Rule{{
@@ -139,7 +141,7 @@ func TestDispatchOpenCodeSessionRecorded(t *testing.T) {
 		if code != 0 || !strings.Contains(out, `"wait_status":"submitted"`) || stderr != "" {
 			t.Fatalf("code=%d out=%q stderr=%q; a failed lookup must neither fail nor warn the dispatch", code, out, stderr)
 		}
-		of.assertNoIdRecorded(t, "ses_recorded\n")
+		of.assertNoIdRecorded(t, of.started+"\tses_recorded\n")
 	})
 
 	t.Run("a missing session records nothing and stays silent", func(t *testing.T) {
@@ -150,6 +152,41 @@ func TestDispatchOpenCodeSessionRecorded(t *testing.T) {
 		code, out, stderr := of.f.run(t, "worker", of.f.brief, "--no-wait")
 		if code != 0 || !strings.Contains(out, `"wait_status":"submitted"`) || stderr != "" {
 			t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+		}
+		of.assertNoIdRecorded(t, "")
+	})
+
+	t.Run("an ambiguous lookup drops a record of another generation and stays silent", func(t *testing.T) {
+		of := newOpenCodeDispatchFixture(t)
+		if err := opencodestate.RecordSession(of.stateDir(), "worker", core.NowStamp(time.Now().Add(-48*time.Hour)), "ses_sessionrecorded"); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		of.installOpenCodeFake(t, []fakecli.Rule{{
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"},
+			Stdout: sessionListStdout(t,
+				[3]any{"ses_a", of.f.root, now.Add(-4 * time.Minute).UnixMilli()},
+				[3]any{"ses_b", of.f.root, now.Add(-3 * time.Minute).UnixMilli()},
+			),
+		}})
+		code, out, stderr := of.f.run(t, "worker", of.f.brief, "--no-wait")
+		if code != 0 || !strings.Contains(out, `"wait_status":"submitted"`) || stderr != "" {
+			t.Fatalf("code=%d out=%q stderr=%q; the stale record must be dropped without a word", code, out, stderr)
+		}
+		of.assertNoIdRecorded(t, "")
+	})
+
+	t.Run("a lookup that finds nothing drops a record of another generation", func(t *testing.T) {
+		of := newOpenCodeDispatchFixture(t)
+		if err := opencodestate.RecordSession(of.stateDir(), "worker", core.NowStamp(time.Now().Add(-48*time.Hour)), "ses_sessionrecorded"); err != nil {
+			t.Fatal(err)
+		}
+		of.installOpenCodeFake(t, []fakecli.Rule{{
+			Argv: []string{"session", "list", "--format", "json", "--max-count", "10000"}, Stdout: "[]",
+		}})
+		code, out, stderr := of.f.run(t, "worker", of.f.brief, "--no-wait")
+		if code != 0 || !strings.Contains(out, `"wait_status":"submitted"`) || stderr != "" {
+			t.Fatalf("code=%d out=%q stderr=%q; the stale record must be dropped without a word", code, out, stderr)
 		}
 		of.assertNoIdRecorded(t, "")
 	})

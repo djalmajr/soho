@@ -22,6 +22,7 @@ import (
 // installOpenCodeFake then adds the fake CLI once the fixture cwd is known.
 type opencodeReleaseFixture struct {
 	f        *releaseFixture
+	started  string
 	tabsPath string
 	calls    func(t *testing.T) []fakecli.Call
 }
@@ -30,12 +31,13 @@ func newOpenCodeReleaseFixture(t *testing.T, writeTabs bool) opencodeReleaseFixt
 	t.Helper()
 	f := newReleaseFixture(t, "idle", "")
 	started := time.Now().Add(-5 * time.Minute)
-	row := strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", f.cwd, core.NowStamp(started), "claude", "full", "implementer", "build"}, "\t")
+	startedStamp := core.NowStamp(started)
+	row := strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", f.cwd, startedStamp, "claude", "full", "implementer", "build"}, "\t")
 	if err := os.WriteFile(filepath.Join(f.state, "agents.tsv"), []byte("# header\n"+row+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	addReleaseReport(t, f.state, "worker", false)
-	of := opencodeReleaseFixture{f: f}
+	of := opencodeReleaseFixture{f: f, started: startedStamp}
 	_, of.tabsPath = opencodestate.Paths(f.env)
 	if writeTabs {
 		if err := os.MkdirAll(filepath.Dir(of.tabsPath), 0o700); err != nil {
@@ -443,8 +445,9 @@ func TestReleaseOpenCodeClose(t *testing.T) {
 }
 
 // TestReleaseOpenCodeRecordedSession covers SOH-619: the dispatch records
-// the worker's session id, so release --close still deletes the session and
-// its tabs after the worker's worktree is gone.
+// the worker's session id under the worker's start stamp, so release --close
+// still deletes the session and its tabs after the worker's worktree is
+// gone, and a record of another generation is never used.
 func TestReleaseOpenCodeRecordedSession(t *testing.T) {
 	vanishedRow := func(cwd string) string {
 		return strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", cwd, core.NowStamp(time.Now().Add(-5 * time.Minute)), "claude", "full", "implementer", "build"}, "\t")
@@ -457,7 +460,7 @@ func TestReleaseOpenCodeRecordedSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		record := opencodestate.SessionRecordPath(of.f.state, "worker")
-		if err := opencodestate.RecordSession(of.f.state, "worker", "ses_worker"); err != nil {
+		if err := opencodestate.RecordSession(of.f.state, "worker", of.started, "ses_worker"); err != nil {
 			t.Fatal(err)
 		}
 		// Only the delete is allowed: a recorded id needs no listing, which
@@ -480,7 +483,7 @@ func TestReleaseOpenCodeRecordedSession(t *testing.T) {
 	t.Run("a recorded id with the directory present deletes it there and drops the record", func(t *testing.T) {
 		of := newOpenCodeReleaseFixture(t, true)
 		record := opencodestate.SessionRecordPath(of.f.state, "worker")
-		if err := opencodestate.RecordSession(of.f.state, "worker", "ses_worker"); err != nil {
+		if err := opencodestate.RecordSession(of.f.state, "worker", of.started, "ses_worker"); err != nil {
 			t.Fatal(err)
 		}
 		of.installOpenCodeFake(t, []fakecli.Rule{{Argv: []string{"session", "delete", "ses_worker"}}})
@@ -495,6 +498,112 @@ func TestReleaseOpenCodeRecordedSession(t *testing.T) {
 		assertTabsFiltered(t, of.tabsPath, of.f.cwd)
 		if _, err := os.Stat(record); !os.IsNotExist(err) {
 			t.Fatalf("the recorded id survived the release: err=%v", err)
+		}
+	})
+
+	t.Run("a record of an earlier generation deletes nothing and is dropped", func(t *testing.T) {
+		// The name was released without --close and reused: the record still
+		// names the earlier worker's session, which this release must not
+		// touch. The worktree is gone, so the fallback warns and calls nothing.
+		of := newOpenCodeReleaseFixture(t, true)
+		before := readTabsBytes(t, of.tabsPath)
+		gone := filepath.Join(of.f.cwd, "removed-worktree")
+		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+vanishedRow(gone)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		record := opencodestate.SessionRecordPath(of.f.state, "worker")
+		older := core.NowStamp(time.Now().Add(-48 * time.Hour))
+		if err := opencodestate.RecordSession(of.f.state, "worker", older, "ses_worker"); err != nil {
+			t.Fatal(err)
+		}
+		// A delete rule is installed so an id-based delete would be recorded
+		// and failed on, never silently accepted.
+		of.installOpenCodeFake(t, []fakecli.Rule{{Argv: []string{"session", "delete", "ses_worker"}}})
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q; a stale record must not fail the release", r.code, r.stdout, r.stderr)
+		}
+		if stderrLines(r.stderr) != 1 || !strings.Contains(r.stderr, "is gone") {
+			t.Fatalf("stderr=%q; want the fallback's vanished-directory warning, never the id's delete", r.stderr)
+		}
+		if calls := of.calls(t); len(calls) != 0 {
+			t.Fatalf("calls=%#v; want no delete through a record of another generation", calls)
+		}
+		if got := readTabsBytes(t, of.tabsPath); got != before {
+			t.Fatalf("the tabs changed for a record of another generation: %s", got)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("the stale record survived the release: err=%v", err)
+		}
+	})
+
+	t.Run("a release without --close drops the record without touching opencode", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		before := readTabsBytes(t, of.tabsPath)
+		record := opencodestate.SessionRecordPath(of.f.state, "worker")
+		if err := opencodestate.RecordSession(of.f.state, "worker", of.started, "ses_worker"); err != nil {
+			t.Fatal(err)
+		}
+		of.installOpenCodeFake(t, workerSessionRules(t, of.f.cwd))
+		r := of.f.run(t, "worker", "--keep-procs")
+		if r.code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+		}
+		if calls := of.calls(t); len(calls) != 0 {
+			t.Fatalf("calls=%#v; want none while the terminal stays open", calls)
+		}
+		if got := readTabsBytes(t, of.tabsPath); got != before {
+			t.Fatalf("the tabs changed without a close: %s", got)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("the record survived a release without --close: err=%v", err)
+		}
+		if strings.Contains(r.stderr, "opencode") {
+			t.Fatalf("stderr=%q; a release without --close must report nothing about opencode", r.stderr)
+		}
+	})
+
+	t.Run("a recorded id with no opencode on PATH keeps the tabs and warns once", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		before := readTabsBytes(t, of.tabsPath)
+		record := opencodestate.SessionRecordPath(of.f.state, "worker")
+		if err := opencodestate.RecordSession(of.f.state, "worker", of.started, "ses_worker"); err != nil {
+			t.Fatal(err)
+		}
+		// No fake CLI is installed: opencode is not on this PATH.
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q; a missing binary must not fail the release", r.code, r.stdout, r.stderr)
+		}
+		if stderrLines(r.stderr) != 1 || !strings.Contains(r.stderr, "ses_worker") || !strings.Contains(r.stderr, "opencode is not on PATH") || !strings.Contains(r.stderr, "tab entries were kept") {
+			t.Fatalf("stderr=%q; want exactly one warning naming the id, the missing binary and the kept tabs", r.stderr)
+		}
+		if got := readTabsBytes(t, of.tabsPath); got != before {
+			t.Fatalf("the tabs of a session that was not deleted were removed: %s", got)
+		}
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("the record of a released worker survived: err=%v", err)
+		}
+	})
+
+	t.Run("an older one-column record falls back to the lookup and is dropped", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		record := opencodestate.SessionRecordPath(of.f.state, "worker")
+		if err := os.WriteFile(record, []byte("ses_worker\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		of.installOpenCodeFake(t, workerSessionRules(t, of.f.cwd))
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q; an old-format record must be ignored, not warned about", r.code, r.stdout, r.stderr)
+		}
+		calls := of.calls(t)
+		if len(calls) != 2 || strings.Join(calls[1].Argv, " ") != "session delete ses_worker" {
+			t.Fatalf("calls=%#v; want the window lookup and its delete", calls)
+		}
+		assertTabsFiltered(t, of.tabsPath, of.f.cwd)
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("the old-format record survived the release: err=%v", err)
 		}
 	})
 }
