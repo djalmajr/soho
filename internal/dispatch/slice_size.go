@@ -245,3 +245,28 @@ const sliceSizeReasonRequired = "; the exception reason is required"
 func sliceSizeExceptionWarning(brief string, facts sliceSizeFacts, maxPaths, maxDirs int) string {
 	return fmt.Sprintf("brief %s: slice size exception declared: %d paths in %d directories (limits %d paths and %d directories)", brief, facts.Paths, facts.Dirs, maxPaths, maxDirs)
 }
+
+// SliceSizeRefusal reports the refusal the lint gives an edit brief body over
+// the slice size limits, or "" when it passes: brief_lint=off, within the
+// limits, or a valid exception. reopen calls it before it closes a worker, so
+// a redispatch the lint would refuse never leaves the replacement without its
+// brief. It records nothing in the dispatch sidecar.
+func SliceSizeRefusal(brief, body, tree string, ctx *core.Config, env platform.Env) string {
+	if core.Cfg(ctx, "brief_lint", "warn", env) == "off" {
+		return ""
+	}
+	aliases, _ := ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
+	facts := briefSliceSizeFacts(body, aliases, tree)
+	maxPaths, maxDirs := sliceSizeLimits(ctx, env)
+	if facts.Paths <= maxPaths && facts.Dirs <= maxDirs {
+		return ""
+	}
+	if facts.Exception.Declared && facts.Exception.Reason != "" {
+		return ""
+	}
+	message := sliceSizeRefusal(brief, facts, maxPaths, maxDirs)
+	if facts.Exception.Declared {
+		message += sliceSizeReasonRequired
+	}
+	return message
+}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/dispatch"
 	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -152,6 +153,18 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		briefBody = reopenLastBriefBody(sd, agent)
 		if briefBody == "" {
 			core.DieFriction(fmt.Sprintf("reopen: '%s' has no brief to redispatch", agent), 2, frictionLogPath, "reopen")
+		}
+		// SOH-585 review F2: the slice size refusal runs before the release
+		// half closes the worker, so a brief the lint now refuses leaves the
+		// worker, its roster row and its task exactly as they were.
+		if core.RoleIsEdit(role, env, cwd) {
+			tree := dispatch.DeclaredWorktree(briefBody)
+			if tree == "" {
+				tree = wdir
+			}
+			if refusal := dispatch.SliceSizeRefusal(briefPath, briefBody, tree, ctx, env); refusal != "" {
+				core.DieFriction("reopen: "+refusal+"; nothing was closed", 2, frictionLogPath, "reopen")
+			}
 		}
 	}
 	// DJA-394: the caller-pane check runs here, after the arguments and the

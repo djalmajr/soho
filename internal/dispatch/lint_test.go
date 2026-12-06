@@ -371,17 +371,18 @@ func TestLintCorpusMatchesJavaScript(t *testing.T) {
 		warned, clean, rejected := 0, 0, 0
 		for _, row := range rows {
 			t.Run(row.Path, func(t *testing.T) {
-				env := platform.Env{"SOHO_BRIEF_LINT": "warn"}
+				// SOH-585: the frozen rows predate the slice size limits, so
+				// the limits are raised past every row and each row's
+				// findings stay compared; the slice size tests cover the
+				// refusal itself.
+				env := platform.Env{"SOHO_BRIEF_LINT": "warn", "SOHO_BRIEF_MAX_OWNED": "999999", "SOHO_BRIEF_MAX_OWNED_DIRS": "999999"}
 				if row.Aliases != "" {
 					env["SOHO_BRIEF_LINT_ALIASES"] = row.Aliases
 				}
 				got, refused := runCorpusBriefLint(row.Path, ctx, env)
 				if refused {
-					// SOH-585: the frozen row predates the slice size
-					// refusal; the row's findings stay unreachable and
-					// the slice size tests cover the refusal.
 					rejected++
-					return
+					t.Fatalf("corpus row refused with raised slice size limits")
 				}
 				got.Warnings = stripOwnedNoPathWarnings(got.Warnings)
 				got.UnseenPaths = stripOwnedNoPathWarnings(got.UnseenPaths)
