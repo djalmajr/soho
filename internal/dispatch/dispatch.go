@@ -279,6 +279,12 @@ func WriteSidecar(path string, kind, model, effort, submission, arrival, session
 			pairs = append(pairs, "slice_size_reason", rec.Reason)
 		}
 	}
+	// SOH-587 (decision 5): the number of Verify: lines the brief this
+	// process linted declared, read from the record BriefLintFindings set
+	// in the same process. New field only; the ones above stay as they were.
+	if sidecarVerifyCount > 0 {
+		pairs = append(pairs, "verify_count", sidecarVerifyCount)
+	}
 	content := jsonjs.Stringify(jsonjs.O(pairs...))
 	if content == "" {
 		return fmt.Errorf("sidecar is not JSON serializable")
