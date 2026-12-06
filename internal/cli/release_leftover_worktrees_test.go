@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -161,7 +162,7 @@ func TestReleaseLeftoverWorktreesSeparatesIntegrated(t *testing.T) {
 	for _, wt := range []string{clean, releaseOnly} {
 		found := false
 		for _, line := range integrated {
-			if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove it with: git worktree remove '"+wt+"'") {
+			if strings.HasPrefix(line, wt+" ") && strings.Contains(line, wantRemovalHint(wt)) {
 				found = true
 			}
 		}
@@ -176,7 +177,7 @@ func TestReleaseLeftoverWorktreesSeparatesIntegrated(t *testing.T) {
 		for _, line := range plain {
 			if strings.HasPrefix(line, wt+" ") {
 				found = true
-				if strings.Contains(line, "remove with:") {
+				if strings.Contains(line, "git worktree remove") {
 					t.Fatalf("the non-integrated worktree must not carry the removal command:\n%s", got)
 				}
 			}
@@ -213,7 +214,7 @@ func TestReleaseLeftoverWorktreesListsEveryIntegratedWorktree(t *testing.T) {
 	if len(integrated) != 12 {
 		t.Fatalf("integrated rows = %d, want 12:\n%s", len(integrated), got)
 	}
-	if n := strings.Count(got, "remove it with: git worktree remove "); n != 12 {
+	if n := strings.Count(got, "remove it with"); n != 12 {
 		t.Fatalf("removal commands = %d, want 12:\n%s", n, got)
 	}
 }
@@ -282,7 +283,7 @@ func TestReleaseLeftoverWorktreesLocalReleaseOnlyIsNotIntegrated(t *testing.T) {
 	for _, line := range plain {
 		if strings.HasPrefix(line, wtLocal+" ") {
 			found = true
-			if strings.Contains(line, "remove with:") {
+			if strings.Contains(line, "git worktree remove") {
 				t.Fatalf("the non-integrated worktree must not carry the removal command:\n%s", got)
 			}
 		}
@@ -306,15 +307,14 @@ func TestReleaseLeftoverWorktreesSpecialPathQuoted(t *testing.T) {
 	if len(plain) != 0 {
 		t.Fatalf("the special-path worktree was not classified integrated:\n%s", got)
 	}
-	quoted := "'" + strings.ReplaceAll(wt, "'", `'\''`) + "'"
 	found := false
 	for _, line := range integrated {
-		if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove it with: git worktree remove "+quoted) {
+		if strings.HasPrefix(line, wt+" ") && strings.Contains(line, wantRemovalHint(wt)) {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("the integrated special-path worktree is missing with the quoted removal command %q:\n%s", quoted, got)
+		t.Fatalf("the integrated special-path worktree is missing with the removal clause %q:\n%s", wantRemovalHint(wt), got)
 	}
 }
 
@@ -340,4 +340,14 @@ func TestReleaseLeftoverRowPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+// wantRemovalHint is the removal clause a consumer line must carry on the
+// host the test runs on, written out per platform: a copyable POSIX command
+// with the path single-quoted, or on Windows a clause with no command line.
+func wantRemovalHint(path string) string {
+	if runtime.GOOS == "windows" {
+		return "remove it with git worktree remove and the path above"
+	}
+	return "remove it with: git worktree remove '" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }

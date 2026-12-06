@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 
 	t.Run("a clean worktree whose HEAD is on origin/main is named", func(t *testing.T) {
 		wt := leftoverWorktree(t, repo, base, "wt-main", first)
-		want := fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove '%s'", wt, wt)
+		want := "worktree " + wt + " is integrated and clean; " + wantRemovalHint(wt)
 		if got := run(); !strings.Contains(got, want) {
 			t.Fatalf("missing warning %q:\n%s", want, got)
 		}
@@ -97,7 +98,7 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 		// The HEAD is an ancestor of release/0.1.0 but not of origin/main:
 		// the release ref must decide this warning too.
 		wt := leftoverWorktree(t, repo, base, "wt-release", second)
-		want := fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove '%s'", wt, wt)
+		want := "worktree " + wt + " is integrated and clean; " + wantRemovalHint(wt)
 		if got := run(); !strings.Contains(got, want) {
 			t.Fatalf("missing release-only warning %q:\n%s", want, got)
 		}
@@ -274,6 +275,9 @@ func TestDoctorRemovalHint(t *testing.T) {
 // carries the path quoted for a POSIX shell: a path with a space, an
 // apostrophe and a dollar sign stays one copy-pastable argument.
 func TestDoctorLeftoverWorktreeRemovalCommandQuoting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a path with quotes or a newline is not a valid Windows file name")
+	}
 	repo, first, _ := leftoverRepoFixture(t)
 	base := filepath.Dir(repo)
 	wt := filepath.Join(base, "wt o'q$u\"r")
@@ -291,6 +295,9 @@ func TestDoctorLeftoverWorktreeRemovalCommandQuoting(t *testing.T) {
 // every path raw: a path with a newline (which breaks a line-based parse) and
 // a path with a space and non-ASCII characters are both read intact.
 func TestDoctorLeftoverWorktreeSpecialPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a path with quotes or a newline is not a valid Windows file name")
+	}
 	repo, first, _ := leftoverRepoFixture(t)
 	base := filepath.Dir(repo)
 	wtNewline := filepath.Join(base, "wt"+string(rune(10))+"line")
@@ -560,7 +567,23 @@ func TestDoctorTmpEntryOwned(t *testing.T) {
 	}
 }
 
+// TestDoctorTmpEntriesWarningOffElsewhere: where the /tmp check is not
+// allowed (every platform but darwin and linux) it prints nothing.
+func TestDoctorTmpEntriesWarningOffElsewhere(t *testing.T) {
+	old := doctorTmpEntriesAllowed
+	doctorTmpEntriesAllowed = false
+	t.Cleanup(func() { doctorTmpEntriesAllowed = old })
+	var out strings.Builder
+	doctorTmpEntriesWarning(leftoverEnv(t), t.TempDir(), &Say{Out: &out})
+	if out.Len() != 0 {
+		t.Fatalf("the /tmp check must stay silent where it is not allowed:\n%s", out.String())
+	}
+}
+
 func TestDoctorTmpEntriesWarning(t *testing.T) {
+	if !doctorTmpEntriesAllowed {
+		t.Skip("the /tmp check runs on darwin and linux only")
+	}
 	// setUp injects the scanned roots (two temporary directories: no test
 	// creates anything in the real /tmp) and returns the hermetic environment
 	// and the project root (a non-repository directory, so ProjectRoot falls
@@ -809,7 +832,7 @@ func TestDoctorLeftoversWiredIntoDoctorCheck(t *testing.T) {
 	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
 	var out strings.Builder
 	DoctorCheck(&ctx, env, repo, &out)
-	want := "worktree " + wt + " is integrated and clean; remove it with: git worktree remove '" + wt + "'"
+	want := "worktree " + wt + " is integrated and clean; " + wantRemovalHint(wt)
 	if !strings.Contains(out.String(), want) {
 		t.Fatalf("doctor output lacks the worktree warning %q:\n%s", want, out.String())
 	}
@@ -832,4 +855,14 @@ func TestDoctorLeftoversSilentWithoutLeftovers(t *testing.T) {
 	if strings.Contains(out.String(), "leftover /tmp entries") {
 		t.Fatalf("a repository without /tmp leftovers warned:\n%s", out.String())
 	}
+}
+
+// wantRemovalHint is the removal clause a consumer line must carry on the
+// host the test runs on, written out per platform: a copyable POSIX command
+// with the path single-quoted, or on Windows a clause with no command line.
+func wantRemovalHint(path string) string {
+	if runtime.GOOS == "windows" {
+		return "remove it with git worktree remove and the path above"
+	}
+	return "remove it with: git worktree remove '" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }
