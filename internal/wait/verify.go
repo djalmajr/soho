@@ -17,7 +17,10 @@ package wait
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,9 +44,10 @@ const (
 	// 1): the gate bound of every Verify: command.
 	verifyTimeoutDefault = 300
 
-	// verifyDoneMarker names the wait file recording the report the
-	// verification already ran for (decision 8): one run per report.
-	verifyDoneMarker = "verify-done"
+	// verifyClaimPrefix names the per-report claim files of the wait folder
+	// (decision 8, race sweep): <agent>.verify-<short hash of the report
+	// path>, created exclusively before the commands run.
+	verifyClaimPrefix = "verify-"
 
 	// verifyDir is the state-dir folder holding each run's evidence.
 	verifyDir = "verify"
@@ -98,8 +102,10 @@ func warnVerifyConfig(key, raw string, def any) {
 // or critical-implementer report it runs every Verify: line of the composed
 // brief and sets verify and verify_log on the wait line when at least one
 // item exists (decision 7). verify=off, another role, no composed brief or
-// no valid Verify: line leave the line untouched, and the verify-done marker
-// keeps a report that settles again from running twice (decision 8).
+// no valid Verify: line leave the line untouched. One run per report
+// (decision 8): the report's claim file is created exclusively before the
+// commands run, so a report that settles again — or a second wait racing on
+// it — never runs them twice.
 func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.Config, env platform.Env) {
 	if role != "implementer" && role != "critical-implementer" {
 		return
@@ -115,53 +121,126 @@ func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.
 	if len(verifies) == 0 {
 		return
 	}
-	if prev, ok := readWaitFile(sd, agent, verifyDoneMarker); ok && prev == report {
+	// One run per report, claimed before running (decision 8, race sweep):
+	// the claim is created with O_CREATE|O_EXCL, so two waits racing on the
+	// same report leave exactly one running the commands. Accepted
+	// consequence of claiming before running: a wait that dies mid-run
+	// leaves this report unverified for good — the claim is never released.
+	claimed, err := claimVerifyReport(sd, agent, report)
+	if !claimed {
+		if err != nil {
+			sendWarning("verify: could not claim the report of '" + agent + "': " + err.Error())
+		}
 		return
 	}
-	logDir := filepath.Join(sd, verifyDir, agent+"-"+core.NowStamp(platform.Now()))
-	items := runVerifyItems(sd, agent, body, verifies, logDir, ctx, env)
+	items, logDir := runVerifyItems(sd, agent, body, verifies, ctx, env)
 	line.Set("verify", items)
-	line.Set("verify_log", logDir)
-	writeWaitFile(sd, agent, verifyDoneMarker, report+"\n")
+	if logDir != "" {
+		line.Set("verify_log", logDir)
+	}
 }
 
-// runVerifyItems creates the evidence directory and resolves the worktree
-// (decision 3), returning one JSON object per Verify: line. A directory that
-// does not exist refuses every item; otherwise the gate runs each command
-// and the evidence of item n lands in logDir under the name n (decision 5).
-func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, logDir string, ctx *core.Config, env platform.Env) []any {
-	if err := os.MkdirAll(logDir, 0o700); err != nil {
-		items := make([]any, 0, len(verifies))
-		for _, v := range verifies {
-			items = append(items, verifyItem(v, "not-run", fmt.Sprintf("verify log %s could not be created: %v", logDir, err)))
+// claimVerifyReport claims the report's verification with an exclusive
+// create (O_CREATE|O_EXCL) of <state>/wait/<agent>.verify-<short hash of the
+// report path>: it returns true only for the caller that created the file.
+// A claim that already exists means the report's verification ran or is
+// running. The claim file carries the report path; the claim is never
+// released.
+func claimVerifyReport(sd, agent, report string) (bool, error) {
+	f, err := os.OpenFile(verifyClaimFile(sd, agent, report), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
 		}
-		return items
+		return false, err
 	}
-	dir := verifyWorkdir(sd, agent, body)
+	if _, werr := f.WriteString(report + "\n"); werr != nil {
+		_ = f.Close()
+		return true, werr
+	}
+	return true, f.Close()
+}
+
+// verifyClaimFile is the claim file of one report: the short hash keeps the
+// name bounded whatever the report path's length.
+func verifyClaimFile(sd, agent, report string) string {
+	sum := sha256.Sum256([]byte(report))
+	return filepath.Join(sd, "wait", agent+"."+verifyClaimPrefix+hex.EncodeToString(sum[:])[:16])
+}
+
+// runVerifyItems creates this run's unique evidence directory and resolves
+// the worktree (decision 3), returning one JSON object per Verify: line and
+// the evidence directory ("" when it could not be created). A Worktree: line
+// that names no absolute path refuses every item (F1): it never falls back
+// to another directory. A directory that does not exist refuses every item;
+// otherwise the gate runs each command and the evidence of item n lands in
+// logDir under the name n (decision 5).
+func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, ctx *core.Config, env platform.Env) ([]any, string) {
+	logDir, err := makeVerifyLogDir(sd, agent)
+	if err != nil {
+		return allVerifyItems(verifies, fmt.Sprintf("verify log could not be created: %v", err)), ""
+	}
+	dir, state := verifyWorkdir(sd, agent, body)
+	if state == verifyWorktreeInvalid {
+		return allVerifyItems(verifies, "Worktree line is not an absolute path"), logDir
+	}
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		items := make([]any, 0, len(verifies))
-		for _, v := range verifies {
-			items = append(items, verifyItem(v, "not-run", fmt.Sprintf("worktree %s does not exist", dir)))
-		}
-		return items
+		return allVerifyItems(verifies, fmt.Sprintf("worktree %s does not exist", dir)), logDir
 	}
 	timeout := verifyBound(verifyTimeoutSeconds(ctx, env))
 	items := make([]any, 0, len(verifies))
 	for n, v := range verifies {
 		items = append(items, runVerifyItem(dir, logDir, n+1, v, timeout))
 	}
+	return items, logDir
+}
+
+// makeVerifyLogDir creates this run's evidence directory (F2): a MkdirTemp
+// under <state>/verify named <agent>-<ts>-<random>, so two runs of the same
+// agent in the same second never share it and a run never reads another
+// run's evidence.
+func makeVerifyLogDir(sd, agent string) (string, error) {
+	parent := filepath.Join(sd, verifyDir)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(parent, agent+"-"+core.NowStamp(platform.Now())+"-")
+}
+
+// allVerifyItems is every Verify: line not-run with one reason.
+func allVerifyItems(verifies []briefverify.Verify, reason string) []any {
+	items := make([]any, 0, len(verifies))
+	for _, v := range verifies {
+		items = append(items, verifyItem(v, "not-run", reason))
+	}
 	return items
 }
 
+// verifyWorktreeState is the outcome of reading the Worktree: line: absent
+// (no line outside fenced code), invalid (a line that names no absolute
+// path) or path (a usable absolute path).
+type verifyWorktreeState int
+
+const (
+	verifyWorktreeAbsent verifyWorktreeState = iota
+	verifyWorktreeInvalid
+	verifyWorktreePath
+)
+
 // verifyWorkdir resolves where the Verify: commands run (decision 3): the
-// first Worktree: line of the composed brief, else the worker's cwd in the
-// roster (column 6, as the wait reads it elsewhere). It returns "" when
-// neither names a directory.
-func verifyWorkdir(sd, agent, body string) string {
-	if tree := verifyDeclaredWorktree(body); tree != "" {
-		return tree
+// first Worktree: line of the composed brief when it names an absolute path,
+// else the worker's cwd in the roster (column 6, as the wait reads it
+// elsewhere). An invalid Worktree: line is its own state (F1): it never
+// falls back to the roster cwd.
+func verifyWorkdir(sd, agent, body string) (string, verifyWorktreeState) {
+	tree, state := verifyDeclaredWorktree(body)
+	if state == verifyWorktreePath {
+		return tree, state
 	}
-	return field(strings.Split(core.RosterLine(sd, agent), "\t"), 6)
+	if state == verifyWorktreeInvalid {
+		return "", state
+	}
+	return field(strings.Split(core.RosterLine(sd, agent), "\t"), 6), verifyWorktreeAbsent
 }
 
 // verifyDeclaredWorktree returns the absolute path in the first Worktree:
@@ -169,8 +248,10 @@ func verifyWorkdir(sd, agent, body string) string {
 // starts with one, else the first field. Text after the path, backticks
 // included, is ignored. This is dispatch.DeclaredWorktree's grammar,
 // reproduced here because internal/dispatch imports internal/wait and cannot
-// be imported back. An invalid first declaration has no tree.
-func verifyDeclaredWorktree(body string) string {
+// be imported back. F1: an invalid first declaration — a relative path, an
+// unclosed backtick, an empty value — is its own state, not the absent one:
+// it refuses the run instead of selecting another directory.
+func verifyDeclaredWorktree(body string) (string, verifyWorktreeState) {
 	lines := strings.Split(body, "\n")
 	fenced := verifyFenceMask(lines)
 	for i, line := range lines {
@@ -183,17 +264,17 @@ func verifyDeclaredWorktree(body string) string {
 			var closed bool
 			tree, _, closed = strings.Cut(rest, "`")
 			if !closed {
-				return ""
+				return "", verifyWorktreeInvalid
 			}
 		} else if fields := strings.Fields(value); len(fields) > 0 {
 			tree = fields[0]
 		}
 		if filepath.IsAbs(tree) {
-			return tree
+			return tree, verifyWorktreePath
 		}
-		return ""
+		return "", verifyWorktreeInvalid
 	}
-	return ""
+	return "", verifyWorktreeAbsent
 }
 
 // verifyFenceMask is internal/dispatch's briefFenceMask reproduced so the

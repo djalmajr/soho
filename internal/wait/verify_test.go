@@ -16,9 +16,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -437,7 +440,7 @@ func TestVerifyCriticalImplementerRuns(t *testing.T) { // mutation: only impleme
 	assertVerified(t, items[0], 7, "true")
 }
 
-func TestVerifyOncePerReport(t *testing.T) { // mutation: dropping the verify-done marker runs a settled report twice
+func TestVerifyOncePerReport(t *testing.T) { // mutation: dropping the claim runs a settled report twice
 	resetVerifyConfigWarned(t)
 	verifyPOSIXOnly(t)
 	dir := t.TempDir()
@@ -450,13 +453,13 @@ func TestVerifyOncePerReport(t *testing.T) { // mutation: dropping the verify-do
 	if len(verifyItems(t, verifyDoneLine(t, out1))) != 1 {
 		t.Fatal("the first settle did not verify")
 	}
-	// The marker names the report it ran for.
-	marker, err := os.ReadFile(filepath.Join(f.sd, "wait", "worker.verify-done"))
+	// The claim file names the report it claimed for, created exclusively.
+	claim, err := os.ReadFile(verifyClaimFile(f.sd, "worker", f.report))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(marker) != f.report+"\n" {
-		t.Fatalf("marker = %q, want %q", marker, f.report+"\n")
+	if string(claim) != f.report+"\n" {
+		t.Fatalf("claim = %q, want %q", claim, f.report+"\n")
 	}
 	out2, _, _, code2 := f.run(t)
 	if code2 != 0 {
@@ -477,7 +480,7 @@ func TestVerifyOncePerReport(t *testing.T) { // mutation: dropping the verify-do
 	}
 }
 
-func TestVerifyNewReportRunsAgain(t *testing.T) { // mutation: the marker blocks a new report too
+func TestVerifyNewReportRunsAgain(t *testing.T) { // mutation: the claim blocks a new report too
 	resetVerifyConfigWarned(t)
 	verifyPOSIXOnly(t)
 	dir := t.TempDir()
@@ -606,5 +609,165 @@ func TestVerifyInvalidConfigKeepsDefaults(t *testing.T) { // mutation: an invali
 	command := gateEvidenceJSON(t, verifyEvidenceDir(t, value), 1, "command.json")
 	if command["bound"] != "5m0s" {
 		t.Fatalf("command.json bound = %v, want the default 5m0s", command["bound"])
+	}
+}
+
+func TestVerifyInvalidWorktreeLineRefuses(t *testing.T) { // mutation: an invalid Worktree line is treated as absent
+	resetVerifyConfigWarned(t)
+	rosterCwd := t.TempDir()
+	cases := []struct {
+		name string
+		line string
+	}{
+		{"relative", "Worktree: relative/dir"},
+		{"unclosed-backtick", "Worktree: `/absolute/never-closed"},
+		{"empty-value", "Worktree:"},
+		{"empty-value-spaces", "Worktree:    "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "marker")
+			brief := "# Brief — verify probe\n\nType: backend\n\n" + tc.line + "\n\nVerify: touch " + marker + " → ok\n"
+			// The roster cwd exists: F1 is that the invalid line must not
+			// fall back to it and run there.
+			f := newVerifyFixture(t, verifyRosterWithCwd(rosterCwd), metricsImplementerReport, brief)
+			out, _, _, code := f.run(t)
+			if code != 0 {
+				t.Fatalf("code=%d", code)
+			}
+			value := verifyDoneLine(t, out)
+			items := verifyItems(t, value)
+			if len(items) != 1 {
+				t.Fatalf("want 1 item, got %d: %v", len(items), items)
+			}
+			assertStatus(t, items[0], "not-run", "Worktree line is not an absolute path")
+			if _, err := os.Lstat(marker); err == nil {
+				t.Fatal("the invalid Worktree line ran the command in another directory")
+			}
+		})
+	}
+}
+
+func TestVerifyTwoReportsSameSecond(t *testing.T) { // mutation: the evidence directory is not unique per run
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	// Freeze the clock so both settles land in the same second: the two runs
+	// must still get unique evidence directories (F2), and the second run
+	// must never read the first one's result.
+	oldNow := platform.Now
+	frozen := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	platform.Now = func() time.Time { return frozen }
+	t.Cleanup(func() { platform.Now = oldNow })
+	dir := t.TempDir()
+	f := newVerifyFixture(t, metricsImplementerRoster, metricsImplementerReport, verifyBrief(dir, "Verify: true → ok"))
+	out1, _, _, code1 := f.run(t)
+	if code1 != 0 {
+		t.Fatalf("code=%d", code1)
+	}
+	value1 := verifyDoneLine(t, out1)
+	items1 := verifyItems(t, value1)
+	if len(items1) != 1 {
+		t.Fatalf("want 1 item, got %d: %v", len(items1), items1)
+	}
+	assertVerified(t, items1[0], 7, "true")
+	// The second report, same second: false → ok must FAIL, not inherit the
+	// first run's evidence.
+	report2 := filepath.Join(f.sd, "reports", "worker2.md")
+	if err := os.WriteFile(report2, []byte(metricsImplementerReport), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(report2), "worker2.brief.md"), []byte(verifyBrief(dir, "Verify: false → ok")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(core.LastReportPath(f.sd, "worker"), []byte(report2+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out2, _, _, code2 := f.run(t)
+	if code2 != 0 {
+		t.Fatalf("code=%d", code2)
+	}
+	value2 := verifyDoneLine(t, out2)
+	items2 := verifyItems(t, value2)
+	if len(items2) != 1 {
+		t.Fatalf("want 1 item, got %d: %v", len(items2), items2)
+	}
+	assertStatus(t, items2[0], "failed", "exit 1, expected 0")
+	log1, _ := value1["verify_log"].(string)
+	log2, _ := value2["verify_log"].(string)
+	if log1 == "" || log1 == log2 {
+		t.Fatalf("the two runs share the evidence directory %q", log1)
+	}
+}
+
+func TestVerifyConcurrentWaitsRunOnce(t *testing.T) { // mutation: a claim without O_EXCL lets both waits run
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	// mktemp creates one uniquely-named file per run, so the run files in
+	// the worktree count the runs without any shell.
+	brief := verifyBrief(dir, "Verify: mktemp "+dir+"/run-XXXXXX → ok")
+	f := newVerifyFixture(t, metricsImplementerRoster, metricsImplementerReport, brief)
+	// Two goroutines settle the same report at once: the exclusive claim
+	// leaves exactly one of them running the commands.
+	lines := make([]*jsonjs.Object, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			obj := jsonjs.O("agent", "worker", "status", "done", "report", f.report)
+			checkVerify(f.sd, "worker", f.report, "implementer", obj, f.ctx, f.env)
+			lines[i] = obj
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	// The command ran exactly once: exactly one run file in the worktree.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "run-") {
+			runs++
+		}
+	}
+	if runs != 1 {
+		t.Fatalf("the command ran %d times, want exactly 1", runs)
+	}
+	// Exactly one line carries verify, and its item verified.
+	carrying := 0
+	for i, obj := range lines {
+		raw, ok := obj.Get("verify")
+		if !ok {
+			continue
+		}
+		carrying++
+		array, _ := raw.([]any)
+		if len(array) != 1 {
+			t.Fatalf("line %d: verify = %v", i, raw)
+		}
+		item, _ := array[0].(*jsonjs.Object)
+		if item == nil {
+			t.Fatalf("line %d: verify item is not an object: %v", i, array[0])
+		}
+		status, _ := item.Get("status")
+		if status != "verified" {
+			t.Fatalf("line %d: status = %v, want verified", i, status)
+		}
+	}
+	if carrying != 1 {
+		t.Fatalf("%d lines carry verify, want exactly 1", carrying)
+	}
+	// One claim file per report.
+	claims, err := filepath.Glob(filepath.Join(f.sd, "wait", "worker.verify-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claims) != 1 {
+		t.Fatalf("%d claim files, want 1: %v", len(claims), claims)
 	}
 }
