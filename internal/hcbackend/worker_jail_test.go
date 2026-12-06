@@ -85,12 +85,18 @@ func newJailFixture(t *testing.T) jailFixture {
 // installJailExecutable places a fake CLI as a fixture-local hard link (a
 // copy where links fail) of the Go test binary. The shared fakecli shim is
 // a symlink, and the jail canonicalizes every grant: a jail fixture must
-// resolve to a file inside the fixture.
+// resolve to a file inside the fixture. On Windows the name fakecli
+// installed is already fixture-local — a hard link (or copy) of its
+// disposable prepared image — and a link to the running test image can
+// never be unlinked while the image is mapped, so the installed file stays.
 func installJailExecutable(t *testing.T, dir, name string) string {
 	t.Helper()
 	target, err := fakecli.Install(t, dir, name, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		return target
 	}
 	if err := os.Remove(target); err != nil {
 		t.Fatal(err)
@@ -272,6 +278,11 @@ func TestStartWorkerJailAbsentKeepsOldPathWithoutAiJail(t *testing.T) {
 		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"claude-code"}}`},
 	})
 	env["PATH"] = dir + string(filepath.ListSeparator) + env["PATH"]
+	if runtime.GOOS == "windows" {
+		// The fixture's fake is <name>.exe: pin PATHEXT to the extension
+		// the lookup must try, independent of the inherited value's case.
+		env["PATHEXT"] = ".exe"
+	}
 	calls, _ := stubJailCapabilities(t, func() ([]byte, error) { return nil, errors.New("must not probe") })
 	b := newBackend(env, conn)
 	cwd := t.TempDir()
@@ -300,6 +311,9 @@ func TestStartWorkerJailAbsentKeepsOldPathWithoutAiJail(t *testing.T) {
 		{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"claude-code"}}`},
 	})
 	env2["PATH"] = dir + string(filepath.ListSeparator) + env2["PATH"]
+	if runtime.GOOS == "windows" {
+		env2["PATHEXT"] = ".exe"
+	}
 	startWithRegistry := start
 	startWithRegistry.RegistryDir = cwd
 	rep2 := newBackend(env2, conn2).Start(context.Background(), startWithRegistry, transport.Call{})
