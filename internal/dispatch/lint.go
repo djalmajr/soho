@@ -1284,6 +1284,47 @@ func scopeQueryFields(command string) []string {
 	return append([]string{"ls-files", "-z"}, fields[2:]...)
 }
 
+// scopeQueryContext builds the context that bounds one query: the production
+// path applies the timeout the budget selected — min(scopeQueryTimeout, the
+// remaining total budget, SOH-621 decision 3) — through context.WithTimeout,
+// so the query's only cancellation source is its deadline. A test replaces it
+// to cancel a started query deterministically and to read the selected
+// duration at the boundary where production applies it; the real
+// exec.CommandContext kill and Wait stay in the path the tests exercise
+// (SOH-636).
+var scopeQueryContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), timeout)
+}
+
+// scopeQueryStop classifies one finished query (SOH-636). The expired
+// deadline wins over the exit code: on Windows a killed process reports exit
+// code 1, the same code git grep uses for "no match", so reading the code
+// first would turn a timed-out query there into an empty result and drop the
+// warning. A nil wait error is a query that finished inside its bound, and an
+// exit 1 without a timeout is an ordinary query that found nothing; any other
+// code is a git failure and keeps its first stderr line.
+func scopeQueryStop(waitErr error, timeout time.Duration, timedOut bool, stderr string) (stopped, gitErr string) {
+	if waitErr == nil {
+		return "", ""
+	}
+	if timedOut {
+		return timeout.String() + " timeout", ""
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		return "", waitErr.Error()
+	}
+	if exitErr.ExitCode() == 1 {
+		// git grep's exit 1 is "no result", not a failure.
+		return "", ""
+	}
+	gitErr = scopeFirstLine(stderr)
+	if gitErr == "" {
+		gitErr = waitErr.Error()
+	}
+	return "", gitErr
+}
+
 // runScopeQuery runs one query in the lint tree: the fields are the argv
 // after git, built by the caller, and git starts directly — no shell. The
 // environment loses every inherited GIT_* variable — which subsumes the
@@ -1307,7 +1348,7 @@ func runScopeQuery(env platform.Env, tree string, fields []string, timeout time.
 	if !ok {
 		return scopeQueryResult{GitErr: "git executable not found"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := scopeQueryContext(timeout)
 	defer cancel()
 	// The git-level flags stay before the subcommand: -c core.pager=cat pins
 	// the pager to a harmless program — never the user's core.pager — and
@@ -1369,21 +1410,11 @@ func runScopeQuery(env platform.Env, tree string, fields []string, timeout time.
 		}
 	}
 	waitErr := cmd.Wait()
-	if result.Stopped == "" && waitErr != nil {
-		var exitErr *exec.ExitError
-		switch {
-		case errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1:
-			// The grep exit 1 is "no result", not a failure.
-		case ctx.Err() != nil:
-			result.Stopped = timeout.String() + " timeout"
-		case errors.As(waitErr, &exitErr):
-			result.GitErr = scopeFirstLine(stderr.String())
-			if result.GitErr == "" {
-				result.GitErr = waitErr.Error()
-			}
-		default:
-			result.GitErr = waitErr.Error()
-		}
+	if result.Stopped == "" {
+		// SOH-636: the expired deadline is classified before the exit code
+		// (scopeQueryStop), because a killed process reports exit code 1 on
+		// Windows — the same code git grep uses for "no match".
+		result.Stopped, result.GitErr = scopeQueryStop(waitErr, timeout, ctx.Err() != nil, stderr.String())
 	}
 	return result
 }

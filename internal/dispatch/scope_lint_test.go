@@ -8,16 +8,20 @@ package dispatch
 // home or the real repository.
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // scopeFixtureRepo creates a git repository holding the files (slash paths to
@@ -203,23 +207,117 @@ func TestScopeLintOwnedCoverage(t *testing.T) {
 	}
 }
 
-// TestScopeLintQueryTimeout is the brief's slow-query case with the
-// injectable 1 ms bound: the query stops, the lint warns and never refuses.
-func TestScopeLintQueryTimeout(t *testing.T) {
-	repo, env := scopeFixtureRepo(t, map[string]string{
-		"one.txt":   "installer one\n",
-		"two.txt":   "installer two\n",
-		"three.txt": "installer three\n",
-	})
-	env["SOHO_BRIEF_LINT"] = "strict"
-	old := scopeQueryTimeout
-	// 1 ns expires before git starts, so the stop is deterministic on any
-	// host (a 1 ms bound raced a fast git on the CI runner).
-	scopeQueryTimeout = time.Nanosecond
-	t.Cleanup(func() { scopeQueryTimeout = old })
-	file, line := scopeFixtureBrief(t, repo, []string{"one.txt", "two.txt", "three.txt"}, []string{"Scope query: git grep -l installer"})
-	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
-	want := fmt.Sprintf("Scope query line %d stopped at 1ns timeout", line)
+// scopeExitOne runs an absent grep in repo and returns the error git grep
+// reports there: a real *exec.ExitError with code 1, the code Windows gives a
+// killed process (SOH-636).
+func scopeExitOne(t *testing.T, repo string, env platform.Env) error {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(git, "-C", repo, "grep", "-l", "-F", "-e", "soho-fixture-absent-identifier")
+	cmd.Env = env.List()
+	err = cmd.Run()
+	var exitErr *exec.ExitError
+	if err == nil || !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("git grep of an absent identifier = %v, want an *exec.ExitError with code 1", err)
+	}
+	return err
+}
+
+// scopeGitFailure runs a git command that fails with a code other than 1 and
+// returns its error, the control of the exit-1 distinction.
+func scopeGitFailure(t *testing.T, repo string, env platform.Env) error {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(git, "-C", repo, "rev-parse", "--verify", "refs/heads/soho-fixture-absent")
+	cmd.Env = env.List()
+	err = cmd.Run()
+	var exitErr *exec.ExitError
+	if err == nil || !errors.As(err, &exitErr) || exitErr.ExitCode() <= 1 {
+		t.Fatalf("git rev-parse of an absent ref = %v, want an *exec.ExitError with code above 1", err)
+	}
+	return err
+}
+
+// TestScopeQueryStopClassifiesExitOne is SOH-636's platform-independent
+// regression: a killed process and a genuine no-match grep both report exit
+// code 1, and only the expired deadline tells them apart. The exit-1 error is
+// a real *exec.ExitError from git grep — the code Windows reports for a
+// killed process — so the old ordering fails here on macOS too.
+func TestScopeQueryStopClassifiesExitOne(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer a\n"})
+	exitOne := scopeExitOne(t, repo, env)
+	failure := scopeGitFailure(t, repo, env)
+	const timeout = 5 * time.Second
+	for _, tc := range []struct {
+		name      string
+		waitErr   error
+		timedOut  bool
+		stderr    string
+		stopped   string
+		gitErr    string
+		errorText bool
+	}{
+		{name: "exit 1 after the deadline expired is the timeout", waitErr: exitOne, timedOut: true, stopped: "5s timeout"},
+		{name: "exit 1 without a timeout is no match", waitErr: exitOne},
+		{name: "a clean exit is no stop", waitErr: nil},
+		{name: "another code is a git failure", waitErr: failure, stderr: "fatal: fixture failure\nmore\n", gitErr: "fatal: fixture failure"},
+		{name: "a failure without stderr falls back to its text", waitErr: failure, errorText: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopped, gitErr := scopeQueryStop(tc.waitErr, timeout, tc.timedOut, tc.stderr)
+			if stopped != tc.stopped {
+				t.Errorf("stopped = %q, want %q", stopped, tc.stopped)
+			}
+			wantGitErr := tc.gitErr
+			if tc.errorText {
+				wantGitErr = tc.waitErr.Error()
+			}
+			if gitErr != wantGitErr {
+				t.Errorf("gitErr = %q, want %q", gitErr, wantGitErr)
+			}
+		})
+	}
+}
+
+// scopeBlockingGit installs a fake git that records its call and then blocks
+// until the query's context kills it, so the real exec.CommandContext
+// cancellation and Wait of runScopeQuery run unchanged. It returns the
+// environment the lint runs with — PATH and SOHO_FAKECLI_CONFIG point at the
+// fake — and the fake's call log, the startup marker the tests wait for.
+func scopeBlockingGit(t *testing.T) (env platform.Env, callLog, release string) {
+	t.Helper()
+	bin := t.TempDir()
+	release = filepath.Join(bin, "release-git")
+	if _, err := fakecli.Install(t, bin, "git", []fakecli.Rule{{AnyArgs: true, WaitFile: release}}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	env = platform.Env{"PATH": bin, "SOHO_FAKECLI_CONFIG": bin, "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull}
+	return env, filepath.Join(bin, "git.calls.jsonl"), release
+}
+
+// scopeBlockingFixture writes the one-file tree and the brief of the
+// real-wait cases and returns the brief path and its scope line.
+func scopeBlockingFixture(t *testing.T) (file string, line int) {
+	t.Helper()
+	tree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tree, "a.txt"), []byte("installer a\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return scopeFixtureBrief(t, tree, []string{"a.txt"}, []string{"Scope query: git grep -l installer"})
+}
+
+// scopeAssertTimeoutWarning asserts the exact timeout warning of one scope
+// line and that the stop never refused.
+func scopeAssertTimeoutWarning(t *testing.T, got BriefLintResult, line int, timeout string) {
+	t.Helper()
+	want := fmt.Sprintf("Scope query line %d stopped at %s timeout", line, timeout)
 	found := false
 	for _, warning := range got.Warnings {
 		if warning == want {
@@ -232,6 +330,132 @@ func TestScopeLintQueryTimeout(t *testing.T) {
 	if got.MissingMessage != "" {
 		t.Errorf("the stop must not refuse: MissingMessage = %q", got.MissingMessage)
 	}
+}
+
+// scopeDeadlineContext models the production deadline of one query: one
+// cancellation source that reports DeadlineExceeded once the test expires it.
+// The real exec.CommandContext kill and Wait stay the code under test.
+type scopeDeadlineContext struct {
+	context.Context
+}
+
+func (c scopeDeadlineContext) Err() error {
+	if c.Context.Err() != nil {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// scopeRunUntilStarted runs the one-query brief with the context seam replaced
+// by a test deadline: it waits for the fake git's startup marker, then expires
+// the context and returns the duration production handed to context creation
+// with the lint result. The 30 s watchdog only fails and joins a broken
+// fixture; no assertion reads how long anything took.
+func scopeRunUntilStarted(t *testing.T, env platform.Env, callLog, release, file string) (time.Duration, BriefLintResult) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	created := make(chan time.Duration, 1)
+	oldContext := scopeQueryContext
+	scopeQueryContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
+		created <- timeout
+		return scopeDeadlineContext{Context: ctx}, cancel
+	}
+	result := make(chan BriefLintResult, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		result <- BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	}()
+	defer func() {
+		cancel()
+		// Also release the fake if the failing query did not use our context.
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Errorf("releasing fake git: %v", err)
+		}
+		<-finished
+		scopeQueryContext = oldContext
+	}()
+	watchdog := time.NewTimer(30 * time.Second)
+	defer watchdog.Stop()
+	var timeout time.Duration
+	select {
+	case timeout = <-created:
+	case <-watchdog.C:
+		t.Fatal("the query created no context within 30s")
+	case <-result:
+		t.Fatal("the query returned before it created its context")
+	}
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-watchdog.C:
+			t.Fatal("the fake git did not record its start within 30s")
+		case got := <-result:
+			t.Fatalf("the query finished before the test expired its context: %#v", got)
+		case <-ticker.C:
+			calls, err := fakecli.ReadCalls(callLog)
+			if err != nil || len(calls) == 0 {
+				continue
+			}
+			cancel()
+			select {
+			case got := <-result:
+				return timeout, got
+			case <-watchdog.C:
+				t.Fatal("the query did not return after its context expired")
+			}
+		}
+	}
+}
+
+// TestScopeQueryWaitObservesDeadline is F1: with the production defaults the
+// context seam reports the 5 s per-query bound, the fake git records its start,
+// and the test then expires the context. The real exec.CommandContext kill and
+// Wait must report the timeout warning without a refusal. Ignoring the context
+// after Wait turns it into a git failure (or, at Windows exit 1, into nothing),
+// so that mutation fails here on macOS as well.
+func TestScopeQueryWaitObservesDeadline(t *testing.T) {
+	env, callLog, release := scopeBlockingGit(t)
+	file, line := scopeBlockingFixture(t)
+	env["SOHO_BRIEF_LINT"] = "strict"
+	timeout, got := scopeRunUntilStarted(t, env, callLog, release, file)
+	if timeout != 5*time.Second {
+		t.Fatalf("context created with %s, want the 5s per-query bound", timeout)
+	}
+	scopeAssertTimeoutWarning(t, got, line, "5s")
+}
+
+// TestScopeQueryWaitUsesBudgetTimeout is F1's second half: the duration the
+// budget selected — here the 2 s total budget below the 5 s per-query bound —
+// is the one production hands to context creation. The fake git starts and the
+// test expires that context, so the recorded duration and the warning prove
+// the selection reached the child instead of only the message. Wiring the seam
+// to scopeQueryTimeout would record 5 s and fail.
+func TestScopeQueryWaitUsesBudgetTimeout(t *testing.T) {
+	env, callLog, release := scopeBlockingGit(t)
+	file, line := scopeBlockingFixture(t)
+	env["SOHO_BRIEF_LINT"] = "strict"
+	old := scopeTotalBudget
+	scopeTotalBudget = 2 * time.Second
+	t.Cleanup(func() { scopeTotalBudget = old })
+	timeout, got := scopeRunUntilStarted(t, env, callLog, release, file)
+	if timeout != 2*time.Second {
+		t.Fatalf("context created with %s, want the 2s budget bound", timeout)
+	}
+	scopeAssertTimeoutWarning(t, got, line, "2s")
+}
+
+func TestScopeQueryWaitBuildsSelectedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const remaining = 2 * time.Second
+		want := time.Now().Add(remaining)
+		ctx, cancel := scopeQueryContext(remaining)
+		defer cancel()
+		if got, ok := ctx.Deadline(); !ok || !got.Equal(want) {
+			t.Fatalf("context deadline = %v (set=%t), want %v", got, ok, want)
+		}
+	})
 }
 
 // scopeFixtureClock is the injectable clock of SOH-621: it returns the times
@@ -299,36 +523,28 @@ func TestScopeLintTotalBudgetStopsRemainingQueries(t *testing.T) {
 	}
 }
 
-// TestScopeLintQueryGetsRemainingLimit is SOH-621 decision 3: every query
-// runs with min(scopeQueryTimeout, the remaining budget) — when the remaining
-// budget is below scopeQueryTimeout the query is bounded by the remainder and
-// stops at it, not at the five seconds.
-func TestScopeLintQueryGetsRemainingLimit(t *testing.T) {
-	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer a\n"})
-	env["SOHO_BRIEF_LINT"] = "strict"
+// TestScopeLintBudgetSelectsRemainingLimit pins SOH-621 decision 3's
+// selection: min(scopeQueryTimeout, the remaining budget), so the first query
+// gets the per-query bound, a later one the remainder, and a spent budget
+// refuses the rest. TestScopeQueryWaitUsesBudgetTimeout proves the selected
+// value reaches context creation (SOH-636).
+func TestScopeLintBudgetSelectsRemainingLimit(t *testing.T) {
 	oldBudget, oldTimeout, oldNow := scopeTotalBudget, scopeQueryTimeout, now
-	scopeTotalBudget = time.Second
-	scopeQueryTimeout = 5 * time.Second
-	// The first query starts the clock at epoch 0; the second query asks
-	// 999999999 ns in, so its remaining budget is 1 ns — below scopeQueryTimeout,
-	// and the query must stop at the remainder.
-	now = scopeFixtureClock(time.Unix(0, 0), time.Unix(0, 999999999))
+	scopeTotalBudget, scopeQueryTimeout = 10*time.Second, 5*time.Second
+	now = scopeFixtureClock(time.Unix(0, 0), time.Unix(7, 0), time.Unix(12, 0))
 	t.Cleanup(func() { scopeTotalBudget, scopeQueryTimeout, now = oldBudget, oldTimeout, oldNow })
-	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{
-		"Scope query: git grep -l installer",
-		"Scope query: git grep -l installer",
-	})
-	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
-	// A query bounded by scopeQueryTimeout would finish and warn nothing.
-	want := fmt.Sprintf("Scope query line %d stopped at 1ns timeout", line+1)
-	found := false
-	for _, warning := range got.Warnings {
-		if warning == want {
-			found = true
-		}
+	b := &scopeBudget{}
+	if got, ok := b.allow(); !ok || got != 5*time.Second {
+		t.Fatalf("first allow = %s, %v, want the 5s per-query bound", got, ok)
 	}
-	if !found {
-		t.Errorf("Warnings = %#v, want %q", got.Warnings, want)
+	if got, ok := b.allow(); !ok || got != 3*time.Second {
+		t.Fatalf("second allow = %s, %v, want the 3s remaining budget", got, ok)
+	}
+	if got, ok := b.allow(); ok {
+		t.Fatalf("third allow = %s, true, want the spent budget to refuse", got)
+	}
+	if !b.stopped || b.notRun != 1 || b.spentAfter != 12*time.Second {
+		t.Fatalf("budget stop = %+v, want stopped after 12s with one query not run", *b)
 	}
 }
 
