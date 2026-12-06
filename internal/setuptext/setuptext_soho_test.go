@@ -248,6 +248,46 @@ func TestSohoBlockMigration(t *testing.T) {
 	})
 }
 
+// TestScratchRuleMigration pins the SOH-582 review fixes on the in-place
+// installation of the temporaries rule: the rule fires only on the whole,
+// unedited generated scratch item (a project continuation leaves the item as
+// it is), and the "already carries the rule" check stays inside the
+// marker-delimited block, so a copy of the sentence elsewhere in the file
+// never suppresses the installation. Both cases fail on b93c3583, where the
+// installation appended after the item's tail anchor and the check scanned
+// the whole file.
+func TestScratchRuleMigration(t *testing.T) {
+	t.Run("an edited scratch item stays as it is", func(t *testing.T) {
+		marker := "; scratch state lives in\n  `.soho/` (git-ignored)."
+		old := strings.Replace(marker, ".soho/", ".herdr-soho/", 1)
+		in := strings.Replace(previousSohoBlock, old, old+"\n  Follow the project scratch policy.", 1)
+		if in == previousSohoBlock {
+			t.Fatal("fixture unchanged")
+		}
+		got := SetupBlockResult(&in)
+		if got == nil {
+			t.Fatal("migration refused")
+		}
+		if !strings.Contains(*got, marker+"\n  Follow the project scratch policy.") {
+			t.Fatalf("the rule was split into the edited item:\n%s", *got)
+		}
+		if strings.Contains(*got, ".soho/` (git-ignored)."+tmpWorktreeRule) {
+			t.Fatal("the rule was installed on an edited item")
+		}
+	})
+	t.Run("a copy of the rule outside the block does not suppress the installation", func(t *testing.T) {
+		in := tmpWorktreeRule + "\n" + previousSohoBlock
+		got := SetupBlockResult(&in)
+		if got == nil {
+			t.Fatal("migration refused")
+		}
+		i := strings.Index(*got, SetupStart)
+		if i < 0 || !strings.Contains((*got)[i:], tmpWorktreeRule) {
+			t.Fatal("a rule outside the block suppressed the migration inside it")
+		}
+	})
+}
+
 func TestSohoHooksMigration(t *testing.T) {
 	t.Run("the herdr-soho native hooks and the previous shell hooks are replaced by the soho hooks", func(t *testing.T) {
 		seed, err := json.Marshal(map[string]any{"hooks": map[string]any{
