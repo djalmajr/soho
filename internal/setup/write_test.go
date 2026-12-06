@@ -619,9 +619,9 @@ func TestSetupCanonicalGitignoreAppendsWithoutRewriting(t *testing.T) {
 		seed []byte
 		want []byte
 	}{
-		{"CRLF", []byte("keep\r\n*.log\r\n"), []byte("keep\r\n*.log\r\n.soho/\n")},
-		{"LF", []byte("keep\n*.log\n"), []byte("keep\n*.log\n.soho/\n")},
-		{"no final newline", []byte("keep\n*.log"), []byte("keep\n*.log\n.soho/\n")},
+		{"CRLF", []byte("keep\r\n*.log\r\n"), []byte("keep\r\n*.log\r\n.soho/\n.tmp/\n.worktrees/\n")},
+		{"LF", []byte("keep\n*.log\n"), []byte("keep\n*.log\n.soho/\n.tmp/\n.worktrees/\n")},
+		{"no final newline", []byte("keep\n*.log"), []byte("keep\n*.log\n.soho/\n.tmp/\n.worktrees/\n")},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { // Mutation captured: rewriting normalized .gitignore text changes existing line endings or file mode.
@@ -646,7 +646,7 @@ func TestSetupCanonicalGitignoreAppendsWithoutRewriting(t *testing.T) {
 		code, out, msg := runSetupWrite([]string{"--no-hooks"}, ctx, env, root)
 		file := filepath.Join(root, ".gitignore")
 		got, err := os.ReadFile(file)
-		if code != 0 || err != nil || string(got) != ".soho/\n" || !strings.Contains(out, "state dir ignored: .soho/") {
+		if code != 0 || err != nil || string(got) != ".soho/\n.tmp/\n.worktrees/\n" || !strings.Contains(out, "state dir ignored: .soho/") {
 			t.Fatalf("code=%d stdout=%q message=%q .gitignore=%q err=%v", code, out, msg, got, err)
 		}
 		if runtime.GOOS != "windows" {
@@ -683,7 +683,7 @@ func TestSetupCanonicalGitignoreAppendsWithoutRewriting(t *testing.T) {
 		code, out, msg := runSetupWrite([]string{"--no-hooks"}, ctx, env, root)
 		linkInfo, linkErr := os.Lstat(filepath.Join(root, ".gitignore"))
 		got, readErr := os.ReadFile(target)
-		if code != 0 || linkErr != nil || readErr != nil || linkInfo.Mode()&os.ModeSymlink == 0 || string(got) != "keep\r\n.soho/\n" || !strings.Contains(out, "state dir ignored: .soho/") {
+		if code != 0 || linkErr != nil || readErr != nil || linkInfo.Mode()&os.ModeSymlink == 0 || string(got) != "keep\r\n.soho/\n.tmp/\n.worktrees/\n" || !strings.Contains(out, "state dir ignored: .soho/") {
 			t.Fatalf("code=%d stdout=%q message=%q link=%v/%v target=%q/%v", code, out, msg, linkInfo, linkErr, got, readErr)
 		}
 	})
@@ -721,7 +721,7 @@ func TestSetupCanonicalIgnoreUsesLinkedWorktree(t *testing.T) {
 	code, out, msg = runSetupWrite([]string{"--no-hooks"}, &ctx, env, linked)
 	mainIgnore, mainErr := os.ReadFile(filepath.Join(root, ".gitignore"))
 	linkIgnore, linkErr := os.ReadFile(filepath.Join(linked, ".gitignore"))
-	if code != 0 || mainErr != nil || string(mainIgnore) != "# main\n.soho/\n" || linkErr != nil || string(linkIgnore) != "# linked\n" || !strings.Contains(out, "added: "+mainFile+suffix) {
+	if code != 0 || mainErr != nil || string(mainIgnore) != "# main\n.soho/\n.tmp/\n.worktrees/\n" || linkErr != nil || string(linkIgnore) != "# linked\n" || !strings.Contains(out, "added: "+mainFile+suffix) {
 		t.Fatalf("code=%d stdout=%q message=%q main .gitignore=%q/%v linked .gitignore=%q/%v", code, out, msg, mainIgnore, mainErr, linkIgnore, linkErr)
 	}
 	code, out, msg = runSetupWrite([]string{"--no-hooks"}, &ctx, env, linked)
@@ -747,6 +747,105 @@ func TestSetupCanonicalIgnoreNormalCheckoutHasNoSharedSuffix(t *testing.T) {
 		if code != 0 || !strings.Contains(out, file+"\n") || strings.Contains(out, "the state directory is shared") {
 			t.Fatalf("args=%v code=%d stdout=%q message=%q", args, code, out, msg)
 		}
+	}
+}
+
+// TestSetupCanonicalIgnoreGuaranteesResourceDirs is SOH-581 decision 6: the
+// canonical writer guarantees .tmp/ and .worktrees/ in the root .gitignore
+// with the same idempotency as the state dir line, and --plan shows the new
+// lines without writing them.
+func TestSetupCanonicalIgnoreGuaranteesResourceDirs(t *testing.T) {
+	// The fixture's temp root can sit below a symlink (/var on macOS); the
+	// printed paths are git's resolved ones, so the expectations resolve too.
+	resolved := func(t *testing.T, root string) string {
+		t.Helper()
+		real, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return real
+	}
+	t.Run("the first setup adds the state dir line and the resource dirs", func(t *testing.T) {
+		root, env, ctx := setupWriteFixture(t)
+		file := filepath.Join(resolved(t, root), ".gitignore")
+		code, out, msg := runSetupWrite([]string{"--no-hooks"}, ctx, env, root)
+		got, err := os.ReadFile(file)
+		if code != 0 || err != nil || string(got) != ".soho/\n.tmp/\n.worktrees/\n" || !strings.Contains(out, "added: "+file) {
+			t.Fatalf("code=%d stdout=%q message=%q .gitignore=%q err=%v", code, out, msg, got, err)
+		}
+	})
+	t.Run("a second setup is idempotent", func(t *testing.T) {
+		root, env, ctx := setupWriteFixture(t)
+		file := filepath.Join(resolved(t, root), ".gitignore")
+		if code, _, msg := runSetupWrite([]string{"--no-hooks"}, ctx, env, root); code != 0 {
+			t.Fatalf("first setup: code=%d message=%q", code, msg)
+		}
+		before, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, out, msg := runSetupWrite([]string{"--no-hooks"}, ctx, env, root)
+		after, err := os.ReadFile(file)
+		if code != 0 || err != nil || string(after) != string(before) || !strings.Contains(out, "unchanged: "+file) {
+			t.Fatalf("code=%d stdout=%q message=%q before=%q after=%q err=%v", code, out, msg, before, after, err)
+		}
+	})
+	t.Run("a partial file gains only the missing lines", func(t *testing.T) {
+		root, env, ctx := setupWriteFixture(t)
+		file := filepath.Join(resolved(t, root), ".gitignore")
+		if err := os.WriteFile(file, []byte("# head\n.worktrees/\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, out, msg := runSetupWrite([]string{"--no-hooks"}, ctx, env, root)
+		got, err := os.ReadFile(file)
+		if code != 0 || err != nil || string(got) != "# head\n.worktrees/\n.soho/\n.tmp/\n" || !strings.Contains(out, "added: "+file) {
+			t.Fatalf("code=%d stdout=%q message=%q .gitignore=%q err=%v", code, out, msg, got, err)
+		}
+	})
+	t.Run("--plan shows the new lines and writes nothing", func(t *testing.T) {
+		root, env, ctx := setupWriteFixture(t)
+		file := filepath.Join(resolved(t, root), ".gitignore")
+		code, out, msg := runSetupWrite([]string{"--plan", "--no-hooks"}, ctx, env, root)
+		if code != 0 || !strings.Contains(out, "# would update: "+file) || !strings.Contains(out, "+.tmp/") || !strings.Contains(out, "+.worktrees/") {
+			t.Fatalf("code=%d stdout=%q message=%q", code, out, msg)
+		}
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatalf("plan wrote .gitignore: %v", err)
+		}
+	})
+}
+
+// TestSetupLocalExcludesCoverResourceDirs is the --local half of SOH-581
+// decision 6: the git exclude file gains /.tmp and /.worktrees with the
+// same idempotency, and the local plan shows them.
+func TestSetupLocalExcludesCoverResourceDirs(t *testing.T) {
+	root, env, ctx := setupWriteFixture(t)
+	excl := excludePath(root, env)
+	beforePlan, err := os.ReadFile(excl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, msg := runSetupWrite([]string{"--plan", "--local", "--no-hooks"}, ctx, env, root)
+	if code != 0 || !strings.Contains(out, "+/.tmp") || !strings.Contains(out, "+/.worktrees") {
+		t.Fatalf("plan: code=%d stdout=%q message=%q", code, out, msg)
+	}
+	afterPlan, err := os.ReadFile(excl)
+	if err != nil || string(afterPlan) != string(beforePlan) {
+		t.Fatalf("local plan wrote the exclude file: before=%q after=%q err=%v", beforePlan, afterPlan, err)
+	}
+	code, out, msg = runSetupWrite([]string{"--local", "--no-hooks"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("local setup: code=%d stdout=%q message=%q", code, out, msg)
+	}
+	content, err := os.ReadFile(excl)
+	if err != nil || !strings.Contains(string(content), "/.tmp\n") || !strings.Contains(string(content), "/.worktrees\n") {
+		t.Fatalf("exclude=%q err=%v", content, err)
+	}
+	before := string(content)
+	code, out, msg = runSetupWrite([]string{"--local", "--no-hooks"}, ctx, env, root)
+	after, err := os.ReadFile(excl)
+	if code != 0 || err != nil || string(after) != before {
+		t.Fatalf("second local setup: code=%d stdout=%q message=%q exclude=%q err=%v", code, out, msg, after, err)
 	}
 }
 

@@ -530,19 +530,27 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 		}
 	} else {
 		root := platform.StateProjectRoot(env, cwd)
-		state := core.StateRootPath(ctx, env, cwd)
-		rel := core.StateGitignoreRel(root, state)
-		if rel != "" {
+		rels := canonicalIgnoreRels(ctx, env, cwd, root)
+		if len(rels) > 0 {
 			cmd := exec.Command("git", "-C", root, "rev-parse", "--is-inside-work-tree")
 			cmd.Env = env.List()
 			if cmd.Run() == nil {
 				file := filepath.Join(root, ".gitignore")
-				if !core.GitignoreNeeds(root, rel, env) {
+				needed := []string{}
+				for _, rel := range rels {
+					if core.GitignoreNeeds(root, rel, env) {
+						needed = append(needed, rel)
+					}
+				}
+				before := readOrEmpty(file)
+				if len(needed) == 0 {
 					fmt.Fprintf(platform.Stdout, "# no change: %s%s\n", file, stateIgnoreSuffix(root, env, cwd))
 					return
 				}
-				before := readOrEmpty(file)
-				after := core.GitignoreAfter(before, rel)
+				after := before
+				for _, rel := range needed {
+					after = core.GitignoreAfter(after, rel)
+				}
 				warnTrackedCanonical(root, file, env, &before, &after, cache)
 				fmt.Fprintf(platform.Stdout, "# would update: %s%s\n", file, stateIgnoreSuffix(root, env, cwd))
 				_, _ = io.WriteString(platform.Stdout, planFileDiff(file, before, after))
