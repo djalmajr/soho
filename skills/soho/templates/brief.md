@@ -89,6 +89,8 @@ Do not choose. Mark the item `partial`, list the gap and the options you see und
 
 ## Forbidden
 
+- Write files only inside the declared worktree and this job's report directory. Redirect test scratch directories and tool caches into the worktree's `.tmp/<task>/` if they would otherwise write elsewhere. Resolve symlinks before writing and check that the resolved destination is inside one of those directories.
+- Do not create or modify interpreter or executable wrappers or symlinks to work around a check. If the environment blocks a check, report it as `[env]` with the exact command and output so the orchestrator can handle it.
 - `src/lib/i18n/messages/*` — keys are delivered below, do not edit
 - Anything under `src/server/auth/` — owned by another slice
 - No commit, push, tag, or PR. The orchestrator owns git.
