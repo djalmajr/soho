@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -654,9 +655,22 @@ func TestHandoffHappyPath(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(env["SOHO_DIR"], handoffSession, "wakes", handoffOtherWakeTerm)); err != nil {
 		t.Fatalf("the other parent's wake record is gone: %v", err)
 	}
-	// The summary file mode.
-	if info, err := os.Stat(summaryPath); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("summary mode: %v %v", info, err)
+	// The summary is a regular file on every host; its exact 0600 mode holds
+	// where Go reports POSIX mode bits (Windows exposes only the read-only
+	// bit, so there it must at least be owner-writable).
+	info, err := os.Stat(summaryPath)
+	if err != nil {
+		t.Fatalf("the summary file: %v", err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("the summary path is not a regular file: %v", info.Mode())
+	}
+	if runtime.GOOS == "windows" {
+		if info.Mode().Perm()&0o200 == 0 {
+			t.Fatalf("summary is not owner-writable on Windows: %v", info.Mode())
+		}
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("summary mode: %v want 0600", info.Mode().Perm())
 	}
 	// The roster is untouched.
 	roster, err := os.ReadFile(filepath.Join(env["SOHO_DIR"], handoffSession, "agents.tsv"))

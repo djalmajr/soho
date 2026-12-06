@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -92,7 +93,9 @@ func removeWxRootIfFixture(root string) error {
 // TestRemoveWxRootIfFixtureGuard pins the removal invariant of
 // removeWxRootIfFixture: it removes exactly the /tmp/wx-* fixture directory
 // it owns and refuses every other path, including a symlink that carries the
-// fixture prefix.
+// fixture prefix. The literal /tmp/wx-* cases run only on the platforms whose
+// worker-exit layout is that POSIX root (darwin and linux) — the control
+// against an unrelated directory runs on every host.
 func TestRemoveWxRootIfFixtureGuard(t *testing.T) {
 	uniq := fmt.Sprintf("guard-%d-%d", os.Getpid(), time.Now().UnixNano())
 
@@ -106,6 +109,13 @@ func TestRemoveWxRootIfFixtureGuard(t *testing.T) {
 	}
 	if _, err := os.Stat(other); err != nil {
 		t.Fatalf("removed a path outside the fixture prefix: %v", err)
+	}
+
+	// The fixture layout is the POSIX /tmp/wx-* root the worker-exit collector
+	// owns; on any other host the literal prefix cases do not exist, and this
+	// test must not create a machine-wide /tmp to imitate them.
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return
 	}
 
 	// Negative: a symlink carrying the fixture prefix is refused and its
