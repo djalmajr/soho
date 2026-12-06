@@ -15,6 +15,7 @@ import (
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/doctor"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
 	"github.com/djalmajr/soho/internal/ompevents"
@@ -472,22 +473,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
-	worktrees := exec.Command("git", "-C", wdir, "worktree", "list")
-	worktrees.Env = env.List()
-	if output, err := worktrees.Output(); err == nil {
-		leftovers := []string{}
-		for _, row := range strings.Split(string(output), "\n") {
-			if strings.Contains(row, "/.worktrees/") {
-				leftovers = append(leftovers, row)
-			}
-		}
-		if len(leftovers) > 0 {
-			_, _ = fmt.Fprintln(platform.Stdout, "leftover worktrees (not removed):")
-			for _, row := range leftovers {
-				_, _ = fmt.Fprintln(platform.Stdout, row)
-			}
-		}
-	}
+	releaseLeftoverWorktrees(wdir, env)
 	_, _ = fmt.Fprintf(platform.Stdout, "released %s\n", agent)
 	return 0
 }
@@ -980,4 +966,124 @@ func sweepTerminalListed(svc transport.Services, pane string) bool {
 		}
 	}
 	return false
+}
+
+// releaseWorktreeEntry is one entry of the NUL-separated porcelain worktree
+// listing, formatted the way `git worktree list` prints it.
+type releaseWorktreeEntry struct {
+	path   string
+	head   string
+	branch string
+	bare   bool
+}
+
+// row formats the entry: the path, two spaces, the abbreviated HEAD and the
+// branch, detached or bare fact.
+func (e releaseWorktreeEntry) row() string {
+	head := e.head
+	if len(head) > 7 {
+		head = head[:7]
+	}
+	fact := "(detached HEAD)"
+	switch {
+	case e.bare:
+		fact = "(bare)"
+	case e.branch != "":
+		fact = "[" + e.branch + "]"
+	}
+	return e.path + "  " + head + " " + fact
+}
+
+// releaseWorktreeList runs `git worktree list --porcelain -z` in wdir and
+// returns the rows of the worktrees whose path lives under a .worktrees/
+// directory, in the listing's order. The NUL-separated fields keep every path
+// raw — spaces, non-ASCII characters and newlines included — so the rows
+// carry the real path. A failing Git read returns none, as before.
+func releaseWorktreeList(wdir string, env platform.Env) []string {
+	cmd := exec.Command("git", "-C", wdir, "worktree", "list", "--porcelain", "-z")
+	cmd.Env = env.List()
+	output, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	rows := []string{}
+	cur := releaseWorktreeEntry{}
+	flush := func() {
+		if cur.path != "" && strings.Contains(cur.path, "/.worktrees/") {
+			rows = append(rows, cur.row())
+		}
+		cur = releaseWorktreeEntry{}
+	}
+	for _, field := range strings.Split(string(output), "\x00") {
+		if field == "" {
+			flush()
+			continue
+		}
+		switch {
+		case strings.HasPrefix(field, "worktree "):
+			flush()
+			cur.path = strings.TrimPrefix(field, "worktree ")
+		case strings.HasPrefix(field, "HEAD "):
+			cur.head = strings.TrimPrefix(field, "HEAD ")
+		case strings.HasPrefix(field, "branch "):
+			cur.branch = strings.TrimPrefix(strings.TrimPrefix(field, "branch "), "refs/heads/")
+		case field == "bare":
+			cur.bare = true
+		}
+	}
+	flush()
+	return rows
+}
+
+// releaseLeftoverWorktrees lists the worktrees of the released worker's
+// repository that live under a .worktrees/ directory, exactly as before, with
+// one separation: the worktrees whose HEAD is already integrated (the doctor
+// rule — clean and an ancestor of a published reference) are listed apart,
+// each with its removal command, the path quoted for a POSIX shell. Nothing
+// is removed; a failing Git read lists nothing, as before.
+func releaseLeftoverWorktrees(wdir string, env platform.Env) {
+	leftovers := releaseWorktreeList(wdir, env)
+	if len(leftovers) == 0 {
+		return
+	}
+	integrated := map[string]bool{}
+	for _, worktree := range doctor.DoctorWorktrees(wdir, env) {
+		if worktree.Integrated {
+			integrated[worktree.Path] = true
+		}
+	}
+	plain, merged := []string{}, []string{}
+	for _, row := range leftovers {
+		if path := releaseLeftoverRowPath(row, integrated); path != "" {
+			merged = append(merged, row+"  "+doctor.RemovalHint(path))
+			continue
+		}
+		plain = append(plain, row)
+	}
+	if len(plain) > 0 {
+		_, _ = fmt.Fprintln(platform.Stdout, "leftover worktrees (not removed):")
+		for _, row := range plain {
+			_, _ = fmt.Fprintln(platform.Stdout, row)
+		}
+	}
+	if len(merged) > 0 {
+		_, _ = fmt.Fprintln(platform.Stdout, "integrated leftover worktrees (not removed):")
+		for _, row := range merged {
+			_, _ = fmt.Fprintln(platform.Stdout, row)
+		}
+	}
+}
+
+// releaseLeftoverRowPath is the integrated worktree path a leftover row
+// belongs to — the row starts with the path and the character after it is a
+// space, so /wt2 is not /wt — or "" when no integrated path starts the row.
+// The longest match wins.
+func releaseLeftoverRowPath(row string, integrated map[string]bool) string {
+	best := ""
+	for path := range integrated {
+		if strings.HasPrefix(row, path) && len(row) > len(path) && row[len(path)] == ' ' && len(path) > len(best) {
+			best = path
+		}
+	}
+	return best
 }
