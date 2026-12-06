@@ -1958,6 +1958,16 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			}}
 		}
 	}
+	if start.Kind == "opencode" {
+		// The managed worker launch turns the TUI session tabs off: opencode
+		// 2.x deep-merges OPENCODE_CLI_CONFIG_CONTENT over the user's cli.json,
+		// so the worker never creates tabs for the TUI to reopen and nothing is
+		// written to the user's configuration. The shared validator above
+		// refuses the key in the caller's request, so the value reaching
+		// terminal.run is always this canonical rendering; a role's environment
+		// removal of the key still wins at the final exec filter below.
+		envOverrides[launchprofile.OpenCodeCLIConfigEnv] = launchprofile.OpenCodeTabsOffCLIConfig
+	}
 	if start.LoginShell != "" && !filepath.IsAbs(start.LoginShell) {
 		return loginShellNotAbsolute()
 	}
