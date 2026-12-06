@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -216,24 +215,24 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 		}
 		return 2
 	}
-	// A process whose cwd the kernel hides (CwdHidden) cannot be placed: one
-	// started before the worktree was created cannot have inherited a cwd
-	// inside it and is passed over; one started at or after that moment, or
-	// with no readable start time or creation time, refuses (SOH-581a, the
-	// point check of the EACCES fix).
-	created, createdErr := time.Parse(time.RFC3339, row.Created)
+	// A process whose cwd the kernel hides (CwdHidden: systemd --user,
+	// sd-pam, sshd-session and the like, present on every Linux host) cannot
+	// be placed and does not block the removal; the count is reported so the
+	// user knows what was not inspected (owner decision, 06/12, after two
+	// failed point checks of rules that tried to place them).
+	hidden := 0
 	for _, proc := range list {
 		if proc.CwdHidden {
-			if createdErr != nil || proc.Started.IsZero() || !proc.Started.Before(created) {
-				_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': process %d (%s) started after the worktree was created and its cwd cannot be read; nothing removed\n", name, proc.Pid, proc.Name)
-				return 2
-			}
+			hidden++
 			continue
 		}
 		if proc.Cwd != "" && orphanWithin(proc.Cwd, dir) {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': process %d (%s) has its cwd inside it; nothing removed\n", name, proc.Pid, proc.Name)
 			return 2
 		}
+	}
+	if hidden > 0 {
+		core.Warn(fmt.Sprintf("worktree rm: %d process(es) of yours hide their working directory and were not inspected (system or login processes such as systemd or sshd-session); a program inside '%s' that hides its cwd would lose it", hidden, name), frictionLogPath, "worktree")
 	}
 	status := platform.RunCli("git", []string{"-C", dir, "status", "--porcelain"}, platform.RunOptions{Env: env, TimeoutMs: worktreeGitTimeout})
 	if status.NotFound || status.TimedOut || status.Status == nil || *status.Status != 0 {

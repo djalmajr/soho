@@ -281,46 +281,52 @@ func TestWorktreeRm(t *testing.T) {
 		}
 	})
 
-	// The point check of the EACCES fix: a process whose cwd the kernel hides
-	// is judged by its start time against the worktree's creation.
-	t.Run("a hidden-cwd process started before the worktree does not refuse", func(t *testing.T) {
+	// Owner decision (06/12): a process whose cwd the kernel hides does not
+	// block the removal, and the warning names how many were not inspected.
+	t.Run("a hidden-cwd process does not refuse and is counted", func(t *testing.T) {
 		f := newCopiesFixture(t, []fakecli.Rule{})
 		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
 			t.Fatalf("add exited %d", code)
 		}
+		dir := filepath.Join(f.repo, ".worktrees", "w1")
 		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
-			return []platform.OrphanProc{{Pid: 972, Name: "systemd", Started: time.Now().Add(-24 * time.Hour), CwdHidden: true}}, nil
+			return []platform.OrphanProc{
+				{Pid: 972, Name: "systemd", CwdHidden: true},
+				{Pid: 4300, Name: "sshd-session", CwdHidden: true},
+				{Pid: 5000, Name: "zsh", Cwd: f.repo},
+			}, nil
 		})
-		if code, _, errOut := f.run(t, f.env, "worktree", "rm", "w1"); code != 0 {
-			t.Fatalf("code=%d err=%q; an older hidden-cwd process cannot hold the new worktree", code, errOut)
+		code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1")
+		if code != 0 || !strings.Contains(out, "worktree rm: removed "+dir) {
+			t.Fatalf("code=%d out=%q err=%q; hidden-cwd processes must not block the removal", code, out, errOut)
+		}
+		const want = "soho: warning: worktree rm: 2 process(es) of yours hide their working directory and were not inspected"
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("stderr %q lacks the hidden-process count %q", errOut, want)
+		}
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			t.Fatalf("the worktree is still there: %v", err)
 		}
 	})
 
-	t.Run("a hidden-cwd process started after the worktree refuses", func(t *testing.T) {
-		for _, tc := range []struct {
-			name    string
-			started time.Time
-		}{
-			{"started after the creation", time.Now().Add(time.Hour)},
-			{"with no start time", time.Time{}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				f := newCopiesFixture(t, []fakecli.Rule{})
-				if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
-					t.Fatalf("add exited %d", code)
-				}
-				dir := filepath.Join(f.repo, ".worktrees", "w1")
-				swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
-					return []platform.OrphanProc{{Pid: 4300, Name: "agent", Started: tc.started, CwdHidden: true}}, nil
-				})
-				code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1", "--force")
-				if code != 2 || out != "" || !strings.Contains(errOut, "process 4300 (agent) started after the worktree was created and its cwd cannot be read") {
-					t.Fatalf("code=%d out=%q err=%q; want the hidden-cwd refusal", code, out, errOut)
-				}
-				if _, err := os.Lstat(dir); err != nil {
-					t.Fatalf("the refused rm removed the worktree: %v", err)
-				}
-			})
+	t.Run("a readable process inside still refuses next to hidden ones", func(t *testing.T) {
+		f := newCopiesFixture(t, []fakecli.Rule{})
+		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
+			t.Fatalf("add exited %d", code)
+		}
+		dir := filepath.Join(f.repo, ".worktrees", "w1")
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
+			return []platform.OrphanProc{
+				{Pid: 972, Name: "systemd", CwdHidden: true},
+				{Pid: 5001, Name: "vim", Cwd: dir},
+			}, nil
+		})
+		code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1", "--force")
+		if code != 2 || out != "" || !strings.Contains(errOut, "process 5001 (vim) has its cwd inside it") {
+			t.Fatalf("code=%d out=%q err=%q; want the inside-cwd refusal", code, out, errOut)
+		}
+		if _, err := os.Lstat(dir); err != nil {
+			t.Fatalf("the refused rm removed the worktree: %v", err)
 		}
 	})
 

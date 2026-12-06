@@ -29,7 +29,7 @@ type OrphanProc struct {
 	Started  time.Time
 	// CwdHidden marks a process of the user whose cwd the kernel will not
 	// show (EACCES, EPERM: a non-dumpable process). Cwd is empty then, and
-	// a caller deciding that a directory is free must judge it by Started.
+	// a caller deciding that a directory is free cannot place it.
 	CwdHidden bool
 }
 
@@ -87,7 +87,7 @@ func UserOrphanProcesses() ([]OrphanProc, error) {
 // the kernel will not show (EACCES, EPERM: a non-dumpable process such as
 // systemd --user, sshd-session or a setgid program, present on every Linux
 // desktop and CI host) is kept with CwdHidden and an empty Cwd, so the caller
-// judges it by its start time instead of refusing every removal. Any other
+// does not block a removal (the caller reports the count) instead of refusing every one. Any other
 // error reading a cwd fails the whole list, so the gate refuses instead of
 // removing under a process it could not see. Other
 // platforms return ErrOrphansNotDetected.
