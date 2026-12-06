@@ -84,6 +84,19 @@ func statContained(path, sd string) (os.FileInfo, bool) {
 	return info, true
 }
 
+// dispatchReportPath is where the dispatch published the report of one
+// dispatch: <sd>/reports/<agent>/<base>.md for an ai-jail worker, whose
+// report lives in its private report directory (internal/cli/dispatch_jail.go),
+// else the flat <sd>/reports/<base>.md. The private path wins only when it
+// is a regular file the review F1 rules admit (second review F1).
+func dispatchReportPath(sd, agent, base string) string {
+	private := filepath.Join(sd, "reports", agent, base+".md")
+	if _, ok := statContained(private, sd); ok {
+		return private
+	}
+	return filepath.Join(sd, "reports", base+".md")
+}
+
 // realDir reports whether dir is a real directory: never a symlink (os.Lstat
 // on the entry itself), which could point the scan outside the state dir.
 func realDir(dir string) bool {
@@ -211,7 +224,7 @@ func collectPairs(sd string) []dispatchPair {
 			ts:          m[2],
 			suffix:      n,
 			briefPath:   filepath.Join(dir, name),
-			reportPath:  filepath.Join(sd, "reports", base+".md"),
+			reportPath:  dispatchReportPath(sd, m[1], base),
 			sidecarPath: filepath.Join(dir, base+".dispatch.json"),
 		})
 	}

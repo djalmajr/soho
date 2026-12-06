@@ -522,3 +522,72 @@ func TestPlacarOversizedFilesIgnored(t *testing.T) {
 		t.Errorf("minutes=%v want nil: the oversized report is ignored", rows[0].Minutes)
 	}
 }
+
+// An ai-jail worker's report lives in its private report directory,
+// <sd>/reports/<agent>/<base>.md; the slice still gets its minutes and its
+// first review counters from there (SOH-584 second review F1).
+func TestCollectSlicesReadsTheJailedPrivateReport(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s905a-impl", "20261201T100000", "Type: backend\n# Goal\nDo it.\n",
+		map[string]any{"role": "implementer"})
+	f.dispatch("s905a-rev", "20261201T110000", "# Brief — review\n",
+		map[string]any{"role": "reviewer"})
+	for agent, body := range map[string]string{
+		"s905a-impl": "[done] implemented\n",
+		"s905a-rev":  "findings: 1 (p0 0, p1 0, p2 1, p3 0) | verdict: fail\n",
+	} {
+		dir := filepath.Join(f.reports, agent)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ts := "20261201T100000"
+		if agent == "s905a-rev" {
+			ts = "20261201T110000"
+		}
+		path := filepath.Join(dir, agent+"-"+ts+".md")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if agent == "s905a-impl" {
+			when := at(2026, time.December, 1, 10, 42)
+			if err := os.Chtimes(path, when, when); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rows := collectSlices(f.sd, f.env(), f.root)
+	if len(rows) != 1 {
+		t.Fatalf("rows=%d want 1: %+v", len(rows), rows)
+	}
+	r := rows[0]
+	if r.Minutes == nil || *r.Minutes != 42 {
+		t.Errorf("minutes=%v want 42 from the private report", r.Minutes)
+	}
+	if r.Review == nil || *r.Review != (reviewCounts{P2: 1}) {
+		t.Errorf("review=%v want P0 0/P1 0/P2 1/P3 0 from the private review report", r.Review)
+	}
+}
+
+// A symlinked private report file is not followed: the flat report stays
+// the source (the review F1 rules still hold for the private path).
+func TestCollectSlicesIgnoresASymlinkedPrivateReport(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s906a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer"})
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("[done] escaped\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.reports, "s906a-impl")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "s906a-impl-20261201T100000.md")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	f.report("s906a-impl", "20261201T100000", "[done] flat\n", ptr(at(2026, time.December, 1, 10, 30)))
+	rows := collectSlices(f.sd, f.env(), f.root)
+	if len(rows) != 1 || rows[0].Minutes == nil || *rows[0].Minutes != 30 {
+		t.Fatalf("rows=%+v; want one row with 30 minutes from the flat report (the symlinked private report is ignored)", rows)
+	}
+}
