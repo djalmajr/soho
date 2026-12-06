@@ -50,14 +50,15 @@ const (
 )
 
 // nudgeMax resolves nudge_max the way idleAlertMinutes resolves
-// idle_alert_minutes: an invalid or negative value falls back to the default.
+// idle_alert_minutes: a value config set would refuse (core.ConfigValueOk:
+// "+0", "01", a negative or non-numeric value) falls back to the default.
 // 0 is valid and disables the push (decision 9). The 1st-review fix: the
 // fallback warns once per wait run (decision 3 of the fix brief) instead of
 // passing silently.
 func nudgeMax(ctx *core.Config, env platform.Env) int64 {
 	raw := core.Cfg(ctx, "nudge_max", "2", env)
 	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n < 0 {
+	if !core.ConfigValueOk("nudge_max", raw, env, "") || err != nil || n < 0 {
 		warnNudgeConfig("nudge_max", raw, nudgeMaxDefault)
 		return nudgeMaxDefault
 	}
@@ -70,7 +71,7 @@ func nudgeMax(ctx *core.Config, env platform.Env) int64 {
 func nudgeIdleSeconds(ctx *core.Config, env platform.Env) int64 {
 	raw := core.Cfg(ctx, "nudge_idle_seconds", "90", env)
 	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n <= 0 {
+	if !core.ConfigValueOk("nudge_idle_seconds", raw, env, "") || err != nil || n <= 0 {
 		warnNudgeConfig("nudge_idle_seconds", raw, nudgeIdleSecondsDefault)
 		return nudgeIdleSecondsDefault
 	}
@@ -157,7 +158,11 @@ func nudgeMessage(report string) string {
 // round — the agent keeps being watched and the next round re-reads the
 // counter the holder persisted.
 func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env platform.Env, svc transport.Services) (push bool, stalled int, hold bool) {
+	// Both keys are resolved before any early return, so an invalid
+	// nudge_idle_seconds warns even when nudge_max=0 turns the push off
+	// (2nd review, F1).
 	max := nudgeMax(ctx, env)
+	idle := nudgeIdleSeconds(ctx, env)
 	if max <= 0 {
 		return false, 0, false
 	}
@@ -179,7 +184,6 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 	}
 	defer unlock()
 	count, refused, lastSend := nudgeState(sd, agent, task)
-	idle := nudgeIdleSeconds(ctx, env)
 	if nudgeStalled(sd, agent, report, idle, lastSend) {
 		if int64(count) >= max {
 			return false, count, false

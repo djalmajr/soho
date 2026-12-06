@@ -997,3 +997,49 @@ func TestNudgeInvalidConfigWarnsAndDefaults(t *testing.T) {
 		}
 	})
 }
+
+// TestNudgeConfigReadersMatchConfigValidation is the 2nd review's F1: the
+// readers accept exactly what config set accepts, so "+0", "+1" and "01" take
+// the default with the warning instead of disabling the push or setting a
+// one-second threshold.
+func TestNudgeConfigReadersMatchConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		key, value string
+		read       func(*core.Config, platform.Env) int64
+		want       int64
+	}{
+		{"nudge_max", "+0", nudgeMax, nudgeMaxDefault},
+		{"nudge_max", "01", nudgeMax, 1}, // config set accepts it too
+		{"nudge_idle_seconds", "+1", nudgeIdleSeconds, nudgeIdleSecondsDefault},
+		{"nudge_idle_seconds", "01", nudgeIdleSeconds, nudgeIdleSecondsDefault},
+		{"nudge_max", "0", nudgeMax, 0},
+		{"nudge_idle_seconds", "30", nudgeIdleSeconds, 30},
+	} {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			env := platform.Env{"SOHO_" + strings.ToUpper(tc.key): tc.value}
+			if got := tc.read(&core.Config{Entries: map[string]core.ConfigEntry{}}, env); got != tc.want {
+				t.Fatalf("%s=%q read %d, want %d", tc.key, tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestNudgeDisabledStillWarnsAnInvalidIdle: with nudge_max=0 the push is off,
+// yet an invalid nudge_idle_seconds still warns in that run (2nd review F1).
+func TestNudgeDisabledStillWarnsAnInvalidIdle(t *testing.T) {
+	f := newNudgeFixture(t)
+	f.installNudgeHc(t,
+		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeIdle7},
+		nudgeSendRule(),
+	)
+	f.env["SOHO_NUDGE_MAX"] = "0"
+	f.env["SOHO_NUDGE_IDLE_SECONDS"] = "bad"
+	delete(nudgeConfigWarned, "nudge_idle_seconds\x00bad")
+	_, _, stderrOut := f.runWait(t, true, 0)
+	if sends := nudgeSends(t, f); len(sends) != 0 {
+		t.Fatalf("sends=%d, want none with nudge_max=0", len(sends))
+	}
+	if !strings.Contains(stderrOut, "invalid value 'bad' for nudge_idle_seconds; using the default 90") {
+		t.Fatalf("the invalid idle value was not warned with the push off: %q", stderrOut)
+	}
+}
