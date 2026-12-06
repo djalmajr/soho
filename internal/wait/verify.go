@@ -98,6 +98,20 @@ func warnVerifyConfig(key, raw string, def any) {
 	sendWarning(fmt.Sprintf("invalid value '%s' for %s; using the default %v", raw, key, def))
 }
 
+// verifySummary is the outcome summary of one settled report's verification
+// (SOH-587 stage b3, decision 1): how many verify items landed in each
+// status, whether the run happened at all and the run's evidence directory.
+// Without a run every count is zero, LogDir is empty and none of the stage
+// b3 effects (the warnings, the partial metric effect, the verify metric
+// counts) fire.
+type verifySummary struct {
+	Ran      bool
+	Verified int
+	Failed   int
+	NotRun   int
+	LogDir   string
+}
+
 // checkVerify is the wait's done-case call (decision 9): for an implementer
 // or critical-implementer report it runs every Verify: line of the composed
 // brief and sets verify and verify_log on the wait line when at least one
@@ -105,21 +119,23 @@ func warnVerifyConfig(key, raw string, def any) {
 // no valid Verify: line leave the line untouched. One run per report
 // (decision 8): the report's claim file is created exclusively before the
 // commands run, so a report that settles again — or a second wait racing on
-// it — never runs them twice.
-func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.Config, env platform.Env) {
+// it — never runs them twice. It returns the run's summary (stage b3,
+// decision 1): zero without a run, the status counts and the evidence
+// directory with one.
+func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.Config, env platform.Env) verifySummary {
 	if role != "implementer" && role != "critical-implementer" {
-		return
+		return verifySummary{}
 	}
 	if verifyMode(ctx, env) == "off" {
-		return
+		return verifySummary{}
 	}
 	body := composedBriefBody(sd, report)
 	if body == "" {
-		return
+		return verifySummary{}
 	}
 	verifies, _ := briefverify.Parse(body)
 	if len(verifies) == 0 {
-		return
+		return verifySummary{}
 	}
 	// The Core path resolves before the claim (third review F1): resolving
 	// the launcher or the state root can end the run (an invalid SOHO_BIN),
@@ -136,13 +152,57 @@ func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.
 		if err != nil {
 			sendWarning("verify: could not claim the report of '" + agent + "': " + err.Error())
 		}
-		return
+		return verifySummary{}
 	}
 	items, logDir := runVerifyItems(sd, agent, body, verifies, child, ctx, env)
 	line.Set("verify", items)
 	if logDir != "" {
 		line.Set("verify_log", logDir)
 	}
+	return summarizeVerify(items, logDir)
+}
+
+// summarizeVerify counts the statuses of one run's verify items (stage b3):
+// the counts agree with the wait line's verify array because the status read
+// here is the one verifyItem wrote.
+func summarizeVerify(items []any, logDir string) verifySummary {
+	summary := verifySummary{Ran: true, LogDir: logDir}
+	for _, entry := range items {
+		item, ok := entry.(*jsonjs.Object)
+		if !ok {
+			continue
+		}
+		status, _ := item.Get("status")
+		switch status {
+		case "verified":
+			summary.Verified++
+		case "failed":
+			summary.Failed++
+		case "not-run":
+			summary.NotRun++
+		}
+	}
+	return summary
+}
+
+// verifySettleWarnings builds the stage b3 warnings of one settled report's
+// verification result, in warning order: verify-failed when at least one
+// line failed — modes on and warn both run the verification, so both warn —
+// and verify-diverged when the run failed while the report admits no gap at
+// all (decision 3: no [partial], [env] or [skipped] item). A not-run item
+// counts toward neither warning. Without a run, or without a failed line,
+// there is no warning: a summary is zero whenever checkVerify did not run,
+// and a run that failed nothing has nothing to report.
+func verifySettleWarnings(agent string, summary verifySummary, text string, partial, envCount int) []ReportWarning {
+	out := []ReportWarning{}
+	if !summary.Ran || summary.Failed == 0 {
+		return out
+	}
+	out = append(out, VerifyFailedWarning(agent, summary.Failed, summary.Verified+summary.Failed, summary.LogDir))
+	if partial == 0 && envCount == 0 && metricsMarkerCount(text, "[skipped]") == 0 {
+		out = append(out, VerifyDivergedWarning(agent, summary.Failed))
+	}
+	return out
 }
 
 // claimVerifyReport claims the report's verification with an exclusive
