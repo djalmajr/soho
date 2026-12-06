@@ -21,6 +21,7 @@ import (
 	"github.com/djalmajr/soho/internal/ompevents"
 	"github.com/djalmajr/soho/internal/opencodestate"
 	"github.com/djalmajr/soho/internal/pishutdown"
+	"github.com/djalmajr/soho/internal/placar"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -274,6 +275,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		return fields[index]
 	}
 	pane, kind, created, wdir := field(1), field(2), field(5), field(6)
+	// The roster role is kept before core.RosterRemove retires the row: the
+	// placar reminder of a closing release reads it (SOH-584 fatia 3).
+	role := field(3)
 	burst := field(12) == "burst"
 	closes := closePane || burst && created == "1"
 	// SOH-560: a pointer naming a nested shape that is not this worker's own
@@ -475,7 +479,32 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 
 	releaseLeftoverWorktrees(wdir, env)
 	_, _ = fmt.Fprintf(platform.Stdout, "released %s\n", agent)
+	if closePane || force {
+		releasePlacarReminder(sd, agent, role, env, cwd)
+	}
 	return 0
+}
+
+// releasePlacarReminder prints the scoreboard line of the released agent's
+// slice after a closing release (SOH-584 fatia 3): exactly two stdout lines
+// when the roster role is an edit role and the slice has a row, nothing
+// otherwise. It is advisory: it never changes the exit code, never fails the
+// release and never prints to stderr — a read error is silence, and the
+// recover keeps even an unexpected panic inside the reminder from touching
+// the release outcome. The state dir is the one the release already resolved.
+func releasePlacarReminder(sd, agent, role string, env platform.Env, cwd string) {
+	defer func() {
+		_ = recover()
+	}()
+	if role == "" || !core.RoleIsEdit(role, env, cwd) {
+		return
+	}
+	line, ok := placar.SliceLineFor(sd, env, cwd, agent)
+	if !ok {
+		return
+	}
+	_, _ = fmt.Fprintf(platform.Stdout, "placar: %s\n", line)
+	_, _ = fmt.Fprintf(platform.Stdout, "placar: record this slice in the scoreboard this turn (soho placar prints all of them)\n")
 }
 
 // releaseEndedInProviderError reads only the released worker's own wait

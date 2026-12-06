@@ -591,3 +591,79 @@ func TestCollectSlicesIgnoresASymlinkedPrivateReport(t *testing.T) {
 		t.Fatalf("rows=%+v; want one row with 30 minutes from the flat report (the symlinked private report is ignored)", rows)
 	}
 }
+
+// TestSliceLineForLastAcceptedDispatch (SOH-584 fatia 3): the line is the
+// slice of the agent's LAST accepted dispatch — when the same agent was
+// dispatched twice under two slice keys, the last one decides.
+func TestSliceLineForLastAcceptedDispatch(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s931a-impl", "20261201T100000", "Slice: FIRST\nType: backend\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m1", "effort": "high"})
+	f.dispatch("s931a-impl", "20261201T120000", "Slice: SECOND\nType: ui\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m2", "effort": ""})
+	line, ok := SliceLineFor(f.sd, f.env(), f.root, "s931a-impl")
+	if !ok {
+		t.Fatal("SliceLineFor: no line")
+	}
+	if want := sliceLineOf(t, f, "SECOND"); line != want {
+		t.Fatalf("line=%q want %q", line, want)
+	}
+}
+
+// TestSliceLineForIgnoresNonAccepted: an attempted later dispatch does not
+// replace the last accepted one.
+func TestSliceLineForIgnoresNonAccepted(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s934a-impl", "20261201T100000", "Slice: FIRST\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m", "effort": ""})
+	f.dispatch("s934a-impl", "20261201T120000", "Slice: SECOND\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m", "effort": "", "submission": "attempted"})
+	line, ok := SliceLineFor(f.sd, f.env(), f.root, "s934a-impl")
+	if !ok {
+		t.Fatal("SliceLineFor: no line")
+	}
+	if want := sliceLineOf(t, f, "FIRST"); line != want {
+		t.Fatalf("line=%q want %q", line, want)
+	}
+}
+
+// TestSliceLineForAgentRuleKey: without a Slice: line the key is the agent
+// name rule, and the line is that slice's scoreboard row.
+func TestSliceLineForAgentRuleKey(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s933a-impl", "20261201T100000", "Type: backend\n",
+		map[string]any{"role": "implementer", "kind": "claude", "model": "m", "effort": ""})
+	line, ok := SliceLineFor(f.sd, f.env(), f.root, "s933a-impl")
+	if !ok {
+		t.Fatal("SliceLineFor: no line")
+	}
+	if want := sliceLineOf(t, f, "s933a"); line != want {
+		t.Fatalf("line=%q want %q", line, want)
+	}
+}
+
+// TestSliceLineForNoEditSlice: a scout-only slice and an agent with no
+// accepted dispatch return false — the release reminder is of implementers.
+func TestSliceLineForNoEditSlice(t *testing.T) {
+	f := newFixture(t)
+	f.dispatch("s932a-scout", "20261201T100000", "Type: docs\n",
+		map[string]any{"role": "scouter", "kind": "claude", "model": "m", "effort": ""})
+	if line, ok := SliceLineFor(f.sd, f.env(), f.root, "s932a-scout"); ok {
+		t.Fatalf("scout-only slice returned a line: %q", line)
+	}
+	if line, ok := SliceLineFor(f.sd, f.env(), f.root, "nobody-impl"); ok {
+		t.Fatalf("unknown agent returned a line: %q", line)
+	}
+}
+
+// sliceLineOf returns the scoreboard text line of one slice.
+func sliceLineOf(t *testing.T, f *fixture, slice string) string {
+	t.Helper()
+	for _, r := range collectSlices(f.sd, f.env(), f.root) {
+		if r.Slice == slice {
+			return r.text()
+		}
+	}
+	t.Fatalf("no row for slice %q", slice)
+	return ""
+}

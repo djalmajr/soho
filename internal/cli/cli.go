@@ -917,8 +917,18 @@ func nowriteReadInvocation(args []string) bool {
 	case "placar":
 		// The scoreboard (SOH-584) reads the state dir's own files only —
 		// sidecars, composed briefs and reports — and resolves the state dir
-		// without creating anything: its exact flag grammar, no positional
-		// argument, is admitted like friction's.
+		// without creating anything: the flag grammar without positional
+		// argument is a read, admitted like friction's. --jsonl and the
+		// outcome subcommand write <state root>/placar.jsonl and are
+		// refused before they run (fatia 2 decision 6).
+		if len(args) > 1 && args[1] == "outcome" {
+			return false
+		}
+		for _, a := range args[1:] {
+			if a == "--jsonl" {
+				return false
+			}
+		}
 		return nowriteFlagOnly(args[1:], []string{"--since", "--from"}, []string{"--json"})
 	}
 	return false
