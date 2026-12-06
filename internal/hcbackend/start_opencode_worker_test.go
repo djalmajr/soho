@@ -82,3 +82,36 @@ func TestStartOpenCodeOwnedAdapterRefusesForeignArgs(t *testing.T) {
 		}
 	}
 }
+
+// TestStartOpenCodeWorkerInjectsTabsOffCLIConfig proves the managed opencode
+// worker launch carries the canonical tabs-off CLI configuration: the
+// captured terminal.run env has exactly the canonical value for the key, and
+// the profile's own overrides survive untouched next to it.
+func TestStartOpenCodeWorkerInjectsTabsOffCLIConfig(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
+	env, conn := opencodeWorkerBackend(t)
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), opencodeWorkerStart(t, "/tmp/wx-0123456789abcdef", []string{"--standalone"}), transport.Call{})
+	if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
+		t.Fatalf("rep: %+v", rep)
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envParams, ok := params["env"].(map[string]any)
+	if !ok {
+		t.Fatalf("env: %v", params["env"])
+	}
+	// Independent literals, not the implementation's constants: the variable
+	// name is the one opencode 2.x reads and the value the one that turns the
+	// TUI tabs off, so a drift in either constant fails here.
+	const wantName, wantValue = "OPENCODE_CLI_CONFIG_CONTENT", `{"tabs":{"mode":"off"}}`
+	got, isString := envParams[wantName].(string)
+	if !isString || got != wantValue {
+		t.Fatalf("terminal.run env %s = %v, want %q", wantName, envParams[wantName], wantValue)
+	}
+	if envParams["OPENCODE_DISABLE_AUTOUPDATE"] != "1" {
+		t.Fatalf("terminal.run env lost the profile autoupdate override: %v", envParams)
+	}
+	if _, present := envParams["OPENCODE_CONFIG_CONTENT"]; !present {
+		t.Fatalf("terminal.run env lost the profile config override: %v", envParams)
+	}
+}

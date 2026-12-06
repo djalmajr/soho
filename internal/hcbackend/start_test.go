@@ -246,6 +246,133 @@ func TestStartArgvPerKind(t *testing.T) {
 	}
 }
 
+// TestStartTabsOffInjectionIsOpencodeOnly proves the managed tabs-off CLI
+// configuration reaches only the opencode kind: the five empty-profile kinds
+// keep their exact request environment and the key never appears in their
+// terminal.run env.
+func TestStartTabsOffInjectionIsOpencodeOnly(t *testing.T) {
+	for _, kind := range []string{"claude", "codex", "pi", "grok", "agy"} {
+		t.Run(kind, func(t *testing.T) {
+			env, conn, calls := startEnv(t, []fakecli.Rule{
+				{Argv: []string{"get", "t7", "--json"}, Call: 1, Stdout: startReadyIdle},
+			})
+			b := newBackend(env, conn)
+			rep := b.Start(context.Background(), transport.Start{Name: "w7", Kind: kind, Timeout: "3000", Args: []string{"--model", "m"}}, transport.Call{})
+			if rep.Err != nil {
+				t.Fatalf("err: %v", rep.Err)
+			}
+			if !rep.Valid || rep.Value != "t7" {
+				t.Fatalf("rep: %+v want Valid with Value t7", rep)
+			}
+			wantArgv(t, calls(), [][]string{
+				{"get", "t1", "--json"},
+				{"get", "t7", "--json"},
+			})
+			_, params := parseTerminalRunReq(t, conn.getWritten())
+			envParams, ok := params["env"].(map[string]any)
+			if !ok {
+				t.Fatalf("env: %v", params["env"])
+			}
+			if _, present := envParams[launchprofile.OpenCodeCLIConfigEnv]; present {
+				t.Fatalf("kind %s received %s in terminal.run env: %v", kind, launchprofile.OpenCodeCLIConfigEnv, envParams)
+			}
+		})
+	}
+}
+
+// TestStartOpenCodeCallerCannotInjectTabsOffCLIConfig proves the caller's
+// request never injects the managed key: the shared native validator refuses
+// an override carrying that name (it is not one of the three canonical
+// opencode overrides), the start is the one value-free command failure, and
+// no hc call or terminal.run happens. The value reaching terminal.run for an
+// admitted opencode start is always the canonical rendering (the success
+// path asserts it).
+func TestStartOpenCodeCallerCannotInjectTabsOffCLIConfig(t *testing.T) {
+	env, conn, calls := startEnv(t, []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Stdout: startReadyIdle},
+	})
+	profile, err := launchprofile.ResolveOpenCode("provider/model", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	overrides := map[string]string{launchprofile.OpenCodeCLIConfigEnv: `{"tabs":{"mode":"on"},"injected":"PRIVATE_VALUE"}`}
+	for name, value := range profile.EnvOverrides {
+		overrides[name] = value
+	}
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), transport.Start{
+		Name: "w7", Kind: "opencode", Timeout: "3000",
+		LaunchProfile: launchprofile.OpenCodePrimaryProfile,
+		Args:          []string{"--standalone"},
+		EnvOverrides:  overrides,
+	}, transport.Call{})
+	if rep.Err == nil || rep.Err.Kind != transport.FailureCommand || rep.Valid || rep.Value != "" ||
+		rep.Err.Message != "native launch profile is invalid" {
+		t.Fatalf("Start result = %+v, want the value-free native profile refusal", rep)
+	}
+	if strings.Contains(rep.Err.Message, "PRIVATE_VALUE") {
+		t.Fatalf("refusal echoed the forged override: %q", rep.Err.Message)
+	}
+	if len(calls()) != 0 || conn.getConnectCount() != 0 || len(conn.getWritten()) != 0 {
+		t.Fatal("a forged tabs-off override reached hc or terminal.run")
+	}
+}
+
+// TestStartOpenCodeEnvDropRemovesTabsOffCLIConfig proves a role's removal of
+// the managed key wins over the backend injection with the order unchanged:
+// the drop preflight runs on the caller's snapshot before the injection and
+// accepts the portable name, the start succeeds, the terminal env still
+// carries the canonical value, and the final-exec filter layer names the key
+// so the worker's children never receive it.
+func TestStartOpenCodeEnvDropRemovesTabsOffCLIConfig(t *testing.T) {
+	if osName := platform.Current(); osName != "darwin" && osName != "linux" {
+		t.Skip("final-exec filtering is available only on macOS and Linux")
+	}
+	dir := filepath.Join(t.TempDir(), "oc bin")
+	exe := installFakeAgentExecutable(t, dir, "opencode")
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"labels":{"soho.launch_profile":"opencode-primary-v2"},"status":{"state":"idle","app":"opencode"}}`},
+		{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: openCodeInteractiveBarRead},
+	})
+	env["PATH"] = dir + string(filepath.ListSeparator) + env["PATH"]
+	// The helper path is a synthetic absolute path: the argv shape, not this
+	// binary's location, is under test.
+	helper := filepath.Join(t.TempDir(), "soho helper with spaces")
+	b := newBackend(env, conn)
+	b.envDropExecutable = func() (string, error) { return helper, nil }
+	profile, err := launchprofile.ResolveOpenCode("provider/model", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := b.Start(context.Background(), transport.Start{
+		Name: "w7", Kind: "opencode", Timeout: "3000",
+		LaunchProfile: launchprofile.OpenCodePrimaryProfile,
+		Args:          []string{"--standalone"},
+		EnvOverrides:  profile.EnvOverrides,
+		EnvDrop:       []string{launchprofile.OpenCodeCLIConfigEnv},
+	}, transport.Call{})
+	if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
+		t.Fatalf("rep: %+v", rep)
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envParams, ok := params["env"].(map[string]any)
+	if !ok {
+		t.Fatalf("env: %v", params["env"])
+	}
+	if got, want := envParams[launchprofile.OpenCodeCLIConfigEnv].(string), launchprofile.OpenCodeTabsOffCLIConfig; got != want {
+		t.Fatalf("terminal.run env %s = %v, want %q", launchprofile.OpenCodeCLIConfigEnv, got, want)
+	}
+	argv, _ := params["argv"].([]any)
+	tokens := make([]string, 0, len(argv))
+	for _, token := range argv {
+		tokens = append(tokens, fmt.Sprint(token))
+	}
+	want := []string{helper, platform.WorkerEnvExecMode, launchprofile.OpenCodeCLIConfigEnv, "--", exe, "--standalone"}
+	if !reflect.DeepEqual(tokens, want) {
+		t.Fatalf("terminal.run argv = %q, want %q", tokens, want)
+	}
+}
+
 func TestStartEnvDropArgv(t *testing.T) {
 	if osName := platform.Current(); osName != "darwin" && osName != "linux" {
 		t.Skip("final-exec filtering is available only on macOS and Linux")
@@ -2145,11 +2272,12 @@ func TestStartOpenCodePrimary(t *testing.T) {
 		for name, value := range start.EnvOverrides {
 			wantEnv[name] = value
 		}
+		wantEnv[launchprofile.OpenCodeCLIConfigEnv] = launchprofile.OpenCodeTabsOffCLIConfig
 		if wantEnv["OPENCODE_CONFIG_DIR"] != configDir {
 			t.Fatalf("the plan must carry the explicit config dir: %v", wantEnv)
 		}
 		if !reflect.DeepEqual(params["env"], wantEnv) {
-			t.Fatalf("env: %#v want %#v: the marker plus the resolver's exact overrides", params["env"], wantEnv)
+			t.Fatalf("env: %#v want %#v: the marker, the resolver's exact overrides and the managed tabs-off override", params["env"], wantEnv)
 		}
 		argvRaw, ok := params["argv"].([]any)
 		if !ok || len(argvRaw) != 2 {
@@ -2407,9 +2535,12 @@ func TestStartOpenCodePrimary(t *testing.T) {
 			{"read", "t7", "--lines", "0", "--json"},
 		})
 		_, params := parseTerminalRunReq(t, conn.getWritten())
-		wantEnv := map[string]any{"SOHO_TRANSPORT": "hc", "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_CONFIG_CONTENT": originalContent}
+		wantEnv := map[string]any{
+			"SOHO_TRANSPORT": "hc", "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_CONFIG_CONTENT": originalContent,
+			launchprofile.OpenCodeCLIConfigEnv: launchprofile.OpenCodeTabsOffCLIConfig,
+		}
 		if !reflect.DeepEqual(params["env"], wantEnv) {
-			t.Fatalf("env: %#v want %#v: the pre-callback snapshot with the original content and no HOME", params["env"], wantEnv)
+			t.Fatalf("env: %#v want %#v: the pre-callback snapshot with the original content, the managed tabs-off override and no HOME", params["env"], wantEnv)
 		}
 	})
 
