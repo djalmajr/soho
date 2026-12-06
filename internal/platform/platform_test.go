@@ -47,7 +47,14 @@ func TestMain(m *testing.M) {
 		os.Exit(runRunCliFixtureRole(role))
 	}
 	fakecli.Main()
-	home, err := os.MkdirTemp("", "soho-test-home-")
+	// The testutil alias of this file is the leaf testenv package: the
+	// shared internal/testutil helper imports platform, so this
+	// package's in-package tests cannot import it back. The liveness
+	// closure is the same read the wrapper in internal/testutil makes.
+	home, homeCleanup, err := testutil.NewTestHome(func(pid int) bool {
+		_, _, live := ProcStartIdentity(pid, EnvFromOS())
+		return live == ProcGone
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -55,7 +62,7 @@ func TestMain(m *testing.M) {
 	restore := SetCurrentUserHomeForTest(func() (string, error) { return home, nil })
 	fakecli.RunTests(m, func() {
 		restore()
-		os.RemoveAll(home)
+		homeCleanup()
 	})
 }
 
