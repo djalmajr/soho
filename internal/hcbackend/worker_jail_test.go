@@ -764,6 +764,165 @@ func TestStartWorkerJailAcceptsRegistryAliasAboveGrants(t *testing.T) {
 	}
 }
 
+// grantReaches reports whether grant names target exactly or contains it as
+// a strict path ancestor, compared by whole components: "/a/b" reaches
+// "/a/b" and "/a/b/c" but never "/a/bc" or "/a".
+func grantReaches(grant, target string) bool {
+	if grant == target {
+		return true
+	}
+	rel, err := filepath.Rel(grant, target)
+	if err != nil || rel == "." || rel == ".." {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// grantsOverlap reports whether a grant reaches a protected path or sits
+// inside it: a grant on a child of verify/ or of another agent's report
+// exposes that evidence as much as a grant on the directory itself (review
+// F2 of SOH-560 part 1).
+func grantsOverlap(grant, protected string) bool {
+	return grantReaches(grant, protected) || grantReaches(protected, grant)
+}
+
+// jailGrant is one --map or --rw-map grant of the jailed argv.
+type jailGrant struct {
+	rw   bool
+	path string
+}
+
+func (g jailGrant) flag() string {
+	if g.rw {
+		return "--rw-map"
+	}
+	return "--map"
+}
+
+// jailArgvGrants extracts the grants of the real launch argv, in order:
+// every --map and --rw-map flag between the jail program and the "--"
+// separator that precedes the assistant. The assistant's own arguments are
+// never scanned for grant flags.
+func jailArgvGrants(t *testing.T, tokens []string, jailProgram string) []jailGrant {
+	t.Helper()
+	start := -1
+	for i, token := range tokens {
+		if token == jailProgram {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("jail program %q absent from the launch argv: %q", jailProgram, tokens)
+	}
+	var grants []jailGrant
+	for i := start; i+1 < len(tokens); i++ {
+		switch tokens[i] {
+		case "--map":
+			grants = append(grants, jailGrant{path: tokens[i+1]})
+			i++
+		case "--rw-map":
+			grants = append(grants, jailGrant{rw: true, path: tokens[i+1]})
+			i++
+		case "--":
+			return grants
+		}
+	}
+	t.Fatalf("no grant flags between the jail program and its separator: %q", tokens[start:])
+	return grants
+}
+
+// The registry hosts neighbours no jailed worker may reach: the other
+// agents' report directories, their flat report files, and the verification
+// evidence and claim directory of `soho wait` (SOH-587). The launch argv
+// must carry exactly one write grant under the registry — the worker's own
+// report leaf — plus the read-only briefs mount, and nothing else below it:
+// not the registry root, not the shared `reports` parent, not any sibling,
+// in either grant kind.
+func TestStartWorkerJailGrantsIsolateRegistryNeighbors(t *testing.T) {
+	skipUnlessDarwinJail(t)
+	f := newJailFixture(t)
+	base := filepath.Dir(f.worktree)
+	registry := filepath.Join(base, "registry")
+	agentReport := filepath.Join(registry, "reports", "w7")
+	otherAgentReport := filepath.Join(registry, "reports", "w8")
+	otherFlatReport := filepath.Join(registry, "reports", "w8-20261206T083156.md")
+	briefMount := filepath.Join(registry, "briefs")
+	verifyDir := filepath.Join(registry, "verify")
+	waitDir := filepath.Join(registry, "wait")
+	reportsParent := filepath.Join(registry, "reports")
+	mkdirAll(t, registry, agentReport, otherAgentReport, briefMount, verifyDir, waitDir)
+	if err := os.WriteFile(otherFlatReport, []byte("neighbour report\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stubJailCapabilities(t, func() ([]byte, error) { return []byte(jailCapabilitiesOK), nil })
+	env, conn := f.readyEnv(t)
+	b := newBackend(env, conn)
+	start := jailStart(f)
+	start.RegistryDir = registry
+	start.WorkerJail.ReportDir = agentReport
+	rep := b.Start(context.Background(), start, transport.Call{})
+	if rep.Err != nil || !rep.Valid {
+		t.Fatalf("rep: %+v", rep)
+	}
+	tokens := jailRunTokens(t, conn)
+	grants := jailArgvGrants(t, tokens, f.aiJail)
+	// 1. No grant of either kind reaches another agent's report, whether it
+	// stands as a directory or as a flat file.
+	for _, grant := range grants {
+		for _, neighbour := range []string{otherAgentReport, otherFlatReport} {
+			if grantsOverlap(grant.path, neighbour) {
+				t.Fatalf("grant %s %q reaches the neighbour report %q", grant.flag(), grant.path, neighbour)
+			}
+		}
+	}
+	// 2. No grant reaches the verification evidence or its claim directory,
+	// and neither the registry root nor the shared `reports` parent is
+	// granted at all.
+	for _, grant := range grants {
+		for _, banned := range []string{verifyDir, waitDir} {
+			if grantsOverlap(grant.path, banned) {
+				t.Fatalf("grant %s %q reaches %q", grant.flag(), grant.path, banned)
+			}
+		}
+		if grant.path == registry || grant.path == reportsParent {
+			t.Fatalf("grant %s is the registry root or the shared reports parent: %q", grant.flag(), grant.path)
+		}
+	}
+	// 3. The briefs mount travels only as a read-only map, and no writable
+	// grant contains it.
+	briefsMounted := false
+	for _, grant := range grants {
+		if grant.path == briefMount {
+			if grant.rw {
+				t.Fatalf("the briefs mount travels as a writable grant: %s %q", grant.flag(), grant.path)
+			}
+			briefsMounted = true
+		}
+		if grant.rw && grantsOverlap(grant.path, briefMount) {
+			t.Fatalf("writable grant %q overlaps the briefs mount", grant.path)
+		}
+	}
+	if !briefsMounted {
+		t.Fatalf("the briefs mount is absent from the read-only mappings: %q", tokens)
+	}
+	// 4. The worker's own report leaf is the only writable grant under the
+	// registry, and it is present.
+	ownReportMounted := false
+	for _, grant := range grants {
+		if !grant.rw || !grantReaches(registry, grant.path) {
+			continue
+		}
+		if grant.path != agentReport {
+			t.Fatalf("writable grant %q under the registry is not the worker's report leaf", grant.path)
+		}
+		ownReportMounted = true
+	}
+	if !ownReportMounted {
+		t.Fatalf("the worker's report leaf %q is absent from the writable mappings", agentReport)
+	}
+}
+
 // The composed brief mount distinguishes the two call sites exactly like
 // the report grant does: the read-only preflight admits a briefs directory
 // the state-tree initialization has not created yet and creates nothing
@@ -1027,5 +1186,34 @@ func TestPreflightWorkerJailBindsReportsToTheRegistrySubtree(t *testing.T) {
 	}
 	if *calls == 0 {
 		t.Fatal("preflight never probed the tool")
+	}
+}
+
+// grantReaches compares whole path components, so a sibling whose name only
+// starts with the grant's last component is not reached (review F1 of
+// SOH-560 part 1), and neither direction of overlap is missed.
+func TestGrantReachesComparesWholeComponents(t *testing.T) {
+	sep := string(filepath.Separator)
+	reports := sep + filepath.Join("r", "reports")
+	w7 := filepath.Join(reports, "w7")
+	cases := []struct {
+		grant, target     string
+		reaches, overlaps bool
+	}{
+		{w7, w7, true, true},
+		{w7, filepath.Join(w7, "a.md"), true, true},
+		{w7, filepath.Join(reports, "w70"), false, false},
+		{w7, filepath.Join(reports, "w7-20261206T083156.md"), false, false},
+		{filepath.Join(reports, "w70"), w7, false, false},
+		{reports, w7, true, true},
+		{filepath.Join(reports, "w8", "evidence"), filepath.Join(reports, "w8"), false, true},
+	}
+	for _, c := range cases {
+		if got := grantReaches(c.grant, c.target); got != c.reaches {
+			t.Errorf("grantReaches(%q, %q) = %v, want %v", c.grant, c.target, got, c.reaches)
+		}
+		if got := grantsOverlap(c.grant, c.target); got != c.overlaps {
+			t.Errorf("grantsOverlap(%q, %q) = %v, want %v", c.grant, c.target, got, c.overlaps)
+		}
 	}
 }
