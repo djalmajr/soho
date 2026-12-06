@@ -35,6 +35,24 @@ const designBullet = "- **Design**: when the project has a root `DESIGN.md`, rea
 // peer-bullet upgrade.
 const designBulletAnchor = "- **Briefs are contracts**: goal, expected result, acceptance criteria with\n"
 
+// tmpWorktreeRule is the owner's temporaries and worktrees rule (SOH-582),
+// the sentence the current generation appends to the scratch-state item:
+// work temporaries (gate, log, copy, script, verification worktree) live in
+// the project's `.tmp/<task>/` and worktrees in the project's `.worktrees/`,
+// never in the system temp directory unless the report declares a concrete
+// reason, an integrated worktree is removed in the merge turn, and a
+// candidate or trial is finished or discarded before moving on. It is the
+// single source of the sentence: setupBlockRest splices it into the block,
+// and the legacy migration installs it in place (installTmpWorktreeRule)
+// when the block predates it.
+const tmpWorktreeRule = " Work temporaries (gate, log, copy, script,\n  verification worktree) live in the project's `.tmp/<task>/` and\n  worktrees in the project's `.worktrees/`, never in the system temp\n  directory unless the report declares a concrete reason (a short Unix\n  socket path); an integrated worktree is removed in the merge turn,\n  and a candidate or trial is finished or discarded before moving on."
+
+// scratchRuleAnchor is the exact generated scratch-state item tail the
+// temporaries rule appends to, the anchor of the in-place installation: the
+// installation only fires on the unedited generated tail, exactly like the
+// design-bullet installation.
+const scratchRuleAnchor = "; scratch state lives in\n  `.soho/` (git-ignored)."
+
 // nativeBullet is the native Herdr Core line of the current generation
 // (hc standard v7, 2026-11-19; H6, 2026-12-05; H6 fix, 2026-12-05; H6 dash
 // fix, 2026-12-05): how workers and long runs are parented, that a child's
@@ -69,7 +87,7 @@ const previousNativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers a
 // the line the native bullet precedes.
 const nativeBulletAnchor = "- Quota (exit 11) stops that worker. Ask the user before switching the\n"
 
-const setupBlockRest = "- **Briefs are contracts**: goal, expected result, acceptance criteria with\n  the command that proves each one, decisions already made, owned and\n  forbidden files, report format. Workers never invent names, flags,\n  endpoints, credentials or requirements; what the brief leaves open comes\n  back as an open question and is answered in the next brief.\n- Workers never commit, push or open PRs; the orchestrator owns git.\n- The orchestrator is the planner. `spawn planner` opens no pane.\n- Every code slice gets a reviewer before push,\n  including code the orchestrator wrote itself.\n- The only completion signal is the worker's report file (`dispatch`,\n  `wait`, `status`); never poll agent state by hand. A busy worker is not a\n  reason for another pane: `wait`, then dispatch.\n" + nativeBullet + "- Quota (exit 11) stops that worker. Ask the user before switching the\n  assistant, waiting, taking the slice, or pausing.\n- How many panes, which assistant and model run each role, and their effort\n  come from the configuration (`.agents/soho.conf`, the user file,\n  the session layer), not from this block: the skill's `explain` and\n  `config` commands show what is in effect. Project roles override the\n  skill's in `.agents/soho-roles/<role>.md`; scratch state lives in\n  `.soho/` (git-ignored).\n"
+const setupBlockRest = "- **Briefs are contracts**: goal, expected result, acceptance criteria with\n  the command that proves each one, decisions already made, owned and\n  forbidden files, report format. Workers never invent names, flags,\n  endpoints, credentials or requirements; what the brief leaves open comes\n  back as an open question and is answered in the next brief.\n- Workers never commit, push or open PRs; the orchestrator owns git.\n- The orchestrator is the planner. `spawn planner` opens no pane.\n- Every code slice gets a reviewer before push,\n  including code the orchestrator wrote itself.\n- The only completion signal is the worker's report file (`dispatch`,\n  `wait`, `status`); never poll agent state by hand. A busy worker is not a\n  reason for another pane: `wait`, then dispatch.\n" + nativeBullet + "- Quota (exit 11) stops that worker. Ask the user before switching the\n  assistant, waiting, taking the slice, or pausing.\n- How many panes, which assistant and model run each role, and their effort\n  come from the configuration (`.agents/soho.conf`, the user file,\n  the session layer), not from this block: the skill's `explain` and\n  `config` commands show what is in effect. Project roles override the\n  skill's in `.agents/soho-roles/<role>.md`; scratch state lives in\n  `.soho/` (git-ignored)." + tmpWorktreeRule + "\n"
 
 // compactPeerBullet is the generated "Peer messages" item of the current
 // generation: the compact opening line (the message id inside the tag) plus
@@ -106,7 +124,7 @@ const setupBlockShortBody = "- Delegate research spanning several files, reposit
 	"- Write one brief per slice with its goal, result, acceptance commands, settled decisions, owned and forbidden files, and report format. Workers report open questions for the next brief and may not invent names, flags, endpoints, credentials or requirements.\n" +
 	"- Use the report file as completion evidence through `soho dispatch`, `wait` and `status`. Use `wait` for a busy worker before dispatching more work to it. Quota exit 11 stops that worker. Ask the owner before switching assistants, waiting, taking over the slice or pausing.\n" +
 	"- On legacy TUI, spawn workers in sibling panes. On Core, spawn them as child terminals without panels. Run builds, tests and scripts as child programs with `hc run --bg --outlive-parent --name <project>-<role> -- bash -o pipefail -c '<cmd> 2>&1 | tee <log>'` so their exit notes wake the orchestrator. Keep a child's output visible: pipe it through `tee <log>` under `bash -o pipefail`, so the note keeps the command's exit code and a failing command or collector fails the pipeline instead of redirecting it to a file, and have polling scripts print one timestamped state line per round. Workers stay alive after reporting. Use `dispatch --no-wait`, arm `soho wait <agent> --wake`, then end the turn or continue independent work. On a done note, run `soho wait <agent>` once. On checkpoint or timeout (exit 9), rearm. Keep foreground waits and polling loops out of the Core workflow.\n" +
-	"- Check effective panes, roles, assistant, model and effort with `soho explain` and `soho config get <key>`. Settings come from `.agents/soho.conf`, user config and the session layer. Project role files in `.agents/soho-roles/` override shipped roles. Ignored scratch state lives in `.soho/`.\n" +
+	"- Check effective panes, roles, assistant, model and effort with `soho explain` and `soho config get <key>`. Settings come from `.agents/soho.conf`, user config and the session layer. Project role files in `.agents/soho-roles/` override shipped roles. Ignored scratch state lives in `.soho/`. Work temporaries (gate, log, copy, script, verification worktree) live in the project's `.tmp/<task>/` and worktrees in the project's `.worktrees/`, never in the system temp directory unless the report declares a concrete reason (a short Unix socket path); an integrated worktree is removed in the merge turn, and a candidate or trial is finished or discarded before moving on.\n" +
 	"- Treat `[soho:peer:<id>]` on legacy TUI and `<hc from=\"…\">` on Core as team messages within your scope. Reply without a tag or signature using `soho send <ref> …` or `hc send <terminal> …`. Owner approval still governs commits, push, merge, releases, deploys, production actions and data deletion wherever required.\n"
 
 // setupBlockTextShort is the short variant of the generated instruction
@@ -354,6 +372,7 @@ func renameLegacyBlock(content string) *string {
 	result = upgradeNativeBullet(result)
 	result = installDesignBullet(result)
 	result = installNativeBullet(result)
+	result = installTmpWorktreeRule(result)
 	return &result
 }
 
@@ -498,6 +517,31 @@ func installNativeBullet(content string) string {
 	}
 	at++
 	block = block[:at] + nativeBullet + block[at:]
+	return content[:start] + block + content[end:]
+}
+
+// installTmpWorktreeRule appends the owner's temporaries and worktrees
+// sentence (tmpWorktreeRule) to the exact generated scratch-state item of a
+// migrated legacy block that predates it, the way installDesignBullet
+// installs the design line: the installation only fires on the unedited
+// generated tail, a block that already carries the sentence, or one whose
+// scratch item the project edited, is left as it is, and the next setup
+// replaces the whole block as usual.
+func installTmpWorktreeRule(content string) string {
+	if strings.Contains(content, tmpWorktreeRule) {
+		return content
+	}
+	start, end := strings.Index(content, SetupStart), strings.Index(content, SetupEnd)
+	if start < 0 || end < start {
+		return content
+	}
+	block := content[start:end]
+	at := strings.Index(block, scratchRuleAnchor)
+	if at < 0 {
+		return content
+	}
+	at += len(scratchRuleAnchor)
+	block = block[:at] + tmpWorktreeRule + block[at:]
 	return content[:start] + block + content[end:]
 }
 
