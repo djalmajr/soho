@@ -269,7 +269,7 @@ func TestWaitRemainingCapacityCases(t *testing.T) {
 			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle","state_change_seq":5}}}`},
 			{Argv: []string{"agent", "read", "worker", "--source", "visible", "--lines", "20"}},
 			{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"}, Stdout: `API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`},
-			{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
+			{Argv: []string{"agent", "prompt", "p0a"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -303,7 +303,7 @@ func TestWaitRemainingCapacityCases(t *testing.T) {
 		prompt := "The model provider was at capacity and your last request failed. Continue the task from where you stopped; do not redo finished steps. When finished, write your report to " + report + " and reply with only that path."
 		found := false
 		for _, call := range calls {
-			if len(call.Argv) == 4 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "worker" && call.Argv[3] == prompt {
+			if len(call.Argv) == 4 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "p0a" && call.Argv[3] == prompt {
 				found = true
 			}
 		}
@@ -345,7 +345,7 @@ func TestWaitRemainingCapacityCases(t *testing.T) {
 		}
 		prompts := 0
 		for _, call := range f.calls() {
-			if len(call.Argv) >= 3 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "worker" {
+			if len(call.Argv) >= 3 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "p0a" {
 				prompts++
 			}
 		}

@@ -1125,7 +1125,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			if retiredWorkerBlocked(sd, agent) {
 				return "blocked"
 			}
-			sent := svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: prompt}, transport.Call{})
+			sent := rosterAddressSend(svc, sd, agent, prompt)
 			if sent.Err != nil {
 				switch sent.Err.Kind {
 				case transport.FailureBlocked:
@@ -1340,6 +1340,10 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 		removeWaitFile(sd, agent, "size")
 		removeWaitFile(sd, agent, "background-noted")
 	}
+	// The nudge keys are read once up front, so an invalid value warns in
+	// every wait run, also one whose workers never settle (SOH-588).
+	nudgeMax(ctx, env)
+	nudgeIdleSeconds(ctx, env)
 	started := platform.Now()
 	deadline := started.Add(time.Duration(timeoutMs * float64(time.Millisecond)))
 	remaining := append([]string(nil), agents...)
@@ -1565,6 +1569,11 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 				if envCount > 0 {
 					line.Set("env", envCount)
 				}
+				// SOH-588 decision 7: the accepted push count of the task,
+				// additive and only when the task was nudged.
+				if nudges := nudgeCount(sd, agent, report); nudges > 0 {
+					line.Set("nudges", nudges)
+				}
 				if header != nil || partial > 0 {
 					effective := "pass"
 					if partial > 0 || header.Verdict == "fail" || header.Severity["P0"]+header.Severity["P1"]+header.Severity["P2"] > 0 {
@@ -1572,6 +1581,7 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					}
 					line.Set("verdict_effective", effective)
 				}
+				checkSliceTime(sd, agent, report, line, ctx, env)
 				jsonLine(line)
 				for _, warning := range PartialWarnings(agent, partial, envCount) {
 					marker := warning.Kind + "-warned"
@@ -1646,6 +1656,19 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					pending = append(pending, agent)
 					break
 				}
+				// SOH-588: before the settled-no-report line goes out, the
+				// stopped worker with an open task gets its bounded push;
+				// when one goes — or an accepted push is inside its
+				// stillness window (amendment 1) — the agent is watched
+				// again and nothing is emitted this round, like the
+				// capacity retry. The counter is the persisted wait-file,
+				// so the --wake observer shares the budget.
+				push, stalled, hold := nudgeAtSettlement(sd, agent, report, task, ctx, env, svc)
+				if push || hold {
+					last[agent] = "working"
+					pending = append(pending, agent)
+					break
+				}
 				// SOH-547 F1: record the settlement this wait reports — the
 				// time and the screen hash it was observed with — so the
 				// dispatch duplicate guard can require a recorded settlement
@@ -1666,6 +1689,14 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					line.Set("refused", true)
 					line.Set("next", next)
 					sendWarning(fmt.Sprintf("the provider refused the task of '%s' (%s); run: %s", agent, marker, next))
+				}
+				if stalled > 0 {
+					// SOH-588 decision 6: the push budget is spent and the
+					// worker stalled again — the same settled-no-report
+					// settlement and exit, named by the cause and the count.
+					line.Set("cause", fmt.Sprintf("stalled after %d nudges", stalled))
+					line.Set("nudges", stalled)
+					sendWarning(fmt.Sprintf("'%s' stalled after %d nudges: no report at %s", agent, stalled, report))
 				}
 				jsonLine(line)
 				settle(agent)

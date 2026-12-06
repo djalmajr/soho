@@ -127,7 +127,7 @@ func newProviderTextsFixture(t *testing.T, capacityText string) *queuedProbeFixt
 		{Argv: []string{"agent", "read", "worker", "--source", "visible", "--lines", "20"}, Stdout: providerTextsScreen},
 		{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Stdout: providerTextsScreen},
 		{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"}, Stdout: providerTextsScreen},
-		{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
+		{Argv: []string{"agent", "prompt", "p0a"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestProviderTextsWaitCases(t *testing.T) {
 		}
 		prompts := 0
 		for _, call := range f.calls() {
-			if len(call.Argv) >= 3 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "worker" {
+			if len(call.Argv) >= 3 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "p0a" {
 				prompts++
 			}
 		}
