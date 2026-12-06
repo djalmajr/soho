@@ -285,3 +285,62 @@ func TestDoctorOpenCodeTabsHomeConfigFallback(t *testing.T) {
 		t.Fatalf("line = %q,\nwant      %q", lines[0], want)
 	}
 }
+
+// TestOpenCodeTabsModeTable pins the effective-mode table: the legacy
+// tabs.enabled decides only when the mode key is absent; a mode the cli.json
+// schema does not admit (any other value or type, the empty string included)
+// reads as auto and never falls through to the legacy key.
+func TestOpenCodeTabsModeTable(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cliJSON string
+		want    string
+	}{
+		// Mode absent: the legacy enabled key decides, as today.
+		{"absent mode, enabled true", `{"tabs":{"enabled":true}}`, "on"},
+		{"absent mode, enabled false", `{"tabs":{"enabled":false}}`, "off"},
+		{"absent mode, enabled absent", `{"tabs":{}}`, "auto"},
+		// The sweep class: an out-of-schema enabled also reads as auto —
+		// the same answer the absent key gives, so nothing leaks.
+		{"absent mode, enabled wrong type", `{"tabs":{"enabled":"true"}}`, "auto"},
+		// Mode present with a schema value.
+		{"mode auto", `{"tabs":{"mode":"auto"}}`, "auto"},
+		{"mode on", `{"tabs":{"mode":"on"}}`, "on"},
+		{"mode off", `{"tabs":{"mode":"off"}}`, "off"},
+		// Mode present with an unexpected value or type: auto, ignoring
+		// enabled even when it would say off.
+		{"mode false boolean", `{"tabs":{"mode":false,"enabled":false}}`, "auto"},
+		{"mode 23 number", `{"tabs":{"mode":23,"enabled":false}}`, "auto"},
+		{"mode empty string", `{"tabs":{"mode":"","enabled":false}}`, "auto"},
+		{"mode OFF wrong case", `{"tabs":{"mode":"OFF","enabled":false}}`, "auto"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cli.json")
+			if err := os.WriteFile(path, []byte(tc.cliJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := openCodeTabsMode(path); got != tc.want {
+				t.Fatalf("openCodeTabsMode(%s) = %q, want %q", tc.cliJSON, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDoctorOpenCodeTabsWarnsInvalidModeWithLegacyOff is the warning-level
+// proof of the fix: an out-of-schema tabs.mode invalidates the cli.json
+// document, so the effective mode reads as auto even with the legacy
+// enabled:false, and an opencode older than the verified version warns.
+func TestDoctorOpenCodeTabsWarnsInvalidModeWithLegacyOff(t *testing.T) {
+	env, root, _ := openCodeTabsFixture(t, true, []fakecli.Rule{
+		{Argv: []string{"--version"}, Stdout: "opencode v2.4.4\n"},
+	}, `{"tabs":{"mode":false,"enabled":false}}`)
+	var out strings.Builder
+	DoctorCheck(openCodeTabsCtx("hc"), env, root, &out)
+	lines := openCodeTabsLines(out.String())
+	if len(lines) != 1 {
+		t.Fatalf("tabs lines = %d, want 1: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "opencode 2.4.4 may ignore") || !strings.Contains(lines[0], "tabs.mode is auto:") {
+		t.Fatalf("line = %q, want mode auto", lines[0])
+	}
+}
