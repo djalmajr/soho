@@ -935,13 +935,16 @@ func doctorOpenCodeTabs(ctx *core.Config, env platform.Env, used []string, s *Sa
 }
 
 // openCodeTabsMode reads the user's opencode cli.json and returns the
-// effective TUI tabs mode: tabs.mode when the key is present with a value
-// the cli.json schema admits (auto, on or off), the legacy tabs.enabled
-// boolean as "on" or "off" when the mode key is absent, and "auto" when the
-// file is absent, unreadable, not a JSON object, carries no tabs object or
-// holds a mode of any other value or type. opencode validates the document
-// against its schema, so a mode outside auto|on|off invalidates it and never
-// falls through to the legacy key. It writes nothing.
+// effective TUI tabs mode. opencode validates the document against its
+// cli.json schema, so every known tabs field must carry a value the schema
+// admits — mode the string auto, on or off, enabled a boolean — or the whole
+// document invalidates and the effective mode falls to the schema default,
+// auto: a valid mode does not mask an invalid enabled. When both known
+// fields are valid, mode wins; the legacy tabs.enabled boolean reads as "on"
+// or "off" only when the mode key is absent. Unknown tabs fields change
+// nothing. An absent file, an unreadable one, a document that is not a JSON
+// object, a missing tabs object or no known field at all also read as auto.
+// It writes nothing.
 func openCodeTabsMode(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -955,18 +958,20 @@ func openCodeTabsMode(path string) string {
 	if !ok {
 		return "auto"
 	}
-	if modeValue, present := tabs["mode"]; present {
-		mode, isString := modeValue.(string)
-		if !isString {
-			return "auto"
-		}
-		switch mode {
-		case "auto", "on", "off":
-			return mode
-		}
+	modeValue, hasMode := tabs["mode"]
+	enabledValue, hasEnabled := tabs["enabled"]
+	mode, isModeString := modeValue.(string)
+	if hasMode && (!isModeString || (mode != "auto" && mode != "on" && mode != "off")) {
 		return "auto"
 	}
-	if enabled, ok := tabs["enabled"].(bool); ok {
+	enabled, isEnabledBool := enabledValue.(bool)
+	if hasEnabled && !isEnabledBool {
+		return "auto"
+	}
+	if hasMode {
+		return mode
+	}
+	if hasEnabled {
 		if enabled {
 			return "on"
 		}
