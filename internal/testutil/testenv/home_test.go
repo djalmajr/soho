@@ -1,10 +1,13 @@
 package testenv
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -42,8 +45,13 @@ func TestNewTestHomeInCreatesHomeUnderSharedParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0o700 {
-		t.Fatalf("parent dir=%v mode=%v", info.IsDir(), info.Mode().Perm())
+	if !info.IsDir() {
+		t.Fatalf("the shared parent %q is not a directory", parent)
+	}
+	// Windows synthesizes mode bits from the read-only attribute, so the
+	// 0700 the parent was created with is not what it reads back there.
+	if got := info.Mode().Perm(); runtime.GOOS != "windows" && got != 0o700 {
+		t.Fatalf("parent mode = %v, want 0700", got)
 	}
 	if _, err := os.Stat(home); err != nil {
 		t.Fatal(err)
@@ -253,29 +261,41 @@ func mustLstat(t *testing.T, path string) os.FileInfo {
 }
 
 func TestSweepRemovalStaysInTheCheckedParentAfterASwap(t *testing.T) {
+	const windowsSharingViolation = syscall.Errno(32)
 	root := t.TempDir()
 	parent := mkdirAged(t, filepath.Join(root, testHomeParent), 0)
-	orphan := mkdirAged(t, filepath.Join(parent, "424262-1"), 2*testHomeMaxAge)
+	orphanName := "424262-1"
+	mkdirAged(t, filepath.Join(parent, orphanName), 2*testHomeMaxAge)
 	elsewhere := mkdirAged(t, filepath.Join(root, "elsewhere"), 0)
-	other := mkdirAged(t, filepath.Join(elsewhere, "424262-1"), 2*testHomeMaxAge)
+	other := mkdirAged(t, filepath.Join(elsewhere, orphanName), 2*testHomeMaxAge)
 	moved := parent + "-moved"
-	swapped := false
+	checkedParent := parent
+	readLiveness := false
 	sweepTestHomes(root, time.Now(), func(int) bool {
-		if !swapped {
-			swapped = true
+		if !readLiveness {
+			readLiveness = true
 			if err := os.Rename(parent, moved); err != nil {
-				t.Fatal(err)
+				// Windows can keep the checked parent in place while its
+				// handle is open. Verify cleanup there in that case.
+				if runtime.GOOS == "windows" && errors.Is(err, windowsSharingViolation) {
+					return true
+				}
+				t.Fatalf("renaming the checked parent away: %v", err)
 			}
+			checkedParent = moved
 			if err := os.Symlink(elsewhere, parent); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
 		}
 		return true
 	})
+	if !readLiveness {
+		t.Fatal("the sweep never reached the liveness read")
+	}
 	if _, err := os.Lstat(other); err != nil {
 		t.Fatalf("the sweep removed a directory through the swapped parent: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(moved, filepath.Base(orphan))); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(checkedParent, orphanName)); !os.IsNotExist(err) {
 		t.Fatalf("the sweep did not remove the orphan from the checked parent: %v", err)
 	}
 }
