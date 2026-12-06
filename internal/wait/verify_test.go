@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
@@ -769,5 +770,51 @@ func TestVerifyConcurrentWaitsRunOnce(t *testing.T) { // mutation: a claim witho
 	}
 	if len(claims) != 1 {
 		t.Fatalf("%d claim files, want 1: %v", len(claims), claims)
+	}
+}
+
+func TestVerifyGateRefusalNeverReadsStaleResult(t *testing.T) { // mutation: the gate refusal reads the planted result anyway
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	// The fabricated state of the review probe: evidence files of a previous
+	// exit-0 run already sit in the item's directory. The gate refuses on
+	// the existing files; the planted result must never be read.
+	stale := `{"pid":4242,"started":"2026-12-06T00:00:00Z","completed":"2026-12-06T00:00:00Z","execution_bound":"30s","native_exit":0,"signal":"","context_expired":false,"wait_joined":true,"wait_error":"","start_error":""}`
+	cases := []struct {
+		name    string
+		plant   []string
+		command string
+		exit    int
+		want    string
+		reason  string
+	}{
+		{"result-only", []string{"1.result.json"}, "false", 0, "not-run", "already exists"},
+		{"all-four", []string{"1.command.json", "1.stdout", "1.stderr", "1.result.json"}, "false", 0, "not-run", "already exists"},
+		{"command-only", []string{"1.command.json"}, "false", 0, "not-run", "already exists"},
+		// Controls: a clean directory runs the command, and the program's own
+		// exit 2 stays distinct from the gate's refusal (exit 2 with empty
+		// stderr is the program's, read and compared like any other exit).
+		{"clean-control", nil, "false", 0, "failed", "exit 1, expected 0"},
+		{"native-exit-two", nil, "grep", 3, "failed", "exit 2, expected 3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logDir := t.TempDir()
+			for _, name := range tc.plant {
+				if err := os.WriteFile(filepath.Join(logDir, name), []byte(stale), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v := briefverify.Verify{Line: 7, Command: tc.command, Expect: "exit", ExitCode: tc.exit}
+			item := runVerifyItem(dir, logDir, "worker", 1, v, 30*time.Second, nil)
+			status, reason := verifyItemFields(t, item)
+			if status != tc.want {
+				t.Fatalf("status = %q (reason %q), want %q", status, reason, tc.want)
+			}
+			if !strings.Contains(reason, tc.reason) {
+				t.Fatalf("reason = %q, want it to contain %q", reason, tc.reason)
+			}
+		})
 	}
 }

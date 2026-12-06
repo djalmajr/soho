@@ -173,8 +173,9 @@ func verifyClaimFile(sd, agent, report string) string {
 // the evidence directory ("" when it could not be created). A Worktree: line
 // that names no absolute path refuses every item (F1): it never falls back
 // to another directory. A directory that does not exist refuses every item;
-// otherwise the gate runs each command and the evidence of item n lands in
-// logDir under the name n (decision 5).
+// otherwise each command runs — as a visible child terminal when the Core
+// path resolves (SOH-587 stage b2), else through the gate — and the evidence
+// of item n lands in logDir under the name n (decision 5).
 func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, ctx *core.Config, env platform.Env) ([]any, string) {
 	logDir, err := makeVerifyLogDir(sd, agent)
 	if err != nil {
@@ -187,10 +188,11 @@ func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, ctx *
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return allVerifyItems(verifies, fmt.Sprintf("worktree %s does not exist", dir)), logDir
 	}
+	child := verifyCorePath(ctx, env)
 	timeout := verifyBound(verifyTimeoutSeconds(ctx, env))
 	items := make([]any, 0, len(verifies))
 	for n, v := range verifies {
-		items = append(items, runVerifyItem(dir, logDir, n+1, v, timeout))
+		items = append(items, runVerifyItem(dir, logDir, agent, n+1, v, timeout, child))
 	}
 	return items, logDir
 }
@@ -346,20 +348,41 @@ func verifyShellSyntax(command string) string {
 	return ""
 }
 
-// runVerifyItem runs one Verify: line through the gate in the worktree and
-// compares the outcome with the expectation (decision 6): a command holding
-// shell syntax is refused without running, a timeout or a program that does
-// not start is not-run, and everything else is verified or failed against
-// the expected exit or text.
-func runVerifyItem(dir, logDir string, n int, v briefverify.Verify, timeout time.Duration) *jsonjs.Object {
+// runVerifyItem runs one Verify: line in the worktree and compares the
+// outcome with the expectation: a command holding shell syntax is refused
+// without running; the item runs as a visible child terminal when the Core
+// path resolved (SOH-587 stage b2), else through the gate in this process.
+func runVerifyItem(dir, logDir, agent string, n int, v briefverify.Verify, timeout time.Duration, child *verifyCore) *jsonjs.Object {
 	if token := verifyShellSyntax(v.Command); token != "" {
 		return verifyItem(v, "not-run", "shell syntax is not run ("+token+")")
 	}
+	if child != nil {
+		return runVerifyItemCore(child, dir, logDir, agent, n, v, timeout)
+	}
+	return runVerifyItemGate(dir, logDir, n, v, timeout)
+}
+
+// verifyGateUsageExit is the exit code the gate uses for its own usage and
+// reservation refusals, before the program starts.
+const verifyGateUsageExit = 2
+
+// runVerifyItemGate runs one Verify: line through the gate in the worktree
+// and compares the outcome with the expectation (decision 6): a timeout or a
+// program that does not start is not-run, and everything else is verified or
+// failed against the expected exit or text.
+func runVerifyItemGate(dir, logDir string, n int, v briefverify.Verify, timeout time.Duration) *jsonjs.Object {
 	argv := strings.Fields(v.Command)
 	prefix := filepath.Join(logDir, strconv.Itoa(n))
 	args := append([]string{prefix, timeout.String(), "--"}, argv...)
 	var out, errOut bytes.Buffer
 	code := gate.RunIn(dir, args, &out, &errOut)
+	// Decision 8 (review P3): the gate's own usage or reservation refusal
+	// never reads a result.json — a planted one is not this run's outcome.
+	// The program's own exit 2 stays distinct: there the gate wrote this
+	// run's result and left stderr empty.
+	if code == verifyGateUsageExit && errOut.Len() > 0 {
+		return verifyItem(v, "not-run", verifyGateRefusal(errOut.String()))
+	}
 	res, err := readGateResult(prefix + ".result.json")
 	if err != nil {
 		reason := fmt.Sprintf("gate exited %d without a result", code)
@@ -395,6 +418,17 @@ func runVerifyItem(dir, logDir string, n int, v briefverify.Verify, timeout time
 		return verifyItem(v, "verified", "")
 	}
 	return verifyItem(v, "failed", "output lacks "+v.Text)
+}
+
+// verifyGateRefusal is the reason of a gate refusal: the gate's first
+// diagnostic line, without the "soho: gate: " prefix.
+func verifyGateRefusal(stderr string) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		if msg, found := strings.CutPrefix(strings.TrimSpace(line), "soho: gate: "); found && msg != "" {
+			return msg
+		}
+	}
+	return "gate refused the run"
 }
 
 // gateResult is the part of the gate's result.json the verification reads:
