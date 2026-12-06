@@ -187,7 +187,7 @@ func lateCursorMCPFixture(t *testing.T, markers map[string]string, recent, lates
 		{Argv: visible, Stdout: latest},
 		{Argv: []string{"agent", "read", "worker", "--source", "visible", "--lines", "20"}},
 		{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"}, Stdout: recent},
-		{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
+		{Argv: []string{"agent", "prompt", "p0a"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
 		{Argv: []string{"agent", "send-keys", "worker"}, ArgvPrefix: true},
 	})
 	if err != nil {

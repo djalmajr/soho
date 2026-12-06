@@ -104,6 +104,11 @@ func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeader
 	if amendmentReport(sd, agent, report) {
 		line.Set("amendment", true)
 	}
+	// SOH-588 decision 7: the accepted push count of the task, additive and
+	// only when the task was nudged.
+	if nudges := nudgeCount(sd, agent, report); nudges > 0 {
+		line.Set("nudges", nudges)
+	}
 	session, arrival, sidecarFor := metricsSidecarFields(sd, report)
 	if session != "" {
 		line.Set("session", session)

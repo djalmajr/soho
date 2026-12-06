@@ -65,7 +65,7 @@ func TestSessionSourceFIFONeverBlocks(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("the FIFO marker read blocked")
 	}
-	if _, err := s.ObserveStateReport("w1-final.md"); err != nil {
+	if _, err := s.ObserveStateReport("w1", report); err != nil {
 		t.Fatalf("the FIFO report observation failed: %v", err)
 	}
 }

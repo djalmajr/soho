@@ -561,7 +561,7 @@ func TestWaitCapacityCommandRemainingCases(t *testing.T) {
 			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle","state_change_seq":5}}}`, Delay: 30},
 			{Argv: []string{"agent", "read", "worker", "--source", "visible", "--lines", "20"}, Stdout: capacityScreen},
 			{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped", "--lines", "40"}, Stdout: capacityScreen},
-			{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
+			{Argv: []string{"agent", "prompt", "p0a"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
 		})
 		f.env["SOHO_PROVIDER_RETRY_DELAY"] = "0"
 		return f
@@ -585,7 +585,7 @@ func TestWaitCapacityCommandRemainingCases(t *testing.T) {
 					calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))
 					if err == nil {
 						for _, call := range calls {
-							if len(call.Argv) >= 3 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "worker" {
+							if len(call.Argv) >= 3 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "p0a" {
 								_ = os.WriteFile(report, []byte("finished\n"), 0o600)
 								return
 							}
@@ -606,7 +606,7 @@ func TestWaitCapacityCommandRemainingCases(t *testing.T) {
 		}
 		found := false
 		for _, call := range calls {
-			if len(call.Argv) == 4 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "worker" && call.Argv[3] == want {
+			if len(call.Argv) == 4 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" && call.Argv[2] == "p0a" && call.Argv[3] == want {
 				found = true
 			}
 		}

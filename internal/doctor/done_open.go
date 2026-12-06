@@ -79,10 +79,10 @@ func doctorDoneOpen(ctx *core.Config, svc transport.Services, env platform.Env, 
 			continue
 		}
 		report := strings.TrimRight(pointer, "\n")
-		info, err := source.ObserveReport(report)
-		if root, approved := source.ApprovedReportRoot(report); approved && root == "scratch" && errors.Is(err, os.ErrNotExist) {
+		info, err := source.ObserveReport(name, report)
+		if root, approved := source.ApprovedReportRoot(name, report); approved && root == "scratch" && errors.Is(err, os.ErrNotExist) {
 			report = source.StateReportMirror(report, filepath.Base(report))
-			info, err = source.ObserveReport(report)
+			info, err = source.ObserveReport(name, report)
 		}
 		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 			continue
