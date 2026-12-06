@@ -371,16 +371,17 @@ func TestWorktreeRm(t *testing.T) {
 		// The way out is shown where process cwds cannot be read (Windows).
 		// No quoting is safe in both cmd.exe (%VAR%) and PowerShell ($VAR), so
 		// the path is named apart, never built into a command line (review of
-		// the simplified slice, F1); it promises no registry cleanup soho does
-		// not do (review 2 F1).
+		// the simplified slice, F1); the registry note names the gc promise,
+		// which SOH-581b made true: gc --yes drops the line once the path is
+		// gone (review 2 F1).
 		if !strings.Contains(errOut, "remove it with git worktree remove (path: "+dir+")") {
 			t.Fatalf("err=%q; want the path named apart from the command", errOut)
 		}
 		if strings.Contains(errOut, "`git worktree remove") {
 			t.Fatalf("err=%q; want no copyable command line", errOut)
 		}
-		if strings.Contains(errOut, "soho gc") || !strings.Contains(errOut, "soho's registry line for it stays behind") {
-			t.Fatalf("err=%q; want the honest registry note and no gc promise", errOut)
+		if !strings.Contains(errOut, "soho gc --yes drops its registry line once the path is gone") {
+			t.Fatalf("err=%q; want the registry note naming the gc --yes promise", errOut)
 		}
 		if _, err := os.Lstat(dir); err != nil {
 			t.Fatalf("the refused rm removed the worktree: %v", err)
