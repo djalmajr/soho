@@ -1111,12 +1111,12 @@ func defaultValue(value, fallback string) string {
 }
 
 type spawnOptions struct {
-	role, name, kind, direction, ratio, cwd, pane, timeout, effort, model, approvals, reuse, tabLabel, mcp, card string
-	nameSet, cardSet, cwdSet, reuseSet, paneSet                                                                  bool
-	force                                                                                                        bool
-	native                                                                                                       []string
-	envFrom                                                                                                      []string
-	envDrop                                                                                                      []string
+	role, name, kind, direction, ratio, cwd, pane, timeout, effort, model, approvals, reuse, tabLabel, mcp, card, aiJail string
+	nameSet, cardSet, cwdSet, reuseSet, paneSet                                                                          bool
+	force                                                                                                                bool
+	native                                                                                                               []string
+	envFrom                                                                                                              []string
+	envDrop                                                                                                              []string
 	// workerExe is the absolute worker executable the native launch will run,
 	// resolved from the caller's environment before any environment removal
 	// applies (the same lookup the transport's Start performs); the catalog
@@ -1153,7 +1153,7 @@ type spawnOptions struct {
 // spawnValueOption is the authoritative option/value grammar; values may look like flags.
 func spawnValueOption(arg string) bool {
 	switch arg {
-	case "--env-from", "--env-drop", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp":
+	case "--env-from", "--env-drop", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail":
 		return true
 	}
 	return false
@@ -1254,6 +1254,11 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 			o.pane, o.paneSet = v, true
 		case "--timeout":
 			o.timeout = v
+		case "--ai-jail":
+			if v == "" {
+				refuseSpawnJail(jailSessionMessage)
+			}
+			o.aiJail = v
 		}
 	}
 	return o
@@ -1688,6 +1693,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		core.DieFriction(profileErr.Error(), 2, "", "spawn")
 	}
 	preflightSpawnWorkerExe(&o, kind, profile, env)
+	preflightSpawnJail(&o, kind, profile, ctx, env, cwd)
 	var configuredArgs []string
 	if profile.Name != "" {
 		o.launchProfile = profile
@@ -2164,6 +2170,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	if receipt != "" {
 		row = append(row, receipt)
+	}
+	if marker := jailRowMarker(o); marker != "" {
+		for len(row) < jailRowColumn {
+			row = append(row, "")
+		}
+		row = append(row, marker)
 	}
 	core.RosterAppend(sd, row)
 	// A spawn that re-rosters a released pane (spawn --pane on it) retires
@@ -2678,6 +2690,12 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// the generated -e path.
 	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
 	caller := svc.Runtime.Caller()
+	// The jailed opt-in stages only the worker's own report directory here,
+	// after every gate has refused what cannot launch and before the
+	// short-lived worker-exit root is prepared, so a staging refusal leaves
+	// no orphaned supervisor directory; the backend admits the exact spec
+	// again below, before the first terminal.run.
+	workerJail := stageWorkerJail(o)
 	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
 	// The crush isolated layers and the model pin are created here, after
 	// every guard and profile validation has refused what cannot launch and
@@ -2720,6 +2738,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		}
 		if workerSession != nil {
 			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root, Adapter: workerExitAdapter(kind, env)}
+		}
+		if workerJail != nil {
+			start.WorkerJail = workerJail
 		}
 		if kind == "codex" {
 			approved := false
