@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -289,15 +290,16 @@ func TestScopeQueryStopClassifiesExitOne(t *testing.T) {
 // cancellation and Wait of runScopeQuery run unchanged. It returns the
 // environment the lint runs with — PATH and SOHO_FAKECLI_CONFIG point at the
 // fake — and the fake's call log, the startup marker the tests wait for.
-func scopeBlockingGit(t *testing.T) (platform.Env, string) {
+func scopeBlockingGit(t *testing.T) (env platform.Env, callLog, release string) {
 	t.Helper()
 	bin := t.TempDir()
-	if _, err := fakecli.Install(t, bin, "git", []fakecli.Rule{{AnyArgs: true, Delay: 60000}}); err != nil {
+	release = filepath.Join(bin, "release-git")
+	if _, err := fakecli.Install(t, bin, "git", []fakecli.Rule{{AnyArgs: true, WaitFile: release}}); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	env := platform.Env{"PATH": bin, "SOHO_FAKECLI_CONFIG": bin, "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull}
-	return env, filepath.Join(bin, "git.calls.jsonl")
+	env = platform.Env{"PATH": bin, "SOHO_FAKECLI_CONFIG": bin, "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull}
+	return env, filepath.Join(bin, "git.calls.jsonl"), release
 }
 
 // scopeBlockingFixture writes the one-file tree and the brief of the
@@ -344,35 +346,40 @@ func (c scopeDeadlineContext) Err() error {
 	return nil
 }
 
-// scopeTestDeadline is one context the test seam created: the duration
-// production passed to context creation and the cancel that expires it.
-type scopeTestDeadline struct {
-	timeout time.Duration
-	cancel  context.CancelFunc
-}
-
 // scopeRunUntilStarted runs the one-query brief with the context seam replaced
 // by a test deadline: it waits for the fake git's startup marker, then expires
 // the context and returns the duration production handed to context creation
 // with the lint result. The 30 s watchdog only fails and joins a broken
 // fixture; no assertion reads how long anything took.
-func scopeRunUntilStarted(t *testing.T, env platform.Env, callLog, file string) (time.Duration, BriefLintResult) {
+func scopeRunUntilStarted(t *testing.T, env platform.Env, callLog, release, file string) (time.Duration, BriefLintResult) {
 	t.Helper()
-	created := make(chan scopeTestDeadline, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	created := make(chan time.Duration, 1)
 	oldContext := scopeQueryContext
 	scopeQueryContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
-		ctx, cancel := context.WithCancel(context.Background())
-		created <- scopeTestDeadline{timeout: timeout, cancel: cancel}
+		created <- timeout
 		return scopeDeadlineContext{Context: ctx}, cancel
 	}
-	t.Cleanup(func() { scopeQueryContext = oldContext })
 	result := make(chan BriefLintResult, 1)
-	go func() { result <- BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{}) }()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		result <- BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	}()
+	defer func() {
+		cancel()
+		// Also release the fake if the failing query did not use our context.
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Errorf("releasing fake git: %v", err)
+		}
+		<-finished
+		scopeQueryContext = oldContext
+	}()
 	watchdog := time.NewTimer(30 * time.Second)
 	defer watchdog.Stop()
-	var deadline scopeTestDeadline
+	var timeout time.Duration
 	select {
-	case deadline = <-created:
+	case timeout = <-created:
 	case <-watchdog.C:
 		t.Fatal("the query created no context within 30s")
 	case <-result:
@@ -383,11 +390,6 @@ func scopeRunUntilStarted(t *testing.T, env platform.Env, callLog, file string) 
 	for {
 		select {
 		case <-watchdog.C:
-			deadline.cancel()
-			select {
-			case <-result:
-			case <-time.After(5 * time.Second):
-			}
 			t.Fatal("the fake git did not record its start within 30s")
 		case got := <-result:
 			t.Fatalf("the query finished before the test expired its context: %#v", got)
@@ -396,10 +398,10 @@ func scopeRunUntilStarted(t *testing.T, env platform.Env, callLog, file string) 
 			if err != nil || len(calls) == 0 {
 				continue
 			}
-			deadline.cancel()
+			cancel()
 			select {
 			case got := <-result:
-				return deadline.timeout, got
+				return timeout, got
 			case <-watchdog.C:
 				t.Fatal("the query did not return after its context expired")
 			}
@@ -414,10 +416,10 @@ func scopeRunUntilStarted(t *testing.T, env platform.Env, callLog, file string) 
 // after Wait turns it into a git failure (or, at Windows exit 1, into nothing),
 // so that mutation fails here on macOS as well.
 func TestScopeQueryWaitObservesDeadline(t *testing.T) {
-	env, callLog := scopeBlockingGit(t)
+	env, callLog, release := scopeBlockingGit(t)
 	file, line := scopeBlockingFixture(t)
 	env["SOHO_BRIEF_LINT"] = "strict"
-	timeout, got := scopeRunUntilStarted(t, env, callLog, file)
+	timeout, got := scopeRunUntilStarted(t, env, callLog, release, file)
 	if timeout != 5*time.Second {
 		t.Fatalf("context created with %s, want the 5s per-query bound", timeout)
 	}
@@ -431,17 +433,29 @@ func TestScopeQueryWaitObservesDeadline(t *testing.T) {
 // the selection reached the child instead of only the message. Wiring the seam
 // to scopeQueryTimeout would record 5 s and fail.
 func TestScopeQueryWaitUsesBudgetTimeout(t *testing.T) {
-	env, callLog := scopeBlockingGit(t)
+	env, callLog, release := scopeBlockingGit(t)
 	file, line := scopeBlockingFixture(t)
 	env["SOHO_BRIEF_LINT"] = "strict"
 	old := scopeTotalBudget
 	scopeTotalBudget = 2 * time.Second
 	t.Cleanup(func() { scopeTotalBudget = old })
-	timeout, got := scopeRunUntilStarted(t, env, callLog, file)
+	timeout, got := scopeRunUntilStarted(t, env, callLog, release, file)
 	if timeout != 2*time.Second {
 		t.Fatalf("context created with %s, want the 2s budget bound", timeout)
 	}
 	scopeAssertTimeoutWarning(t, got, line, "2s")
+}
+
+func TestScopeQueryWaitBuildsSelectedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const remaining = 2 * time.Second
+		want := time.Now().Add(remaining)
+		ctx, cancel := scopeQueryContext(remaining)
+		defer cancel()
+		if got, ok := ctx.Deadline(); !ok || !got.Equal(want) {
+			t.Fatalf("context deadline = %v (set=%t), want %v", got, ok, want)
+		}
+	})
 }
 
 // scopeFixtureClock is the injectable clock of SOH-621: it returns the times
