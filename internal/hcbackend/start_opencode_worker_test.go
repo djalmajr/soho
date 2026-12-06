@@ -100,9 +100,13 @@ func TestStartOpenCodeWorkerInjectsTabsOffCLIConfig(t *testing.T) {
 	if !ok {
 		t.Fatalf("env: %v", params["env"])
 	}
-	got, isString := envParams[launchprofile.OpenCodeCLIConfigEnv].(string)
-	if !isString || got != launchprofile.OpenCodeTabsOffCLIConfig {
-		t.Fatalf("terminal.run env %s = %v, want %q", launchprofile.OpenCodeCLIConfigEnv, envParams[launchprofile.OpenCodeCLIConfigEnv], launchprofile.OpenCodeTabsOffCLIConfig)
+	// Independent literals, not the implementation's constants: the variable
+	// name is the one opencode 2.x reads and the value the one that turns the
+	// TUI tabs off, so a drift in either constant fails here.
+	const wantName, wantValue = "OPENCODE_CLI_CONFIG_CONTENT", `{"tabs":{"mode":"off"}}`
+	got, isString := envParams[wantName].(string)
+	if !isString || got != wantValue {
+		t.Fatalf("terminal.run env %s = %v, want %q", wantName, envParams[wantName], wantValue)
 	}
 	if envParams["OPENCODE_DISABLE_AUTOUPDATE"] != "1" {
 		t.Fatalf("terminal.run env lost the profile autoupdate override: %v", envParams)
