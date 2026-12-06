@@ -132,6 +132,12 @@ var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|
 var decimalRE = regexp.MustCompile(`^[0-9]+$`)
 var positiveDecimalRE = regexp.MustCompile(`^[1-9][0-9]*$`)
 
+// TmpMaxSizeCapMB is the ceiling of tmp_max_size_mb: 1 TB in megabytes. A
+// larger value is invalid — the readers warn and use the default, like any
+// other invalid value — and the ceiling keeps the MB-to-bytes conversions of
+// those readers from overflowing a signed integer.
+const TmpMaxSizeCapMB = 1_048_576
+
 func NormalizeKey(raw string) string {
 	var b strings.Builder
 	for _, r := range raw {
@@ -577,8 +583,14 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return ok
 	case key == "tmp_max_size_mb":
 		// The .tmp/ size limit of the doctor warning: a positive decimal
-		// integer in MB; 0 has no off state and is invalid.
-		return positiveDecimalRE.MatchString(value)
+		// integer in MB up to TmpMaxSizeCapMB (1 TB); 0 has no off state and
+		// is invalid. The comparison parses the value instead of multiplying,
+		// so no overflow can answer here.
+		if !positiveDecimalRE.MatchString(value) {
+			return false
+		}
+		megabytes, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && megabytes <= TmpMaxSizeCapMB
 	case key == "report_working_max" || key == "idle_alert_minutes":
 		// The wait readers parse int64 values: refuse values they cannot honor.
 		_, err := strconv.ParseInt(value, 10, 64)

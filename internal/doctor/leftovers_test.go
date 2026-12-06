@@ -87,7 +87,7 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 
 	t.Run("a clean worktree whose HEAD is on origin/main is named", func(t *testing.T) {
 		wt := leftoverWorktree(t, repo, base, "wt-main", first)
-		want := fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove %s", wt, wt)
+		want := fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove '%s'", wt, wt)
 		if got := run(); !strings.Contains(got, want) {
 			t.Fatalf("missing warning %q:\n%s", want, got)
 		}
@@ -97,7 +97,7 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 		// The HEAD is an ancestor of release/0.1.0 but not of origin/main:
 		// the release ref must decide this warning too.
 		wt := leftoverWorktree(t, repo, base, "wt-release", second)
-		want := fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove %s", wt, wt)
+		want := fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove '%s'", wt, wt)
 		if got := run(); !strings.Contains(got, want) {
 			t.Fatalf("missing release-only warning %q:\n%s", want, got)
 		}
@@ -187,6 +187,142 @@ func TestDoctorLeftoverWorktreeWarningLimit(t *testing.T) {
 	}
 	if !strings.Contains(got, fmt.Sprintf("and %d more integrated worktrees", 12-doctorWorktreeWarningLimit)) {
 		t.Fatalf("missing the count line:\n%s", got)
+	}
+}
+
+// TestDoctorLeftoverLocalReleaseBranchIsNotIntegrated proves that a release
+// branch that exists only locally — ahead of its remote — does not integrate
+// a worktree: integration requires ancestry against a published reference
+// (origin/main or origin/<release>). The control in the same repository keeps
+// the published-reference rule from breaking.
+func TestDoctorLeftoverLocalReleaseBranchIsNotIntegrated(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "projeto-local")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a13Git(t, repo, "init", "-q")
+	a13Git(t, repo, "config", "user.email", "test@example.invalid")
+	a13Git(t, repo, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "tracked"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a13Git(t, repo, "add", "tracked")
+	a13Git(t, repo, "commit", "-qm", "initial")
+	first := a13Git(t, repo, "rev-parse", "HEAD")
+	a13Git(t, repo, "update-ref", "refs/remotes/origin/main", first)
+	if err := os.WriteFile(filepath.Join(repo, "tracked"), []byte("xy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a13Git(t, repo, "add", "tracked")
+	a13Git(t, repo, "commit", "-qm", "second")
+	second := a13Git(t, repo, "rev-parse", "HEAD")
+	// The release branch is local only: there is no origin/release/0.2.0.
+	a13Git(t, repo, "update-ref", "refs/heads/release/0.2.0", second)
+
+	wtLocal := leftoverWorktree(t, repo, base, "wt-local-rel", second)
+	wtPublished := leftoverWorktree(t, repo, base, "wt-published", first)
+	var out strings.Builder
+	doctorWorktreesWarning(leftoverEnv(t), repo, &Say{Out: &out})
+	got := out.String()
+	if strings.Contains(got, wtLocal) {
+		t.Fatalf("a worktree integrated only by the local release branch was named:\n%s", got)
+	}
+	// Control: the same repository names a worktree whose HEAD is on the
+	// published origin/main.
+	if !strings.Contains(got, "worktree "+wtPublished+" is integrated and clean") {
+		t.Fatalf("the published origin/main control worktree is missing from:\n%s", got)
+	}
+}
+
+// TestDoctorShellQuotePath pins the POSIX quoting rule of the removal
+// command: single quotes around the path, each embedded single quote closed
+// and re-opened with '\”.
+func TestDoctorShellQuotePath(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"a plain path", "/a/b", `'/a/b'`},
+		{"a path with a space", "/a/b c", `'/a/b c'`},
+		{"an embedded single quote", `/a/b'c`, `'/a/b'\''c'`},
+		{"a dollar sign and double quotes", `/a/b"$c`, `'/a/b"$c'`},
+		{"only a single quote", "'", `''\'''`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shellQuotePathFor("linux", tc.in); got != tc.want {
+				t.Fatalf("shellQuotePathFor(linux, %q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+	// On Windows the command is pasted into cmd.exe or PowerShell, where
+	// single quotes are not delimiters: the path goes in double quotes.
+	if got := shellQuotePathFor("windows", `C:\Users\a b\.worktrees\w1`); got != `"C:\Users\a b\.worktrees\w1"` {
+		t.Fatalf("windows quoting = %q", got)
+	}
+}
+
+// TestDoctorLeftoverWorktreeRemovalCommandQuoting proves the removal command
+// carries the path quoted for a POSIX shell: a path with a space, an
+// apostrophe and a dollar sign stays one copy-pastable argument.
+func TestDoctorLeftoverWorktreeRemovalCommandQuoting(t *testing.T) {
+	repo, first, _ := leftoverRepoFixture(t)
+	base := filepath.Dir(repo)
+	wt := filepath.Join(base, "wt o'q$u\"r")
+	a13Git(t, repo, "worktree", "add", "-q", "--detach", wt, first)
+	var out strings.Builder
+	doctorWorktreesWarning(leftoverEnv(t), repo, &Say{Out: &out})
+	quoted := "'" + strings.ReplaceAll(wt, "'", `'\''`) + "'"
+	want := "git worktree remove " + quoted
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("missing the quoted removal command %q in:\n%s", want, out.String())
+	}
+}
+
+// TestDoctorLeftoverWorktreeSpecialPath proves the porcelain listing keeps
+// every path raw: a path with a newline (which breaks a line-based parse) and
+// a path with a space and non-ASCII characters are both read intact.
+func TestDoctorLeftoverWorktreeSpecialPath(t *testing.T) {
+	repo, first, _ := leftoverRepoFixture(t)
+	base := filepath.Dir(repo)
+	wtNewline := filepath.Join(base, "wt"+string(rune(10))+"line")
+	a13Git(t, repo, "worktree", "add", "-q", "--detach", wtNewline, first)
+	wtUnicode := filepath.Join(base, "wt-çãö wörk")
+	a13Git(t, repo, "worktree", "add", "-q", "--detach", wtUnicode, first)
+	var out strings.Builder
+	doctorWorktreesWarning(leftoverEnv(t), repo, &Say{Out: &out})
+	got := out.String()
+	if !strings.Contains(got, wtNewline) {
+		t.Fatalf("the worktree whose path carries a newline was not named:\n%q", got)
+	}
+	if !strings.Contains(got, wtUnicode) {
+		t.Fatalf("the worktree whose path carries a space and non-ASCII characters was not named:\n%q", got)
+	}
+}
+
+// TestTmpMaxSizeKeyCapValidation proves the key's validation rejects values
+// above the cap — the same rule the doctor warning applies — and accepts the
+// cap itself: an over-cap value would overflow the MB-to-bytes conversions.
+func TestTmpMaxSizeKeyCapValidation(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		ok    bool
+	}{
+		{"2048", true},
+		{"1048576", true},               // the cap itself (1 TB)
+		{"1048577", false},              // above the cap
+		{"8796093022208", false},        // overflows the MB-to-bytes conversion
+		{"99999999999999999999", false}, // out of int64 range
+		{"0", false},
+		{"abc", false},
+	} {
+		if got := core.ConfigValueOk("tmp_max_size_mb", tc.value, platform.Env{}, ""); got != tc.ok {
+			t.Fatalf("ConfigValueOk(tmp_max_size_mb, %q) = %t, want %t", tc.value, got, tc.ok)
+		}
 	}
 }
 
@@ -287,6 +423,48 @@ func TestDoctorTmpSizeWarning(t *testing.T) {
 		doctorTmpSizeWarning(&ctx, envWith(t, "SOHO_TMP_MAX_SIZE_MB", "1"), proj, &Say{Out: &out})
 		if !strings.Contains(out.String(), "at least") {
 			t.Fatalf("a bounded measurement must say at least:\n%s", out.String())
+		}
+	})
+
+	t.Run("a bounded measurement below the limit warns that it is incomplete", func(t *testing.T) {
+		// The budget ends before the sum can reach the limit: the warning
+		// must still say the measurement is incomplete, below the limit.
+		proj := t.TempDir()
+		leftoverSparseFile(t, filepath.Join(proj, ".tmp", "task", "data"), mib)
+		oldCap := doctorTmpScanMaxEntries
+		doctorTmpScanMaxEntries = 2
+		t.Cleanup(func() { doctorTmpScanMaxEntries = oldCap })
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, envWith(t, "SOHO_TMP_MAX_SIZE_MB", "2048"), proj, &Say{Out: &out})
+		got := out.String()
+		if !strings.Contains(got, "at least") || !strings.Contains(got, "entries") {
+			t.Fatalf("a bounded measurement below the limit must warn incomplete, got:\n%s", got)
+		}
+		if strings.Contains(got, "above") {
+			t.Fatalf("below the limit the warning must not claim above, got:\n%s", got)
+		}
+	})
+
+	t.Run("a value above the cap warns the configuration and uses the default", func(t *testing.T) {
+		// 8796093022208 MB (2^43) times 1024*1024 overflows a signed
+		// int64: the value is above the cap, so it warns like any other
+		// invalid value and the default decides — an empty .tmp stays
+		// silent instead of reading "above" a negative limit.
+		proj := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proj, ".tmp", "task"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldStderr := platform.Stderr
+		var stderr bytes.Buffer
+		platform.Stderr = &stderr
+		t.Cleanup(func() { platform.Stderr = oldStderr })
+		var out strings.Builder
+		doctorTmpSizeWarning(&ctx, envWith(t, "SOHO_TMP_MAX_SIZE_MB", "8796093022208"), proj, &Say{Out: &out})
+		if !strings.Contains(stderr.String(), "invalid value '8796093022208' for tmp_max_size_mb") {
+			t.Fatalf("the over-cap value must warn like an invalid one, stderr = %q", stderr.String())
+		}
+		if out.String() != "" {
+			t.Fatalf("the default limit must decide and the empty .tmp must stay silent, got:\n%s", out.String())
 		}
 	})
 
@@ -540,6 +718,28 @@ func TestDoctorTmpEntriesWarning(t *testing.T) {
 		}
 	})
 
+	t.Run("the budget bounds the scan roots listing too", func(t *testing.T) {
+		// The scan roots' own entries share the measurement budget: with the
+		// entry budget at 0 the listing stops after the first entry, so the
+		// count reflects the budget instead of the whole directory.
+		env, proj := setUp(t)
+		fakeTmp := doctorTmpScanRoots[0]
+		oldEntry(t, fakeTmp, "projeto-x-one", 48*time.Hour)
+		oldEntry(t, fakeTmp, "projeto-x-two", 48*time.Hour)
+		oldCap := doctorTmpScanMaxEntries
+		doctorTmpScanMaxEntries = 0
+		t.Cleanup(func() { doctorTmpScanMaxEntries = oldCap })
+		var out strings.Builder
+		doctorTmpEntriesWarning(env, proj, &Say{Out: &out})
+		got := out.String()
+		if !strings.Contains(got, "1 entry") {
+			t.Fatalf("the budget must bound the scan roots listing (first entry counted), got:\n%s", got)
+		}
+		if strings.Contains(got, "2 entries") {
+			t.Fatalf("the listing read the whole scan root outside the budget, got:\n%s", got)
+		}
+	})
+
 	t.Run("an unreadable scan root warns nothing", func(t *testing.T) {
 		env, proj := setUp(t)
 		oldRoots := doctorTmpScanRoots
@@ -568,7 +768,7 @@ func TestDoctorLeftoversWiredIntoDoctorCheck(t *testing.T) {
 	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
 	var out strings.Builder
 	DoctorCheck(&ctx, env, repo, &out)
-	want := "worktree " + wt + " is integrated and clean; remove it with: git worktree remove " + wt
+	want := "worktree " + wt + " is integrated and clean; remove it with: git worktree remove '" + wt + "'"
 	if !strings.Contains(out.String(), want) {
 		t.Fatalf("doctor output lacks the worktree warning %q:\n%s", want, out.String())
 	}

@@ -157,11 +157,11 @@ func TestReleaseLeftoverWorktreesSeparatesIntegrated(t *testing.T) {
 
 	// The clean integrated worktrees are listed apart with the removal
 	// command: one whose HEAD is on origin/main and one whose HEAD is only
-	// on the release.
+	// on the release. The path carries the POSIX shell quoting.
 	for _, wt := range []string{clean, releaseOnly} {
 		found := false
 		for _, line := range integrated {
-			if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove with: git worktree remove "+wt) {
+			if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove with: git worktree remove '"+wt+"'") {
 				found = true
 			}
 		}
@@ -229,6 +229,92 @@ func TestReleaseLeftoverWorktreesSilentOnGitFailure(t *testing.T) {
 	plain := t.TempDir()
 	if got := releaseLeftoverRun(t, plain, releaseLeftoverEnv(t)); got != "" {
 		t.Fatalf("outside a repository the listing must stay silent, got:\n%s", got)
+	}
+}
+
+// TestReleaseLeftoverWorktreesLocalReleaseOnlyIsNotIntegrated proves that a
+// release branch that exists only locally — ahead of its remote — does not
+// integrate a worktree: the worktree stays in the plain listing without the
+// removal command. The control in the same repository keeps the published
+// origin/main rule from breaking.
+func TestReleaseLeftoverWorktreesLocalReleaseOnlyIsNotIntegrated(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "projeto-local")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	releaseLeftoverGit(t, repo, "init", "-q")
+	releaseLeftoverGit(t, repo, "config", "user.email", "test@example.invalid")
+	releaseLeftoverGit(t, repo, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "tracked"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	releaseLeftoverGit(t, repo, "add", "tracked")
+	releaseLeftoverGit(t, repo, "commit", "-qm", "initial")
+	first := releaseLeftoverGit(t, repo, "rev-parse", "HEAD")
+	releaseLeftoverGit(t, repo, "update-ref", "refs/remotes/origin/main", first)
+	if err := os.WriteFile(filepath.Join(repo, "tracked"), []byte("xy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	releaseLeftoverGit(t, repo, "add", "tracked")
+	releaseLeftoverGit(t, repo, "commit", "-qm", "second")
+	second := releaseLeftoverGit(t, repo, "rev-parse", "HEAD")
+	// The release branch is local only: there is no origin/release/0.2.0.
+	releaseLeftoverGit(t, repo, "update-ref", "refs/heads/release/0.2.0", second)
+
+	wtLocal := filepath.Join(base, ".worktrees", "wt-local-rel")
+	wtPublished := filepath.Join(base, ".worktrees", "wt-published")
+	releaseLeftoverGit(t, repo, "worktree", "add", "-q", "--detach", wtLocal, second)
+	releaseLeftoverGit(t, repo, "worktree", "add", "-q", "--detach", wtPublished, first)
+
+	got := releaseLeftoverRun(t, repo, releaseLeftoverEnv(t))
+	plain, integrated := releaseLeftoverBlock(got)
+	if len(integrated) != 1 {
+		t.Fatalf("only the published control may be integrated, got %d rows:\n%s", len(integrated), got)
+	}
+	if !strings.HasPrefix(integrated[0], wtPublished+" ") {
+		t.Fatalf("the integrated row is the control's:\n%s", got)
+	}
+	found := false
+	for _, line := range plain {
+		if strings.HasPrefix(line, wtLocal+" ") {
+			found = true
+			if strings.Contains(line, "remove with:") {
+				t.Fatalf("the non-integrated worktree must not carry the removal command:\n%s", got)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("the local-release-only worktree is not listed:\n%s", got)
+	}
+}
+
+// TestReleaseLeftoverWorktreesSpecialPathQuoted proves the listing reads the
+// porcelain paths raw (a path with a space and non-ASCII characters still
+// matches the integrated map) and prints the path quoted for a POSIX shell.
+func TestReleaseLeftoverWorktreesSpecialPathQuoted(t *testing.T) {
+	repo, first, _ := releaseLeftoverRepo(t)
+	base := filepath.Dir(repo)
+	wt := filepath.Join(base, ".worktrees", "wt-çãö wörk")
+	releaseLeftoverGit(t, repo, "worktree", "add", "-q", "--detach", wt, first)
+
+	got := releaseLeftoverRun(t, repo, releaseLeftoverEnv(t))
+	plain, integrated := releaseLeftoverBlock(got)
+	if len(plain) != 0 {
+		t.Fatalf("the special-path worktree was not classified integrated:\n%s", got)
+	}
+	quoted := "'" + strings.ReplaceAll(wt, "'", `'\''`) + "'"
+	found := false
+	for _, line := range integrated {
+		if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove with: git worktree remove "+quoted) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the integrated special-path worktree is missing with the quoted removal command %q:\n%s", quoted, got)
 	}
 }
 

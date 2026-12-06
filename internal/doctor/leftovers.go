@@ -47,6 +47,11 @@ const (
 
 	// doctorGitTimeoutMs bounds one read-only git call.
 	doctorGitTimeoutMs = 10_000
+
+	// doctorTmpScanBatch is the number of directory entries one ReadDir
+	// batch reads: the measurement checks its budget between batches, so no
+	// whole-directory read ever happens outside the budget.
+	doctorTmpScanBatch = 256
 )
 
 // doctorTmpScanTimeout and doctorTmpScanMaxEntries bound one size
@@ -92,10 +97,13 @@ type doctorWorktreeEntry struct {
 	head string
 }
 
-// doctorWorktreeList parses the porcelain worktree listing of the repository
-// at dir; the first entry is the main checkout.
+// doctorWorktreeList parses the NUL-separated porcelain worktree listing
+// (`git worktree list --porcelain -z`) of the repository at dir; the first
+// entry is the main checkout. The -z form keeps every path raw: a path with
+// spaces, non-ASCII characters or even a newline stays one field, and the
+// fields split on NUL, never on a line break.
 func doctorWorktreeList(dir string, env platform.Env) ([]doctorWorktreeEntry, bool) {
-	out, ok := doctorGitRun(dir, env, "worktree", "list", "--porcelain")
+	out, ok := doctorGitRun(dir, env, "worktree", "list", "--porcelain", "-z")
 	if !ok {
 		return nil, false
 	}
@@ -107,15 +115,17 @@ func doctorWorktreeList(dir string, env platform.Env) ([]doctorWorktreeEntry, bo
 		}
 		cur = doctorWorktreeEntry{}
 	}
-	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+	for _, field := range strings.Split(out, "\x00") {
+		if field == "" {
+			flush()
+			continue
+		}
 		switch {
-		case line == "":
+		case strings.HasPrefix(field, "worktree "):
 			flush()
-		case strings.HasPrefix(line, "worktree "):
-			flush()
-			cur.path = strings.TrimPrefix(line, "worktree ")
-		case strings.HasPrefix(line, "HEAD "):
-			cur.head = strings.TrimPrefix(line, "HEAD ")
+			cur.path = strings.TrimPrefix(field, "worktree ")
+		case strings.HasPrefix(field, "HEAD "):
+			cur.head = strings.TrimPrefix(field, "HEAD ")
 		}
 	}
 	flush()
@@ -157,9 +167,10 @@ func doctorResolveReleaseBranch(dir string, env platform.Env) string {
 }
 
 // DoctorWorktree is one linked worktree of a repository with its integration
-// fact: the worktree is clean and its HEAD is an ancestor of origin/main or
-// of the release branch resolveReleaseBranch picks. The doctor warning and
-// release --close share this rule.
+// fact: the worktree is clean and its HEAD is an ancestor of a published
+// reference — origin/main, or origin/<release> where <release> is the release
+// branch resolveReleaseBranch picks. A local branch alone never integrates a
+// worktree. The doctor warning and release --close share this rule.
 type DoctorWorktree struct {
 	Path       string
 	Head       string
@@ -175,9 +186,14 @@ func DoctorWorktrees(dir string, env platform.Env) []DoctorWorktree {
 	if !ok || len(entries) <= 1 {
 		return nil
 	}
+	// Integration requires a published reference: origin/main, or the
+	// origin/ counterpart of the release branch resolveReleaseBranch picks.
+	// A local release/<version> branch ahead of its remote does not
+	// integrate a worktree, and without origin/<release> only origin/main
+	// decides.
 	refs := []string{"origin/main"}
 	if branch := doctorResolveReleaseBranch(dir, env); branch != "" {
-		refs = append(refs, branch, "origin/"+branch)
+		refs = append(refs, "origin/"+branch)
 	}
 	// The ancestry answer is memoized per HEAD+ref: many worktrees share a
 	// HEAD, and one merge-base call then decides them all.
@@ -211,6 +227,24 @@ func DoctorWorktrees(dir string, env platform.Env) []DoctorWorktree {
 	return out
 }
 
+// ShellQuotePath quotes a path for the shell of the host the command is
+// printed on (shellQuotePathFor).
+func ShellQuotePath(path string) string {
+	return shellQuotePathFor(runtime.GOOS, path)
+}
+
+// shellQuotePathFor quotes a path as one copy-pastable argument. On Windows
+// it is wrapped in double quotes, which cmd.exe and PowerShell both accept
+// and which a Windows path cannot contain. Elsewhere it is POSIX quoting:
+// single quotes around it, each embedded single quote closed and re-opened
+// with '\”, so spaces, quotes and a dollar sign stay literal.
+func shellQuotePathFor(goos, path string) string {
+	if goos == "windows" {
+		return `"` + path + `"`
+	}
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
 // doctorWorktreesWarning names the linked worktrees that are integrated and
 // clean, one line each with the path and the removal command; the main
 // checkout is never named. More than ten: the first ten and one line with
@@ -228,17 +262,19 @@ func doctorWorktreesWarning(env platform.Env, cwd string, s *Say) {
 			s.Warning(fmt.Sprintf("and %d more integrated worktrees", len(open)-i))
 			break
 		}
-		s.Warning(fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove %s", path, path))
+		s.Warning(fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove %s", path, ShellQuotePath(path)))
 	}
 }
 
 // doctorTmpMaxSizeMB reads tmp_max_size_mb exactly like the gc pressure
-// thresholds read their keys: only a positive decimal integer is valid;
-// anything else falls back to the default with the project's warning line.
+// thresholds read their keys: only a positive decimal integer up to the cap
+// (core.TmpMaxSizeCapMB, 1 TB) is valid; anything else falls back to the
+// default with the project's warning line. The cap keeps the MB-to-bytes
+// conversion of the callers from overflowing a signed integer.
 func doctorTmpMaxSizeMB(ctx *core.Config, env platform.Env) int {
 	raw := core.Cfg(ctx, doctorTmpMaxSizeKey, strconv.Itoa(doctorTmpMaxSizeDefaultMB), env)
 	if doctorTmpMaxSizeRE.MatchString(raw) {
-		if value, err := strconv.Atoi(raw); err == nil {
+		if value, err := strconv.Atoi(raw); err == nil && value <= core.TmpMaxSizeCapMB {
 			return value
 		}
 	}
@@ -248,33 +284,41 @@ func doctorTmpMaxSizeMB(ctx *core.Config, env platform.Env) int {
 
 // doctorTmpSizeWarning warns when the project's .tmp/ directory holds more
 // than tmp_max_size_mb megabytes, with the size and the limit; "at least"
-// when the bounded measurement stopped early. The measurement never follows
-// a symlink and stops after doctorTmpScanTimeout or doctorTmpScanMaxEntries
-// entries.
+// when the bounded measurement stopped early. When the budget ends before the
+// sum can reach the limit, the warning says the measurement is incomplete,
+// even below the limit. The measurement never follows a symlink, reads every
+// directory in bounded batches, and stops after doctorTmpScanTimeout or
+// doctorTmpScanMaxEntries entries; the clock starts before the first read.
 func doctorTmpSizeWarning(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	limitMB := doctorTmpMaxSizeMB(ctx, env)
+	// The cap doctorTmpMaxSizeMB enforces keeps this multiplication in range.
 	limit := int64(limitMB) * 1024 * 1024
 	tmp := filepath.Join(platform.ProjectRoot(env, cwd), ".tmp")
+	measure := newDoctorSizeMeasure()
 	info, err := os.Lstat(tmp)
 	if err != nil || !info.IsDir() {
 		return
 	}
-	measure := newDoctorSizeMeasure()
 	measure.walk(tmp)
-	if measure.size <= limit {
+	if measure.size > limit {
+		atLeast := ""
+		if measure.bounded {
+			atLeast = "at least "
+		}
+		s.Warning(fmt.Sprintf("%s holds %s%s, above %s=%d", tmp, atLeast, platform.HumanSize(measure.size), doctorTmpMaxSizeKey, limitMB))
 		return
 	}
-	atLeast := ""
 	if measure.bounded {
-		atLeast = "at least "
+		s.Warning(fmt.Sprintf("%s measurement incomplete: at least %s measured in %d entries; the scan stopped at its limit", tmp, platform.HumanSize(measure.size), measure.entries))
 	}
-	s.Warning(fmt.Sprintf("%s holds %s%s, above %s=%d", tmp, atLeast, platform.HumanSize(measure.size), doctorTmpMaxSizeKey, limitMB))
 }
 
 // doctorSizeMeasure is one bounded size measurement: regular files add their
-// logical size, directories are walked, symlinks are never followed (they
-// add nothing), and the measurement stops at the shared budget with the
-// bounded flag on.
+// logical size, directories are read in bounded batches and descended into,
+// symlinks are never followed (they add nothing), and the measurement stops
+// at the shared budget with the bounded flag on. The budget includes the
+// directory reads themselves: the clock starts before the first read of the
+// measurement.
 type doctorSizeMeasure struct {
 	size     int64
 	entries  int
@@ -290,26 +334,91 @@ func (m *doctorSizeMeasure) overBudget() bool {
 	return m.entries > doctorTmpScanMaxEntries || time.Now().After(m.deadline)
 }
 
-// walk sums the regular files under root, root included as an entry. An
-// entry is processed before the budget is checked, so the measurement that
-// stops at a bound still reports every byte it read before stopping.
+// walk sums the regular files under root, root counted as an entry. An entry
+// is processed before the budget is checked, so the measurement that stops at
+// a bound still reports every byte it read before stopping.
 func (m *doctorSizeMeasure) walk(root string) {
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // an unreadable entry is skipped, never fatal
-		}
-		m.entries++
-		if !d.IsDir() && d.Type().IsRegular() {
-			if info, err := d.Info(); err == nil {
-				m.size += info.Size()
-			}
-		}
+	f, err := os.Open(root)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	m.entries++
+	m.readDir(f)
+}
+
+// readDir reads the open directory in bounded batches until it ends or the
+// shared budget runs out, counting and processing every entry it reads: no
+// whole-directory read ever happens outside the budget.
+func (m *doctorSizeMeasure) readDir(f *os.File) {
+	for {
 		if m.overBudget() {
 			m.bounded = true
-			return filepath.SkipAll
+			return
 		}
-		return nil
-	})
+		list, err := f.ReadDir(doctorTmpScanBatch)
+		for _, d := range list {
+			m.entries++
+			switch {
+			case d.Type()&fs.ModeSymlink != 0:
+				// Never followed, adds nothing.
+			case d.IsDir():
+				if sub, err := os.Open(filepath.Join(f.Name(), d.Name())); err == nil {
+					m.readDir(sub)
+					sub.Close()
+				}
+			case d.Type().IsRegular():
+				if info, err := d.Info(); err == nil {
+					m.size += info.Size()
+				}
+			}
+			if m.overBudget() {
+				m.bounded = true
+				return
+			}
+		}
+		if err != nil || len(list) == 0 {
+			return
+		}
+	}
+}
+
+// scanTmpRoot reads one /tmp scan root in the same bounded batches and
+// appends to *matches its direct entries of the current user that carry the
+// project name, are not worker-exit roots, are not the project itself and are
+// aged enough. The scan root's own entries share the measure's budget: the
+// clock runs from this first read, and a symlink entry is named but never
+// followed.
+func (m *doctorSizeMeasure) scanTmpRoot(scanRoot, projectName, root string, now time.Time, matches *[]string) {
+	f, err := os.Open(scanRoot)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	for {
+		if m.overBudget() {
+			m.bounded = true
+			return
+		}
+		list, err := f.ReadDir(doctorTmpScanBatch)
+		for _, d := range list {
+			m.entries++
+			name := d.Name()
+			path := filepath.Join(scanRoot, name)
+			if !strings.HasPrefix(name, "wx-") && strings.Contains(name, projectName) && path != root {
+				if info, err := os.Lstat(path); err == nil && doctorTmpEntryOwned(info) && now.Sub(info.ModTime()) >= doctorTmpEntryMinAge {
+					*matches = append(*matches, path)
+				}
+			}
+			if m.overBudget() {
+				m.bounded = true
+				return
+			}
+		}
+		if err != nil || len(list) == 0 {
+			return
+		}
+	}
 }
 
 // addEntry measures one top-level path: a regular file adds its size, a
@@ -337,7 +446,10 @@ func (m *doctorSizeMeasure) addEntry(path string, info os.FileInfo) {
 // temporaries belong under <project>/.tmp/<task>/. The worker-exit roots
 // (wx-*) are excluded — gc already collects them. The check runs on darwin
 // and linux only, and not at all when the project folder name is shorter
-// than four characters. The project root itself is never an entry.
+// than four characters. The project root itself is never an entry. One
+// shared budget covers the scan roots' listing and the matched entries' size:
+// the clock starts before the first read, and a symlink is named but never
+// followed.
 func doctorTmpEntriesWarning(env platform.Env, cwd string, s *Say) {
 	if !doctorTmpEntriesAllowed {
 		return
@@ -348,35 +460,17 @@ func doctorTmpEntriesWarning(env platform.Env, cwd string, s *Say) {
 		return
 	}
 	now := platform.Now()
+	measure := newDoctorSizeMeasure()
 	matches := []string{}
 	for _, scanRoot := range doctorTmpScanRoots {
-		entries, err := os.ReadDir(scanRoot)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			entryName := entry.Name()
-			if strings.HasPrefix(entryName, "wx-") || !strings.Contains(entryName, name) {
-				continue
-			}
-			path := filepath.Join(scanRoot, entryName)
-			if path == root {
-				continue // the project itself is not a leftover entry
-			}
-			info, err := os.Lstat(path) // a symlink is named but never followed
-			if err != nil || !doctorTmpEntryOwned(info) {
-				continue
-			}
-			if now.Sub(info.ModTime()) < doctorTmpEntryMinAge {
-				continue
-			}
-			matches = append(matches, path)
+		measure.scanTmpRoot(scanRoot, name, root, now, &matches)
+		if measure.bounded {
+			break
 		}
 	}
 	if len(matches) == 0 {
 		return
 	}
-	measure := newDoctorSizeMeasure()
 	for _, path := range matches {
 		if info, err := os.Lstat(path); err == nil {
 			measure.addEntry(path, info)
