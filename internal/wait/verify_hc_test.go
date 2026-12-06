@@ -26,28 +26,34 @@ import (
 // fakeVerifyRunner is the fake ChildRunner of the Core verify tests: it
 // records every ChildRun it receives and writes the exit file (and, when
 // asked, the log) at the paths the test provides — the names the real
-// child's script would use for item n.
+// child's script would use for item n. The record model of F2/P3: `held`
+// marks the name as held by a record — RunChild refuses a held name with
+// FailureConflict, and an accepted RemoveFinishedChild releases it.
+// `removeScript` scripts the RemoveFinishedChild replies in call order; the
+// last entry repeats once the script runs out, and the empty script accepts
+// on the first call.
 type fakeVerifyRunner struct {
-	mu       sync.Mutex
-	runs     []transport.ChildRun
-	removed  []string
-	closed   []transport.Target
-	address  string
-	runErr   *transport.Failure
-	exitFile string
-	exitLine string
-	noExit   bool
-	logFile  string
-	logText  string
+	mu           sync.Mutex
+	runs         []transport.ChildRun
+	removed      []string
+	closed       []transport.Target
+	address      string
+	runErr       *transport.Failure
+	exitFile     string
+	exitLine     string
+	noExit       bool
+	logFile      string
+	logText      string
+	held         bool
+	removeScript []transport.Reply[bool]
 }
 
 func (f *fakeVerifyRunner) RunChild(ctx context.Context, run transport.ChildRun, call transport.Call) transport.Reply[string] {
 	f.mu.Lock()
 	f.runs = append(f.runs, run)
 	f.mu.Unlock()
-	if f.runErr != nil {
-		return transport.Reply[string]{Err: f.runErr}
-	}
+	// The child may run and write its files even when the reply to the
+	// caller is the unknown outcome (F2): the files come first.
 	if !f.noExit {
 		if f.exitFile != "" {
 			_ = os.WriteFile(f.exitFile, []byte(f.exitLine+"\n"), 0o600)
@@ -56,14 +62,37 @@ func (f *fakeVerifyRunner) RunChild(ctx context.Context, run transport.ChildRun,
 			_ = os.WriteFile(f.logFile, []byte(f.logText), 0o600)
 		}
 	}
+	if f.runErr != nil {
+		return transport.Reply[string]{Err: f.runErr}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.held {
+		return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureConflict, Message: "name taken"}}
+	}
+	f.held = true
 	return transport.Reply[string]{Value: f.address, Valid: true}
 }
 
 func (f *fakeVerifyRunner) RemoveFinishedChild(ctx context.Context, name string, call transport.Call) transport.Reply[bool] {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.removed = append(f.removed, name)
-	f.mu.Unlock()
-	return transport.Reply[bool]{Value: true, Valid: true}
+	var rep transport.Reply[bool]
+	switch {
+	case len(f.removeScript) == 0:
+		rep = transport.Reply[bool]{Value: true, Valid: true}
+	default:
+		i := len(f.removed) - 1
+		if i >= len(f.removeScript) {
+			i = len(f.removeScript) - 1
+		}
+		rep = f.removeScript[i]
+	}
+	if rep.Err == nil && rep.Value {
+		f.held = false
+	}
+	return rep
 }
 
 // fakeVerifyRuntime is the fake Runtime of the Core verify tests: it records
@@ -289,8 +318,14 @@ func TestVerifyCoreTimeoutClosesTheChild(t *testing.T) { // mutation: the timeou
 	resetVerifyConfigWarned(t)
 	dir := t.TempDir()
 	logDir := t.TempDir()
-	// The fake never writes the exit file: the poll runs until the bound.
-	runner := &fakeVerifyRunner{address: "addr-9", noExit: true}
+	// The fake never writes the exit file: the poll runs until the bound, and
+	// the child is live — every name-based removal refuses, so the cleanup
+	// retries and ends in the address-based Close.
+	runner := &fakeVerifyRunner{
+		address:      "addr-9",
+		noExit:       true,
+		removeScript: []transport.Reply[bool]{{Valid: true}},
+	}
 	installVerifyCoreServices(t, runner)
 	v := briefverify.Verify{Line: 7, Command: "sleep 30", Expect: "exit", ExitCode: 0}
 	item := runVerifyItem(dir, logDir, "worker", 1, v, 1*time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))
@@ -300,13 +335,13 @@ func TestVerifyCoreTimeoutClosesTheChild(t *testing.T) { // mutation: the timeou
 	}
 	runner.mu.Lock()
 	closed := runner.closed
-	removed := runner.removed
+	removed := len(runner.removed)
 	runner.mu.Unlock()
 	if len(closed) != 1 || closed[0].ID != "addr-9" {
 		t.Fatalf("closed = %v, want one Close with the RunChild address addr-9", closed)
 	}
-	if len(removed) != 1 || removed[0] != "verify-worker-1" {
-		t.Fatalf("removed = %v, want [verify-worker-1]", removed)
+	if removed < 2 {
+		t.Fatalf("the name-based removal was tried %d times, want the bounded retry", removed)
 	}
 }
 
@@ -452,5 +487,161 @@ func TestVerifyCoreScriptRunsOnHostBash(t *testing.T) { // mutation: the script'
 				t.Fatalf("log %q lacks %q", data, tc.logHas)
 			}
 		})
+	}
+}
+
+func TestVerifyCoreMissingProgramNotRun(t *testing.T) { // mutation: the child launches without resolving the program
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	missing := "soho-nonexistent-s587b1-f1-test"
+	v := briefverify.Verify{Line: 7, Command: missing, Expect: "exit", ExitCode: 127}
+	// Core path: the program does not resolve, so no child is launched.
+	logDir := t.TempDir()
+	runner := &fakeVerifyRunner{address: "addr-1", exitFile: filepath.Join(logDir, "1.exit"), exitLine: "soho-verify-exit=127"}
+	installVerifyCoreServices(t, runner)
+	coreItem := runVerifyItem(dir, logDir, "worker", 1, v, 30*time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))
+	coreStatus, coreReason := verifyItemFields(t, coreItem)
+	if coreStatus != "not-run" || !strings.HasPrefix(coreReason, "start failed: ") {
+		t.Fatalf("status=%q reason=%q, want not-run with a start failed reason", coreStatus, coreReason)
+	}
+	runner.mu.Lock()
+	runs := len(runner.runs)
+	runner.mu.Unlock()
+	if runs != 0 {
+		t.Fatalf("%d ChildRuns recorded, want none", runs)
+	}
+	// Gate path: the same refusal text, because the gate fails to start the
+	// same program the same way.
+	gateItem := runVerifyItem(t.TempDir(), t.TempDir(), "worker", 1, v, 30*time.Second, nil)
+	gateStatus, gateReason := verifyItemFields(t, gateItem)
+	if gateStatus != "not-run" {
+		t.Fatalf("gate status=%q reason=%q, want not-run", gateStatus, gateReason)
+	}
+	if coreReason != gateReason {
+		t.Fatalf("the two paths disagree: core=%q gate=%q", coreReason, gateReason)
+	}
+	// A separator name resolves relative to the item's directory: the same
+	// agreement holds for the gate's fork/exec text.
+	sep := briefverify.Verify{Line: 7, Command: "./no-such-prog-s587b1-f1", Expect: "exit", ExitCode: 127}
+	sepCore := runVerifyItem(dir, t.TempDir(), "worker", 1, sep, 30*time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))
+	sepCoreStatus, sepCoreReason := verifyItemFields(t, sepCore)
+	sepGate := runVerifyItem(dir, t.TempDir(), "worker", 1, sep, 30*time.Second, nil)
+	sepGateStatus, sepGateReason := verifyItemFields(t, sepGate)
+	if sepCoreStatus != "not-run" || sepGateStatus != "not-run" || sepCoreReason != sepGateReason {
+		t.Fatalf("separator name: core=%q/%q gate=%q/%q, want both not-run with the same text", sepCoreStatus, sepCoreReason, sepGateStatus, sepGateReason)
+	}
+	// A program that exists and exits 127 keeps its legitimate exit: the
+	// resolution does not refuse it, on either path.
+	awk := briefverify.Verify{Line: 7, Command: "awk BEGIN{exit(127)}", Expect: "exit", ExitCode: 127}
+	awkRunner := &fakeVerifyRunner{address: "addr-1", exitFile: filepath.Join(logDir, "2.exit"), exitLine: "soho-verify-exit=127"}
+	installVerifyCoreServices(t, awkRunner)
+	awkCore := runVerifyItem(dir, logDir, "worker", 2, awk, 30*time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))
+	awkCoreStatus, awkCoreReason := verifyItemFields(t, awkCore)
+	if awkCoreStatus != "verified" || awkCoreReason != "" {
+		t.Fatalf("core awk: status=%q reason=%q, want verified (the legitimate exit 127)", awkCoreStatus, awkCoreReason)
+	}
+	awkGate := runVerifyItem(dir, t.TempDir(), "worker", 1, awk, 30*time.Second, nil)
+	awkGateStatus, awkGateReason := verifyItemFields(t, awkGate)
+	if awkGateStatus != "verified" || awkGateReason != "" {
+		t.Fatalf("gate awk: status=%q reason=%q, want verified (the legitimate exit 127)", awkGateStatus, awkGateReason)
+	}
+}
+
+func TestVerifyCoreUnknownOutcome(t *testing.T) { // mutation: the unknown outcome gives up at once
+	resetVerifyConfigWarned(t)
+	dir := t.TempDir()
+	v := briefverify.Verify{Line: 7, Command: "true", Expect: "exit", ExitCode: 0}
+	unknown := &transport.Failure{Kind: transport.FailureRunOutcomeUnknown, Message: "outcome unknown"}
+	// The exit file carries the result even though the launch reply was the
+	// unknown outcome: the child ran, and the wait kept polling.
+	t.Run("exit-file-gives-the-result", func(t *testing.T) {
+		logDir := t.TempDir()
+		runner := &fakeVerifyRunner{address: "", runErr: unknown, exitFile: filepath.Join(logDir, "1.exit"), exitLine: "soho-verify-exit=0"}
+		installVerifyCoreServices(t, runner)
+		item := runVerifyItem(dir, logDir, "worker", 1, v, 30*time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))
+		status, reason := verifyItemFields(t, item)
+		if status != "verified" || reason != "" {
+			t.Fatalf("status=%q reason=%q, want the exit file's result verified", status, reason)
+		}
+		runner.mu.Lock()
+		closed := len(runner.closed)
+		removed := runner.removed
+		runner.mu.Unlock()
+		if closed != 0 {
+			t.Fatalf("%d Close calls without an address, want none", closed)
+		}
+		if len(removed) != 1 || removed[0] != "verify-worker-1" {
+			t.Fatalf("removed = %v, want [verify-worker-1]", removed)
+		}
+	})
+	// Without the exit file the outcome stays unknown after the poll: the
+	// wait never gave up early, and there is no address to close.
+	t.Run("no-exit-file-is-child-outcome-unknown", func(t *testing.T) {
+		logDir := t.TempDir()
+		runner := &fakeVerifyRunner{address: "", runErr: unknown, noExit: true, removeScript: []transport.Reply[bool]{{Valid: true}}}
+		installVerifyCoreServices(t, runner)
+		item := runVerifyItem(dir, logDir, "worker", 1, v, 1*time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))
+		status, reason := verifyItemFields(t, item)
+		if status != "not-run" || reason != "child outcome unknown" {
+			t.Fatalf("status=%q reason=%q, want not-run child outcome unknown", status, reason)
+		}
+		runner.mu.Lock()
+		closed := len(runner.closed)
+		removed := len(runner.removed)
+		runner.mu.Unlock()
+		if closed != 0 {
+			t.Fatalf("%d Close calls without an address, want none", closed)
+		}
+		if removed < 2 {
+			t.Fatalf("the name-based removal was tried %d times, want the bounded retry", removed)
+		}
+	})
+}
+
+func TestVerifyCoreCleanupRaceSecondReportNoNameTaken(t *testing.T) { // mutation: the single removal abandons the record
+	resetVerifyConfigWarned(t)
+	dir := t.TempDir()
+	logDir := t.TempDir()
+	// The review's order, fixed: the exit file appears while the backend has
+	// not yet marked the child finished — the first removal refuses, the
+	// bounded retry accepts. The next report reuses the same name (same agent
+	// and index) and must not meet name_taken.
+	runner := &fakeVerifyRunner{
+		address:  "addr-1",
+		exitFile: filepath.Join(logDir, "1.exit"),
+		exitLine: "soho-verify-exit=0",
+		removeScript: []transport.Reply[bool]{
+			{Valid: true},              // the finished record is not visible yet
+			{Value: true, Valid: true}, // the retry accepts and releases the name
+		},
+	}
+	installVerifyCoreServices(t, runner)
+	v := briefverify.Verify{Line: 7, Command: "true", Expect: "exit", ExitCode: 0}
+	child := verifyCorePath(verifyCoreCtx(), verifyCoreEnv())
+	first := runVerifyItem(dir, logDir, "worker", 1, v, 30*time.Second, child)
+	firstStatus, firstReason := verifyItemFields(t, first)
+	if firstStatus != "verified" || firstReason != "" {
+		t.Fatalf("first: status=%q reason=%q, want verified", firstStatus, firstReason)
+	}
+	second := runVerifyItem(dir, logDir, "worker", 1, v, 30*time.Second, child)
+	secondStatus, secondReason := verifyItemFields(t, second)
+	if secondStatus != "verified" || secondReason != "" {
+		t.Fatalf("second: status=%q reason=%q, want verified — the name was still held", secondStatus, secondReason)
+	}
+	runner.mu.Lock()
+	runs := len(runner.runs)
+	removed := runner.removed
+	runner.mu.Unlock()
+	if runs != 2 {
+		t.Fatalf("%d ChildRuns recorded, want 2 (the second report launched)", runs)
+	}
+	for i, name := range removed {
+		if name != "verify-worker-1" {
+			t.Fatalf("removed[%d] = %q, want verify-worker-1", i, name)
+		}
+	}
+	if len(removed) != 3 {
+		t.Fatalf("%d removal calls, want 3 (two on the race, one accepted on the second report)", len(removed))
 	}
 }

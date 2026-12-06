@@ -10,7 +10,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -128,6 +130,14 @@ func verifyCoreScript(command, logPath, exitPath string) string {
 // like the gate path does: the expected exit against the exit file, the
 // expected text against the log the child teed.
 func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v briefverify.Verify, timeout time.Duration) *jsonjs.Object {
+	// F1: the program resolves before the child launches — a missing program
+	// is a start failure on the gate path, while bash would report its exit
+	// 127 as if the program had run. An unresolvable program refuses the
+	// item with the gate's start-failure text, without launching anything.
+	fields := strings.Fields(v.Command)
+	if err := resolveVerifyProgram(fields[0], dir); err != nil {
+		return verifyItem(v, "not-run", "start failed: "+err.Error())
+	}
 	logPath := filepath.Join(logDir, strconv.Itoa(n)+".log")
 	exitPath := filepath.Join(logDir, strconv.Itoa(n)+".exit")
 	name := verifyChildName(agent, n)
@@ -140,22 +150,95 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 		OutliveCaller: false,
 		StateDir:      child.stateDir,
 	}, transport.Call{})
-	if rep.Err != nil {
+	// F2: an unknown outcome means the request went out and the child may be
+	// running: the wait does not give up, it keeps polling the exit file like
+	// a normal launch and reports what the end shows. Every other RunChild
+	// failure — a name conflict, a validation — refuses the item at once.
+	unknown := rep.Err != nil && rep.Err.Kind == transport.FailureRunOutcomeUnknown
+	if rep.Err != nil && !unknown {
 		_ = child.runner.RemoveFinishedChild(context.Background(), name, transport.Call{})
 		return verifyItem(v, "not-run", "child failed: "+rep.Err.Error())
 	}
 	exit, ok := waitForVerifyExit(exitPath, timeout)
+	// F2/P3: at the end, normal or timeout, the child's record is cleaned by
+	// name first and by address last.
+	cleanupVerifyChild(child, name, rep.Value)
 	if !ok {
-		// Decision 6: the bound expired — the runtime closes the child (hc
-		// kill + hc rm) and the item is not-run (timeout).
-		child.runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
-		_ = child.runner.RemoveFinishedChild(context.Background(), name, transport.Call{})
+		if unknown {
+			// No exit file by the bound: the child's outcome stays unknown.
+			return verifyItem(v, "not-run", "child outcome unknown")
+		}
+		// Decision 6: the bound expired — the item is not-run (timeout); the
+		// cleanup above closed the child through its address.
 		return verifyItem(v, "not-run", "timeout")
 	}
-	// Decision 6: after any end the finished child's record is removed; its
-	// failure is never the item's failure.
-	_ = child.runner.RemoveFinishedChild(context.Background(), name, transport.Call{})
 	return compareVerifyCoreResult(v, exit, logPath)
+}
+
+// verifyChildCleanupBound is how long the post-item child cleanup retries the
+// name-based removal, and verifyChildCleanupRetry the pause between attempts
+// (F2/P3): the exit file can appear before the backend marks the child
+// finished, so one refusal must not abandon the record.
+const (
+	verifyChildCleanupBound = 2 * time.Second
+	verifyChildCleanupRetry = 100 * time.Millisecond
+)
+
+// cleanupVerifyChild cleans the child's record after the item ended, normal
+// or timeout (F2 and its P3): the name-based RemoveFinishedChild is retried
+// for up to 2s, because the exit file can appear before the backend marks
+// the child finished; when it is still not accepted, the runtime closes the
+// child by its RunChild address — Close serves a live and a finished child
+// alike (hc kill + hc rm). An empty address — the unknown-outcome launch
+// never got one — leaves only the name-based removal; the transport has no
+// API that closes a live child by name.
+func cleanupVerifyChild(child *verifyCore, name, address string) {
+	deadline := time.Now().Add(verifyChildCleanupBound)
+	for {
+		rep := child.runner.RemoveFinishedChild(context.Background(), name, transport.Call{})
+		if rep.Err == nil && rep.Value {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(verifyChildCleanupRetry)
+	}
+	if address != "" {
+		child.runtime.Close(context.Background(), transport.Target{ID: address}, transport.Call{})
+	}
+}
+
+// resolveVerifyProgram resolves the command's program the way the gate's
+// exec.Command would (F1): a name without a separator is looked up with
+// exec.LookPath — the same lookup the gate's start performs — and a name
+// with a separator is the path the child execs, relative to the item's
+// directory when it is not absolute. The refusal error carries the gate's
+// start-failure shape (fork/exec <name>: <cause>), so both paths report a
+// missing program with the same text.
+func resolveVerifyProgram(name, dir string) error {
+	if !strings.ContainsAny(name, `/\`) {
+		_, err := exec.LookPath(name)
+		return err
+	}
+	path := name
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, name)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			pathErr.Op = "fork/exec"
+			pathErr.Path = name
+			return pathErr
+		}
+		return err
+	}
+	if info.IsDir() || info.Mode()&0o111 == 0 {
+		return &fs.PathError{Op: "fork/exec", Path: name, Err: fs.ErrPermission}
+	}
+	return nil
 }
 
 // waitForVerifyExit polls the child's exit file every 200ms until it carries
