@@ -85,7 +85,7 @@ func newWaitHcFixture(t *testing.T, sendCode int, sendStderr string) *waitHcFixt
 		{Argv: []string{"read", "worker", "--lines", "40"}, ArgvPrefix: true, Stdout: hcWaitReadRecord},
 		{Argv: []string{"send", "--help"}, Stdout: hcWaitGuardHelp},
 		{Argv: []string{"schema", "--json"}, Stdout: hcWaitGuardSchema},
-		{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Code: sendCode, Stderr: sendStderr},
+		{Argv: []string{"send", "--if", "idle", "--json", "--", "t7"}, ArgvPrefix: true, Code: sendCode, Stderr: sendStderr},
 	}); err != nil {
 		t.Fatal(err)
 	}

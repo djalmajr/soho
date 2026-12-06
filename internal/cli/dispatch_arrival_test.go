@@ -76,6 +76,9 @@ func newDispatchArrivalFixture(t *testing.T, initialMode string, initialSeq, nex
 		fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true},
 		fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped"}, ArgvPrefix: true, Stdout: recent},
 		fakecli.Rule{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
+		// The capacity continue goes to the roster row's terminal address,
+		// never the agent name (SOH-588 F1).
+		fakecli.Rule{Argv: []string{"agent", "prompt", "w0test:p0a"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
 		fakecli.Rule{Argv: []string{"pane", "title"}, ArgvPrefix: true, Code: 1},
 	)
 	if _, err := fakecli.Install(t, bin, "herdr", rules); err != nil {
