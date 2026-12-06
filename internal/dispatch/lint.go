@@ -1284,14 +1284,16 @@ func scopeQueryFields(command string) []string {
 	return append([]string{"ls-files", "-z"}, fields[2:]...)
 }
 
-// scopeQueryWait ends one started query: it returns the error cmd.Wait
-// reports and whether the query's deadline had expired by then. The
-// production path waits for the real child; a test replaces it to exercise
-// the timeout classification on every host — Windows ends a killed process
-// with exit code 1, so a test must depend neither on the signal the host
-// reports nor on a real 1 ns deadline (SOH-636).
-var scopeQueryWait = func(cmd *exec.Cmd, ctx context.Context) (error, bool) {
-	return cmd.Wait(), ctx.Err() != nil
+// scopeQueryContext builds the context that bounds one query: the production
+// path applies the timeout the budget selected — min(scopeQueryTimeout, the
+// remaining total budget, SOH-621 decision 3) — through context.WithTimeout,
+// so the query's only cancellation source is its deadline. A test replaces it
+// to cancel a started query deterministically and to read the selected
+// duration at the boundary where production applies it; the real
+// exec.CommandContext kill and Wait stay in the path the tests exercise
+// (SOH-636).
+var scopeQueryContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 // scopeQueryStop classifies one finished query (SOH-636). The expired
@@ -1346,7 +1348,7 @@ func runScopeQuery(env platform.Env, tree string, fields []string, timeout time.
 	if !ok {
 		return scopeQueryResult{GitErr: "git executable not found"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := scopeQueryContext(timeout)
 	defer cancel()
 	// The git-level flags stay before the subcommand: -c core.pager=cat pins
 	// the pager to a harmless program — never the user's core.pager — and
@@ -1407,12 +1409,12 @@ func runScopeQuery(env platform.Env, tree string, fields []string, timeout time.
 			}
 		}
 	}
-	waitErr, timedOut := scopeQueryWait(cmd, ctx)
+	waitErr := cmd.Wait()
 	if result.Stopped == "" {
 		// SOH-636: the expired deadline is classified before the exit code
 		// (scopeQueryStop), because a killed process reports exit code 1 on
 		// Windows — the same code git grep uses for "no match".
-		result.Stopped, result.GitErr = scopeQueryStop(waitErr, timeout, timedOut, stderr.String())
+		result.Stopped, result.GitErr = scopeQueryStop(waitErr, timeout, ctx.Err() != nil, stderr.String())
 	}
 	return result
 }
