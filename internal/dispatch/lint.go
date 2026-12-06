@@ -1110,6 +1110,62 @@ func ownedItemLintWarnings(brief, tree string, lines []string) []string {
 // the production path never changes it; a test injects a shorter bound.
 var scopeQueryTimeout = 5 * time.Second
 
+// scopeTotalBudget bounds the Scope queries of one brief together (SOH-621
+// decision 3): N slow queries used to hold the dispatch for N ×
+// scopeQueryTimeout; once the brief's queries have spent the budget the
+// remaining ones do not run and the lint warns once instead. The production
+// path never changes it; a test injects a shorter budget.
+var scopeTotalBudget = 20 * time.Second
+
+// now is the clock the total budget reads (SOH-621 decision 3): the
+// production path never changes it; a test swaps it to freeze or step time.
+var now = time.Now
+
+// scopeBudget tracks the total time the scope queries of one brief spend
+// (SOH-621 decision 3): the first query starts the clock, every query asks
+// allow for the timeout it runs with — min(scopeQueryTimeout, the remaining
+// budget) — and once the budget is spent allow refuses, counting the query
+// as not run, so the lint warns once with the total instead of holding the
+// dispatch for every remaining query.
+type scopeBudget struct {
+	start   time.Time
+	started bool
+	stopped bool
+	// notRun counts the queries the spent budget kept from running.
+	notRun int
+	// spentAfter is the time from the first query when the budget was found
+	// spent — the seconds the stop warning names, truncated to whole
+	// seconds.
+	spentAfter time.Duration
+}
+
+// allow returns the timeout one query runs with and whether it may run at
+// all. The first call starts the clock; later calls compare the budget with
+// the elapsed time and stop the whole run once it is spent. Once stopped,
+// every call refuses and counts, without reading the clock again.
+func (b *scopeBudget) allow() (time.Duration, bool) {
+	if b.stopped {
+		b.notRun++
+		return 0, false
+	}
+	at := now()
+	elapsed := time.Duration(0)
+	if b.started {
+		elapsed = at.Sub(b.start)
+		if scopeTotalBudget-elapsed <= 0 {
+			b.stopped, b.spentAfter, b.notRun = true, elapsed, 1
+			return 0, false
+		}
+	} else {
+		b.start, b.started = at, true
+	}
+	timeout := scopeQueryTimeout
+	if remaining := scopeTotalBudget - elapsed; remaining < timeout {
+		timeout = remaining
+	}
+	return timeout, true
+}
+
 // The output limits of one query (decision 2): at most scopeQueryMaxPaths
 // paths or scopeQueryMaxBytes bytes of output. Above either the query is
 // stopped or truncated and the lint warns; the limit never refuses. A test
@@ -1132,10 +1188,11 @@ type scopeQueryResult struct {
 }
 
 // scopeLint runs the scope lines of one edit-role brief (SOH-597 stage 1).
-// It returns the warnings — the stop and git-failure notices and the sweep
-// word notice, none of which ever refuses, strict included — and the entries
-// of the fault list (MissingMessage): the malformed scope lines and the
-// paths the queries found outside Owned files.
+// It returns the warnings — the stop and git-failure notices, the total-budget
+// stop (SOH-621 decision 3) and the sweep word notice, none of which ever
+// refuses, strict included — and the entries of the fault list
+// (MissingMessage): the malformed scope lines and the paths the queries found
+// outside Owned files.
 func scopeLint(brief, body string, aliases map[string][]string, lintTree string, env platform.Env) (warnings, missing []string) {
 	scope := briefscope.Parse(body)
 	// Decision 4: a brief that asks for a sweep without declaring how the
@@ -1167,8 +1224,13 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 		return warnings, missing
 	}
 	owned := scopeOwnedItems(body, aliases, lintTree)
+	budget := &scopeBudget{}
 	for _, q := range scope.Queries {
-		result := runScopeQuery(env, lintTree, scopeQueryFields(q.Command))
+		timeout, ok := budget.allow()
+		if !ok {
+			continue
+		}
+		result := runScopeQuery(env, lintTree, scopeQueryFields(q.Command), timeout)
 		if result.Stopped != "" {
 			warnings = append(warnings, fmt.Sprintf("Scope query line %d stopped at %s", q.Line, result.Stopped))
 		}
@@ -1181,7 +1243,11 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 	}
 	for _, r := range scope.Removes {
 		for _, ident := range r.Identifiers {
-			result := runScopeQuery(env, lintTree, []string{"grep", "-l", "-z", "-F", "-e", ident})
+			timeout, ok := budget.allow()
+			if !ok {
+				continue
+			}
+			result := runScopeQuery(env, lintTree, []string{"grep", "-l", "-z", "-F", "-e", ident}, timeout)
 			if result.Stopped != "" {
 				warnings = append(warnings, fmt.Sprintf("Removes '%s' stopped at %s", ident, result.Stopped))
 			}
@@ -1192,6 +1258,12 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 				missing = append(missing, fmt.Sprintf("Removes '%s' is still used in %d path(s) outside Owned files: %s", ident, len(outside), scopeListPaths(outside)))
 			}
 		}
+	}
+	if budget.stopped {
+		// SOH-621 decision 3: the stop warns once, in every mode, with the
+		// seconds elapsed from the first query and the queries left — it
+		// never joins the fault list.
+		warnings = append(warnings, fmt.Sprintf("Scope checks stopped after %ds; %d query(ies) not run", int64(budget.spentAfter.Seconds()), budget.notRun))
 	}
 	return warnings, missing
 }
@@ -1218,11 +1290,12 @@ func scopeQueryFields(command string) []string {
 // redirecting ones (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
 // GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_CONFIG* and
 // GIT_EXEC_PATH) — the way ReferenceGit does, keeps GIT_CONFIG_NOSYSTEM=1,
-// the bound is scopeQueryTimeout and the output is read entry by entry
-// against the path and byte limits: above either, the query is stopped and
-// the paths found so far are kept — they are real findings, the limit bounds
-// the query, never the comparison.
-func runScopeQuery(env platform.Env, tree string, fields []string) scopeQueryResult {
+// the bound is the timeout the caller passes — min(scopeQueryTimeout, the
+// remaining total budget, SOH-621 decision 3) — and the output is read entry
+// by entry against the path and byte limits: above either, the query is
+// stopped and the paths found so far are kept — they are real findings, the
+// limit bounds the query, never the comparison.
+func runScopeQuery(env platform.Env, tree string, fields []string, timeout time.Duration) scopeQueryResult {
 	clean := env.Clone()
 	for key := range clean {
 		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
@@ -1234,7 +1307,7 @@ func runScopeQuery(env platform.Env, tree string, fields []string) scopeQueryRes
 	if !ok {
 		return scopeQueryResult{GitErr: "git executable not found"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), scopeQueryTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	// The git-level flags stay before the subcommand: -c core.pager=cat pins
 	// the pager to a harmless program — never the user's core.pager — and
@@ -1297,7 +1370,7 @@ func runScopeQuery(env platform.Env, tree string, fields []string) scopeQueryRes
 		case errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1:
 			// The grep exit 1 is "no result", not a failure.
 		case ctx.Err() != nil:
-			result.Stopped = scopeQueryTimeout.String() + " timeout"
+			result.Stopped = timeout.String() + " timeout"
 		case errors.As(waitErr, &exitErr):
 			result.GitErr = scopeFirstLine(stderr.String())
 			if result.GitErr == "" {

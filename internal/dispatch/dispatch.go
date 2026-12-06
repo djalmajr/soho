@@ -169,10 +169,10 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 
 // scopeProbeRuleFor is the worker scope probe of the composed prompt (SOH-597
 // stage 2, decision 1; review F2): when the brief carries well-formed Scope
-// query: or Removes: lines, an edit role runs exactly those checks as its
-// first step before editing — each query exactly as written, each valid
-// Removes identifier as `git grep -n -F -e <ident>`. Malformed lines never
-// enter the probe, and without any valid line the prompt is unchanged.
+// query: or Removes: lines, an edit role runs those checks as its first step
+// before editing — each query as written, each valid Removes identifier as
+// `git grep -n -F -e '<ident>'`, safe to quote because parseRemoves refuses
+// space, quote, control and shell tokens (SOH-622); malformed lines never enter, and with no valid line the prompt is unchanged.
 func scopeProbeRuleFor(briefRaw string) string {
 	scope := briefscope.Parse(briefRaw)
 	checks := make([]string, 0, len(scope.Queries)+len(scope.Removes))
@@ -181,7 +181,7 @@ func scopeProbeRuleFor(briefRaw string) string {
 	}
 	for _, r := range scope.Removes {
 		for _, ident := range r.Identifiers {
-			checks = append(checks, "git grep -n -F -e "+ident)
+			checks = append(checks, "git grep -n -F -e '"+ident+"'")
 		}
 	}
 	if len(checks) == 0 {
