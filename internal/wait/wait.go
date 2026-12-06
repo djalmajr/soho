@@ -1113,7 +1113,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			if retiredWorkerBlocked(sd, agent) {
 				return "blocked"
 			}
-			sent := svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: prompt}, transport.Call{})
+			sent := rosterAddressSend(svc, sd, agent, prompt)
 			if sent.Err != nil {
 				switch sent.Err.Kind {
 				case transport.FailureBlocked:

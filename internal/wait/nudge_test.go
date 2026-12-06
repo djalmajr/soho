@@ -7,17 +7,21 @@ package wait
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/djalmajr/soho/internal/collaboration"
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 const (
@@ -37,9 +41,11 @@ func nudgeGuardRules() []fakecli.Rule {
 	}
 }
 
-// nudgeSendRule is the terminal send the push goes through.
+// nudgeSendRule is the terminal send the push goes through — to the roster
+// row's terminal address (p0a in the fixture), never to the agent name (the
+// 1st-review fix F1).
 func nudgeSendRule() fakecli.Rule {
-	return fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: hcNudgeSendOK}
+	return fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", "p0a"}, ArgvPrefix: true, Stdout: hcNudgeSendOK}
 }
 
 // newNudgeFixture is the hcWakeFixture the push tests share: reportMode
@@ -200,9 +206,11 @@ func TestNudgePushesStoppedWorkerAndKeepsWatching(t *testing.T) {
 	if len(sends) != 1 {
 		t.Fatalf("sends=%d (%#v), want exactly one push; out=%q stderr=%q", len(sends), sends, out, stderr)
 	}
-	want := []string{"send", "--if", "idle", "--json", "--", "worker", nudgeMessage(f.report)}
+	// The 1st-review fix F1: the argv names the roster row's terminal
+	// address (p0a), never the agent name.
+	want := []string{"send", "--if", "idle", "--json", "--", "p0a", nudgeMessage(f.report)}
 	if !equalArgv(sends[0].Argv, want) {
-		t.Fatalf("send argv %#v, want %#v (the fixed message with the report path)", sends[0].Argv, want)
+		t.Fatalf("send argv %#v, want %#v (the fixed message to the roster address with the report path)", sends[0].Argv, want)
 	}
 	if friction := nudgeFriction(t, f); !strings.Contains(friction, "nudged worker (1/2): no report at "+f.report) {
 		t.Fatalf("friction log lacks the push warning: %q", friction)
@@ -443,7 +451,7 @@ func TestNudgeRefusedSendDoesNotConsumeBudget(t *testing.T) {
 			f := newNudgeFixture(t)
 			f.installNudgeHc(t,
 				fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeIdle7},
-				fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Call: 1, Code: tc.code, Stderr: tc.stderr},
+				fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", "p0a"}, ArgvPrefix: true, Call: 1, Code: tc.code, Stderr: tc.stderr},
 				nudgeSendRule(),
 			)
 			code, out, stderrOut := f.runWait(t, true, 0)
@@ -674,4 +682,318 @@ func jsonQuote(s string) string {
 		panic(err)
 	}
 	return string(data)
+}
+
+// TestNudgeAndCapacityContinueTargetTheRosterAddress is the 1st-review fix
+// F1's test: both neutral sends wait makes — the stalled-worker push and the
+// provider-capacity continue — go to the terminal address recorded in the
+// roster row, never to the agent name. The nudge fixture records the worker
+// at pane p0a; the capacity fixture records it at terminal t7. Every send
+// argv must carry the row's address; the name is never the target.
+func TestNudgeAndCapacityContinueTargetTheRosterAddress(t *testing.T) {
+	t.Run("the nudge push", func(t *testing.T) {
+		f := newNudgeFixture(t)
+		f.installNudgeHc(t,
+			fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeIdle7},
+			nudgeSendRule(),
+			// The name-target rule answers the pre-fix send so the argv
+			// assertion below — never the fixture — decides the outcome.
+			fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: hcNudgeSendOK},
+		)
+		code, out, stderr := f.runWait(t, true, 0)
+		if code != 6 {
+			t.Fatalf("code=%d out=%q stderr=%q, want the settled-no-report exit 6", code, out, stderr)
+		}
+		sends := nudgeSends(t, f)
+		if len(sends) != 2 {
+			t.Fatalf("sends=%d, want the two accepted pushes", len(sends))
+		}
+		for i, s := range sends {
+			if len(s.Argv) < 6 || s.Argv[5] != "p0a" {
+				t.Fatalf("send %d argv %#v, want the roster address p0a as the target, never the name", i, s.Argv)
+			}
+		}
+		f.assertNoHerdr(t)
+	})
+	t.Run("the capacity continue", func(t *testing.T) {
+		base := t.TempDir()
+		sd := filepath.Join(base, "state", "sX")
+		bin := filepath.Join(base, "bin")
+		for _, dir := range []string{filepath.Join(sd, "wait"), filepath.Join(base, "home")} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The roster row records the worker at terminal t7 — the address
+		// the continue must target, distinct from the agent name.
+		if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\nworker\tt7\tcodex\timplementer\topenai\t1\t\t\tgpt-5\ttask\timplementer\t\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		report := filepath.Join(sd, "reports", "worker.md")
+		if err := os.WriteFile(filepath.Join(sd, "last-report-worker"), []byte(report+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fakecli.Install(t, bin, "hc", []fakecli.Rule{
+			{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: hcWaitCaller},
+			{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWaitWorker},
+			{Argv: []string{"read", "worker", "--lines", "0", "--json"}, ArgvPrefix: true, Stdout: hcWaitReadRecord},
+			{Argv: []string{"read", "worker", "--lines", "40", "--json"}, ArgvPrefix: true, Stdout: hcWaitReadRecord},
+			{Argv: []string{"send", "--help"}, Stdout: hcWaitGuardHelp},
+			{Argv: []string{"schema", "--json"}, Stdout: hcWaitGuardSchema},
+			{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: hcWaitWorker},
+			{Argv: []string{"send", "--if", "idle", "--json", "--", "t7"}, ArgvPrefix: true, Stdout: hcNudgeSendOK},
+			// The name-target rule answers the pre-fix send so the argv
+			// assertion below — never the fixture — decides the outcome.
+			{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: hcNudgeSendOK},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fakecli.Install(t, bin, "herdr", nil); err != nil {
+			t.Fatal(err)
+		}
+		env := platform.Env{
+			"PATH": bin, "HOME": filepath.Join(base, "home"), "USERPROFILE": filepath.Join(base, "home"),
+			"TMPDIR": base, "SOHO_DIR": filepath.Join(base, "state"),
+			"SOHO_FAKECLI_CONFIG": bin,
+			"SOHO_TRANSPORT":      "hc", "HC_TERMINAL_ID": "t1",
+			"SOHO_PROVIDER_RETRIES": "1", "SOHO_PROVIDER_RETRY_DELAY": "0",
+		}
+		ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+		fixed := time.Unix(2_000_000_000, 0)
+		oldNow, oldOut, oldErr, oldFriction := platform.Now, platform.Stdout, platform.Stderr, frictionLogFile
+		var out, stderr bytes.Buffer
+		platform.Stdout, platform.Stderr = &out, &stderr
+		SetFrictionLogFile(filepath.Join(base, "friction.log"))
+		platform.Now = func() time.Time { return fixed }
+		t.Cleanup(func() {
+			platform.Now, platform.Stdout, platform.Stderr = oldNow, oldOut, oldErr
+			SetFrictionLogFile(oldFriction)
+		})
+		// Probe 1 records the provider target, probe 2 the capacity-at
+		// marker, probe 3 sends the continue (the wait_hc fixture's flow).
+		for i := 0; i < 3; i++ {
+			if got := ProbeAgent(sd, "worker", "", ctx, env); got != "working" {
+				t.Fatalf("probe %d = %q, want working (provider marker, capacity-at marker, then the sent continue)", i+1, got)
+			}
+		}
+		calls, err := fakecli.ReadCalls(filepath.Join(bin, "hc.calls.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sends := 0
+		for _, c := range calls {
+			if len(c.Argv) > 1 && c.Argv[0] == "send" && c.Argv[1] != "--help" {
+				sends++
+				if len(c.Argv) < 6 || c.Argv[5] != "t7" {
+					t.Fatalf("continue argv %#v, want the roster address t7 as the target, never the name", c.Argv)
+				}
+			}
+		}
+		if sends != 1 {
+			t.Fatalf("sends=%d, want the one continue", sends)
+		}
+		if got, err := os.ReadFile(filepath.Join(sd, "wait", "worker.capacity-retries")); err != nil || string(got) != "1\n" {
+			t.Fatalf("capacity-retries=%q err=%v, want the accepted continue counted", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(bin, "herdr.calls.jsonl")); !os.IsNotExist(err) {
+			t.Fatal("herdr was called under transport=hc")
+		}
+	})
+}
+
+// blockingNudgeRuntime is the fake transport of the concurrency test: Send
+// signals its arrival on a buffered channel and then blocks until the test
+// closes the proceed channel, so the test controls the interleaving — the
+// first wait sits inside the push, holding the per-agent lock, while the
+// second evaluates.
+type blockingNudgeRuntime struct {
+	transport.Transport
+	arrived chan struct{}
+	proceed chan struct{}
+	mu      sync.Mutex
+	targets []string
+}
+
+func (r *blockingNudgeRuntime) Send(_ context.Context, target transport.Target, _ transport.Send, _ transport.Call) transport.Reply[string] {
+	r.arrived <- struct{}{}
+	<-r.proceed
+	r.mu.Lock()
+	r.targets = append(r.targets, target.ID)
+	r.mu.Unlock()
+	return transport.Reply[string]{Valid: true}
+}
+
+// TestNudgeConcurrentWaitsSendExactlyOne is the 1st-review fix F2's test:
+// two waits sharing the budget evaluate the same stalled worker together —
+// the reviewer's TestReviewConcurrentNudge interleaving, with the barrier in
+// the fake transport. The first wait holds <state>/wait/<agent>.nudges.lock
+// from the counter read through the send and the write; the second finds the
+// lock held, pushes nothing this round and keeps watching. Exactly one send
+// goes out and the persisted counter carries it.
+func TestNudgeConcurrentWaitsSendExactlyOne(t *testing.T) {
+	sd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sd, "wait"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte("worker\tp0a\tclaude\timplementer\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "task-worker"), []byte("implementer: SOH-588 nudge\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "wait", "worker.since"), []byte(strconv.FormatInt(time.Now().Unix()-200, 10)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldFriction := frictionLogFile
+	SetFrictionLogFile(filepath.Join(t.TempDir(), "friction.log"))
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, stderr bytes.Buffer
+	platform.Stdout, platform.Stderr = &out, &stderr
+	t.Cleanup(func() {
+		SetFrictionLogFile(oldFriction)
+		platform.Stdout, platform.Stderr = oldOut, oldErr
+	})
+	// The budget is one: the second wait must find it spent, never push.
+	env := platform.Env{"SOHO_NUDGE_MAX": "1"}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	r := &blockingNudgeRuntime{arrived: make(chan struct{}, 2), proceed: make(chan struct{})}
+	svc := transport.Services{Runtime: r}
+	report := filepath.Join(sd, "report.md")
+	type nudgeResult struct {
+		push    bool
+		stalled int
+		hold    bool
+	}
+	doneA, doneB := make(chan nudgeResult, 1), make(chan nudgeResult, 1)
+	// The first wait reads the counter, decides the push and enters Send —
+	// holding the lock across the whole sequence.
+	go func() {
+		p, s, h := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc)
+		doneA <- nudgeResult{p, s, h}
+	}()
+	<-r.arrived
+	// The second wait evaluates while the first is mid-push.
+	go func() {
+		p, s, h := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc)
+		doneB <- nudgeResult{p, s, h}
+	}()
+	// Its result is collected here: the lock turns it away at once, so
+	// the receive fires without releasing the first wait.
+	var resB nudgeResult
+	bTimedOut := false
+	select {
+	case resB = <-doneB:
+		// The lock turned the second wait away: no second read of the
+		// counter, no second send.
+	case <-time.After(10 * time.Second):
+		// Without the lock the second wait would still be blocked inside
+		// Send here, past the counter read — the assertions below catch
+		// the duplicate push.
+		bTimedOut = true
+	}
+	close(r.proceed)
+	resA := <-doneA
+	if bTimedOut {
+		// The second wait was mid-Send when the run timed out; the
+		// release above let it finish.
+		resB = <-doneB
+	}
+	r.mu.Lock()
+	targets := append([]string(nil), r.targets...)
+	r.mu.Unlock()
+	if len(targets) != 1 {
+		t.Fatalf("sends=%d (%v), want exactly one send for the task before either wait wrote the counter", len(targets), targets)
+	}
+	if targets[0] != "p0a" {
+		t.Fatalf("send target %q, want the roster address p0a", targets[0])
+	}
+	if !resA.push || resA.stalled != 0 || resA.hold {
+		t.Fatalf("first wait = %+v, want the push (its send was accepted)", resA)
+	}
+	if resB.push || resB.stalled != 0 || !resB.hold {
+		t.Fatalf("second wait = %+v, want hold (no push this round; it keeps watching)", resB)
+	}
+	count, refused, lastSend := nudgeState(sd, "worker", "task")
+	if count != 1 || refused || lastSend <= 0 {
+		t.Fatalf("nudges record = (%d, %v, %d), want count 1, no refusal and a last-send second", count, refused, lastSend)
+	}
+	// The lock is released with the push: the next wait can take it.
+	if _, err := os.Stat(filepath.Join(sd, "wait", "worker.nudges.lock")); !os.IsNotExist(err) {
+		t.Fatalf("the nudge lock outlived the push: %v", err)
+	}
+}
+
+// TestNudgeInvalidConfigWarnsAndDefaults is the 1st-review fix F3's test on
+// both config paths: an invalid nudge_max or nudge_idle_seconds value — from
+// the project config file or from its SOHO_NUDGE_* environment variable,
+// which core.Cfg reads first — warns once per wait run through core.Warn
+// (friction log and stderr) and the default stands.
+func TestNudgeInvalidConfigWarnsAndDefaults(t *testing.T) {
+	t.Run("the config file", func(t *testing.T) {
+		f := newNudgeFixture(t)
+		f.installNudgeHc(t,
+			fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeIdle7},
+			nudgeSendRule(),
+			// The name-target rule answers the pre-fix send so the warning
+			// assertion below — never the fixture — decides the outcome.
+			fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: hcNudgeSendOK},
+		)
+		// The invalid value arrives through a real config file read by the
+		// real loader: an empty skill dir keeps the defaults layer out and
+		// the fixture env keeps the user layer empty.
+		f.env["SOHO_SKILL_DIR"] = t.TempDir()
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".agents", "soho.conf"), []byte("nudge_max=abc\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded := core.LoadConfig(f.env, root)
+		loaded.Entries["settled_grace"] = core.ConfigEntry{Value: "0", Source: "project"}
+		f.ctx = &loaded
+		// The warning is once per wait run; clearing the pair this test
+		// uses keeps a re-run inside one process observable.
+		delete(nudgeConfigWarned, "nudge_max\x00abc")
+		code, out, stderrOut := f.runWait(t, true, 0)
+		if code != 6 {
+			t.Fatalf("code=%d out=%q stderr=%q, want the settled-no-report exit 6", code, out, stderrOut)
+		}
+		if sends := nudgeSends(t, f); len(sends) != 2 {
+			t.Fatalf("sends=%d, want the two pushes the default nudge_max 2 allows", len(sends))
+		}
+		const want = "invalid value 'abc' for nudge_max; using the default 2"
+		if n := strings.Count(nudgeFriction(t, f), want); n != 1 {
+			t.Fatalf("the configuration warning fired %d times, want once per wait run: %q", n, nudgeFriction(t, f))
+		}
+		if !strings.Contains(stderrOut, "soho: warning: "+want) {
+			t.Fatalf("stderr lacks the configuration warning: %q", stderrOut)
+		}
+	})
+	t.Run("the environment variable", func(t *testing.T) {
+		f := newNudgeFixture(t)
+		f.installNudgeHc(t,
+			fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeIdle7},
+			nudgeSendRule(),
+			// The name-target rule answers the pre-fix send so the warning
+			// assertion below — never the fixture — decides the outcome.
+			fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: hcNudgeSendOK},
+		)
+		f.env["SOHO_NUDGE_IDLE_SECONDS"] = "abc"
+		delete(nudgeConfigWarned, "nudge_idle_seconds\x00abc")
+		code, out, stderrOut := f.runWait(t, true, 0)
+		if code != 6 {
+			t.Fatalf("code=%d out=%q stderr=%q, want the settled-no-report exit 6", code, out, stderrOut)
+		}
+		if sends := nudgeSends(t, f); len(sends) != 2 {
+			t.Fatalf("sends=%d, want the two pushes the default nudge_idle_seconds 90 allows", len(sends))
+		}
+		const want = "invalid value 'abc' for nudge_idle_seconds; using the default 90"
+		if n := strings.Count(nudgeFriction(t, f), want); n != 1 {
+			t.Fatalf("the configuration warning fired %d times, want once per wait run: %q", n, nudgeFriction(t, f))
+		}
+		if !strings.Contains(stderrOut, "soho: warning: "+want) {
+			t.Fatalf("stderr lacks the configuration warning: %q", stderrOut)
+		}
+	})
 }

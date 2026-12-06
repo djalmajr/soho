@@ -14,6 +14,17 @@ package wait
 // Inside nudge_idle_seconds of an accepted send the worker does not count as
 // stopped again: the agent keeps being watched and nothing is sent or
 // emitted, so two accepted pushes never go out in consecutive rounds.
+//
+// The 1st-review fixes: the push goes to the terminal address recorded in
+// the roster row (rosterAddress), never to the agent name — an agent with no
+// row or no address is never pushed (the capacity continue in wait.go uses
+// the same helper and the same rule); the read-counter → send →
+// write-counter sequence runs under the per-agent exclusive lock
+// <state>/wait/<agent>.nudges.lock, so two waits (the foreground one and the
+// --wake observer) cannot both read the same count and push — a held lock
+// skips the round and keeps watching; and an invalid nudge_max or
+// nudge_idle_seconds value — from the config file or from its SOHO_NUDGE_*
+// environment variable — warns once per wait run and the default stands.
 
 import (
 	"context"
@@ -40,23 +51,76 @@ const (
 
 // nudgeMax resolves nudge_max the way idleAlertMinutes resolves
 // idle_alert_minutes: an invalid or negative value falls back to the default.
-// 0 is valid and disables the push (decision 9).
+// 0 is valid and disables the push (decision 9). The 1st-review fix: the
+// fallback warns once per wait run (decision 3 of the fix brief) instead of
+// passing silently.
 func nudgeMax(ctx *core.Config, env platform.Env) int64 {
-	n, err := strconv.ParseInt(core.Cfg(ctx, "nudge_max", "2", env), 10, 64)
+	raw := core.Cfg(ctx, "nudge_max", "2", env)
+	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || n < 0 {
+		warnNudgeConfig("nudge_max", raw, nudgeMaxDefault)
 		return nudgeMaxDefault
 	}
 	return n
 }
 
 // nudgeIdleSeconds resolves nudge_idle_seconds like nudgeMax; the threshold
-// must be positive, so 0 and every invalid value take the default.
+// must be positive, so 0 and every invalid value take the default — with the
+// once-per-run configuration warning.
 func nudgeIdleSeconds(ctx *core.Config, env platform.Env) int64 {
-	n, err := strconv.ParseInt(core.Cfg(ctx, "nudge_idle_seconds", "90", env), 10, 64)
+	raw := core.Cfg(ctx, "nudge_idle_seconds", "90", env)
+	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || n <= 0 {
+		warnNudgeConfig("nudge_idle_seconds", raw, nudgeIdleSecondsDefault)
 		return nudgeIdleSecondsDefault
 	}
 	return n
+}
+
+// nudgeConfigWarned records the invalid configuration values this process
+// already warned about: every `soho wait` is one process, so one wait run
+// warns once per key and value however many settled rounds it runs, and the
+// next run warns again (the decision is "per wait run", not WarnOnce's
+// once-per-state-dir).
+var nudgeConfigWarned = map[string]bool{}
+
+// warnNudgeConfig is the fix brief's decision-3 warning: an invalid
+// nudge_max or nudge_idle_seconds value — reached through the config file or
+// through SOHO_NUDGE_MAX / SOHO_NUDGE_IDLE_SECONDS, which core.Cfg reads
+// first — goes to the friction log and stderr through core.Warn (sendWarning
+// is the wait wrapper of it), once per wait run, and the default stands. The
+// message follows the SOH-585 slice-size pattern.
+func warnNudgeConfig(key, raw string, def int64) {
+	id := key + "\x00" + raw
+	if nudgeConfigWarned[id] {
+		return
+	}
+	nudgeConfigWarned[id] = true
+	sendWarning(fmt.Sprintf("invalid value '%s' for %s; using the default %d", raw, key, def))
+}
+
+// rosterAddress is the roster identity rule of the 1st-review fix (F1): the
+// push target is the terminal address recorded in the agent's roster row —
+// the pane column of the line core.RosterLine returns — never the agent
+// name, so a name selector resolved to another terminal can never receive
+// the push or the report path. It returns "" for an agent with no roster row
+// or a row with no address column: no address, no push.
+func rosterAddress(sd, agent string) string {
+	return field(strings.Split(core.RosterLine(sd, agent), "\t"), 1)
+}
+
+// rosterAddressSend is the capacity retry's send under the same F1 rule: the
+// continue goes to the roster row's terminal address, never to the agent
+// name. With no address there is no terminal to address: the continue is a
+// send failure, and the caller's failure path acts as exhausted — the
+// outcome the failed name-based send produced. The wait call site stays one
+// line so the retry's line numbers stand.
+func rosterAddressSend(svc transport.Services, sd, agent, prompt string) transport.Reply[string] {
+	address := rosterAddress(sd, agent)
+	if address == "" {
+		return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCommand, Message: "the roster row records no terminal address"}}
+	}
+	return svc.Runtime.Send(context.Background(), transport.Target{ID: address}, transport.Send{Text: prompt}, transport.Call{})
 }
 
 // nudgeMessage is the fixed push text (SOH-588 decision 3): it names the
@@ -79,17 +143,26 @@ func nudgeMessage(report string) string {
 //     count of accepted pushes the line names in its stalled-after cause.
 //     0 otherwise.
 //
-// An agent outside the session roster is never pushed (decision 8); a
+// An agent outside the session roster — or with a roster row that records no
+// terminal address (the fix brief's F1) — is never pushed (decision 8); a
 // working worker never reaches the settled case (the probe settles only a
 // terminal that is not working and the settled case re-validates the
 // settlement), and an agent with an active collaboration is diverted before
 // the probe, so neither can be pushed from here.
+//
+// The counter read, the stop decision, the send and the counter write run
+// under the per-agent exclusive lock <state>/wait/<agent>.nudges.lock (the
+// fix brief's F2): two waits sharing the budget cannot both read the same
+// count and push. A held lock (or a lock that cannot be taken) skips the
+// round — the agent keeps being watched and the next round re-reads the
+// counter the holder persisted.
 func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env platform.Env, svc transport.Services) (push bool, stalled int, hold bool) {
 	max := nudgeMax(ctx, env)
 	if max <= 0 {
 		return false, 0, false
 	}
-	if core.RosterLine(sd, agent) == "" {
+	address := rosterAddress(sd, agent)
+	if address == "" {
 		return false, 0, false
 	}
 	if !nudgeTaskActive(sd, agent) {
@@ -98,13 +171,20 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 	if report == "" || reportNonEmpty(report) {
 		return false, 0, false
 	}
+	unlock, err := core.TryLockPath(filepath.Join(sd, "wait", agent+".nudges.lock"))
+	if err != nil {
+		// The lock is held by another wait mid-push, or cannot be taken:
+		// no push this round, the agent keeps being watched.
+		return false, 0, true
+	}
+	defer unlock()
 	count, refused, lastSend := nudgeState(sd, agent, task)
 	idle := nudgeIdleSeconds(ctx, env)
 	if nudgeStalled(sd, agent, report, idle, lastSend) {
 		if int64(count) >= max {
 			return false, count, false
 		}
-		if nudgeSend(svc, agent, report) {
+		if nudgeSend(svc, address, report) {
 			count++
 			nudgeWrite(sd, agent, task, count, refused, platform.Now().Unix())
 			sendWarning(fmt.Sprintf("nudged %s (%d/%d): no report at %s", agent, count, max, report))
@@ -130,10 +210,14 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 
 // nudgeSend sends the fixed message through the transport's neutral Send —
 // the same call the capacity retry uses, carrying the transport's idle guard
-// (`hc send --if idle` on hc, `agent prompt` on herdr). Only an accepted
-// send returns true (decision 4): every failure consumes no budget.
-func nudgeSend(svc transport.Services, agent, report string) bool {
-	sent := svc.Runtime.Send(context.Background(), transport.Target{ID: agent}, transport.Send{Text: nudgeMessage(report)}, transport.Call{})
+// (`hc send --if idle` on hc, `agent prompt` on herdr). The target is the
+// roster row's terminal address (rosterAddress), never the agent name: both
+// transports accept the address (hc: the terminal id; herdr: `agent prompt`
+// resolves a pane id and refuses an agent that no longer controls it). Only
+// an accepted send returns true (decision 4): every failure consumes no
+// budget.
+func nudgeSend(svc transport.Services, address, report string) bool {
+	sent := svc.Runtime.Send(context.Background(), transport.Target{ID: address}, transport.Send{Text: nudgeMessage(report)}, transport.Call{})
 	return sent.Err == nil
 }
 
