@@ -36,10 +36,7 @@ const (
 	opencodeCleanupFile  = "opencode-cleanup"
 	opencodeTUIReadyFile = "opencode-tui-ready"
 
-	// OpenCodeStartupLimit is the default deadline for the attached TUI to
-	// publish its readiness receipt; spawn reads it to floor the join wait.
-	OpenCodeStartupLimit = 40 * time.Second
-	opencodeCloseLimit   = 10 * time.Second
+	opencodeCloseLimit = 10 * time.Second
 )
 
 var (
