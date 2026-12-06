@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/djalmajr/soho/internal/platform"
 )
@@ -109,9 +110,15 @@ func (s *SessionSource) ReadAuxFile(path string, max int64) (string, error) {
 
 // auxMatch reports which approved auxiliary location one cleaned path
 // names: the components under the session dir (the root level, the
-// briefs dir or the reports dir) and whether the location is the
-// approved scratch session dir, or ok=false when the path names any
-// other location.
+// briefs dir or the reports dir, including the state reports dir of the
+// report's own worker level reports/<agent>/<name>) and whether the
+// location is the approved scratch session dir, or ok=false when the path
+// names any other location. The nested state auxiliary level is tied to
+// the file's own report name: the directory segment must be a safe state
+// component and the file name must carry the "<segment>-" report prefix,
+// so a path naming one worker's file under another worker's directory
+// (or any file without the report-name prefix) matches no auxiliary
+// location. Scratch keeps no nested level.
 func (s *SessionSource) auxMatch(clean, name string) (components []string, scratch, ok bool) {
 	type form struct {
 		session string
@@ -126,15 +133,32 @@ func (s *SessionSource) auxMatch(clean, name string) (components []string, scrat
 			forms = append(forms, form{session, []string{dir, file}, sc})
 		}
 	}
+	addNestedState := func(session string) {
+		prefix := filepath.Join(session, "reports") + string(filepath.Separator)
+		rest, hasPrefix := strings.CutPrefix(clean, prefix)
+		if !hasPrefix {
+			return
+		}
+		seg, file, hasSeg := strings.Cut(rest, string(filepath.Separator))
+		if !hasSeg || file == "" || file != name {
+			return // exactly one nested level, the report file itself
+		}
+		if !platform.ValidStateComponent(seg) || !strings.HasPrefix(name, seg+"-") {
+			return // the file must carry its own worker's report-name prefix
+		}
+		forms = append(forms, form{session, []string{"reports", seg, name}, false})
+	}
 	stateSession := filepath.Join(s.stateBase, s.session)
 	add(stateSession, "", name, false)
 	add(stateSession, "briefs", name, false)
 	add(stateSession, "reports", name, false)
+	addNestedState(stateSession)
 	if canon, err := filepath.EvalSymlinks(s.stateBase); err == nil && canon != s.stateBase {
 		canonSession := filepath.Join(canon, s.session)
 		add(canonSession, "", name, false)
 		add(canonSession, "briefs", name, false)
 		add(canonSession, "reports", name, false)
+		addNestedState(canonSession)
 	}
 	if s.scratchBase != "" {
 		scratchSession := filepath.Join(s.scratchBase, "soho", s.session)

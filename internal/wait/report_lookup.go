@@ -27,7 +27,18 @@ import (
 // and path pair (core.WarnOnce); the resolution itself repeats on every
 // pass, so a marker never hides a still-true substitution.
 func resolveRenamedReport(sd, agent, report string, env platform.Env) (string, string) {
-	if report == "" || reportNonEmpty(report) {
+	if report == "" {
+		return report, ""
+	}
+	// SOH-560: the pointer is decided before anything is listed or selected
+	// within its directory: a nested shape that is not the expected worker's
+	// own never has its directory listed, and the lookup reports the ordinary
+	// absence instead of searching a peer's (or a linked) directory.
+	nested := core.ClassifyReportPointer(sd, agent, report) == core.ReportPointerOwnNested
+	if !nested && core.FollowReportPointer(sd, agent, report) == "" {
+		return "", ""
+	}
+	if reportNonEmpty(sd, agent, report) {
 		return report, ""
 	}
 	pointer := core.LastReportPath(sd, agent)
@@ -47,11 +58,16 @@ func resolveRenamedReport(sd, agent, report string, env platform.Env) (string, s
 		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".md") {
 			continue
 		}
+		if nested && !entry.Type().IsRegular() {
+			// Within the worker's own nested dir a candidate must be a real
+			// regular file: the listing never follows a planted link.
+			continue
+		}
 		path := filepath.Join(dir, name)
 		if path == report {
 			continue
 		}
-		info, err := os.Stat(path)
+		info, err := core.StatReport(sd, agent, path)
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			continue
 		}
