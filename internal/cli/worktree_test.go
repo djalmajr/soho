@@ -319,8 +319,14 @@ func TestWorktreeRm(t *testing.T) {
 		if !strings.Contains(errOut, "git worktree remove") || !strings.Contains(errOut, dir) {
 			t.Fatalf("err=%q; want the way out naming 'git worktree remove' and the path %q", errOut, dir)
 		}
-		if !strings.Contains(errOut, "the registry line is dropped by `soho gc`") {
-			t.Fatalf("err=%q; want the registry-line note", errOut)
+		// Review 3 F2: the way out is shown where process cwds cannot be read
+		// (Windows), so the path is double-quoted for cmd.exe and PowerShell;
+		// review 2 F1: it promises no registry cleanup soho does not do.
+		if !strings.Contains(errOut, "`git worktree remove \""+dir+"\"`") {
+			t.Fatalf("err=%q; want the double-quoted path", errOut)
+		}
+		if strings.Contains(errOut, "soho gc") || !strings.Contains(errOut, "soho's registry line for it stays behind") {
+			t.Fatalf("err=%q; want the honest registry note and no gc promise", errOut)
 		}
 		if _, err := os.Lstat(dir); err != nil {
 			t.Fatalf("the refused rm removed the worktree: %v", err)
