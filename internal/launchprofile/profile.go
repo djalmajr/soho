@@ -44,6 +44,20 @@ type Profile struct {
 // qualification requires.
 const OpenCodePrimaryProfile = "opencode-primary-v2"
 
+// OpenCodeCLIConfigEnv is the environment variable through which opencode
+// 2.x carries a per-process CLI configuration document: opencode parses the
+// value as JSON, validates it against the cli.json schema and deep-merges it
+// over the user's cli.json, the environment value winning at the leaf. It
+// never replaces the file and never writes anything to disk.
+const OpenCodeCLIConfigEnv = "OPENCODE_CLI_CONFIG_CONTENT"
+
+// OpenCodeTabsOffCLIConfig is the canonical OpenCodeCLIConfigEnv value that
+// turns the TUI session tabs off: opencode resolves tabs mode "off"
+// unconditionally, whatever the terminal environment, so a worker launched
+// with it never creates the tabs a TUI would reopen. The fixed rendering is
+// merged over the user's cli.json, keeping every other field.
+const OpenCodeTabsOffCLIConfig = `{"tabs":{"mode":"off"}}`
+
 // OMPNativeManagedProfile is the only launch profile under which native Core
 // may start a managed OMP worker. It is an inert label plus an exact,
 // validated argv shape: no new user setting, no argument pass-through and no

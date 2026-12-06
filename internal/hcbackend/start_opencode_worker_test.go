@@ -82,3 +82,32 @@ func TestStartOpenCodeOwnedAdapterRefusesForeignArgs(t *testing.T) {
 		}
 	}
 }
+
+// TestStartOpenCodeWorkerInjectsTabsOffCLIConfig proves the managed opencode
+// worker launch carries the canonical tabs-off CLI configuration: the
+// captured terminal.run env has exactly the canonical value for the key, and
+// the profile's own overrides survive untouched next to it.
+func TestStartOpenCodeWorkerInjectsTabsOffCLIConfig(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
+	env, conn := opencodeWorkerBackend(t)
+	b := newBackend(env, conn)
+	rep := b.Start(context.Background(), opencodeWorkerStart(t, "/tmp/wx-0123456789abcdef", []string{"--standalone"}), transport.Call{})
+	if rep.Err != nil || !rep.Valid || rep.Value != "t7" {
+		t.Fatalf("rep: %+v", rep)
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envParams, ok := params["env"].(map[string]any)
+	if !ok {
+		t.Fatalf("env: %v", params["env"])
+	}
+	got, isString := envParams[launchprofile.OpenCodeCLIConfigEnv].(string)
+	if !isString || got != launchprofile.OpenCodeTabsOffCLIConfig {
+		t.Fatalf("terminal.run env %s = %v, want %q", launchprofile.OpenCodeCLIConfigEnv, envParams[launchprofile.OpenCodeCLIConfigEnv], launchprofile.OpenCodeTabsOffCLIConfig)
+	}
+	if envParams["OPENCODE_DISABLE_AUTOUPDATE"] != "1" {
+		t.Fatalf("terminal.run env lost the profile autoupdate override: %v", envParams)
+	}
+	if _, present := envParams["OPENCODE_CONFIG_CONTENT"]; !present {
+		t.Fatalf("terminal.run env lost the profile config override: %v", envParams)
+	}
+}
