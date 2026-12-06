@@ -319,11 +319,29 @@ func TestWorktreeRm(t *testing.T) {
 		if !strings.Contains(errOut, "git worktree remove") || !strings.Contains(errOut, dir) {
 			t.Fatalf("err=%q; want the way out naming 'git worktree remove' and the path %q", errOut, dir)
 		}
-		if !strings.Contains(errOut, "the registry line is dropped by `soho gc`") {
-			t.Fatalf("err=%q; want the registry-line note", errOut)
+		if !strings.Contains(errOut, "then run `soho worktree rm w1` again to drop its registry line") {
+			t.Fatalf("err=%q; want the registry-line step", errOut)
 		}
 		if _, err := os.Lstat(dir); err != nil {
 			t.Fatalf("the refused rm removed the worktree: %v", err)
+		}
+		// Following the way out: git removes the worktree, and the second rm
+		// drops the registry line without reading processes.
+		f.git(t, f.repo, "worktree", "remove", dir)
+		code, out, errOut = f.run(t, f.env, "worktree", "rm", "w1")
+		if code != 0 || !strings.Contains(out, "was already gone; dropped its registry line") {
+			t.Fatalf("second rm code=%d out=%q err=%q; want the registry line dropped", code, out, errOut)
+		}
+		code, _, errOut = f.run(t, f.env, "worktree", "rm", "w1")
+		if code != 2 || !strings.Contains(errOut, "it is not a worktree soho registered") {
+			t.Fatalf("third rm code=%d err=%q; want the line gone from the registry", code, errOut)
+		}
+	})
+
+	// Review 2 F1: the path in the way-out command stays one shell word.
+	t.Run("the way-out command quotes a path with spaces", func(t *testing.T) {
+		if got := reopenShellQuote("/a b/.worktrees/w1"); got != "'/a b/.worktrees/w1'" {
+			t.Fatalf("quoted %q", got)
 		}
 	})
 
