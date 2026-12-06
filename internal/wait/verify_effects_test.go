@@ -383,3 +383,33 @@ func TestVerifyEffectsMetricsCountsNoPaths(t *testing.T) { // mutation: not-run 
 		t.Fatalf("the metrics line carries a command: %s", raw)
 	}
 }
+
+func TestVerifyEffectsMetricsOmitCountsWithoutARun(t *testing.T) { // mutation: the counts are written when nothing ran
+	resetVerifyConfigWarned(t)
+	cases := map[string]struct {
+		brief string
+		mode  string
+	}{
+		"no Verify line": {brief: verifyBrief("", "")},
+		"verify=off":     {brief: verifyBrief("", "Verify: true → ok"), mode: "off"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			resetVerifyConfigWarned(t)
+			f := newVerifyFixture(t, metricsImplementerRoster, verifyEffectsCleanReport, tc.brief)
+			f.set("metrics", "on")
+			if tc.mode != "" {
+				f.set("verify", tc.mode)
+			}
+			if _, _, _, code := f.run(t); code != 0 {
+				t.Fatalf("code=%d", code)
+			}
+			_, metrics := verifyMetricsLine(t, f)
+			for _, key := range []string{"verify_verified", "verify_failed", "verify_not_run"} {
+				if _, present := metrics[key]; present {
+					t.Fatalf("%s is in the metrics line though nothing ran: %v", key, metrics)
+				}
+			}
+		})
+	}
+}
