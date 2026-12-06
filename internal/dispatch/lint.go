@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/platform"
@@ -494,6 +495,15 @@ func LintTree(body, inheritedWorktree, workerCwd string) string {
 	return ""
 }
 
+// sidecarVerifyCount is the number of Verify: lines of the brief the process
+// is dispatching (SOH-587 decision 5): BriefLintFindings sets it for every
+// brief it lints — brief_lint=off included, the mode silences the findings,
+// never the record — and the dispatch CLI lints the brief before it writes
+// any sidecar, in the same process, so WriteSidecar reads the count of the
+// brief it is writing. A direct WriteSidecar call without a preceding lint
+// records no verify_count.
+var sidecarVerifyCount int
+
 func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options BriefLintOptions) BriefLintResult {
 	mode := core.Cfg(ctx, "brief_lint", "warn", env)
 	result := BriefLintResult{Mode: mode, Warnings: []string{}}
@@ -520,6 +530,11 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	} else {
 		sidecarSliceRecord = nil
 	}
+	// SOH-587 (decisions 4 and 5): the Verify: lines are read for every
+	// brief and every role, and the count is recorded even in
+	// brief_lint=off — the mode silences the findings, never the record.
+	verifies, malformedVerifies := briefverify.Parse(body)
+	sidecarVerifyCount = len(verifies)
 	if mode == "off" {
 		return result
 	}
@@ -545,6 +560,22 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		result.Warnings = append(result.Warnings, warning)
 	}
 	result.MissingMessage = strings.Join(referenceLintFindings(body, env), "; ")
+	// SOH-587 (decision 4): a malformed Verify: line is a fault like the
+	// malformed Reference: ones above — warn warns, strict refuses. A
+	// whole-suite Verify command is a warning that never refuses,
+	// brief_lint=strict included, on the warnings channel.
+	for _, m := range malformedVerifies {
+		finding := fmt.Sprintf("malformed Verify line %d: %s", m.Line, m.Reason)
+		if result.MissingMessage != "" {
+			result.MissingMessage += "; "
+		}
+		result.MissingMessage += finding
+	}
+	for _, v := range verifies {
+		if briefverify.IsUnfilteredSuite(v.Command) {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d runs a whole suite (%s); name the packages or add a -run filter", brief, v.Line, v.Command))
+		}
+	}
 	if options.WorkerCwd != "" {
 		// The worker works in the tree the brief declares. A reused pane
 		// stays in the directory it opened in, often an older worktree, so
