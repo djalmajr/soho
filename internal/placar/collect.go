@@ -165,6 +165,7 @@ type dispatchPair struct {
 // sliceDispatch is one accepted dispatch inside its slice group, with the
 // fields the scoreboard columns read.
 type sliceDispatch struct {
+	agent      string
 	ts         string
 	suffix     int
 	role       string
@@ -270,10 +271,24 @@ func readSidecarFile(path, sd string) (sidecarInfo, bool) {
 // built-in word rule and the project/env/existing-skill role files, and
 // never materializes a skill bundle or dies on an unavailable custom role.
 func collectSlices(sd string, env platform.Env, cwd string) []row {
-	type group struct {
-		dispatches []sliceDispatch
+	groups, order := groupDispatches(sd, env, cwd)
+	project := projectName(env, cwd)
+	rows := []row{}
+	for _, key := range order {
+		if r, ok := buildRow(key, groups[key], sd); ok {
+			r.Project = project
+			rows = append(rows, r)
+		}
 	}
-	groups := map[string]*group{}
+	return rows
+}
+
+// groupDispatches groups the accepted dispatches of the state dir by slice
+// key — the one scan shared by the scoreboard command and the release
+// reminder (SOH-584 fatia 3), so no other entry point duplicates it. Each
+// group comes sorted by (ts, suffix).
+func groupDispatches(sd string, env platform.Env, cwd string) (map[string][]sliceDispatch, []string) {
+	groups := map[string][]sliceDispatch{}
 	order := []string{}
 	for _, p := range collectPairs(sd) {
 		sc, ok := readSidecarFile(p.sidecarPath, sd)
@@ -285,13 +300,8 @@ func collectSlices(sd string, env platform.Env, cwd string) []row {
 			continue
 		}
 		key := SliceKey(p.agent, string(raw))
-		g := groups[key]
-		if g == nil {
-			g = &group{}
-			groups[key] = g
-			order = append(order, key)
-		}
 		d := sliceDispatch{
+			agent:      p.agent,
 			ts:         p.ts,
 			suffix:     p.suffix,
 			role:       sc.role,
@@ -303,42 +313,82 @@ func collectSlices(sd string, env platform.Env, cwd string) []row {
 		}
 		d.isEdit = d.role != "" && core.RoleIsEditReadOnly(d.role, env, cwd)
 		d.isReview = roleIs(d.role, reviewRoles)
-		g.dispatches = append(g.dispatches, d)
+		if _, seen := groups[key]; !seen {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], d)
 	}
-	rows := []row{}
 	for _, key := range order {
-		g := groups[key]
-		sort.SliceStable(g.dispatches, func(i, j int) bool {
-			a, b := g.dispatches[i], g.dispatches[j]
+		dispatches := groups[key]
+		sort.SliceStable(dispatches, func(i, j int) bool {
+			a, b := dispatches[i], dispatches[j]
 			if a.ts != b.ts {
 				return a.ts < b.ts
 			}
 			return a.suffix < b.suffix
 		})
-		edits := []sliceDispatch{}
-		for _, d := range g.dispatches {
-			if d.isEdit {
-				edits = append(edits, d)
-			}
-		}
-		if len(edits) == 0 {
-			continue
-		}
-		r := row{Slice: key, Date: dateOf(g.dispatches[0].ts), Rounds: len(edits)}
-		first := edits[0]
-		r.Type = dispatch.BriefType(first.briefBody)
-		r.Model = first.model
-		r.Harness = harness(first.kind, first.effort)
-		if editAt, ok := parseStamp(first.ts); ok {
-			if reportM, ok2 := lastReportMtime(edits, sd); ok2 {
-				minutes := int((reportM - float64(editAt.UnixNano())/1e6) / 60000)
-				r.Minutes = &minutes
-			}
-		}
-		r.Review = firstReviewCounts(g.dispatches, sd)
-		rows = append(rows, r)
 	}
-	return rows
+	return groups, order
+}
+
+// buildRow builds the scoreboard row of one slice group: the row of the
+// slice when it has at least one edit-role dispatch, and false when it has
+// none (a scout-only slice stays out of the scoreboard).
+func buildRow(key string, dispatches []sliceDispatch, sd string) (row, bool) {
+	edits := []sliceDispatch{}
+	for _, d := range dispatches {
+		if d.isEdit {
+			edits = append(edits, d)
+		}
+	}
+	if len(edits) == 0 {
+		return row{}, false
+	}
+	r := row{Slice: key, Date: dateOf(dispatches[0].ts), Rounds: len(edits)}
+	first := edits[0]
+	r.Type = dispatch.BriefType(first.briefBody)
+	r.Model = first.model
+	r.Harness = harness(first.kind, first.effort)
+	if editAt, ok := parseStamp(first.ts); ok {
+		if reportM, ok2 := lastReportMtime(edits, sd); ok2 {
+			minutes := int((reportM - float64(editAt.UnixNano())/1e6) / 60000)
+			r.Minutes = &minutes
+		}
+	}
+	r.Review = firstReviewCounts(dispatches, sd)
+	return r, true
+}
+
+// SliceLineFor returns the scoreboard text line of the slice the agent's
+// last accepted dispatch belongs to (SOH-584 fatia 3), or false when the
+// agent has no accepted dispatch or its slice has no edit-role dispatch: the
+// release reminder is of implementers. The key comes from the last accepted
+// sidecar through SliceKey and its brief; the row comes from the same single
+// grouping scan as the scoreboard command. There is no date filter.
+func SliceLineFor(sd string, env platform.Env, cwd string, agent string) (string, bool) {
+	groups, _ := groupDispatches(sd, env, cwd)
+	bestKey := ""
+	best := sliceDispatch{}
+	found := false
+	for key, dispatches := range groups {
+		for _, d := range dispatches {
+			if d.agent != agent {
+				continue
+			}
+			if !found || d.ts > best.ts || (d.ts == best.ts && d.suffix > best.suffix) {
+				bestKey, best, found = key, d, true
+			}
+		}
+	}
+	if !found {
+		return "", false
+	}
+	r, ok := buildRow(bestKey, groups[bestKey], sd)
+	if !ok {
+		return "", false
+	}
+	r.Project = projectName(env, cwd)
+	return r.text(), true
 }
 
 func roleIs(role string, roles []string) bool {
