@@ -1,9 +1,37 @@
 package briefscope
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/djalmajr/soho/internal/briefverify"
 )
+
+// TestTemplateDeclaresNoScopeOrVerifyLines is review F1 and its class
+// sweep: the shipped brief template carries examples of the scope and
+// Verify: lines, but none of them may stand at column 0 outside fenced
+// code — a brief copied from the template would otherwise declare them for
+// real (a malformed query faults under strict, a `Sweep: report` silently
+// binds a value the brief never chose, and a `Verify:` line runs at settle
+// time). The examples live inside HTML comments, where both parsers see
+// nothing.
+func TestTemplateDeclaresNoScopeOrVerifyLines(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "templates", "brief.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(data)
+	scope := Parse(body)
+	if len(scope.Queries) != 0 || len(scope.Removes) != 0 || scope.Sweep != nil || len(scope.Malformed) != 0 {
+		t.Errorf("the template declares scope lines: queries=%#v removes=%#v sweep=%#v malformed=%#v", scope.Queries, scope.Removes, scope.Sweep, scope.Malformed)
+	}
+	verifies, malformed := briefverify.Parse(body)
+	if len(verifies) != 0 || len(malformed) != 0 {
+		t.Errorf("the template declares Verify: lines: verifies=%#v malformed=%#v", verifies, malformed)
+	}
+}
 
 // TestParseValidLines is the parser table for the well-formed lines (the
 // brief's Expected result: "cada linha válida"): each of the three kinds in

@@ -7,7 +7,7 @@ Worktree: `<absolute path>` — this line feeds review author measurement (`soho
 <!-- An implementation brief may add a `Test layers: <names>` line outside fenced code, naming the VALIDATION.md layers the slice touches; dispatch tells the worker to mark the others `n/a: <why>`, and wait does not warn about NOT RUN in the others (FAIL and BLOCKED still warn). -->
 <!-- A review brief names the implementer's brief (its path or task pointer) under Sources; without it, the review marks every finding's origin `unknown`. -->
 <!-- A brief may add `Verify: <command> → <expected>` lines outside fenced code, starting at column 0: the format of acceptance criteria that a command checks. The last ` → ` or ` -> ` separates the command from the expected result; `ok` means exit 0, `exit <0-255>` that exit code, and any other expected result is literal text (an `exit` with one field outside 0-255 is malformed); a malformed line is a lint fault (`brief_lint=warn` warns, `strict` refuses). Omit the lines for every other brief. -->
-<!-- A brief may add scope lines outside fenced code, starting at column 0: `Scope query: <command>` — one query per line, the command starting with `git grep` or `git ls-files`, carrying only the option allow-list and relative pathspecs; `Removes: <ident>[, <ident>…]` — the identifiers the slice removes, comma-separated and trimmed; `Sweep: report|fix-owned` — at most one, bounding the sweep: `report` (the default) only reports outside `Owned files`, `fix-owned` may fix what it finds inside them. The lint runs the queries in the brief's tree and faults the paths they find outside `Owned files` (`brief_lint=warn` warns, `strict` refuses); a sweep asked for without a `Sweep:` line warns. Omit the lines for every other brief. -->
+<!-- A brief may add scope lines outside fenced code, starting at column 0: `Scope query: <command>` — one query per line, the command starting with `git grep` or `git ls-files`, carrying only the option allow-list and relative pathspecs; `Removes: <ident>[, <ident>…]` — the identifiers the slice removes, comma-separated and trimmed; `Sweep: report|fix-owned` — at most one, bounding the sweep: `report` (the default) only reports outside `Owned files`, `fix-owned` may fix what it finds inside them. The lint runs the queries in the brief's tree and faults the paths they find outside `Owned files` (`brief_lint=warn` warns, `strict` refuses); a sweep asked for without a `Sweep:` line warns. Example lines a real brief writes at column 0 outside fenced code: `Scope query: git grep -l <term>` and `Sweep: report` — write your own in their place. Omit the lines for every other brief. -->
 
 <!-- Before dispatching, reread this brief as the worker and run the checklist in references/orchestration-contract.md § Brief checklist: any place where the worker would have to choose is a gap. One slice covers one mechanism; the size alone does not decide. A change to a brief already in flight is its own file, sent with `dispatch <agent> amend.md --amend` — never a hand-rolled prompt. -->
 
@@ -28,8 +28,9 @@ What exists and is observable at the end: files, commands, output, behavior.
 1. <criterion> — proved by `<command>` → `<expected output>`
 2. …
 
-Verify: <command filtered to the touched package> → ok
-Verify: <command expected to fail, filtered to the touched package> → exit 1
+<!-- Example Verify lines for this section — uncomment the pattern and write your own (the grammar is in the comment at the top of this template): -->
+<!-- Verify: <command filtered to the touched package> → ok -->
+<!-- Verify: <command expected to fail, filtered to the touched package> → exit 1 -->
 
 ## Failure matrix (only when the slice publishes, retains, prunes or deletes state)
 
@@ -85,9 +86,7 @@ Give each mutant run and its control a per-run timeout (five minutes, or about t
 
 Do not choose. Mark the item `partial`, list the gap and the options you see under open questions, and continue with the other items. Never invent names, endpoints, flags, credentials, URLs or requirements.
 
-<!-- Scope lines declare the queries the lint runs against `Owned files` before dispatch; the worker runs them again as its first step before editing. Examples at column 0, outside fenced code: -->
-Scope query: git grep -l <term>
-Sweep: report
+<!-- Scope lines declare the queries the lint runs against `Owned files` before dispatch; the worker runs them again as its first step before editing (the grammar and the example lines are in the comment at the top of this template). -->
 
 ## Owned files
 

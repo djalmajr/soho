@@ -643,12 +643,18 @@ func TestScopePromptSweepRule(t *testing.T) {
 	}
 }
 
-// TestScopePromptScopeProbeRule is SOH-597 stage 2 decision 1's probe line:
-// an edit role whose brief carries at least one well-formed Scope query: or
-// Removes: line runs the queries before editing; without such lines — and
-// for a read-only role — the prompt is unchanged.
+// TestScopePromptScopeProbeRule is SOH-597 stage 2 decision 1's probe line,
+// under review F2: an edit role whose brief carries well-formed Scope query:
+// or Removes: lines runs exactly those checks before editing — each query
+// exactly as written, each valid Removes identifier as a fixed-string grep;
+// malformed lines never enter and, with no valid line, the prompt is
+// unchanged. The queries list before the Removes identifiers.
 func TestScopePromptScopeProbeRule(t *testing.T) {
-	probeRule := "- Before editing, run each Scope query line and, for each Removes identifier, git grep -n -F -e <identifier>; if a result falls outside your Owned files, stop within 5 minutes and report blocked-by-scope: <path>:<line> — <why> for each, without running long suites first.\n"
+	probePrefix := "- Before editing, run these scope checks: "
+	probeSuffix := "; if a result falls outside your Owned files, stop within 5 minutes and report blocked-by-scope: <path>:<line> — <why> for each, without running long suites first.\n"
+	probeLine := func(checks ...string) string {
+		return probePrefix + strings.Join(checks, "; ") + probeSuffix
+	}
 	env := scopeFixtureEnv(t)
 	env["SOHO_SKILL_DIR"] = t.TempDir()
 	roleFile := filepath.Join(t.TempDir(), "role.md")
@@ -659,18 +665,30 @@ func TestScopePromptScopeProbeRule(t *testing.T) {
 		name  string
 		role  string
 		brief string
-		want  bool
+		want  string // the exact probe line; "" when the probe must not enter
 	}{
-		{name: "present with a Scope query: line", role: "implementer", brief: "# Goal\nRun.\nScope query: git grep -l installer\n", want: true},
-		{name: "present with a Removes: line", role: "implementer", brief: "# Goal\nRun.\nRemoves: provisionUser\n", want: true},
-		{name: "absent without the two lines", role: "implementer", brief: "# Goal\nRun.\n", want: false},
-		{name: "absent for a read-only role", role: "reviewer", brief: "# Goal\nRun.\nScope query: git grep -l installer\nRemoves: provisionUser\n", want: false},
-		{name: "a malformed scope line does not trigger the probe", role: "implementer", brief: "# Goal\nRun.\nScope query: rg installer\n", want: false},
+		{name: "present with a Scope query: line", role: "implementer", brief: "# Goal\nRun.\nScope query: git grep -l installer\n", want: probeLine("git grep -l installer")},
+		{name: "present with a Removes: line", role: "implementer", brief: "# Goal\nRun.\nRemoves: provisionUser\n", want: probeLine("git grep -n -F -e provisionUser")},
+		{name: "a malformed query never enters the probe", role: "implementer", brief: "# Goal\nRun.\nScope query: git grep -l installer\nScope query: git grep installer | cat\n", want: probeLine("git grep -l installer")},
+		{name: "Removes generates one check per identifier", role: "implementer", brief: "# Goal\nRun.\nRemoves: alpha, beta\n", want: probeLine("git grep -n -F -e alpha", "git grep -n -F -e beta")},
+		{name: "the queries list before the Removes identifiers", role: "implementer", brief: "# Goal\nRun.\nRemoves: alpha\nScope query: git ls-files -c\n", want: probeLine("git ls-files -c", "git grep -n -F -e alpha")},
+		{name: "only malformed lines keep the probe out", role: "implementer", brief: "# Goal\nRun.\nScope query: rg installer\n", want: ""},
+		{name: "absent without the two lines", role: "implementer", brief: "# Goal\nRun.\n", want: ""},
+		{name: "absent for a read-only role", role: "reviewer", brief: "# Goal\nRun.\nScope query: git grep -l installer\nRemoves: provisionUser\n", want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ComposePrompt(roleFile, tc.role, "worker", tc.brief, "/r.md", scopeLintCtx(), env, "codex", "", "", false)
-			if (strings.Contains(got, probeRule)) != tc.want {
-				t.Errorf("prompt probe line present = %v, want %v", strings.Contains(got, probeRule), tc.want)
+			if tc.want != "" {
+				if !strings.Contains(got, tc.want) {
+					t.Errorf("prompt lacks the probe line %q", tc.want)
+				}
+			} else if strings.Contains(got, probePrefix) {
+				t.Errorf("prompt carries the probe %q, want none", probePrefix)
+			}
+			// The generic pre-F2 wording is gone: the probe never tells the
+			// worker to run every Scope query line, malformed included.
+			if strings.Contains(got, "run each Scope query line") {
+				t.Errorf("prompt carries the generic pre-F2 probe wording")
 			}
 		})
 	}

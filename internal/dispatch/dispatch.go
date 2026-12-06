@@ -166,15 +166,26 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 }
 
 // scopeProbeRuleFor is the worker scope probe of the composed prompt (SOH-597
-// stage 2, decision 1): when the brief carries at least one well-formed
-// Scope query: or Removes: line, an edit role runs the queries as its first
-// step before editing. Without such lines the prompt is unchanged.
+// stage 2, decision 1; review F2): when the brief carries well-formed Scope
+// query: or Removes: lines, an edit role runs exactly those checks as its
+// first step before editing — each query exactly as written, each valid
+// Removes identifier as `git grep -n -F -e <ident>`. Malformed lines never
+// enter the probe, and without any valid line the prompt is unchanged.
 func scopeProbeRuleFor(briefRaw string) string {
 	scope := briefscope.Parse(briefRaw)
-	if len(scope.Queries) == 0 && len(scope.Removes) == 0 {
+	checks := make([]string, 0, len(scope.Queries)+len(scope.Removes))
+	for _, q := range scope.Queries {
+		checks = append(checks, q.Command)
+	}
+	for _, r := range scope.Removes {
+		for _, ident := range r.Identifiers {
+			checks = append(checks, "git grep -n -F -e "+ident)
+		}
+	}
+	if len(checks) == 0 {
 		return ""
 	}
-	return "- Before editing, run each Scope query line and, for each Removes identifier, git grep -n -F -e <identifier>; if a result falls outside your Owned files, stop within 5 minutes and report blocked-by-scope: <path>:<line> — <why> for each, without running long suites first.\n"
+	return "- Before editing, run these scope checks: " + strings.Join(checks, "; ") + "; if a result falls outside your Owned files, stop within 5 minutes and report blocked-by-scope: <path>:<line> — <why> for each, without running long suites first.\n"
 }
 
 // sweepRuleFor is the sweep rule line the composed prompt adds for an edit
