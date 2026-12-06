@@ -281,6 +281,49 @@ func TestWorktreeRm(t *testing.T) {
 		}
 	})
 
+	// The point check of the EACCES fix: a process whose cwd the kernel hides
+	// is judged by its start time against the worktree's creation.
+	t.Run("a hidden-cwd process started before the worktree does not refuse", func(t *testing.T) {
+		f := newCopiesFixture(t, []fakecli.Rule{})
+		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
+			t.Fatalf("add exited %d", code)
+		}
+		swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
+			return []platform.OrphanProc{{Pid: 972, Name: "systemd", Started: time.Now().Add(-24 * time.Hour), CwdHidden: true}}, nil
+		})
+		if code, _, errOut := f.run(t, f.env, "worktree", "rm", "w1"); code != 0 {
+			t.Fatalf("code=%d err=%q; an older hidden-cwd process cannot hold the new worktree", code, errOut)
+		}
+	})
+
+	t.Run("a hidden-cwd process started after the worktree refuses", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			started time.Time
+		}{
+			{"started after the creation", time.Now().Add(time.Hour)},
+			{"with no start time", time.Time{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newCopiesFixture(t, []fakecli.Rule{})
+				if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {
+					t.Fatalf("add exited %d", code)
+				}
+				dir := filepath.Join(f.repo, ".worktrees", "w1")
+				swapWorktreeProcessCwds(t, func() ([]platform.OrphanProc, error) {
+					return []platform.OrphanProc{{Pid: 4300, Name: "agent", Started: tc.started, CwdHidden: true}}, nil
+				})
+				code, out, errOut := f.run(t, f.env, "worktree", "rm", "w1", "--force")
+				if code != 2 || out != "" || !strings.Contains(errOut, "process 4300 (agent) started after the worktree was created and its cwd cannot be read") {
+					t.Fatalf("code=%d out=%q err=%q; want the hidden-cwd refusal", code, out, errOut)
+				}
+				if _, err := os.Lstat(dir); err != nil {
+					t.Fatalf("the refused rm removed the worktree: %v", err)
+				}
+			})
+		}
+	})
+
 	t.Run("a failed process listing refuses with exit 2", func(t *testing.T) {
 		f := newCopiesFixture(t, []fakecli.Rule{})
 		if code, _, _ := f.run(t, f.env, "worktree", "add", "w1"); code != 0 {

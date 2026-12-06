@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -215,7 +216,20 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 		}
 		return 2
 	}
+	// A process whose cwd the kernel hides (CwdHidden) cannot be placed: one
+	// started before the worktree was created cannot have inherited a cwd
+	// inside it and is passed over; one started at or after that moment, or
+	// with no readable start time or creation time, refuses (SOH-581a, the
+	// point check of the EACCES fix).
+	created, createdErr := time.Parse(time.RFC3339, row.Created)
 	for _, proc := range list {
+		if proc.CwdHidden {
+			if createdErr != nil || proc.Started.IsZero() || !proc.Started.Before(created) {
+				_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': process %d (%s) started after the worktree was created and its cwd cannot be read; nothing removed\n", name, proc.Pid, proc.Name)
+				return 2
+			}
+			continue
+		}
 		if proc.Cwd != "" && orphanWithin(proc.Cwd, dir) {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': process %d (%s) has its cwd inside it; nothing removed\n", name, proc.Pid, proc.Name)
 			return 2

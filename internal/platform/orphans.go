@@ -27,6 +27,10 @@ type OrphanProc struct {
 	Name     string
 	Cwd      string
 	Started  time.Time
+	// CwdHidden marks a process of the user whose cwd the kernel will not
+	// show (EACCES, EPERM: a non-dumpable process). Cwd is empty then, and
+	// a caller deciding that a directory is free must judge it by Started.
+	CwdHidden bool
 }
 
 // orphanEntry is one process of the system table before its working
@@ -79,12 +83,13 @@ func UserOrphanProcesses() ([]OrphanProc, error) {
 // Linux) minus this process. A worktree removal gate reads it, because a
 // shell or an editor normally has a live parent and the orphan filter never
 // sees it (SOH-581a, review fix F1). A process that exits or whose cwd
-// vanishes mid-scan (ESRCH, ENOENT) is left out, and so is one of the user
-// whose cwd the kernel will not show the user (EACCES, EPERM: a non-dumpable
-// process such as ssh-agent or a setgid program, present on every Linux
-// desktop and CI host, which a fail-closed rule would turn into a refusal of
-// every removal). Any other error reading a cwd fails the whole list, so the
-// gate refuses instead of removing under a process it could not see. Other
+// vanishes mid-scan (ESRCH, ENOENT) is left out. One of the user whose cwd
+// the kernel will not show (EACCES, EPERM: a non-dumpable process such as
+// systemd --user, sshd-session or a setgid program, present on every Linux
+// desktop and CI host) is kept with CwdHidden and an empty Cwd, so the caller
+// judges it by its start time instead of refusing every removal. Any other
+// error reading a cwd fails the whole list, so the gate refuses instead of
+// removing under a process it could not see. Other
 // platforms return ErrOrphansNotDetected.
 // No cgo, and no command line or environment is read.
 func UserProcessCwds() ([]OrphanProc, error) {
@@ -93,8 +98,8 @@ func UserProcessCwds() ([]OrphanProc, error) {
 
 // collectUserProcs reads the working directory of each entry with readCwd
 // and builds the listing. A pid whose cwd cannot be read because it is gone
-// (ESRCH, ENOENT) or not inspectable by the user (EACCES, EPERM) is left out;
-// any other read error fails the whole list, so
+// (ESRCH, ENOENT) is left out, one not inspectable by the user (EACCES,
+// EPERM) is kept with CwdHidden; any other read error fails the whole list, so
 // the caller refuses instead of acting on a partial view. An empty cwd is
 // left out like a vanished pid.
 func collectUserProcs(entries []orphanEntry, readCwd func(pid int) (string, error)) ([]OrphanProc, error) {
@@ -106,7 +111,9 @@ func collectUserProcs(entries []orphanEntry, readCwd func(pid int) (string, erro
 				continue // gone mid-scan: left out
 			}
 			if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
-				continue // not inspectable by the user (non-dumpable): left out
+				// not inspectable by the user (non-dumpable): kept, marked
+				out = append(out, OrphanProc{Pid: entry.pid, Identity: entry.identity, Name: entry.name, Started: entry.started, CwdHidden: true})
+				continue
 			}
 			return nil, err
 		}

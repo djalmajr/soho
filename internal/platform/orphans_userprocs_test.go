@@ -58,12 +58,12 @@ func TestCollectUserProcsSkipsVanishedPids(t *testing.T) {
 	}
 }
 
-// TestCollectUserProcsSkipsUninspectablePids: a process of the user whose cwd
+// TestCollectUserProcsMarksUninspectablePids: a process of the user whose cwd
 // the kernel will not show (EACCES or EPERM, a non-dumpable process such as
-// ssh-agent) is left out instead of failing the list; on a Linux host where
-// one always runs, failing would refuse every worktree removal (found by the
-// Linux CI runner on PR #629).
-func TestCollectUserProcsSkipsUninspectablePids(t *testing.T) {
+// sshd-session) is kept with CwdHidden instead of failing the list; on a
+// Linux host where one always runs, failing would refuse every worktree
+// removal (found by the Linux CI runner on PR #629).
+func TestCollectUserProcsMarksUninspectablePids(t *testing.T) {
 	entries := []orphanEntry{
 		{pid: 4242, identity: "i1", name: "agent", started: time.Now()},
 		{pid: 4243, identity: "i2", name: "setgid", started: time.Now()},
@@ -82,10 +82,18 @@ func TestCollectUserProcsSkipsUninspectablePids(t *testing.T) {
 		}
 	})
 	if err != nil {
-		t.Fatalf("an uninspectable pid must be left out, not fail the list: %v", err)
+		t.Fatalf("an uninspectable pid must not fail the list: %v", err)
 	}
-	if len(out) != 1 || out[0].Pid != 4244 {
-		t.Fatalf("out=%v; want only the readable pid kept", out)
+	if len(out) != 3 {
+		t.Fatalf("out=%v; want all three pids", out)
+	}
+	for _, p := range out[:2] {
+		if !p.CwdHidden || p.Cwd != "" {
+			t.Fatalf("pid %d: want CwdHidden with an empty cwd, got %+v", p.Pid, p)
+		}
+	}
+	if out[2].CwdHidden || out[2].Cwd != "/worktrees/w1" {
+		t.Fatalf("the readable pid must keep its cwd: %+v", out[2])
 	}
 }
 
