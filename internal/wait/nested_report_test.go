@@ -11,6 +11,7 @@ package wait
 // briefs under <sd>/briefs for both flat and nested state reports.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -256,11 +257,30 @@ func TestNestedAtomicReportWaitEndToEnd(t *testing.T) {
 	}()
 	code, out := f.waitForRun(t, 20000)
 	<-done
-	if code != 0 || !strings.Contains(out, `"status":"done"`) || strings.Contains(out, "settled-no-report") {
-		t.Fatalf("code=%d out=%q, want done / exit 0 on the nested atomic publication", code, out)
+	if code != 0 {
+		t.Fatalf("code=%d out=%q, want exit 0 on the nested atomic publication", code, out)
 	}
-	if !strings.Contains(out, final) {
-		t.Fatalf("wait JSON = %q, want the nested report path observed", out)
+	if strings.Contains(out, "settled-no-report") {
+		t.Fatalf("wait JSON = %q, want the nested publication to settle the wait", out)
+	}
+	var doneLine map[string]any
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("decode wait line %q: %v", line, err)
+		}
+		if m["status"] == "done" {
+			doneLine = m
+		}
+	}
+	if doneLine == nil {
+		t.Fatalf("wait JSON = %q, want a done line", out)
+	}
+	if doneLine["report"] != final {
+		t.Fatalf("done line = %v, want the exact nested report path %q", doneLine, final)
 	}
 }
 

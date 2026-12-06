@@ -220,9 +220,11 @@ func openNestedLeaf(sd, agent string) (*os.Root, error) {
 			_ = dir.Close()
 			return nil, errors.New("the nested report path changed while it was being opened; links are not followed")
 		}
-		if dir != root {
-			_ = dir.Close()
-		}
+		// The verified child is an independent handle, so the parent it was
+		// opened from is closed here exactly once, the state root included:
+		// only the directory returned to the caller stays open, and repeated
+		// walks never accumulate parent handles.
+		_ = dir.Close()
 		dir = next
 	}
 	return dir, nil
