@@ -177,6 +177,19 @@ brief_lint_aliases=Expected result=Aceite,Owned files=Arquivos próprios|Arquivo
 # Example: brief_lint_placeholders=MY_SLOT
 brief_lint_placeholders=
 
+# Slice size limits for an edit-role brief (SOH-585): the Owned files section
+# may name at most brief_max_owned paths (a glob counts as one) in at most
+# brief_max_owned_dirs distinct directories. Over either limit dispatch exits 2
+# and sends nothing (any brief_lint value but off), unless the brief has one
+# 'Slice size: large — <reason>' line outside fenced code. Positive integers.
+brief_max_owned=8
+brief_max_owned_dirs=3
+
+# Minutes from dispatch to report after which the settle of an implementer
+# report warns that the slice was large and the next one should be split into
+# stages (SOH-585). The wait line then carries slice_minutes. Positive integer.
+slice_max_minutes=120
+
 # Default approvals for roles that do not set one: auto. Choices: ask | edits | auto | full | unsandboxed.
 # unsandboxed is the owner's explicit choice to run without a sandbox where mapped; doctor warns about this key, role.<role>.approvals and lane.<lane>.approvals.
 approvals=auto
