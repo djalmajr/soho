@@ -1555,6 +1555,7 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					}
 					line.Set("verdict_effective", effective)
 				}
+				checkSliceTime(sd, agent, report, line, ctx, env)
 				jsonLine(line)
 				for _, warning := range PartialWarnings(agent, partial, envCount) {
 					marker := warning.Kind + "-warned"

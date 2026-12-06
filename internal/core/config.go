@@ -83,7 +83,7 @@ var ConfigScalarKeys = []string{
 	"orchestrator_name", "layout", "regrid", "max_workers", "split_max_panes",
 	"split_min_pane", "pane_columns", "pane_overflow", "pane_column_rows", "herd_label", "herd_label_max", "reuse_workers",
 	"multi_role", "panes", "lanes", "pane_mode", "flex_extra", "flex_roles",
-	"worker_context", "brief_lint", "brief_lint_aliases", "brief_lint_placeholders", "brief_max_owned", "brief_max_owned_dirs", "approvals",
+	"worker_context", "brief_lint", "brief_lint_aliases", "brief_lint_placeholders", "brief_max_owned", "brief_max_owned_dirs", "slice_max_minutes", "approvals",
 	"auto_approve", "max_auto_approvals", "max_effort",
 	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "provider_retries",
 	"provider_retry_delay", "provider_capacity_texts", "provider_error_texts",
@@ -572,7 +572,7 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 	case key == "context_fresh_percent":
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
-	case key == "brief_max_owned" || key == "brief_max_owned_dirs":
+	case key == "brief_max_owned" || key == "brief_max_owned_dirs" || key == "slice_max_minutes":
 		// The slice size limits (SOH-585): positive integers; the readers
 		// keep the default with a warning on any other value.
 		return positiveDecimalRE.MatchString(value)
