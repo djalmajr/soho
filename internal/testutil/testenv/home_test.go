@@ -151,6 +151,7 @@ func TestSweepKeepsMalformedAndNonDirectoryNames(t *testing.T) {
 
 func TestSweepLegacyBoundAndShapes(t *testing.T) {
 	root := t.TempDir()
+	mkdirAged(t, filepath.Join(root, testHomeParent), 0)
 	fresh := mkdirAged(t, filepath.Join(root, legacyTestHomePrefix+"fresh"), 0)
 	aged := mkdirAged(t, filepath.Join(root, legacyTestHomePrefix+"old"), 25*time.Hour)
 	bare := mkdirAged(t, filepath.Join(root, legacyTestHomePrefix), 25*time.Hour)
@@ -276,5 +277,34 @@ func TestSweepRemovalStaysInTheCheckedParentAfterASwap(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(moved, filepath.Base(orphan))); !os.IsNotExist(err) {
 		t.Fatalf("the sweep did not remove the orphan from the checked parent: %v", err)
+	}
+}
+
+func TestSweepKeepsLegacyHomesWithoutAPrivateParent(t *testing.T) {
+	root := t.TempDir()
+	aged := mkdirAged(t, filepath.Join(root, legacyTestHomePrefix+"old"), 25*time.Hour)
+	sweepTestHomes(root, time.Now(), alwaysGone)
+	if _, err := os.Lstat(aged); err != nil {
+		t.Fatalf("the sweep removed a legacy home without a private parent: %v", err)
+	}
+}
+
+func TestLegacyHomeThatFailsTheSecondCheckGoesBack(t *testing.T) {
+	root := t.TempDir()
+	mkdirAged(t, filepath.Join(root, testHomeParent), 0)
+	aged := mkdirAged(t, filepath.Join(root, legacyTestHomePrefix+"swapped"), 25*time.Hour)
+	saved := sameTestHomeOwner
+	t.Cleanup(func() { sameTestHomeOwner = saved })
+	sameTestHomeOwner = func(info os.FileInfo) bool {
+		// The parent and the first read pass; the entry read inside the
+		// parent after the rename reads as another user's.
+		return !strings.HasPrefix(info.Name(), legacyMovedPrefix)
+	}
+	sweepTestHomes(root, time.Now(), alwaysGone)
+	if _, err := os.Lstat(aged); err != nil {
+		t.Fatalf("a legacy home that failed the second check did not go back: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, testHomeParent, legacyMovedPrefix+filepath.Base(aged))); !os.IsNotExist(err) {
+		t.Fatalf("the moved entry stayed in the parent: %v", err)
 	}
 }
