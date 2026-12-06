@@ -1323,6 +1323,11 @@ func runScopeQuery(env platform.Env, tree string, fields []string, timeout time.
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		stdout.Close()
+		if ctx.Err() != nil {
+			// The bound ran out before git started (a nearly spent budget):
+			// that is the timeout stop, not a git failure.
+			return scopeQueryResult{Stopped: timeout.String() + " timeout"}
+		}
 		return scopeQueryResult{GitErr: err.Error()}
 	}
 	var result scopeQueryResult

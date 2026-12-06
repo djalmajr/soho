@@ -213,11 +213,13 @@ func TestScopeLintQueryTimeout(t *testing.T) {
 	})
 	env["SOHO_BRIEF_LINT"] = "strict"
 	old := scopeQueryTimeout
-	scopeQueryTimeout = time.Millisecond
+	// 1 ns expires before git starts, so the stop is deterministic on any
+	// host (a 1 ms bound raced a fast git on the CI runner).
+	scopeQueryTimeout = time.Nanosecond
 	t.Cleanup(func() { scopeQueryTimeout = old })
 	file, line := scopeFixtureBrief(t, repo, []string{"one.txt", "two.txt", "three.txt"}, []string{"Scope query: git grep -l installer"})
 	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
-	want := fmt.Sprintf("Scope query line %d stopped at 1ms timeout", line)
+	want := fmt.Sprintf("Scope query line %d stopped at 1ns timeout", line)
 	found := false
 	for _, warning := range got.Warnings {
 		if warning == want {
@@ -308,9 +310,9 @@ func TestScopeLintQueryGetsRemainingLimit(t *testing.T) {
 	scopeTotalBudget = time.Second
 	scopeQueryTimeout = 5 * time.Second
 	// The first query starts the clock at epoch 0; the second query asks
-	// 999 ms in, so its remaining budget is 1 ms — below scopeQueryTimeout,
+	// 999999999 ns in, so its remaining budget is 1 ns — below scopeQueryTimeout,
 	// and the query must stop at the remainder.
-	now = scopeFixtureClock(time.Unix(0, 0), time.Unix(0, 999*1000*1000))
+	now = scopeFixtureClock(time.Unix(0, 0), time.Unix(0, 999999999))
 	t.Cleanup(func() { scopeTotalBudget, scopeQueryTimeout, now = oldBudget, oldTimeout, oldNow })
 	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{
 		"Scope query: git grep -l installer",
@@ -318,7 +320,7 @@ func TestScopeLintQueryGetsRemainingLimit(t *testing.T) {
 	})
 	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
 	// A query bounded by scopeQueryTimeout would finish and warn nothing.
-	want := fmt.Sprintf("Scope query line %d stopped at 1ms timeout", line+1)
+	want := fmt.Sprintf("Scope query line %d stopped at 1ns timeout", line+1)
 	found := false
 	for _, warning := range got.Warnings {
 		if warning == want {
