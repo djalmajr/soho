@@ -21,6 +21,7 @@ import (
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/metrics"
 	"github.com/djalmajr/soho/internal/peer"
+	"github.com/djalmajr/soho/internal/placar"
 	"github.com/djalmajr/soho/internal/platform"
 	pluginpkg "github.com/djalmajr/soho/internal/plugin"
 	"github.com/djalmajr/soho/internal/setup"
@@ -46,7 +47,7 @@ var knownCommands = map[string]bool{
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
 	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
-	"tmp": true, "worktree": true,
+	"tmp": true, "worktree": true, "placar": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -376,7 +377,7 @@ func Run(args []string, env platform.Env) (code int) {
 		commandConfig = &ctx
 	}
 	readOnlyRejectedDoctor := command == "doctor" && decisionEnv.Get("SOHO_NOWRITE") == "1" && len(args) > 1
-	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "tab-label" || command == "stats" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set" || command == "handoff") {
+	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "tab-label" || command == "stats" || command == "placar" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set" || command == "handoff") {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		configCtx = &ctx
 	}
@@ -713,6 +714,8 @@ func Run(args []string, env platform.Env) (code int) {
 		return cmdTabLabel(args[1:], ctx, decisionEnv, commandCwd)
 	case "stats":
 		return stats.CmdStats(args[1:], stats.CommandContext{Config: ctx, Env: decisionEnv, Cwd: commandCwd, FrictionLog: frictionLogPath})
+	case "placar":
+		return placar.CmdPlacar(args[1:], placar.CommandContext{Config: ctx, Env: decisionEnv, Cwd: commandCwd, FrictionLog: frictionLogPath})
 	case "metrics":
 		return metrics.CmdMetrics(args[1:], metrics.CommandContext{Config: ctx, Env: decisionEnv, Cwd: commandCwd, FrictionLog: frictionLogPath})
 	case "collect":
@@ -803,6 +806,11 @@ func hcCommandAllowed(command string) bool {
 		// runs the herdr binary version probe, never the transport.
 		return true
 	case "inventory":
+		return true
+	case "placar":
+		// The scoreboard line (SOH-584) reads only the state dir's dispatch
+		// sidecars, composed briefs and reports, the files a native Core
+		// session writes too; it never touches the worker transport.
 		return true
 	case "init", "title":
 		// The explicit init/title support the private orchestrator record
