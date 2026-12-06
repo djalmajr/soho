@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -28,7 +29,7 @@ func TestPlacarRegisteredLikeItsNeighbors(t *testing.T) {
 			t.Fatalf("the NOWRITE gate refuses the read shape %v", args)
 		}
 	}
-	for _, args := range [][]string{{"placar", "extra"}, {"placar", "--frobb"}, {"placar", "--since"}, {"placar", "--since", "--from", "x"}} {
+	for _, args := range [][]string{{"placar", "extra"}, {"placar", "--frobb"}, {"placar", "--since"}, {"placar", "--since", "--from", "x"}, {"placar", "--jsonl"}, {"placar", "--json", "--jsonl"}, {"placar", "outcome"}, {"placar", "outcome", "s1", "merged"}} {
 		if nowriteReadInvocation(args) {
 			t.Fatalf("the NOWRITE gate admits the shape %v placar does not accept", args)
 		}
@@ -57,14 +58,37 @@ func TestPlacarNowriteRunCreatesNothing(t *testing.T) {
 	}
 }
 
+// TestPlacarNowriteRefusesWrites: the writing forms are refused before they
+// run under SOHO_NOWRITE=1 — --jsonl and the outcome subcommand write
+// placar.jsonl (SOH-584 fatia 2 decision 6); the plain read stays admitted
+// (TestPlacarNowriteRunCreatesNothing).
+func TestPlacarNowriteRefusesWrites(t *testing.T) {
+	env, cwd := commandFixture(t)
+	env["SOHO_NOWRITE"] = "1"
+	for _, args := range [][]string{{"placar", "--jsonl"}, {"placar", "outcome", "s1", "merged"}, {"placar", "outcome"}} {
+		code, out, errOut := runIn(t, args, env, cwd)
+		if code != 2 || out != "" || !strings.Contains(errOut, "SOHO_NOWRITE") {
+			t.Fatalf("%v: code=%d out=%q err=%q; want the NOWRITE refusal", args, code, out, errOut)
+		}
+	}
+	state := env["SOHO_DIR"]
+	if _, err := os.Stat(filepath.Join(state, "placar.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("the refused run created placar.jsonl: %v", err)
+	}
+}
+
 // TestPlacarHelp: the registered command answers its help lines from every
-// exact help form, before any probe or state.
+// exact help form, before any probe or state; the help carries the --jsonl
+// and outcome forms (SOH-584 fatia 2 decision 7).
 func TestPlacarHelp(t *testing.T) {
 	env, cwd := commandFixture(t)
 	for _, args := range [][]string{{"placar", "--help"}, {"placar", "-h"}, {"help", "placar"}} {
 		code, out, errOut := runIn(t, args, env, cwd)
 		if code != 0 || errOut != "" || out == "" || out != commandHelp("placar") {
 			t.Fatalf("%v: code=%d out=%q err=%q; want exit 0 with the placar help lines", args, code, out, errOut)
+		}
+		if !strings.Contains(out, "--jsonl") || !strings.Contains(out, "outcome") {
+			t.Fatalf("%v: the help lost the --jsonl/outcome forms: %q", args, out)
 		}
 	}
 }
