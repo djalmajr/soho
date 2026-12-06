@@ -550,14 +550,16 @@ func (i leftoverFakeInfo) IsDir() bool        { return false }
 func (i leftoverFakeInfo) Sys() any           { return i.sys }
 
 func TestDoctorTmpEntryOwned(t *testing.T) {
-	uid := uint32(os.Getuid())
+	// Windows reports -1 when it has no UID. Its narrowed value in a
+	// synthetic stat must not be accepted as proof of ownership.
+	uid := os.Getuid()
 	for _, tc := range []struct {
 		name string
 		info os.FileInfo
 		want bool
 	}{
-		{"the current user", leftoverFakeInfo{sys: &leftoverFakeStat{Uid: uid}}, true},
-		{"another user", leftoverFakeInfo{sys: &leftoverFakeStat{Uid: uid + 1}}, false},
+		{"a stat echoing Getuid", leftoverFakeInfo{sys: &leftoverFakeStat{Uid: uint32(uid)}}, uid >= 0},
+		{"another user", leftoverFakeInfo{sys: &leftoverFakeStat{Uid: uint32(uid) + 1}}, false},
 		{"a stat without a Uid", leftoverFakeInfo{sys: &struct{ Other uint32 }{}}, false},
 		{"no stat at all", leftoverFakeInfo{sys: nil}, false},
 	} {
