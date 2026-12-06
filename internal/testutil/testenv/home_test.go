@@ -197,3 +197,84 @@ func TestSweepMissingParentIsQuiet(t *testing.T) {
 		t.Fatalf("newTestHomeIn did not create the parent: %v", err)
 	}
 }
+
+func TestParentNameIsPerUser(t *testing.T) {
+	if got := testHomeParentName(1000); got != "soho-test-homes-1000" {
+		t.Fatalf("uid 1000 parent = %q", got)
+	}
+	if got := testHomeParentName(-1); got != "soho-test-homes" {
+		t.Fatalf("no-uid parent = %q", got)
+	}
+}
+
+func TestSweepNeverGoesThroughSymlinkedParent(t *testing.T) {
+	root := t.TempDir()
+	elsewhere := mkdirAged(t, filepath.Join(root, "elsewhere"), 0)
+	victim := mkdirAged(t, filepath.Join(elsewhere, "424260-1"), 2*testHomeMaxAge)
+	if err := os.Symlink(elsewhere, filepath.Join(root, testHomeParent)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	sweepTestHomes(root, time.Now(), alwaysGone)
+	if _, err := os.Lstat(victim); err != nil {
+		t.Fatalf("the sweep removed a directory through a symlinked parent: %v", err)
+	}
+	if _, _, err := newTestHomeIn(root, alwaysGone); err == nil || !strings.Contains(err.Error(), "not a private directory") {
+		t.Fatalf("newTestHomeIn accepted a symlinked parent: %v", err)
+	}
+}
+
+func TestParentWithGroupAccessIsRefusedAndNotSwept(t *testing.T) {
+	root := t.TempDir()
+	parent := mkdirAged(t, filepath.Join(root, testHomeParent), 0)
+	orphan := mkdirAged(t, filepath.Join(parent, "424261-1"), 2*testHomeMaxAge)
+	if err := os.Chmod(parent, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if privateTestHomeParent(mustLstat(t, parent)) {
+		t.Skip("this platform does not report group access in mode bits")
+	}
+	sweepTestHomes(root, time.Now(), alwaysGone)
+	if _, err := os.Lstat(orphan); err != nil {
+		t.Fatalf("the sweep ran in a parent open to the group: %v", err)
+	}
+	if _, _, err := newTestHomeIn(root, alwaysGone); err == nil {
+		t.Fatal("newTestHomeIn accepted a parent open to the group")
+	}
+}
+
+func mustLstat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func TestSweepRemovalStaysInTheCheckedParentAfterASwap(t *testing.T) {
+	root := t.TempDir()
+	parent := mkdirAged(t, filepath.Join(root, testHomeParent), 0)
+	orphan := mkdirAged(t, filepath.Join(parent, "424262-1"), 2*testHomeMaxAge)
+	elsewhere := mkdirAged(t, filepath.Join(root, "elsewhere"), 0)
+	other := mkdirAged(t, filepath.Join(elsewhere, "424262-1"), 2*testHomeMaxAge)
+	moved := parent + "-moved"
+	swapped := false
+	sweepTestHomes(root, time.Now(), func(int) bool {
+		if !swapped {
+			swapped = true
+			if err := os.Rename(parent, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(elsewhere, parent); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+		}
+		return true
+	})
+	if _, err := os.Lstat(other); err != nil {
+		t.Fatalf("the sweep removed a directory through the swapped parent: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(moved, filepath.Base(orphan))); !os.IsNotExist(err) {
+		t.Fatalf("the sweep did not remove the orphan from the checked parent: %v", err)
+	}
+}

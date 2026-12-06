@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
 func TestTestHomeProcGoneReadsThisProcessAsRunning(t *testing.T) {
@@ -17,7 +19,7 @@ func TestTestHomeProcGoneReadsThisProcessAsRunning(t *testing.T) {
 func TestNewTestHomeKeepsLivePidHome(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TMPDIR", root)
-	parent := filepath.Join(root, "soho-test-homes")
+	parent := filepath.Join(root, testenv.TestHomeParent())
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		t.Fatal(err)
 	}

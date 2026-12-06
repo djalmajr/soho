@@ -1,6 +1,8 @@
 package testenv
 
 import (
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -8,9 +10,24 @@ import (
 	"time"
 )
 
+// testHomeParent is the single parent of this user's test homes:
+// soho-test-homes-<uid> on unix, so users who share one temp root (a
+// Linux /tmp with TMPDIR unset) never share or block each other's parent,
+// and plain soho-test-homes on Windows, whose temp root is per-user.
+var testHomeParent = testHomeParentName(os.Getuid())
+
+// TestHomeParent returns the name of this user's test home parent
+// under the temp root.
+func TestHomeParent() string { return testHomeParent }
+
+func testHomeParentName(uid int) string {
+	if uid < 0 {
+		return "soho-test-homes"
+	}
+	return "soho-test-homes-" + strconv.Itoa(uid)
+}
+
 const (
-	// testHomeParent is the single shared parent of every test home.
-	testHomeParent = "soho-test-homes"
 	// legacyTestHomePrefix names the test home directories created
 	// directly in the temp root before the shared parent existed.
 	legacyTestHomePrefix = "soho-test-home-"
@@ -27,7 +44,7 @@ const (
 // from its RunTests callback, as it called os.RemoveAll on the old
 // per-package temp directory.
 //
-// The home lives under <os.TempDir()>/soho-test-homes/, one shared parent
+// The home lives under <os.TempDir()>/soho-test-homes-<uid>/, one parent
 // whose entries the next sweep cleans: a suite killed by a timeout or a
 // signal never reaches its cleanup callback, and per-package
 // os.MkdirTemp("", "soho-test-home-") homes accumulated as orphans (59
@@ -53,7 +70,10 @@ func NewTestHome(gone func(pid int) bool) (string, func(), error) {
 func newTestHomeIn(root string, gone func(pid int) bool) (string, func(), error) {
 	sweepTestHomes(root, time.Now(), gone)
 	parent := filepath.Join(root, testHomeParent)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
+	if err := os.Mkdir(parent, 0o700); err != nil && !os.IsExist(err) {
+		return "", nil, err
+	}
+	if err := checkTestHomeParent(parent); err != nil {
 		return "", nil, err
 	}
 	home, err := os.MkdirTemp(parent, strconv.Itoa(os.Getpid())+"-")
@@ -63,64 +83,89 @@ func newTestHomeIn(root string, gone func(pid int) bool) (string, func(), error)
 	return home, func() { _ = os.RemoveAll(home) }, nil
 }
 
+// checkTestHomeParent refuses a parent that is a symlink, not a
+// directory, owned by another user or open to group or other access, so
+// neither the sweep nor a new home goes through a path someone else
+// planted. The threat it covers is another user: the parent is this
+// user's own private directory and the temp root of a shared host is
+// sticky, so only the same user could swap it after the check.
+func checkTestHomeParent(parent string) error {
+	info, err := os.Lstat(parent)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !sameTestHomeOwner(info) || !privateTestHomeParent(info) {
+		return fmt.Errorf("test home parent %s is not a private directory of this user (symlink, other owner or group/other access): remove it and run the tests again", parent)
+	}
+	return nil
+}
+
 // sweepTestHomes removes the orphan test homes of this user under root:
-// the entries of <root>/soho-test-homes/ whose pid reads as proved gone
+// the entries of <root>/<testHomeParent>/ whose pid reads as proved gone
 // and whose mtime is at least testHomeMaxAge old, plus the legacy
 // <root>/soho-test-home-* directories at least legacyTestHomeMaxAge old.
-// A home of a running process is never removed; an unreadable or absent
-// parent keeps everything and the sweep goes on. now and gone are
-// injected so the tests fix the clock and the liveness read.
+// A home of a running process is never removed; an unreadable, absent or
+// unsafe parent keeps everything and the sweep goes on. Removal goes
+// through an os.Root opened on the checked directory, so a symlink entry
+// is never followed out of it. now and gone are injected so the tests
+// fix the clock and the liveness read.
 func sweepTestHomes(root string, now time.Time, gone func(pid int) bool) {
-	entries, err := os.ReadDir(filepath.Join(root, testHomeParent))
-	if err == nil {
-		for _, entry := range entries {
-			pid, _, ok := parseTestHomeName(entry.Name())
-			if !ok {
-				continue // a name outside the format is kept
+	parent := filepath.Join(root, testHomeParent)
+	if checkTestHomeParent(parent) == nil {
+		sweepDir(parent, func(name string) (time.Duration, bool) {
+			if _, _, ok := parseTestHomeName(name); !ok || gone == nil {
+				return 0, false // a name outside the format, or no liveness read, is kept
 			}
-			path := filepath.Join(root, testHomeParent, entry.Name())
-			if !removableTestHome(path, now, testHomeMaxAge) {
-				continue
-			}
-			if gone == nil || !gone(pid) {
-				continue // running or unknown keeps the home
-			}
-			// An entry that vanished mid-sweep is ignored.
-			_ = os.RemoveAll(path)
-		}
+			return testHomeMaxAge, true
+		}, now, func(name string) bool {
+			pid, _, _ := parseTestHomeName(name)
+			return gone(pid) // running or unknown keeps the home
+		})
 	}
-	legacy, err := os.ReadDir(root)
+	sweepDir(root, func(name string) (time.Duration, bool) {
+		if !strings.HasPrefix(name, legacyTestHomePrefix) || len(name) == len(legacyTestHomePrefix) {
+			return 0, false
+		}
+		return legacyTestHomeMaxAge, true
+	}, now, func(string) bool { return true })
+}
+
+// sweepDir removes the entries of dir that match selects, are removable
+// at the returned age and pass confirm. It opens dir as an os.Root and
+// reads, checks and removes each entry relative to it.
+func sweepDir(dir string, selects func(name string) (time.Duration, bool), now time.Time, confirm func(name string) bool) {
+	r, err := os.OpenRoot(dir)
 	if err != nil {
 		return
 	}
-	for _, entry := range legacy {
+	defer r.Close()
+	entries, err := fs.ReadDir(r.FS(), ".")
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, legacyTestHomePrefix) || len(name) == len(legacyTestHomePrefix) {
+		maxAge, ok := selects(name)
+		if !ok {
 			continue
 		}
-		path := filepath.Join(root, name)
-		if !removableTestHome(path, now, legacyTestHomeMaxAge) {
+		info, err := r.Lstat(name)
+		if err != nil || !removableTestHome(info, now, maxAge) {
 			continue
 		}
-		_ = os.RemoveAll(path)
+		if !confirm(name) {
+			continue
+		}
+		// An entry that vanished mid-sweep is ignored.
+		_ = r.RemoveAll(name)
 	}
 }
 
-// removableTestHome reports whether path is a directory of the current
-// user, not a symlink, whose mtime is at least maxAge before now.
-func removableTestHome(path string, now time.Time, maxAge time.Duration) bool {
-	link, err := os.Lstat(path)
-	if err != nil {
-		return false // gone or unreadable: nothing to remove
-	}
-	if link.Mode()&os.ModeSymlink != 0 {
-		return false
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	if !info.IsDir() {
+// removableTestHome reports whether info, read with Lstat, names a
+// directory of the current user, not a symlink, whose mtime is at least
+// maxAge before now.
+func removableTestHome(info os.FileInfo, now time.Time, maxAge time.Duration) bool {
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return false
 	}
 	if !sameTestHomeOwner(info) {
