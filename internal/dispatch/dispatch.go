@@ -154,12 +154,27 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	// SOH-597 (decision 4): the sweep rule of the brief's Sweep: line, for
 	// an edit role only: with no Sweep: line or Sweep: report a sweep outside
 	// the Owned files only reports; Sweep: fix-owned may fix what the sweep
-	// finds inside them.
+	// finds inside them. SOH-597 stage 2 (decision 1): next to it, the scope
+	// probe for an edit role whose brief carries at least one Scope query: or
+	// Removes: line — the worker runs the queries before editing.
 	if cwd, err := os.Getwd(); err == nil && core.RoleIsEdit(role, env, cwd) {
 		out.WriteString(sweepRuleFor(briefRaw))
+		out.WriteString(scopeProbeRuleFor(briefRaw))
 	}
 	out.WriteString(cooperative)
 	return Composition{Prompt: out.String(), AtomicReportPublish: atomic}
+}
+
+// scopeProbeRuleFor is the worker scope probe of the composed prompt (SOH-597
+// stage 2, decision 1): when the brief carries at least one well-formed
+// Scope query: or Removes: line, an edit role runs the queries as its first
+// step before editing. Without such lines the prompt is unchanged.
+func scopeProbeRuleFor(briefRaw string) string {
+	scope := briefscope.Parse(briefRaw)
+	if len(scope.Queries) == 0 && len(scope.Removes) == 0 {
+		return ""
+	}
+	return "- Before editing, run each Scope query line and, for each Removes identifier, git grep -n -F -e <identifier>; if a result falls outside your Owned files, stop within 5 minutes and report blocked-by-scope: <path>:<line> — <why> for each, without running long suites first.\n"
 }
 
 // sweepRuleFor is the sweep rule line the composed prompt adds for an edit

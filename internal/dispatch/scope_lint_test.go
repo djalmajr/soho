@@ -642,3 +642,36 @@ func TestScopePromptSweepRule(t *testing.T) {
 		t.Errorf("read-only prompt carries %q", fixOwnedRule)
 	}
 }
+
+// TestScopePromptScopeProbeRule is SOH-597 stage 2 decision 1's probe line:
+// an edit role whose brief carries at least one well-formed Scope query: or
+// Removes: line runs the queries before editing; without such lines — and
+// for a read-only role — the prompt is unchanged.
+func TestScopePromptScopeProbeRule(t *testing.T) {
+	probeRule := "- Before editing, run each Scope query line and, for each Removes identifier, git grep -n -F -e <identifier>; if a result falls outside your Owned files, stop within 5 minutes and report blocked-by-scope: <path>:<line> — <why> for each, without running long suites first.\n"
+	env := scopeFixtureEnv(t)
+	env["SOHO_SKILL_DIR"] = t.TempDir()
+	roleFile := filepath.Join(t.TempDir(), "role.md")
+	if err := os.WriteFile(roleFile, []byte("---\nname: Role\n---\nBody\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		role  string
+		brief string
+		want  bool
+	}{
+		{name: "present with a Scope query: line", role: "implementer", brief: "# Goal\nRun.\nScope query: git grep -l installer\n", want: true},
+		{name: "present with a Removes: line", role: "implementer", brief: "# Goal\nRun.\nRemoves: provisionUser\n", want: true},
+		{name: "absent without the two lines", role: "implementer", brief: "# Goal\nRun.\n", want: false},
+		{name: "absent for a read-only role", role: "reviewer", brief: "# Goal\nRun.\nScope query: git grep -l installer\nRemoves: provisionUser\n", want: false},
+		{name: "a malformed scope line does not trigger the probe", role: "implementer", brief: "# Goal\nRun.\nScope query: rg installer\n", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ComposePrompt(roleFile, tc.role, "worker", tc.brief, "/r.md", scopeLintCtx(), env, "codex", "", "", false)
+			if (strings.Contains(got, probeRule)) != tc.want {
+				t.Errorf("prompt probe line present = %v, want %v", strings.Contains(got, probeRule), tc.want)
+			}
+		})
+	}
+}
