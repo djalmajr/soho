@@ -312,6 +312,29 @@ func stripOwnedNoPathWarnings(warnings []string) []string {
 	return out
 }
 
+// runCorpusBriefLint runs one corpus row's lint, recovering the SOH-585
+// slice-size refusal: the frozen JS corpus predates the feature, and an
+// edit-role brief over the limits is refused by Go only (the JS linter is
+// frozen), so the row's findings are unreachable for it; TestSliceSize*
+// covers the refusal and its exception. Any other panic re-raises.
+func runCorpusBriefLint(path string, ctx *core.Config, env platform.Env) (BriefLintResult, bool) {
+	var got BriefLintResult
+	refused := false
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				err, ok := v.(*platform.ExitError)
+				if !ok || err.Code != 2 || !strings.Contains(err.Msg, "over the slice size limits") {
+					panic(v)
+				}
+				refused = true
+			}
+		}()
+		got = BriefLintFindings(path, ctx, env, BriefLintOptions{})
+	}()
+	return got, refused
+}
+
 // stripUnfilledPlaceholderMarks removes the Go-only unfilled placeholder
 // marks from a missing-sections message before the JS corpus comparison:
 // the corpus rows predate the feature (PLAN: new functions are Go-only
@@ -345,14 +368,21 @@ func TestLintCorpusMatchesJavaScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
-		warned, clean := 0, 0
+		warned, clean, rejected := 0, 0, 0
 		for _, row := range rows {
 			t.Run(row.Path, func(t *testing.T) {
 				env := platform.Env{"SOHO_BRIEF_LINT": "warn"}
 				if row.Aliases != "" {
 					env["SOHO_BRIEF_LINT_ALIASES"] = row.Aliases
 				}
-				got := BriefLintFindings(row.Path, ctx, env, BriefLintOptions{})
+				got, refused := runCorpusBriefLint(row.Path, ctx, env)
+				if refused {
+					// SOH-585: the frozen row predates the slice size
+					// refusal; the row's findings stay unreachable and
+					// the slice size tests cover the refusal.
+					rejected++
+					return
+				}
 				got.Warnings = stripOwnedNoPathWarnings(got.Warnings)
 				got.UnseenPaths = stripOwnedNoPathWarnings(got.UnseenPaths)
 				got.MissingMessage = stripUnfilledPlaceholderMarks(got.MissingMessage)
@@ -366,6 +396,6 @@ func TestLintCorpusMatchesJavaScript(t *testing.T) {
 				}
 			})
 		}
-		t.Logf("JS corpus parity: %d briefs with warnings; %d clean; %d total; zero divergences", warned, clean, len(rows))
+		t.Logf("JS corpus parity: %d briefs with warnings; %d clean; %d refused by the slice size; %d total; zero divergences", warned, clean, rejected, len(rows))
 	})
 }

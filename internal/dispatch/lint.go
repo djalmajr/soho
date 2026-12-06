@@ -480,18 +480,44 @@ func isIdentifierByte(b byte) bool {
 func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options BriefLintOptions) BriefLintResult {
 	mode := core.Cfg(ctx, "brief_lint", "warn", env)
 	result := BriefLintResult{Mode: mode, Warnings: []string{}}
-	if mode == "off" {
-		return result
-	}
 	aliases, ignored := ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
-	for _, item := range ignored {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("brief_lint_aliases: ignored '%s' (use Section=Heading|Heading)", item))
-	}
 	bodyBytes, err := os.ReadFile(brief)
 	if err != nil {
 		bodyBytes = nil
 	}
 	body := strings.ToValidUTF8(string(bodyBytes), "\uFFFD")
+	// The first candidate that is an existing directory is the tree: a
+	// stale declared Worktree falls through to the worker's own directory,
+	// the one dispatch records (R587).
+	lintTree := ""
+	for _, candidate := range []string{DeclaredWorktree(body), options.InheritedWorktree, options.WorkerCwd} {
+		if candidate == "" {
+			continue
+		}
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			lintTree = candidate
+			break
+		}
+	}
+	// SOH-585 (decisions 1 and 5): the slice size is measured for edit roles
+	// only — a read-only role is never measured — and every measured brief is
+	// recorded in its dispatch sidecar, brief_lint=off included: the mode
+	// silences the check (decision 3), never the record. An amendment
+	// (PathsOnly) keeps the original brief's scope and records none.
+	var sliceFacts *sliceSizeFacts
+	if !options.ReadOnly && !options.PathsOnly {
+		facts := briefSliceSizeFacts(body, aliases, lintTree)
+		sliceFacts = &facts
+		sidecarSliceRecord = &sliceSizeRecord{Paths: facts.Paths, Dirs: facts.Dirs}
+	} else {
+		sidecarSliceRecord = nil
+	}
+	if mode == "off" {
+		return result
+	}
+	for _, item := range ignored {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief_lint_aliases: ignored '%s' (use Section=Heading|Heading)", item))
+	}
 	// A path with spaces in Worktree: or Review: is read only up to its
 	// first field. Say so when the full path names something real and the
 	// first field does not; the parsed value is unchanged and this is never
@@ -535,19 +561,6 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, result.UnseenPaths...)
 		}
 	}
-	// The first candidate that is an existing directory is the tree: a
-	// stale declared Worktree falls through to the worker's own directory,
-	// the one dispatch records (R587).
-	lintTree := ""
-	for _, candidate := range []string{DeclaredWorktree(body), options.InheritedWorktree, options.WorkerCwd} {
-		if candidate == "" {
-			continue
-		}
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			lintTree = candidate
-			break
-		}
-	}
 	// Warning only: Owned item warnings are never added to UnseenPaths, so
 	// brief_lint=strict cannot refuse them. The only filesystem check is one
 	// os.Stat per bare name at the worktree root; the tree is never listed.
@@ -569,6 +582,26 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		message := fmt.Sprintf("brief %s: Owned files names no path; list paths or globs, write '- inherit: previous brief', or write '- None.' when the slice edits no file", brief)
 		result.Warnings = append(result.Warnings, message)
 		result.UnseenPaths = append(result.UnseenPaths, message)
+	}
+	// SOH-585 (decision 3): over either limit the brief is refused with exit
+	// 2 and nothing is sent, in brief_lint=warn and strict alike — unlike the
+	// SOH-415 refusal this one does not ride brief_lint=strict. The exception
+	// line (decision 4) lets the brief through with a one-line warning
+	// carrying the numbers; a declared exception without a reason is refused
+	// with the same message plus the reason mention.
+	if sliceFacts != nil {
+		maxPaths, maxDirs := sliceSizeLimits(ctx, env)
+		if sliceFacts.Paths > maxPaths || sliceFacts.Dirs > maxDirs {
+			switch {
+			case sliceFacts.Exception.Declared && sliceFacts.Exception.Reason != "":
+				sidecarSliceRecord.Reason = sliceFacts.Exception.Reason
+				result.Warnings = append(result.Warnings, sliceSizeExceptionWarning(brief, *sliceFacts, maxPaths, maxDirs))
+			case sliceFacts.Exception.Declared:
+				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs)+sliceSizeReasonRequired, 2)
+			default:
+				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs), 2)
+			}
+		}
 	}
 	badLines := EmptyCodeLines(body)
 	for _, line := range badLines[:min(3, len(badLines))] {
