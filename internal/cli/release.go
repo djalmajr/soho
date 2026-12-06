@@ -1047,7 +1047,7 @@ func releaseLeftoverWorktrees(wdir string, env platform.Env) {
 	plain, merged := []string{}, []string{}
 	for _, row := range leftovers {
 		if path := releaseLeftoverRowPath(row, integrated); path != "" {
-			merged = append(merged, row+"  remove with: git worktree remove "+doctor.ShellQuotePath(path))
+			merged = append(merged, row+"  "+doctor.RemovalHint(path))
 			continue
 		}
 		plain = append(plain, row)

@@ -161,7 +161,7 @@ func TestReleaseLeftoverWorktreesSeparatesIntegrated(t *testing.T) {
 	for _, wt := range []string{clean, releaseOnly} {
 		found := false
 		for _, line := range integrated {
-			if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove with: git worktree remove '"+wt+"'") {
+			if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove it with: git worktree remove '"+wt+"'") {
 				found = true
 			}
 		}
@@ -213,7 +213,7 @@ func TestReleaseLeftoverWorktreesListsEveryIntegratedWorktree(t *testing.T) {
 	if len(integrated) != 12 {
 		t.Fatalf("integrated rows = %d, want 12:\n%s", len(integrated), got)
 	}
-	if n := strings.Count(got, "remove with: git worktree remove "); n != 12 {
+	if n := strings.Count(got, "remove it with: git worktree remove "); n != 12 {
 		t.Fatalf("removal commands = %d, want 12:\n%s", n, got)
 	}
 }
@@ -309,7 +309,7 @@ func TestReleaseLeftoverWorktreesSpecialPathQuoted(t *testing.T) {
 	quoted := "'" + strings.ReplaceAll(wt, "'", `'\''`) + "'"
 	found := false
 	for _, line := range integrated {
-		if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove with: git worktree remove "+quoted) {
+		if strings.HasPrefix(line, wt+" ") && strings.Contains(line, "remove it with: git worktree remove "+quoted) {
 			found = true
 		}
 	}

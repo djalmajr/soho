@@ -238,10 +238,11 @@ func TestDoctorLeftoverLocalReleaseBranchIsNotIntegrated(t *testing.T) {
 	}
 }
 
-// TestDoctorShellQuotePath pins the POSIX quoting rule of the removal
-// command: single quotes around the path, each embedded single quote closed
-// and re-opened with '\”.
-func TestDoctorShellQuotePath(t *testing.T) {
+// TestDoctorRemovalHint pins the removal clause: a copyable POSIX command
+// with single quotes around the path, each embedded single quote closed and
+// re-opened; on Windows no command line at all, since no quoting is literal
+// in both cmd.exe and PowerShell (point check of review 2 F2).
+func TestDoctorRemovalHint(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		in   string
@@ -254,15 +255,18 @@ func TestDoctorShellQuotePath(t *testing.T) {
 		{"only a single quote", "'", `''\'''`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := removalPathFor("linux", tc.in); got != tc.want {
-				t.Fatalf("removalPathFor(linux, %q) = %q, want %q", tc.in, got, tc.want)
+			want := "remove it with: git worktree remove " + tc.want
+			if got := removalHintFor("linux", tc.in); got != want {
+				t.Fatalf("removalHintFor(linux, %q) = %q, want %q", tc.in, got, want)
 			}
 		})
 	}
-	// On Windows no quoting is literal in both cmd.exe and PowerShell: the
-	// path is named apart, with $ and % kept as they are (review 2 F2).
-	if got := removalPathFor("windows", `C:\Users\a$b %c%\.worktrees\w1`); got != `(path: C:\Users\a$b %c%\.worktrees\w1)` {
-		t.Fatalf("windows rendering = %q", got)
+	got := removalHintFor("windows", `C:\Users\a$b %c%\.worktrees\w1`)
+	if got != "remove it with git worktree remove and the path above" {
+		t.Fatalf("windows clause = %q", got)
+	}
+	if strings.Contains(got, ":") {
+		t.Fatalf("the windows clause must build no command line with the path: %q", got)
 	}
 }
 

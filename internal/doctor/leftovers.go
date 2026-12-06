@@ -227,23 +227,23 @@ func DoctorWorktrees(dir string, env platform.Env) []DoctorWorktree {
 	return out
 }
 
-// ShellQuotePath renders the path for the removal hint on the host the hint
-// is printed on (removalPathFor).
-func ShellQuotePath(path string) string {
-	return removalPathFor(runtime.GOOS, path)
+// RemovalHint is the "how to remove it" clause for a worktree whose path the
+// same line already names, for the host it is printed on (removalHintFor).
+func RemovalHint(path string) string {
+	return removalHintFor(runtime.GOOS, path)
 }
 
-// removalPathFor renders a path for the "git worktree remove" hint. On
-// Windows no quoting is literal in both cmd.exe (%VAR%) and PowerShell ($VAR,
-// $(...)), so the path is named apart, "(path: <path>)", never built into a
-// command line. Elsewhere it is POSIX quoting: single quotes around it, each
-// embedded single quote closed and re-opened with '\”, so spaces, quotes
-// and a dollar sign stay literal.
-func removalPathFor(goos, path string) string {
+// removalHintFor renders the removal clause. Elsewhere than Windows it is a
+// copyable command with the path in POSIX single quotes, each embedded single
+// quote closed and re-opened with '\”, so spaces, quotes and a dollar sign
+// stay literal. On Windows no quoting is literal in both cmd.exe (%VAR%) and
+// PowerShell ($VAR, $(...)), so the clause builds no command line at all: it
+// names the git command and points at the path the line already shows.
+func removalHintFor(goos, path string) string {
 	if goos == "windows" {
-		return "(path: " + path + ")"
+		return "remove it with git worktree remove and the path above"
 	}
-	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+	return "remove it with: git worktree remove '" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }
 
 // doctorWorktreesWarning names the linked worktrees that are integrated and
@@ -263,7 +263,7 @@ func doctorWorktreesWarning(env platform.Env, cwd string, s *Say) {
 			s.Warning(fmt.Sprintf("and %d more integrated worktrees", len(open)-i))
 			break
 		}
-		s.Warning(fmt.Sprintf("worktree %s is integrated and clean; remove it with: git worktree remove %s", path, ShellQuotePath(path)))
+		s.Warning(fmt.Sprintf("worktree %s is integrated and clean; %s", path, RemovalHint(path)))
 	}
 }
 
