@@ -61,6 +61,41 @@ func userOrphanProcesses() ([]OrphanProc, error) {
 	return out, nil
 }
 
+// userProcessCwds lists every process of the effective uid except this one
+// and the reaper, with each one's cwd (SOH-581a, review fix F1). It reads
+// the same /proc table userOrphanProcesses uses but keeps every same-uid
+// process instead of only the orphans.
+func userProcessCwds() ([]OrphanProc, error) {
+	dir, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	bootID := strings.TrimSpace(string(boot))
+	if err != nil || bootID == "" {
+		return nil, os.ErrNotExist
+	}
+	btime := linuxBootTime()
+	uid := os.Geteuid()
+	self := os.Getpid()
+	kept := []orphanEntry{}
+	for _, item := range dir {
+		pid, err := strconv.Atoi(item.Name())
+		if err != nil || pid <= 1 || pid == self {
+			continue
+		}
+		entry, ok := linuxProcEntry(pid, bootID, btime)
+		if !ok {
+			continue // exited or unreadable meanwhile: left out
+		}
+		if entry.uid != uid {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return collectUserProcs(kept, procCwd)
+}
+
 // linuxProcEntry reads one /proc/<pid>: the owner uid of the directory,
 // and from stat the name, the state, the ppid and the start time; the
 // identity is built exactly as procStartIdentity builds it. A zombie is

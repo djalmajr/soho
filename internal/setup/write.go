@@ -797,6 +797,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 			if hooks {
 				rels = append(rels, localHookRels(root, env, cache)...)
 			}
+			rels = append(rels, resourceExcludeRels()...)
 			if plan := preflightLocalExcludes(root, rels, env, "setup", false, false); plan != nil && plan.path != "" {
 				added := missingExcludeEntries(plan.before, plan.needed)
 				if len(added) > 0 {
@@ -817,7 +818,8 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	}
 	if modeLocal {
 		rels := localRels(root, ctx, env, cwd)
-		path, added := ensureLocalExcludes(root, rels, env, "setup")
+		ensureRels := append(append([]string{}, rels...), resourceExcludeRels()...)
+		path, added := ensureLocalExcludes(root, ensureRels, env, "setup")
 		if _, note := trackedClaudeBlock(root, ctx, env, cache); note != "" {
 			fmt.Fprintln(platform.Stdout, note)
 		} else if !trackedLocalChange(root, localInstructionFile, env, before, preview, cache) {
@@ -1107,24 +1109,33 @@ func promptConfigNotice(ctx *core.Config, conf string, local bool) {
 
 func writeCanonicalStateIgnore(ctx *core.Config, env platform.Env, cwd string, cache *setupTracking) {
 	stateRoot := platform.StateProjectRoot(env, cwd)
-	rel := core.StateGitignoreRel(stateRoot, core.StateRootPath(ctx, env, cwd))
-	if rel == "" {
+	rels := canonicalIgnoreRels(ctx, env, cwd, stateRoot)
+	if len(rels) == 0 {
 		return
 	}
 	result := platform.RunCli("git", []string{"-C", stateRoot, "rev-parse", "--is-inside-work-tree"}, platform.RunOptions{Env: env, Cwd: stateRoot})
 	if result.Status == nil || *result.Status != 0 {
 		return
 	}
-	if !core.GitignoreNeeds(stateRoot, rel, env) {
-		_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s%s\n", filepath.Join(stateRoot, ".gitignore"), stateIgnoreSuffix(stateRoot, env, cwd))
-		return
+	needed := []string{}
+	for _, rel := range rels {
+		if core.GitignoreNeeds(stateRoot, rel, env) {
+			needed = append(needed, rel)
+		}
 	}
 	file := filepath.Join(stateRoot, ".gitignore")
+	if len(needed) == 0 {
+		_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s%s\n", file, stateIgnoreSuffix(stateRoot, env, cwd))
+		return
+	}
 	text, err := platform.ReadTextFile(file)
 	if err != nil {
 		text = ""
 	}
-	after := core.GitignoreAfter(text, rel)
+	after := text
+	for _, rel := range needed {
+		after = core.GitignoreAfter(after, rel)
+	}
 	warnTrackedCanonical(stateRoot, file, env, &text, &after, cache)
 	appendText := after[len(text):]
 	if appendText != "" {
@@ -1148,4 +1159,16 @@ func stateIgnoreSuffix(stateRoot string, env platform.Env, cwd string) string {
 		return " (the state directory is shared by this repository's worktrees and lives in the main checkout)"
 	}
 	return ""
+}
+
+// canonicalIgnoreRels are the relative paths the canonical setup keeps
+// ignored in the root .gitignore (SOH-581, decision 6): the state dir when
+// it lives inside the root, and the soho resource directories .tmp/ and
+// .worktrees/, always.
+func canonicalIgnoreRels(ctx *core.Config, env platform.Env, cwd, stateRoot string) []string {
+	rels := []string{}
+	if rel := core.StateGitignoreRel(stateRoot, core.StateRootPath(ctx, env, cwd)); rel != "" {
+		rels = append(rels, rel)
+	}
+	return append(rels, ".tmp", ".worktrees")
 }
