@@ -5,10 +5,12 @@
 package placar
 
 import (
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -34,9 +36,18 @@ var fromDateRE = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})$`)
 // AAAA-MM-DD and is exclusive with --since; a conflict or an invalid value
 // exits 2 with the usage message. Both filter on the slice Data. The Fiel,
 // Nota and Comentário columns are always empty in this fatia.
+//
+// --jsonl upserts one record per collected slice in <state
+// root>/placar.jsonl (keeping each record's outcome and outcome_ref), prints
+// the table on stdout and the written-record count on stderr (SOH-584 fatia
+// 2). The outcome subcommand records the post-merge result of one slice:
+// placar outcome <slice> merged|reverted|ci-broken|retrabalho [--ref <text>].
 func CmdPlacar(args []string, c CommandContext) int {
+	if len(args) > 0 && args[0] == "outcome" {
+		return cmdOutcome(args[1:], c)
+	}
 	var sinceRaw, fromRaw string
-	hasSince, hasFrom, asJSON := false, false, false
+	hasSince, hasFrom, asJSON, asJSONL := false, false, false, false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--since":
@@ -53,12 +64,17 @@ func CmdPlacar(args []string, c CommandContext) int {
 			fromRaw, hasFrom = args[i], true
 		case "--json":
 			asJSON = true
+		case "--jsonl":
+			asJSONL = true
 		default:
 			die("placar: unknown option "+args[i], c.FrictionLog)
 		}
 	}
 	if hasSince && hasFrom {
 		die("placar: --since and --from are exclusive", c.FrictionLog)
+	}
+	if asJSON && asJSONL {
+		die("placar: --json and --jsonl are exclusive", c.FrictionLog)
 	}
 	// The filter is by the slice Data (AAAA-MM-DD): a bound reduces to its
 	// own local date and a row survives when its date is on or after it.
@@ -86,8 +102,53 @@ func CmdPlacar(args []string, c CommandContext) int {
 	readEnv := c.Env.Clone()
 	readEnv["SOHO_NOWRITE"] = "1"
 	sd := core.StateDirPath(c.Config, readEnv, c.Cwd)
-	project := projectName(c.Env, c.Cwd)
+	// The scoreboard file is checked before any collection or output: a
+	// symlink or an over-bound file is an exit-4 refusal without writing
+	// (SOH-584 fatia 2 decision 5).
+	jsonlPath := ""
+	var load jsonlLoad
+	if asJSONL {
+		jsonlPath = filepath.Join(core.StateRootPath(c.Config, readEnv, c.Cwd), jsonlFileName)
+		var refusal string
+		load, refusal = loadJSONL(jsonlPath)
+		if refusal != "" {
+			dieCode(refusal, 4, c.FrictionLog)
+		}
+	}
+	rows := placarRows(c, sd, bound)
+	if asJSONL {
+		upsertRows(&load, rows, platform.Now())
+		if err := writeJSONLAtomic(jsonlPath, load.lines); err != nil {
+			dieCode("placar: cannot write "+jsonlPath+": "+err.Error(), 4, c.FrictionLog)
+		}
+		warnInvalidLines(load)
+		output(tableHeader + "\n")
+		for _, r := range rows {
+			output(r.text() + "\n")
+		}
+		_, _ = fmt.Fprintf(platform.Stderr, "placar: wrote %d record(s) to %s\n", len(rows), jsonlPath)
+		return 0
+	}
+	if asJSON {
+		arr := make([]any, 0, len(rows))
+		for _, r := range rows {
+			arr = append(arr, r.json())
+		}
+		output(jsonjs.Stringify(arr) + "\n")
+		return 0
+	}
+	output(tableHeader + "\n")
+	for _, r := range rows {
+		output(r.text() + "\n")
+	}
+	return 0
+}
+
+// placarRows collects the scoreboard rows of the workspace, fills the project
+// column, applies the date bound and orders them by Data and then slice.
+func placarRows(c CommandContext, sd, bound string) []row {
 	rows := collectSlices(sd, c.Env, c.Cwd)
+	project := projectName(c.Env, c.Cwd)
 	for i := range rows {
 		rows[i].Project = project
 	}
@@ -106,19 +167,81 @@ func CmdPlacar(args []string, c CommandContext) int {
 		}
 		return textutil.CompareUTF16(rows[i].Slice, rows[j].Slice) < 0
 	})
-	if asJSON {
-		arr := make([]any, 0, len(rows))
-		for _, r := range rows {
-			arr = append(arr, r.json())
+	return rows
+}
+
+// outcomeUsage is the usage line of the outcome subcommand.
+const outcomeUsage = "usage: soho placar outcome <slice> merged|reverted|ci-broken|retrabalho [--ref <text>]"
+
+// cmdOutcome records the post-merge outcome of one slice (SOH-584 fatia 2
+// decision 4). A record that does not exist yet is created from the current
+// collection; a slice the collection does not have exits 3. The vocabulary
+// and the --ref bound exit 2. Success is silent.
+func cmdOutcome(args []string, c CommandContext) int {
+	if len(args) < 2 {
+		die(outcomeUsage, c.FrictionLog)
+	}
+	fatia, outcome := args[0], args[1]
+	if !validOutcome(outcome) {
+		die("placar outcome: unknown outcome '"+outcome+"' (want merged, reverted, ci-broken or retrabalho)", c.FrictionLog)
+	}
+	ref := ""
+	for i := 2; i < len(args); i++ {
+		switch args[i] {
+		case "--ref":
+			if i+1 == len(args) {
+				die("placar outcome: --ref expects a value", c.FrictionLog)
+			}
+			i++
+			ref = args[i]
+		default:
+			die(outcomeUsage, c.FrictionLog)
 		}
-		output(jsonjs.Stringify(arr) + "\n")
-		return 0
 	}
-	output(tableHeader + "\n")
-	for _, r := range rows {
-		output(r.text() + "\n")
+	if len(ref) > maxRefBytes {
+		die("placar outcome: --ref is over 200 bytes", c.FrictionLog)
 	}
+	if strings.ContainsAny(ref, "\n\r") {
+		die("placar outcome: --ref must not contain a line break", c.FrictionLog)
+	}
+	readEnv := c.Env.Clone()
+	readEnv["SOHO_NOWRITE"] = "1"
+	path := filepath.Join(core.StateRootPath(c.Config, readEnv, c.Cwd), jsonlFileName)
+	load, refusal := loadJSONL(path)
+	if refusal != "" {
+		dieCode(refusal, 4, c.FrictionLog)
+	}
+	now := platform.Now()
+	id := recordID{project: projectName(c.Env, c.Cwd), slice: fatia}
+	if !setOutcome(&load, id, outcome, ref, now) {
+		found := false
+		for _, r := range collectSlices(core.StateDirPath(c.Config, readEnv, c.Cwd), c.Env, c.Cwd) {
+			if r.Slice == fatia && r.Project == id.project {
+				appendRecord(&load, r, outcome, ref, now)
+				found = true
+				break
+			}
+		}
+		if !found {
+			dieCode("placar outcome: no slice "+fatia+" in this workspace", 3, c.FrictionLog)
+		}
+	}
+	if err := writeJSONLAtomic(path, load.lines); err != nil {
+		dieCode("placar: cannot write "+path+": "+err.Error(), 4, c.FrictionLog)
+	}
+	warnInvalidLines(load)
+	_, _ = fmt.Fprintf(platform.Stderr, "placar: recorded %s for %s in %s\n", outcome, fatia, path)
 	return 0
+}
+
+// validOutcome reports whether the outcome is in the closed vocabulary.
+func validOutcome(outcome string) bool {
+	for _, v := range outcomeVocabulary {
+		if outcome == v {
+			return true
+		}
+	}
+	return false
 }
 
 // parseFromDate reads the only form --from accepts: AAAA-MM-DD, a real
@@ -148,7 +271,11 @@ func projectName(env platform.Env, cwd string) string {
 }
 
 func die(msg, logFile string) {
-	core.DieFriction(msg, 2, logFile, "placar")
+	dieCode(msg, 2, logFile)
+}
+
+func dieCode(msg string, code int, logFile string) {
+	core.DieFriction(msg, code, logFile, "placar")
 }
 
 func output(s string) {
