@@ -194,10 +194,11 @@ slice_max_minutes=120
 # implementer or critical-implementer report it runs each line in the task's
 # worktree through soho gate (a visible child terminal on native Core) and
 # adds verify (verified | failed | not-run per line) and verify_log to the
-# wait line, once per report: on | warn | off. Shell syntax is never run.
+# wait line, once per report: on | warn | off (warn runs like on until the
+# divergence warning lands). Shell syntax is never run.
 verify=on
 # Seconds each Verify: command may run before it is stopped (not-run
-# (timeout)); positive integer, at most 3600.
+# (timeout)); positive integer, a larger value runs as 3600.
 verify_timeout_seconds=300
 
 # Default approvals for roles that do not set one: auto. Choices: ask | edits | auto | full | unsandboxed.
