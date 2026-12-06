@@ -1,8 +1,14 @@
 // SOH-587 (stage b2): the Core path of the settle-time verification. When
 // the wait runs inside the Herdr Core with the native transport, every
 // Verify: command runs as a child terminal of the orchestrator — visible in
-// hc — instead of inside the wait process, and its result comes from the
-// exit file the child writes. Every other case keeps the b1 gate path.
+// hc — instead of inside the wait process. The child runs the same executor
+// as the b1 gate path — `soho gate <prefix> <bound> -- <program> [args…]` —
+// so the gate distinguishes a start failure from the native exit and applies
+// the bound inside the child (SIGTERM to the process group, grace, SIGKILL):
+// the child ends by itself even when the wait loses its address, and the
+// path needs no bash. The command's output lands in the gate's evidence
+// files; the child terminal shows only the gate's summary line. Every other
+// case keeps the b1 in-process gate path.
 
 package wait
 
@@ -10,11 +16,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
-	"fmt"
-	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,27 +35,25 @@ import (
 // wakeServices.
 var verifyHcServices = backend.New
 
-// verifyBashLookup resolves the bash of the host; tests replace it to cover
-// the no-bash fallback of decision 2.
-var verifyBashLookup = exec.LookPath
-
 // verifyCore is the resolved Core child path of one verify run: the
 // transport capability that arms the visible children, the runtime that
-// closes them when their bound expires, the bash that runs each command, and
-// the state root handed to the child like the wake arming does.
+// closes them when their bound expires, the soho launcher the children run
+// (the gate command), and the state root handed to the child like the wake
+// arming does.
 type verifyCore struct {
 	runner   transport.ChildRunner
 	runtime  transport.Transport
-	bash     string
+	launcher string
 	stateDir string
 }
 
-// verifyCorePath resolves the Core path once per run (decisions 1 and 2):
-// the ChildRunner comes from the type assertion of the transport services,
-// exactly like the wake arming (internal/wait/wake.go), and HC_TERMINAL_ID
-// must be set. A nil *verifyCore means the b1 gate path runs instead — also
-// when the host has no bash: the Windows Core has none, so its items run
-// through the gate in this process, without error (decision 2).
+// verifyCorePath resolves the Core path once per run: the ChildRunner comes
+// from the type assertion of the transport services, exactly like the wake
+// arming (internal/wait/wake.go), and HC_TERMINAL_ID must be set. A nil
+// *verifyCore means the b1 in-process gate path runs instead. The child runs
+// the soho launcher — the gate command, like the wake arming arms its child
+// (internal/wait/wake.go) — so the path needs no bash and works wherever the
+// launcher runs, Windows Core included.
 func verifyCorePath(ctx *core.Config, env platform.Env) *verifyCore {
 	if env.Get("HC_TERMINAL_ID") == "" {
 		return nil
@@ -69,30 +69,27 @@ func verifyCorePath(ctx *core.Config, env platform.Env) *verifyCore {
 	if runner == nil {
 		return nil
 	}
-	bash, err := verifyBashLookup("bash")
-	if err != nil {
-		// Decision 2: no bash on this host (the Windows Core has none), so
-		// the command cannot run as a visible child: the b1 gate path runs
-		// it in this process instead, without error.
-		return nil
-	}
-	// Decision 4: the state root follows the wake arming — the caller's
-	// resolved root when SOHO_DIR or SOHO_STATE_DIR sets it, "" otherwise; a
-	// root the wake contract refuses ends the run the way it ends the wake.
+	// The state root follows the wake arming: the caller's resolved root when
+	// SOHO_DIR or SOHO_STATE_DIR sets it, "" otherwise; a root the wake
+	// contract refuses ends the run the way it ends the wake.
 	cwd, _ := os.Getwd()
-	return &verifyCore{runner: runner, runtime: svc.Runtime, bash: bash, stateDir: wakeStateDir(ctx, env, cwd)}
+	return &verifyCore{runner: runner, runtime: svc.Runtime, launcher: platform.LauncherPath(env), stateDir: wakeStateDir(ctx, env, cwd)}
 }
 
-// verifyExitPrefix marks the line the child's script writes to its exit file.
-const verifyExitPrefix = "soho-verify-exit="
+// verifyResultPoll is the result poll interval.
+const verifyResultPoll = 200 * time.Millisecond
 
-// verifyExitPoll is the exit file poll interval (decision 6).
-const verifyExitPoll = 200 * time.Millisecond
+// verifyCoreGrace is the margin the result poll adds to the command bound:
+// the gate applies the bound inside the child, and the child's termination
+// sequence (SIGTERM, 5s of grace, SIGKILL) runs after the bound before the
+// result is written, so the wait keeps polling while the child finishes its
+// own limit. Tests shorten it; production keeps the 10s margin.
+var verifyCoreGrace = 10 * time.Second
 
-// verifyChildName is the child terminal name of one Verify: item
-// (decision 5): verify-<agent>-<n> when that satisfies the native name rule,
-// else verify- plus the first 8 hex digits of the SHA-256 of the full name,
-// the way WakeName hashes a name that does not fit.
+// verifyChildName is the child terminal name of one Verify: item:
+// verify-<agent>-<n> when that satisfies the native name rule, else verify-
+// plus the first 8 hex digits of the SHA-256 of the full name, the way
+// WakeName hashes a name that does not fit.
 func verifyChildName(agent string, n int) string {
 	name := "verify-" + agent + "-" + strconv.Itoa(n)
 	if transport.ValidTerminalName(name) {
@@ -102,96 +99,73 @@ func verifyChildName(agent string, n int) string {
 	return "verify-" + hex.EncodeToString(sum[:])[:8]
 }
 
-// verifyCoreQuote single-quotes one word for the child's bash script: the
-// inner single quote is escaped by closing the quoted word, emitting a
-// backslash-escaped quote, and reopening it.
-func verifyCoreQuote(word string) string {
-	return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
-}
-
-// verifyCoreScript is the child's bash script (decision 3): the command's
-// fields run as a group — each single-quoted — with both streams merged and
-// teed to the item's log, and the pipeline status is written to the item's
-// exit file as soho-verify-exit=<N>. Under pipefail the status is the last
-// non-zero of the group and tee, so a tee failure also counts as a
-// verification failure.
-func verifyCoreScript(command, logPath, exitPath string) string {
-	fields := strings.Fields(command)
-	quoted := make([]string, 0, len(fields))
-	for _, field := range fields {
-		quoted = append(quoted, verifyCoreQuote(field))
-	}
-	return "( " + strings.Join(quoted, " ") + " ) 2>&1 | tee " + verifyCoreQuote(logPath) +
-		"; echo \"soho-verify-exit=$?\" > " + verifyCoreQuote(exitPath)
-}
-
 // runVerifyItemCore runs one Verify: command as a child terminal of the
-// orchestrator (SOH-587 stage b2, decisions 3-7) and compares the outcome
-// like the gate path does: the expected exit against the exit file, the
-// expected text against the log the child teed.
+// orchestrator (SOH-587 stage b2): the child runs `soho gate <prefix>
+// <bound> -- <program> [args…]` — the same executor as the b1 path — and the
+// wait polls the gate's result.json and compares it through the same
+// classification the gate path uses.
 func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v briefverify.Verify, timeout time.Duration) *jsonjs.Object {
-	// F1: the program resolves before the child launches — a missing program
-	// is a start failure on the gate path, while bash would report its exit
-	// 127 as if the program had run. An unresolvable program refuses the
-	// item with the gate's start-failure text, without launching anything.
-	fields := strings.Fields(v.Command)
-	if err := resolveVerifyProgram(fields[0], dir); err != nil {
-		return verifyItem(v, "not-run", "start failed: "+err.Error())
-	}
-	logPath := filepath.Join(logDir, strconv.Itoa(n)+".log")
-	exitPath := filepath.Join(logDir, strconv.Itoa(n)+".exit")
+	prefix := filepath.Join(logDir, strconv.Itoa(n))
 	name := verifyChildName(agent, n)
+	argv := strings.Fields(v.Command)
+	args := append([]string{"gate", prefix, timeout.String(), "--"}, argv...)
 	rep := child.runner.RunChild(context.Background(), transport.ChildRun{
 		Name:          name,
-		Program:       child.bash,
-		Args:          []string{"-o", "pipefail", "-c", verifyCoreScript(v.Command, logPath, exitPath)},
+		Program:       child.launcher,
+		Args:          args,
 		Cwd:           dir,
 		NotifyCaller:  false,
 		OutliveCaller: false,
 		StateDir:      child.stateDir,
 	}, transport.Call{})
-	// F2: an unknown outcome means the request went out and the child may be
-	// running: the wait does not give up, it keeps polling the exit file like
-	// a normal launch and reports what the end shows. Every other RunChild
+	// An unknown outcome means the request went out and the child may be
+	// running: the wait does not give up, it keeps polling the result like a
+	// normal launch and reports what the end shows. Every other RunChild
 	// failure — a name conflict, a validation — refuses the item at once.
 	unknown := rep.Err != nil && rep.Err.Kind == transport.FailureRunOutcomeUnknown
 	if rep.Err != nil && !unknown {
 		_ = child.runner.RemoveFinishedChild(context.Background(), name, transport.Call{})
 		return verifyItem(v, "not-run", "child failed: "+rep.Err.Error())
 	}
-	exit, ok := waitForVerifyExit(exitPath, timeout)
-	// F2/P3: at the end, normal or timeout, the child's record is cleaned by
-	// name first and by address last.
+	// The poll covers the command bound plus the grace of the gate: the
+	// child's own bound ends the program, then its termination sequence runs
+	// (SIGTERM, grace, SIGKILL), and only then the gate writes the result.
+	res, ok := waitForVerifyResult(prefix+".result.json", timeout+verifyCoreGrace)
+	// At the end, normal or timeout, the child's record is cleaned by name
+	// first and by address last.
 	cleanupVerifyChild(child, name, rep.Value)
 	if !ok {
 		if unknown {
-			// No exit file by the bound: the child's outcome stays unknown.
+			// No result file by the end: the outcome stays unknown. The
+			// child ends by itself — the gate inside it applies the bound
+			// (SIGTERM to the process group, grace, SIGKILL) — even without
+			// an address for the wait to close it with.
 			return verifyItem(v, "not-run", "child outcome unknown")
 		}
-		// Decision 6: the bound expired — the item is not-run (timeout); the
-		// cleanup above closed the child through its address.
+		// The bound expired — the item is not-run (timeout); the cleanup
+		// above closed the child through its address.
 		return verifyItem(v, "not-run", "timeout")
 	}
-	return compareVerifyCoreResult(v, exit, logPath)
+	return compareGateOutcome(v, res, prefix)
 }
 
 // verifyChildCleanupBound is how long the post-item child cleanup retries the
-// name-based removal, and verifyChildCleanupRetry the pause between attempts
-// (F2/P3): the exit file can appear before the backend marks the child
-// finished, so one refusal must not abandon the record.
+// name-based removal, and verifyChildCleanupRetry the pause between attempts:
+// the result file can appear before the backend marks the child finished, so
+// one refusal must not abandon the record.
 const (
 	verifyChildCleanupBound = 2 * time.Second
 	verifyChildCleanupRetry = 100 * time.Millisecond
 )
 
 // cleanupVerifyChild cleans the child's record after the item ended, normal
-// or timeout (F2 and its P3): the name-based RemoveFinishedChild is retried
-// for up to 2s, because the exit file can appear before the backend marks
-// the child finished; when it is still not accepted, the runtime closes the
-// child by its RunChild address — Close serves a live and a finished child
-// alike (hc kill + hc rm). An empty address — the unknown-outcome launch
-// never got one — leaves only the name-based removal; the transport has no
-// API that closes a live child by name.
+// or timeout: the name-based RemoveFinishedChild is retried for up to 2s,
+// because the result file can appear before the backend marks the child
+// finished; when it is still not accepted, the runtime closes the child by
+// its RunChild address — Close serves a live and a finished child alike (hc
+// kill + hc rm). An empty address — the unknown-outcome launch never got
+// one — leaves only the name-based removal; the child of an unknown outcome
+// ends by itself through the gate's own bound.
 func cleanupVerifyChild(child *verifyCore, name, address string) {
 	deadline := time.Now().Add(verifyChildCleanupBound)
 	for {
@@ -209,90 +183,18 @@ func cleanupVerifyChild(child *verifyCore, name, address string) {
 	}
 }
 
-// resolveVerifyProgram resolves the command's program the way the gate's
-// exec.Command would (F1): a name without a separator is looked up with
-// exec.LookPath — the same lookup the gate's start performs — and a name
-// with a separator is the path the child execs, relative to the item's
-// directory when it is not absolute. The refusal error carries the gate's
-// start-failure shape (fork/exec <name>: <cause>), so both paths report a
-// missing program with the same text.
-func resolveVerifyProgram(name, dir string) error {
-	if !strings.ContainsAny(name, `/\`) {
-		_, err := exec.LookPath(name)
-		return err
-	}
-	path := name
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, name)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		var pathErr *fs.PathError
-		if errors.As(err, &pathErr) {
-			pathErr.Op = "fork/exec"
-			pathErr.Path = name
-			return pathErr
-		}
-		return err
-	}
-	if info.IsDir() || info.Mode()&0o111 == 0 {
-		return &fs.PathError{Op: "fork/exec", Path: name, Err: fs.ErrPermission}
-	}
-	return nil
-}
-
-// waitForVerifyExit polls the child's exit file every 200ms until it carries
-// the well-formed line (decision 6) or the timeout expires.
-func waitForVerifyExit(path string, timeout time.Duration) (int, bool) {
+// waitForVerifyResult polls the gate's result.json every 200ms until it
+// reads as a well-formed result or the bound expires.
+func waitForVerifyResult(path string, timeout time.Duration) (gateResult, bool) {
 	deadline := time.Now().Add(timeout)
 	for {
-		if exit, ok := readVerifyExit(path); ok {
-			return exit, true
+		res, err := readGateResult(path)
+		if err == nil {
+			return res, true
 		}
 		if !time.Now().Before(deadline) {
-			return 0, false
+			return gateResult{}, false
 		}
-		time.Sleep(verifyExitPoll)
+		time.Sleep(verifyResultPoll)
 	}
-}
-
-// readVerifyExit reads the child's exit file: ok is true only when the file
-// carries the well-formed soho-verify-exit=<N> line.
-func readVerifyExit(path string) (int, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		rest, found := strings.CutPrefix(line, verifyExitPrefix)
-		if !found {
-			continue
-		}
-		code, err := strconv.Atoi(strings.TrimSpace(rest))
-		if err != nil {
-			return 0, false
-		}
-		return code, true
-	}
-	return 0, false
-}
-
-// compareVerifyCoreResult applies the b1 comparison to the child's outcome
-// (decision 7): the expected exit against the exit file's exit; the expected
-// text against the log the child teed, which joins both streams.
-func compareVerifyCoreResult(v briefverify.Verify, exit int, logPath string) *jsonjs.Object {
-	if v.Expect == "exit" {
-		if exit == v.ExitCode {
-			return verifyItem(v, "verified", "")
-		}
-		return verifyItem(v, "failed", fmt.Sprintf("exit %d, expected %d", exit, v.ExitCode))
-	}
-	data, err := os.ReadFile(logPath)
-	if err != nil {
-		return verifyItem(v, "not-run", "child evidence unreadable")
-	}
-	if strings.Contains(string(data), v.Text) {
-		return verifyItem(v, "verified", "")
-	}
-	return verifyItem(v, "failed", "output lacks "+v.Text)
 }

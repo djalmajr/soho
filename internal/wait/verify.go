@@ -391,6 +391,16 @@ func runVerifyItemGate(dir, logDir string, n int, v briefverify.Verify, timeout 
 		}
 		return verifyItem(v, "not-run", reason)
 	}
+	return compareGateOutcome(v, res, prefix)
+}
+
+// compareGateOutcome applies the b1 comparison to a gate result (decision
+// 6): the expiry, the start failure, the signal and the wait error classify
+// before the exit; the expected exit compares against the native exit, while
+// the expected text looks at stdout plus stderr, case-sensitive, and never at
+// the exit. Both the in-process gate path and the Core child path — whose
+// child runs the same executor — read through it.
+func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *jsonjs.Object {
 	switch {
 	case res.ContextExpired:
 		return verifyItem(v, "not-run", "timeout")
@@ -407,8 +417,6 @@ func runVerifyItemGate(dir, logDir string, n int, v briefverify.Verify, timeout 
 		}
 		return verifyItem(v, "failed", fmt.Sprintf("exit %d, expected %d", res.NativeExit, v.ExitCode))
 	}
-	// A text expectation looks at stdout plus stderr, case-sensitive, and
-	// never at the exit (decision 6).
 	stdout, outErr := os.ReadFile(prefix + ".stdout")
 	stderr, errErr := os.ReadFile(prefix + ".stderr")
 	if outErr != nil || errErr != nil {
