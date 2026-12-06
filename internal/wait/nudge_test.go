@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -509,13 +510,18 @@ func TestNudgeFreshPartStagingFileHoldsThePush(t *testing.T) {
 		if err := os.WriteFile(part, []byte("# partial report\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		fresh := time.Unix(1700000000, 0).Add(2*time.Minute - 30*time.Second)
+		// The .part stays fresh for the whole run (its mtime is ahead of the
+		// fake clock): the worker is still writing, so the wait keeps
+		// watching with no push and ends at its timeout instead of reporting
+		// the settlement (review of the simplified slice, F1: the hold lasts
+		// until the push is due).
+		fresh := time.Unix(1700000000, 0).Add(time.Hour)
 		if err := os.Chtimes(part, fresh, fresh); err != nil {
 			t.Fatal(err)
 		}
-		code, out, stderr := f.runWait(t, true, 0)
-		if code != 6 || !strings.Contains(out, `"status":"settled-no-report"`) {
-			t.Fatalf("code=%d out=%q stderr=%q, want today's settled-no-report exit 6", code, out, stderr)
+		code, out, stderr := f.runWait(t, true, float64((10*time.Minute)/time.Millisecond))
+		if code != 9 || strings.Contains(out, `"status":"settled-no-report"`) {
+			t.Fatalf("code=%d out=%q stderr=%q, want the wait to keep watching until its timeout (exit 9)", code, out, stderr)
 		}
 		if sends := nudgeSends(t, f); len(sends) != 0 {
 			t.Fatalf("sends=%d (%#v), a fresh .part holds the push", len(sends), sends)
@@ -1019,13 +1025,16 @@ func TestNudgeConfigReadersMatchConfigValidation(t *testing.T) {
 			env := platform.Env{"SOHO_" + strings.ToUpper(tc.key): tc.value}
 			id := tc.key + "\x00" + tc.value
 			delete(nudgeConfigWarned, id)
+			stderr := captureNudgeStderr(t)
 			if got := tc.read(&core.Config{Entries: map[string]core.ConfigEntry{}}, env); got != tc.want {
 				t.Fatalf("%s=%q read %d, want %d", tc.key, tc.value, got, tc.want)
 			}
-			// A value config set refuses must also warn; an accepted one never.
+			// A value config set refuses must also warn on stderr; an
+			// accepted one never (the emitted line, not the internal map).
 			refused := tc.want == nudgeMaxDefault && tc.key == "nudge_max" || tc.want == nudgeIdleSecondsDefault && tc.key == "nudge_idle_seconds"
-			if nudgeConfigWarned[id] != refused {
-				t.Fatalf("%s=%q warned=%v, want %v", tc.key, tc.value, nudgeConfigWarned[id], refused)
+			warned := strings.Contains(stderr.String(), fmt.Sprintf("invalid value '%s' for %s; using the default %d", tc.value, tc.key, tc.want))
+			if warned != refused {
+				t.Fatalf("%s=%q warned=%v, want %v; stderr=%q", tc.key, tc.value, warned, refused, stderr.String())
 			}
 		})
 	}
@@ -1059,8 +1068,55 @@ func TestNudgeInvalidKeysWarnEvenWhenNoWorkerSettles(t *testing.T) {
 	env := platform.Env{"SOHO_NUDGE_MAX": "bad-start-max", "SOHO_NUDGE_IDLE_SECONDS": "bad-start-idle"}
 	delete(nudgeConfigWarned, "nudge_max\x00bad-start-max")
 	delete(nudgeConfigWarned, "nudge_idle_seconds\x00bad-start-idle")
+	stderr := captureNudgeStderr(t)
 	waitFor(nil, t.TempDir(), ctx, env, 0, false, false, t.TempDir())
-	if !nudgeConfigWarned["nudge_max\x00bad-start-max"] || !nudgeConfigWarned["nudge_idle_seconds\x00bad-start-idle"] {
-		t.Fatalf("a wait run must warn both invalid keys up front: %v", nudgeConfigWarned)
+	for _, want := range []string{
+		"invalid value 'bad-start-max' for nudge_max; using the default 2",
+		"invalid value 'bad-start-idle' for nudge_idle_seconds; using the default 90",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("a wait run must warn both invalid keys up front; missing %q in stderr=%q", want, stderr.String())
+		}
 	}
+}
+
+// TestNudgeHoldsUntilThePushIsDue is the review of the simplified slice, F1:
+// a worker settles after settled_grace, long before nudge_idle_seconds; the
+// wait must keep watching until the push is due instead of reporting the
+// settlement first, or the first push could never go out with the shipped
+// defaults (45 s and 90 s).
+func TestNudgeHoldsUntilThePushIsDue(t *testing.T) {
+	f := newNudgeFixture(t)
+	f.installNudgeHc(t,
+		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeIdle7},
+		nudgeSendRule(),
+	)
+	// The fake clock moves one minute per poll: a five-minute threshold is
+	// still several polls away when the worker first settles.
+	f.env["SOHO_NUDGE_IDLE_SECONDS"] = "300"
+	f.env["SOHO_NUDGE_MAX"] = "1"
+	code, out, stderr := f.runWait(t, true, 0)
+	if sends := nudgeSends(t, f); len(sends) != 1 {
+		t.Fatalf("sends=%d, want the one push once it came due; out=%q stderr=%q", len(sends), out, stderr)
+	}
+	if code != 6 || !strings.Contains(out, `"cause":"stalled after 1 nudges"`) {
+		t.Fatalf("code=%d out=%q, want exit 6 stalled after the one push", code, out)
+	}
+}
+
+// captureNudgeStderr points platform.Stderr and the friction log at test
+// buffers for the rest of the test, so a warning is proven by the line
+// sendWarning writes rather than by the once-per-run map (review of the
+// simplified slice, F2).
+func captureNudgeStderr(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	oldErr, oldFriction := platform.Stderr, frictionLogFile
+	platform.Stderr = &buf
+	SetFrictionLogFile(filepath.Join(t.TempDir(), "friction.log"))
+	t.Cleanup(func() {
+		platform.Stderr = oldErr
+		SetFrictionLogFile(oldFriction)
+	})
+	return &buf
 }

@@ -205,11 +205,26 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 		}
 		return true, 0, false
 	}
-	// Not stalled. With an accepted send on record the agent keeps being
-	// watched through the decision-2 window (the amendment's spacing) —
-	// emitting today's line here would return before the budget is spent.
-	// With none, today's path stands.
-	return false, 0, lastSend > 0
+	// Not stalled yet. While the budget lasts and the idle clock is known,
+	// the agent keeps being watched until the push is due: settled_grace
+	// (45 s by default) settles a worker well before nudge_idle_seconds (90
+	// s), and emitting today's line at the settlement would end the wait
+	// before the first push could ever go out (review of the simplified
+	// slice, F1). With an accepted send on record the same holds through the
+	// amendment's spacing. With an unknown clock (no readable `since` marker
+	// and no send) today's path stands, so a wait never holds forever.
+	return false, 0, lastSend > 0 || (int64(count) < max && nudgeClockKnown(sd, agent))
+}
+
+// nudgeClockKnown reports whether the probe's `since` marker is readable, so
+// the decision-2 idle clock can come due.
+func nudgeClockKnown(sd, agent string) bool {
+	raw, ok := readWaitFile(sd, agent, "since")
+	if !ok {
+		return false
+	}
+	since, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	return err == nil && since > 0
 }
 
 // nudgeSend sends the fixed message through the transport's neutral Send —
