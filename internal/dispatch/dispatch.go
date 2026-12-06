@@ -269,6 +269,16 @@ func WriteSidecar(path string, kind, model, effort, submission, arrival, session
 	if session != "" {
 		pairs = append(pairs, "session", session)
 	}
+	// SOH-585 (decision 5): the slice size record of the brief this process
+	// linted — every measured brief carries the two counts, and an oversized
+	// brief that passed on its exception also carries the reason. New fields
+	// only; the ones above stay as they were.
+	if rec := sidecarSliceRecord; rec != nil {
+		pairs = append(pairs, "owned_paths", rec.Paths, "owned_dirs", rec.Dirs)
+		if rec.Reason != "" {
+			pairs = append(pairs, "slice_size_reason", rec.Reason)
+		}
+	}
 	content := jsonjs.Stringify(jsonjs.O(pairs...))
 	if content == "" {
 		return fmt.Errorf("sidecar is not JSON serializable")
