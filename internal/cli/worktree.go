@@ -209,7 +209,7 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	list, procErr := worktreeProcessCwds()
 	if procErr != nil {
 		if errors.Is(procErr, platform.ErrOrphansNotDetected) {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read on this platform (%v); close every program running inside it, then remove it with `git worktree remove \"%s\"`; soho's registry line for it stays behind\n", name, procErr, dir)
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read on this platform (%v); close every program running inside it, then remove it with git worktree remove (path: %s); soho's registry line for it stays behind\n", name, procErr, dir)
 		} else {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read (%v); nothing removed\n", name, procErr)
 		}
