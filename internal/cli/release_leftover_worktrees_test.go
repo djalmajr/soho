@@ -160,9 +160,10 @@ func TestReleaseLeftoverWorktreesSeparatesIntegrated(t *testing.T) {
 	// command: one whose HEAD is on origin/main and one whose HEAD is only
 	// on the release. The path carries the POSIX shell quoting.
 	for _, wt := range []string{clean, releaseOnly} {
+		gitWt := gitWorktreePath(wt)
 		found := false
 		for _, line := range integrated {
-			if strings.HasPrefix(line, wt+" ") && strings.Contains(line, wantRemovalHint(wt)) {
+			if strings.HasPrefix(line, gitWt+" ") && strings.Contains(line, wantRemovalHint(gitWt)) {
 				found = true
 			}
 		}
@@ -175,7 +176,7 @@ func TestReleaseLeftoverWorktreesSeparatesIntegrated(t *testing.T) {
 	for _, wt := range []string{dirty, own} {
 		found := false
 		for _, line := range plain {
-			if strings.HasPrefix(line, wt+" ") {
+			if strings.HasPrefix(line, gitWorktreePath(wt)+" ") {
 				found = true
 				if strings.Contains(line, "git worktree remove") {
 					t.Fatalf("the non-integrated worktree must not carry the removal command:\n%s", got)
@@ -187,7 +188,7 @@ func TestReleaseLeftoverWorktreesSeparatesIntegrated(t *testing.T) {
 		}
 	}
 	// A worktree outside .worktrees/ is never listed.
-	if strings.Contains(got, outside) {
+	if strings.Contains(got, gitWorktreePath(outside)) {
 		t.Fatalf("the worktree outside .worktrees/ was listed:\n%s", got)
 	}
 	// Nothing was removed: the worktrees still exist.
@@ -276,12 +277,12 @@ func TestReleaseLeftoverWorktreesLocalReleaseOnlyIsNotIntegrated(t *testing.T) {
 	if len(integrated) != 1 {
 		t.Fatalf("only the published control may be integrated, got %d rows:\n%s", len(integrated), got)
 	}
-	if !strings.HasPrefix(integrated[0], wtPublished+" ") {
+	if !strings.HasPrefix(integrated[0], gitWorktreePath(wtPublished)+" ") {
 		t.Fatalf("the integrated row is the control's:\n%s", got)
 	}
 	found := false
 	for _, line := range plain {
-		if strings.HasPrefix(line, wtLocal+" ") {
+		if strings.HasPrefix(line, gitWorktreePath(wtLocal)+" ") {
 			found = true
 			if strings.Contains(line, "git worktree remove") {
 				t.Fatalf("the non-integrated worktree must not carry the removal command:\n%s", got)
@@ -307,14 +308,15 @@ func TestReleaseLeftoverWorktreesSpecialPathQuoted(t *testing.T) {
 	if len(plain) != 0 {
 		t.Fatalf("the special-path worktree was not classified integrated:\n%s", got)
 	}
+	gitWt := gitWorktreePath(wt)
 	found := false
 	for _, line := range integrated {
-		if strings.HasPrefix(line, wt+" ") && strings.Contains(line, wantRemovalHint(wt)) {
+		if strings.HasPrefix(line, gitWt+" ") && strings.Contains(line, wantRemovalHint(gitWt)) {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("the integrated special-path worktree is missing with the removal clause %q:\n%s", wantRemovalHint(wt), got)
+		t.Fatalf("the integrated special-path worktree is missing with the removal clause %q:\n%s", wantRemovalHint(gitWt), got)
 	}
 }
 
@@ -340,6 +342,15 @@ func TestReleaseLeftoverRowPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+// gitWorktreePath spells path the way `git worktree list --porcelain` emits
+// it: Git prints forward slashes on every platform, so on Windows the listing
+// carries D:/... while filepath.Join builds D:\.... The comparison converts
+// the expected path; file operations keep the native one. On macOS and Linux
+// it is the identity.
+func gitWorktreePath(path string) string {
+	return filepath.ToSlash(path)
 }
 
 // wantRemovalHint is the removal clause a consumer line must carry on the
