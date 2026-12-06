@@ -88,7 +88,8 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 
 	t.Run("a clean worktree whose HEAD is on origin/main is named", func(t *testing.T) {
 		wt := leftoverWorktree(t, repo, base, "wt-main", first)
-		want := "worktree " + wt + " is integrated and clean; " + wantRemovalHint(wt)
+		gitWt := gitWorktreePath(wt)
+		want := "worktree " + gitWt + " is integrated and clean; " + wantRemovalHint(gitWt)
 		if got := run(); !strings.Contains(got, want) {
 			t.Fatalf("missing warning %q:\n%s", want, got)
 		}
@@ -98,7 +99,8 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 		// The HEAD is an ancestor of release/0.1.0 but not of origin/main:
 		// the release ref must decide this warning too.
 		wt := leftoverWorktree(t, repo, base, "wt-release", second)
-		want := "worktree " + wt + " is integrated and clean; " + wantRemovalHint(wt)
+		gitWt := gitWorktreePath(wt)
+		want := "worktree " + gitWt + " is integrated and clean; " + wantRemovalHint(gitWt)
 		if got := run(); !strings.Contains(got, want) {
 			t.Fatalf("missing release-only warning %q:\n%s", want, got)
 		}
@@ -109,7 +111,7 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(wt, "junk"), []byte("dirty"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := run(); strings.Contains(got, wt) {
+		if got := run(); strings.Contains(got, gitWorktreePath(wt)) {
 			t.Fatalf("the dirty worktree %s was named:\n%s", wt, got)
 		}
 	})
@@ -122,7 +124,7 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 		}
 		a13Git(t, wt, "add", "own")
 		a13Git(t, wt, "commit", "-qm", "own commit")
-		if got := run(); strings.Contains(got, wt) {
+		if got := run(); strings.Contains(got, gitWorktreePath(wt)) {
 			t.Fatalf("the worktree with its own commit %s was named:\n%s", wt, got)
 		}
 	})
@@ -130,7 +132,7 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 	t.Run("the main checkout is never named", func(t *testing.T) {
 		// The repo itself is clean and integrated (HEAD is the release
 		// branch's commit): it is the main checkout, never a candidate.
-		if got := run(); strings.Contains(got, "worktree "+repo+" is integrated") {
+		if got := run(); strings.Contains(got, "worktree "+gitWorktreePath(repo)+" is integrated") {
 			t.Fatalf("the main checkout %s was named:\n%s", repo, got)
 		}
 	})
@@ -167,7 +169,7 @@ func TestDoctorLeftoverWorktreeWarnings(t *testing.T) {
 		wt := leftoverWorktree(t, noRefs, bare, "wt-noref", head)
 		var out strings.Builder
 		doctorWorktreesWarning(env, noRefs, &Say{Out: &out})
-		if strings.Contains(out.String(), wt) {
+		if strings.Contains(out.String(), gitWorktreePath(wt)) {
 			t.Fatalf("a worktree without integrated refs was named:\n%s", out.String())
 		}
 	})
@@ -229,12 +231,12 @@ func TestDoctorLeftoverLocalReleaseBranchIsNotIntegrated(t *testing.T) {
 	var out strings.Builder
 	doctorWorktreesWarning(leftoverEnv(t), repo, &Say{Out: &out})
 	got := out.String()
-	if strings.Contains(got, wtLocal) {
+	if strings.Contains(got, gitWorktreePath(wtLocal)) {
 		t.Fatalf("a worktree integrated only by the local release branch was named:\n%s", got)
 	}
 	// Control: the same repository names a worktree whose HEAD is on the
 	// published origin/main.
-	if !strings.Contains(got, "worktree "+wtPublished+" is integrated and clean") {
+	if !strings.Contains(got, "worktree "+gitWorktreePath(wtPublished)+" is integrated and clean") {
 		t.Fatalf("the published origin/main control worktree is missing from:\n%s", got)
 	}
 }
@@ -832,7 +834,8 @@ func TestDoctorLeftoversWiredIntoDoctorCheck(t *testing.T) {
 	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
 	var out strings.Builder
 	DoctorCheck(&ctx, env, repo, &out)
-	want := "worktree " + wt + " is integrated and clean; " + wantRemovalHint(wt)
+	gitWt := gitWorktreePath(wt)
+	want := "worktree " + gitWt + " is integrated and clean; " + wantRemovalHint(gitWt)
 	if !strings.Contains(out.String(), want) {
 		t.Fatalf("doctor output lacks the worktree warning %q:\n%s", want, out.String())
 	}
@@ -855,6 +858,15 @@ func TestDoctorLeftoversSilentWithoutLeftovers(t *testing.T) {
 	if strings.Contains(out.String(), "leftover /tmp entries") {
 		t.Fatalf("a repository without /tmp leftovers warned:\n%s", out.String())
 	}
+}
+
+// gitWorktreePath spells path the way `git worktree list --porcelain` emits
+// it: Git prints forward slashes on every platform, so on Windows the listing
+// carries D:/... while filepath.Join builds D:\.... The comparison converts
+// the expected path; file operations keep the native one. On macOS and Linux
+// it is the identity.
+func gitWorktreePath(path string) string {
+	return filepath.ToSlash(path)
 }
 
 // wantRemovalHint is the removal clause a consumer line must carry on the
