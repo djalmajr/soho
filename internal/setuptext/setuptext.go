@@ -435,7 +435,10 @@ func upgradeTransportBlock(content string) string {
 	if at >= 0 {
 		at++
 		after := at + len(previousCompactPeerBullet)
-		if !strings.HasPrefix(block[after:], "  ") {
+		// A continuation line the project added (any leading whitespace, a
+		// space or a tab — continuedItem, SOH-586) makes the item an edited
+		// one, left as it is.
+		if !continuedItem(block[after:]) {
 			block = block[:at] + compactPeerBullet + block[after:]
 		}
 	}
@@ -455,9 +458,10 @@ func upgradePeerBullet(content string) string {
 	}
 	at++
 	// The whole item must be the previous bullet: a continuation line the
-	// project added (two-space indent) makes it an edited bullet.
+	// project added (any leading whitespace, a space or a tab —
+	// continuedItem, SOH-586) makes it an edited bullet.
 	after := at + len(previousPeerBullet)
-	if strings.HasPrefix(block[after:], "  ") {
+	if continuedItem(block[after:]) {
 		return content
 	}
 	block = block[:at] + compactPeerBullet + block[after:]
@@ -469,17 +473,20 @@ func upgradePeerBullet(content string) string {
 // the peer bullet: the legacy generation predates the line, so the exact
 // unedited generated block gains it in place, right before the generated
 // "Briefs are contracts" item it precedes. A block that already carries the
-// line, or one whose anchor line the project edited, is left as it is, and
-// the next setup replaces the whole block as usual.
+// line inside its markers, or one whose anchor line the project edited, is
+// left as it is, and the next setup replaces the whole block as usual. The
+// "already carries the line" check stays inside the marker-delimited block
+// (SOH-586): a copy of the bullet elsewhere in the file never suppresses the
+// installation, the way installTmpWorktreeRule's check does.
 func installDesignBullet(content string) string {
-	if strings.Contains(content, designBullet) {
-		return content
-	}
 	start, end := strings.Index(content, SetupStart), strings.Index(content, SetupEnd)
 	if start < 0 || end < start {
 		return content
 	}
 	block := content[start:end]
+	if strings.Contains(block, designBullet) {
+		return content
+	}
 	at := strings.Index(block, designBulletAnchor)
 	if at < 0 {
 		return content
@@ -549,18 +556,20 @@ func upgradeNativeBullet(content string) string {
 }
 
 // installNativeBullet adds the native Core bullet before the Quota item of a
-// migrated legacy block that predates it; a block that already holds it, or
-// an item of that name the project edited, or has no exact Quota line, is
-// left as it is.
+// migrated legacy block that predates it; a block that already holds it
+// inside its markers, or an item of that name the project edited, or has no
+// exact Quota line, is left as it is. The "already holds it" checks stay
+// inside the marker-delimited block (SOH-586): a copy of the bullet
+// elsewhere in the file never suppresses the installation.
 func installNativeBullet(content string) string {
-	if strings.Contains(content, nativeBullet) {
-		return content
-	}
 	start, end := strings.Index(content, SetupStart), strings.Index(content, SetupEnd)
 	if start < 0 || end < start {
 		return content
 	}
 	block := content[start:end]
+	if strings.Contains(block, nativeBullet) {
+		return content
+	}
 	if strings.Contains(block, "\n- **Native Core**") {
 		return content
 	}
@@ -577,11 +586,11 @@ func installNativeBullet(content string) string {
 // sentence (tmpWorktreeRule) to the exact generated scratch-state item of a
 // migrated legacy block that predates it: the installation only fires when
 // the legacy item is whole and identical to the generated text, compared up
-// to the next item or the end of the block, so an item the project edited
-// (any continuation or change) is left as it is. The "already carries the
-// sentence" check stays inside the marker-delimited block: a copy of the
-// sentence elsewhere in the file never suppresses the installation, and the
-// next setup replaces the whole block as usual.
+// to the next item, the end of the block or the item's own final newline, so
+// an item the project edited (any continuation or change) is left as it is.
+// The "already carries the sentence" check stays inside the marker-delimited
+// block: a copy of the sentence elsewhere in the file never suppresses the
+// installation, and the next setup replaces the whole block as usual.
 func installTmpWorktreeRule(content string) string {
 	start, end := strings.Index(content, SetupStart), strings.Index(content, SetupEnd)
 	if start < 0 || end < start {
@@ -596,10 +605,12 @@ func installTmpWorktreeRule(content string) string {
 		return content
 	}
 	// The item ends at the generated tail: what follows is the next item or
-	// the end of the block. A continuation line, a blank line or any appended
-	// text makes the item an edited one, left as it is.
+	// the end of the block. When the item is the last one, the rest up to
+	// the end marker is only its final newline, and that isolated newline
+	// ends the item too (SOH-586). A continuation line, a blank line or any
+	// appended text makes the item an edited one, left as it is.
 	rest := block[at+len(scratchRuleItem):]
-	if rest != "" && !strings.HasPrefix(rest, "\n- ") {
+	if rest != "" && rest != "\n" && !strings.HasPrefix(rest, "\n- ") {
 		return content
 	}
 	at += len(scratchRuleItem)
