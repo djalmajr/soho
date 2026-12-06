@@ -693,3 +693,16 @@ func TestScopePromptScopeProbeRule(t *testing.T) {
 		})
 	}
 }
+
+// TestTemplateDoesNotAskForSweep keeps the bundled brief template inert for
+// the sweep-word mark too: a brief copied from it must not warn about a
+// missing Sweep: line (second stage-2 review F1).
+func TestTemplateDoesNotAskForSweep(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "templates", "brief.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if briefAsksForSweep(string(data)) {
+		t.Fatal("the bundled brief template asks for a sweep; quote the word in its comments")
+	}
+}
