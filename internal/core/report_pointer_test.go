@@ -161,8 +161,13 @@ func TestClassifyReportPointerRootAlias(t *testing.T) {
 	if got := ClassifyReportPointer(link, "worker", filepath.Join(link, "reports", "worker", "worker-x.md")); got != ReportPointerOwnNested {
 		t.Fatalf("configured-spelling form=%d, want the eligible nested form", got)
 	}
-	if got := ClassifyReportPointer(link, "worker", filepath.Join(real, "reports", "worker", "worker-x.md")); got != ReportPointerOther {
-		t.Fatalf("half-resolved spelling form=%d, want the historical Other", got)
+	// A half-resolved spelling exists only where the temp dir itself sits
+	// behind a link (macOS /var -> /private/var); on Linux /tmp is already
+	// canonical, so real is the canonical spelling checked above.
+	if real != canonical {
+		if got := ClassifyReportPointer(link, "worker", filepath.Join(real, "reports", "worker", "worker-x.md")); got != ReportPointerOther {
+			t.Fatalf("half-resolved spelling form=%d, want the historical Other", got)
+		}
 	}
 }
 
