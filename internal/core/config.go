@@ -92,7 +92,7 @@ var ConfigScalarKeys = []string{
 	"setup_target", "inbound", "caller_check", "worker_messages", "metrics",
 	"pressure_disk_free_percent", "pressure_disk_free_min_gb", "pressure_swap_percent",
 	"pressure_refuse_disk_free_percent", "pressure_refuse_disk_free_min_gb", "pressure_refuse_swap_percent",
-	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap",
+	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap", "tmp_max_size_mb",
 }
 
 // jobMachineKeys are known to ConfigKeyOk. They stay out of ConfigScalarKeys
@@ -136,6 +136,12 @@ var EffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
 var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
 var decimalRE = regexp.MustCompile(`^[0-9]+$`)
 var positiveDecimalRE = regexp.MustCompile(`^[1-9][0-9]*$`)
+
+// TmpMaxSizeCapMB is the ceiling of tmp_max_size_mb: 1 TB in megabytes. A
+// larger value is invalid — the readers warn and use the default, like any
+// other invalid value — and the ceiling keeps the MB-to-bytes conversions of
+// those readers from overflowing a signed integer.
+const TmpMaxSizeCapMB = 1_048_576
 
 func NormalizeKey(raw string) string {
 	var b strings.Builder
@@ -589,6 +595,16 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 	case key == "pressure_disk_free_min_gb" || key == "pressure_refuse_disk_free_min_gb":
 		_, ok := pressureDiskFloorValue(value)
 		return ok
+	case key == "tmp_max_size_mb":
+		// The .tmp/ size limit of the doctor warning: a positive decimal
+		// integer in MB up to TmpMaxSizeCapMB (1 TB); 0 has no off state and
+		// is invalid. The comparison parses the value instead of multiplying,
+		// so no overflow can answer here.
+		if !positiveDecimalRE.MatchString(value) {
+			return false
+		}
+		megabytes, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && megabytes <= TmpMaxSizeCapMB
 	case key == "report_working_max" || key == "idle_alert_minutes":
 		// The wait readers parse int64 values: refuse values they cannot honor.
 		_, err := strconv.ParseInt(value, 10, 64)
