@@ -627,18 +627,18 @@ The orchestrator is the first to notice when this skill gets in the way: a kind 
   - `on`: file it directly and mention it in your final message;
   - `off`: never file, just describe the friction in your final message;
   - `local`: a maintainer of the skill works on this machine. Send the report to that maintainer instead of filing an issue (below).
-- **How:** fill [templates/issue.md](templates/issue.md) (scenario, what happened with exact error text or JSON line, what was expected, the output of `soho env` and `soho config`, evidence paths, optional proposed change), then:
+- **How:** create the directory (`mkdir -p .tmp/soho-feedback`), fill [templates/issue.md](templates/issue.md) into `.tmp/soho-feedback/issue.md` (scenario, what happened with exact error text or JSON line, what was expected, the output of `soho env` and `soho config`, evidence paths, optional proposed change), then:
 
   ```text
   gh issue create --repo "$("soho" config | awk '$1=="feedback_repo"{print $2}')" \
-    --title "soho: <one line>" --body-file .tmp/soho-issue.md
+    --title "soho: <one line>" --body-file .tmp/soho-feedback/issue.md
   ```
 
   Redact secrets and customer data from evidence. Never paste a full report from a private repo; quote the lines that show the problem.
-- **With `feedback=local`:** write the same template to a file, then:
+- **With `feedback=local`:** create the same directory and write the same template to `.tmp/soho-feedback/friction.md`, then:
 
   ```text
-  soho feedback send .tmp/soho-friction.md "<one-line summary>"
+  soho feedback send .tmp/soho-feedback/friction.md "<one-line summary>"
   ```
 
   - The report is saved as `<feedback_dir>/from-<project>-<date>.md`, with `-b`, `-c`, … when that day already has one; it never overwrites. `feedback_dir` must be an absolute path to an existing directory (`doctor` warns otherwise).
