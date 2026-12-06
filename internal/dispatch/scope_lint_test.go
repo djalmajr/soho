@@ -548,6 +548,9 @@ func TestScopeLintSweepWarning(t *testing.T) {
 		{name: "Sweep: fix-owned silences the warning", scope: []string{"Varra a classe.", "Sweep: fix-owned"}, want: false, modes: []string{"warn", "strict"}},
 		{name: "sweeping is not the word sweep", scope: []string{"Sweeping covers the class."}, want: false, modes: []string{"warn", "strict"}},
 		{name: "a path, a citation and a name are not requests (review F4)", scope: []string{"Veja dir/sweep-file.go, o `sweep` e sweep_helper."}, want: false, modes: []string{"warn", "strict"}},
+		{name: "a sentence-ending period still asks (second review F1)", scope: []string{"Please sweep."}, want: true, modes: []string{"warn", "strict"}},
+		{name: "a Portuguese request ending the line with a period still asks", scope: []string{"Depois, varra."}, want: true, modes: []string{"warn", "strict"}},
+		{name: "a file named after the word is not a request", scope: []string{"Veja sweep.go antes."}, want: false, modes: []string{"warn", "strict"}},
 		{name: "Sweep the class warns", scope: []string{"Sweep the class."}, want: true, modes: []string{"warn", "strict"}},
 		{name: "a plain brief stays silent", scope: []string{"Edite o arquivo."}, want: false, modes: []string{"warn", "strict"}},
 	} {

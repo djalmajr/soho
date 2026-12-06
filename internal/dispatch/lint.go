@@ -1442,8 +1442,8 @@ const sweepWordNeighbourChars = "/.-_"
 
 // briefAsksForSweep reports whether the brief body asks for a sweep: one of
 // the sweep words as a whole word, outside fenced code and outside backtick
-// spans, with no '/', '.', '-' or '_' as its immediate neighbours (review
-// F4).
+// spans, with no '/', '.', '-' or '_' as its immediate neighbours inside a
+// token (review F4; a sentence-ending '.' still asks, second review F1).
 func briefAsksForSweep(body string) bool {
 	lines := strings.Split(body, "\n")
 	fenced := briefFenceMask(lines)
@@ -1456,7 +1456,10 @@ func briefAsksForSweep(body string) bool {
 			if m[0] > 0 && strings.ContainsRune(sweepWordNeighbourChars, rune(masked[m[0]-1])) {
 				continue
 			}
-			if m[1] < len(masked) && strings.ContainsRune(sweepWordNeighbourChars, rune(masked[m[1]])) {
+			// A following neighbour disqualifies only inside a token: the
+			// '.' of "Please sweep." ends a sentence, while the '.' or '-' of
+			// sweep.go or sweep-file is part of a path (second review F1).
+			if m[1]+1 < len(masked) && strings.ContainsRune(sweepWordNeighbourChars, rune(masked[m[1]])) && !unicode.IsSpace(rune(masked[m[1]+1])) {
 				continue
 			}
 			return true
