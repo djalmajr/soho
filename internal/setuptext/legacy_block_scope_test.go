@@ -197,3 +197,32 @@ func TestLegacyBlockScopeScratchItemLastInBlock(t *testing.T) {
 		}
 	})
 }
+
+// TestLegacyBlockScopeSingleSpaceContinuation closes the review's test gap:
+// a continuation indented with one space is also an edit under continuedItem,
+// in both migration paths (the old checks accepted only two spaces).
+func TestLegacyBlockScopeSingleSpaceContinuation(t *testing.T) {
+	t.Run("upgradePeerBullet keeps a one-space-continued previous peer bullet", func(t *testing.T) {
+		marker := "answer with `herdr-soho send <ref> …`.\n"
+		edited := strings.Replace(previousSohoBlock, marker, marker+" Follow our project escalation rule.\n", 1)
+		got := SetupBlockResult(ptr(edited))
+		if got == nil || strings.Contains(*got, compactOnlyOpening) {
+			t.Fatal("a one-space continuation did not count as an edit")
+		}
+		if !strings.Contains(*got, "answer with `soho send <ref> …`.\n Follow our project escalation rule.\n") {
+			t.Fatal("the one-space-continued peer bullet was not kept as it is")
+		}
+	})
+	t.Run("upgradeTransportBlock keeps a one-space-continued previous compact peer bullet", func(t *testing.T) {
+		tail := "deleting data).\n- Refresh this block"
+		previous := previousTransportGeneration(t)
+		edited := strings.Replace(previous, tail, "deleting data).\n Follow our escalation rule.\n- Refresh this block", 1)
+		got := SetupBlockResult(ptr(legacyForm(edited)))
+		if got == nil || strings.Contains(*got, compactOnlyOpening) {
+			t.Fatal("a one-space continuation did not count as an edit")
+		}
+		if !strings.Contains(*got, " Follow our escalation rule.\n") {
+			t.Fatal("the one-space continuation was dropped")
+		}
+	})
+}
