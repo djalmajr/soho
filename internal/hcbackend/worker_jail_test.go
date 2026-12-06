@@ -778,6 +778,14 @@ func grantReaches(grant, target string) bool {
 	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// grantsOverlap reports whether a grant reaches a protected path or sits
+// inside it: a grant on a child of verify/ or of another agent's report
+// exposes that evidence as much as a grant on the directory itself (review
+// F2 of SOH-560 part 1).
+func grantsOverlap(grant, protected string) bool {
+	return grantReaches(grant, protected) || grantReaches(protected, grant)
+}
+
 // jailGrant is one --map or --rw-map grant of the jailed argv.
 type jailGrant struct {
 	rw   bool
@@ -863,7 +871,7 @@ func TestStartWorkerJailGrantsIsolateRegistryNeighbors(t *testing.T) {
 	// stands as a directory or as a flat file.
 	for _, grant := range grants {
 		for _, neighbour := range []string{otherAgentReport, otherFlatReport} {
-			if grantReaches(grant.path, neighbour) {
+			if grantsOverlap(grant.path, neighbour) {
 				t.Fatalf("grant %s %q reaches the neighbour report %q", grant.flag(), grant.path, neighbour)
 			}
 		}
@@ -873,7 +881,7 @@ func TestStartWorkerJailGrantsIsolateRegistryNeighbors(t *testing.T) {
 	// granted at all.
 	for _, grant := range grants {
 		for _, banned := range []string{verifyDir, waitDir} {
-			if grantReaches(grant.path, banned) {
+			if grantsOverlap(grant.path, banned) {
 				t.Fatalf("grant %s %q reaches %q", grant.flag(), grant.path, banned)
 			}
 		}
@@ -891,8 +899,8 @@ func TestStartWorkerJailGrantsIsolateRegistryNeighbors(t *testing.T) {
 			}
 			briefsMounted = true
 		}
-		if grant.rw && grantReaches(grant.path, briefMount) {
-			t.Fatalf("writable grant %q contains the briefs mount", grant.path)
+		if grant.rw && grantsOverlap(grant.path, briefMount) {
+			t.Fatalf("writable grant %q overlaps the briefs mount", grant.path)
 		}
 	}
 	if !briefsMounted {
@@ -1178,5 +1186,34 @@ func TestPreflightWorkerJailBindsReportsToTheRegistrySubtree(t *testing.T) {
 	}
 	if *calls == 0 {
 		t.Fatal("preflight never probed the tool")
+	}
+}
+
+// grantReaches compares whole path components, so a sibling whose name only
+// starts with the grant's last component is not reached (review F1 of
+// SOH-560 part 1), and neither direction of overlap is missed.
+func TestGrantReachesComparesWholeComponents(t *testing.T) {
+	sep := string(filepath.Separator)
+	reports := sep + filepath.Join("r", "reports")
+	w7 := filepath.Join(reports, "w7")
+	cases := []struct {
+		grant, target     string
+		reaches, overlaps bool
+	}{
+		{w7, w7, true, true},
+		{w7, filepath.Join(w7, "a.md"), true, true},
+		{w7, filepath.Join(reports, "w70"), false, false},
+		{w7, filepath.Join(reports, "w7-20261206T083156.md"), false, false},
+		{filepath.Join(reports, "w70"), w7, false, false},
+		{reports, w7, true, true},
+		{filepath.Join(reports, "w8", "evidence"), filepath.Join(reports, "w8"), false, true},
+	}
+	for _, c := range cases {
+		if got := grantReaches(c.grant, c.target); got != c.reaches {
+			t.Errorf("grantReaches(%q, %q) = %v, want %v", c.grant, c.target, got, c.reaches)
+		}
+		if got := grantsOverlap(c.grant, c.target); got != c.overlaps {
+			t.Errorf("grantsOverlap(%q, %q) = %v, want %v", c.grant, c.target, got, c.overlaps)
+		}
 	}
 }
