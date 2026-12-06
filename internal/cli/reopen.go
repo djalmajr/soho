@@ -158,10 +158,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		// half closes the worker, so a brief the lint now refuses leaves the
 		// worker, its roster row and its task exactly as they were.
 		if core.RoleIsEdit(role, env, cwd) {
-			tree := dispatch.DeclaredWorktree(briefBody)
-			if tree == "" {
-				tree = wdir
-			}
+			tree := dispatch.LintTree(briefBody, "", wdir)
 			if refusal := dispatch.SliceSizeRefusal(briefPath, briefBody, tree, ctx, env); refusal != "" {
 				core.DieFriction("reopen: "+refusal+"; nothing was closed", 2, frictionLogPath, "reopen")
 			}

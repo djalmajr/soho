@@ -477,6 +477,23 @@ func isIdentifierByte(b byte) bool {
 }
 
 // BriefLintFindings computes the diagnostics used by both lint and dispatch.
+// LintTree is the tree a brief's Owned paths resolve against: the first
+// existing directory among the brief's declared Worktree, the inherited
+// worktree and the worker's own directory, so a stale declared Worktree falls
+// through to the worker's directory (R587). reopen uses the same rule for its
+// slice size preflight.
+func LintTree(body, inheritedWorktree, workerCwd string) string {
+	for _, candidate := range []string{DeclaredWorktree(body), inheritedWorktree, workerCwd} {
+		if candidate == "" {
+			continue
+		}
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
+}
+
 func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options BriefLintOptions) BriefLintResult {
 	mode := core.Cfg(ctx, "brief_lint", "warn", env)
 	result := BriefLintResult{Mode: mode, Warnings: []string{}}
@@ -489,16 +506,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// The first candidate that is an existing directory is the tree: a
 	// stale declared Worktree falls through to the worker's own directory,
 	// the one dispatch records (R587).
-	lintTree := ""
-	for _, candidate := range []string{DeclaredWorktree(body), options.InheritedWorktree, options.WorkerCwd} {
-		if candidate == "" {
-			continue
-		}
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			lintTree = candidate
-			break
-		}
-	}
+	lintTree := LintTree(body, options.InheritedWorktree, options.WorkerCwd)
 	// SOH-585 (decisions 1 and 5): the slice size is measured for edit roles
 	// only — a read-only role is never measured — and every measured brief is
 	// recorded in its dispatch sidecar, brief_lint=off included: the mode
