@@ -30,22 +30,24 @@ func gcLstat(path string) (os.FileInfo, error) {
 // through the friction log. Nothing on disk is removed by this step, only
 // the registry line. Without --yes it reports each line it would drop;
 // with --yes it rewrites the registry under its lock and reports each line
-// it dropped. A lock, read or write failure warns and never changes gc's
-// exit code. The read-only gate (SOHO_NOWRITE) skips the step entirely:
-// it locks and may rewrite, and a NOWRITE run proves the tree untouched.
-func gcRegistryLines(sd, cwd string, env platform.Env, yes bool) {
+// it dropped. It returns how many lines it reported (without --yes) or
+// dropped (with --yes), so cmdGc can weigh the step against its own
+// closing lines; 0 when the step did nothing or warned instead. A lock,
+// read or write failure warns and never changes gc's exit code. The
+// read-only gate (SOHO_NOWRITE) skips the step entirely: it locks and may
+// rewrite, and a NOWRITE run proves the tree untouched.
+func gcRegistryLines(sd, cwd string, env platform.Env, yes bool) int {
 	if core.Nowrite(env) {
-		return
+		return 0
 	}
-	gcDropGoneTmpLines(sd, cwd, yes)
-	gcDropGoneWorktreeLines(sd, cwd, yes)
+	return gcDropGoneTmpLines(sd, cwd, yes) + gcDropGoneWorktreeLines(sd, cwd, yes)
 }
 
-func gcDropGoneTmpLines(sd, cwd string, yes bool) {
+func gcDropGoneTmpLines(sd, cwd string, yes bool) int {
 	unlock, err := core.LockTmp(sd)
 	if err != nil {
 		core.Warn(fmt.Sprintf("gc: could not take the tmp registry lock (%v); its lines were left as they are", err), frictionLogPath, "gc")
-		return
+		return 0
 	}
 	defer unlock()
 	rows, warnings, err := core.ReadTmps(sd, cwd)
@@ -54,7 +56,7 @@ func gcDropGoneTmpLines(sd, cwd string, yes bool) {
 	}
 	if err != nil {
 		core.Warn(fmt.Sprintf("gc: cannot read the tmp registry (%v); its lines were left as they are", err), frictionLogPath, "gc")
-		return
+		return 0
 	}
 	var gone []string
 	for _, row := range rows {
@@ -67,13 +69,13 @@ func gcDropGoneTmpLines(sd, cwd string, yes bool) {
 		}
 	}
 	if len(gone) == 0 {
-		return
+		return 0
 	}
 	if !yes {
 		for _, path := range gone {
 			_, _ = fmt.Fprintf(platform.Stdout, "gc: registry: would drop tmp line %s (path is gone)\n", path)
 		}
-		return
+		return len(gone)
 	}
 	kept := make([]core.TmpRow, 0, len(rows))
 	for _, row := range rows {
@@ -83,18 +85,19 @@ func gcDropGoneTmpLines(sd, cwd string, yes bool) {
 	}
 	if err := core.WriteTmps(sd, kept); err != nil {
 		core.Warn(fmt.Sprintf("gc: cannot write the tmp registry (%v); the lines were left as they are", err), frictionLogPath, "gc")
-		return
+		return 0
 	}
 	for _, path := range gone {
 		_, _ = fmt.Fprintf(platform.Stdout, "gc: registry: dropped tmp line %s (path is gone)\n", path)
 	}
+	return len(gone)
 }
 
-func gcDropGoneWorktreeLines(sd, cwd string, yes bool) {
+func gcDropGoneWorktreeLines(sd, cwd string, yes bool) int {
 	unlock, err := core.LockWorktrees(sd)
 	if err != nil {
 		core.Warn(fmt.Sprintf("gc: could not take the worktrees registry lock (%v); its lines were left as they are", err), frictionLogPath, "gc")
-		return
+		return 0
 	}
 	defer unlock()
 	rows, warnings, err := core.ReadWorktrees(sd, cwd)
@@ -103,7 +106,7 @@ func gcDropGoneWorktreeLines(sd, cwd string, yes bool) {
 	}
 	if err != nil {
 		core.Warn(fmt.Sprintf("gc: cannot read the worktrees registry (%v); its lines were left as they are", err), frictionLogPath, "gc")
-		return
+		return 0
 	}
 	var gone []string
 	for _, row := range rows {
@@ -116,13 +119,13 @@ func gcDropGoneWorktreeLines(sd, cwd string, yes bool) {
 		}
 	}
 	if len(gone) == 0 {
-		return
+		return 0
 	}
 	if !yes {
 		for _, path := range gone {
 			_, _ = fmt.Fprintf(platform.Stdout, "gc: registry: would drop worktree line %s (path is gone)\n", path)
 		}
-		return
+		return len(gone)
 	}
 	kept := make([]core.WorktreeRow, 0, len(rows))
 	for _, row := range rows {
@@ -132,9 +135,10 @@ func gcDropGoneWorktreeLines(sd, cwd string, yes bool) {
 	}
 	if err := core.WriteWorktrees(sd, kept); err != nil {
 		core.Warn(fmt.Sprintf("gc: cannot write the worktrees registry (%v); the lines were left as they are", err), frictionLogPath, "gc")
-		return
+		return 0
 	}
 	for _, path := range gone {
 		_, _ = fmt.Fprintf(platform.Stdout, "gc: registry: dropped worktree line %s (path is gone)\n", path)
 	}
+	return len(gone)
 }

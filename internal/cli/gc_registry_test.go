@@ -247,6 +247,9 @@ func TestGcRegistryMissingRegistryPrintsNothing(t *testing.T) {
 		if strings.Contains(out, "gc: registry:") || errOut != "" {
 			t.Fatalf("args=%v out=%q err=%q; want silence for a missing registry", args, out, errOut)
 		}
+		if !strings.Contains(out, "nothing to remove") {
+			t.Fatalf("args=%v out=%q; want the closing line with no registry activity", args, out)
+		}
 		for _, file := range []string{core.TmpFile(sd), core.WorktreesFile(sd)} {
 			if _, err := os.Lstat(file); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("args=%v: %s exists (err %v); want the sweep to create nothing", args, file, err)
@@ -293,4 +296,105 @@ func TestGcRegistryNowriteSkipsTheSweep(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(sd, "tmp.tsv.lock")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("tmp.tsv.lock left behind (err %v); want no lock under SOHO_NOWRITE", err)
 	}
+}
+
+// TestGcRegistryClosingLineWeighsActivity covers review F1: with a reported
+// or dropped registry line and no other candidate, gc must not also close
+// with "nothing to remove" — that closing line would contradict the step's
+// own lines. With no registry activity the closing line stays as before.
+func TestGcRegistryClosingLineWeighsActivity(t *testing.T) {
+	t.Run("gone tmp line suppresses nothing to remove", func(t *testing.T) {
+		f := gcRegistryFixture(t)
+		gone := filepath.Join(f.repo, ".tmp", "gone-task")
+		if err := os.MkdirAll(gone, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gcRegistryRegisterTmp(t, f, gone)
+		if err := os.RemoveAll(gone); err != nil {
+			t.Fatal(err)
+		}
+
+		code, out, errOut := f.run(t, f.env, "gc")
+		if code != 0 || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, "gc: registry: would drop tmp line "+gone+" (path is gone)") {
+			t.Fatalf("out=%q; want the would-drop line", out)
+		}
+		if strings.Contains(out, "nothing to remove") {
+			t.Fatalf("out=%q; the dry run must not close with nothing to remove after reporting a line", out)
+		}
+
+		code, out, errOut = f.run(t, f.env, "gc", "--yes")
+		if code != 0 || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, "gc: registry: dropped tmp line "+gone+" (path is gone)") {
+			t.Fatalf("out=%q; want the dropped line", out)
+		}
+		if strings.Contains(out, "nothing to remove") {
+			t.Fatalf("out=%q; --yes must not close with nothing to remove after dropping a line", out)
+		}
+	})
+
+	t.Run("gone worktree line suppresses nothing to remove", func(t *testing.T) {
+		f := gcRegistryFixture(t)
+		gone := filepath.Join(f.repo, ".worktrees", "gone-wt")
+		if err := os.MkdirAll(gone, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gcRegistryRegisterWorktree(t, f, gone)
+		if err := os.RemoveAll(gone); err != nil {
+			t.Fatal(err)
+		}
+
+		code, out, errOut := f.run(t, f.env, "gc")
+		if code != 0 || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, "gc: registry: would drop worktree line "+gone+" (path is gone)") {
+			t.Fatalf("out=%q; want the would-drop line", out)
+		}
+		if strings.Contains(out, "nothing to remove") {
+			t.Fatalf("out=%q; the dry run must not close with nothing to remove after reporting a line", out)
+		}
+
+		code, out, errOut = f.run(t, f.env, "gc", "--yes")
+		if code != 0 || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, "gc: registry: dropped worktree line "+gone+" (path is gone)") {
+			t.Fatalf("out=%q; want the dropped line", out)
+		}
+		if strings.Contains(out, "nothing to remove") {
+			t.Fatalf("out=%q; --yes must not close with nothing to remove after dropping a line", out)
+		}
+	})
+
+	t.Run("no gone lines keeps nothing to remove", func(t *testing.T) {
+		f := gcRegistryFixture(t)
+		live := filepath.Join(f.repo, ".tmp", "live-task")
+		if err := os.MkdirAll(live, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gcRegistryRegisterTmp(t, f, live)
+		wt := filepath.Join(f.repo, ".worktrees", "keep-wt")
+		if err := os.MkdirAll(wt, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gcRegistryRegisterWorktree(t, f, wt)
+
+		for _, args := range [][]string{{"gc"}, {"gc", "--yes"}} {
+			code, out, errOut := f.run(t, f.env, args...)
+			if code != 0 || errOut != "" {
+				t.Fatalf("args=%v code=%d out=%q err=%q", args, code, out, errOut)
+			}
+			if strings.Contains(out, "gc: registry:") {
+				t.Fatalf("args=%v out=%q; want no registry line for existing paths", args, out)
+			}
+			if !strings.Contains(out, "nothing to remove") {
+				t.Fatalf("args=%v out=%q; want the closing line as before with no registry activity", args, out)
+			}
+		}
+	})
 }
