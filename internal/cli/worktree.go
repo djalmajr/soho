@@ -170,15 +170,12 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	dir := filepath.Join(boundary, name)
 	// The final entry is re-checked before any removal (SOH-581a, review fix
 	// F2): a link there would hand git a path outside the project root.
-	gone := false
 	if info, err := os.Lstat(dir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': %s exists and is a symbolic link (nothing removed)\n", name, dir)
 			return 2
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		gone = true
-	} else {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		core.DieFriction(fmt.Sprintf("worktree rm: cannot inspect %s (%v)", dir, err), 4, frictionLogPath, "worktree")
 	}
 	sd := registryDestination(env)
@@ -203,17 +200,6 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': it is not a worktree soho registered in this project (nothing removed)\n", name)
 		return 2
 	}
-	// A registered worktree whose directory is already gone (removed by hand
-	// with git, the way out the Windows refusal below gives) has nothing left
-	// to protect: rm only drops its registry line and leaves the branch alone
-	// (SOH-581a, review 2 F1).
-	if gone {
-		if err := core.DropWorktrees(sd, root, dir); err != nil {
-			core.DieFriction(fmt.Sprintf("worktree rm: %s is already gone but its registry line could not be dropped (%v)", dir, err), 4, frictionLogPath, "worktree")
-		}
-		_, _ = fmt.Fprintf(platform.Stdout, "worktree rm: %s was already gone; dropped its registry line\n", dir)
-		return 0
-	}
 	// The live-process gate: every live process of the user, not only the
 	// orphans (SOH-581a, review fix F1), with its cwd compared by path
 	// component. A failed read refuses too (decision 3); on a platform that
@@ -223,7 +209,7 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	list, procErr := worktreeProcessCwds()
 	if procErr != nil {
 		if errors.Is(procErr, platform.ErrOrphansNotDetected) {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read on this platform (%v); close every program running inside it, remove it with `git worktree remove %s`, then run `soho worktree rm %s` again to drop its registry line\n", name, procErr, reopenShellQuote(dir), name)
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read on this platform (%v); close every program running inside it, then remove it with `git worktree remove %s`; the registry line is dropped by `soho gc` once the path is gone\n", name, procErr, dir)
 		} else {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': the live processes cannot be read (%v); nothing removed\n", name, procErr)
 		}
