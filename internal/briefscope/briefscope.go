@@ -8,6 +8,7 @@ package briefscope
 import (
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // The Sweep: values (decision 1): report is the default and only reports a
@@ -71,10 +72,12 @@ type Scope struct {
 // fenced code blocks, in line order. The grammar is column 0, the way the
 // Worktree: and Verify: lines are read: a line outside fenced code that
 // starts with the prefix. Scope query: takes one command per line; Removes:
-// takes comma-separated identifiers, each trimmed; Sweep: takes report or
-// fix-owned and stands at most once — a second Sweep: line is malformed
-// whatever the first one was. A line that breaks any rule is malformed with
-// its reason and the rest of the body still parses.
+// takes comma-separated identifiers, each trimmed, and an identifier the
+// probe cannot quote safely — one holding a space, a control character, a
+// single quote or a shell token — is its own malformed finding; Sweep: takes
+// report or fix-owned and stands at most once — a second Sweep: line is
+// malformed whatever the first one was. A line that breaks any rule is
+// malformed with its reason and the rest of the body still parses.
 func Parse(body string) Scope {
 	var scope Scope
 	lines := strings.Split(body, "\n")
@@ -240,19 +243,59 @@ func scopePathspecReason(p string) string {
 }
 
 // parseRemoves reads one Removes: line: the identifiers are comma-separated
-// and trimmed; a line without a single identifier is malformed.
+// and trimmed; a line without a single identifier is malformed. An identifier
+// that is not allowed is its own malformed finding — the reason names the
+// identifier and what it holds — and the identifiers that are allowed still
+// stand: the malformed one never runs in the lint nor enters the probe
+// (SOH-622 decision 1).
 func parseRemoves(line int, value string, scope *Scope) {
 	var identifiers []string
+	sawToken := false
 	for _, part := range strings.Split(value, ",") {
-		if identifier := strings.TrimSpace(part); identifier != "" {
-			identifiers = append(identifiers, identifier)
+		identifier := strings.TrimSpace(part)
+		if identifier == "" {
+			continue
 		}
+		sawToken = true
+		if reason := removesIdentifierReason(identifier); reason != "" {
+			scope.Malformed = append(scope.Malformed, Malformed{line, KindRemoves, fmt.Sprintf("Removes identifier %s is not allowed (%s)", identifier, reason)})
+			continue
+		}
+		identifiers = append(identifiers, identifier)
 	}
-	if len(identifiers) == 0 {
-		scope.Malformed = append(scope.Malformed, Malformed{line, KindRemoves, "no identifier"})
+	if len(identifiers) > 0 {
+		scope.Removes = append(scope.Removes, Removes{Line: line, Identifiers: identifiers})
 		return
 	}
-	scope.Removes = append(scope.Removes, Removes{Line: line, Identifiers: identifiers})
+	if !sawToken {
+		scope.Malformed = append(scope.Malformed, Malformed{line, KindRemoves, "no identifier"})
+	}
+}
+
+// removesIdentifierReason returns why one Removes identifier is not allowed,
+// or "" when it is allowed (SOH-622 decision 1): scanning left to right, the
+// first offending element — a shell token of the list Scope query already
+// refuses, a space, a single quote or a control character. The probe prints
+// the identifier between single quotes (decision 2), so any of these would
+// change the meaning of the line the worker runs.
+func removesIdentifierReason(identifier string) string {
+	for i, r := range identifier {
+		for _, token := range scopeShellTokens {
+			if strings.HasPrefix(identifier[i:], token) {
+				return "shell syntax (" + token + ")"
+			}
+		}
+		switch r {
+		case ' ':
+			return "space"
+		case '\'':
+			return "single quote"
+		}
+		if unicode.IsControl(r) {
+			return "control character"
+		}
+	}
+	return ""
 }
 
 // parseSweep reads one Sweep: line: the value is report or fix-owned and a

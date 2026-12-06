@@ -213,11 +213,13 @@ func TestScopeLintQueryTimeout(t *testing.T) {
 	})
 	env["SOHO_BRIEF_LINT"] = "strict"
 	old := scopeQueryTimeout
-	scopeQueryTimeout = time.Millisecond
+	// 1 ns expires before git starts, so the stop is deterministic on any
+	// host (a 1 ms bound raced a fast git on the CI runner).
+	scopeQueryTimeout = time.Nanosecond
 	t.Cleanup(func() { scopeQueryTimeout = old })
 	file, line := scopeFixtureBrief(t, repo, []string{"one.txt", "two.txt", "three.txt"}, []string{"Scope query: git grep -l installer"})
 	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
-	want := fmt.Sprintf("Scope query line %d stopped at 1ms timeout", line)
+	want := fmt.Sprintf("Scope query line %d stopped at 1ns timeout", line)
 	found := false
 	for _, warning := range got.Warnings {
 		if warning == want {
@@ -229,6 +231,104 @@ func TestScopeLintQueryTimeout(t *testing.T) {
 	}
 	if got.MissingMessage != "" {
 		t.Errorf("the stop must not refuse: MissingMessage = %q", got.MissingMessage)
+	}
+}
+
+// scopeFixtureClock is the injectable clock of SOH-621: it returns the times
+// in order and repeats the last one once they run out, so a test controls
+// exactly what the total budget sees.
+func scopeFixtureClock(times ...time.Time) func() time.Time {
+	i := 0
+	return func() time.Time {
+		if i >= len(times) {
+			return times[len(times)-1]
+		}
+		t := times[i]
+		i++
+		return t
+	}
+}
+
+// TestScopeLintTotalBudgetStopsRemainingQueries is SOH-621 decision 3: with
+// the injectable clock and the budget spent after the first query, the
+// remaining queries do not run — Scope query lines and Removes probes alike —
+// and the lint warns once, naming the elapsed seconds and the queries left.
+// The stop never refuses, strict included: the only finding is the one the
+// query that ran produced, and the stop stays in Warnings.
+func TestScopeLintTotalBudgetStopsRemainingQueries(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"a.txt": "installer a\n",
+		"b.txt": "installer b\n",
+		"c.txt": "installer c\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	oldBudget, oldNow := scopeTotalBudget, now
+	scopeTotalBudget = time.Second
+	// The first query starts the clock at epoch 0; before the second query
+	// the clock steps past the one-second budget, so the second query and
+	// the Removes probe do not run.
+	now = scopeFixtureClock(time.Unix(0, 0), time.Unix(2, 0))
+	t.Cleanup(func() { scopeTotalBudget, now = oldBudget, oldNow })
+	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{
+		"Scope query: git grep -l installer",
+		"Scope query: git grep -l installer",
+		"Removes: installer",
+	})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	wantStop := "Scope checks stopped after 2s; 2 query(ies) not run"
+	found := false
+	for _, warning := range got.Warnings {
+		if warning == wantStop {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Warnings = %#v, want %q", got.Warnings, wantStop)
+	}
+	// The query that ran reports its finding; the two that did not run can
+	// produce none.
+	wantRan := fmt.Sprintf("Scope query line %d finds 2 path(s) outside Owned files: b.txt, c.txt", line)
+	if !strings.Contains(got.MissingMessage, wantRan) {
+		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, wantRan)
+	}
+	if strings.Contains(got.MissingMessage, fmt.Sprintf("line %d", line+1)) || strings.Contains(got.MissingMessage, "Removes 'installer' is still used") {
+		t.Errorf("MissingMessage = %q, want no finding from the queries the spent budget kept from running", got.MissingMessage)
+	}
+	if strings.Contains(got.MissingMessage, "Scope checks stopped") {
+		t.Errorf("MissingMessage = %q, the budget stop must never refuse: it stays a warning", got.MissingMessage)
+	}
+}
+
+// TestScopeLintQueryGetsRemainingLimit is SOH-621 decision 3: every query
+// runs with min(scopeQueryTimeout, the remaining budget) — when the remaining
+// budget is below scopeQueryTimeout the query is bounded by the remainder and
+// stops at it, not at the five seconds.
+func TestScopeLintQueryGetsRemainingLimit(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer a\n"})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	oldBudget, oldTimeout, oldNow := scopeTotalBudget, scopeQueryTimeout, now
+	scopeTotalBudget = time.Second
+	scopeQueryTimeout = 5 * time.Second
+	// The first query starts the clock at epoch 0; the second query asks
+	// 999999999 ns in, so its remaining budget is 1 ns — below scopeQueryTimeout,
+	// and the query must stop at the remainder.
+	now = scopeFixtureClock(time.Unix(0, 0), time.Unix(0, 999999999))
+	t.Cleanup(func() { scopeTotalBudget, scopeQueryTimeout, now = oldBudget, oldTimeout, oldNow })
+	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{
+		"Scope query: git grep -l installer",
+		"Scope query: git grep -l installer",
+	})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	// A query bounded by scopeQueryTimeout would finish and warn nothing.
+	want := fmt.Sprintf("Scope query line %d stopped at 1ns timeout", line+1)
+	found := false
+	for _, warning := range got.Warnings {
+		if warning == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Warnings = %#v, want %q", got.Warnings, want)
 	}
 }
 
@@ -321,6 +421,33 @@ func TestScopeLintShellSyntaxNotRun(t *testing.T) {
 	}
 	if strings.Contains(got.MissingMessage, "finds") {
 		t.Errorf("MissingMessage = %q, want no outside-Owned finding: the query never ran", got.MissingMessage)
+	}
+}
+
+// TestScopeLintMalformedRemovesNotRun is SOH-622 decision 1 at the lint: a
+// Removes identifier the parser refuses never runs — the malformed identifier
+// is a fault and no outside-Owned finding can come from it — while the valid
+// identifiers of the same line still run. The malformed identifier below
+// would match both files had it run as a fixed-string grep; only the valid
+// one is named.
+func TestScopeLintMalformedRemovesNotRun(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"a.txt": "installer foo\n",
+		"b.txt": "installer foo\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{"Removes: installer, installer foo"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	wantMalformed := fmt.Sprintf("malformed Removes line %d: Removes identifier installer foo is not allowed (space)", line)
+	if !strings.Contains(got.MissingMessage, wantMalformed) {
+		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, wantMalformed)
+	}
+	wantUsed := "Removes 'installer' is still used in 1 path(s) outside Owned files: b.txt"
+	if !strings.Contains(got.MissingMessage, wantUsed) {
+		t.Errorf("MissingMessage = %q, want it to contain %q: the valid identifier ran", got.MissingMessage, wantUsed)
+	}
+	if strings.Contains(got.MissingMessage, "installer foo' is still used") {
+		t.Errorf("MissingMessage = %q, want no finding from the malformed identifier: it never ran", got.MissingMessage)
 	}
 }
 
@@ -644,11 +771,12 @@ func TestScopePromptSweepRule(t *testing.T) {
 }
 
 // TestScopePromptScopeProbeRule is SOH-597 stage 2 decision 1's probe line,
-// under review F2: an edit role whose brief carries well-formed Scope query:
-// or Removes: lines runs exactly those checks before editing — each query
-// exactly as written, each valid Removes identifier as a fixed-string grep;
-// malformed lines never enter and, with no valid line, the prompt is
-// unchanged. The queries list before the Removes identifiers.
+// under review F2 and SOH-622 decision 2: an edit role whose brief carries
+// well-formed Scope query: or Removes: lines runs exactly those checks before
+// editing — each query exactly as written, each valid Removes identifier as
+// a single-quoted fixed-string grep; malformed lines never enter and, with no
+// valid line, the prompt is unchanged. The queries list before the Removes
+// identifiers.
 func TestScopePromptScopeProbeRule(t *testing.T) {
 	probePrefix := "- Before editing, run these scope checks: "
 	probeSuffix := "; if a result falls outside your Owned files, stop within 5 minutes and report blocked-by-scope: <path>:<line> — <why> for each, without running long suites first.\n"
@@ -668,10 +796,12 @@ func TestScopePromptScopeProbeRule(t *testing.T) {
 		want  string // the exact probe line; "" when the probe must not enter
 	}{
 		{name: "present with a Scope query: line", role: "implementer", brief: "# Goal\nRun.\nScope query: git grep -l installer\n", want: probeLine("git grep -l installer")},
-		{name: "present with a Removes: line", role: "implementer", brief: "# Goal\nRun.\nRemoves: provisionUser\n", want: probeLine("git grep -n -F -e provisionUser")},
+		{name: "present with a Removes: line, the identifier single-quoted", role: "implementer", brief: "# Goal\nRun.\nRemoves: provisionUser\n", want: probeLine("git grep -n -F -e 'provisionUser'")},
 		{name: "a malformed query never enters the probe", role: "implementer", brief: "# Goal\nRun.\nScope query: git grep -l installer\nScope query: git grep installer | cat\n", want: probeLine("git grep -l installer")},
-		{name: "Removes generates one check per identifier", role: "implementer", brief: "# Goal\nRun.\nRemoves: alpha, beta\n", want: probeLine("git grep -n -F -e alpha", "git grep -n -F -e beta")},
-		{name: "the queries list before the Removes identifiers", role: "implementer", brief: "# Goal\nRun.\nRemoves: alpha\nScope query: git ls-files -c\n", want: probeLine("git ls-files -c", "git grep -n -F -e alpha")},
+		{name: "Removes generates one check per identifier", role: "implementer", brief: "# Goal\nRun.\nRemoves: alpha, beta\n", want: probeLine("git grep -n -F -e 'alpha'", "git grep -n -F -e 'beta'")},
+		{name: "a malformed Removes identifier never enters the probe", role: "implementer", brief: "# Goal\nRun.\nRemoves: provisionUser, foo bar\n", want: probeLine("git grep -n -F -e 'provisionUser'")},
+		{name: "an all-malformed Removes line keeps the probe out", role: "implementer", brief: "# Goal\nRun.\nRemoves: foo bar\n", want: ""},
+		{name: "the queries list before the Removes identifiers", role: "implementer", brief: "# Goal\nRun.\nRemoves: alpha\nScope query: git ls-files -c\n", want: probeLine("git ls-files -c", "git grep -n -F -e 'alpha'")},
 		{name: "only malformed lines keep the probe out", role: "implementer", brief: "# Goal\nRun.\nScope query: rg installer\n", want: ""},
 		{name: "absent without the two lines", role: "implementer", brief: "# Goal\nRun.\n", want: ""},
 		{name: "absent for a read-only role", role: "reviewer", brief: "# Goal\nRun.\nScope query: git grep -l installer\nRemoves: provisionUser\n", want: ""},

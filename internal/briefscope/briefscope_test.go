@@ -150,7 +150,8 @@ func TestParseValidLines(t *testing.T) {
 // TestParseMalformedLines is the parser table for every malformed reason of
 // decision 1: empty query, a query that does not start with git grep or git
 // ls-files, shell syntax, git grep -O/--open-files-in-pager, Removes without
-// an identifier and Sweep with another value or more than one line.
+// an identifier, a Removes identifier that is not allowed (SOH-622) and Sweep
+// with another value or more than one line.
 func TestParseMalformedLines(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -193,6 +194,10 @@ func TestParseMalformedLines(t *testing.T) {
 		{name: "removes without identifier", body: "Removes:", wantKind: KindRemoves, wantReason: "no identifier"},
 		{name: "removes with blank identifier", body: "Removes:   \t ", wantKind: KindRemoves, wantReason: "no identifier"},
 		{name: "removes with only commas", body: "Removes: , ,", wantKind: KindRemoves, wantReason: "no identifier"},
+		{name: "removes with an identifier holding a space", body: "Removes: foo bar", wantKind: KindRemoves, wantReason: "Removes identifier foo bar is not allowed (space)"},
+		{name: "removes with an identifier holding a single quote", body: "Removes: a'b", wantKind: KindRemoves, wantReason: "Removes identifier a'b is not allowed (single quote)"},
+		{name: "removes with an identifier holding a shell token", body: "Removes: a|b", wantKind: KindRemoves, wantReason: "Removes identifier a|b is not allowed (shell syntax (|))"},
+		{name: "removes with an identifier holding a control character", body: "Removes: a\x01b", wantKind: KindRemoves, wantReason: "Removes identifier a\x01b is not allowed (control character)"},
 		{name: "sweep with another value", body: "Sweep: yes", wantKind: KindSweep, wantReason: "value must be report or fix-owned"},
 		{name: "sweep with an empty value", body: "Sweep:", wantKind: KindSweep, wantReason: "value must be report or fix-owned"},
 		{name: "sweep value is case-sensitive", body: "Sweep: Report", wantKind: KindSweep, wantReason: "value must be report or fix-owned"},
@@ -216,6 +221,39 @@ func TestParseMalformedLines(t *testing.T) {
 				t.Errorf("Parse(%q) read a well-formed entry from a malformed line: %#v", tc.body, got)
 			}
 		})
+	}
+}
+
+// TestParseRemovesKeepsValidIdentifiers is SOH-622 decision 1: a malformed
+// identifier is its own finding and never runs, while the valid identifiers
+// of the same line still stand for the lint and the probe; a line whose
+// identifiers are all malformed reports each one and no second "no
+// identifier" finding.
+func TestParseRemovesKeepsValidIdentifiers(t *testing.T) {
+	body := "Removes: alpha, foo bar, beta"
+	got := Parse(body)
+	if len(got.Removes) != 1 || strings.Join(got.Removes[0].Identifiers, ",") != "alpha,beta" {
+		t.Fatalf("Parse(%q) removes = %#v, want alpha and beta", body, got.Removes)
+	}
+	if len(got.Malformed) != 1 || got.Malformed[0].Reason != "Removes identifier foo bar is not allowed (space)" {
+		t.Fatalf("Parse(%q) malformed = %#v, want the one identifier finding", body, got.Malformed)
+	}
+	body = "Removes: foo bar, a'b"
+	got = Parse(body)
+	if len(got.Removes) != 0 {
+		t.Fatalf("Parse(%q) removes = %#v, want none", body, got.Removes)
+	}
+	want := []string{
+		"Removes identifier foo bar is not allowed (space)",
+		"Removes identifier a'b is not allowed (single quote)",
+	}
+	if len(got.Malformed) != len(want) {
+		t.Fatalf("Parse(%q) malformed = %#v, want %#v", body, got.Malformed, want)
+	}
+	for i, reason := range want {
+		if got.Malformed[i].Reason != reason {
+			t.Errorf("malformed %d = %#v, want reason %q", i, got.Malformed[i], reason)
+		}
 	}
 }
 
