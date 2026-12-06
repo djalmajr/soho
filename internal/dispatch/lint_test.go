@@ -307,6 +307,11 @@ func stripOwnedNoPathWarnings(warnings []string) []string {
 		if strings.Contains(warning, ": Owned files names no path; list paths or globs, write '- inherit: previous brief', or write '- None.' when the slice edits no file") {
 			continue
 		}
+		// SOH-597: the sweep warning is Go-only too; the frozen JS corpus
+		// predates it, and TestSweep* covers it.
+		if strings.Contains(warning, ": asks for a sweep without a Sweep: line;") {
+			continue
+		}
 		out = append(out, warning)
 	}
 	return out

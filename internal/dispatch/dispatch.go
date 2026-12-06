@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/backend"
+	"github.com/djalmajr/soho/internal/briefscope"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
@@ -150,8 +151,25 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 		out.WriteString(workerMcpNote(agent, stateDirs[0]))
 	}
 	out.WriteString(standingRulesFor(role, cooperative))
+	// SOH-597 (decision 4): the sweep rule of the brief's Sweep: line, for
+	// an edit role only: with no Sweep: line or Sweep: report a sweep outside
+	// the Owned files only reports; Sweep: fix-owned may fix what the sweep
+	// finds inside them.
+	if cwd, err := os.Getwd(); err == nil && core.RoleIsEdit(role, env, cwd) {
+		out.WriteString(sweepRuleFor(briefRaw))
+	}
 	out.WriteString(cooperative)
 	return Composition{Prompt: out.String(), AtomicReportPublish: atomic}
+}
+
+// sweepRuleFor is the sweep rule line the composed prompt adds for an edit
+// role (SOH-597 decision 4): the report rule when no Sweep: line declares a
+// value — the default — and the fix-owned rule when one does.
+func sweepRuleFor(briefRaw string) string {
+	if scope := briefscope.Parse(briefRaw); scope.Sweep != nil && scope.Sweep.Value == briefscope.SweepFixOwned {
+		return "- A sweep may fix what it finds inside the Owned files; anything outside them is only reported.\n"
+	}
+	return "- A sweep outside the Owned files only reports: list what it finds in the report and edit nothing outside them.\n"
 }
 
 // ComposeAmendment composes the amendment prompt text. When the amendment

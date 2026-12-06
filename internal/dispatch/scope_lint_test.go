@@ -1,0 +1,501 @@
+package dispatch
+
+// SOH-597 (stage 1): the scope lint. Every lint case runs against a
+// throwaway git repository the test creates and commits (git init and commits
+// in the test, as the brief asks), in a hermetic environment: HOME,
+// USERPROFILE, XDG_CONFIG_HOME, TMPDIR and PATH point at the fixture and the
+// GIT_* routing variables stay pinned, so the run never reads the real
+// home or the real repository.
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// scopeFixtureRepo creates a git repository holding the files (slash paths to
+// contents) in one commit and returns the repo path and the hermetic
+// environment the lint runs with.
+func scopeFixtureRepo(t *testing.T, files map[string]string) (string, platform.Env) {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"PATH": filepath.Dir(git), "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull, "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+	run := func(args ...string) {
+		c := exec.Command(git, append([]string{"-C", repo}, args...)...)
+		c.Env = env.List()
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	run("init", "-q")
+	for _, name := range sortedFileNames(files) {
+		p := filepath.Join(repo, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(files[name]), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("add", "-A")
+	run("commit", "-qm", "fixture")
+	return repo, env
+}
+
+func sortedFileNames(files map[string]string) []string {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	for i := 1; i < len(names); i++ {
+		for j := i; j > 0 && names[j] < names[j-1]; j-- {
+			names[j], names[j-1] = names[j-1], names[j]
+		}
+	}
+	return names
+}
+
+// scopeFixtureBrief writes a complete brief file — every section the edit
+// lint requires, so a clean case really is clean — whose Worktree: line names
+// the repo and whose scope lines sit at column 0, and returns the file path
+// and the 1-based line number of the first scope line.
+func scopeFixtureBrief(t *testing.T, repo string, owned, scope []string) (string, int) {
+	t.Helper()
+	var b strings.Builder
+	fmt.Fprintf(&b, "Worktree: %s\n\n# Brief — scope fixture\n\n## Goal\n\nFixture goal.\n", repo)
+	scopeLine := 8
+	for _, line := range scope {
+		fmt.Fprintf(&b, "%s\n", line)
+	}
+	fmt.Fprintf(&b, "\n## Expected result\n\nFixture result.\n\n## Owned files\n")
+	for _, item := range owned {
+		fmt.Fprintf(&b, "- %s\n", item)
+	}
+	fmt.Fprintf(&b, "\n## Forbidden\n\nNo commit/push.\n\n## Report\n\nFixture report.\n")
+	file := filepath.Join(t.TempDir(), "brief.md")
+	if err := os.WriteFile(file, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return file, scopeLine
+}
+
+func scopeLintCtx() *core.Config {
+	return &core.Config{Entries: map[string]core.ConfigEntry{}}
+}
+
+// TestScopeLintSKE823 is the brief's SKE-823 case: the query finds six
+// files, Owned lists two, and the lint names the four outside — warn warns
+// and strict refuses through the same fault list, off runs nothing.
+func TestScopeLintSKE823(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"cmd/install/install.go":      "package install // installer\n",
+		"cmd/install/install_test.go": "package install // installer test\n",
+		"internal/install/doc.go":     "package install // installer\n",
+		"internal/install/runner.go":  "package install // installer\n",
+		"docs/install.md":             "installer docs\n",
+		"scripts/install.sh":          "# installer script\n",
+	})
+	owned := []string{"cmd/install/install.go", "cmd/install/install_test.go"}
+	file, line := scopeFixtureBrief(t, repo, owned, []string{"Scope query: git grep -l installer"})
+	want := fmt.Sprintf("Scope query line %d finds 4 path(s) outside Owned files: docs/install.md, internal/install/doc.go, internal/install/runner.go, scripts/install.sh", line)
+	for _, mode := range []string{"warn", "strict"} {
+		env["SOHO_BRIEF_LINT"] = mode
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		if got.Mode != mode || !strings.Contains(got.MissingMessage, want) {
+			t.Errorf("%s: MissingMessage = %q, Warnings = %#v, want the fault to contain %q", mode, got.MissingMessage, got.Warnings, want)
+		}
+	}
+	env["SOHO_BRIEF_LINT"] = "off"
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	if got.MissingMessage != "" || len(got.Warnings) != 0 {
+		t.Errorf("off: %#v, want no findings and no warnings", got)
+	}
+}
+
+// TestScopeLintSKE818 is the brief's SKE-818 case: Removes names an
+// identifier a test file outside Owned still uses, and the lint names it.
+func TestScopeLintSKE818(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"internal/user/user.go":      "package user\n\nfunc provisionUser() {}\n",
+		"internal/user/user_test.go": "package user\n\nimport \"testing\"\n\nfunc TestProvision(t *testing.T) {\n\tprovisionUser()\n}\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "warn"
+	file, _ := scopeFixtureBrief(t, repo, []string{"internal/user/user.go"}, []string{"Removes: provisionUser"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	wantFinding := fmt.Sprintf("Removes 'provisionUser' is still used in 1 path(s) outside Owned files: internal/user/user_test.go")
+	if !strings.Contains(got.MissingMessage, wantFinding) {
+		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, wantFinding)
+	}
+	env["SOHO_BRIEF_LINT"] = "strict"
+	got = BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	if !strings.Contains(got.MissingMessage, wantFinding) {
+		t.Errorf("strict: MissingMessage = %q, want it to contain %q", got.MissingMessage, wantFinding)
+	}
+}
+
+// TestScopeLintQueryGetsPathsOnly proves the lint adds -l to a git grep: the
+// query below carries neither -l nor -z and still answers with paths only —
+// without the added -l the entries would be matched lines, not paths, and
+// the fault would name them instead of b.txt.
+func TestScopeLintQueryGetsPathsOnly(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"a.txt": "installer a\n",
+		"b.txt": "installer b\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{"Scope query: git grep installer"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	want := fmt.Sprintf("Scope query line %d finds 1 path(s) outside Owned files: b.txt", line)
+	if !strings.Contains(got.MissingMessage, want) {
+		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
+	}
+}
+
+// TestScopeLintOwnedCoverage proves the brief's "tudo dentro do Owned (por
+// caminho, diretório ou glob) não gera falta": in strict mode a clean case
+// really is clean — the fault list stays empty. The items follow the
+// SOH-585 grammar the comparison reads: a bare word is prose, a directory
+// item carries the slash ("internal/sub" or "internal/").
+func TestScopeLintOwnedCoverage(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"internal/sub/b.go":      "package sub // installer b\n",
+		"internal/sub/deep/c.go": "package deep // installer c\n",
+		"root.txt":               "installer root\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	for _, tc := range []struct {
+		name  string
+		owned []string
+	}{
+		{name: "exact paths", owned: []string{"internal/sub/b.go", "internal/sub/deep/c.go", "root.txt"}},
+		{name: "directories containing the paths", owned: []string{"internal/sub", "root.txt"}},
+		{name: "folder entries with the trailing slash", owned: []string{"internal/", "root.txt"}},
+		{name: "globs", owned: []string{"internal/**/*.go", "root.txt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, _ := scopeFixtureBrief(t, repo, tc.owned, []string{"Scope query: git grep -l installer"})
+			got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+			if got.MissingMessage != "" {
+				t.Errorf("MissingMessage = %q, want empty: every found path is inside Owned", got.MissingMessage)
+			}
+			for _, warning := range got.Warnings {
+				if strings.Contains(warning, "Scope query") {
+					t.Errorf("Warnings = %q, want no scope warning", warning)
+				}
+			}
+		})
+	}
+}
+
+// TestScopeLintQueryTimeout is the brief's slow-query case with the
+// injectable 1 ms bound: the query stops, the lint warns and never refuses.
+func TestScopeLintQueryTimeout(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"one.txt":   "installer one\n",
+		"two.txt":   "installer two\n",
+		"three.txt": "installer three\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	old := scopeQueryTimeout
+	scopeQueryTimeout = time.Millisecond
+	t.Cleanup(func() { scopeQueryTimeout = old })
+	file, line := scopeFixtureBrief(t, repo, []string{"one.txt", "two.txt", "three.txt"}, []string{"Scope query: git grep -l installer"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	want := fmt.Sprintf("Scope query line %d stopped at 1ms timeout", line)
+	found := false
+	for _, warning := range got.Warnings {
+		if warning == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Warnings = %#v, want %q", got.Warnings, want)
+	}
+	if got.MissingMessage != "" {
+		t.Errorf("the stop must not refuse: MissingMessage = %q", got.MissingMessage)
+	}
+}
+
+// TestScopeLintQueryOutputLimits proves the path and byte bounds stop the
+// query with the named limit, keep the paths found so far (real findings) and
+// never refuse on the limit itself. The bounds are injected small; the
+// defaults stay the decision's 2000 paths and 1 MiB.
+func TestScopeLintQueryOutputLimits(t *testing.T) {
+	files := map[string]string{}
+	for _, name := range []string{"f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"} {
+		files[name] = "installer " + name + "\n"
+	}
+	repo, env := scopeFixtureRepo(t, files)
+	env["SOHO_BRIEF_LINT"] = "strict"
+	t.Run("path bound", func(t *testing.T) {
+		oldPaths, oldBytes := scopeQueryMaxPaths, scopeQueryMaxBytes
+		scopeQueryMaxPaths, scopeQueryMaxBytes = 2, 1<<20
+		t.Cleanup(func() { scopeQueryMaxPaths, scopeQueryMaxBytes = oldPaths, oldBytes })
+		file, line := scopeFixtureBrief(t, repo, []string{"f1.txt", "f2.txt"}, []string{"Scope query: git grep -l installer"})
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		want := fmt.Sprintf("Scope query line %d stopped at 2 paths", line)
+		found := false
+		for _, warning := range got.Warnings {
+			if warning == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("Warnings = %#v, want %q", got.Warnings, want)
+		}
+		if got.MissingMessage != "" {
+			t.Errorf("the limit must not refuse: MissingMessage = %q", got.MissingMessage)
+		}
+	})
+	t.Run("byte bound", func(t *testing.T) {
+		oldPaths, oldBytes := scopeQueryMaxPaths, scopeQueryMaxBytes
+		scopeQueryMaxPaths, scopeQueryMaxBytes = 2000, 8
+		t.Cleanup(func() { scopeQueryMaxPaths, scopeQueryMaxBytes = oldPaths, oldBytes })
+		file, line := scopeFixtureBrief(t, repo, []string{"f1.txt"}, []string{"Scope query: git grep -l installer"})
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		want := fmt.Sprintf("Scope query line %d stopped at 8 bytes", line)
+		found := false
+		for _, warning := range got.Warnings {
+			if warning == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("Warnings = %#v, want %q", got.Warnings, want)
+		}
+		if got.MissingMessage != "" {
+			t.Errorf("the limit must not refuse: MissingMessage = %q", got.MissingMessage)
+		}
+	})
+}
+
+// TestScopeLintTruncatedPathsStillCompare proves the truncated query keeps
+// its real findings: the paths found before the stop are compared with Owned
+// like any other.
+func TestScopeLintTruncatedPathsStillCompare(t *testing.T) {
+	files := map[string]string{}
+	for _, name := range []string{"f1.txt", "f2.txt", "f3.txt"} {
+		files[name] = "installer " + name + "\n"
+	}
+	repo, env := scopeFixtureRepo(t, files)
+	env["SOHO_BRIEF_LINT"] = "strict"
+	oldPaths := scopeQueryMaxPaths
+	scopeQueryMaxPaths = 2
+	t.Cleanup(func() { scopeQueryMaxPaths = oldPaths })
+	// Owned covers neither collected path: the truncation must not hide them.
+	file, line := scopeFixtureBrief(t, repo, []string{"other.txt"}, []string{"Scope query: git grep -l installer"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	want := fmt.Sprintf("Scope query line %d finds 2 path(s) outside Owned files: f1.txt, f2.txt", line)
+	if !strings.Contains(got.MissingMessage, want) {
+		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
+	}
+}
+
+// TestScopeLintShellSyntaxNotRun is the brief's "consulta com | é falta e não
+// roda": the malformed line is a fault and the query never runs — no
+// outside-Owned finding can come from it.
+func TestScopeLintShellSyntaxNotRun(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer\n"})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{"Scope query: git grep -l installer | wc -l"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	want := fmt.Sprintf("malformed Scope query line %d: shell syntax is not allowed (|)", line)
+	if !strings.Contains(got.MissingMessage, want) {
+		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
+	}
+	if strings.Contains(got.MissingMessage, "finds") {
+		t.Errorf("MissingMessage = %q, want no outside-Owned finding: the query never ran", got.MissingMessage)
+	}
+}
+
+// TestScopeLintOpenFilesPagerIsRefused is the brief's "git grep -O é falta".
+func TestScopeLintOpenFilesPagerIsRefused(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer\n"})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{"Scope query: git grep -Oless installer"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	want := fmt.Sprintf("malformed Scope query line %d: git grep may not carry -O or --open-files-in-pager: they run a program", line)
+	if !strings.Contains(got.MissingMessage, want) {
+		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
+	}
+}
+
+// TestScopeLintReadOnlyRoleRunsNothing is the brief's "um papel somente
+// leitura não roda nada": the same SKE-823 fixture under the read-only role
+// produces no scope finding and no scope warning — the query would have
+// found the four outside paths had it run.
+func TestScopeLintReadOnlyRoleRunsNothing(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"a.txt": "installer\n", "b.txt": "installer\n", "c.txt": "installer\n",
+		"d.txt": "installer\n", "e.txt": "installer\n", "f.txt": "installer\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	file, _ := scopeFixtureBrief(t, repo, []string{"a.txt", "b.txt"}, []string{"Scope query: git grep -l installer", "Removes: installer", "Sweep: report"})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{ReadOnly: true})
+	if got.MissingMessage != "" {
+		t.Errorf("MissingMessage = %q, want empty: the read-only role runs nothing", got.MissingMessage)
+	}
+	for _, warning := range got.Warnings {
+		if strings.Contains(warning, "Scope query") || strings.Contains(warning, "Removes") || strings.Contains(warning, "stopped at") || strings.Contains(warning, "git failed") {
+			t.Errorf("Warnings = %q, want no scope warning", warning)
+		}
+	}
+}
+
+// TestScopeLintGitErrorWarnsNeverRefuses is decision 2's git-error branch: a
+// tree that is not a git repository makes the query fail, and the lint warns
+// with git's first stderr line without refusing.
+func TestScopeLintGitErrorWarnsNeverRefuses(t *testing.T) {
+	env := scopeFixtureEnv(t)
+	plain := t.TempDir()
+	file, line := scopeFixtureBrief(t, plain, []string{"a.txt"}, []string{"Scope query: git grep -l installer"})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	want := fmt.Sprintf("Scope query line %d: git failed: ", line)
+	found := false
+	for _, warning := range got.Warnings {
+		if strings.HasPrefix(warning, want) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Warnings = %#v, want one starting with %q", got.Warnings, want)
+	}
+	if strings.Contains(got.MissingMessage, "Scope query line") {
+		t.Errorf("the git error must not refuse: MissingMessage = %q", got.MissingMessage)
+	}
+}
+
+// scopeFixtureEnv is the hermetic environment without a repository: the lint
+// runs in a plain directory that is not a git tree.
+func scopeFixtureEnv(t *testing.T) platform.Env {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	return platform.Env{"PATH": filepath.Dir(git), "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull}
+}
+
+// TestScopeLintSweepWarning is decision 4's lint warning: a brief that asks
+// for a sweep without a Sweep: line warns in every mode — strict included —
+// and the warning never joins the refusal message.
+func TestScopeLintSweepWarning(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer\n"})
+	for _, tc := range []struct {
+		name  string
+		scope []string
+		want  bool
+		modes []string
+	}{
+		{name: "varra without a Sweep: line warns", scope: []string{"Varra a classe e reporte o que encontrar."}, want: true, modes: []string{"warn", "strict"}},
+		{name: "sweep as a whole word warns", scope: []string{"Please sweep the module for leftovers."}, want: true, modes: []string{"warn", "strict"}},
+		{name: "varredura warns", scope: []string{"A varredura cobre o pacote."}, want: true, modes: []string{"warn"}},
+		{name: "varrer warns", scope: []string{"Varrer os chamados."}, want: true, modes: []string{"warn"}},
+		{name: "Sweep: report silences the warning", scope: []string{"Varra a classe.", "Sweep: report"}, want: false, modes: []string{"warn", "strict"}},
+		{name: "Sweep: fix-owned silences the warning", scope: []string{"Varra a classe.", "Sweep: fix-owned"}, want: false, modes: []string{"warn", "strict"}},
+		{name: "sweeping is not the word sweep", scope: []string{"Sweeping covers the class."}, want: false, modes: []string{"warn", "strict"}},
+		{name: "a plain brief stays silent", scope: []string{"Edite o arquivo."}, want: false, modes: []string{"warn", "strict"}},
+	} {
+		for _, mode := range tc.modes {
+			t.Run(tc.name+" ("+mode+")", func(t *testing.T) {
+				env["SOHO_BRIEF_LINT"] = mode
+				file, _ := scopeFixtureBrief(t, repo, []string{"a.txt"}, tc.scope)
+				got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+				found := false
+				for _, warning := range got.Warnings {
+					if strings.Contains(warning, "asks for a sweep without a Sweep: line") {
+						found = true
+					}
+				}
+				if found != tc.want {
+					t.Errorf("Warnings = %#v, sweep warning found = %v, want %v", got.Warnings, found, tc.want)
+				}
+				if found && strings.Contains(got.MissingMessage, "asks for a sweep") {
+					t.Errorf("the sweep warning must never refuse: MissingMessage = %q", got.MissingMessage)
+				}
+			})
+		}
+	}
+}
+
+// TestScopeLintSweepWarningFenced proves the sweep words count only outside
+// fenced code: the word inside a block is prose, never a request.
+func TestScopeLintSweepWarningFenced(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "installer\n"})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	var b strings.Builder
+	fmt.Fprintf(&b, "Worktree: %s\n\n# Brief — scope fixture\n\n## Goal\n\nFixture goal.\n\n```\nVarra a classe dentro do bloco.\n```\n\n## Expected result\n\nFixture result.\n\n## Owned files\n- a.txt\n\n## Forbidden\n\nNo commit/push.\n\n## Report\n\nFixture report.\n", repo)
+	file := filepath.Join(t.TempDir(), "brief.md")
+	if err := os.WriteFile(file, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	for _, warning := range got.Warnings {
+		if strings.Contains(warning, "asks for a sweep without a Sweep: line") {
+			t.Errorf("Warnings = %q, want no sweep warning: the word sits inside a fence", warning)
+		}
+	}
+}
+
+// TestScopePromptSweepRule is decision 4's prompt line: the composed prompt
+// of an edit role carries the report rule with no Sweep: line or Sweep:
+// report, the fix-owned rule with Sweep: fix-owned, and a read-only role
+// carries neither.
+func TestScopePromptSweepRule(t *testing.T) {
+	reportRule := "- A sweep outside the Owned files only reports: list what it finds in the report and edit nothing outside them.\n"
+	fixOwnedRule := "- A sweep may fix what it finds inside the Owned files; anything outside them is only reported.\n"
+	env := scopeFixtureEnv(t)
+	env["SOHO_SKILL_DIR"] = t.TempDir()
+	roleFile := filepath.Join(t.TempDir(), "role.md")
+	if err := os.WriteFile(roleFile, []byte("---\nname: Role\n---\nBody\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	compose := func(role, brief string) string {
+		return ComposePrompt(roleFile, role, "worker", brief, "/r.md", scopeLintCtx(), env, "codex", "", "", false)
+	}
+	for _, tc := range []struct {
+		name     string
+		role     string
+		brief    string
+		want     string
+		unwanted string
+	}{
+		{name: "edit role with no Sweep: line gets the report rule", role: "implementer", brief: "# Goal\nVarra a classe.\n", want: reportRule, unwanted: fixOwnedRule},
+		{name: "edit role with Sweep: report gets the report rule", role: "implementer", brief: "# Goal\nVarra a classe.\nSweep: report\n", want: reportRule, unwanted: fixOwnedRule},
+		{name: "edit role with Sweep: fix-owned gets the fix-owned rule", role: "implementer", brief: "# Goal\nVarra a classe.\nSweep: fix-owned\n", want: fixOwnedRule, unwanted: reportRule},
+		{name: "a read-only role carries neither rule", role: "reviewer", brief: "# Goal\nVarra a classe.\nSweep: fix-owned\n", want: "", unwanted: reportRule},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := compose(tc.role, tc.brief)
+			if tc.want != "" && !strings.Contains(got, tc.want) {
+				t.Errorf("prompt lacks %q", tc.want)
+			}
+			if strings.Contains(got, tc.unwanted) {
+				t.Errorf("prompt carries the wrong sweep rule %q", tc.unwanted)
+			}
+		})
+	}
+	// The read-only case must lack both rules, the fix-owned one included.
+	got := compose("reviewer", "# Goal\nVarra a classe.\nSweep: fix-owned\n")
+	if strings.Contains(got, fixOwnedRule) {
+		t.Errorf("read-only prompt carries %q", fixOwnedRule)
+	}
+}

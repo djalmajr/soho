@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/djalmajr/soho/internal/briefscope"
 	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/gittree"
@@ -576,6 +578,23 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d runs a whole suite (%s); name the packages or add a -run filter", brief, v.Line, v.Command))
 		}
 	}
+	// SOH-597 (stage 1, decisions 2, 3 and 4): an edit-role brief's Scope
+	// query: and Removes: lines run against the lint tree and the paths they
+	// find outside Owned files join the fault list — warn warns, strict
+	// refuses, like the malformed Verify lines above. The brief_lint=off
+	// return above runs nothing, a read-only role runs nothing (it owns no
+	// files to check against) and an amendment keeps the original brief's
+	// scope.
+	if !options.ReadOnly && !options.PathsOnly {
+		scopeWarnings, scopeMissing := scopeLint(brief, body, aliases, lintTree, env)
+		result.Warnings = append(result.Warnings, scopeWarnings...)
+		for _, finding := range scopeMissing {
+			if result.MissingMessage != "" {
+				result.MissingMessage += "; "
+			}
+			result.MissingMessage += finding
+		}
+	}
 	if options.WorkerCwd != "" {
 		// The worker works in the tree the brief declares. A reused pane
 		// stays in the directory it opened in, often an older worktree, so
@@ -1080,4 +1099,332 @@ func ownedItemLintWarnings(brief, tree string, lines []string) []string {
 		}
 	}
 	return out
+}
+
+// SOH-597 (stage 1): the scope lines of a dispatch brief — Scope query:,
+// Removes: and Sweep: — read by internal/briefscope and checked here against
+// the Owned files section (decision 3). The queries run with git directly in
+// the lint tree the rest of the lint already uses, never through a shell.
+
+// scopeQueryTimeout bounds one Scope query or Removes probe (decision 2):
+// the production path never changes it; a test injects a shorter bound.
+var scopeQueryTimeout = 5 * time.Second
+
+// The output limits of one query (decision 2): at most scopeQueryMaxPaths
+// paths or scopeQueryMaxBytes bytes of output. Above either the query is
+// stopped or truncated and the lint warns; the limit never refuses. A test
+// injects smaller bounds.
+var (
+	scopeQueryMaxPaths = 2000
+	scopeQueryMaxBytes = 1 << 20
+)
+
+// scopeQueryResult is the outcome of one query run in the lint tree.
+type scopeQueryResult struct {
+	// Paths are the paths the query found, in the order git listed them.
+	Paths []string
+	// Stopped names the limit the query reached — "5s timeout", "2000 paths"
+	// or "1 MiB" — or "" when the query finished inside every bound.
+	Stopped string
+	// GitErr is the first stderr line when git failed with an exit other
+	// than 0 and 1 (the grep exit 1 is "no result").
+	GitErr string
+}
+
+// scopeLint runs the scope lines of one edit-role brief (SOH-597 stage 1).
+// It returns the warnings — the stop and git-failure notices and the sweep
+// word notice, none of which ever refuses, strict included — and the entries
+// of the fault list (MissingMessage): the malformed scope lines and the
+// paths the queries found outside Owned files.
+func scopeLint(brief, body string, aliases map[string][]string, lintTree string, env platform.Env) (warnings, missing []string) {
+	scope := briefscope.Parse(body)
+	// Decision 4: a brief that asks for a sweep without declaring how the
+	// sweep is bounded gets the warning in every mode — it never joins the
+	// refusal message. A brief with a Sweep: line — the value the prompt
+	// rule reads — stays silent.
+	if scope.Sweep == nil && briefAsksForSweep(body) {
+		warnings = append(warnings, fmt.Sprintf("brief %s: asks for a sweep without a Sweep: line; add Sweep: report (the default) or Sweep: fix-owned", brief))
+	}
+	for _, m := range scope.Malformed {
+		missing = append(missing, fmt.Sprintf("malformed %s line %d: %s", m.Kind, m.Line, m.Reason))
+	}
+	if lintTree == "" || (len(scope.Queries) == 0 && len(scope.Removes) == 0) {
+		// Without a known tree there is nowhere to run the queries; the
+		// Owned item warnings stay silent the same way.
+		return warnings, missing
+	}
+	owned := scopeOwnedItems(body, aliases, lintTree)
+	for _, q := range scope.Queries {
+		result := runScopeQuery(env, lintTree, scopeQueryFields(q.Command))
+		if result.Stopped != "" {
+			warnings = append(warnings, fmt.Sprintf("Scope query line %d stopped at %s", q.Line, result.Stopped))
+		}
+		if result.GitErr != "" {
+			warnings = append(warnings, fmt.Sprintf("Scope query line %d: git failed: %s", q.Line, result.GitErr))
+		}
+		if outside := scopeOutsideOwned(result.Paths, owned); len(outside) > 0 {
+			missing = append(missing, fmt.Sprintf("Scope query line %d finds %d path(s) outside Owned files: %s", q.Line, len(outside), scopeListPaths(outside)))
+		}
+	}
+	for _, r := range scope.Removes {
+		for _, ident := range r.Identifiers {
+			result := runScopeQuery(env, lintTree, []string{"grep", "-l", "-z", "-F", "-e", ident})
+			if result.Stopped != "" {
+				warnings = append(warnings, fmt.Sprintf("Removes '%s' stopped at %s", ident, result.Stopped))
+			}
+			if result.GitErr != "" {
+				warnings = append(warnings, fmt.Sprintf("Removes '%s': git failed: %s", ident, result.GitErr))
+			}
+			if outside := scopeOutsideOwned(result.Paths, owned); len(outside) > 0 {
+				missing = append(missing, fmt.Sprintf("Removes '%s' is still used in %d path(s) outside Owned files: %s", ident, len(outside), scopeListPaths(outside)))
+			}
+		}
+	}
+	return warnings, missing
+}
+
+// scopeQueryFields builds the git argv of one Scope query line — the fields
+// after git, the way the rest of the package calls it: the command's own
+// fields with -l and -z added to a git grep, so it answers with paths only
+// and every path byte survives — a path with a control character cannot
+// fabricate a phantom one. A git ls-files query already answers with paths;
+// it keeps -z for the same byte-exact reading.
+func scopeQueryFields(command string) []string {
+	fields := strings.Fields(command)
+	if len(fields) >= 2 && fields[0] == "git" && fields[1] == "grep" {
+		return append([]string{"grep", "-l", "-z"}, fields[2:]...)
+	}
+	// The parser admits only git grep and git ls-files: what is left is
+	// ls-files.
+	return append([]string{"ls-files", "-z"}, fields[2:]...)
+}
+
+// runScopeQuery runs one query in the lint tree: the fields are the argv
+// after git, built by the caller, and git starts directly — no shell. The
+// environment loses every inherited GIT_* routing variable the way
+// ReferenceGit does, the bound is scopeQueryTimeout and the output is read
+// entry by entry against the path and byte limits: above either, the query
+// is stopped and the paths found so far are kept — they are real findings,
+// the limit bounds the query, never the comparison.
+func runScopeQuery(env platform.Env, tree string, fields []string) scopeQueryResult {
+	clean := env.Clone()
+	for key := range clean {
+		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
+			delete(clean, key)
+		}
+	}
+	clean["GIT_CONFIG_NOSYSTEM"], clean["GIT_CONFIG_GLOBAL"], clean["GIT_OPTIONAL_LOCKS"] = "1", os.DevNull, "0"
+	resolved, ok := platform.FindExecutable("git", clean, platform.Current())
+	if !ok {
+		return scopeQueryResult{GitErr: "git executable not found"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), scopeQueryTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, resolved, fields...)
+	cmd.Dir = tree
+	cmd.Env = clean.List()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return scopeQueryResult{GitErr: err.Error()}
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		stdout.Close()
+		return scopeQueryResult{GitErr: err.Error()}
+	}
+	var result scopeQueryResult
+	// The queries ask for -z (scopeQueryFields and the Removes builder), so
+	// every entry is NUL-terminated: an entry counts only when its NUL
+	// arrived and a tail killed mid-write is dropped.
+	reader := bufio.NewReader(stdout)
+	var written int
+	for result.Stopped == "" {
+		chunk, readErr := reader.ReadString(0)
+		if strings.HasSuffix(chunk, "\x00") {
+			entry := chunk[:len(chunk)-1]
+			if entry != "" {
+				written += len(entry) + 1
+				switch {
+				case len(result.Paths) >= scopeQueryMaxPaths:
+					result.Stopped = fmt.Sprintf("%d paths", scopeQueryMaxPaths)
+				case written > scopeQueryMaxBytes:
+					result.Stopped = scopeFormatBytes(scopeQueryMaxBytes)
+				default:
+					result.Paths = append(result.Paths, entry)
+				}
+			}
+		}
+		if readErr != nil || result.Stopped != "" {
+			break
+		}
+	}
+	if result.Stopped != "" && cmd.Process != nil {
+		// The query is over its bound: kill it so Wait cannot block on a
+		// pipe the stopped query still fills, then drain the pipe to its
+		// end — the process is dead, the reads finish at once — so Wait
+		// sees every read completed, the way StdoutPipe asks for.
+		_ = cmd.Process.Kill()
+		for {
+			if _, readErr := reader.ReadString(0); readErr != nil {
+				break
+			}
+		}
+	}
+	waitErr := cmd.Wait()
+	if result.Stopped == "" && waitErr != nil {
+		var exitErr *exec.ExitError
+		switch {
+		case errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1:
+			// The grep exit 1 is "no result", not a failure.
+		case ctx.Err() != nil:
+			result.Stopped = scopeQueryTimeout.String() + " timeout"
+		case errors.As(waitErr, &exitErr):
+			result.GitErr = scopeFirstLine(stderr.String())
+			if result.GitErr == "" {
+				result.GitErr = waitErr.Error()
+			}
+		default:
+			result.GitErr = waitErr.Error()
+		}
+	}
+	return result
+}
+
+// scopeOwnedItems reads the Owned items the way the slice-size count does
+// (ownedBriefSectionLines + sliceOwnedPaths, SOH-585) and resolves an
+// absolute item inside the tree to its tree-relative form; an absolute item
+// outside the tree covers nothing inside it and drops out.
+func scopeOwnedItems(body string, aliases map[string][]string, tree string) []string {
+	paths := sliceOwnedPaths(ownedBriefSectionLines(body, aliases), tree)
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if gittree.PathEntryAbsolute(p, platform.Current()) {
+			p = gittree.TreeRelative(p, tree, platform.Current())
+		}
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// scopeOutsideOwned returns the found paths no Owned item covers, in the
+// order the query found them and without duplicates.
+func scopeOutsideOwned(paths, owned []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		covered := false
+		for _, item := range owned {
+			if scopeOwnedCovers(item, p) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// scopeOwnedCovers reports whether one Owned item covers a found path — the
+// exact path, a directory containing it or a glob matching it (decision 3).
+// An item that resolved to the tree root itself covers the whole tree.
+func scopeOwnedCovers(item, found string) bool {
+	if item == "." {
+		return found != ""
+	}
+	if item == found {
+		return true
+	}
+	if strings.HasPrefix(found, strings.TrimSuffix(item, "/")+"/") {
+		return true
+	}
+	if strings.ContainsAny(item, "/*?[]") {
+		return scopeOwnedMatch(item, found)
+	}
+	return false
+}
+
+// scopeOwnedMatch mirrors gittree's unexported diffOwnedMatch, the Owned
+// pattern matcher of the audit: the pattern covers the path segment by
+// segment, each pattern segment globs with filepath.Match, "**" spans any
+// number of segments and a trailing slash makes the pattern a directory
+// covering its children.
+func scopeOwnedMatch(pattern, file string) bool {
+	directory := strings.HasSuffix(pattern, "/")
+	parts, names := strings.Split(strings.TrimSuffix(pattern, "/"), "/"), strings.Split(file, "/")
+	type state struct{ part, name int }
+	memo := map[state]bool{}
+	visited := map[state]bool{}
+	var match func(int, int) bool
+	match = func(i, j int) bool {
+		key := state{i, j}
+		if visited[key] {
+			return memo[key]
+		}
+		visited[key] = true
+		result := false
+		switch {
+		case i == len(parts):
+			result = j == len(names) && !directory || j < len(names) && directory
+		case parts[i] == "**":
+			result = match(i+1, j) || j < len(names) && match(i, j+1)
+		case j < len(names):
+			matched, err := filepath.Match(parts[i], names[j])
+			result = err == nil && matched && match(i+1, j+1)
+		}
+		memo[key] = result
+		return result
+	}
+	return match(0, 0)
+}
+
+// scopeListPaths renders the outside-Owned list: up to 10 paths joined with
+// ", ", then ", …" when the query found more (decision 3: "até 10 caminhos").
+func scopeListPaths(paths []string) string {
+	const listed = 10
+	if len(paths) <= listed {
+		return strings.Join(paths, ", ")
+	}
+	return strings.Join(paths[:listed], ", ") + ", …"
+}
+
+// scopeFormatBytes names a byte limit the way the decision names it: a whole
+// number of MiB when it is one ("1 MiB"), bytes otherwise.
+func scopeFormatBytes(n int) string {
+	if n >= 1<<20 && n%(1<<20) == 0 {
+		return fmt.Sprintf("%d MiB", n>>20)
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
+
+// scopeFirstLine is the first line of git's stderr, the notice decision 2
+// warns with; "" when the stderr is empty.
+func scopeFirstLine(stderr string) string {
+	line, _, _ := strings.Cut(stderr, "\n")
+	return strings.TrimSpace(line)
+}
+
+// sweepWordRE are the words that ask for a sweep, as whole words and
+// case-insensitive (decision 4).
+var sweepWordRE = regexp.MustCompile(`(?i)\b(?:varra|varrer|varredura|sweep)\b`)
+
+// briefAsksForSweep reports whether the brief body, outside fenced code,
+// holds one of the sweep words as a whole word.
+func briefAsksForSweep(body string) bool {
+	lines := strings.Split(body, "\n")
+	fenced := briefFenceMask(lines)
+	for i, line := range lines {
+		if !fenced[i] && sweepWordRE.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }
