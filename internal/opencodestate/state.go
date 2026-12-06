@@ -154,14 +154,65 @@ func FindWorkerSession(env platform.Env, cwd string, notBefore time.Time) (strin
 	return bestID, true, nil
 }
 
-// DeleteSession deletes one session with the CLI, run in the worker's own
-// directory. A missing binary is a silent skip (nil).
+// DeleteSession deletes one session with the CLI, run in cwd. A missing
+// binary is a silent skip (nil). The `opencode session delete <id>` call
+// does not depend on the directory: the id alone selects the session, and
+// cwd only decides which project's service the CLI talks to.
 func DeleteSession(env platform.Env, cwd, id string) error {
 	_, notFound, err := runOpenCode(env, cwd, "session", "delete", id)
 	if notFound {
 		return nil
 	}
 	return err
+}
+
+// SessionRecordPath is where soho records the opencode session id of a
+// worker: <state dir>/opencode-session-<agent>, one id and a newline. The
+// record lets release delete the session after the worker's directory is
+// gone (SOH-619). An empty state dir or agent yields an empty path.
+func SessionRecordPath(stateDir, agent string) string {
+	if stateDir == "" || agent == "" {
+		return ""
+	}
+	return filepath.Join(stateDir, "opencode-session-"+agent)
+}
+
+// RecordSession writes id as the recorded session of agent, replacing any
+// earlier one. An empty id, state dir or agent is an error: nothing is
+// written.
+func RecordSession(stateDir, agent, id string) error {
+	if id == "" {
+		return errors.New("no session id")
+	}
+	path := SessionRecordPath(stateDir, agent)
+	if path == "" {
+		return errors.New("no state dir or agent")
+	}
+	if err := os.WriteFile(path, []byte(id+"\n"), 0o600); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ReadSessionRecord returns the id recorded for agent. A missing or empty
+// record reports found=false with no error; an unreadable one is an error.
+func ReadSessionRecord(stateDir, agent string) (id string, found bool, err error) {
+	path := SessionRecordPath(stateDir, agent)
+	if path == "" {
+		return "", false, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	id = strings.TrimSpace(string(raw))
+	if id == "" {
+		return "", false, nil
+	}
+	return id, true, nil
 }
 
 // RemoveTabs filters one session out of the opencode TUI tab file: the tab

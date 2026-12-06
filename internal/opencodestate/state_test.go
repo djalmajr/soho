@@ -416,3 +416,79 @@ func TestRemoveTabs(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionRecord(t *testing.T) {
+	t.Run("the path is one file per agent under the state dir", func(t *testing.T) {
+		if got, want := SessionRecordPath("/state", "impl"), filepath.Join("/state", "opencode-session-impl"); got != want {
+			t.Fatalf("path=%q want %q", got, want)
+		}
+		if got := SessionRecordPath("", "impl"); got != "" {
+			t.Fatalf("path=%q; want empty without a state dir", got)
+		}
+		if got := SessionRecordPath("/state", ""); got != "" {
+			t.Fatalf("path=%q; want empty without an agent", got)
+		}
+	})
+
+	t.Run("a recorded id reads back trimmed, one line", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := RecordSession(sd, "impl", "ses_abc"); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(SessionRecordPath(sd, "impl"))
+		if err != nil || string(raw) != "ses_abc\n" {
+			t.Fatalf("record=%q err=%v; want one id and a newline", raw, err)
+		}
+		id, found, err := ReadSessionRecord(sd, "impl")
+		if err != nil || !found || id != "ses_abc" {
+			t.Fatalf("id=%q found=%t err=%v", id, found, err)
+		}
+	})
+
+	t.Run("recording again replaces the earlier id", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := RecordSession(sd, "impl", "ses_old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecordSession(sd, "impl", "ses_new"); err != nil {
+			t.Fatal(err)
+		}
+		if id, found, _ := ReadSessionRecord(sd, "impl"); !found || id != "ses_new" {
+			t.Fatalf("id=%q found=%t; want the newest id", id, found)
+		}
+	})
+
+	t.Run("a missing record is not an error", func(t *testing.T) {
+		id, found, err := ReadSessionRecord(t.TempDir(), "impl")
+		if err != nil || found || id != "" {
+			t.Fatalf("id=%q found=%t err=%v; want no record and no error", id, found, err)
+		}
+	})
+
+	t.Run("an empty record counts as none", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := os.WriteFile(SessionRecordPath(sd, "impl"), []byte(" \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if id, found, err := ReadSessionRecord(sd, "impl"); err != nil || found || id != "" {
+			t.Fatalf("id=%q found=%t err=%v; want an empty record to count as none", id, found, err)
+		}
+	})
+
+	t.Run("an empty id, state dir or agent writes nothing", func(t *testing.T) {
+		sd := t.TempDir()
+		if err := RecordSession(sd, "impl", ""); err == nil {
+			t.Fatal("want an error for an empty id")
+		}
+		if err := RecordSession("", "impl", "ses_abc"); err == nil {
+			t.Fatal("want an error without a state dir")
+		}
+		if err := RecordSession(sd, "", "ses_abc"); err == nil {
+			t.Fatal("want an error without an agent")
+		}
+		entries, err := os.ReadDir(sd)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("entries=%v err=%v; want nothing written", entries, err)
+		}
+	})
+}

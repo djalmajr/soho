@@ -410,6 +410,9 @@ func TestReleaseOpenCodeClose(t *testing.T) {
 		if stderrLines(r.stderr) != 1 || !strings.Contains(r.stderr, gone) || !strings.Contains(r.stderr, "is gone") {
 			t.Fatalf("stderr=%q; want exactly the vanished-directory warning naming %s", r.stderr, gone)
 		}
+		if !strings.Contains(r.stderr, "'opencode session list'") || !strings.Contains(r.stderr, "'opencode session delete <id>'") {
+			t.Fatalf("stderr=%q; want the manual commands for a worker with no recorded id and no directory", r.stderr)
+		}
 		if calls := of.calls(t); len(calls) != 0 {
 			t.Fatalf("calls=%#v; want none for a directory that is gone", calls)
 		}
@@ -435,6 +438,63 @@ func TestReleaseOpenCodeClose(t *testing.T) {
 		}
 		if got := readTabsBytes(t, of.tabsPath); got != before {
 			t.Fatalf("the tabs changed without a directory: %s", got)
+		}
+	})
+}
+
+// TestReleaseOpenCodeRecordedSession covers SOH-619: the dispatch records
+// the worker's session id, so release --close still deletes the session and
+// its tabs after the worker's worktree is gone.
+func TestReleaseOpenCodeRecordedSession(t *testing.T) {
+	vanishedRow := func(cwd string) string {
+		return strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", cwd, core.NowStamp(time.Now().Add(-5 * time.Minute)), "claude", "full", "implementer", "build"}, "\t")
+	}
+
+	t.Run("a recorded id deletes the session with the worktree gone and drops the record", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		gone := filepath.Join(of.f.cwd, "removed-worktree")
+		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+vanishedRow(gone)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		record := opencodestate.SessionRecordPath(of.f.state, "worker")
+		if err := opencodestate.RecordSession(of.f.state, "worker", "ses_worker"); err != nil {
+			t.Fatal(err)
+		}
+		// Only the delete is allowed: a recorded id needs no listing, which
+		// could not run in the gone directory anyway.
+		of.installOpenCodeFake(t, []fakecli.Rule{{Argv: []string{"session", "delete", "ses_worker"}}})
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+		}
+		calls := of.calls(t)
+		if len(calls) != 1 || strings.Join(calls[0].Argv, " ") != "session delete ses_worker" || calls[0].Cwd != of.f.state {
+			t.Fatalf("calls=%#v; want the delete run in the state dir after the worktree removal", calls)
+		}
+		assertTabsFiltered(t, of.tabsPath, of.f.cwd)
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("the recorded id survived the release: err=%v", err)
+		}
+	})
+
+	t.Run("a recorded id with the directory present deletes it there and drops the record", func(t *testing.T) {
+		of := newOpenCodeReleaseFixture(t, true)
+		record := opencodestate.SessionRecordPath(of.f.state, "worker")
+		if err := opencodestate.RecordSession(of.f.state, "worker", "ses_worker"); err != nil {
+			t.Fatal(err)
+		}
+		of.installOpenCodeFake(t, []fakecli.Rule{{Argv: []string{"session", "delete", "ses_worker"}}})
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+		}
+		calls := of.calls(t)
+		if len(calls) != 1 || strings.Join(calls[0].Argv, " ") != "session delete ses_worker" || calls[0].Cwd != of.f.cwd {
+			t.Fatalf("calls=%#v; want the delete run in the worker directory", calls)
+		}
+		assertTabsFiltered(t, of.tabsPath, of.f.cwd)
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Fatalf("the recorded id survived the release: err=%v", err)
 		}
 	})
 }
