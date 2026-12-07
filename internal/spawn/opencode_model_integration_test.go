@@ -20,14 +20,17 @@ import (
 
 // screenStubTransport answers only the visible read the effective-model
 // check makes, so the source decision (database, footer, unreadable) is
-// exercised without a terminal.
+// exercised without a terminal. reads counts the visible reads, so a test
+// can prove an authoritative source adds none.
 type screenStubTransport struct {
 	transport.Transport
 	screen string
 	fail   bool
+	reads  int
 }
 
 func (s *screenStubTransport) Read(_ context.Context, _ transport.Target, _ transport.Read, _ transport.Call) transport.Reply[string] {
+	s.reads++
 	if s.fail {
 		return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureUnavailable, Message: "read failed"}}
 	}
@@ -76,19 +79,23 @@ func TestOpenCodeEffectiveModelSources(t *testing.T) {
 		screenFail    bool
 		wantState     openCodeModelState
 		wantEffective string
+		wantVariant   string
 	}{
 		{name: "db match", sqlite: true, dbOut: `{"id":"test-model","providerID":"testprovider"}`, wantState: openCodeModelVerified, wantEffective: "testprovider/test-model"},
 		{name: "db mismatch decides over a matching footer", sqlite: true, dbOut: `{"id":"other-model","providerID":"opencode-go"}`, screen: modelFooterMatch, wantState: openCodeModelMismatch, wantEffective: "opencode-go/other-model"},
 		{name: "same id with another provider is a mismatch", sqlite: true, dbOut: `{"id":"test-model","providerID":"otherprov"}`, wantState: openCodeModelMismatch, wantEffective: "otherprov/test-model"},
 		{name: "same provider with another id is a mismatch", sqlite: true, dbOut: `{"id":"other-model","providerID":"testprovider"}`, wantState: openCodeModelMismatch, wantEffective: "testprovider/other-model"},
-		{name: "db row without provider is not readable", sqlite: true, dbOut: `{"id":"test-model"}`, screen: modelFooterMatch, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider"},
-		{name: "db malformed row falls to the footer", sqlite: true, dbOut: "{oops", screen: modelFooterMatch, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider"},
+		{name: "db row without provider is not readable", sqlite: true, dbOut: `{"id":"test-model"}`, screen: modelFooterMatch, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high"},
+		{name: "db malformed row falls to the footer", sqlite: true, dbOut: "{oops", screen: modelFooterMatch, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high"},
 		{name: "db without rows falls to the footer", sqlite: true, dbOut: "", screen: modelFooterMismatch, wantState: openCodeModelMismatch, wantEffective: "DeepSeek V4.1 Flash 1017 OpenCode Go"},
 		{name: "sqlite failure falls to the footer", sqlite: true, dbCode: 1, screen: modelFooterMismatch, wantState: openCodeModelMismatch, wantEffective: "DeepSeek V4.1 Flash 1017 OpenCode Go"},
 		{name: "sqlite absent and no footer", screen: "hello\n", wantState: openCodeModelUnreadable},
 		{name: "sqlite fails and the read fails", sqlite: true, dbCode: 1, screenFail: true, wantState: openCodeModelUnreadable},
 		{name: "footer without the requested tokens", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelMismatch, wantEffective: "Hy4 Flash Free OpenCode Go"},
 		{name: "footer cut with no model segment", sqlite: true, dbCode: 1, screen: "Build auto · \n", wantState: openCodeModelUnreadable},
+		{name: "footer match with a variant", sqlite: true, dbCode: 1, screen: "Build auto · Test Model Testprovider · xhigh\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "xhigh"},
+		{name: "footer match without a variant", sqlite: true, dbCode: 1, screen: "Build auto · Test Model Testprovider\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider"},
+		{name: "guttered footer reports its variant", sqlite: true, dbCode: 1, screen: "┃  Build auto · Test Model Testprovider · high\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,8 +106,8 @@ func TestOpenCodeEffectiveModelSources(t *testing.T) {
 			}
 			rt := &screenStubTransport{screen: tc.screen, fail: tc.screenFail}
 			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", time.Now().Add(-time.Second))
-			if check.state != tc.wantState || check.effective != tc.wantEffective {
-				t.Fatalf("check=%+v want state=%d effective=%q", check, tc.wantState, tc.wantEffective)
+			if check.state != tc.wantState || check.effective != tc.wantEffective || check.variant != tc.wantVariant {
+				t.Fatalf("check=%+v want state=%d effective=%q variant=%q", check, tc.wantState, tc.wantEffective, tc.wantVariant)
 			}
 			if tc.sqlite {
 				// The CLI-call shape the fake received: exactly one read-only
@@ -119,19 +126,54 @@ func TestOpenCodeEffectiveModelSources(t *testing.T) {
 	}
 }
 
+// TestOpenCodeDBFastPathReadsNoFooter: an authoritative database model
+// answers without the visible read, so it reports no variant even when the
+// worker's footer would name one; the footer is only evidence when the
+// database could not decide.
+func TestOpenCodeEffectiveModelSourcesDBFastPath(t *testing.T) {
+	root, env, _ := modelEnvFixture(t, true, `{"id":"test-model","providerID":"testprovider"}`, 0)
+	cwd := filepath.Join(root, "repo")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rt := &screenStubTransport{screen: "┃  Build auto · Test Model Testprovider · high\n"}
+	check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", time.Now().Add(-time.Second))
+	if check.state != openCodeModelVerified || check.effective != "testprovider/test-model" || check.variant != "" {
+		t.Fatalf("check=%+v, want the database model and no variant", check)
+	}
+	if rt.reads != 0 {
+		t.Fatalf("the database fast path read the footer %d times, want 0", rt.reads)
+	}
+}
+
 func TestOpenCodeFooterModel(t *testing.T) {
-	cases := []struct{ name, screen, want string }{
-		{name: "card footer", screen: "status\nBuild auto · DeepSeek V4.1 Flash 1017 OpenCode Go · high\n", want: "DeepSeek V4.1 Flash 1017 OpenCode Go"},
-		{name: "no variant", screen: "Build auto · DeepSeek V4.1 Flash 1017 OpenCode Go\n", want: "DeepSeek V4.1 Flash 1017 OpenCode Go"},
-		{name: "last line wins", screen: "Build auto · Old Model · low\nBuild auto · New Model · high\n", want: "New Model"},
-		{name: "crlf", screen: "Build auto · New Model · high\r\n", want: "New Model"},
-		{name: "no footer", screen: "hello\n", want: ""},
-		{name: "empty model segment", screen: "Build auto ·  · high\n", want: ""},
+	cases := []struct {
+		name, screen string
+		wantModel    string
+		wantVariant  string
+	}{
+		{name: "card footer", screen: "status\nBuild auto · DeepSeek V4.1 Flash 1017 OpenCode Go · high\n", wantModel: "DeepSeek V4.1 Flash 1017 OpenCode Go", wantVariant: "high"},
+		{name: "no variant", screen: "Build auto · DeepSeek V4.1 Flash 1017 OpenCode Go\n", wantModel: "DeepSeek V4.1 Flash 1017 OpenCode Go"},
+		{name: "last line wins", screen: "Build auto · Old Model · low\nBuild auto · New Model · high\n", wantModel: "New Model", wantVariant: "high"},
+		{name: "newest footer without variant wins", screen: "Build auto · Old Model · low\nBuild auto · New Model\n", wantModel: "New Model"},
+		{name: "crlf", screen: "Build auto · New Model · high\r\n", wantModel: "New Model", wantVariant: "high"},
+		{name: "core gutter", screen: "                                                                 ┃  Build auto · SubQ Savant 1.4 Free OpenCode Go\n", wantModel: "SubQ Savant 1.4 Free OpenCode Go"},
+		{name: "core gutter with variant", screen: "┃  Build auto · GPT-6.1 Terra OpenAI · high\n", wantModel: "GPT-6.1 Terra OpenAI", wantVariant: "high"},
+		{name: "core gutter crlf", screen: "┃  Build auto · GPT-6.1 Terra OpenAI · high\r\n", wantModel: "GPT-6.1 Terra OpenAI", wantVariant: "high"},
+		{name: "no footer", screen: "hello\n"},
+		{name: "mid-line build auto is not a footer", screen: "prefix Build auto · New Model · high\n"},
+		{name: "mid-line after a gutter is not a footer", screen: "┃ prefix Build auto · New Model · high\n"},
+		{name: "empty model segment", screen: "Build auto ·  · high\n"},
+		{name: "partial redraw after a complete footer is unreadable", screen: "Build auto · Old Model · high\nBuild auto · · high\n"},
+		{name: "partial redraw with a leading separator dot", screen: "Build auto · · high\n"},
+		{name: "trailing separator stays in the model segment", screen: "Build auto · New Model · \n", wantModel: "New Model ·"},
+		{name: "variant redraw in progress is not a variant", screen: "Build auto · New Model · ·\n", wantModel: "New Model"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := opencodeFooterModel(tc.screen); got != tc.want {
-				t.Fatalf("got %q want %q", got, tc.want)
+			model, variant := opencodeFooter(tc.screen)
+			if model != tc.wantModel || variant != tc.wantVariant {
+				t.Fatalf("got model=%q variant=%q want model=%q variant=%q", model, variant, tc.wantModel, tc.wantVariant)
 			}
 		})
 	}
@@ -167,7 +209,9 @@ func TestSplitOpenCodeModelID(t *testing.T) {
 // with exit 7, closes the just-opened worker and names requested vs
 // effective plus the recents hint; the matching model answers ready with
 // effective_model and model_verified:true; an unreadable source warns and
-// sets model_verified:false.
+// sets model_verified:false. SOH-644: a matching footer's variant is reported
+// as effective_variant, apart from the requested effort, and is absent when
+// the footer shows none or the database answered.
 func TestHcOpencodeEffectiveModel(t *testing.T) {
 	const model = "testprovider/test-model"
 	cases := []struct {
@@ -177,14 +221,20 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 		dbOut       string
 		dbCode      int
 		footer      string
+		effort      string
 		gateControl bool // a kind that must never run the check
 		wantFail    bool
 		wantOut     string // ready-JSON substring
 		wantErr     string // refusal/warning substring
+		wantVariant string // expected effective_variant, empty means absent
 	}{
 		{name: "db match", sqlite: true, dbOut: `{"id":"test-model","providerID":"testprovider"}`, wantOut: `"effective_model": "testprovider/test-model"`},
+		{name: "db match reports no variant", sqlite: true, dbOut: `{"id":"test-model","providerID":"testprovider"}`, footer: "┃  Build auto · Test Model Testprovider · high\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"effective_model": "testprovider/test-model"`},
 		{name: "db mismatch refused", sqlite: true, dbOut: `{"id":"deepseek-v4.1-flash","providerID":"opencode-go"}`, wantFail: true, wantErr: "opened model 'opencode-go/deepseek-v4.1-flash' where 'testprovider/test-model' was asked"},
-		{name: "footer match after unreadable db", sqlite: true, dbCode: 1, footer: modelFooterMatch, wantOut: `"effective_model": "Test Model Testprovider"`},
+		{name: "footer match after unreadable db", sqlite: true, dbCode: 1, footer: modelFooterMatch, wantOut: `"effective_model": "Test Model Testprovider"`, wantVariant: "high"},
+		{name: "gutter footer reports its variant", sqlite: true, dbCode: 1, footer: "┃  Build auto · Test Model Testprovider · xhigh\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"effective_model": "Test Model Testprovider"`, wantVariant: "xhigh"},
+		{name: "footer without a variant reports none", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Testprovider\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"effective_model": "Test Model Testprovider"`},
+		{name: "requested effort is not the observed variant", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Testprovider · high\n/repo  3.2K (1%)  ctrl+p commands\n", effort: "low", wantOut: `"effective_model": "Test Model Testprovider"`, wantVariant: "high"},
 		{name: "footer mismatch refused", sqlite: false, footer: modelFooterMismatch, wantFail: true, wantErr: "opened model 'DeepSeek V4.1 Flash 1017 OpenCode Go' where 'testprovider/test-model' was asked"},
 		{name: "both unreadable", sqlite: true, dbCode: 1, footer: "hello\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: "could not read the effective model"},
 		{name: "other kinds keep the keys away", kind: "pi", sqlite: true, dbCode: 1, footer: "pi model • high\n", gateControl: true},
@@ -197,6 +247,9 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 			}
 			role := "writer"
 			argv := []string{"writer", "--model", model, "--approvals", "full"}
+			if tc.effort != "" {
+				argv = append(argv, "--effort", tc.effort)
+			}
 			if kind == "pi" {
 				// The kind gate control: a pi spawn with a model never runs
 				// the opencode check, whatever the model source can read.
@@ -281,7 +334,7 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 				t.Fatalf("unexpected exit: %+v stderr=%s", exit, stderr)
 			}
 			if tc.gateControl {
-				if spawnJSONHasField(t, out.String(), `"model_verified"`) || spawnJSONHasField(t, out.String(), `"effective_model"`) {
+				if spawnJSONHasField(t, out.String(), `"model_verified"`) || spawnJSONHasField(t, out.String(), `"effective_model"`) || spawnJSONHasField(t, out.String(), `"effective_variant"`) {
 					t.Fatalf("non-opencode JSON carries the model keys: %s", out)
 				}
 				if _, err := os.Stat(filepath.Join(bin, "sqlite3.calls.jsonl")); err == nil {
@@ -306,6 +359,16 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 			}
 			if hasEffective := spawnJSONHasField(t, out.String(), `"effective_model"`); hasEffective == (tc.wantOut == `"model_verified": false`) {
 				t.Fatalf("effective_model presence contradicts the case: %s", out)
+			}
+			if tc.wantVariant == "" {
+				if spawnJSONHasField(t, out.String(), `"effective_variant"`) {
+					t.Fatalf("unexpected effective_variant: %s", out)
+				}
+			} else if !spawnJSONHasField(t, out.String(), `"effective_variant": "`+tc.wantVariant+`"`) {
+				t.Fatalf("out=%s want effective_variant %s", out, tc.wantVariant)
+			}
+			if tc.effort != "" && !spawnJSONHasField(t, out.String(), `"effort": "`+tc.effort+`"`) {
+				t.Fatalf("out=%s want the requested effort %s kept", out, tc.effort)
 			}
 		})
 	}
@@ -623,7 +686,7 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 				t.Fatalf("the catalog was not read within its allowance: %s", stderr)
 			}
 			if tc.gateControl {
-				if spawnJSONHasField(t, out.String(), `"model_verified"`) || spawnJSONHasField(t, out.String(), `"effective_model"`) {
+				if spawnJSONHasField(t, out.String(), `"model_verified"`) || spawnJSONHasField(t, out.String(), `"effective_model"`) || spawnJSONHasField(t, out.String(), `"effective_variant"`) {
 					t.Fatalf("non-opencode JSON carries the model keys: %s", out)
 				}
 				if strings.Contains(stderr.String(), "could not list the models opencode accepts") {
@@ -678,11 +741,50 @@ func TestHcOpencodeEffectiveModelChecksOnce(t *testing.T) {
 	if !strings.Contains(out.String(), `"model_verified":true`) {
 		t.Fatalf("stdout lacks model_verified true: %s", out)
 	}
+	if !strings.Contains(out.String(), `"effective_variant":"high"`) {
+		t.Fatalf("stdout lacks the footer's observed variant: %s", out)
+	}
 	calls, err := fakecli.ReadCalls(filepath.Join(bin, "sqlite3.calls.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 1 {
 		t.Fatalf("sqlite3 calls = %d, want 1 (the check ran more than once)", len(calls))
+	}
+}
+
+// TestLegacyOpencodeEffectiveVariant is the legacy (herdr TUI) consumer proof
+// of SOH-644: the footer of the worker's own screen reports its variant in the
+// ready JSON, next to the requested effort. The database is unreadable, so the
+// footer decides; the requested effort is low while the footer shows high,
+// which proves effective_variant is observed and never the requested value.
+func TestLegacyOpencodeEffectiveVariant(t *testing.T) {
+	const model = "testprovider/test-model"
+	footer := "┃  Build auto · Test Model Testprovider · high\n"
+	f := newSpawnFixture(t, freshSpawnRules(
+		fakecli.Rule{Argv: []string{"agent", "read"}, ArgvPrefix: true, Stdout: footer},
+	))
+	if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: opencode\nmodel: "+model+"\napprovals: full\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, f.bin, "sqlite3", []fakecli.Rule{{
+		Argv: []string{"-readonly"}, ArgvPrefix: true, Code: 1, Stderr: "Error: unable to open database file",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"worker", "--effort", "low"})
+	if code != 0 {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	for _, field := range []string{
+		`"status": "ready"`,
+		`"effort": "low"`,
+		`"effective_model": "Test Model Testprovider"`,
+		`"effective_variant": "high"`,
+		`"model_verified": true`,
+	} {
+		if !spawnJSONHasField(t, stdout, field) {
+			t.Fatalf("stdout lacks %s: %s", field, stdout)
+		}
 	}
 }

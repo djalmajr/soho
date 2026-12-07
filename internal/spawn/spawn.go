@@ -1148,6 +1148,10 @@ type spawnOptions struct {
 	modelCheckRan  bool
 	modelVerified  bool
 	effectiveModel string
+	// effectiveVariant is the variant the worker's own footer showed next to
+	// the verified model (SOH-644); empty when no footer named one, so the
+	// requested effort is never reported as the observed variant.
+	effectiveVariant string
 }
 
 // spawnValueOption is the authoritative option/value grammar; values may look like flags.
@@ -2141,6 +2145,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		default:
 			o.modelVerified = true
 			o.effectiveModel = check.effective
+			o.effectiveVariant = check.variant
 		}
 	}
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
@@ -2369,9 +2374,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// one. model_verified is false when neither the database nor the
 		// footer could be read; then effective_model is absent because
 		// nothing was read to name.
+		// SOH-644: effective_variant is the variant a matching footer
+		// showed, reported apart from the requested effort; it is absent
+		// when the footer named none or the database answered the model.
 		out.Set("model_verified", o.modelVerified)
 		if o.effectiveModel != "" {
 			out.Set("effective_model", o.effectiveModel)
+		}
+		if o.effectiveVariant != "" {
+			out.Set("effective_variant", o.effectiveVariant)
 		}
 	}
 	if burst {
@@ -2889,6 +2900,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				default:
 					o.modelVerified = true
 					o.effectiveModel = check.effective
+					o.effectiveVariant = check.variant
 				}
 			}
 			o.pane = rep.Value

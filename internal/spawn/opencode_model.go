@@ -20,7 +20,9 @@ import (
 // spawn asked for. Before the spawn says ready it reads the worker's
 // effective model read-only: first the worker session row of opencode's own
 // database (session_v2.model, matched by the worker's cwd and launch time),
-// else the worker's own footer line "Build auto · <model> · <effort>". A
+// else the worker's own footer line "Build auto · <model> · <variant>"
+// (optionally behind the TUI's left gutter), whose variant is reported apart
+// from the requested effort (SOH-644). A
 // confirmed difference refuses the start (the caller closes the worker and
 // exits 7, the same family as the pi key startup check); a source that
 // cannot be read only warns and marks the model unverified. The database is
@@ -38,6 +40,9 @@ const (
 	openCodeStandaloneCatalogTimeoutMS = 15000
 	openCodeModelFooterPrefix          = "Build auto · "
 	openCodeModelFooterSep             = " · "
+	// openCodeModelFooterGutter is the left gutter the OpenCode TUI draws
+	// before its footer text (the Core-rendered form).
+	openCodeModelFooterGutter = "┃"
 )
 
 type openCodeModelState int
@@ -50,10 +55,13 @@ const (
 
 // openCodeModelCheck is the verdict of the effective-model read. effective is
 // the provider/id the database named or the footer's model segment, empty
-// when nothing could be read.
+// when nothing could be read. variant is the trailing segment of a valid
+// footer that matched the requested model (the observed model variant),
+// empty when no footer was read or it showed none.
 type openCodeModelCheck struct {
 	state     openCodeModelState
 	effective string
+	variant   string
 }
 
 // verifyOpenCodeStartModel reads the effective model of the just-opened
@@ -69,16 +77,18 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 		return openCodeModelCheck{state: openCodeModelMismatch, effective: dbModel}
 	}
 	reply := rt.Read(context.Background(), transport.Target{ID: target}, transport.Read{Source: "visible"}, transport.Call{})
-	footer := ""
+	footer, variant := "", ""
 	if reply.Err == nil && reply.Valid {
-		footer = opencodeFooterModel(reply.Value)
+		footer, variant = opencodeFooter(reply.Value)
 	}
 	if footer == "" {
 		return openCodeModelCheck{state: openCodeModelUnreadable}
 	}
 	if openCodeFooterModelMatches(providerWanted, idWanted, footer) {
-		return openCodeModelCheck{state: openCodeModelVerified, effective: footer}
+		return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
 	}
+	// A footer of another model is a proven mismatch: its variant says
+	// nothing about the requested model, so none is reported.
 	return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
 }
 
@@ -192,29 +202,52 @@ func openCodeDBModelMatches(providerWanted, idWanted, dbModel string) bool {
 	return providerWanted == "" || provider == providerWanted
 }
 
-// opencodeFooterModel is the model segment of the worker's footer, the last
-// line that starts with "Build auto · ": the text up to the final " · "
-// (the thinking level), or all that follows when the footer carries none.
-func opencodeFooterModel(screen string) string {
+// opencodeFooter is the model and variant segments of the worker's footer, the
+// last line that is the "Build auto · " footer (optionally behind the TUI's
+// left gutter): the text up to the final " · " is the model and the text after
+// it the variant, or the whole remainder is the model when the footer carries
+// no variant separator. A line that merely contains "Build auto" mid-line is
+// not a footer.
+func opencodeFooter(screen string) (model, variant string) {
 	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if !strings.HasPrefix(line, openCodeModelFooterPrefix) {
+		value, ok := opencodeFooterText(lines[i])
+		if !ok {
 			continue
-		}
-		value := strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterPrefix))
-		if at := strings.LastIndex(value, openCodeModelFooterSep); at >= 0 {
-			value = strings.TrimSpace(value[:at])
 		}
 		// A segment that opens with a separator dot is a footer still
 		// being drawn (the model name is not on screen yet), not a name;
 		// the line above is an older frame, so nothing is readable.
 		if value == "" || strings.HasPrefix(value, "·") {
-			return ""
+			return "", ""
 		}
-		return value
+		if at := strings.LastIndex(value, openCodeModelFooterSep); at >= 0 {
+			variant = strings.TrimSpace(value[at+len(openCodeModelFooterSep):])
+			value = strings.TrimSpace(value[:at])
+		}
+		if value == "" || strings.HasPrefix(value, "·") {
+			return "", ""
+		}
+		// The variant is drawn after the model; a variant segment that
+		// opens with a separator dot is a redraw in progress, not a value.
+		if strings.HasPrefix(variant, "·") {
+			variant = ""
+		}
+		return value, variant
 	}
-	return ""
+	return "", ""
+}
+
+// opencodeFooterText is the text of one screen line after the footer prefix,
+// when the line is a footer: the line, trimmed, optionally behind one left
+// gutter, must start with the prefix.
+func opencodeFooterText(line string) (string, bool) {
+	line = strings.TrimSpace(line)
+	line = strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterGutter))
+	if !strings.HasPrefix(line, openCodeModelFooterPrefix) {
+		return "", false
+	}
+	return strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterPrefix)), true
 }
 
 // openCodeFooterModelMatches decides on tokens: opencode names models on the
