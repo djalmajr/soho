@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
 )
@@ -102,7 +103,55 @@ const evidenceGitTimeout = 5 * time.Second
 // The named paths are never opened outside the recorded worktree, Tree, Git
 // and task state are never changed, and no file content reaches the result.
 func AuditEvidenceReferences(sidecar, text string, env platform.Env) EvidenceAudit {
-	refs := reportscan.EvidenceReferences(text)
+	return auditEvidenceReferences(reportscan.EvidenceReferences(text), func(requested map[string]bool) *evidenceContext {
+		return openEvidenceContext(sidecar, env, requested)
+	})
+}
+
+// EvidenceIdentity is the accepted dispatch identity of one settled report:
+// the report path the current task pointer names, the pointer's stable task
+// report, and the task's recorded role. It comes from the state dir's pointer
+// and roster, never from the report text; the zero value names no dispatch.
+type EvidenceIdentity struct {
+	Current    string
+	TaskReport string
+	Role       string
+}
+
+// valid reports whether every identity element is present: a missing one is
+// no identity, and the audit then abstains without reading a sidecar.
+func (id EvidenceIdentity) valid() bool {
+	return id.Current != "" && id.TaskReport != "" && id.Role != ""
+}
+
+// AuditSettledEvidenceReferences checks the parsed explicit references of a
+// settled report against the accepted dispatch identity names, read-only and
+// nonfatal. It locates the sidecar through the same two admitted candidates
+// of sd as the wait (the session briefs directory of a flat or own nested
+// report, or the scratch session directory beside the report), and accepts it
+// only when its stable task report and recorded role agree with the identity,
+// its submission is accepted and its arrival is not not-received. A missing,
+// stale, unaccepted or foreign sidecar leaves every reference not-checked: it
+// never falls back to another candidate once identity fails. Malformed entries
+// and truncation are reported without any sidecar read, and a set with no
+// references does no work at all.
+func AuditSettledEvidenceReferences(sd string, refs reportscan.EvidenceReferenceSet, identity EvidenceIdentity, env platform.Env) EvidenceAudit {
+	return auditEvidenceReferences(refs, func(requested map[string]bool) *evidenceContext {
+		if !identity.valid() {
+			return nil
+		}
+		sidecar := sidecarLocate(sd, identity.Current, readSidecarInspect)
+		if sidecar == "" {
+			return nil
+		}
+		return openEvidenceContextIdentified(sidecar, identity, env, requested)
+	})
+}
+
+// auditEvidenceReferences is the shared loop of both entry points: the parsed
+// references are classified against the context open supplies for the
+// requested canonical keys, or not-checked when it supplies none.
+func auditEvidenceReferences(refs reportscan.EvidenceReferenceSet, open func(map[string]bool) *evidenceContext) EvidenceAudit {
 	audit := EvidenceAudit{MalformedLines: refs.MalformedLines, Truncated: refs.Truncated}
 	if len(refs.References) == 0 {
 		return audit
@@ -112,7 +161,7 @@ func AuditEvidenceReferences(sidecar, text string, env platform.Env) EvidenceAud
 	for _, ref := range refs.References {
 		requested[platform.CanonPath(ref.Path, goos)] = true
 	}
-	ctx := openEvidenceContext(sidecar, env, requested)
+	ctx := open(requested)
 	if ctx != nil {
 		defer ctx.close()
 	}
@@ -162,6 +211,45 @@ func openEvidenceContext(sidecar string, env platform.Env, requested map[string]
 	if o == nil {
 		return nil
 	}
+	return openEvidenceContextObject(o, env, requested)
+}
+
+// openEvidenceContextIdentified is openEvidenceContext for a settled report:
+// the same sidecar read must first agree with the accepted dispatch identity,
+// and a sidecar that does not is no context at all (every reference stays
+// not-checked). The report text supplies none of the identity.
+func openEvidenceContextIdentified(sidecar string, identity EvidenceIdentity, env platform.Env, requested map[string]bool) *evidenceContext {
+	o := readSidecarInspect(sidecar)
+	if o == nil || !evidenceIdentityMatches(o, identity) {
+		return nil
+	}
+	return openEvidenceContextObject(o, env, requested)
+}
+
+// evidenceIdentityMatches requires the sidecar of the exact settled report's
+// dispatch: its task report is the pointer's stable one, its role is the
+// recorded role, its submission is accepted and its arrival is not
+// not-received. Any absent or disagreeing field refuses the identity.
+func evidenceIdentityMatches(o *jsonjs.Object, identity EvidenceIdentity) bool {
+	taskReport, ok := stringField(o, "task_report")
+	if !ok || taskReport != identity.TaskReport {
+		return false
+	}
+	role, ok := stringField(o, "role")
+	if !ok || role != identity.Role {
+		return false
+	}
+	submission, ok := stringField(o, "submission")
+	if !ok || submission != "accepted" {
+		return false
+	}
+	arrival, _ := stringField(o, "arrival")
+	return arrival != "not-received"
+}
+
+// openEvidenceContextObject derives the worktree from one already parsed
+// sidecar object and opens it; it is the shared part of the two readers.
+func openEvidenceContextObject(o *jsonjs.Object, env platform.Env, requested map[string]bool) *evidenceContext {
 	tree, _ := stringField(o, "git_tree")
 	head, _ := stringField(o, "git_head")
 	role, _ := stringField(o, "role")
