@@ -1659,10 +1659,13 @@ func diffFileClaims(tree, report string) ([]diffFileClaim, bool) {
 			if forbiddenLevel > 0 && level <= forbiddenLevel {
 				forbiddenLevel = 0
 			}
-			if diffFilesChangedTitles[title] {
-				inChanged, changedLevel, recognized = true, level, true
-			} else if forbiddenLevel == 0 && (title == "forbidden" || title == "forbidden files") {
-				forbiddenLevel = level
+			if forbiddenLevel == 0 {
+				switch {
+				case diffFilesChangedTitles[title]:
+					inChanged, changedLevel, recognized = true, level, true
+				case title == "forbidden" || title == "forbidden files":
+					forbiddenLevel = level
+				}
 			}
 			continue
 		}

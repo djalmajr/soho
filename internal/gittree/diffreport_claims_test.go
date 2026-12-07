@@ -134,6 +134,24 @@ func TestDiffReportUncitedChangedClaims(t *testing.T) {
 			quiet:  []string{"omits worktree changes"},
 		},
 		{
+			name:   "a nested Forbidden example is not a section",
+			report: "## Forbidden\n### Examples\n#### Files changed\n- `src/a.go`\n",
+			edits:  []string{"src/a.go"},
+			quiet:  []string{"omits worktree changes", "cites files the tree shows unchanged"},
+		},
+		{
+			name:    "a peer heading ends Forbidden scope",
+			report:  "## Forbidden\n### Files changed\n- `src/a.go`\n## Files changed\n",
+			edits:   []string{"src/a.go"},
+			uncited: []any{"src/a.go"},
+		},
+		{
+			name:    "a real section ignores claims in nested Forbidden scope",
+			report:  "## Files changed\n- `src/b.go`\n### Forbidden\n#### Files changed\n- `src/a.go`\n",
+			edits:   []string{"src/a.go", "src/b.go"},
+			uncited: []any{"src/a.go"},
+		},
+		{
 			name:    "escaping and wrong-tree tokens cite nothing",
 			report:  "Completed.\n\n## Files changed\n- `../src/a.go`\n- `/outside-tree/src/a.go`\n",
 			edits:   []string{"src/a.go"},
