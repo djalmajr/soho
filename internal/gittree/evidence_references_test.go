@@ -660,10 +660,10 @@ func TestAuditEvidenceReferencesInventoryFailures(t *testing.T) {
 }
 
 // evidenceHeldStreamEnv turns a re-executed test binary into the inventory
-// child of TestAuditEvidenceReferencesInventoryDeadline: it writes first and
-// then holds stdout open for evidenceHeldHold. fakecli's Delay and WaitFile
-// run before the write, so they cannot hold a stream open after a record, and
-// this stays portable where a shell script does not.
+// child of the deadline tests: it writes first and then holds stdout open for
+// evidenceHeldHold. fakecli's Delay and WaitFile run before the write, so
+// they cannot hold a stream open after a record, and this stays portable
+// where a shell script does not.
 const evidenceHeldStreamEnv = "SOHO_EVIDENCE_HELD_STREAM"
 
 // evidenceHeldHold outlives the prompt bound of the deadline test: a read
@@ -793,6 +793,41 @@ func TestAuditEvidenceReferencesInventoryDeadline(t *testing.T) {
 			t.Fatal("the sink did not refuse the oversized entry")
 		}
 	})
+}
+
+// TestAuditEvidenceReferencesInventoryProductionDeadline drives
+// streamEvidenceInventory, the production wrapper that creates the five-second
+// deadline. The held child emits a matching record and keeps stdout open past
+// the bound, so only expiry of the production deadline can refuse a stream the
+// sink already parsed: an early child failure returns before the deadline with
+// no record, and a removed deadline waits for the child's EOF and accepts the
+// stream. The child self-terminates after its hold, so a removed deadline
+// fails the test instead of hanging it.
+func TestAuditEvidenceReferencesInventoryProductionDeadline(t *testing.T) {
+	f := newEvidenceFixture(t)
+	evidenceFakeGit(t, f, evidenceTrustRules(f)...)
+	f.env[evidenceHeldStreamEnv] = "record"
+	inventory := map[string]string{}
+	ambiguous := map[string]bool{}
+	start := time.Now()
+	accepted := streamEvidenceInventory(f.env, f.tree, map[string]bool{"pkg/alpha.go": true}, inventory, ambiguous)
+	elapsed := time.Since(start)
+	if accepted {
+		t.Fatalf("the held stream was accepted after %v: the production deadline did not bound the inventory", elapsed)
+	}
+	if got := inventory["pkg/alpha.go"]; got != "pkg/alpha.go" {
+		t.Fatalf("the sink kept %q, want the matching record: an early child failure is not deadline proof", got)
+	}
+	if len(ambiguous) != 0 {
+		t.Fatalf("ambiguous = %#v, want none", ambiguous)
+	}
+	if elapsed < evidenceGitTimeout {
+		t.Fatalf("the wrapper returned after %v, before the %v production deadline", elapsed, evidenceGitTimeout)
+	}
+	if limit := evidenceGitTimeout + evidenceGitWaitDelay + 2*time.Second; elapsed > limit {
+		t.Fatalf("the wrapper returned after %v, beyond the %v deadline plus the process cleanup allowance", elapsed, limit)
+	}
+	t.Logf("the production deadline refused the held stream after %v, with the matching record kept", elapsed)
 }
 
 func TestAuditEvidenceReferencesInventoryReadOnly(t *testing.T) {
