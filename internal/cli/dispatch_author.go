@@ -253,6 +253,18 @@ func lookupDispatchAuthor(path string, contexts ...dispatchAuthorContext) map[st
 	if err != nil {
 		return nil
 	}
+	// A review of a review snapshot carries the capture's source worktree.
+	// Only verified provenance attributes it, and only to a dispatch that
+	// predates the capture: a later task reusing the source worktree is not
+	// the dispatch behind the snapshot.
+	var captured *snapshotCapture
+	if capture, registered, ok := snapshotCaptureFor(ctx.stateDir, tree, ctx.env, ctx.cwd); registered {
+		if !ok || currentBrief.ModTime().Before(capture.created) {
+			return nil
+		}
+		captured = &capture
+		tree = capture.source
+	}
 	current := authorDispatchName.FindStringSubmatch(filepath.Base(path))
 	candidates := authorCandidatePaths(ctx.stateDir)
 	paths := make([]string, 0, len(candidates))
@@ -289,6 +301,9 @@ func lookupDispatchAuthor(path string, contexts ...dispatchAuthorContext) map[st
 		}
 		info, err := os.Stat(briefPath)
 		if err != nil || info.ModTime().After(currentBrief.ModTime()) {
+			continue
+		}
+		if captured != nil && info.ModTime().After(captured.created) {
 			continue
 		}
 		if !latestModified.IsZero() && (info.ModTime().Before(latestModified) || (info.ModTime().Equal(latestModified) && (m[2] < latestStamp || (m[2] == latestStamp && suffix <= latestSuffix)))) {

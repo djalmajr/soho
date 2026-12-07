@@ -1,0 +1,315 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/dispatch"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
+)
+
+type snapshotAuthorFixture struct {
+	*dispatchArrivalFixture
+	repo, src string
+}
+
+func newSnapshotAuthorFixture(t *testing.T) snapshotAuthorFixture {
+	t.Helper()
+	f := roleDispatchFixture(t)
+	// The dispatch fixture's PATH holds only the fake transport; the snapshot
+	// command runs real git.
+	f.env["PATH"] = f.bin + string(os.PathListSeparator) + testutil.HostPath()
+	repo := filepath.Join(f.root, "repo")
+	if err := os.MkdirAll(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("v1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "--local", "maintenance.auto", "false"},
+		{"config", "--local", "gc.auto", "0"},
+		{"config", "--local", "user.name", "snapshot fixture"},
+		{"config", "--local", "user.email", "fixture@example.invalid"},
+		{"add", "-A"},
+		{"commit", "-m", "fixture"},
+	} {
+		snapshotAuthorGit(t, f, repo, args...)
+	}
+	src := filepath.Join(f.root, "source tree")
+	snapshotAuthorGit(t, f, repo, "worktree", "add", "--detach", src)
+	if err := os.WriteFile(filepath.Join(src, "tracked.txt"), []byte("working\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return snapshotAuthorFixture{dispatchArrivalFixture: f, repo: repo, src: src}
+}
+
+func snapshotAuthorGit(t *testing.T, f *dispatchArrivalFixture, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = f.env.List()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func snapshotAuthorEnv(f *dispatchArrivalFixture) platform.Env {
+	env := platform.Env{}
+	for k, v := range f.env {
+		env[k] = v
+	}
+	return env
+}
+
+func (f snapshotAuthorFixture) freezeAs(t *testing.T, env platform.Env, owner string) map[string]string {
+	t.Helper()
+	args := []string{"review-snapshot", f.src, "--name", "Slice"}
+	if owner != "" {
+		args = append(args, "--for", owner)
+	}
+	code, out, stderr := runIn(t, args, env, f.repo)
+	if code != 0 {
+		t.Fatalf("review-snapshot exit=%d out=%s err=%s", code, out, stderr)
+	}
+	var obj map[string]string
+	if err := json.Unmarshal([]byte(out), &obj); err != nil {
+		t.Fatal(err)
+	}
+	return obj
+}
+
+func (f snapshotAuthorFixture) freeze(t *testing.T) map[string]string {
+	t.Helper()
+	return f.freezeAs(t, f.env, "worker")
+}
+
+// authorBrief writes one accepted edit-role dispatch for tree and returns its
+// brief path, whose mtime callers can move.
+func (f snapshotAuthorFixture) authorBrief(t *testing.T, name, model, tree string) string {
+	t.Helper()
+	base := filepath.Join(f.state, "ws", "briefs", name)
+	writeRoleFixture(t, base+".md", "You are running as the `implementer` role\nWorktree: `"+tree+"`\nType: backend\n")
+	if err := writeDispatchSidecarWithTask(base+".dispatch.json", "pi", model, "high", filepath.Join(f.state, "ws", "reports", name+".md"), "hash", "accepted", "", "session-"+name, "implementer"); err != nil {
+		t.Fatal(err)
+	}
+	return base + ".md"
+}
+
+func (f snapshotAuthorFixture) review(t *testing.T, snapshot string) string {
+	t.Helper()
+	writeRoleFixture(t, f.brief, "Type: review\nWorktree: `"+snapshot+"`\nReview the slice.\n")
+	code, out, msg := runIn(t, []string{"dispatch", "worker", f.brief, "--role", "reviewer", "--no-wait"}, f.env, f.repo)
+	if code != 0 {
+		t.Fatalf("dispatch rc=%d out=%s stderr=%s", code, out, msg)
+	}
+	composed, ok := dispatchOutputField(t, out, "composed_prompt")
+	if !ok {
+		t.Fatalf("no composed prompt: %s", out)
+	}
+	return composed
+}
+
+func snapshotReviewAuthor(t *testing.T, composed string) string {
+	t.Helper()
+	side := dispatch.DispatchSidecar(composed)
+	o := authorObject(side)
+	if o == nil {
+		t.Fatalf("missing sidecar %s", side)
+	}
+	return authorString(o, "author_model")
+}
+
+func (f snapshotAuthorFixture) reviewReport(t *testing.T, composed string) {
+	t.Helper()
+	base := strings.TrimSuffix(filepath.Base(composed), ".brief.md")
+	dir := filepath.Dir(composed)
+	if !strings.HasSuffix(composed, ".brief.md") {
+		base = strings.TrimSuffix(filepath.Base(composed), ".md")
+		dir = filepath.Join(f.state, "ws", "reports")
+	}
+	writeRoleFixture(t, filepath.Join(dir, base+".md"), "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\n")
+}
+
+func (f snapshotAuthorFixture) stats(t *testing.T) string {
+	t.Helper()
+	code, out, stderr := runIn(t, []string{"stats", "--by", "author-model", "--json"}, f.env, f.repo)
+	if code != 0 {
+		t.Fatalf("stats rc=%d out=%s err=%s", code, out, stderr)
+	}
+	return out
+}
+
+func snapshotProvenanceRecord(t *testing.T, patch string) snapshotProvenance {
+	t.Helper()
+	body, err := os.ReadFile(snapshotProvenancePath(patch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var provenance snapshotProvenance
+	if err := json.Unmarshal(body, &provenance); err != nil {
+		t.Fatal(err)
+	}
+	return provenance
+}
+
+// TestDispatchAuthorReviewSnapshot drives the common entry points: snapshot
+// creation, review dispatch and its sidecar, then stats --by author-model.
+func TestDispatchAuthorReviewSnapshot(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	provenance := snapshotProvenanceRecord(t, obj["patch"])
+	if provenance.Source != f.src || provenance.SHA != obj["sha"] || provenance.PatchSHA256 != obj["patch_sha256"] || provenance.Owner != "worker" {
+		t.Fatalf("capture provenance=%+v snapshot=%v", provenance, obj)
+	}
+	rows, err := readReviewSnapshots(filepath.Join(f.state, "ws"))
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("registry rows=%v err=%v", rows, err)
+	}
+	created, err := time.Parse(time.RFC3339Nano, provenance.Created)
+	if err != nil || !created.Truncate(time.Second).Equal(parseSnapshotCreated(t, rows[0][4])) {
+		t.Fatalf("provenance created=%q registry=%q err=%v", provenance.Created, rows[0][4], err)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "qwen-author" {
+		t.Fatalf("author_model=%q; want the captured worktree's accepted author", got)
+	}
+	f.reviewReport(t, composed)
+	want := `{"by":"author-model","groups":{"qwen-author":{"reviews":1,"pass":1,"fail":0,"fail_rate":0,"severity":{"P0":0,"P1":0,"P2":0,"P3":0},"severity_per_review":{"P0":0,"P1":0,"P2":0,"P3":0},"rounds_per_slice":1}},"reviews_without_author":0}` + "\n"
+	if out := f.stats(t); out != want {
+		t.Fatalf("stats\ngot %s\nwant %s", out, want)
+	}
+}
+
+func parseSnapshotCreated(t *testing.T, value string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
+}
+
+func TestDispatchAuthorReviewSnapshotNoProvenance(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	if err := os.Remove(snapshotProvenancePath(obj["patch"])); err != nil {
+		t.Fatal(err)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "" {
+		t.Fatalf("legacy snapshot gained guessed author_model=%q", got)
+	}
+	f.reviewReport(t, composed)
+	if out := f.stats(t); !strings.Contains(out, `"groups":{}`) || !strings.Contains(out, `"reviews_without_author":1`) {
+		t.Fatalf("stats=%s", out)
+	}
+	// Cleanup stays usable for a row without the new provenance.
+	code, out, msg := runIn(t, []string{"release", "worker", "--force"}, f.env, f.repo)
+	if code != 0 {
+		t.Fatalf("release rc=%d out=%s err=%s", code, out, msg)
+	}
+	if _, err := os.Stat(obj["snapshot"]); !os.IsNotExist(err) {
+		t.Fatalf("snapshot not released: %v", err)
+	}
+}
+
+func TestDispatchAuthorReviewSnapshotAlteredProvenance(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	path := snapshotProvenancePath(obj["patch"])
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(body, &record); err != nil {
+		t.Fatal(err)
+	}
+	record["patch_sha256"] = strings.Repeat("0", 64)
+	altered, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, altered, 0600); err != nil {
+		t.Fatal(err)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "" {
+		t.Fatalf("changed snapshot gained guessed author_model=%q", got)
+	}
+}
+
+func TestDispatchAuthorReviewSnapshotScope(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	otherState := filepath.Join(f.root, "other-state")
+	if err := os.MkdirAll(filepath.Join(otherState, "ws"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	env := snapshotAuthorEnv(f.dispatchArrivalFixture)
+	env["SOHO_DIR"] = otherState
+	obj := f.freezeAs(t, env, "")
+	rows, err := readReviewSnapshots(filepath.Join(otherState, "ws"))
+	if err != nil || len(rows) != 1 || !strings.Contains(rows[0][1], obj["snapshot"]) {
+		t.Fatalf("other scope registry=%v err=%v", rows, err)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "" {
+		t.Fatalf("snapshot registered in another state scope attributed %q", got)
+	}
+}
+
+func TestDispatchAuthorReviewSnapshotAmbiguousRegistry(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	sd := filepath.Join(f.state, "ws")
+	rows, err := readReviewSnapshots(sd)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("registry rows=%v err=%v", rows, err)
+	}
+	if err := writeReviewSnapshots(sd, append(rows, append([]string(nil), rows[0]...))); err != nil {
+		t.Fatal(err)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "" {
+		t.Fatalf("duplicate registry rows attributed %q", got)
+	}
+}
+
+func TestDispatchAuthorReviewSnapshotChronology(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	author := f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	provenance := snapshotProvenanceRecord(t, obj["patch"])
+	created, err := time.Parse(time.RFC3339Nano, provenance.Created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A later accepted task reuses the source worktree after the capture.
+	later := f.authorBrief(t, "later-20200102T100000", "later-author", f.src)
+	stamp := created.Add(time.Millisecond)
+	if err := os.Chtimes(later, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	authorInfo, _ := os.Stat(author)
+	laterInfo, _ := os.Stat(later)
+	t.Logf("capture=%s author=%s later=%s", created, authorInfo.ModTime(), laterInfo.ModTime())
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "qwen-author" {
+		t.Fatalf("author_model=%q; a dispatch after the capture must not be credited", got)
+	}
+}
