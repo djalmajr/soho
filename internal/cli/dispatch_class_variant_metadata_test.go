@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/dispatch"
+	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // classVariantsBriefHeader is the fixed part of a correction brief; each case
@@ -361,4 +363,188 @@ func TestDispatchClassVariantsMetadata(t *testing.T) {
 			t.Fatalf("review sidecar recorded class_variant_ids = %#v", got)
 		}
 	})
+}
+
+// reopenRecordCorrection records a composed brief whose Brief section is
+// briefBody as the worker's last dispatched task, the input reopen reads with
+// reopenLastBriefBody before it rebuilds and redispatches it.
+func reopenRecordCorrection(t *testing.T, f *releaseFixture, briefBody string) string {
+	t.Helper()
+	reopenRecordBrief(t, f)
+	composed := filepath.Join(f.state, "briefs", "worker-20261119T200000.md")
+	raw := "# Role: implementer\n\nrole body\n\n# Brief\n\n" + briefBody + "\n# Report contract\n\nwrite the report\n"
+	if err := os.WriteFile(composed, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return composed
+}
+
+// reopenRedispatched returns the composed brief the redispatch after the
+// reopen wrote, and its dispatch sidecar: every composed brief but the
+// recorded original, paired with the sidecar of the same stem.
+func reopenRedispatched(t *testing.T, f *releaseFixture, original string) (composed, sidecar string) {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(f.state, "briefs", "worker-*.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		if path == original {
+			continue
+		}
+		sc := strings.TrimSuffix(path, ".md") + ".dispatch.json"
+		if st, err := os.Stat(sc); err == nil && st.Mode().IsRegular() {
+			return path, sc
+		}
+	}
+	t.Fatalf("no redispatched composed brief and sidecar among %v", paths)
+	return "", ""
+}
+
+// reopenSentPrompt reports whether a prompt was typed into the worker and
+// returns its text.
+func reopenSentPrompt(calls []fakecli.Call) (string, bool) {
+	for _, call := range calls {
+		if len(call.Argv) >= 4 && call.Argv[0] == "agent" && call.Argv[1] == "prompt" {
+			return strings.Join(call.Argv[3:], " "), true
+		}
+	}
+	return "", false
+}
+
+// TestReopenRedispatchPreservesCorrectionVariants covers the internal entry
+// point of SOH-534: reopen rebuilds the last brief body (reopenLastBriefBody,
+// reopen.go:454-473) and dispatches it again (reopenRedispatch,
+// reopen.go:475-508). A full correction's recognized Review: declaration and
+// canonical variant IDs must survive that rebuild into the new accepted
+// dispatch sidecar, in strict mode, and a brief without a correction keeps
+// the historical behavior.
+func TestReopenRedispatchPreservesCorrectionVariants(t *testing.T) {
+	fixture := func(t *testing.T) (*releaseFixture, string) {
+		t.Helper()
+		f := newReopenFixture(t, "idle")
+		review := filepath.Join(f.cwd, "review.md")
+		if err := os.WriteFile(review, []byte("# Review\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setReopenRulesWith(t, f, []fakecli.Rule{{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`}})
+		f.env["SOHO_LAYOUT"] = "split"
+		f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+		f.env["SOHO_BRIEF_LINT"] = "strict"
+		return f, review
+	}
+
+	t.Run("a full correction keeps its Review and variant IDs", func(t *testing.T) {
+		f, review := fixture(t)
+		body := classVariantsBriefHeader + "Review: `" + review + "`\n## Class variants\n- F2.1: owner report\n- F1.10: retry path\n# Owned files\n- None.\n"
+		original := reopenRecordCorrection(t, f, body)
+		run := f.reopen(t, "worker", "--redispatch")
+		if run.code != 0 {
+			t.Fatalf("exit=%d stdout=%q stderr=%q", run.code, run.stdout, run.stderr)
+		}
+		composed, sidecar := reopenRedispatched(t, f, original)
+		rebuilt := mustRead(t, composed)
+		for _, want := range []string{"Review: `" + review + "`", "- F2.1: owner report", "- F1.10: retry path"} {
+			if !strings.Contains(rebuilt, want) {
+				t.Fatalf("the rebuilt brief lost %q:\n%s", want, rebuilt)
+			}
+		}
+		prompt, sent := reopenSentPrompt(run.calls)
+		if !sent || !strings.Contains(prompt, composed) {
+			t.Fatalf("prompt=%q sent=%v, want it to name the rebuilt brief %s", prompt, sent, composed)
+		}
+		side := readClassVariantSidecar(t, sidecar)
+		if got := side["submission"]; got != "accepted" {
+			t.Fatalf("submission = %v, want accepted", got)
+		}
+		if got := decodeClassVariantIDs(t, side); !slices.Equal(got, []string{"F2.1", "F1.10"}) {
+			t.Fatalf("class_variant_ids = %#v, want [F2.1 F1.10]", got)
+		}
+	})
+
+	t.Run("a historical brief without a correction still redispatches", func(t *testing.T) {
+		f, _ := fixture(t)
+		body := "# Goal\nFix the finding.\n# Expected result\nThe behavior keeps working.\n# Owned files\n- None.\n# Forbidden\nNo commit or push.\n# Report\nWrite the report.\n"
+		original := reopenRecordCorrection(t, f, body)
+		run := f.reopen(t, "worker", "--redispatch")
+		if run.code != 0 {
+			t.Fatalf("exit=%d stdout=%q stderr=%q", run.code, run.stdout, run.stderr)
+		}
+		composed, sidecar := reopenRedispatched(t, f, original)
+		if rebuilt := mustRead(t, composed); !strings.Contains(rebuilt, "Fix the finding.") {
+			t.Fatalf("the rebuilt brief lost its body:\n%s", rebuilt)
+		}
+		if _, sent := reopenSentPrompt(run.calls); !sent {
+			t.Fatal("the historical brief was not sent")
+		}
+		if got := decodeClassVariantIDs(t, readClassVariantSidecar(t, sidecar)); len(got) != 0 {
+			t.Fatalf("a non-correction sidecar recorded class_variant_ids = %#v", got)
+		}
+	})
+}
+
+func reopenFixtureWithoutClassVariants(t *testing.T, mode string) *releaseFixture {
+	t.Helper()
+	f := newReopenFixture(t, "idle")
+	review := filepath.Join(f.cwd, "review.md")
+	if err := os.WriteFile(review, []byte("# Review\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := classVariantsBriefHeader + "Review: `" + review + "`\n# Owned files\n- None.\n"
+	reopenRecordCorrection(t, f, body)
+	setReopenRulesWith(t, f, []fakecli.Rule{{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`}})
+	f.env["SOHO_LAYOUT"] = "split"
+	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+	f.env["SOHO_BRIEF_LINT"] = mode
+	return f
+}
+
+func TestReopenRedispatchRefusesCorrectionWithoutVariants(t *testing.T) {
+	f := reopenFixtureWithoutClassVariants(t, "strict")
+	roster := f.rosterFile(t)
+	pointer := taskreport.TaskReportPointerPath(f.state, "worker")
+	task := mustRead(t, pointer)
+	run := f.reopen(t, "worker", "--redispatch")
+	if run.code != 2 || !strings.Contains(run.stderr, "has no '## Class variants' section") {
+		t.Fatalf("exit=%d stderr=%q", run.code, run.stderr)
+	}
+	if prompt, sent := reopenSentPrompt(run.calls); sent {
+		t.Fatalf("the refused correction was typed into the worker: %q", prompt)
+	}
+	var replaced []string
+	for _, call := range run.calls {
+		if len(call.Argv) >= 2 && ((call.Argv[0] == "pane" && call.Argv[1] == "close") || (call.Argv[0] == "agent" && call.Argv[1] == "start")) {
+			replaced = append(replaced, strings.Join(call.Argv[:2], " "))
+		}
+	}
+	if len(replaced) > 0 {
+		t.Fatalf("replacement side effects before the refusal: %v", replaced)
+	}
+	if got := f.rosterFile(t); got != roster {
+		t.Fatalf("roster changed after refusal: before=%q after=%q", roster, got)
+	}
+	if got := mustRead(t, pointer); got != task {
+		t.Fatalf("task pointer changed after refusal: before=%q after=%q", task, got)
+	}
+}
+
+func TestReopenRedispatchClassVariantsAdvisoryModes(t *testing.T) {
+	for _, tc := range []struct {
+		mode     string
+		warnings int
+	}{{"warn", 1}, {"off", 0}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			f := reopenFixtureWithoutClassVariants(t, tc.mode)
+			run := f.reopen(t, "worker", "--redispatch")
+			if run.code != 0 {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", run.code, run.stdout, run.stderr)
+			}
+			if _, sent := reopenSentPrompt(run.calls); !sent {
+				t.Fatal("the correction was not sent")
+			}
+			if got := strings.Count(run.stderr, "has no '## Class variants' section"); got != tc.warnings {
+				t.Fatalf("class-variant warnings=%d want=%d: %s", got, tc.warnings, run.stderr)
+			}
+		})
+	}
 }

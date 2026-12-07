@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/text"
 )
 
@@ -234,4 +236,22 @@ func classVariantsFindings(brief, body string) []string {
 		findings = append(findings, fmt.Sprintf("brief %s: '## Class variants' has no valid entry; add at least one, for example '- F2.1: correct owner still keeps its existing report'", brief))
 	}
 	return findings
+}
+
+// ClassVariantsRefusal reports the refusal the strict lint gives a brief that
+// declares a Review: line and breaks the Class variants rule, or "" when it
+// passes: brief_lint not strict, no review declaration, or no finding. reopen
+// calls it before it closes a worker, so a redispatch the strict lint would
+// refuse never leaves the replacement without its brief. It records nothing
+// in the dispatch sidecar and warns nothing: ordinary dispatch keeps the
+// warning path, so reopen never emits it twice.
+func ClassVariantsRefusal(brief, body string, ctx *core.Config, env platform.Env) string {
+	if core.Cfg(ctx, "brief_lint", "warn", env) != "strict" {
+		return ""
+	}
+	findings := classVariantsFindings(brief, body)
+	if len(findings) == 0 {
+		return ""
+	}
+	return strings.Join(findings, "; ")
 }
