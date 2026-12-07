@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1020,12 +1021,17 @@ func TestDispatchAuthorReviewSnapshotTwoWorktreesOneHead(t *testing.T) {
 func TestDispatchAuthorReviewSnapshotOriginCreateRace(t *testing.T) {
 	f := newSnapshotAuthorFixture(t)
 	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
-	dir := filepath.Dir(f.originMarker(t, f.src))
 	var raced string
 	snapshotOriginBeforeCreate = func() {
 		snapshotOriginBeforeCreate = nil
+		origin := snapshotOriginOpen(f.env, f.repo, f.src)
+		if origin == nil {
+			t.Errorf("concurrent origin open failed")
+			return
+		}
+		defer origin.Close()
 		var ok bool
-		raced, ok = snapshotOriginEnsure(dir)
+		raced, ok = origin.ensure()
 		if !ok {
 			t.Errorf("concurrent marker create failed")
 		}
@@ -1286,4 +1292,114 @@ func TestDispatchAuthorReviewSnapshotOriginBacklinkRelative(t *testing.T) {
 	if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "relative-model" {
 		t.Fatalf("relative registration attributed %q", got)
 	}
+}
+
+// inertSnapshotOrigin opens an origin over inert temporary directories, with
+// no Git repository: a source worktree holding a regular .git file and an admin
+// directory whose gitdir record names it. It goes through the production
+// openSnapshotRoot and returns the origin plus the admin path.
+func inertSnapshotOrigin(t *testing.T) (*snapshotOrigin, string) {
+	t.Helper()
+	base := t.TempDir()
+	source := filepath.Join(base, "source tree")
+	admin := filepath.Join(base, "admin")
+	if err := os.MkdirAll(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(admin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	source, err := filepath.EvalSymlinks(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRoleFixture(t, filepath.Join(source, ".git"), "gitdir: "+admin+"\n")
+	writeRoleFixture(t, filepath.Join(admin, "gitdir"), filepath.Join(source, ".git")+"\n")
+	root, err := openSnapshotRoot(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &snapshotOrigin{root: root, admin: admin, source: source, windows: runtime.GOOS == "windows"}, admin
+}
+
+// TestSnapshotOriginVerifiedRootIdentity checks that a marker from a held root
+// is accepted only while that root's registration remains current.
+func TestSnapshotOriginVerifiedRootIdentity(t *testing.T) {
+	t.Run("replaced-linked-directory", func(t *testing.T) {
+		origin, admin := inertSnapshotOrigin(t)
+		defer origin.Close()
+		value, ok := origin.ensure()
+		if !ok {
+			t.Fatal("ensure failed on a valid origin")
+		}
+		held := admin + ".held"
+		review545SwapHeldParent(t, admin, held)
+		if err := os.Mkdir(admin, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := origin.read(); ok || got != "" {
+			t.Fatalf("replaced linked directory still supplied a marker")
+		}
+		if _, ok := origin.ensure(); ok {
+			t.Fatal("ensure accepted a marker after the linked directory was replaced")
+		}
+		if _, err := os.Lstat(filepath.Join(admin, snapshotOriginMarker)); !os.IsNotExist(err) {
+			t.Fatalf("marker appeared in the replacement directory: %v", err)
+		}
+		body, err := os.ReadFile(filepath.Join(held, snapshotOriginMarker))
+		if err != nil || strings.TrimSpace(string(body)) != value {
+			t.Fatalf("held marker=%q err=%v; want %q", body, err, value)
+		}
+	})
+	t.Run("changed-registration", func(t *testing.T) {
+		origin, admin := inertSnapshotOrigin(t)
+		defer origin.Close()
+		if _, ok := origin.ensure(); !ok {
+			t.Fatal("ensure failed on a valid origin")
+		}
+		other := filepath.Join(filepath.Dir(admin), "other")
+		if err := os.MkdirAll(other, 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeRoleFixture(t, filepath.Join(other, ".git"), "gitdir: "+admin+"\n")
+		writeRoleFixture(t, filepath.Join(admin, "gitdir"), filepath.Join(other, ".git")+"\n")
+		if got, ok := origin.read(); ok {
+			t.Fatalf("changed registration still read %q", got)
+		}
+		if err := os.Remove(filepath.Join(admin, snapshotOriginMarker)); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := origin.ensure(); ok {
+			t.Fatal("ensure created a marker under a changed registration")
+		}
+		if _, err := os.Lstat(filepath.Join(admin, snapshotOriginMarker)); !os.IsNotExist(err) {
+			t.Fatalf("marker created under changed registration: %v", err)
+		}
+		if body, err := os.ReadFile(filepath.Join(admin, "gitdir")); err != nil || !strings.Contains(string(body), "other") {
+			t.Fatalf("registration record was rewritten: %q %v", body, err)
+		}
+	})
+	t.Run("primary-directory", func(t *testing.T) {
+		source := filepath.Join(t.TempDir(), "primary")
+		dotGit := filepath.Join(source, ".git")
+		if err := os.MkdirAll(dotGit, 0700); err != nil {
+			t.Fatal(err)
+		}
+		root, err := openSnapshotRoot(dotGit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origin := &snapshotOrigin{root: root, admin: dotGit, source: source, primary: true, windows: runtime.GOOS == "windows"}
+		defer origin.Close()
+		if _, ok := origin.ensure(); !ok {
+			t.Fatal("ensure failed for a primary origin")
+		}
+		review545SwapHeldParent(t, dotGit, dotGit+".held")
+		if err := os.Mkdir(dotGit, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := origin.read(); ok {
+			t.Fatalf("replaced primary directory still read %q", got)
+		}
+	})
 }

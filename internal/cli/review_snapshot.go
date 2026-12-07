@@ -233,8 +233,10 @@ func cmdReviewSnapshot(args []string, ctx *core.Config, env platform.Env, cwd st
 		// HEAD, which Git can reuse: a worktree removed and recreated at the
 		// same path and commit loses it. A failure to establish it leaves the
 		// snapshot usable without authorship.
-		if dir, ok := snapshotOriginDir(env, main, src); ok {
-			origin, ok = snapshotOriginEnsure(dir)
+		if verified := snapshotOriginOpen(env, main, src); verified != nil {
+			var ok bool
+			origin, ok = verified.ensure()
+			verified.Close()
 			if !ok {
 				author = nil
 			}
