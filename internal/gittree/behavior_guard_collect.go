@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
@@ -40,10 +41,13 @@ func collectGuardRemovals(ctx context.Context, env platform.Env, tree, base, rel
 	defer cancel()
 	// The base is the caller's verified commit id and the path is trusted,
 	// but --literal-pathspecs still keeps glob syntax in the path literal, and
-	// -- ends option parsing before it. -C fixes the worktree, and the diff is
-	// zero-context against the base with external diff, text conversion,
-	// colors, renames and submodule entries disabled.
+	// -- ends option parsing before it. --no-replace-objects is a global
+	// option, so replacement refs cannot substitute the verified base's
+	// contents, and -C fixes the worktree. The diff is zero-context against
+	// the base with external diff, text conversion, colors, renames and
+	// submodule entries disabled.
 	args := []string{
+		"--no-replace-objects",
 		"-C", tree,
 		"--literal-pathspecs",
 		"--no-pager",
@@ -62,13 +66,10 @@ func collectGuardRemovals(ctx context.Context, env platform.Env, tree, base, rel
 		relPath,
 	}
 	cmd := exec.CommandContext(ctx, git, args...)
-	// CleanGitEnv drops the repository selectors (GIT_DIR, GIT_WORK_TREE,
-	// GIT_INDEX_FILE) and disables optional locks; the locale is fixed so the
-	// output does not depend on the caller's.
-	clean := CleanGitEnv(env)
-	clean["LC_ALL"] = "C"
-	clean["LANG"] = "C"
-	cmd.Env = clean.List()
+	// collectorGitEnv drops every inherited GIT_* selector and override, so
+	// neither the caller's repository metadata, object stores, config nor
+	// pathspec interpretation can decide what this Git reads.
+	cmd.Env = collectorGitEnv(env).List()
 	// stderr goes to the subprocess's null stream (the nil default), never a
 	// writer that would need its own copy pipe.
 	readEnd, writeEnd, err := os.Pipe()
@@ -122,18 +123,40 @@ func collectGuardRemovals(ctx context.Context, env platform.Env, tree, base, rel
 	return guardPatchEvidence(ctx, waitErr, readErr, patch.over, relPath, patch.buf.String())
 }
 
+// collectorGitEnv is the collector's private subprocess environment: every
+// inherited GIT_* variable is dropped case-insensitively, the way the lint
+// scope reader does, so no caller selector or override (repository, worktree,
+// index, common dir, object stores, config, pathspec interpretation) can
+// decide which repository, objects or pathspec Git reads. The supplied PATH,
+// the non-Git environment and Git's ordinary filesystem-based configuration
+// discovery stay; optional locks are disabled again and the locale is fixed.
+func collectorGitEnv(env platform.Env) platform.Env {
+	clean := platform.Env{}
+	for k, v := range env {
+		if strings.HasPrefix(strings.ToUpper(k), "GIT_") {
+			continue
+		}
+		clean[k] = v
+	}
+	clean["GIT_OPTIONAL_LOCKS"] = "0"
+	clean["LC_ALL"] = "C"
+	clean["LANG"] = "C"
+	return clean
+}
+
 // guardPatchEvidence decides one collected patch. Evidence is available only
 // when the direct process exited successfully, the parent-owned drain ended at
 // a normal EOF, the output stayed within the cap, the caller's bound is still
-// live, and the parser accepted the whole single-file patch. A ready success
-// channel is not enough when the deadline has already fired, and a read error
-// after a valid prefix is not EOF.
+// live before and after parsing, and the parser accepted the whole single-file
+// patch. A ready success channel is not enough when the deadline has already
+// fired, a read error after a valid prefix is not EOF, and parsing is not
+// interrupted by the deadline, so its completion is checked again.
 func guardPatchEvidence(ctx context.Context, waitErr, readErr error, over bool, relPath, patch string) ([]removedGuard, bool) {
 	if waitErr != nil || readErr != nil || over || ctx.Err() != nil {
 		return nil, false
 	}
 	audit, err := removedBehaviorGuards(relPath, patch)
-	if err != nil || !audit.complete {
+	if err != nil || !audit.complete || ctx.Err() != nil {
 		return nil, false
 	}
 	return audit.removals, true
