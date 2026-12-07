@@ -172,6 +172,27 @@ func TestEvidenceReferences(t *testing.T) {
 			want: EvidenceReferenceSet{},
 		},
 		{
+			name: "fence inside a comment cannot hide a later reference",
+			text: "## Mutations\n<!--\n```\n-->\n- Mutation reference: `a.go:1`\n",
+			want: EvidenceReferenceSet{References: []EvidenceReference{
+				mutationEvidenceReference("a.go", 1, 5),
+			}},
+		},
+		{
+			name: "a fence marker on the comment closing line is inert",
+			text: "## Mutations\n<!--\n~~~ -->\n- Mutation reference: `a.go:1`\n",
+			want: EvidenceReferenceSet{References: []EvidenceReference{
+				mutationEvidenceReference("a.go", 1, 4),
+			}},
+		},
+		{
+			name: "comment inside a fence cannot hide a later reference",
+			text: "## Mutations\n```\n<!--\n```\n- Mutation reference: `a.go:1`\n",
+			want: EvidenceReferenceSet{References: []EvidenceReference{
+				mutationEvidenceReference("a.go", 1, 5),
+			}},
+		},
+		{
 			name: "valid and malformed in report order",
 			text: "## Tests and checks\n- Test reference: `a_test.go:1` → `TestA`\n- Test reference: broken\n- Test reference: `b_test.go:2` → `TestB`\n",
 			want: EvidenceReferenceSet{

@@ -72,6 +72,12 @@ func EvidenceReferences(text string) EvidenceReferenceSet {
 	section := evidenceOutside
 	entries := 0
 	for index, raw := range strings.Split(text, "\n") {
+		// Inside a comment, a fence marker is just text, even on the
+		// line that closes the comment.
+		if walker.inComment {
+			walker.inComment = !strings.Contains(raw, "-->")
+			continue
+		}
 		_, content := walker.advance(raw)
 		if walker.hiddenLine {
 			continue
