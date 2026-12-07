@@ -93,8 +93,9 @@ type openCodeModelCheck struct {
 // nothing and touches no other terminal. Every observation is bounded by
 // deadline, the caller's launch instant plus its startup budget: the database
 // is read once, and the footer is read immediately, then retried only while it
-// yields no usable model, inside the shorter of openCodeModelRetryWindow and
-// the budget left.
+// yields no usable model. Each footer read uses the shorter of
+// openCodeModelRetryWindow and the budget left, and a reply received after
+// that bound is discarded.
 func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, cwd, requested string, launchedAt time.Time, deadline time.Time) openCodeModelCheck {
 	providerWanted, idWanted := splitOpenCodeModelID(requested)
 	// The database answers at most once: a verified mismatch refuses
@@ -114,12 +115,15 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 	// Unreadable database evidence: the footer decides. Retry only while the
 	// worker has not drawn a usable footer yet; a footer of another model is
 	// a proven mismatch, and its variant says nothing about the request.
+	// Every read, the immediate first one included, is bounded by the
+	// observation window: the earlier of openCodeModelRetryWindow from here
+	// and the startup deadline left.
 	retryUntil := time.Now().Add(openCodeModelRetryWindow)
 	if deadline.Before(retryUntil) {
 		retryUntil = deadline
 	}
 	for {
-		footer, variant := openCodeFooterRead(rt, target, deadline, 0)
+		footer, variant := openCodeFooterRead(rt, target, retryUntil, 0)
 		if footer != "" {
 			if openCodeFooterModelMatches(providerWanted, idWanted, footer) {
 				return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
@@ -127,27 +131,25 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 			return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
 		}
 		now := time.Now()
-		if !now.Before(retryUntil) || !now.Before(deadline) {
+		if !now.Before(retryUntil) {
 			return openCodeModelCheck{state: openCodeModelUnreadable}
 		}
-		pause := openCodeModelRetryInterval
-		if left := retryUntil.Sub(now); pause > left {
-			pause = left
-		}
-		if left := deadline.Sub(now); pause > left {
-			pause = left
-		}
-		if pause <= 0 {
+		// Keep the cadence only while the next sample can start before the
+		// window ends: a pause truncated to the boundary would start no
+		// valid observation, so returning now avoids the redundant sleep.
+		if retryUntil.Sub(now) <= openCodeModelRetryInterval {
 			return openCodeModelCheck{state: openCodeModelUnreadable}
 		}
-		time.Sleep(pause)
+		time.Sleep(openCodeModelRetryInterval)
 	}
 }
 
 // openCodeFooterRead reads the worker's visible screen once and parses its
-// footer. The read is bounded by the startup deadline and, when cap is
-// positive, by that shorter cap. Both the call timeout and the call context
-// carry the bound, so the hc backend and the legacy adapter are each limited.
+// footer. The read is bounded by deadline and, when cap is positive, by that
+// shorter cap. Both the call timeout and the call context carry the bound, so
+// the hc backend and the legacy adapter are each limited. A reply received at
+// or after the bound is not evidence: a backend that returns a parseable but
+// stale screen after its cancellation is discarded.
 func openCodeFooterRead(rt transport.Transport, target string, deadline time.Time, cap time.Duration) (model, variant string) {
 	readDeadline := deadline
 	if cap > 0 {
@@ -162,6 +164,9 @@ func openCodeFooterRead(rt transport.Transport, target string, deadline time.Tim
 	ctx, cancel := context.WithDeadline(context.Background(), readDeadline)
 	defer cancel()
 	reply := rt.Read(ctx, transport.Target{ID: target}, transport.Read{Source: "visible"}, transport.Call{Timeout: remaining})
+	if !time.Now().Before(readDeadline) {
+		return "", ""
+	}
 	if reply.Err != nil || !reply.Valid {
 		return "", ""
 	}

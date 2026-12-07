@@ -22,21 +22,36 @@ import (
 // check makes, so the source decision (database, footer, unreadable) is
 // exercised without a terminal. screens are returned in order (the last one
 // repeats), reads counts the visible reads so a test can prove an
-// authoritative source adds none, and timeouts records each call's bound.
+// authoritative source adds none, and timeouts/ats/deadlines record each
+// call's bound, start and context deadline. block makes a read wait for its
+// call context to end before answering with the next screen anyway, like a
+// backend that ignores cancellation and hands back a stale screen; delay
+// makes it answer after sleeping, to land a read just short of a boundary.
 type screenStubTransport struct {
 	transport.Transport
-	screens  []string
-	fail     bool
-	reads    int
-	timeouts []time.Duration
-	ats      []time.Time
+	screens   []string
+	fail      bool
+	block     bool
+	delay     time.Duration
+	reads     int
+	timeouts  []time.Duration
+	ats       []time.Time
+	deadlines []time.Time
 }
 
-func (s *screenStubTransport) Read(_ context.Context, _ transport.Target, _ transport.Read, call transport.Call) transport.Reply[string] {
+func (s *screenStubTransport) Read(ctx context.Context, _ transport.Target, _ transport.Read, call transport.Call) transport.Reply[string] {
 	i := s.reads
 	s.reads++
 	s.timeouts = append(s.timeouts, call.Timeout)
 	s.ats = append(s.ats, time.Now())
+	ctxDeadline, _ := ctx.Deadline()
+	s.deadlines = append(s.deadlines, ctxDeadline)
+	if s.block {
+		<-ctx.Done()
+	}
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
 	if s.fail {
 		return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureUnavailable, Message: "read failed"}}
 	}
@@ -170,6 +185,24 @@ func TestOpenCodeEffectiveModelSourcesDBMatchFooter(t *testing.T) {
 			}
 		})
 	}
+
+	// A footer received after the variant read's cap adds no variant: the
+	// database model stays authoritative and the late reply is not evidence.
+	t.Run("late footer adds no variant", func(t *testing.T) {
+		root, env, _ := modelEnvFixture(t, true, `{"id":"test-model","providerID":"testprovider"}`, 0)
+		cwd := filepath.Join(root, "repo")
+		if err := os.MkdirAll(cwd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rt := &screenStubTransport{block: true, screens: []string{"Build auto · Test Model Testprovider · high\n"}}
+		check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", time.Now().Add(-time.Second), time.Now().Add(time.Minute))
+		if check.state != openCodeModelVerified || check.effective != "testprovider/test-model" || check.variant != "" {
+			t.Fatalf("check=%+v, want the database model with no variant from a late footer", check)
+		}
+		if rt.reads != 1 {
+			t.Fatalf("the database match made %d footer reads, want the one optional read", rt.reads)
+		}
+	})
 }
 
 // countSqliteCalls is the number of sqlite3 runs the fixture's bin recorded.
@@ -283,6 +316,90 @@ func TestOpenCodeStartModelRetry(t *testing.T) {
 			t.Fatalf("sqlite3 calls=%d, want the database read exactly once", got)
 		}
 	})
+
+	// F1.1: with a startup allowance longer than the retry window, a read
+	// that cannot answer blocks only until the retry window ends, and its
+	// stale answer is not evidence.
+	t.Run("blocking read stops at the retry window", func(t *testing.T) {
+		cwd, env, _ := fixtureDir(t, false, "", 0)
+		rt := &screenStubTransport{block: true, screens: []string{modelFooterMatch}}
+		started := time.Now()
+		check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", started.Add(-time.Second), started.Add(2*time.Second))
+		elapsed := time.Since(started)
+		if check.state != openCodeModelUnreadable {
+			t.Fatalf("check=%+v, want unreadable: a reply received at/after the read deadline is not evidence", check)
+		}
+		if rt.reads != 1 {
+			t.Fatalf("footer reads=%d, want exactly the one immediate read", rt.reads)
+		}
+		if bound := rt.deadlines[0].Sub(rt.ats[0]); bound <= 0 || bound > openCodeModelRetryWindow {
+			t.Fatalf("read bound=%s, want it inside the %s retry window, not the startup deadline", bound, openCodeModelRetryWindow)
+		}
+		if timeout := rt.timeouts[0]; timeout <= 0 || timeout > openCodeModelRetryWindow {
+			t.Fatalf("call timeout=%s, want it inside the %s retry window", timeout, openCodeModelRetryWindow)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("the observation took %s, want it cancelled at the retry window", elapsed)
+		}
+	})
+
+	// F1.2: when the startup deadline is earlier than the retry window, it
+	// is the bound of the read (and of its context and call timeout).
+	t.Run("startup deadline earlier than the retry window bounds the read", func(t *testing.T) {
+		cwd, env, _ := fixtureDir(t, false, "", 0)
+		rt := &screenStubTransport{block: true, screens: []string{"hello\n"}}
+		started := time.Now()
+		deadline := started.Add(15 * time.Millisecond)
+		check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", started.Add(-time.Second), deadline)
+		if check.state != openCodeModelUnreadable {
+			t.Fatalf("check=%+v, want unreadable", check)
+		}
+		if rt.reads != 1 {
+			t.Fatalf("footer reads=%d, want exactly the one immediate read", rt.reads)
+		}
+		if bound := rt.deadlines[0].Sub(rt.ats[0]); bound <= 0 || bound > deadline.Sub(rt.ats[0])+time.Millisecond {
+			t.Fatalf("read bound=%s, want it inside the earlier startup deadline %s", bound, deadline.Sub(rt.ats[0]))
+		}
+		if timeout := rt.timeouts[0]; timeout <= 0 || timeout > deadline.Sub(rt.ats[0])+time.Millisecond {
+			t.Fatalf("call timeout=%s, want it inside the earlier startup deadline", timeout)
+		}
+	})
+
+	// F1.3: an unreadable read that leaves no room for the next cadence
+	// sample ends the observation instead of sleeping to the boundary and
+	// starting one more read.
+	t.Run("no read after the pause reaches the window boundary", func(t *testing.T) {
+		cwd, env, _ := fixtureDir(t, false, "", 0)
+		rt := &screenStubTransport{screens: []string{"hello\n"}, delay: openCodeModelRetryWindow - openCodeModelRetryInterval}
+		started := time.Now()
+		check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", started.Add(-time.Second), started.Add(2*time.Second))
+		if check.state != openCodeModelUnreadable {
+			t.Fatalf("check=%+v, want unreadable", check)
+		}
+		if rt.reads != 1 {
+			t.Fatalf("footer reads=%d at=%v, want 1: no valid observation can follow the final pause", rt.reads, rt.ats)
+		}
+	})
+
+	// F1.4: a backend that answers after its read deadline with a parseable
+	// screen still supplies neither a match nor a mismatch.
+	for _, tc := range []struct{ name, screen string }{
+		{name: "late matching reply after cancellation is not evidence", screen: modelFooterMatch},
+		{name: "late mismatching reply after cancellation is not evidence", screen: modelFooterMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, env, _ := fixtureDir(t, false, "", 0)
+			rt := &screenStubTransport{block: true, screens: []string{tc.screen}}
+			started := time.Now()
+			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", started.Add(-time.Second), started.Add(2*time.Second))
+			if check.state != openCodeModelUnreadable {
+				t.Fatalf("check=%+v, want unreadable: a reply received at/after the read deadline is not evidence", check)
+			}
+			if rt.reads != 1 {
+				t.Fatalf("footer reads=%d, want exactly the one immediate read", rt.reads)
+			}
+		})
+	}
 
 	t.Run("expired deadline starts no observation", func(t *testing.T) {
 		cwd, env, bin := fixtureDir(t, true, `{"id":"test-model","providerID":"testprovider"}`, 0)
