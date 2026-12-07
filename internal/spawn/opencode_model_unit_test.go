@@ -128,11 +128,17 @@ func TestOpenCodeModelListUnknownMessage(t *testing.T) {
 }
 
 // TestOpenCodeCatalogFor pins the launch-derived catalog read: legacy (empty
-// profile) keeps the bare `models` call in the spawn environment; the primary
-// profile forwards only the profile's standalone server mode and only the
-// configuration overrides the worker itself reads, never the approval flag or
-// the autoupdate override.
+// profile) keeps the bare `models` call in the spawn environment and the
+// historical five-second budget; the primary profile forwards the profile's
+// standalone server mode, the autoupdate switch and the configuration the
+// worker itself gets (never the approval flag), and gets the separate
+// cold-start allowance. The separate allowance is tied to the validated
+// primary profile's standalone catalog only: another profile, or the primary
+// without its private server mode, keeps five seconds.
 func TestOpenCodeCatalogFor(t *testing.T) {
+	if openCodeModelQueryTimeoutMS != 5000 || openCodeStandaloneCatalogTimeoutMS != 15000 {
+		t.Fatalf("catalog budgets = %d/%d, want the 5 s shared and 15 s standalone contracts", openCodeModelQueryTimeoutMS, openCodeStandaloneCatalogTimeoutMS)
+	}
 	base := platform.Env{
 		"HOME":                    "/home/u",
 		"PATH":                    "/bin",
@@ -155,14 +161,30 @@ func TestOpenCodeCatalogFor(t *testing.T) {
 	if catalog.env["OPENCODE_CONFIG_CONTENT"] != `{"model":"p/m"}` || catalog.env["OPENCODE_CONFIG_DIR"] != "/cfg" {
 		t.Fatalf("catalog env=%v, want the resolved configuration", catalog.env)
 	}
-	if _, ok := catalog.env["OPENCODE_DISABLE_AUTOUPDATE"]; ok {
-		t.Fatalf("catalog env carries the autoupdate override: %v", catalog.env)
+	if catalog.env["OPENCODE_DISABLE_AUTOUPDATE"] != "1" {
+		t.Fatalf("catalog env=%v, want the worker's autoupdate switch", catalog.env)
 	}
-	if base["OPENCODE_CONFIG_CONTENT"] != `{"ambient":true}` || base["OPENCODE_CONFIG_DIR"] != "/ambient-dir" {
+	if got := openCodeCatalogBudget(catalog); got != openCodeStandaloneCatalogTimeoutMS {
+		t.Fatalf("standalone catalog budget=%d, want %d", got, openCodeStandaloneCatalogTimeoutMS)
+	}
+	if base["OPENCODE_CONFIG_CONTENT"] != `{"ambient":true}` || base["OPENCODE_CONFIG_DIR"] != "/ambient-dir" || base["OPENCODE_DISABLE_AUTOUPDATE"] != "" {
 		t.Fatalf("the caller's environment was mutated: %v", base)
 	}
 	legacy := openCodeCatalogFor(base, kinds.LaunchProfile{})
 	if len(legacy.args) != 0 || legacy.env["OPENCODE_CONFIG_CONTENT"] != `{"ambient":true}` {
 		t.Fatalf("legacy catalog=%+v, want the bare models call in the unchanged environment", legacy)
+	}
+	if got := openCodeCatalogBudget(legacy); got != openCodeModelQueryTimeoutMS {
+		t.Fatalf("legacy catalog budget=%d, want the historical %d", got, openCodeModelQueryTimeoutMS)
+	}
+	other := profile
+	other.Name = "some-other-profile"
+	if got := openCodeCatalogBudget(openCodeCatalogFor(base, other)); got != openCodeModelQueryTimeoutMS {
+		t.Fatalf("another profile's standalone catalog budget=%d, want the historical %d", got, openCodeModelQueryTimeoutMS)
+	}
+	sharedPrimary := profile
+	sharedPrimary.ExtraArgs = []string{"--auto"}
+	if got := openCodeCatalogBudget(openCodeCatalogFor(base, sharedPrimary)); got != openCodeModelQueryTimeoutMS {
+		t.Fatalf("primary without --standalone budget=%d, want the historical %d", got, openCodeModelQueryTimeoutMS)
 	}
 }

@@ -339,14 +339,23 @@ func listedModelFixture(t *testing.T, install bool, rule fakecli.Rule) (cwd, bin
 // a list that cannot be obtained (absent CLI, failure, empty output) is
 // unknown. Every obtained case runs exactly one argv-only `models` call in
 // the worker cwd.
+//
+// The timeout cases pin both budgets: a shared list that outlives five
+// seconds is still cut at 5000 ms, and a private standalone catalog whose
+// allowance is shortened (the production 15 s value is pinned by
+// TestOpenCodeCatalogFor) is cut at its own bound and stays on the unknown
+// path instead of running unbounded.
 func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 	cases := []struct {
 		name       string
 		install    bool
 		rule       fakecli.Rule
+		standalone bool
+		timeoutMS  int
 		requested  string
 		wantState  openCodeListedState
 		wantModels string
+		wantReason string
 	}{
 		{name: "listed", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/glm-5.3\ntestprovider/test-model\n"}, requested: "testprovider/test-model", wantState: openCodeModelListed},
 		{name: "absent lists the provider models in order", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/deepseek-v4.1-flash\ntestprovider/one\nopencode-go/glm-5.3\ntestprovider/two\n"}, requested: "opencode-go/hy4-flash-free", wantState: openCodeModelNotListed, wantModels: "opencode-go/deepseek-v4.1-flash|opencode-go/glm-5.3"},
@@ -357,11 +366,17 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 		{name: "failing list is unknown", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Code: 3, Stderr: "boom"}, requested: "p/m", wantState: openCodeModelListUnknown},
 		{name: "empty list is unknown", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "\n"}, requested: "p/m", wantState: openCodeModelListUnknown},
 		{name: "absent opencode is unknown", install: false, requested: "p/m", wantState: openCodeModelListUnknown},
+		{name: "shared list still times out at five seconds", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Delay: 5200, Stdout: "p/m\n"}, requested: "p/m", wantState: openCodeModelListUnknown, wantReason: "did not answer within 5000ms"},
+		{name: "private catalog timeout is bounded", install: true, rule: fakecli.Rule{Argv: []string{"models", "--standalone"}, Delay: 600, Stdout: "p/m\n"}, standalone: true, timeoutMS: 300, requested: "p/m", wantState: openCodeModelListUnknown, wantReason: "did not answer within 300ms"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cwd, bin, env := listedModelFixture(t, tc.install, tc.rule)
-			check := checkOpenCodeListedModel(cwd, tc.requested, openCodeCatalog{env: env})
+			catalog := openCodeCatalog{env: env, timeoutMS: tc.timeoutMS}
+			if tc.standalone {
+				catalog.args = []string{"--standalone"}
+			}
+			check := checkOpenCodeListedModel(cwd, tc.requested, catalog)
 			if check.state != tc.wantState {
 				t.Fatalf("state=%d reason=%q want %d", check.state, check.reason, tc.wantState)
 			}
@@ -370,6 +385,9 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 			}
 			if tc.wantState == openCodeModelListUnknown && check.reason == "" {
 				t.Fatal("unknown check without a reason")
+			}
+			if tc.wantReason != "" && !strings.Contains(check.reason, tc.wantReason) {
+				t.Fatalf("reason=%q want it to contain %q", check.reason, tc.wantReason)
 			}
 			if got := strings.Join(check.listedModels, "|"); got != tc.wantModels {
 				t.Fatalf("listedModels=%v want %q", check.listedModels, tc.wantModels)
@@ -381,8 +399,12 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(calls) != 1 || strings.Join(calls[0].Argv, " ") != "models" {
-				t.Fatalf("opencode calls=%v, want one argv-only models call", calls)
+			wantArgv := "models"
+			if tc.standalone {
+				wantArgv = "models --standalone"
+			}
+			if len(calls) != 1 || strings.Join(calls[0].Argv, " ") != wantArgv {
+				t.Fatalf("opencode calls=%v, want one argv-only %q call", calls, wantArgv)
 			}
 			if realPath(t, calls[0].Cwd) != realPath(t, cwd) {
 				t.Fatalf("models ran in %q, want the worker cwd %q", calls[0].Cwd, cwd)
@@ -395,12 +417,13 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 // pre-spawn listing check: a model the worker's standalone catalog does not
 // list refuses with exit 7 before any terminal.run, sqlite read, worker close
 // or roster row; a listed model lets the spawn reach the post-spawn
-// effective-model check; a failing, empty or timing-out list warns exactly
-// once and the spawn continues; a request without a model and another kind
-// never call opencode or sqlite3. The fake answers the shared service catalog
-// (`models`) and the standalone worker catalog (`models --standalone`)
-// differently: a model only the standalone catalog lists passes, and one
-// only the shared catalog lists still refuses (SOH-649).
+// effective-model check; a failing or empty list warns exactly once and the
+// spawn continues; a standalone catalog that takes past five seconds still
+// lists the model within its own allowance (SOH-649); a request without a
+// model and another kind never call opencode or sqlite3. The fake answers the
+// shared service catalog (`models`) and the standalone worker catalog
+// (`models --standalone`) differently: a model only the standalone catalog
+// lists passes, and one only the shared catalog lists still refuses.
 func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 	const model = "testprovider/test-model"
 	warnPrefix := "spawn: could not list the models opencode accepts to check the model '" + model + "' asked for worker 'writer'"
@@ -425,7 +448,7 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 		{name: "shared-only model still refuses", shared: &fakecli.Rule{Argv: []string{"models"}, Stdout: "testprovider/one\n" + model + "\n"}, standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "testprovider/one\n"}, wantFail: true, wantErr: "spawn: opencode does not list the model 'testprovider/test-model' asked for worker 'writer'; models listed for provider 'testprovider': testprovider/one; opencode opens another model silently for a name it does not know, so nothing was opened"},
 		{name: "failing list warns once and continues", wantWarn: warnPrefix + " ('opencode models' exited with status 127)"},
 		{name: "empty list warns once and continues", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: ""}, wantWarn: warnPrefix + " ('opencode models' printed no models)"},
-		{name: "timing-out list warns once and continues", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Delay: 5200, Stdout: "opencode-go/x\n"}, wantWarn: warnPrefix + " ('opencode models' did not answer within 5000ms)"},
+		{name: "slow standalone list past five seconds still passes", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Delay: 5200, Stdout: "opencode-go/x\n" + model + "\n"}},
 		{name: "no requested model runs nothing", noModelFlag: true},
 		{name: "other kinds run nothing", kind: "pi", gateControl: true},
 	}
@@ -525,7 +548,7 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 			}
 			// assertWorkerCatalog proves the one catalog read ran as the
 			// worker's own: the standalone server mode, in the profile's
-			// configuration, never the autoupdate override.
+			// configuration and with its autoupdate switch.
 			assertWorkerCatalog := func(logged []fakecli.Call) {
 				t.Helper()
 				if len(logged) != 1 || strings.Join(logged[0].Argv, " ") != "models --standalone" {
@@ -542,8 +565,8 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 				if call.Env["OPENCODE_CONFIG_DIR"] != "/cfg-dir-explicit" {
 					t.Fatalf("catalog configuration dir=%q, want the resolved explicit dir", call.Env["OPENCODE_CONFIG_DIR"])
 				}
-				if _, ok := call.Env["OPENCODE_DISABLE_AUTOUPDATE"]; ok {
-					t.Fatalf("the catalog got the autoupdate override: %v", call.Env)
+				if call.Env["OPENCODE_DISABLE_AUTOUPDATE"] != "1" {
+					t.Fatalf("catalog env=%v, want the worker's autoupdate switch", call.Env)
 				}
 			}
 			if tc.wantFail {
@@ -596,6 +619,8 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 				if got := strings.Count(stderr.String(), tc.wantWarn); got != 1 {
 					t.Fatalf("warning %q seen %d times, want exactly one: %s", tc.wantWarn, got, stderr)
 				}
+			} else if strings.Contains(stderr.String(), "could not list the models opencode accepts") {
+				t.Fatalf("the catalog was not read within its allowance: %s", stderr)
 			}
 			if tc.gateControl {
 				if spawnJSONHasField(t, out.String(), `"model_verified"`) || spawnJSONHasField(t, out.String(), `"effective_model"`) {

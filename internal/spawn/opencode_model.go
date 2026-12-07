@@ -29,8 +29,15 @@ import (
 
 const (
 	openCodeModelQueryTimeoutMS = 5000
-	openCodeModelFooterPrefix   = "Build auto · "
-	openCodeModelFooterSep      = " · "
+	// openCodeStandaloneCatalogTimeoutMS is the separate bounded allowance of
+	// the private standalone catalog bootstrap of the validated OpenCode
+	// primary profile: a cold private server listed it in 6.65 s and 7.60 s on
+	// macOS (SOH-649), past the shared listing budget. Every shared or legacy
+	// listing, and the SQLite effective-model query, keep
+	// openCodeModelQueryTimeoutMS.
+	openCodeStandaloneCatalogTimeoutMS = 15000
+	openCodeModelFooterPrefix          = "Build auto · "
+	openCodeModelFooterSep             = " · "
 )
 
 type openCodeModelState int
@@ -319,20 +326,21 @@ func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.En
 }
 
 // openCodeCatalog is the launch-derived half of the pre-spawn listing read:
-// the server mode args appended to `models` and the environment of the
-// catalog process.
+// the server mode args appended to `models`, the environment of the catalog
+// process and the listing budget (zero is the shared default).
 type openCodeCatalog struct {
-	args []string
-	env  platform.Env
+	args      []string
+	env       platform.Env
+	timeoutMS int
 }
 
 // openCodeCatalogFor derives the catalog read from the resolved launch
 // profile: the profile's server mode (only --standalone; --auto is an
-// approval switch and is dropped) and only the OpenCode configuration it
-// gives the worker (OPENCODE_CONFIG_CONTENT and the optional
-// OPENCODE_CONFIG_DIR; OPENCODE_DISABLE_AUTOUPDATE cannot change a listing).
-// An empty profile is the legacy launch and keeps the historical bare
-// `models` in the spawn environment.
+// approval switch and is dropped), only the OpenCode usage the worker launch
+// itself carries (OPENCODE_DISABLE_AUTOUPDATE, the configuration document and
+// the optional configuration directory), and the listing budget. An empty
+// profile is the legacy launch and keeps the historical bare `models` in the
+// spawn environment.
 func openCodeCatalogFor(env platform.Env, profile kinds.LaunchProfile) openCodeCatalog {
 	catalog := openCodeCatalog{env: env}
 	if profile.Name == "" {
@@ -344,16 +352,33 @@ func openCodeCatalogFor(env platform.Env, profile kinds.LaunchProfile) openCodeC
 		}
 	}
 	catalog.env = openCodeCatalogEnv(env, profile.EnvOverrides)
+	catalog.timeoutMS = openCodeCatalogTimeoutMS(profile)
 	return catalog
 }
 
-// openCodeCatalogEnv adds only the resolved launch configuration to the
-// worker's environment: the configuration document and the optional
-// configuration directory. It clones, so the caller's environment is never
-// mutated.
+// openCodeCatalogTimeoutMS is the listing budget of one resolved profile: the
+// validated OpenCode primary profile's private standalone catalog gets the
+// separate cold-start allowance; every other listing keeps the historical
+// five seconds.
+func openCodeCatalogTimeoutMS(profile kinds.LaunchProfile) int {
+	if profile.Name != kinds.OpenCodePrimaryProfile {
+		return openCodeModelQueryTimeoutMS
+	}
+	for _, arg := range profile.ExtraArgs {
+		if arg == "--standalone" {
+			return openCodeStandaloneCatalogTimeoutMS
+		}
+	}
+	return openCodeModelQueryTimeoutMS
+}
+
+// openCodeCatalogEnv adds only the resolved launch usage to the worker's
+// environment: the autoupdate switch, the configuration document and the
+// optional configuration directory. It clones, so the caller's environment is
+// never mutated.
 func openCodeCatalogEnv(env platform.Env, overrides map[string]string) platform.Env {
 	out := env.Clone()
-	for _, key := range []string{"OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"} {
+	for _, key := range []string{"OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"} {
 		if value, ok := overrides[key]; ok && value != "" {
 			out[key] = value
 		}
@@ -361,18 +386,28 @@ func openCodeCatalogEnv(env platform.Env, overrides map[string]string) platform.
 	return out
 }
 
+// openCodeCatalogBudget is the listing budget the catalog really gets: the
+// derived one, or the shared default for a zero-value catalog.
+func openCodeCatalogBudget(catalog openCodeCatalog) int {
+	if catalog.timeoutMS > 0 {
+		return catalog.timeoutMS
+	}
+	return openCodeModelQueryTimeoutMS
+}
+
 // checkOpenCodeListedModel runs the worker's `opencode models` catalog in cwd
 // and looks for the requested provider/model among the printed lines. The run
 // is argv-only (no shell), uses the catalog's environment and the worker cwd,
-// and is bounded by openCodeModelQueryTimeoutMS.
+// and is bounded by the catalog's budget.
 func checkOpenCodeListedModel(cwd, requested string, catalog openCodeCatalog) openCodeListedCheck {
 	args := append([]string{"models"}, catalog.args...)
-	result := platform.RunCli("opencode", args, platform.RunOptions{Env: catalog.env, Cwd: cwd, TimeoutMs: openCodeModelQueryTimeoutMS})
+	timeoutMS := openCodeCatalogBudget(catalog)
+	result := platform.RunCli("opencode", args, platform.RunOptions{Env: catalog.env, Cwd: cwd, TimeoutMs: timeoutMS})
 	switch {
 	case result.NotFound:
 		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode' is not on the PATH"}
 	case result.TimedOut:
-		return openCodeListedCheck{state: openCodeModelListUnknown, reason: fmt.Sprintf("'opencode models' did not answer within %dms", openCodeModelQueryTimeoutMS)}
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: fmt.Sprintf("'opencode models' did not answer within %dms", timeoutMS)}
 	case result.Error != "":
 		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' failed to start: " + result.Error}
 	case result.Signal != "":
