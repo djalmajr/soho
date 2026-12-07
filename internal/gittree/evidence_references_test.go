@@ -1,0 +1,510 @@
+package gittree
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/reportscan"
+	"github.com/djalmajr/soho/internal/testutil"
+)
+
+// evidenceFixture is one real Git worktree with a dispatch sidecar. The host
+// Git builds it, so the inventory the audit reads is Git's own.
+type evidenceFixture struct {
+	t       *testing.T
+	tree    string
+	home    string
+	sidecar string
+	env     platform.Env
+	head    string
+}
+
+func newEvidenceFixture(t *testing.T) *evidenceFixture {
+	t.Helper()
+	home, tree := t.TempDir(), t.TempDir()
+	env := platform.Env{}
+	testutil.MergeEnv(env, testutil.CleanEnv(t))
+	env["HOME"] = home
+	env["USERPROFILE"] = home
+	env["XDG_CONFIG_HOME"] = filepath.Join(home, "xdg")
+	env["TMPDIR"] = filepath.Join(home, "tmp")
+	env["GIT_CONFIG_NOSYSTEM"] = "1"
+	env["GIT_AUTHOR_NAME"] = "Fixture"
+	env["GIT_AUTHOR_EMAIL"] = "fixture@example.invalid"
+	env["GIT_COMMITTER_NAME"] = "Fixture"
+	env["GIT_COMMITTER_EMAIL"] = "fixture@example.invalid"
+	if err := os.MkdirAll(env["TMPDIR"], 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &evidenceFixture{t: t, tree: tree, home: home, env: env, sidecar: filepath.Join(home, "state", "worker.dispatch.json")}
+	if err := os.MkdirAll(filepath.Dir(f.sidecar), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.git("init", "-q")
+	f.write("pkg/alpha.go", "package alpha\n\nfunc Alpha() int {\n\treturn 1\n}\n")
+	f.write("pkg/alpha_test.go", "package alpha\n\nfunc TestAlpha(t *testing.T) {\n}\n\nfunc TestAlphaExtra(t *testing.T) {\n}\n")
+	f.write("pkg/sub/nested.go", "package sub\n\nfunc Nested() {}\n")
+	f.write("dir with space/name.go", "package spaced\n\nfunc Spaced() {}\n")
+	f.write("crlf.go", "package alpha\r\n\r\nfunc TestCRLF(t *testing.T) {\r\n}\r\n")
+	f.write("docs/empty.txt", "")
+	f.write("docs/gone.go", "package docs\n\nvar Gone = 1\n")
+	f.write("docs/binary.bin", "text\x00binary\n")
+	f.write("ignored/secret.txt", "not in the inventory\n")
+	f.write(".gitignore", "ignored/\n")
+	f.git("add", "-A")
+	f.git("commit", "-q", "-m", "fixture")
+	f.head = f.git("rev-parse", "HEAD")
+	f.write("stray.txt", "untracked line\n")
+	if err := os.Remove(filepath.Join(tree, "docs", "gone.go")); err != nil {
+		t.Fatal(err)
+	}
+	f.sidecarSet("implementer", tree, f.head)
+	return f
+}
+
+func (f *evidenceFixture) git(args ...string) string {
+	f.t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", f.tree}, args...)...)
+	cmd.Env = f.env.List()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		f.t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (f *evidenceFixture) write(rel, content string) {
+	f.t.Helper()
+	p := filepath.Join(f.tree, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *evidenceFixture) sidecarFields(fields *jsonjs.Object) {
+	f.t.Helper()
+	if err := core.WriteScratchFile(f.sidecar, jsonjs.Stringify(fields)+"\n"); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *evidenceFixture) sidecarSet(role, tree, head string) {
+	f.t.Helper()
+	f.sidecarFields(jsonjs.O("version", 3, "role", role, "git_tree", tree, "git_head", head, "git_branch", "main"))
+}
+
+func (f *evidenceFixture) audit(report string) EvidenceAudit {
+	f.t.Helper()
+	return AuditEvidenceReferences(f.sidecar, report, f.env)
+}
+
+func (f *evidenceFixture) check(report string) EvidenceCheck {
+	f.t.Helper()
+	audit := f.audit(report)
+	if len(audit.Checks) != 1 {
+		f.t.Fatalf("checks = %#v, want exactly one", audit.Checks)
+	}
+	return audit.Checks[0]
+}
+
+// fileLine is the one-based line of the first line of a fixture file that
+// carries needle.
+func (f *evidenceFixture) fileLine(rel, needle string) int {
+	f.t.Helper()
+	body, err := os.ReadFile(filepath.Join(f.tree, filepath.FromSlash(rel)))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for i, line := range strings.Split(string(body), "\n") {
+		if strings.Contains(line, needle) {
+			return i + 1
+		}
+	}
+	f.t.Fatalf("%q not found in %s", needle, rel)
+	return 0
+}
+
+func evidenceReport(tests, mutations []string) string {
+	var b strings.Builder
+	b.WriteString("## Tests and checks\n\n")
+	b.WriteString(strings.Join(tests, "\n"))
+	if len(mutations) > 0 {
+		b.WriteString("\n\n## Mutations\n\n")
+		b.WriteString(strings.Join(mutations, "\n"))
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+func evidenceTestEntry(path string, line int, name string) string {
+	return fmt.Sprintf("- Test reference: `%s:%d` → `%s`", path, line, name)
+}
+
+func evidenceMutationEntry(path string, line int) string {
+	return fmt.Sprintf("- Mutation reference: `%s:%d`", path, line)
+}
+
+func evidenceWantTest(path string, line int, result string) EvidenceCheck {
+	return EvidenceCheck{Kind: "test", Path: path, Line: line, Result: result}
+}
+
+func evidenceWantMutation(path string, line int, result string) EvidenceCheck {
+	return EvidenceCheck{Kind: "mutation", Path: path, Line: line, Result: result}
+}
+
+type evidenceCase struct {
+	entry string
+	want  EvidenceCheck
+}
+
+// evidenceCasesAudit renders the entries in report order (tests first, then
+// mutations) and assigns each expected check the report line it will occupy:
+// the tests section starts at line 3, and the mutations section follows the
+// tests, its heading preceded by one blank line and followed by another.
+func evidenceCasesAudit(t *testing.T, f *evidenceFixture, tests, mutations []evidenceCase) EvidenceAudit {
+	t.Helper()
+	testEntries := make([]string, 0, len(tests))
+	mutationEntries := make([]string, 0, len(mutations))
+	var want []EvidenceCheck
+	for i, c := range tests {
+		c.want.ReportLine = 3 + i
+		want = append(want, c.want)
+		testEntries = append(testEntries, c.entry)
+	}
+	for j, c := range mutations {
+		c.want.ReportLine = 6 + len(tests) + j
+		want = append(want, c.want)
+		mutationEntries = append(mutationEntries, c.entry)
+	}
+	audit := f.audit(evidenceReport(testEntries, mutationEntries))
+	if !reflect.DeepEqual(audit.Checks, want) {
+		t.Fatalf("checks = %#v\nwant      %#v", audit.Checks, want)
+	}
+	return audit
+}
+
+func TestAuditEvidenceReferencesResults(t *testing.T) {
+	f := newEvidenceFixture(t)
+	alpha := f.fileLine("pkg/alpha.go", "func Alpha()")
+	alphaTest := f.fileLine("pkg/alpha_test.go", "func TestAlpha(t")
+	alphaExtra := f.fileLine("pkg/alpha_test.go", "func TestAlphaExtra(t")
+	crlf := f.fileLine("crlf.go", "func TestCRLF(t")
+	spaced := f.fileLine("dir with space/name.go", "func Spaced()")
+	tests := []evidenceCase{
+		{evidenceTestEntry("pkg/alpha_test.go", alphaTest, "TestAlpha"), evidenceWantTest("pkg/alpha_test.go", alphaTest, EvidenceVerified)},
+		{evidenceTestEntry("pkg/alpha_test.go", alphaExtra, "TestAlphaExtra"), evidenceWantTest("pkg/alpha_test.go", alphaExtra, EvidenceVerified)},
+		{evidenceTestEntry("stray.txt", 1, "untracked line"), evidenceWantTest("stray.txt", 1, EvidenceVerified)},
+		{evidenceTestEntry("stray.txt", 1, "untracked line"), evidenceWantTest("stray.txt", 1, EvidenceVerified)},
+		{evidenceTestEntry("crlf.go", crlf, "TestCRLF"), evidenceWantTest("crlf.go", crlf, EvidenceVerified)},
+		{evidenceTestEntry("dir with space/name.go", spaced, "Spaced"), evidenceWantTest("dir with space/name.go", spaced, EvidenceVerified)},
+		{evidenceTestEntry("pkg/alpha.go", alpha, "TestNotOnThatLine"), evidenceWantTest("pkg/alpha.go", alpha, EvidenceTestNameMismatch)},
+		{evidenceTestEntry("pkg/alpha.go", 999, "TestAnywhere"), evidenceWantTest("pkg/alpha.go", 999, EvidenceLineNotFound)},
+		{evidenceTestEntry("nope.go", 1, "TestNope"), evidenceWantTest("nope.go", 1, EvidenceFileNotFound)},
+		{evidenceTestEntry("other/project/file.go", 1, "TestForeign"), evidenceWantTest("other/project/file.go", 1, EvidenceFileNotFound)},
+		{evidenceTestEntry("ignored/secret.txt", 1, "not in the inventory"), evidenceWantTest("ignored/secret.txt", 1, EvidenceFileNotFound)},
+		{evidenceTestEntry("docs/gone.go", 1, "Gone"), evidenceWantTest("docs/gone.go", 1, EvidenceFileNotFound)},
+		{evidenceTestEntry("docs/empty.txt", 1, "anything"), evidenceWantTest("docs/empty.txt", 1, EvidenceLineNotFound)},
+		{evidenceTestEntry("docs/binary.bin", 1, "binary"), evidenceWantTest("docs/binary.bin", 1, EvidenceNotChecked)},
+	}
+	mutations := []evidenceCase{
+		{evidenceMutationEntry("pkg/alpha.go", alpha), evidenceWantMutation("pkg/alpha.go", alpha, EvidenceVerified)},
+		{evidenceMutationEntry("pkg/alpha.go", alpha+1), evidenceWantMutation("pkg/alpha.go", alpha+1, EvidenceVerified)},
+		{evidenceMutationEntry("pkg/alpha.go", 999), evidenceWantMutation("pkg/alpha.go", 999, EvidenceLineNotFound)},
+	}
+	evidenceCasesAudit(t, f, tests, mutations)
+}
+
+func TestAuditEvidenceReferencesTrust(t *testing.T) {
+	report := evidenceReport([]string{evidenceTestEntry("pkg/alpha.go", 3, "Alpha")}, nil)
+	notChecked := func(t *testing.T, f *evidenceFixture) {
+		t.Helper()
+		got := f.audit(report)
+		if len(got.Checks) != 1 || got.Checks[0].Result != EvidenceNotChecked {
+			t.Fatalf("checks = %#v, want one not-checked", got.Checks)
+		}
+	}
+	t.Run("edit role verifies", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		if got := f.check(report); got.Result != EvidenceVerified {
+			t.Fatalf("result = %q, want verified", got.Result)
+		}
+	})
+	t.Run("non-edit role", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		f.sidecarSet("reviewer", f.tree, f.head)
+		notChecked(t, f)
+	})
+	t.Run("missing sidecar", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		got := AuditEvidenceReferences(filepath.Join(f.home, "absent.dispatch.json"), report, f.env)
+		if len(got.Checks) != 1 || got.Checks[0].Result != EvidenceNotChecked {
+			t.Fatalf("checks = %#v, want one not-checked", got.Checks)
+		}
+	})
+	t.Run("relative root", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		f.sidecarSet("implementer", "pkg", f.head)
+		notChecked(t, f)
+	})
+	t.Run("missing head field", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		f.sidecarFields(jsonjs.O("role", "implementer", "git_tree", f.tree))
+		notChecked(t, f)
+	})
+	t.Run("head is not a Git object", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		f.sidecarSet("implementer", f.tree, strings.Repeat("a", 40))
+		notChecked(t, f)
+	})
+	t.Run("current head descends from the recorded head", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		f.write("second.txt", "second\n")
+		f.git("add", "-A")
+		f.git("commit", "-q", "-m", "second")
+		f.sidecarSet("implementer", f.tree, f.head)
+		if got := f.check(report); got.Result != EvidenceVerified {
+			t.Fatalf("result = %q, want verified", got.Result)
+		}
+	})
+	t.Run("current head is unrelated to the recorded head", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		orphan := f.git("commit-tree", "HEAD^{tree}", "-m", "orphan")
+		f.git("update-ref", "HEAD", orphan)
+		f.sidecarSet("implementer", f.tree, f.head)
+		notChecked(t, f)
+	})
+	t.Run("root is not the repository top-level", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		f.sidecarSet("implementer", filepath.Join(f.tree, "pkg"), f.head)
+		notChecked(t, f)
+	})
+	t.Run("root is not a repository", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		f.sidecarSet("implementer", t.TempDir(), f.head)
+		notChecked(t, f)
+	})
+	t.Run("overlong sidecar", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		padding := strings.Repeat("x", int(sidecarInspectLimit))
+		f.sidecarFields(jsonjs.O("role", "implementer", "git_tree", f.tree, "git_head", f.head, "padding", padding))
+		notChecked(t, f)
+	})
+}
+
+func TestAuditEvidenceReferencesHostile(t *testing.T) {
+	t.Run("metadata path", func(t *testing.T) {
+		for _, tc := range []struct {
+			path string
+			want bool
+		}{
+			{".git/config", true},
+			{"a/.GIT/b", true},
+			{"pkg/alpha.go", false},
+			{"pkg/.gitignore", false},
+		} {
+			if got := evidenceMetadataPath(tc.path); got != tc.want {
+				t.Fatalf("evidenceMetadataPath(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		}
+	})
+	t.Run("windows alias", func(t *testing.T) {
+		for _, tc := range []struct {
+			path, goos string
+			want       bool
+		}{
+			{"pkg/alpha.go", "win32", false},
+			{"pkg/alpha.go.", "win32", true},
+			{"pkg/alpha.go ", "win32", true},
+			{"pkg/alpha.go.", "darwin", false},
+			{"CON", "win32", true},
+			{"pkg/con.txt", "win32", true},
+			{"pkg/COM1", "win32", true},
+			{"pkg/LPT9.log", "win32", true},
+			{"pkg/COM0", "win32", false},
+			{"pkg/console.go", "win32", false},
+		} {
+			if got := evidenceWindowsAlias(tc.path, tc.goos); got != tc.want {
+				t.Fatalf("evidenceWindowsAlias(%q, %q) = %v, want %v", tc.path, tc.goos, got, tc.want)
+			}
+		}
+	})
+	t.Run("case convention", func(t *testing.T) {
+		if platform.CanonPath("A/B.GO", "win32") != platform.CanonPath("a/b.go", "win32") {
+			t.Fatal("win32 does not fold case")
+		}
+		if platform.CanonPath("A/B.GO", "darwin") == platform.CanonPath("a/b.go", "darwin") {
+			t.Fatal("darwin folds case")
+		}
+	})
+	t.Run("case spelling outside win32", func(t *testing.T) {
+		if platform.Current() == "win32" {
+			t.Skip("win32 matches case-insensitively by convention")
+		}
+		f := newEvidenceFixture(t)
+		got := f.check(evidenceReport([]string{evidenceTestEntry("PKG/Alpha.go", 3, "Alpha")}, nil))
+		if got.Result != EvidenceFileNotFound {
+			t.Fatalf("result = %q, want file-not-found", got.Result)
+		}
+	})
+	t.Run("symlink at the final component", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		if err := os.Symlink(filepath.Join(f.tree, "pkg", "alpha.go"), filepath.Join(f.tree, "link.go")); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		if got := f.check(evidenceReport([]string{evidenceTestEntry("link.go", 1, "package")}, nil)); got.Result != EvidenceNotChecked {
+			t.Fatalf("result = %q, want not-checked", got.Result)
+		}
+	})
+	t.Run("symlink at an intermediate component", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		if err := os.Rename(filepath.Join(f.tree, "pkg", "sub"), filepath.Join(f.tree, "pkg", "real")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(f.tree, "pkg", "real"), filepath.Join(f.tree, "pkg", "sub")); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		got := f.check(evidenceReport([]string{evidenceTestEntry("pkg/sub/nested.go", 3, "Nested")}, nil))
+		if got.Result != EvidenceNotChecked {
+			t.Fatalf("result = %q, want not-checked", got.Result)
+		}
+	})
+	t.Run("directory where the inventory has a file", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		file := filepath.Join(f.tree, "pkg", "alpha.go")
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(file, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.check(evidenceReport(nil, []string{evidenceMutationEntry("pkg/alpha.go", 1)})); got.Result != EvidenceNotChecked {
+			t.Fatalf("result = %q, want not-checked", got.Result)
+		}
+	})
+	t.Run("fifo where the inventory has a file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no mkfifo")
+		}
+		f := newEvidenceFixture(t)
+		if out, err := exec.Command("mkfifo", filepath.Join(f.tree, "docs", "gone.go")).CombinedOutput(); err != nil {
+			t.Skipf("mkfifo: %v: %s", err, out)
+		}
+		if got := f.check(evidenceReport(nil, []string{evidenceMutationEntry("docs/gone.go", 1)})); got.Result != EvidenceNotChecked {
+			t.Fatalf("result = %q, want not-checked", got.Result)
+		}
+	})
+	t.Run("ambiguous name", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		ctx := openEvidenceContext(f.sidecar, f.env)
+		if ctx == nil {
+			t.Fatal("no trusted context")
+		}
+		defer ctx.close()
+		ctx.inventory["dup.go"] = "A.go"
+		ctx.ambiguous["dup.go"] = true
+		if got := ctx.check(reportscan.EvidenceReference{Kind: "mutation", Path: "dup.go", Line: 1}); got != EvidenceNotChecked {
+			t.Fatalf("result = %q, want not-checked", got)
+		}
+	})
+	t.Run("no report line executes", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		marker := filepath.Join(t.TempDir(), "executed")
+		name := fmt.Sprintf("$(touch %s)", marker)
+		line := f.fileLine("pkg/alpha_test.go", "func TestAlpha(t")
+		if got := f.check(evidenceReport([]string{evidenceTestEntry("pkg/alpha_test.go", line, name)}, nil)); got.Result != EvidenceTestNameMismatch {
+			t.Fatalf("result = %q, want test-name-mismatch", got.Result)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("report text ran: stat(%s) = %v", marker, err)
+		}
+	})
+}
+
+func TestAuditEvidenceReferencesLimits(t *testing.T) {
+	t.Run("reference limit", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		line := f.fileLine("pkg/alpha.go", "func Alpha()")
+		var entries []string
+		for i := 0; i < 65; i++ {
+			entries = append(entries, evidenceMutationEntry("pkg/alpha.go", line))
+		}
+		audit := f.audit(evidenceReport(nil, entries))
+		if len(audit.Checks) != 64 || !audit.Truncated {
+			t.Fatalf("checks = %d truncated = %v, want 64 and true", len(audit.Checks), audit.Truncated)
+		}
+		for i, check := range audit.Checks {
+			if check.Result != EvidenceVerified {
+				t.Fatalf("check %d = %#v, want verified", i, check)
+			}
+		}
+	})
+	t.Run("file read cap", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		var b strings.Builder
+		b.WriteString("func TestHead(t *testing.T) {}\n")
+		for b.Len() < 140<<10 {
+			b.WriteString("// padding padding padding padding padding padding\n")
+		}
+		tail := strings.Count(b.String(), "\n") + 1
+		b.WriteString("func TestTail(t *testing.T) {}\n")
+		f.write("big.txt", b.String())
+		audit := f.audit(evidenceReport([]string{
+			evidenceTestEntry("big.txt", 1, "TestHead"),
+			evidenceTestEntry("big.txt", tail, "TestTail"),
+		}, nil))
+		want := []EvidenceCheck{
+			{ReportLine: 3, Kind: "test", Path: "big.txt", Line: 1, Result: EvidenceVerified},
+			{ReportLine: 4, Kind: "test", Path: "big.txt", Line: tail, Result: EvidenceNotChecked},
+		}
+		if !reflect.DeepEqual(audit.Checks, want) {
+			t.Fatalf("checks = %#v\nwant      %#v", audit.Checks, want)
+		}
+	})
+	t.Run("repeated file read is reused", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		ctx := openEvidenceContext(f.sidecar, f.env)
+		if ctx == nil {
+			t.Fatal("no trusted context")
+		}
+		defer ctx.close()
+		first := ctx.file("pkg/alpha.go")
+		second := ctx.file("pkg/alpha.go")
+		if first != second || first.result != "" || len(first.lines) == 0 {
+			t.Fatalf("repeated read not reused: first=%p second=%p file=%#v", first, second, first)
+		}
+	})
+}
+
+func TestAuditEvidenceReferencesLegacy(t *testing.T) {
+	t.Run("text without references", func(t *testing.T) {
+		if got := AuditEvidenceReferences("", "just prose\n", platform.Env{}); !reflect.DeepEqual(got, EvidenceAudit{}) {
+			t.Fatalf("audit = %#v, want empty", got)
+		}
+	})
+	t.Run("malformed entries do no Git work", func(t *testing.T) {
+		path, env, _ := audit338Fixture(t)
+		if err := core.WriteScratchFile(path, jsonjs.Stringify(jsonjs.O("role", "implementer", "git_tree", filepath.Dir(path), "git_head", strings.Repeat("a", 40)))+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		text := "## Tests and checks\n\n- Test reference: `only-a-path`\n\n## Mutations\n\n- Mutation reference: `a.go:0`\n"
+		got := AuditEvidenceReferences(path, text, env)
+		if len(got.Checks) != 0 || !reflect.DeepEqual(got.MalformedLines, []int{3, 7}) || got.Truncated {
+			t.Fatalf("audit = %#v, want malformed lines 3 and 7 only", got)
+		}
+		if calls := audit338Calls(t, path); calls != 0 {
+			t.Fatalf("a report without references ran %d Git calls", calls)
+		}
+	})
+}
