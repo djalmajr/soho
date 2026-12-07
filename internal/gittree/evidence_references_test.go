@@ -1,6 +1,7 @@
 package gittree
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -658,74 +659,140 @@ func TestAuditEvidenceReferencesInventoryFailures(t *testing.T) {
 	})
 }
 
-// evidenceShortDeadline lowers the inventory deadline for one test and
-// restores it after.
-func evidenceShortDeadline(t *testing.T, d time.Duration) {
-	t.Helper()
-	previous := evidenceGitTimeout
-	evidenceGitTimeout = d
-	t.Cleanup(func() { evidenceGitTimeout = previous })
-}
-
 // evidenceHeldStreamEnv turns a re-executed test binary into the inventory
 // child of TestAuditEvidenceReferencesInventoryDeadline: it writes first and
-// then holds stdout open for a bounded time. fakecli's Delay and WaitFile run
-// before the write, so they cannot hold a stream open after a record, and
+// then holds stdout open for evidenceHeldHold. fakecli's Delay and WaitFile
+// run before the write, so they cannot hold a stream open after a record, and
 // this stays portable where a shell script does not.
 const evidenceHeldStreamEnv = "SOHO_EVIDENCE_HELD_STREAM"
+
+// evidenceHeldHold outlives the prompt bound of the deadline test: a read
+// that waits for the held stream's EOF cannot return inside that bound.
+const evidenceHeldHold = 10 * time.Second
 
 func init() {
 	held := os.Getenv(evidenceHeldStreamEnv)
 	if held == "" || len(os.Args) == 0 || os.Args[len(os.Args)-1] != "-z" {
 		return
 	}
+	var writeErr error
 	switch held {
 	case "record":
-		_, _ = os.Stdout.WriteString("pkg/alpha.go\x00")
+		_, writeErr = os.Stdout.WriteString("pkg/alpha.go\x00")
 	case "oversized":
-		_, _ = os.Stdout.WriteString(strings.Repeat("a", evidenceInventoryEntryLimit+1))
+		_, writeErr = os.Stdout.WriteString(strings.Repeat("a", evidenceInventoryEntryLimit+1))
+	default:
+		os.Exit(0)
+	}
+	if writeErr != nil {
+		os.Exit(1)
 	}
 	// Bounded: a regression that waits for EOF fails after this, not never.
-	time.Sleep(3 * time.Second)
+	time.Sleep(evidenceHeldHold)
 	os.Exit(0)
 }
 
+// TestAuditEvidenceReferencesInventoryDeadline drives the real inventory
+// command and sink with a context the test controls. It acts only after the
+// sink itself reports receipt or refusal, so a slow startup or an early
+// child failure cannot pass as held-stream behavior; the startup wait and
+// the return of the stopped read are bounded separately.
 func TestAuditEvidenceReferencesInventoryDeadline(t *testing.T) {
-	report := evidenceReport([]string{evidenceTestEntry("pkg/alpha.go", 3, "Alpha")}, nil)
-	cases := []struct {
-		name    string
-		held    string
-		timeout time.Duration
-	}{
-		// A plausible matching record is observed, then the child holds
-		// stdout open past the deadline: the record must not be accepted.
-		{"no EOF after a matching record", "record", 150 * time.Millisecond},
-		// A stream refused by the single-entry bound stays open: the
-		// refusal must stop it promptly even with the production deadline.
-		{"oversized entry stays open", "oversized", 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newEvidenceFixture(t)
-			if tc.timeout > 0 {
-				evidenceShortDeadline(t, tc.timeout)
+	const startupBound = 5 * time.Second
+	const promptBound = 2 * time.Second
+
+	// A plausible matching record is parsed, then the child holds stdout
+	// open: cancellation must not wait for EOF and the stream must not be
+	// accepted, even though the record reached the sink.
+	t.Run("no EOF after a matching record", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		evidenceFakeGit(t, f, evidenceTrustRules(f)...)
+		f.env[evidenceHeldStreamEnv] = "record"
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		inventory := map[string]string{}
+		recorded := make(chan struct{})
+		sink := &inventorySink{
+			requested: map[string]bool{"pkg/alpha.go": true},
+			inventory: inventory,
+			ambiguous: map[string]bool{},
+			goos:      platform.Current(),
+			stop:      cancel,
+			recorded:  recorded,
+		}
+		done := make(chan bool, 1)
+		start := time.Now()
+		go func() { done <- sink.run(ctx, f.env, f.tree) }()
+		select {
+		case <-recorded:
+			t.Logf("the sink reported a matching record after %v", time.Since(start))
+		case <-time.After(startupBound):
+			t.Fatal("the matching record never reached the sink: startup or the child failed")
+		}
+		cancel()
+		cancelled := time.Now()
+		select {
+		case accepted := <-done:
+			if accepted {
+				t.Fatal("the held stream was accepted")
 			}
-			evidenceFakeGit(t, f, evidenceTrustRules(f)...)
-			f.env[evidenceHeldStreamEnv] = tc.held
-			start := time.Now()
-			got := f.check(report)
-			elapsed := time.Since(start)
-			t.Logf("elapsed=%v result=%s", elapsed, got.Result)
-			if got.Result != EvidenceNotChecked {
-				t.Fatalf("result = %q, want not-checked", got.Result)
+			t.Logf("the stopped read returned %v after cancellation, while the child held stdout", time.Since(cancelled))
+		case <-time.After(promptBound):
+			t.Fatal("cancellation waited for the held stream's EOF")
+		}
+		if got := inventory["pkg/alpha.go"]; got != "pkg/alpha.go" {
+			t.Fatalf("inventory record = %q, want the parsed matching record", got)
+		}
+	})
+
+	// A stream refused by the single-entry bound stays open: the refusal
+	// must be reached and stop the child promptly. sink.failed is only set
+	// after more than the entry limit reached the sink, so it is also the
+	// sink-side evidence that the fixture's oversized write arrived.
+	t.Run("oversized entry stays open", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		evidenceFakeGit(t, f, evidenceTrustRules(f)...)
+		f.env[evidenceHeldStreamEnv] = "oversized"
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		refused := make(chan struct{})
+		sink := &inventorySink{
+			requested: map[string]bool{"pkg/alpha.go": true},
+			inventory: map[string]string{},
+			ambiguous: map[string]bool{},
+			goos:      platform.Current(),
+			stop: func() {
+				select {
+				case <-refused:
+				default:
+					close(refused)
+				}
+				cancel()
+			},
+		}
+		done := make(chan bool, 1)
+		start := time.Now()
+		go func() { done <- sink.run(ctx, f.env, f.tree) }()
+		select {
+		case <-refused:
+			t.Logf("sink refused the oversized entry after %v", time.Since(start))
+		case <-time.After(startupBound):
+			t.Fatal("the oversized entry never reached the sink's refusal")
+		}
+		refusedAt := time.Now()
+		select {
+		case accepted := <-done:
+			if accepted {
+				t.Fatal("the refused stream was accepted")
 			}
-			// The held child lives 3 s; returning well before that proves
-			// the read was stopped, not waited out to EOF.
-			if elapsed >= 2*time.Second {
-				t.Fatalf("audit took %v, want a prompt return", elapsed)
-			}
-		})
-	}
+			t.Logf("the stopped child was waited out %v after the refusal, while the stream stayed open", time.Since(refusedAt))
+		case <-time.After(promptBound):
+			t.Fatal("the child was not stopped promptly after the refusal")
+		}
+		if !sink.failed {
+			t.Fatal("the sink did not refuse the oversized entry")
+		}
+	})
 }
 
 func TestAuditEvidenceReferencesInventoryReadOnly(t *testing.T) {

@@ -81,8 +81,8 @@ const (
 
 // evidenceGitTimeout is the shared read-only runner's five-second Git
 // deadline. It bounds the complete inventory read and process lifetime,
-// including an incomplete or stuck stream. Tests may lower it.
-var evidenceGitTimeout = 5 * time.Second
+// including an incomplete or stuck stream.
+const evidenceGitTimeout = 5 * time.Second
 
 // AuditEvidenceReferences checks the explicit test and mutation references
 // of a report against the dispatch worktree recorded in sidecar, read-only
@@ -203,6 +203,17 @@ func openEvidenceContext(sidecar string, env platform.Env, requested map[string]
 // inside the deadline; partial output is never trusted, so an unavailable,
 // failed, oversized, malformed or timed-out inventory reports false and the
 // caller abstains.
+func streamEvidenceInventory(env platform.Env, tree string, requested map[string]bool, inventory map[string]string, ambiguous map[string]bool) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), evidenceGitTimeout)
+	defer cancel()
+	sink := &inventorySink{requested: requested, inventory: inventory, ambiguous: ambiguous, goos: platform.Current(), stop: cancel}
+	return sink.run(ctx, env, tree) && !sink.failed && len(sink.entry) == 0
+}
+
+// run executes the one fixed inventory command in tree with s as its stdout
+// and reports whether Git exited zero inside ctx. The sink's own state is the
+// caller's to judge: a refused stream (s.failed) ends the command early
+// through s.stop, and a partial entry (s.entry) is an incomplete stream.
 //
 // The stream is parsed by the writer exec copies stdout into and Wait runs
 // from the start. That is what bounds the complete read and process
@@ -210,15 +221,13 @@ func openEvidenceContext(sidecar string, env platform.Env, requested map[string]
 // blocked in a Read before Wait is not released by the wait delay, while
 // Wait itself signals the child at the deadline, kills it after the delay
 // and closes the pipe of a copier that is still stuck.
-func streamEvidenceInventory(env platform.Env, tree string, requested map[string]bool, inventory map[string]string, ambiguous map[string]bool) bool {
+func (s *inventorySink) run(ctx context.Context, env platform.Env, tree string) bool {
 	goos := platform.Current()
 	clean := CleanGitEnv(env)
 	resolved, ok := platform.FindExecutable("git", clean, goos)
 	if !ok {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), evidenceGitTimeout)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, resolved, "-C", tree, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
 	cmd.Env = clean.List()
 	if goos != "win32" {
@@ -232,16 +241,14 @@ func streamEvidenceInventory(env platform.Env, tree string, requested map[string
 		}
 	}
 	cmd.WaitDelay = evidenceGitWaitDelay
-	sink := &inventorySink{requested: requested, inventory: inventory, ambiguous: ambiguous, goos: goos, stop: cancel}
-	cmd.Stdout = sink
+	cmd.Stdout = s
 	if err := cmd.Start(); err != nil {
 		return false
 	}
-	// Wait owns the copy goroutine and the pipe: at the deadline it signals
-	// the child, after the wait delay it kills it and closes the pipe, so
-	// neither a stuck child nor an inherited write end can outlive it.
+	// Wait joins the copy goroutine. After the wait delay it can kill the
+	// direct child and close the pipe even if a descendant still holds it open.
 	waitErr := cmd.Wait()
-	return !sink.failed && len(sink.entry) == 0 && waitErr == nil && ctx.Err() == nil
+	return waitErr == nil && ctx.Err() == nil
 }
 
 // errInventoryRefused ends exec's copy loop once the stream is refused.
@@ -259,6 +266,9 @@ type inventorySink struct {
 	stop      context.CancelFunc
 	entry     []byte
 	failed    bool
+	// recorded, when non-nil, is closed after the first requested entry is
+	// kept. Tests use it to cancel an active stream; the audit leaves it nil.
+	recorded chan struct{}
 }
 
 func (s *inventorySink) Write(p []byte) (int, error) {
@@ -310,6 +320,10 @@ func (s *inventorySink) record() {
 		s.ambiguous[key] = true
 	} else {
 		s.inventory[key] = name
+	}
+	if s.recorded != nil {
+		close(s.recorded)
+		s.recorded = nil
 	}
 }
 
