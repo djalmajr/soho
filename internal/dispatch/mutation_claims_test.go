@@ -405,6 +405,63 @@ n/a:
 			want: []mutationClaimMiss{{Line: 2}},
 		},
 		{
+			name: "repeated n/a is not one exemption",
+			body: `## Expected result
+
+n/a: first exemption
+<!-- hidden -->
+n/a: second exemption
+
+## Mutations
+- [E1] x
+`,
+			want: []mutationClaimMiss{{Line: 3}},
+		},
+		{
+			name: "repeated n/a across a fence is not one exemption",
+			body: `## Expected result
+n/a: first
+~~~
+n/a: hidden
+~~~
+n/a: second
+## Mutations
+`,
+			want: []mutationClaimMiss{{Line: 2}},
+		},
+		{
+			name: "sole n/a survives a fence",
+			body: `## Expected result
+~~~
+n/a: hidden sample
+~~~
+n/a: no behavior changed
+## Mutations
+- [E1] x
+`,
+		},
+		{
+			name: "n/a between claims neither hides nor creates one",
+			body: `## Expected result
+- [E1] covered
+n/a: no change here
+- [E2] uncovered
+## Mutations
+- [E1] x
+`,
+			want: []mutationClaimMiss{{Line: 4, ID: "E2"}},
+		},
+		{
+			name: "repeated n/a in mutations covers nothing",
+			body: `## Expected result
+- [E1] real
+## Mutations
+n/a: first
+n/a: second
+`,
+			want: []mutationClaimMiss{{Line: 2, ID: "E1"}},
+		},
+		{
 			name: "indented section headings open with the existing aliases",
 			body: `  ## Acceptance
 - [E1] a
