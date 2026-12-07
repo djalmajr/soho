@@ -73,8 +73,13 @@ type ClassVariantEvidenceResult struct {
 // case-insensitively (optional closing hashes allowed), outside fenced code
 // blocks and HTML comments. An active fence or comment is handled before
 // either opener, so a marker inside one excluded context never activates the
-// other. The section ends at the next level-one or
-// level-two heading; deeper headings stay inside it and are not entries. A
+// other, and every comment transition of a line is tracked, not only the
+// first: a close may be followed by another opener on the same line. A
+// heading, an entry or a comment opener indented by four or more columns (a
+// tab counts to the next stop) is Markdown indented code and is ignored, while
+// a closing marker of an already-active comment may be indented. The section
+// ends at the next level-one or level-two heading; deeper headings stay inside
+// it and are not entries. A
 // line is an attempted entry when it is a Markdown list line (bullet, ordered
 // item or table row, the table separator row excepted): the exact form
 // "- F<n>.<m>: `<test>`" is valid with positive canonical numbers (no zero, no
@@ -98,21 +103,22 @@ func ClassVariantEvidence(text string) ClassVariantEvidenceResult {
 			continue
 		}
 		if inComment {
-			if strings.Contains(line, "-->") {
-				inComment = false
-			}
+			inComment = advanceHTMLComment(line, true)
 			continue
 		}
 		if open := fenceOpen.FindStringSubmatch(line); open != nil {
 			inFence, fenceChar, fenceLen = true, open[1][0], len(open[1])
 			continue
 		}
-		if at := strings.Index(line, "<!--"); at >= 0 && !strings.Contains(line[at+4:], "-->") {
-			inComment = true
+		if indentedCode(line) {
+			continue
+		}
+		inComment = advanceHTMLComment(line, false)
+		if inComment {
 			continue
 		}
 		trim := strings.TrimSpace(line)
-		if heading := limitHeadingRE.FindStringSubmatch(trim); heading != nil {
+		if heading := limitHeadingRE.FindStringSubmatch(line); heading != nil {
 			switch len(heading[1]) {
 			case 1:
 				inSection = false
@@ -145,6 +151,53 @@ func ClassVariantEvidence(text string) ClassVariantEvidenceResult {
 		out.Entries = append(out.Entries, entry)
 	}
 	return out
+}
+
+// indentedCode reports whether line starts as a Markdown indented code block:
+// four or more columns of leading whitespace, a tab advancing to the next
+// multiple of four, so a leading tab or a tab after one to three spaces is
+// code too. Such a line is an example for this grammar: never a heading, an
+// entry or a comment opener.
+func indentedCode(line string) bool {
+	column := 0
+	for _, r := range line {
+		switch r {
+		case ' ':
+			column++
+		case '\t':
+			return true
+		default:
+			return column >= 4
+		}
+	}
+	return column >= 4
+}
+
+// advanceHTMLComment scans line for HTML comment markers, starting from the
+// given state, and returns the state at the end of the line. Every transition
+// is followed, so a closing marker may be followed by another opener on the
+// same line. A closer inside an active comment is found anywhere, indentation
+// included; an opener outside one is markup only when the caller has ruled out
+// indented code.
+func advanceHTMLComment(line string, inComment bool) bool {
+	rest := line
+	for {
+		if inComment {
+			end := strings.Index(rest, "-->")
+			if end < 0 {
+				return true
+			}
+			inComment = false
+			rest = rest[end+3:]
+			continue
+		}
+		at := strings.Index(rest, "<!--")
+		if at < 0 {
+			return false
+		}
+		inComment = true
+		rest = rest[at+4:]
+	}
 }
 
 // parseClassVariantEvidenceEntry validates one list line against the entry

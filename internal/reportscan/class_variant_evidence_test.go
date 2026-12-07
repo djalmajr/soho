@@ -235,6 +235,147 @@ func TestClassVariantEvidenceCommentFenceOrder(t *testing.T) {
 	}
 }
 
+// TestClassVariantEvidenceIndentedCode covers the F1 class: four or more
+// columns of leading whitespace (a tab counting to the next stop, so a tab
+// after one to three spaces too) is Markdown indented code for this grammar.
+// It never opens or closes a section, never counts as an attempted entry and
+// never opens a comment; zero to three spaces stay ordinary markup.
+func TestClassVariantEvidenceIndentedCode(t *testing.T) {
+	t.Run("heading_indented_is_code", func(t *testing.T) {
+		for _, text := range []string{
+			"    ## Class variant evidence\n- F1.1: `TestA`\n",
+			"\t## Class variant evidence\n- F1.1: `TestA`\n",
+			"  \t## Class variant evidence\n- F1.1: `TestA`\n",
+		} {
+			if got := ClassVariantEvidence(text); got.Found || len(got.Entries) != 0 {
+				t.Fatalf("indented heading opened evidence: %+v", got)
+			}
+		}
+		got := ClassVariantEvidence("   ## Class variant evidence\n   - F1.1: `TestA`\n")
+		if !got.Found || !slices.Equal(got.Entries, []ClassVariantEntry{{ID: cvID("F1.1"), Test: "TestA", Line: 2}}) {
+			t.Fatalf("three-space heading = %+v, want the section and its entry", got)
+		}
+	})
+	t.Run("indented_heading_does_not_close", func(t *testing.T) {
+		for _, text := range []string{
+			"## Class variant evidence\n    ## Other\n- F1.1: `TestA`\n",
+			"## Class variant evidence\n\t## Other\n- F1.1: `TestA`\n",
+		} {
+			got := ClassVariantEvidence(text)
+			if !got.Found || !slices.Equal(got.Entries, []ClassVariantEntry{{ID: cvID("F1.1"), Test: "TestA", Line: 3}}) {
+				t.Fatalf("indented heading closed the section: %+v", got)
+			}
+		}
+	})
+	t.Run("indented_citation_neither_covers_nor_consumes_inventory", func(t *testing.T) {
+		indented := ClassVariantEvidence(cvSection("    - F1.1: `TestA`"))
+		if len(indented.Entries) != 0 || len(indented.Malformed) != 0 {
+			t.Fatalf("indented citation was read as an entry: %+v", indented)
+		}
+		if cover := indented.Coverage(1, []ClassVariantID{cvID("F1.1")}); cover.State != ClassVariantsIncomplete || !slices.Equal(cover.Missing, []ClassVariantID{cvID("F1.1")}) {
+			t.Fatalf("indented citation covered a variant: %+v", cover)
+		}
+		// 64 indented citations must not fill the 64-attempt inventory: the
+		// real entry after them is still read.
+		text := cvSection(append(slices.Repeat([]string{"    - F9.9: `Filler`"}, 64), "- F1.1: `TestA`")...)
+		got := ClassVariantEvidence(text)
+		if got.Truncated || !slices.Equal(got.Entries, []ClassVariantEntry{{ID: cvID("F1.1"), Test: "TestA", Line: 66}}) {
+			t.Fatalf("indented citations consumed the inventory: truncated=%v entries=%v", got.Truncated, got.Entries)
+		}
+		if cover := ClassVariantEvidence(cvSection("   - F1.1: `TestA`")).Coverage(1, []ClassVariantID{cvID("F1.1")}); cover.State != ClassVariantsComplete {
+			t.Fatalf("three-space citation did not cover: %+v", cover)
+		}
+	})
+	t.Run("indented_comment_opener_is_code", func(t *testing.T) {
+		got := ClassVariantEvidence("## Class variant evidence\n    <!--\n- F1.1: `TestA`\n-->\n- F2.1: `TestB`\n")
+		if !slices.Equal(got.Entries, []ClassVariantEntry{
+			{ID: cvID("F1.1"), Test: "TestA", Line: 3},
+			{ID: cvID("F2.1"), Test: "TestB", Line: 5},
+		}) {
+			t.Fatalf("indented comment opener hid evidence: %+v", got)
+		}
+	})
+}
+
+// TestClassVariantEvidenceCommentTransitions covers the F2 class: every
+// open/close marker of a line is tracked, not only the first one, so a close
+// followed by another opener keeps the next line hidden, while completely
+// closed comments leave the following evidence visible. A closing marker of an
+// already-active comment may be indented, and comment-only content never
+// opens or closes a section.
+func TestClassVariantEvidenceCommentTransitions(t *testing.T) {
+	tests := []struct {
+		name    string
+		text    string
+		found   bool
+		entries []ClassVariantEntry
+	}{
+		{
+			name:  "closed_then_reopened_comment_hides_next_line",
+			text:  "## Class variant evidence\n<!-- first --> <!-- second\n- F1.1: `Hidden`\n-->\n- F2.1: `Visible`\n",
+			found: true,
+			entries: []ClassVariantEntry{
+				{ID: cvID("F2.1"), Test: "Visible", Line: 5},
+			},
+		},
+		{
+			name:  "close_then_reopen_hides_next_line",
+			text:  "## Class variant evidence\n<!-- open\n--> <!-- again\n- F1.1: `Hidden`\n-->\n- F2.1: `Visible`\n",
+			found: true,
+			entries: []ClassVariantEntry{
+				{ID: cvID("F2.1"), Test: "Visible", Line: 6},
+			},
+		},
+		{
+			name:  "two_comments_closed_on_one_line_keep_evidence",
+			text:  "## Class variant evidence\n<!-- one --> <!-- two -->\n- F1.1: `Visible`\n",
+			found: true,
+			entries: []ClassVariantEntry{
+				{ID: cvID("F1.1"), Test: "Visible", Line: 3},
+			},
+		},
+		{
+			name:  "close_of_an_open_comment_then_another_closed_one",
+			text:  "## Class variant evidence\n<!-- one\n--> <!-- two -->\n- F1.1: `Visible`\n",
+			found: true,
+			entries: []ClassVariantEntry{
+				{ID: cvID("F1.1"), Test: "Visible", Line: 4},
+			},
+		},
+		{
+			name:  "indented_close_inside_comment_is_found",
+			text:  "## Class variant evidence\n<!-- open\n    -->\n- F1.1: `Visible`\n",
+			found: true,
+			entries: []ClassVariantEntry{
+				{ID: cvID("F1.1"), Test: "Visible", Line: 4},
+			},
+		},
+		{
+			name: "comment_only_heading_does_not_open_a_section",
+			text: "<!-- ## Class variant evidence -->\n- F1.1: `TestA`\n",
+		},
+		{
+			name:  "comment_only_heading_does_not_close_a_section",
+			text:  "## Class variant evidence\n<!-- ## Other -->\n- F1.1: `TestA`\n",
+			found: true,
+			entries: []ClassVariantEntry{
+				{ID: cvID("F1.1"), Test: "TestA", Line: 3},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassVariantEvidence(tc.text)
+			if got.Found != tc.found {
+				t.Fatalf("Found = %v, want %v", got.Found, tc.found)
+			}
+			if !slices.Equal(got.Entries, tc.entries) {
+				t.Fatalf("Entries = %v, want %v", got.Entries, tc.entries)
+			}
+		})
+	}
+}
+
 // TestClassVariantEvidenceInventoryBound covers the 64-attempt bound: exactly
 // 64 entries are complete, the 65th only sets truncation, and after the bound
 // no further line is recorded as valid, malformed or duplicate.
