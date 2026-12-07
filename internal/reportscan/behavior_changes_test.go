@@ -364,6 +364,16 @@ func TestBehaviorChangeCitationsCommentVisibility(t *testing.T) {
 	})
 }
 
+func TestBehaviorChangeCitationsDoNotJoinAcrossComments(t *testing.T) {
+	text := "## Behavior changes\n" +
+		"- <!-- split marker and reference --> `a.go:1`: description\n" +
+		"- `a.go:2`<!-- split reference and colon -->: description\n" +
+		"- `a.go:3`: <!-- before visible description --> description\n"
+	checkBehaviorCitations(t, text, true, []BehaviorChangeCitation{
+		behaviorCitation("a.go", 3, "- `a.go:3`: <!-- before visible description --> description"),
+	}, false)
+}
+
 // TestBehaviorChangeCitationsAttemptInventory pins the attempted-entry
 // inventory: every visible Markdown bullet marker consumes an attempt, while
 // only a dash supplies a citation.
