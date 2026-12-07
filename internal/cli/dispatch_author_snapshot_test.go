@@ -1088,3 +1088,202 @@ func TestDispatchAuthorReviewSnapshotOriginRecheck(t *testing.T) {
 		t.Fatalf("recreated source attributed %q", got)
 	}
 }
+
+// worktreeAdmin returns a linked worktree's own administrative Git directory
+// as Git reports it, before a test tampers with the registration.
+func (f snapshotAuthorFixture) worktreeAdmin(t *testing.T, worktree string) string {
+	t.Helper()
+	return filepath.Dir(f.originMarker(t, worktree))
+}
+
+// protectSecondWorktree adds a second linked worktree, captures it with its own
+// author and returns its path, snapshot and the marker state a later mismatch
+// must leave untouched.
+func protectSecondWorktree(t *testing.T, f snapshotAuthorFixture) (second string, snapshot string, marker string, state string) {
+	t.Helper()
+	second = filepath.Join(f.root, "second tree")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "add", "--detach", second)
+	f.authorBrief(t, "second-20200101T100000", "second-model", second)
+	secondObj := f.freezeNamed(t, f.env, "worker", "Second", second)
+	marker = f.originMarker(t, second)
+	state = markerState(t, marker)
+	if state == "absent" {
+		t.Fatal("second worktree has no marker to protect")
+	}
+	return second, secondObj["snapshot"], marker, state
+}
+
+// TestDispatchAuthorReviewSnapshotOriginBacklinkMismatch is the F1
+// regression: a linked checkout whose registration disagrees in either
+// direction with the admin record it selects must not attribute, must not
+// create a marker in the other worktree's admin directory, and must leave that
+// worktree's marker and attribution exactly as they were.
+func TestDispatchAuthorReviewSnapshotOriginBacklinkMismatch(t *testing.T) {
+	for _, mode := range []string{"source-dotgit", "admin-gitdir", "review"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			second, secondSnapshot, secondMarker, secondState := protectSecondWorktree(t, f)
+			f.authorBrief(t, "first-20200101T100000", "first-model", f.src)
+			firstMarker := f.originMarker(t, f.src)
+			firstState := markerState(t, firstMarker)
+			reviewSnapshot := ""
+			if mode == "review" {
+				obj := f.freezeNamed(t, f.env, "worker", "First", f.src)
+				if snapshotProvenanceRecord(t, obj["patch"]).SourceOrigin == "" {
+					t.Fatal("first capture recorded no origin")
+				}
+				reviewSnapshot = obj["snapshot"]
+				firstState = markerState(t, firstMarker)
+			}
+			switch mode {
+			case "source-dotgit", "review":
+				// The source's .git names the other worktree's admin record.
+				body, err := os.ReadFile(filepath.Join(second, ".git"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(f.src, ".git"), body, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "admin-gitdir":
+				// The selected admin record names the other worktree's .git.
+				body, err := os.ReadFile(filepath.Join(f.worktreeAdmin(t, second), "gitdir"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(f.worktreeAdmin(t, f.src), "gitdir"), body, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "review" {
+				if got := snapshotReviewAuthor(t, f.review(t, reviewSnapshot)); got != "" {
+					t.Fatalf("mismatched registration attributed %q", got)
+				}
+			} else {
+				obj := f.freezeNamed(t, f.env, "worker", "First", f.src)
+				record := snapshotProvenanceRecord(t, obj["patch"])
+				if record.Author != nil || record.SourceOrigin != "" {
+					t.Fatalf("mismatched registration recorded %+v", record)
+				}
+			}
+			if got := markerState(t, secondMarker); got != secondState {
+				t.Fatalf("other worktree marker changed: before=%s after=%s", secondState, got)
+			}
+			if got := markerState(t, firstMarker); got != firstState {
+				t.Fatalf("source worktree marker changed: before=%s after=%s", firstState, got)
+			}
+			if got := snapshotReviewAuthor(t, f.review(t, secondSnapshot)); got != "second-model" {
+				t.Fatalf("other worktree lost its attribution: %q", got)
+			}
+		})
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotOriginBacklinkStates covers backlink records
+// a capture must refuse as unavailable: it never follows them and never touches
+// either worktree's marker.
+func TestDispatchAuthorReviewSnapshotOriginBacklinkStates(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(t *testing.T, f snapshotAuthorFixture, srcAdmin, srcDotGit, second string)
+	}{
+		{name: "record-symlink", change: func(t *testing.T, f snapshotAuthorFixture, srcAdmin, _, second string) {
+			record := filepath.Join(srcAdmin, "gitdir")
+			if err := os.Remove(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(f.worktreeAdmin(t, second), "gitdir"), record); err != nil {
+				t.Skipf("record symlink unavailable: %v", err)
+			}
+		}},
+		{name: "record-alias", change: func(t *testing.T, _ snapshotAuthorFixture, srcAdmin, _, second string) {
+			alias := filepath.Join(srcAdmin, "alias")
+			if err := os.Symlink(filepath.Join(second, ".git"), alias); err != nil {
+				t.Skipf("record alias unavailable: %v", err)
+			}
+			writeRoleFixture(t, filepath.Join(srcAdmin, "gitdir"), alias+"\n")
+		}},
+		{name: "record-empty", change: func(t *testing.T, _ snapshotAuthorFixture, srcAdmin, _, _ string) {
+			writeRoleFixture(t, filepath.Join(srcAdmin, "gitdir"), "")
+		}},
+		{name: "record-no-newline", change: func(t *testing.T, _ snapshotAuthorFixture, srcAdmin, srcDotGit, _ string) {
+			writeRoleFixture(t, filepath.Join(srcAdmin, "gitdir"), srcDotGit)
+		}},
+		{name: "record-multiple-lines", change: func(t *testing.T, _ snapshotAuthorFixture, srcAdmin, srcDotGit, _ string) {
+			writeRoleFixture(t, filepath.Join(srcAdmin, "gitdir"), srcDotGit+"\n"+srcDotGit+"\n")
+		}},
+		{name: "record-oversized", change: func(t *testing.T, _ snapshotAuthorFixture, srcAdmin, _, _ string) {
+			writeRoleFixture(t, filepath.Join(srcAdmin, "gitdir"), strings.Repeat("a", snapshotOriginGitdirLimit)+"\n")
+		}},
+		{name: "dotgit-symlink", change: func(t *testing.T, _ snapshotAuthorFixture, _, srcDotGit, _ string) {
+			target := filepath.Join(filepath.Dir(srcDotGit), "dotgit-target")
+			body, err := os.ReadFile(srcDotGit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeRoleFixture(t, target, string(body))
+			if err := os.Remove(srcDotGit); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, srcDotGit); err != nil {
+				t.Skipf("dotgit symlink unavailable: %v", err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			second, secondSnapshot, secondMarker, secondState := protectSecondWorktree(t, f)
+			f.authorBrief(t, "first-20200101T100000", "first-model", f.src)
+			srcAdmin := f.worktreeAdmin(t, f.src)
+			srcMarker := filepath.Join(srcAdmin, snapshotOriginMarker)
+			tc.change(t, f, srcAdmin, filepath.Join(f.src, ".git"), second)
+			before := markerState(t, srcMarker)
+			obj := f.freezeNamed(t, f.env, "worker", "First", f.src)
+			record := snapshotProvenanceRecord(t, obj["patch"])
+			if record.Author != nil || record.SourceOrigin != "" {
+				t.Fatalf("unavailable backlink recorded %+v", record)
+			}
+			if after := markerState(t, srcMarker); after != before {
+				t.Fatalf("capture changed the source marker: before=%s after=%s", before, after)
+			}
+			if got := markerState(t, secondMarker); got != secondState {
+				t.Fatalf("other worktree marker changed: before=%s after=%s", secondState, got)
+			}
+			if got := snapshotReviewAuthor(t, f.review(t, secondSnapshot)); got != "second-model" {
+				t.Fatalf("other worktree lost its attribution: %q", got)
+			}
+		})
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotOriginBacklinkRelative covers the relative
+// gitdir form Git writes with worktree.useRelativePaths: the record is relative
+// to the admin directory and still names the source's own .git file.
+func TestDispatchAuthorReviewSnapshotOriginBacklinkRelative(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	rel := filepath.Join(f.root, "relative tree")
+	cmd := exec.Command("git", "worktree", "add", "--detach", "--relative-paths", rel)
+	cmd.Dir = f.repo
+	cmd.Env = f.env.List()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("host git cannot write a relative worktree registration: %v\n%s", err, out)
+	}
+	admin := f.worktreeAdmin(t, rel)
+	body, err := os.ReadFile(filepath.Join(admin, "gitdir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.IsAbs(strings.TrimSpace(string(body))) {
+		t.Fatalf("worktree registration is not relative: %q", body)
+	}
+	f.authorBrief(t, "relative-20200101T100000", "relative-model", rel)
+	obj := f.freezeNamed(t, f.env, "worker", "Relative", rel)
+	record := snapshotProvenanceRecord(t, obj["patch"])
+	if record.Author == nil || record.SourceOrigin == "" {
+		t.Fatalf("relative registration lost attribution: %+v", record)
+	}
+	if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "relative-model" {
+		t.Fatalf("relative registration attributed %q", got)
+	}
+}

@@ -38,9 +38,10 @@ var snapshotOriginBeforeRecheck func()
 // repository at main and returns that worktree's own administrative Git
 // directory, the only place its marker is read or written. A linked worktree
 // must own a direct entry under the canonical common directory's worktrees/
-// area; the primary worktree may use the common directory itself only when the
-// worktree listing proves it is the repository's primary root. No caller
-// supplies this path from a report or from capture provenance.
+// area whose gitdir backlink names this source's own .git file; the primary
+// worktree may use the common directory itself only when the worktree listing
+// proves it is the repository's primary root. No caller supplies this path
+// from a report or from capture provenance.
 func snapshotOriginDir(env platform.Env, main, source string) (string, bool) {
 	windows := runtime.GOOS == "windows"
 	info, err := os.Stat(source)
@@ -104,12 +105,83 @@ func snapshotOriginDir(env platform.Env, main, source string) (string, bool) {
 		}
 	} else if !snapshotPathsEqual(filepath.Dir(gitDir), filepath.Join(sourceCommon, "worktrees"), windows) || filepath.Base(gitDir) == "" {
 		return "", false
+	} else if !snapshotOriginBacklink(gitDir, resolved, windows) {
+		// A registered admin entry that does not name this source back is
+		// another instance's: no marker may be read or written there.
+		return "", false
 	}
 	dirInfo, err := os.Lstat(gitDir)
 	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
 		return "", false
 	}
 	return gitDir, true
+}
+
+// snapshotOriginGitdirLimit bounds the administrative backlink record: one
+// filesystem path and its newline, within the longest path Windows accepts.
+const snapshotOriginGitdirLimit = 32 << 10
+
+// snapshotOriginBacklink proves that admin is source's own administrative Git
+// directory and not merely a registered entry of the same repository: its
+// gitdir record must be a bounded, regular, non-linked file naming the
+// source's own regular .git file. Git writes that record absolute, or relative
+// to the admin directory when worktree.useRelativePaths is on, so both forms
+// are resolved; spaces are part of the path and only the final newline is
+// removed. The record is resolved by the filesystem, never lexically, and must
+// land exactly on the canonical .git file, so an alias that reaches another
+// worktree or an identity that cannot be proven rejects the directory. A
+// missing, malformed, oversized or linked record rejects it too. No marker is
+// read or written here.
+func snapshotOriginBacklink(admin, source string, windows bool) bool {
+	dotGit := filepath.Join(source, ".git")
+	if info, err := os.Lstat(dotGit); err != nil || !info.Mode().IsRegular() {
+		// A linked worktree's .git is a regular file; a link or a directory
+		// is not an identity this check can follow.
+		return false
+	}
+	root, err := openSnapshotRoot(admin)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	info, err := root.Lstat("gitdir")
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := root.OpenFile("gitdir", platform.ReadOnlyNonBlocking, 0)
+	if err != nil {
+		return false
+	}
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		file.Close()
+		return false
+	}
+	body, readErr := io.ReadAll(io.LimitReader(file, snapshotOriginGitdirLimit+1))
+	closeErr := file.Close()
+	current, err := root.Lstat("gitdir")
+	if readErr != nil || closeErr != nil || err != nil || !os.SameFile(opened, current) {
+		return false
+	}
+	if len(body) > snapshotOriginGitdirLimit {
+		return false
+	}
+	record, found := strings.CutSuffix(string(body), "\n")
+	if !found || record == "" || strings.ContainsAny(record, "\x00\r\n") {
+		return false
+	}
+	if filepath.VolumeName(record) != "" && !filepath.IsAbs(record) {
+		// A drive-relative spelling has no single meaning.
+		return false
+	}
+	if !filepath.IsAbs(record) {
+		record = admin + string(filepath.Separator) + record
+	}
+	resolved, err := filepath.EvalSymlinks(record)
+	if err != nil {
+		return false
+	}
+	return snapshotPathsEqual(resolved, dotGit, windows)
 }
 
 // snapshotOriginParse accepts exactly the written marker: 64 lowercase hex
