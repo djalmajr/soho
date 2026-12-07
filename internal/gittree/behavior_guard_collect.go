@@ -12,10 +12,10 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-// The bounds of one guard patch collection: at most guardPatchLimit patch
-// bytes and five seconds per call, whichever ends first with the caller's
-// context. The patch is read through a bounded writer, so Git output never
-// grows the caller's memory past the limit.
+// The bounds of one guard collection: at most guardPatchLimit captured bytes
+// and five seconds per call, whichever ends first with the caller's context.
+// Output is read through a bounded writer, so Git output never grows the
+// caller's memory past the limit.
 const (
 	guardPatchLimit   = 1 << 20
 	guardPatchTimeout = 5 * time.Second
@@ -33,10 +33,6 @@ const (
 // nil whenever the evidence is unavailable, so a caller never reads a partial
 // conclusion; a successful empty patch is available with no removals.
 func collectGuardRemovals(ctx context.Context, env platform.Env, tree, base, relPath string) ([]removedGuard, bool) {
-	git, ok := platform.FindExecutable("git", env, platform.Current())
-	if !ok {
-		return nil, false
-	}
 	ctx, cancel := context.WithTimeout(ctx, guardPatchTimeout)
 	defer cancel()
 	// The base is the caller's verified commit id and the path is trusted,
@@ -65,6 +61,42 @@ func collectGuardRemovals(ctx context.Context, env platform.Env, tree, base, rel
 		"--",
 		relPath,
 	}
+	capture, ok := captureGuardCommand(ctx, env, args)
+	if !ok {
+		return nil, false
+	}
+	return guardPatchEvidence(ctx, capture.waitErr, capture.readErr, capture.over, relPath, capture.data)
+}
+
+// guardCapture is one parent-owned bounded capture of a Git command's stdout:
+// the bytes kept within guardPatchLimit, whether the output overran that cap,
+// and the two completion errors the evidence decisions distinguish. A nil
+// waitErr and readErr with over false mean the direct process exited
+// successfully and the drain ended at a normal EOF.
+type guardCapture struct {
+	data    string
+	over    bool
+	waitErr error
+	readErr error
+}
+
+// captureGuardCommand runs one Git command in the collector's isolated
+// environment and captures its stdout through a parent-owned bounded writer.
+// It is the single bounded command runner the guard collectors share, so no
+// caller grows its own unbounded one.
+//
+// ok is false when Git cannot be found, the capture pipe cannot be
+// established or the command cannot be started. The caller's context bounds
+// process collection and draining together: a direct process that exits while
+// a descendant keeps the capture pipe open is still stopped at the deadline,
+// not when that descendant closes it. The returned capture is the raw
+// completion state; the caller decides the evidence from it and from its own
+// context, exactly as the patch and inventory decisions do.
+func captureGuardCommand(ctx context.Context, env platform.Env, args []string) (guardCapture, bool) {
+	git, ok := platform.FindExecutable("git", env, platform.Current())
+	if !ok {
+		return guardCapture{}, false
+	}
 	cmd := exec.CommandContext(ctx, git, args...)
 	// collectorGitEnv drops every inherited GIT_* selector and override, so
 	// neither the caller's repository metadata, object stores, config nor
@@ -74,28 +106,28 @@ func collectGuardRemovals(ctx context.Context, env platform.Env, tree, base, rel
 	// writer that would need its own copy pipe.
 	readEnd, writeEnd, err := os.Pipe()
 	if err != nil {
-		return nil, false
+		return guardCapture{}, false
 	}
 	cmd.Stdout = writeEnd
-	patch := &boundedPatch{limit: guardPatchLimit}
+	output := &boundedOutput{limit: guardPatchLimit}
 	if err := cmd.Start(); err != nil {
 		_ = readEnd.Close()
 		_ = writeEnd.Close()
-		return nil, false
+		return guardCapture{}, false
 	}
 	// The parent keeps only the read end, so it owns when the capture stops;
 	// the child and any descendant it starts share the write end.
 	if err := writeEnd.Close(); err != nil {
 		_ = readEnd.Close()
 		_ = cmd.Wait()
-		return nil, false
+		return guardCapture{}, false
 	}
 	// The parent-owned reader reuses io.Copy: it reports nil only at a normal
 	// EOF, so a read error after a valid prefix stays distinguishable from a
 	// complete drain.
 	readErrCh := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(patch, readEnd)
+		_, err := io.Copy(output, readEnd)
 		_ = readEnd.Close()
 		readErrCh <- err
 	}()
@@ -112,15 +144,15 @@ func collectGuardRemovals(ctx context.Context, env platform.Env, tree, base, rel
 		case <-ctx.Done():
 			_ = readEnd.Close()
 			<-readErrCh
-			return nil, false
+			return guardCapture{}, false
 		}
 	case <-ctx.Done():
 		_ = readEnd.Close()
 		waitErr = <-waitDone
 		<-readErrCh
-		return nil, false
+		return guardCapture{}, false
 	}
-	return guardPatchEvidence(ctx, waitErr, readErr, patch.over, relPath, patch.buf.String())
+	return guardCapture{data: output.buf.String(), over: output.over, waitErr: waitErr, readErr: readErr}, true
 }
 
 // collectorGitEnv is the collector's private subprocess environment: every
@@ -162,17 +194,17 @@ func guardPatchEvidence(ctx context.Context, waitErr, readErr error, over bool, 
 	return audit.removals, true
 }
 
-// boundedPatch keeps the first limit bytes written and records any overrun.
+// boundedOutput keeps the first limit bytes written and records any overrun.
 // It always reports a full write, so the child runs to its own end instead of
 // failing on a short write, and the overrun is decided by the collector, never
 // by the truncated prefix.
-type boundedPatch struct {
+type boundedOutput struct {
 	buf   bytes.Buffer
 	limit int
 	over  bool
 }
 
-func (p *boundedPatch) Write(b []byte) (int, error) {
+func (p *boundedOutput) Write(b []byte) (int, error) {
 	if free := p.limit - p.buf.Len(); free < len(b) {
 		if free > 0 {
 			p.buf.Write(b[:free])
