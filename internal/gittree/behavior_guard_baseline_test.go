@@ -6,9 +6,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // baselineFixture is one real Git repository, built by the collector fixture,
@@ -379,4 +382,159 @@ func TestBehaviorGuardDispatchBaselineIsolation(t *testing.T) {
 		f.repo.run(t, "replace", f.head, other)
 		f.wantBaseline(t, []string{})
 	})
+}
+
+// TestBehaviorGuardDispatchBaselineWriter drives the real writer instead of a
+// hand-built sidecar: Snapshot captures the worktree and Preserve persists it
+// exactly as dispatch does (dispatchCaptureGit calls both), and the baseline
+// reader is fed only the sidecar and companion they produced. The size cap is
+// the writer's own mutable cap, lowered around one sequential fixture and
+// restored by cleanup, so the over-limit shape is what Snapshot actually
+// returns, never edited JSON.
+func TestBehaviorGuardDispatchBaselineWriter(t *testing.T) {
+	capBefore := SnapshotMaxBytes
+	t.Run("preserved snapshot reaches the baseline", func(t *testing.T) {
+		f := newBaselineFixture(t)
+		f.repo.write(t, "README.md", "dirty at dispatch\n")
+		fields := Snapshot(f.repo.env, f.tree)
+		if fields == nil {
+			t.Fatal("writer snapshot unavailable")
+		}
+		if over, _ := fields.Get("git_snapshot_over_limit"); over == true {
+			t.Fatal("writer capped a snapshot that fits")
+		}
+		value, ok := fields.Get("git_snapshot")
+		written, isObject := value.(*jsonjs.Object)
+		if !ok || !isObject {
+			t.Fatalf("writer snapshot = %v (%T), want a dirty-path object", value, value)
+		}
+		fingerprint, _ := written.Get("README.md")
+		if text, isString := fingerprint.(string); !isString || text == "" {
+			t.Fatalf("writer fingerprint of README.md = %v, want a non-empty string", fingerprint)
+		}
+		f.write(t, f.fields())
+		Preserve(f.sidecar, fields)
+		persisted := readSidecarInspect(f.sidecar)
+		if persisted == nil {
+			t.Fatal("preserved sidecar is unreadable")
+		}
+		if inline, ok := persisted.Get("git_snapshot"); ok {
+			t.Fatalf("Preserve kept the snapshot inline: %v", inline)
+		}
+		if marker, _ := persisted.Get("git_snapshot_file"); marker != true {
+			t.Fatalf("Preserve did not mark the external snapshot: %v", marker)
+		}
+		raw, err := os.ReadFile(f.sidecar + ".snapshot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := jsonjs.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		companion, isObject := parsed.(*jsonjs.Object)
+		if !isObject {
+			t.Fatalf("companion = %T, want an object", parsed)
+		}
+		if got, _ := companion.Get("README.md"); got != fingerprint {
+			t.Fatalf("companion fingerprint = %v, want the writer's %v", got, fingerprint)
+		}
+		f.wantBaseline(t, []string{"README.md"})
+	})
+	t.Run("over the writer cap is not admitted", func(t *testing.T) {
+		t.Cleanup(func() { SnapshotMaxBytes = capBefore })
+		f := newBaselineFixture(t)
+		f.repo.write(t, "README.md", "dirty at dispatch\n")
+		uncapped := Snapshot(f.repo.env, f.tree)
+		if uncapped == nil {
+			t.Fatal("writer snapshot unavailable")
+		}
+		value, _ := uncapped.Get("git_snapshot")
+		written, isObject := value.(*jsonjs.Object)
+		if !isObject {
+			t.Fatalf("writer snapshot = %v (%T), want an object", value, value)
+		}
+		// One byte under the serialized size of this fixture's snapshot: the
+		// writer's own comparison crosses, not a guessed size.
+		SnapshotMaxBytes = len(jsonjs.Stringify(written)) + 1 - 1
+		fields := Snapshot(f.repo.env, f.tree)
+		if fields == nil {
+			t.Fatal("writer snapshot unavailable at the lowered cap")
+		}
+		if over, _ := fields.Get("git_snapshot_over_limit"); over != true {
+			t.Fatalf("writer over-limit flag = %v, want true at cap %d", over, SnapshotMaxBytes)
+		}
+		if inline, ok := fields.Get("git_snapshot"); ok {
+			t.Fatalf("writer returned a snapshot over the cap: %v", inline)
+		}
+		f.write(t, f.fields())
+		Preserve(f.sidecar, fields)
+		persisted := readSidecarInspect(f.sidecar)
+		if persisted == nil {
+			t.Fatal("preserved sidecar is unreadable")
+		}
+		if inline, ok := persisted.Get("git_snapshot"); ok {
+			t.Fatalf("over-limit snapshot persisted inline: %v", inline)
+		}
+		if marker, _ := persisted.Get("git_snapshot_file"); marker == true {
+			t.Fatalf("over-limit snapshot persisted a companion marker: %v", marker)
+		}
+		if _, err := os.Stat(f.sidecar + ".snapshot"); !os.IsNotExist(err) {
+			t.Fatalf("companion exists after an over-limit snapshot: %v", err)
+		}
+		f.wantUnavailable(t)
+	})
+	if SnapshotMaxBytes != capBefore {
+		t.Fatalf("writer cap not restored: %d, want %d", SnapshotMaxBytes, capBefore)
+	}
+}
+
+// baselineProbeDelay is long enough to lose against the reader's unchanged
+// per-probe allowance and finite, so a killed probe is distinguishable from an
+// accepted delayed reply and the cooperative child always ends by itself.
+const baselineProbeDelay = 10 * time.Second
+
+// TestBehaviorGuardDispatchBaselineProbeTimeout drives the reader's real probe
+// path with a cooperative fake Git that cannot answer inside the unchanged
+// five-second allowance: the baseline is unavailable, the delayed reply never
+// decides it, and no later probe runs. A cooperative child says nothing about
+// an arbitrary hostile process.
+func TestBehaviorGuardDispatchBaselineProbeTimeout(t *testing.T) {
+	f := newBaselineFixture(t)
+	f.accepted(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	first := []string{"--no-replace-objects", "-C", f.tree, "--no-pager", "rev-parse", "--show-toplevel"}
+	if _, err := fakecli.Install(t, bin, "git", []fakecli.Rule{
+		{Argv: first, Stdout: f.tree + "\n", Delay: int(baselineProbeDelay / time.Millisecond)},
+		{AnyArgs: true, Stdout: f.head + "\n"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR"} {
+		env[key] = dir
+	}
+	env["PATH"] = bin
+	start := time.Now()
+	got, ok := readGuardDispatchBaseline(f.sidecar, env)
+	elapsed := time.Since(start)
+	t.Logf("baseline probe returned at +%s: available=%t baseline=%+v", elapsed, ok, got)
+	if ok || !reflect.DeepEqual(got, guardDispatchBaseline{}) {
+		t.Fatalf("baseline admitted by a probe that did not answer: %+v", got)
+	}
+	if elapsed < guardPatchTimeout-500*time.Millisecond {
+		t.Fatalf("probe returned at +%s, before the %s allowance", elapsed, guardPatchTimeout)
+	}
+	if elapsed >= baselineProbeDelay {
+		t.Fatalf("probe returned at +%s, after the delayed reply at %s", elapsed, baselineProbeDelay)
+	}
+	calls, err := fakecli.ReadCallsForConfig(filepath.Join(bin, "git.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || !reflect.DeepEqual(calls[0].Argv, first) {
+		t.Fatalf("probes = %d %#v, want only the first %#v", len(calls), calls, first)
+	}
 }
