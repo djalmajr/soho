@@ -278,6 +278,136 @@ func TestBehaviorChangeCitationsBound(t *testing.T) {
 	}
 }
 
+// checkBehaviorCitations asserts the whole result of one report text.
+func checkBehaviorCitations(t *testing.T, text string, found bool, citations []BehaviorChangeCitation, truncated bool) {
+	t.Helper()
+	got := BehaviorChangeCitations(text)
+	if got.Found != found {
+		t.Fatalf("Found = %v, want %v", got.Found, found)
+	}
+	want := citations
+	if want == nil {
+		want = []BehaviorChangeCitation{}
+	}
+	if !reflect.DeepEqual(got.Citations, want) {
+		t.Fatalf("Citations = %#v, want %#v", got.Citations, want)
+	}
+	if got.Truncated != truncated {
+		t.Fatalf("Truncated = %v, want %v", got.Truncated, truncated)
+	}
+}
+
+// TestBehaviorChangeCitationsCommentVisibility covers the hidden-comment class
+// variants: comment-only descriptions never disclose, inline code spans keep a
+// comment marker literal, a marker in a literal path is preserved, and an
+// unmatched delimiter leaves a real comment in force.
+func TestBehaviorChangeCitationsCommentVisibility(t *testing.T) {
+	t.Run("F1.1", func(t *testing.T) {
+		// A closed and an open comment give no visible description; the open
+		// one still hides later lines until it closes.
+		text := "## Behavior changes\n" +
+			"- `a.go:1`: <!-- hidden -->\n" +
+			"- `a.go:2`: <!-- open\n" +
+			"-->\n" +
+			"- `a.go:3`: visible\n"
+		checkBehaviorCitations(t, text, true, []BehaviorChangeCitation{
+			behaviorCitation("a.go", 3, "- `a.go:3`: visible"),
+		}, false)
+	})
+
+	t.Run("F1.2", func(t *testing.T) {
+		// Complete code spans, including a multi-backtick delimiter, keep the
+		// opener literal so later citations and the section boundary stay
+		// visible.
+		text := "## Behavior changes\n" +
+			"- `a.go:1`: example `<!--` stays literal\n" +
+			"- `a.go:2`: multi ``x <!-- y`` stays literal\n" +
+			"## Next `<!--`\n" +
+			"- `b.go:3`: outside the section\n"
+		checkBehaviorCitations(t, text, true, []BehaviorChangeCitation{
+			behaviorCitation("a.go", 1, "- `a.go:1`: example `<!--` stays literal"),
+			behaviorCitation("a.go", 2, "- `a.go:2`: multi ``x <!-- y`` stays literal"),
+		}, false)
+	})
+
+	t.Run("F1.3", func(t *testing.T) {
+		// A marker inside the path's code span is literal and keeps the exact
+		// path; a trailing comment preserves the visible disclosure and its
+		// original source line.
+		text := "## Behavior changes\n" +
+			"- `dir/a.go<!--x:1`: marker in path\n" +
+			"- `b.go:2`: visible <!-- trailing -->\n"
+		checkBehaviorCitations(t, text, true, []BehaviorChangeCitation{
+			behaviorCitation("dir/a.go<!--x", 1, "- `dir/a.go<!--x:1`: marker in path"),
+			behaviorCitation("b.go", 2, "- `b.go:2`: visible <!-- trailing -->"),
+		}, false)
+	})
+
+	t.Run("F1.4", func(t *testing.T) {
+		// An unmatched backtick run is literal and does not suppress the real
+		// comment after it; transitions, fences outside comments and the final
+		// visible line keep working.
+		text := "## Behavior changes\n" +
+			"- `a.go:1`: unmatched ` <!-- open\n" +
+			"- `a.go:2`: hidden\n" +
+			"--> <!-- again\n" +
+			"- `a.go:3`: hidden\n" +
+			"-->\n" +
+			"```\n" +
+			"- `a.go:4`: fenced <!-- no comment\n" +
+			"```\n" +
+			"- `a.go:5`: visible\n"
+		checkBehaviorCitations(t, text, true, []BehaviorChangeCitation{
+			behaviorCitation("a.go", 1, "- `a.go:1`: unmatched ` <!-- open"),
+			behaviorCitation("a.go", 5, "- `a.go:5`: visible"),
+		}, false)
+	})
+}
+
+// TestBehaviorChangeCitationsAttemptInventory pins the attempted-entry
+// inventory: every visible Markdown bullet marker consumes an attempt, while
+// only a dash supplies a citation.
+func TestBehaviorChangeCitationsAttemptInventory(t *testing.T) {
+	section := func(entries ...string) string {
+		return "## Behavior changes\n" + strings.Join(entries, "\n") + "\n"
+	}
+	repeated := func(line string, n int) []string {
+		entries := make([]string, n)
+		for i := range entries {
+			entries[i] = fmt.Sprintf(line, i)
+		}
+		return entries
+	}
+	const valid = "- `a.go:1`: later"
+
+	t.Run("F2.1", func(t *testing.T) {
+		// 128 malformed star/plus attempts exhaust the inventory, so the
+		// following valid-looking dash is not read.
+		mixed := append(repeated("* malformed star %d", 64), repeated("+ malformed plus %d", 64)...)
+		checkBehaviorCitations(t, section(append(mixed, valid)...), true, nil, true)
+
+		// Control: as the 128th attempt the dash is still read.
+		checkBehaviorCitations(t, section(append(mixed[:127], valid)...), true, []BehaviorChangeCitation{
+			behaviorCitation("a.go", 1, valid),
+		}, false)
+	})
+
+	t.Run("F2.2", func(t *testing.T) {
+		// The exact boundary holds for alternate markers alone.
+		checkBehaviorCitations(t, section(repeated("* malformed %d", 128)...), true, nil, false)
+		checkBehaviorCitations(t, section(repeated("* malformed %d", 129)...), true, nil, true)
+
+		// Mixed list entries share the inventory, and a citation-shaped star
+		// or plus entry is an attempt, never a citation.
+		mixed := repeated("* star %d", 42)
+		mixed = append(mixed, repeated("+ plus %d", 42)...)
+		mixed = append(mixed, repeated("- dash %d", 42)...)
+		mixed = append(mixed[:126], "* `b.go:2`: star shape", "+ `c.go:3`: plus shape")
+		checkBehaviorCitations(t, section(append(mixed, valid)...), true, nil, true)
+		checkBehaviorCitations(t, section("* `b.go:2`: star shape", "+ `c.go:3`: plus shape"), true, nil, false)
+	})
+}
+
 // TestBehaviorChangeCitationsLiteral proves the reference stays literal: a
 // path is never opened and a description is never executed.
 func TestBehaviorChangeCitationsLiteral(t *testing.T) {

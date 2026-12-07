@@ -29,14 +29,23 @@ type BehaviorChangeCitationsResult struct {
 	Truncated bool
 }
 
-// behaviorEntryBulletRE is a dash bullet at the entry indentation. It is the
-// only marker an entry can use; a star or plus bullet is a list line without
-// the form, not an attempted entry.
+// behaviorEntryBulletRE is a dash bullet at the entry indentation. Only a dash
+// can introduce a citation; a star or plus bullet is an attempt without the
+// citation form.
 var behaviorEntryBulletRE = regexp.MustCompile(`^ {0,3}-[ \t]+`)
+
+// behaviorAttemptBulletRE is any Markdown list bullet at the entry
+// indentation. Every match consumes one bounded attempt, even when the entry is
+// malformed, because the inventory counts attempted entries, not citations.
+var behaviorAttemptBulletRE = regexp.MustCompile(`^ {0,3}[-*+][ \t]+`)
 
 // maxBehaviorChangeEntries bounds how many attempted bullet entries the reader
 // inspects: the 129th attempt is reported as truncation and never parsed.
 const maxBehaviorChangeEntries = 128
+
+// behaviorHidden marks a byte of a masked line that belongs to an HTML comment
+// outside an inline code span.
+const behaviorHidden byte = 0
 
 // behaviorLineWalker tracks the fenced code block, indented code and HTML
 // comment state of a report while the Behavior changes section is read. It is
@@ -48,53 +57,138 @@ type behaviorLineWalker struct {
 	inComment bool
 }
 
+// behaviorSpan is a half-open byte range of a report line.
+type behaviorSpan struct {
+	start int
+	end   int
+}
+
 // advance updates the walker for one report line (without its line ending) and
-// reports whether the line is visible content: not inside a fenced code block,
-// an indented code line, or an HTML comment that started earlier or opens here.
-func (w *behaviorLineWalker) advance(line string) bool {
+// reports whether the line starts visible together with the line where every
+// HTML comment outside a complete inline code span is masked by behaviorHidden.
+// Comment delimiters inside a code span stay literal, and a backtick run
+// without an equal-length closing run stays literal too.
+func (w *behaviorLineWalker) advance(line string) (bool, string) {
 	if w.inFence {
 		if close := fenceClose.FindStringSubmatch(line); close != nil && close[1][0] == w.fenceChar && len(close[1]) >= w.fenceLen {
 			w.inFence = false
 		}
-		return false
+		return false, ""
 	}
-	if w.inComment {
-		// A line that starts hidden stays hidden even when the comment closes
-		// midway, but every transition is followed so a consecutive
-		// "--><!--" leaves the walker inside the second comment.
-		w.scanComments(line)
-		return false
+	startsHidden := w.inComment
+	if !startsHidden {
+		if behaviorIndentedCode(line) {
+			return false, ""
+		}
+		if open := fenceOpen.FindStringSubmatch(line); open != nil {
+			w.inFence, w.fenceChar, w.fenceLen = true, open[1][0], len(open[1])
+			return false, ""
+		}
 	}
-	if behaviorIndentedCode(line) {
-		return false
-	}
-	if open := fenceOpen.FindStringSubmatch(line); open != nil {
-		w.inFence, w.fenceChar, w.fenceLen = true, open[1][0], len(open[1])
-		return false
-	}
-	w.scanComments(line)
-	return true
+	return !startsHidden, w.maskComments(line)
 }
 
-// scanComments follows every HTML comment transition on the line in order.
-func (w *behaviorLineWalker) scanComments(line string) {
+// behaviorBacktickRun is one maximal backtick run of a line.
+type behaviorBacktickRun struct {
+	start  int
+	length int
+}
+
+// maskComments replaces every HTML comment on the line outside a complete
+// inline code span with behaviorHidden and follows every transition in order,
+// so consecutive "--><!--" sequences leave the walker in the second comment. A
+// run of n backticks opens a span only when a later run of exactly n backticks
+// closes it; the next equal run of each length is precomputed, so the scan
+// stays linear in the line length even with many unmatched runs.
+func (w *behaviorLineWalker) maskComments(line string) string {
+	runs := behaviorBacktickRuns(line)
+	closing := behaviorEqualRunClosers(runs)
+	hiddenFrom := -1
+	if w.inComment {
+		hiddenFrom = 0
+	}
+	var hidden []behaviorSpan
+	run := 0
 	for i := 0; i < len(line); {
 		if w.inComment {
 			end := strings.Index(line[i:], "-->")
 			if end < 0 {
-				return
+				break
 			}
 			w.inComment = false
 			i += end + 3
+			hidden = append(hidden, behaviorSpan{hiddenFrom, i})
+			hiddenFrom = -1
 			continue
 		}
-		open := strings.Index(line[i:], "<!--")
-		if open < 0 {
-			return
+		for run < len(runs) && runs[run].start < i {
+			run++
 		}
-		w.inComment = true
-		i += open + 4
+		if run < len(runs) && runs[run].start == i {
+			if close := closing[run]; close >= 0 {
+				i = runs[close].start + runs[close].length
+				run = close + 1
+			} else {
+				i += runs[run].length
+				run++
+			}
+			continue
+		}
+		if strings.HasPrefix(line[i:], "<!--") {
+			w.inComment = true
+			hiddenFrom = i
+			i += 4
+			continue
+		}
+		i++
 	}
+	if w.inComment && hiddenFrom >= 0 {
+		hidden = append(hidden, behaviorSpan{hiddenFrom, len(line)})
+	}
+	if len(hidden) == 0 {
+		return line
+	}
+	masked := []byte(line)
+	for _, span := range hidden {
+		for i := span.start; i < span.end; i++ {
+			masked[i] = behaviorHidden
+		}
+	}
+	return string(masked)
+}
+
+// behaviorBacktickRuns lists the maximal backtick runs of a line in order.
+func behaviorBacktickRuns(line string) []behaviorBacktickRun {
+	var runs []behaviorBacktickRun
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			i++
+			continue
+		}
+		start := i
+		for i < len(line) && line[i] == '`' {
+			i++
+		}
+		runs = append(runs, behaviorBacktickRun{start: start, length: i - start})
+	}
+	return runs
+}
+
+// behaviorEqualRunClosers returns, for each run, the index of the next run with
+// the same length, or -1. A run inside a span closed earlier is never an
+// opener because the scan skips it.
+func behaviorEqualRunClosers(runs []behaviorBacktickRun) []int {
+	closing := make([]int, len(runs))
+	next := map[int]int{}
+	for i := len(runs) - 1; i >= 0; i-- {
+		closer, ok := next[runs[i].length]
+		if !ok {
+			closer = -1
+		}
+		closing[i] = closer
+		next[runs[i].length] = i
+	}
+	return closing
 }
 
 // behaviorIndentedCode reports a line indented four columns or more: four
@@ -119,16 +213,18 @@ func behaviorIndentedCode(line string) bool {
 //
 //   - `path/to/file.go:12`: description of the behavior change
 //
-// outside fenced and indented code and HTML comments. The heading is
-// case-insensitive with an optional closing hash sequence, and the section
-// ends at the next visible level-one or level-two heading. Entries and
-// headings take zero to three leading ASCII spaces. The backticked content is
-// a single repo-relative slash-separated path and a canonical positive
-// old-side line, split at the final colon, so ordinary file names with spaces
-// work; absolute paths, traversal components and backslashes are rejected. The
-// description must be nonblank. The reader is pure: it opens no path and runs
-// no description text. Pairs are returned literally and de-duplicated in
-// report order; at most 128 attempted entries are inspected. A missing
+// outside fenced and indented code, HTML comments and complete inline code
+// spans. The heading is case-insensitive with an optional closing hash
+// sequence, and the section ends at the next visible level-one or level-two
+// heading. Entries and headings take zero to three leading ASCII spaces. The
+// backticked content is a single repo-relative slash-separated path and a
+// canonical positive old-side line, split at the final colon, so ordinary file
+// names with spaces work; absolute paths, traversal components and backslashes
+// are rejected. The description must have visible nonblank text. The reader is
+// pure: it opens no path and runs no description text. Pairs are returned
+// literally and de-duplicated in report order; at most 128 attempted entries
+// are inspected, counting every visible Markdown dash, star or plus bullet even
+// when malformed, while only a dash bullet can yield a citation. A missing
 // section, an empty section and an "n/a" line yield no citations.
 func BehaviorChangeCitations(text string) BehaviorChangeCitationsResult {
 	out := BehaviorChangeCitationsResult{Citations: []BehaviorChangeCitation{}}
@@ -144,7 +240,8 @@ func BehaviorChangeCitations(text string) BehaviorChangeCitationsResult {
 	}]bool{}
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSuffix(raw, "\r")
-		if !walker.advance(line) {
+		visible, masked := walker.advance(line)
+		if !visible {
 			continue
 		}
 		if heading := limitHeadingRE.FindStringSubmatch(line); heading != nil {
@@ -156,7 +253,7 @@ func BehaviorChangeCitations(text string) BehaviorChangeCitationsResult {
 			}
 			continue
 		}
-		if !inSection || !behaviorEntryBulletRE.MatchString(line) {
+		if !inSection || !behaviorAttemptBulletRE.MatchString(masked) {
 			continue
 		}
 		attempts++
@@ -164,10 +261,11 @@ func BehaviorChangeCitations(text string) BehaviorChangeCitationsResult {
 			out.Truncated = true
 			break
 		}
-		citation, ok := parseBehaviorChangeCitation(line)
+		citation, ok := parseBehaviorChangeCitation(masked)
 		if !ok {
 			continue
 		}
+		citation.Line = strings.TrimSpace(line)
 		key := struct {
 			path string
 			line int
@@ -181,8 +279,12 @@ func BehaviorChangeCitations(text string) BehaviorChangeCitationsResult {
 	return out
 }
 
-// parseBehaviorChangeCitation reads one entry line: a dash bullet, one
-// backticked literal, a colon and a nonblank description.
+// parseBehaviorChangeCitation reads one masked entry line: a dash bullet, one
+// backticked literal, a colon and a description with visible text. Comment
+// text is masked, so a fully hidden description does not count, and a mask
+// inside the backticked literal rejects the entry instead of assembling a
+// citation from tokens separated by a comment. The caller restores the
+// original source line.
 func parseBehaviorChangeCitation(line string) (BehaviorChangeCitation, bool) {
 	bullet := behaviorEntryBulletRE.FindStringIndex(line)
 	if bullet == nil {
@@ -198,7 +300,13 @@ func parseBehaviorChangeCitation(line string) (BehaviorChangeCitation, bool) {
 	}
 	content := body[1 : 1+end]
 	rest := body[2+end:]
-	if rest == "" || rest[0] != ':' || strings.TrimSpace(rest[1:]) == "" {
+	if rest == "" || rest[0] != ':' {
+		return BehaviorChangeCitation{}, false
+	}
+	if strings.TrimSpace(strings.ReplaceAll(rest[1:], string(behaviorHidden), "")) == "" {
+		return BehaviorChangeCitation{}, false
+	}
+	if strings.IndexByte(content, behaviorHidden) >= 0 {
 		return BehaviorChangeCitation{}, false
 	}
 	colon := strings.LastIndexByte(content, ':')
@@ -213,7 +321,7 @@ func parseBehaviorChangeCitation(line string) (BehaviorChangeCitation, bool) {
 	if !repoRelativeCitationPath(path) {
 		return BehaviorChangeCitation{}, false
 	}
-	return BehaviorChangeCitation{Path: path, OldLine: oldLine, Line: strings.TrimSpace(line)}, true
+	return BehaviorChangeCitation{Path: path, OldLine: oldLine}, true
 }
 
 // canonicalPositiveLine accepts only the decimal form of a positive integer
