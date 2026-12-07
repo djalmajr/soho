@@ -165,18 +165,69 @@ func TestDoctorCodexHooksWindowsCommands(t *testing.T) {
 			}
 			tm6Write(t, path, string(raw))
 			code, out, stderr := runIn(t, []string{"doctor"}, env, repo)
-			for _, line := range strings.Split(out+"\n"+stderr, "\n") {
-				// The stack-parts lines report the managed files against the
-				// current setup text; they are not about the Windows commands.
-				if strings.Contains(line, "hooks differ from the current setup text") || strings.Contains(line, "hooks unreadable or unpaired") {
-					continue
-				}
-				if strings.Contains(line, "warn") && strings.Contains(strings.ToLower(line), "hook") {
-					t.Fatalf("unexpected hook warning: %s\n%s", line, out)
-				}
-			}
+			assertNoCodexHookWarning(t, out, stderr)
 			if code != 0 || strings.Contains(out, "review (codex) is not protected") || strings.Contains(out, "review (codex) is missing") || strings.Contains(stderr, "review (codex)") {
 				t.Fatalf("%s code=%d out=%s stderr=%s", tc.name, code, out, stderr)
+			}
+		})
+	}
+	t.Run("unrelated hook path", func(t *testing.T) {
+		// A doctor warning unrelated to Codex hooks can carry "hook" in a
+		// filesystem path: the .tmp/ size warning names this fixture, whose
+		// directory holds the test name, and the test name holds "Hooks".
+		// The check must key on the diagnostic text, never on the word.
+		tm6Write(t, filepath.Join(repo, ".agents", "soho.conf"), "tmp_max_size_mb=1\n")
+		tm6Write(t, filepath.Join(repo, ".tmp", "stale.log"), strings.Repeat("x", 2*1024*1024))
+		code, out, stderr := runIn(t, []string{"doctor"}, env, repo)
+		unrelated := ""
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "above tmp_max_size_mb=1") {
+				unrelated = line
+			}
+		}
+		if code != 0 || unrelated == "" || !strings.Contains(strings.ToLower(unrelated), "hook") {
+			t.Fatalf("fixture did not produce the unrelated hook-path warning: code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		assertNoCodexHookWarning(t, out, stderr)
+	})
+}
+
+// assertNoCodexHookWarning fails on a Codex inbound-hook diagnostic from
+// doctor.
+func assertNoCodexHookWarning(t *testing.T, out, stderr string) {
+	t.Helper()
+	for _, line := range strings.Split(out+"\n"+stderr, "\n") {
+		if codexHookWarning(line) {
+			t.Fatalf("unexpected Codex hook warning: %s\n%s", line, out)
+		}
+	}
+}
+
+// codexHookWarning matches the Codex inbound-hook diagnostics doctor prints
+// for a roster agent. It never matches the word "hook" alone: an unrelated
+// warning can carry it in a filesystem path (the fixture directory, a
+// hooks.json file).
+func codexHookWarning(line string) bool {
+	return strings.Contains(line, "(codex) is not protected") || strings.Contains(line, "(codex) is missing")
+}
+
+func TestCodexHookWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"not protected", "warn   review (codex) is not protected: no 'soho hook reminder --codex' in UserPromptSubmit (run 'soho setup')", true},
+		{"missing commands", "warn   review (codex) is missing 'soho hook reminder --codex' in UserPromptSubmit and 'soho hook doctor --codex' in SessionStart (run 'soho setup')", true},
+		// The v0.6.0 failure: a leftover warning whose path carries the
+		// fixture's "Hooks" test name is not a Codex hook problem.
+		{"unrelated leftover names the fixture", "warn   leftover /tmp entries of project 'repo': 1 entry, 728 B (mtime 24h+); task temporaries belong under /private/var/folders/f2/r857c16x45z6p82wsq_0d_v00000gp/T/soho-cli-suite-2483223888/tmp/TestDoctorCodexHooksWindowsCommands287990310/001/repo/.tmp/<task>", false},
+		{"stack parts name hooks.json", "warn   hooks differ from the current setup text: /tmp/TestDoctorCodexHooksWindowsCommands/001/repo/.codex/hooks.json", false},
+		{"ok line", "ok     Claude hooks present in .claude/settings.json", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := codexHookWarning(tc.line); got != tc.want {
+				t.Fatalf("codexHookWarning(%q) = %t, want %t", tc.line, got, tc.want)
 			}
 		})
 	}
