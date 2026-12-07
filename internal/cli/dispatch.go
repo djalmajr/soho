@@ -696,10 +696,16 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if roleFile == "" {
 		core.DieFriction(fmt.Sprintf("unknown role '%s' (run: soho roles)", role)+core.UnknownRoleHint(role, env, cwd), 3, frictionLogPath, "dispatch")
 	}
-	briefRaw, err := platform.ReadTextFile(brief)
+	// SOH-534: one snapshot serves the digest, the variant IDs and the
+	// composed prompt. A caller's edit while a --compact dispatch is pending
+	// can then no longer make the sidecar describe a different brief from
+	// the one sent. The digest keeps the raw bytes; composition and parsing
+	// use the same normalized text ReadTextFile produced.
+	briefBytes, err := os.ReadFile(brief)
 	if err != nil {
 		core.DieFriction("could not read brief: "+brief, 2, frictionLogPath, "dispatch")
 	}
+	briefRaw := platform.DecodeText(briefBytes)
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
 	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
@@ -945,23 +951,19 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	// The one-send-once guard (s72): the same brief for the agent's open task
 	// is never sent twice. The sidecar's brief_sha256 is the digest of the
-	// brief's raw input bytes, read before the decision, so nothing is
-	// written when a member already carries the brief; the normalized text
-	// still serves the prompt composition.
-	rawBrief, err := os.ReadFile(brief)
-	if err != nil {
-		panic(err)
-	}
-	briefSHA := sha256Hex(rawBrief)
+	// brief's raw input bytes from the snapshot taken before the --compact
+	// phase, so nothing is written when a member already carries the brief;
+	// the normalized text still serves the prompt composition.
+	briefSHA := sha256Hex(briefBytes)
 	// SOH-534: the Class variants IDs of the correction brief as dispatched,
-	// read from the same raw bytes as the brief digest so a later edit of the
-	// brief file cannot change what this attempt records. Only an edit role
-	// records them; the brief itself decides the rest (an absolute Review:
-	// declaration and at least one valid variant), so an amendment records
-	// nothing unless it carries its own correction brief.
+	// parsed from the same snapshot as the brief digest so a later edit of
+	// the brief file cannot change what this attempt records. Only an edit
+	// role records them; the brief itself decides the rest (an absolute
+	// Review: declaration and at least one valid variant), so an amendment
+	// records nothing unless it carries its own correction brief.
 	var classVariantIDs []string
 	if core.RoleIsEdit(role, env, cwd) {
-		classVariantIDs = dispatch.ClassVariantIDs(string(rawBrief))
+		classVariantIDs = dispatch.ClassVariantIDs(briefRaw)
 	}
 	if !resend && (openDispatchRole(sd, agent) == "" || openDispatchRole(sd, agent) == role) {
 		if dup := findDispatchDuplicate(sd, agent, briefSHA, role, amend); dup != nil {
@@ -2531,8 +2533,10 @@ func writeDispatchSidecarWithAuthorContext(ctx dispatchAuthorContext, path, kind
 	}
 	// SOH-534: a submission or arrival rewrite of the same attempt keeps the
 	// Class variants IDs recorded at its first write. Read them before
-	// dispatch.WriteSidecar replaces the sidecar.
-	classVariantIDs := sidecarClassVariantIDs(path)
+	// dispatch.WriteSidecar replaces the sidecar, and only from a sidecar
+	// that still carries this attempt's digest and role: a path reused by
+	// another dispatch must not hand its IDs over.
+	classVariantIDs := sidecarClassVariantIDs(path, briefSHA, role)
 	return withDispatchAuthor(path, role, func() error {
 		if err := writeDispatchSidecar(path, kind, model, effort, submission, arrival, session); err != nil {
 			return err
@@ -2577,12 +2581,21 @@ func addTaskToSidecarWithClassVariants(path, taskReport, briefSHA string, classV
 	return core.WriteScratchFile(path, jsonjs.Stringify(obj)+"\n")
 }
 
-// sidecarClassVariantIDs reads the Class variants IDs already recorded on an
+// sidecarClassVariantIDs reads the Class variants IDs recorded on an
 // attempt sidecar, so the submission and arrival rewrites of the same
-// dispatch keep them (SOH-534). A missing, unreadable or malformed sidecar,
-// or one without the field, has none.
-func sidecarClassVariantIDs(path string) []string {
-	value, ok := authorObject(path).Get("class_variant_ids")
+// dispatch keep them (SOH-534). Only a sidecar whose stored brief digest and
+// role match the expected attempt supplies them: a missing, unreadable or
+// malformed sidecar, one without the field, or one left at the path by
+// another attempt has none.
+func sidecarClassVariantIDs(path, briefSHA, role string) []string {
+	if briefSHA == "" {
+		return nil
+	}
+	obj := authorObject(path)
+	if obj == nil || authorString(obj, "brief_sha256") != briefSHA || authorString(obj, "role") != role {
+		return nil
+	}
+	value, ok := obj.Get("class_variant_ids")
 	if !ok {
 		return nil
 	}
