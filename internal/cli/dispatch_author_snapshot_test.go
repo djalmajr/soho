@@ -467,6 +467,218 @@ func TestDispatchAuthorReviewSnapshotInterimProvenance(t *testing.T) {
 	}
 }
 
+func (f snapshotAuthorFixture) snapshotHead(t *testing.T, snapshot string) string {
+	t.Helper()
+	return strings.TrimSpace(snapshotAuthorGit(t, f.dispatchArrivalFixture, snapshot, "rev-parse", "HEAD"))
+}
+
+// TestDispatchAuthorReviewSnapshotWorktreeMatchesCapture is the F2 regression:
+// a registered snapshot keeps its HEAD, patch and receipts after its worktree
+// changes, so attribution must also prove the reviewed worktree still shows
+// the capture. Every case keeps HEAD; only a clean worktree (ignored files
+// aside) attributes the captured author, and a changed one stays unattributed
+// downstream.
+func TestDispatchAuthorReviewSnapshotWorktreeMatchesCapture(t *testing.T) {
+	cases := []struct {
+		name   string
+		keeps  bool
+		change func(t *testing.T, f snapshotAuthorFixture, snapshot string)
+	}{
+		{name: "clean", keeps: true, change: func(*testing.T, snapshotAuthorFixture, string) {}},
+		{name: "ignored-file", keeps: true, change: func(t *testing.T, f snapshotAuthorFixture, snapshot string) {
+			exclude := filepath.Join(f.repo, ".git", "info", "exclude")
+			body, err := os.ReadFile(exclude)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(exclude), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(exclude, append(body, []byte("*.log\n")...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(snapshot, "debug.log"), []byte("ignored\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "tracked-unstaged", change: func(t *testing.T, _ snapshotAuthorFixture, snapshot string) {
+			if err := os.WriteFile(filepath.Join(snapshot, "tracked.txt"), []byte("changed\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "tracked-staged", change: func(t *testing.T, f snapshotAuthorFixture, snapshot string) {
+			if err := os.WriteFile(filepath.Join(snapshot, "tracked.txt"), []byte("staged\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			snapshotAuthorGit(t, f.dispatchArrivalFixture, snapshot, "add", "tracked.txt")
+		}},
+		{name: "untracked", change: func(t *testing.T, _ snapshotAuthorFixture, snapshot string) {
+			if err := os.WriteFile(filepath.Join(snapshot, "new.txt"), []byte("new\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "deleted", change: func(t *testing.T, _ snapshotAuthorFixture, snapshot string) {
+			if err := os.Remove(filepath.Join(snapshot, "tracked.txt")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "assume-unchanged", change: func(t *testing.T, f snapshotAuthorFixture, snapshot string) {
+			snapshotAuthorGit(t, f.dispatchArrivalFixture, snapshot, "update-index", "--assume-unchanged", "tracked.txt")
+			if err := os.WriteFile(filepath.Join(snapshot, "tracked.txt"), []byte("hidden\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "skip-worktree", change: func(t *testing.T, f snapshotAuthorFixture, snapshot string) {
+			snapshotAuthorGit(t, f.dispatchArrivalFixture, snapshot, "update-index", "--skip-worktree", "tracked.txt")
+			if err := os.WriteFile(filepath.Join(snapshot, "tracked.txt"), []byte("hidden\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "status-failure", change: func(t *testing.T, f snapshotAuthorFixture, snapshot string) {
+			index := strings.TrimSpace(snapshotAuthorGit(t, f.dispatchArrivalFixture, snapshot, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+			if err := os.WriteFile(index, []byte("garbage"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+			obj := f.freeze(t)
+			snapshot := obj["snapshot"]
+			head := f.snapshotHead(t, snapshot)
+			tc.change(t, f, snapshot)
+			if got := f.snapshotHead(t, snapshot); got != head {
+				t.Fatalf("HEAD changed from %s to %s; the case must keep the capture's HEAD", head, got)
+			}
+			composed := f.review(t, snapshot)
+			got := snapshotReviewAuthor(t, composed)
+			if tc.keeps {
+				if got != "qwen-author" {
+					t.Fatalf("clean snapshot author_model=%q; want the captured author", got)
+				}
+				return
+			}
+			if got != "" {
+				t.Fatalf("changed snapshot author_model=%q; want no author", got)
+			}
+			f.reviewReport(t, composed)
+			if out := f.stats(t); !strings.Contains(out, `"groups":{}`) || !strings.Contains(out, `"reviews_without_author":1`) {
+				t.Fatalf("downstream stats=%s; want the review counted without an author", out)
+			}
+		})
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotChangedWorktreeCleanup keeps cleanup usable
+// when attribution is absent: a changed review worktree attributes nothing,
+// and release still removes it with its artifacts and registry row.
+func TestDispatchAuthorReviewSnapshotChangedWorktreeCleanup(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	if err := os.WriteFile(filepath.Join(obj["snapshot"], "tracked.txt"), []byte("changed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "" {
+		t.Fatalf("changed snapshot attributed %q", got)
+	}
+	code, out, msg := runIn(t, []string{"release", "worker", "--force"}, f.env, f.repo)
+	if code != 0 {
+		t.Fatalf("release rc=%d out=%s err=%s", code, out, msg)
+	}
+	for _, path := range []string{obj["snapshot"], obj["patch"], obj["patch"] + ".sha256", snapshotProvenancePath(obj["patch"])} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("release kept %s: %v", path, err)
+		}
+	}
+	if rows, err := readReviewSnapshots(filepath.Join(f.state, "ws")); err != nil || len(rows) != 0 {
+		t.Fatalf("registry rows=%v err=%v", rows, err)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotLeavesIndexUnwritten makes a stat-only change
+// in the snapshot worktree: an ordinary status would refresh and write the
+// index, so identical index bytes prove the attribution check read without
+// writing, and the unchanged content still attributes.
+func TestDispatchAuthorReviewSnapshotLeavesIndexUnwritten(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	snapshot := obj["snapshot"]
+	tracked := filepath.Join(snapshot, "tracked.txt")
+	stamp := time.Unix(1600000000, 0)
+	if err := os.Chtimes(tracked, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	index := strings.TrimSpace(snapshotAuthorGit(t, f.dispatchArrivalFixture, snapshot, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshotReviewAuthor(t, f.review(t, snapshot)); got != "qwen-author" {
+		t.Fatalf("stat-only change attributed %q; want the captured author", got)
+	}
+	after, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("attribution check wrote the snapshot index")
+	}
+}
+
+// TestSnapshotWorktreeCleanSubmoduleVisibility proves the clean check does not
+// let submodule ignore settings hide a changed submodule: an ordinary status is
+// silent under the repository setting, but the explicit mode still reports it.
+func TestSnapshotWorktreeCleanSubmoduleVisibility(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	repo := f.repo
+	sub := filepath.Join(f.root, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, sub, "init")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, sub, "config", "user.name", "sub")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, sub, "config", "user.email", "sub@example.invalid")
+	writeRoleFixture(t, filepath.Join(sub, "s.txt"), "s1\n")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, sub, "add", "-A")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, sub, "commit", "-m", "sub")
+	subHead := strings.TrimSpace(snapshotAuthorGit(t, f.dispatchArrivalFixture, sub, "rev-parse", "HEAD"))
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, repo, "update-index", "--add", "--cacheinfo", "160000,"+subHead+",submod")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, repo, "commit", "-m", "gitlink")
+	// A checkout materializes the submodule directory empty, which is clean.
+	if err := os.MkdirAll(filepath.Join(repo, "submod"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !snapshotWorktreeClean(f.env, repo) {
+		t.Fatal("a gitlink with an uninitialized submodule is not clean")
+	}
+	// A submodule checked out at another commit is a changed worktree.
+	submod := filepath.Join(repo, "submod")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, submod, "init")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, submod, "config", "user.name", "sub")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, submod, "config", "user.email", "sub@example.invalid")
+	writeRoleFixture(t, filepath.Join(submod, "s.txt"), "s2\n")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, submod, "add", "-A")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, submod, "commit", "-m", "moved")
+	if snapshotWorktreeClean(f.env, repo) {
+		t.Fatal("a changed submodule was considered clean")
+	}
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, repo, "config", "diff.ignoreSubmodules", "all")
+	cmd := exec.Command("git", "status", "--porcelain")
+	cmd.Dir = repo
+	cmd.Env = f.env.List()
+	out, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("plain status still reports %q err=%v; the fixture does not prove visibility", out, err)
+	}
+	if snapshotWorktreeClean(f.env, repo) {
+		t.Fatal("submodule ignore config hid the change")
+	}
+}
+
 // TestDispatchAuthorReviewSnapshotAdjacentRecords sweeps neighboring pending,
 // failed and no-delivery dispatches: only the accepted, delivered record can
 // be the capture's author.

@@ -535,11 +535,43 @@ func verifiedSnapshotCapture(row []string, env platform.Env, cwd string) (snapsh
 	if err != nil || strings.TrimSpace(parent) != provenance.Base {
 		return snapshotCapture{}, false
 	}
+	// A registered snapshot can keep its HEAD, patch and receipts after its
+	// worktree changes. The review must still see the captured contents
+	// before it is credited to the captured author.
+	if !snapshotWorktreeClean(env, row[1]) {
+		return snapshotCapture{}, false
+	}
 	source := filepath.Clean(provenance.Source)
 	if !filepath.IsAbs(source) || !snapshotSourceIdentifies(env, cwd, source, provenance.SourceHead, row[1]) {
 		return snapshotCapture{}, false
 	}
 	return snapshotCapture{source: source, created: created, author: provenance.Author}, true
+}
+
+// snapshotWorktreeClean proves the review worktree still shows its capture.
+// The snapshot's HEAD is the frozen commit, so tracked, staged and untracked
+// state must all be empty. Explicit status modes override the repository's
+// display settings (untracked, ignored and submodule visibility), fsmonitor is
+// disabled so no cached monitor state answers for the worktree, and
+// --no-optional-locks keeps Git from writing a refreshed index back. An
+// assume-unchanged or skip-worktree entry is cached index state that hides a
+// modification from status, so any entry not in its ordinary cached state
+// fails closed. Any unavailable check is not clean.
+func snapshotWorktreeClean(env platform.Env, path string) bool {
+	out, err := snapshotGit(env, path, "-c", "core.fsmonitor=false", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=no", "--ignore-submodules=none")
+	if err != nil || out != "" {
+		return false
+	}
+	listed, err := snapshotGit(env, path, "ls-files", "-v", "-z")
+	if err != nil {
+		return false
+	}
+	for _, entry := range strings.Split(listed, "\x00") {
+		if entry != "" && entry[0] != 'H' {
+			return false
+		}
+	}
+	return true
 }
 
 // readSnapshotProvenance reads the capture record through the artifact root,
