@@ -152,6 +152,18 @@ func TestDiffReportUncitedChangedClaims(t *testing.T) {
 			uncited: []any{"src/a.go"},
 		},
 		{
+			name:   "a peer note after a nested example does not cite an unchanged file",
+			report: "## Files changed\n- `src/b.go`\n### Forbidden\n#### Files changed\n### Notes\n- See `src/a.go`.\n",
+			edits:  []string{"src/b.go"},
+			quiet:  []string{"omits worktree changes", "cites files the tree shows unchanged"},
+		},
+		{
+			name:    "a peer note after a nested example does not cover an omitted edit",
+			report:  "## Files changed\n- `src/b.go`\n### Forbidden\n#### Files changed\n### Notes\n- See `src/a.go`.\n",
+			edits:   []string{"src/a.go", "src/b.go"},
+			uncited: []any{"src/a.go"},
+		},
+		{
 			name:    "escaping and wrong-tree tokens cite nothing",
 			report:  "Completed.\n\n## Files changed\n- `../src/a.go`\n- `/outside-tree/src/a.go`\n",
 			edits:   []string{"src/a.go"},

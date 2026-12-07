@@ -1659,13 +1659,13 @@ func diffFileClaims(tree, report string) ([]diffFileClaim, bool) {
 			if forbiddenLevel > 0 && level <= forbiddenLevel {
 				forbiddenLevel = 0
 			}
-			if forbiddenLevel == 0 {
-				switch {
-				case diffFilesChangedTitles[title]:
-					inChanged, changedLevel, recognized = true, level, true
-				case title == "forbidden" || title == "forbidden files":
-					forbiddenLevel = level
-				}
+			if diffFilesChangedTitles[title] {
+				// Nested examples still set the legacy citation boundary;
+				// only an actionable heading enables omission checks.
+				inChanged, changedLevel = true, level
+				recognized = recognized || forbiddenLevel == 0
+			} else if forbiddenLevel == 0 && (title == "forbidden" || title == "forbidden files") {
+				forbiddenLevel = level
 			}
 			continue
 		}
