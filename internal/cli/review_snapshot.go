@@ -39,17 +39,22 @@ const snapshotProvenanceLimit = 64 << 10
 // the registry row, the snapshot worktree, the patch artifact and the recorded
 // dispatch.
 type snapshotProvenance struct {
-	Version     int             `json:"version"`
-	Owner       string          `json:"owner"`
-	Snapshot    string          `json:"snapshot"`
-	Source      string          `json:"source"`
-	SourceHead  string          `json:"source_head"`
-	Base        string          `json:"base"`
-	SHA         string          `json:"sha"`
-	Patch       string          `json:"patch"`
-	PatchSHA256 string          `json:"patch_sha256"`
-	Created     string          `json:"created"`
-	Author      *snapshotAuthor `json:"author,omitempty"`
+	Version    int    `json:"version"`
+	Owner      string `json:"owner"`
+	Snapshot   string `json:"snapshot"`
+	Source     string `json:"source"`
+	SourceHead string `json:"source_head"`
+	// SourceOrigin is the per-instance marker value read from the source
+	// worktree's own administrative Git directory at capture. It is an
+	// identity, never a path: a review re-resolves the directory from the
+	// verified source worktree and only compares the value.
+	SourceOrigin string          `json:"source_origin,omitempty"`
+	Base         string          `json:"base"`
+	SHA          string          `json:"sha"`
+	Patch        string          `json:"patch"`
+	PatchSHA256  string          `json:"patch_sha256"`
+	Created      string          `json:"created"`
+	Author       *snapshotAuthor `json:"author,omitempty"`
 }
 
 // snapshotAuthor is the accepted edit-role dispatch that authored the frozen
@@ -222,6 +227,21 @@ func cmdReviewSnapshot(args []string, ctx *core.Config, env platform.Env, cwd st
 	// only after the source was frozen: a brief written earlier but accepted
 	// later is never credited as its author.
 	author := selectSnapshotAuthor(sd, src, env, cwd)
+	origin := ""
+	if author != nil {
+		// The marker identifies the source worktree instance, not its path or
+		// HEAD, which Git can reuse: a worktree removed and recreated at the
+		// same path and commit loses it. A failure to establish it leaves the
+		// snapshot usable without authorship.
+		if dir, ok := snapshotOriginDir(env, main, src); ok {
+			origin, ok = snapshotOriginEnsure(dir)
+			if !ok {
+				author = nil
+			}
+		} else {
+			author = nil
+		}
+	}
 	temp, err := os.MkdirTemp(env["TMPDIR"], "soho-review-index-")
 	if err != nil {
 		return fail(4, err)
@@ -247,6 +267,16 @@ func cmdReviewSnapshot(args []string, ctx *core.Config, env platform.Env, cwd st
 	sha := strings.TrimSpace(commit)
 	if !snapshotSHA.MatchString(sha) {
 		return fail(4, fmt.Errorf("invalid commit identity"))
+	}
+	// Recheck the instance around the actual capture: a worktree replaced
+	// while the tree was frozen must not keep the attribution verified before
+	// it. The recorded identity is only trusted while the same marker is
+	// still readable from the same verified instance.
+	if snapshotOriginBeforeRecheck != nil {
+		snapshotOriginBeforeRecheck()
+	}
+	if author != nil && !snapshotOriginMatches(env, main, src, origin) {
+		author, origin = nil, ""
 	}
 	label := slug + "-" + sha[:7]
 	path := filepath.Join(main, ".worktrees", "snap-"+label)
@@ -279,17 +309,18 @@ func cmdReviewSnapshot(args []string, ctx *core.Config, env platform.Env, cwd st
 	}
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(patch)))
 	provenance, err := json.Marshal(snapshotProvenance{
-		Version:     snapshotProvenanceVersion,
-		Owner:       owner,
-		Snapshot:    path,
-		Source:      src,
-		SourceHead:  sourceHead,
-		Base:        base,
-		SHA:         sha,
-		Patch:       patchPath,
-		PatchSHA256: sum,
-		Created:     capturedAt.Format(time.RFC3339Nano),
-		Author:      author,
+		Version:      snapshotProvenanceVersion,
+		Owner:        owner,
+		Snapshot:     path,
+		Source:       src,
+		SourceHead:   sourceHead,
+		SourceOrigin: origin,
+		Base:         base,
+		SHA:          sha,
+		Patch:        patchPath,
+		PatchSHA256:  sum,
+		Created:      capturedAt.Format(time.RFC3339Nano),
+		Author:       author,
 	})
 	if err != nil {
 		return fail(4, err)
@@ -542,7 +573,17 @@ func verifiedSnapshotCapture(row []string, env platform.Env, cwd string) (snapsh
 		return snapshotCapture{}, false
 	}
 	source := filepath.Clean(provenance.Source)
-	if !filepath.IsAbs(source) || !snapshotSourceIdentifies(env, cwd, source, provenance.SourceHead, row[1]) {
+	if !filepath.IsAbs(source) {
+		return snapshotCapture{}, false
+	}
+	resolved, main, identified := snapshotSourceIdentifies(env, cwd, source, provenance.SourceHead, row[1])
+	if !identified {
+		return snapshotCapture{}, false
+	}
+	// The instance marker is read only after the source was verified as one
+	// registered worktree: a missing, changed or malformed marker, or older
+	// provenance without one, attributes nobody.
+	if !snapshotOriginMatches(env, main, resolved, provenance.SourceOrigin) {
 		return snapshotCapture{}, false
 	}
 	return snapshotCapture{source: source, created: created, author: provenance.Author}, true
@@ -652,49 +693,55 @@ func snapshotArtifactHashMatches(patch, want string) bool {
 // snapshotSourceIdentifies proves the recorded source is one worktree of the
 // snapshot's repository whose history still contains the recorded HEAD, not a
 // path that merely looks close or one reused for another task. It never
-// follows the source into the snapshot itself.
-func snapshotSourceIdentifies(env platform.Env, cwd, source, sourceHead, snapshot string) bool {
+// follows the source into the snapshot itself. It returns the resolved source
+// worktree and the repository's main worktree, both verified, so the origin
+// marker is read from the instance these checks accepted.
+func snapshotSourceIdentifies(env platform.Env, cwd, source, sourceHead, snapshot string) (string, string, bool) {
+	// The recorded HEAD reaches Git only as a full object ID.
+	if !snapshotSHA.MatchString(sourceHead) {
+		return "", "", false
+	}
 	info, err := os.Stat(source)
 	if err != nil || !info.IsDir() {
-		return false
+		return "", "", false
 	}
 	resolved, err := filepath.EvalSymlinks(source)
 	if err != nil {
-		return false
+		return "", "", false
 	}
 	snapshotResolved, err := filepath.EvalSymlinks(snapshot)
 	if err != nil {
-		return false
+		return "", "", false
 	}
 	if dispatch.PathWithin(resolved, snapshotResolved, runtime.GOOS) {
-		return false
+		return "", "", false
 	}
 	head, err := snapshotGit(env, resolved, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
-		return false
+		return "", "", false
 	}
 	if strings.TrimSpace(head) != sourceHead {
 		// A source that advanced keeps the capture in its history; one reset
 		// or reused for another task does not.
 		if _, err := snapshotGit(env, resolved, "merge-base", "--is-ancestor", sourceHead, "HEAD"); err != nil {
-			return false
+			return "", "", false
 		}
 	}
 	main, err := snapshotMain(env, cwd)
 	if err != nil {
-		return false
+		return "", "", false
 	}
 	mainCommon, ok := snapshotCommonDir(env, main)
 	if !ok {
-		return false
+		return "", "", false
 	}
 	sourceCommon, ok := snapshotCommonDir(env, resolved)
 	if !ok || !snapshotPathsEqual(mainCommon, sourceCommon, runtime.GOOS == "windows") {
-		return false
+		return "", "", false
 	}
 	listing, err := snapshotGit(env, main, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
-		return false
+		return "", "", false
 	}
 	for _, record := range strings.Split(listing, "\x00\x00") {
 		fields := strings.Split(record, "\x00")
@@ -702,10 +749,10 @@ func snapshotSourceIdentifies(env platform.Env, cwd, source, sourceHead, snapsho
 			continue
 		}
 		if sameAuthorWorktree(strings.TrimPrefix(fields[0], "worktree "), resolved) {
-			return true
+			return resolved, main, true
 		}
 	}
-	return false
+	return "", "", false
 }
 
 // snapshotCommonDir resolves a directory's Git common directory with the

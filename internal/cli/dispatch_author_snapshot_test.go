@@ -73,7 +73,12 @@ func snapshotAuthorEnv(f *dispatchArrivalFixture) platform.Env {
 
 func (f snapshotAuthorFixture) freezeAs(t *testing.T, env platform.Env, owner string) map[string]string {
 	t.Helper()
-	args := []string{"review-snapshot", f.src, "--name", "Slice"}
+	return f.freezeNamed(t, env, owner, "Slice", f.src)
+}
+
+func (f snapshotAuthorFixture) freezeNamed(t *testing.T, env platform.Env, owner, name, source string) map[string]string {
+	t.Helper()
+	args := []string{"review-snapshot", source, "--name", name}
 	if owner != "" {
 		args = append(args, "--for", owner)
 	}
@@ -702,5 +707,384 @@ func TestDispatchAuthorReviewSnapshotAdjacentRecords(t *testing.T) {
 				t.Fatalf("%s adjacent record attributed %q", mode, got)
 			}
 		})
+	}
+}
+
+// originMarker locates the per-instance marker through the worktree's own Git
+// directory, never through a path a capture recorded.
+func (f snapshotAuthorFixture) originMarker(t *testing.T, worktree string) string {
+	t.Helper()
+	dir := strings.TrimSpace(snapshotAuthorGit(t, f.dispatchArrivalFixture, worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
+	return filepath.Join(dir, snapshotOriginMarker)
+}
+
+// markerState reads the marker without following a link, so a test can prove a
+// review neither creates nor rewrites it.
+func markerState(t *testing.T, marker string) string {
+	t.Helper()
+	info, err := os.Lstat(marker)
+	if os.IsNotExist(err) {
+		return "absent"
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "symlink:" + target
+	}
+	if info.IsDir() {
+		return "dir"
+	}
+	body, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode().String() + ":" + string(body)
+}
+
+func rewriteSnapshotProvenance(t *testing.T, patch string, edit func(map[string]any)) {
+	t.Helper()
+	path := snapshotProvenancePath(patch)
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(body, &record); err != nil {
+		t.Fatal(err)
+	}
+	edit(record)
+	updated, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotRecreatedSource is the F3 regression: Git
+// reuses a removed worktree's path, commit and admin directory spelling, so a
+// capture's author must not survive the instance that produced it.
+func TestDispatchAuthorReviewSnapshotRecreatedSource(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	record := snapshotProvenanceRecord(t, obj["patch"])
+	if record.Author == nil || !snapshotOriginValue.MatchString(record.SourceOrigin) {
+		t.Fatalf("capture did not record author and origin: %+v", record)
+	}
+	head := strings.TrimSpace(snapshotAuthorGit(t, f.dispatchArrivalFixture, f.src, "rev-parse", "HEAD"))
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "remove", "--force", f.src)
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "add", "--detach", f.src, head)
+	if _, err := os.Lstat(f.originMarker(t, f.src)); !os.IsNotExist(err) {
+		t.Fatalf("recreated worktree kept a marker: %v", err)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "" {
+		t.Fatalf("recreated source incorrectly attributed %q", got)
+	}
+	f.reviewReport(t, composed)
+	if out := f.stats(t); !strings.Contains(out, `"groups":{}`) || !strings.Contains(out, `"reviews_without_author":1`) {
+		t.Fatalf("stats=%s", out)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotRepeatCapture proves one worktree instance
+// shares its marker across captures: a second snapshot of the same source
+// still attributes.
+func TestDispatchAuthorReviewSnapshotRepeatCapture(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	first := f.freezeNamed(t, f.env, "worker", "First", f.src)
+	second := f.freezeNamed(t, f.env, "worker", "Second", f.src)
+	firstOrigin := snapshotProvenanceRecord(t, first["patch"]).SourceOrigin
+	secondOrigin := snapshotProvenanceRecord(t, second["patch"]).SourceOrigin
+	if firstOrigin == "" || firstOrigin != secondOrigin {
+		t.Fatalf("origins first=%q second=%q; want one shared marker", firstOrigin, secondOrigin)
+	}
+	for _, obj := range []map[string]string{first, second} {
+		if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "qwen-author" {
+			t.Fatalf("capture %s attributed %q", obj["snapshot"], got)
+		}
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotSourceOrigin covers the marker states a
+// review must refuse while leaving the marker exactly as it found it.
+func TestDispatchAuthorReviewSnapshotSourceOrigin(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(t *testing.T, f snapshotAuthorFixture, marker, origin string)
+	}{
+		{name: "absent", change: func(t *testing.T, _ snapshotAuthorFixture, marker, _ string) {
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "replaced", change: func(t *testing.T, _ snapshotAuthorFixture, marker, _ string) {
+			writeRoleFixture(t, marker, strings.Repeat("b", 64)+"\n")
+		}},
+		{name: "malformed", change: func(t *testing.T, _ snapshotAuthorFixture, marker, _ string) {
+			writeRoleFixture(t, marker, "not a marker\n")
+		}},
+		{name: "truncated", change: func(t *testing.T, _ snapshotAuthorFixture, marker, origin string) {
+			writeRoleFixture(t, marker, origin[:32]+"\n")
+		}},
+		{name: "no-newline", change: func(t *testing.T, _ snapshotAuthorFixture, marker, origin string) {
+			writeRoleFixture(t, marker, origin)
+		}},
+		{name: "symlink", change: func(t *testing.T, f snapshotAuthorFixture, marker, origin string) {
+			target := filepath.Join(f.root, "origin-target")
+			writeRoleFixture(t, target, origin+"\n")
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, marker); err != nil {
+				t.Skipf("marker symlink unavailable: %v", err)
+			}
+		}},
+		{name: "directory", change: func(t *testing.T, _ snapshotAuthorFixture, marker, _ string) {
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(marker, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+			obj := f.freeze(t)
+			origin := snapshotProvenanceRecord(t, obj["patch"]).SourceOrigin
+			if origin == "" {
+				t.Fatal("capture recorded no origin")
+			}
+			marker := f.originMarker(t, f.src)
+			tc.change(t, f, marker, origin)
+			before := markerState(t, marker)
+			if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "" {
+				t.Fatalf("marker state %s attributed %q", tc.name, got)
+			}
+			if after := markerState(t, marker); after != before {
+				t.Fatalf("review changed the marker: before=%s after=%s", before, after)
+			}
+		})
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotOriginRecord refuses provenance whose
+// origin is missing, empty, malformed or not the instance's marker.
+func TestDispatchAuthorReviewSnapshotOriginRecord(t *testing.T) {
+	for _, mode := range []string{"missing", "empty", "changed", "malformed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+			obj := f.freeze(t)
+			rewriteSnapshotProvenance(t, obj["patch"], func(record map[string]any) {
+				switch mode {
+				case "missing":
+					delete(record, "source_origin")
+				case "empty":
+					record["source_origin"] = ""
+				case "changed":
+					record["source_origin"] = strings.Repeat("c", 64)
+				case "malformed":
+					record["source_origin"] = "HEAD"
+				}
+			})
+			if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "" {
+				t.Fatalf("%s origin attributed %q", mode, got)
+			}
+		})
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotSourceHeadFormat proves a recorded HEAD is
+// validated before it reaches Git: a symbolic or abbreviated value attributes
+// nobody.
+func TestDispatchAuthorReviewSnapshotSourceHeadFormat(t *testing.T) {
+	for _, value := range []string{"HEAD", "abc1234", strings.Repeat("z", 40)} {
+		t.Run(value, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+			obj := f.freeze(t)
+			rewriteSnapshotProvenance(t, obj["patch"], func(record map[string]any) {
+				record["source_head"] = value
+			})
+			if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "" {
+				t.Fatalf("source_head %q attributed %q", value, got)
+			}
+		})
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotNoAuthorNoMarker: a capture without an
+// eligible author never touches the source instance.
+func TestDispatchAuthorReviewSnapshotNoAuthorNoMarker(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	obj := f.freeze(t)
+	record := snapshotProvenanceRecord(t, obj["patch"])
+	if record.Author != nil || record.SourceOrigin != "" {
+		t.Fatalf("capture without an eligible author recorded %+v", record)
+	}
+	if state := markerState(t, f.originMarker(t, f.src)); state != "absent" {
+		t.Fatalf("capture without an eligible author wrote %s", state)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotMalformedOriginCapture is the interrupted
+// initialization case: a preexisting malformed marker is never replaced, the
+// capture succeeds without authorship, and cleanup stays available.
+func TestDispatchAuthorReviewSnapshotMalformedOriginCapture(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	marker := f.originMarker(t, f.src)
+	writeRoleFixture(t, marker, "interrupted")
+	obj := f.freeze(t)
+	record := snapshotProvenanceRecord(t, obj["patch"])
+	if record.Author != nil || record.SourceOrigin != "" {
+		t.Fatalf("malformed marker still attributed: %+v", record)
+	}
+	if body, err := os.ReadFile(marker); err != nil || string(body) != "interrupted" {
+		t.Fatalf("capture overwrote the malformed marker: %q %v", body, err)
+	}
+	if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "" {
+		t.Fatalf("malformed marker attributed %q", got)
+	}
+	code, out, msg := runIn(t, []string{"release", "worker", "--force"}, f.env, f.repo)
+	if code != 0 {
+		t.Fatalf("release rc=%d out=%s err=%s", code, out, msg)
+	}
+	if _, err := os.Stat(obj["snapshot"]); !os.IsNotExist(err) {
+		t.Fatalf("snapshot not released: %v", err)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotPrimaryWorktree covers the primary worktree:
+// it may use the repository's common Git directory as its own marker location
+// only because the worktree listing proves it is the primary root.
+func TestDispatchAuthorReviewSnapshotPrimaryWorktree(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.repo)
+	obj := f.freezeNamed(t, f.env, "worker", "Primary", f.repo)
+	record := snapshotProvenanceRecord(t, obj["patch"])
+	if record.Author == nil || record.SourceOrigin == "" {
+		t.Fatalf("primary capture did not record author and origin: %+v", record)
+	}
+	marker := f.originMarker(t, f.repo)
+	if filepath.Dir(marker) != filepath.Join(f.repo, ".git") {
+		t.Fatalf("primary marker %s is not in the common Git directory", marker)
+	}
+	if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "qwen-author" {
+		t.Fatalf("primary worktree attributed %q", got)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotTwoWorktreesOneHead proves markers belong to
+// the instance: two worktrees at the same commit have distinct markers, each
+// capture attributes its own author, and removing one leaves the other.
+func TestDispatchAuthorReviewSnapshotTwoWorktreesOneHead(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	second := filepath.Join(f.root, "second tree")
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "add", "--detach", second)
+	f.authorBrief(t, "first-20200101T100000", "first-model", f.src)
+	f.authorBrief(t, "second-20200101T100000", "second-model", second)
+	first := f.freezeNamed(t, f.env, "worker", "First", f.src)
+	secondObj := f.freezeNamed(t, f.env, "worker", "Second", second)
+	firstOrigin := snapshotProvenanceRecord(t, first["patch"]).SourceOrigin
+	secondOrigin := snapshotProvenanceRecord(t, secondObj["patch"]).SourceOrigin
+	if firstOrigin == "" || secondOrigin == "" || firstOrigin == secondOrigin {
+		t.Fatalf("origins first=%q second=%q; want one marker per instance", firstOrigin, secondOrigin)
+	}
+	if got := snapshotReviewAuthor(t, f.review(t, first["snapshot"])); got != "first-model" {
+		t.Fatalf("first worktree attributed %q", got)
+	}
+	if got := snapshotReviewAuthor(t, f.review(t, secondObj["snapshot"])); got != "second-model" {
+		t.Fatalf("second worktree attributed %q", got)
+	}
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "remove", "--force", f.src)
+	if got := snapshotReviewAuthor(t, f.review(t, secondObj["snapshot"])); got != "second-model" {
+		t.Fatalf("removing the first worktree changed the second's attribution to %q", got)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotOriginCreateRace interleaves a second
+// capture in the create window: the loser must reuse the winner's valid value.
+func TestDispatchAuthorReviewSnapshotOriginCreateRace(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	dir := filepath.Dir(f.originMarker(t, f.src))
+	var raced string
+	snapshotOriginBeforeCreate = func() {
+		snapshotOriginBeforeCreate = nil
+		var ok bool
+		raced, ok = snapshotOriginEnsure(dir)
+		if !ok {
+			t.Errorf("concurrent marker create failed")
+		}
+	}
+	defer func() { snapshotOriginBeforeCreate = nil }()
+	obj := f.freeze(t)
+	origin := snapshotProvenanceRecord(t, obj["patch"]).SourceOrigin
+	if raced == "" || origin != raced {
+		t.Fatalf("origins capture=%q concurrent=%q; want the winner's value", origin, raced)
+	}
+	body, err := os.ReadFile(f.originMarker(t, f.src))
+	if err != nil || string(body) != raced+"\n" {
+		t.Fatalf("marker=%q err=%v; want one value %q", body, err, raced)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotOriginCreateRaceMalformed: a concurrent
+// writer that leaves an invalid marker stops the capture from attributing,
+// and its value is never overwritten.
+func TestDispatchAuthorReviewSnapshotOriginCreateRaceMalformed(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	marker := f.originMarker(t, f.src)
+	snapshotOriginBeforeCreate = func() {
+		snapshotOriginBeforeCreate = nil
+		if err := os.WriteFile(marker, []byte("raced"), 0600); err != nil {
+			t.Errorf("racing write: %v", err)
+		}
+	}
+	defer func() { snapshotOriginBeforeCreate = nil }()
+	obj := f.freeze(t)
+	record := snapshotProvenanceRecord(t, obj["patch"])
+	if record.Author != nil || record.SourceOrigin != "" {
+		t.Fatalf("raced malformed marker attributed: %+v", record)
+	}
+	if body, err := os.ReadFile(marker); err != nil || string(body) != "raced" {
+		t.Fatalf("marker=%q err=%v; want the raced value untouched", body, err)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotOriginRecheck replaces the source worktree
+// between freezing the tree and recording provenance: the capture must drop the
+// attribution it can no longer tie to the frozen instance.
+func TestDispatchAuthorReviewSnapshotOriginRecheck(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	head := strings.TrimSpace(snapshotAuthorGit(t, f.dispatchArrivalFixture, f.src, "rev-parse", "HEAD"))
+	snapshotOriginBeforeRecheck = func() {
+		snapshotOriginBeforeRecheck = nil
+		snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "remove", "--force", f.src)
+		snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "add", "--detach", f.src, head)
+	}
+	defer func() { snapshotOriginBeforeRecheck = nil }()
+	obj := f.freeze(t)
+	record := snapshotProvenanceRecord(t, obj["patch"])
+	if record.Author != nil || record.SourceOrigin != "" {
+		t.Fatalf("replacement during freezing kept attribution: %+v", record)
+	}
+	if got := snapshotReviewAuthor(t, f.review(t, obj["snapshot"])); got != "" {
+		t.Fatalf("recreated source attributed %q", got)
 	}
 }
