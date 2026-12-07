@@ -1,11 +1,12 @@
 package gittree
 
 import (
-	"bytes"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -280,7 +281,7 @@ func (c *evidenceContext) read(name string) *evidenceFile {
 	if truncated {
 		data = data[:evidenceReadLimit]
 	}
-	if bytes.IndexByte(data, 0) >= 0 {
+	if !evidenceIsText(data, truncated) {
 		return refused
 	}
 	lines := strings.Split(string(data), "\n")
@@ -295,6 +296,23 @@ func (c *evidenceContext) read(name string) *evidenceFile {
 		lines[i] = strings.TrimSuffix(lines[i], "\r")
 	}
 	return &evidenceFile{lines: lines, truncated: truncated}
+}
+
+// evidenceIsText accepts UTF-8 source with tabs and LF or CR line endings.
+// The byte limit may leave a partial final rune, but never excuses invalid
+// encoding earlier in the prefix.
+func evidenceIsText(data []byte, truncated bool) bool {
+	for len(data) > 0 {
+		r, size := utf8.DecodeRune(data)
+		if r == utf8.RuneError && size == 1 {
+			return truncated && !utf8.FullRune(data)
+		}
+		if unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r' {
+			return false
+		}
+		data = data[size:]
+	}
+	return true
 }
 
 // evidenceEntry walks the components of one inventory path through root

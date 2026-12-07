@@ -432,6 +432,37 @@ func TestAuditEvidenceReferencesHostile(t *testing.T) {
 	})
 }
 
+func TestAuditEvidenceReferencesText(t *testing.T) {
+	f := newEvidenceFixture(t)
+	firstLine := "// café\tcontrol\r\n"
+	cases := []struct {
+		path   string
+		source string
+		result string
+	}{
+		{"utf8.go", firstLine, EvidenceVerified},
+		{"invalid.bin", "\xff\xfe\xfd\n", EvidenceNotChecked},
+		{"control.bin", "source\x1b[1m\n", EvidenceNotChecked},
+		{"incomplete.go", firstLine + "\xc3", EvidenceNotChecked},
+		{"cut-utf8.go", firstLine + strings.Repeat("a", evidenceReadLimit-len(firstLine)-1) + "é\n", EvidenceVerified},
+		{"cut-invalid.bin", firstLine + "\xff" + strings.Repeat("a", evidenceReadLimit), EvidenceNotChecked},
+	}
+	var entries []string
+	for _, tc := range cases {
+		f.write(tc.path, tc.source)
+		entries = append(entries, evidenceMutationEntry(tc.path, 1))
+	}
+	audit := f.audit(evidenceReport(nil, entries))
+	if len(audit.Checks) != len(cases) {
+		t.Fatalf("got %d checks, want %d", len(audit.Checks), len(cases))
+	}
+	for i, tc := range cases {
+		if check := audit.Checks[i]; check.Path != tc.path || check.Result != tc.result {
+			t.Errorf("check for %s = %#v, want %s", tc.path, check, tc.result)
+		}
+	}
+}
+
 func TestAuditEvidenceReferencesLimits(t *testing.T) {
 	t.Run("reference limit", func(t *testing.T) {
 		f := newEvidenceFixture(t)
