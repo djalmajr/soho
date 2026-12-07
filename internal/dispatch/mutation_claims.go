@@ -17,9 +17,11 @@ import (
 // signals truncation beyond it.
 const mutationClaimInventoryLimit = 64
 
-// mutationListPattern captures the content of one Markdown list item: the list
-// grammar of listContentPattern with the content kept.
-var mutationListPattern = regexp.MustCompile(`^\s*(?:[-*+]|\d{1,9}[.)])\s+(.*)$`)
+// mutationListPattern captures the content of one top-level Markdown list
+// item: the list grammar of listContentPattern with the content kept, and the
+// brief's named-claim contract, a bullet with zero to three leading spaces.
+// Deeper indentation is supporting detail or an indented code example.
+var mutationListPattern = regexp.MustCompile(`^ {0,3}(?:[-*+]|\d{1,9}[.)])\s+(.*)$`)
 
 // mutationClaimIDPattern is the claim ID grammar: uppercase E and a canonical
 // positive decimal (no sign, no fraction, no leading zero).
@@ -104,12 +106,13 @@ func briefMutationClaimCoverage(body string, aliases map[string][]string) mutati
 	return out
 }
 
-// mutationVisibleLines returns each line with fenced code and HTML comments
-// removed, keeping one entry per source line so every outcome keeps its
-// one-based line. The outer context is established first: inside a fence only
-// a fence closer is syntax (a comment opener is inert), and inside a comment
-// only a comment closer is syntax (a fence marker is inert). Outside both, a
-// fence opener at the line start wins over a comment opener later on the line.
+// mutationVisibleLines returns each line with fenced code, indented code and
+// HTML comments removed, keeping one entry per source line so every outcome
+// keeps its one-based line. The outer context is established first: inside a
+// fence only a fence closer is syntax (a comment opener is inert), and inside a
+// comment only a comment closer is syntax (a fence marker is inert). Outside
+// both, an indented code line is opaque, and a fence opener at the line start
+// wins over a comment opener later on the line.
 func mutationVisibleLines(lines []string) []string {
 	out := make([]string, len(lines))
 	inFence, fenceChar, fenceLen := false, byte(0), 0
@@ -125,6 +128,12 @@ func mutationVisibleLines(lines []string) []string {
 			residue, still := stripHTMLComments(line, true)
 			out[i], inComment = residue, still
 		default:
+			// An indented code example is opaque: it opens no fence and no
+			// comment, and its content is not Markdown.
+			if mutationIndentedCode(line) {
+				out[i] = ""
+				continue
+			}
 			if char, n, ok := mutationFenceOpen(line); ok {
 				inFence, fenceChar, fenceLen = true, char, n
 				out[i] = ""
@@ -175,6 +184,25 @@ func mutationFenceCloses(line string, char byte, n int) bool {
 	return end-indent >= n && strings.Trim(line[end:], " \t\r") == ""
 }
 
+// mutationIndentedCode reports whether line is Markdown indented code: its
+// first content character sits at column four or beyond. A tab advances to the
+// next multiple of four, so any tab in the leading whitespace makes the line
+// code; four or more leading spaces do too. A blank line is not code.
+func mutationIndentedCode(line string) bool {
+	column := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			column++
+		case '\t':
+			return true
+		default:
+			return column >= 4
+		}
+	}
+	return false
+}
+
 // mutationClaimEntries inventories the first Expected result section: one
 // entry per list item, plus one entry per prose block (consecutive non-blank
 // lines that are not a list item, a heading, a quoted line or a fenced line).
@@ -206,7 +234,14 @@ func mutationClaimEntries(visible []string, aliases map[string][]string) ([]muta
 			closeProse()
 			continue
 		}
-		if _, ok := lintHeadingPrefix(line); ok {
+		if mutationLineNA(line) {
+			// An `n/a: <reason>` line is an exemption marker, never a claim
+			// of its own, even when other content keeps the section from
+			// being wholly n/a.
+			closeProse()
+			continue
+		}
+		if _, ok := mutationHeadingPrefix(line); ok {
 			closeProse()
 			continue
 		}
@@ -256,12 +291,46 @@ func mutationEntries(visible []string) ([]mutationEntry, bool) {
 	return entries, false
 }
 
+// mutationHeading reads one visible line as a level 1-3 ATX heading with
+// Markdown's permitted indentation: zero to three ASCII spaces. A tab or four
+// spaces before the hashes is not a heading.
+func mutationHeading(line string) (string, int, bool) {
+	unindented, ok := mutationUnindent(line)
+	if !ok {
+		return "", 0, false
+	}
+	return lintHeading(unindented)
+}
+
+// mutationHeadingPrefix is mutationHeading for the heading level alone.
+func mutationHeadingPrefix(line string) (int, bool) {
+	unindented, ok := mutationUnindent(line)
+	if !ok {
+		return 0, false
+	}
+	return lintHeadingPrefix(unindented)
+}
+
+// mutationUnindent drops Markdown's permitted heading indentation, zero to
+// three ASCII spaces. It reports false when a tab or four or more spaces
+// precede the content.
+func mutationUnindent(line string) (string, bool) {
+	indent := 0
+	for indent < len(line) && indent < 4 && line[indent] == ' ' {
+		indent++
+	}
+	if indent > 3 {
+		return "", false
+	}
+	return line[indent:], true
+}
+
 // findMutationResultSection locates the first level 1-3 heading that matches
 // the Expected result forms, and returns the body range of that section. As
 // with findTypeSection, the first match wins.
 func findMutationResultSection(visible []string, aliases map[string][]string) (int, int, bool) {
 	for i, line := range visible {
-		title, level, ok := lintHeading(line)
+		title, level, ok := mutationHeading(line)
 		if !ok || !BriefSectionTitleMatches(title, "Expected result", aliases) {
 			continue
 		}
@@ -277,7 +346,7 @@ func findMutationResultSection(visible []string, aliases map[string][]string) (i
 func findMutationSection(visible []string) (int, int, bool) {
 	want := []string{normalizeBriefHeading(mutationSectionSpec.title), normalizeBriefHeading(mutationSectionSpec.synonym)}
 	for i, line := range visible {
-		title, level, ok := lintHeading(line)
+		title, level, ok := mutationHeading(line)
 		if !ok || !typeSectionTitleMatches(title, want) {
 			continue
 		}
@@ -290,27 +359,36 @@ func findMutationSection(visible []string) (int, int, bool) {
 // level: the next heading of the same level or higher, or the end of the body.
 func mutationSectionEnd(visible []string, start, level int) int {
 	for i := start + 1; i < len(visible); i++ {
-		if gotLevel, ok := lintHeadingPrefix(visible[i]); ok && gotLevel <= level {
+		if gotLevel, ok := mutationHeadingPrefix(visible[i]); ok && gotLevel <= level {
 			return i
 		}
 	}
 	return len(visible)
 }
 
-// mutationSectionWholeNA reports whether the section's first visible non-empty
-// line is `n/a: <reason>` with a valid reason.
+// mutationSectionWholeNA reports whether the section's only visible content is
+// one `n/a: <reason>` line with a valid reason. Blank lines and hidden lines
+// (fenced code, comments, indented code) do not count; any other visible line,
+// a second n/a line included, means the section is not wholly n/a.
 func mutationSectionWholeNA(visible []string, start, end int) bool {
+	found := false
 	for i := start + 1; i < end; i++ {
-		line := strings.TrimSpace(visible[i])
-		if line == "" {
+		if strings.TrimSpace(visible[i]) == "" {
 			continue
 		}
-		if !strings.HasPrefix(line, "n/a:") {
+		if found || !mutationLineNA(visible[i]) {
 			return false
 		}
-		return naReasonValid(strings.TrimPrefix(line, "n/a:"))
+		found = true
 	}
-	return false
+	return found
+}
+
+// mutationLineNA reports whether line is a standalone `n/a: <reason>` with a
+// valid reason: the marker that can exempt a whole section.
+func mutationLineNA(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "n/a:") && naReasonValid(strings.TrimPrefix(trimmed, "n/a:"))
 }
 
 // mutationListContent returns the content of one Markdown list item. A bare

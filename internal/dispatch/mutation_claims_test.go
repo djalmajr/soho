@@ -299,6 +299,143 @@ Trailing prose.
 - [E3] y
 `,
 		},
+		{
+			name: "indented code in Mutations covers no claim",
+			body: `## Expected result
+- [E1] real
+## Mutations
+
+    - [E1] sample
+
+- [E2] unrelated
+`,
+			want: []mutationClaimMiss{{Line: 2, ID: "E1"}},
+		},
+		{
+			name: "indented code in Expected result is not a claim or prose",
+			body: `## Expected result
+- [E1] real
+
+    - [E2] sample
+    prose sample
+
+## Mutations
+- [E1] x
+`,
+		},
+		{
+			name: "indented fence sample opens no comment",
+			body: `## Expected result
+
+    ~~~
+    <!--
+    - [E2] hidden sample
+    ~~~
+
+- [E1] real
+## Mutations
+- [E2] x
+`,
+			want: []mutationClaimMiss{{Line: 8, ID: "E1"}},
+		},
+		{
+			name: "nested supporting list item covers no claim",
+			body: `## Expected result
+- [E1] real
+## Mutations
+- [E2] top-level
+    - [E1] nested support
+`,
+			want: []mutationClaimMiss{{Line: 2, ID: "E1"}},
+		},
+		{
+			name: "a bullet after an inline comment is not an entry",
+			body: `## Expected result
+- [E1] real
+## Mutations
+<!-- sample -->    - [E1] inline comment residue
+`,
+			want: []mutationClaimMiss{{Line: 2, ID: "E1"}},
+		},
+		{
+			name: "leading n/a does not hide a later claim",
+			body: `## Expected result
+n/a: no change
+- [E1] actual behavior
+## Mutations
+`,
+			want: []mutationClaimMiss{{Line: 3, ID: "E1"}},
+		},
+		{
+			name: "leading n/a is not itself a claim",
+			body: `## Expected result
+n/a: no change
+- [E1] covered
+## Mutations
+- [E1] x
+`,
+		},
+		{
+			name: "leading n/a does not hide a later mutation",
+			body: `## Expected result
+- [E1] real
+## Mutations
+n/a: nothing mutated
+- [E1] real mutation
+`,
+		},
+		{
+			name: "sole n/a survives blank and hidden lines",
+			body: `## Expected result
+
+<!-- sample -->
+n/a: no behavior changed
+
+## Mutations
+- [E1] x
+`,
+		},
+		{
+			name: "invalid standalone n/a does not exempt",
+			body: `## Expected result
+n/a:
+## Mutations
+- [E1] x
+`,
+			want: []mutationClaimMiss{{Line: 2}},
+		},
+		{
+			name: "indented section headings open with the existing aliases",
+			body: `  ## Acceptance
+- [E1] a
+   ## Mutações
+- [E2] x
+`,
+			want: []mutationClaimMiss{{Line: 2, ID: "E1"}},
+		},
+		{
+			name: "indented heading ends a same-level section",
+			body: `## Expected result
+- [E1] claim
+## Mutations
+- [E2] unrelated
+  ## Other
+- [E1] in another section
+`,
+			want: []mutationClaimMiss{{Line: 2, ID: "E1"}},
+		},
+		{
+			name: "indented code heading does not end a section",
+			body: `## Expected result
+- [E1] claim
+## Mutations
+- [E1] real mutation
+
+    ## Other
+
+- [E2] still in mutations
+`,
+		},
 	}
 	// Bound cases, built so the expected misses are exact: the inventory
 	// keeps the first 64 attempted entries of each section.
