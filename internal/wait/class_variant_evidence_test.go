@@ -13,10 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/reportscan"
 )
 
 // variantSidecarJSON marshals one dispatch sidecar body.
@@ -37,6 +39,42 @@ func acceptedVariantSidecar(ids ...string) map[string]any {
 		"role":              "implementer",
 		"brief_sha256":      "digest",
 		"class_variant_ids": ids,
+	}
+}
+
+// writerVariantSidecar is the complete sidecar of an accepted dispatch in the
+// shape the normal writer records: the attempt fields of
+// dispatch.WriteSidecar (internal/dispatch/dispatch.go) plus the durable task
+// report, brief digest, role and Class variants IDs that
+// writeDispatchSidecarAttempt and addTaskToSidecarWithClassVariants append
+// (internal/cli/dispatch.go). The wait reader takes only submission, role,
+// brief_sha256 and class_variant_ids from it.
+func writerVariantSidecar(role string, ids ...string) map[string]any {
+	return map[string]any{
+		"version":           1,
+		"kind":              "claude",
+		"model":             "claude-opus",
+		"effort":            "high",
+		"submission":        "accepted",
+		"arrival":           "queued",
+		"session":           "20260930T210000",
+		"task_report":       "/state/reports/worker.current.md",
+		"brief_sha256":      "digest",
+		"role":              role,
+		"class_variant_ids": ids,
+	}
+}
+
+// assertVariantIDs compares a reader result with the exact expected IDs.
+func assertVariantIDs(t *testing.T, got []reportscan.ClassVariantID, want ...reportscan.ClassVariantID) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("class variant IDs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("class variant IDs = %v, want %v", got, want)
+		}
 	}
 }
 
@@ -357,6 +395,154 @@ func TestWaitReviewClassVariantEvidence(t *testing.T) {
 		if hasVariantWarning(errText) {
 			t.Fatalf("the repeat warned again: %q", errText)
 		}
+	})
+
+	// A citation that looks like a shell command is not a named test case:
+	// the evidence parser refuses it, nothing runs it, and it proves no
+	// variant. The sentinel is fixture-owned, and the raw entry never reaches
+	// stderr (the warning prints only derived finding numbers).
+	t.Run("wait: a shell-looking citation proves nothing and runs nothing", func(t *testing.T) {
+		dir := t.TempDir()
+		sentinel := filepath.Join(dir, "sentinel")
+		citation := "$(touch " + sentinel + ")"
+		f := newVariantFixture(t, 1, variantReport("- F1: fixed\n", variantEvidence("- F1.1: `"+citation+"`")))
+		writeVariantSidecar(t, reportSidecar(f), variantSidecarJSON(t, acceptedVariantSidecar("F1.1")))
+		out, errText, rc := f.run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d err=%q", rc, errText)
+		}
+		assertReviewResponses(t, out, `{"fixed":[],"declined":[],"missing":[],"unknown":[],"unmarked":0,"unnumbered":0,"fixed_without_variant_evidence":[{"finding":1,"expected":1,"covered":0,"missing":["F1.1"],"ambiguous":[],"repeated":[],"truncated":false}]}`)
+		if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+			t.Fatalf("the citation created %s: %v", sentinel, err)
+		}
+		if strings.Contains(errText, citation) || strings.Contains(errText, sentinel) {
+			t.Fatalf("the raw citation reached stderr: %q", errText)
+		}
+		if !hasVariantWarning(errText) {
+			t.Fatalf("the withheld answer did not warn: %q", errText)
+		}
+	})
+}
+
+// TestClassVariantExpectedIDs drives the narrow sidecar reader through the
+// hostile metadata cases: only the accepted sidecar of the settled role, with
+// a recorded digest and a canonical inventory, supplies IDs, and only from the
+// exact report stem. The two read locations are the state briefs dir (the wait
+// mirror's destination) and the report dir (where the dispatch writes).
+func TestClassVariantExpectedIDs(t *testing.T) {
+	fixture := func(t *testing.T) *metricsFixture {
+		t.Helper()
+		return newVariantFixture(t, 1, variantReport("- F1: fixed\n", nil))
+	}
+	wantF11 := []reportscan.ClassVariantID{{Finding: 1, Variant: 1}}
+
+	t.Run("reader: the accepted writer metadata at either location supplies the IDs", func(t *testing.T) {
+		for name, location := range map[string]func(*metricsFixture) string{"state briefs dir": stateSidecar, "report dir": reportSidecar} {
+			t.Run(name, func(t *testing.T) {
+				f := fixture(t)
+				writeVariantSidecar(t, location(f), variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1")))
+				assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"), wantF11...)
+			})
+		}
+	})
+
+	t.Run("reader: absent at both locations supplies none", func(t *testing.T) {
+		f := fixture(t)
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"))
+	})
+
+	t.Run("reader: a malformed first-readable candidate does not borrow the second copy", func(t *testing.T) {
+		f := fixture(t)
+		writeVariantSidecar(t, stateSidecar(f), `{"submission":"accepted",`)
+		writeVariantSidecar(t, reportSidecar(f), variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1")))
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"))
+	})
+
+	t.Run("reader: a missing primary lets the scratch copy supply the IDs", func(t *testing.T) {
+		f := fixture(t)
+		writeVariantSidecar(t, reportSidecar(f), variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1")))
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"), wantF11...)
+	})
+
+	t.Run("reader: an over-limit sidecar supplies none", func(t *testing.T) {
+		f := fixture(t)
+		// The valid object precedes the padding: a reader that truncated
+		// instead of refusing the file would parse it and borrow the IDs.
+		body := variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1"))
+		padded := body + strings.Repeat(" ", classVariantSidecarLimit+1-len(body))
+		writeVariantSidecar(t, reportSidecar(f), padded)
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"))
+	})
+
+	t.Run("reader: a symlinked sidecar supplies none", func(t *testing.T) {
+		f := fixture(t)
+		target := filepath.Join(f.sd, "briefs", "target.dispatch.json")
+		writeVariantSidecar(t, target, variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1")))
+		if err := os.MkdirAll(filepath.Dir(reportSidecar(f)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, reportSidecar(f)); err != nil {
+			t.Skipf("the test user cannot create symlinks: %v", err)
+		}
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"))
+	})
+
+	t.Run("reader: an unreadable sidecar supplies none", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 000 does not deny reads on Windows or for root")
+		}
+		f := fixture(t)
+		path := reportSidecar(f)
+		writeVariantSidecar(t, path, variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1")))
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"))
+	})
+
+	t.Run("reader: a wrong recorded role supplies none, the exact role supplies them", func(t *testing.T) {
+		f := fixture(t)
+		writeVariantSidecar(t, stateSidecar(f), variantSidecarJSON(t, writerVariantSidecar("reviewer", "F1.1")))
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"))
+		writeVariantSidecar(t, stateSidecar(f), variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1")))
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"), wantF11...)
+	})
+
+	t.Run("reader: an older per-attempt stem supplies none", func(t *testing.T) {
+		f := fixture(t)
+		writeVariantSidecar(t, filepath.Join(f.sd, "briefs", "worker-20260929T000000.dispatch.json"), variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1")))
+		assertVariantIDs(t, classVariantExpectedIDs(f.sd, f.report, "implementer"))
+	})
+
+	t.Run("reader: the wait mirror preserves the writer's IDs at the state location", func(t *testing.T) {
+		ctx, env, state, _, stem := privateMirror(t)
+		source := variantSidecarJSON(t, writerVariantSidecar("implementer", "F1.1"))
+		writeFiles(t, map[string]string{stem + ".md": "report\n", stem + ".brief.md": "brief\n", stem + ".dispatch.json": source})
+		stderr := captureStderr(t)
+		mirrorReport(state, "worker", stem+".md", ctx, env, "")
+		if stderr.Len() != 0 {
+			t.Fatalf("mirror stderr=%q", stderr.String())
+		}
+		mirrored, err := os.ReadFile(filepath.Join(state, "briefs", filepath.Base(stem)+".dispatch.json"))
+		if err != nil {
+			t.Fatalf("the mirror did not publish the sidecar: %v", err)
+		}
+		if string(mirrored) != source {
+			t.Fatalf("mirrored sidecar = %q, want %q", mirrored, source)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(mirrored, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if got := decoded["class_variant_ids"]; !reflect.DeepEqual(got, []any{"F1.1"}) {
+			t.Fatalf("mirrored class_variant_ids = %#v, want [F1.1]", got)
+		}
+		// With the scratch copy gone, only the state mirror can supply them.
+		if err := os.Remove(stem + ".dispatch.json"); err != nil {
+			t.Fatal(err)
+		}
+		assertVariantIDs(t, classVariantExpectedIDs(state, stem+".md", "implementer"), wantF11...)
 	})
 }
 
