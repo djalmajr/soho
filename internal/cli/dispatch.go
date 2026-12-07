@@ -953,6 +953,16 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		panic(err)
 	}
 	briefSHA := sha256Hex(rawBrief)
+	// SOH-534: the Class variants IDs of the correction brief as dispatched,
+	// read from the same raw bytes as the brief digest so a later edit of the
+	// brief file cannot change what this attempt records. Only an edit role
+	// records them; the brief itself decides the rest (an absolute Review:
+	// declaration and at least one valid variant), so an amendment records
+	// nothing unless it carries its own correction brief.
+	var classVariantIDs []string
+	if core.RoleIsEdit(role, env, cwd) {
+		classVariantIDs = dispatch.ClassVariantIDs(string(rawBrief))
+	}
 	if !resend && (openDispatchRole(sd, agent) == "" || openDispatchRole(sd, agent) == role) {
 		if dup := findDispatchDuplicate(sd, agent, briefSHA, role, amend); dup != nil {
 			// This observes an existing task; it must not reserve the worker
@@ -1081,7 +1091,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	taskReport := taskReportAfterDispatch(sd, report, amend, priorPointer)
 	taskReport = filepath.Join(reportDir, filepath.Base(taskReport))
 	authorContext := dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}
-	if err := writeDispatchSidecarWithAuthorContext(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, "attempted", "", session, role); err != nil {
+	if err := writeDispatchSidecarAttempt(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, session, role, classVariantIDs); err != nil {
 		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, "couldn't write the attempt sidecar: "+sanitizeDispatchCause(err.Error()), 4,
 			fmt.Sprintf("could not write the attempt sidecar %s: %s", sidecar, sanitizeDispatchCause(err.Error())))
 	}
@@ -2500,23 +2510,42 @@ func writeDispatchSidecarWithTask(path, kind, model, effort, taskReport, briefSH
 	return writeDispatchSidecarWithAuthorContext(dispatchAuthorContext{}, path, kind, model, effort, taskReport, briefSHA, submission, arrival, session, roles...)
 }
 
+// writeDispatchSidecarAttempt records the first sidecar write of a dispatch:
+// the attempt, its durable task report and brief hash, and the Class variants
+// IDs captured from the dispatched brief (SOH-534). The IDs are this
+// attempt's own, never read back from a sidecar already at the path, so a
+// retry, a new attempt or another dispatch cannot inherit them.
+func writeDispatchSidecarAttempt(ctx dispatchAuthorContext, path, kind, model, effort, taskReport, briefSHA, session, role string, classVariantIDs []string) error {
+	return withDispatchAuthor(path, role, func() error {
+		if err := writeDispatchSidecar(path, kind, model, effort, "attempted", "", session); err != nil {
+			return err
+		}
+		return addTaskToSidecarWithClassVariants(path, taskReport, briefSHA, classVariantIDs, role)
+	}, ctx)
+}
+
 func writeDispatchSidecarWithAuthorContext(ctx dispatchAuthorContext, path, kind, model, effort, taskReport, briefSHA, submission, arrival, session string, roles ...string) error {
 	role := dispatchSidecarRole(path)
 	if len(roles) > 0 {
 		role = roles[0]
 	}
+	// SOH-534: a submission or arrival rewrite of the same attempt keeps the
+	// Class variants IDs recorded at its first write. Read them before
+	// dispatch.WriteSidecar replaces the sidecar.
+	classVariantIDs := sidecarClassVariantIDs(path)
 	return withDispatchAuthor(path, role, func() error {
 		if err := writeDispatchSidecar(path, kind, model, effort, submission, arrival, session); err != nil {
 			return err
 		}
-		return addTaskToSidecar(path, taskReport, briefSHA, role)
+		return addTaskToSidecarWithClassVariants(path, taskReport, briefSHA, classVariantIDs, role)
 	}, ctx)
 }
 
-// addTaskToSidecar preserves the durable task report and brief hash on the
-// sidecar just written by dispatch.WriteSidecar.
-func addTaskToSidecar(path string, taskReport, briefSHA string, roles ...string) error {
-	if taskReport == "" && briefSHA == "" {
+// addTaskToSidecarWithClassVariants preserves the durable task report, brief
+// hash and Class variants IDs on the sidecar just written by
+// dispatch.WriteSidecar.
+func addTaskToSidecarWithClassVariants(path, taskReport, briefSHA string, classVariantIDs []string, roles ...string) error {
+	if taskReport == "" && briefSHA == "" && len(classVariantIDs) == 0 {
 		return nil
 	}
 	// The sidecar is read and rewritten without following a link
@@ -2542,7 +2571,32 @@ func addTaskToSidecar(path string, taskReport, briefSHA string, roles ...string)
 	if len(roles) > 0 && roles[0] != "" {
 		obj.Set("role", roles[0])
 	}
+	if len(classVariantIDs) > 0 {
+		obj.Set("class_variant_ids", classVariantIDs)
+	}
 	return core.WriteScratchFile(path, jsonjs.Stringify(obj)+"\n")
+}
+
+// sidecarClassVariantIDs reads the Class variants IDs already recorded on an
+// attempt sidecar, so the submission and arrival rewrites of the same
+// dispatch keep them (SOH-534). A missing, unreadable or malformed sidecar,
+// or one without the field, has none.
+func sidecarClassVariantIDs(path string) []string {
+	value, ok := authorObject(path).Get("class_variant_ids")
+	if !ok {
+		return nil
+	}
+	items, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		if id, ok := item.(string); ok && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func nonEmpty(path string) bool { st, e := os.Stat(path); return e == nil && st.Size() > 0 }

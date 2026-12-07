@@ -183,6 +183,29 @@ func positiveDecimal(digits string) bool {
 	return digits != "" && digits[0] != '0'
 }
 
+// ClassVariantIDs returns the canonical F<n>.<m> identifiers of the Class
+// variants a correction brief declares, in brief order, for the dispatch
+// sidecar a later stage compares with the report: only when the brief's
+// Review: declaration is an absolute path (DeclaredReview), and only the
+// valid entries the parser keeps, with its existing de-duplication. The
+// scenario text stays in the brief: an ID is all the sidecar records. A
+// brief without that declaration, without a section or without a valid
+// entry has none. The caller owns the role and amendment exemptions.
+func ClassVariantIDs(body string) []string {
+	if DeclaredReview(body) == "" {
+		return nil
+	}
+	parsed := parseClassVariants(body)
+	if len(parsed.Variants) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(parsed.Variants))
+	for _, variant := range parsed.Variants {
+		ids = append(ids, variant.ID())
+	}
+	return ids
+}
+
 // classVariantsFindings applies the Class variants rule to one brief body: a
 // brief that declares a Review: line outside fenced code (the existing
 // declaredReviewValue parser, so the declaration is recognized the same way
