@@ -2132,7 +2132,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// unverified.
 	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && kind == "opencode" && o.model != "" {
 		o.modelCheckRan = true
-		check := verifyOpenCodeStartModel(svc.Runtime, env, o.name, o.cwd, o.model, launchAt)
+		check := verifyOpenCodeStartModel(svc.Runtime, env, o.name, o.cwd, o.model, launchAt, openCodeStartDeadline(launchAt, o.timeout))
 		switch check.state {
 		case openCodeModelMismatch:
 			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.name}, transport.Call{})
@@ -2883,7 +2883,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				// unverified. The refusal runs before the worker-exit join
 				// so it leaves no live registration behind.
 				o.modelCheckRan = true
-				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, o.model, startAt)
+				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, o.model, startAt, openCodeStartDeadline(startAt, o.timeout))
 				switch check.state {
 				case openCodeModelMismatch:
 					closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
@@ -2902,6 +2902,11 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 					o.effectiveModel = check.effective
 					o.effectiveVariant = check.variant
 				}
+				// The model check above spends startup time (database and
+				// footer observations). The worker-exit join below gets the
+				// real remainder, never the amount from before the check;
+				// its own floor is unchanged.
+				remainingAllowance = time.Duration(callerMS)*time.Millisecond - time.Since(startAt)
 			}
 			o.pane = rep.Value
 			if workerSession != nil {
