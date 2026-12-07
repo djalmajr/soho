@@ -9,12 +9,14 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
 	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // evidenceFixture is one real Git worktree with a dispatch sidecar. The host
@@ -407,7 +409,7 @@ func TestAuditEvidenceReferencesHostile(t *testing.T) {
 	})
 	t.Run("ambiguous name", func(t *testing.T) {
 		f := newEvidenceFixture(t)
-		ctx := openEvidenceContext(f.sidecar, f.env)
+		ctx := openEvidenceContext(f.sidecar, f.env, map[string]bool{"dup.go": true})
 		if ctx == nil {
 			t.Fatal("no trusted context")
 		}
@@ -505,7 +507,7 @@ func TestAuditEvidenceReferencesLimits(t *testing.T) {
 	})
 	t.Run("repeated file read is reused", func(t *testing.T) {
 		f := newEvidenceFixture(t)
-		ctx := openEvidenceContext(f.sidecar, f.env)
+		ctx := openEvidenceContext(f.sidecar, f.env, map[string]bool{"pkg/alpha.go": true})
 		if ctx == nil {
 			t.Fatal("no trusted context")
 		}
@@ -536,6 +538,244 @@ func TestAuditEvidenceReferencesLegacy(t *testing.T) {
 		}
 		if calls := audit338Calls(t, path); calls != 0 {
 			t.Fatalf("a report without references ran %d Git calls", calls)
+		}
+	})
+}
+
+// evidenceFakeGit replaces the fixture's Git with a fake serving rules: the
+// inventory fixtures need streams Git itself never produces (an oversized
+// entry, a cut tail, two spellings of one key). It returns the fake's config
+// file, whose call log records every invocation.
+func evidenceFakeGit(t *testing.T, f *evidenceFixture, rules ...fakecli.Rule) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "bin")
+	if _, err := fakecli.Install(t, bin, "git", rules); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{}
+	testutil.MergeEnv(env, fakecli.Env(testutil.CleanEnv(t), bin))
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR"} {
+		env[key] = f.home
+	}
+	env["PATH"] = bin
+	f.env = env
+	return filepath.Join(bin, "git.json")
+}
+
+// evidenceInventoryRule is the fixed inventory invocation on f's tree.
+func evidenceInventoryRule(f *evidenceFixture, rule fakecli.Rule) fakecli.Rule {
+	rule.Argv = []string{"-C", f.tree, "ls-files", "--cached", "--others", "--exclude-standard", "-z"}
+	return rule
+}
+
+// evidenceTrustRules answer the context's trust calls for f's real tree and
+// recorded head.
+func evidenceTrustRules(f *evidenceFixture) []fakecli.Rule {
+	return []fakecli.Rule{
+		{Argv: []string{"-C", f.tree, "rev-parse", "--show-toplevel"}, Stdout: f.tree + "\n"},
+		{Argv: []string{"-C", f.tree, "rev-parse", "--verify", "HEAD"}, Stdout: f.head + "\n"},
+	}
+}
+
+func TestAuditEvidenceReferencesInventoryRetention(t *testing.T) {
+	f := newEvidenceFixture(t)
+	for i := 0; i < 200; i++ {
+		f.write(fmt.Sprintf("unrelated/%03d.txt", i), "x\n")
+	}
+	ctx := openEvidenceContext(f.sidecar, f.env, map[string]bool{"pkg/alpha.go": true})
+	if ctx == nil {
+		t.Fatal("no trusted context")
+	}
+	defer ctx.close()
+	if len(ctx.inventory) != 1 || ctx.inventory["pkg/alpha.go"] != "pkg/alpha.go" {
+		t.Fatalf("inventory = %#v, want only pkg/alpha.go", ctx.inventory)
+	}
+	if len(ctx.ambiguous) != 0 {
+		t.Fatalf("ambiguous = %#v, want none", ctx.ambiguous)
+	}
+}
+
+func TestAuditEvidenceReferencesInventoryStream(t *testing.T) {
+	f := newEvidenceFixture(t)
+	var names []string
+	for i := 0; i < 200; i++ {
+		names = append(names, fmt.Sprintf("unrelated/%03d.txt", i))
+	}
+	// Two Git spellings of one canonical key cannot be told apart by the
+	// report's path, so the key is ambiguous. Git itself normalizes a ".."
+	// away; a hostile stream can still emit it.
+	names = append(names, "pkg/alpha.go", "x/../pkg/alpha.go", "crlf.go")
+	stream := strings.Join(names, "\x00") + "\x00"
+	evidenceFakeGit(t, f, append(evidenceTrustRules(f), evidenceInventoryRule(f, fakecli.Rule{Stdout: stream}))...)
+	crlf := f.fileLine("crlf.go", "func TestCRLF(t")
+	audit := f.audit(evidenceReport([]string{
+		evidenceTestEntry("pkg/alpha.go", 3, "Alpha"),
+		evidenceTestEntry("crlf.go", crlf, "TestCRLF"),
+	}, nil))
+	want := []EvidenceCheck{
+		{ReportLine: 3, Kind: "test", Path: "pkg/alpha.go", Line: 3, Result: EvidenceNotChecked},
+		{ReportLine: 4, Kind: "test", Path: "crlf.go", Line: crlf, Result: EvidenceVerified},
+	}
+	if !reflect.DeepEqual(audit.Checks, want) {
+		t.Fatalf("checks = %#v\nwant      %#v", audit.Checks, want)
+	}
+}
+
+func TestAuditEvidenceReferencesInventoryFailures(t *testing.T) {
+	report := evidenceReport([]string{evidenceTestEntry("pkg/alpha.go", 3, "Alpha")}, nil)
+	cases := []struct {
+		name string
+		rule fakecli.Rule
+	}{
+		{"nonzero exit after a matching record", fakecli.Rule{Stdout: "pkg/alpha.go\x00", Code: 1}},
+		{"cut tail after a matching record", fakecli.Rule{Stdout: "pkg/alpha.go\x00partial"}},
+		{"oversized entry", fakecli.Rule{Stdout: strings.Repeat("a", evidenceInventoryEntryLimit+1) + "\x00"}},
+		{"empty entry", fakecli.Rule{Stdout: "\x00"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEvidenceFixture(t)
+			evidenceFakeGit(t, f, append(evidenceTrustRules(f), evidenceInventoryRule(f, tc.rule))...)
+			if got := f.check(report); got.Result != EvidenceNotChecked {
+				t.Fatalf("result = %q, want not-checked", got.Result)
+			}
+		})
+	}
+	t.Run("complete stream verifies", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		evidenceFakeGit(t, f, append(evidenceTrustRules(f), evidenceInventoryRule(f, fakecli.Rule{Stdout: "pkg/alpha.go\x00"}))...)
+		if got := f.check(report); got.Result != EvidenceVerified {
+			t.Fatalf("result = %q, want verified", got.Result)
+		}
+	})
+	t.Run("entry at the bound is accepted", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		stream := "pkg/alpha.go\x00" + strings.Repeat("a", evidenceInventoryEntryLimit) + "\x00"
+		evidenceFakeGit(t, f, append(evidenceTrustRules(f), evidenceInventoryRule(f, fakecli.Rule{Stdout: stream}))...)
+		if got := f.check(report); got.Result != EvidenceVerified {
+			t.Fatalf("result = %q, want verified", got.Result)
+		}
+	})
+}
+
+// evidenceShortDeadline lowers the inventory deadline for one test and
+// restores it after.
+func evidenceShortDeadline(t *testing.T, d time.Duration) {
+	t.Helper()
+	previous := evidenceGitTimeout
+	evidenceGitTimeout = d
+	t.Cleanup(func() { evidenceGitTimeout = previous })
+}
+
+// evidenceHeldStreamEnv turns a re-executed test binary into the inventory
+// child of TestAuditEvidenceReferencesInventoryDeadline: it writes first and
+// then holds stdout open for a bounded time. fakecli's Delay and WaitFile run
+// before the write, so they cannot hold a stream open after a record, and
+// this stays portable where a shell script does not.
+const evidenceHeldStreamEnv = "SOHO_EVIDENCE_HELD_STREAM"
+
+func init() {
+	held := os.Getenv(evidenceHeldStreamEnv)
+	if held == "" || len(os.Args) == 0 || os.Args[len(os.Args)-1] != "-z" {
+		return
+	}
+	switch held {
+	case "record":
+		_, _ = os.Stdout.WriteString("pkg/alpha.go\x00")
+	case "oversized":
+		_, _ = os.Stdout.WriteString(strings.Repeat("a", evidenceInventoryEntryLimit+1))
+	}
+	// Bounded: a regression that waits for EOF fails after this, not never.
+	time.Sleep(3 * time.Second)
+	os.Exit(0)
+}
+
+func TestAuditEvidenceReferencesInventoryDeadline(t *testing.T) {
+	report := evidenceReport([]string{evidenceTestEntry("pkg/alpha.go", 3, "Alpha")}, nil)
+	cases := []struct {
+		name    string
+		held    string
+		timeout time.Duration
+	}{
+		// A plausible matching record is observed, then the child holds
+		// stdout open past the deadline: the record must not be accepted.
+		{"no EOF after a matching record", "record", 150 * time.Millisecond},
+		// A stream refused by the single-entry bound stays open: the
+		// refusal must stop it promptly even with the production deadline.
+		{"oversized entry stays open", "oversized", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEvidenceFixture(t)
+			if tc.timeout > 0 {
+				evidenceShortDeadline(t, tc.timeout)
+			}
+			evidenceFakeGit(t, f, evidenceTrustRules(f)...)
+			f.env[evidenceHeldStreamEnv] = tc.held
+			start := time.Now()
+			got := f.check(report)
+			elapsed := time.Since(start)
+			t.Logf("elapsed=%v result=%s", elapsed, got.Result)
+			if got.Result != EvidenceNotChecked {
+				t.Fatalf("result = %q, want not-checked", got.Result)
+			}
+			// The held child lives 3 s; returning well before that proves
+			// the read was stopped, not waited out to EOF.
+			if elapsed >= 2*time.Second {
+				t.Fatalf("audit took %v, want a prompt return", elapsed)
+			}
+		})
+	}
+}
+
+func TestAuditEvidenceReferencesInventoryReadOnly(t *testing.T) {
+	t.Run("one fixed invocation", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		log := evidenceFakeGit(t, f, append(evidenceTrustRules(f), evidenceInventoryRule(f, fakecli.Rule{Stdout: "pkg/alpha.go\x00"}))...)
+		marker := filepath.Join(t.TempDir(), "executed")
+		hostile := fmt.Sprintf("pkg/alpha.go; touch %s", marker)
+		if got := f.check(evidenceReport([]string{evidenceTestEntry(hostile, 1, "X")}, nil)); got.Result != EvidenceFileNotFound {
+			t.Fatalf("result = %q, want file-not-found", got.Result)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("report text ran: stat(%s) = %v", marker, err)
+		}
+		calls, err := fakecli.ReadCallsForConfig(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"-C", f.tree, "ls-files", "--cached", "--others", "--exclude-standard", "-z"}
+		found := 0
+		for _, call := range calls {
+			if reflect.DeepEqual(call.Argv, want) {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Fatalf("inventory calls = %d, want exactly one %#v; calls = %#v", found, want, calls)
+		}
+	})
+	t.Run("no tree or index writes", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		// Warm any index refresh the status command itself does, then
+		// compare around the audit only.
+		_ = f.git("status", "--porcelain=v1", "-z")
+		status := f.git("status", "--porcelain=v1", "-z")
+		index := filepath.Join(f.tree, ".git", "index")
+		before, err := os.ReadFile(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.audit(evidenceReport([]string{evidenceTestEntry("pkg/alpha.go", 3, "Alpha")}, nil))
+		after, err := os.ReadFile(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(before) {
+			t.Fatal("the audit rewrote the Git index")
+		}
+		if got := f.git("status", "--porcelain=v1", "-z"); got != status {
+			t.Fatalf("status changed: %q -> %q", status, got)
 		}
 	})
 }

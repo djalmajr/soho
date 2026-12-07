@@ -1,10 +1,16 @@
 package gittree
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -62,6 +68,22 @@ type EvidenceAudit struct {
 // line-not-found: the line may exist beyond what was read.
 const evidenceReadLimit = 128 << 10
 
+// The bounds of the one inventory invocation. Its command is fixed: no
+// report-supplied argument, pathspec, revision or shell ever reaches it.
+const (
+	// evidenceGitWaitDelay bounds the wait for the output pipe after the
+	// child is signalled, like the runner's.
+	evidenceGitWaitDelay = 1 * time.Second
+	// evidenceInventoryEntryLimit bounds one streamed inventory entry: a
+	// longer one is refused, never truncated.
+	evidenceInventoryEntryLimit = 64 << 10
+)
+
+// evidenceGitTimeout is the shared read-only runner's five-second Git
+// deadline. It bounds the complete inventory read and process lifetime,
+// including an incomplete or stuck stream. Tests may lower it.
+var evidenceGitTimeout = 5 * time.Second
+
 // AuditEvidenceReferences checks the explicit test and mutation references
 // of a report against the dispatch worktree recorded in sidecar, read-only
 // and nonfatal. The report text only proposes references: the worktree comes
@@ -71,19 +93,26 @@ const evidenceReadLimit = 128 << 10
 // A reference is checked only when the sidecar supplies the trusted context:
 // an absolute git_tree, an edit role, a recorded Git head, a repository
 // top-level equal to that root and a current HEAD equal to or descended from
-// the recorded head. Without it every reference is not-checked. A report with
-// no parsed references returns no checks and reads no sidecar, Git tree or
-// source file, so a legacy text-only report costs nothing; malformed entries
-// and the parser's truncation are still reported. The named paths are never
-// opened outside the recorded worktree, Tree, Git and task state are never
-// changed, and no file content reaches the result.
+// the recorded head. Without it every reference is not-checked. The inventory
+// lookup keeps only the canonical keys the parsed references requested, so
+// what it retains is bounded by the reference count, not by the repository
+// size. A report with no parsed references returns no checks and reads no
+// sidecar, Git tree or source file, so a legacy text-only report costs
+// nothing; malformed entries and the parser's truncation are still reported.
+// The named paths are never opened outside the recorded worktree, Tree, Git
+// and task state are never changed, and no file content reaches the result.
 func AuditEvidenceReferences(sidecar, text string, env platform.Env) EvidenceAudit {
 	refs := reportscan.EvidenceReferences(text)
 	audit := EvidenceAudit{MalformedLines: refs.MalformedLines, Truncated: refs.Truncated}
 	if len(refs.References) == 0 {
 		return audit
 	}
-	ctx := openEvidenceContext(sidecar, env)
+	goos := platform.Current()
+	requested := make(map[string]bool, len(refs.References))
+	for _, ref := range refs.References {
+		requested[platform.CanonPath(ref.Path, goos)] = true
+	}
+	ctx := openEvidenceContext(sidecar, env, requested)
 	if ctx != nil {
 		defer ctx.close()
 	}
@@ -108,8 +137,8 @@ type evidenceFile struct {
 }
 
 // evidenceContext is the trusted context one audit works in: the opened
-// worktree root, the exact Git inventory keyed by its platform spelling, the
-// ambiguous keys, and the per-file read cache.
+// worktree root, the requested part of the exact Git inventory keyed by its
+// platform spelling, the ambiguous keys, and the per-file read cache.
 type evidenceContext struct {
 	root      *os.Root
 	inventory map[string]string
@@ -126,8 +155,9 @@ func (c *evidenceContext) close() {
 // openEvidenceContext derives the worktree from the dispatch sidecar alone,
 // through the existing capped nonfatal sidecar reader, and opens it. It
 // returns nil when any trusted element is missing or does not line up; the
-// caller then reports every reference as not-checked.
-func openEvidenceContext(sidecar string, env platform.Env) *evidenceContext {
+// caller then reports every reference as not-checked. The inventory is
+// streamed once and only requested keys are retained.
+func openEvidenceContext(sidecar string, env platform.Env, requested map[string]bool) *evidenceContext {
 	o := readSidecarInspect(sidecar)
 	if o == nil {
 		return nil
@@ -154,36 +184,133 @@ func openEvidenceContext(sidecar string, env platform.Env) *evidenceContext {
 			return nil
 		}
 	}
-	tracked, ok := gitOutput(env, tree, "ls-files", "-z")
-	if !ok {
-		return nil
-	}
-	untracked, ok := gitOutput(env, tree, "ls-files", "--others", "--exclude-standard", "-z")
-	if !ok {
+	inventory := make(map[string]string, len(requested))
+	ambiguous := make(map[string]bool)
+	if !streamEvidenceInventory(env, tree, requested, inventory, ambiguous) {
 		return nil
 	}
 	root, err := os.OpenRoot(tree)
 	if err != nil {
 		return nil
 	}
-	ctx := &evidenceContext{root: root, inventory: map[string]string{}, ambiguous: map[string]bool{}, files: map[string]*evidenceFile{}}
+	return &evidenceContext{root: root, inventory: inventory, ambiguous: ambiguous, files: map[string]*evidenceFile{}}
+}
+
+// streamEvidenceInventory runs the one fixed inventory command in tree and
+// records only the entries whose canonical key was requested: the first Git
+// spelling of a key, and ambiguity when a second entry maps to it. It
+// reports true only when Git exited zero with a complete, well-framed stream
+// inside the deadline; partial output is never trusted, so an unavailable,
+// failed, oversized, malformed or timed-out inventory reports false and the
+// caller abstains.
+//
+// The stream is parsed by the writer exec copies stdout into and Wait runs
+// from the start. That is what bounds the complete read and process
+// lifetime: per the Go contract (Cmd.StdoutPipe, Cmd.WaitDelay), a caller
+// blocked in a Read before Wait is not released by the wait delay, while
+// Wait itself signals the child at the deadline, kills it after the delay
+// and closes the pipe of a copier that is still stuck.
+func streamEvidenceInventory(env platform.Env, tree string, requested map[string]bool, inventory map[string]string, ambiguous map[string]bool) bool {
 	goos := platform.Current()
-	for _, list := range []string{tracked, untracked} {
-		for _, name := range strings.Split(list, "\x00") {
-			if name == "" {
-				continue
+	clean := CleanGitEnv(env)
+	resolved, ok := platform.FindExecutable("git", clean, goos)
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), evidenceGitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, resolved, "-C", tree, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+	cmd.Env = clean.List()
+	if goos != "win32" {
+		// The ordinary cancellation: ask Git to stop, and the wait delay
+		// kills a child that still holds the pipe.
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return os.ErrProcessDone
 			}
-			key := platform.CanonPath(name, goos)
-			if _, exists := ctx.inventory[key]; exists {
-				// Two Git spellings with one platform spelling cannot be told
-				// apart by the report's path: refuse both.
-				ctx.ambiguous[key] = true
-				continue
-			}
-			ctx.inventory[key] = name
+			return cmd.Process.Signal(syscall.SIGTERM)
 		}
 	}
-	return ctx
+	cmd.WaitDelay = evidenceGitWaitDelay
+	sink := &inventorySink{requested: requested, inventory: inventory, ambiguous: ambiguous, goos: goos, stop: cancel}
+	cmd.Stdout = sink
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	// Wait owns the copy goroutine and the pipe: at the deadline it signals
+	// the child, after the wait delay it kills it and closes the pipe, so
+	// neither a stuck child nor an inherited write end can outlive it.
+	waitErr := cmd.Wait()
+	return !sink.failed && len(sink.entry) == 0 && waitErr == nil && ctx.Err() == nil
+}
+
+// errInventoryRefused ends exec's copy loop once the stream is refused.
+var errInventoryRefused = errors.New("inventory refused")
+
+// inventorySink parses the NUL-framed Git inventory as exec copies it into
+// it, holding at most one bounded entry and never waiting for EOF. The first
+// malformed or oversized entry fails the stream and cancels the command, so
+// a refused stream is never partially trusted.
+type inventorySink struct {
+	requested map[string]bool
+	inventory map[string]string
+	ambiguous map[string]bool
+	goos      string
+	stop      context.CancelFunc
+	entry     []byte
+	failed    bool
+}
+
+func (s *inventorySink) Write(p []byte) (int, error) {
+	written := len(p)
+	for len(p) > 0 && !s.failed {
+		end := bytes.IndexByte(p, 0)
+		if end < 0 {
+			s.append(p)
+			break
+		}
+		s.append(p[:end])
+		if !s.failed {
+			s.record()
+		}
+		p = p[end+1:]
+	}
+	if s.failed {
+		s.stop()
+		return 0, errInventoryRefused
+	}
+	return written, nil
+}
+
+// append adds to the current entry, refusing one that would exceed the
+// single-entry bound.
+func (s *inventorySink) append(p []byte) {
+	if len(s.entry)+len(p) > evidenceInventoryEntryLimit {
+		s.failed = true
+		return
+	}
+	s.entry = append(s.entry, p...)
+}
+
+// record finishes one NUL-terminated entry: an empty name is malformed, and
+// a requested key keeps its first Git spelling or becomes ambiguous on a
+// second one.
+func (s *inventorySink) record() {
+	if len(s.entry) == 0 {
+		s.failed = true
+		return
+	}
+	name := string(s.entry)
+	s.entry = s.entry[:0]
+	key := platform.CanonPath(name, s.goos)
+	if !s.requested[key] {
+		return
+	}
+	if _, exists := s.inventory[key]; exists {
+		s.ambiguous[key] = true
+	} else {
+		s.inventory[key] = name
+	}
 }
 
 // evidenceSameRoot compares the repository top-level with the recorded root

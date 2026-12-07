@@ -71,7 +71,11 @@ func EvidenceReferences(text string) EvidenceReferenceSet {
 	walker := sectionWalker{}
 	section := evidenceOutside
 	entries := 0
-	for index, raw := range strings.Split(text, "\n") {
+	// SplitSeq walks the lines without allocating a slice of all of them:
+	// a report may be large, and only the entries are kept.
+	reportLine := 0
+	for raw := range strings.SplitSeq(text, "\n") {
+		reportLine++
 		// Inside a comment, a fence marker is just text, even on the
 		// line that closes the comment.
 		if walker.inComment {
@@ -109,10 +113,10 @@ func EvidenceReferences(text string) EvidenceReferenceSet {
 		entries++
 		ref, valid := parseEvidenceReference(kind, rest)
 		if !valid {
-			out.MalformedLines = append(out.MalformedLines, index+1)
+			out.MalformedLines = append(out.MalformedLines, reportLine)
 			continue
 		}
-		ref.ReportLine = index + 1
+		ref.ReportLine = reportLine
 		out.References = append(out.References, ref)
 	}
 	return out
