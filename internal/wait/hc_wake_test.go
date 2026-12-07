@@ -18,6 +18,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -105,7 +106,7 @@ func newHcWakeFixture(t *testing.T, pollMs, reportMode string) *hcWakeFixture {
 		"SOHO_DIR": filepath.Join(base, "state"), "SOHO_FAKECLI_CONFIG": f.bin,
 		"SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1",
 		"SOHO_WAIT_POLL_MS": pollMs, "FAKECLI_WAIT_FILE_TIMEOUT_MS": "15000",
-		"GORACE": fakecli.RaceOptions(os.Environ()),
+		"GORACE": fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 	}
 	f.ctx = &core.Config{Entries: map[string]core.ConfigEntry{"settled_grace": {Value: "0"}}}
 	if _, err := fakecli.Install(t, f.bin, "herdr", nil); err != nil {
