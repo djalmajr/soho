@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -64,12 +66,40 @@ func TestDispatchResultCopiesReviewResponses(t *testing.T) {
 }
 
 // The strict refusal must not read the text of a warning that never refuses: a
-// Review: value can hold the phrase the path check uses.
+// Review: value can hold the phrase the path check uses. The Class variants
+// section is valid, so the invalid path stays a warning (SOH-534).
 func TestDispatchStrictDoesNotRefuseAReviewWarning(t *testing.T) {
-	h := newTM3bHarness(t, tm3bFullBrief()+"Review: `which the worker in review.md`\n")
+	h := newTM3bHarness(t, tm3bFullBrief()+"Review: `which the worker in review.md`\n## Class variants\n- F1.1: the warning text stays a warning\n")
 	h.env["SOHO_BRIEF_LINT"] = "strict"
 	code, _, stderr := h.run(t, "build", h.brief, "--no-wait")
 	if code != 0 || !strings.Contains(stderr, "has a Review: line that is not an absolute path") {
 		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
+}
+
+// A strict fix brief without the Class variants section is refused before
+// anything is sent: the new fault rides the strict refusal, while the invalid
+// Review: path alone would only warn (the control above).
+func TestDispatchStrictRequiresClassVariants(t *testing.T) {
+	h := newTM3bHarness(t, tm3bFullBrief()+"Review: `which the worker in review.md`\n")
+	h.env["SOHO_BRIEF_LINT"] = "strict"
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		h.run(t, "build", h.brief, "--no-wait")
+	}()
+	exit, ok := recovered.(*platform.ExitError)
+	if !ok || exit.Code != 2 {
+		t.Fatalf("strict refusal = %#v, want an exit 2", recovered)
+	}
+	for _, want := range []string{"has no '## Class variants' section", "add the heading", "(brief_lint=strict)"} {
+		if !strings.Contains(exit.Msg, want) {
+			t.Fatalf("refusal %q, want it to contain %q", exit.Msg, want)
+		}
+	}
+	for _, name := range []string{"briefs", "reports", "wait", "task-build"} {
+		if _, err := os.Stat(filepath.Join(h.ws, name)); !os.IsNotExist(err) {
+			t.Errorf("%s exists after the strict refusal: %v", name, err)
+		}
 	}
 }

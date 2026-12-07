@@ -698,6 +698,19 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Review: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
 		}
 	}
+	// SOH-534: an edit-role fix brief (one that declares a Review: line)
+	// lists the neighboring cases the fix must preserve under exactly one
+	// Class variants section. The findings join the fault list: warn warns,
+	// strict refuses, and off returned above. A read-only role and the
+	// paths-only amendment (returned above) keep their behavior.
+	if !options.ReadOnly {
+		for _, finding := range classVariantsFindings(brief, body) {
+			if result.MissingMessage != "" {
+				result.MissingMessage += "; "
+			}
+			result.MissingMessage += finding
+		}
+	}
 	// A review brief without a Baseline: ref leaves the reviewer without
 	// the distinction between a defect of the slice and pre-existing behavior.
 	// Warning only, for edit and read-only roles alike; the ref is not resolved.
