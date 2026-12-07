@@ -72,7 +72,10 @@ func newSQLiteSubprocessFixture(t *testing.T, holdMS int, row string, herdrRules
 	if _, err := fakecli.Install(t, f.bin, "opencode", []fakecli.Rule{{Argv: []string{"models"}, Stdout: sqliteSubprocessModel + "\n"}}); err != nil {
 		t.Fatal(err)
 	}
-	dbPath = filepath.Join(f.root, ".local", "share", "opencode", "opencode.db")
+	// A host's XDG data directory takes precedence over the fixture's HOME.
+	dataHome := filepath.Join(f.root, ".local", "share")
+	f.env["XDG_DATA_HOME"] = dataHome
+	dbPath = filepath.Join(dataHome, "opencode", "opencode.db")
 	if _, err := fakecli.Install(t, f.bin, "sqlite3", []fakecli.Rule{{
 		Argv: []string{"-readonly", dbPath}, ArgvPrefix: true,
 		Delay: holdMS, Stdout: row + "\n",
