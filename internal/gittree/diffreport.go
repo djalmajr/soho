@@ -233,6 +233,13 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 	if err != nil {
 		return nil
 	}
+	// One scan of the report's file claims serves both checks. The
+	// uncited-changed check reads the worker-attributable set first;
+	// committed drift and the snapshot's whole key set join `changed`
+	// below for the cited-unchanged check, which deliberately keeps its
+	// behavior.
+	claims, recognized := diffFileClaims(tree, string(text))
+	uncited := diffUncitedClaims(tree, claims, recognized, changed)
 	for _, file := range committed {
 		changed[file] = true
 	}
@@ -244,7 +251,7 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 			changed[name] = true
 		}
 	}
-	cited := diffCited(tree, string(text), changed)
+	cited := diffCitedClaims(tree, claims, changed)
 	sort.Strings(outside)
 	if !incomplete {
 		o.Set("diff_checked", true)
@@ -259,6 +266,10 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 	if len(outside) > 0 {
 		out.Set("outside_owned", outside)
 		core.Warn(fmt.Sprintf("worktree files changed during the task for '%s' outside its Owned files: %s", agent, diffNames(outside)), logFile, command)
+	}
+	if len(uncited) > 0 {
+		out.Set("uncited_changed", uncited)
+		core.Warn(fmt.Sprintf("report of '%s' omits worktree changes it did not cite: %s", agent, diffNames(uncited)), logFile, command)
 	}
 	if len(cited) > 0 {
 		out.Set("cited_unchanged", cited)
@@ -1583,13 +1594,52 @@ var diffFilesChangedTitles = map[string]bool{
 	"arquivos mudados":     true,
 }
 
-func diffCited(tree, report string, changed map[string]bool) []string {
+// diffCitedClaims is the cited-unchanged check over the report's already
+// scanned Files changed claims: a claim that names an existing file the tree
+// shows unchanged. Its comparison deliberately stays the literal one.
+func diffCitedClaims(tree string, claims []diffFileClaim, changed map[string]bool) []string {
 	root, err := os.OpenRoot(tree)
 	if err != nil {
 		return nil
 	}
 	defer root.Close()
 	seen := map[string]bool{}
+	for _, claim := range claims {
+		file := claim.rel
+		if (!strings.Contains(file, "/") && path.Ext(file) == "") || changed[file] {
+			continue
+		}
+		if info, err := root.Stat(filepath.FromSlash(file)); err == nil && !info.IsDir() {
+			seen[file] = true
+		}
+	}
+	out := []string{}
+	for file := range seen {
+		out = append(out, file)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// diffFileClaim is one backticked entry of a Files changed section after the
+// audit's path normalization: the tree-relative spelling and whether the
+// entry carried the folder marker (a trailing separator). The marker stays
+// apart because the cited-unchanged check compares exact files only, while
+// the uncited-changed check lets an existing directory entry cover its files.
+type diffFileClaim struct {
+	rel    string
+	folder bool
+}
+
+// diffFileClaims scans the report's Files changed sections with the audit's
+// heading, fence and forbidden rules and returns the normalized backticked
+// entries in report order, plus whether a section was recognized at all.
+// Entries that normalize to nothing (outside the recorded tree, or an
+// unreadable spelling) are dropped: report text never redirects the walk.
+func diffFileClaims(tree, report string) ([]diffFileClaim, bool) {
+	goos := platform.Current()
+	claims := []diffFileClaim{}
+	recognized := false
 	inChanged, changedLevel := false, 0
 	forbiddenLevel := 0
 	for _, line := range diffMarkdown(report) {
@@ -1610,7 +1660,7 @@ func diffCited(tree, report string, changed map[string]bool) []string {
 				forbiddenLevel = 0
 			}
 			if diffFilesChangedTitles[title] {
-				inChanged, changedLevel = true, level
+				inChanged, changedLevel, recognized = true, level, true
 			} else if forbiddenLevel == 0 && (title == "forbidden" || title == "forbidden files") {
 				forbiddenLevel = level
 			}
@@ -1620,17 +1670,73 @@ func diffCited(tree, report string, changed map[string]bool) []string {
 			continue
 		}
 		for _, m := range diffTokenRE.FindAllStringSubmatch(line, -1) {
-			file := TreeRelative(m[1], tree, platform.Current())
-			if file == "" || (!strings.Contains(file, "/") && path.Ext(file) == "") || changed[file] {
+			file := TreeRelative(m[1], tree, goos)
+			if file == "" {
 				continue
 			}
-			if info, err := root.Stat(filepath.FromSlash(file)); err == nil && !info.IsDir() {
-				seen[file] = true
-			}
+			claims = append(claims, diffFileClaim{rel: file, folder: OwnedEntryIsFolder(m[1], goos)})
 		}
 	}
+	return claims, recognized
+}
+
+// ClaimCovers reports whether the Files changed claims cover file under goos.
+// claims maps each claim, canonicalized with platform.CanonPath, to whether it
+// carried the folder marker and exists in the recorded tree; file is
+// canonicalized the same way, so win32 folds separators, drive and case while
+// POSIX keeps case and treats a backslash as a name character. An exact claim
+// covers its file whatever its marker; a folder claim covers the files under
+// it through a full ancestor component, never a name prefix (src does not
+// cover src2/a.go). The ancestor walk keeps the check linear in the file's
+// depth instead of scanning every claim for every file.
+func ClaimCovers(claims map[string]bool, file, goos string) bool {
+	canonical := platform.CanonPath(file, goos)
+	if _, ok := claims[canonical]; ok {
+		return true
+	}
+	for dir := path.Dir(canonical); ; dir = path.Dir(dir) {
+		if folder, ok := claims[dir]; ok && folder {
+			return true
+		}
+		if dir == "." || dir == "/" {
+			return false
+		}
+	}
+}
+
+// diffUncitedClaims reports the worker-attributable changed files the
+// report's Files changed claims do not cite: an exact claim cites its file,
+// and an existing in-tree directory claim cites every file under it. A report
+// without a recognized section makes no file claims, so nothing is reported;
+// a recognized section with no valid citation leaves every changed file
+// uncited. The recorded tree is the only tree read, through the confined
+// root, and the changed map keeps the original Git spelling of the output.
+func diffUncitedClaims(tree string, claims []diffFileClaim, recognized bool, changed map[string]bool) []string {
+	if !recognized {
+		return nil
+	}
+	root, err := os.OpenRoot(tree)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	goos := platform.Current()
+	index := map[string]bool{}
+	for _, claim := range claims {
+		canonical := platform.CanonPath(claim.rel, goos)
+		folder := false
+		if claim.folder {
+			if info, err := root.Stat(filepath.FromSlash(claim.rel)); err == nil && info.IsDir() {
+				folder = true
+			}
+		}
+		index[canonical] = index[canonical] || folder
+	}
 	out := []string{}
-	for file := range seen {
+	for file := range changed {
+		if ClaimCovers(index, file, goos) {
+			continue
+		}
 		out = append(out, file)
 	}
 	sort.Strings(out)
