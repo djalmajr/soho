@@ -209,13 +209,32 @@ func TestGuardCandidatePathsUnavailable(t *testing.T) {
 	})
 }
 
+// expireAfterLiveChecksContext reports live for the first live Err calls and
+// expired from the next one on: it stands for a deadline that fires at a
+// chosen check, which no sleep needs to reproduce. F1.1 uses it with live=2
+// so the context is live at command-result admission and the post-parse check
+// and expires at the check after selection.
+type expireAfterLiveChecksContext struct {
+	context.Context
+	live   int
+	checks int
+}
+
+func (c *expireAfterLiveChecksContext) Err() error {
+	c.checks++
+	if c.checks > c.live {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // TestGuardCandidatePathsEvidenceDecision pins the shared decision
 // deterministically: only a successful process exit, a normal EOF drain, an
-// in-cap stream, a live context before and after parsing and a complete
-// numstat sequence supply evidence. A read error after a valid prefix, an
-// already-canceled acceptance, a context that expires during parsing, a failed
-// process, an overrun and an unterminated stream are decided without any
-// select race.
+// in-cap stream, a live context before and after parsing, after selection and
+// a complete numstat sequence supply evidence. A read error after a valid
+// prefix, an already-canceled acceptance, a context that expires during
+// parsing or during selection, a failed process, an overrun and an
+// unterminated stream are decided without any select race.
 func TestGuardCandidatePathsEvidenceDecision(t *testing.T) {
 	const valid = "1\t2\tb.go\x001\t0\ta.go\x00"
 	canceled, cancel := context.WithCancel(context.Background())
@@ -234,6 +253,7 @@ func TestGuardCandidatePathsEvidenceDecision(t *testing.T) {
 		{name: "non-EOF drain error after a valid prefix", ctx: context.Background(), capture: guardCapture{data: valid, readErr: errors.New("read: input/output error")}, wantOK: false},
 		{name: "already-canceled acceptance", ctx: canceled, capture: guardCapture{data: valid}, wantOK: false},
 		{name: "context expires during parsing", ctx: &expireAfterCheckContext{Context: context.Background()}, capture: guardCapture{data: valid}, wantOK: false},
+		{name: "F1.1 deadline expires during selection", ctx: &expireAfterLiveChecksContext{Context: context.Background(), live: 2}, capture: guardCapture{data: valid}, wantOK: false},
 		{name: "failed process with a complete inventory", ctx: context.Background(), capture: guardCapture{data: valid, waitErr: errors.New("exit status 1")}, wantOK: false},
 		{name: "oversize output", ctx: context.Background(), capture: guardCapture{data: valid, over: true}, wantOK: false},
 		{name: "missing final terminator", ctx: context.Background(), capture: guardCapture{data: "1\t2\tb.go"}, wantOK: false},

@@ -71,9 +71,10 @@ func guardCandidatePaths(ctx context.Context, env platform.Env, baseline guardDi
 // guardCandidateEvidence decides one collected inventory. Evidence is
 // available only when the direct process exited successfully, the
 // parent-owned drain ended at a normal EOF, the output stayed within the cap,
-// the caller's bound is still live before and after parsing, and the whole
-// numstat stream parsed. Parsing is not interrupted by the deadline, so its
-// completion is checked again.
+// the caller's bound is still live before and after parsing and after
+// selection, and the whole numstat stream parsed. Parsing and selection are
+// not interrupted by the deadline, so their completion is checked again: a
+// canceled or expired context never publishes a late inventory.
 func guardCandidateEvidence(ctx context.Context, capture guardCapture, dirty []string) ([]string, bool) {
 	if capture.waitErr != nil || capture.readErr != nil || capture.over || ctx.Err() != nil {
 		return nil, false
@@ -82,7 +83,11 @@ func guardCandidateEvidence(ctx context.Context, capture guardCapture, dirty []s
 	if err != nil || ctx.Err() != nil {
 		return nil, false
 	}
-	return guardCandidates(entries, dirty), true
+	paths := guardCandidates(entries, dirty)
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	return paths, true
 }
 
 // guardNumstatEntry is one parsed record of a --numstat -z stream: the raw
