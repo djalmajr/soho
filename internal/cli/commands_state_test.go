@@ -65,6 +65,14 @@ func TestMain(m *testing.M) {
 		root = resolved
 	}
 	fixtureIsolationRoot = root
+	// gc scans /tmp for worker-exit roots by default; no test may read or
+	// remove the host's real roots, so the suite points the scan at an
+	// empty directory of its own (tests that exercise the scan override it).
+	gcWorkerExitRootParent = filepath.Join(root, "workerexit-scan")
+	if err := os.Mkdir(gcWorkerExitRootParent, 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	cleanup := func() {
 		if err := os.Chdir(packageDir); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -98,7 +106,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	home, err := os.MkdirTemp("", "soho-test-home-")
+	home, homeCleanup, err := testutil.NewTestHome()
 	if err != nil {
 		cleanup()
 		fmt.Fprintln(os.Stderr, err)
@@ -107,7 +115,7 @@ func TestMain(m *testing.M) {
 	restore := platform.SetCurrentUserHomeForTest(func() (string, error) { return home, nil })
 	fakecli.RunTests(m, cleanup, func() {
 		restore()
-		os.RemoveAll(home)
+		homeCleanup()
 	})
 }
 

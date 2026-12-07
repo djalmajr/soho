@@ -48,6 +48,26 @@ func userOrphanProcesses() ([]OrphanProc, error) {
 	return out, nil
 }
 
+// userProcessCwds lists every process of the effective uid except this one
+// and the reaper, with each one's cwd (SOH-581a, review fix F1). darwinUserProcs
+// already reads only the effective uid's processes and drops zombies and
+// non-positive pids, so only this process and pid 1 are filtered here.
+func userProcessCwds() ([]OrphanProc, error) {
+	entries, err := darwinUserProcs(os.Geteuid())
+	if err != nil {
+		return nil, err
+	}
+	self := os.Getpid()
+	kept := make([]orphanEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.pid <= 1 || entry.pid == self {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return collectUserProcs(kept, procCwd)
+}
+
 // darwinUserProcs reads every kinfo_proc of the effective uid in one
 // sysctl (CTL_KERN, KERN_PROC, KERN_PROC_UID). A record whose layout does
 // not match (a zero pid, an empty name, no start time) or a zombie is left

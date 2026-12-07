@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -27,6 +28,11 @@ func SuperviseArgs(args []string) (Launch, string, error) {
 
 // openCodeSuperviseRuntimeHook is a same-package test seam for a started runtime.
 var openCodeSuperviseRuntimeHook func(*OpenCodeRuntime)
+
+// openCodeSuperviseLaunchHook is a same-package test seam that rewrites the
+// adapter launch before the runtime starts. It is nil in production, where the
+// adapter keeps its own budgets.
+var openCodeSuperviseLaunchHook func(*OpenCodeLaunch)
 
 // superviseOpenCodeRuntime runs the private OpenCode adapter as the exact
 // child of this supervisor and serves the same nonce-bound request channel.
@@ -77,7 +83,7 @@ func superviseOpenCodeRuntime(root, terminal string, launch Launch) (int, error)
 	if wd, err := os.Getwd(); err == nil {
 		env["PWD"] = wd
 	}
-	runtime, err := StartOpenCode(context.Background(), OpenCodeLaunch{
+	ocLaunch := OpenCodeLaunch{
 		Root:     root,
 		Program:  launch.Program,
 		Args:     launch.Args,
@@ -85,9 +91,16 @@ func superviseOpenCodeRuntime(root, terminal string, launch Launch) (int, error)
 		Env:      env,
 		Terminal: terminal,
 		Nonce:    identity.Nonce,
-	})
+	}
+	if openCodeSuperviseLaunchHook != nil {
+		openCodeSuperviseLaunchHook(&ocLaunch)
+	}
+	runtime, err := StartOpenCode(context.Background(), ocLaunch)
 	if err != nil {
-		return clientExitCode, ErrUnavailable
+		// The refusal keeps the adapter's own cause behind the fixed
+		// ErrUnavailable token: the exit status and the errors.Is verdict
+		// stay exactly as before, and stderr names the failing stage.
+		return clientExitCode, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if openCodeSuperviseRuntimeHook != nil {
 		openCodeSuperviseRuntimeHook(runtime)

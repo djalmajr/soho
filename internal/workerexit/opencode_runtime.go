@@ -36,8 +36,7 @@ const (
 	opencodeCleanupFile  = "opencode-cleanup"
 	opencodeTUIReadyFile = "opencode-tui-ready"
 
-	opencodeStartupLimit = 10 * time.Second
-	opencodeCloseLimit   = 10 * time.Second
+	opencodeCloseLimit = 10 * time.Second
 )
 
 var (
@@ -157,9 +156,10 @@ func StartOpenCode(ctx context.Context, launch OpenCodeLaunch) (*OpenCodeRuntime
 	if err != nil {
 		return nil, err
 	}
+	startAt := time.Now()
 	startup := launch.Startup
 	if startup <= 0 {
-		startup = opencodeStartupLimit
+		startup = OpenCodeStartupLimit
 	}
 	closeLimit := launch.Close
 	if closeLimit <= 0 {
@@ -200,7 +200,7 @@ func StartOpenCode(ctx context.Context, launch OpenCodeLaunch) (*OpenCodeRuntime
 		err = startErr
 		return nil, err
 	}
-	if readyErr := r.awaitReady(readyCtx); readyErr != nil {
+	if readyErr := r.awaitReady(readyCtx, ctx, startAt); readyErr != nil {
 		err = readyErr
 		return nil, err
 	}
@@ -597,7 +597,7 @@ func (r *OpenCodeRuntime) startServer(ctx context.Context) (string, string, erro
 // requires the exact child PID, terminal and nonce. No config or handshake
 // value is copied into an error or a log. The retained read descriptor pins
 // the validated leaf through cleanup: a replaced file is never removed.
-func (r *OpenCodeRuntime) awaitReady(ctx context.Context) error {
+func (r *OpenCodeRuntime) awaitReady(ctx, parent context.Context, startAt time.Time) error {
 	if opencodeReadyWaitHook != nil {
 		opencodeReadyWaitHook()
 	}
@@ -610,6 +610,15 @@ func (r *OpenCodeRuntime) awaitReady(ctx context.Context) error {
 			if errors.Is(err, os.ErrNotExist) {
 				select {
 				case <-ctx.Done():
+					if parentErr := parent.Err(); parentErr != nil {
+						if errors.Is(parentErr, context.DeadlineExceeded) {
+							return fmt.Errorf("opencode TUI readiness receipt not published: caller deadline exceeded after %s: %w", time.Since(startAt), context.DeadlineExceeded)
+						}
+						return ctx.Err()
+					}
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						return fmt.Errorf("opencode TUI readiness receipt not published within %s", r.launch.Startup)
+					}
 					return ctx.Err()
 				case <-ticker.C:
 				}

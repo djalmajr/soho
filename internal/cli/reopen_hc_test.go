@@ -111,9 +111,24 @@ func seedReopenWorkerExitReceipt(payload, frameLine string) {
 		if err == nil {
 			_ = os.WriteFile(filepath.Join(tokens[i+2], workerexit.ReceiptFile), append(body, '\n'), 0o600)
 		}
+		// The spawn under test created this root; list it so the fixture's
+		// cleanup removes it.
+		// The fixture creates the list in its root, the fake's working
+		// directory; the fake only appends to a list that already exists, so
+		// it reads nothing from the environment outside the test boundary.
+		if _, err := os.Stat(reopenWxRootsFile); err == nil {
+			if f, err := os.OpenFile(reopenWxRootsFile, os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				fmt.Fprintln(f, tokens[i+2])
+				_ = f.Close()
+			}
+		}
 		return
 	}
 }
+
+// reopenWxRootsFile lists, in the fixture root, the worker-exit roots the
+// spawn under test created, so the fixture's cleanup removes them.
+const reopenWxRootsFile = "wx-roots.txt"
 
 type reopenHcFixture struct {
 	root, cwd, state, sd, bin, rpcRequest string
@@ -175,6 +190,21 @@ func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 		t.Fatal(err)
 	}
 	rpcRequest := filepath.Join(root, "rpc-request.json")
+	wxRoots := filepath.Join(root, reopenWxRootsFile)
+	if err := os.WriteFile(wxRoots, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		data, err := os.ReadFile(wxRoots)
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if err := removeWxRootIfFixture(line); err != nil {
+				t.Errorf("fixture root %s: %v", line, err)
+			}
+		}
+	})
 	env := platform.Env{
 		"PATH": bin, "HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": conf,
 		"TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin, "SOHO_DIR": state,

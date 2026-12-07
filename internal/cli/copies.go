@@ -1302,6 +1302,11 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	// measured values; a metric that could not be measured shows as
 	// "<metric> not measured". No throttle, no stamp.
 	_, _ = fmt.Fprintln(platform.Stdout, gcPressureLine(ctx, env, sd))
+	// The registry sweep (SOH-581b): a tmp.tsv or worktrees.tsv line whose
+	// path is gone leaves the registry; the step reports or drops it, never
+	// changes gc's exit code, and its count of reported/dropped lines keeps
+	// the closing lines below honest. The read-only gate skips it.
+	registryActivity := gcRegistryLines(sd, cwd, env, yes)
 	snapshotActivity := sweepReviewSnapshots(sd, yes, env, cwd)
 	incorporatePendingCopies("gc", sd, env, cwd)
 	incorporatePendingProcs("gc", sd, env)
@@ -1365,6 +1370,15 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	}
 	unregistered := gcUnregistered(env, rows, now, threshold, cwd)
 	orphanProcs := gcProjectOrphans(sd, procRows, env, cwd)
+	// Worker-exit roots are scanned with the same reads: darwin/linux only,
+	// under the /tmp literal, and measured before anything is printed or
+	// removed. Windows and every other platform scan nothing.
+	workerExitRoots := gcWorkerExitScan(svc, env, now)
+	workerExitPaths := make([]string, len(workerExitRoots))
+	for i := range workerExitRoots {
+		workerExitPaths[i] = workerExitRoots[i].path
+	}
+	gcMeasureCopies(workerExitPaths, func(i int, size int64) { workerExitRoots[i].size = size })
 
 	candidatePaths := make([]string, len(candidates))
 	measureCount := len(unregistered)
@@ -1416,17 +1430,18 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		orphan := gcOrphanProcs(procRows, sd, env, svc)
 		unverifiedProcs := gcProcsInState(procRows, stateUnverified, sd, env, svc)
 		// Nothing to remove or stop: only the line itself, no total and no
-		// hint (G1).
-		if !snapshotActivity && len(candidates) == 0 && len(unregistered) == 0 && len(orphan) == 0 && !gcOrphansWouldStop(orphanProcs, threshold, now) {
+		// hint (G1). Registry activity counts: the sweep's own lines above
+		// are work gc did, so the closing line would contradict them.
+		if !snapshotActivity && registryActivity == 0 && len(candidates) == 0 && len(unregistered) == 0 && len(orphan) == 0 && len(workerExitRoots) == 0 && !gcOrphansWouldStop(orphanProcs, threshold, now) {
 			_, _ = fmt.Fprintln(platform.Stdout, "nothing to remove")
 			printInUse()
 			gcPrintOrphanProcs(orphanProcs, threshold, now)
 			gcPrintUnverified(unverifiedCopies, unverifiedProcs)
 			return 0
 		}
+		removable := 0
+		dropLines := 0
 		if len(candidates) > 0 {
-			removable := 0
-			dropLines := 0
 			gcMeasureCopies(candidatePaths, func(i int, size int64) {
 				cand := candidates[i]
 				cand.size = size
@@ -1455,14 +1470,19 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				}
 				_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  %s\n", cand.path, humanSize(cand.size), cand.owner, humanAge(cand.age))
 			})
-			if removable > 0 {
-				// The total counts only what --yes removes from disk. The
-				// hint goes out for removals and for lines to drop.
-				_, _ = fmt.Fprintf(platform.Stdout, "total: %s\n", humanSize(total))
-			}
-			if removable > 0 || dropLines > 0 {
-				_, _ = fmt.Fprintln(platform.Stdout, "run 'soho gc --yes' to remove them")
-			}
+		}
+		for _, root := range workerExitRoots {
+			_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  worker-exit root (%s)\n", root.path, humanSize(root.size), humanAge(root.age), root.rule)
+			total += root.size
+		}
+		if removable > 0 || len(workerExitRoots) > 0 {
+			// The total counts only what --yes removes from disk, copies
+			// and worker-exit roots alike. The hint goes out for removals
+			// and for lines to drop.
+			_, _ = fmt.Fprintf(platform.Stdout, "total: %s\n", humanSize(total))
+		}
+		if removable > 0 || dropLines > 0 || len(workerExitRoots) > 0 {
+			_, _ = fmt.Fprintln(platform.Stdout, "run 'soho gc --yes' to remove them")
 		}
 		printKept()
 		printInUse()
@@ -1650,6 +1670,27 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			core.DieFriction(fmt.Sprintf("gc: cannot update the copy registry (%v)", err), 4, frictionLogPath, "gc")
 		}
 	}
+	// Worker-exit roots run under the same lock gate as the copies above:
+	// each removed root is proved again at removal, the freed total sums
+	// them, and the launch index entries naming a removed root are pruned
+	// after the removals, with the registry's error pattern.
+	removedWorkerExitRoots := []string{}
+	for _, root := range workerExitRoots {
+		if err := gcWorkerExitRemove(root, env); err != nil {
+			_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", root.path, gcWorkerExitCause(err))
+			continue
+		}
+		removedAny = true
+		removedOnDisk = true
+		freed += root.size
+		removedWorkerExitRoots = append(removedWorkerExitRoots, root.path)
+		_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", root.path, humanSize(root.size))
+	}
+	if len(removedWorkerExitRoots) > 0 {
+		if err := gcWorkerExitPruneIndex(sd, removedWorkerExitRoots); err != nil {
+			core.DieFriction(fmt.Sprintf("gc: cannot prune the worker-exit launch index (%v)", err), 4, frictionLogPath, "gc")
+		}
+	}
 	if len(unregistered) > 0 {
 		_, _ = fmt.Fprintln(platform.Stdout, gcUnregisteredHeader)
 		if includeUnregistered {
@@ -1761,8 +1802,9 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	if procsHandled > 0 {
 		_, _ = fmt.Fprintf(platform.Stdout, "process lines handled: %d\n", procsHandled)
 	}
-	if !snapshotActivity && !removedAny && procsHandled == 0 && orphansStopped == 0 {
+	if !snapshotActivity && registryActivity == 0 && !removedAny && procsHandled == 0 && orphansStopped == 0 {
 		// --yes with nothing removed or stopped: the dry run's closing line.
+		// Registry activity counts, as in the dry run.
 		_, _ = fmt.Fprintln(platform.Stdout, "nothing to remove")
 	}
 	gcPrintUnverified(unverifiedCopies, unverifiedProcs)

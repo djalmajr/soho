@@ -527,8 +527,10 @@ func TestSpawnHelperJavaScriptCases(t *testing.T) {
 }
 
 func TestCmdSpawnJavaScriptCases(t *testing.T) {
-	t.Run("spawn: planner is 12, unknown role 3, sub-orchestrator outside a custom group 3, usage 2", func(t *testing.T) {
+	t.Run("spawn: planner is 12, unknown role 3, sub-orchestrator retired 2, usage 2", func(t *testing.T) {
 		// JS: "spawn: planner is 12, unknown role 3, sub-orchestrator outside a custom group 3, usage 2"
+		// The role retirement supersedes the lane-less refusal: the role is
+		// refused before the lane gate, wherever it sits.
 		f := newSpawnFixture(t, freshSpawnRules())
 		configureSpawnFixture(t, &f)
 		code, _, _, _ := runCmdSpawn(t, f, []string{"planner"})
@@ -541,9 +543,9 @@ func TestCmdSpawnJavaScriptCases(t *testing.T) {
 		}
 		f.env["SOHO_LANES"] = "on"
 		f.env["SOHO_LANE_BUILD_ROLES"] = "implementer"
-		code, _, _, _ = runCmdSpawn(t, f, []string{"sub-orchestrator"})
-		if code != 3 {
-			t.Fatalf("lane-less role exit=%d", code)
+		code, message, calls := runCmdSpawnExpectError(t, f, []string{"sub-orchestrator"})
+		if code != 2 || !strings.Contains(message, "role 'sub-orchestrator' is retired") || len(calls) != 0 {
+			t.Fatalf("retired role exit=%d message=%q calls=%d", code, message, len(calls))
 		}
 		code, _, _, _ = runCmdSpawn(t, f, nil)
 		if code != 2 {

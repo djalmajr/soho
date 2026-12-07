@@ -21,6 +21,7 @@ import (
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/metrics"
 	"github.com/djalmajr/soho/internal/peer"
+	"github.com/djalmajr/soho/internal/placar"
 	"github.com/djalmajr/soho/internal/platform"
 	pluginpkg "github.com/djalmajr/soho/internal/plugin"
 	"github.com/djalmajr/soho/internal/setup"
@@ -45,7 +46,8 @@ var knownCommands = map[string]bool{
 	"reopen": true, "compact": true, "metrics": true, "copies": true, "gc": true,
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
-	"report": true, "model-set": true, "evidence": true, "release-status": true,
+	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
+	"tmp": true, "worktree": true, "placar": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -248,12 +250,22 @@ func Run(args []string, env platform.Env) (code int) {
 		}
 		code = exitErr.Code
 	}()
+	env = enforceBackgroundJobIdentity(args, env)
 	refuseOrchestratorChild(args, env)
 	// Exact command help does not load configuration, state, or transport.
 	// Keep the existing NOWRITE policy for every invocation.
 	if len(args) == 2 && knownCommands[args[0]] && (args[1] == "--help" || args[1] == "-h") && env.Get("SOHO_NOWRITE") != "1" {
 		_, _ = io.WriteString(platform.Stdout, commandHelp(args[0]))
 		return 0
+	}
+	// promote is retired: the sub-orchestrator role it promoted is gone, so
+	// every invocation answers with the fixed refusal, before any transport,
+	// NOWRITE or caller gate and before any read or write of its own; the
+	// answer is the same on every path. The name stays registered
+	// (knownCommands and the dispatch case) only to route here; arguments
+	// never change the refusal.
+	if len(args) > 0 && args[0] == "promote" {
+		return cmdPromoteRetired()
 	}
 	// Reject malformed compact help before reaching the generic help shortcut
 	// or consulting a Core terminal. Exact two-token help is handled above.
@@ -310,6 +322,13 @@ func Run(args []string, env platform.Env) (code int) {
 	}
 	core.SetFrictionCommand(command)
 
+	if command == "bind" {
+		if decisionEnv.Get("SOHO_NOWRITE") == "1" {
+			dieNowriteGenericRefusal(command, args)
+		}
+		bindCwd, _ := os.Getwd()
+		return cmdBind(args[1:], decisionEnv, bindCwd)
+	}
 	if command == "mutation-guard" {
 		if decisionEnv.Get("SOHO_NOWRITE") == "1" {
 			dieNowriteGenericRefusal(command, args)
@@ -358,7 +377,7 @@ func Run(args []string, env platform.Env) (code int) {
 		commandConfig = &ctx
 	}
 	readOnlyRejectedDoctor := command == "doctor" && decisionEnv.Get("SOHO_NOWRITE") == "1" && len(args) > 1
-	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "promote" || command == "tab-label" || command == "stats" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set") {
+	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "tab-label" || command == "stats" || command == "placar" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set" || command == "handoff") {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		configCtx = &ctx
 	}
@@ -467,7 +486,7 @@ func Run(args []string, env platform.Env) (code int) {
 	if command == "hook" {
 		return cmdHook(args[1:], decisionEnv, commandCwd)
 	}
-	if command == "roster" || command == "friction" || command == "title" || command == "clean" || command == "feedback" || command == "regrid" || command == "promote" || command == "tab-label" || command == "release" || command == "reopen" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "collect" || command == "init" || command == "wait" || command == "status" || command == "compact" || command == "model-set" || command == "copies" || command == "gc" || command == "procs" {
+	if command == "roster" || command == "friction" || command == "title" || command == "clean" || command == "feedback" || command == "regrid" || command == "tab-label" || command == "release" || command == "reopen" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "collect" || command == "init" || command == "wait" || command == "status" || command == "compact" || command == "model-set" || command == "copies" || command == "gc" || command == "procs" || command == "tmp" || command == "worktree" {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		commandConfig = &ctx
 		// The herdr environment check belongs to the herdr transport: under
@@ -629,6 +648,8 @@ func Run(args []string, env platform.Env) (code int) {
 	case "title":
 		cmdTitle(args[1:], ctx, decisionEnv, commandCwd)
 		return 0
+	case "handoff":
+		return cmdHandoff(args[1:], ctx, decisionEnv, commandCwd)
 	case "clean":
 		cmdClean(args[1:], ctx, decisionEnv, commandCwd)
 		return 0
@@ -638,6 +659,10 @@ func Run(args []string, env platform.Env) (code int) {
 		return cmdProcs(args[1:], ctx, decisionEnv, commandCwd)
 	case "gc":
 		return cmdGc(args[1:], ctx, decisionEnv, commandCwd)
+	case "tmp":
+		return cmdTmp(args[1:], ctx, decisionEnv, commandCwd)
+	case "worktree":
+		return cmdWorktree(args[1:], ctx, decisionEnv, commandCwd)
 	case "release":
 		return cmdRelease(args[1:], ctx, decisionEnv, commandCwd)
 	case "reopen":
@@ -682,11 +707,15 @@ func Run(args []string, env platform.Env) (code int) {
 	case "regrid":
 		return cmdRegrid(args[1:], ctx, decisionEnv, commandCwd)
 	case "promote":
-		return cmdPromote(args[1:], ctx, decisionEnv, commandCwd)
+		// Unreachable behind the early refusal above; the registered route
+		// answers with the same retirement refusal.
+		return cmdPromoteRetired()
 	case "tab-label":
 		return cmdTabLabel(args[1:], ctx, decisionEnv, commandCwd)
 	case "stats":
 		return stats.CmdStats(args[1:], stats.CommandContext{Config: ctx, Env: decisionEnv, Cwd: commandCwd, FrictionLog: frictionLogPath})
+	case "placar":
+		return placar.CmdPlacar(args[1:], placar.CommandContext{Config: ctx, Env: decisionEnv, Cwd: commandCwd, FrictionLog: frictionLogPath})
 	case "metrics":
 		return metrics.CmdMetrics(args[1:], metrics.CommandContext{Config: ctx, Env: decisionEnv, Cwd: commandCwd, FrictionLog: frictionLogPath})
 	case "collect":
@@ -766,6 +795,11 @@ func hcCommandAllowed(command string) bool {
 		// terminal state, the terminal listing, the recent output); gc and
 		// procs never close or signal a terminal.
 		return true
+	case "tmp", "worktree":
+		// The temporary and worktree lifecycle commands (SOH-581): they
+		// create and register resources under the project root and read and
+		// write soho's own state; they never touch the worker transport.
+		return true
 	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup":
 		// validate never touches the worker transport: it reads the project's
 		// VALIDATION.md and runs its declared test layers through sh, like env
@@ -773,10 +807,21 @@ func hcCommandAllowed(command string) bool {
 		return true
 	case "inventory":
 		return true
+	case "placar":
+		// The scoreboard line (SOH-584) reads only the state dir's dispatch
+		// sidecars, composed briefs and reports, the files a native Core
+		// session writes too; it never touches the worker transport.
+		return true
 	case "init", "title":
 		// The explicit init/title support the private orchestrator record
 		// on the hc transport (DJA-611 D4); their NOWRITE refusal and the
 		// hc validation before any state write keep their boundaries.
+		return true
+	case "handoff":
+		// Handing the session's orchestration to another terminal
+		// (SOH-504): it reads the caller and the target, labels the target,
+		// rewrites the private orchestrator record, lists the live terminals
+		// and closes the caller's recorded wakes through the transport.
 		return true
 	case "hook":
 		// Advisory and never blocking: an exit 2 from a UserPromptSubmit
@@ -869,6 +914,22 @@ func nowriteReadInvocation(args []string) bool {
 		return nowriteCollectRead(args[1:])
 	case "gc":
 		return nowriteFlagOnly(args[1:], []string{"--older-than"}, []string{"--include-unregistered", "--verbose"})
+	case "placar":
+		// The scoreboard (SOH-584) reads the state dir's own files only —
+		// sidecars, composed briefs and reports — and resolves the state dir
+		// without creating anything: the flag grammar without positional
+		// argument is a read, admitted like friction's. --jsonl and the
+		// outcome subcommand write <state root>/placar.jsonl and are
+		// refused before they run (fatia 2 decision 6).
+		if len(args) > 1 && args[1] == "outcome" {
+			return false
+		}
+		for _, a := range args[1:] {
+			if a == "--jsonl" {
+				return false
+			}
+		}
+		return nowriteFlagOnly(args[1:], []string{"--since", "--from"}, []string{"--json"})
 	}
 	return false
 }

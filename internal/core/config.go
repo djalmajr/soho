@@ -83,7 +83,7 @@ var ConfigScalarKeys = []string{
 	"orchestrator_name", "layout", "regrid", "max_workers", "split_max_panes",
 	"split_min_pane", "pane_columns", "pane_overflow", "pane_column_rows", "herd_label", "herd_label_max", "reuse_workers",
 	"multi_role", "panes", "lanes", "pane_mode", "flex_extra", "flex_roles",
-	"worker_context", "brief_lint", "brief_lint_aliases", "brief_lint_placeholders", "approvals",
+	"worker_context", "brief_lint", "brief_lint_aliases", "brief_lint_placeholders", "brief_max_owned", "brief_max_owned_dirs", "slice_max_minutes", "approvals",
 	"auto_approve", "max_auto_approvals", "max_effort",
 	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "provider_retries",
 	"provider_retry_delay", "provider_capacity_texts", "provider_error_texts",
@@ -92,7 +92,8 @@ var ConfigScalarKeys = []string{
 	"setup_target", "inbound", "caller_check", "worker_messages", "metrics",
 	"pressure_disk_free_percent", "pressure_disk_free_min_gb", "pressure_swap_percent",
 	"pressure_refuse_disk_free_percent", "pressure_refuse_disk_free_min_gb", "pressure_refuse_swap_percent",
-	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap",
+	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap", "tmp_max_size_mb",
+	"verify", "verify_timeout_seconds",
 }
 
 // jobMachineKeys are known to ConfigKeyOk. They stay out of ConfigScalarKeys
@@ -121,6 +122,11 @@ var inventoryKeys = []string{"inventory", "inventory_name"}
 // Fallback assistant keys stay outside the frozen configuration listing order.
 var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 
+// nudgeKeys are the SOH-588 stalled-worker nudge keys. Like startupDialogKeys
+// they stay out of ConfigScalarKeys, so `soho config` keeps the row order
+// pinned by the frozen parity oracle; config set and config get accept them.
+var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
+
 // KnownKinds mirrors kinds.KnownKinds as the active worker catalog; the
 // retired Cursor and Gemini CLI entries left both lists in 0.5.0, and
 // agentexec.RetiredKind is the single rule that refuses them on config
@@ -131,6 +137,12 @@ var EffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
 var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
 var decimalRE = regexp.MustCompile(`^[0-9]+$`)
 var positiveDecimalRE = regexp.MustCompile(`^[1-9][0-9]*$`)
+
+// TmpMaxSizeCapMB is the ceiling of tmp_max_size_mb: 1 TB in megabytes. A
+// larger value is invalid — the readers warn and use the default, like any
+// other invalid value — and the ceiling keeps the MB-to-bytes conversions of
+// those readers from overflowing a signed integer.
+const TmpMaxSizeCapMB = 1_048_576
 
 func NormalizeKey(raw string) string {
 	var b strings.Builder
@@ -496,6 +508,12 @@ func ConfigKeyOk(key string) bool {
 	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" {
 		return true
 	}
+	// setup.block selects the instruction-block variant (G1): known to the
+	// config entries (config set, session set, setup --set) without joining
+	// the frozen listing order; its file spelling keeps the dot.
+	if key == "setup.block" {
+		return true
+	}
 	for _, scalar := range ConfigScalarKeys {
 		if scalar == key {
 			return true
@@ -522,6 +540,11 @@ func ConfigKeyOk(key string) bool {
 		}
 	}
 	for _, scalar := range fallbackKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range nudgeKeys {
 		if scalar == key {
 			return true
 		}
@@ -560,6 +583,18 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 	case key == "context_fresh_percent":
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
+	case key == "brief_max_owned" || key == "brief_max_owned_dirs" || key == "slice_max_minutes":
+		// The slice size limits (SOH-585): positive integers; the readers
+		// keep the default with a warning on any other value.
+		return positiveDecimalRE.MatchString(value)
+	case key == "verify":
+		// The settle-time verification mode (SOH-587): off runs nothing,
+		// on verifies, warn verifies too in this stage.
+		return value == "off" || value == "on" || value == "warn"
+	case key == "verify_timeout_seconds":
+		// The verification time limit (SOH-587): a positive integer of
+		// seconds; the reader keeps the default with a warning otherwise.
+		return positiveDecimalRE.MatchString(value)
 	case key == "e2e_port_base":
 		if value == "" {
 			return true
@@ -569,10 +604,27 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 	case key == "pressure_disk_free_min_gb" || key == "pressure_refuse_disk_free_min_gb":
 		_, ok := pressureDiskFloorValue(value)
 		return ok
+	case key == "tmp_max_size_mb":
+		// The .tmp/ size limit of the doctor warning: a positive decimal
+		// integer in MB up to TmpMaxSizeCapMB (1 TB); 0 has no off state and
+		// is invalid. The comparison parses the value instead of multiplying,
+		// so no overflow can answer here.
+		if !positiveDecimalRE.MatchString(value) {
+			return false
+		}
+		megabytes, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && megabytes <= TmpMaxSizeCapMB
 	case key == "report_working_max" || key == "idle_alert_minutes":
 		// The wait readers parse int64 values: refuse values they cannot honor.
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
+	case key == "nudge_max":
+		// A non-negative integer; 0 disables the stalled-worker nudge (SOH-588).
+		_, err := strconv.ParseInt(value, 10, 64)
+		return decimalRE.MatchString(value) && err == nil
+	case key == "nudge_idle_seconds":
+		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
+		return positiveDecimalRE.MatchString(value)
 	case key == "approvals" || (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".approvals"):
 		return value == "ask" || value == "edits" || value == "auto" || value == "full" || value == "unsandboxed"
 	case key == "max_workers" || key == "provider_retries" || key == "provider_retry_delay" || key == "prompt_check_seconds" || key == "prompt_settle_seconds" || key == "stuck_warn_minutes" || key == "pressure_disk_free_percent" || key == "pressure_swap_percent" || key == "pressure_refuse_disk_free_percent" || key == "pressure_refuse_swap_percent" || key == "footprint_warn_gb":
@@ -581,6 +633,8 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return value == "on" || value == "off"
 	case key == "setup_target":
 		return value == "canonical" || value == "local"
+	case key == "setup.block":
+		return value == "full" || value == "short"
 	case key == "inbound":
 		return value == "auto" || value == "off"
 	case key == "caller_check":

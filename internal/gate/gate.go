@@ -110,15 +110,32 @@ func parse(args []string) (request, string) {
 
 // Run executes `gate <prefix> <duration> -- <program> [args…]` (args are what
 // follows the command name) and returns the command's exit code. stdout gets
-// the one summary line; stderr the diagnostics of the command itself.
+// the one summary line; stderr the diagnostics of the command itself. The
+// program runs in the caller's own working directory.
 func Run(args []string, stdout, stderr io.Writer) int {
+	return run("", args, stdout, stderr)
+}
+
+// RunIn is Run with the program's working directory set to dir (SOH-587
+// stage b1): the program starts in dir and command.json records it. An empty
+// dir behaves exactly like Run. The bound, the supervision, the termination
+// sequence and the evidence are the ones Run already defines.
+func RunIn(dir string, args []string, stdout, stderr io.Writer) int {
+	return run(dir, args, stdout, stderr)
+}
+
+func run(dir string, args []string, stdout, stderr io.Writer) int {
 	req, problem := parse(args)
 	if problem != "" {
 		return usageError(stderr, "%s", problem)
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return usageError(stderr, "cannot read the working directory: %v", err)
+	cwd := dir
+	if cwd == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return usageError(stderr, "cannot read the working directory: %v", err)
+		}
 	}
 	files := FilesFor(req.prefix)
 	opened, problem := createFiles(files)
@@ -146,6 +163,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	res := resultRecord{Started: startedText, ExecutionBound: req.bound.String(), NativeExit: -1}
 	cmd := exec.Command(req.argv[0], req.argv[1:]...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	cmd.Stdin = nil
 	cmd.Stdout = opened.stdout
 	cmd.Stderr = opened.stderr

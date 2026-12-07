@@ -307,9 +307,37 @@ func stripOwnedNoPathWarnings(warnings []string) []string {
 		if strings.Contains(warning, ": Owned files names no path; list paths or globs, write '- inherit: previous brief', or write '- None.' when the slice edits no file") {
 			continue
 		}
+		// SOH-597: the sweep warning is Go-only too; the frozen JS corpus
+		// predates it, and TestSweep* covers it.
+		if strings.Contains(warning, ": asks for a sweep without a Sweep: line;") {
+			continue
+		}
 		out = append(out, warning)
 	}
 	return out
+}
+
+// runCorpusBriefLint runs one corpus row's lint, recovering the SOH-585
+// slice-size refusal: the frozen JS corpus predates the feature, and an
+// edit-role brief over the limits is refused by Go only (the JS linter is
+// frozen), so the row's findings are unreachable for it; TestSliceSize*
+// covers the refusal and its exception. Any other panic re-raises.
+func runCorpusBriefLint(path string, ctx *core.Config, env platform.Env) (BriefLintResult, bool) {
+	var got BriefLintResult
+	refused := false
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				err, ok := v.(*platform.ExitError)
+				if !ok || err.Code != 2 || !strings.Contains(err.Msg, "over the slice size limits") {
+					panic(v)
+				}
+				refused = true
+			}
+		}()
+		got = BriefLintFindings(path, ctx, env, BriefLintOptions{})
+	}()
+	return got, refused
 }
 
 // stripUnfilledPlaceholderMarks removes the Go-only unfilled placeholder
@@ -345,14 +373,22 @@ func TestLintCorpusMatchesJavaScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
-		warned, clean := 0, 0
+		warned, clean, rejected := 0, 0, 0
 		for _, row := range rows {
 			t.Run(row.Path, func(t *testing.T) {
-				env := platform.Env{"SOHO_BRIEF_LINT": "warn"}
+				// SOH-585: the frozen rows predate the slice size limits, so
+				// the limits are raised past every row and each row's
+				// findings stay compared; the slice size tests cover the
+				// refusal itself.
+				env := platform.Env{"SOHO_BRIEF_LINT": "warn", "SOHO_BRIEF_MAX_OWNED": "999999", "SOHO_BRIEF_MAX_OWNED_DIRS": "999999"}
 				if row.Aliases != "" {
 					env["SOHO_BRIEF_LINT_ALIASES"] = row.Aliases
 				}
-				got := BriefLintFindings(row.Path, ctx, env, BriefLintOptions{})
+				got, refused := runCorpusBriefLint(row.Path, ctx, env)
+				if refused {
+					rejected++
+					t.Fatalf("corpus row refused with raised slice size limits")
+				}
 				got.Warnings = stripOwnedNoPathWarnings(got.Warnings)
 				got.UnseenPaths = stripOwnedNoPathWarnings(got.UnseenPaths)
 				got.MissingMessage = stripUnfilledPlaceholderMarks(got.MissingMessage)
@@ -366,6 +402,6 @@ func TestLintCorpusMatchesJavaScript(t *testing.T) {
 				}
 			})
 		}
-		t.Logf("JS corpus parity: %d briefs with warnings; %d clean; %d total; zero divergences", warned, clean, len(rows))
+		t.Logf("JS corpus parity: %d briefs with warnings; %d clean; %d refused by the slice size; %d total; zero divergences", warned, clean, rejected, len(rows))
 	})
 }

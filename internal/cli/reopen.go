@@ -8,6 +8,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/agentexec"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/dispatch"
 	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn"
@@ -70,6 +71,15 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if err != nil {
 		platform.Die("reopen: "+err.Error(), 2)
 	}
+	// A stored jail opt-in is read here, before any destructive step: a
+	// malformed choice refuses the reopen with the old worker untouched,
+	// and a well-formed one is re-carried to the replacement below rather
+	// than silently dropped. Rows without the column behave exactly as
+	// before the column existed.
+	jailDir, jailErr := spawn.RosterAIJail(fields)
+	if jailErr != nil {
+		platform.Die("reopen: "+jailErr.Error(), 2)
+	}
 	field := func(index int) string {
 		if index < len(fields) {
 			return fields[index]
@@ -78,6 +88,14 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	role, pane, wkind, model, wdir, native := field(3), field(1), field(2), field(8), field(6), field(13)
 	effort, mcp := field(14), field(15)
+	// The retired role refuses before the release half closes anything: the
+	// row's role is the spawn's own role argument, reopen carries no --role
+	// override, and the spawn half would refuse the role anyway, so an old
+	// sub-orchestrator row can never reopen. The pane, the roster row and
+	// every task marker keep their exact state.
+	if core.RetiredRole(role) {
+		core.DieFriction("reopen: "+core.RetiredRoleMessage(role), 2, frictionLogPath, "reopen")
+	}
 	kind, newModel, newEffort := wkind, model, effort
 	if kindOverride != "" {
 		kind = kindOverride
@@ -96,6 +114,13 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		core.DieFriction(fmt.Sprintf("reopen: '%s': %s; nothing was closed — reopen it onto an active kind with --kind", agent, agentexec.RetiredMessage(retired)), 2, frictionLogPath, "reopen")
 	}
 	newModel, newEffort = crushReopenCarry(kind, mcp, newModel, newEffort)
+	// A jail opt-in was admitted for a managed native Claude launch only. A
+	// kind transition away from that shape, in either direction, refuses
+	// before the release half: the opt-in is never discarded to buy a
+	// successful reopen.
+	if jailDir != "" && (wkind != "claude" || kind != "claude") {
+		platform.Die("reopen: the stored worker jail choice is unsupported for this worker", 2)
+	}
 	// Same-kind managed native Core OMP is the only native reopen admitted.
 	// A kind transition involving OMP, another unsupported profile and an
 	// unprovable owner keep the earlier refusal before any destructive step.
@@ -145,6 +170,15 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		if briefBody == "" {
 			core.DieFriction(fmt.Sprintf("reopen: '%s' has no brief to redispatch", agent), 2, frictionLogPath, "reopen")
 		}
+		// SOH-585 review F2: the slice size refusal runs before the release
+		// half closes the worker, so a brief the lint now refuses leaves the
+		// worker, its roster row and its task exactly as they were.
+		if core.RoleIsEdit(role, env, cwd) {
+			tree := dispatch.LintTree(briefBody, "", wdir)
+			if refusal := dispatch.SliceSizeRefusal(briefPath, briefBody, tree, ctx, env); refusal != "" {
+				core.DieFriction("reopen: "+refusal+"; nothing was closed", 2, frictionLogPath, "reopen")
+			}
+		}
 	}
 	// DJA-394: the caller-pane check runs here, after the arguments and the
 	// roster are valid and before the release half closes the worker's
@@ -187,6 +221,12 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	for _, name := range envDrop {
 		spawnArgs = append(spawnArgs, "--env-drop", name)
+	}
+	if jailDir != "" {
+		// The exact stored directory, never a re-derived one; the shared
+		// preflight below re-admits it (tool, paths, identity) before the
+		// release half can touch the old worker.
+		spawnArgs = append(spawnArgs, "--ai-jail", jailDir)
 	}
 	if native != "" {
 		spawnArgs = append(spawnArgs, "--")

@@ -221,13 +221,10 @@ func TestDoctorMissingPaneAdviceUsesProjectTarget(t *testing.T) {
 			if tc.project != "" {
 				tm6Write(t, project, tc.project)
 			}
-			for _, line := range strings.Split(strings.TrimSpace(tc.overlay), "\n") {
-				if key, value, ok := strings.Cut(line, "="); ok {
-					if code, out, stderr := runIn(t, []string{"session", "set", key, value}, env, cwd); code != 0 {
-						t.Fatalf("session set: exit=%d stdout=%q stderr=%q", code, out, stderr)
-					}
-				}
-			}
+			// The predecessor preset names the retired sub-orchestrator role,
+			// which session set now refuses; a session file written before the
+			// retirement still carries it, so the overlay is planted directly.
+			tm6Write(t, session, tc.overlay)
 			code, out, stderr := runIn(t, []string{"doctor"}, env, cwd)
 			if code != 0 || !strings.Contains(out, "panes is not set in the project or user file (default 4)") {
 				t.Fatalf("missing informational line: exit=%d stdout=%q stderr=%q", code, out, stderr)

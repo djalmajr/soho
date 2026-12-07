@@ -169,7 +169,29 @@ func cmdReport(args []string, env platform.Env, cwd string) int {
 	if report == "" {
 		platform.Die("report: no report for "+agent+selection.file, 1)
 	}
-	text, err := platform.ReadTextFile(report)
+	var text string
+	var err error
+	if selection.file != "" {
+		text, err = platform.ReadTextFile(report)
+	} else {
+		// SOH-560: a pointer naming a nested state shape is decided by the
+		// shared classification before any read: another worker's nested
+		// directory, a link at the agent directory or the final report, a
+		// nonregular entry and a deeper path reach no text at all (the same
+		// absence message, exit 1), and the eligible nested report is read
+		// through the confined walk, never through an unconstrained pathname
+		// re-open. The flat and scratch pointer forms keep the historical
+		// direct text read.
+		report = core.FollowReportPointer(stateDir, agent, report)
+		if report == "" {
+			platform.Die("report: no report for "+agent, 1)
+		}
+		if core.ClassifyReportPointer(stateDir, agent, report) == core.ReportPointerOwnNested {
+			text, err = core.ReadNestedReportText(stateDir, agent, report)
+		} else {
+			text, err = platform.ReadTextFile(report)
+		}
+	}
 	if err != nil {
 		platform.Die("report: no report for "+agent+selection.file, 1)
 	}

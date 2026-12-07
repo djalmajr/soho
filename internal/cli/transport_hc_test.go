@@ -44,7 +44,7 @@ var hcRefusedCommands = []string{
 	"send", "stats", "clean",
 	"regrid", "feedback", "tab-label",
 	"layout-plan",
-	"metrics", "promote",
+	"metrics",
 	"job", "plugin",
 }
 
@@ -121,6 +121,9 @@ func TestHcGuardRefusesEveryOtherCommand(t *testing.T) {
 		"copies": true, "gc": true, "procs": true, "friction": true, "roster": true, "collect": true,
 		"kinds": true, "models": true, "model": true, "roles": true, "role": true,
 		"lint": true, "install": true, "env": true, "hook": true, "setup": true,
+		// promote gets past the entry guard only to answer its own
+		// retirement refusal before any gate (promote_retired_test.go).
+		"promote": true,
 	}
 	for _, command := range hcRefusedCommands {
 		command := command

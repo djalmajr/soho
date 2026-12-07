@@ -2,6 +2,7 @@
 .herdr-agents/
 .herdr-soho/
 .worktrees/
+.tmp/
 node_modules/
 coverage/
 *.log

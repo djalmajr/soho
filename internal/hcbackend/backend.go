@@ -1928,7 +1928,7 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		return transport.Reply[string]{Err: invalidEnvDrop("environment removal accepts at most 16 names")}
 	}
 	envDrop := append([]string(nil), start.EnvDrop...)
-	if start.Kind == "opencode" || len(envDrop) > 0 {
+	if start.Kind == "opencode" || len(envDrop) > 0 || start.WorkerJail != nil {
 		args = append([]string(nil), start.Args...)
 		envOverrides = make(map[string]string, len(start.EnvOverrides))
 		for name, value := range start.EnvOverrides {
@@ -1957,6 +1957,16 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 				Message: "native launch profile is invalid",
 			}}
 		}
+	}
+	if start.Kind == "opencode" {
+		// The managed worker launch turns the TUI session tabs off: opencode
+		// 2.x deep-merges OPENCODE_CLI_CONFIG_CONTENT over the user's cli.json,
+		// so the worker never creates tabs for the TUI to reopen and nothing is
+		// written to the user's configuration. The shared validator above
+		// refuses the key in the caller's request, so the value reaching
+		// terminal.run is always this canonical rendering; a role's environment
+		// removal of the key still wins at the final exec filter below.
+		envOverrides[launchprofile.OpenCodeCLIConfigEnv] = launchprofile.OpenCodeTabsOffCLIConfig
 	}
 	if start.LoginShell != "" && !filepath.IsAbs(start.LoginShell) {
 		return loginShellNotAbsolute()
@@ -2031,6 +2041,24 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 				return opencodeExecutableUnavailable()
 			}
 			program = abs
+		}
+	}
+
+	if start.WorkerJail != nil {
+		// The opt-in write boundary: the verified ai-jail PTY proxy becomes
+		// the supervised child right here, before the supervisor wrap below
+		// and before the env filter and login shell, so the final exec order
+		// is shell -> filter -> supervisor -> jail -> assistant. A nil spec
+		// never reaches this branch: no jail lookup, no capabilities probe,
+		// the old launch exactly. Every refusal is fixed and value-free and
+		// happens before any terminal exists.
+		if cerr := ctx.Err(); cerr != nil {
+			return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCancelled, Message: cerr.Error(), Cause: cerr}}
+		}
+		var failure *transport.Failure
+		program, args, cwd, envOverrides, failure = b.wrapWorkerJail(ctx, start, program, args, cwd, envOverrides)
+		if failure != nil {
+			return transport.Reply[string]{Err: failure}
 		}
 	}
 
@@ -3146,4 +3174,70 @@ func validateManagedOMPStartArgs(profile string, args []string, overrides map[st
 func managedOMPShutdownPath(path string) bool {
 	return filepath.IsAbs(path) && !strings.ContainsAny(path, "\t\r\n") &&
 		len(path) <= 4096 && filepath.Base(path) == "omp-shutdown-v1.ts"
+}
+
+// TerminalInfo is what one `hc get` record says about a terminal: the raw
+// state word, the app the terminal's status reports, the creation timestamp
+// that tells a reused address apart, and the record's soho session
+// resolution (the soho.session label when it names one, else the
+// "hc-<address>" fallback) — the same value the session resolution uses.
+type TerminalInfo struct {
+	Address   string
+	State     string
+	App       string
+	CreatedMS int64
+	Session   string
+}
+
+// Inspect reads one terminal with a single `hc get <address> --json`. The
+// address is not trusted: a record that names another address is an error,
+// so a bound identity can never be satisfied by a different terminal.
+func Inspect(env platform.Env, address string) (TerminalInfo, error) {
+	if !transport.ValidTerminalName(address) {
+		return TerminalInfo{}, errors.New("not a valid Core terminal name")
+	}
+	b := &backend{env: env, client: hc.New(env)}
+	out, err := b.run(context.Background(), transport.Call{}, "get", address)
+	if err != nil {
+		return TerminalInfo{}, err
+	}
+	var record struct {
+		Address string `json:"address"`
+		State   string `json:"state"`
+		Status  *struct {
+			App string `json:"app"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(out), &record); err != nil {
+		return TerminalInfo{}, errors.New("hc get returned no terminal record")
+	}
+	if record.Address != address {
+		return TerminalInfo{}, errors.New("hc get returned another terminal")
+	}
+	info := TerminalInfo{Address: record.Address, State: record.State, CreatedMS: createdMSOf(out)}
+	if record.Status != nil {
+		info.App = record.Status.App
+	}
+	// The session resolution of the same record: the soho.session label when
+	// it names one, else the "hc-<address>" fallback (the address above is
+	// the requested one, so the fallback is always this terminal's).
+	if obj, ok := terminalObject(out); ok {
+		info.Session = sessionOfRecord(obj)
+	}
+	return info, nil
+}
+
+// Label sets one label on one terminal: `hc label <address> <key>=<value>`.
+// The address is validated like Inspect validates it; the launch error (a
+// missing binary, a non-zero hc exit with its decoded error object) is
+// returned as it is. The caller verifies a set label by reading it back.
+func Label(env platform.Env, address, key, value string) error {
+	if !transport.ValidTerminalName(address) {
+		return errors.New("not a valid Core terminal name")
+	}
+	if key == "" || value == "" || strings.ContainsAny(key+value, "\x00\r\n") {
+		return errors.New("the label key or value is not usable")
+	}
+	b := &backend{env: env, client: hc.New(env)}
+	return b.client.Label(context.Background(), address, key+"="+value)
 }

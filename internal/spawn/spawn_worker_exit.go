@@ -78,6 +78,23 @@ func recordWorkerExit(stateDir, address string, session *workerexit.Session) {
 	}
 }
 
+// openCodeReceiptFloor is the minimum receipt wait for a managed OpenCode
+// launch: the supervisor's own startup limit plus margin, so a short
+// --timeout (or a slow rt.Start under load) never makes the join give up
+// before the supervisor's deadline expires. A variable so same-package tests
+// can shrink it instead of waiting out the production floor.
+var openCodeReceiptFloor = workerexit.OpenCodeStartupLimit + 5*time.Second
+
+// openCodeJoinBudget floors the remaining caller allowance at
+// openCodeReceiptFloor: the join never waits less than the floor, and a
+// larger allowance is kept as is.
+func openCodeJoinBudget(remaining time.Duration) time.Duration {
+	if remaining < openCodeReceiptFloor {
+		return openCodeReceiptFloor
+	}
+	return remaining
+}
+
 // joinWorkerExit joins the exact address to a fresh Core read, the caller's
 // workspace, the authoritative supervisor PID and the exact private receipt.
 // A refused join leaves the terminal and the private root intact.
@@ -93,6 +110,7 @@ func joinWorkerExit(o *spawnOptions, svc transport.Services, kind, address strin
 	var ticker *time.Ticker
 	wantProfile := ""
 	if waitForReceipt {
+		budget = openCodeJoinBudget(budget)
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()

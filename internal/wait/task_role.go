@@ -12,13 +12,17 @@ import (
 // RecordedTaskRole returns the pointer role, then the current member's sidecar
 // role. An empty result preserves legacy dispatches without recorded roles.
 func RecordedTaskRole(sd, agent string) string {
-	current := core.LastReport(sd, agent)
+	// SOH-560: the pointer's report path only guides the sidecar lookup
+	// through the shared decision: an ineligible nested pointer contributes
+	// no sidecar directory (a peer's nested dir is never read for this
+	// worker's role); every historical form keeps guiding as before.
+	current := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
 	if pointer := taskreport.ReadTaskReportPointer(sd, agent); pointer != nil {
 		if role, _ := sidecarString(pointer, "role"); role != "" {
 			return role
 		}
 		if report, ok := sidecarString(pointer, "current"); ok {
-			current = report
+			current = core.FollowReportPointer(sd, agent, report)
 		}
 	}
 	if current == "" {

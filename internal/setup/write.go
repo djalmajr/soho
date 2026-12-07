@@ -48,9 +48,61 @@ func readOrRefuse(file string, plan bool) *string {
 	return nil
 }
 
-func setupWriteBlock(file string) string {
+// setupBlockVariant reads the setup.block configuration key (G1) and
+// returns the instruction-block variant the setup assembles: full (the
+// default) or short. The key is read through the usual layers (defaults,
+// user, project, session and SOHO_*); its file spelling is setup.block and
+// its normalized key setup_block. An unsupported value refuses with exit 2
+// before any write and names the accepted values: the setup never guesses a
+// variant and never writes a block the configuration did not select.
+func setupBlockVariant(ctx *core.Config, env platform.Env) string {
+	value := core.Cfg(ctx, "setup_block", setuptext.SetupBlockFull, env)
+	switch value {
+	case setuptext.SetupBlockFull, setuptext.SetupBlockShort:
+		return value
+	}
+	platform.DieFriction(fmt.Sprintf("setup: setup.block has unsupported value %q; accepted values: %s, %s (no files were changed)", value, setuptext.SetupBlockFull, setuptext.SetupBlockShort), 2)
+	return setuptext.SetupBlockFull
+}
+
+// refuseUnsupportedMigratedBlock refuses an unsupported setup.block value
+// the former-name migration would bring into the configuration, before the
+// migration renames anything (review F2): the refusal keeps promising that
+// no files were changed. It projects the post-migration project and user
+// layers from the migration's own dry decision — the same decision the real
+// run acts on — and validates the projected value through
+// setupBlockVariantForPlan, with the environment above every file exactly
+// as the write path reads it. A former-name file the migration would keep
+// in place (its soho name already exists) never reaches the configuration
+// and is not projected: an unsupported value sitting in a kept file is not
+// this project's configuration.
+func refuseUnsupportedMigratedBlock(ctx *core.Config, env platform.Env, cwd string) string {
+	userFile := core.ConfigFileFor("user", env, cwd)
+	projectFile := core.ConfigFileFor("project", env, cwd)
+	user, project := readOrEmpty(userFile), readOrEmpty(projectFile)
+	for _, step := range migrateNameSteps(ctx, env, cwd, true) {
+		action := step.action
+		if action == nil || action.Kind != FormerNameMove {
+			continue
+		}
+		switch action.To {
+		case userFile:
+			user = readOrEmpty(action.Path)
+		case projectFile:
+			project = readOrEmpty(action.Path)
+		}
+	}
+	return setupBlockVariantForPlan([][2]string{
+		{"defaults", readOrEmpty(filepath.Join(platform.SkillDir(env), "config.defaults"))},
+		{"user", user},
+		{"project", project},
+		{"session", readOrEmpty(core.SessionConfPath(ctx, env, cwd))},
+	}, env)
+}
+
+func setupWriteBlock(file, variant string) string {
 	content := readOrRefuse(file, false)
-	result := setuptext.SetupBlockResult(content)
+	result := setuptext.SetupBlockResultFor(content, variant)
 	if result == nil {
 		platform.DieFriction(fmt.Sprintf("setup: %s has an unpaired soho marker; fix it by hand and run setup again (file left untouched)", file), 4)
 	}
@@ -88,8 +140,8 @@ func setupWriteHooks(file string, guards ...bool) bool {
 	return true
 }
 
-func printBlockResult(file string) {
-	result := setupWriteBlock(file)
+func printBlockResult(file, variant string) {
+	result := setupWriteBlock(file, variant)
 	if result == "unchanged" {
 		_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", file)
 		return
@@ -442,6 +494,8 @@ func CmdSetupNoMigration(env platform.Env, cwd string) {
 		platform.DieFriction(core.StateInSkillMessage("setup", root, skill), 2)
 	}
 	target := RefreshTargetFor(env, cwd)
+	// The variant refusal must precede any write, the same as the preflight.
+	variant := setupBlockVariant(target.Ctx, env)
 	// The refusal must precede any write, the same as CmdSetup.
 	refuseImplicitCanonicalSetup(nil, target.Ctx, env, cwd, target.Implicit)
 	if target.Implicit {
@@ -455,17 +509,17 @@ func CmdSetupNoMigration(env platform.Env, cwd string) {
 	// it can never be preceded by a change.
 	before, preview := setupPreflight(target.Root, target.Ctx, env, cwd, modeLocal, dest, true, false, false, target.Cache)
 	if modeLocal {
-		if _, note := trackedClaudeBlock(target.Root, env, target.Cache); note != "" {
+		if _, note := trackedClaudeBlock(target.Root, target.Ctx, env, target.Cache); note != "" {
 			_, _ = fmt.Fprintln(platform.Stdout, note)
 		} else if !trackedLocalChange(target.Root, localInstructionFile, env, before, preview, target.Cache) {
-			printBlockResult(dest)
+			printBlockResult(dest, variant)
 		}
 		writeHooksSection(target.Root, env, true, false, false, target.Cache)
 		_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code reads CLAUDE.local.md; Claude Code, Codex and pi run the peer checks. Codex, pi, Grok and agy need a separate local instruction route.")
 		return
 	}
 	warnTrackedCanonical(target.Root, dest, env, before, preview, target.Cache)
-	printBlockResult(dest)
+	printBlockResult(dest, variant)
 	claude := filepath.Join(target.Root, "CLAUDE.md")
 	if info, err := os.Stat(claude); err == nil && info.Mode().IsRegular() && !setupIsSymlink(claude) && dest != claude {
 		text, readErr := platform.ReadTextFile(claude)
@@ -636,15 +690,33 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	if modeLocal {
 		dest = localTarget(root)
 	}
+	// The variant refusal precedes every write of this pass and the
+	// preflight below re-validates it on both passes.
+	variant := setupBlockVariant(ctx, env)
 	// The first pass is strictly read-only (active=false): it never probes
 	// the git exclude directory, so a refusal there precedes no write at
 	// all. The second pass may probe (active=!dry), and only as the last
 	// preflight step, after the destination and settings are validated.
 	before, preview := setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, false, false, cache)
+	// The former-name migration may bring a new setup.block value from a
+	// legacy config (review F2): refuse an unsupported one before the
+	// migration renames anything, so this refusal keeps promising that no
+	// files were changed.
+	projectedVariant := refuseUnsupportedMigratedBlock(ctx, env, cwd)
 	// Migrate the herdr-soho and herdr-agents names. Everything after reads
 	// and writes only the soho names.
 	for _, line := range migrateNames(ctx, env, cwd, dry) {
 		_, _ = fmt.Fprintln(platform.Stdout, line)
+	}
+	// The config migration reloads the context (migrateNameSteps): the
+	// block variant is recomputed after the migration and before any write,
+	// so the write assembles the block the migrated configuration selects
+	// (review F2). A dry run moved nothing and reloads nothing, so it shows
+	// the variant projected over the migration instead (review round 3,
+	// F1).
+	variant = setupBlockVariant(ctx, env)
+	if dry {
+		variant = projectedVariant
 	}
 	for _, line := range migratePlugin(env, BuildVersion, dry) {
 		_, _ = fmt.Fprintln(platform.Stdout, line)
@@ -672,7 +744,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		if legacyOnly {
 			_, _ = fmt.Fprint(platform.Stdout, markedLines(*preview))
 		} else {
-			_, _ = fmt.Fprint(platform.Stdout, setuptext.SetupBlock())
+			_, _ = fmt.Fprint(platform.Stdout, setuptext.SetupBlockFor(variant))
 		}
 		if hooks {
 			if guard {
@@ -725,6 +797,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 			if hooks {
 				rels = append(rels, localHookRels(root, env, cache)...)
 			}
+			rels = append(rels, resourceExcludeRels()...)
 			if plan := preflightLocalExcludes(root, rels, env, "setup", false, false); plan != nil && plan.path != "" {
 				added := missingExcludeEntries(plan.before, plan.needed)
 				if len(added) > 0 {
@@ -745,11 +818,12 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	}
 	if modeLocal {
 		rels := localRels(root, ctx, env, cwd)
-		path, added := ensureLocalExcludes(root, rels, env, "setup")
-		if _, note := trackedClaudeBlock(root, env, cache); note != "" {
+		ensureRels := append(append([]string{}, rels...), resourceExcludeRels()...)
+		path, added := ensureLocalExcludes(root, ensureRels, env, "setup")
+		if _, note := trackedClaudeBlock(root, ctx, env, cache); note != "" {
 			fmt.Fprintln(platform.Stdout, note)
 		} else if !trackedLocalChange(root, localInstructionFile, env, before, preview, cache) {
-			printBlockResult(dest)
+			printBlockResult(dest, variant)
 		}
 		if len(added) > 0 {
 			_, _ = fmt.Fprintf(platform.Stdout, "local excludes updated: %s (%s)\n", path, strings.Join(added, ", "))
@@ -785,7 +859,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		return
 	}
 	warnTrackedCanonical(root, dest, env, before, preview, cache)
-	printBlockResult(dest)
+	printBlockResult(dest, variant)
 	claude := filepath.Join(root, "CLAUDE.md")
 	if info, err := os.Stat(claude); err == nil && info.Mode().IsRegular() && !setupIsSymlink(claude) && dest != claude {
 		text, readErr := platform.ReadTextFile(claude)
@@ -836,12 +910,15 @@ func withoutSetupArg(args []string, remove string) []string {
 // postMigration marks the pass that runs after the migrations: its
 // refusals may not promise that nothing changed.
 func setupPreflight(root string, ctx *core.Config, env platform.Env, cwd string, modeLocal bool, dest string, hooks, active, postMigration bool, cache *setupTracking) (before, preview *string) {
+	// The variant refusal is the first preflight step: it reads only the
+	// configuration and precedes every disk write of the run.
+	variant := setupBlockVariant(ctx, env)
 	if modeLocal {
 		refuseUnignorableStateDir(root, ctx, env, cwd, "setup", postMigration)
-		refuseTrackedLocal(root, env, "setup", cache)
+		refuseTrackedLocal(root, ctx, env, "setup", cache)
 	}
 	before = readOrRefuse(dest, false)
-	preview = setuptext.SetupBlockResult(before)
+	preview = setuptext.SetupBlockResultFor(before, variant)
 	if preview == nil && !(modeLocal && protectedLocalFile(root, localInstructionFile, env, cache)) {
 		markerNote := "file left untouched"
 		if postMigration {
@@ -1032,24 +1109,33 @@ func promptConfigNotice(ctx *core.Config, conf string, local bool) {
 
 func writeCanonicalStateIgnore(ctx *core.Config, env platform.Env, cwd string, cache *setupTracking) {
 	stateRoot := platform.StateProjectRoot(env, cwd)
-	rel := core.StateGitignoreRel(stateRoot, core.StateRootPath(ctx, env, cwd))
-	if rel == "" {
+	rels := canonicalIgnoreRels(ctx, env, cwd, stateRoot)
+	if len(rels) == 0 {
 		return
 	}
 	result := platform.RunCli("git", []string{"-C", stateRoot, "rev-parse", "--is-inside-work-tree"}, platform.RunOptions{Env: env, Cwd: stateRoot})
 	if result.Status == nil || *result.Status != 0 {
 		return
 	}
-	if !core.GitignoreNeeds(stateRoot, rel, env) {
-		_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s%s\n", filepath.Join(stateRoot, ".gitignore"), stateIgnoreSuffix(stateRoot, env, cwd))
-		return
+	needed := []string{}
+	for _, rel := range rels {
+		if core.GitignoreNeeds(stateRoot, rel, env) {
+			needed = append(needed, rel)
+		}
 	}
 	file := filepath.Join(stateRoot, ".gitignore")
+	if len(needed) == 0 {
+		_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s%s\n", file, stateIgnoreSuffix(stateRoot, env, cwd))
+		return
+	}
 	text, err := platform.ReadTextFile(file)
 	if err != nil {
 		text = ""
 	}
-	after := core.GitignoreAfter(text, rel)
+	after := text
+	for _, rel := range needed {
+		after = core.GitignoreAfter(after, rel)
+	}
 	warnTrackedCanonical(stateRoot, file, env, &text, &after, cache)
 	appendText := after[len(text):]
 	if appendText != "" {
@@ -1073,4 +1159,16 @@ func stateIgnoreSuffix(stateRoot string, env platform.Env, cwd string) string {
 		return " (the state directory is shared by this repository's worktrees and lives in the main checkout)"
 	}
 	return ""
+}
+
+// canonicalIgnoreRels are the relative paths the canonical setup keeps
+// ignored in the root .gitignore (SOH-581, decision 6): the state dir when
+// it lives inside the root, and the soho resource directories .tmp/ and
+// .worktrees/, always.
+func canonicalIgnoreRels(ctx *core.Config, env platform.Env, cwd, stateRoot string) []string {
+	rels := []string{}
+	if rel := core.StateGitignoreRel(stateRoot, core.StateRootPath(ctx, env, cwd)); rel != "" {
+		rels = append(rels, rel)
+	}
+	return append(rels, ".tmp", ".worktrees")
 }
