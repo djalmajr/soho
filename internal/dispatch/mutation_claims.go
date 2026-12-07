@@ -206,8 +206,9 @@ func mutationIndentedCode(line string) bool {
 // mutationClaimEntries inventories the first Expected result section: one
 // entry per list item, plus one entry per prose block (consecutive non-blank
 // lines that are not a list item, a heading, a quoted line or a fenced line).
-// A section whose only visible content is one valid `n/a: <reason>` line holds
-// no entry; several such markers do not add up to one exemption and leave a
+// The same pass classifies the `n/a: <reason>` markers: one valid marker is an
+// exemption and holds no entry, and several markers do not add up to one
+// exemption, so a section with no result entries and repeated markers leaves a
 // single unlabelled entry at the first marker. A block's first line is its
 // entry line.
 func mutationClaimEntries(visible []string, aliases map[string][]string) ([]mutationClaimEntry, bool) {
@@ -215,18 +216,10 @@ func mutationClaimEntries(visible []string, aliases map[string][]string) ([]muta
 	if !ok {
 		return nil, false
 	}
-	naCount, naFirst := mutationSectionNAOnly(visible, start, end)
-	if naCount > 1 {
-		// One marker can exempt the section, several cannot: report one
-		// result for the repeated markers, not one per marker.
-		return []mutationClaimEntry{{line: naFirst, unstructured: true}}, false
-	}
-	if naCount == 1 {
-		return nil, false
-	}
 	var entries []mutationClaimEntry
 	truncated := false
 	proseStart := 0
+	naCount, naFirst := 0, 0
 	closeProse := func() {
 		if proseStart == 0 {
 			return
@@ -248,8 +241,13 @@ func mutationClaimEntries(visible []string, aliases map[string][]string) ([]muta
 		if mutationLineNA(line) {
 			// An `n/a: <reason>` line is an exemption marker, never a claim
 			// of its own, even when other content keeps the section from
-			// being wholly n/a.
+			// being wholly n/a. Only the first marker and the fact that
+			// another was seen matter.
 			closeProse()
+			naCount++
+			if naFirst == 0 {
+				naFirst = i + 1
+			}
 			continue
 		}
 		if _, ok := mutationHeadingPrefix(line); ok {
@@ -271,15 +269,20 @@ func mutationClaimEntries(visible []string, aliases map[string][]string) ([]muta
 		entries = append(entries, mutationClaimEntry{line: i + 1, id: id, description: strings.TrimSpace(rest) != ""})
 	}
 	closeProse()
+	if len(entries) == 0 && naCount > 1 {
+		// One marker can exempt the section, several cannot: report one
+		// result for the repeated markers, not one per marker.
+		return []mutationClaimEntry{{line: naFirst, unstructured: true}}, false
+	}
 	return entries, truncated
 }
 
 // mutationEntries inventories the first Mutations section: one entry per list
-// item. Prose, table rows, headings, quoted lines and fenced lines are not
-// entries and satisfy no claim.
+// item. Prose, table rows, headings, quoted lines, standalone `n/a:` markers
+// and fenced lines are not entries and satisfy no claim.
 func mutationEntries(visible []string) ([]mutationEntry, bool) {
 	start, end, ok := findMutationSection(visible)
-	if !ok || mutationSectionWholeNA(visible, start, end) {
+	if !ok {
 		return nil, false
 	}
 	var entries []mutationEntry
@@ -375,35 +378,6 @@ func mutationSectionEnd(visible []string, start, level int) int {
 		}
 	}
 	return len(visible)
-}
-
-// mutationSectionNAOnly reports the section's visible content when it is only
-// valid `n/a: <reason>` lines: how many there are and the first one's one-based
-// line. Blank lines and hidden lines (fenced code, comments, indented code) do
-// not count; any other visible line means the section holds real content, and
-// the answer is zero.
-func mutationSectionNAOnly(visible []string, start, end int) (count, first int) {
-	for i := start + 1; i < end; i++ {
-		if strings.TrimSpace(visible[i]) == "" {
-			continue
-		}
-		if !mutationLineNA(visible[i]) {
-			return 0, 0
-		}
-		count++
-		if first == 0 {
-			first = i + 1
-		}
-	}
-	return count, first
-}
-
-// mutationSectionWholeNA reports whether the section's only visible content is
-// exactly one `n/a: <reason>` line with a valid reason: the marker that can
-// exempt a whole section. Several markers are not one exemption.
-func mutationSectionWholeNA(visible []string, start, end int) bool {
-	count, _ := mutationSectionNAOnly(visible, start, end)
-	return count == 1
 }
 
 // mutationLineNA reports whether line is a standalone `n/a: <reason>` with a

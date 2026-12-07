@@ -430,6 +430,69 @@ n/a: second
 			want: []mutationClaimMiss{{Line: 2}},
 		},
 		{
+			name: "repeated n/a across a quoted example is not one exemption",
+			body: `## Expected result
+n/a: first
+> quoted example
+n/a: second
+## Mutations
+- [E1] x
+`,
+			want: []mutationClaimMiss{{Line: 2}},
+		},
+		{
+			name: "repeated n/a across a subordinate heading is not one exemption",
+			body: `## Expected result
+n/a: first
+### Subordinate heading
+n/a: second
+## Mutations
+`,
+			want: []mutationClaimMiss{{Line: 2}},
+		},
+		{
+			name: "repeated n/a across an indented example is not one exemption",
+			body: `## Expected result
+n/a: first
+
+    indented example
+
+n/a: second
+## Mutations
+`,
+			want: []mutationClaimMiss{{Line: 2}},
+		},
+		{
+			name: "same-level heading ends the section before the second n/a",
+			body: `## Expected result
+n/a: first
+## Other
+n/a: second
+## Mutations
+- [E1] x
+`,
+		},
+		{
+			name: "intervening claim keeps normal coverage",
+			body: `## Expected result
+n/a: first
+- [E1] real claim
+n/a: second
+## Mutations
+- [E1] x
+`,
+		},
+		{
+			name: "intervening prose is the result, not the markers",
+			body: `## Expected result
+n/a: first
+prose between markers
+n/a: second
+## Mutations
+`,
+			want: []mutationClaimMiss{{Line: 3}},
+		},
+		{
 			name: "sole n/a survives a fence",
 			body: `## Expected result
 ~~~
