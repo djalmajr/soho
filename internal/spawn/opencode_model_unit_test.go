@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -123,5 +124,45 @@ func TestOpenCodeModelNotListedMessage(t *testing.T) {
 func TestOpenCodeModelListUnknownMessage(t *testing.T) {
 	if got := openCodeModelListUnknownMessage("writer", "testprovider/x", "'opencode models' exited with status 3"); got != "spawn: could not list the models opencode accepts to check the model 'testprovider/x' asked for worker 'writer' ('opencode models' exited with status 3); the spawn continues and the effective model is still verified after the start" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// TestOpenCodeCatalogFor pins the launch-derived catalog read: legacy (empty
+// profile) keeps the bare `models` call in the spawn environment; the primary
+// profile forwards only the profile's standalone server mode and only the
+// configuration overrides the worker itself reads, never the approval flag or
+// the autoupdate override.
+func TestOpenCodeCatalogFor(t *testing.T) {
+	base := platform.Env{
+		"HOME":                    "/home/u",
+		"PATH":                    "/bin",
+		"OPENCODE_CONFIG_CONTENT": `{"ambient":true}`,
+		"OPENCODE_CONFIG_DIR":     "/ambient-dir",
+	}
+	profile := kinds.LaunchProfile{
+		Name:      kinds.OpenCodePrimaryProfile,
+		ExtraArgs: []string{"--auto", "--standalone"},
+		EnvOverrides: map[string]string{
+			"OPENCODE_DISABLE_AUTOUPDATE": "1",
+			"OPENCODE_CONFIG_CONTENT":     `{"model":"p/m"}`,
+			"OPENCODE_CONFIG_DIR":         "/cfg",
+		},
+	}
+	catalog := openCodeCatalogFor(base, profile)
+	if got := strings.Join(catalog.args, " "); got != "--standalone" {
+		t.Fatalf("catalog args=%q, want only the standalone server mode", got)
+	}
+	if catalog.env["OPENCODE_CONFIG_CONTENT"] != `{"model":"p/m"}` || catalog.env["OPENCODE_CONFIG_DIR"] != "/cfg" {
+		t.Fatalf("catalog env=%v, want the resolved configuration", catalog.env)
+	}
+	if _, ok := catalog.env["OPENCODE_DISABLE_AUTOUPDATE"]; ok {
+		t.Fatalf("catalog env carries the autoupdate override: %v", catalog.env)
+	}
+	if base["OPENCODE_CONFIG_CONTENT"] != `{"ambient":true}` || base["OPENCODE_CONFIG_DIR"] != "/ambient-dir" {
+		t.Fatalf("the caller's environment was mutated: %v", base)
+	}
+	legacy := openCodeCatalogFor(base, kinds.LaunchProfile{})
+	if len(legacy.args) != 0 || legacy.env["OPENCODE_CONFIG_CONTENT"] != `{"ambient":true}` {
+		t.Fatalf("legacy catalog=%+v, want the bare models call in the unchanged environment", legacy)
 	}
 }

@@ -361,7 +361,7 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cwd, bin, env := listedModelFixture(t, tc.install, tc.rule)
-			check := checkOpenCodeListedModel(env, cwd, tc.requested)
+			check := checkOpenCodeListedModel(cwd, tc.requested, openCodeCatalog{env: env})
 			if check.state != tc.wantState {
 				t.Fatalf("state=%d reason=%q want %d", check.state, check.reason, tc.wantState)
 			}
@@ -392,12 +392,15 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 }
 
 // TestHcOpencodeListedModelPreSpawn is the spawn-level proof of the
-// pre-spawn listing check: a model the fake `opencode models` does not list
-// refuses with exit 7 before any terminal.run, sqlite read, worker close or
-// roster row; a listed model lets the spawn reach the post-spawn
+// pre-spawn listing check: a model the worker's standalone catalog does not
+// list refuses with exit 7 before any terminal.run, sqlite read, worker close
+// or roster row; a listed model lets the spawn reach the post-spawn
 // effective-model check; a failing, empty or timing-out list warns exactly
 // once and the spawn continues; a request without a model and another kind
-// never call opencode or sqlite3.
+// never call opencode or sqlite3. The fake answers the shared service catalog
+// (`models`) and the standalone worker catalog (`models --standalone`)
+// differently: a model only the standalone catalog lists passes, and one
+// only the shared catalog lists still refuses (SOH-649).
 func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 	const model = "testprovider/test-model"
 	warnPrefix := "spawn: could not list the models opencode accepts to check the model '" + model + "' asked for worker 'writer'"
@@ -405,17 +408,24 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 		name        string
 		kind        string
 		noModelFlag bool
-		models      *fakecli.Rule // nil: install no rule, so the fake exits 127
+		// shared is the shared background service catalog (`models`); nil
+		// installs no rule, so that argv exits 127.
+		shared *fakecli.Rule
+		// standalone is the worker's private server catalog
+		// (`models --standalone`); nil installs no rule.
+		standalone  *fakecli.Rule
 		wantFail    bool
 		wantErr     string
 		wantWarn    string
 		gateControl bool
 	}{
-		{name: "absent model refused before the start", models: &fakecli.Rule{Argv: []string{"models"}, Stdout: "testprovider/one\ntestprovider/two\nopencode-go/deepseek-v4.1-flash\n"}, wantFail: true, wantErr: "spawn: opencode does not list the model 'testprovider/test-model' asked for worker 'writer'; models listed for provider 'testprovider': testprovider/one, testprovider/two; opencode opens another model silently for a name it does not know, so nothing was opened"},
-		{name: "listed model continues to the effective-model check", models: &fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/deepseek-v4.1-flash\n" + model + "\n"}},
+		{name: "absent model refused before the start", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "testprovider/one\ntestprovider/two\nopencode-go/deepseek-v4.1-flash\n"}, wantFail: true, wantErr: "spawn: opencode does not list the model 'testprovider/test-model' asked for worker 'writer'; models listed for provider 'testprovider': testprovider/one, testprovider/two; opencode opens another model silently for a name it does not know, so nothing was opened"},
+		{name: "listed model continues to the effective-model check", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "opencode-go/deepseek-v4.1-flash\n" + model + "\n"}},
+		{name: "standalone-only model passes", shared: &fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/deepseek-v4.1-flash\n"}, standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "opencode-go/deepseek-v4.1-flash\n" + model + "\n"}},
+		{name: "shared-only model still refuses", shared: &fakecli.Rule{Argv: []string{"models"}, Stdout: "testprovider/one\n" + model + "\n"}, standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "testprovider/one\n"}, wantFail: true, wantErr: "spawn: opencode does not list the model 'testprovider/test-model' asked for worker 'writer'; models listed for provider 'testprovider': testprovider/one; opencode opens another model silently for a name it does not know, so nothing was opened"},
 		{name: "failing list warns once and continues", wantWarn: warnPrefix + " ('opencode models' exited with status 127)"},
-		{name: "empty list warns once and continues", models: &fakecli.Rule{Argv: []string{"models"}, Stdout: ""}, wantWarn: warnPrefix + " ('opencode models' printed no models)"},
-		{name: "timing-out list warns once and continues", models: &fakecli.Rule{Argv: []string{"models"}, Delay: 5200, Stdout: "opencode-go/x\n"}, wantWarn: warnPrefix + " ('opencode models' did not answer within 5000ms)"},
+		{name: "empty list warns once and continues", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: ""}, wantWarn: warnPrefix + " ('opencode models' printed no models)"},
+		{name: "timing-out list warns once and continues", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Delay: 5200, Stdout: "opencode-go/x\n"}, wantWarn: warnPrefix + " ('opencode models' did not answer within 5000ms)"},
 		{name: "no requested model runs nothing", noModelFlag: true},
 		{name: "other kinds run nothing", kind: "pi", gateControl: true},
 	}
@@ -435,6 +445,9 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 				argv = []string{"worker", "--model", model}
 			}
 			cwd, bin, state, env, ctx := hcSpawnFixture(t, role, "")
+			if kind == "opencode" {
+				env["OPENCODE_CONFIG_DIR"] = "/cfg-dir-explicit"
+			}
 			argv = append([]string{argv[0], "--kind", kind}, argv[1:]...)
 			getRecord := opencodePrimaryRecord("t7")
 			if kind == "pi" {
@@ -449,16 +462,19 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
-			agentRules := []fakecli.Rule{}
 			if kind == "pi" {
-				if _, err := fakecli.Install(t, bin, "pi", agentRules); err != nil {
+				if _, err := fakecli.Install(t, bin, "pi", nil); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				if tc.models != nil {
-					agentRules = append(agentRules, *tc.models)
+				var agentRules []fakecli.Rule
+				if tc.shared != nil {
+					agentRules = append(agentRules, *tc.shared)
 				}
-				if _, err := fakecli.Install(t, bin, "opencode", agentRules); err != nil {
+				if tc.standalone != nil {
+					agentRules = append(agentRules, *tc.standalone)
+				}
+				if _, err := fakecli.InstallWithOptions(t, bin, "opencode", agentRules, fakecli.InstallOptions{CaptureEnv: []string{"OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR", "OPENCODE_DISABLE_AUTOUPDATE"}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -507,6 +523,29 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 					t.Fatalf("opencode calls=%v, want none", got)
 				}
 			}
+			// assertWorkerCatalog proves the one catalog read ran as the
+			// worker's own: the standalone server mode, in the profile's
+			// configuration, never the autoupdate override.
+			assertWorkerCatalog := func(logged []fakecli.Call) {
+				t.Helper()
+				if len(logged) != 1 || strings.Join(logged[0].Argv, " ") != "models --standalone" {
+					t.Fatalf("opencode calls=%v, want one argv-only standalone models call", logged)
+				}
+				call := logged[0]
+				var cfg map[string]any
+				if err := json.Unmarshal([]byte(call.Env["OPENCODE_CONFIG_CONTENT"]), &cfg); err != nil {
+					t.Fatalf("the catalog did not get the resolved configuration: env=%v", call.Env)
+				}
+				if cfg["model"] != model {
+					t.Fatalf("catalog configuration model=%v, want the requested %s", cfg["model"], model)
+				}
+				if call.Env["OPENCODE_CONFIG_DIR"] != "/cfg-dir-explicit" {
+					t.Fatalf("catalog configuration dir=%q, want the resolved explicit dir", call.Env["OPENCODE_CONFIG_DIR"])
+				}
+				if _, ok := call.Env["OPENCODE_DISABLE_AUTOUPDATE"]; ok {
+					t.Fatalf("the catalog got the autoupdate override: %v", call.Env)
+				}
+			}
 			if tc.wantFail {
 				if exit == nil || exit.Code != 7 {
 					t.Fatalf("exit=%+v out=%q stderr=%q", exit, out, stderr)
@@ -524,9 +563,7 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 				if got := sqliteCalls(); got != 0 {
 					t.Fatalf("sqlite3 calls=%d, want the pre-spawn refusal to stop before the effective-model read", got)
 				}
-				if logged := opencodeCalls(); len(logged) != 1 || strings.Join(logged[0].Argv, " ") != "models" {
-					t.Fatalf("opencode calls=%v, want the one models call that decided the refusal", logged)
-				}
+				assertWorkerCatalog(opencodeCalls())
 				b, err := os.ReadFile(filepath.Join(state, "sX", "agents.tsv"))
 				if err != nil && !os.IsNotExist(err) {
 					t.Fatal(err)
@@ -573,9 +610,7 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 			if !spawnJSONHasField(t, out.String(), `"status": "ready"`) || !spawnJSONHasField(t, out.String(), `"effective_model": "`+model+`"`) {
 				t.Fatalf("out=%s want ready with effective_model %s", out, model)
 			}
-			if logged := opencodeCalls(); len(logged) != 1 || strings.Join(logged[0].Argv, " ") != "models" {
-				t.Fatalf("opencode calls=%v, want one argv-only models call", logged)
-			}
+			assertWorkerCatalog(opencodeCalls())
 			if tc.wantWarn != "" && sqliteCalls() == 0 {
 				t.Fatalf("the post-spawn effective-model check did not run after the warning: %s", stderr)
 			}

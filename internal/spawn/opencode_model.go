@@ -10,6 +10,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
 )
@@ -254,12 +255,20 @@ func openCodeModelUnreadableMessage(name string, env platform.Env) string {
 
 // SOH-548 part 2: opencode does not refuse an unknown --model: it silently
 // opens a model it does list. Before the worker is opened the spawn reads
-// `opencode models` (argv, no shell, in the worker cwd, bounded by the same
-// timeout as the effective-model query) and refuses when the requested
-// provider/model is not among the printed models. A list that cannot be
-// obtained (no opencode on the PATH, a timeout, a nonzero exit, empty
-// output) only warns: the spawn continues and the post-spawn
-// effective-model check still runs.
+// the worker's model catalog (`opencode models`, argv, no shell, in the
+// worker cwd, bounded by the same timeout as the effective-model query) and
+// refuses when the requested provider/model is not among the printed models.
+// A list that cannot be obtained (no opencode on the PATH, a timeout, a
+// nonzero exit, empty output) only warns: the spawn continues and the
+// post-spawn effective-model check still runs.
+//
+// SOH-649: the catalog read is the worker's own, not the shared background
+// service's. It carries the server mode and the OpenCode configuration of the
+// resolved launch: native Core's opencode-primary-v2 launches a private
+// server with --standalone and pins its configuration through
+// OPENCODE_CONFIG_CONTENT and the optional OPENCODE_CONFIG_DIR. A model only
+// the standalone catalog lists must pass, and one only the shared catalog
+// lists must still refuse.
 
 type openCodeListedState int
 
@@ -281,14 +290,15 @@ type openCodeListedCheck struct {
 
 // guardOpenCodeListedModel runs the pre-spawn listing check for a fresh
 // opencode worker that asked for a model, before any pane or terminal is
-// opened: a model opencode does not list refuses with exit 7 (the same
-// family as the post-spawn mismatch); an unobtainable list warns once and
-// the spawn continues. Another kind or an unrequested model runs nothing.
+// opened: a model the worker's own opencode catalog does not list refuses
+// with exit 7 (the same family as the post-spawn mismatch); an unobtainable
+// list warns once and the spawn continues. Another kind or an unrequested
+// model runs nothing.
 func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.Env, kind string) {
 	if kind != "opencode" || o.model == "" {
 		return
 	}
-	listed := checkOpenCodeListedModel(env, o.cwd, o.model)
+	listed := checkOpenCodeListedModel(o.cwd, o.model, openCodeCatalogFor(env, o.launchProfile))
 	hc := env.Get("SOHO_TRANSPORT") == "hc"
 	switch listed.state {
 	case openCodeModelNotListed:
@@ -308,12 +318,56 @@ func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.En
 	}
 }
 
-// checkOpenCodeListedModel runs `opencode models` in cwd and looks for the
-// requested provider/model among the printed lines. The run is argv-only
-// (no shell), uses the worker env and cwd, and is bounded by
-// openCodeModelQueryTimeoutMS.
-func checkOpenCodeListedModel(env platform.Env, cwd, requested string) openCodeListedCheck {
-	result := platform.RunCli("opencode", []string{"models"}, platform.RunOptions{Env: env, Cwd: cwd, TimeoutMs: openCodeModelQueryTimeoutMS})
+// openCodeCatalog is the launch-derived half of the pre-spawn listing read:
+// the server mode args appended to `models` and the environment of the
+// catalog process.
+type openCodeCatalog struct {
+	args []string
+	env  platform.Env
+}
+
+// openCodeCatalogFor derives the catalog read from the resolved launch
+// profile: the profile's server mode (only --standalone; --auto is an
+// approval switch and is dropped) and only the OpenCode configuration it
+// gives the worker (OPENCODE_CONFIG_CONTENT and the optional
+// OPENCODE_CONFIG_DIR; OPENCODE_DISABLE_AUTOUPDATE cannot change a listing).
+// An empty profile is the legacy launch and keeps the historical bare
+// `models` in the spawn environment.
+func openCodeCatalogFor(env platform.Env, profile kinds.LaunchProfile) openCodeCatalog {
+	catalog := openCodeCatalog{env: env}
+	if profile.Name == "" {
+		return catalog
+	}
+	for _, arg := range profile.ExtraArgs {
+		if arg == "--standalone" {
+			catalog.args = append(catalog.args, arg)
+		}
+	}
+	catalog.env = openCodeCatalogEnv(env, profile.EnvOverrides)
+	return catalog
+}
+
+// openCodeCatalogEnv adds only the resolved launch configuration to the
+// worker's environment: the configuration document and the optional
+// configuration directory. It clones, so the caller's environment is never
+// mutated.
+func openCodeCatalogEnv(env platform.Env, overrides map[string]string) platform.Env {
+	out := env.Clone()
+	for _, key := range []string{"OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"} {
+		if value, ok := overrides[key]; ok && value != "" {
+			out[key] = value
+		}
+	}
+	return out
+}
+
+// checkOpenCodeListedModel runs the worker's `opencode models` catalog in cwd
+// and looks for the requested provider/model among the printed lines. The run
+// is argv-only (no shell), uses the catalog's environment and the worker cwd,
+// and is bounded by openCodeModelQueryTimeoutMS.
+func checkOpenCodeListedModel(cwd, requested string, catalog openCodeCatalog) openCodeListedCheck {
+	args := append([]string{"models"}, catalog.args...)
+	result := platform.RunCli("opencode", args, platform.RunOptions{Env: catalog.env, Cwd: cwd, TimeoutMs: openCodeModelQueryTimeoutMS})
 	switch {
 	case result.NotFound:
 		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode' is not on the PATH"}
