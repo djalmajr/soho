@@ -70,12 +70,14 @@ func jsPath(relPath string) bool {
 }
 
 // workflowGuard detects the workflow condition key and always(). Only an
-// if: line carries a category: always() counts only as an unquoted call in
-// its value, so a name: or run: value never becomes condition evidence. A
-// quoted always() or one in an inline comment leaves the category at if:.
-// always() wins over if: so a line carrying both stays visible as the known
-// regression, even when if: comes first in the line. A comment-only line,
-// also behind a list marker, carries no guard.
+// if: line carries a category: always() counts only as a call in its value,
+// so a name: or run: value never becomes condition evidence. A complete YAML
+// quoted scalar around the whole value is unwrapped first, since YAML
+// removes those quotes before the expression is evaluated; a quoted
+// always() inside the expression or one in an inline comment leaves the
+// category at if:. always() wins over if: so a line carrying both stays
+// visible as the known regression, even when if: comes first in the line. A
+// comment-only line, also behind a list marker, carries no guard.
 func workflowGuard(line string) guardCategory {
 	content := line
 	if strings.HasPrefix(content, "- ") {
@@ -87,6 +89,9 @@ func workflowGuard(line string) guardCategory {
 	value, ok := workflowIfValue(content)
 	if !ok {
 		return guardNone
+	}
+	if scalar, ok := yamlScalar(value); ok {
+		value = scalar
 	}
 	if hasConditionCall(value, "always") {
 		return guardAlways
@@ -106,6 +111,63 @@ func workflowIfValue(content string) (string, bool) {
 		return "", false
 	}
 	return rest, true
+}
+
+// yamlScalar returns the content of a complete single-line quoted YAML
+// scalar at the start of value, with an optional trailing comment, resolving
+// YAML doubled single quotes. It reports false for unquoted, unterminated or
+// otherwise unsupported forms, which callers scan as written. It is a
+// bounded line-local scan, not a YAML parser.
+func yamlScalar(value string) (string, bool) {
+	value = strings.TrimLeft(value, " \t")
+	if value == "" || (value[0] != '\'' && value[0] != '"') {
+		return "", false
+	}
+	end, ok := yamlScalarEnd(value)
+	if !ok || !yamlScalarTail(value[end:]) {
+		return "", false
+	}
+	content := value[1 : end-1]
+	if value[0] == '\'' {
+		content = strings.ReplaceAll(content, "''", "'")
+	}
+	return content, true
+}
+
+// yamlScalarEnd returns the index just after the quote that closes the scalar
+// starting at value[0], and whether it closed. Inside double quotes a
+// backslash escapes the next byte; inside single quotes YAML escapes a quote
+// by doubling it, so a doubled pair is not a close.
+func yamlScalarEnd(value string) (int, bool) {
+	quote := value[0]
+	for i := 1; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			if quote == '"' {
+				i++
+			}
+		case quote:
+			if quote == '\'' && i+1 < len(value) && value[i+1] == '\'' {
+				i++
+				continue
+			}
+			return i + 1, true
+		}
+	}
+	return len(value), false
+}
+
+// yamlScalarTail reports that rest after a closed scalar is empty, blank or a
+// YAML comment separated by white space.
+func yamlScalarTail(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	if rest[0] != ' ' && rest[0] != '\t' {
+		return false
+	}
+	rest = strings.TrimLeft(rest, " \t")
+	return rest == "" || strings.HasPrefix(rest, "#")
 }
 
 // goGuard detects an if token at the start of a Go statement on the line.
