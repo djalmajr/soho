@@ -113,6 +113,14 @@ func (f snapshotAuthorFixture) authorBrief(t *testing.T, name, model, tree strin
 	return f.authorRecord(t, name, model, tree, "accepted", "")
 }
 
+func TestDispatchAuthorOrdinaryWorktreeKeepsAcceptedRecord(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorRecord(t, "author-20200101T100000", "ordinary-author", f.src, "accepted", "not-received")
+	if got := snapshotReviewAuthor(t, f.review(t, f.src)); got != "ordinary-author" {
+		t.Fatalf("ordinary worktree author_model=%q, want ordinary-author", got)
+	}
+}
+
 // rewriteSidecar edits the dispatch record in place, as a replaced or
 // re-reported record would change it.
 func rewriteSidecar(t *testing.T, sidecar string, edit func(map[string]any)) {

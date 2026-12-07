@@ -266,7 +266,7 @@ func lookupDispatchAuthor(path string, contexts ...dispatchAuthorContext) map[st
 		return capturedAuthor(capture, ctx.stateDir, ctx.env, ctx.cwd)
 	}
 	current := authorDispatchName.FindStringSubmatch(filepath.Base(path))
-	dispatches := authorDispatches(ctx.stateDir, tree, ctx.env, ctx.cwd, path, func(m []string, _ string, info os.FileInfo) bool {
+	dispatches := authorDispatches(ctx.stateDir, tree, ctx.env, ctx.cwd, path, false, func(m []string, _ string, info os.FileInfo) bool {
 		if len(current) > 0 && m[2] > current[2] {
 			return false
 		}
@@ -304,10 +304,10 @@ func (a authorDispatch) fields() map[string]string {
 }
 
 // authorDispatches lists the eligible edit-role dispatches of tree among the
-// confined candidates, in path order. A record whose accepted prompt was not
-// received is not an author. accept bounds a candidate by the caller's
-// ordering; it receives the parsed dispatch name and the brief's stat.
-func authorDispatches(sd, tree string, env platform.Env, cwd, exclude string, accept func(m []string, brief string, info os.FileInfo) bool) []authorDispatch {
+// confined candidates, in path order. Snapshot attribution also excludes
+// accepted prompts known not to have arrived. accept bounds a candidate by
+// the caller's ordering; it receives the parsed dispatch name and brief stat.
+func authorDispatches(sd, tree string, env platform.Env, cwd, exclude string, requireDelivery bool, accept func(m []string, brief string, info os.FileInfo) bool) []authorDispatch {
 	candidates := authorCandidatePaths(sd)
 	paths := make([]string, 0, len(candidates))
 	for sidecar := range candidates {
@@ -329,7 +329,10 @@ func authorDispatches(sd, tree string, env platform.Env, cwd, exclude string, ac
 			}
 		}
 		candidate := authorObject(sidecar)
-		if authorString(candidate, "submission") != "accepted" || authorString(candidate, "arrival") == "not-received" || authorString(candidate, "model") == "" || authorString(candidate, "kind") == "" {
+		if authorString(candidate, "submission") != "accepted" || authorString(candidate, "model") == "" || authorString(candidate, "kind") == "" {
+			continue
+		}
+		if requireDelivery && authorString(candidate, "arrival") == "not-received" {
 			continue
 		}
 		briefPath := candidates[sidecar]
@@ -408,7 +411,7 @@ func selectSnapshotAuthor(sd, src string, env platform.Env, cwd string) *snapsho
 	if sd == "" {
 		return nil
 	}
-	latest, ambiguous := latestAuthorDispatch(authorDispatches(sd, src, env, cwd, "", nil))
+	latest, ambiguous := latestAuthorDispatch(authorDispatches(sd, src, env, cwd, "", true, nil))
 	if latest == nil || ambiguous {
 		return nil
 	}
@@ -442,7 +445,7 @@ func capturedAuthor(capture snapshotCapture, sd string, env platform.Env, cwd st
 	}
 	sidecarName := name + ".dispatch.json"
 	var matches []authorDispatch
-	for _, candidate := range authorDispatches(sd, capture.source, env, cwd, "", nil) {
+	for _, candidate := range authorDispatches(sd, capture.source, env, cwd, "", true, nil) {
 		if filepath.Base(candidate.sidecar) == sidecarName {
 			matches = append(matches, candidate)
 		}
