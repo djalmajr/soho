@@ -19,6 +19,14 @@ Role: <role> · Agent: <agent-name> · Kind: <kind> · Run: <run-id>
 
 - `<command>` → pass/fail (paste the relevant tail)
 
+<!-- Optional evidence references, checked by `wait` against the worktree of the accepted dispatch; keep only the lines you claim, outside this comment:
+- Test reference: `relative/path:line` → `test name`
+
+## Mutations
+
+- Mutation reference: `relative/path:line`
+-->
+
 ## Decisions taken
 
 - …
