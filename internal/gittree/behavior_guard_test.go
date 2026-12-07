@@ -39,6 +39,8 @@ func TestRemovedBehaviorGuard(t *testing.T) {
 		{"workflow single-quoted expression string", ".github/workflows/ci.yml", `if: '${{ contains(''always()'', ''x'') }}'`, guardWorkflowIf},
 		{"workflow quoted near-name", ".github/workflows/ci.yml", `if: "${{ alwaysEnabled() }}"`, guardWorkflowIf},
 		{"workflow quoted comment outside scalar", ".github/workflows/ci.yml", `if: "success()" # always()`, guardWorkflowIf},
+		{"workflow escaped literal delimiters", ".github/workflows/ci.yml", `if: "${{ contains(\x27 always() \x27, \x27 x \x27) }}"`, guardWorkflowIf},
+		{"workflow invalid tail after scalar", ".github/workflows/ci.yml", `if: "success()" always()`, guardWorkflowIf},
 		{"workflow quoted non-condition run", ".github/workflows/ci.yml", `run: "${{ always() }}"`, guardNone},
 		{"workflow escaped quote in if", ".github/workflows/ci.yml", "if: contains('it''s always()', 'x')", guardWorkflowIf},
 		{"workflow unterminated quote", ".github/workflows/ci.yml", "if: contains('always()", guardWorkflowIf},

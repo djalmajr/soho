@@ -90,7 +90,11 @@ func workflowGuard(line string) guardCategory {
 	if !ok {
 		return guardNone
 	}
-	if scalar, ok := yamlScalar(value); ok {
+	if strings.HasPrefix(value, "'") || strings.HasPrefix(value, `"`) {
+		scalar, ok := yamlScalar(value)
+		if !ok {
+			return guardWorkflowIf
+		}
 		value = scalar
 	}
 	if hasConditionCall(value, "always") {
@@ -110,19 +114,14 @@ func workflowIfValue(content string) (string, bool) {
 	if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
 		return "", false
 	}
-	return rest, true
+	return strings.TrimLeft(rest, " \t"), true
 }
 
 // yamlScalar returns the content of a complete single-line quoted YAML
 // scalar at the start of value, with an optional trailing comment, resolving
-// YAML doubled single quotes. It reports false for unquoted, unterminated or
-// otherwise unsupported forms, which callers scan as written. It is a
-// bounded line-local scan, not a YAML parser.
+// YAML doubled single quotes. The caller supplies a value starting with a
+// quote. Other escapes and incomplete scalars cannot supply call evidence.
 func yamlScalar(value string) (string, bool) {
-	value = strings.TrimLeft(value, " \t")
-	if value == "" || (value[0] != '\'' && value[0] != '"') {
-		return "", false
-	}
 	end, ok := yamlScalarEnd(value)
 	if !ok || !yamlScalarTail(value[end:]) {
 		return "", false
@@ -130,6 +129,8 @@ func yamlScalar(value string) (string, bool) {
 	content := value[1 : end-1]
 	if value[0] == '\'' {
 		content = strings.ReplaceAll(content, "''", "'")
+	} else if strings.ContainsRune(content, '\\') {
+		return "", false
 	}
 	return content, true
 }
