@@ -93,16 +93,44 @@ func (f snapshotAuthorFixture) freeze(t *testing.T) map[string]string {
 	return f.freezeAs(t, f.env, "worker")
 }
 
+// authorRecord writes one dispatch record for tree and returns its brief path.
+// submission and arrival are the sidecar's delivery state, so a caller can
+// stage a record that is not accepted, or one whose prompt was not received.
+func (f snapshotAuthorFixture) authorRecord(t *testing.T, name, model, tree, submission, arrival string) string {
+	t.Helper()
+	base := filepath.Join(f.state, "ws", "briefs", name)
+	writeRoleFixture(t, base+".md", "You are running as the `implementer` role\nWorktree: `"+tree+"`\nType: backend\n")
+	if err := writeDispatchSidecarWithTask(base+".dispatch.json", "pi", model, "high", filepath.Join(f.state, "ws", "reports", name+".md"), "hash", submission, arrival, "session-"+name, "implementer"); err != nil {
+		t.Fatal(err)
+	}
+	return base + ".md"
+}
+
 // authorBrief writes one accepted edit-role dispatch for tree and returns its
 // brief path, whose mtime callers can move.
 func (f snapshotAuthorFixture) authorBrief(t *testing.T, name, model, tree string) string {
 	t.Helper()
-	base := filepath.Join(f.state, "ws", "briefs", name)
-	writeRoleFixture(t, base+".md", "You are running as the `implementer` role\nWorktree: `"+tree+"`\nType: backend\n")
-	if err := writeDispatchSidecarWithTask(base+".dispatch.json", "pi", model, "high", filepath.Join(f.state, "ws", "reports", name+".md"), "hash", "accepted", "", "session-"+name, "implementer"); err != nil {
+	return f.authorRecord(t, name, model, tree, "accepted", "")
+}
+
+// rewriteSidecar edits the dispatch record in place, as a replaced or
+// re-reported record would change it.
+func rewriteSidecar(t *testing.T, sidecar string, edit func(map[string]any)) {
+	t.Helper()
+	body, err := os.ReadFile(sidecar)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return base + ".md"
+	var record map[string]any
+	if err := json.Unmarshal(body, &record); err != nil {
+		t.Fatal(err)
+	}
+	edit(record)
+	updated, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRoleFixture(t, sidecar, string(updated)+"\n")
 }
 
 func (f snapshotAuthorFixture) review(t *testing.T, snapshot string) string {
@@ -171,6 +199,9 @@ func TestDispatchAuthorReviewSnapshot(t *testing.T) {
 	provenance := snapshotProvenanceRecord(t, obj["patch"])
 	if provenance.Source != f.src || provenance.SHA != obj["sha"] || provenance.PatchSHA256 != obj["patch_sha256"] || provenance.Owner != "worker" {
 		t.Fatalf("capture provenance=%+v snapshot=%v", provenance, obj)
+	}
+	if provenance.Author == nil || provenance.Author.Agent != "author" || provenance.Author.Model != "qwen-author" || provenance.Author.Suffix != 1 {
+		t.Fatalf("capture author=%+v; want the accepted edit-role dispatch", provenance.Author)
 	}
 	rows, err := readReviewSnapshots(filepath.Join(f.state, "ws"))
 	if err != nil || len(rows) != 1 {
@@ -311,5 +342,145 @@ func TestDispatchAuthorReviewSnapshotChronology(t *testing.T) {
 	composed := f.review(t, obj["snapshot"])
 	if got := snapshotReviewAuthor(t, composed); got != "qwen-author" {
 		t.Fatalf("author_model=%q; a dispatch after the capture must not be credited", got)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotLateAcceptance is the F1 regression: a brief
+// written before the capture whose submission is accepted only afterward could
+// not have produced the frozen contents, so the review attributes nothing.
+func TestDispatchAuthorReviewSnapshotLateAcceptance(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	brief := f.authorRecord(t, "late-20200101T100000", "late-model", f.src, "attempted", "")
+	obj := f.freeze(t)
+	if author := snapshotProvenanceRecord(t, obj["patch"]).Author; author != nil {
+		t.Fatalf("capture recorded an unaccepted dispatch: %+v", author)
+	}
+	sidecar := strings.TrimSuffix(brief, ".md") + ".dispatch.json"
+	if err := writeDispatchSidecarWithTask(sidecar, "pi", "late-model", "high", filepath.Join(f.state, "ws", "reports", "late.md"), "hash", "accepted", "", "session-late", "implementer"); err != nil {
+		t.Fatal(err)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "" {
+		t.Fatalf("late accepted dispatch incorrectly attributed %q", got)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotAmbiguous records two accepted dispatches
+// for one source that tie at the latest position: no author is defensible.
+func TestDispatchAuthorReviewSnapshotAmbiguous(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	first := f.authorRecord(t, "alpha-20200101T100000", "alpha-model", f.src, "accepted", "")
+	second := f.authorRecord(t, "beta-20200101T100000", "beta-model", f.src, "accepted", "")
+	stamp := time.Unix(1700000000, 0)
+	for _, brief := range []string{first, second} {
+		if err := os.Chtimes(brief, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	obj := f.freeze(t)
+	if author := snapshotProvenanceRecord(t, obj["patch"]).Author; author != nil {
+		t.Fatalf("ambiguous capture recorded %+v", author)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "" {
+		t.Fatalf("ambiguous capture attributed %q", got)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotChangedRecord rewrites the recorded brief or
+// its dispatch after the capture: the recorded identity no longer matches, so
+// the review attributes nothing.
+func TestDispatchAuthorReviewSnapshotChangedRecord(t *testing.T) {
+	for _, mode := range []string{"brief", "model", "failed", "not-received", "role"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			brief := f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+			obj := f.freeze(t)
+			record := snapshotProvenanceRecord(t, obj["patch"]).Author
+			if record == nil || record.Model != "qwen-author" {
+				t.Fatalf("capture did not record the accepted author: %+v", record)
+			}
+			sidecar := strings.TrimSuffix(brief, ".md") + ".dispatch.json"
+			switch mode {
+			case "brief":
+				info, err := os.Stat(brief)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeRoleFixture(t, brief, "You are running as the `implementer` role\nWorktree: `"+f.src+"`\nType: backend\n# Amended\n")
+				// Keep the original mtime: only the content identity rejects it.
+				if err := os.Chtimes(brief, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			case "model":
+				rewriteSidecar(t, sidecar, func(record map[string]any) { record["model"] = "replaced-model" })
+			case "failed":
+				rewriteSidecar(t, sidecar, func(record map[string]any) { record["submission"] = "failed" })
+			case "not-received":
+				rewriteSidecar(t, sidecar, func(record map[string]any) { record["arrival"] = "not-received" })
+			case "role":
+				rewriteSidecar(t, sidecar, func(record map[string]any) { record["role"] = "reviewer" })
+			}
+			composed := f.review(t, obj["snapshot"])
+			if got := snapshotReviewAuthor(t, composed); got != "" {
+				t.Fatalf("%s after capture attributed %q", mode, got)
+			}
+		})
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotInterimProvenance keeps a capture whose
+// provenance has no recorded dispatch identity usable, but unattributed: it
+// never falls back to selecting by timestamp.
+func TestDispatchAuthorReviewSnapshotInterimProvenance(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	path := snapshotProvenancePath(obj["patch"])
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(body, &record); err != nil {
+		t.Fatal(err)
+	}
+	delete(record, "author")
+	interim, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, interim, 0600); err != nil {
+		t.Fatal(err)
+	}
+	composed := f.review(t, obj["snapshot"])
+	if got := snapshotReviewAuthor(t, composed); got != "" {
+		t.Fatalf("interim provenance without a captured identity attributed %q", got)
+	}
+}
+
+// TestDispatchAuthorReviewSnapshotAdjacentRecords sweeps neighboring pending,
+// failed and no-delivery dispatches: only the accepted, delivered record can
+// be the capture's author.
+func TestDispatchAuthorReviewSnapshotAdjacentRecords(t *testing.T) {
+	for _, mode := range []string{"pending", "failed", "not-received"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+			submission, arrival := mode, ""
+			if mode == "not-received" {
+				submission, arrival = "accepted", "not-received"
+			}
+			f.authorRecord(t, "adjacent-20200102T100000", "wrong-"+mode, f.src, submission, arrival)
+			obj := f.freeze(t)
+			record := snapshotProvenanceRecord(t, obj["patch"]).Author
+			if record == nil || record.Model != "qwen-author" {
+				t.Fatalf("%s adjacent record replaced the accepted author: %+v", mode, record)
+			}
+			composed := f.review(t, obj["snapshot"])
+			if got := snapshotReviewAuthor(t, composed); got != "qwen-author" {
+				t.Fatalf("%s adjacent record attributed %q", mode, got)
+			}
+		})
 	}
 }

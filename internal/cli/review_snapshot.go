@@ -33,21 +33,40 @@ const snapshotProvenanceVersion = 1
 const snapshotProvenanceLimit = 64 << 10
 
 // snapshotProvenance is the trusted capture record: the source worktree the
-// snapshot froze, its HEAD, and the row and artifact identities it belongs
-// to. It is never inferred from a path or a name; a review attributes an
-// author only when every field still agrees with the registry row, the
-// snapshot worktree and the patch artifact.
+// snapshot froze, its HEAD, the dispatch that authored it, and the row and
+// artifact identities it belongs to. It is never inferred from a path or a
+// name; a review attributes an author only when every field still agrees with
+// the registry row, the snapshot worktree, the patch artifact and the recorded
+// dispatch.
 type snapshotProvenance struct {
-	Version     int    `json:"version"`
-	Owner       string `json:"owner"`
-	Snapshot    string `json:"snapshot"`
-	Source      string `json:"source"`
-	SourceHead  string `json:"source_head"`
-	Base        string `json:"base"`
-	SHA         string `json:"sha"`
-	Patch       string `json:"patch"`
-	PatchSHA256 string `json:"patch_sha256"`
-	Created     string `json:"created"`
+	Version     int             `json:"version"`
+	Owner       string          `json:"owner"`
+	Snapshot    string          `json:"snapshot"`
+	Source      string          `json:"source"`
+	SourceHead  string          `json:"source_head"`
+	Base        string          `json:"base"`
+	SHA         string          `json:"sha"`
+	Patch       string          `json:"patch"`
+	PatchSHA256 string          `json:"patch_sha256"`
+	Created     string          `json:"created"`
+	Author      *snapshotAuthor `json:"author,omitempty"`
+}
+
+// snapshotAuthor is the accepted edit-role dispatch that authored the frozen
+// tree, selected from the state scope before the capture. It records identity,
+// never a path: a review resolves it through the same confined lookup, so no
+// worker report chooses where metadata is read. A record that no longer
+// matches the brief or the dispatch attributes nothing.
+type snapshotAuthor struct {
+	Agent       string `json:"agent"`
+	Stamp       string `json:"stamp"`
+	Suffix      int    `json:"suffix"`
+	Kind        string `json:"kind"`
+	Model       string `json:"model"`
+	Family      string `json:"family,omitempty"`
+	Role        string `json:"role"`
+	Type        string `json:"type"`
+	BriefSHA256 string `json:"brief_sha256"`
 }
 
 func snapshotProvenancePath(patch string) string { return patch + ".provenance.json" }
@@ -197,6 +216,12 @@ func cmdReviewSnapshot(args []string, ctx *core.Config, env platform.Env, cwd st
 		return fail(4, err)
 	}
 	sourceHead := strings.TrimSpace(headOut)
+	// The capture records the dispatch identity accepted at this moment,
+	// through the same confined lookup a review uses. A review then confirms
+	// that exact record instead of re-selecting from the dispatches that exist
+	// only after the source was frozen: a brief written earlier but accepted
+	// later is never credited as its author.
+	author := selectSnapshotAuthor(sd, src, env, cwd)
 	temp, err := os.MkdirTemp(env["TMPDIR"], "soho-review-index-")
 	if err != nil {
 		return fail(4, err)
@@ -264,6 +289,7 @@ func cmdReviewSnapshot(args []string, ctx *core.Config, env platform.Env, cwd st
 		Patch:       patchPath,
 		PatchSHA256: sum,
 		Created:     capturedAt.Format(time.RFC3339Nano),
+		Author:      author,
 	})
 	if err != nil {
 		return fail(4, err)
@@ -433,10 +459,12 @@ func validateReviewSnapshot(sd string, row []string, env platform.Env, cwd strin
 }
 
 // snapshotCapture is a verified snapshot origin: the source worktree whose
-// working tree the snapshot froze, and the moment it was frozen.
+// working tree the snapshot froze, the moment it was frozen, and the dispatch
+// that authored it (nil for a legacy or interim capture without one).
 type snapshotCapture struct {
 	source  string
 	created time.Time
+	author  *snapshotAuthor
 }
 
 // snapshotCaptureFor resolves a review brief's Worktree path through the
@@ -511,7 +539,7 @@ func verifiedSnapshotCapture(row []string, env platform.Env, cwd string) (snapsh
 	if !filepath.IsAbs(source) || !snapshotSourceIdentifies(env, cwd, source, provenance.SourceHead, row[1]) {
 		return snapshotCapture{}, false
 	}
-	return snapshotCapture{source: source, created: created}, true
+	return snapshotCapture{source: source, created: created, author: provenance.Author}, true
 }
 
 // readSnapshotProvenance reads the capture record through the artifact root,
