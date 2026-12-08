@@ -1,6 +1,7 @@
 package gittree
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -111,7 +112,7 @@ func (f *baselineFixture) external(t *testing.T) *jsonjs.Object {
 
 func (f *baselineFixture) read(t *testing.T) (guardDispatchBaseline, bool) {
 	t.Helper()
-	return readGuardDispatchBaseline(f.sidecar, f.repo.env)
+	return readGuardDispatchBaseline(context.Background(), f.sidecar, f.repo.env)
 }
 
 func (f *baselineFixture) wantBaseline(t *testing.T, dirty []string) guardDispatchBaseline {
@@ -361,7 +362,7 @@ func TestBehaviorGuardDispatchBaselineIsolation(t *testing.T) {
 		hostile["GIT_INDEX_FILE"] = filepath.Join(f.repo.root, "hostile-index")
 		hostile["GIT_OBJECT_DIRECTORY"] = filepath.Join(f.repo.root, "hostile-objects")
 		before := hostile.Clone()
-		got, ok := readGuardDispatchBaseline(f.sidecar, hostile)
+		got, ok := readGuardDispatchBaseline(context.Background(), f.sidecar, hostile)
 		if !ok {
 			t.Fatal("hostile selectors suppressed the baseline")
 		}
@@ -518,7 +519,7 @@ func TestBehaviorGuardDispatchBaselineProbeTimeout(t *testing.T) {
 	}
 	env["PATH"] = bin
 	start := time.Now()
-	got, ok := readGuardDispatchBaseline(f.sidecar, env)
+	got, ok := readGuardDispatchBaseline(context.Background(), f.sidecar, env)
 	elapsed := time.Since(start)
 	t.Logf("baseline probe returned at +%s: available=%t baseline=%+v", elapsed, ok, got)
 	if ok || !reflect.DeepEqual(got, guardDispatchBaseline{}) {
