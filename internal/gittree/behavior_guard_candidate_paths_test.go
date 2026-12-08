@@ -19,10 +19,13 @@ import (
 // Git repository through the verified dispatch baseline: a staged and an
 // unstaged modification with deletions, a staged and an unstaged fully deleted
 // file, a modification with both additions and deletions, and a literal path
-// carrying a tab and glob characters are candidates; a pre-dirty path, a
+// carrying a space and glob characters are candidates; a pre-dirty path, a
 // binary change, an addition-only staged file and an untracked file are not.
 func TestGuardCandidatePathsEligibleSet(t *testing.T) {
-	const literalPath = "src/lit[1]\tname.go"
+	// A space keeps the literal pathspec proof portable: Windows file APIs
+	// refuse a tab in a path component, and the tab case is covered by the
+	// synthetic inventory below.
+	const literalPath = "src/lit[1] name.go"
 	f := newBaselineFixture(t)
 	files := map[string]string{
 		"modified.txt":       "one\ntwo\nthree\n",
@@ -91,6 +94,21 @@ func TestGuardCandidatePathsEmptyInventory(t *testing.T) {
 	}
 	if len(paths) != 0 {
 		t.Fatalf("candidates = %#v, want none", paths)
+	}
+}
+
+// TestGuardCandidatePathsLiteralTabInventory keeps the literal-tab path case
+// covered synthetically: a tab is valid Git path data but invalid in a Windows
+// path component, so the NUL-delimited inventory is supplied as bytes and the
+// entire returned path is compared byte-for-byte, never written to disk.
+func TestGuardCandidatePathsLiteralTabInventory(t *testing.T) {
+	const literal = "src/lit[1]\tname.go"
+	paths, ok := guardCandidateEvidence(context.Background(), guardCapture{data: "1\t1\t" + literal + "\x00"}, nil)
+	if !ok {
+		t.Fatal("inventory unavailable for a tabbed literal path")
+	}
+	if len(paths) != 1 || paths[0] != literal {
+		t.Fatalf("paths = %q, want exactly %q", paths, literal)
 	}
 }
 
