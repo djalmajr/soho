@@ -207,9 +207,12 @@ func (o *dispatchOrigin) Close() {
 // instance marker on the fields. The worktree is reopened under the same
 // context and must be the same administrative directory (os.SameFile) with
 // the same valid marker; the snapshot's tree must be the observed worktree by
-// the existing comparison and its head must still be the worktree's HEAD.
-// Every disagreement omits the proof and leaves the snapshot fields, the
-// marker and the dispatch result as they were.
+// the existing comparison and its head must still be the worktree's HEAD. The
+// marker is read once more after that last Git probe, and the context is
+// checked again after binding, so a proof whose marker changed mid-probe or
+// whose deadline expired during the digest work is not admitted. Every
+// disagreement omits the proof and leaves the snapshot fields, the marker and
+// the dispatch result as they were.
 func (o *dispatchOrigin) bind(env platform.Env, cwd, tree string, fields *jsonjs.Object) {
 	if o == nil {
 		return
@@ -254,8 +257,27 @@ func (o *dispatchOrigin) bind(env platform.Env, cwd, tree string, fields *jsonjs
 	if err != nil || strings.TrimSpace(current) != capturedHead {
 		return
 	}
+	// The last Git probe can outlive the marker it was checked against: read
+	// the marker once more through the held verified root, after that probe,
+	// before admitting the proof. A marker removed or replaced meanwhile is
+	// rejected, and is never recreated or rewritten here.
+	if marker, ok := again.read(); !ok || marker != o.marker {
+		return
+	}
+	o.admit(fields)
+}
+
+// admit attaches the origin to the final validated fields only while the
+// capture context still admits it. Binding serializes the snapshot and hashes
+// it, so the deadline can expire during that work: the binding is then
+// removed again, and the ordinary snapshot and every other field stay as
+// they were.
+func (o *dispatchOrigin) admit(fields *jsonjs.Object) {
 	if o.ctx.Err() != nil {
 		return
 	}
 	gittree.BindGuardSnapshotOrigin(fields, o.marker)
+	if o.ctx.Err() != nil {
+		gittree.ClearGuardSnapshotOrigin(fields)
+	}
 }

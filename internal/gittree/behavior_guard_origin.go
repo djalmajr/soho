@@ -87,6 +87,15 @@ func BindGuardSnapshotOrigin(fields *jsonjs.Object, marker string) {
 	fields.Set(guardOriginKey, jsonjs.O("marker", marker, "baseline_sha256", digest))
 }
 
+// ClearGuardSnapshotOrigin removes the worktree origin from fields, leaving
+// every other field exactly as it is.
+func ClearGuardSnapshotOrigin(fields *jsonjs.Object) {
+	if fields == nil {
+		return
+	}
+	fields.Delete(guardOriginKey)
+}
+
 // guardOriginBinding reports whether one recorded origin binds exactly tree,
 // head and snapshot. A shape-valid marker alone is never proof: the digest
 // must equal the one computed from the other three parts.

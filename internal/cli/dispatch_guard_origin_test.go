@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -379,4 +380,233 @@ func TestDispatchGuardOriginRecheckMismatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// transitionContext reports no error for its first alive Err calls and then
+// err: it models a cancellation transition exactly at one admission decision.
+type transitionContext struct {
+	context.Context
+	alive int
+	err   error
+}
+
+func (c *transitionContext) Err() error {
+	if c.alive > 0 {
+		c.alive--
+		return nil
+	}
+	return c.err
+}
+
+// TestDispatchGuardOriginAdmissionDeadline is F1.1: the final admission
+// decision sees a live context that expires while the origin is bound to the
+// final validated fields. The binding must be dropped again and the ordinary
+// snapshot must survive unchanged; a live context keeps the same proof.
+func TestDispatchGuardOriginAdmissionDeadline(t *testing.T) {
+	marker := strings.Repeat("a", 64)
+	tree := t.TempDir()
+	head := strings.Repeat("b", 40)
+	snapshot := jsonjs.O("changed.txt", "file:false:"+strings.Repeat("c", 64))
+	fields := jsonjs.O("git_tree", tree, "git_head", head, "git_snapshot", snapshot)
+	ordinary := jsonjs.Stringify(fields)
+	expiring := &dispatchOrigin{ctx: &transitionContext{Context: context.Background(), alive: 1, err: context.DeadlineExceeded}, marker: marker}
+	expiring.admit(fields)
+	if value, ok := fields.Get("git_worktree_origin"); ok {
+		t.Fatalf("an expired admission kept the binding %s", jsonjs.Stringify(value))
+	}
+	if got := jsonjs.Stringify(fields); got != ordinary {
+		t.Fatalf("fields changed besides the binding: %s, want %s", got, ordinary)
+	}
+	live := &dispatchOrigin{ctx: context.Background(), marker: marker}
+	live.admit(fields)
+	value, ok := fields.Get("git_worktree_origin")
+	if !ok {
+		t.Fatal("a live admission recorded no origin")
+	}
+	origin, ok := value.(*jsonjs.Object)
+	if !ok {
+		t.Fatalf("git_worktree_origin = %T, want an object", value)
+	}
+	if got := jsonjsStringField(t, origin, "marker"); got != marker {
+		t.Fatalf("marker = %s, want %s", got, marker)
+	}
+	if got, want := jsonjsStringField(t, origin, "baseline_sha256"), dispatchOriginDigest(tree, head, snapshot); got != want {
+		t.Fatalf("digest = %s, want %s", got, want)
+	}
+}
+
+// dispatchOriginGatedRepo prepares a real worktree whose origin discovery is
+// answered by the fake Git and whose final HEAD probe waits on the returned
+// gate. The snapshot fields are the ones an ordinary capture would bind.
+func dispatchOriginGatedRepo(t *testing.T) (f *dispatchArrivalFixture, head, gate string, fields, snapshot *jsonjs.Object) {
+	t.Helper()
+	f = newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
+	clearDispatchGitEnv(f.env)
+	f.env["PATH"] += string(os.PathListSeparator) + waitingGitOnlyDir(t)
+	f.env["FAKECLI_WAIT_FILE_TIMEOUT_MS"] = "10000"
+	head = headInit(t, f.env, f.root)
+	gate = filepath.Join(t.TempDir(), "head-gate")
+	if _, err := fakecli.Install(t, f.bin, "git", []fakecli.Rule{
+		{Argv: []string{"rev-parse", "--path-format=absolute", "--show-toplevel"}, Stdout: f.root + "\n"},
+		{Argv: []string{"rev-parse", "--path-format=absolute", "--git-common-dir"}, Stdout: filepath.Join(f.root, ".git") + "\n"},
+		{Argv: []string{"rev-parse", "--path-format=absolute", "--git-dir"}, Stdout: filepath.Join(f.root, ".git") + "\n"},
+		{Argv: []string{"worktree", "list", "--porcelain", "-z"}, Stdout: "worktree " + f.root + "\x00HEAD " + head + "\x00branch refs/heads/main\x00\x00"},
+		{Argv: []string{"rev-parse", "HEAD"}, WaitFile: gate, Stdout: head + "\n"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot = jsonjs.O("changed.txt", "file:false:"+strings.Repeat("c", 64))
+	fields = jsonjs.O("git_tree", f.root, "git_head", head, "git_snapshot", snapshot)
+	return f, head, gate, fields, snapshot
+}
+
+// gatedDispatchOrigin opens the verified origin begin would, under a
+// test-long context so the gated probe cannot race the production two-second
+// capture budget.
+func gatedDispatchOrigin(t *testing.T, f *dispatchArrivalFixture) *dispatchOrigin {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	first := snapshotOriginOpenContext(ctx, f.env, f.root, f.root)
+	if first == nil {
+		t.Fatal("the fixture worktree has no verified origin")
+	}
+	marker, ok := first.ensure()
+	if !ok {
+		first.Close()
+		t.Fatal("the fixture origin has no marker")
+	}
+	origin := &dispatchOrigin{ctx: ctx, cancel: cancel, first: first, marker: marker}
+	t.Cleanup(origin.Close)
+	return origin
+}
+
+// runGatedDispatchOriginBind runs bind with its final HEAD probe gated, lets
+// act change the instance marker while that probe waits, then releases it. It
+// returns the marker the capture proved before the probe.
+func runGatedDispatchOriginBind(t *testing.T, f *dispatchArrivalFixture, fields *jsonjs.Object, gate string, act func(markerPath string)) string {
+	t.Helper()
+	origin := gatedDispatchOrigin(t, f)
+	markerPath := filepath.Join(f.root, ".git", snapshotOriginMarker)
+	body, err := os.ReadFile(markerPath)
+	if err != nil || strings.TrimSpace(string(body)) != origin.marker {
+		t.Fatalf("worktree marker = %q (%v), want the proved %q", body, err, origin.marker)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		origin.bind(f.env, f.root, f.root, fields)
+	}()
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		if err := os.WriteFile(gate, []byte("release"), 0600); err != nil {
+			t.Errorf("releasing the gated probe: %v", err)
+		}
+	}
+	defer func() {
+		release()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the gated bind did not finish")
+		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		gated := false
+		if calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "git.json")); err == nil {
+			for _, call := range calls {
+				if len(call.Argv) == 2 && call.Argv[0] == "rev-parse" && call.Argv[1] == "HEAD" {
+					gated = true
+				}
+			}
+		}
+		if gated {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the final HEAD probe never ran")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if act != nil {
+		act(markerPath)
+	}
+	release()
+	<-done
+	return origin.marker
+}
+
+// TestDispatchGuardOriginMarkerChangedDuringHeadProbe is F2.1: the marker is
+// removed or replaced while the last Git HEAD probe is gated, after the origin
+// was read once. No origin may be admitted, the ordinary snapshot must not
+// change, and the marker must never be recreated or rewritten. The control runs
+// the same gated probe with the marker untouched: it proves the original marker
+// and snapshot are genuine and keep their binding.
+func TestDispatchGuardOriginMarkerChangedDuringHeadProbe(t *testing.T) {
+	cases := []struct {
+		name  string
+		act   func(t *testing.T, marker string)
+		check func(t *testing.T, marker string)
+	}{
+		{"marker removed", func(t *testing.T, marker string) {
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+		}, func(t *testing.T, marker string) {
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Fatalf("the marker was recreated after rejection: %v", err)
+			}
+		}},
+		{"marker replaced", func(t *testing.T, marker string) {
+			if err := os.WriteFile(marker, []byte(strings.Repeat("e", 64)+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}, func(t *testing.T, marker string) {
+			body, err := os.ReadFile(marker)
+			if err != nil || strings.TrimSpace(string(body)) != strings.Repeat("e", 64) {
+				t.Fatalf("marker = %q (%v), want the planted replacement untouched", body, err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, gate, fields, _ := dispatchOriginGatedRepo(t)
+			ordinary := jsonjs.Stringify(fields)
+			runGatedDispatchOriginBind(t, f, fields, gate, func(markerPath string) { tc.act(t, markerPath) })
+			if value, ok := fields.Get("git_worktree_origin"); ok {
+				t.Fatalf("a stale marker still admitted the proof %s", jsonjs.Stringify(value))
+			}
+			if got := jsonjs.Stringify(fields); got != ordinary {
+				t.Fatalf("the rejected proof changed the snapshot: %s, want %s", got, ordinary)
+			}
+			tc.check(t, filepath.Join(f.root, ".git", snapshotOriginMarker))
+		})
+	}
+	t.Run("control keeps the marker", func(t *testing.T) {
+		f, head, gate, fields, snapshot := dispatchOriginGatedRepo(t)
+		marker := runGatedDispatchOriginBind(t, f, fields, gate, nil)
+		value, ok := fields.Get("git_worktree_origin")
+		if !ok {
+			t.Fatalf("the control recorded no origin: %s", jsonjs.Stringify(fields))
+		}
+		origin, ok := value.(*jsonjs.Object)
+		if !ok {
+			t.Fatalf("git_worktree_origin = %T, want an object", value)
+		}
+		if got := jsonjsStringField(t, origin, "marker"); got != marker {
+			t.Fatalf("control marker = %s, want %s", got, marker)
+		}
+		if got, want := jsonjsStringField(t, origin, "baseline_sha256"), dispatchOriginDigest(f.root, head, snapshot); got != want {
+			t.Fatalf("control digest = %s, want %s", got, want)
+		}
+		body, err := os.ReadFile(filepath.Join(f.root, ".git", snapshotOriginMarker))
+		if err != nil || strings.TrimSpace(string(body)) != marker {
+			t.Fatalf("control worktree marker = %q (%v), want %q", body, err, marker)
+		}
+	})
 }
