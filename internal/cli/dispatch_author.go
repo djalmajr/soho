@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -253,26 +254,75 @@ func lookupDispatchAuthor(path string, contexts ...dispatchAuthorContext) map[st
 	if err != nil {
 		return nil
 	}
+	// A review of a review snapshot carries the capture's source worktree.
+	// Only verified provenance attributes it, and only to the dispatch the
+	// capture recorded: a later task reusing the source worktree is not the
+	// dispatch behind the snapshot, and a capture without a recorded identity
+	// attributes nothing rather than guessing from timestamps.
+	if capture, registered, ok := snapshotCaptureFor(ctx.stateDir, tree, ctx.env, ctx.cwd); registered {
+		if !ok || currentBrief.ModTime().Before(capture.created) {
+			return nil
+		}
+		return capturedAuthor(capture, ctx.stateDir, ctx.env, ctx.cwd)
+	}
 	current := authorDispatchName.FindStringSubmatch(filepath.Base(path))
-	candidates := authorCandidatePaths(ctx.stateDir)
+	dispatches := authorDispatches(ctx.stateDir, tree, ctx.env, ctx.cwd, path, false, func(m []string, _ string, info os.FileInfo) bool {
+		if len(current) > 0 && m[2] > current[2] {
+			return false
+		}
+		return !info.ModTime().After(currentBrief.ModTime())
+	})
+	latest, _ := latestAuthorDispatch(dispatches)
+	if latest == nil {
+		return nil
+	}
+	return latest.fields()
+}
+
+// authorDispatch is one eligible dispatch of a worktree found by the confined
+// lookup: the identity of its record and brief, and the attribution it yields.
+type authorDispatch struct {
+	sidecar  string
+	agent    string
+	stamp    string
+	suffix   int
+	modified time.Time
+	role     string
+	kind     string
+	model    string
+	family   string
+	typ      string
+	briefSHA string
+}
+
+func (a authorDispatch) fields() map[string]string {
+	fields := map[string]string{"author_agent": a.agent, "author_kind": a.kind, "author_model": a.model, "author_type": a.typ}
+	if a.family != "" {
+		fields["author_family"] = a.family
+	}
+	return fields
+}
+
+// authorDispatches lists the eligible edit-role dispatches of tree among the
+// confined candidates, in path order. Snapshot attribution also excludes
+// accepted prompts known not to have arrived. accept bounds a candidate by
+// the caller's ordering; it receives the parsed dispatch name and brief stat.
+func authorDispatches(sd, tree string, env platform.Env, cwd, exclude string, requireDelivery bool, accept func(m []string, brief string, info os.FileInfo) bool) []authorDispatch {
+	candidates := authorCandidatePaths(sd)
 	paths := make([]string, 0, len(candidates))
 	for sidecar := range candidates {
 		paths = append(paths, sidecar)
 	}
 	sort.Strings(paths)
-	latestStamp, latestSuffix := "", 0
-	var latestModified time.Time
-	var result map[string]string
+	var list []authorDispatch
 	for _, sidecar := range paths {
 		m := authorDispatchName.FindStringSubmatch(filepath.Base(sidecar))
-		if m == nil || sidecar == path {
-			continue
-		}
-		if len(current) > 0 && m[2] > current[2] {
+		if m == nil || sidecar == exclude {
 			continue
 		}
 		suffix := 1
 		if m[3] != "" {
+			var err error
 			suffix, err = strconv.Atoi(m[3])
 			if err != nil {
 				continue
@@ -282,34 +332,132 @@ func lookupDispatchAuthor(path string, contexts ...dispatchAuthorContext) map[st
 		if authorString(candidate, "submission") != "accepted" || authorString(candidate, "model") == "" || authorString(candidate, "kind") == "" {
 			continue
 		}
+		if requireDelivery && authorString(candidate, "arrival") == "not-received" {
+			continue
+		}
 		briefPath := candidates[sidecar]
 		brief, err := core.ReadScratchReport(briefPath)
 		if err != nil || !sameAuthorWorktree(dispatch.DeclaredWorktree(string(brief)), tree) {
 			continue
 		}
 		info, err := os.Stat(briefPath)
-		if err != nil || info.ModTime().After(currentBrief.ModTime()) {
+		if err != nil {
 			continue
 		}
-		if !latestModified.IsZero() && (info.ModTime().Before(latestModified) || (info.ModTime().Equal(latestModified) && (m[2] < latestStamp || (m[2] == latestStamp && suffix <= latestSuffix)))) {
+		if accept != nil && !accept(m, briefPath, info) {
 			continue
 		}
-		candidateRole := authorString(candidate, "role")
-		if candidateRole == "" {
+		role := authorString(candidate, "role")
+		if role == "" {
 			if match := authorRole.FindStringSubmatch(string(brief)); match != nil {
-				candidateRole = match[1]
+				role = match[1]
 			}
 		}
-		if candidateRole == "" || !authorRoleIsEdit(candidateRole, ctx.env, ctx.cwd) {
+		if role == "" || !authorRoleIsEdit(role, env, cwd) {
 			continue
 		}
-		result = map[string]string{"author_agent": m[1], "author_kind": authorString(candidate, "kind"), "author_model": authorString(candidate, "model"), "author_type": dispatch.BriefType(string(brief))}
-		if family := authorString(candidate, "family"); family != "" {
-			result["author_family"] = family
-		}
-		latestStamp, latestSuffix, latestModified = m[2], suffix, info.ModTime()
+		list = append(list, authorDispatch{
+			sidecar:  sidecar,
+			agent:    m[1],
+			stamp:    m[2],
+			suffix:   suffix,
+			modified: info.ModTime(),
+			role:     role,
+			kind:     authorString(candidate, "kind"),
+			model:    authorString(candidate, "model"),
+			family:   authorString(candidate, "family"),
+			typ:      dispatch.BriefType(string(brief)),
+			briefSHA: fmt.Sprintf("%x", sha256.Sum256(brief)),
+		})
 	}
-	return result
+	return list
+}
+
+// authorLater orders dispatches the way the lookup always has: the brief's
+// mtime, then the dispatch stamp, then its suffix.
+func authorLater(left, right authorDispatch) bool {
+	if !left.modified.Equal(right.modified) {
+		return left.modified.After(right.modified)
+	}
+	if left.stamp != right.stamp {
+		return left.stamp > right.stamp
+	}
+	return left.suffix > right.suffix
+}
+
+// latestAuthorDispatch picks the latest eligible dispatch. ambiguous reports
+// that two distinct records tie at the latest position: their author is not
+// defensible, so nothing is attributed.
+func latestAuthorDispatch(list []authorDispatch) (best *authorDispatch, ambiguous bool) {
+	for i := range list {
+		candidate := list[i]
+		if best == nil || authorLater(candidate, *best) {
+			best = &list[i]
+			ambiguous = false
+			continue
+		}
+		if !authorLater(*best, candidate) && best.sidecar != candidate.sidecar {
+			ambiguous = true
+		}
+	}
+	return best, ambiguous
+}
+
+// selectSnapshotAuthor records the accepted edit-role dispatch of src at the
+// moment the capture is taken, through the same confined lookup a review uses.
+// A tie at the latest position is ambiguous and records nothing: a review then
+// attributes no author rather than guessing.
+func selectSnapshotAuthor(sd, src string, env platform.Env, cwd string) *snapshotAuthor {
+	if sd == "" {
+		return nil
+	}
+	latest, ambiguous := latestAuthorDispatch(authorDispatches(sd, src, env, cwd, "", true, nil))
+	if latest == nil || ambiguous {
+		return nil
+	}
+	return &snapshotAuthor{
+		Agent:       latest.agent,
+		Stamp:       latest.stamp,
+		Suffix:      latest.suffix,
+		Kind:        latest.kind,
+		Model:       latest.model,
+		Family:      latest.family,
+		Role:        latest.role,
+		Type:        latest.typ,
+		BriefSHA256: latest.briefSHA,
+	}
+}
+
+// capturedAuthor resolves the dispatch a snapshot's provenance recorded before
+// the capture. The record is used only while the confined lookup still finds
+// exactly that dispatch, its brief is byte-identical and it still names the
+// captured source as an accepted edit-role author: an amended brief, a
+// rewritten record, a later accepted dispatch or a lost delivery attributes
+// nothing. It never re-selects the latest dispatch at review time.
+func capturedAuthor(capture snapshotCapture, sd string, env platform.Env, cwd string) map[string]string {
+	record := capture.author
+	if record == nil || record.Agent == "" || record.Stamp == "" || record.Suffix < 1 || record.Model == "" || record.Kind == "" {
+		return nil
+	}
+	name := record.Agent + "-" + record.Stamp
+	if record.Suffix > 1 {
+		name += "-" + strconv.Itoa(record.Suffix)
+	}
+	sidecarName := name + ".dispatch.json"
+	var matches []authorDispatch
+	for _, candidate := range authorDispatches(sd, capture.source, env, cwd, "", true, nil) {
+		if filepath.Base(candidate.sidecar) == sidecarName {
+			matches = append(matches, candidate)
+		}
+	}
+	if len(matches) != 1 {
+		return nil
+	}
+	found := matches[0]
+	if found.briefSHA != record.BriefSHA256 || found.role != record.Role || found.kind != record.Kind || found.model != record.Model || found.family != record.Family || found.typ != record.Type {
+		return nil
+	}
+	return found.fields()
 }
 
 // Attribution is optional: unavailable role/skill context must not prevent
