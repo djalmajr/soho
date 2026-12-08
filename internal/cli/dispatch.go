@@ -1495,7 +1495,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
-	gitFields := dispatchCaptureGit(sidecar, briefRaw, workerCwd, cwd, sd, agent, amend, priorPointer, env)
+	gitFields := dispatchCaptureGit(sidecar, briefRaw, workerCwd, cwd, sd, agent, role, ceiling, amend, priorPointer, env)
 	warnSnapshotCap(gitFields)
 	defer func() { gittree.Preserve(sidecar, gitFields) }()
 	queuedHC := false
@@ -1634,7 +1634,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			// SOH-535: the idle wait moved the send boundary; re-probe before
 			// refreshing the baseline and retrying.
 			reviewGuardRecheck()
-			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, false, priorPointer, env)
+			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, role, ceiling, false, priorPointer, env)
 			warnSnapshotCap(gitFields)
 			if err := gittree.ReplaceBaseline(sidecar, gitFields); err != nil {
 				promptRep.Err = &transport.Failure{Kind: transport.FailureBusy, Message: "could not persist refreshed Git baseline; the send was not retried"}
