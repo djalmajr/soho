@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -61,7 +62,20 @@ func (o *snapshotOrigin) Close() error { return o.root.Close() }
 // directory itself only when the worktree listing proves it is the
 // repository's primary root. No caller supplies this path from a report or
 // from capture provenance. It returns nil when any identity cannot be proven.
+// It runs its Git probes under a background context; the contextual form is
+// snapshotOriginOpenContext.
 func snapshotOriginOpen(env platform.Env, main, source string) *snapshotOrigin {
+	return snapshotOriginOpenContext(context.Background(), env, main, source)
+}
+
+// snapshotOriginOpenContext is snapshotOriginOpen under the caller's context:
+// every Git probe of the discovery (top-level, both common directories, the
+// administrative directory and the worktree listing) shares that one context
+// and its deadline. A canceled or expired context admits no origin: the
+// context is checked around each probe and once more after the final
+// filesystem validation, and an expired discovery closes any opened root and
+// returns nil, so no marker can be created from it.
+func snapshotOriginOpenContext(ctx context.Context, env platform.Env, main, source string) *snapshotOrigin {
 	windows := runtime.GOOS == "windows"
 	info, err := os.Stat(source)
 	if err != nil || !info.IsDir() {
@@ -73,7 +87,7 @@ func snapshotOriginOpen(env platform.Env, main, source string) *snapshotOrigin {
 	}
 	// The source must be the top-level worktree, not a subdirectory or a
 	// nested repository whose Git directory belongs to something else.
-	top, err := snapshotGit(env, resolved, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	top, err := snapshotGitContext(ctx, env, resolved, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	if err != nil {
 		return nil
 	}
@@ -81,15 +95,15 @@ func snapshotOriginOpen(env platform.Env, main, source string) *snapshotOrigin {
 	if err != nil || !snapshotPathsEqual(topResolved, resolved, windows) {
 		return nil
 	}
-	mainCommon, ok := snapshotCommonDir(env, main)
+	mainCommon, ok := snapshotCommonDirContext(ctx, env, main)
 	if !ok {
 		return nil
 	}
-	sourceCommon, ok := snapshotCommonDir(env, resolved)
+	sourceCommon, ok := snapshotCommonDirContext(ctx, env, resolved)
 	if !ok || !snapshotPathsEqual(mainCommon, sourceCommon, windows) {
 		return nil
 	}
-	out, err := snapshotGit(env, resolved, "rev-parse", "--path-format=absolute", "--git-dir")
+	out, err := snapshotGitContext(ctx, env, resolved, "rev-parse", "--path-format=absolute", "--git-dir")
 	if err != nil {
 		return nil
 	}
@@ -97,7 +111,7 @@ func snapshotOriginOpen(env platform.Env, main, source string) *snapshotOrigin {
 	if err != nil || !filepath.IsAbs(gitDir) {
 		return nil
 	}
-	listing, err := snapshotGit(env, main, "worktree", "list", "--porcelain", "-z")
+	listing, err := snapshotGitContext(ctx, env, main, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil
 	}
@@ -134,6 +148,12 @@ func snapshotOriginOpen(env platform.Env, main, source string) *snapshotOrigin {
 	}
 	origin := &snapshotOrigin{root: root, admin: gitDir, source: resolved, primary: isPrimary, windows: windows}
 	if !origin.verify() {
+		origin.Close()
+		return nil
+	}
+	// The caller may have expired while the filesystem checks ran: the
+	// handle is a late result then, discarded like one from a Git probe.
+	if err := ctx.Err(); err != nil {
 		origin.Close()
 		return nil
 	}
