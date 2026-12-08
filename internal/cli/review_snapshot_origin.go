@@ -355,13 +355,32 @@ func (o *snapshotOrigin) matches(recorded string) bool {
 // compares it with the identity a capture recorded. It is read-only, and an
 // origin whose registration or directory changed is refused like a capture's.
 func snapshotOriginMatches(env platform.Env, main, source, recorded string) bool {
+	return snapshotOriginMatchesContext(context.Background(), env, main, source, recorded)
+}
+
+// snapshotOriginMatchesContext is snapshotOriginMatches under the caller's
+// context: the same context bounds every Git probe of the discovery, without a
+// deadline of its own or a reset of the caller's. An invalid recorded marker
+// or a canceled context is refused before any probe. The marker is compared
+// through the one verified root, which is always closed, and a match is
+// returned only while the caller's context is still live after the read and
+// the close: a result from a later read is never used. It does not create the
+// marker or disclose its value.
+func snapshotOriginMatchesContext(ctx context.Context, env platform.Env, main, source, recorded string) bool {
 	if recorded == "" || !snapshotOriginValue.MatchString(recorded) {
 		return false
 	}
-	origin := snapshotOriginOpen(env, main, source)
+	if err := ctx.Err(); err != nil {
+		return false
+	}
+	origin := snapshotOriginOpenContext(ctx, env, main, source)
 	if origin == nil {
 		return false
 	}
-	defer origin.Close()
-	return origin.matches(recorded)
+	matched := origin.matches(recorded)
+	_ = origin.Close()
+	if err := ctx.Err(); err != nil {
+		return false
+	}
+	return matched
 }

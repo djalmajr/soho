@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,5 +191,172 @@ func TestSnapshotOriginContextSharedDeadline(t *testing.T) {
 			t.Fatalf("last probe started at %s, after the deadline %s", starts[len(starts)-1], deadline)
 		}
 		p.assertNoMarker(t)
+	})
+}
+
+// otherOrigin returns a valid marker value that differs from origin.
+func otherOrigin(origin string) string {
+	if origin[0] == '0' {
+		return "1" + origin[1:]
+	}
+	return "0" + origin[1:]
+}
+
+// TestSnapshotOriginMatchesContextRealWorktree exercises the match on a real
+// linked worktree: its own recorded marker matches, another valid value does
+// not, and an invalid recorded value is refused. The marker is unchanged
+// afterwards.
+func TestSnapshotOriginMatchesContextRealWorktree(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	obj := f.freeze(t)
+	recorded := snapshotProvenanceRecord(t, obj["patch"]).SourceOrigin
+	if !snapshotOriginValue.MatchString(recorded) {
+		t.Fatalf("capture recorded no origin: %q", recorded)
+	}
+	marker := f.originMarker(t, f.src)
+	before := markerState(t, marker)
+	if !snapshotOriginMatchesContext(context.Background(), f.env, f.repo, f.src, recorded) {
+		t.Fatal("the recorded marker did not match its own worktree")
+	}
+	if snapshotOriginMatchesContext(context.Background(), f.env, f.repo, f.src, otherOrigin(recorded)) {
+		t.Fatal("another valid value matched the worktree")
+	}
+	for _, invalid := range []string{"", "HEAD", recorded[:len(recorded)-1], strings.Repeat("A", 64)} {
+		if snapshotOriginMatchesContext(context.Background(), f.env, f.repo, f.src, invalid) {
+			t.Fatalf("invalid recorded marker %q matched", invalid)
+		}
+	}
+	if after := markerState(t, marker); after != before {
+		t.Fatalf("the match changed the marker: before=%s after=%s", before, after)
+	}
+}
+
+// TestSnapshotOriginMatchesContextRecreated is the instance regression: a
+// worktree recreated at the same path and HEAD carries a distinct marker, so
+// the previous instance's recorded value must not match while the new one
+// still does.
+func TestSnapshotOriginMatchesContextRecreated(t *testing.T) {
+	f := newSnapshotAuthorFixture(t)
+	f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+	first := f.freezeNamed(t, f.env, "worker", "First", f.src)
+	recorded := snapshotProvenanceRecord(t, first["patch"]).SourceOrigin
+	if !snapshotOriginValue.MatchString(recorded) {
+		t.Fatalf("capture recorded no origin: %q", recorded)
+	}
+	head := strings.TrimSpace(snapshotAuthorGit(t, f.dispatchArrivalFixture, f.src, "rev-parse", "HEAD"))
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "remove", "--force", f.src)
+	snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "add", "--detach", f.src, head)
+	if _, err := os.Lstat(f.originMarker(t, f.src)); !os.IsNotExist(err) {
+		t.Fatalf("recreated worktree kept a marker: %v", err)
+	}
+	second := f.freezeNamed(t, f.env, "worker", "Second", f.src)
+	recreated := snapshotProvenanceRecord(t, second["patch"]).SourceOrigin
+	if !snapshotOriginValue.MatchString(recreated) || recreated == recorded {
+		t.Fatalf("recreated origin %q is not a distinct valid marker from %q", recreated, recorded)
+	}
+	if snapshotOriginMatchesContext(context.Background(), f.env, f.repo, f.src, recorded) {
+		t.Fatal("the recreated worktree matched the previous instance's marker")
+	}
+	if !snapshotOriginMatchesContext(context.Background(), f.env, f.repo, f.src, recreated) {
+		t.Fatal("the recreated worktree did not match its own marker")
+	}
+}
+
+// TestSnapshotOriginMatchesContextRemoval proves the match is read-only: after
+// a successful read, removing the marker or the worktree makes it fail and it
+// never recreates the marker.
+func TestSnapshotOriginMatchesContextRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		remove func(t *testing.T, f snapshotAuthorFixture, marker string)
+	}{
+		{name: "marker", remove: func(t *testing.T, _ snapshotAuthorFixture, marker string) {
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "worktree", remove: func(t *testing.T, f snapshotAuthorFixture, _ string) {
+			snapshotAuthorGit(t, f.dispatchArrivalFixture, f.repo, "worktree", "remove", "--force", f.src)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSnapshotAuthorFixture(t)
+			f.authorBrief(t, "author-20200101T100000", "qwen-author", f.src)
+			obj := f.freeze(t)
+			recorded := snapshotProvenanceRecord(t, obj["patch"]).SourceOrigin
+			if !snapshotOriginMatchesContext(context.Background(), f.env, f.repo, f.src, recorded) {
+				t.Fatal("the recorded marker did not match its own worktree")
+			}
+			marker := f.originMarker(t, f.src)
+			tc.remove(t, f, marker)
+			if snapshotOriginMatchesContext(context.Background(), f.env, f.repo, f.src, recorded) {
+				t.Fatalf("the match succeeded after %s removal", tc.name)
+			}
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Fatalf("the match recreated the marker after %s removal: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+// TestSnapshotOriginMatchesContextRejectsWithoutProbes proves an invalid
+// recorded value and a pre-canceled context run no Git probe at all, even
+// with a matching marker present.
+func TestSnapshotOriginMatchesContextRejectsWithoutProbes(t *testing.T) {
+	recorded := strings.Repeat("a", 64)
+	p := newOriginProbe(t, 0)
+	writeRoleFixture(t, filepath.Join(p.common, snapshotOriginMarker), recorded+"\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if snapshotOriginMatchesContext(ctx, p.env, p.main, p.source, recorded) {
+		t.Fatal("a canceled context matched")
+	}
+	for _, invalid := range []string{"", "HEAD", recorded[:len(recorded)-1], strings.Repeat("A", 64)} {
+		if snapshotOriginMatchesContext(context.Background(), p.env, p.main, p.source, invalid) {
+			t.Fatalf("invalid recorded marker %q matched", invalid)
+		}
+	}
+	if calls := p.readCalls(t); len(calls) != 0 {
+		t.Fatalf("refused matches ran %d Git probes: %v", len(calls), calls)
+	}
+}
+
+// TestSnapshotOriginMatchesContextSharedDeadline proves the match shares the
+// caller's one deadline: the positive control (live context, matching marker)
+// completes, while an expired context stops on the slow common-directory probe
+// instead of completing the discovery and only then refusing the result. A
+// reset or background context would let the delayed probe finish, so the
+// elapsed time and the probe count distinguish it even if the final admission
+// check still refuses the match.
+func TestSnapshotOriginMatchesContextSharedDeadline(t *testing.T) {
+	recorded := strings.Repeat("a", 64)
+	t.Run("control", func(t *testing.T) {
+		p := newOriginProbe(t, 0)
+		writeRoleFixture(t, filepath.Join(p.common, snapshotOriginMarker), recorded+"\n")
+		if !snapshotOriginMatchesContext(context.Background(), p.env, p.main, p.source, recorded) {
+			t.Fatal("live context refused a matching marker")
+		}
+		if calls := p.readCalls(t); len(calls) != 5 {
+			t.Fatalf("control ran %d probes, want 5: %v", len(calls), calls)
+		}
+	})
+	t.Run("shared-deadline", func(t *testing.T) {
+		p := newOriginProbe(t, 4*time.Second)
+		writeRoleFixture(t, filepath.Join(p.common, snapshotOriginMarker), recorded+"\n")
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		if snapshotOriginMatchesContext(ctx, p.env, p.main, p.source, recorded) {
+			t.Fatal("expired context matched")
+		}
+		elapsed := time.Since(started)
+		if elapsed >= 3500*time.Millisecond {
+			t.Fatalf("match took %s; the delayed probe must be bounded by the shared deadline (1.5s), not run to completion", elapsed)
+		}
+		calls := p.readCalls(t)
+		if len(calls) != 3 {
+			t.Fatalf("ran %d probes, want 3 (nothing after the expiry): %v", len(calls), calls)
+		}
 	})
 }
