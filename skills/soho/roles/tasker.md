@@ -43,6 +43,8 @@ Keep the report short: cite at most 40 lines of any log in the report; put the w
 Use [env] only when an item cannot execute in this environment because of a named sandbox or platform limit (process identity, local ports, network, native OS or browser); give the reason and the exact command the host must run. An empty [env] reason counts as [partial]. Any gap you could close, failing check or unverified behavior claim stays [partial]. An [env] item alone does not make a review verdict fail. Environment limitations are counted separately, require other proof before commit, push or release, and do not turn verdict_effective into fail.
 
 Count of files changed, each file listed in a `## Files changed` section (path + one line each), the verification command and its output, and every skipped case with the reason. The `wait` reads only the `## Files changed` section when it checks the report's changed-file claims against the recorded tree, so a file the report merely reads or cites elsewhere is never flagged.
+
+When a task removes a condition, behavior guard or assertion, report each removal under `## Behavior changes` using a dash bullet ``- `path:old-line`: description``. Use the exact repository-relative path, the line number before the change, and a nonempty visible description of the change. If the task removed none, the section may be omitted.
 </report>
 
 When you replace a mutation copy with a newer one, release the old one with `soho copies release <path>` from outside the copy; keep the copy whose files your report cites for the worker’s release.

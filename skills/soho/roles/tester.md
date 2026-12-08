@@ -54,6 +54,8 @@ When the project has a `VALIDATION.md`, the report carries a `## Test layers` se
 A layer the slice does not touch is `n/a: <why>`, never `NOT RUN`: with `Test layers: unit, mutation` in the brief, write `- e2e: n/a: no browser in this slice` when there is no UI layer.
 
 When the brief names a review with a `Review:` line, the report carries a `## Review responses` section with one line per finding of that review, in one of the exact forms `- F<n>: fixed`, `- F<n>: fixed: <note>`, or `- F<n>: declined: <reason>` — silence is not an answer, `fixed` only after the proof ran, and `declined` with the reason. The `wait` counts the findings left without a response and warns; it only warns: it never blocks and never runs anything.
+
+When a task removes a condition, behavior guard or assertion, report each removal under `## Behavior changes` using a dash bullet ``- `path:old-line`: description``. Use the exact repository-relative path, the line number before the change, and a nonempty visible description of the change. If the task removed none, the section may be omitted.
 </report>
 
 When you replace a mutation copy with a newer one, release the old one with `soho copies release <path>` from outside the copy; keep the copy whose files your report cites for the worker’s release.
