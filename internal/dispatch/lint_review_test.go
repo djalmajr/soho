@@ -15,8 +15,9 @@ import (
 // mode. A valid absolute path that exists warns nothing.
 func TestBriefLintReviewLine(t *testing.T) {
 	// A well-formed brief body so no other finding fires; the Review: line
-	// is appended at the end, outside any fence.
-	wellFormed := "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n"
+	// is appended at the end, outside any fence. The Class variants section is
+	// valid so the Review: path warning stays the only finding (SOH-534).
+	wellFormed := "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n## Class variants\n- F1.1: the Review: path warning keeps its own behavior\n"
 
 	writeBrief := func(t *testing.T, body string) string {
 		t.Helper()
