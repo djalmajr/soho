@@ -178,6 +178,14 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			if refusal := dispatch.SliceSizeRefusal(briefPath, briefBody, tree, ctx, env); refusal != "" {
 				core.DieFriction("reopen: "+refusal+"; nothing was closed", 2, frictionLogPath, "reopen")
 			}
+			// SOH-534: the strict class-variant refusal runs beside the slice
+			// size one, also before the release half: a correction the strict
+			// lint would refuse keeps the old pane, the roster row and the task
+			// pointer, and opens no replacement. warn and off stay silent here;
+			// ordinary dispatch keeps their warning path.
+			if refusal := dispatch.ClassVariantsRefusal(briefPath, briefBody, ctx, env); refusal != "" {
+				core.DieFriction("reopen: "+refusal+" (brief_lint=strict); nothing was closed", 2, frictionLogPath, "reopen")
+			}
 		}
 	}
 	// DJA-394: the caller-pane check runs here, after the arguments and the

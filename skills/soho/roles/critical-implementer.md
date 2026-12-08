@@ -102,6 +102,8 @@ When the project has a `VALIDATION.md`, the report carries a `## Test layers` se
 A layer the slice does not touch is `n/a: <why>`, never `NOT RUN`: with `Test layers: unit, mutation` in the brief, write `- e2e: n/a: no browser in this slice` when there is no UI layer.
 
 When the brief names a review with a `Review:` line, the report carries a `## Review responses` section with one line per finding of that review, in one of the exact forms `- F<n>: fixed`, `- F<n>: fixed: <note>`, or `- F<n>: declined: <reason>` — silence is not an answer, `fixed` only after the proof ran, and `declined` with the reason. The `wait` counts the findings left without a response and warns; it only warns: it never blocks and never runs anything.
+
+In a full correction brief, read the `## Class variants` entries as separate acceptance cases. Write and run a distinct named test or subtest for each variant of a finding you claim as fixed. Under `## Class variant evidence`, cite each exact ID and one literal test name in the form ``- F2.1: `TestReport/owner_stays_the_same` ``; use a test name, not a shell command, and do not reuse one test name for two variants of the same finding. The separate class-variant evidence check reads those citations: on a dispatch with recorded variant IDs, it withholds a `fixed` claim from the fixed count when the distinct citations are missing or ambiguous, without changing the command's status or exit code.
 </report>
 
 Never create Git metadata inside a mutation copy (no git init, no clone into it): gc refuses to remove a copy that has a .git at its top level, as if it were another repository; compare with the source by diff or by the recorded sha256 instead.
