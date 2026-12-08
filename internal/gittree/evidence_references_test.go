@@ -834,13 +834,18 @@ func TestAuditEvidenceReferencesInventoryReadOnly(t *testing.T) {
 	t.Run("one fixed invocation", func(t *testing.T) {
 		f := newEvidenceFixture(t)
 		log := evidenceFakeGit(t, f, append(evidenceTrustRules(f), evidenceInventoryRule(f, fakecli.Rule{Stdout: "pkg/alpha.go\x00"}))...)
-		marker := filepath.Join(t.TempDir(), "executed")
+		// The marker is tree-relative with a forward slash: an absolute path
+		// carries a drive letter and backslashes on Windows, which the
+		// reference parser rejects before the audit reads any inventory. A
+		// shell evaluating the entry in the fixture tree would write it there.
+		marker := "pkg/executed"
 		hostile := fmt.Sprintf("pkg/alpha.go; touch %s", marker)
 		if got := f.check(evidenceReport([]string{evidenceTestEntry(hostile, 1, "X")}, nil)); got.Result != EvidenceFileNotFound {
 			t.Fatalf("result = %q, want file-not-found", got.Result)
 		}
-		if _, err := os.Stat(marker); !os.IsNotExist(err) {
-			t.Fatalf("report text ran: stat(%s) = %v", marker, err)
+		observed := filepath.Join(f.tree, filepath.FromSlash(marker))
+		if _, err := os.Stat(observed); !os.IsNotExist(err) {
+			t.Fatalf("report text ran: stat(%s) = %v", observed, err)
 		}
 		calls, err := fakecli.ReadCallsForConfig(log)
 		if err != nil {
