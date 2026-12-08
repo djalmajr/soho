@@ -4,11 +4,15 @@ package wait
 //
 // checkReviewResponses matches the report's ## Review responses section
 // against the review the composed brief names with a Review: line, and
-// publishes the counts on the done line. It warns — once per report, never
-// changing the wait result — about findings without a response, answers to
-// numbers the review does not have, lines without the exact form, and
-// review findings without a valid number. The wait never executes anything
-// from the project.
+// publishes the counts on the done line. A fixed answer of a known finding
+// also needs complete ## Class variant evidence for the variants the settled
+// report's accepted dispatch recorded (SOH-534): an uncovered answer leaves
+// fixed and is listed in fixed_without_variant_evidence. It warns — once per
+// report, never changing the wait result — about findings without a
+// response, answers to numbers the review does not have, lines without the
+// exact form, review findings without a valid number, and fixed answers
+// without complete variant evidence. The wait never executes anything from
+// the project.
 
 import (
 	"fmt"
@@ -65,15 +69,28 @@ func checkReviewResponses(sd, agent, report, reportText string, line *jsonjs.Obj
 	if unnumbered < 0 {
 		unnumbered = 0
 	}
-	line.Set("review_responses", jsonjs.O(
-		"fixed", reviewNumberArray(fixed),
+	// SOH-534: a fixed answer of a known finding stands only when the report
+	// cites every variant the accepted dispatch recorded. missing and unknown
+	// keep their meaning (no answer, an answer to a number the review does not
+	// have): they are computed from the parsed answers before withholding.
+	kept, withheld := reviewVariantWithholdings(reportText, fixed, reviewNumbers, classVariantExpectedIDs(sd, report, role))
+	review := jsonjs.O(
+		"fixed", reviewNumberArray(kept),
 		"declined", reviewNumberArray(declined),
 		"missing", reviewNumberArray(missing),
 		"unknown", reviewNumberArray(unknown),
 		"unmarked", responses.Unmarked,
 		"unnumbered", unnumbered,
-	))
-	warnReviewResponses(sd, agent, report, ReviewResponseWarnings(agent, responses, missing, unknown, unnumbered))
+	)
+	if len(withheld) > 0 {
+		review.Set("fixed_without_variant_evidence", variantWithheldEntries(withheld))
+	}
+	line.Set("review_responses", review)
+	warnings := ReviewResponseWarnings(agent, responses, missing, unknown, unnumbered)
+	if len(withheld) > 0 {
+		warnings = append(warnings, VariantEvidenceWarning(agent, withheld))
+	}
+	warnReviewResponses(sd, agent, report, warnings)
 }
 
 // reviewWarning is one kind of warning: the key the marker remembers, so a kind
