@@ -35,7 +35,7 @@ func newEvidenceFixture(t *testing.T) *evidenceFixture {
 	t.Helper()
 	home, tree := t.TempDir(), t.TempDir()
 	env := platform.Env{}
-	testutil.MergeEnv(env, testutil.CleanEnv(t))
+	testutil.MergeEnv(env, testutil.HermeticGitEnv(testutil.CleanEnv(t)))
 	env["HOME"] = home
 	env["USERPROFILE"] = home
 	env["XDG_CONFIG_HOME"] = filepath.Join(home, "xdg")
