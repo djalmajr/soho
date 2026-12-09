@@ -44,7 +44,7 @@ The configuration that `job start` reads (for example through `XDG_CONFIG_HOME`)
 The repository gates run on the frozen head; `.github/workflows/check.yml` runs them as separate jobs per platform (ubuntu-24.04, macos-15, windows-2025) and per suite (native, race), with the formatting and vet gates (`gofmt -l` and `go vet ./...`) in the native job:
 
 - unit: `go test -timeout=30m ./...`
-- integration: n/a: there is no separate integration layer; `go test -race -timeout=30m ./...` re-runs the same suite under the race detector, and the job smoke below is the live end-to-end layer
+- integration: n/a: there is no separate integration layer; `go test -race -timeout=60m ./...` re-runs the same suite under the race detector, and the job smoke below is the live end-to-end layer
 - contract: n/a: there is no separate contract suite; the `job` command contract of [docs/job-contract.md](docs/job-contract.md) is exercised by the job smoke below
 - e2e: manual: the Procedure of this document, with the candidate binary built from the exact pull request head
 - mutation: n/a: manual today — a temporary change in a throwaway copy made with `soho mutation-copy` (guarded by `soho mutation-guard`) to see a test fail; the mutation tool will be chosen in a separate slice
@@ -205,7 +205,7 @@ In the pull request:
 
 ## What this validation does not prove
 
-- It does not replace the repository gates. `gofmt`, `go vet ./...`, `go test ./...` and `go test -race -timeout=30m ./...` still run on the same frozen head, and each must pass.
+- It does not replace the repository gates. `gofmt`, `go vet ./...`, `go test ./...` and `go test -race -timeout=60m ./...` still run on the same frozen head, and each must pass.
 - It does not replace green CI or a separate review. Only the repository owner-maintainer merges, and only after a review OK on the exact head, green CI and a recorded smoke PASS. A CI failure stops blocking only when it is proven, with the evidence recorded, that it already exists on the base and is unrelated to the pull request; that exception never waives the smoke.
 - It proves one bounded task with one team shape on one machine and one platform. It does not prove other team shapes, other worker CLIs, other platforms, blocked-job recovery, cancellation, timeouts or large repositories unless the pull request changes them and the validation exercises them.
 - It does not prove the quality of a worker's output beyond the bounded task, nor the behavior of the sandbox forge or of the worker provider.
