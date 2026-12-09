@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,6 +72,41 @@ func (of opencodeDispatchFixture) stateDir() string {
 
 func (of opencodeDispatchFixture) recordPath() string {
 	return opencodestate.SessionRecordPath(of.stateDir(), "worker")
+}
+
+// TestOpenCodeDispatchFixtureContainsXDGRoots simulates a host that exports the
+// XDG roots (the SOH-661 incident): the fixture must still resolve opencode's
+// database and tabs under its own root and must never write the sentinel.
+// Mutation captured: dropping the fixture's pins and CleanEnv's filter lets
+// newOpenCodeDispatchFixture truncate the sentinel database.
+func TestOpenCodeDispatchFixtureContainsXDGRoots(t *testing.T) {
+	sentinelRoot := t.TempDir()
+	sentinelDB := filepath.Join(sentinelRoot, "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(sentinelDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := []byte("sentinel database 29 bytes...")
+	if len(sentinel) != 29 {
+		t.Fatalf("sentinel is %d bytes; the brief fixes 29", len(sentinel))
+	}
+	if err := os.WriteFile(sentinelDB, sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+		t.Setenv(key, sentinelRoot)
+	}
+	of := newOpenCodeDispatchFixture(t)
+	dbPath, tabsPath := opencodestate.Paths(of.f.env)
+	for _, path := range []string{dbPath, tabsPath} {
+		rel, err := filepath.Rel(of.f.root, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			t.Fatalf("%q is outside the fixture root %q: rel=%q err=%v", path, of.f.root, rel, err)
+		}
+	}
+	got, err := os.ReadFile(sentinelDB)
+	if err != nil || !bytes.Equal(got, sentinel) {
+		t.Fatalf("sentinel database changed: %d bytes, err=%v; want the original 29", len(got), err)
+	}
 }
 
 func (of opencodeDispatchFixture) assertNoIdRecorded(t *testing.T, want string) {
