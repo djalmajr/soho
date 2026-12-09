@@ -81,21 +81,41 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, err)
 		}
 	}
-	for _, name := range []string{"cwd", "home", "conf", "tmp"} {
+	for _, name := range []string{"cwd", "home", "conf", "tmp", "data", "state", "cache"} {
 		if err := os.MkdirAll(filepath.Join(root, name), 0o700); err != nil {
 			cleanup()
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	}
-	for key, value := range map[string]string{
+	values := map[string]string{
 		"HOME": filepath.Join(root, "home"), "USERPROFILE": filepath.Join(root, "home"),
 		"XDG_CONFIG_HOME": filepath.Join(root, "conf"),
+		"XDG_DATA_HOME":   filepath.Join(root, "data"),
+		"XDG_STATE_HOME":  filepath.Join(root, "state"),
+		"XDG_CACHE_HOME":  filepath.Join(root, "cache"),
 		"TMPDIR":          filepath.Join(root, "tmp"), "TMP": filepath.Join(root, "tmp"), "TEMP": filepath.Join(root, "tmp"),
 		// Go 1.27's testing.TempDir prefers GOTMPDIR over os.TempDir.
 		"GOTMPDIR": filepath.Join(root, "tmp"),
-	} {
+	}
+	// Go derives its default build cache from the user cache directory: keep
+	// the developer's normal cache when the environment has none, computed
+	// before XDG_CACHE_HOME is overridden below.
+	if _, inherited := os.LookupEnv("GOCACHE"); !inherited {
+		if cache, err := os.UserCacheDir(); err == nil {
+			values["GOCACHE"] = filepath.Join(cache, "go-build")
+		}
+	}
+	for key, value := range values {
 		if err := os.Setenv(key, value); err != nil {
+			cleanup()
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	// A child git command must not be redirected into the host repository.
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"} {
+		if err := os.Unsetenv(key); err != nil {
 			cleanup()
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

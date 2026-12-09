@@ -90,6 +90,9 @@ func newDispatchArrivalFixture(t *testing.T, initialMode string, initialSeq, nex
 	env["HERDR_ENV"], env["SOHO_DIR"], env["HERDR_WORKSPACE_ID"] = "1", state, "ws"
 	env["SOHO_ROLES"], env["SOHO_SKILL_DIR"] = roles, testSkillDir(t)
 	env["HOME"], env["USERPROFILE"], env["XDG_CONFIG_HOME"] = filepath.Join(root, "home"), filepath.Join(root, "home"), filepath.Join(root, "conf")
+	// Pin opencode's data and state roots under the fixture root too, so the
+	// fixture is contained by construction even if CleanEnv stops replacing them.
+	env["XDG_DATA_HOME"], env["XDG_STATE_HOME"] = filepath.Join(root, "xdg-data"), filepath.Join(root, "xdg-state")
 	env["SOHO_PROMPT_CHECK_SECONDS"], env["SOHO_PROMPT_SETTLE_SECONDS"] = "1", settle
 	env["SOHO_BRIEF_LINT"], env["TMPDIR"] = "off", root
 	env["HERDR_SOCKET_PATH"] = filepath.Join(root, "missing.sock")
