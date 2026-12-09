@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +21,20 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
+
+func guardFixtureGitDir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return waitingGitOnlyDir(t)
+	}
+	// The Windows launcher must stay in its Git installation. Callers
+	// append this directory after their fake CLI directory.
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required for the guard fixture")
+	}
+	return filepath.Dir(git)
+}
 
 // clearDispatchGitEnv removes every inherited GIT_* variable so an origin test
 // starts from the same environment on every machine: the capture deliberately
@@ -151,7 +167,7 @@ func dispatchComposed(t *testing.T, out string) string {
 func TestDispatchGuardOriginFreshCapture(t *testing.T) {
 	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	clearDispatchGitEnv(f.env)
-	f.env["PATH"] += string(os.PathListSeparator) + waitingGitOnlyDir(t)
+	f.env["PATH"] += string(os.PathListSeparator) + guardFixtureGitDir(t)
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
 	head := headInit(t, f.env, f.root)
 	reopenDispatchWrite(t, filepath.Join(f.root, "changed.txt"), "before send\n")
@@ -180,7 +196,7 @@ func TestDispatchGuardOriginBusyRetry(t *testing.T) {
 		{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Call: 2, Stdout: `{"turn":8,"started":true}`},
 		{Argv: []string{"read", "worker"}, ArgvPrefix: true},
 	}...))
-	f.env["PATH"] += string(os.PathListSeparator) + waitingGitOnlyDir(t)
+	f.env["PATH"] += string(os.PathListSeparator) + guardFixtureGitDir(t)
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
 	f.env["FAKECLI_WAIT_FILE_TIMEOUT_MS"] = "10000"
 	headInit(t, f.env, f.root)
@@ -266,7 +282,7 @@ func TestDispatchGuardOriginIneligible(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 			clearDispatchGitEnv(f.env)
-			f.env["PATH"] += string(os.PathListSeparator) + waitingGitOnlyDir(t)
+			f.env["PATH"] += string(os.PathListSeparator) + guardFixtureGitDir(t)
 			f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
 			head := headInit(t, f.env, f.root)
 			reopenDispatchWrite(t, filepath.Join(f.root, "changed.txt"), "before send\n")
@@ -347,7 +363,7 @@ func TestDispatchGuardOriginRecheckMismatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 			clearDispatchGitEnv(f.env)
-			f.env["PATH"] += string(os.PathListSeparator) + waitingGitOnlyDir(t)
+			f.env["PATH"] += string(os.PathListSeparator) + guardFixtureGitDir(t)
 			f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
 			headInit(t, f.env, f.root)
 			reopenDispatchWrite(t, filepath.Join(f.root, "changed.txt"), "before send\n")
@@ -442,7 +458,7 @@ func dispatchOriginGatedRepo(t *testing.T) (f *dispatchArrivalFixture, head, gat
 	t.Helper()
 	f = newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	clearDispatchGitEnv(f.env)
-	f.env["PATH"] += string(os.PathListSeparator) + waitingGitOnlyDir(t)
+	f.env["PATH"] += string(os.PathListSeparator) + guardFixtureGitDir(t)
 	f.env["FAKECLI_WAIT_FILE_TIMEOUT_MS"] = "10000"
 	head = headInit(t, f.env, f.root)
 	gate = filepath.Join(t.TempDir(), "head-gate")

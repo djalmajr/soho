@@ -19,9 +19,8 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
-// collectGitFixture is one real Git repository for the collector tests. Git
-// is linked into the fixture's own PATH, and HOME, the config sources and
-// TMPDIR are the fixture root, so the host's Git configuration never leaks in.
+// collectGitFixture is one real Git repository for the collector tests.
+// HOME, the config sources and TMPDIR are isolated from the host.
 type collectGitFixture struct {
 	root string
 	tree string
@@ -37,18 +36,23 @@ func newCollectGitFixture(t *testing.T, files map[string]string) *collectGitFixt
 		t.Skip("real git unavailable")
 	}
 	root := t.TempDir()
-	bin := filepath.Join(root, "bin")
-	if err := os.MkdirAll(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(bin, filepath.Base(host))
-	if err := os.Symlink(host, target); err != nil {
-		raw, readErr := os.ReadFile(host)
-		if readErr != nil {
-			t.Fatal(readErr)
+	// Git for Windows resolves its installation relative to the launcher.
+	// Keep it in place for both direct calls and the collector's PATH lookup.
+	bin, target := filepath.Dir(host), host
+	if runtime.GOOS != "windows" {
+		bin = filepath.Join(root, "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
 		}
-		if writeErr := os.WriteFile(target, raw, 0o755); writeErr != nil {
-			t.Fatal(writeErr)
+		target = filepath.Join(bin, filepath.Base(host))
+		if err := os.Symlink(host, target); err != nil {
+			raw, readErr := os.ReadFile(host)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if writeErr := os.WriteFile(target, raw, 0o755); writeErr != nil {
+				t.Fatal(writeErr)
+			}
 		}
 	}
 	tree := filepath.Join(root, "tree")

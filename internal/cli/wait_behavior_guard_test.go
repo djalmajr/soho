@@ -57,7 +57,7 @@ func newGuardRepo(t *testing.T) *guardWaitFixture {
 	t.Helper()
 	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	clearDispatchGitEnv(f.env)
-	f.env["PATH"] += string(os.PathListSeparator) + waitingGitOnlyDir(t)
+	f.env["PATH"] += string(os.PathListSeparator) + guardFixtureGitDir(t)
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
 	f.env["SOHO_WAIT_POLL_MS"] = "1"
 	f.env["SOHO_SETTLED_GRACE"] = "0"
