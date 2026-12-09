@@ -24,7 +24,7 @@ func ignoreRepoEnv(t *testing.T) (platform.Env, string) {
 	}
 	env, cwd := migrateEnv(t)
 	cmd := exec.Command(git, "init", "-q", cwd)
-	cmd.Env = testutil.HermeticGitEnv(os.Environ())
+	cmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v: %s", err, out)
 	}
@@ -37,7 +37,7 @@ func ignoreRepoEnv(t *testing.T) (platform.Env, string) {
 func gitRun(t *testing.T, git, root string, args ...string) {
 	t.Helper()
 	cmd := exec.Command(git, append([]string{"-C", root}, args...)...)
-	cmd.Env = testutil.HermeticGitEnv(os.Environ())
+	cmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v: %s", args, err, out)
 	}
@@ -48,7 +48,7 @@ func gitRun(t *testing.T, git, root string, args ...string) {
 func gitCheckIgnoreExit(t *testing.T, git, root, rel string) int {
 	t.Helper()
 	cmd := exec.Command(git, "-C", root, "check-ignore", "-q", rel)
-	cmd.Env = testutil.HermeticGitEnv(os.Environ())
+	cmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
 	err := cmd.Run()
 	if err == nil {
 		return 0

@@ -166,7 +166,7 @@ func TestStateDirRefusesTheSkillDir(t *testing.T) {
 			skill = resolved // git reports the resolved spelling (macOS /tmp)
 		}
 		initCmd := exec.Command("git", "init", "-q", skill)
-		initCmd.Env = testutil.HermeticGitEnv(os.Environ())
+		initCmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
 		if out, gitErr := initCmd.CombinedOutput(); gitErr != nil {
 			t.Fatalf("git init: %s %v", out, gitErr)
 		}
@@ -295,7 +295,7 @@ func TestStateRootAndStateDirPathKeepTheSkillGitignoreUntouched(t *testing.T) {
 			skill = resolved // git reports the resolved spelling (macOS /tmp)
 		}
 		initCmd := exec.Command("git", "init", "-q", skill)
-		initCmd.Env = testutil.HermeticGitEnv(os.Environ())
+		initCmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
 		if out, gitErr := initCmd.CombinedOutput(); gitErr != nil {
 			t.Fatalf("git init: %s %v", out, gitErr)
 		}
@@ -350,7 +350,7 @@ func TestStateRootAndStateDirPathKeepTheSkillGitignoreUntouched(t *testing.T) {
 			proj = resolved
 		}
 		initCmd := exec.Command("git", "init", "-q", proj)
-		initCmd.Env = testutil.HermeticGitEnv(os.Environ())
+		initCmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
 		if out, gitErr := initCmd.CombinedOutput(); gitErr != nil {
 			t.Fatalf("git init: %s %v", out, gitErr)
 		}

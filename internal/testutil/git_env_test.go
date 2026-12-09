@@ -36,7 +36,9 @@ func TestHermeticGitEnvRemovesGitFamiliesAndAppendsHostIndependentConfig(t *test
 		"GIT_ASKPASS",
 		"SSH_ASKPASS",
 	}
-	base := []string{"PATH=/x", "HOME=/h", "NOEQUALS"}
+	// GIT_DIRX, GIT_CONFIGURE and XGIT_DIR are lookalikes of the stripped
+	// families: only exact keys and the two config prefixes are removed.
+	base := []string{"PATH=/x", "HOME=/h", "NOEQUALS", "GIT_DIRX=keep", "GIT_CONFIGURE=keep", "XGIT_DIR=keep"}
 	for _, key := range hostKeys {
 		base = append(base, key+"=host-value")
 	}
@@ -72,7 +74,7 @@ func TestHermeticGitEnvRemovesGitFamiliesAndAppendsHostIndependentConfig(t *test
 			t.Fatalf("inherited %s survived: %q", key, item)
 		}
 	}
-	for _, want := range []string{"PATH=/x", "HOME=/h", "NOEQUALS"} {
+	for _, want := range []string{"PATH=/x", "HOME=/h", "NOEQUALS", "GIT_DIRX=keep", "GIT_CONFIGURE=keep", "XGIT_DIR=keep"} {
 		found := 0
 		for _, item := range env {
 			if item == want {
@@ -109,7 +111,7 @@ func TestHermeticGitEnvKeepsTheDecoyRepositoryUntouched(t *testing.T) {
 
 	initDecoy := exec.Command(git, "init", "-q")
 	initDecoy.Dir = decoy
-	initDecoy.Env = HermeticGitEnv(os.Environ())
+	initDecoy.Env = HermeticGitEnv(CleanEnv(t))
 	if out, err := initDecoy.CombinedOutput(); err != nil {
 		t.Fatalf("git init decoy: %v: %s", err, out)
 	}
@@ -120,7 +122,7 @@ func TestHermeticGitEnvKeepsTheDecoyRepositoryUntouched(t *testing.T) {
 	}
 
 	cmd := exec.Command(git, "init", "-q", target)
-	cmd.Env = HermeticGitEnv(append(os.Environ(), "GIT_DIR="+filepath.Join(decoy, ".git")))
+	cmd.Env = HermeticGitEnv(append(CleanEnv(t), "GIT_DIR="+filepath.Join(decoy, ".git")))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init target: %v: %s", err, out)
 	}

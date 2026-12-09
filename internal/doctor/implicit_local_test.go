@@ -20,7 +20,7 @@ func implicitLocalRoot(t *testing.T) string {
 		root = resolved // git reports the resolved spelling on macOS
 	}
 	cmd := exec.Command("git", "init", "-q", root)
-	cmd.Env = testutil.HermeticGitEnv(os.Environ())
+	cmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %s: %v", out, err)
 	}
@@ -85,7 +85,7 @@ func TestDoctorImplicitLocalSetup(t *testing.T) {
 					t.Fatal(err)
 				}
 				cmd := exec.Command("git", "-C", root, "add", "AGENTS.md")
-				cmd.Env = testutil.HermeticGitEnv(os.Environ())
+				cmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("git add: %s: %v", out, err)
 				}
