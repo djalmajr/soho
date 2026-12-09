@@ -761,7 +761,7 @@ func listedModelFixture(t *testing.T, install bool, rule fakecli.Rule) (cwd, bin
 // a list that cannot be obtained (absent CLI, failure, empty output) is
 // unknown. Every obtained case that lets the fake answer runs exactly one
 // argv-only `models` call in the worker cwd; a case the deadline kills is
-// proved by the production result instead (see deadlineKilled).
+// proved by the production result instead (see skipCallLog).
 //
 // The timeout cases pin both budgets: a shared list that outlives five
 // seconds is still cut at 5000 ms, and a private standalone catalog whose
