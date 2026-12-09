@@ -134,6 +134,7 @@ var testEnvExceptions = []testEnvException{
 	{"internal/testutil/fakecli/fakecli_waitfile_test.go", "waitFileEnvFor", "Environ", "Pass the current snapshot to exercise fakecli.Env inherited environment handling before supplying explicit wait-file controls."},
 	{"internal/testutil/fakecli/fakecli_waitfile_test.go", "waitFileTimeoutFor", "Getenv", "Save and restore a test-assigned timeout while exercising timeout parsing; environment handling is the subject."},
 	{"internal/testutil/fakecli/git_scrub_test.go", "TestScrubGitProcessEnv", "LookupEnv", "Assert that the Git redirect and injection families are unset after the scrub; environment handling is the test subject (SOH-661)."},
+	{"internal/testutil/fakecli/git_scrub_test.go", "TestRunTestsScrubHelper", "LookupEnv", "Assert from inside the re-executed suite that RunTests unset the hostile Git families and kept the lookalike; environment handling is the test subject (SOH-661)."},
 	{"internal/testutil/fakecli/guard_test.go", "TestGuardSuiteRunRefusesAConfiglessFake", "Getenv", "Select the explicit re-executed guard-probe role to prove an unconfigured fake is refused."},
 	{"internal/testutil/testenv/host_env.go", "HostPath", "Getenv", "Sanctioned fixed-key native tool discovery accessor; never accepts a variable name."},
 	{"internal/testutil/testenv/host_env.go", "HostSystemRoot", "Getenv", "Sanctioned fixed-key Windows loader accessor; never accepts a variable name."},
