@@ -9,6 +9,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 )
 
 // ignoreRepoEnv is the hermetic migrateEnv with the real git in front of
@@ -23,6 +24,7 @@ func ignoreRepoEnv(t *testing.T) (platform.Env, string) {
 	}
 	env, cwd := migrateEnv(t)
 	cmd := exec.Command(git, "init", "-q", cwd)
+	cmd.Env = testutil.HermeticGitEnv(os.Environ())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v: %s", err, out)
 	}
@@ -30,11 +32,12 @@ func ignoreRepoEnv(t *testing.T) (platform.Env, string) {
 	return env, cwd
 }
 
-// gitRun runs a git command inside root with the test process environment
+// gitRun runs a git command inside root with the hermetic Git environment
 // and fails the test when it exits non-zero.
 func gitRun(t *testing.T, git, root string, args ...string) {
 	t.Helper()
 	cmd := exec.Command(git, append([]string{"-C", root}, args...)...)
+	cmd.Env = testutil.HermeticGitEnv(os.Environ())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v: %s", args, err, out)
 	}
@@ -45,6 +48,7 @@ func gitRun(t *testing.T, git, root string, args ...string) {
 func gitCheckIgnoreExit(t *testing.T, git, root, rel string) int {
 	t.Helper()
 	cmd := exec.Command(git, "-C", root, "check-ignore", "-q", rel)
+	cmd.Env = testutil.HermeticGitEnv(os.Environ())
 	err := cmd.Run()
 	if err == nil {
 		return 0

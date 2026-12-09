@@ -10,6 +10,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
+	"github.com/djalmajr/soho/internal/testutil"
 )
 
 func implicitLocalRoot(t *testing.T) string {
@@ -18,7 +19,9 @@ func implicitLocalRoot(t *testing.T) string {
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved // git reports the resolved spelling on macOS
 	}
-	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+	cmd := exec.Command("git", "init", "-q", root)
+	cmd.Env = testutil.HermeticGitEnv(os.Environ())
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %s: %v", out, err)
 	}
 	return root
@@ -81,7 +84,9 @@ func TestDoctorImplicitLocalSetup(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte(setuptext.SetupBlock()), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if out, err := exec.Command("git", "-C", root, "add", "AGENTS.md").CombinedOutput(); err != nil {
+				cmd := exec.Command("git", "-C", root, "add", "AGENTS.md")
+				cmd.Env = testutil.HermeticGitEnv(os.Environ())
+				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("git add: %s: %v", out, err)
 				}
 				return &core.Config{Entries: map[string]core.ConfigEntry{}}
