@@ -295,7 +295,7 @@ func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicat
 		out.Set("amend", true)
 	}
 	if last != nil {
-		for _, key := range []string{"dialog", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "ruled_out", "idle_alerts"} {
+		for _, key := range []string{"dialog", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "ruled_out", "idle_alerts", "behavior_changes_omitted"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -103,6 +104,22 @@ func snapshotGit(env platform.Env, cwd string, args ...string) (string, error) {
 	return snapshotGitIndex(env, cwd, "", args...)
 }
 func snapshotGitIndex(env platform.Env, cwd, index string, args ...string) (string, error) {
+	return snapshotGitIndexContext(context.Background(), env, cwd, index, args...)
+}
+
+// snapshotGitContext runs one Git probe under the caller's context. The
+// context is checked before the probe starts and after its result, so an
+// already canceled or expired caller runs no new probe and a probe that
+// answers after the deadline contributes nothing. The existing five-second
+// per-probe cap stays, and the caller's deadline bounds it when shorter.
+func snapshotGitContext(ctx context.Context, env platform.Env, cwd string, args ...string) (string, error) {
+	return snapshotGitIndexContext(ctx, env, cwd, "", args...)
+}
+
+func snapshotGitIndexContext(ctx context.Context, env platform.Env, cwd, index string, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	clean := platform.Env{}
 	for k, v := range env {
 		if k != "GIT_DIR" && k != "GIT_WORK_TREE" && k != "GIT_COMMON_DIR" && k != "GIT_INDEX_FILE" {
@@ -112,9 +129,12 @@ func snapshotGitIndex(env platform.Env, cwd, index string, args ...string) (stri
 	if index != "" {
 		clean["GIT_INDEX_FILE"] = index
 	}
-	r := platform.RunCli("git", args, platform.RunOptions{Env: clean, Cwd: cwd, TimeoutMs: 5000})
+	r := platform.RunCli("git", args, platform.RunOptions{Context: ctx, Env: clean, Cwd: cwd, TimeoutMs: 5000})
 	if r.Status == nil || *r.Status != 0 || r.Error != "" || r.TimedOut {
 		return "", fmt.Errorf("git %s: %s %v (timed out: %t)", strings.Join(args, " "), strings.TrimSpace(r.Stderr), r.Error, r.TimedOut)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	return r.Stdout, nil
 }
@@ -760,7 +780,13 @@ func snapshotSourceIdentifies(env platform.Env, cwd, source, sourceHead, snapsho
 // snapshotCommonDir resolves a directory's Git common directory with the
 // inherited Git redirects removed, so a caller's GIT_DIR cannot answer.
 func snapshotCommonDir(env platform.Env, dir string) (string, bool) {
-	out, err := snapshotGit(env, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	return snapshotCommonDirContext(context.Background(), env, dir)
+}
+
+// snapshotCommonDirContext is snapshotCommonDir as one contextual Git probe:
+// an expired caller context answers no directory.
+func snapshotCommonDirContext(ctx context.Context, env platform.Env, dir string) (string, bool) {
+	out, err := snapshotGitContext(ctx, env, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return "", false
 	}

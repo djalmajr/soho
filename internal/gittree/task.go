@@ -245,6 +245,11 @@ func Fields(path string) *jsonjs.Object {
 	}
 	if snapshot, ok := snapshotFromSidecar(path, o); ok {
 		fields.Set("git_snapshot", snapshot)
+		// The origin travels only with the exact snapshot it binds; a stale
+		// or mixed record is omitted, never repaired here.
+		if origin, ok := guardSnapshotOrigin(o, snapshot); ok {
+			fields.Set(guardOriginKey, origin)
+		}
 	}
 	return fields
 }
@@ -296,6 +301,15 @@ func Preserve(path string, fields *jsonjs.Object) {
 				if err := core.WriteScratchFile(path+".snapshot", jsonjs.Stringify(v)+"\n"); err == nil {
 					o.Set("git_snapshot_file", true)
 					changed = true
+					// Only a newly installed companion can carry an origin:
+					// an existing inline or companion snapshot is never
+					// upgraded, and the binding must hold for the tree and
+					// head actually persisted, which may predate fields.
+					if origin, ok := guardPersistedOrigin(o, v, fields); ok {
+						o.Set(guardOriginKey, origin)
+					} else {
+						o.Delete(guardOriginKey)
+					}
 				}
 			}
 		}
@@ -312,6 +326,9 @@ func ReplaceBaseline(path string, fields *jsonjs.Object) error {
 		return fmt.Errorf("cannot read dispatch sidecar")
 	}
 	o.Delete("git_snapshot_file")
+	// The replacement always drops the old binding first: a stale proof must
+	// not survive a refreshed baseline even when a later read would reject it.
+	o.Delete(guardOriginKey)
 	for _, k := range []string{"git_head", "git_branch", "git_tree", "git_snapshot"} {
 		o.Delete(k)
 		if k == "git_snapshot" || fields == nil {
@@ -327,6 +344,11 @@ func ReplaceBaseline(path string, fields *jsonjs.Object) error {
 				return err
 			}
 			o.Set("git_snapshot_file", true)
+			// Install only a valid binding for the replacement snapshot; a
+			// replacement without proof stays without one.
+			if origin, ok := guardPersistedOrigin(o, v, fields); ok {
+				o.Set(guardOriginKey, origin)
+			}
 		} else if err := os.Remove(path + ".snapshot"); err != nil && !os.IsNotExist(err) {
 			return err
 		}

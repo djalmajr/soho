@@ -103,6 +103,8 @@ A layer the slice does not touch is `n/a: <why>`, never `NOT RUN`: with `Test la
 
 When the brief names a review with a `Review:` line, the report carries a `## Review responses` section with one line per finding of that review, in one of the exact forms `- F<n>: fixed`, `- F<n>: fixed: <note>`, or `- F<n>: declined: <reason>` — silence is not an answer, `fixed` only after the proof ran, and `declined` with the reason. The `wait` counts the findings left without a response and warns; it only warns: it never blocks and never runs anything.
 
+When a task removes a condition, behavior guard or assertion, report each removal under `## Behavior changes` using a dash bullet ``- `path:old-line`: description``. Use the exact repository-relative path, the line number before the change, and a nonempty visible description of the change. If the task removed none, the section may be omitted.
+
 In a full correction brief, read the `## Class variants` entries as separate acceptance cases. Write and run a distinct named test or subtest for each variant of a finding you claim as fixed. Under `## Class variant evidence`, cite each exact ID and one literal test name in the form ``- F2.1: `TestReport/owner_stays_the_same` ``; use a test name, not a shell command, and do not reuse one test name for two variants of the same finding. The separate class-variant evidence check reads those citations: on a dispatch with recorded variant IDs, it withholds a `fixed` claim from the fixed count when the distinct citations are missing or ambiguous, without changing the command's status or exit code.
 </report>
 

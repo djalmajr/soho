@@ -45,7 +45,14 @@ import (
 )
 
 var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
-var dispatchWaitFor = waitpkg.WaitFor
+
+// dispatchWaitFor is the blocking dispatch's foreground settlement. The
+// default is the matcher-aware wait, so the same read-only behavior guard
+// advisory runs there as in `soho wait`; the signature stays the seam tests
+// replace.
+var dispatchWaitFor = func(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone bool, cwd string) int {
+	return waitpkg.WaitForWithGuardOrigin(agents, sd, ctx, env, timeoutMs, anyDone, cwd, snapshotOriginMatchesContext)
+}
 
 // dispatchPromptBudgets reads the two existing prompt budgets once. Their sum
 // plus a fixed margin is the --no-wait ceiling: every wait after the optional
@@ -1507,7 +1514,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
-	gitFields := dispatchCaptureGit(sidecar, briefRaw, workerCwd, cwd, sd, agent, amend, priorPointer, env)
+	gitFields := dispatchCaptureGit(sidecar, briefRaw, workerCwd, cwd, sd, agent, role, ceiling, amend, priorPointer, env)
 	warnSnapshotCap(gitFields)
 	defer func() { gittree.Preserve(sidecar, gitFields) }()
 	queuedHC := false
@@ -1646,7 +1653,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			// SOH-535: the idle wait moved the send boundary; re-probe before
 			// refreshing the baseline and retrying.
 			reviewGuardRecheck()
-			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, false, priorPointer, env)
+			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, role, ceiling, false, priorPointer, env)
 			warnSnapshotCap(gitFields)
 			if err := gittree.ReplaceBaseline(sidecar, gitFields); err != nil {
 				promptRep.Err = &transport.Failure{Kind: transport.FailureBusy, Message: "could not persist refreshed Git baseline; the send was not retried"}
@@ -3413,7 +3420,7 @@ func emitDispatchResult(agent, role, kind, composed, report, taskReport, status 
 		out.Set("amend", true)
 	}
 	if last != nil {
-		for _, key := range []string{"dialog", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "ruled_out", "idle_alerts"} {
+		for _, key := range []string{"dialog", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "ruled_out", "idle_alerts", "behavior_changes_omitted"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}

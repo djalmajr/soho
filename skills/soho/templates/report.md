@@ -15,6 +15,12 @@ Role: <role> · Agent: <agent-name> · Kind: <kind> · Run: <run-id>
 
 - `path` — one line
 
+## Behavior changes
+
+Omit this section when the task removed no condition, behavior guard or assertion. Otherwise, one dash bullet per removal, with the exact repository-relative path, the line number before the change, and a nonempty visible description:
+
+- `path/to/file.go:42`: the retry path no longer repeats a write after a timeout
+
 ## Tests and checks
 
 - `<command>` → pass/fail (paste the relevant tail)
