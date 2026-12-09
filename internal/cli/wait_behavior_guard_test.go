@@ -20,6 +20,9 @@ const guardWorkflow = "name: e2e\non: push\njobs:\n  e2e:\n    if: ${{ always() 
 
 const guardWorkflowPath = ".github/workflows/e2e.yaml"
 
+const guardCombinedReport = "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\n\n" +
+	"## Mutations\n\n- Mutation reference: `" + guardWorkflowPath + ":1`\n"
+
 // guardWaitFixture is one dispatchArrivalFixture over a real Git worktree with
 // a committed workflow guard and the sidecar origin a real --no-wait dispatch
 // captured for the report under test.
@@ -172,6 +175,39 @@ func assertGuardOmission(t *testing.T, out, stderr string) {
 	assertGuardWarning(t, stderr)
 }
 
+// Assert the other audit and the verdict from the very same settlement. A
+// dropped forwarding key or an audit that replaces the other field fails here.
+func assertGuardEvidence(t *testing.T, out string) {
+	t.Helper()
+	type referenceCheck struct {
+		ReportLine int    `json:"report_line"`
+		Kind       string `json:"kind"`
+		Path       string `json:"path"`
+		Line       int    `json:"line"`
+		Result     string `json:"result"`
+	}
+	var line struct {
+		Verdict          string `json:"verdict"`
+		EffectiveVerdict string `json:"verdict_effective"`
+		Evidence         struct {
+			Checks         []referenceCheck `json:"checks"`
+			MalformedLines []int            `json:"malformed_lines"`
+			Truncated      bool             `json:"truncated"`
+		} `json:"evidence_references"`
+	}
+	if err := json.Unmarshal([]byte(out), &line); err != nil {
+		t.Fatalf("settlement JSON %q: %v", out, err)
+	}
+	if line.Verdict != "pass" || line.EffectiveVerdict != "pass" {
+		t.Fatalf("verdict = %q effective = %q, want pass for both: %s", line.Verdict, line.EffectiveVerdict, out)
+	}
+	want := referenceCheck{ReportLine: 5, Kind: "mutation", Path: guardWorkflowPath, Line: 1, Result: "verified"}
+	evidence := line.Evidence
+	if len(evidence.Checks) != 1 || evidence.Checks[0] != want || len(evidence.MalformedLines) != 0 || evidence.Truncated {
+		t.Fatalf("evidence_references = %+v, want the one verified check %+v", evidence, want)
+	}
+}
+
 // assertNoGuardOmission proves neither the field nor the warning appears.
 func assertNoGuardOmission(t *testing.T, out, stderr string) {
 	t.Helper()
@@ -208,15 +244,16 @@ func assertNoGuardLeak(t *testing.T, g *guardWaitFixture, stderr string) {
 // with a committed workflow guard, a dispatch-captured sidecar origin and the
 // existing fake transport only to drive settlement.
 func TestWaitBehaviorGuard(t *testing.T) {
-	t.Run("an omitted guard warns once with the exact field", func(t *testing.T) {
+	t.Run("an omitted guard warns once alongside verified evidence", func(t *testing.T) {
 		g := newGuardWaitFixture(t)
 		g.removeGuard(t)
-		g.writeReport(t, "# Report\n\nNo behavior changes.\n")
+		g.writeReport(t, guardCombinedReport)
 		code, out, stderr := g.runWait(t)
 		if code != 0 {
 			t.Fatalf("wait = %d, want 0; out=%s stderr=%s", code, out, stderr)
 		}
 		assertGuardOmission(t, out, stderr)
+		assertGuardEvidence(t, out)
 		assertNoGuardLeak(t, g, stderr)
 		// No permanent warning marker: a new invocation audits the same
 		// then-current evidence again and warns again.
@@ -225,6 +262,7 @@ func TestWaitBehaviorGuard(t *testing.T) {
 			t.Fatalf("second wait = %d, want 0; out=%s stderr=%s", code, out, stderr)
 		}
 		assertGuardOmission(t, out, stderr)
+		assertGuardEvidence(t, out)
 	})
 
 	t.Run("a literal correct citation is silent", func(t *testing.T) {
@@ -335,7 +373,7 @@ func TestWaitBehaviorGuard(t *testing.T) {
 		g := newGuardRepo(t)
 		result := runBlockingGuardDispatch(t, g, func(t *testing.T, report string) {
 			g.removeGuard(t)
-			if err := os.WriteFile(report, []byte("# Report\n\nNo behavior changes.\n"), 0o600); err != nil {
+			if err := os.WriteFile(report, []byte(guardCombinedReport), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -348,13 +386,14 @@ func TestWaitBehaviorGuard(t *testing.T) {
 		}
 		assertGuardOmissionEntry(t, line.Omitted)
 		assertGuardWarning(t, result.stderr)
+		assertGuardEvidence(t, result.out)
 	})
 
-	t.Run("the duplicate dispatch result forwards the field", func(t *testing.T) {
+	t.Run("the duplicate dispatch result forwards both fields", func(t *testing.T) {
 		g := newGuardWaitFixture(t)
 		result := runDuplicateGuardDispatch(t, g, func(t *testing.T) {
 			g.removeGuard(t)
-			g.writeReport(t, "# Report\n\nNo behavior changes.\n")
+			g.writeReport(t, guardCombinedReport)
 		})
 		if result.code != 0 || dispatchOutputStatus(t, result.out) != "done" {
 			t.Fatalf("duplicate dispatch = %d, want 0 done; out=%s stderr=%s", result.code, result.out, result.stderr)
@@ -365,6 +404,7 @@ func TestWaitBehaviorGuard(t *testing.T) {
 		}
 		assertGuardOmissionEntry(t, line.Omitted)
 		assertGuardWarning(t, result.stderr)
+		assertGuardEvidence(t, result.out)
 	})
 
 	t.Run("a read-only helper settlement does not audit", func(t *testing.T) {

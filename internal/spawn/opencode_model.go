@@ -10,6 +10,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
 )
@@ -19,17 +20,52 @@ import (
 // spawn asked for. Before the spawn says ready it reads the worker's
 // effective model read-only: first the worker session row of opencode's own
 // database (session_v2.model, matched by the worker's cwd and launch time),
-// else the worker's own footer line "Build auto · <model> · <effort>". A
+// else the worker's own footer line "Build auto · <model> · <variant>"
+// (optionally behind the TUI's left gutter), whose variant is reported apart
+// from the requested effort (SOH-644). A
 // confirmed difference refuses the start (the caller closes the worker and
 // exits 7, the same family as the pi key startup check); a source that
 // cannot be read only warns and marks the model unverified. The database is
 // read through the sqlite3 CLI with -readonly; without that CLI the database
 // source is unreadable and the footer decides.
+//
+// SOH-644: the whole observation is bounded by the caller's startup deadline.
+// The database is read once; a verified match is authoritative for the model
+// and allows one short footer read for the observed variant, while unreadable
+// database evidence falls back to the footer, read immediately and retried
+// only while the worker has not drawn a usable footer yet.
 
 const (
 	openCodeModelQueryTimeoutMS = 5000
-	openCodeModelFooterPrefix   = "Build auto · "
-	openCodeModelFooterSep      = " · "
+	// openCodeStandaloneCatalogTimeoutMS is the separate bounded allowance of
+	// the private standalone catalog bootstrap of the validated OpenCode
+	// primary profile: a cold private server listed it in 6.65 s and 7.60 s on
+	// macOS (SOH-649), past the shared listing budget. Every shared or legacy
+	// listing, and the SQLite effective-model query, keep
+	// openCodeModelQueryTimeoutMS.
+	openCodeStandaloneCatalogTimeoutMS = 15000
+	openCodeModelFooterPrefix          = "Build auto · "
+	openCodeModelFooterSep             = " · "
+	// openCodeModelFooterGutter is the left gutter the OpenCode TUI draws
+	// before its footer text (the Core-rendered form).
+	openCodeModelFooterGutter = "┃"
+	// openCodeStartupFallbackMS is the startup budget when the caller's
+	// timeout does not parse or is not positive, the same fallback the hc
+	// start already applies.
+	openCodeStartupFallbackMS int64 = 60_000
+	// openCodeModelFooterReadCap bounds the one optional footer read after a
+	// verified database match: it may only supply the observed variant, never
+	// override the canonical database model.
+	openCodeModelFooterReadCap = 150 * time.Millisecond
+)
+
+var (
+	// openCodeModelRetryInterval is the pause between footer reads while the
+	// just-opened worker is still drawing its footer.
+	openCodeModelRetryInterval = 150 * time.Millisecond
+	// openCodeModelRetryWindow bounds those retries; the startup budget can
+	// shorten it further. Variables so tests can shrink them.
+	openCodeModelRetryWindow = 2 * time.Second
 )
 
 type openCodeModelState int
@@ -42,36 +78,110 @@ const (
 
 // openCodeModelCheck is the verdict of the effective-model read. effective is
 // the provider/id the database named or the footer's model segment, empty
-// when nothing could be read.
+// when nothing could be read. variant is the trailing segment of a valid
+// footer that matched the requested model (the observed model variant),
+// empty when no footer was read or it showed none.
 type openCodeModelCheck struct {
 	state     openCodeModelState
 	effective string
+	variant   string
 }
 
 // verifyOpenCodeStartModel reads the effective model of the just-opened
-// opencode worker and compares it with the requested provider/model. It
-// reads only: one sqlite3 query and one visible screen read, and it writes
-// nothing, waits nothing and touches no other terminal.
-func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, cwd, requested string, launchedAt time.Time) openCodeModelCheck {
+// opencode worker and compares it with the requested provider/model. It reads
+// only (one sqlite3 query at most and bounded visible screen reads), writes
+// nothing and touches no other terminal. Every observation is bounded by
+// deadline, the caller's launch instant plus its startup budget: the database
+// is read once, and the footer is read immediately, then retried only while it
+// yields no usable model. Each footer read uses the shorter of
+// openCodeModelRetryWindow and the budget left, and a reply received after
+// that bound is discarded.
+func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, cwd, requested string, launchedAt time.Time, deadline time.Time) openCodeModelCheck {
 	providerWanted, idWanted := splitOpenCodeModelID(requested)
-	if dbModel, ok := opencodeSessionModel(env, cwd, launchedAt); ok {
-		if openCodeDBModelMatches(providerWanted, idWanted, dbModel) {
-			return openCodeModelCheck{state: openCodeModelVerified, effective: dbModel}
+	// The database answers at most once: a verified mismatch refuses
+	// immediately, and a match is authoritative for the model.
+	if dbModel, ok := opencodeSessionModel(env, cwd, launchedAt, time.Until(deadline)); ok {
+		if !openCodeDBModelMatches(providerWanted, idWanted, dbModel) {
+			return openCodeModelCheck{state: openCodeModelMismatch, effective: dbModel}
 		}
-		return openCodeModelCheck{state: openCodeModelMismatch, effective: dbModel}
+		// The canonical database identity wins; the one short footer read can
+		// only report the variant of a footer that agrees with it.
+		variant := ""
+		if footer, observed := openCodeFooterRead(rt, target, deadline, openCodeModelFooterReadCap); openCodeFooterModelMatches(providerWanted, idWanted, footer) {
+			variant = observed
+		}
+		return openCodeModelCheck{state: openCodeModelVerified, effective: dbModel, variant: variant}
 	}
-	reply := rt.Read(context.Background(), transport.Target{ID: target}, transport.Read{Source: "visible"}, transport.Call{})
-	footer := ""
-	if reply.Err == nil && reply.Valid {
-		footer = opencodeFooterModel(reply.Value)
+	// Unreadable database evidence: the footer decides. Retry only while the
+	// worker has not drawn a usable footer yet; a footer of another model is
+	// a proven mismatch, and its variant says nothing about the request.
+	// Every read, the immediate first one included, is bounded by the
+	// observation window: the earlier of openCodeModelRetryWindow from here
+	// and the startup deadline left.
+	retryUntil := time.Now().Add(openCodeModelRetryWindow)
+	if deadline.Before(retryUntil) {
+		retryUntil = deadline
 	}
-	if footer == "" {
-		return openCodeModelCheck{state: openCodeModelUnreadable}
+	for {
+		footer, variant := openCodeFooterRead(rt, target, retryUntil, 0)
+		if footer != "" {
+			if openCodeFooterModelMatches(providerWanted, idWanted, footer) {
+				return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
+			}
+			return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
+		}
+		now := time.Now()
+		if !now.Before(retryUntil) {
+			return openCodeModelCheck{state: openCodeModelUnreadable}
+		}
+		// Keep the cadence only while the next sample can start before the
+		// window ends: a pause truncated to the boundary would start no
+		// valid observation, so returning now avoids the redundant sleep.
+		if retryUntil.Sub(now) <= openCodeModelRetryInterval {
+			return openCodeModelCheck{state: openCodeModelUnreadable}
+		}
+		time.Sleep(openCodeModelRetryInterval)
 	}
-	if openCodeFooterModelMatches(providerWanted, idWanted, footer) {
-		return openCodeModelCheck{state: openCodeModelVerified, effective: footer}
+}
+
+// openCodeFooterRead reads the worker's visible screen once and parses its
+// footer. The read is bounded by deadline and, when cap is positive, by that
+// shorter cap. Both the call timeout and the call context carry the bound, so
+// the hc backend and the legacy adapter are each limited. A reply received at
+// or after the bound is not evidence: a backend that returns a parseable but
+// stale screen after its cancellation is discarded.
+func openCodeFooterRead(rt transport.Transport, target string, deadline time.Time, cap time.Duration) (model, variant string) {
+	readDeadline := deadline
+	if cap > 0 {
+		if capped := time.Now().Add(cap); capped.Before(readDeadline) {
+			readDeadline = capped
+		}
 	}
-	return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
+	remaining := time.Until(readDeadline)
+	if remaining <= 0 {
+		return "", ""
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), readDeadline)
+	defer cancel()
+	reply := rt.Read(ctx, transport.Target{ID: target}, transport.Read{Source: "visible"}, transport.Call{Timeout: remaining})
+	if !time.Now().Before(readDeadline) {
+		return "", ""
+	}
+	if reply.Err != nil || !reply.Valid {
+		return "", ""
+	}
+	return opencodeFooter(reply.Value)
+}
+
+// openCodeStartDeadline is the startup deadline of one launch: the actual
+// launch instant plus the caller's parsed startup timeout, or the existing
+// 60 s fallback when it does not parse or is not positive.
+func openCodeStartDeadline(launchedAt time.Time, rawTimeout string) time.Time {
+	ms, ok := core.ParseTimeoutMS(rawTimeout)
+	if !ok || ms <= 0 {
+		ms = openCodeStartupFallbackMS
+	}
+	return launchedAt.Add(time.Duration(ms) * time.Millisecond)
 }
 
 // splitOpenCodeModelID splits a provider/model request. A request without a
@@ -105,15 +215,21 @@ func OpenCodeRecentsPath(env platform.Env) string {
 // opencodeSessionModel reads session_v2.model of the worker's session: the
 // oldest session row whose directory is the worker's cwd and whose
 // time_created is not before the launch, so the row is the session this
-// spawn opened. The database is opened read-only through the sqlite3 CLI;
-// any miss (no CLI, no file, no row, unparsable value, timeout) is not
-// readable, and the footer decides instead.
-func opencodeSessionModel(env platform.Env, cwd string, launchedAt time.Time) (string, bool) {
+// spawn opened. The database is opened read-only through the sqlite3 CLI,
+// bounded by the five-second operation cap shortened to the startup budget
+// left (remaining); a spent budget starts nothing. Any miss (no CLI, no file,
+// no row, unparsable value, timeout) is not readable, and the footer decides
+// instead.
+func opencodeSessionModel(env platform.Env, cwd string, launchedAt time.Time, remaining time.Duration) (string, bool) {
+	timeoutMS := openCodeObservationTimeoutMS(openCodeModelQueryTimeoutMS, remaining)
+	if timeoutMS <= 0 {
+		return "", false
+	}
 	db := filepath.Join(opencodeDataDir(env), "opencode", "opencode.db")
 	if _, ok := platform.FindExecutable("sqlite3", env, platform.Current()); !ok {
 		return "", false
 	}
-	result := platform.RunCli("sqlite3", []string{"-readonly", db, opencodeSessionModelSQL(cwd, launchedAt)}, platform.RunOptions{Env: env, TimeoutMs: openCodeModelQueryTimeoutMS})
+	result := platform.RunCli("sqlite3", []string{"-readonly", db, opencodeSessionModelSQL(cwd, launchedAt)}, platform.RunOptions{Env: env, TimeoutMs: timeoutMS})
 	if result.NotFound || result.TimedOut || result.Error != "" || result.Signal != "" {
 		return "", false
 	}
@@ -155,6 +271,27 @@ func jsonStringValue(o *jsonjs.Object, key string) string {
 	return s
 }
 
+// openCodeObservationTimeoutMS bounds one observation by its own cap and the
+// startup budget left. It returns 0 when the budget is spent: nothing new may
+// start then. The cap is kept in whole milliseconds (SQLite keeps its five
+// seconds) and a sub-millisecond remainder still gets one.
+func openCodeObservationTimeoutMS(capMS int, remaining time.Duration) int {
+	if remaining <= 0 {
+		return 0
+	}
+	ms := int64(remaining / time.Millisecond)
+	if remaining%time.Millisecond != 0 {
+		ms++
+	}
+	if ms > int64(capMS) {
+		return capMS
+	}
+	if ms < 1 {
+		return 1
+	}
+	return int(ms)
+}
+
 // sqlQuoted lists the directory candidates: the spawn cwd and its resolved
 // path (opencode records the cwd the worker process really got, which can
 // differ from the spawn's by symlink resolution). Every quote in a path is
@@ -184,29 +321,52 @@ func openCodeDBModelMatches(providerWanted, idWanted, dbModel string) bool {
 	return providerWanted == "" || provider == providerWanted
 }
 
-// opencodeFooterModel is the model segment of the worker's footer, the last
-// line that starts with "Build auto · ": the text up to the final " · "
-// (the thinking level), or all that follows when the footer carries none.
-func opencodeFooterModel(screen string) string {
+// opencodeFooter is the model and variant segments of the worker's footer, the
+// last line that is the "Build auto · " footer (optionally behind the TUI's
+// left gutter): the text up to the final " · " is the model and the text after
+// it the variant, or the whole remainder is the model when the footer carries
+// no variant separator. A line that merely contains "Build auto" mid-line is
+// not a footer.
+func opencodeFooter(screen string) (model, variant string) {
 	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if !strings.HasPrefix(line, openCodeModelFooterPrefix) {
+		value, ok := opencodeFooterText(lines[i])
+		if !ok {
 			continue
-		}
-		value := strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterPrefix))
-		if at := strings.LastIndex(value, openCodeModelFooterSep); at >= 0 {
-			value = strings.TrimSpace(value[:at])
 		}
 		// A segment that opens with a separator dot is a footer still
 		// being drawn (the model name is not on screen yet), not a name;
 		// the line above is an older frame, so nothing is readable.
 		if value == "" || strings.HasPrefix(value, "·") {
-			return ""
+			return "", ""
 		}
-		return value
+		if at := strings.LastIndex(value, openCodeModelFooterSep); at >= 0 {
+			variant = strings.TrimSpace(value[at+len(openCodeModelFooterSep):])
+			value = strings.TrimSpace(value[:at])
+		}
+		if value == "" || strings.HasPrefix(value, "·") {
+			return "", ""
+		}
+		// The variant is drawn after the model; a variant segment that
+		// opens with a separator dot is a redraw in progress, not a value.
+		if strings.HasPrefix(variant, "·") {
+			variant = ""
+		}
+		return value, variant
 	}
-	return ""
+	return "", ""
+}
+
+// opencodeFooterText is the text of one screen line after the footer prefix,
+// when the line is a footer: the line, trimmed, optionally behind one left
+// gutter, must start with the prefix.
+func opencodeFooterText(line string) (string, bool) {
+	line = strings.TrimSpace(line)
+	line = strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterGutter))
+	if !strings.HasPrefix(line, openCodeModelFooterPrefix) {
+		return "", false
+	}
+	return strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterPrefix)), true
 }
 
 // openCodeFooterModelMatches decides on tokens: opencode names models on the
@@ -254,12 +414,20 @@ func openCodeModelUnreadableMessage(name string, env platform.Env) string {
 
 // SOH-548 part 2: opencode does not refuse an unknown --model: it silently
 // opens a model it does list. Before the worker is opened the spawn reads
-// `opencode models` (argv, no shell, in the worker cwd, bounded by the same
-// timeout as the effective-model query) and refuses when the requested
-// provider/model is not among the printed models. A list that cannot be
-// obtained (no opencode on the PATH, a timeout, a nonzero exit, empty
-// output) only warns: the spawn continues and the post-spawn
-// effective-model check still runs.
+// the worker's model catalog (`opencode models`, argv, no shell, in the
+// worker cwd, bounded by the same timeout as the effective-model query) and
+// refuses when the requested provider/model is not among the printed models.
+// A list that cannot be obtained (no opencode on the PATH, a timeout, a
+// nonzero exit, empty output) only warns: the spawn continues and the
+// post-spawn effective-model check still runs.
+//
+// SOH-649: the catalog read is the worker's own, not the shared background
+// service's. It carries the server mode and the OpenCode configuration of the
+// resolved launch: native Core's opencode-primary-v2 launches a private
+// server with --standalone and pins its configuration through
+// OPENCODE_CONFIG_CONTENT and the optional OPENCODE_CONFIG_DIR. A model only
+// the standalone catalog lists must pass, and one only the shared catalog
+// lists must still refuse.
 
 type openCodeListedState int
 
@@ -281,14 +449,15 @@ type openCodeListedCheck struct {
 
 // guardOpenCodeListedModel runs the pre-spawn listing check for a fresh
 // opencode worker that asked for a model, before any pane or terminal is
-// opened: a model opencode does not list refuses with exit 7 (the same
-// family as the post-spawn mismatch); an unobtainable list warns once and
-// the spawn continues. Another kind or an unrequested model runs nothing.
+// opened: a model the worker's own opencode catalog does not list refuses
+// with exit 7 (the same family as the post-spawn mismatch); an unobtainable
+// list warns once and the spawn continues. Another kind or an unrequested
+// model runs nothing.
 func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.Env, kind string) {
 	if kind != "opencode" || o.model == "" {
 		return
 	}
-	listed := checkOpenCodeListedModel(env, o.cwd, o.model)
+	listed := checkOpenCodeListedModel(o.cwd, o.model, openCodeCatalogFor(env, o.launchProfile))
 	hc := env.Get("SOHO_TRANSPORT") == "hc"
 	switch listed.state {
 	case openCodeModelNotListed:
@@ -308,17 +477,89 @@ func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.En
 	}
 }
 
-// checkOpenCodeListedModel runs `opencode models` in cwd and looks for the
-// requested provider/model among the printed lines. The run is argv-only
-// (no shell), uses the worker env and cwd, and is bounded by
-// openCodeModelQueryTimeoutMS.
-func checkOpenCodeListedModel(env platform.Env, cwd, requested string) openCodeListedCheck {
-	result := platform.RunCli("opencode", []string{"models"}, platform.RunOptions{Env: env, Cwd: cwd, TimeoutMs: openCodeModelQueryTimeoutMS})
+// openCodeCatalog is the launch-derived half of the pre-spawn listing read:
+// the server mode args appended to `models`, the environment of the catalog
+// process and the listing budget (zero is the shared default).
+type openCodeCatalog struct {
+	args      []string
+	env       platform.Env
+	timeoutMS int
+}
+
+// openCodeCatalogFor derives the catalog read from the resolved launch
+// profile: the profile's server mode (only --standalone; --auto is an
+// approval switch and is dropped), only the OpenCode usage the worker launch
+// itself carries (OPENCODE_DISABLE_AUTOUPDATE, the configuration document and
+// the optional configuration directory), and the listing budget. An empty
+// profile is the legacy launch and keeps the historical bare `models` in the
+// spawn environment.
+func openCodeCatalogFor(env platform.Env, profile kinds.LaunchProfile) openCodeCatalog {
+	catalog := openCodeCatalog{env: env}
+	if profile.Name == "" {
+		return catalog
+	}
+	for _, arg := range profile.ExtraArgs {
+		if arg == "--standalone" {
+			catalog.args = append(catalog.args, arg)
+		}
+	}
+	catalog.env = openCodeCatalogEnv(env, profile.EnvOverrides)
+	catalog.timeoutMS = openCodeCatalogTimeoutMS(profile)
+	return catalog
+}
+
+// openCodeCatalogTimeoutMS is the listing budget of one resolved profile: the
+// validated OpenCode primary profile's private standalone catalog gets the
+// separate cold-start allowance; every other listing keeps the historical
+// five seconds.
+func openCodeCatalogTimeoutMS(profile kinds.LaunchProfile) int {
+	if profile.Name != kinds.OpenCodePrimaryProfile {
+		return openCodeModelQueryTimeoutMS
+	}
+	for _, arg := range profile.ExtraArgs {
+		if arg == "--standalone" {
+			return openCodeStandaloneCatalogTimeoutMS
+		}
+	}
+	return openCodeModelQueryTimeoutMS
+}
+
+// openCodeCatalogEnv adds only the resolved launch usage to the worker's
+// environment: the autoupdate switch, the configuration document and the
+// optional configuration directory. It clones, so the caller's environment is
+// never mutated.
+func openCodeCatalogEnv(env platform.Env, overrides map[string]string) platform.Env {
+	out := env.Clone()
+	for _, key := range []string{"OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"} {
+		if value, ok := overrides[key]; ok && value != "" {
+			out[key] = value
+		}
+	}
+	return out
+}
+
+// openCodeCatalogBudget is the listing budget the catalog really gets: the
+// derived one, or the shared default for a zero-value catalog.
+func openCodeCatalogBudget(catalog openCodeCatalog) int {
+	if catalog.timeoutMS > 0 {
+		return catalog.timeoutMS
+	}
+	return openCodeModelQueryTimeoutMS
+}
+
+// checkOpenCodeListedModel runs the worker's `opencode models` catalog in cwd
+// and looks for the requested provider/model among the printed lines. The run
+// is argv-only (no shell), uses the catalog's environment and the worker cwd,
+// and is bounded by the catalog's budget.
+func checkOpenCodeListedModel(cwd, requested string, catalog openCodeCatalog) openCodeListedCheck {
+	args := append([]string{"models"}, catalog.args...)
+	timeoutMS := openCodeCatalogBudget(catalog)
+	result := platform.RunCli("opencode", args, platform.RunOptions{Env: catalog.env, Cwd: cwd, TimeoutMs: timeoutMS})
 	switch {
 	case result.NotFound:
 		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode' is not on the PATH"}
 	case result.TimedOut:
-		return openCodeListedCheck{state: openCodeModelListUnknown, reason: fmt.Sprintf("'opencode models' did not answer within %dms", openCodeModelQueryTimeoutMS)}
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: fmt.Sprintf("'opencode models' did not answer within %dms", timeoutMS)}
 	case result.Error != "":
 		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' failed to start: " + result.Error}
 	case result.Signal != "":

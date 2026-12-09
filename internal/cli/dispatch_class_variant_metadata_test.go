@@ -32,19 +32,24 @@ Write the report.
 // existing de-duplication.
 func TestDispatchClassVariantsIDs(t *testing.T) {
 	section := "## Class variants\n- F2.1: owner report\n- F1.10: retry path\n- F2.1: duplicate keeps the first\n- F3.1:\n- F01.1: leading zero\n- * F4.1: wrong bullet\n```\n- F5.1: fenced example\n```\n"
+	// Review: fixtures are native absolute paths under the test's own
+	// temporary directory: /tmp is not absolute on Windows.
+	reviewDir := t.TempDir()
+	absolute := filepath.Join(reviewDir, "review-F1.md")
+	quoted := filepath.Join(reviewDir, "review F1.md")
 	cases := []struct {
 		name string
 		body string
 		want []string
 	}{
-		{"absolute review keeps valid entries in brief order", classVariantsBriefHeader + "Review: /tmp/review-F1.md\n" + section, []string{"F2.1", "F1.10"}},
-		{"backticked absolute review", classVariantsBriefHeader + "Review: `/tmp/review F1.md`\n## Class variants\n- F7.2: quoted path\n", []string{"F7.2"}},
+		{"absolute review keeps valid entries in brief order", classVariantsBriefHeader + "Review: " + absolute + "\n" + section, []string{"F2.1", "F1.10"}},
+		{"backticked absolute review", classVariantsBriefHeader + "Review: `" + quoted + "`\n## Class variants\n- F7.2: quoted path\n", []string{"F7.2"}},
 		{"relative review has none", classVariantsBriefHeader + "Review: review-F1.md\n## Class variants\n- F1.1: relative\n", nil},
 		{"no review has none", classVariantsBriefHeader + "## Class variants\n- F1.1: no review\n", nil},
-		{"fenced review has none", classVariantsBriefHeader + "```\nReview: /tmp/review-F1.md\n```\n## Class variants\n- F1.1: fenced review\n", nil},
-		{"no section has none", classVariantsBriefHeader + "Review: /tmp/review-F1.md\n", nil},
-		{"section without a valid entry has none", classVariantsBriefHeader + "Review: /tmp/review-F1.md\n## Class variants\n- F0.1: zero\n", nil},
-		{"fenced entries only have none", classVariantsBriefHeader + "Review: /tmp/review-F1.md\n## Class variants\n```\n- F1.1: example\n```\n", nil},
+		{"fenced review has none", classVariantsBriefHeader + "```\nReview: " + absolute + "\n```\n## Class variants\n- F1.1: fenced review\n", nil},
+		{"no section has none", classVariantsBriefHeader + "Review: " + absolute + "\n", nil},
+		{"section without a valid entry has none", classVariantsBriefHeader + "Review: " + absolute + "\n## Class variants\n- F0.1: zero\n", nil},
+		{"fenced entries only have none", classVariantsBriefHeader + "Review: " + absolute + "\n## Class variants\n```\n- F1.1: example\n```\n", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,13 +121,15 @@ func decodeClassVariantIDs(t *testing.T, side map[string]any) []string {
 // of the brief, so an edit during the --compact phase cannot make the sidecar
 // describe a different brief from the one sent.
 func TestDispatchClassVariantsBriefSnapshot(t *testing.T) {
-	first := classVariantsBriefHeader + "Review: /tmp/review-F1.md\n## Class variants\n- F2.1: owner report\n- F1.10: retry path\n"
+	review := filepath.Join(t.TempDir(), "review-F1.md")
+	first := classVariantsBriefHeader + "Review: " + review + "\n## Class variants\n- F2.1: owner report\n- F1.10: retry path\n"
+	editedReview := filepath.Join(t.TempDir(), "review-F9.md")
 	cases := []struct {
 		name   string
 		edited string
 		absent []string
 	}{
-		{"IDs replaced after capture", classVariantsBriefHeader + "Review: /tmp/review-F9.md\n## Class variants\n- F9.9: other variant\n", []string{"F9.9", "review-F9"}},
+		{"IDs replaced after capture", classVariantsBriefHeader + "Review: " + editedReview + "\n## Class variants\n- F9.9: other variant\n", []string{"F9.9", strings.TrimSuffix(filepath.Base(editedReview), ".md")}},
 		{"Review removed after capture", classVariantsBriefHeader + "## Class variants\n- F9.9: other variant\n", []string{"F9.9"}},
 	}
 	for _, tc := range cases {
@@ -146,7 +153,7 @@ func TestDispatchClassVariantsBriefSnapshot(t *testing.T) {
 				t.Fatalf("composed briefs = %v (%v), want exactly one", composedPaths, err)
 			}
 			composed := mustRead(t, composedPaths[0])
-			if !strings.Contains(composed, "Review: /tmp/review-F1.md") || !strings.Contains(composed, "- F2.1: owner report") {
+			if !strings.Contains(composed, "Review: "+review) || !strings.Contains(composed, "- F2.1: owner report") {
 				t.Fatalf("composed prompt does not carry the captured brief:\n%s", composed)
 			}
 			for _, absent := range tc.absent {
@@ -250,7 +257,8 @@ func TestDispatchClassVariantsRewriteIdentity(t *testing.T) {
 // attempt, and another dispatch or an amendment without its own correction
 // brief never inherits them.
 func TestDispatchClassVariantsMetadata(t *testing.T) {
-	correction := classVariantsBriefHeader + "Review: /tmp/review-F1.md\n## Class variants\n- F2.1: owner report\n- F1.10: retry path\n- F2.1: duplicate\n- F3.1:\n"
+	reviewDir := t.TempDir()
+	correction := classVariantsBriefHeader + "Review: " + filepath.Join(reviewDir, "review-F1.md") + "\n## Class variants\n- F2.1: owner report\n- F1.10: retry path\n- F2.1: duplicate\n- F3.1:\n"
 
 	t.Run("correction brief records IDs and keeps them through the accepted rewrite", func(t *testing.T) {
 		// The fake idle worker never proves arrival, so the dispatch ends
@@ -334,7 +342,7 @@ func TestDispatchClassVariantsMetadata(t *testing.T) {
 		if code, out, errText := f.run(t, "worker", f.brief, "--no-wait"); code != 15 {
 			t.Fatalf("first dispatch: code=%d out=%s stderr=%s", code, out, errText)
 		}
-		amendment := writeClassVariantsBrief(t, f.brief, classVariantsBriefHeader+"Review: /tmp/review-F2.md\n## Class variants\n- F4.2: the corrected path\n")
+		amendment := writeClassVariantsBrief(t, f.brief, classVariantsBriefHeader+"Review: "+filepath.Join(reviewDir, "review-F2.md")+"\n## Class variants\n- F4.2: the corrected path\n")
 		if code, out, errText := f.run(t, "worker", f.brief, "--amend", "--no-wait"); code != 15 {
 			t.Fatalf("amendment: code=%d out=%s stderr=%s", code, out, errText)
 		}
