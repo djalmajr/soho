@@ -80,6 +80,7 @@ var testEnvExceptions = []testEnvException{
 	{"internal/eval/reviewer_fixture_test.go", "childToolchainEnv", "Environ", "Snapshot for relocated native Go aliases; session families are removed before restricted toolchain overrides."},
 	{"internal/gate/gate_unix_test.go", "TestInterruptingTheGateEndsTheChildGroup", "Getenv", "Read the failure marker and kill mode explicitly supplied by the gate interruption parent fixture."},
 	{"internal/gate/helper_test.go", "helper", "Getenv", "Echo the GATE_PROBE value explicitly assigned by the stdin/environment consumer fixture."},
+	{"internal/gittree/evidence_references_test.go", "init", "Getenv", "The re-executed Git inventory fixture reads only its parent-supplied stream mode to write a record or oversized entry and hold stdout open."},
 	{"internal/hc/terminal_run_test.go", "init", "Getenv", "Dispatch the fake HC role explicitly assigned by the parent fixture before TestMain."},
 	{"internal/kinds/grok_catalog_test.go", "init", "Getenv", "Dispatch the re-executed Grok initialize fixture role explicitly supplied by the parent probe fixture before TestMain."},
 	{"internal/kinds/grok_catalog_test.go", "runGrokInitFixtureRole", "Getenv", "Read only the kind, record directory and exit code explicitly assigned by the parent probe fixture."},
