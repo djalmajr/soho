@@ -77,7 +77,7 @@ func copyFixture(t *testing.T, name string) string {
 
 func fixtureEnv(t *testing.T) []string {
 	t.Helper()
-	return testutil.CleanEnv(t)
+	return testutil.HermeticGitEnv(testutil.CleanEnv(t))
 }
 
 func gitOut(t *testing.T, root string, env []string, args ...string) string {
