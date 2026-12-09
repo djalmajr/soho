@@ -245,7 +245,9 @@ func TestLintCommandUnfilledMutationsWarnEmpty(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	platform.Stdout, platform.Stderr = &stdout, &stderr
 	defer func() { platform.Stdout, platform.Stderr = oldOut, oldErr }()
-	const head = "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\nType: backend\n" +
+	// This fixture exercises only section shape, so it declares no behavior
+	// for the separate result-to-mutation coverage check.
+	const head = "# Goal\nDo the slice.\n# Expected result\nn/a: this fixture checks only the Mutations section\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\nType: backend\n" +
 		"## Risk markers\n- [boundary] b\n- [lifetime] l\n- [shared] s\n- [identity] i\n- [hostile] h\n## Mutations\n"
 	empty := "soho: warning: brief %s 'Mutations' section is empty"
 	cases := []struct {

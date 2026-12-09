@@ -687,6 +687,11 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// message, even in strict mode.
 	if !options.ReadOnly {
 		result.Warnings = append(result.Warnings, TypeSectionWarnings(brief, body)...)
+		// SOH-530: for the same edit-role briefs whose Type: requires a
+		// Mutations section, each Expected result entry is matched to a
+		// mutation naming the same [E<n>] claim ID. Advisory like the
+		// section warnings above: the warnings channel, never the refusal.
+		result.Warnings = append(result.Warnings, mutationClaimWarnings(brief, body, aliases)...)
 	}
 	// A Review: line the wait cannot answer from: a relative or malformed
 	// path (absent to the wait) or a file that does not exist. It is a
@@ -696,6 +701,19 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Review: line that is not an absolute path: %s", brief, text.SanitizeCause(value)))
 		} else if _, statErr := os.Stat(value); statErr != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Review: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
+		}
+	}
+	// SOH-534: an edit-role fix brief (one that declares a Review: line)
+	// lists the neighboring cases the fix must preserve under exactly one
+	// Class variants section. The findings join the fault list: warn warns,
+	// strict refuses, and off returned above. A read-only role and the
+	// paths-only amendment (returned above) keep their behavior.
+	if !options.ReadOnly {
+		for _, finding := range classVariantsFindings(brief, body) {
+			if result.MissingMessage != "" {
+				result.MissingMessage += "; "
+			}
+			result.MissingMessage += finding
 		}
 	}
 	// A review brief without a Baseline: ref leaves the reviewer without
@@ -729,6 +747,56 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	}
 	result.MissingMessage += message
 	return result
+}
+
+// mutationClaimWarnings returns the SOH-530 advisory diagnostics of an
+// edit-role brief whose Type: requires a Mutations section: every Expected
+// result entry should be covered by a mutation naming the same [E<n>] claim ID.
+// The output is grouped: at most the first three uncovered entries in document
+// order, each as its line and canonical ID, then the remaining count. It never
+// prints claim or mutation text and never executes it. Nothing is emitted for
+// complete coverage. The inventory bound is reported instead of implying
+// completeness: a truncated Mutations inventory suppresses the misses it
+// cannot judge (an uninspected mutation may cover them), while a truncated
+// Expected result inventory keeps the precise misses of the retained entries
+// next to its warning. A sole valid n/a in the result section yields no claim.
+// Without a Mutations section the per-Type section warning already names the
+// fault, so coverage adds no per-claim duplicate.
+func mutationClaimWarnings(briefPath, body string, aliases map[string][]string) []string {
+	if !mutationTypes[BriefType(body)] {
+		return nil
+	}
+	if _, _, found := findMutationSection(mutationVisibleLines(strings.Split(body, "\n"))); !found {
+		return nil
+	}
+	coverage := briefMutationClaimCoverage(body, aliases)
+	var out []string
+	if coverage.MutationsTruncated {
+		out = append(out, fmt.Sprintf("brief %s: the Mutations section has more than %d entries; the rest were not inspected, so an uncovered result is not reported as missing its mutation", briefPath, mutationClaimInventoryLimit))
+	}
+	if coverage.ClaimsTruncated {
+		out = append(out, fmt.Sprintf("brief %s: the Expected result section has more than %d entries; only the retained ones were checked", briefPath, mutationClaimInventoryLimit))
+	}
+	if coverage.MutationsTruncated {
+		return out
+	}
+	if len(coverage.Uncovered) == 0 {
+		return out
+	}
+	examples := make([]string, 0, 4)
+	for i, miss := range coverage.Uncovered {
+		if i == 3 {
+			examples = append(examples, fmt.Sprintf("… and %d more", len(coverage.Uncovered)-3))
+			break
+		}
+		if miss.ID == "" {
+			examples = append(examples, fmt.Sprintf("line %d (unlabelled: give it and its mutation the same [E<n>] ID)", miss.Line))
+			continue
+		}
+		examples = append(examples, fmt.Sprintf("line %d [%s]", miss.Line, miss.ID))
+	}
+	out = append(out, fmt.Sprintf("brief %s: Expected result entries without a matching mutation: %s", briefPath, strings.Join(examples, "; ")))
+	return out
 }
 
 // spacedPathHints names the one-line correction for an unquoted Worktree:
