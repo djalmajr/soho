@@ -759,14 +759,16 @@ func listedModelFixture(t *testing.T, install bool, rule fakecli.Rule) (cwd, bin
 // read: the requested provider/model listed by the fake `opencode models`
 // passes; an absent one refuses with the provider's listed models (or none);
 // a list that cannot be obtained (absent CLI, failure, empty output) is
-// unknown. Every obtained case runs exactly one argv-only `models` call in
-// the worker cwd.
+// unknown. Every obtained case that lets the fake answer runs exactly one
+// argv-only `models` call in the worker cwd; a case the deadline kills is
+// proved by the production result instead (see deadlineKilled).
 //
 // The timeout cases pin both budgets: a shared list that outlives five
 // seconds is still cut at 5000 ms, and a private standalone catalog whose
 // allowance is shortened (the production 15 s value is pinned by
 // TestOpenCodeCatalogFor) is cut at its own bound and stays on the unknown
-// path instead of running unbounded.
+// path instead of running unbounded. A successful private case proves the
+// same standalone catalog's exact argv and cwd under its production budget.
 func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -778,6 +780,9 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 		wantState  openCodeListedState
 		wantModels string
 		wantReason string
+		// A deadline can interrupt the fake before it writes its call log.
+		// The successful private case independently proves argv and cwd.
+		skipCallLog bool
 	}{
 		{name: "listed", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/glm-5.3\ntestprovider/test-model\n"}, requested: "testprovider/test-model", wantState: openCodeModelListed},
 		{name: "absent lists the provider models in order", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/deepseek-v4.1-flash\ntestprovider/one\nopencode-go/glm-5.3\ntestprovider/two\n"}, requested: "opencode-go/hy4-flash-free", wantState: openCodeModelNotListed, wantModels: "opencode-go/deepseek-v4.1-flash|opencode-go/glm-5.3"},
@@ -789,7 +794,11 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 		{name: "empty list is unknown", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "\n"}, requested: "p/m", wantState: openCodeModelListUnknown},
 		{name: "absent opencode is unknown", install: false, requested: "p/m", wantState: openCodeModelListUnknown},
 		{name: "shared list still times out at five seconds", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Delay: 5200, Stdout: "p/m\n"}, requested: "p/m", wantState: openCodeModelListUnknown, wantReason: "did not answer within 5000ms"},
-		{name: "private catalog timeout is bounded", install: true, rule: fakecli.Rule{Argv: []string{"models", "--standalone"}, Delay: 600, Stdout: "p/m\n"}, standalone: true, timeoutMS: 300, requested: "p/m", wantState: openCodeModelListUnknown, wantReason: "did not answer within 300ms"},
+		// The rule matches a bare `models` too, so the case does not lean on
+		// the fake's exact-match 127 to notice an argv change: the call log
+		// assertion below is the one that requires `models --standalone`.
+		{name: "private catalog lists in the worker cwd", install: true, rule: fakecli.Rule{Argv: []string{"models"}, ArgvPrefix: true, Stdout: "p/m\n"}, standalone: true, timeoutMS: openCodeStandaloneCatalogTimeoutMS, requested: "p/m", wantState: openCodeModelListed},
+		{name: "private catalog timeout is bounded", install: true, rule: fakecli.Rule{Argv: []string{"models", "--standalone"}, Delay: 600, Stdout: "p/m\n"}, standalone: true, timeoutMS: 300, requested: "p/m", wantState: openCodeModelListUnknown, wantReason: "did not answer within 300ms", skipCallLog: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -814,7 +823,7 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 			if got := strings.Join(check.listedModels, "|"); got != tc.wantModels {
 				t.Fatalf("listedModels=%v want %q", check.listedModels, tc.wantModels)
 			}
-			if !tc.install {
+			if !tc.install || tc.skipCallLog {
 				return
 			}
 			calls, err := fakecli.ReadCalls(filepath.Join(bin, "opencode.calls.jsonl"))
