@@ -1,8 +1,12 @@
 package spawn
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -10,6 +14,8 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/hc"
+	backend "github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/workerexit"
@@ -337,4 +343,251 @@ func TestOpenCodeReceiptFloorIsStartupLimitPlusMargin(t *testing.T) {
 	if openCodeReceiptFloor != 45*time.Second {
 		t.Fatalf("openCodeReceiptFloor = %s, want 45s with the default startup limit", openCodeReceiptFloor)
 	}
+}
+
+// launchCall is one hc CLI launch a spawn made, with the deadline of the
+// context the consumer handed to the transport. hcbackend derives that context
+// from the consumer's own (a 30s backend default at most), so a shorter
+// deadline is exactly the budget the consumer gave the call.
+type launchCall struct {
+	argv        []string
+	at          time.Time
+	deadline    time.Time
+	hasDeadline bool
+}
+
+// spawnHcObserving runs one spawn like spawnHcExitWithLaunch and records every
+// hc CLI launch with its context deadline. onLaunch runs in-process before the
+// fake CLI, so a fixture event (such as publishing a receipt) can be anchored
+// on an exact call instead of a sleep.
+func spawnHcObserving(t *testing.T, bin string, argv []string, ctx *core.Config, env platform.Env, cwd string, conn *fakeSpawnRPCConn, onLaunch func(launchCall)) (exit *platform.ExitError, out, stderr *bytes.Buffer, calls []fakecli.Call, launches []launchCall) {
+	t.Helper()
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	out, stderr = &bytes.Buffer{}, &bytes.Buffer{}
+	platform.Stdout, platform.Stderr = out, stderr
+	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
+
+	client := hc.New(env)
+	client.Connect = conn.Connect
+	origLaunch := client.Launch
+	client.Launch = func(callCtx context.Context, callEnv platform.Env, args ...string) platform.RunResult {
+		call := launchCall{argv: append([]string(nil), args...), at: time.Now()}
+		call.deadline, call.hasDeadline = callCtx.Deadline()
+		launches = append(launches, call)
+		if onLaunch != nil {
+			onLaunch(call)
+		}
+		if len(args) > 0 && (args[0] == "run" || args[0] == "connect") {
+			t.Fatalf("unexpected CLI %s call: %v", args[0], args)
+		}
+		return origLaunch(callCtx, callEnv, args...)
+	}
+	func() {
+		defer func() {
+			if value := recover(); value != nil {
+				if e, ok := value.(*platform.ExitError); ok {
+					exit = e
+				} else {
+					panic(value)
+				}
+			}
+		}()
+		cmdSpawnWithHcStarter(argv, ctx, env, cwd, func(c *core.Config, o *spawnOptions, k string, e platform.Env, a []string) {
+			svc := backend.NewWithClient(e, client)
+			startHcAgentUsingServices(c, o, k, e, a, svc)
+		})
+	}()
+	return exit, out, stderr, hcCallLog(t, bin), launches
+}
+
+// firstJoinGet is the join's first fresh Core read: the first `get t7` launch
+// after the model verification's screen reads. Its deadline carries the
+// worker-exit budget the join consumer really received.
+func firstJoinGet(t *testing.T, launches []launchCall) launchCall {
+	t.Helper()
+	read := false
+	for _, call := range launches {
+		if len(call.argv) == 0 {
+			continue
+		}
+		if call.argv[0] == "read" {
+			read = true
+			continue
+		}
+		if read && call.argv[0] == "get" && len(call.argv) > 1 && call.argv[1] == "t7" {
+			return call
+		}
+	}
+	t.Fatal("the worker-exit join never read the terminal")
+	return launchCall{}
+}
+
+// publishOpenCodeReceipt writes the private receipt a matching supervisor
+// would publish for the fixture's launch: the exact terminal t7 record's
+// supervisor PID and a positive child PID. It mirrors workerexit.writeReceipt
+// (a complete sibling file renamed onto the leaf).
+func publishOpenCodeReceipt(t *testing.T, root string) {
+	t.Helper()
+	if root == "" {
+		t.Error("terminal.run did not expose the private receipt root")
+		return
+	}
+	receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
+		Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
+		SupervisorPID: 54449, ChildPID: 54450,
+	}}
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		t.Errorf("serialize fixture receipt: %v", err)
+		return
+	}
+	if err := platform.AtomicWrite(filepath.Join(root, workerexit.ReceiptFile), string(append(body, '\n'))); err != nil {
+		t.Errorf("publish fixture receipt: %v", err)
+	}
+}
+
+// openCodeJoinFixture is one managed OpenCode Core launch whose effective-model
+// verification spends a known part of the startup allowance and finishes
+// inconclusive: the fixture PATH has no sqlite3, so the database is unreadable
+// at once, and the footer never names a model, so the check retries until its
+// retry window ends.
+type openCodeJoinFixture struct {
+	cwd     string
+	bin     string
+	state   string
+	session string
+	env     platform.Env
+	ctx     *core.Config
+	conn    *fakeSpawnRPCConn
+	runAt   time.Time // when terminal.run reached the RPC connection
+	root    string    // the private receipt root the wrapper argv carries
+}
+
+func newOpenCodeJoinFixture(t *testing.T) *openCodeJoinFixture {
+	t.Helper()
+	f := &openCodeJoinFixture{}
+	f.cwd, f.bin, f.state, f.env, f.ctx = hcSpawnFixture(t, "worker", "opencode")
+	f.session = filepath.Join(f.state, "sX")
+	payload := func(text string) string {
+		b, err := json.Marshal(map[string]any{"text": text, "complete": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: opencodeWorkerRecord("idle")},
+		// The readiness read answers the interactive bar; every later read is
+		// the model check's footer, which never becomes usable.
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0"}, ArgvPrefix: true, Call: 1, Stdout: payload("/repo  3.2K (1%)  ctrl+p commands\n")},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0"}, ArgvPrefix: true, Stdout: payload("hello\n")},
+	)
+	if _, err := fakecli.Install(t, f.bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	f.conn = newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	f.conn.beforeRead = func(frame []byte) {
+		if !strings.Contains(string(frame), "terminal.run") {
+			return
+		}
+		if f.runAt.IsZero() {
+			f.runAt = time.Now()
+		}
+		if root := receiptRootOf(frame); root != "" {
+			f.root = root
+			cleanupWorkerExitRoot(t, root)
+		}
+	}
+	return f
+}
+
+// TestSpawnOpenCodeJoinUsesPostVerificationAllowance proves the Core join
+// consumer of SOH-644 F2 through the normal managed OpenCode spawn: the
+// effective-model verification spends a known part of the startup allowance
+// (its whole footer retry window) and finishes inconclusive, and the
+// worker-exit join that follows consumes what is left.
+func TestSpawnOpenCodeJoinUsesPostVerificationAllowance(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t) // the worker-exit join is the managed supervisor path
+	const callerTimeout = 4 * time.Second
+	// The verification spends about two seconds of the four-second allowance,
+	// so a join that kept the pre-verification allowance would wait about two
+	// seconds longer. The floor is shrunk below the remainder: at its
+	// production 45 s it would raise both budgets to the same value and hide
+	// the stale-budget negative control.
+	oldFloor := openCodeReceiptFloor
+	openCodeReceiptFloor = 250 * time.Millisecond
+	t.Cleanup(func() { openCodeReceiptFloor = oldFloor })
+	argv := []string{"worker", "--model", "provider/model", "--timeout", "4s"}
+
+	t.Run("refusal at the post-verification deadline keeps the terminal and root", func(t *testing.T) {
+		f := newOpenCodeJoinFixture(t)
+		exit, _, stderr, calls, launches := spawnHcObserving(t, f.bin, argv, f.ctx, f.env, f.cwd, f.conn, nil)
+		join := firstJoinGet(t, launches)
+		spent := join.at.Sub(f.runAt)
+		if spent < 1500*time.Millisecond {
+			t.Fatalf("the model verification spent only %s before the join; the fixture must spend a known part of the allowance", spent)
+		}
+		if !strings.Contains(stderr.String(), "could not read the effective model") {
+			t.Fatalf("the model verification did not finish inconclusive: %s", stderr)
+		}
+		if !join.hasDeadline {
+			t.Fatal("the join's Get ran without a deadline")
+		}
+		if got := join.deadline.Sub(f.runAt); got < callerTimeout-500*time.Millisecond || got > callerTimeout+750*time.Millisecond {
+			t.Fatalf("join Get deadline is %s after terminal.run (verification spent %s), want the %s startup allowance minus that verification; a pre-verification allowance would be %s", got, spent, callerTimeout, callerTimeout+spent)
+		}
+		want := fmt.Sprintf("spawn: managed worker-exit terminal 't7' is not registered for this launch: the remaining launch allowance elapsed before the launch receipt was published; the terminal and its private root at %s are preserved for inspection; nothing was registered", f.root)
+		if exit == nil || exit.Code != 4 {
+			t.Fatalf("exit=%v want exit 4", exit)
+		}
+		if exit.Msg != want {
+			t.Fatalf("diagnostic=%q want %q", exit.Msg, want)
+		}
+		if core.RosterLine(f.session, "worker") != "" {
+			t.Fatal("the refused join registered the worker")
+		}
+		for _, call := range calls {
+			if len(call.Argv) > 0 && (call.Argv[0] == "kill" || call.Argv[0] == "rm") {
+				t.Fatalf("the refused join closed the terminal: %v", call.Argv)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(f.root, workerexit.ReceiptFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the refused join left a receipt in the root: %v", err)
+		}
+		if info, err := os.Stat(f.root); err != nil || !info.IsDir() {
+			t.Fatalf("the refused join removed the receipt root: %v", err)
+		}
+	})
+
+	t.Run("matching receipt inside the allowance registers", func(t *testing.T) {
+		f := newOpenCodeJoinFixture(t)
+		sawRead, published := false, false
+		onLaunch := func(call launchCall) {
+			if len(call.argv) == 0 {
+				return
+			}
+			if call.argv[0] == "read" {
+				sawRead = true
+				return
+			}
+			if published || !sawRead || call.argv[0] != "get" || len(call.argv) < 2 || call.argv[1] != "t7" {
+				return
+			}
+			published = true
+			publishOpenCodeReceipt(t, f.root)
+		}
+		exit, out, stderr, _, _ := spawnHcObserving(t, f.bin, argv, f.ctx, f.env, f.cwd, f.conn, onLaunch)
+		if exit != nil {
+			t.Fatalf("exit=%+v stderr=%s", exit, stderr)
+		}
+		if !published {
+			t.Fatal("the join never started; no receipt was published")
+		}
+		if !spawnJSONHasField(t, out.String(), `"status": "ready"`) || !spawnJSONHasField(t, out.String(), `"model_verified": false`) {
+			t.Fatalf("spawn result %s", out.String())
+		}
+		if core.RosterLine(f.session, "worker") == "" {
+			t.Fatal("a matching receipt inside the allowance did not register the worker")
+		}
+	})
 }
