@@ -1010,8 +1010,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	if checkOn {
 		before = readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
-		if whenIdle && (before.State == "working" || piCompacting()) {
-			fmt.Fprintf(platform.Stderr, "soho: dispatch: '%s' is still working; waiting for it to finish before sending (--when-idle)\n", agent)
+		if whenIdle && (before.State == "working" || before.State == "unavailable" || piCompacting()) {
+			// An unreadable state is not a settled worker: say what the
+			// dispatch knows and wait, exactly as it does for "working".
+			if before.State == "unavailable" {
+				fmt.Fprintf(platform.Stderr, "soho: dispatch: the state of '%s' could not be read; waiting until it is idle before sending (--when-idle)\n", agent)
+			} else {
+				fmt.Fprintf(platform.Stderr, "soho: dispatch: '%s' is still working; waiting for it to finish before sending (--when-idle)\n", agent)
+			}
 			started := platform.Now()
 			waitTimeout := parseTimeout(timeoutRaw)
 			if !timeoutGiven {
@@ -1019,31 +1025,43 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 			idleWindow := ceiling.window(time.Duration(waitTimeout)*time.Millisecond, "worker to become idle", 10)
 			deadline := started.Add(idleWindow.duration)
+			// The deadline names the last read: an unreadable state proves
+			// nothing, so it never claims the worker was still working.
 			timedOut := func() {
+				if before.State == "unavailable" {
+					core.DieFriction(fmt.Sprintf("dispatch: could not confirm that '%s' is idle after %s; nothing was sent (--when-idle)", agent, platform.Now().Sub(started)), 9, frictionLogPath, "dispatch")
+				}
 				core.DieFriction(fmt.Sprintf("dispatch: '%s' was still working after %s; nothing was sent (--when-idle)", agent, platform.Now().Sub(started)), 9, frictionLogPath, "dispatch")
 			}
 			for {
-				idleWindow.abort()
-				left := deadline.Sub(platform.Now())
-				if left <= 0 {
-					timedOut()
+				// Poll until a readable state arrives. "unavailable" is not
+				// settled: it keeps polling at the same interval, so a failed
+				// read that returns at once still waits before the next read.
+				for {
+					idleWindow.abort()
+					left := deadline.Sub(platform.Now())
+					if left <= 0 {
+						timedOut()
+					}
+					if before.State != "working" && before.State != "unavailable" && !piCompacting() {
+						break
+					}
+					time.Sleep(min(time.Duration(waitpkg.PollIntervalMs(env))*time.Millisecond, left))
+					idleWindow.abort()
+					left = deadline.Sub(platform.Now())
+					if left <= 0 {
+						continue
+					}
+					before = readState(svc, agent, transport.Call{Timeout: min(herdr.Timeout, left)})
+					idleWindow.abort()
 				}
-				if before.State != "working" && !piCompacting() {
+				if before.State != "idle" && before.State != "done" {
+					// blocked, gone and any other word keep their path.
 					break
 				}
-				time.Sleep(min(time.Duration(waitpkg.PollIntervalMs(env))*time.Millisecond, left))
-				idleWindow.abort()
-				left = deadline.Sub(platform.Now())
-				if left <= 0 {
-					continue
-				}
-				before = readState(svc, agent, transport.Call{Timeout: min(herdr.Timeout, left)})
-				idleWindow.abort()
-			}
-			// Re-read before resuming the normal busy check: a settled pane
-			// may have started another turn or opened a dialog meanwhile.
-			// The read stays inside the budget, and nothing is sent past it.
-			if before.State == "idle" || before.State == "done" {
+				// Re-read before resuming the normal busy check: a settled pane
+				// may have started another turn or opened a dialog meanwhile.
+				// The read stays inside the budget, and nothing is sent past it.
 				idleWindow.abort()
 				left := deadline.Sub(platform.Now())
 				if left <= 0 {
@@ -1054,6 +1072,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				if deadline.Sub(platform.Now()) <= 0 {
 					timedOut()
 				}
+				if before.State != "unavailable" {
+					// The confirming read stands, whether it settled again or
+					// came back working/blocked/gone for the checks below.
+					break
+				}
+				// An unreadable confirming read confirms nothing: poll again,
+				// and any later idle or done gets its own confirming read.
 			}
 		}
 		if !amend && !queue && (before.State == "working" || before.State == "blocked" || piCompacting()) {
