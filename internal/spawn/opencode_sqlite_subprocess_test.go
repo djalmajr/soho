@@ -37,8 +37,8 @@ const (
 	// it would answer with a matching-looking row only long after the
 	// startup deadline.
 	sqliteChildHoldMS = 4000
-	// sqliteReturnSlack is the accepted slack after the original absolute
-	// deadline. It stays below the runner's one-second WaitDelay escalation
+	// sqliteReturnSlack is the accepted slack of the model check after the
+	// original absolute deadline. It stays below the runner's one-second WaitDelay escalation
 	// grace, so neither a child that ignored the cancellation nor a
 	// verification deadline restarted after readiness can pass.
 	sqliteReturnSlack = 500 * time.Millisecond
@@ -144,12 +144,16 @@ func (r sqliteSubprocessRecords) indexOf(want ...string) int {
 // sqliteSubprocessMeasurement is what one fixture spawn recorded about the
 // SQLite child's allowance, all read from the fake logs and the spawn return.
 type sqliteSubprocessMeasurement struct {
-	launch     time.Time // the agent start child's own start, the launch record
-	floor      time.Time // the launch-time floor embedded in the SQL query
-	deadline   time.Time // floor + the caller startup budget
-	sqliteAt   time.Time // the sqlite3 child's own start
-	returned   time.Time // when the spawn returned
-	overrun    time.Duration
+	launch   time.Time // the agent start child's own start, the launch record
+	floor    time.Time // the launch-time floor embedded in the SQL query
+	deadline time.Time // floor + the caller startup budget
+	sqliteAt time.Time // the sqlite3 child's own start
+	// checkEnded is the start of the first Herdr call after the SQLite child
+	// that is not a screen read: the spawn's layout work, which runs only
+	// once the model check has returned.
+	checkEnded time.Time
+	returned   time.Time     // when the spawn returned
+	overrun    time.Duration // checkEnded past the deadline
 	held       time.Duration
 	sqliteArgv []string
 	// readinessReads are the screen reads before the database query (the
@@ -163,7 +167,10 @@ type sqliteSubprocessMeasurement struct {
 // the SQLite child and the return against the same launch instant: the child
 // is the one private read-only query, it starts after the known readiness
 // portion, and it is stopped at the original absolute deadline instead of
-// being given the original full allowance again or the fixture's hold.
+// being given the original full allowance again or the fixture's hold. The
+// deadline binds the model check, so the overrun ends at the first call after
+// it: the layout calls that follow are one process each, and their cost on a
+// slow host says nothing about the SQLite child (SOH-678).
 func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int, stdout, stderr string, m sqliteSubprocessMeasurement) {
 	t.Helper()
 	code, stdout, stderr, _ = runCmdSpawn(t, f, []string{"worker", "--timeout", "2400ms"})
@@ -208,6 +215,9 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 	// (without --lines) follows it.
 	for i, c := range records.calls {
 		if len(c.Argv) < 2 || c.Argv[0] != "agent" || c.Argv[1] != "read" {
+			if m.checkEnded.IsZero() && records.starts[i].After(m.sqliteAt) {
+				m.checkEnded = records.starts[i]
+			}
 			continue
 		}
 		hasLines := false
@@ -230,18 +240,24 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 	if len(m.readinessReads) == 0 {
 		t.Fatalf("no readiness read was recorded: %v", records.calls)
 	}
+	if m.checkEnded.IsZero() {
+		t.Fatalf("no Herdr call followed the model check, so its end is unknown: %v", records.calls)
+	}
 	for _, at := range m.verificationReads {
+		if !at.Before(m.checkEnded) {
+			t.Fatalf("a verification footer read started at %s, after the model check ended at %s", at, m.checkEnded)
+		}
 		if !at.Before(m.deadline) {
 			t.Fatalf("a verification footer read started at %s, after the startup deadline %s", at, m.deadline)
 		}
 	}
 	readiness := m.sqliteAt.Sub(m.launch)
 	m.held = m.returned.Sub(m.sqliteAt)
-	m.overrun = m.returned.Sub(m.deadline)
-	t.Logf("agent_start=%s %q sqlite_start=%s (+%s) sql_floor=%s deadline=%s returned=%s overrun=%s held=%s sqlite_argv=%q",
+	m.overrun = m.checkEnded.Sub(m.deadline)
+	t.Logf("agent_start=%s %q sqlite_start=%s (+%s) sql_floor=%s deadline=%s check_ended=%s overrun=%s returned=%s held=%s sqlite_argv=%q",
 		m.launch.Format(time.RFC3339Nano), records.calls[startIdx].Argv, m.sqliteAt.Format(time.RFC3339Nano), readiness,
 		m.floor.Format(time.RFC3339Nano), m.deadline.Format(time.RFC3339Nano),
-		m.returned.Format(time.RFC3339Nano), m.overrun, m.held, m.sqliteArgv)
+		m.checkEnded.Format(time.RFC3339Nano), m.overrun, m.returned.Format(time.RFC3339Nano), m.held, m.sqliteArgv)
 	if readiness < time.Second {
 		t.Fatalf("the SQLite query began %s after the agent start, want the %dms readiness portion spent first", readiness, sqliteReadinessDelayMS)
 	}
@@ -249,7 +265,7 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 		t.Fatalf("the SQLite child started at %s, after the startup deadline %s", m.sqliteAt, m.deadline)
 	}
 	if m.overrun >= sqliteReturnSlack {
-		t.Fatalf("spawn returned %s after the startup deadline, want under %s: the %dms fixture hold or a verification deadline restarted after readiness was consumed", m.overrun, sqliteReturnSlack, sqliteChildHoldMS)
+		t.Fatalf("the model check ended %s after the startup deadline, want under %s: the %dms fixture hold or a verification deadline restarted after readiness was consumed", m.overrun, sqliteReturnSlack, sqliteChildHoldMS)
 	}
 	if m.held >= time.Duration(sqliteChildHoldMS)*time.Millisecond {
 		t.Fatalf("the SQLite child held the spawn %s, consuming the fixture's %dms fail-safe", m.held, sqliteChildHoldMS)
@@ -298,7 +314,7 @@ func TestOpenCodeSQLiteSubprocess(t *testing.T) {
 		f, dbPath := newSQLiteSubprocessFixture(t, sqliteChildHoldMS, sqliteSubprocessRow, nil)
 		code, stdout, stderr, m := runSQLiteSubprocess(t, f, dbPath)
 		if m.overrun < 0 {
-			t.Fatalf("spawn returned at %s, %s before the startup deadline %s: the SQLite query did not hold for its remaining allowance", m.returned, -m.overrun, m.deadline)
+			t.Fatalf("the model check ended at %s, %s before the startup deadline %s: the SQLite query did not hold for its remaining allowance", m.checkEnded, -m.overrun, m.deadline)
 		}
 		if code != 0 {
 			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
