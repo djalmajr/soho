@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -47,6 +48,101 @@ func TestCleanEnvGivesEachTestItsOwnTMPDIR(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] == "TMPDIR="+inherited {
 		t.Fatalf("TMPDIR entries = %q, want one test-owned directory", got)
+	}
+}
+
+// TestCleanEnvReplacesInheritedXDGRoots simulates a host that exports the XDG
+// roots (the SOH-661 incident): each must be replaced exactly once by a
+// private directory of the test, never inherited.
+// Mutation captured: removing the XDG filter returns the inherited values.
+func TestCleanEnvReplacesInheritedXDGRoots(t *testing.T) {
+	inherited := map[string]string{}
+	for _, key := range []string{"XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+		inherited[key] = t.TempDir()
+		t.Setenv(key, inherited[key])
+	}
+	env := CleanEnv(t)
+	for key, old := range inherited {
+		var got []string
+		for _, item := range env {
+			if name, value, ok := strings.Cut(item, "="); ok && strings.EqualFold(name, key) {
+				got = append(got, value)
+			}
+		}
+		if len(got) != 1 || got[0] == old {
+			t.Fatalf("%s entries = %q; want exactly one private value, not the inherited %q", key, got, old)
+		}
+		info, err := os.Stat(got[0])
+		if err != nil || !info.IsDir() {
+			t.Fatalf("%s=%q is not an existing directory: info=%v err=%v", key, got[0], info, err)
+		}
+	}
+}
+
+// TestCleanEnvXDGRootsCaseAndEmpty covers the boundary: Windows environment
+// names are case-insensitive and an inherited empty value still counts as
+// inherited, so each root is replaced exactly once either way.
+func TestCleanEnvXDGRootsCaseAndEmpty(t *testing.T) {
+	t.Setenv("xdg_data_home", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("Xdg_Cache_Home", t.TempDir())
+	env := CleanEnv(t)
+	for _, key := range []string{"XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+		var got []string
+		for _, item := range env {
+			if name, value, ok := strings.Cut(item, "="); ok && strings.EqualFold(name, key) {
+				got = append(got, value)
+			}
+		}
+		if len(got) != 1 || got[0] == "" {
+			t.Fatalf("%s entries = %q; want exactly one private value", key, got)
+		}
+		if info, err := os.Stat(got[0]); err != nil || !info.IsDir() {
+			t.Fatalf("%s=%q is not an existing directory: info=%v err=%v", key, got[0], info, err)
+		}
+	}
+}
+
+// TestCleanEnvKeepsInheritedGOCACHE: a host GOCACHE is the developer's normal
+// build cache and survives verbatim, exactly once.
+// Mutation captured: dropping the inherited entry makes child go commands rebuild.
+func TestCleanEnvKeepsInheritedGOCACHE(t *testing.T) {
+	inherited := t.TempDir()
+	t.Setenv("GOCACHE", inherited)
+	var got []string
+	for _, item := range CleanEnv(t) {
+		if name, value, ok := strings.Cut(item, "="); ok && strings.EqualFold(name, "GOCACHE") {
+			got = append(got, value)
+		}
+	}
+	if len(got) != 1 || got[0] != inherited {
+		t.Fatalf("GOCACHE entries = %q; want the inherited %q kept once", got, inherited)
+	}
+}
+
+// TestCleanEnvPinsGOCACHEWithoutInheritedValue: with no GOCACHE in the
+// environment, CleanEnv appends the normal go-build cache computed before the
+// XDG roots are replaced, so a private XDG_CACHE_HOME does not force a cold build.
+// Mutation captured: dropping the GOCACHE pin leaves only the private XDG_CACHE_HOME.
+func TestCleanEnvPinsGOCACHEWithoutInheritedValue(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("GOCACHE", "placeholder")
+	if err := os.Unsetenv("GOCACHE"); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		t.Skipf("os.UserCacheDir: %v", err)
+	}
+	want := filepath.Join(cache, "go-build")
+	var got []string
+	for _, item := range CleanEnv(t) {
+		if name, value, ok := strings.Cut(item, "="); ok && strings.EqualFold(name, "GOCACHE") {
+			got = append(got, value)
+		}
+	}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("GOCACHE entries = %q; want the pinned %q", got, want)
 	}
 }
 

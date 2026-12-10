@@ -27,4 +27,5 @@ Keep the report short: cite at most 40 lines of any log in the report; put the w
 - `files`: the changed files, each with what the change documents, listed in a `## Files changed` section. The `wait` reads only the `## Files changed` section when it checks the report's changed-file claims against the recorded tree, so a file the report merely reads or cites elsewhere is never flagged.
 - `claims`: a table with one row per factual claim you wrote or changed — the claim, and its source (`path:line`, or the exact read-only command and what it printed). A claim without a source is not written.
 - `open questions`: claims you could not verify, and gaps the brief left.
+- When a task removes a condition, behavior guard or assertion, report each removal under `## Behavior changes` using a dash bullet ``- `path:old-line`: description``. Use the exact repository-relative path, the line number before the change, and a nonempty visible description of the change. If the task removed none, the section may be omitted.
 </report>

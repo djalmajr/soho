@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
 	"github.com/djalmajr/soho/internal/text"
@@ -491,4 +492,49 @@ func VerifyFailedWarning(agent string, failed, ran int, logDir string) ReportWar
 // and the run disagree.
 func VerifyDivergedWarning(agent string, failed int) ReportWarning {
 	return ReportWarning{WarningVerifyDiverged, fmt.Sprintf("report of '%s' says ok (no partial, env or skipped item) but %d Verify line(s) failed when soho ran them: the report and the run disagree", agent, failed)}
+}
+
+// Warning kinds of the settled evidence-reference audit (SOH-541): one for
+// the contradictions, one for the malformed entries and one for truncation.
+// They are nonfatal like the header warnings and carry no marker.
+const (
+	WarningEvidenceReference = "evidence-reference"
+	WarningEvidenceMalformed = "evidence-malformed"
+	WarningEvidenceTruncated = "evidence-truncated"
+)
+
+// EvidenceReferenceWarnings builds the warnings of one evidence audit in
+// audit order: one naming every contradiction (a fixed result other than
+// verified or not-checked, with its report line), one for the malformed
+// entries and one for truncation. It never quotes source content or command
+// output: a warning carries only report line numbers and the fixed result
+// words. not-checked is an abstention and warns nothing.
+func EvidenceReferenceWarnings(agent string, audit gittree.EvidenceAudit) []ReportWarning {
+	out := []ReportWarning{}
+	contradicted := []string{}
+	for _, check := range audit.Checks {
+		if check.Result == gittree.EvidenceVerified || check.Result == gittree.EvidenceNotChecked {
+			continue
+		}
+		contradicted = append(contradicted, fmt.Sprintf("line %d: %s", check.ReportLine, check.Result))
+	}
+	if len(contradicted) > 0 {
+		out = append(out, ReportWarning{WarningEvidenceReference, fmt.Sprintf("report of '%s' has %d evidence reference(s) that did not check out (%s): read them before commit, push or release", agent, len(contradicted), strings.Join(contradicted, ", "))})
+	}
+	if len(audit.MalformedLines) > 0 {
+		out = append(out, ReportWarning{WarningEvidenceMalformed, fmt.Sprintf("report of '%s' has %d malformed evidence reference line(s) (%s): expected '- Test reference: `path:line` → `name`' or '- Mutation reference: `path:line`'", agent, len(audit.MalformedLines), evidenceLineNumbers(audit.MalformedLines))})
+	}
+	if audit.Truncated {
+		out = append(out, ReportWarning{WarningEvidenceTruncated, fmt.Sprintf("report of '%s' has more evidence reference entries than the checker reads: the extra entries were not checked", agent)})
+	}
+	return out
+}
+
+// evidenceLineNumbers renders one-based report line numbers for a warning.
+func evidenceLineNumbers(lines []int) string {
+	parts := make([]string, len(lines))
+	for i, n := range lines {
+		parts[i] = "line " + strconv.Itoa(n)
+	}
+	return strings.Join(parts, ", ")
 }

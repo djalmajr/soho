@@ -42,6 +42,11 @@ const enterRetryLimit = 3
 var uintPattern = regexp.MustCompile(`^[0-9]+$`)
 var frictionLogFile string
 
+// auditSettledEvidence is the wait's call of the settled evidence audit, a
+// seam for the regression like the other injectable reads: SOH-541 keeps it
+// behind the one parse of the report text.
+var auditSettledEvidence = gittree.AuditSettledEvidenceReferences
+
 // diskWarned keeps the disk-error warning to one line per state dir and
 // agent within one process.
 var diskWarned sync.Map
@@ -1325,12 +1330,68 @@ func WaitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 	return waitFor(agents, sd, ctx, env, timeoutMs, anyDone, false, cwd)
 }
 
-// waitFor is the wait loop. With observe (the child that `wait --wake` runs)
-// the probe loop, the exit codes and every per-agent status are those of a
-// foreground wait, except that a done report is left unsettled: only the
-// observe line is printed, and no settling side effect runs, so the
-// orchestrator's own wait after the wake settles it with every field.
+// evidenceIdentity is the accepted dispatch identity of the settled report:
+// only a current task pointer that names this exact report supplies the
+// stable task report and the recorded role the sidecar must agree with. The
+// role comes from the pointer, never from the sidecar being checked, so a
+// rewritten sidecar cannot validate itself. A missing or disagreeing pointer
+// is the zero identity, and the audit then abstains.
+func evidenceIdentity(report string, pointer *jsonjs.Object) gittree.EvidenceIdentity {
+	if pointer == nil {
+		return gittree.EvidenceIdentity{}
+	}
+	current, ok := sidecarString(pointer, "current")
+	if !ok || current != report {
+		return gittree.EvidenceIdentity{}
+	}
+	stable, ok := sidecarString(pointer, "task_report")
+	if !ok {
+		return gittree.EvidenceIdentity{}
+	}
+	role, ok := sidecarString(pointer, "role")
+	if !ok {
+		return gittree.EvidenceIdentity{}
+	}
+	return gittree.EvidenceIdentity{Current: report, TaskReport: stable, Role: role}
+}
+
+// evidenceReferencesField projects one audit into the additive wait field:
+// every parsed reference in report order, the malformed entry lines and the
+// truncation flag, with empty arrays when there is nothing of one kind.
+func evidenceReferencesField(audit gittree.EvidenceAudit) *jsonjs.Object {
+	checks := make([]any, 0, len(audit.Checks))
+	for _, check := range audit.Checks {
+		checks = append(checks, jsonjs.O("report_line", check.ReportLine, "kind", check.Kind, "path", check.Path, "line", check.Line, "result", check.Result))
+	}
+	malformed := make([]any, 0, len(audit.MalformedLines))
+	for _, n := range audit.MalformedLines {
+		malformed = append(malformed, n)
+	}
+	return jsonjs.O("checks", checks, "malformed_lines", malformed, "truncated", audit.Truncated)
+}
+
+// WaitForWithGuardOrigin is WaitFor with the caller's worktree origin matcher
+// for the read-only behavior guard advisory of a done settlement. The matcher
+// is passed as a value, so this package never imports cli; a nil matcher keeps
+// WaitFor's behavior exactly.
+func WaitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone bool, cwd string, matches gittree.GuardOriginMatcher) int {
+	return waitForWithGuardOrigin(agents, sd, ctx, env, timeoutMs, anyDone, false, cwd, matches)
+}
+
+// waitFor is the wait loop with a nil origin matcher: the behavior guard
+// advisory stays silent.
 func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone, observe bool, cwd string) int {
+	return waitForWithGuardOrigin(agents, sd, ctx, env, timeoutMs, anyDone, observe, cwd, nil)
+}
+
+// waitForWithGuardOrigin is the wait loop. With observe (the child that
+// `wait --wake` runs) the probe loop, the exit codes and every per-agent
+// status are those of a foreground wait, except that a done report is left
+// unsettled: only the observe line is printed, and no settling side effect
+// runs, so the orchestrator's own wait after the wake settles it with every
+// field. matches is used only by the writable, non-observe done settlement;
+// nil disables its advisory.
+func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone, observe bool, cwd string, matches gittree.GuardOriginMatcher) int {
 	if observe {
 		stopSignals := armWakeSignals(agents, int64(timeoutMs), anyDone)
 		defer stopSignals()
@@ -1521,7 +1582,7 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					settle(agent)
 					break
 				}
-				text, _ := core.ReadReportText(sd, agent, report)
+				text, readErr := core.ReadReportText(sd, agent, report)
 				checkReportSize(sd, agent, report)
 				partial := reportscan.PartialCount(text)
 				envCount := reportscan.EnvCount(text)
@@ -1555,6 +1616,16 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 						}
 					}
 				}
+				// SOH-541: the explicit test and mutation references of the
+				// report, checked against the accepted dispatch's worktree.
+				// The report text is parsed once here; a legacy report without
+				// entries keeps the field out and reads no sidecar.
+				var evidenceAudit *gittree.EvidenceAudit
+				if refs := reportscan.EvidenceReferences(text); len(refs.References) > 0 || len(refs.MalformedLines) > 0 || refs.Truncated {
+					audit := auditSettledEvidence(sd, refs, evidenceIdentity(report, pointer), env)
+					evidenceAudit = &audit
+					line.Set("evidence_references", evidenceReferencesField(audit))
+				}
 				if header != nil {
 					line.Set("verdict", header.Verdict)
 					line.Set("findings", header.Findings)
@@ -1584,7 +1655,33 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 				checkSliceTime(sd, agent, report, line, ctx, env)
 				// SOH-587 stage b3: the verify result feeds the warnings and the metrics below.
 				verifyRes := checkVerify(sd, agent, report, role, line, ctx, env)
+				// SOH-537: a read-only advisory over this settlement's accepted
+				// dispatch evidence. It adds one field and one warning only when
+				// removed guards are undisclosed; status, exit code, verdict and
+				// the other audits are unchanged, and it writes no marker.
+				omitted := waitBehaviorOmissions(sd, report, text, readErr == nil, deadline, env, cwd, matches)
+				admitted := false
+				if len(omitted) > 0 {
+					entries := make([]any, len(omitted))
+					for i, omission := range omitted {
+						entries[i] = jsonjs.O("path", omission.Path, "old_line", omission.OldLine, "category", omission.Category)
+					}
+					// The same wait deadline still bounds the advisory after its
+					// work: evidence that became late during the lookup, the
+					// audit or this serialization stays silent.
+					if deadline.Sub(platform.Now()) > 0 {
+						line.Set("behavior_changes_omitted", entries)
+						admitted = true
+					}
+				}
 				jsonLine(line)
+				if admitted {
+					guard := "guards"
+					if len(omitted) == 1 {
+						guard = "guard"
+					}
+					sendWarning(fmt.Sprintf("report of '%s' omits %d removed behavior %s from ## Behavior changes", agent, len(omitted), guard))
+				}
 				for _, warning := range PartialWarnings(agent, partial, envCount) {
 					marker := warning.Kind + "-warned"
 					prev, _ := readWaitFile(sd, agent, marker)
@@ -1600,6 +1697,14 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 					if prev != report {
 						sendWarning(warning.Message)
 						writeWaitFile(sd, agent, marker, report+"\n")
+					}
+				}
+				// SOH-541: the evidence-reference warnings, nonfatal like the
+				// other report warnings: they never change the status, the exit
+				// code or the verdict.
+				if evidenceAudit != nil {
+					for _, warning := range EvidenceReferenceWarnings(agent, *evidenceAudit) {
+						sendWarning(warning.Message)
 					}
 				}
 				// SOH-587 stage b3 (decision 4): with verify=on the failed lines
@@ -1864,6 +1969,47 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 		}
 		pauseForWake(svc, env, deadline, timeoutMs, remaining)
 	}
+}
+
+// waitBehaviorOmissions is the read-only behavior guard advisory of one done
+// settlement: it audits the removed guards of the report's own accepted
+// dispatch sidecar against the report's ## Behavior changes disclosures. It
+// reuses the existing audit, capped sidecar inspection and origin matcher; the
+// remaining wait budget, relative to platform.Now, is the advisory's whole
+// bound, and the audit enforces its own shorter maximum inside it.
+//
+// The advisory belongs to a writable settlement only: with core.Nowrite set it
+// is bypassed. The role is not filtered here: the exact accepted sidecar's
+// read-only role lookup against its recorded worktree is authoritative inside
+// AuditRemovedBehavior, so a caller's cwd or a differently resolved
+// pointer/roster role cannot veto a proven edit.
+//
+// It returns nothing when the matcher is absent, the confined report read
+// failed, the command is read-only, the wait budget is spent, no complete
+// sidecar resolves, or the audit is unavailable (truncated citations, a legacy
+// or unverifiable/moved origin, a canceled context, a failed live check). Zero
+// omissions is an empty result. It writes no marker and changes no state.
+func waitBehaviorOmissions(sd, report, text string, readOK bool, deadline time.Time, env platform.Env, cwd string, matches gittree.GuardOriginMatcher) []gittree.RemovedBehaviorOmission {
+	if matches == nil || !readOK || core.Nowrite(env) {
+		return nil
+	}
+	// Start the advisory context before looking up the sidecar so the lookup
+	// spends the remaining wait budget as well.
+	remaining := deadline.Sub(platform.Now())
+	if remaining <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remaining)
+	defer cancel()
+	sidecar := gittree.SidecarInspect(sd, report)
+	if sidecar == "" || ctx.Err() != nil {
+		return nil
+	}
+	omissions, ok := gittree.AuditRemovedBehavior(ctx, env, sidecar, cwd, text, matches)
+	if !ok {
+		return nil
+	}
+	return omissions
 }
 
 // pauseForWake is the pause between polls (DJA-605 stage 2c): the fixed
@@ -2171,6 +2317,17 @@ func mirrorReport(sd, agent, report string, ctx *core.Config, env platform.Env, 
 }
 
 func CmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
+	return cmdWait(argv, ctx, env, cwd, nil)
+}
+
+// CmdWaitWithGuardOrigin is CmdWait with the caller's worktree origin matcher
+// for the read-only behavior guard advisory of a done settlement. The matcher
+// is passed as a value; a nil matcher keeps CmdWait's behavior exactly.
+func CmdWaitWithGuardOrigin(argv []string, ctx *core.Config, env platform.Env, cwd string, matches gittree.GuardOriginMatcher) int {
+	return cmdWait(argv, ctx, env, cwd, matches)
+}
+
+func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matches gittree.GuardOriginMatcher) int {
 	agents := []string{}
 	timeout := float64(math.NaN())
 	any := false
@@ -2271,7 +2428,7 @@ func CmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 	if wake {
 		return cmdWake(agents, timeout, any, add, ctx, env, cwd, sd)
 	}
-	return waitFor(agents, sd, ctx, env, timeout, any, observe, cwd)
+	return waitForWithGuardOrigin(agents, sd, ctx, env, timeout, any, observe, cwd, matches)
 }
 
 // WorkerCwdStat is the filesystem boundary for cwd checks, injectable in tests.

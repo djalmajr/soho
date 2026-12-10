@@ -122,6 +122,10 @@ An OMP auth broker can scope a current usage request to one provider using `GET 
 Some pi models show a thinking level other than the one asked for; a fresh spawn reads the worker's footer and reports the shown level as `effort_effective` in its JSON (with a warning when it differs from the requested effort).
 - `opencode`: the TUI takes `-m provider/model` and `--auto` (approves permissions not explicitly denied). `--variant` (provider effort) exists only on `opencode run`, so the TUI maps no effort: spawn warns, it does not fail. It draws on the alternate screen: while it works, Herdr refuses a `recent` read (`agent_not_idle`), so the skill reads its visible screen instead; the dispatch finds its prompt there with the wrapped path joined back from opencode's message box.
 
+**OpenCode startup observation.** In `soho spawn` JSON, `model` and `effort` describe the request. A fresh spawn with a requested model reports `model_verified` and includes `effective_model` when it verifies the model. It includes `effective_variant` only when the worker's own footer names a variant for the matching model; the variant can be absent even when the model is verified. A model mismatch closes the new worker and exits 7. If neither source verifies the model, the worker stays ready with `model_verified: false` and a warning.
+
+Verification shares the original startup deadline with launch and readiness. A matching read-only database result permits one footer read of at most 150 ms for the variant; a database mismatch decides immediately. When the database is unreadable, SoHo reads the footer immediately and retries every 150 ms for up to two seconds, within the time left at startup. A footer reply that arrives after its observation deadline does not count.
+
 ### Configuration examples (fictional names)
 
 User config (`~/.config/soho/config`) or project file (`.agents/soho.conf`) — one model and effort per kind, plus a whole lane on a generic kind:

@@ -104,15 +104,17 @@ func waitForFile(path string, timeout time.Duration) error {
 }
 
 // RunTests handles fake CLI re-execution, clears inherited native caller
-// context (HC_TERMINAL_ID and SOHO_TRANSPORT) so legacy test fixtures do not
-// leak ambient session configuration from the invoking environment, runs the
-// package tests, and cleans up a lazily prepared Windows binary after the
-// package finishes.
+// context (HC_TERMINAL_ID and SOHO_TRANSPORT) and the Git redirect and
+// config-injection environment families so legacy test fixtures do not leak
+// ambient session or repository configuration from the invoking environment,
+// runs the package tests, and cleans up a lazily prepared Windows binary after
+// the package finishes.
 func RunTests(m *testing.M, after ...func()) {
 	Main()
 	GuardSuiteRun()
 	_ = os.Unsetenv("HC_TERMINAL_ID")
 	_ = os.Unsetenv("SOHO_TRANSPORT")
+	scrubGitProcessEnv()
 	code := m.Run()
 	if preparedBinary != "" {
 		_ = os.RemoveAll(filepath.Dir(preparedBinary))
@@ -121,6 +123,37 @@ func RunTests(m *testing.M, after ...func()) {
 		callback()
 	}
 	os.Exit(code)
+}
+
+// scrubGitProcessEnv removes the Git environment families that redirect a
+// command to another repository or inject configuration into it: a suite
+// started from a Git hook (or another nested Git invocation) inherits GIT_DIR
+// and friends, so a fixture's `git init <dir>` would re-initialize the host
+// repository, and GIT_CONFIG_PARAMETERS or the COUNT/KEY/VALUE triple could
+// inject core.hooksPath or core.fsmonitor. Keys match case-insensitively (as
+// Windows treats them) and a variable with an empty value is unset too. It
+// mirrors the redirect and injection part of testutil.HermeticGitEnv; global
+// and system config are left alone because fixtures may rely on a fake HOME's
+// global configuration, and per-site testutil.HermeticGitEnv already handles
+// that where used.
+func scrubGitProcessEnv() {
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		switch upper {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+			"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
+			_ = os.Unsetenv(key)
+		default:
+			if strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
+				_ = os.Unsetenv(key)
+			}
+		}
+	}
 }
 
 // suiteRunRefusal reports whether this process must refuse to start the test

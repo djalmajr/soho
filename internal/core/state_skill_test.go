@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -164,7 +165,9 @@ func TestStateDirRefusesTheSkillDir(t *testing.T) {
 		if resolved, err := filepath.EvalSymlinks(skill); err == nil {
 			skill = resolved // git reports the resolved spelling (macOS /tmp)
 		}
-		if out, gitErr := exec.Command("git", "init", "-q", skill).CombinedOutput(); gitErr != nil {
+		initCmd := exec.Command("git", "init", "-q", skill)
+		initCmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
+		if out, gitErr := initCmd.CombinedOutput(); gitErr != nil {
 			t.Fatalf("git init: %s %v", out, gitErr)
 		}
 		if err := os.WriteFile(filepath.Join(skill, ".gitignore"), []byte("# pre-existing\n"), 0o600); err != nil {
@@ -291,7 +294,9 @@ func TestStateRootAndStateDirPathKeepTheSkillGitignoreUntouched(t *testing.T) {
 		if resolved, err := filepath.EvalSymlinks(skill); err == nil {
 			skill = resolved // git reports the resolved spelling (macOS /tmp)
 		}
-		if out, gitErr := exec.Command("git", "init", "-q", skill).CombinedOutput(); gitErr != nil {
+		initCmd := exec.Command("git", "init", "-q", skill)
+		initCmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
+		if out, gitErr := initCmd.CombinedOutput(); gitErr != nil {
 			t.Fatalf("git init: %s %v", out, gitErr)
 		}
 		return root, skill, home
@@ -344,7 +349,9 @@ func TestStateRootAndStateDirPathKeepTheSkillGitignoreUntouched(t *testing.T) {
 		if resolved, err := filepath.EvalSymlinks(proj); err == nil {
 			proj = resolved
 		}
-		if out, gitErr := exec.Command("git", "init", "-q", proj).CombinedOutput(); gitErr != nil {
+		initCmd := exec.Command("git", "init", "-q", proj)
+		initCmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
+		if out, gitErr := initCmd.CombinedOutput(); gitErr != nil {
 			t.Fatalf("git init: %s %v", out, gitErr)
 		}
 		env := platform.Env{"SOHO_SKILL_DIR": skill, "HERDR_WORKSPACE_ID": "ws", "HOME": home, "USERPROFILE": home, "PATH": gitOnlyDir(t)}

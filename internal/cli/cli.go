@@ -726,7 +726,7 @@ func Run(args []string, env platform.Env) (code int) {
 		return code
 	case "wait":
 		core.PressureWarnThrottled(ctx, decisionEnv, commandCwd)
-		return waitpkg.CmdWait(args[1:], ctx, decisionEnv, commandCwd)
+		return waitpkg.CmdWaitWithGuardOrigin(args[1:], ctx, decisionEnv, commandCwd, snapshotOriginMatchesContext)
 	case "status":
 		core.PressureWarnThrottled(ctx, decisionEnv, commandCwd)
 		return waitpkg.CmdStatus(args[1:], ctx, decisionEnv, commandCwd)

@@ -267,9 +267,18 @@ func TestFixtureIsolation(t *testing.T) {
 		for key, want := range map[string]string{
 			"HOME": filepath.Join(root, "home"), "USERPROFILE": filepath.Join(root, "home"),
 			"XDG_CONFIG_HOME": filepath.Join(root, "conf"),
+			"XDG_DATA_HOME":   filepath.Join(root, "data"),
+			"XDG_STATE_HOME":  filepath.Join(root, "state"),
+			"XDG_CACHE_HOME":  filepath.Join(root, "cache"),
 		} {
 			if got := os.Getenv(key); got != want {
 				t.Fatalf("package %s=%q; want TestMain directory %q", key, got, want)
+			}
+		}
+		// These redirect a child git init/add into the host repository.
+		for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"} {
+			if _, set := os.LookupEnv(key); set {
+				t.Fatalf("package %s is set; TestMain must unset it", key)
 			}
 		}
 		trap := t.TempDir()
