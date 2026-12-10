@@ -352,6 +352,28 @@ func TestDispatchWhenIdleUnreadableDeadlineNamesTheLastRead(t *testing.T) {
 	}
 }
 
+// A read that fails at once still waits one poll interval before the next
+// one: an unreadable worker never turns the wait into a busy loop.
+func TestDispatchWhenIdleUnreadableStatePausesBetweenReads(t *testing.T) {
+	f := newBusyDispatchFixture(t)
+	t.Logf("fixture_root=%s", f.root)
+	f.openPointer(t)
+	f.env["SOHO_WAIT_POLL_MS"] = "200"
+	oldNow := platform.Now
+	base, start := time.Date(2026, 10, 3, 15, 26, 48, 0, time.UTC), time.Now()
+	platform.Now = func() time.Time { return base.Add(time.Since(start)) }
+	t.Cleanup(func() { platform.Now = oldNow })
+	f.install(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Code: 1}})
+	code, out, stderr := f.run(t, "worker", f.brief, "--when-idle", "--no-wait", "--timeout", "1s")
+	if code != 9 || out != "" {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	// The first read plus at most one per 200 ms of the one-second wait.
+	if reads := countArgvPrefix(f.calls(t), []string{"agent", "get"}); reads < 2 || reads > 6 {
+		t.Fatalf("agent get calls=%d; want 2 to 6 with a 200ms pause in a 1s wait", reads)
+	}
+}
+
 // An unreadable first read proves nothing either: the dispatch says so on
 // stderr instead of the "still working" line and waits for the worker.
 func TestDispatchWhenIdleFirstReadUnreadableStillWaits(t *testing.T) {
