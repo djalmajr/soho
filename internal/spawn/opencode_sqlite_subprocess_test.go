@@ -244,7 +244,7 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 		t.Fatalf("no Herdr call followed the model check, so its end is unknown: %v", records.calls)
 	}
 	for _, at := range m.verificationReads {
-		if !at.Before(m.checkEnded) {
+		if at.After(m.checkEnded) {
 			t.Fatalf("a verification footer read started at %s, after the model check ended at %s", at, m.checkEnded)
 		}
 		if !at.Before(m.deadline) {
