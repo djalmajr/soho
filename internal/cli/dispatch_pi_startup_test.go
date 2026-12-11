@@ -25,8 +25,21 @@ const piAuthSelectorScreen = "Select authentication method for Radius:\n" +
 
 const piComposerScreen = "model • high • ~/Developer/djalmajr/soho\n❯ \n"
 
+// piDispatchWantMessage is the submit-failed wording: the send was
+// refused before reaching the terminal, so "nothing was sent" holds.
 func piDispatchWantMessage(terminal string) string {
 	return "dispatch: pi is asking how to sign in (authentication selector) in 'worker'; press Escape in the worker terminal (hc keys " + terminal + " esc) or sign in yourself, then dispatch again; nothing was sent"
+}
+
+// piReachedWantMessage is the not-received wording (F1): the prompt was
+// already typed toward the selector, so it must never claim nothing was
+// sent; the hc keys hint rides only on hc.
+func piReachedWantMessage(hc bool) string {
+	keys := "press Escape in the worker terminal"
+	if hc {
+		keys += " (hc keys worker esc)"
+	}
+	return "dispatch: pi is showing its authentication selector in 'worker'; the prompt may have reached it — check the terminal, " + keys + " or sign in yourself, then dispatch again"
 }
 
 func TestDispatchPiSelectorExplainedLegacyOnNotReceived(t *testing.T) {
@@ -35,8 +48,8 @@ func TestDispatchPiSelectorExplainedLegacyOnNotReceived(t *testing.T) {
 	if code != 15 {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, errText)
 	}
-	if !strings.Contains(errText, piDispatchWantMessage("worker")) {
-		t.Fatalf("stderr missing the pi sign-in message: %q", errText)
+	if !strings.Contains(errText, piReachedWantMessage(false)) || strings.Contains(errText, "nothing was sent") {
+		t.Fatalf("stderr missing the true reached message (or claims nothing was sent): %q", errText)
 	}
 	if !strings.Contains(out, `"wait_status":"not-received"`) {
 		t.Fatalf("stdout missing not-received: %s", out)
@@ -74,7 +87,7 @@ func TestDispatchHcPiSelectorExplainedOnFailure(t *testing.T) {
 		wantCode     int
 		wantTerminal string
 	}{
-		{name: "not received with selector", screen: piAuthSelectorScreen, wantCode: 15, wantTerminal: "worker"},
+		{name: "not received with selector", screen: piAuthSelectorScreen, wantCode: 15, wantTerminal: "reached"},
 		{name: "still starting with selector", screen: piAuthSelectorScreen, stillStart: true, wantCode: 4, wantTerminal: "t7"},
 		{name: "not received with composer", screen: piComposerScreen, wantCode: 15},
 	} {
@@ -104,8 +117,14 @@ func TestDispatchHcPiSelectorExplainedOnFailure(t *testing.T) {
 				t.Fatalf("exit=%d want=%d stdout=%q stderr=%q", code, tc.wantCode, out, errText)
 			}
 			if tc.wantTerminal != "" {
-				if !strings.Contains(errText, piDispatchWantMessage(tc.wantTerminal)) {
-					t.Fatalf("stderr missing the selector message: %q", errText)
+				want := piDispatchWantMessage(tc.wantTerminal)
+				if tc.wantTerminal == "reached" {
+					want = piReachedWantMessage(true)
+				} else if !strings.Contains(errText, "nothing was sent") {
+					t.Fatalf("submit-failed selector message lost its nothing-was-sent truth: %q", errText)
+				}
+				if !strings.Contains(errText, want) || (tc.wantTerminal == "reached" && strings.Contains(errText, "nothing was sent")) {
+					t.Fatalf("stderr missing the selector message (or claims nothing was sent): %q", errText)
 				}
 				if !strings.Contains(out, `"wait_status":"not-received"`) && !tc.stillStart {
 					t.Fatalf("stdout missing not-received: %s", out)
@@ -128,6 +147,56 @@ func TestDispatchHcPiSelectorExplainedOnFailure(t *testing.T) {
 			}
 			if sends != 1 {
 				t.Fatalf("sends=%d, want 1", sends)
+			}
+			f.assertHcNeverTouchedHerdr(t)
+		})
+	}
+}
+
+// F3: the hc failure-time selector explanation is pinned to kind == pi
+// at both failure sites. A grok worker showing the same selector screen
+// keeps the original failure message on the not-received path (exit 15)
+// and on the still-starting submit-failed path (exit 4).
+func TestDispatchHcNonPiSelectorScreenKeepsOriginalFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		stillStart bool
+		wantCode   int
+		wantText   string
+	}{
+		{name: "not received", wantCode: 15, wantText: "was not received after no turn started under hc"},
+		{name: "still starting", stillStart: true, wantCode: 4, wantText: "still starting: its output has not settled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]any{"text": piAuthSelectorScreen, "complete": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := fakecli.Rule{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`}
+			if tc.stillStart {
+				send.Stdout = ""
+				send.Code = 5
+				send.Stderr = `{"error":{"kind":"unavailable","message":"worker is still starting: its output has not settled"}}`
+			}
+			f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
+				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
+				send,
+				{Argv: []string{"read", "worker"}, ArgvPrefix: true, Stdout: string(payload)},
+			}...))
+			roster := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n" +
+				"worker\tt7\tgrok\timplementer\txai\t0\t\tnow\t\ttask\timplementer\t\t\t\thigh\n"
+			if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+			if code != tc.wantCode {
+				t.Fatalf("exit=%d want=%d stdout=%q stderr=%q", code, tc.wantCode, out, errText)
+			}
+			if strings.Contains(errText, "authentication selector") || strings.Contains(out, "authentication selector") {
+				t.Fatalf("non-pi worker got the pi selector explanation: out=%s stderr=%q", out, errText)
+			}
+			if !strings.Contains(errText, tc.wantText) && !strings.Contains(out, tc.wantText) {
+				t.Fatalf("original failure message lost: want %q in out=%s stderr=%q", tc.wantText, out, errText)
 			}
 			f.assertHcNeverTouchedHerdr(t)
 		})

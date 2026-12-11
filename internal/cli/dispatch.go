@@ -3358,7 +3358,9 @@ func piNotReceivedScreen(env platform.Env, agent string) (cause, selectorMsg str
 		return "", ""
 	}
 	if ev := startup.EvaluatePiLogin(screen, true); ev.Refuses() {
-		return "", piSelectorMessage(agent, agent)
+		// The prompt was already typed toward this screen, so the
+		// reached wording must not claim nothing was sent (F1).
+		return "", piSelectorReachedMessage(agent, env.Get("SOHO_TRANSPORT") == "hc")
 	}
 	line := spawn.PiKeyErrorLine(screen)
 	if line == "" {
@@ -3389,8 +3391,22 @@ func piFailureScreen(env platform.Env, agent string) (string, bool) {
 	return reply.Value, true
 }
 
-// piSelectorMessage is the SOH-685 selector explanation shared by the
-// failure-time paths (not-received and submit-failed).
+// piSelectorReachedMessage is the not-received selector explanation:
+// the prompt already went to the terminal, so it says the prompt may
+// have reached the selector instead of claiming nothing was sent (F1).
+// The hc keys hint rides only on the hc transport, whose terminal the
+// agent name addresses.
+func piSelectorReachedMessage(agent string, hc bool) string {
+	keys := "press Escape in the worker terminal"
+	if hc {
+		keys += fmt.Sprintf(" (hc keys %s esc)", agent)
+	}
+	return fmt.Sprintf("dispatch: pi is showing its authentication selector in '%s'; the prompt may have reached it — check the terminal, %s or sign in yourself, then dispatch again", agent, keys)
+}
+
+// piSelectorMessage is the submit-failed selector explanation: the send
+// was refused before reaching the terminal, so "nothing was sent" is
+// true there (F1).
 func piSelectorMessage(agent, terminal string) string {
 	if terminal == "" {
 		terminal = "<terminal>"

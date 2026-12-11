@@ -16,11 +16,30 @@ func TestEvaluatePiLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	statusFixture, err := os.ReadFile("testdata/pi-auth-selector-status.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
 	const titleOnly = "Select authentication method for Radius:\n\n ↑↓ navigate  enter select  esc cancel\n"
 	const composer = "model • high • ~/Developer/djalmajr/soho\n❯ \n"
 	// A previous login in scrollback above a live composer: the selector
-	// block is followed by more than the two footer lines the tail bound
-	// allows, so the frame belongs to the composer, not the selector.
+	// block is followed by more than the three footer/status lines the
+	// tail bound allows, so the frame belongs to the composer.
+	// F2: the last title decides. An older complete selector above a
+	// bare newer title must not refuse on the older block's options;
+	// the reverse (bare older title, live selector below) must refuse.
+	const olderSelectorBareNewerTitle = "Select authentication method for Radius:\n" +
+		"→ Sign in with an account\n" +
+		"  Sign in with an API key\n" +
+		"↑↓ navigate  enter select  esc cancel\n" +
+		"Select authentication method:\n" +
+		"model • high\n"
+	const bareOlderTitleLiveSelector = "Select authentication method:\n" +
+		"some composer text\n" +
+		"Select authentication method for Radius:\n" +
+		"→ Sign in with an account\n" +
+		"↑↓ navigate  enter select  esc cancel\n" +
+		"model • high\n"
 	const scrollback = "Select authentication method for Radius:\n" +
 		"→ Sign in with an account\n" +
 		"  Sign in with an API key\n" +
@@ -39,6 +58,10 @@ func TestEvaluatePiLogin(t *testing.T) {
 		{"title only", titleOnly, true, false},
 		{"composer", composer, true, false},
 		{"scrollback above composer", scrollback, true, false},
+		{"older selector above bare title", olderSelectorBareNewerTitle, true, false},
+		{"bare title above live selector", bareOlderTitleLiveSelector, true, true},
+		{"selector with extension status line", string(statusFixture), true, true},
+		{"selector plus four trailing lines", string(statusFixture) + "one more line\n", true, false},
 		{"quoted selector", "> Select authentication method for Radius:\n> → Sign in with an account\n", true, false},
 		{"option without title", "→ Sign in with an account\n", true, false},
 		{"read failure", string(fixture), false, false},

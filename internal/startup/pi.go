@@ -57,9 +57,11 @@ blockDone:
 		return observed
 	}
 	// Bound: the selector must own the tail of the visible frame. At most
-	// two non-empty lines (the footer) may follow the block; anything
-	// more is a live composer under a previous login's scrollback.
-	if len(lines)-1-end > 2 {
+	// three non-empty lines may follow the block (pi's two-line footer
+	// plus one extension status line); anything more is a live composer
+	// under a previous login's scrollback. (F4: the bound was two, one
+	// short whenever an extension sets a footer status.)
+	if len(lines)-1-end > 3 {
 		return observed
 	}
 	return Evaluation{Verdict: VerdictBlocked, Reason: ReasonSignInRequired, Source: SourceVisible}
