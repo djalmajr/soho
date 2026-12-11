@@ -3536,7 +3536,7 @@ func emitDispatchResult(agent, role, kind, composed, report, taskReport, status 
 	}
 	out.Set("auto_approved", approved)
 	if last != nil {
-		for _, key := range []string{"question", "lane", "model", "match", "renewal", "cause", "retries", "compact", "startup_evidence", "head_moved", "diff_stat", "outside_owned", "cited_unchanged", "committed_during_task"} {
+		for _, key := range []string{"question", "lane", "model", "match", "renewal", "cause", "next", "refused", "retries", "compact", "startup_evidence", "head_moved", "diff_stat", "outside_owned", "cited_unchanged", "committed_during_task"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}
@@ -3559,6 +3559,18 @@ func emitDispatchResult(agent, role, kind, composed, report, taskReport, status 
 	case "timeout":
 		core.Warn(fmt.Sprintf("timeout waiting for the report of '%s'; it may still be working. Run: soho wait %s", agent, agent), frictionLogPath, "dispatch")
 		return 9
+	case "looping":
+		// SOH-683 decision 5: a looping worker forwards like the
+		// ended-without-a-report settlement — its status, cause and the
+		// lane-fallback next command — and exits 6.
+		next, _ := out.Get("next")
+		if next != nil && fmt.Sprint(next) != "" {
+			core.Warn(fmt.Sprintf("agent '%s' is repeating the same text without tool calls; run: %v", agent, next), frictionLogPath, "dispatch")
+		} else {
+			cause, _ := out.Get("cause")
+			core.Warn(fmt.Sprintf("agent '%s': %v", agent, cause), frictionLogPath, "dispatch")
+		}
+		return 6
 	case "settled-no-report", "gone":
 		if status == "settled-no-report" {
 			core.Warn(fmt.Sprintf("agent '%s' settled without writing %s; collect will fall back to terminal output", agent, report), frictionLogPath, "dispatch")

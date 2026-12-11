@@ -1405,6 +1405,9 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 	// every wait run, also one whose workers never settle (SOH-588).
 	nudgeMax(ctx, env)
 	nudgeIdleSeconds(ctx, env)
+	// loop_detect_minutes resolves once up front too, so an invalid value
+	// warns in every wait run (SOH-683), like the nudge keys.
+	loopMinutes := loopDetectMinutes(ctx, env)
 	started := platform.Now()
 	deadline := started.Add(time.Duration(timeoutMs * float64(time.Millisecond)))
 	remaining := append([]string(nil), agents...)
@@ -1423,6 +1426,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 	// and a stable phase is not repeated on every poll.
 	seenCollab := map[string]string{}
 	idleAlerts := map[string]*idleAlert{}
+	loopSamplers := map[string]*loopSampler{}
 	queuedAlerts := map[queuedAlertIdentity]bool{}
 	claudeStreams := map[string]claudeStreamProbe{}
 	idleMinutes := idleAlertMinutes(ctx, env)
@@ -1566,6 +1570,28 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			// a warn never resurfaces on a later one.
 			if m := alert.takeWarnedMinutes(); m > 0 {
 				writeWaitFile(sd, agent, "idle-alert", fmt.Sprintf("%s\t%d\t%d\n", task, m, now.Unix()))
+			}
+			// SOH-683: sample the frame the probe already read for loop
+			// detection — no screen read beyond the probe/idle sample, and
+			// only while working. The persisted record under the loop lock
+			// bounds sampling to one per minute across processes.
+			loopRes := loopResult{}
+			loopScreen := ""
+			if tag == "working" {
+				ls := loopSamplers[agent]
+				if ls == nil {
+					ls = &loopSampler{}
+					loopSamplers[agent] = ls
+				}
+				if loopMinutes > 0 && len(sample.frames) > 0 {
+					loopScreen = sample.frames[len(sample.frames)-1]
+					loopRes = ls.sample(sd, agent, task, loopScreen, rosterKind(sd, agent), now, loopMinutes)
+				}
+			} else if ls := loopSamplers[agent]; ls != nil {
+				ls.resetRun(sd, agent, task)
+			}
+			if loopRes.looping {
+				tag = "looping"
 			}
 			switch tag {
 			case "done":
@@ -1744,6 +1770,22 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				if WaitRank(7) > WaitRank(rc) {
 					rc = 7
 				}
+			case "looping":
+				// SOH-683 decision 3: settle the looping worker with the
+				// ended-without-a-report exit (6) and the lane-fallback
+				// advice. wait never runs reopen itself and never sends
+				// keys; the warning is suppressed when a sharing wait
+				// already recorded this task's detection.
+				next := fallbackForRole(sd, agent, ctx, env, cwd, TaskRole(sd, agent))
+				cause := fmt.Sprintf("repeating the same text without tool calls for %d minutes", loopRes.minutes)
+				jsonLine(jsonjs.O("agent", agent, "status", "looping", "report", report, "screen", lastNonEmpty(loopScreen, 20), "cause", cause, "next", next))
+				settle(agent)
+				if !loopRes.alreadyDetected {
+					sendWarning(fmt.Sprintf("agent '%s' is repeating the same text without tool calls for %d minutes; run: %s", agent, loopRes.minutes, next))
+				}
+				if WaitRank(6) > WaitRank(rc) {
+					rc = 6
+				}
 			case "gone":
 				jsonLine(jsonjs.O("agent", agent, "status", "gone", "report", report))
 				settle(agent)
@@ -1807,11 +1849,22 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				if WorkerCwdGone(workerCwd) {
 					line.Set("cause", "; its working directory "+workerCwd+" no longer exists")
 				}
+				settledNext := false
 				if marker, cause, next := refusalAtSettlement(sd, agent, ctx, env, cwd, TaskRole(sd, agent), svc); marker != "" {
 					line.Set("cause", cause)
 					line.Set("refused", true)
 					line.Set("next", next)
+					settledNext = true
 					sendWarning(fmt.Sprintf("the provider refused the task of '%s' (%s); run: %s", agent, marker, next))
+				}
+				if !settledNext {
+					// SOH-683 decision 4: an early stop without a refusal
+					// marker still routes to the lane fallback. The
+					// existing cause (cwd gone, or the nudge stalled cause
+					// below) and exit 6 are unchanged.
+					next := fallbackForRole(sd, agent, ctx, env, cwd, TaskRole(sd, agent))
+					line.Set("next", next)
+					sendWarning(fmt.Sprintf("agent '%s' stopped without a report; to retry on the lane fallback, run: %s", agent, next))
 				}
 				if stalled > 0 {
 					// SOH-588 decision 6: the push budget is spent and the

@@ -28,8 +28,11 @@ var idleClockLine = regexp.MustCompile(`(?i)^[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?
 var idleModelFooter = regexp.MustCompile(`^\[[^\]]+\]\s+[█░▒▓▁-▉]+\s+[0-9]+%\s+\[(?:5h|7d):[^\]]*\](?:\s+\[[^\]]*\])*\s*$`)
 var idleSpinner = regexp.MustCompile(`^[ \t]*[\x{2800}-\x{28ff}◐◑◒◓✢✳✶✻✽]+[ \t]*`)
 
-// Status patterns apply only to the bottom UI block. History stays verbatim.
-func idleFingerprint(screen, kind string) [32]byte {
+// idleRegionLines returns the fingerprint region lines: history cut at the
+// kind's composer region, with trailing bottom-UI lines (timers, spinners,
+// counters) stripped. Status patterns apply only to the bottom UI block.
+// History stays verbatim. SOH-683's loop sampler reads this same region.
+func idleRegionLines(screen, kind string) []string {
 	screen = strings.ReplaceAll(idleANSI.ReplaceAllString(screen, ""), "\r\n", "\n")
 	lines := strings.Split(screen, "\n")
 	end := len(lines)
@@ -60,7 +63,12 @@ func idleFingerprint(screen, kind string) [32]byte {
 	for i := len(queued) - 1; i >= 0; i-- {
 		kept = append(kept, queued[i])
 	}
-	return sha256.Sum256([]byte(strings.Join(kept, "\n")))
+	return kept
+}
+
+// Status patterns apply only to the bottom UI block. History stays verbatim.
+func idleFingerprint(screen, kind string) [32]byte {
+	return sha256.Sum256([]byte(strings.Join(idleRegionLines(screen, kind), "\n")))
 }
 
 var idleWorkingLine = regexp.MustCompile(`(?i)^(?:[•·]\s*)?(?:working|thinking|booping|cooking|cogitating)(?:…|\.{3})?(?:\s*\([^)]*\))?(?:\s*· Running hooks)?$`)

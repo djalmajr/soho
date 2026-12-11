@@ -127,6 +127,11 @@ var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 // pinned by the frozen parity oracle; config set and config get accept them.
 var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
 
+// loopKeys is the SOH-683 loop-detection key. Like nudgeKeys it stays out of
+// ConfigScalarKeys, so `soho config` keeps the row order pinned by the frozen
+// parity oracle; config set and config get accept it.
+var loopKeys = []string{"loop_detect_minutes"}
+
 // KnownKinds mirrors kinds.KnownKinds as the active worker catalog; the
 // retired Cursor and Gemini CLI entries left both lists in 0.5.0, and
 // agentexec.RetiredKind is the single rule that refuses them on config
@@ -549,6 +554,11 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range loopKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	return dottedKeyRE.MatchString(key)
 }
 
@@ -620,6 +630,10 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return decimalRE.MatchString(value) && err == nil
 	case key == "nudge_max":
 		// A non-negative integer; 0 disables the stalled-worker nudge (SOH-588).
+		_, err := strconv.ParseInt(value, 10, 64)
+		return decimalRE.MatchString(value) && err == nil
+	case key == "loop_detect_minutes":
+		// A non-negative integer; 0 turns loop detection off (SOH-683).
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
 	case key == "nudge_idle_seconds":

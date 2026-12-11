@@ -189,7 +189,11 @@ func TestWaitSettledNoReportRefusalUsesTheReviewFallback(t *testing.T) {
 	f.assertNoHerdr(t)
 }
 
-func TestWaitSettledNoReportWithoutAMarkerKeepsTheOldLine(t *testing.T) {
+func TestWaitSettledNoReportWithoutAMarkerGetsTheEarlyStopNext(t *testing.T) {
+	// SOH-683 decision 4: a marker-less early stop no longer keeps the
+	// bare line — it carries the lane-fallback next for the role (the
+	// fixture's edit role with no configured fallback names codex for a
+	// claude worker) and the early-stop warning, but no refused claim.
 	f := newHcWakeFixture(t, "1", "none")
 	f.installHc(t,
 		fakecliRuleGetWorker(hcWakeIdle7),
@@ -202,9 +206,16 @@ func TestWaitSettledNoReportWithoutAMarkerKeepsTheOldLine(t *testing.T) {
 	if !strings.Contains(out, `"status":"settled-no-report"`) {
 		t.Fatalf("out=%q", out)
 	}
-	for _, key := range []string{"refused", "next", "the provider refused"} {
+	wantNext := "soho reopen worker --kind codex --redispatch"
+	if !strings.Contains(out, `"next":"`+wantNext+`"`) {
+		t.Fatalf("out=%q, want the early-stop next %q", out, wantNext)
+	}
+	if !strings.Contains(stderr, "agent 'worker' stopped without a report; to retry on the lane fallback, run: "+wantNext) {
+		t.Fatalf("stderr=%q, want the early-stop warning", stderr)
+	}
+	for _, key := range []string{"refused", "the provider refused"} {
 		if strings.Contains(out+stderr, key) {
-			t.Fatalf("a quiet screen added %q: out=%q stderr=%q", key, out, stderr)
+			t.Fatalf("a quiet screen claimed a refusal (%q): out=%q stderr=%q", key, out, stderr)
 		}
 	}
 	f.assertNoHerdr(t)
