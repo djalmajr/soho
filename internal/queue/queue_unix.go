@@ -95,13 +95,12 @@ func slotRecordPath(dir string, n int) string {
 }
 func scanLockPath(dir string) string { return filepath.Join(dir, "scan.lock") }
 
-// writeJSONAtomic writes data to a fresh O_EXCL temp file (0600) in path's
-// directory and renames it over path, so a scanner never reads a partial
-// file and a link at path is replaced, never followed.
-func writeJSONAtomic(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+// writeTempJSON writes data to a fresh O_EXCL temp file (0600) named
+// .tmp-* in dir and returns its path; the caller publishes or removes it.
+func writeTempJSON(dir string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmp := f.Name()
 	fail := func(err error) error {
@@ -110,13 +109,25 @@ func writeJSONAtomic(path string, data []byte) error {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
-		return fail(err)
+		return "", fail(err)
 	}
 	if err := f.Chmod(0o600); err != nil {
-		return fail(err)
+		return "", fail(err)
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
+}
+
+// writeJSONAtomic writes data to a fresh O_EXCL temp file (0600) in path's
+// directory and renames it over path, so a scanner never reads a partial
+// file and a link at path is replaced, never followed. Holder records use
+// it: one writer per slot, under the scan lock.
+func writeJSONAtomic(path string, data []byte) error {
+	tmp, err := writeTempJSON(filepath.Dir(path), data)
+	if err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -124,6 +135,36 @@ func writeJSONAtomic(path string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+// cleanupStaleTemps removes .tmp-* files in dir whose modification time is
+// older than 5 minutes relative to now. Called under the scan lock by
+// TryAcquire and Read; a live writer's temp file is seconds old at most,
+// so only crash orphans are collected. Foreign files are left alone.
+func cleanupStaleTemps(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-5 * time.Minute)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), ".tmp-") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func (r resolvedOptions) cleanupStaleTemps() {
+	now := r.now()
+	cleanupStaleTemps(waitingDir(r.dir), now)
+	cleanupStaleTemps(slotsDir(r.dir), now)
 }
 
 // Enqueue writes a waiting ticket for the current process and returns it.
@@ -141,34 +182,43 @@ func Enqueue(o Options, p Priority, label, project string) (*Ticket, error) {
 	pid := os.Getpid()
 	identity, _ := r.liveness(pid)
 	arrival := r.now().UTC()
-	for {
+	// Publish without clobbering: write a temp file, then os.Link it onto
+	// the final name; Link fails with EEXIST instead of overwriting, so
+	// concurrent enqueues at the same arrival (same pid, same ns) bump the
+	// arrival by 1ns and retry rather than losing a ticket. The temp file
+	// is always removed.
+	for attempt := 0; attempt < 10000; attempt++ {
 		name := ticketName(p, arrival, pid)
 		final := filepath.Join(waitingDir(r.dir), name)
-		if _, err := os.Lstat(final); errors.Is(err, os.ErrNotExist) {
-			t := Ticket{
-				Name:     name,
-				Priority: p,
-				Arrival:  arrival,
-				PID:      pid,
-				Identity: identity,
-				Label:    label,
-				Project:  project,
-				dir:      r.dir,
-			}
-			data, err := json.Marshal(ticketFromTicket(t))
-			if err != nil {
-				return nil, err
-			}
-			if err := writeJSONAtomic(final, data); err != nil {
-				return nil, err
-			}
-			return &t, nil
-		} else if err != nil {
+		t := Ticket{
+			Name:     name,
+			Priority: p,
+			Arrival:  arrival,
+			PID:      pid,
+			Identity: identity,
+			Label:    label,
+			Project:  project,
+			dir:      r.dir,
+		}
+		data, err := json.Marshal(ticketFromTicket(t))
+		if err != nil {
 			return nil, err
 		}
-		// Same pid and arrival namespace already taken: nudge by 1ns.
+		tmp, err := writeTempJSON(waitingDir(r.dir), data)
+		if err != nil {
+			return nil, err
+		}
+		linkErr := os.Link(tmp, final)
+		_ = os.Remove(tmp)
+		if linkErr == nil {
+			return &t, nil
+		}
+		if !errors.Is(linkErr, os.ErrExist) {
+			return nil, linkErr
+		}
 		arrival = arrival.Add(time.Nanosecond)
 	}
+	return nil, fmt.Errorf("queue: could not publish ticket for pid %d after 10000 attempts", pid)
 }
 
 func (t *Ticket) filePath() string {
@@ -349,39 +399,90 @@ func openSlotFile(path string) (*os.File, error) {
 	return f, nil
 }
 
-// tryFlock attempts a non-blocking exclusive flock. busy reports contention.
+// tryFlock attempts a non-blocking exclusive flock. busy reports only
+// contention (EWOULDBLOCK/EAGAIN); any other flock error is a failure.
 func tryFlock(f *os.File) (busy bool, err error) {
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 		return true, nil
 	}
 	return false, err
 }
 
-// trySlotLock opens slot n and tries to lock it. A foreign or contended
-// slot counts as busy, never as a failure.
-func trySlotLock(dir string, n int) (*os.File, bool) {
-	path := slotLockPath(dir, n)
-	f, err := openSlotFile(path)
-	if err != nil {
-		return nil, false
-	}
-	busy, err := tryFlock(f)
-	if err != nil || busy {
-		_ = f.Close()
-		return nil, false
-	}
+// lockedFDMatchesPath reports whether f and the file currently named by
+// path are the same file. A stat failure on the path side (the name was
+// unlinked or replaced) is a mismatch, never an error; a failure to stat
+// the descriptor itself is an error.
+func lockedFDMatchesPath(f *os.File, path string) (bool, error) {
 	info, err := f.Stat()
 	if err != nil {
-		_ = f.Close()
-		return nil, false
+		return false, err
 	}
 	current, err := os.Stat(path)
-	if err != nil || !os.SameFile(info, current) {
-		_ = f.Close()
-		return nil, false
+	if err != nil {
+		return false, nil
 	}
-	return f, true
+	return os.SameFile(info, current), nil
+}
+
+func isHostileSlotPath(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()
+}
+
+type freeSlot struct {
+	slot int
+	file *os.File
+}
+
+func closeFreeSlots(free []freeSlot) {
+	for _, fs := range free {
+		_ = fs.file.Close()
+	}
+}
+
+// trySlotLock opens slot n and tries to lock it. Only contention
+// (EWOULDBLOCK/EAGAIN), a failed post-lock SameFile recheck and a hostile
+// slot path (symlink, non-regular) count as busy (ok=false, err=nil); any
+// other open or flock error is returned as a failure. On success ok=true
+// and the caller owns the locked descriptor.
+func trySlotLock(dir string, n int) (*os.File, bool, error) {
+	path := slotLockPath(dir, n)
+	if hostile := isHostileSlotPath(path); hostile {
+		return nil, false, nil
+	}
+	if _, err := os.Lstat(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+	f, err := openSlotFile(path)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || isHostileSlotPath(path) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	busy, err := tryFlock(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, false, err
+	}
+	if busy {
+		_ = f.Close()
+		return nil, false, nil
+	}
+	match, err := lockedFDMatchesPath(f, path)
+	if err != nil {
+		_ = f.Close()
+		return nil, false, err
+	}
+	if !match {
+		_ = f.Close()
+		return nil, false, nil
+	}
+	return f, true, nil
 }
 
 func writeHolderRecord(dir string, slot int, t Ticket, since time.Time) error {
@@ -455,6 +556,7 @@ func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
 	}
 	defer unlock()
 
+	r.cleanupStaleTemps()
 	waiters, err := r.scanWaiting(true)
 	if err != nil {
 		return nil, false, err
@@ -472,31 +574,44 @@ func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
 	if rank < 0 {
 		return nil, false, fmt.Errorf("queue: ticket %s is not waiting", t.Name)
 	}
-	if rank >= r.slots {
+	// Rank counts free slots, not configured slots: try every slot lock
+	// non-blocking and keep the descriptors got, so a waiter of rank k is
+	// granted only when more than k slots are free. Holding every free
+	// slot's lock for the decision keeps it atomic under the scan lock.
+	var free []freeSlot
+	for n := 0; n < r.slots; n++ {
+		f, ok, err := trySlotLock(r.dir, n)
+		if err != nil {
+			closeFreeSlots(free)
+			return nil, false, err
+		}
+		if ok {
+			free = append(free, freeSlot{slot: n, file: f})
+		}
+	}
+	if rank >= len(free) {
+		closeFreeSlots(free)
 		return nil, false, nil
 	}
-	for n := 0; n < r.slots; n++ {
-		f, ok := trySlotLock(r.dir, n)
-		if !ok {
-			continue
-		}
-		since := r.now().UTC()
-		if err := writeHolderRecord(r.dir, n, mine, since); err != nil {
-			_ = f.Close()
-			continue
-		}
-		// The ticket is consumed by the acquisition.
-		_ = os.Remove(filepath.Join(waitingDir(r.dir), mine.Name))
-		// Keep the caller's ticket pointing at the (now removed) file.
-		*t = mine
-		return &Hold{File: f, Slot: n, Ticket: mine, Since: since, dir: r.dir}, true, nil
+	chosen := free[0]
+	since := r.now().UTC()
+	if err := writeHolderRecord(r.dir, chosen.slot, mine, since); err != nil {
+		closeFreeSlots(free)
+		return nil, false, err
 	}
-	return nil, false, nil
+	// The ticket is consumed by the acquisition.
+	_ = os.Remove(filepath.Join(waitingDir(r.dir), mine.Name))
+	// Keep the caller's ticket pointing at the (now removed) file.
+	*t = mine
+	closeFreeSlots(free[1:])
+	return &Hold{File: chosen.file, Slot: chosen.slot, Ticket: mine, Since: since, dir: r.dir}, true, nil
 }
 
 // Acquire polls TryAcquire every poll until it gets a hold, calling onWait
 // after each unsuccessful round. When ctx ends first it removes the ticket
-// and returns ctx.Err(); a hold won in that round still returns.
+// and returns ctx.Err(); on any other error return it also removes the
+// ticket, so a failed waiter never blocks the queue. A hold won in that
+// round still returns even if ctx ended meanwhile.
 func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWait func(Position)) (*Hold, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -507,6 +622,9 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 	for {
 		hold, ok, err := TryAcquire(o, t)
 		if err != nil {
+			if t != nil {
+				_ = t.Remove()
+			}
 			return nil, err
 		}
 		if ok {
@@ -568,6 +686,7 @@ func Read(o Options) (Snapshot, error) {
 	}
 	defer unlock()
 
+	r.cleanupStaleTemps()
 	waiters, err := r.scanWaiting(true)
 	if err != nil {
 		return Snapshot{}, err

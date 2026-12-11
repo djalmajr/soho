@@ -78,6 +78,12 @@ type Ticket struct {
 // Hold is an acquired slot. File is the locked descriptor; pass it to a
 // payload through exec.Cmd.ExtraFiles so the slot stays held while the
 // payload (or its children holding the descriptor) live.
+//
+// The caller must keep the Hold referenced (or call Release) for as long
+// as the slot is needed: Hold.File is the locked descriptor itself, held
+// by an *os.File finalizer, so a dropped Hold is closed by the garbage
+// collector and frees the slot while the holder record remains on disk
+// (the record is advisory only).
 type Hold struct {
 	File   *os.File
 	Slot   int
@@ -224,13 +230,13 @@ func (o Options) resolve() (resolvedOptions, error) {
 	}, nil
 }
 
-// isLive reports whether a waiter's ticket survives a liveness scan: the
-// current process's own tickets are always live; ProcGone or a running pid
-// with a different recorded identity drop the ticket; ProcUnknown keeps it.
+// isLive reports whether a waiter's ticket survives a liveness scan:
+// ProcGone or a running pid with a different recorded identity drop the
+// ticket; ProcUnknown keeps it. The current process's own tickets go
+// through the same comparison, so a stale ticket left by a dead process
+// whose pid was reused by this process is dropped like any other: the
+// liveness read of the own pid can only be running, never gone.
 func (r resolvedOptions) isLive(t Ticket) bool {
-	if t.PID == os.Getpid() {
-		return true
-	}
 	identity, live := r.liveness(t.PID)
 	switch live {
 	case platform.ProcGone:
