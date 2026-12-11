@@ -48,3 +48,8 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 func Read(o Options) (Snapshot, error) {
 	return Snapshot{}, ErrUnsupported
 }
+
+// ReadOnly is unsupported on Windows.
+func ReadOnly(o Options) (Snapshot, error) {
+	return Snapshot{}, ErrUnsupported
+}

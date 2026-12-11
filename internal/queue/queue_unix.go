@@ -759,6 +759,119 @@ func Read(o Options) (Snapshot, error) {
 	return Snapshot{Holders: holders, Waiting: ordered}, nil
 }
 
+// ReadOnly snapshots holders and waiters without writing anything: it
+// never creates the queue directory or any lock file, never cleans stale
+// temps and never deletes a dead waiter's ticket — dead tickets are
+// filtered out of the view instead, so their files stay on disk. The scan
+// lock is taken only when its file already exists (and is left in place,
+// never removed on release); without it the scan reads unlocked. A
+// missing queue directory is an empty queue.
+func ReadOnly(o Options) (Snapshot, error) {
+	r, err := o.resolve()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	holders := make([]Holder, 0, r.slots)
+	for n := 0; n < r.slots; n++ {
+		holders = append(holders, Holder{Slot: n})
+	}
+	if _, err := os.Lstat(r.dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Snapshot{Holders: holders, Waiting: []Ticket{}}, nil
+		}
+		return Snapshot{}, err
+	}
+	unlock, err := lockExistingScanLock(r.dir)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if unlock != nil {
+		defer unlock()
+	}
+	waiters, err := r.scanWaiting(false)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	live := waiters[:0]
+	for _, t := range waiters {
+		if r.isLive(t) {
+			live = append(live, t)
+		}
+	}
+	ordered := Order(live, r.now(), r.aging)
+	for n := 0; n < r.slots; n++ {
+		ticket, since := readHolderRecord(r.dir, n)
+		holders[n] = Holder{Slot: n, Ticket: ticket, Since: since, Held: probeSlotHeldReadOnly(r.dir, n)}
+	}
+	if ordered == nil {
+		ordered = []Ticket{}
+	}
+	return Snapshot{Holders: holders, Waiting: ordered}, nil
+}
+
+// lockExistingScanLock flocks the scan lock file when it already exists as
+// a regular file, opening it without O_CREATE so nothing is created, and
+// leaving the inode in place on release. It returns nil (read without the
+// lock) when the file is absent, hostile or unopenable; a lock that stays
+// contended past the bounded wait is an error, like LockPath.
+func lockExistingScanLock(dir string) (func(), error) {
+	path := scanLockPath(dir)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, nil
+	}
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil
+	}
+	f := os.NewFile(uintptr(fd), path)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		busy, err := tryFlock(f)
+		if err != nil {
+			_ = f.Close()
+			return nil, nil
+		}
+		if !busy {
+			return func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}, nil
+		}
+		if time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf("queue: scan lock held for too long")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// probeSlotHeldReadOnly reports whether slot n's lock is held now, opening
+// the existing lock file without O_CREATE (a missing or hostile path is a
+// free slot) and never chmodding it.
+func probeSlotHeldReadOnly(dir string, n int) bool {
+	path := slotLockPath(dir, n)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	busy, err := tryFlock(f)
+	if err != nil {
+		return false
+	}
+	if !busy {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return false
+	}
+	return true
+}
+
 func probeSlotHeld(dir string, n int) bool {
 	path := slotLockPath(dir, n)
 	f, err := openSlotFile(path)

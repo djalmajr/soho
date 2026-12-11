@@ -16,8 +16,8 @@ import (
 )
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
-// malformed `soho queue run` invocation.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] -- <command> [args…]"
+// malformed `soho queue` invocation; it lists both subcommands.
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] -- <command> [args…] | soho queue status [--json]"
 
 // RunConfig carries the resolved machine values for one `queue run`:
 // Dir empty selects DefaultDir, Slots < 1 is treated as 1 by Options,

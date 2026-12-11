@@ -18,8 +18,8 @@ func TestQueueCLIHelpAndRefusals(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("queue --help code=%d err=%q, want 0 silent stderr", code, errOut)
 	}
-	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] -- <command> [args…]") {
-		t.Fatalf("queue --help out=%q, want the queue usage block", out)
+	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") {
+		t.Fatalf("queue --help out=%q, want the queue usage block listing both forms", out)
 	}
 	if !strings.HasPrefix(out, "  soho queue run ") {
 		t.Fatalf("queue --help out=%q, want only the queue usage block", out)
@@ -45,9 +45,13 @@ func TestQueueCLIHelpAndRefusals(t *testing.T) {
 		t.Fatalf("bare queue code=%d err=%q, want usage at 2", code, errOut)
 	}
 
-	code, _, errOut = runIn(t, []string{"queue", "status"}, env, cwd)
-	if code != 2 || !strings.Contains(errOut, "usage: soho queue run") {
-		t.Fatalf("queue status (slice 3) code=%d err=%q, want unknown-subcommand usage at 2", code, errOut)
+	code, out, errOut = runIn(t, []string{"queue", "status"}, env, cwd)
+	if runtime.GOOS == "windows" {
+		if code != 2 || !strings.Contains(errOut, "not supported on Windows") {
+			t.Fatalf("windows queue status code=%d out=%q err=%q, want unsupported at 2", code, out, errOut)
+		}
+	} else if code != 0 || !strings.Contains(out, "free") || !strings.Contains(out, "waiting: none") {
+		t.Fatalf("queue status code=%d out=%q err=%q, want the empty-queue view at 0", code, out, errOut)
 	}
 }
 
@@ -125,5 +129,74 @@ func TestQueueMachineKeys(t *testing.T) {
 	code, _, errOut = runIn(t, []string{"config", "set", "queue_slots=3"}, env, cwd)
 	if code != 0 {
 		t.Fatalf("config set queue_slots=3 code=%d err=%q, want accepted", code, errOut)
+	}
+}
+
+// E4/E5/E7: queue status under NOWRITE and on the hc transport, plus its
+// usage errors. Status comes from the same user-config machine keys as
+// run, so the fixture points queue_dir at a missing temp directory.
+func TestQueueStatusNowriteHCAndUsage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		env, cwd := commandFixture(t)
+		for _, args := range [][]string{{"queue", "status"}, {"queue", "status", "--json"}} {
+			code, _, errOut := runIn(t, args, env, cwd)
+			if code != 2 || !strings.Contains(errOut, "not supported on Windows") {
+				t.Fatalf("windows %v code=%d err=%q, want unsupported at 2", args, code, errOut)
+			}
+		}
+		return
+	}
+	env, cwd := commandFixture(t)
+	queueDir := filepath.Join(t.TempDir(), "missing-queue")
+	writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "queue_dir="+queueDir+"\nqueue_slots=2\n")
+
+	clone := func(extra map[string]string) platform.Env {
+		out := platform.Env{}
+		for k, v := range env {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+
+	// E4: NOWRITE admits both status forms; run keeps the generic refusal.
+	nowrite := clone(map[string]string{"SOHO_NOWRITE": "1"})
+	code, out, errOut := runIn(t, []string{"queue", "status"}, nowrite, cwd)
+	if code != 0 || !strings.Contains(out, "waiting: none") {
+		t.Fatalf("NOWRITE queue status code=%d out=%q err=%q, want 0", code, out, errOut)
+	}
+	code, out, errOut = runIn(t, []string{"queue", "status", "--json"}, nowrite, cwd)
+	if code != 0 || !strings.Contains(out, `"slots":2`) || !strings.Contains(out, `"waiting":[]`) {
+		t.Fatalf("NOWRITE queue status --json code=%d out=%q err=%q, want 0 with the empty JSON view", code, out, errOut)
+	}
+	code, _, errOut = runIn(t, []string{"queue", "run", "--", "true"}, nowrite, cwd)
+	if code != 2 || !strings.Contains(errOut, "SOHO_NOWRITE=1 is read-only") {
+		t.Fatalf("NOWRITE queue run code=%d err=%q, want the generic refusal at 2", code, errOut)
+	}
+
+	// E5: the hc transport admits status with no Herdr context.
+	hc := clone(map[string]string{"SOHO_TRANSPORT": "hc"})
+	code, out, errOut = runIn(t, []string{"queue", "status"}, hc, cwd)
+	if code != 0 || !strings.Contains(out, "waiting: none") {
+		t.Fatalf("hc queue status code=%d out=%q err=%q, want 0", code, out, errOut)
+	}
+	code, out, errOut = runIn(t, []string{"queue", "status", "--json"}, hc, cwd)
+	if code != 0 || !strings.Contains(out, `"slots":2`) {
+		t.Fatalf("hc queue status --json code=%d out=%q err=%q, want 0", code, out, errOut)
+	}
+
+	// E7: malformed status invocations exit 2 with usage.
+	for _, args := range [][]string{{"queue", "status", "--bogus"}, {"queue", "status", "extra"}} {
+		code, _, errOut = runIn(t, args, env, cwd)
+		if code != 2 || !strings.Contains(errOut, "usage: soho queue") {
+			t.Fatalf("%v code=%d err=%q, want usage at 2", args, code, errOut)
+		}
+	}
+
+	// Status created nothing along the way.
+	if _, err := os.Stat(queueDir); !os.IsNotExist(err) {
+		t.Fatalf("queue dir %s after status: err=%v, want still absent", queueDir, err)
 	}
 }
