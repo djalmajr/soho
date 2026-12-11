@@ -276,10 +276,18 @@ func TestHolderRecordSinceSet(t *testing.T) {
 func countOpenFDs(t *testing.T) int {
 	t.Helper()
 	for _, dir := range []string{"/dev/fd", "/proc/self/fd"} {
-		entries, err := os.ReadDir(dir)
-		if err == nil {
-			return len(entries)
+		f, err := os.Open(dir)
+		if err != nil {
+			continue
 		}
+		// Only names are needed. ReadDir may stat a transient descriptor
+		// after it closes and fail with EBADF on macOS.
+		names, readErr := f.Readdirnames(-1)
+		closeErr := f.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("descriptor names in %s: read=%v close=%v", dir, readErr, closeErr)
+		}
+		return len(names)
 	}
 	t.Fatal("no fd directory (/dev/fd or /proc/self/fd) to count descriptors")
 	return -1
