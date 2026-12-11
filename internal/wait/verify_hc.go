@@ -45,6 +45,10 @@ type verifyCore struct {
 	runtime  transport.Transport
 	launcher string
 	stateDir string
+	// path is the wait process's PATH ("" when unset): the one caller
+	// entry the verify child receives, because the child inherits the
+	// daemon's environment, not the wait's (SOH-694).
+	path string
 }
 
 // verifyCorePath resolves the Core path once per run: the ChildRunner comes
@@ -73,7 +77,7 @@ func verifyCorePath(ctx *core.Config, env platform.Env) *verifyCore {
 	// SOHO_DIR or SOHO_STATE_DIR sets it, "" otherwise; a root the wake
 	// contract refuses ends the run the way it ends the wake.
 	cwd, _ := os.Getwd()
-	return &verifyCore{runner: runner, runtime: svc.Runtime, launcher: platform.LauncherPath(env), stateDir: wakeStateDir(ctx, env, cwd)}
+	return &verifyCore{runner: runner, runtime: svc.Runtime, launcher: platform.LauncherPath(env), stateDir: wakeStateDir(ctx, env, cwd), path: env.Get("PATH")}
 }
 
 // verifyResultPoll is the result poll interval.
@@ -109,11 +113,19 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 	name := verifyChildName(agent, n)
 	argv := strings.Fields(v.Command)
 	args := append([]string{"gate", prefix, timeout.String(), "--"}, argv...)
+	// The verify child inherits the daemon's environment, not the wait's:
+	// hand it exactly the wait's PATH (nothing when empty), never the rest
+	// of the caller's environment (SOH-694).
+	var childEnv map[string]string
+	if child.path != "" {
+		childEnv = map[string]string{"PATH": child.path}
+	}
 	rep := child.runner.RunChild(context.Background(), transport.ChildRun{
 		Name:          name,
 		Program:       child.launcher,
 		Args:          args,
 		Cwd:           dir,
+		Env:           childEnv,
 		NotifyCaller:  false,
 		OutliveCaller: false,
 		StateDir:      child.stateDir,
