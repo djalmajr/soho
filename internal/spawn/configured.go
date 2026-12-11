@@ -2,6 +2,7 @@ package spawn
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -22,7 +23,8 @@ import (
 // existing inputs.
 func resolveSpawnLaunchProfile(o spawnOptions, cwd, kind, model, effort string, res core.RoleSettings, ctx *core.Config, env platform.Env, warn func(string)) (kinds.LaunchProfile, error) {
 	if kind == "fx" {
-		return resolveFxSpawnLaunchProfile(o.mcp, o.cwd, model, env)
+		userArgs := append(strings.Fields(ConfigNativeArgs(kind, res.Lane, o.role, ctx, env, cwd, nil)), o.native...)
+		return resolveFxSpawnLaunchProfile(o.mcp, o.cwd, model, env, userArgs)
 	}
 	if kind == "crush" {
 		return crushLaunchProfile(o, cwd, model, effort, res.ModelFrom == "flag", res.EffortFrom == "flag", ctx, env, warn)
