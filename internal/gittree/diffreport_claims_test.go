@@ -283,6 +283,38 @@ func TestDiffReportUncitedChangedIgnoresCommittedDrift(t *testing.T) {
 	}
 }
 
+// [E6] SOH-684: the three bare Skedly items end to end through settle: a
+// worktree that changed exactly those files produces no omits warning.
+func TestDiffReportUncitedChangedBareClaimsCoverEdits(t *testing.T) {
+	report := "Completed.\n\n## Files changed\n" +
+		"- playwright.config.ts — added the e2e config\n" +
+		"- package.json — added the test script\n" +
+		"- .github/workflows/e2e.yaml — runs e2e in CI\n"
+	owned := "# Owned files\n- playwright.config.ts\n- package.json\n- .github/\n"
+	f := newDiffFixture(t, owned, report, "implementer")
+	for _, name := range []string{"playwright.config.ts", "package.json", ".github/workflows/e2e.yaml"} {
+		diffWrite(t, filepath.Join(f.tree, filepath.FromSlash(name)), "changed "+name+"\n")
+	}
+	value, _, stderr := f.wait(t)
+	if value["uncited_changed"] != nil || value["cited_unchanged"] != nil {
+		t.Fatalf("[E6] value=%v, want no uncited or cited-unchanged files", value)
+	}
+	if strings.Contains(stderr, "omits worktree changes") || strings.Contains(stderr, "cites files the tree shows unchanged") {
+		t.Fatalf("[E6] stderr=%q carries a false warning", stderr)
+	}
+}
+
+// [E2] settle level: a sentence item is prose, so the README edit it never
+// names as a first token stays uncited.
+func TestDiffReportUncitedChangedBareSentenceStaysUncited(t *testing.T) {
+	f := newDiffFixture(t, "# Owned files\n- README.md\n", "Completed.\n\n## Files changed\n- Updated the README to explain setup\n", "implementer")
+	diffWrite(t, filepath.Join(f.tree, "README.md"), "changed\n")
+	value, _, stderr := f.wait(t)
+	if !reflect.DeepEqual(value["uncited_changed"], []any{"README.md"}) || !strings.Contains(stderr, "omits worktree changes it did not cite: README.md") {
+		t.Fatalf("[E2] uncited_changed=%v stderr=%q", value["uncited_changed"], stderr)
+	}
+}
+
 // A file the dispatch snapshot recorded and the worker removed is a
 // snapshot-only change: it is in the task diff, so an uncited removal is
 // reported.
