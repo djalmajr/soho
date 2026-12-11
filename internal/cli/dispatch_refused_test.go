@@ -10,6 +10,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/dispatch"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 )
@@ -208,5 +209,73 @@ func TestDispatchRefusedUnknownOptionRecordsNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join("refused", "worker.json")); !os.IsNotExist(err) {
 		t.Fatalf("a refusal before the state dir resolves wrote a relative record (stat err=%v)", err)
+	}
+}
+
+// Review-2 F1/E1: the managed-OMP post-publication identity refusal
+// (dispatch.go ~1680). The fixture's identity seam answers admission,
+// the pre-send arm and the post-publication recheck in order (the same
+// mapping ompCoreProviderFixture documents); only the recheck sees a
+// changed identity, so the refusal can only come from the
+// post-publication branch — the pre-publication twin never fires. The
+// refusal restores the prior pointer and must leave a live record whose
+// prior_current is the restored current, with stderr byte-identical to
+// the branch's own line.
+func TestDispatchRefusedManagedOMPPostPublicationIdentityDrift(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t)
+	f := newOMPCoreFixture(t)
+	healthy := ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.healthyArgv())
+	changedArgv := f.healthyArgv()
+	for i, arg := range changedArgv {
+		if arg == "--config" && i+1 < len(changedArgv) {
+			changedArgv[i+1] += "-other"
+		}
+	}
+	changed := ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, changedArgv)
+	f.setGetSequence(t, healthy, healthy, changed, healthy)
+	// A standing prior task: the published pointer replaces it, the
+	// refusal restores it, and the record must name the restored current.
+	oldReport := filepath.Join(f.sd, "reports", "worker-old.md")
+	if err := os.WriteFile(oldReport, []byte("# Report\n\ndone\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer := jsonjs.O("version", 1, "task_report", filepath.Join(f.sd, "reports", "worker.current.md"), "current", oldReport, "history", []any{})
+	if err := taskreport.WriteTaskReportPointer(f.sd, "worker", pointer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(oldReport+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d out=%q stderr=%q, want exit 2 and empty stdout", code, out, stderr)
+	}
+	want := "soho: dispatch: managed native OMP identity changed before the send; nothing was sent\n"
+	if stderr != want {
+		t.Fatalf("stderr=%q, want exactly %q (no extra line)", stderr, want)
+	}
+	if sends := hcSends(f.hcCalls(t)); len(sends) != 0 {
+		t.Fatalf("sends=%d, want zero: %#v", len(sends), sends)
+	}
+	restored := taskreport.ReadTaskReportPointer(f.sd, "worker")
+	if restored == nil {
+		t.Fatal("the identity refusal did not restore the prior pointer")
+	}
+	current, _ := restored.Get("current")
+	if current != oldReport {
+		t.Fatalf("restored pointer current=%v, want the prior %q", current, oldReport)
+	}
+	got := dispatch.LiveRefusal(f.sd, "worker")
+	if got == nil {
+		t.Fatal("post-publication identity refusal left no live refusal record")
+	}
+	if got.PriorCurrent != oldReport {
+		t.Fatalf("record prior_current=%q, want the restored pointer's current %q", got.PriorCurrent, oldReport)
+	}
+	if got.Brief != f.brief {
+		t.Fatalf("record brief=%q, want %q", got.Brief, f.brief)
+	}
+	if !strings.Contains(got.Message, "identity changed before the send") {
+		t.Fatalf("record message=%q, want the identity refusal", got.Message)
 	}
 }
