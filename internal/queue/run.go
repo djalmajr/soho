@@ -1,0 +1,223 @@
+package queue
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// QueueUsage is the one-line usage printed (to stderr, exit 2) for every
+// malformed `soho queue run` invocation.
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] -- <command> [args…]"
+
+// RunConfig carries the resolved machine values for one `queue run`:
+// Dir empty selects DefaultDir, Slots < 1 is treated as 1 by Options,
+// Aging <= 0 disables aging, Env is the caller's environment (empty
+// selects the process environment), and Cwd empty selects the process
+// working directory. cli.go builds it from the user configuration file.
+type RunConfig struct {
+	Dir   string
+	Slots int
+	Aging time.Duration
+	Env   platform.Env
+	Cwd   string
+}
+
+func (c RunConfig) options() Options {
+	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, Env: c.env()}
+}
+
+func (c RunConfig) env() platform.Env {
+	if len(c.Env) == 0 {
+		return platform.EnvFromOS()
+	}
+	return c.Env
+}
+
+func (c RunConfig) envList() []string {
+	env := c.env()
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+env[k])
+	}
+	return out
+}
+
+type runRequest struct {
+	priority Priority
+	label    string
+	argv     []string
+}
+
+func usageError(stderr io.Writer, problem string) int {
+	if problem != "" {
+		_, _ = fmt.Fprintf(stderr, "soho queue: %s\n", problem)
+	}
+	_, _ = fmt.Fprintf(stderr, "soho: %s\n", QueueUsage)
+	return 2
+}
+
+// parseRunArgs parses what follows `soho queue`: the `run` subcommand,
+// its flags and, after `--`, the command. The returned string names the
+// problem, or is empty.
+func parseRunArgs(args []string) (runRequest, string) {
+	if len(args) == 0 {
+		return runRequest{}, "a subcommand is required"
+	}
+	if args[0] == "--help" || args[0] == "-h" {
+		return runRequest{}, "help"
+	}
+	if args[0] != "run" {
+		return runRequest{}, fmt.Sprintf("unknown subcommand %q", args[0])
+	}
+	rest := args[1:]
+	priority := PriorityNormal
+	label := ""
+	sep := -1
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
+		if arg == "--" {
+			sep = i
+			break
+		}
+		switch {
+		case arg == "--priority" || strings.HasPrefix(arg, "--priority="):
+			v := strings.TrimPrefix(arg, "--priority=")
+			if arg == "--priority" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--priority needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			p, err := ParsePriority(v)
+			if err != nil {
+				return runRequest{}, err.Error()
+			}
+			priority = p
+		case arg == "--label" || strings.HasPrefix(arg, "--label="):
+			v := ""
+			if arg == "--label" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--label needs a value"
+				}
+				i++
+				v = rest[i]
+			} else {
+				v = strings.TrimPrefix(arg, "--label=")
+			}
+			label = v
+		default:
+			return runRequest{}, fmt.Sprintf("unknown argument %q", arg)
+		}
+	}
+	if sep < 0 {
+		return runRequest{}, "the command must follow a -- argument"
+	}
+	argv := rest[sep+1:]
+	if len(argv) == 0 || argv[0] == "" {
+		return runRequest{}, "no command after --"
+	}
+	if label == "" {
+		label = filepath.Base(argv[0])
+	}
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...)}, ""
+}
+
+// Run executes `soho queue run …` (args are what follows `queue`) and
+// returns the exit code the contract assigns: the payload's code, 125
+// when it cannot start, 128+signal when it is killed by one, 130/143/129
+// when SIGINT/SIGTERM/SIGHUP ends a wait, and 2 on usage or an invalid
+// machine value surfaced by the caller.
+func Run(args []string, opts RunConfig, stdout, stderr io.Writer) int {
+	if queueUnsupported {
+		_, _ = io.WriteString(stderr, "soho queue: not supported on Windows yet\n")
+		return 2
+	}
+	req, problem := parseRunArgs(args)
+	if problem == "help" {
+		_, _ = fmt.Fprintf(stdout, "%s\n", QueueUsage)
+		return 0
+	}
+	if problem != "" {
+		return usageError(stderr, problem)
+	}
+	return runWithQueue(req, opts, stdout, stderr)
+}
+
+// pollInterval reads SOHO_QUEUE_POLL_MS: default 2000, invalid values
+// fall back to the default, and the result is clamped to 50..60000.
+func pollInterval(env platform.Env) time.Duration {
+	raw := env.Get("SOHO_QUEUE_POLL_MS")
+	if raw == "" {
+		return 2000 * time.Millisecond
+	}
+	ms, err := strconv.Atoi(raw)
+	if err != nil {
+		return 2000 * time.Millisecond
+	}
+	if ms < 50 {
+		ms = 50
+	}
+	if ms > 60000 {
+		ms = 60000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// projectOf resolves the ticket's project: the Git top level of cwd
+// (bounded), else cwd itself.
+func projectOf(cwd string, env []string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel")
+	cmd.Dir = cwd
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return cwd
+	}
+	top := strings.TrimSpace(string(out))
+	if top == "" {
+		return cwd
+	}
+	return top
+}
+
+// sanitizeForLine strips control characters from a label or project
+// name before it is printed: printed, never executed.
+func sanitizeForLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func envWithHeld(base []string) []string {
+	out := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "SOHO_QUEUE_HELD=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "SOHO_QUEUE_HELD=1")
+}
+
+func streamWriter(w io.Writer) io.Writer { return w }

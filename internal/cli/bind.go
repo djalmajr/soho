@@ -34,7 +34,7 @@ func backgroundGateMode(args []string) int {
 	switch command {
 	case "doctor", "hook":
 		return bgSoft
-	case "bind", "help", "-h", "--help", "--version", "gate", "mutation-guard", "inventory", "kinds", "lint", "evidence":
+	case "bind", "help", "-h", "--help", "--version", "gate", "queue", "mutation-guard", "inventory", "kinds", "lint", "evidence":
 		return bgSkip
 	case "config":
 		if len(args) > 1 && args[1] == "get" {

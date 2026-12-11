@@ -122,6 +122,11 @@ var inventoryKeys = []string{"inventory", "inventory_name"}
 // Fallback assistant keys stay outside the frozen configuration listing order.
 var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 
+// queueMachineKeys are the SOH-511 queue machine keys: like jobMachineKeys
+// they are read only from the user configuration file and stay out of
+// ConfigScalarKeys, so `soho config` keeps the frozen listing order.
+var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes"}
+
 // nudgeKeys are the SOH-588 stalled-worker nudge keys. Like startupDialogKeys
 // they stay out of ConfigScalarKeys, so `soho config` keeps the row order
 // pinned by the frozen parity oracle; config set and config get accept them.
@@ -559,6 +564,11 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range queueMachineKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	return dottedKeyRE.MatchString(key)
 }
 
@@ -709,6 +719,23 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return value == "on" || value == "off"
 	case key == "job_human_input_minutes":
 		return jobHumanInputMinutesValueOk(value)
+	case key == "queue_dir":
+		// Empty selects queue.DefaultDir; otherwise an absolute or ~/
+		// path. A relative path is invalid.
+		return value == "" || value == "~" || filepath.IsAbs(value) || strings.HasPrefix(value, "~/") || strings.HasPrefix(value, `~\`)
+	case key == "queue_slots":
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 1
+	case key == "queue_aging_minutes":
+		// 0 disables aging; any non-negative decimal is accepted.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		_, err := strconv.ParseInt(value, 10, 64)
+		return err == nil
 	default:
 		return true
 	}

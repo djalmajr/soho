@@ -208,10 +208,25 @@ func Enqueue(o Options, p Priority, label, project string) (*Ticket, error) {
 		if err != nil {
 			return nil, err
 		}
-		linkErr := os.Link(tmp, final)
+		linkErr := ticketLink(tmp, final)
 		_ = os.Remove(tmp)
 		if linkErr == nil {
 			return &t, nil
+		}
+		if isLinkFallbackError(linkErr) {
+			// Filesystems that refuse hard links (some network or
+			// case-insensitive mounts): publish exclusively instead.
+			// A scanner already skips a ticket whose JSON is not yet
+			// complete, so the direct write cannot surface a torn
+			// ticket as a valid one.
+			if fbErr := writeTicketExclusive(final, data); fbErr == nil {
+				return &t, nil
+			} else if errors.Is(fbErr, os.ErrExist) {
+				arrival = arrival.Add(time.Nanosecond)
+				continue
+			} else {
+				return nil, fbErr
+			}
 		}
 		if !errors.Is(linkErr, os.ErrExist) {
 			return nil, linkErr
@@ -219,6 +234,40 @@ func Enqueue(o Options, p Priority, label, project string) (*Ticket, error) {
 		arrival = arrival.Add(time.Nanosecond)
 	}
 	return nil, fmt.Errorf("queue: could not publish ticket for pid %d after 10000 attempts", pid)
+}
+
+// ticketLink publishes a temp ticket file onto its final name. It is a
+// test seam (tests restore it with t.Cleanup); production is os.Link.
+var ticketLink = os.Link
+
+// isLinkFallbackError reports whether publishing by hard link is refused
+// by the filesystem itself, so Enqueue falls back to an exclusive create.
+func isLinkFallbackError(err error) bool {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.EXDEV} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
+// writeTicketExclusive publishes data at final with O_EXCL, never
+// clobbering an existing ticket.
+func writeTicketExclusive(final string, data []byte) error {
+	f, err := os.OpenFile(final, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(final)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(final)
+		return err
+	}
+	return nil
 }
 
 func (t *Ticket) filePath() string {

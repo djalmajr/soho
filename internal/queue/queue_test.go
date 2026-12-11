@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -46,6 +47,10 @@ func helperAcquire(dir, label, project string) (*Hold, error) {
 
 func writeMarker(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o600)
+}
+
+func signalNotifyForHelper(ch chan os.Signal) {
+	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 }
 
 func helperMain(mode string, args []string) int {
@@ -130,6 +135,49 @@ func helperMain(mode string, args []string) int {
 		}
 		time.Sleep(60 * time.Second)
 		return 0
+	case "exit":
+		code, _ := strconv.Atoi(args[0])
+		return code
+	case "record-sleep":
+		// startFile endFile ms
+		if err := writeMarker(args[0], strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
+			return 1
+		}
+		ms, _ := strconv.Atoi(args[2])
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+		if err := writeMarker(args[1], strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
+			return 1
+		}
+		return 0
+	case "signal-exit":
+		// readyFile signalFile exitCode: record the first TERM/INT/HUP
+		// received, then exit with exitCode.
+		ch := make(chan os.Signal, 1)
+		signalNotifyForHelper(ch)
+		if err := writeMarker(args[0], strconv.Itoa(os.Getpid())); err != nil {
+			return 1
+		}
+		sig := <-ch
+		_ = writeMarker(args[1], sig.String())
+		code, _ := strconv.Atoi(args[2])
+		return code
+	case "nested-outer":
+		// dir slots: run a nested `queue run` of an exit-5 helper and
+		// return its code. The ambient SOHO_QUEUE_HELD=1 must make the
+		// inner Run go direct instead of queueing against the outer.
+		slots, _ := strconv.Atoi(args[1])
+		code := Run([]string{"run", "--label", "inner", "--", os.Args[0], helperFlag + "exit", "5"},
+			RunConfig{Dir: args[0], Slots: slots, Env: platform.EnvFromOS()}, os.Stdout, os.Stderr)
+		return code
+	case "queue-run":
+		// args are Run's args (starting at "run"); the queue comes from
+		// TEST_QUEUE_DIR / TEST_QUEUE_SLOTS in the environment.
+		slots := 1
+		if v := os.Getenv("TEST_QUEUE_SLOTS"); v != "" {
+			slots, _ = strconv.Atoi(v)
+		}
+		return Run(args, RunConfig{Dir: os.Getenv("TEST_QUEUE_DIR"), Slots: slots,
+			Env: platform.EnvFromOS()}, os.Stdout, os.Stderr)
 	}
 	return 2
 }
