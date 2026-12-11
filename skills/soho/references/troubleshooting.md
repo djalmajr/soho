@@ -491,3 +491,15 @@ The dedicated refusal says `HERDR_PANE_ID='<id>' cannot identify this Codex exec
 - **Symptom:** `soho doctor` (transport=hc) prints `session <s> has two live non-worker terminals (<caller>, <other>); only one orchestrates: close <other>, or run 'soho handoff <other>' to move the session there`.
 - **Cause:** the session's record names this terminal, and another live terminal resolves the same session — usually the old orchestrator's terminal still open after a handoff, keeping its `soho.session` label. Roster workers, `wake-` children, orchestrator children that are not assistants, finished terminals and terminals of another project never count.
 - **Do:** close `<other>`, or run `soho handoff <other>` from this terminal to move the orchestration there; until then only one terminal should dispatch, wait or release the session.
+
+## `queue run` waits forever
+
+- **Symptom:** `soho queue run` prints `waiting: position N of M; slot held by …` lines and never starts the command.
+- **Cause:** another heavy job holds the only slot; or the slot is held by a descendant of an earlier queued command that is still alive — the slot descriptor is inherited, so it stays held while any descendant holding it lives, even if the `queue run` supervisor or its main command is gone.
+- **Fix:** run `soho queue status` (or `soho queue status --json`) to see who holds the slot (label, project, pid, since and age) and who is waiting ahead of you; a slot shown `held` with `-` cells (or whose pid is no longer running) is held by a detached descendant of an earlier command: find the process that still holds the queue's slot lock file open (for example with `lsof` on the queue directory's `slots/` files) and stop it (there is no queue command that stops another caller's job); the slot frees when the last holder dies. Interrupting your own wait with SIGINT, SIGTERM or SIGHUP removes your ticket without touching anyone else's turn. See [heavy-queue.md](heavy-queue.md).
+
+## Max hold warning from `queue run`
+
+- **Symptom:** stderr prints `soho queue: <label> has held the slot for <age>, over max hold <limit>` (repeating every 15 minutes), and `queue status` shows the hold as over its limit.
+- **Cause:** the command has held its slot past `queue_max_hold_minutes` (default 60), or past the per-call `--max-hold`.
+- **Do:** nothing is stopped by the warning alone — it repeats until the command ends; let a legitimate long suite finish, or interrupt the run. To end a run at the limit instead, call it with `--max-hold <duration> --stop` (SIGTERM, a 10-second grace, then SIGKILL, exit 124); to silence the warning for this machine or this call, set `queue_max_hold_minutes=0` in the user configuration file or pass `--max-hold 0`. See [heavy-queue.md](heavy-queue.md).
