@@ -44,6 +44,12 @@ func startQueueRun(t *testing.T, cwd, qdir string, slots int, runArgs ...string)
 		"TEST_QUEUE_DIR="+qdir, "TEST_QUEUE_SLOTS="+strconv.Itoa(slots),
 		"SOHO_QUEUE_POLL_MS=50")
 	cmd.Env = env
+	// New session without a controlling terminal: these helpers must
+	// always run in background mode. Inheriting the test process's
+	// session would make soho the foreground job whenever the suite
+	// runs in a real terminal, changing signal forwarding (SIGINT
+	// dropped, group signals sent to the payload pid only).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	q := &queueRunProc{cmd: cmd, done: make(chan error, 1)}
 	outFile, err := os.CreateTemp(t.TempDir(), "queue-run-out-*")
 	if err != nil {

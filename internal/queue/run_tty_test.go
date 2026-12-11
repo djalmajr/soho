@@ -786,7 +786,10 @@ func TestRunTTYBackgroundJobOfTerminal(t *testing.T) {
 echo $! > "$P/soho.pid"
 wait $!
 echo $? > "$P/code"
-sleep 30`
+sleep 30 & wait $!`
+	// The tail runs sleep as a background job: as a foreground job the
+	// shell would make sleep's group the terminal foreground (dash on
+	// Linux does so promptly), racing the fg assertion below.
 	proc := startShellStarter(t, p, qdir, script)
 	fgBefore := ttyForeground(t, proc.master)
 	if fgBefore != proc.cmd.Process.Pid {
@@ -880,13 +883,18 @@ func TestRunTTYShellLoopStopsOnCtrlC(t *testing.T) {
 	p := projectDir(t)
 	script := "BIN=$1; QDIR=$2; P=$3\n" +
 		"for i in 1 2 3; do\n" +
-		sohoCmd() + ` run --label it$i -- sleep 1
+		sohoCmd() + ` run --label it$i -- /bin/sh -c 'echo $$ > "$1"; exec sleep 1' sh "$P/payload.pid"
 echo "it$i" >> "$P/iters"
 done
 echo loop-ended > "$P/ended"
 sleep 30`
 	proc := startShellStarter(t, p, qdir, script)
 	waitRunningLine(t, proc, "it1")
+	// The running line precedes the payload start: Ctrl-C delivered
+	// before the payload joins the foreground group reaches only the
+	// shell and soho (which drops SIGINT in foreground mode), and the
+	// loop runs on. Wait for the payload's pid file instead.
+	_ = recordPid(t, filepath.Join(p, "payload.pid"))
 
 	if _, err := proc.master.WriteString("\x03"); err != nil { // Ctrl-C
 		t.Fatal(err)

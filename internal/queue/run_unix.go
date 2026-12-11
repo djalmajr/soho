@@ -318,7 +318,7 @@ func setKernelDefault(sig syscall.Signal) {
 		case "amd64":
 			nr = 13 // SYS_RT_SIGACTION
 		case "arm64":
-			nr = 174 // SYS_RT_SIGACTION
+			nr = 134 // SYS_RT_SIGACTION
 		default:
 			signal.Reset(sig)
 			return
