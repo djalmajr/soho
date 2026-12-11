@@ -23,6 +23,7 @@ import (
 	"github.com/djalmajr/soho/internal/peer"
 	"github.com/djalmajr/soho/internal/platform"
 	pluginpkg "github.com/djalmajr/soho/internal/plugin"
+	queuepkg "github.com/djalmajr/soho/internal/queue"
 	"github.com/djalmajr/soho/internal/setup"
 	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/stats"
@@ -46,7 +47,7 @@ var knownCommands = map[string]bool{
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
 	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
-	"tmp": true, "worktree": true,
+	"tmp": true, "worktree": true, "queue": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -350,6 +351,25 @@ func Run(args []string, env platform.Env) (code int) {
 			return 0
 		}
 		return gate.Run(args[1:], platform.Stdout, platform.Stderr)
+	}
+	// queue needs no Herdr context and no configuration: like gate it runs
+	// before the project is read and before the transport guard, so it
+	// works outside Herdr on either transport. It writes tickets and slot
+	// records, so SOHO_NOWRITE=1 refuses it. Its machine keys are read
+	// from the user configuration file only (buildQueueRunConfig).
+	if command == "queue" {
+		if decisionEnv.Get("SOHO_NOWRITE") == "1" {
+			dieNowriteGenericRefusal(command, args)
+		}
+		if len(args) > 1 && (args[1] == "--help" || args[1] == "-h") {
+			_, _ = io.WriteString(platform.Stdout, commandHelp(command))
+			return 0
+		}
+		queueConfig, code := buildQueueRunConfig(decisionEnv)
+		if code != 0 {
+			return code
+		}
+		return queuepkg.Run(args[1:], queueConfig, platform.Stdout, platform.Stderr)
 	}
 	var configCtx *core.Config
 	commandCwd, _ := os.Getwd()
