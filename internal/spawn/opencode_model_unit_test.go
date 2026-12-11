@@ -248,6 +248,7 @@ func TestOpenCodeFooterMismatchNeedsStableFooter(t *testing.T) {
 		wantMinElapsed time.Duration
 		wantReads      int // exact, when positive
 		wantMinReads   int
+		deadline       time.Duration // startup deadline from now; zero means 10s
 	}{
 		{name: "E1 stale other model 600ms then requested verifies", screenFor: func(elapsed time.Duration, _ int) string {
 			if elapsed < 600*time.Millisecond {
@@ -275,6 +276,10 @@ func TestOpenCodeFooterMismatchNeedsStableFooter(t *testing.T) {
 			return otherB
 		}, window: 2 * time.Second, wantState: openCodeModelMismatch, wantEffective: "Hy4 Flash Free OpenCode Go", wantMinElapsed: 1200 * time.Millisecond, wantMinReads: 3},
 		{name: "E6 requested model first read verifies in one read", screenFor: func(time.Duration, int) string { return match }, window: 2 * time.Second, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high", wantReads: 1},
+		// Review 2 F1: a window or deadline that ends before the stability time
+		// leaves the stale footer unconfirmed: unreadable, never mismatch.
+		{name: "E7 window shorter than the stability time stays unreadable", screenFor: func(time.Duration, int) string { return otherA }, window: 700 * time.Millisecond, wantState: openCodeModelUnreadable, wantMinElapsed: 600 * time.Millisecond, wantMinReads: 3},
+		{name: "E8 deadline shorter than the stability time stays unreadable", screenFor: func(time.Duration, int) string { return otherA }, window: 2 * time.Second, deadline: 900 * time.Millisecond, wantState: openCodeModelUnreadable, wantMinElapsed: 800 * time.Millisecond, wantMinReads: 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -286,7 +291,11 @@ func TestOpenCodeFooterMismatchNeedsStableFooter(t *testing.T) {
 			}
 			rt := &timedFooterTransport{screenFor: tc.screenFor}
 			started := time.Now()
-			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", started.Add(-time.Second), started.Add(10*time.Second))
+			deadline := tc.deadline
+			if deadline == 0 {
+				deadline = 10 * time.Second
+			}
+			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", started.Add(-time.Second), started.Add(deadline))
 			elapsed := time.Since(started)
 			if check.state != tc.wantState || check.effective != tc.wantEffective || check.variant != tc.wantVariant {
 				t.Fatalf("check=%+v want state=%d effective=%q variant=%q", check, tc.wantState, tc.wantEffective, tc.wantVariant)
