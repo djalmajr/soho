@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 )
@@ -59,9 +60,16 @@ func TestCopySetupHintUnsetKeyHasNone(t *testing.T) {
 		if got := strings.Count(prompt, copySetupHintLine); got != 0 {
 			t.Fatalf("role %s unset key: hint count=%d want 0:\n%s", role, got, prompt)
 		}
-		without := ComposePrompt(roleFile, role, "worker", "brief", "/report.md", &core.Config{Entries: map[string]core.ConfigEntry{}}, env, "codex", "", "", false)
-		if prompt != without {
-			t.Fatalf("role %s unset key: prompt differs from prompt composed without the key", role)
+		// Byte-identity against the keyed prompt minus exactly the hint
+		// line: any other unset-key output (a blank line included) shows
+		// up here, unlike comparing two unset-key compositions.
+		keyed := ComposePrompt(roleFile, role, "worker", "brief", "/report.md", copySetupCtx(), env, "codex", "", "", false)
+		if got := strings.Count(keyed, copySetupHintLine); got != 1 {
+			t.Fatalf("role %s keyed: hint count=%d want 1 (the baseline must carry the line to remove)", role, got)
+		}
+		stripped := strings.Replace(keyed, copySetupHintLine, "", 1)
+		if prompt != stripped {
+			t.Fatalf("role %s unset key: prompt differs from the keyed prompt minus the hint line", role)
 		}
 	}
 }
@@ -83,6 +91,39 @@ func TestCopySetupHintEnvOnlyHasNone(t *testing.T) {
 	}
 	if got := core.CopySetup(ctx); got != "" {
 		t.Fatalf("fixture: core.CopySetup=%q want empty", got)
+	}
+}
+
+// TestCopySetupHintCooperativePath pins the hint on the active-
+// collaboration path: the prompt below is cooperative (it carries the
+// collaboration contract and no normal-completion note), so a hint gated
+// on the non-cooperative path would be absent here.
+func TestCopySetupHintCooperativePath(t *testing.T) {
+	root := t.TempDir()
+	env := platform.Env{"SOHO_DIR": t.TempDir(), "HERDR_WORKSPACE_ID": "ws"}
+	skill, _ := filepath.Abs(filepath.Join("..", "..", "skills", "soho"))
+	env["SOHO_SKILL_DIR"] = skill
+	ctx := copySetupCtx()
+	sd := core.StateDir(ctx, env, root)
+	core.RosterAppend(sd, []string{"author", "ws:p1", "codex", "implementer", "openai", "0", root, "one", "gpt-5.4", "ask", "implementer", "build"})
+	if _, err := (collaboration.Store{StateDir: sd}).Create(collaboration.Assignment{Author: collaboration.Participant{Name: "author", Pane: "ws:p1", Role: "implementer", Family: "openai", Cwd: root, Started: "one", Session: "a"}, Reviewer: collaboration.Participant{Name: "reviewer", Pane: "ws:p2", Role: "reviewer", Family: "anthropic", Cwd: root, Started: "two", Session: "r"}, Workspace: "ws", Root: root, BriefHash: "brief", Paths: []string{"file.go"}}); err != nil {
+		t.Fatal(err)
+	}
+	roleFile := filepath.Join(root, "role.md")
+	if err := os.WriteFile(roleFile, []byte("---\nname: reviewer\n---\nRole body\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prompts := map[string]string{
+		"prompt":    ComposePrompt(roleFile, "reviewer", "author", "Brief", "/report.md", ctx, env, "codex", "", "", false),
+		"amendment": ComposeAmendment("Amendment", "/report.md", "", "reviewer", ctx, env, "codex", "", "", false, "author"),
+	}
+	for name, prompt := range prompts {
+		if !strings.Contains(prompt, "# Active collaboration") {
+			t.Fatalf("%s is not cooperative; the fixture did not activate the collaboration path:\n%s", name, prompt)
+		}
+		if got := strings.Count(prompt, copySetupHintLine); got != 1 {
+			t.Fatalf("%s cooperative: hint count=%d want 1:\n%s", name, got, prompt)
+		}
 	}
 }
 

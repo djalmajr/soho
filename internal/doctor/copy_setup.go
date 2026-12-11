@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -17,13 +18,15 @@ var copySetupLockfiles = []string{"bun.lock", "bun.lockb", "package-lock.json", 
 // doctorCopySetupWarning warns once when the project root carries a known
 // lockfile and the project file declares no copy.setup (read through
 // core.CopySetup, so the environment never counts): a mutation copy then
-// lacks the installed dependencies unless it is made with --link.
+// lacks the installed dependencies unless it is made with --link. Outside a
+// Git project there is nothing to copy and mutation-copy refuses the
+// directory outright, so the warning stays silent there.
 func doctorCopySetupWarning(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	if core.CopySetup(ctx) != "" {
 		return
 	}
-	root := platform.ProjectRoot(env, cwd)
-	if root == "" {
+	root, ok := copySetupGitRoot(env, cwd)
+	if !ok {
 		return
 	}
 	for _, name := range copySetupLockfiles {
@@ -34,4 +37,20 @@ func doctorCopySetupWarning(ctx *core.Config, env platform.Env, cwd string, s *S
 		s.Warning(fmt.Sprintf("mutation copies of this project will lack its installed dependencies (found %s); set copy.setup in .agents/soho.conf (for example the install command) or use mutation-copy --link", name))
 		return
 	}
+}
+
+// copySetupGitRoot resolves the Git top level of cwd with a status-checked
+// `git rev-parse --show-toplevel`: unlike platform.ProjectRoot it does not
+// fall back to cwd outside a repository, so a failure (or a missing git)
+// reports no project. The returned root is the cleaned native path.
+func copySetupGitRoot(env platform.Env, cwd string) (string, bool) {
+	result := platform.RunCli("git", []string{"-C", cwd, "rev-parse", "--show-toplevel"}, platform.RunOptions{Env: env, Cwd: cwd, TimeoutMs: doctorGitTimeoutMs})
+	if result.NotFound || result.Status == nil || *result.Status != 0 {
+		return "", false
+	}
+	value := strings.TrimSpace(result.Stdout)
+	if value == "" {
+		return "", false
+	}
+	return filepath.Clean(filepath.FromSlash(value)), true
 }
