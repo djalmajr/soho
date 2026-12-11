@@ -781,6 +781,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return dispatchStartupRefusal(agent, role, kind, "", "", "", st.State, ev, sd)
 		}
 	}
+	// SOH-685 correction: no pi screen read happens here on either
+	// transport. A pi pre-send read fits no existing read on legacy
+	// (the context footer read is post-compact by contract) and hc
+	// dispatch is pinned to zero pre-send screen work, so pi's
+	// authentication selector is explained on the failure paths instead
+	// (dispatchNotReceived and the submit-failed branch below), where a
+	// pi screen read already exists. The spawn gate catches the selector
+	// at start regardless.
 	core.CompactPhaseCheck(sd, agent, at(1), env)
 
 	// An amendment keeps the original brief's scope (PathsOnly) and is never
@@ -1768,6 +1776,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		warning := submitFailedWarning(promptRep.Err, probe)
 		if busyRefusal {
 			warning = promptRep.Err.Message
+		}
+		// SOH-685 correction: an hc pi send refused for an unsettled start
+		// (`still starting: its output has not settled`) gets the selector
+		// explanation when the failure-time screen read shows pi's
+		// authentication selector — same exit code, no success-path read.
+		if hcMode && kind == "pi" && !busyRefusal {
+			if msg := piLoginFailureMessage(env, agent, at(1)); msg != "" {
+				warning = msg
+			}
 		}
 		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, promptRep.Err.Message, 4, warning)
 	}
@@ -3249,7 +3266,9 @@ func warnDispatchStartupRefusal(agent, kind, state string, ev startup.Evaluation
 // refusal the composed prompt, report and task report do not exist yet
 // (empty); the task pointer and last-report are restored by the caller
 // when the send was already claimed. Only the Agy selector gates a
-// dispatch here — the retired Cursor startup gate left with the kind.
+// dispatch here — the retired Cursor startup gate left with the kind,
+// and pi's selector is explained on the failure paths (SOH-685
+// correction), never by a pre-send read.
 func dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, state string, ev startup.Evaluation, sd string) int {
 	warnDispatchStartupRefusal(agent, kind, state, ev)
 	last := jsonjs.O("cause", "agy-startup-"+ev.Reason, "startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
@@ -3305,8 +3324,9 @@ func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, si
 	// read, a kind that does not print these lines, or a screen without such
 	// a line leaves the result exactly as it was.
 	cause := ""
+	selectorMsg := ""
 	if kind == "pi" && len(knownSeq) == 0 {
-		cause = notReceivedScreenCause(env, agent)
+		cause, selectorMsg = piNotReceivedScreen(env, agent)
 	}
 	obj := jsonjs.O("wait_status", "not-received", "agent", agent, "role", role, "kind", kind, "composed_prompt", composed, "report", report, "task_report", taskReport, "report_exists", nonEmpty(report))
 	if cause != "" {
@@ -3315,28 +3335,67 @@ func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, si
 	markReportVolatile(obj, report, sd)
 	fmt.Fprintln(platform.Stdout, jsonjs.Stringify(obj))
 	warnNotReceived(agent, why, wasWorking, false, env.Get("SOHO_TRANSPORT") == "hc")
-	if cause != "" {
+	if selectorMsg != "" {
+		core.Warn(selectorMsg, frictionLogPath, "dispatch")
+	} else if cause != "" {
 		core.Warn(fmt.Sprintf("prompt to '%s' was not received: the terminal shows a provider error: %s", agent, cause), frictionLogPath, "dispatch")
 	}
 	return 15
 }
 
-// notReceivedScreenCause reads the worker's visible screen once and names
-// the last provider key error line on it, sanitized like every other cause.
+// piNotReceivedScreen reads a pi worker's visible screen once on the
+// not-received failure path and explains what owns it: pi's
+// authentication selector (SOH-685 correction — on hc this failure-time
+// read replaces any pre-send read, keeping the pinned zero pre-send
+// screen-work contract) wins over the provider key error naming below.
 // The patterns are the ones the spawn-side pi key startup check reads
 // (internal/spawn: PiKeyErrorLine), so a worker that spawned past a key
-// error that only drew later is still explained at dispatch. "" when the
-// read fails or no line matches.
-func notReceivedScreenCause(env platform.Env, agent string) string {
+// error that only drew later is still explained at dispatch. Both empty
+// when the read fails or neither matches.
+func piNotReceivedScreen(env platform.Env, agent string) (cause, selectorMsg string) {
+	screen, ok := piFailureScreen(env, agent)
+	if !ok {
+		return "", ""
+	}
+	if ev := startup.EvaluatePiLogin(screen, true); ev.Refuses() {
+		return "", piSelectorMessage(agent, agent)
+	}
+	line := spawn.PiKeyErrorLine(screen)
+	if line == "" {
+		return "", ""
+	}
+	return text.SanitizeCause(text.RedactSecrets(line)), ""
+}
+
+// piLoginFailureMessage is the submit-failed twin of piNotReceivedScreen:
+// one failure-time visible read, the selector message when pi's
+// authentication selector owns the screen, else "".
+func piLoginFailureMessage(env platform.Env, agent, terminal string) string {
+	screen, ok := piFailureScreen(env, agent)
+	if !ok {
+		return ""
+	}
+	if ev := startup.EvaluatePiLogin(screen, true); !ev.Refuses() {
+		return ""
+	}
+	return piSelectorMessage(agent, terminal)
+}
+
+func piFailureScreen(env platform.Env, agent string) (string, bool) {
 	reply := backend.New(env).Runtime.Read(context.Background(), transport.Target{ID: agent}, transport.Read{Source: "visible"}, transport.Call{Timeout: herdr.Timeout})
 	if reply.Err != nil || !reply.Valid {
-		return ""
+		return "", false
 	}
-	line := spawn.PiKeyErrorLine(reply.Value)
-	if line == "" {
-		return ""
+	return reply.Value, true
+}
+
+// piSelectorMessage is the SOH-685 selector explanation shared by the
+// failure-time paths (not-received and submit-failed).
+func piSelectorMessage(agent, terminal string) string {
+	if terminal == "" {
+		terminal = "<terminal>"
 	}
-	return text.SanitizeCause(text.RedactSecrets(line))
+	return fmt.Sprintf("dispatch: pi is asking how to sign in (authentication selector) in '%s'; press Escape in the worker terminal (hc keys %s esc) or sign in yourself, then dispatch again; nothing was sent", agent, terminal)
 }
 
 // markNotReceived records the not-received arrival in the attempt sidecar and

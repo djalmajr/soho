@@ -1,0 +1,16 @@
+pi v1.9.1
+What's new in 1.9.1
+- Added Radius provider
+
+────────────────────────────────────────────────────────────
+
+ Select authentication method for Radius:
+
+ → Sign in with an account
+   Sign in with an API key
+   Sign in with Radius
+
+ ↑↓ navigate  enter select  esc cancel
+
+────────────────────────────────────────────────────────────
+~/Developer/djalmajr/soho • model • high
