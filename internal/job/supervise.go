@@ -1011,7 +1011,7 @@ func (s *Supervisor) checkOrchestrator() (int, bool, error) {
 	switch state {
 	case "done":
 		return s.onOrchestratorDone(st, st.Orchestrator, reportPath)
-	case "gone", "settled-no-report", "not-received", "unavailable":
+	case "gone", "settled-no-report", "not-received", "unavailable", "looping":
 		s.goneStreak++
 		if s.goneStreak >= 3 {
 			if err := s.fail("job: the job orchestrator ended without a report", ExitFailed); err != nil {

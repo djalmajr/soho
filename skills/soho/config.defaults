@@ -250,6 +250,8 @@ idle_alert_minutes=20
 nudge_max=2
 # Seconds the stopped worker must stay still — and its .part staging file stale — before each push.
 nudge_idle_seconds=90
+# Minutes a working worker may keep emitting the same announcing text, with the screen changing but at least 60% of its last 30 non-empty lines exact duplicates, before wait settles it as looping (exit 6) with the lane-fallback command; 0 turns detection off.
+loop_detect_minutes=10
 
 # Optional first per-worker E2E port (1024..65000); empty disables reservation.
 e2e_port_base=
