@@ -999,6 +999,11 @@ type ChildRun struct {
 	Args    []string
 	// Cwd is the child's working directory.
 	Cwd string
+	// Env are the explicit environment entries for the child, merged into
+	// its environment alongside the backend's mandatory entries by the
+	// backend that supports them. Nil or empty changes nothing. Never the
+	// caller's whole environment.
+	Env map[string]string
 	// NotifyCaller makes the backend type a note into the caller's terminal
 	// when the child exits, which is what wakes an orchestrator whose turn
 	// has ended.

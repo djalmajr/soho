@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -254,6 +255,55 @@ func TestVerifyCoreChildRunShape(t *testing.T) { // mutation: the ChildRun loses
 	if run.StateDir != "" {
 		t.Fatalf("StateDir = %q, want the empty root of an unset SOHO_DIR", run.StateDir)
 	}
+}
+
+// SOH-694: the verify child inherits the daemon's environment, so it
+// receives exactly the wait's PATH entry — and nothing when that is empty.
+func TestVerifyCoreChildEnvPath(t *testing.T) { // mutation: no Env passed (E1), or PATH passed even when empty (E2)
+	resetVerifyConfigWarned(t)
+	dir := t.TempDir()
+	v := briefverify.Verify{Line: 7, Command: "true", Expect: "exit", ExitCode: 0}
+	t.Run("wait PATH forwarded as the only entry", func(t *testing.T) {
+		logDir := t.TempDir()
+		runner := &fakeVerifyRunner{address: "addr-1"}
+		installVerifyCoreServices(t, runner)
+		env := verifyCoreEnv()
+		env["PATH"] = "/fixture/caller-bin:/fixture/sys-bin"
+		item := runVerifyItem(dir, logDir, "worker", 1, v, 30*time.Second, verifyCorePath(verifyCoreCtx(), env))
+		status, reason := verifyItemFields(t, item)
+		if status != "verified" || reason != "" {
+			t.Fatalf("status=%q reason=%q, want verified", status, reason)
+		}
+		runner.mu.Lock()
+		runs := runner.runs
+		runner.mu.Unlock()
+		if len(runs) != 1 {
+			t.Fatalf("%d ChildRuns recorded, want 1", len(runs))
+		}
+		want := map[string]string{"PATH": "/fixture/caller-bin:/fixture/sys-bin"}
+		if !reflect.DeepEqual(runs[0].Env, want) {
+			t.Fatalf("Env = %v, want exactly %v", runs[0].Env, want)
+		}
+	})
+	t.Run("empty wait PATH adds no entry", func(t *testing.T) {
+		logDir := t.TempDir()
+		runner := &fakeVerifyRunner{address: "addr-1"}
+		installVerifyCoreServices(t, runner)
+		item := runVerifyItem(dir, logDir, "worker", 1, v, 30*time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))
+		status, reason := verifyItemFields(t, item)
+		if status != "verified" || reason != "" {
+			t.Fatalf("status=%q reason=%q, want verified", status, reason)
+		}
+		runner.mu.Lock()
+		runs := runner.runs
+		runner.mu.Unlock()
+		if len(runs) != 1 {
+			t.Fatalf("%d ChildRuns recorded, want 1", len(runs))
+		}
+		if len(runs[0].Env) != 0 {
+			t.Fatalf("Env = %v, want empty for an empty wait PATH", runs[0].Env)
+		}
+	})
 }
 
 func TestVerifyCoreExitExpectations(t *testing.T) { // mutation: the exit comparison is dropped

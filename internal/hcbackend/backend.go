@@ -3012,6 +3012,7 @@ func (b *backend) RunChild(ctx context.Context, run transport.ChildRun, call tra
 		NotifyCaller:  run.NotifyCaller,
 		EndWithCaller: !run.OutliveCaller,
 		StateDir:      run.StateDir,
+		EnvOverrides:  run.Env,
 	})
 	runCancel()
 	if err != nil {
