@@ -323,7 +323,7 @@ func liveRefusal(sd, agent string) *refusedRecord {
 // refusedLine is the one JSON line a refused dispatch prints from wait
 // and wait --wake (SOH-703 decision 5/6).
 func refusedLine(agent string, record *refusedRecord) *jsonjs.Object {
-	return jsonjs.O("agent", agent, "status", "refused", "brief", record.Brief, "cause", record.Message, "next", "fix the brief and run soho dispatch again")
+	return jsonjs.O("agent", agent, "status", "refused", "brief", record.Brief, "cause", record.Message, "next", "nothing was sent; resolve the cause and run soho dispatch again")
 }
 
 func PollIntervalMs(env platform.Env) int {

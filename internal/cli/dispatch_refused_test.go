@@ -9,13 +9,16 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/dispatch"
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 )
 
 // SOH-703: a dispatch refused before publication (the slice-size lint's
-// exit 2) records a refusal in `<sd>/refused/<agent>.json` and prints the
-// nothing-was-sent line, with the exit code and original message unchanged.
+// exit 2) records a refusal in `<sd>/refused/<agent>.json`. Correction F1:
+// no extra stderr line — stderr and the exit code stay byte-identical to
+// the baseline refusal. A late exit-2 refusal after the pointer was
+// published and then restored (F2) records against the restored pointer.
 
 func oversizeBriefBody() string {
 	var owned strings.Builder
@@ -46,8 +49,8 @@ func TestDispatchRefusedOversizeBriefRecords(t *testing.T) {
 	if !strings.Contains(errText, "over the slice size limits") {
 		t.Fatalf("stderr=%q, want the original slice-size refusal", errText)
 	}
-	if !strings.Contains(errText, "soho: dispatch refused; nothing was sent to 'worker'") {
-		t.Fatalf("stderr=%q, want the nothing-was-sent line", errText)
+	if strings.Contains(errText, "dispatch refused; nothing was sent") {
+		t.Fatalf("stderr=%q, want no extra line (F1: byte-identical to the baseline refusal)", errText)
 	}
 	data, err := os.ReadFile(refusedRecordPath(f))
 	if err != nil {
@@ -116,6 +119,58 @@ func TestDispatchRefusedAcceptedDispatchClearsRecord(t *testing.T) {
 	}
 	if _, err := os.Stat(taskreport.TaskReportPointerPath(f.stateDir, "worker")); err != nil {
 		t.Fatalf("the accepted dispatch did not publish its pointer: %v", err)
+	}
+}
+
+// F2/E2: the review-guard send-boundary recheck refuses under strict
+// after the pointer was published and then restored. The refusal must be
+// recorded with the restored pointer's current as prior_current — not
+// suppressed by the publication flag, and not recorded against the
+// published (superseded) pointer.
+func TestDispatchRefusedLateReviewGuardRecheckRecordsRestored(t *testing.T) {
+	g := newReviewGuardFixture(t)
+	g.f.env["SOHO_BRIEF_LINT"] = "strict"
+	writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.base)+reviewGuardBodySections)
+	sd := filepath.Join(g.f.state, "ws")
+	oldReport := filepath.Join(sd, "reports", "worker-old.md")
+	if err := os.WriteFile(oldReport, []byte("# Report\n\ndone\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer := jsonjs.O("version", 1, "task_report", filepath.Join(sd, "reports", "worker.current.md"), "current", oldReport, "history", []any{})
+	if err := taskreport.WriteTaskReportPointer(sd, "worker", pointer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "last-report-worker"), []byte(oldReport+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installReviewGuardProbeSeam(t, g, 1)
+	code, _, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--when-idle", "--role", "reviewer")
+	if code != 2 || !strings.Contains(msg, "became dirty before submission") {
+		t.Fatalf("precondition: code=%d msg=%s", code, msg)
+	}
+	if strings.Contains(msg, "dispatch refused; nothing was sent") {
+		t.Fatalf("stderr=%q, want no extra line (F1)", msg)
+	}
+	restored := taskreport.ReadTaskReportPointer(sd, "worker")
+	if restored == nil {
+		t.Fatal("the recheck refusal did not restore the prior pointer")
+	}
+	current, _ := restored.Get("current")
+	if current != oldReport {
+		t.Fatalf("restored pointer current=%v, want %q", current, oldReport)
+	}
+	got := dispatch.LiveRefusal(sd, "worker")
+	if got == nil {
+		t.Fatal("late exit-2 refusal left no live refusal record; wait will settle on the previous report")
+	}
+	if got.PriorCurrent != oldReport {
+		t.Fatalf("record prior_current=%q, want the restored pointer's current %q", got.PriorCurrent, oldReport)
+	}
+	if got.Brief != g.f.brief {
+		t.Fatalf("record brief=%q, want %q", got.Brief, g.f.brief)
+	}
+	if !strings.Contains(got.Message, "became dirty before submission") {
+		t.Fatalf("record message=%q, want the recheck refusal", got.Message)
 	}
 }
 

@@ -107,7 +107,7 @@ func wantRefusedLine(t *testing.T, code int, out string) {
 		"status": "refused",
 		"brief":  "/tmp/oversize.md",
 		"cause":  "brief /tmp/oversize.md: over the slice size limits",
-		"next":   "fix the brief and run soho dispatch again",
+		"next":   "nothing was sent; resolve the cause and run soho dispatch again",
 	}
 	for key, value := range want {
 		if got[key] != value {
@@ -192,6 +192,42 @@ func TestWaitRefusedSupersededKeepsDonePath(t *testing.T) {
 	}
 	if strings.Contains(out, "refused") {
 		t.Fatalf("a superseded refusal changed wait: %q", out)
+	}
+}
+
+// F4/E4: with several agents watched, one live refusal arms none of
+// them — not even the agent without a refusal — and exits 2.
+func TestWaitWakeRefusedMultiAgentArmsNone(t *testing.T) {
+	conn := newWakeRPCConn(wakeRPCRun)
+	f := newWakeFixture(t, conn, []string{"worker", "scout"})
+	if err := os.MkdirAll(filepath.Join(f.sd, "refused"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{
+		"version": 1, "at": "2026-12-12T01:30:00Z", "brief": "/tmp/oversize.md",
+		"message": "brief /tmp/oversize.md: over the slice size limits", "prior_current": "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "refused", "worker.json"), append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out, _ := f.cmd(t, "worker", "scout", "--wake")
+	if code != 2 {
+		t.Fatalf("code=%d out=%q, want exit 2", code, out)
+	}
+	if !strings.Contains(out, `"agent":"worker","status":"refused"`) {
+		t.Fatalf("out=%q, want the refused line for worker", out)
+	}
+	if strings.Contains(out, "scout") || strings.Contains(out, "armed") {
+		t.Fatalf("out=%q, want no arming of any agent, scout included", out)
+	}
+	if runs := conn.runs(t); len(runs) != 0 {
+		t.Fatalf("transport runs=%v, want none", runs)
+	}
+	if connects := conn.connectCount(); connects != 0 {
+		t.Fatalf("terminal.run connects=%d, want 0", connects)
 	}
 }
 

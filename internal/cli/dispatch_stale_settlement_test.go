@@ -46,7 +46,9 @@ func settledAtSidecarPath(f *dispatchArrivalFixture) string {
 
 // taskFileSnapshot is every task file the dispatch could write: the composed
 // briefs, the reports, the pointer and the sidecars. The wait/ directory and
-// the friction log are excluded (the seed and the friction log live there).
+// the friction log are excluded (the seed and the friction log live there),
+// and so is refused/, where a refused dispatch records its refusal for wait
+// (SOH-703): that record is not a task file.
 func taskFileSnapshot(t *testing.T, f *dispatchArrivalFixture) map[string]string {
 	t.Helper()
 	snap := map[string]string{}
@@ -60,7 +62,7 @@ func taskFileSnapshot(t *testing.T, f *dispatchArrivalFixture) map[string]string
 			return rerr
 		}
 		if info.IsDir() {
-			if rel == "wait" || rel == "states" {
+			if rel == "wait" || rel == "states" || rel == "refused" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -153,6 +155,9 @@ func TestDispatchSettledTaskRefusesDuplicate(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(f.state, "ws", "friction.log")); err != nil {
 			t.Fatalf("the refusal must record its friction: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(f.state, "ws", "refused", "worker.json")); err != nil {
+			t.Fatalf("the refusal must leave its record for wait (SOH-703): %v", err)
 		}
 	})
 	t.Run("default-wait: refused before the wait starts", func(t *testing.T) {

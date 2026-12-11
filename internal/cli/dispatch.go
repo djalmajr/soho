@@ -283,9 +283,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				}
 			}
 		}
-		if err := dispatch.RecordRefusal(refusedSD, refusedAgent, refusedBrief, exitErr.Msg, priorCurrent, platform.Now()); err == nil {
-			fmt.Fprintf(platform.Stderr, "soho: dispatch refused; nothing was sent to '%s'\n", refusedAgent)
-		}
+		// SOH-703 correction (F1): record only — no extra stderr line, so
+		// every refusal stays byte-identical to the baseline.
+		_ = dispatch.RecordRefusal(refusedSD, refusedAgent, refusedBrief, exitErr.Msg, priorCurrent, platform.Now())
 		panic(value)
 	}()
 	// The agent and the brief are the first two arguments that are neither
@@ -1301,6 +1301,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return
 		}
 		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		// SOH-703 (F2): the restored pointer supersedes the published one,
+		// so the exit-2 refusal below is recorded against it.
+		published = false
 		if equal != "" {
 			core.DieFriction(equal, 2, frictionLogPath, "dispatch")
 		}
@@ -1675,6 +1678,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 
 		if !identityConfirmed {
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			published = false // SOH-703 (F2): restored pointer supersedes the published one
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 	}
