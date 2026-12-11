@@ -55,46 +55,17 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// terminal signals normally (signal.Ignore would instead be
 	// inherited as SIG_IGN and swallow them in the child too). The
 	// forwarder drops INT/QUIT in foreground mode (the child already
-	// got them from the terminal). SIGQUIT's catch is reset when the
+	// got them from the terminal). SIGTSTP is never caught: the
+	// terminal stops the whole job (soho included) and fg resumes
+	// it, exactly as without the queue. SIGQUIT's catch is reset when the
 	// child is done, on every path including a start failure.
 	runModeChild := func(hold *Hold) int {
 		fg := foregroundMode()
-		var tstpCh chan os.Signal
-		var tstpStop, tstpDone chan struct{}
 		if fg {
 			signal.Notify(sigCh, syscall.SIGQUIT)
-			// Ctrl-Z stops the whole job. The Go runtime
-			// ignores SIGTSTP by default (signal.Reset alone
-			// does not restore the stop action), so soho
-			// catches it here only to stop itself: SIGSTOP
-			// is uncatchable, the kernel stops soho with
-			// its group, and the goroutine re-registers
-			// after SIGCONT resumes it. The payload (in
-			// the same group) receives SIGTSTP directly
-			// from the terminal.
-			tstpCh = make(chan os.Signal, 1)
-			signal.Notify(tstpCh, syscall.SIGTSTP)
-			tstpStop = make(chan struct{})
-			tstpDone = make(chan struct{})
-			go func() {
-				defer close(tstpDone)
-				for {
-					select {
-					case <-tstpCh:
-						signal.Reset(syscall.SIGTSTP)
-						_ = syscall.Kill(syscall.Getpid(), syscall.SIGSTOP)
-						signal.Notify(tstpCh, syscall.SIGTSTP)
-					case <-tstpStop:
-						return
-					}
-				}
-			}()
 		}
 		code := runChild(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg)
 		if fg {
-			signal.Stop(tstpCh)
-			close(tstpStop)
-			<-tstpDone
 			signal.Reset(syscall.SIGQUIT)
 		}
 		return code

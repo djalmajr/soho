@@ -3,8 +3,11 @@
 package queue
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -236,11 +239,18 @@ func pollFile(t *testing.T, path, want string) string {
 }
 
 func procState(pid int) string {
-	out, err := exec.Command("ps", "-o", "state=", "-p", strconv.Itoa(pid)).Output()
+	out, err := exec.Command("ps", "-axo", "pid=,state=").Output()
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	want := strconv.Itoa(pid)
+	for _, ln := range strings.Split(string(out), "\n") {
+		f := strings.Fields(ln)
+		if len(f) >= 2 && f[0] == want {
+			return f[1]
+		}
+	}
+	return ""
 }
 
 func waitProcState(t *testing.T, pid int, prefix string) {
@@ -390,9 +400,187 @@ sleep 30`
 	}
 }
 
-// --- E4: Ctrl-Z stops the whole job; SIGCONT to the group resumes it ---
+// tstpDance makes a Go guest process stop on SIGTSTP (the Go
+// runtime ignores SIGTSTP by default): catch it, reset to default,
+// and stop self with uncatchable SIGSTOP; re-register on resume.
+func tstpDance() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTSTP)
+	go func() {
+		for {
+			<-ch
+			signal.Reset(syscall.SIGTSTP)
+			_ = syscall.Kill(syscall.Getpid(), syscall.SIGSTOP)
+			signal.Notify(ch, syscall.SIGTSTP)
+		}
+	}()
+}
+
+// TestCtrlZPayloadHelper is a guest entry point: with
+// QUEUE_CZ_ROLE=parent it spawns itself as gc (same group), records
+// both pids, waits for gc, writes QUEUE_CZ_DONE and exits 0; with
+// =gc it records its pid, sleeps 2s and exits 0. Both roles stop on
+// SIGTSTP via tstpDance. Without the env var it returns immediately.
+func TestCtrlZPayloadHelper(t *testing.T) {
+	role := os.Getenv("QUEUE_CZ_ROLE")
+	if role == "" {
+		return
+	}
+	tstpDance()
+	switch role {
+	case "gc":
+		_ = writeMarker(os.Getenv("QUEUE_CZ_GCPID"), strconv.Itoa(os.Getpid()))
+		time.Sleep(2 * time.Second)
+		os.Exit(0)
+	case "parent":
+		env := []string{}
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "QUEUE_CZ_ROLE=") {
+				env = append(env, kv)
+			}
+		}
+		env = append(env, "QUEUE_CZ_ROLE=gc")
+		gc := exec.Command(os.Args[0], "-test.run=^TestCtrlZPayloadHelper$", "-test.count=1")
+		gc.Env = env
+		gc.Stdin = os.Stdin
+		gc.Stdout = os.Stdout
+		gc.Stderr = os.Stderr
+		if err := gc.Start(); err != nil {
+			os.Exit(2)
+		}
+		_ = writeMarker(os.Getenv("QUEUE_CZ_PAYLOAD"), strconv.Itoa(os.Getpid()))
+		_ = writeMarker(os.Getenv("QUEUE_CZ_GCPID"), strconv.Itoa(gc.Process.Pid))
+		if err := gc.Wait(); err != nil {
+			os.Exit(3)
+		}
+		_ = writeMarker(os.Getenv("QUEUE_CZ_DONE"), "done")
+		os.Exit(0)
+	default:
+		os.Exit(2)
+	}
+}
+
+// TestCtrlZStarterHelper is a guest entry point: a session-leader
+// starter (started with Setsid+Setctty by the test) that spawns the
+// queue-run helper in its own foreground process group
+// (Setpgid+Foreground), records its pid, waits it, restores the
+// foreground to its own group, records the exit code, then stays
+// alive as session leader until the test cleanup kills it.
+func TestCtrlZStarterHelper(t *testing.T) {
+	if os.Getenv("QUEUE_STARTER") == "" {
+		return
+	}
+	soho := exec.Command(os.Args[0], helperFlag+"queue-run", "run", "--label", "ctrlz-job", "--",
+		os.Args[0], "-test.run=^TestCtrlZPayloadHelper$", "-test.count=1")
+	soho.Env = os.Environ()
+	soho.Stdin = os.Stdin
+	soho.Stdout = os.Stdout
+	soho.Stderr = os.Stderr
+	soho.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Foreground: true, Ctty: 0}
+	if err := soho.Start(); err != nil {
+		os.Exit(2)
+	}
+	_ = writeMarker(os.Getenv("QUEUE_STARTER_SOHPID"), strconv.Itoa(soho.Process.Pid))
+	err := soho.Wait()
+	code := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ProcessState != nil {
+			code = ee.ProcessState.ExitCode()
+		} else {
+			code = -1
+		}
+	}
+	signal.Ignore(syscall.SIGTTOU)
+	tgid := int32(syscall.Getpid())
+	req := uintptr(0x80047476) // TIOCSPGRP (BSD)
+	if runtime.GOOS == "linux" {
+		req = 0x5410
+	}
+	if err := ioctlTest(os.Stdin.Fd(), req, unsafe.Pointer(&tgid)); err != nil {
+		_ = writeMarker(os.Getenv("QUEUE_STARTER_CODE")+".tcerr", err.Error())
+	} else if fgNow, ferr := tcgetpgrpFd(os.Stdin.Fd()); ferr != nil {
+		_ = writeMarker(os.Getenv("QUEUE_STARTER_CODE")+".tcerr", "ok geterr="+ferr.Error())
+	} else {
+		_ = writeMarker(os.Getenv("QUEUE_STARTER_CODE")+".tcerr", fmt.Sprintf("ok fg=%d pid=%d", fgNow, syscall.Getpid()))
+	}
+	signal.Reset(syscall.SIGTTOU)
+	_ = writeMarker(os.Getenv("QUEUE_STARTER_CODE"), strconv.Itoa(code))
+	select {}
+}
+
+// --- E4: Ctrl-Z stops a real shell job; SIGCONT resumes it ---
 
 func TestRunTTYCtrZStopsWholeJob(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	master, slave, out, ok := allocPTY(t)
+	if !ok {
+		t.Skip("pty not available on this host (see log above)")
+	}
+	defer master.Close()
+	defer slave.Close()
+	argv := []string{os.Args[0], "-test.run=^TestCtrlZStarterHelper$", "-test.count=1"}
+	env := append(queueRunEnv(t, qdir),
+		"QUEUE_STARTER=1",
+		"QUEUE_CZ_ROLE=parent",
+		"QUEUE_CZ_PAYLOAD="+filepath.Join(p, "payload.pid"),
+		"QUEUE_CZ_GCPID="+filepath.Join(p, "sleep.pid"),
+		"QUEUE_CZ_DONE="+filepath.Join(p, "done"),
+		"QUEUE_STARTER_SOHPID="+filepath.Join(p, "soho.pid"),
+		"QUEUE_STARTER_CODE="+filepath.Join(p, "code"))
+	proc := startTTYProcess(t, p, argv, slave, slave, nil, 0, env)
+	proc.out = out
+	proc.master = master
+	waitRunningLine(t, proc, "ctrlz-job")
+	sohoPid := recordPid(t, filepath.Join(p, "soho.pid"))
+	payloadPid := recordPid(t, filepath.Join(p, "payload.pid"))
+	sleepPid := recordPid(t, filepath.Join(p, "sleep.pid"))
+	// The job-control shell makes soho's group foreground
+	// asynchronously after fork; poll for it.
+	var fgBefore int
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fgBefore = ttyForeground(t, proc.master)
+		if fgBefore == sohoPid {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("foreground = %d within 5s, want soho job group leader %d", fgBefore, sohoPid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, err := proc.master.WriteString("\x1a"); err != nil { // Ctrl-Z
+		t.Fatal(err)
+	}
+	waitProcState(t, sohoPid, "T")
+	waitProcState(t, payloadPid, "T")
+	waitProcState(t, sleepPid, "T")
+	if fg := ttyForeground(t, proc.master); fg != fgBefore {
+		t.Fatalf("foreground while stopped = %d, want unchanged %d", fg, fgBefore)
+	}
+
+	// Resume the whole job group (created by the starter shell's
+	// job control for this test).
+	if err := syscall.Kill(-sohoPid, syscall.SIGCONT); err != nil {
+		t.Fatalf("SIGCONT job group %d: %v", sohoPid, err)
+	}
+	pollFile(t, filepath.Join(p, "done"), "done")
+	pollFile(t, filepath.Join(p, "code"), "0")
+	// The starter guest verified its own restore by reading the
+	// foreground group back on its stdin (master-side TIOCGPGRP
+	// reads 0 on this host after a tcsetpgrp restore, while the
+	// guest's stdin read shows the restored group).
+	wantTC := fmt.Sprintf("ok fg=%d pid=%d", proc.cmd.Process.Pid, proc.cmd.Process.Pid)
+	if got := readFileString(filepath.Join(p, "code.tcerr")); got != wantTC {
+		t.Fatalf("starter restore readback = %q, want %q", got, wantTC)
+	}
+}
+
+// --- E4 orphaned group: Ctrl-Z must not strand the run ---
+
+func TestRunTTYCtrZOrphanedGroupFinishes(t *testing.T) {
 	master, slave, out, ok := allocPTY(t)
 	if !ok {
 		t.Skip("pty not available on this host (see log above)")
@@ -402,42 +590,42 @@ func TestRunTTYCtrZStopsWholeJob(t *testing.T) {
 	qdir, _ := queueDir(t)
 	p := projectDir(t)
 	pidFile := filepath.Join(p, "payload.pid")
-	sleepPidFile := filepath.Join(p, "sleep.pid")
 	doneFile := filepath.Join(p, "done")
-	// Multi-process payload: a python leader with a sleep child.
-	// (A non-interactive shell payload would ignore SIGTSTP by its
-	// own startup rules, like it does without the queue.)
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skipf("python3 not available for Ctrl-Z payload: %v", err)
-	}
-	pyScript := "import os,subprocess,sys; child=subprocess.Popen(['sleep','2']); open(sys.argv[2],'w').write(str(child.pid)); open(sys.argv[1],'w').write(str(os.getpid())); child.wait(); open(sys.argv[3],'w').write('done')"
-	payload := []string{"python3", "-c", pyScript, pidFile, sleepPidFile, doneFile}
-	argv := append([]string{os.Args[0], helperFlag + "queue-run", "run", "--label", "ctrlz-job", "--"}, payload...)
+	payload := []string{"/bin/sh", "-c",
+		`echo $$ > "$1"; sleep 2; echo done > "$2"`,
+		"sh", pidFile, doneFile}
+	argv := append([]string{os.Args[0], helperFlag + "queue-run", "run", "--label", "orphan-job", "--"}, payload...)
 	proc := startTTYProcess(t, p, argv, slave, slave, nil, 0, queueRunEnv(t, qdir))
 	proc.out = out
 	proc.master = master
-	fgBefore := ttyForeground(t, master)
-	waitRunningLine(t, proc, "ctrlz-job")
+	waitRunningLine(t, proc, "orphan-job")
 	payloadPid := recordPid(t, pidFile)
-	sleepPid := recordPid(t, sleepPidFile)
 
 	if _, err := master.WriteString("\x1a"); err != nil { // Ctrl-Z
 		t.Fatal(err)
 	}
-	waitProcState(t, proc.cmd.Process.Pid, "T")
-	waitProcState(t, payloadPid, "T")
-	waitProcState(t, sleepPid, "T")
-	if fg := ttyForeground(t, master); fg != fgBefore {
-		t.Fatalf("foreground while stopped = %d, want unchanged %d", fg, fgBefore)
+	time.Sleep(400 * time.Millisecond)
+	if st := procState(proc.cmd.Process.Pid); strings.HasPrefix(st, "T") {
+		t.Fatalf("soho stopped in an orphaned group (state %q): it would hold the slot forever", st)
 	}
+	if atomic.LoadInt32(&proc.exited) != 0 {
+		t.Fatalf("soho exited early on Ctrl-Z (stderr=%q)", proc.stderr())
+	}
+	_ = payloadPid
 
-	// Resume the whole job group (the group this test's starter created).
-	if err := syscall.Kill(-proc.cmd.Process.Pid, syscall.SIGCONT); err != nil {
-		t.Fatalf("SIGCONT job group %d: %v", proc.cmd.Process.Pid, err)
-	}
 	pollFile(t, doneFile, "done")
 	if code := proc.waitCode(t); code != 0 {
-		t.Fatalf("queue run after CONT resume = %d (stderr=%q), want 0", code, proc.stderr())
+		t.Fatalf("orphaned Ctrl-Z run = %d (stderr=%q), want 0", code, proc.stderr())
+	}
+	// The slot is free at once: a second run acquires immediately.
+	start := time.Now()
+	second := startQueueRun(t, p, qdir, 1,
+		append([]string{"run", "--label", "second"}, append([]string{"--"}, payloadArgv("exit", "0")...)...)...)
+	if code := second.waitCode(t); code != 0 {
+		t.Fatalf("second run after orphan Ctrl-Z = %d (stderr=%q)", code, second.stderr())
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("second run took %v to acquire after orphan Ctrl-Z, want at once", time.Since(start))
 	}
 }
 
@@ -464,6 +652,19 @@ func TestRunTTYCtrCTrapExitsZero(t *testing.T) {
 	fgBefore := ttyForeground(t, master)
 	waitRunningLine(t, proc, "trap-job")
 	payloadPid := recordPid(t, pidPath)
+
+	// A SIGINT sent to soho alone is swallowed in foreground mode:
+	// it must not reach the payload (only terminal Ctrl-C does).
+	if err := proc.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := readFileString(countPath); strings.Contains(got, "int") {
+		t.Fatalf("direct SIGINT to soho reached the payload (count file %q); foreground mode must not forward SIGINT", got)
+	}
+	if atomic.LoadInt32(&proc.exited) != 0 {
+		t.Fatal("soho died on a direct SIGINT in foreground mode")
+	}
 
 	if _, err := master.WriteString("\x03"); err != nil { // Ctrl-C
 		t.Fatal(err)
@@ -547,5 +748,116 @@ sleep 30`
 	}
 	if fg := ttyForeground(t, proc.master); fg != fgBefore {
 		t.Fatalf("foreground after run = %d, want unchanged %d", fg, fgBefore)
+	}
+}
+
+// --- F3: background job of a terminal takes the Setpgid path ---
+
+func psField(t *testing.T, pid int, field string) int {
+	t.Helper()
+	out, err := exec.Command("ps", "-o", field+"=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		t.Logf("ps %s for pid %d: %v", field, pid, err)
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return n
+}
+
+func TestRunTTYBackgroundJobOfTerminal(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	script := "set -m\nBIN=$1; QDIR=$2; P=$3\n" +
+		"export QUEUE_GC_ROLE=parent QUEUE_GC_PID=$P/gc.pid QUEUE_GC_READY=$P/gc.ready QUEUE_GC_TERM=$P/gc.term QUEUE_GC_PARENT_READY=$P/parent.ready QUEUE_GC_PARENT_TERM=$P/parent.term\n" +
+		sohoCmd() + ` run --label bgjob -- "$BIN" -test.run=^TestSignalGrandchildHelper$ -test.count=1 &
+echo $! > "$P/soho.pid"
+wait $!
+echo $? > "$P/code"
+sleep 30`
+	proc := startShellStarter(t, p, qdir, script)
+	fgBefore := ttyForeground(t, proc.master)
+	if fgBefore != proc.cmd.Process.Pid {
+		t.Fatalf("foreground = %d, want starter shell group %d (soho must stay background)", fgBefore, proc.cmd.Process.Pid)
+	}
+	sohoPid := recordPid(t, filepath.Join(p, "soho.pid"))
+	_ = pollFile(t, filepath.Join(p, "parent.ready"), "ready")
+	gcPid := recordPid(t, filepath.Join(p, "gc.pid"))
+	payloadPid := psField(t, gcPid, "ppid")
+	if payloadPid <= 1 {
+		t.Fatalf("payload parent pid from ps = %d, want the guest parent", payloadPid)
+	}
+	if pgid := psField(t, payloadPid, "pgid"); pgid != payloadPid {
+		t.Fatalf("payload pgid = %d, want its own pid %d (Setpgid background path)", pgid, payloadPid)
+	}
+	if pgid := psField(t, payloadPid, "pgid"); pgid == proc.cmd.Process.Pid {
+		t.Fatal("payload shares the starter shell group; background mode must Setpgid")
+	}
+	_ = sohoPid
+
+	if err := syscall.Kill(sohoPid, syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM soho pid %d: %v", sohoPid, err)
+	}
+	pollFile(t, filepath.Join(p, "parent.term"), "term")
+	pollFile(t, filepath.Join(p, "gc.term"), "term")
+	pollFile(t, filepath.Join(p, "code"), "42")
+	if fg := ttyForeground(t, proc.master); fg != fgBefore {
+		t.Fatalf("foreground after run = %d, want unchanged %d", fg, fgBefore)
+	}
+}
+
+// --- F5: SIGQUIT in foreground; SIGHUP forwarded to the child pid ---
+
+func TestRunTTYSIGQUITForeground(t *testing.T) {
+	master, slave, out, ok := allocPTY(t)
+	if !ok {
+		t.Skip("pty not available on this host (see log above)")
+	}
+	defer master.Close()
+	defer slave.Close()
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	pidFile := filepath.Join(p, "payload.pid")
+	payload := []string{"/bin/sh", "-c", `echo $$ > "$1"; exec sleep 30`, "sh", pidFile}
+	argv := append([]string{os.Args[0], helperFlag + "queue-run", "run", "--label", "quit-job", "--"}, payload...)
+	proc := startTTYProcess(t, p, argv, slave, slave, nil, 0, queueRunEnv(t, qdir))
+	proc.out = out
+	proc.master = master
+	_ = recordPid(t, pidFile)
+	waitRunningLine(t, proc, "quit-job")
+
+	if _, err := master.WriteString("\x1c"); err != nil { // Ctrl-\
+		t.Fatal(err)
+	}
+	if code := proc.waitCode(t); code != 131 {
+		t.Fatalf("Ctrl-\\ queue run = %d (stderr=%q), want 131 (payload died by SIGQUIT; soho did not die first)", code, proc.stderr())
+	}
+}
+
+func TestRunTTYSIGHUPForegroundForward(t *testing.T) {
+	master, slave, out, ok := allocPTY(t)
+	if !ok {
+		t.Skip("pty not available on this host (see log above)")
+	}
+	defer master.Close()
+	defer slave.Close()
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	ready := filepath.Join(p, "ready")
+	sigFile := filepath.Join(p, "signal")
+	argv := append([]string{os.Args[0], helperFlag + "queue-run", "run", "--label", "hup-job", "--"},
+		payloadArgv("signal-exit", ready, sigFile, "44")...)
+	proc := startTTYProcess(t, p, argv, slave, slave, nil, 0, queueRunEnv(t, qdir))
+	proc.out = out
+	proc.master = master
+	_ = waitFile(t, ready)
+
+	if err := proc.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	if code := proc.waitCode(t); code != 44 {
+		t.Fatalf("SIGHUP forward run = %d (stderr=%q), want payload's 44", code, proc.stderr())
+	}
+	if got := waitFile(t, sigFile); !strings.Contains(strings.ToLower(got), "hangup") {
+		t.Fatalf("payload recorded signal = %q, want SIGHUP (hangup)", got)
 	}
 }
