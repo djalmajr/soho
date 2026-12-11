@@ -255,6 +255,14 @@ func NormalizeApproveScreen(value string) string { return NormalizeScreen(value)
 
 func WaitRank(code int) int {
 	switch code {
+	case 10:
+		return 8
+	case 2:
+		// A refused dispatch (SOH-703): just below the actionable
+		// collaboration code 10, above every other settled code, so a
+		// multi-agent wait exits 2 when one agent is refused and none
+		// is actionable.
+		return 7
 	case 4:
 		return 6
 	case 11:
@@ -270,6 +278,52 @@ func WaitRank(code int) int {
 	default:
 		return 0
 	}
+}
+
+// refusedRecord mirrors the on-disk shape internal/dispatch/refused.go
+// writes (`<sd>/refused/<agent>.json`). This package cannot import
+// dispatch (dispatch imports wait), so wait reads the same file itself;
+// the two readers must stay in sync with that one format. The record is
+// live only while the task report pointer's `current` still equals
+// prior_current; a malformed, missing or superseded record is absent.
+type refusedRecord struct {
+	Version      int    `json:"version"`
+	At           string `json:"at"`
+	Brief        string `json:"brief"`
+	Message      string `json:"message"`
+	PriorCurrent string `json:"prior_current"`
+}
+
+func liveRefusal(sd, agent string) *refusedRecord {
+	if !ValidAgentName(agent) {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(sd, "refused", agent+".json"))
+	if err != nil {
+		return nil
+	}
+	var record refusedRecord
+	if err := json.Unmarshal(data, &record); err != nil || record.Version != 1 {
+		return nil
+	}
+	current := ""
+	if pointer := taskreport.ReadTaskReportPointer(sd, agent); pointer != nil {
+		if value, ok := pointer.Get("current"); ok {
+			if text, ok := value.(string); ok {
+				current = text
+			}
+		}
+	}
+	if current != record.PriorCurrent {
+		return nil
+	}
+	return &record
+}
+
+// refusedLine is the one JSON line a refused dispatch prints from wait
+// and wait --wake (SOH-703 decision 5/6).
+func refusedLine(agent string, record *refusedRecord) *jsonjs.Object {
+	return jsonjs.O("agent", agent, "status", "refused", "brief", record.Brief, "cause", record.Message, "next", "fix the brief and run soho dispatch again")
 }
 
 func PollIntervalMs(env platform.Env) int {
@@ -1453,6 +1507,17 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 		pending := []string{}
 		nextClaudeStreams := map[string]claudeStreamProbe{}
 		for _, agent := range remaining {
+			// SOH-703: a pre-send dispatch refusal is settled before any
+			// polling, so wait never reports the worker's previous report
+			// (or settled-no-report) for a brief that was never delivered.
+			if record := liveRefusal(sd, agent); record != nil {
+				jsonLine(refusedLine(agent, record))
+				settle(agent)
+				if WaitRank(2) > WaitRank(rc) {
+					rc = 2
+				}
+				continue
+			}
 			// SOH-560: a pointer naming a nested state shape that is not the
 			// worker's own (a peer's directory, a planted link, a deeper
 			// path) is the ordinary absence before anything may observe,
