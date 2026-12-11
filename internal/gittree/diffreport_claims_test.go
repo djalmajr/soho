@@ -332,3 +332,14 @@ func TestDiffReportUncitedChangedSnapshotOnly(t *testing.T) {
 		t.Fatalf("uncited_changed=%v stderr=%q", value["uncited_changed"], stderr)
 	}
 }
+
+// SOH-684 review F1: a bare folder claim covers the files changed under it.
+func TestDiffBareFolderClaimCoversChangedFiles(t *testing.T) {
+	report := "Completed.\n\n## Files changed\n- docs/ — updated the docs\n"
+	f := newDiffFixture(t, "# Owned files\n- docs/\n", report, "implementer")
+	diffWrite(t, filepath.Join(f.tree, "docs", "a.md"), "x\n")
+	value, _, stderr := f.wait(t)
+	if value["uncited_changed"] != nil || strings.Contains(stderr, "omits worktree changes") {
+		t.Fatalf("bare folder claim did not cover docs/a.md: value=%v stderr=%q", value, stderr)
+	}
+}

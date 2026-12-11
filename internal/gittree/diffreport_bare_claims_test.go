@@ -114,3 +114,33 @@ func TestDiffFileClaimsBareHostileAndAbsolute(t *testing.T) {
 		t.Fatalf("claims = %v, want %v (hostile bare tokens handled like backticked ones)", got, want)
 	}
 }
+
+// SOH-684 review F1: the folder marker, the win32 backslash separator and
+// an unspaced em/en dash each change what a bare claim covers.
+func TestDiffBareClaimTokenWin32AndDash(t *testing.T) {
+	cases := []struct{ line, goos, want string }{
+		{`- src\a — x`, "win32", `src\a`},
+		{`- src\a — x`, "darwin", ""},
+		{"- a.go—b", "darwin", "a.go"},
+		{"- a.go–b", "darwin", "a.go"},
+	}
+	for _, tc := range cases {
+		if got := diffBareClaimToken(tc.line, tc.goos); got != tc.want {
+			t.Fatalf("diffBareClaimToken(%q, %q) = %q, want %q", tc.line, tc.goos, got, tc.want)
+		}
+	}
+}
+
+func TestDiffFileClaimsBareFolderMarker(t *testing.T) {
+	tree := t.TempDir()
+	claims, recognized := diffFileClaims(tree, "## Files changed\n- src/ — whole folder\n- main.go — one file\n")
+	if !recognized || len(claims) != 2 {
+		t.Fatalf("claims = %+v, recognized = %v; want two claims", claims, recognized)
+	}
+	if claims[0].rel != "src" || !claims[0].folder {
+		t.Fatalf("folder claim = %+v, want rel src with the folder marker", claims[0])
+	}
+	if claims[1].rel != "main.go" || claims[1].folder {
+		t.Fatalf("file claim = %+v, want rel main.go without the folder marker", claims[1])
+	}
+}
