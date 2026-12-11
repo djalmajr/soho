@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -30,6 +31,13 @@ func resolveRenamedReport(sd, agent, report string, env platform.Env) (string, s
 	if report == "" {
 		return report, ""
 	}
+	// SOH-690: a candidate must also carry a dispatch-shaped name —
+	// "<agent>-<stamp>.md" (stamp YYYYMMDDTHHMMSS, core.NowStamp), optionally
+	// with the collision counter dispatch appends ("-2", "-3", …,
+	// dispatch.DispatchPairSuffix) between the stamp and ".md". Sidecar files
+	// such as "<report stem>.probe.x.md" never qualify, so a probe saved
+	// beside a not-yet-written report can no longer settle wait.
+	//
 	// SOH-560: the pointer is decided before anything is listed or selected
 	// within its directory: a nested shape that is not the expected worker's
 	// own never has its directory listed, and the lookup reports the ordinary
@@ -51,11 +59,10 @@ func resolveRenamedReport(sd, agent, report string, env platform.Env) (string, s
 	if err != nil {
 		return report, ""
 	}
-	prefix := agent + "-"
 	candidates := []string{}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".md") {
+		if !isRenamedReportName(name, agent) {
 			continue
 		}
 		if nested && !entry.Type().IsRegular() {
@@ -93,4 +100,44 @@ func resolveRenamedReport(sd, agent, report string, env platform.Env) (string, s
 		})
 		return report, warn
 	}
+}
+
+// isRenamedReportName reports whether name is exactly the shape dispatch
+// builds for a report of agent: "<agent>-<stamp>.md", where <stamp> is
+// core.NowStamp's "20060102T150405" layout and the only permitted suffix
+// is the collision counter DispatchPairSuffix appends ("-2", "-3", …).
+// Anything else — a probe sidecar ("<stem>.probe.x.md"), a notes file, a
+// "-draft" suffix — is never a renamed report. The stamp must also parse
+// as a real instant, so digit strings that only look like a date fail.
+func isRenamedReportName(name, agent string) bool {
+	rest, ok := strings.CutPrefix(name, agent+"-")
+	if !ok {
+		return false
+	}
+	stem, ok := strings.CutSuffix(rest, ".md")
+	if !ok {
+		return false
+	}
+	stamp := stem
+	if len(stem) > 15 {
+		// A collision counter may follow the 15-byte stamp: "-<digits>".
+		if stem[15] != '-' {
+			return false
+		}
+		suffix := stem[16:]
+		if suffix == "" {
+			return false
+		}
+		for _, r := range suffix {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		stamp = stem[:15]
+	}
+	if len(stamp) != 15 || stamp[8] != 'T' {
+		return false
+	}
+	_, err := time.Parse("20060102T150405", stamp)
+	return err == nil
 }
