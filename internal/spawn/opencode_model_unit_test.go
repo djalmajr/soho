@@ -1,10 +1,14 @@
 package spawn
 
 // Unit layer (archtest): pure function calls only — no fixtures, no fake
-// CLI, no HTTP, no real transport. The integration layer lives in
-// opencode_model_integration_test.go.
+// CLI, no HTTP, no real transport, except
+// TestOpenCodeFooterMismatchNeedsStableFooter, which uses the in-process
+// time-based footer transport defined below. The rest of the integration
+// layer lives in opencode_model_integration_test.go.
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +16,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 // TestOpenCodeSessionModelQueryPinsDirectoryAndFloor proves the query the
@@ -186,5 +191,124 @@ func TestOpenCodeCatalogFor(t *testing.T) {
 	sharedPrimary.ExtraArgs = []string{"--auto"}
 	if got := openCodeCatalogBudget(openCodeCatalogFor(base, sharedPrimary)); got != openCodeModelQueryTimeoutMS {
 		t.Fatalf("primary without --standalone budget=%d, want the historical %d", got, openCodeModelQueryTimeoutMS)
+	}
+}
+
+// timedFooterTransport chooses the footer by elapsed time since the first
+// read (and, for the alternating case, by read index), like the review
+// probe: a stale footer that lasts 300 or 600 ms is read several times
+// before the requested model appears, so a read count cannot tell it from
+// a stable wrong model — only elapsed time can.
+type timedFooterTransport struct {
+	transport.Transport
+	screenFor func(elapsed time.Duration, read int) string
+	first     time.Time
+	reads     int
+}
+
+func (s *timedFooterTransport) Read(_ context.Context, _ transport.Target, _ transport.Read, _ transport.Call) transport.Reply[string] {
+	now := time.Now()
+	if s.reads == 0 {
+		s.first = now
+	}
+	screen := s.screenFor(now.Sub(s.first), s.reads)
+	s.reads++
+	return transport.Reply[string]{Value: screen, Valid: true}
+}
+
+// TestOpenCodeFooterMismatchNeedsStableFooter is the SOH-574 contract for
+// the unreadable-database footer path: a matching footer verifies at once;
+// another model counts as a mismatch only when the same other model has
+// been seen on every read for at least openCodeModelMismatchStable (1 s,
+// measured from the first read that showed it), because opencode shows its
+// last-used model for about 0.6 s; a changed footer or an unreadable read
+// restarts that clock; and a candidate the window ends on stays
+// unreadable. The database is unreadable in every case (no sqlite3 on the
+// fixture PATH), so the footer reads alone decide. The interval is shrunk
+// to 50 ms so the boundaries below are sampled finely; the stability bound
+// itself stays the production 1 s, so the flips are timed in real elapsed
+// time, not in reads.
+func TestOpenCodeFooterMismatchNeedsStableFooter(t *testing.T) {
+	savedInterval, savedWindow := openCodeModelRetryInterval, openCodeModelRetryWindow
+	defer func() { openCodeModelRetryInterval, openCodeModelRetryWindow = savedInterval, savedWindow }()
+
+	const (
+		otherA = "Build auto · DeepSeek V4.1 Flash 1017 OpenCode Go · high\n"
+		otherB = "Build auto · Hy4 Flash Free OpenCode Go · high\n"
+		blank  = "Build auto · \n"
+		match  = "Build auto · Test Model Testprovider · high\n"
+	)
+	cases := []struct {
+		name           string
+		screenFor      func(elapsed time.Duration, read int) string
+		window         time.Duration
+		wantState      openCodeModelState
+		wantEffective  string
+		wantVariant    string
+		wantMinElapsed time.Duration
+		wantReads      int // exact, when positive
+		wantMinReads   int
+		deadline       time.Duration // startup deadline from now; zero means 10s
+	}{
+		{name: "E1 stale other model 600ms then requested verifies", screenFor: func(elapsed time.Duration, _ int) string {
+			if elapsed < 600*time.Millisecond {
+				return otherA
+			}
+			return match
+		}, window: 2 * time.Second, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high", wantMinElapsed: 600 * time.Millisecond, wantMinReads: 3},
+		{name: "E2 stale other model 300ms then requested verifies", screenFor: func(elapsed time.Duration, _ int) string {
+			if elapsed < 300*time.Millisecond {
+				return otherA
+			}
+			return match
+		}, window: 2 * time.Second, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high", wantMinElapsed: 300 * time.Millisecond, wantMinReads: 3},
+		{name: "E3 other model whole window mismatches after at least 1s", screenFor: func(time.Duration, int) string { return otherA }, window: 2 * time.Second, wantState: openCodeModelMismatch, wantEffective: "DeepSeek V4.1 Flash 1017 OpenCode Go", wantMinElapsed: time.Second, wantMinReads: 3},
+		{name: "E4 other model and blank alternating never mismatches", screenFor: func(_ time.Duration, read int) string {
+			if read%2 == 1 {
+				return blank
+			}
+			return otherA
+		}, window: 1400 * time.Millisecond, wantState: openCodeModelUnreadable, wantMinElapsed: 1300 * time.Millisecond, wantMinReads: 3},
+		{name: "E5 A then B each under 1s then B stable mismatches on B", screenFor: func(elapsed time.Duration, _ int) string {
+			if elapsed < 300*time.Millisecond {
+				return otherA
+			}
+			return otherB
+		}, window: 2 * time.Second, wantState: openCodeModelMismatch, wantEffective: "Hy4 Flash Free OpenCode Go", wantMinElapsed: 1200 * time.Millisecond, wantMinReads: 3},
+		{name: "E6 requested model first read verifies in one read", screenFor: func(time.Duration, int) string { return match }, window: 2 * time.Second, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high", wantReads: 1},
+		// Review 2 F1: a window or deadline that ends before the stability time
+		// leaves the stale footer unconfirmed: unreadable, never mismatch.
+		{name: "E7 window shorter than the stability time stays unreadable", screenFor: func(time.Duration, int) string { return otherA }, window: 700 * time.Millisecond, wantState: openCodeModelUnreadable, wantMinElapsed: 600 * time.Millisecond, wantMinReads: 3},
+		{name: "E8 deadline shorter than the stability time stays unreadable", screenFor: func(time.Duration, int) string { return otherA }, window: 2 * time.Second, deadline: 900 * time.Millisecond, wantState: openCodeModelUnreadable, wantMinElapsed: 800 * time.Millisecond, wantMinReads: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			openCodeModelRetryInterval, openCodeModelRetryWindow = 50*time.Millisecond, tc.window
+			root, env, _ := modelEnvFixture(t, false, "", 0)
+			cwd := filepath.Join(root, "repo")
+			if err := os.MkdirAll(cwd, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			rt := &timedFooterTransport{screenFor: tc.screenFor}
+			started := time.Now()
+			deadline := tc.deadline
+			if deadline == 0 {
+				deadline = 10 * time.Second
+			}
+			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", started.Add(-time.Second), started.Add(deadline))
+			elapsed := time.Since(started)
+			if check.state != tc.wantState || check.effective != tc.wantEffective || check.variant != tc.wantVariant {
+				t.Fatalf("check=%+v want state=%d effective=%q variant=%q", check, tc.wantState, tc.wantEffective, tc.wantVariant)
+			}
+			if elapsed < tc.wantMinElapsed {
+				t.Fatalf("elapsed=%s want at least %s (reads=%d)", elapsed, tc.wantMinElapsed, rt.reads)
+			}
+			if tc.wantReads > 0 && rt.reads != tc.wantReads {
+				t.Fatalf("footer reads=%d want %d", rt.reads, tc.wantReads)
+			}
+			if tc.wantMinReads > 0 && rt.reads < tc.wantMinReads {
+				t.Fatalf("footer reads=%d want at least %d", rt.reads, tc.wantMinReads)
+			}
+		})
 	}
 }
