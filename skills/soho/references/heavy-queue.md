@@ -29,7 +29,7 @@ soho queue status [--json]
 
 ## The slot and its descendants
 
-The slot is a lock descriptor the command inherits (fd 3), so the slot stays held while `queue run` or any descendant of the command that inherited the descriptor is alive — even if the `queue run` supervisor is killed — and frees when the last holder dies; a descendant that detaches and keeps running in the background therefore keeps holding the slot, which `queue status` shows as the holder's label, project and pid.
+The slot is a lock descriptor the command inherits (fd 3), so the slot stays held while `queue run` or any descendant of the command that inherited the descriptor is alive — even if the `queue run` supervisor is killed — and frees when the last holder dies; a descendant that detaches and keeps running in the background therefore keeps holding the slot. `queue status` then shows the slot `held` without a holder: when the command exits normally the supervisor removes the holder record (text `-` cells, JSON `{"slot":n,"held":true}`), and when the supervisor itself was killed the surviving record names the supervisor's pid, not the descendant's.
 
 ## Max hold
 
@@ -67,8 +67,10 @@ Run `soho queue run …` in the foreground: the queue blocks until the slot free
 Soho ships no shell script, so a project that has its own `heavy-run.sh` (or similar) keeps the script and replaces its body with the one line that delegates to the queue, keeping whatever label and argument conventions the script already has:
 
 ```sh
-exec soho queue run --priority <release|e2e|normal> --label "$label" -- "$@"
+exec soho queue run --priority normal --label "${label:-heavy}" -- "$@"
 ```
+
+Use `--priority release` or `--priority e2e` where the script runs release or end-to-end suites, and set `label` from the script's own arguments.
 
 Prefer calling `soho queue run` directly in briefs instead of through a wrapper, so the priority is explicit at every call site. A project-local queue and `soho queue` do not see or exclude each other, so migrate every caller to the new queue together rather than mixing both on the same machine.
 

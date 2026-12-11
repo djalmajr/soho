@@ -496,7 +496,7 @@ The dedicated refusal says `HERDR_PANE_ID='<id>' cannot identify this Codex exec
 
 - **Symptom:** `soho queue run` prints `waiting: position N of M; slot held by …` lines and never starts the command.
 - **Cause:** another heavy job holds the only slot; or the slot is held by a descendant of an earlier queued command that is still alive — the slot descriptor is inherited, so it stays held while any descendant holding it lives, even if the `queue run` supervisor or its main command is gone.
-- **Fix:** run `soho queue status` (or `soho queue status --json`) to see who holds the slot (label, project, pid, since and age) and who is waiting ahead of you; if the holder is a detached descendant, identify it from the holder's pid and stop that process (there is no queue command that stops another caller's job), and the slot frees when the last holder dies. Interrupting your own wait with SIGINT, SIGTERM or SIGHUP removes your ticket without touching anyone else's turn. See [heavy-queue.md](heavy-queue.md).
+- **Fix:** run `soho queue status` (or `soho queue status --json`) to see who holds the slot (label, project, pid, since and age) and who is waiting ahead of you; a slot shown `held` with `-` cells (or whose pid is no longer running) is held by a detached descendant of an earlier command: find the process that still holds the queue's slot lock file open (for example with `lsof` on the queue directory's `slots/` files) and stop it (there is no queue command that stops another caller's job); the slot frees when the last holder dies. Interrupting your own wait with SIGINT, SIGTERM or SIGHUP removes your ticket without touching anyone else's turn. See [heavy-queue.md](heavy-queue.md).
 
 ## Max hold warning from `queue run`
 
