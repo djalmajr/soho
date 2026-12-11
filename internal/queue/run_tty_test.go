@@ -942,3 +942,57 @@ func TestRunTTYSIGTERMForegroundReturns143(t *testing.T) {
 		t.Fatalf("foreground SIGTERM = %d (stderr=%q), want 143", code, proc.stderr())
 	}
 }
+
+// --- F9: nested self-signal (inner queue run dies by SIGINT too) ---
+
+func TestRunTTYNestedCtrlCDiesBySignal(t *testing.T) {
+	master, slave, out, ok := allocPTY(t)
+	if !ok {
+		t.Skip("pty not available on this host (see log above)")
+	}
+	defer master.Close()
+	defer slave.Close()
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	payload := []string{"/bin/sh", "-c",
+		`for i in 1 2; do "$1" --queue-helper=queue-run run --label inner$i -- /bin/sh -c 'echo $$ > "$1"; exec sleep 30' sh "$2/inner.pid"; echo "inner $i" >> "$2/iters"; done; echo done > "$2/ended"`,
+		"sh", os.Args[0], p}
+	argv := append([]string{os.Args[0], helperFlag + "queue-run", "run", "--label", "outer", "--"}, payload...)
+	proc := startTTYProcess(t, p, argv, slave, slave, nil, 0, queueRunEnv(t, qdir))
+	proc.out = out
+	proc.master = master
+	waitRunningLine(t, proc, "outer")
+
+	// Wait until the inner (nested) run is going under the held slot.
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(proc.stderr(), "already holding a slot; running inner1 directly") {
+		if time.Now().After(deadline) {
+			t.Fatalf("inner nested run never started; master=%q stderr=%q", out.String(), proc.stderr())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	_ = recordPid(t, filepath.Join(p, "inner.pid"))
+
+	if _, err := master.WriteString("\x03"); err != nil { // Ctrl-C
+		t.Fatal(err)
+	}
+	err := proc.waitErr(t)
+	assertSignaledBy(t, err, syscall.SIGINT)
+	if got := readFileString(filepath.Join(p, "iters")); got != "" {
+		t.Fatalf("payload loop recorded iterations %q after Ctrl-C, want none (inner soho must die by SIGINT so the loop stops)", got)
+	}
+	if _, err := os.Stat(filepath.Join(p, "ended")); !os.IsNotExist(err) {
+		t.Fatalf("payload loop ran to completion after Ctrl-C (err=%v)", err)
+	}
+	snap, rerr := Read(Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if len(snap.Holders) != 1 || snap.Holders[0].Held {
+		t.Fatalf("slot after nested Ctrl-C = %+v, want free", snap.Holders)
+	}
+	if _, err := os.Stat(slotRecordPath(qdir, 0)); !os.IsNotExist(err) {
+		t.Fatalf("holder record left behind after nested Ctrl-C (err=%v)", err)
+	}
+}
