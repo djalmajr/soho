@@ -25,7 +25,7 @@ const (
 )
 
 var (
-	approvalsTableKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode"}
+	approvalsTableKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode", "fx"}
 	approvalsTableModes = []string{"ask", "edits", "auto", "full", "unsandboxed"}
 	runsAsRE            = regexp.MustCompile(`runs as (\w+)`)
 )
@@ -55,10 +55,15 @@ func approvalsCell(kind, mode string) string {
 	return lead + ": " + flags
 }
 
+// tableCells splits a table row on unescaped pipes: a cell whose text
+// carries a literal pipe (the fx edits refusal names its modes with
+// separators) is written with `\|` in the document and restored here.
 func tableCells(line string) []string {
-	cells := strings.Split(strings.TrimSpace(line), "|")
+	protected := strings.ReplaceAll(strings.TrimSpace(line), `\|`, "\x00")
+	cells := strings.Split(protected, "|")
 	out := make([]string, 0, len(cells))
 	for _, cell := range cells {
+		cell = strings.ReplaceAll(cell, "\x00", "|")
 		cells := strings.TrimSpace(cell)
 		if cells == "" {
 			continue
