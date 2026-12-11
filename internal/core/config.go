@@ -502,6 +502,34 @@ func CompactTimeoutMS(ctx *Config, env platform.Env) int64 {
 	return CompactTimeoutDefaultMS
 }
 
+// CopySetup returns the copy.setup command `soho mutation-copy --prepare`
+// runs in the copy (SOH-603), read from the project file layer only: the
+// environment layer (SOHO_COPY_SETUP) never supplies a command to run, and
+// neither do the defaults, user or session layers. The entry is stored
+// normalized (copy_setup) however the file spells it.
+func CopySetup(ctx *Config) string {
+	if ctx == nil {
+		return ""
+	}
+	value := ""
+	for _, layer := range ctx.Layers {
+		if layer.Source != "project" {
+			continue
+		}
+		if entry, ok := layer.Entries["copy_setup"]; ok {
+			value = entry.Value
+		}
+	}
+	if value != "" || len(ctx.Layers) > 0 {
+		return value
+	}
+	// A hand-built context without layers: the entry's own source decides.
+	if entry, ok := ctx.Entries["copy_setup"]; ok && entry.Source == "project" {
+		return entry.Value
+	}
+	return ""
+}
+
 func CfgSource(ctx *Config, key string, env platform.Env) string {
 	if env.Get("SOHO_"+strings.ToUpper(key)) != "" {
 		return "env"
@@ -522,6 +550,13 @@ func ConfigKeyOk(key string) bool {
 	// config entries (config set, session set, setup --set) without joining
 	// the frozen listing order; its file spelling keeps the dot.
 	if key == "setup.block" {
+		return true
+	}
+	// copy.setup declares the shell command `soho mutation-copy --prepare`
+	// runs in a mutation copy (SOH-603): known to the config entries
+	// without joining the frozen listing order; its file spelling keeps
+	// the dot, and CopySetup reads the normalized entry.
+	if key == "copy.setup" {
 		return true
 	}
 	for _, scalar := range ConfigScalarKeys {
@@ -659,6 +694,10 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return value == "canonical" || value == "local"
 	case key == "setup.block":
 		return value == "full" || value == "short"
+	case key == "copy.setup":
+		// One line of shell (the generic ban above already refuses a
+		// newline, tab or '#'); the consumer re-checks nothing here.
+		return true
 	case key == "inbound":
 		return value == "auto" || value == "off"
 	case key == "caller_check":
