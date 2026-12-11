@@ -43,9 +43,66 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// variable alone is not proof (F3): fd 3 must be a held slot lock
 	// of this queue, verified by heldSlotVerified. A stray variable
 	// (a daemon outliving its payload, an env dump) queues normally.
+	// runModeChild runs the payload in the mode decided once, here,
+	// after the slot is acquired (or, nested, at once): foreground
+	// when soho is the foreground job of its controlling terminal,
+	// background otherwise. In foreground mode the terminal delivers
+	// SIGINT/SIGQUIT/SIGTSTP to the whole group, so soho must not act
+	// on SIGINT/SIGQUIT itself while the child runs (as system(3)
+	// does): SIGINT is already caught by sigCh's Notify since Run
+	// started, and SIGQUIT joins it now. Caught dispositions reset
+	// to default in the child on exec, so the payload receives
+	// terminal signals normally (signal.Ignore would instead be
+	// inherited as SIG_IGN and swallow them in the child too). The
+	// forwarder drops INT/QUIT in foreground mode (the child already
+	// got them from the terminal). SIGQUIT's catch is reset when the
+	// child is done, on every path including a start failure.
+	runModeChild := func(hold *Hold) int {
+		fg := foregroundMode()
+		var tstpCh chan os.Signal
+		var tstpStop, tstpDone chan struct{}
+		if fg {
+			signal.Notify(sigCh, syscall.SIGQUIT)
+			// Ctrl-Z stops the whole job. The Go runtime
+			// ignores SIGTSTP by default (signal.Reset alone
+			// does not restore the stop action), so soho
+			// catches it here only to stop itself: SIGSTOP
+			// is uncatchable, the kernel stops soho with
+			// its group, and the goroutine re-registers
+			// after SIGCONT resumes it. The payload (in
+			// the same group) receives SIGTSTP directly
+			// from the terminal.
+			tstpCh = make(chan os.Signal, 1)
+			signal.Notify(tstpCh, syscall.SIGTSTP)
+			tstpStop = make(chan struct{})
+			tstpDone = make(chan struct{})
+			go func() {
+				defer close(tstpDone)
+				for {
+					select {
+					case <-tstpCh:
+						signal.Reset(syscall.SIGTSTP)
+						_ = syscall.Kill(syscall.Getpid(), syscall.SIGSTOP)
+						signal.Notify(tstpCh, syscall.SIGTSTP)
+					case <-tstpStop:
+						return
+					}
+				}
+			}()
+		}
+		code := runChild(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg)
+		if fg {
+			signal.Stop(tstpCh)
+			close(tstpStop)
+			<-tstpDone
+			signal.Reset(syscall.SIGQUIT)
+		}
+		return code
+	}
+
 	if env.Get("SOHO_QUEUE_HELD") == "1" && heldSlotVerified(opts) {
 		_, _ = fmt.Fprintf(stderr, "soho queue: already holding a slot; running %s directly\n", label)
-		return runChild(req, cwd, opts.envList(), nil, sigCh, stdout, stderr)
+		return runModeChild(nil)
 	}
 
 	project := sanitizeForLine(projectOf(cwd, opts.envList()))
@@ -148,57 +205,39 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	}
 
 	_, _ = fmt.Fprintf(stderr, "soho queue: %s running %s (priority %s)\n", now().Format("15:04:05"), label, req.priority.String())
-	code := runChild(req, cwd, opts.envList(), hold, sigCh, stdout, stderr)
+	code := runModeChild(hold)
 	runtime.KeepAlive(hold)
 	_ = hold.Release()
 	return code
 }
 
-// runChild starts the payload in cwd with its own process group, stdin
-// inherited and stdout/stderr on the caller's streams, forwards signals
-// to the child's group, and returns the payload's exit code (128+signal
-// when killed, 125 when it cannot start). A non-nil hold is inherited as
-// fd 3 so the slot outlives a SIGKILLed supervisor.
-func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer) int {
+// runChild starts the payload in cwd, stdin inherited and
+// stdout/stderr on the caller's streams, and returns the payload's
+// exit code (128+signal when killed, 125 when it cannot start). A
+// non-nil hold is inherited as fd 3 so the slot outlives a SIGKILLed
+// supervisor.
+//
+// In foreground mode (fg) the payload stays in soho's own process
+// group — the shell's job group — and soho never touches the
+// terminal: terminal-generated SIGINT/SIGQUIT/SIGTSTP reach the whole
+// job together, and signals soho itself receives are forwarded to
+// the child's pid only, never to the shared group. In background
+// mode the payload gets its own group (Setpgid) and signals are
+// forwarded to that group; the terminal is likewise untouched.
+func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool) int {
 	cmd := exec.Command(req.argv[0], req.argv[1:]...)
 	cmd.Dir = cwd
 	cmd.Env = envWithHeld(baseEnv)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	prepareChild(cmd, hold)
-	ownPgid := syscall.Getpgrp()
-	tty := stdinIsTerminal(os.Stdin)
+	prepareChild(cmd, hold, fg)
 	if err := cmd.Start(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], err)
 		return 125
 	}
 	runtime.KeepAlive(hold)
 	pid := cmd.Process.Pid
-	// Terminal handoff (F1, ownership-checked in F4): the child runs
-	// in its own process group, so as a background group of the tty it
-	// would stop on SIGTTIN at its first stdin read. When stdin is a
-	// terminal AND soho's own group is currently the terminal's
-	// foreground group, make the child's group the foreground group
-	// for the duration of the run and give the foreground back to
-	// soho's own group after Wait. A background soho (its group is
-	// not the foreground group) must not take the terminal from the
-	// user's foreground job, so it leaves the terminal untouched and
-	// the child runs as it would without the queue. SIGTTOU is
-	// ignored around each tcsetpgrp/tcgetpgrp so soho (a background
-	// group while the child holds the foreground) is not stopped by
-	// the calls.
-	handedOff := false
-	if tty {
-		signal.Ignore(syscall.SIGTTOU)
-		if fg, err := foregroundPgrp(os.Stdin.Fd()); err == nil && fg == ownPgid {
-			if err := setForegroundPgrp(os.Stdin.Fd(), pid); err == nil {
-				handedOff = true
-			}
-		}
-		signal.Reset(syscall.SIGTTOU)
-	}
-
 	done := make(chan struct{})
 	forwardDone := make(chan struct{})
 	go func() {
@@ -206,7 +245,17 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 		for {
 			select {
 			case s := <-sigCh:
-				forwardToGroup(pid, s)
+				if fg {
+					// The child already received terminal
+					// SIGINT/SIGQUIT directly; only signals
+					// sent to soho alone (TERM/HUP) forward,
+					// and only to the child's pid.
+					if s == syscall.SIGTERM || s == syscall.SIGHUP {
+						forwardToPid(pid, s)
+					}
+				} else {
+					forwardToGroup(pid, s)
+				}
 			case <-done:
 				return
 			}
@@ -219,15 +268,6 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	waitErr := cmd.Wait()
 	close(done)
 	<-forwardDone
-	if handedOff {
-		// Restore only if the foreground is still the child's group:
-		// if someone else took it during the run, leave it alone.
-		signal.Ignore(syscall.SIGTTOU)
-		if fg, err := foregroundPgrp(os.Stdin.Fd()); err == nil && fg == pid {
-			_ = setForegroundPgrp(os.Stdin.Fd(), ownPgid)
-		}
-		signal.Reset(syscall.SIGTTOU)
-	}
 	if hold != nil {
 		runtime.KeepAlive(hold)
 	}
@@ -298,15 +338,46 @@ func heldSlotVerified(opts RunConfig) bool {
 // it with t.Cleanup); nil in production.
 var afterAcquireForTest func()
 
-func prepareChild(cmd *exec.Cmd, hold *Hold) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+func prepareChild(cmd *exec.Cmd, hold *Hold, fg bool) {
+	if !fg {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	if hold != nil && hold.File != nil {
 		cmd.ExtraFiles = []*os.File{hold.File}
 	}
 }
 
+// foregroundMode decides the run mode once, at start: foreground
+// when soho's controlling terminal (/dev/tty) has soho's own process
+// group in the foreground; background otherwise (no controlling
+// terminal, or soho is a background job). The descriptor is closed
+// after the check; a later terminal change does not switch modes.
+func foregroundMode() bool {
+	f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fg, err := tcgetpgrpFd(f.Fd())
+	return err == nil && fg == syscall.Getpgrp()
+}
+
+// forwardToPid signals only the child process itself. In foreground
+// mode the child's group is the shell's job group, shared with the
+// user and pipeline siblings, so it must never be targeted.
+func forwardToPid(pid int, sig os.Signal) {
+	if pid <= 1 {
+		return
+	}
+	s, ok := sig.(syscall.Signal)
+	if !ok {
+		return
+	}
+	_ = syscall.Kill(pid, s)
+}
+
 // forwardToGroup signals only the child's own group (PGID == PID from
-// Setpgid). Never -1 or 0.
+// Setpgid). Never -1 or 0. Background mode only.
 func forwardToGroup(pid int, sig os.Signal) {
 	if pid <= 1 {
 		return
@@ -318,46 +389,12 @@ func forwardToGroup(pid int, sig os.Signal) {
 	_ = syscall.Kill(-pid, s)
 }
 
-// stdinIsTerminal, setForegroundPgrp and foregroundPgrp are seams
-// (tests override them with t.Cleanup); production is the ioctl
-// implementations below.
-var stdinIsTerminal = func(f *os.File) bool { return isTerminalFd(f) }
-
-var setForegroundPgrp = func(fd uintptr, pgid int) error { return tcsetpgrpFd(fd, pgid) }
-
-var foregroundPgrp = func(fd uintptr) (int, error) { return tcgetpgrpFd(fd) }
-
-func ttyRequest(goos string, winsize bool) uintptr {
-	switch goos {
-	case "linux":
-		if winsize {
-			return 0x5413 // TIOCGWINSZ
-		}
-		return 0x5410 // TIOCSPGRP
-	default: // darwin and other BSDs
-		if winsize {
-			return 0x40087468 // TIOCGWINSZ
-		}
-		return 0x80047476 // TIOCSPGRP
-	}
-}
-
 func ioctlFd(fd uintptr, req uintptr, arg unsafe.Pointer) error {
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(arg))
 	if errno != 0 {
 		return errno
 	}
 	return nil
-}
-
-// isTerminalFd reports whether f is a terminal: TIOCGWINSZ succeeds
-// only on a tty.
-func isTerminalFd(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	var ws [8]byte
-	return ioctlFd(f.Fd(), ttyRequest(runtime.GOOS, true), unsafe.Pointer(&ws[0])) == nil
 }
 
 func ttyGetPgrpRequest(goos string) uintptr {
@@ -375,13 +412,6 @@ func tcgetpgrpFd(fd uintptr) (int, error) {
 		return 0, err
 	}
 	return int(g), nil
-}
-
-// tcsetpgrpFd makes pgid the foreground process group of the terminal
-// behind fd (TIOCSPGRP).
-func tcsetpgrpFd(fd uintptr, pgid int) error {
-	g := int32(pgid)
-	return ioctlFd(fd, ttyRequest(runtime.GOOS, false), unsafe.Pointer(&g))
 }
 
 func childExitCode(cmd *exec.Cmd, waitErr error) int {
