@@ -52,6 +52,23 @@ const sharedTreeNote = "- Another worker edits this same tree now: run the globa
 
 const mcpNoneNote = "- The orchestrator asked for you to run without MCP servers (mcp: none): project instructions to query MCP services (memory, trackers) do not apply to this task, and an MCP tool you cannot reach is not a gap to report.\n"
 
+const copySetupHint = "- This project declares copy.setup: create mutation copies with soho mutation-copy --print-path --prepare.\n"
+
+// copySetupHintFor returns the copy.setup hint (SOH-603 D9) for the roles
+// that create mutation copies, only when the project file declares the key
+// (read through core.CopySetup, so the environment never counts).
+func copySetupHintFor(role string, ctx *core.Config) string {
+	switch role {
+	case "reviewer", "security-reviewer", "implementer", "critical-implementer":
+	default:
+		return ""
+	}
+	if core.CopySetup(ctx) == "" {
+		return ""
+	}
+	return copySetupHint
+}
+
 // Composition is what the composer hands its caller: the rendered prompt
 // plus the decisions made while composing it, carried out structurally so
 // the caller never has to search the rendered text (GH-565). A brief, a
@@ -133,6 +150,7 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	if declared := wait.DeclaredTestLayers(briefRaw); len(declared) != 0 {
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
+	out.WriteString(copySetupHintFor(role, ctx))
 	if cooperative == "" {
 		out.WriteString(reportPublishNote)
 		atomic = true
@@ -234,6 +252,7 @@ func composeAmendment(raw, report, original, role string, ctx *core.Config, env 
 	if declared := wait.DeclaredTestLayers(raw); len(declared) != 0 {
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
+	out.WriteString(copySetupHintFor(role, ctx))
 	if cooperative == "" {
 		out.WriteString(reportPublishNote)
 		atomic = true
