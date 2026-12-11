@@ -307,7 +307,7 @@ func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicat
 	}
 	out.Set("auto_approved", approved)
 	if last != nil {
-		for _, key := range []string{"question", "lane", "model", "match", "renewal", "cause", "retries", "head_moved", "diff_stat", "outside_owned", "cited_unchanged", "committed_during_task"} {
+		for _, key := range []string{"question", "lane", "model", "match", "renewal", "cause", "next", "refused", "retries", "head_moved", "diff_stat", "outside_owned", "cited_unchanged", "committed_during_task"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}
@@ -321,6 +321,18 @@ func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicat
 	case "timeout":
 		core.Warn(fmt.Sprintf("timeout waiting for the report of '%s'; it may still be working. Run: soho wait %s", agent, agent), frictionLogPath, "dispatch")
 		return 9
+	case "looping":
+		// SOH-683 follow-up: the duplicate-history path forwards a
+		// looping worker like the blocking dispatch — status, cause
+		// and next — and exits 6.
+		next, _ := out.Get("next")
+		if next != nil && fmt.Sprint(next) != "" {
+			core.Warn(fmt.Sprintf("agent '%s' is repeating the same text without tool calls; run: %v", agent, next), frictionLogPath, "dispatch")
+		} else {
+			cause, _ := out.Get("cause")
+			core.Warn(fmt.Sprintf("agent '%s': %v", agent, cause), frictionLogPath, "dispatch")
+		}
+		return 6
 	case "settled-no-report", "gone":
 		if status == "settled-no-report" {
 			core.Warn(fmt.Sprintf("agent '%s' settled without writing %s; collect will fall back to terminal output", agent, dup.report), frictionLogPath, "dispatch")
