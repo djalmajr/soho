@@ -295,7 +295,7 @@ func TestPanelCapabilitiesHelpAndNowrite(t *testing.T) {
 			t.Fatalf("capabilities.%s = %#v, want 1", key, value)
 		}
 	}
-	if keys := obj.Keys(); strings.Join(keys, ",") != "schema,worker_collaboration,ephemeral_job,job_events,inventory,report_json,team_json,config_dry_run,config_unset,roster_workers,roster_detached,release_json,transport" {
+	if keys := obj.Keys(); strings.Join(keys, ",") != "schema,worker_collaboration,ephemeral_job,job_events,inventory,report_json,team_json,config_dry_run,config_unset,roster_workers,roster_detached,release_json,queue,transport" {
 		t.Fatalf("capabilities key order = %v", keys)
 	}
 

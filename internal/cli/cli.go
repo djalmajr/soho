@@ -286,7 +286,7 @@ func Run(args []string, env platform.Env) (code int) {
 		// transport is the configured worker transport for this directory
 		// (DJA-603); the other fields are fixed for this binary.
 		cwd, _ := os.Getwd()
-		_, _ = fmt.Fprintf(platform.Stdout, "{\"schema\":1,\"worker_collaboration\":1,\"ephemeral_job\":1,\"job_events\":1,\"inventory\":1,\"report_json\":1,\"team_json\":1,\"config_dry_run\":1,\"config_unset\":1,\"roster_workers\":1,\"roster_detached\":1,\"release_json\":1,\"transport\":%q}\n", core.TransportModeAt(env, cwd))
+		_, _ = fmt.Fprintf(platform.Stdout, "{\"schema\":1,\"worker_collaboration\":1,\"ephemeral_job\":1,\"job_events\":1,\"inventory\":1,\"report_json\":1,\"team_json\":1,\"config_dry_run\":1,\"config_unset\":1,\"roster_workers\":1,\"roster_detached\":1,\"release_json\":1,\"queue\":1,\"transport\":%q}\n", core.TransportModeAt(env, cwd))
 		return 0
 	}
 
@@ -354,11 +354,13 @@ func Run(args []string, env platform.Env) (code int) {
 	}
 	// queue needs no Herdr context and no configuration: like gate it runs
 	// before the project is read and before the transport guard, so it
-	// works outside Herdr on either transport. It writes tickets and slot
-	// records, so SOHO_NOWRITE=1 refuses it. Its machine keys are read
-	// from the user configuration file only (buildQueueRunConfig).
+	// works outside Herdr on either transport. `run` writes tickets and
+	// slot records, so SOHO_NOWRITE=1 refuses it; `status` never writes
+	// and is admitted under NOWRITE in both forms. Its machine keys are
+	// read from the user configuration file only (buildQueueRunConfig).
 	if command == "queue" {
-		if decisionEnv.Get("SOHO_NOWRITE") == "1" {
+		isStatus := len(args) > 1 && args[1] == "status"
+		if decisionEnv.Get("SOHO_NOWRITE") == "1" && !isStatus {
 			dieNowriteGenericRefusal(command, args)
 		}
 		if len(args) > 1 && (args[1] == "--help" || args[1] == "-h") {
@@ -368,6 +370,9 @@ func Run(args []string, env platform.Env) (code int) {
 		queueConfig, code := buildQueueRunConfig(decisionEnv)
 		if code != 0 {
 			return code
+		}
+		if isStatus {
+			return queuepkg.Status(args[1:], queueConfig, platform.Stdout, platform.Stderr)
 		}
 		return queuepkg.Run(args[1:], queueConfig, platform.Stdout, platform.Stderr)
 	}
