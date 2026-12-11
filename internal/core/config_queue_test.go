@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
 	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes"} {
@@ -14,8 +17,14 @@ func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
 		}
 	}
 
+	// An absolute path in the host's own form: "/tmp/queue" has no volume
+	// and is not absolute on Windows.
+	absolute := "/tmp/queue"
+	if runtime.GOOS == "windows" {
+		absolute = `C:\queue`
+	}
 	valid := map[string][]string{
-		"queue_dir":           {"", "/tmp/queue", "~/queue", "~", `~\queue`},
+		"queue_dir":           {"", absolute, "~/queue", "~", `~\queue`},
 		"queue_slots":         {"1", "2", "16"},
 		"queue_aging_minutes": {"0", "1", "60", "1440"},
 	}
