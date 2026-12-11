@@ -214,6 +214,191 @@ func TestDispatchWhenIdleConflictingFlags(t *testing.T) {
 	}
 }
 
+// whenIdleRead is one scripted agent get answer: a state, or a read that
+// fails (exit 1, no output), which both transports project as "unavailable".
+type whenIdleRead struct {
+	state string
+	fail  bool
+}
+
+// whenIdleScript scripts reads in order, then hands over to the queued send
+// rules, which answer any later state read with "working" as the fixture does.
+func whenIdleScript(f *busyDispatchFixture, reads ...whenIdleRead) []fakecli.Rule {
+	rules := []fakecli.Rule{}
+	for i, r := range reads {
+		rule := fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Call: i + 1}
+		if r.fail {
+			rule.Code = 1
+		} else {
+			rule.Stdout = busyStateJSON(r.state, 1)
+		}
+		rules = append(rules, rule)
+	}
+	for _, r := range f.queuedRules() {
+		if reflect.DeepEqual(r.Argv, []string{"agent", "get", "worker"}) {
+			r.Stdout = busyStateJSON("working", 2)
+		}
+		rules = append(rules, r)
+	}
+	return rules
+}
+
+// stubWhenIdleWait keeps the post-send report wait out of these fixtures: the
+// slice is about the --when-idle wait, not the report wait that follows it.
+func stubWhenIdleWait(t *testing.T) {
+	t.Helper()
+	old := dispatchWaitFor
+	dispatchWaitFor = func([]string, string, *core.Config, platform.Env, float64, bool, string) int { return 0 }
+	t.Cleanup(func() { dispatchWaitFor = old })
+}
+
+// whenIdlePromptsAtRead counts prompts and the agent get reads that preceded
+// the first one, in call order.
+func whenIdlePromptsAtRead(t *testing.T, f *busyDispatchFixture) (prompts, readsAtPrompt int) {
+	t.Helper()
+	gets := 0
+	for _, c := range f.calls(t) {
+		if reflect.DeepEqual(c.Argv, []string{"agent", "get", "worker"}) {
+			gets++
+			continue
+		}
+		if len(c.Argv) >= 2 && reflect.DeepEqual(c.Argv[:2], []string{"agent", "prompt"}) {
+			prompts++
+			if prompts == 1 {
+				readsAtPrompt = gets
+			}
+		}
+	}
+	return prompts, readsAtPrompt
+}
+
+// A failed read is not a settled worker: the wait keeps polling at the same
+// interval and only a settled read plus its confirming read let the send go.
+func TestDispatchWhenIdleKeepsWaitingAfterAFailedRead(t *testing.T) {
+	f := newBusyDispatchFixture(t)
+	t.Logf("fixture_root=%s", f.root)
+	f.openPointer(t)
+	stubWhenIdleWait(t)
+	f.install(t, whenIdleScript(f,
+		whenIdleRead{state: "working"},
+		whenIdleRead{fail: true},
+		whenIdleRead{state: "working"},
+		whenIdleRead{state: "done"},
+		whenIdleRead{state: "done"},
+	))
+	code, out, stderr := f.run(t, "worker", f.brief, "--when-idle", "--timeout", "20s")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if prompts, reads := whenIdlePromptsAtRead(t, f); prompts != 1 || reads != 5 {
+		t.Fatalf("prompts=%d reads_at_prompt=%d; want one prompt after the fifth read", prompts, reads)
+	}
+}
+
+// A confirming read that cannot be read confirms nothing: the wait goes back
+// to polling, and the later settled read needs its own confirming read.
+func TestDispatchWhenIdleConfirmsAgainAfterAFailedRead(t *testing.T) {
+	f := newBusyDispatchFixture(t)
+	t.Logf("fixture_root=%s", f.root)
+	f.openPointer(t)
+	stubWhenIdleWait(t)
+	f.install(t, whenIdleScript(f,
+		whenIdleRead{state: "working"},
+		whenIdleRead{state: "done"},
+		whenIdleRead{fail: true},
+		whenIdleRead{state: "done"},
+		whenIdleRead{state: "done"},
+	))
+	code, out, stderr := f.run(t, "worker", f.brief, "--when-idle", "--timeout", "20s")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if prompts, reads := whenIdlePromptsAtRead(t, f); prompts != 1 || reads != 5 {
+		t.Fatalf("prompts=%d reads_at_prompt=%d; want one prompt after the fifth read", prompts, reads)
+	}
+}
+
+// Every read after the confirming read fails: the wait ends at its deadline
+// with exit 9, names the unreadable read instead of claiming the worker was
+// still working, types nothing and writes no task state.
+func TestDispatchWhenIdleUnreadableDeadlineNamesTheLastRead(t *testing.T) {
+	f := newBusyDispatchFixture(t)
+	t.Logf("fixture_root=%s", f.root)
+	f.openPointer(t)
+	f.install(t, []fakecli.Rule{
+		{Argv: []string{"agent", "get", "worker"}, Call: 1, Stdout: busyStateJSON("working", 1)},
+		{Argv: []string{"agent", "get", "worker"}, Call: 2, Stdout: busyStateJSON("done", 1)},
+		{Argv: []string{"agent", "get", "worker"}, Code: 1},
+	})
+	beforeTree := snapshotTree(t, f.stateDir)
+	code, out, stderr := f.run(t, "worker", f.brief, "--when-idle", "--no-wait", "--timeout", "5s")
+	afterTree := snapshotTree(t, f.stateDir)
+	delete(afterTree, "friction.log")
+	if code != 9 || out != "" {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	want := "dispatch: could not confirm that 'worker' is idle after "
+	if !strings.Contains(stderr, want) || !strings.Contains(stderr, "; nothing was sent (--when-idle)") {
+		t.Fatalf("stderr=%q; want the unreadable deadline message", stderr)
+	}
+	if strings.Contains(stderr, "was still working after") {
+		t.Fatalf("stderr=%q; the unreadable end claimed the worker was working", stderr)
+	}
+	if prompts := countArgvPrefix(f.calls(t), []string{"agent", "prompt"}); prompts != 0 {
+		t.Fatalf("prompts=%d; want none on the deadline", prompts)
+	}
+	if !reflect.DeepEqual(beforeTree, afterTree) {
+		t.Fatalf("task state changed: before=%v after=%v", beforeTree, afterTree)
+	}
+}
+
+// A read that fails at once still waits one poll interval before the next
+// one: an unreadable worker never turns the wait into a busy loop.
+func TestDispatchWhenIdleUnreadableStatePausesBetweenReads(t *testing.T) {
+	f := newBusyDispatchFixture(t)
+	t.Logf("fixture_root=%s", f.root)
+	f.openPointer(t)
+	f.env["SOHO_WAIT_POLL_MS"] = "200"
+	oldNow := platform.Now
+	base, start := time.Date(2026, 10, 3, 15, 26, 48, 0, time.UTC), time.Now()
+	platform.Now = func() time.Time { return base.Add(time.Since(start)) }
+	t.Cleanup(func() { platform.Now = oldNow })
+	f.install(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Code: 1}})
+	code, out, stderr := f.run(t, "worker", f.brief, "--when-idle", "--no-wait", "--timeout", "1s")
+	if code != 9 || out != "" {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	// The first read plus at most one per 200 ms of the one-second wait.
+	if reads := countArgvPrefix(f.calls(t), []string{"agent", "get"}); reads < 2 || reads > 6 {
+		t.Fatalf("agent get calls=%d; want 2 to 6 with a 200ms pause in a 1s wait", reads)
+	}
+}
+
+// An unreadable first read proves nothing either: the dispatch says so on
+// stderr instead of the "still working" line and waits for the worker.
+func TestDispatchWhenIdleFirstReadUnreadableStillWaits(t *testing.T) {
+	f := newBusyDispatchFixture(t)
+	t.Logf("fixture_root=%s", f.root)
+	f.openPointer(t)
+	stubWhenIdleWait(t)
+	f.install(t, whenIdleScript(f,
+		whenIdleRead{fail: true},
+		whenIdleRead{state: "done"},
+		whenIdleRead{state: "done"},
+	))
+	code, out, stderr := f.run(t, "worker", f.brief, "--when-idle", "--timeout", "20s")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	want := "soho: dispatch: the state of 'worker' could not be read; waiting until it is idle before sending (--when-idle)\n"
+	if strings.Count(stderr, want) != 1 {
+		t.Fatalf("stderr=%q; want the unreadable first-read line once", stderr)
+	}
+	if prompts, reads := whenIdlePromptsAtRead(t, f); prompts != 1 || reads != 3 {
+		t.Fatalf("prompts=%d reads_at_prompt=%d; want one prompt after the third read", prompts, reads)
+	}
+}
+
 // The confirming read after the pane settles is bounded by the remaining
 // budget: a slow read past the deadline exits 9 with nothing sent.
 func TestDispatchWhenIdleConfirmationKeepsTheDeadline(t *testing.T) {
