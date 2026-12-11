@@ -9,10 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const queueUnsupported = false
@@ -35,8 +39,11 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	defer signal.Stop(sigCh)
 
 	// Nested call: a payload that already holds a slot (its own fd 3
-	// keeps the slot) must not queue against itself.
-	if env.Get("SOHO_QUEUE_HELD") == "1" {
+	// keeps the slot) must not queue against itself. The environment
+	// variable alone is not proof (F3): fd 3 must be a held slot lock
+	// of this queue, verified by heldSlotVerified. A stray variable
+	// (a daemon outliving its payload, an env dump) queues normally.
+	if env.Get("SOHO_QUEUE_HELD") == "1" && heldSlotVerified(opts) {
 		_, _ = fmt.Fprintf(stderr, "soho queue: already holding a slot; running %s directly\n", label)
 		return runChild(req, cwd, opts.envList(), nil, sigCh, stdout, stderr)
 	}
@@ -121,6 +128,9 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)
 		return 1
 	}
+	if afterAcquireForTest != nil {
+		afterAcquireForTest()
+	}
 	// Boundary: a signal between acquire and child start must not leak
 	// the hold or leave a ticket (the ticket was consumed by Acquire).
 	if sig := waitingSig.Load(); sig != 0 {
@@ -157,12 +167,29 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	prepareChild(cmd, hold)
+	ownPgid := syscall.Getpgrp()
+	tty := stdinIsTerminal(os.Stdin)
 	if err := cmd.Start(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], err)
 		return 125
 	}
 	runtime.KeepAlive(hold)
 	pid := cmd.Process.Pid
+	// Terminal handoff (F1): the child runs in its own process group,
+	// so as a background group of the tty it would stop on SIGTTIN at
+	// its first stdin read. When stdin is a terminal, make the child's
+	// group the foreground group for the duration of the run and give
+	// the foreground back to soho's own group after Wait. SIGTTOU is
+	// ignored around each tcsetpgrp so soho (a background group while
+	// the child holds the foreground) is not stopped by the call.
+	handedOff := false
+	if tty {
+		signal.Ignore(syscall.SIGTTOU)
+		if err := setForegroundPgrp(os.Stdin.Fd(), pid); err == nil {
+			handedOff = true
+		}
+		signal.Reset(syscall.SIGTTOU)
+	}
 
 	done := make(chan struct{})
 	forwardDone := make(chan struct{})
@@ -184,11 +211,80 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	waitErr := cmd.Wait()
 	close(done)
 	<-forwardDone
+	if handedOff {
+		signal.Ignore(syscall.SIGTTOU)
+		_ = setForegroundPgrp(os.Stdin.Fd(), ownPgid)
+		signal.Reset(syscall.SIGTTOU)
+	}
 	if hold != nil {
 		runtime.KeepAlive(hold)
 	}
 	return childExitCode(cmd, waitErr)
 }
+
+// heldSlotVerified reports whether fd 3 is open, is a regular file
+// whose inode matches a <queue dir>/slots/<n>.lock, and the slot is
+// held through fd 3 itself: a fresh non-blocking flock on that path
+// is busy, and a non-blocking flock on fd 3 succeeds (re-locking our
+// own description is a no-op; a foreign fd that merely opened the
+// same file unlocked fails with EWOULDBLOCK while the real holder
+// holds it). I.e. this process really inherited a held slot lock
+// through ExtraFiles, as a queued payload
+// does. Any doubt (no fd 3, a foreign file, a free slot) is false.
+func heldSlotVerified(opts RunConfig) bool {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(3, &st); err != nil {
+		return false
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return false
+	}
+	dir := opts.Dir
+	if dir == "" {
+		d, err := DefaultDir(opts.env())
+		if err != nil {
+			return false
+		}
+		dir = d
+	}
+	entries, err := os.ReadDir(slotsDir(dir))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		if _, err := strconv.Atoi(strings.TrimSuffix(name, ".lock")); err != nil {
+			continue
+		}
+		path := filepath.Join(slotsDir(dir), name)
+		var pst syscall.Stat_t
+		if err := syscall.Stat(path, &pst); err != nil {
+			continue
+		}
+		if pst.Dev != st.Dev || pst.Ino != st.Ino {
+			continue
+		}
+		f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return false
+		}
+		busy, err := tryFlock(f)
+		_ = f.Close()
+		if err != nil || !busy {
+			return false
+		}
+		return syscall.Flock(3, syscall.LOCK_EX|syscall.LOCK_NB) == nil
+	}
+	return false
+}
+
+// afterAcquireForTest, when non-nil, runs after a successful Acquire
+// and before the boundary signal check. Test seam only (tests restore
+// it with t.Cleanup); nil in production.
+var afterAcquireForTest func()
 
 func prepareChild(cmd *exec.Cmd, hold *Hold) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -208,6 +304,52 @@ func forwardToGroup(pid int, sig os.Signal) {
 		return
 	}
 	_ = syscall.Kill(-pid, s)
+}
+
+// stdinIsTerminal and setForegroundPgrp are seams (tests override
+// them with t.Cleanup); production is the ioctl implementations below.
+var stdinIsTerminal = func(f *os.File) bool { return isTerminalFd(f) }
+
+var setForegroundPgrp = func(fd uintptr, pgid int) error { return tcsetpgrpFd(fd, pgid) }
+
+func ttyRequest(goos string, winsize bool) uintptr {
+	switch goos {
+	case "linux":
+		if winsize {
+			return 0x5413 // TIOCGWINSZ
+		}
+		return 0x5410 // TIOCSPGRP
+	default: // darwin and other BSDs
+		if winsize {
+			return 0x40087468 // TIOCGWINSZ
+		}
+		return 0x80047476 // TIOCSPGRP
+	}
+}
+
+func ioctlFd(fd uintptr, req uintptr, arg unsafe.Pointer) error {
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(arg))
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// isTerminalFd reports whether f is a terminal: TIOCGWINSZ succeeds
+// only on a tty.
+func isTerminalFd(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	var ws [8]byte
+	return ioctlFd(f.Fd(), ttyRequest(runtime.GOOS, true), unsafe.Pointer(&ws[0])) == nil
+}
+
+// tcsetpgrpFd makes pgid the foreground process group of the terminal
+// behind fd (TIOCSPGRP).
+func tcsetpgrpFd(fd uintptr, pgid int) error {
+	g := int32(pgid)
+	return ioctlFd(fd, ttyRequest(runtime.GOOS, false), unsafe.Pointer(&g))
 }
 
 func childExitCode(cmd *exec.Cmd, waitErr error) int {

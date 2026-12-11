@@ -1,0 +1,433 @@
+//go:build !windows
+
+package queue
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/testutil/testenv"
+)
+
+// startQueueRunEnv is startQueueRun with caller environment entries and
+// inherited files (the child's fd 3 and up), for the F2/F3 cases that
+// need a forged or real SOHO_QUEUE_HELD/fd 3 combination.
+func startQueueRunEnv(t *testing.T, cwd, qdir string, slots int, extraEnv []string, extraFiles []*os.File, runArgs ...string) *queueRunProc {
+	t.Helper()
+	argv := append([]string{helperFlag + "queue-run"}, runArgs...)
+	cmd := exec.Command(os.Args[0], argv...)
+	cmd.Dir = cwd
+	env := testenv.CleanEnv(t)
+	env = append(env, "GOMAXPROCS=1", "GOMEMLIMIT=64MiB",
+		"TEST_QUEUE_DIR="+qdir, "TEST_QUEUE_SLOTS="+strconv.Itoa(slots),
+		"SOHO_QUEUE_POLL_MS=50")
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	if len(extraFiles) > 0 {
+		cmd.ExtraFiles = extraFiles
+	}
+	q := &queueRunProc{cmd: cmd, done: make(chan error, 1)}
+	outFile, err := os.CreateTemp(t.TempDir(), "queue-run-out-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outFile.Close()
+	errFile, err := os.CreateTemp(t.TempDir(), "queue-run-err-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer errFile.Close()
+	q.errPath = errFile.Name()
+	cmd.Stdout = outFile
+	cmd.Stderr = errFile
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start queue run: %v", err)
+	}
+	go func() {
+		err := cmd.Wait()
+		atomic.StoreInt32(&q.exited, 1)
+		q.done <- err
+	}()
+	t.Cleanup(func() {
+		if atomic.LoadInt32(&q.exited) != 0 {
+			return
+		}
+		_ = cmd.Process.Kill()
+		<-q.done
+	})
+	return q
+}
+
+// startHolderQueueRun starts a queue run whose payload sleeps and
+// records its pid in pidFile; it returns the process and the payload pid.
+func startHolderQueueRun(t *testing.T, p, qdir, label, pidFile string) (*queueRunProc, int) {
+	t.Helper()
+	holder := startQueueRun(t, p, qdir, 1,
+		append([]string{"run", "--label", label}, append([]string{"--"}, payloadArgv("sleep", pidFile)...)...)...)
+	payloadPid, err := strconv.Atoi(waitFile(t, pidFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(payloadPid, syscall.SIGKILL) })
+	return holder, payloadPid
+}
+
+func killPayload(t *testing.T, pid int) {
+	t.Helper()
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill payload pid %d: %v", pid, err)
+	}
+}
+
+func assertTicketGone(t *testing.T, qdir string, ticket Ticket) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(waitingDir(qdir), ticket.Name)); !os.IsNotExist(err) {
+		t.Fatalf("ticket %s still present (err=%v)", ticket.Name, err)
+	}
+}
+
+// --- F2: SIGTERM and SIGHUP while waiting (143 / 129, ticket gone) ---
+
+func TestRunSIGTERMAndSIGHUPWhileWaiting(t *testing.T) {
+	cases := []struct {
+		name string
+		sig  syscall.Signal
+		want int
+	}{
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGHUP", syscall.SIGHUP, 129},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qdir, o := queueDir(t)
+			p := projectDir(t)
+			pidFile := filepath.Join(p, "holder.pid")
+			holder, payloadPid := startHolderQueueRun(t, p, qdir, "holder", pidFile)
+
+			waiter := startQueueRun(t, p, qdir, 1,
+				append([]string{"run", "--label", "waiter-" + tc.name, "--"}, payloadArgv("exit", "0")...)...)
+			ticket := waitForWaiting(t, o, "waiter-"+tc.name)
+
+			waiter.signal(t, tc.sig)
+			if code := waiter.waitCode(t); code != tc.want {
+				t.Fatalf("%s while waiting = %d (stderr=%q), want %d", tc.name, code, waiter.stderr(), tc.want)
+			}
+			assertTicketGone(t, qdir, ticket)
+			snap, err := Read(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(snap.Holders) != 1 || !snap.Holders[0].Held {
+				t.Fatalf("holder after %s = %+v, want still Held", tc.name, snap.Holders)
+			}
+			killPayload(t, payloadPid)
+			_ = holder.waitCode(t)
+		})
+	}
+}
+
+// --- F2: SIGHUP while running is forwarded like SIGTERM ---
+
+func TestRunSIGHUPWhileRunningForwards(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	ready, sigFile := filepath.Join(p, "ready"), filepath.Join(p, "signal")
+	q := startQueueRun(t, p, qdir, 1,
+		append([]string{"run", "--label", "hup-job", "--"}, payloadArgv("signal-exit", ready, sigFile, "44")...)...)
+	_ = waitFile(t, ready)
+
+	q.signal(t, syscall.SIGHUP)
+	if code := q.waitCode(t); code != 44 {
+		t.Fatalf("SIGHUP while running = %d (stderr=%q), want payload's 44", code, q.stderr())
+	}
+	if got := waitFile(t, sigFile); !strings.Contains(strings.ToLower(got), "hangup") {
+		t.Fatalf("payload recorded signal = %q, want SIGHUP (hangup)", got)
+	}
+}
+
+// --- F2: the acquire→start boundary releases the hold, runs nothing ---
+
+func TestRunBoundarySignalReleasesHold(t *testing.T) {
+	qdir, o := queueDir(t)
+	p := projectDir(t)
+	start := filepath.Join(p, "payload.start")
+	end := filepath.Join(p, "payload.end")
+
+	prev := afterAcquireForTest
+	afterAcquireForTest = func() {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		// Let the runtime deliver the signal into Run's buffered
+		// channel before the boundary check reads it.
+		time.Sleep(100 * time.Millisecond)
+		// From here on SIGTERM is ignored in this process, so a child
+		// started now inherits the ignore: if the boundary check were
+		// missing, the forwarded SIGTERM could not kill the payload
+		// before it records its start, and the mutant is observable
+		// deterministically instead of racing exec against forwarding.
+		signal.Ignore(syscall.SIGTERM)
+	}
+	t.Cleanup(func() {
+		afterAcquireForTest = prev
+		signal.Reset(syscall.SIGTERM)
+	})
+
+	opts := runTestConfig(qdir)
+	opts.Cwd = p
+	var out, errBuf bytes.Buffer
+	_ = end
+	payload := []string{"/bin/sh", "-c", `echo started > "$1"; sleep 0.3`, "sh", start}
+	args := append([]string{"run", "--label", "boundary", "--"}, payload...)
+	code := Run(args, opts, &out, &errBuf)
+	if code != 143 {
+		t.Fatalf("boundary SIGTERM = %d (stderr=%q), want 143", code, errBuf.String())
+	}
+	if _, err := os.Stat(start); !os.IsNotExist(err) {
+		t.Fatalf("payload started despite the boundary signal (err=%v)", err)
+	}
+	if _, err := os.Stat(slotRecordPath(qdir, 0)); !os.IsNotExist(err) {
+		t.Fatalf("holder record left behind after boundary release (err=%v)", err)
+	}
+	snap, err := Read(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Holders) != 1 || snap.Holders[0].Held {
+		t.Fatalf("slot after boundary signal = %+v, want free", snap.Holders)
+	}
+}
+
+// --- F2: the hold is released right after the child exits (and on ---
+
+func TestRunReleasesHoldAfterChild(t *testing.T) {
+	qdir, o := queueDir(t)
+	p := projectDir(t)
+	opts := runTestConfig(qdir)
+	opts.Cwd = p
+	var out, errBuf bytes.Buffer
+	args := append([]string{"run", "--label", "releaser"}, append([]string{"--"}, payloadArgv("exit", "0")...)...)
+	if code := Run(args, opts, &out, &errBuf); code != 0 {
+		t.Fatalf("clean payload run = %d (stderr=%q), want 0", code, errBuf.String())
+	}
+	// In-process: the hold's fd would still be open here if Release
+	// were skipped, so Held (not just the record) discriminates.
+	snap, err := Read(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Holders) != 1 || snap.Holders[0].Held {
+		t.Fatalf("slot right after child exit = %+v, want free (release ran)", snap.Holders)
+	}
+	if _, err := os.Stat(slotRecordPath(qdir, 0)); !os.IsNotExist(err) {
+		t.Fatalf("holder record still present after child exit (err=%v)", err)
+	}
+}
+
+func TestRunStartFailureReleasesHold(t *testing.T) {
+	qdir, o := queueDir(t)
+	p := projectDir(t)
+	opts := runTestConfig(qdir)
+	opts.Cwd = p
+	var out, errBuf bytes.Buffer
+	missing := filepath.Join(p, "no-such-program-queue-run")
+	if code := Run([]string{"run", "--", missing}, opts, &out, &errBuf); code != 125 {
+		t.Fatalf("missing program = %d (stderr=%q), want 125", code, errBuf.String())
+	}
+	snap, err := Read(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Holders) != 1 || snap.Holders[0].Held {
+		t.Fatalf("slot after start failure = %+v, want free (hold released)", snap.Holders)
+	}
+	if _, err := os.Stat(slotRecordPath(qdir, 0)); !os.IsNotExist(err) {
+		t.Fatalf("holder record still present after start failure (err=%v)", err)
+	}
+	// And the slot is usable again at once.
+	tk, err := Enqueue(o, PriorityNormal, "after-failure", "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, ok, err := TryAcquire(o, tk)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquire after start failure = ok=%v err=%v, want hold", ok, err)
+	}
+	if err := hold.Release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// --- F2/M4: forwarding reaches the payload's whole group (grandchild) ---
+
+// TestSignalGrandchildHelper is a guest entry point, re-executed by the
+// grandchild test below: with QUEUE_GC_ROLE=gc it records its pid,
+// waits for a signal, records it and exits 9; with =parent it spawns
+// the gc child (same process group), records its own signal, then
+// exits 42 if the child also exited, 43 if it had to kill it. Without
+// the env var it returns immediately (ordinary suite runs).
+func TestSignalGrandchildHelper(t *testing.T) {
+	role := os.Getenv("QUEUE_GC_ROLE")
+	if role == "" {
+		return
+	}
+	sigCh := make(chan os.Signal, 1)
+	signalNotifyForHelper(sigCh)
+	switch role {
+	case "gc":
+		if err := writeMarker(os.Getenv("QUEUE_GC_PID"), strconv.Itoa(os.Getpid())); err != nil {
+			os.Exit(2)
+		}
+		if err := writeMarker(os.Getenv("QUEUE_GC_READY"), "ready"); err != nil {
+			os.Exit(2)
+		}
+		<-sigCh
+		_ = writeMarker(os.Getenv("QUEUE_GC_TERM"), "term")
+		os.Exit(9)
+	case "parent":
+		gcEnv := []string{}
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "QUEUE_GC_ROLE=") {
+				gcEnv = append(gcEnv, kv)
+			}
+		}
+		gcEnv = append(gcEnv, "QUEUE_GC_ROLE=gc")
+		gc := exec.Command(os.Args[0], "-test.run=^TestSignalGrandchildHelper$", "-test.count=1")
+		gc.Env = gcEnv
+		if err := gc.Start(); err != nil {
+			os.Exit(2)
+		}
+		// Wait until the grandchild is armed, then say we are ready.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(os.Getenv("QUEUE_GC_READY")); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = gc.Process.Kill()
+				os.Exit(2)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		_ = writeMarker(os.Getenv("QUEUE_GC_PARENT_READY"), "ready")
+		<-sigCh
+		_ = writeMarker(os.Getenv("QUEUE_GC_PARENT_TERM"), "term")
+		done := make(chan error, 1)
+		go func() { done <- gc.Wait() }()
+		select {
+		case <-done:
+			os.Exit(42)
+		case <-time.After(2 * time.Second):
+			_ = gc.Process.Kill()
+			os.Exit(43)
+		}
+	default:
+		os.Exit(2)
+	}
+}
+
+func TestRunForwardsToWholeGroupGrandchild(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	files := map[string]string{
+		"QUEUE_GC_PID":          filepath.Join(p, "gc.pid"),
+		"QUEUE_GC_READY":        filepath.Join(p, "gc.ready"),
+		"QUEUE_GC_TERM":         filepath.Join(p, "gc.term"),
+		"QUEUE_GC_PARENT_READY": filepath.Join(p, "parent.ready"),
+		"QUEUE_GC_PARENT_TERM":  filepath.Join(p, "parent.term"),
+	}
+	extra := []string{"QUEUE_GC_ROLE=parent"}
+	for k, v := range files {
+		extra = append(extra, k+"="+v)
+	}
+	argv := []string{os.Args[0], "-test.run=^TestSignalGrandchildHelper$", "-test.count=1"}
+	q := startQueueRunEnv(t, p, qdir, 1, extra, nil,
+		append([]string{"run", "--label", "gc-job", "--"}, argv...)...)
+	_ = waitFile(t, files["QUEUE_GC_PARENT_READY"])
+	if pidStr := waitFile(t, files["QUEUE_GC_PID"]); pidStr != "" {
+		if pid, err := strconv.Atoi(pidStr); err == nil {
+			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		}
+	}
+
+	q.signal(t, syscall.SIGTERM)
+	if code := q.waitCode(t); code != 42 {
+		t.Fatalf("group forward run = %d (stderr=%q), want 42 (parent exits 42 only if the grandchild also got SIGTERM and exited)", code, q.stderr())
+	}
+	if got := waitFile(t, files["QUEUE_GC_TERM"]); got == "" {
+		t.Fatal("grandchild term file empty")
+	}
+	if got := waitFile(t, files["QUEUE_GC_PARENT_TERM"]); got == "" {
+		t.Fatal("parent term file empty")
+	}
+}
+
+// --- F3/E3: SOHO_QUEUE_HELD without a verified held fd 3 queues ---
+
+func TestRunForgedHeldEnvQueuesNormally(t *testing.T) {
+	cases := []struct {
+		name       string
+		extraFiles func(t *testing.T, qdir string) []*os.File
+	}{
+		{"no-fd3", func(t *testing.T, qdir string) []*os.File { return nil }},
+		{"fd3-regular-file", func(t *testing.T, qdir string) []*os.File {
+			t.Helper()
+			f, err := os.CreateTemp(t.TempDir(), "foreign-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
+			return []*os.File{f}
+		}},
+		{"fd3-free-slot-lock", func(t *testing.T, qdir string) []*os.File {
+			t.Helper()
+			if err := EnsureDir(qdir); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(slotLockPath(qdir, 0), os.O_RDWR|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
+			// Matches the inode but holds no flock: must not bypass.
+			return []*os.File{f}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qdir, o := queueDir(t)
+			p := projectDir(t)
+			pidFile := filepath.Join(p, "holder.pid")
+			holder, payloadPid := startHolderQueueRun(t, p, qdir, "holder", pidFile)
+
+			start := filepath.Join(p, "forged.start")
+			end := filepath.Join(p, "forged.end")
+			forged := startQueueRunEnv(t, p, qdir, 1,
+				[]string{"SOHO_QUEUE_HELD=1"}, tc.extraFiles(t, qdir),
+				append([]string{"run", "--label", "forged-held", "--"}, payloadArgv("record-sleep", start, end, "30")...)...)
+			waitForWaiting(t, o, "forged-held")
+			if strings.Contains(forged.stderr(), "already holding") {
+				t.Fatalf("forged env printed the already-holding line: %q", forged.stderr())
+			}
+			if _, err := os.Stat(start); !os.IsNotExist(err) {
+				t.Fatalf("forged-held payload ran while the holder held the slot (err=%v)", err)
+			}
+
+			killPayload(t, payloadPid)
+			_ = holder.waitCode(t)
+			if code := forged.waitCode(t); code != 0 {
+				t.Fatalf("forged-held after holder death = %d (stderr=%q), want 0 queued normally", code, forged.stderr())
+			}
+			if _, err := os.Stat(start); err != nil {
+				t.Fatalf("forged-held payload never ran after queueing: %v", err)
+			}
+		})
+	}
+}
