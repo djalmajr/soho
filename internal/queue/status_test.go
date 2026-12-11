@@ -5,6 +5,8 @@ package queue
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -105,20 +107,146 @@ func TestStatusEmptyMissingDir(t *testing.T) {
 		t.Fatalf("missing dir after text status: err=%v, want still absent", err)
 	}
 
-	// An existing but empty directory gains no lock files either.
-	empty := filepath.Join(t.TempDir(), "empty-queue")
-	if err := os.Mkdir(empty, 0o700); err != nil {
+}
+
+// treeSnapshot lists the whole queue tree: relative path, kind, mode,
+// size and mtime for every entry, root included.
+func treeSnapshot(t *testing.T, root string) []string {
+	t.Helper()
+	var lines []string
+	err := filepath.WalkDir(root, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		kind := "file"
+		if info.IsDir() {
+			kind = "dir"
+		}
+		lines = append(lines, fmt.Sprintf("%s|%s|%04o|%d|%d", filepath.ToSlash(rel), kind, info.Mode().Perm(), info.Size(), info.ModTime().UnixNano()))
+		return nil
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	var out2, err2 bytes.Buffer
-	if code := Status([]string{"status"}, statusConfig(empty, 1), &out2, &err2); code != 0 {
-		t.Fatalf("status empty dir code=%d stderr=%q", code, err2.String())
+	return lines
+}
+
+// F1: status writes nothing in a queue tree that already has waiting/ and
+// slots/, a waiting ticket and a holder record, but no scan.lock and no
+// slot lock files. The whole-tree listing (names, modes, sizes, mtimes,
+// root included) must be identical after text and JSON runs, so a scan
+// lock taken through core.LockPath (creates+unlinks scan.lock, changing
+// the root dir mtime) and a slot probe through the creating opener (new
+// slots/N.lock files) both fail here.
+func TestStatusWritesNothingExistingTree(t *testing.T) {
+	qdir := filepath.Join(t.TempDir(), "queue")
+	if err := EnsureDir(qdir); err != nil {
+		t.Fatal(err)
 	}
-	for _, name := range []string{"scan.lock", filepath.Join("slots", "0.lock")} {
-		if _, err := os.Stat(filepath.Join(empty, name)); !os.IsNotExist(err) {
-			t.Fatalf("%s created by status (err=%v)", name, err)
+	now := time.Now().UTC()
+	writeTicketFile(t, qdir, Ticket{
+		Priority: PriorityNormal, Arrival: now.Add(-time.Minute), PID: os.Getpid(),
+		Label: "waiting-live", Project: "proj",
+	})
+	if err := writeHolderRecord(qdir, 0, Ticket{
+		Priority: PriorityE2E, Arrival: now.Add(-2 * time.Minute), PID: os.Getpid(),
+		Label: "stale-holder", Project: "proj",
+	}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Preconditions that keep the test discriminating: no lock files exist
+	// for a creating opener or core.LockPath to (re)create.
+	for _, lock := range []string{scanLockPath(qdir), slotLockPath(qdir, 0), slotLockPath(qdir, 1)} {
+		if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+			t.Fatalf("precondition: %s exists (err=%v), want no lock files before status", lock, err)
 		}
 	}
+	before := treeSnapshot(t, qdir)
+	if len(before) < 5 {
+		t.Fatalf("precondition: tree snapshot %q too small to discriminate writes", before)
+	}
+
+	cfg := statusConfig(qdir, 2)
+	var out, errBuf bytes.Buffer
+	if code := Status([]string{"status"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status text code=%d stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "waiting-live") {
+		t.Fatalf("status text=%q, want the waiting ticket read from the tree", out.String())
+	}
+	_, doc := runStatusJSON(t, cfg)
+	if len(doc.Waiting) != 1 || doc.Waiting[0].Label != "waiting-live" {
+		t.Fatalf("status --json waiting=%+v, want the waiting ticket read from the tree", doc.Waiting)
+	}
+
+	after := treeSnapshot(t, qdir)
+	if strings.Join(before, "\n") != strings.Join(after, "\n") {
+		t.Fatalf("status changed the queue tree:\nbefore:\n%s\nafter:\n%s", strings.Join(before, "\n"), strings.Join(after, "\n"))
+	}
+	for _, lock := range []string{scanLockPath(qdir), slotLockPath(qdir, 0), slotLockPath(qdir, 1)} {
+		if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+			t.Fatalf("%s created by status (err=%v)", lock, err)
+		}
+	}
+}
+
+// F2: a holder record left on disk with the slot lock free (the owner died
+// and every descendant holding the descriptor is gone) shows a free slot:
+// JSON exactly {"slot":0,"held":false}, text free with dashes.
+func TestStatusFreeSlotStaleHolderRecord(t *testing.T) {
+	qdir, _ := queueDir(t)
+	now := time.Now().UTC()
+	if err := writeHolderRecord(qdir, 0, Ticket{
+		Priority: PriorityRelease, Arrival: now.Add(-2 * time.Hour), PID: 424242,
+		Label: "stale-holder", Project: "old-proj",
+	}, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// The slot lock file exists but is unlocked: the slot is free, as
+	// status must observe (held:false below would fail if it were held).
+	if err := os.WriteFile(slotLockPath(qdir, 0), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(slotRecordPath(qdir, 0)); err != nil {
+		t.Fatalf("precondition: stale holder record missing: %v", err)
+	}
+
+	raw, doc := runStatusJSON(t, statusConfig(qdir, 1))
+	if !strings.Contains(raw, `"holders":[{"slot":0,"held":false}]`) {
+		t.Fatalf("raw=%s, want holders exactly [{\"slot\":0,\"held\":false}]", raw)
+	}
+	if len(doc.Holders) != 1 || doc.Holders[0].Held || doc.Holders[0].PID != 0 {
+		t.Fatalf("holders=%+v, want one free slot with no record fields", doc.Holders)
+	}
+	for _, leaked := range []string{"stale-holder", "old-proj", "424242", `"priority"`} {
+		if strings.Contains(raw, leaked) {
+			t.Fatalf("raw=%s leaks stale record field %q", raw, leaked)
+		}
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := Status([]string{"status"}, statusConfig(qdir, 1), &out, &errBuf); code != 0 {
+		t.Fatalf("status text code=%d stderr=%q", code, errBuf.String())
+	}
+	text := out.String()
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 7 && fields[0] == "0" {
+			if strings.Join(fields, " ") != "0 free - - - - -" {
+				t.Fatalf("holder row=%q, want free slot with dashes", line)
+			}
+			return
+		}
+	}
+	t.Fatalf("status text=%q, want a slot 0 holder row", text)
 }
 
 // E2: a real `queue run` holder plus two waiting `queue run`s of different
@@ -245,7 +373,7 @@ func TestStatusAgedWaiter(t *testing.T) {
 
 // E3: a dead waiter's ticket is filtered out of the view but left on disk.
 func TestStatusDeadWaiterLeftOnDisk(t *testing.T) {
-	qdir, o := queueDir(t)
+	qdir, _ := queueDir(t)
 	p := projectDir(t)
 	ready := filepath.Join(p, "ready")
 	h := startHelper(t, p, "enqueue-exit", qdir, "dead-waiter", "proj", ready)
@@ -276,7 +404,6 @@ func TestStatusDeadWaiterLeftOnDisk(t *testing.T) {
 	if _, err := os.Stat(deadPath); err != nil {
 		t.Fatalf("dead ticket removed by status --json: %v", err)
 	}
-	_ = o
 }
 
 // A held slot whose record is unreadable shows dashes in text and carries
