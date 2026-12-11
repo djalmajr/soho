@@ -57,6 +57,7 @@ type Options struct {
 	Dir      string
 	Slots    int           // < 1 is treated as 1
 	Aging    time.Duration // <= 0 disables aging
+	MaxHold  time.Duration // <= 0 records no max hold
 	Env      platform.Env
 	Now      func() time.Time // nil = time.Now
 	Liveness func(pid int) (identity string, live platform.ProcLiveness)
@@ -85,10 +86,11 @@ type Ticket struct {
 // collector and frees the slot while the holder record remains on disk
 // (the record is advisory only).
 type Hold struct {
-	File   *os.File
-	Slot   int
-	Ticket Ticket
-	Since  time.Time
+	File    *os.File
+	Slot    int
+	Ticket  Ticket
+	Since   time.Time
+	MaxHold time.Duration
 
 	dir      string
 	released bool
@@ -96,10 +98,11 @@ type Hold struct {
 
 // Holder describes one slot in a Snapshot or Position.
 type Holder struct {
-	Slot   int
-	Ticket Ticket // from the holder record; zero when missing or unreadable
-	Since  time.Time
-	Held   bool // the slot lock is held right now (probe)
+	Slot    int
+	Ticket  Ticket // from the holder record; zero when missing or unreadable
+	Since   time.Time
+	MaxHold time.Duration // 0 = none or unreadable record
+	Held    bool          // the slot lock is held right now (probe)
 }
 
 // Position is a waiter's current place in the queue.
@@ -126,8 +129,9 @@ type ticketJSON struct {
 
 type holderJSON struct {
 	ticketJSON
-	SinceNS  int64  `json:"since_ns"`
-	SinceRFC string `json:"since,omitempty"`
+	SinceNS        int64  `json:"since_ns"`
+	SinceRFC       string `json:"since,omitempty"`
+	MaxHoldSeconds int64  `json:"max_hold_seconds"`
 }
 
 func (t ticketJSON) toTicket(name, dir string) Ticket {
@@ -190,6 +194,7 @@ type resolvedOptions struct {
 	dir      string
 	slots    int
 	aging    time.Duration
+	maxHold  time.Duration
 	env      platform.Env
 	now      func() time.Time
 	liveness func(pid int) (string, platform.ProcLiveness)
@@ -224,6 +229,7 @@ func (o Options) resolve() (resolvedOptions, error) {
 		dir:      dir,
 		slots:    slots,
 		aging:    o.Aging,
+		maxHold:  o.MaxHold,
 		env:      o.Env,
 		now:      now,
 		liveness: live,

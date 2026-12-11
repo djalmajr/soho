@@ -87,14 +87,20 @@ func agedTicket(t Ticket, now time.Time, aging time.Duration) bool {
 }
 
 type holderOut struct {
-	Slot       int    `json:"slot"`
-	Held       bool   `json:"held"`
-	Priority   string `json:"priority,omitempty"`
-	Label      string `json:"label,omitempty"`
-	Project    string `json:"project,omitempty"`
-	PID        int    `json:"pid,omitempty"`
-	Since      string `json:"since,omitempty"`
-	AgeSeconds *int64 `json:"age_seconds,omitempty"`
+	Slot           int    `json:"slot"`
+	Held           bool   `json:"held"`
+	Priority       string `json:"priority,omitempty"`
+	Label          string `json:"label,omitempty"`
+	Project        string `json:"project,omitempty"`
+	PID            int    `json:"pid,omitempty"`
+	Since          string `json:"since,omitempty"`
+	AgeSeconds     *int64 `json:"age_seconds,omitempty"`
+	MaxHoldSeconds *int64 `json:"max_hold_seconds,omitempty"`
+	OverMaxHold    *bool  `json:"over_max_hold,omitempty"`
+}
+
+func overMaxHold(h Holder, now time.Time) bool {
+	return h.MaxHold > 0 && !h.Since.IsZero() && now.Sub(h.Since) > h.MaxHold
 }
 
 type waitingOut struct {
@@ -129,6 +135,10 @@ func buildStatus(snap Snapshot, now time.Time, aging time.Duration) statusDocume
 				age := ageSeconds(now, h.Since)
 				out.AgeSeconds = &age
 			}
+			maxHoldSeconds := int64(h.MaxHold / time.Second)
+			out.MaxHoldSeconds = &maxHoldSeconds
+			over := overMaxHold(h, now)
+			out.OverMaxHold = &over
 		}
 		holders = append(holders, out)
 	}
@@ -167,10 +177,13 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, aging time.
 			state = "held"
 		}
 		if h.Held && h.Ticket.PID != 0 && !h.Since.IsZero() {
-			_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s (%s)\n",
+			sinceCell := fmt.Sprintf("%s (%s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since))
+			if overMaxHold(h, now) {
+				sinceCell = fmt.Sprintf("%s (%s, over %s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since), h.MaxHold.String())
+			}
+			_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\n",
 				h.Slot, state, h.Ticket.Priority.String(), sanitizeForLine(h.Ticket.Label),
-				sanitizeForLine(h.Ticket.Project), h.Ticket.PID,
-				h.Since.Local().Format("15:04:05"), formatAge(now, h.Since))
+				sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell)
 		} else {
 			_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\n", h.Slot, state)
 		}

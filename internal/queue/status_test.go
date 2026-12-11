@@ -4,6 +4,7 @@ package queue
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -19,14 +20,16 @@ import (
 )
 
 type statusHolderJSON struct {
-	Slot     int    `json:"slot"`
-	Held     bool   `json:"held"`
-	Priority string `json:"priority,omitempty"`
-	Label    string `json:"label,omitempty"`
-	Project  string `json:"project,omitempty"`
-	PID      int    `json:"pid,omitempty"`
-	Since    string `json:"since,omitempty"`
-	AgeSecs  *int64 `json:"age_seconds,omitempty"`
+	Slot           int    `json:"slot"`
+	Held           bool   `json:"held"`
+	Priority       string `json:"priority,omitempty"`
+	Label          string `json:"label,omitempty"`
+	Project        string `json:"project,omitempty"`
+	PID            int    `json:"pid,omitempty"`
+	Since          string `json:"since,omitempty"`
+	AgeSecs        *int64 `json:"age_seconds,omitempty"`
+	MaxHoldSeconds *int64 `json:"max_hold_seconds,omitempty"`
+	OverMaxHold    *bool  `json:"over_max_hold,omitempty"`
 }
 
 type statusWaitingJSON struct {
@@ -433,6 +436,97 @@ func TestStatusHeldUnreadableRecord(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "held") || strings.Contains(out.String(), "holder-label") {
 		t.Fatalf("status=%q, want held with dashes, no stale label", out.String())
+	}
+}
+
+// E5: a held slot past its recorded max hold shows `over <limit>` in
+// text and over_max_hold:true in JSON; under the limit it shows
+// over_max_hold:false. A pre-max-hold record (no field) reads as 0.
+func TestStatusMaxHoldOverAndUnder(t *testing.T) {
+	acquireWith := func(qdir string, since time.Time, maxHold time.Duration) *Hold {
+		t.Helper()
+		o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS(), MaxHold: maxHold, Now: func() time.Time { return since }}
+		ticket, err := Enqueue(o, PriorityNormal, "mh-holder", "proj")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hold, err := Acquire(context.Background(), o, ticket, 10*time.Millisecond, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = hold.Release() })
+		return hold
+	}
+
+	// Over: since 2s ago, limit 1s.
+	qdir, _ := queueDir(t)
+	now := time.Now().UTC()
+	hold := acquireWith(qdir, now.Add(-2*time.Second), time.Second)
+	if !hold.Since.Equal(now.Add(-2 * time.Second)) {
+		t.Fatalf("hold.Since=%s, want the fixed past start", hold.Since)
+	}
+	// The record on disk carries the effective limit.
+	_, _, recMaxHold := readHolderRecordFull(qdir, 0)
+	if recMaxHold != time.Second {
+		t.Fatalf("record max hold=%s, want 1s", recMaxHold)
+	}
+	raw, doc := runStatusJSON(t, statusConfig(qdir, 1))
+	if len(doc.Holders) != 1 || !doc.Holders[0].Held {
+		t.Fatalf("holders=%+v raw=%s, want one held slot", doc.Holders, raw)
+	}
+	h := doc.Holders[0]
+	if h.MaxHoldSeconds == nil || *h.MaxHoldSeconds != 1 {
+		t.Fatalf("holder=%+v raw=%s, want max_hold_seconds=1", h, raw)
+	}
+	if h.OverMaxHold == nil || !*h.OverMaxHold {
+		t.Fatalf("holder=%+v raw=%s, want over_max_hold:true", h, raw)
+	}
+	if !strings.Contains(raw, `"over_max_hold":true`) {
+		t.Fatalf("raw=%s, want over_max_hold:true literal", raw)
+	}
+	var out, errBuf bytes.Buffer
+	if code := Status([]string{"status"}, statusConfig(qdir, 1), &out, &errBuf); code != 0 {
+		t.Fatalf("status code=%d stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "over 1s") {
+		t.Fatalf("status text=%q, want 'over 1s' in the SINCE cell", out.String())
+	}
+	_ = hold.Release()
+
+	// Under: since now, limit 60s.
+	qdir2, _ := queueDir(t)
+	_ = acquireWith(qdir2, time.Now().UTC(), 60*time.Second)
+	raw, doc = runStatusJSON(t, statusConfig(qdir2, 1))
+	if len(doc.Holders) != 1 || doc.Holders[0].MaxHoldSeconds == nil || *doc.Holders[0].MaxHoldSeconds != 60 {
+		t.Fatalf("holders=%+v raw=%s, want max_hold_seconds=60", doc.Holders, raw)
+	}
+	if doc.Holders[0].OverMaxHold == nil || *doc.Holders[0].OverMaxHold {
+		t.Fatalf("holders=%+v raw=%s, want over_max_hold:false", doc.Holders, raw)
+	}
+	if !strings.Contains(raw, `"over_max_hold":false`) {
+		t.Fatalf("raw=%s, want over_max_hold:false literal", raw)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Status([]string{"status"}, statusConfig(qdir2, 1), &out, &errBuf); code != 0 {
+		t.Fatalf("status code=%d stderr=%q", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), ", over ") {
+		t.Fatalf("status text=%q, want no over marker under the limit", out.String())
+	}
+
+	// Legacy record without max_hold_seconds reads as 0 / not over.
+	qdir3, _ := queueDir(t)
+	hold3 := acquireWith(qdir3, time.Now().UTC(), time.Hour)
+	if err := writeHolderRecord(qdir3, 0, hold3.Ticket, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	raw, doc = runStatusJSON(t, statusConfig(qdir3, 1))
+	if len(doc.Holders) != 1 || doc.Holders[0].MaxHoldSeconds == nil || *doc.Holders[0].MaxHoldSeconds != 0 {
+		t.Fatalf("holders=%+v raw=%s, want max_hold_seconds=0 for a legacy record", doc.Holders, raw)
+	}
+	if doc.Holders[0].OverMaxHold == nil || *doc.Holders[0].OverMaxHold {
+		t.Fatalf("holders=%+v raw=%s, want over_max_hold:false for a legacy record", doc.Holders, raw)
 	}
 }
 

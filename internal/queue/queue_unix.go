@@ -543,10 +543,19 @@ func trySlotLock(dir string, n int) (*os.File, bool, error) {
 }
 
 func writeHolderRecord(dir string, slot int, t Ticket, since time.Time) error {
+	return writeHolderRecordMaxHold(dir, slot, t, since, 0)
+}
+
+func writeHolderRecordMaxHold(dir string, slot int, t Ticket, since time.Time, maxHold time.Duration) error {
+	var maxHoldSeconds int64
+	if maxHold > 0 {
+		maxHoldSeconds = int64(maxHold / time.Second)
+	}
 	rec := holderJSON{
-		ticketJSON: ticketFromTicket(t),
-		SinceNS:    since.UTC().UnixNano(),
-		SinceRFC:   since.UTC().Format(time.RFC3339Nano),
+		ticketJSON:     ticketFromTicket(t),
+		SinceNS:        since.UTC().UnixNano(),
+		SinceRFC:       since.UTC().Format(time.RFC3339Nano),
+		MaxHoldSeconds: maxHoldSeconds,
 	}
 	data, err := json.Marshal(rec)
 	if err != nil {
@@ -556,18 +565,23 @@ func writeHolderRecord(dir string, slot int, t Ticket, since time.Time) error {
 }
 
 func readHolderRecord(dir string, slot int) (Ticket, time.Time) {
+	t, since, _ := readHolderRecordFull(dir, slot)
+	return t, since
+}
+
+func readHolderRecordFull(dir string, slot int) (Ticket, time.Time, time.Duration) {
 	path := slotRecordPath(dir, slot)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return Ticket{}, time.Time{}
+		return Ticket{}, time.Time{}, 0
 	}
 	data, err := readRegularFile(path, info)
 	if err != nil {
-		return Ticket{}, time.Time{}
+		return Ticket{}, time.Time{}, 0
 	}
 	var rec holderJSON
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return Ticket{}, time.Time{}
+		return Ticket{}, time.Time{}, 0
 	}
 	name := ticketName(rec.Priority, time.Unix(0, rec.ArrivalNS).UTC(), rec.PID)
 	t := rec.ticketJSON.toTicket(name, dir)
@@ -578,7 +592,11 @@ func readHolderRecord(dir string, slot int) (Ticket, time.Time) {
 		since, _ = time.Parse(time.RFC3339Nano, rec.SinceRFC)
 		since = since.UTC()
 	}
-	return t, since
+	var maxHold time.Duration
+	if rec.MaxHoldSeconds > 0 {
+		maxHold = time.Duration(rec.MaxHoldSeconds) * time.Second
+	}
+	return t, since, maxHold
 }
 
 func matchTicket(w Ticket, t *Ticket) bool {
@@ -652,7 +670,7 @@ func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
 	}
 	chosen := free[0]
 	since := r.now().UTC()
-	if err := writeHolderRecord(r.dir, chosen.slot, mine, since); err != nil {
+	if err := writeHolderRecordMaxHold(r.dir, chosen.slot, mine, since, r.maxHold); err != nil {
 		closeFreeSlots(free)
 		return nil, false, err
 	}
@@ -661,7 +679,7 @@ func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
 	// Keep the caller's ticket pointing at the (now removed) file.
 	*t = mine
 	closeFreeSlots(free[1:])
-	return &Hold{File: chosen.file, Slot: chosen.slot, Ticket: mine, Since: since, dir: r.dir}, true, nil
+	return &Hold{File: chosen.file, Slot: chosen.slot, Ticket: mine, Since: since, MaxHold: r.maxHold, dir: r.dir}, true, nil
 }
 
 // Acquire polls TryAcquire every poll until it gets a hold, calling onWait
@@ -752,9 +770,9 @@ func Read(o Options) (Snapshot, error) {
 
 	holders := make([]Holder, 0, r.slots)
 	for n := 0; n < r.slots; n++ {
-		ticket, since := readHolderRecord(r.dir, n)
+		ticket, since, maxHold := readHolderRecordFull(r.dir, n)
 		held := probeSlotHeld(r.dir, n)
-		holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, Held: held})
+		holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: held})
 	}
 	return Snapshot{Holders: holders, Waiting: ordered}, nil
 }
@@ -800,8 +818,8 @@ func ReadOnly(o Options) (Snapshot, error) {
 	}
 	ordered := Order(live, r.now(), r.aging)
 	for n := 0; n < r.slots; n++ {
-		ticket, since := readHolderRecord(r.dir, n)
-		holders[n] = Holder{Slot: n, Ticket: ticket, Since: since, Held: probeSlotHeldReadOnly(r.dir, n)}
+		ticket, since, maxHold := readHolderRecordFull(r.dir, n)
+		holders[n] = Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: probeSlotHeldReadOnly(r.dir, n)}
 	}
 	if ordered == nil {
 		ordered = []Ticket{}
