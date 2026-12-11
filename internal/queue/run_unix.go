@@ -59,21 +59,41 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// terminal stops the whole job (soho included) and fg resumes
 	// it, exactly as without the queue. SIGQUIT's catch is reset when the
 	// child is done, on every path including a start failure.
-	runModeChild := func(hold *Hold) int {
+	runModeChild := func(hold *Hold) (childOutcome, bool) {
 		fg := foregroundMode()
 		if fg {
 			signal.Notify(sigCh, syscall.SIGQUIT)
 		}
-		code := runChild(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg)
+		outcome := runChild(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg)
 		if fg {
 			signal.Reset(syscall.SIGQUIT)
 		}
-		return code
+		return outcome, fg
+	}
+
+	// finishOutcome maps a child's death to soho's own ending. In
+	// foreground mode, when the child died of the terminal's SIGINT
+	// or SIGQUIT, soho dies by the same signal (like a shell's
+	// cooperative exit): a calling script that also received the
+	// signal then stops instead of looping into the next queue run.
+	// It must be called only after all queue cleanup (hold released,
+	// ticket gone, output written). Background mode keeps returning
+	// 128+signal: there the terminal's signal reached only soho,
+	// which forwarded it, so a normal exit is correct. If the
+	// self-signal somehow does not kill soho, fall back to the
+	// child's 128+signal code.
+	finishOutcome := func(outcome childOutcome, fg bool) int {
+		if fg && outcome.signaled && (outcome.signal == syscall.SIGINT || outcome.signal == syscall.SIGQUIT) {
+			dieBySignal(outcome.signal)
+			time.Sleep(200 * time.Millisecond)
+		}
+		return outcome.code
 	}
 
 	if env.Get("SOHO_QUEUE_HELD") == "1" && heldSlotVerified(opts) {
 		_, _ = fmt.Fprintf(stderr, "soho queue: already holding a slot; running %s directly\n", label)
-		return runModeChild(nil)
+		outcome, fg := runModeChild(nil)
+		return finishOutcome(outcome, fg)
 	}
 
 	project := sanitizeForLine(projectOf(cwd, opts.envList()))
@@ -176,10 +196,10 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	}
 
 	_, _ = fmt.Fprintf(stderr, "soho queue: %s running %s (priority %s)\n", now().Format("15:04:05"), label, req.priority.String())
-	code := runModeChild(hold)
+	outcome, fg := runModeChild(hold)
 	runtime.KeepAlive(hold)
 	_ = hold.Release()
-	return code
+	return finishOutcome(outcome, fg)
 }
 
 // runChild starts the payload in cwd, stdin inherited and
@@ -195,7 +215,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 // the child's pid only, never to the shared group. In background
 // mode the payload gets its own group (Setpgid) and signals are
 // forwarded to that group; the terminal is likewise untouched.
-func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool) int {
+func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool) childOutcome {
 	cmd := exec.Command(req.argv[0], req.argv[1:]...)
 	cmd.Dir = cwd
 	cmd.Env = envWithHeld(baseEnv)
@@ -205,7 +225,7 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	prepareChild(cmd, hold, fg)
 	if err := cmd.Start(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], err)
-		return 125
+		return childOutcome{code: 125}
 	}
 	runtime.KeepAlive(hold)
 	pid := cmd.Process.Pid
@@ -242,7 +262,73 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	if hold != nil {
 		runtime.KeepAlive(hold)
 	}
-	return childExitCode(cmd, waitErr)
+	return outcomeOf(cmd, waitErr)
+}
+
+// childOutcome is how the payload ended: its exit code per the
+// contract (128+signal when killed), plus the killing signal when
+// the payload died of one.
+type childOutcome struct {
+	code     int
+	signal   syscall.Signal
+	signaled bool
+}
+
+func outcomeOf(cmd *exec.Cmd, waitErr error) childOutcome {
+	out := childOutcome{code: childExitCode(cmd, waitErr)}
+	if cmd.ProcessState != nil {
+		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			out.signal = ws.Signal()
+			out.signaled = true
+		}
+	}
+	return out
+}
+
+// dieBySignal ends soho by sig itself: restore the default
+// disposition and send the signal to this process. SIGINT goes
+// through signal.Reset (the Go runtime then dies by the signal);
+// SIGQUIT needs the kernel disposition set to SIG_DFL directly,
+// because Go's reset disposition dumps goroutines and exits 2
+// instead of dying by the signal. Delivery is asynchronous through
+// the runtime for SIGINT, so the caller waits briefly; if soho is
+// somehow still alive, finishOutcome falls back to 128+signal.
+func dieBySignal(sig syscall.Signal) {
+	if sig == syscall.SIGQUIT {
+		setKernelDefault(sig)
+	} else {
+		signal.Reset(sig)
+	}
+	_ = syscall.Kill(syscall.Getpid(), sig)
+}
+
+// setKernelDefault sets sig's kernel disposition to SIG_DFL with a
+// raw sigaction syscall (handler pointer 0 in a zeroed action),
+// bypassing the Go runtime's signal forwarding. Numbers are
+// per-GOOS/GOARCH raw syscall numbers, since the syscall package
+// constants are not portable across both targets in one file.
+func setKernelDefault(sig syscall.Signal) {
+	var act, old [256]byte
+	var nr uintptr
+	switch runtime.GOOS {
+	case "darwin":
+		nr = 46 // SYS_sigaction
+	case "linux":
+		switch runtime.GOARCH {
+		case "amd64":
+			nr = 13 // SYS_RT_SIGACTION
+		case "arm64":
+			nr = 174 // SYS_RT_SIGACTION
+		default:
+			signal.Reset(sig)
+			return
+		}
+	default:
+		signal.Reset(sig)
+		return
+	}
+	_, _, _ = syscall.Syscall6(nr, uintptr(sig), uintptr(unsafe.Pointer(&act[0])),
+		uintptr(unsafe.Pointer(&old[0])), 8, 0, 0)
 }
 
 // heldSlotVerified reports whether fd 3 is open, is a regular file

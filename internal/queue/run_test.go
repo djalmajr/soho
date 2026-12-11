@@ -92,15 +92,20 @@ func exitCodeOf(t *testing.T, err error) int {
 	return -1
 }
 
-func (q *queueRunProc) waitCode(t *testing.T) int {
+func (q *queueRunProc) waitErr(t *testing.T) error {
 	t.Helper()
 	select {
 	case err := <-q.done:
-		return exitCodeOf(t, err)
+		return err
 	case <-time.After(9 * time.Second):
 		t.Fatalf("queue run did not finish within 9s; stderr=%q", q.stderr())
-		return -1
+		return nil
 	}
+}
+
+func (q *queueRunProc) waitCode(t *testing.T) int {
+	t.Helper()
+	return exitCodeOf(t, q.waitErr(t))
 }
 
 func (q *queueRunProc) signal(t *testing.T, sig syscall.Signal) {

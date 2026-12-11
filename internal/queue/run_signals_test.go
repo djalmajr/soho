@@ -4,6 +4,7 @@ package queue
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -430,4 +431,28 @@ func TestRunForgedHeldEnvQueuesNormally(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- E3: background mode keeps the numeric exit (no self-signal) ---
+
+func TestRunBackgroundSIGINTReturns130NotSignaled(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	pidFile := filepath.Join(p, "payload.pid")
+	q := startQueueRun(t, p, qdir, 1,
+		append([]string{"run", "--label", "bg-int"}, append([]string{"--"}, payloadArgv("sleep", pidFile)...)...)...)
+	payloadPid := recordPid(t, pidFile)
+
+	q.signal(t, syscall.SIGINT)
+	err := q.waitErr(t)
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ProcessState != nil {
+		if ws, ok := ee.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			t.Fatalf("background SIGINT: soho died by signal %v, want normal exit 130 (self-signal is foreground-only)", ws.Signal())
+		}
+	}
+	if code := exitCodeOf(t, err); code != 130 {
+		t.Fatalf("background SIGINT queue run = %d (stderr=%q), want 130", code, q.stderr())
+	}
+	_ = payloadPid
 }

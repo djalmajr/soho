@@ -19,6 +19,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
@@ -141,14 +142,33 @@ func (p *ttyProc) stderr() string {
 	return string(data)
 }
 
-func (p *ttyProc) waitCode(t *testing.T) int {
+func (p *ttyProc) waitErr(t *testing.T) error {
 	t.Helper()
 	select {
 	case err := <-p.done:
-		return exitCodeOf(t, err)
+		return err
 	case <-time.After(9 * time.Second):
 		t.Fatalf("tty process did not finish within 9s; stderr=%q", p.stderr())
-		return -1
+		return nil
+	}
+}
+
+func (p *ttyProc) waitCode(t *testing.T) int {
+	t.Helper()
+	return exitCodeOf(t, p.waitErr(t))
+}
+
+// assertSignaledBy fails unless err is a wait error reporting death
+// by sig (not a normal exit with code 128+sig).
+func assertSignaledBy(t *testing.T, err error, sig syscall.Signal) {
+	t.Helper()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ProcessState == nil {
+		t.Fatalf("wait err = %v, want death by signal %v", err, sig)
+	}
+	ws, ok := ee.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok || !ws.Signaled() || ws.Signal() != sig {
+		t.Fatalf("wait status = %v (signaled=%v), want death by %v", ee.ProcessState, ok && ws.Signaled(), sig)
 	}
 }
 
@@ -400,33 +420,16 @@ sleep 30`
 	}
 }
 
-// tstpDance makes a Go guest process stop on SIGTSTP (the Go
-// runtime ignores SIGTSTP by default): catch it, reset to default,
-// and stop self with uncatchable SIGSTOP; re-register on resume.
-func tstpDance() {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGTSTP)
-	go func() {
-		for {
-			<-ch
-			signal.Reset(syscall.SIGTSTP)
-			_ = syscall.Kill(syscall.Getpid(), syscall.SIGSTOP)
-			signal.Notify(ch, syscall.SIGTSTP)
-		}
-	}()
-}
-
 // TestCtrlZPayloadHelper is a guest entry point: with
 // QUEUE_CZ_ROLE=parent it spawns itself as gc (same group), records
 // both pids, waits for gc, writes QUEUE_CZ_DONE and exits 0; with
-// =gc it records its pid, sleeps 2s and exits 0. Both roles stop on
-// SIGTSTP via tstpDance. Without the env var it returns immediately.
+// =gc it records its pid, sleeps 2s and exits 0. Without the env
+// var it returns immediately.
 func TestCtrlZPayloadHelper(t *testing.T) {
 	role := os.Getenv("QUEUE_CZ_ROLE")
 	if role == "" {
 		return
 	}
-	tstpDance()
 	switch role {
 	case "gc":
 		_ = writeMarker(os.Getenv("QUEUE_CZ_GCPID"), strconv.Itoa(os.Getpid()))
@@ -715,8 +718,18 @@ func TestRunTTYCtrCDefaultPayload130(t *testing.T) {
 	if _, err := master.WriteString("\x03"); err != nil { // Ctrl-C
 		t.Fatal(err)
 	}
-	if code := proc.waitCode(t); code != 130 {
-		t.Fatalf("Ctrl-C default payload queue run = %d (stderr=%q), want 130", code, proc.stderr())
+	err := proc.waitErr(t)
+	assertSignaledBy(t, err, syscall.SIGINT)
+	// The hold was released before soho died by the signal.
+	if _, err := os.Stat(slotRecordPath(qdir, 0)); !os.IsNotExist(err) {
+		t.Fatalf("holder record left behind after signal death (err=%v)", err)
+	}
+	snap, rerr := Read(Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if len(snap.Holders) != 1 || snap.Holders[0].Held {
+		t.Fatalf("slot after Ctrl-C = %+v, want free", snap.Holders)
 	}
 }
 
@@ -828,9 +841,7 @@ func TestRunTTYSIGQUITForeground(t *testing.T) {
 	if _, err := master.WriteString("\x1c"); err != nil { // Ctrl-\
 		t.Fatal(err)
 	}
-	if code := proc.waitCode(t); code != 131 {
-		t.Fatalf("Ctrl-\\ queue run = %d (stderr=%q), want 131 (payload died by SIGQUIT; soho did not die first)", code, proc.stderr())
-	}
+	assertSignaledBy(t, proc.waitErr(t), syscall.SIGQUIT)
 }
 
 func TestRunTTYSIGHUPForegroundForward(t *testing.T) {
@@ -859,5 +870,75 @@ func TestRunTTYSIGHUPForegroundForward(t *testing.T) {
 	}
 	if got := waitFile(t, sigFile); !strings.Contains(strings.ToLower(got), "hangup") {
 		t.Fatalf("payload recorded signal = %q, want SIGHUP (hangup)", got)
+	}
+}
+
+// --- E1: a shell loop over queue runs stops on Ctrl-C ---
+
+func TestRunTTYShellLoopStopsOnCtrlC(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	script := "BIN=$1; QDIR=$2; P=$3\n" +
+		"for i in 1 2 3; do\n" +
+		sohoCmd() + ` run --label it$i -- sleep 1
+echo "it$i" >> "$P/iters"
+done
+echo loop-ended > "$P/ended"
+sleep 30`
+	proc := startShellStarter(t, p, qdir, script)
+	waitRunningLine(t, proc, "it1")
+
+	if _, err := proc.master.WriteString("\x03"); err != nil { // Ctrl-C
+		t.Fatal(err)
+	}
+	err := proc.waitErr(t)
+	assertSignaledBy(t, err, syscall.SIGINT)
+	if got := readFileString(filepath.Join(p, "iters")); got != "" {
+		t.Fatalf("loop iterations recorded = %q, want none (loop must stop on Ctrl-C)", got)
+	}
+	if _, err := os.Stat(filepath.Join(p, "ended")); !os.IsNotExist(err) {
+		t.Fatalf("loop ran to completion after Ctrl-C (err=%v)", err)
+	}
+	snap, rerr := Read(Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if len(snap.Holders) != 1 || snap.Holders[0].Held {
+		t.Fatalf("slot after loop Ctrl-C = %+v, want free", snap.Holders)
+	}
+}
+
+// --- E3: foreground SIGTERM returns 143 as a normal exit ---
+
+func TestRunTTYSIGTERMForegroundReturns143(t *testing.T) {
+	master, slave, out, ok := allocPTY(t)
+	if !ok {
+		t.Skip("pty not available on this host (see log above)")
+	}
+	defer master.Close()
+	defer slave.Close()
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	pidFile := filepath.Join(p, "payload.pid")
+	payload := payloadArgv("sleep", pidFile)
+	argv := append([]string{os.Args[0], helperFlag + "queue-run", "run", "--label", "term-fg", "--"}, payload...)
+	proc := startTTYProcess(t, p, argv, slave, slave, nil, 0, queueRunEnv(t, qdir))
+	proc.out = out
+	proc.master = master
+	_ = recordPid(t, pidFile)
+	waitRunningLine(t, proc, "term-fg")
+
+	if err := proc.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	err := proc.waitErr(t)
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ProcessState != nil {
+		if ws, ok := ee.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			t.Fatalf("foreground SIGTERM: soho died by signal %v, want normal exit 143", ws.Signal())
+		}
+	}
+	if code := exitCodeOf(t, err); code != 143 {
+		t.Fatalf("foreground SIGTERM = %d (stderr=%q), want 143", code, proc.stderr())
 	}
 }
