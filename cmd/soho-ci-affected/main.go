@@ -39,8 +39,10 @@ type goPackage struct {
 
 // wholeTreePackages lists, relative to the module root, packages whose
 // tests inspect the whole source tree and import none of the packages they
-// inspect, so reverse-import expansion alone would miss them.
-var wholeTreePackages = []string{"internal/archtest"}
+// inspect, so reverse-import expansion alone would miss them: archtest walks
+// every source file, and skills checks the file:line citations its
+// references make into internal/.
+var wholeTreePackages = []string{"internal/archtest", "skills"}
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {

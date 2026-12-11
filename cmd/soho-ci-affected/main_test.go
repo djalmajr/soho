@@ -414,3 +414,17 @@ func sameStrings(got, want []string) bool {
 	}
 	return true
 }
+
+// The whole-tree list names the packages whose tests read the tree without
+// importing it; dropping one lets a card PR break it unnoticed (SOH-701).
+func TestWholeTreePackagesList(t *testing.T) {
+	want := []string{"internal/archtest", "skills"}
+	if len(wholeTreePackages) != len(want) {
+		t.Fatalf("wholeTreePackages = %q, want %q", wholeTreePackages, want)
+	}
+	for i := range want {
+		if wholeTreePackages[i] != want[i] {
+			t.Fatalf("wholeTreePackages = %q, want %q", wholeTreePackages, want)
+		}
+	}
+}
