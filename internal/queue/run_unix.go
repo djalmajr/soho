@@ -175,18 +175,26 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	}
 	runtime.KeepAlive(hold)
 	pid := cmd.Process.Pid
-	// Terminal handoff (F1): the child runs in its own process group,
-	// so as a background group of the tty it would stop on SIGTTIN at
-	// its first stdin read. When stdin is a terminal, make the child's
-	// group the foreground group for the duration of the run and give
-	// the foreground back to soho's own group after Wait. SIGTTOU is
-	// ignored around each tcsetpgrp so soho (a background group while
-	// the child holds the foreground) is not stopped by the call.
+	// Terminal handoff (F1, ownership-checked in F4): the child runs
+	// in its own process group, so as a background group of the tty it
+	// would stop on SIGTTIN at its first stdin read. When stdin is a
+	// terminal AND soho's own group is currently the terminal's
+	// foreground group, make the child's group the foreground group
+	// for the duration of the run and give the foreground back to
+	// soho's own group after Wait. A background soho (its group is
+	// not the foreground group) must not take the terminal from the
+	// user's foreground job, so it leaves the terminal untouched and
+	// the child runs as it would without the queue. SIGTTOU is
+	// ignored around each tcsetpgrp/tcgetpgrp so soho (a background
+	// group while the child holds the foreground) is not stopped by
+	// the calls.
 	handedOff := false
 	if tty {
 		signal.Ignore(syscall.SIGTTOU)
-		if err := setForegroundPgrp(os.Stdin.Fd(), pid); err == nil {
-			handedOff = true
+		if fg, err := foregroundPgrp(os.Stdin.Fd()); err == nil && fg == ownPgid {
+			if err := setForegroundPgrp(os.Stdin.Fd(), pid); err == nil {
+				handedOff = true
+			}
 		}
 		signal.Reset(syscall.SIGTTOU)
 	}
@@ -212,8 +220,12 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	close(done)
 	<-forwardDone
 	if handedOff {
+		// Restore only if the foreground is still the child's group:
+		// if someone else took it during the run, leave it alone.
 		signal.Ignore(syscall.SIGTTOU)
-		_ = setForegroundPgrp(os.Stdin.Fd(), ownPgid)
+		if fg, err := foregroundPgrp(os.Stdin.Fd()); err == nil && fg == pid {
+			_ = setForegroundPgrp(os.Stdin.Fd(), ownPgid)
+		}
 		signal.Reset(syscall.SIGTTOU)
 	}
 	if hold != nil {
@@ -306,11 +318,14 @@ func forwardToGroup(pid int, sig os.Signal) {
 	_ = syscall.Kill(-pid, s)
 }
 
-// stdinIsTerminal and setForegroundPgrp are seams (tests override
-// them with t.Cleanup); production is the ioctl implementations below.
+// stdinIsTerminal, setForegroundPgrp and foregroundPgrp are seams
+// (tests override them with t.Cleanup); production is the ioctl
+// implementations below.
 var stdinIsTerminal = func(f *os.File) bool { return isTerminalFd(f) }
 
 var setForegroundPgrp = func(fd uintptr, pgid int) error { return tcsetpgrpFd(fd, pgid) }
+
+var foregroundPgrp = func(fd uintptr) (int, error) { return tcgetpgrpFd(fd) }
 
 func ttyRequest(goos string, winsize bool) uintptr {
 	switch goos {
@@ -343,6 +358,23 @@ func isTerminalFd(f *os.File) bool {
 	}
 	var ws [8]byte
 	return ioctlFd(f.Fd(), ttyRequest(runtime.GOOS, true), unsafe.Pointer(&ws[0])) == nil
+}
+
+func ttyGetPgrpRequest(goos string) uintptr {
+	if goos == "linux" {
+		return 0x540F // TIOCGPGRP
+	}
+	return 0x40047477 // TIOCGPGRP (BSD)
+}
+
+// tcgetpgrpFd returns the terminal's current foreground process group
+// (TIOCGPGRP) for the terminal behind fd.
+func tcgetpgrpFd(fd uintptr) (int, error) {
+	var g int32
+	if err := ioctlFd(fd, ttyGetPgrpRequest(runtime.GOOS), unsafe.Pointer(&g)); err != nil {
+		return 0, err
+	}
+	return int(g), nil
 }
 
 // tcsetpgrpFd makes pgid the foreground process group of the terminal

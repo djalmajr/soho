@@ -217,46 +217,245 @@ func readFileString(path string) string {
 	return string(data)
 }
 
-// --- F1: handoff and restore through the seam (every path) ---
+// --- F5: Ctrl-Z stops the child only; soho keeps waiting ---
 
-func TestRunTerminalHandoffSeam(t *testing.T) {
-	var calls []int
-	prevTTY, prevSet := stdinIsTerminal, setForegroundPgrp
-	stdinIsTerminal = func(f *os.File) bool { return true }
-	setForegroundPgrp = func(fd uintptr, pgid int) error {
-		calls = append(calls, pgid)
-		return nil
+func procState(pid int) string {
+	out, err := exec.Command("ps", "-o", "state=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return ""
 	}
-	t.Cleanup(func() { stdinIsTerminal, setForegroundPgrp = prevTTY, prevSet })
+	return strings.TrimSpace(string(out))
+}
+
+func masterCollect(t *testing.T, master *os.File, want string) string {
+	t.Helper()
+	out := make(chan string, 8)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := master.Read(buf)
+			if n > 0 {
+				out <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	var got string
+	timeout := time.After(8 * time.Second)
+	for {
+		select {
+		case chunk := <-out:
+			got += chunk
+			if strings.Contains(got, want) {
+				return got
+			}
+		case <-timeout:
+			t.Fatalf("master output never contained %q within 8s; got %q", want, got)
+		}
+	}
+}
+
+func TestRunTTYCtrlZStopsChildOnly(t *testing.T) {
+	master, slave, ok := allocPTY(t)
+	if !ok {
+		t.Skip("pty not available on this host (see log above)")
+	}
+	defer master.Close()
+	defer slave.Close()
 
 	qdir, _ := queueDir(t)
 	p := projectDir(t)
-	opts := runTestConfig(qdir)
-	opts.Cwd = p
+	pidFile := filepath.Join(p, "payload.pid")
+	errFile, err := os.CreateTemp(t.TempDir(), "queue-run-err-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer errFile.Close()
+
+	payload := []string{"/bin/sh", "-c",
+		`echo $$ > "$1"; IFS= read -r line; printf 'got:%s\n' "$line"`,
+		"sh", pidFile}
+	argv := append([]string{helperFlag + "queue-run", "run", "--label", "ctrlz-job", "--"}, payload...)
+	cmd := exec.Command(os.Args[0], argv...)
+	cmd.Dir = p
+	env := testenv.CleanEnv(t)
+	env = append(env, "GOMAXPROCS=1", "GOMEMLIMIT=64MiB",
+		"TEST_QUEUE_DIR="+qdir, "TEST_QUEUE_SLOTS=1", "SOHO_QUEUE_POLL_MS=50")
+	cmd.Env = env
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = errFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start queue-run on pty: %v", err)
+	}
+	done := make(chan error, 1)
+	var exited int32
+	go func() {
+		err := cmd.Wait()
+		atomic.StoreInt32(&exited, 1)
+		done <- err
+	}()
+	payloadPid := 0
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+				payloadPid = pid
+				_ = syscall.Kill(pid, syscall.SIGCONT)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		if atomic.LoadInt32(&exited) == 0 {
+			_ = cmd.Process.Kill()
+			<-done
+		}
+		_ = payloadPid
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if strings.Contains(readFileString(errFile.Name()), "running ctrlz-job") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no running line within 5s; stderr=%q", readFileString(errFile.Name()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	pidStr := waitFile(t, pidFile)
+	payloadPid, err = strconv.Atoi(pidStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := master.WriteString("\x1a"); err != nil { // Ctrl-Z
+		t.Fatalf("write Ctrl-Z: %v", err)
+	}
+	// The child (foreground group) stops; soho (background group,
+	// waiting in Wait without WUNTRACED) does not stop.
+	deadline = time.Now().Add(5 * time.Second)
+	stopped := false
+	for {
+		if st := procState(payloadPid); strings.HasPrefix(st, "T") {
+			stopped = true
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if procState(payloadPid) == "" {
+		t.Log("ps state unavailable on this host; stop state not directly observed, proceeding to resume check")
+	} else if !stopped {
+		t.Fatalf("payload state = %q within 5s of Ctrl-Z, want T (stopped)", procState(payloadPid))
+	}
+	if atomic.LoadInt32(&exited) != 0 {
+		t.Fatal("queue run exited after Ctrl-Z; soho must keep waiting")
+	}
+	if st := procState(cmd.Process.Pid); st != "" && strings.HasPrefix(st, "T") {
+		t.Fatalf("soho state = %q after Ctrl-Z, want not stopped", st)
+	}
+
+	if err := syscall.Kill(payloadPid, syscall.SIGCONT); err != nil {
+		t.Fatalf("SIGCONT payload pid %d: %v", payloadPid, err)
+	}
+	if _, err := master.WriteString("hello\n"); err != nil {
+		t.Fatalf("write line after CONT: %v", err)
+	}
+	_ = masterCollect(t, master, "got:hello")
+	select {
+	case werr := <-done:
+		if code := exitCodeOf(t, werr); code != 0 {
+			t.Fatalf("queue run after Ctrl-Z resume = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queue run did not exit after resumed payload echoed the line")
+	}
+}
+
+// --- F1/F4: handoff and restore through the seam, ownership-checked ---
+
+func TestRunTerminalHandoffSeam(t *testing.T) {
 	ownPgid := syscall.Getpgrp()
+	// fg answers the foregroundPgrp seam: call 0 is the start check,
+	// call 1 is the restore check (setCalls then holds the handoff).
+	runWithFG := func(t *testing.T, fg func(call int, setCalls []int) int, argv []string) []int {
+		t.Helper()
+		var calls []int
+		var fgCalls int
+		prevTTY, prevSet, prevFG := stdinIsTerminal, setForegroundPgrp, foregroundPgrp
+		stdinIsTerminal = func(f *os.File) bool { return true }
+		setForegroundPgrp = func(fd uintptr, pgid int) error {
+			calls = append(calls, pgid)
+			return nil
+		}
+		foregroundPgrp = func(fd uintptr) (int, error) {
+			v := fg(fgCalls, calls)
+			fgCalls++
+			return v, nil
+		}
+		t.Cleanup(func() { stdinIsTerminal, setForegroundPgrp, foregroundPgrp = prevTTY, prevSet, prevFG })
 
-	var out, errBuf bytes.Buffer
-	args := append([]string{"run", "--label", "seam-job"}, append([]string{"--"}, payloadArgv("exit", "3")...)...)
-	if code := Run(args, opts, &out, &errBuf); code != 3 {
-		t.Fatalf("seam run = %d (stderr=%q), want 3", code, errBuf.String())
+		qdir, _ := queueDir(t)
+		p := projectDir(t)
+		opts := runTestConfig(qdir)
+		opts.Cwd = p
+		var out, errBuf bytes.Buffer
+		code := Run(argv, opts, &out, &errBuf)
+		want := 3
+		if argv[1] == "--" {
+			want = 125
+		}
+		if code != want {
+			t.Fatalf("seam run = %d (stderr=%q), want %d", code, errBuf.String(), want)
+		}
+		return calls
 	}
-	if len(calls) != 2 {
-		t.Fatalf("foreground calls = %v, want [childPgid ownPgid]", calls)
-	}
-	if calls[0] <= 1 || calls[0] == ownPgid {
-		t.Fatalf("first foreground call pgid = %d, want the child's own group (own=%d)", calls[0], ownPgid)
-	}
-	if calls[1] != ownPgid {
-		t.Fatalf("restore call pgid = %d, want soho's own %d", calls[1], ownPgid)
-	}
+	exitArgv := append([]string{"run", "--label", "seam-job"}, append([]string{"--"}, payloadArgv("exit", "3")...)...)
 
-	// Start-failure path: no handoff happens, nothing to restore.
-	calls = nil
-	missing := filepath.Join(p, "no-such-program-queue-run")
-	if code := Run([]string{"run", "--", missing}, opts, &out, &errBuf); code != 125 {
-		t.Fatalf("seam missing program = %d, want 125", code)
-	}
-	if len(calls) != 0 {
-		t.Fatalf("foreground calls on start failure = %v, want none", calls)
-	}
+	t.Run("background-soho-no-handoff", func(t *testing.T) {
+		calls := runWithFG(t, func(call int, setCalls []int) int { return ownPgid + 99999 }, exitArgv)
+		if len(calls) != 0 {
+			t.Fatalf("setForeground calls = %v, want none when soho is not the foreground group", calls)
+		}
+	})
+	t.Run("foreground-soho-handoff-and-restore", func(t *testing.T) {
+		calls := runWithFG(t, func(call int, setCalls []int) int {
+			if call == 0 {
+				return ownPgid
+			}
+			return setCalls[0] // the child's group still holds the foreground
+		}, exitArgv)
+		if len(calls) != 2 {
+			t.Fatalf("setForeground calls = %v, want [childPgid ownPgid]", calls)
+		}
+		if calls[0] <= 1 || calls[0] == ownPgid {
+			t.Fatalf("handoff pgid = %d, want the child's own group (own=%d)", calls[0], ownPgid)
+		}
+		if calls[1] != ownPgid {
+			t.Fatalf("restore pgid = %d, want soho's own %d", calls[1], ownPgid)
+		}
+	})
+	t.Run("foreground-changed-no-restore", func(t *testing.T) {
+		calls := runWithFG(t, func(call int, setCalls []int) int {
+			if call == 0 {
+				return ownPgid
+			}
+			return ownPgid + 555
+		}, exitArgv)
+		if len(calls) != 1 {
+			t.Fatalf("setForeground calls = %v, want [childPgid] only (no restore after someone else took the foreground)", calls)
+		}
+	})
+	t.Run("start-failure-no-handoff", func(t *testing.T) {
+		p := projectDir(t)
+		missingArgv := []string{"run", "--", filepath.Join(p, "no-such-program-queue-run")}
+		calls := runWithFG(t, func(call int, setCalls []int) int { return ownPgid }, missingArgv)
+		if len(calls) != 0 {
+			t.Fatalf("setForeground calls on start failure = %v, want none", calls)
+		}
+	})
 }
