@@ -31,6 +31,8 @@ Read-only. Never write, edit, or modify files; never run state-changing commands
 <report>
 Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
 
+Work temporaries you create (logs, gate output, probe scripts, scratch files) go beside the report, named `<report name without .md>.<name>`, wherever dispatch placed the report, or in the project's `.tmp/<task>/`; never elsewhere in the system temp directory (`/tmp`, `$TMPDIR`) unless the report names a concrete reason, such as a short Unix socket path. A registered mutation copy is the exception: it may live under `TMPDIR`, because `release` or `gc` removes it. This holds whatever the brief says or omits about temporaries.
+
 - `summary`: what was found and concluded, in a few sentences.
 - `files`: each relevant file as `path:line-range` plus one line on why it matters.
 - `architecture`: how the pieces connect, including the dispatch/consumer side for any event, command, or message type.
