@@ -33,7 +33,10 @@ import (
 // The database is read once; a verified match is authoritative for the model
 // and allows one short footer read for the observed variant, while unreadable
 // database evidence falls back to the footer, read immediately and retried
-// only while the worker has not drawn a usable footer yet.
+// while the worker has not drawn a usable footer yet. SOH-574: a footer of
+// another model decides only when two consecutive reads show the same other
+// model, because opencode can show its last-used model for a short while
+// until a slow provider catalog loads.
 
 const (
 	openCodeModelQueryTimeoutMS = 5000
@@ -92,8 +95,9 @@ type openCodeModelCheck struct {
 // only (one sqlite3 query at most and bounded visible screen reads), writes
 // nothing and touches no other terminal. Every observation is bounded by
 // deadline, the caller's launch instant plus its startup budget: the database
-// is read once, and the footer is read immediately, then retried only while it
-// yields no usable model. Each footer read uses the shorter of
+// is read once, and the footer is read immediately, then retried while it
+// yields no usable model or only a first, unconfirmed other-model footer.
+// Each footer read uses the shorter of
 // openCodeModelRetryWindow and the budget left, and a reply received after
 // that bound is discarded.
 func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, cwd, requested string, launchedAt time.Time, deadline time.Time) openCodeModelCheck {
@@ -112,23 +116,35 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 		}
 		return openCodeModelCheck{state: openCodeModelVerified, effective: dbModel, variant: variant}
 	}
-	// Unreadable database evidence: the footer decides. Retry only while the
-	// worker has not drawn a usable footer yet; a footer of another model is
-	// a proven mismatch, and its variant says nothing about the request.
-	// Every read, the immediate first one included, is bounded by the
-	// observation window: the earlier of openCodeModelRetryWindow from here
-	// and the startup deadline left.
+	// Unreadable database evidence: the footer decides. Retry while the
+	// worker has not drawn a usable footer yet. A footer of another model
+	// is only a candidate (SOH-574): opencode briefly shows its last-used
+	// model until a slow provider catalog loads, so a mismatch needs two
+	// consecutive reads showing the same other model; a changed footer
+	// restarts the count and an unreadable read clears it. A matching
+	// footer verifies at once, and a candidate the window ends on stays
+	// unreadable. Every read, the immediate first one included, is bounded
+	// by the observation window: the earlier of openCodeModelRetryWindow
+	// from here and the startup deadline left.
 	retryUntil := time.Now().Add(openCodeModelRetryWindow)
 	if deadline.Before(retryUntil) {
 		retryUntil = deadline
 	}
+	candidate := ""
 	for {
 		footer, variant := openCodeFooterRead(rt, target, retryUntil, 0)
 		if footer != "" {
 			if openCodeFooterModelMatches(providerWanted, idWanted, footer) {
 				return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
 			}
-			return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
+			if footer == candidate {
+				// candidate is non-empty here: the empty footer takes the
+				// else branch below and never reaches this comparison.
+				return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
+			}
+			candidate = footer
+		} else {
+			candidate = ""
 		}
 		now := time.Now()
 		if !now.Before(retryUntil) {

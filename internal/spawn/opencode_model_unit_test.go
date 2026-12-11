@@ -1,10 +1,13 @@
 package spawn
 
 // Unit layer (archtest): pure function calls only — no fixtures, no fake
-// CLI, no HTTP, no real transport. The integration layer lives in
-// opencode_model_integration_test.go.
+// CLI, no HTTP, no real transport, except
+// TestOpenCodeFooterMismatchNeedsStableFooter, which reuses the in-process
+// screen stub from opencode_model_integration_test.go. The rest of the
+// integration layer lives there.
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -186,5 +189,57 @@ func TestOpenCodeCatalogFor(t *testing.T) {
 	sharedPrimary.ExtraArgs = []string{"--auto"}
 	if got := openCodeCatalogBudget(openCodeCatalogFor(base, sharedPrimary)); got != openCodeModelQueryTimeoutMS {
 		t.Fatalf("primary without --standalone budget=%d, want the historical %d", got, openCodeModelQueryTimeoutMS)
+	}
+}
+
+// TestOpenCodeFooterMismatchNeedsStableFooter is the SOH-574 contract for
+// the unreadable-database footer path: a matching footer verifies at once;
+// another model counts as a mismatch only after two consecutive reads show
+// the same other model; a changed footer restarts the count; and a single
+// unconfirmed other-model footer at the end of the window stays unreadable.
+// The database is unreadable in every case (no sqlite3 on the fixture PATH),
+// so the footer reads alone decide, and reads counts them.
+func TestOpenCodeFooterMismatchNeedsStableFooter(t *testing.T) {
+	savedInterval, savedWindow := openCodeModelRetryInterval, openCodeModelRetryWindow
+	defer func() { openCodeModelRetryInterval, openCodeModelRetryWindow = savedInterval, savedWindow }()
+
+	const (
+		otherA = "Build auto · DeepSeek V4.1 Flash 1017 OpenCode Go · high\n"
+		otherB = "Build auto · Hy4 Flash Free OpenCode Go · high\n"
+		match  = "Build auto · Test Model Testprovider · high\n"
+	)
+	cases := []struct {
+		name          string
+		screens       []string
+		interval      time.Duration
+		window        time.Duration
+		wantState     openCodeModelState
+		wantEffective string
+		wantVariant   string
+		wantReads     int
+	}{
+		{name: "E1 other model then requested model verifies", screens: []string{otherA, match}, interval: 5 * time.Millisecond, window: 200 * time.Millisecond, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high", wantReads: 2},
+		{name: "E2 same other model twice mismatches", screens: []string{otherA, otherA}, interval: 5 * time.Millisecond, window: 200 * time.Millisecond, wantState: openCodeModelMismatch, wantEffective: "DeepSeek V4.1 Flash 1017 OpenCode Go", wantReads: 2},
+		{name: "E3 changed other model restarts the count", screens: []string{otherA, otherB, otherB}, interval: 5 * time.Millisecond, window: 200 * time.Millisecond, wantState: openCodeModelMismatch, wantEffective: "Hy4 Flash Free OpenCode Go", wantReads: 3},
+		{name: "E4 one other model and the window ends unreadable", screens: []string{otherA}, interval: 50 * time.Millisecond, window: 20 * time.Millisecond, wantState: openCodeModelUnreadable, wantReads: 1},
+		{name: "E5 requested model first verifies in one read", screens: []string{match}, interval: 5 * time.Millisecond, window: 200 * time.Millisecond, wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "high", wantReads: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			openCodeModelRetryInterval, openCodeModelRetryWindow = tc.interval, tc.window
+			root, env, _ := modelEnvFixture(t, false, "", 0)
+			cwd := filepath.Join(root, "repo")
+			if err := os.MkdirAll(cwd, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			rt := &screenStubTransport{screens: tc.screens}
+			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", time.Now().Add(-time.Second), time.Now().Add(time.Second))
+			if check.state != tc.wantState || check.effective != tc.wantEffective || check.variant != tc.wantVariant {
+				t.Fatalf("check=%+v want state=%d effective=%q variant=%q", check, tc.wantState, tc.wantEffective, tc.wantVariant)
+			}
+			if rt.reads != tc.wantReads {
+				t.Fatalf("footer reads=%d want %d", rt.reads, tc.wantReads)
+			}
+		})
 	}
 }
