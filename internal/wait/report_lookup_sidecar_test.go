@@ -94,7 +94,7 @@ func TestResolveRenamedReportSidecarDoesNotAmbiguate(t *testing.T) {
 // and a suffixed "<agent>-<stamp>-draft.md" both leave wait on the
 // dispatched path.
 func TestResolveRenamedReportRejectsNonStampNames(t *testing.T) {
-	for _, name := range []string{"worker-notes.md", "worker-20261211T133458-draft.md"} {
+	for _, name := range []string{"worker-notes.md", "worker-20261211T133458-draft.md", "worker-20261399T999999.md", "worker-20261211T133458.probe.x.md"} {
 		t.Run(name, func(t *testing.T) {
 			f := newRenameLookupFixture(t, false)
 			f.writeReport(t, name, time.Second)

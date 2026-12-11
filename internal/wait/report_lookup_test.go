@@ -175,13 +175,13 @@ func TestResolveRenamedReportCutoffIsStrict(t *testing.T) {
 // the candidate set; with no candidate left the dispatched path stands.
 func TestResolveRenamedReportOnlyTheWorkersOwnFiles(t *testing.T) {
 	f := newRenameLookupFixture(t, false)
-	for _, name := range []string{"reviewer-answer.md", "worker-notes.txt", "worker-empty.md", "worker-dir.md"} {
+	for _, name := range []string{"reviewer-answer.md", "worker-notes.txt", "worker-20261211T133501.md", "worker-20261211T133502.md"} {
 		path := filepath.Join(f.dir, name)
 		var err error
 		switch name {
-		case "worker-dir.md":
+		case "worker-20261211T133502.md":
 			err = os.Mkdir(path, 0o700)
-		case "worker-empty.md":
+		case "worker-20261211T133501.md":
 			err = os.WriteFile(path, nil, 0o600)
 		default:
 			err = os.WriteFile(path, []byte("x\n"), 0o600)
@@ -194,7 +194,7 @@ func TestResolveRenamedReportOnlyTheWorkersOwnFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Chtimes(filepath.Join(f.dir, "worker-dir.md"), f.pointerMtime(t).Add(time.Second), f.pointerMtime(t).Add(time.Second)); err != nil {
+	if err := os.Chtimes(filepath.Join(f.dir, "worker-20261211T133502.md"), f.pointerMtime(t).Add(time.Second), f.pointerMtime(t).Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	report, warn := resolveRenamedReport(f.sd, f.agent, f.expected, platform.Env{})
