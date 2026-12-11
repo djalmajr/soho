@@ -319,6 +319,78 @@ func TestRenamedGoFileSelectsSourcePackage(t *testing.T) {
 	}
 }
 
+// setupGraphWithArchtest copies the graph fixture and adds an
+// internal/archtest package to it, committing that as the base commit.
+// The graph fixture itself carries no such package, which the absent-case
+// test below relies on.
+func setupGraphWithArchtest(t *testing.T) (string, []string, string) {
+	t.Helper()
+	root, _ := setupFixtureRepo(t, "graph")
+	env := fixtureEnv(t)
+	base := changeFixtureFile(t, root, env, "internal/archtest/arch.go", "package archtest\n\nfunc Arch() int { return 1 }\n")
+	return root, env, base
+}
+
+func TestUnrelatedGoChangeAlsoSelectsWholeTreePackage(t *testing.T) {
+	root, env, base := setupGraphWithArchtest(t)
+	head := changeFixtureFile(t, root, env, "a/a.go", "package a\n\nfunc A() int { return 2 }\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/graph/a",
+		"example.com/graph/b",
+		"example.com/graph/c",
+		"example.com/graph/internal/archtest",
+	}
+	if gotPackages := splitOutput(got); !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestWholeTreePackageNotSelectedWhenOnlyDocChanges(t *testing.T) {
+	root, env, base := setupGraphWithArchtest(t)
+	head := changeFixtureFile(t, root, env, "README.md", "# Changed\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	if strings.TrimSpace(got) != "" {
+		t.Fatalf("affected packages = %q, want empty output", got)
+	}
+}
+
+func TestWholeTreePackageListedOnceWhenItChangesItself(t *testing.T) {
+	root, env, base := setupGraphWithArchtest(t)
+	head := changeFixtureFile(t, root, env, "internal/archtest/arch.go", "package archtest\n\nfunc Arch() int { return 2 }\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	if count := strings.Count(got, "example.com/graph/internal/archtest"); count != 1 {
+		t.Fatalf("archtest listed %d times in %q, want once", count, got)
+	}
+	want := []string{"example.com/graph/internal/archtest"}
+	if gotPackages := splitOutput(got); !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
+func TestWholeTreePackageAbsentFromPackageListIsSkipped(t *testing.T) {
+	root, base := setupFixtureRepo(t, "graph")
+	env := fixtureEnv(t)
+	head := changeFixtureFile(t, root, env, "a/a.go", "package a\n\nfunc A() int { return 2 }\n")
+
+	got := runAffected(t, root, env, base, head)
+
+	want := []string{
+		"example.com/graph/a",
+		"example.com/graph/b",
+		"example.com/graph/c",
+	}
+	if gotPackages := splitOutput(got); !sameStrings(gotPackages, want) {
+		t.Fatalf("affected packages = %q, want %q", gotPackages, want)
+	}
+}
+
 func splitOutput(out string) []string {
 	var packages []string
 	for _, line := range strings.Split(out, "\n") {
