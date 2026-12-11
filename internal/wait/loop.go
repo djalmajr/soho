@@ -195,6 +195,13 @@ func (s *loopSampler) sample(sd, agent, task, screen, kind string, now time.Time
 		return loopResult{}
 	}
 	s.lastRead = now
+	// SOH-683 review F2: the run must be consecutive. When the previous
+	// sample is more than 120 s old (no wait was armed in between, so the
+	// worker may have varied output unseen), the persisted run start is
+	// dropped and a repetitive sample starts a fresh run at now.
+	if st.lastSample > 0 && nowUnix-st.lastSample > 120 {
+		st.runStart = 0
+	}
 	fp := idleFingerprint(screen, kind)
 	hash := hex.EncodeToString(fp[:])
 	repetitive := st.prevHash != "" && st.prevHash != hash && loopRepetitive(idleRegionLines(screen, kind))

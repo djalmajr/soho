@@ -293,3 +293,31 @@ func TestWaitLoopInvalidValueWarnsOnceAndUsesDefault(t *testing.T) {
 	}
 	f.assertNoHerdr(t)
 }
+
+// F2 (review): a run is consecutive. Repetitive samples at minutes 0 and
+// 1, nothing for 30 minutes, then a repetitive sample at minute 31 must
+// restart the run at minute 31, not settle on the persisted run start.
+func TestLoopSamplerGapRestartsRun(t *testing.T) {
+	sd := loopTestSD(t)
+	base := time.Unix(1700000000, 0)
+	at := func(min int) time.Time { return base.Add(time.Duration(min) * time.Minute) }
+	s := &loopSampler{}
+	s.sample(sd, "worker", "task-1", loopRepetitiveScreen(0), "claude", at(0), 10)
+	if got := s.sample(sd, "worker", "task-1", loopRepetitiveScreen(1), "claude", at(1), 10); got.looping {
+		t.Fatalf("minute 1: looping early: %+v", got)
+	}
+	// A fresh sampler (a re-armed wait) after the 30-minute gap.
+	s2 := &loopSampler{}
+	if got := s2.sample(sd, "worker", "task-1", loopRepetitiveScreen(31), "claude", at(31), 10); got.looping {
+		t.Fatalf("minute 31 after a 30-minute gap: looping=%+v, want the run restarted at 31", got)
+	}
+	for m := 32; m <= 41; m++ {
+		got := s2.sample(sd, "worker", "task-1", loopRepetitiveScreen(m), "claude", at(m), 10)
+		if m < 41 && got.looping {
+			t.Fatalf("minute %d: looping before the restarted run spans 10 minutes: %+v", m, got)
+		}
+		if m == 41 && (!got.looping || got.minutes != 10) {
+			t.Fatalf("minute 41: got %+v, want looping with minutes=10 from the restarted run", got)
+		}
+	}
+}

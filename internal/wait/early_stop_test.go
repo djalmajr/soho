@@ -105,3 +105,44 @@ func TestWaitEarlyStopWithoutReportGetsFallbackNext(t *testing.T) {
 		f.assertNoHerdr(t)
 	})
 }
+
+// F3 (review): a codex worker parked on the hooks review screen never
+// took the brief; the hooks-review warning already names the action
+// (dispatch again), so the settled line must carry no lane-fallback
+// next and no early-stop warning. The control (same kind, plain screen)
+// keeps the early-stop next, pinning the guard to the screen, not the kind.
+// The fixtures live in codex_hooks_test.go (outside this slice's owned
+// files), so the assertions sit here instead of inside
+// TestWaitSettledNoReportCarriesScreenAndNamesHooksReview.
+func TestWaitEarlyStopNoFallbackOnCodexHooksReview(t *testing.T) {
+	for _, screen := range []string{waitHooksTableScreen, waitHooksMenuScreen} {
+		f := newSettledFixture(t, "codex", screen)
+		code, out := f.waitForRun(t, 20000)
+		if code != 6 {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, f.stderr.String())
+		}
+		line := settledLine(t, out)
+		if _, ok := line["next"]; ok {
+			t.Fatalf("hooks review line=%v, want no next field", line)
+		}
+		stderr := f.stderr.String()
+		if !strings.Contains(stderr, "is on codex's hooks review screen") {
+			t.Fatalf("stderr=%q, want the hooks review warning to stay", stderr)
+		}
+		if strings.Contains(stderr, "stopped without a report") {
+			t.Fatalf("stderr=%q, want no early-stop fallback warning", stderr)
+		}
+	}
+	// Control: a plain codex screen still gets the early-stop next.
+	f := newSettledFixture(t, "codex", idleScreenNoBackground)
+	code, out := f.waitForRun(t, 20000)
+	if code != 6 {
+		t.Fatalf("control: code=%d out=%q stderr=%q", code, out, f.stderr.String())
+	}
+	if _, ok := settledLine(t, out)["next"]; !ok {
+		t.Fatalf("control: line=%q, want the early-stop next on a plain screen", out)
+	}
+	if !strings.Contains(f.stderr.String(), "stopped without a report; to retry on the lane fallback, run: ") {
+		t.Fatalf("control: stderr=%q, want the early-stop warning", f.stderr.String())
+	}
+}

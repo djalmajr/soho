@@ -1857,7 +1857,11 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					settledNext = true
 					sendWarning(fmt.Sprintf("the provider refused the task of '%s' (%s); run: %s", agent, marker, next))
 				}
-				if !settledNext {
+				if !settledNext && !codexhooks.IsReview(visible) {
+					// SOH-683 review F3: a codex worker parked on the hooks
+					// review screen never took the brief, and the warning
+					// below already names the right action (dispatch again);
+					// a lane-fallback next would contradict it.
 					// SOH-683 decision 4: an early stop without a refusal
 					// marker still routes to the lane fallback. The
 					// existing cause (cwd gone, or the nudge stalled cause
