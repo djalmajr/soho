@@ -369,6 +369,11 @@ state_dir=.soho
 # Comma-separated Git glob pathspecs excluded before mutation-copy reads files.
 mutation_copy_exclude=
 
+# Shell command `soho mutation-copy --prepare` runs (sh -c) in the copy, for
+# example an offline dependency install; read from the project file only,
+# never the environment. Bound by --prepare-timeout (default 600 seconds).
+copy.setup=
+
 # Language the workers must write reports in (empty = language of the brief).
 report_language=
 

@@ -1,0 +1,342 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// writeMutationCopySetup declares copy.setup in the fixture source's
+// project config file — the only layer the prepare run reads.
+func writeMutationCopySetup(t *testing.T, f mutationCopyFixture, command string) {
+	t.Helper()
+	writeConfigFile(t, filepath.Join(f.source, ".agents", "soho.conf"), "copy.setup="+command+"\n")
+}
+
+func requirePrepareSh(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("sh is not available on PATH: %v", err)
+	}
+}
+
+// prepareRegistry gives the fixture an existing registry state dir so the
+// prepare log lands at <registry>/prepare/<copy base>.log.
+func prepareRegistry(t *testing.T, f *mutationCopyFixture) string {
+	t.Helper()
+	registry := t.TempDir()
+	f.env["SOHO_REGISTRY_DIR"] = registry
+	return registry
+}
+
+type mutationCopyPrepareResult struct {
+	Copy         string `json:"copy"`
+	PrepareLog   string `json:"prepare_log"`
+	PrepareExit  *int   `json:"prepare_exit"`
+	prepareField bool
+}
+
+func decodePrepareResult(t *testing.T, out string) mutationCopyPrepareResult {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &raw); err != nil {
+		t.Fatalf("stdout is not the result JSON: %v\n%s", err, out)
+	}
+	var got mutationCopyPrepareResult
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	_, got.prepareField = raw["prepare_exit"]
+	return got
+}
+
+// [E1] A green prepare run: marker inside the copy (not the source), the
+// log under the state dir with the command output, stdout exactly the
+// path in --print-path mode, and prepare_log/prepare_exit in JSON mode.
+func TestMutationCopyPrepareRunsInCopy(t *testing.T) {
+	requirePrepareSh(t)
+	f := newMutationCopyFixture(t)
+	registry := prepareRegistry(t, &f)
+	writeMutationCopySetup(t, f, "printf 'prepared\\n' > marker.txt && echo setup-output")
+	dest := filepath.Join(f.root, "copy-one")
+	code, out, stderr := runMutationCopyCmd(t, f, f.root, nil, "--source", f.source, "--dest", dest, "--print-path", "--prepare")
+	wantLog := filepath.Join(registry, "prepare", "copy-one.log")
+	if code != 0 || out != dest+"\n" {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want exit 0 and stdout exactly the path", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "prepare log: "+wantLog) {
+		t.Fatalf("stderr=%q; want the prepare log path %q named", stderr, wantLog)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "marker.txt")); err != nil || string(data) != "prepared\n" {
+		t.Fatalf("marker in the copy: %q err=%v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.source, "marker.txt")); !os.IsNotExist(err) {
+		t.Fatalf("marker exists in the source (the command ran there): %v", err)
+	}
+	if data, err := os.ReadFile(wantLog); err != nil || !strings.Contains(string(data), "setup-output") {
+		t.Fatalf("prepare log %q: %q err=%v", wantLog, data, err)
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(wantLog); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("prepare log mode: %v err=%v; want 0600", info, err)
+		}
+	}
+
+	destJSON := filepath.Join(f.root, "copy-two")
+	code, out, stderr = runMutationCopyCmd(t, f, f.root, nil, "--source", f.source, "--dest", destJSON, "--prepare")
+	got := decodePrepareResult(t, out)
+	wantLogJSON := filepath.Join(registry, "prepare", "copy-two.log")
+	if code != 0 || got.Copy != destJSON || !got.prepareField || got.PrepareExit == nil || *got.PrepareExit != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want prepare_exit 0 present", code, out, stderr)
+	}
+	if got.PrepareLog != wantLogJSON {
+		t.Fatalf("prepare_log=%q, want %q", got.PrepareLog, wantLogJSON)
+	}
+	if data, err := os.ReadFile(filepath.Join(destJSON, "marker.txt")); err != nil || string(data) != "prepared\n" {
+		t.Fatalf("JSON copy marker: %q err=%v", data, err)
+	}
+}
+
+// [E2] A setup command that exits 3: exit 6, no path on stdout, the
+// command-created copy is gone, and the log is kept and named on stderr. A
+// caller-owned --dest directory is kept instead.
+func TestMutationCopyPrepareFailureRemovesCopy(t *testing.T) {
+	requirePrepareSh(t)
+	f := newMutationCopyFixture(t)
+	registry := prepareRegistry(t, &f)
+	writeMutationCopySetup(t, f, "echo failing-setup; exit 3")
+	dest := filepath.Join(f.root, "copy-fail")
+	code, out, stderr := runMutationCopyCmd(t, f, f.root, nil, "--source", f.source, "--dest", dest, "--print-path", "--prepare")
+	wantLog := filepath.Join(registry, "prepare", "copy-fail.log")
+	if code != 6 || out != "" {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want exit 6 and empty stdout", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "prepare failed (exit 3)") || !strings.Contains(stderr, wantLog) {
+		t.Fatalf("stderr=%q; want the failure and the log path named", stderr)
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("command-created copy remains after prepare failure: %v", err)
+	}
+	if data, err := os.ReadFile(wantLog); err != nil || !strings.Contains(string(data), "failing-setup") {
+		t.Fatalf("kept prepare log: %q err=%v", data, err)
+	}
+
+	// A caller-owned --dest (created empty by the caller) is kept.
+	callerDest := filepath.Join(f.root, "caller-copy")
+	if err := os.Mkdir(callerDest, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr = runMutationCopyCmd(t, f, f.root, nil, "--source", f.source, "--dest", callerDest, "--prepare")
+	if code != 6 || out != "" {
+		t.Fatalf("caller dest: exit=%d stdout=%q stderr=%q; want exit 6", code, out, stderr)
+	}
+	if info, err := os.Stat(callerDest); err != nil || !info.IsDir() {
+		t.Fatalf("caller-owned --dest was removed: %v err=%v", info, err)
+	}
+}
+
+// [E3] A setup command sleeping past --prepare-timeout 1 exits 6 in a
+// bounded time and its process tree is ended.
+func TestMutationCopyPrepareTimeoutEndsTree(t *testing.T) {
+	requirePrepareSh(t)
+	f := newMutationCopyFixture(t)
+	prepareRegistry(t, &f)
+	pidPath := filepath.Join(f.root, "sleeper.pid")
+	writeMutationCopySetup(t, f, "sleep 30 & echo $! > '"+pidPath+"'; wait")
+	dest := filepath.Join(f.root, "copy-slow")
+	started := time.Now()
+	code, out, stderr := runMutationCopyCmd(t, f, f.root, nil, "--source", f.source, "--dest", dest, "--prepare", "--prepare-timeout", "1")
+	elapsed := time.Since(started)
+	if code != 6 || out != "" {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want exit 6 and empty stdout", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "timed out after 1s") {
+		t.Fatalf("stderr=%q; want the timeout named", stderr)
+	}
+	if elapsed > 15*time.Second {
+		t.Fatalf("run took %v; the 1s bound was not enforced", elapsed)
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("timed-out copy remains: %v", err)
+	}
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("sleeper pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("sleeper pid %q: %v", data, err)
+	}
+	if runtime.GOOS != "windows" {
+		// Signal 0 is the existence probe: no error means the sleeper is
+		// still running, i.e. the timeout did not end the tree.
+		if proc, ferr := os.FindProcess(pid); ferr == nil {
+			if err := proc.Signal(syscall.Signal(0)); err == nil {
+				t.Fatalf("sleeper process %d is still running after the timeout", pid)
+			}
+		}
+	}
+}
+
+// [E4] --prepare without copy.setup refuses (exit 2, no copy); copy.setup
+// without --prepare runs nothing and prints the hint (exit 0); a bad or
+// unpaired --prepare-timeout is usage (exit 2, no copy).
+func TestMutationCopyPrepareOptIn(t *testing.T) {
+	requirePrepareSh(t)
+	t.Run("prepare without setup refuses", func(t *testing.T) {
+		f := newMutationCopyFixture(t)
+		prepareRegistry(t, &f)
+		dest := filepath.Join(f.root, "copy-nosetup")
+		code, out, stderr := runMutationCopyCmd(t, f, f.root, nil, "--source", f.source, "--dest", dest, "--prepare")
+		if code != 2 || out != "" || !strings.Contains(stderr, "copy.setup") {
+			t.Fatalf("exit=%d stdout=%q stderr=%q; want exit 2 naming copy.setup", code, out, stderr)
+		}
+		if _, err := os.Stat(dest); !os.IsNotExist(err) {
+			t.Fatalf("refused run created a copy: %v", err)
+		}
+	})
+	t.Run("setup without prepare hints and runs nothing", func(t *testing.T) {
+		f := newMutationCopyFixture(t)
+		prepareRegistry(t, &f)
+		writeMutationCopySetup(t, f, "printf 'ran\\n' > marker.txt")
+		dest := filepath.Join(f.root, "copy-hint")
+		code, out, stderr := runMutationCopyCmd(t, f, f.root, nil, "--source", f.source, "--dest", dest, "--print-path")
+		hint := "soho: this project declares copy.setup; add --prepare to run it in the copy"
+		if code != 0 || out != dest+"\n" {
+			t.Fatalf("exit=%d stdout=%q stderr=%q; want exit 0 with the path", code, out, stderr)
+		}
+		if !strings.Contains(stderr, hint+"\n") || strings.Count(stderr, hint) != 1 {
+			t.Fatalf("stderr=%q; want exactly the one hint line", stderr)
+		}
+		if _, err := os.Stat(filepath.Join(dest, "marker.txt")); !os.IsNotExist(err) {
+			t.Fatalf("copy.setup ran without --prepare: %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"zero", []string{"--prepare", "--prepare-timeout", "0"}},
+		{"too-large", []string{"--prepare", "--prepare-timeout", "3601"}},
+		{"not-a-number", []string{"--prepare", "--prepare-timeout", "soon"}},
+		{"negative", []string{"--prepare", "--prepare-timeout", "-1"}},
+		{"missing-value", []string{"--prepare", "--prepare-timeout"}},
+		{"duplicate", []string{"--prepare", "--prepare", "--prepare-timeout", "5"}},
+		{"timeout-without-prepare", []string{"--prepare-timeout", "5"}},
+	} {
+		t.Run("usage/"+tc.name, func(t *testing.T) {
+			f := newMutationCopyFixture(t)
+			prepareRegistry(t, &f)
+			writeMutationCopySetup(t, f, "true")
+			dest := filepath.Join(f.root, "copy-usage")
+			args := append([]string{"--source", f.source, "--dest", dest}, tc.args...)
+			code, out, stderr := runMutationCopyCmd(t, f, f.root, nil, args...)
+			if code != 2 || out != "" || !strings.Contains(stderr, "usage: mutation-copy") {
+				t.Fatalf("args=%q exit=%d stdout=%q stderr=%q; want usage exit 2", args, code, out, stderr)
+			}
+			if _, err := os.Stat(dest); !os.IsNotExist(err) {
+				t.Fatalf("usage failure created a copy: %v", err)
+			}
+		})
+	}
+}
+
+// [E5] A setup command that creates a symlink escaping into the source:
+// the guard re-run after prepare fails (exit 1) and the copy is removed.
+func TestMutationCopyPrepareGuardAfterPrepare(t *testing.T) {
+	requirePrepareSh(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("ln -s semantics differ on Windows; the guard re-run is covered on POSIX")
+	}
+	f := newMutationCopyFixture(t)
+	prepareRegistry(t, &f)
+	writeMutationCopySetup(t, f, "printf 'ok\\n' > marker.txt; ln -s '"+f.source+"' escape-link")
+	dest := filepath.Join(f.root, "copy-escape")
+	code, out, stderr := runMutationCopyCmd(t, f, f.root, nil, "--source", f.source, "--dest", dest, "--print-path", "--prepare")
+	if code != 1 || out != "" {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want guard exit 1 and empty stdout", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "fail no-symlink-into-source") {
+		t.Fatalf("stderr=%q; want the guard failure named", stderr)
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("copy remains after the post-prepare guard failure: %v", err)
+	}
+}
+
+// [E6] The environment never supplies the command: SOHO_COPY_SETUP alone
+// refuses --prepare and never becomes the hint; config get prints the
+// project file's copy.setup, and the config listing has no such row.
+func TestMutationCopyPrepareEnvironmentIgnored(t *testing.T) {
+	requirePrepareSh(t)
+	f := newMutationCopyFixture(t)
+	prepareRegistry(t, &f)
+	envCommand := "printf 'env\\n' > env-marker.txt"
+	dest := filepath.Join(f.root, "copy-env")
+	code, out, stderr := runMutationCopyCmd(t, f, f.root,
+		platform.Env{"SOHO_COPY_SETUP": envCommand},
+		"--source", f.source, "--dest", dest, "--prepare")
+	if code != 2 || out != "" {
+		t.Fatalf("env-only --prepare: exit=%d stdout=%q stderr=%q; want refusal exit 2", code, out, stderr)
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("env-only --prepare created a copy: %v", err)
+	}
+	code, out, stderr = runMutationCopyCmd(t, f, f.root,
+		platform.Env{"SOHO_COPY_SETUP": envCommand},
+		"--source", f.source, "--dest", dest, "--print-path")
+	if code != 0 || out != dest+"\n" || strings.Contains(stderr, "copy.setup") {
+		t.Fatalf("env-only without --prepare: exit=%d stdout=%q stderr=%q; want exit 0, no hint", code, out, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "env-marker.txt")); !os.IsNotExist(err) {
+		t.Fatalf("the env command ran in the copy: %v", err)
+	}
+
+	writeMutationCopySetup(t, f, "echo from-project-file")
+	code, out, stderr = runIn(t, []string{"config", "get", "copy.setup"}, f.env, f.source)
+	if code != 0 || out != "echo from-project-file\n" || stderr != "" {
+		t.Fatalf("config get copy.setup: exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	code, out, stderr = runIn(t, []string{"config"}, f.env, f.source)
+	if code != 0 || strings.Contains(out, "copy.setup") || strings.Contains(out, "copy_setup") {
+		t.Fatalf("config listing changed: exit=%d stderr=%q output has a copy.setup row=%t", code, stderr, strings.Contains(out, "copy"))
+	}
+}
+
+// [E7] With the sibling --link placement the command runs in the nested
+// copy, not in the lifecycle root.
+func TestMutationCopyPrepareSiblingPlacement(t *testing.T) {
+	requirePrepareSh(t)
+	f := newMutationCopyFixture(t)
+	prepareRegistry(t, &f)
+	writeMutationCopySetup(t, f, "printf 'nested\\n' > marker.txt")
+	deps := filepath.Join(f.root, "external dependencies")
+	if err := os.Mkdir(deps, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := runMutationCopyCmd(t, f, f.root, nil,
+		"--source", f.source, "--link", "../shared="+deps, "--print-path", "--prepare")
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	copyPath := strings.TrimSuffix(out, "\n")
+	root := filepath.Dir(copyPath)
+	if filepath.Base(copyPath) != filepath.Base(f.source) {
+		t.Fatalf("stdout=%q; want the nested copy of %q", copyPath, f.source)
+	}
+	if data, err := os.ReadFile(filepath.Join(copyPath, "marker.txt")); err != nil || string(data) != "nested\n" {
+		t.Fatalf("marker in the nested copy: %q err=%v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "marker.txt")); !os.IsNotExist(err) {
+		t.Fatalf("marker exists in the lifecycle root (the command ran there): %v", err)
+	}
+}

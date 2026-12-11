@@ -1,20 +1,30 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/eval"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-const mutationCopyUsage = "usage: mutation-copy [--source <dir>] [--dest <dir>] [--print-path] [--exclude <glob>]... [--link <relpath>=<target>]..."
+const mutationCopyUsage = "usage: mutation-copy [--source <dir>] [--dest <dir>] [--print-path] [--prepare [--prepare-timeout <seconds>]] [--exclude <glob>]... [--link <relpath>=<target>]..."
+
+// The copy.setup prepare run (SOH-603) is bounded by --prepare-timeout
+// (seconds, 1..3600); without the flag the bound is ten minutes.
+const mutationCopyPrepareTimeoutDefaultSeconds = 600
+const mutationCopyPrepareTimeoutMaxSeconds = 3600
 
 const mutationCopyLinkEscape = "relpath must not escape with '..'"
 
@@ -23,7 +33,9 @@ const mutationCopyLinkEscape = "relpath must not escape with '..'"
 // .git, never ignored paths), and validates it with the guard's own checks
 // before it returns. A refusal (code 2) or a copy I/O error (code 4) removes
 // the copy root this command created; a failing guard removes it and exits
-// with the guard's code.
+// with the guard's code. With --prepare it also runs the project file's
+// copy.setup command in the copy (code 6 when that run fails) and re-runs
+// the guard afterwards, because the command could have written anything in.
 func runMutationCopy(args []string, env platform.Env) int {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -62,6 +74,26 @@ func runMutationCopy(args []string, env platform.Env) int {
 		if !validMutationCopyExclude(pattern) {
 			return mutationCopyUsageError()
 		}
+	}
+	// The prepare contract (SOH-603): the command comes from the project
+	// file's copy.setup only (never the environment). --prepare without
+	// one, or without sh on PATH, is a refusal before any copy is created;
+	// a set copy.setup without --prepare runs nothing and says so once.
+	copySetup := core.CopySetup(&ctx)
+	shPath := ""
+	if parsed.prepare {
+		if copySetup == "" {
+			_, _ = fmt.Fprintln(platform.Stderr, "mutation-copy: --prepare requires copy.setup in the project config (.agents/soho.conf)")
+			return 2
+		}
+		found := false
+		shPath, found = platform.FindExecutable("sh", env, platform.Current())
+		if !found {
+			_, _ = fmt.Fprintln(platform.Stderr, "mutation-copy: sh not found in PATH (needed to run copy.setup)")
+			return 2
+		}
+	} else if copySetup != "" {
+		_, _ = fmt.Fprintln(platform.Stderr, "soho: this project declares copy.setup; add --prepare to run it in the copy")
 	}
 
 	// Read the link layout before creating even a configured copies_dir.
@@ -388,13 +420,82 @@ func runMutationCopy(args []string, env platform.Env) int {
 		return 1
 	}
 
+	// 5b. The prepare run (SOH-603): copy.setup as `sh -c` in the copy (the
+	// nested copy when a sibling --link layout placed it), an owned process
+	// tree under the --prepare-timeout bound, merged output to the prepare
+	// log under the state dir — never stdout. Any failure (non-zero exit, a
+	// signal, the timeout, a tree that cannot be proved ended) exits 6; the
+	// deferred cleanup removes a command-created copy as on any failure,
+	// while a caller-owned --dest is kept. A green run re-runs the guard,
+	// because the command could have written anything in the copy.
+	var prepareLog string
+	var prepareExit *int
+	if parsed.prepare {
+		logPath, logErr := mutationCopyPrepareLogPath(env, cwd, dest)
+		if logErr != "" {
+			return failIO(logErr)
+		}
+		prepareLog = logPath
+		if info, lerr := os.Lstat(logPath); lerr == nil && !info.IsDir() {
+			_ = os.Remove(logPath)
+		}
+		logFile, err := eval.CreateOwnedOutput(logPath, 0o600)
+		if err != nil {
+			return failIO("prepare log cannot be created: " + err.Error())
+		}
+		timeoutSeconds := parsed.prepareTimeoutSeconds
+		if timeoutSeconds == 0 {
+			timeoutSeconds = mutationCopyPrepareTimeoutDefaultSeconds
+		}
+		runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
+		res, runErr := validateRunOwned(runCtx, shPath, []string{"-c", copySetup}, eval.OwnedProcessOptions{Dir: dest, Env: env.List(), Output: logFile})
+		timedOut := runCtx.Err() == context.DeadlineExceeded
+		cancel()
+		_ = logFile.Close()
+		prepareFailed := func(reason string) int {
+			_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: prepare failed (%s); log: %s\n", reason, logPath)
+			return 6
+		}
+		var exitErr *exec.ExitError
+		switch {
+		case timedOut:
+			return prepareFailed(fmt.Sprintf("timed out after %ds", timeoutSeconds))
+		case !res.Started:
+			reason := "process did not start"
+			if runErr != nil {
+				reason = "not started: " + printable(runErr.Error())
+			}
+			return prepareFailed(reason)
+		case res.CleanupErr != nil:
+			return prepareFailed("could not prove the process tree ended: " + printable(res.CleanupErr.Error()))
+		case res.Signaled:
+			return prepareFailed(fmt.Sprintf("signal %d", res.Signal))
+		case runErr != nil && !errors.As(runErr, &exitErr):
+			return prepareFailed(printable(runErr.Error()))
+		case res.ExitCode != 0:
+			return prepareFailed(fmt.Sprintf("exit %d", res.ExitCode))
+		}
+		zero := 0
+		prepareExit = &zero
+		_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: prepare log: %s\n", logPath)
+		report = mutationGuardChecks(dest, source, env, nil)
+		if report.failed() {
+			for _, line := range report.failingLines() {
+				_, _ = fmt.Fprintln(platform.Stderr, line)
+			}
+			return 1
+		}
+	}
+
 	// 6. The result.
 	response := mutationCopyResult{
-		Copy:     dest,
-		Source:   source,
-		Files:    files,
-		Excluded: excluded,
-		Links:    links,
+		Copy:        dest,
+		Source:      source,
+		Files:       files,
+		Excluded:    excluded,
+		Links:       links,
+		PrepareLog:  prepareLog,
+		PrepareExit: prepareExit,
 	}
 	if depth > 0 {
 		response.Root = root
@@ -501,6 +602,67 @@ func warnMutationCopyDest(dest, cwd string, env platform.Env) {
 	_, _ = fmt.Fprintln(platform.Stderr, strings.NewReplacer("\r", "\\r", "\n", "\\n").Replace(warning))
 }
 
+// mutationCopyPrepareLogPath resolves the prepare log for dest:
+// <state dir>/prepare/<copy base name>.log. The state dir is the caller's
+// registry destination when spawn forwarded one (the same resolution the
+// registration uses), else the resolved state dir for cwd; a resolution
+// that cannot be proved falls back to the state root so the log still has
+// its one home. The returned reason is "" on success.
+func mutationCopyPrepareLogPath(env platform.Env, cwd, dest string) (string, string) {
+	sd := registryDestination(env)
+	if sd == "" {
+		sd = mutationCopyStateDir(env, cwd)
+	}
+	if sd == "" {
+		sd = mutationCopyStateRoot(env, cwd)
+	}
+	if sd == "" {
+		return "", "prepare log directory cannot be resolved"
+	}
+	dir := filepath.Join(sd, "prepare")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "prepare log directory cannot be created: " + err.Error()
+	}
+	return filepath.Join(dir, filepath.Base(dest)+".log"), ""
+}
+
+// mutationCopyStateDir resolves the state dir for cwd without dying: a
+// dying config or state resolution comes back as "" (the registration
+// path recovers the same way).
+func mutationCopyStateDir(env platform.Env, cwd string) (sd string) {
+	defer func() {
+		if value := recover(); value != nil {
+			if _, ok := value.(*platform.ExitError); ok {
+				sd = ""
+				return
+			}
+			panic(value)
+		}
+	}()
+	ctx := core.LoadConfig(env, cwd)
+	dir, err := core.StateDirResolved(&ctx, env, cwd)
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+// mutationCopyStateRoot is the pure-arithmetic state root for cwd, used
+// only when the workspace state dir cannot be resolved.
+func mutationCopyStateRoot(env platform.Env, cwd string) (root string) {
+	defer func() {
+		if value := recover(); value != nil {
+			if _, ok := value.(*platform.ExitError); ok {
+				root = ""
+				return
+			}
+			panic(value)
+		}
+	}()
+	ctx := core.LoadConfig(env, cwd)
+	return core.StateRootPath(&ctx, env, cwd)
+}
+
 func mutationCopyPrintablePath(path string) bool {
 	return !strings.ContainsAny(path, "\r\n")
 }
@@ -580,17 +742,20 @@ func mutationCopyNotRegistered(cause string) {
 }
 
 type mutationCopyArgs struct {
-	source    string
-	dest      string
-	printPath bool
-	links     []string
-	excludes  []string
+	source                string
+	dest                  string
+	printPath             bool
+	prepare               bool
+	prepareTimeoutSeconds int
+	links                 []string
+	excludes              []string
 }
 
 func parseMutationCopyArgs(args []string) (mutationCopyArgs, bool) {
 	var parsed mutationCopyArgs
 	sourceSeen := false
 	destSeen := false
+	prepareTimeoutSeen := false
 	positionalSeen := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -599,6 +764,26 @@ func parseMutationCopyArgs(args []string) (mutationCopyArgs, bool) {
 				return mutationCopyArgs{}, false
 			}
 			parsed.printPath = true
+			continue
+		}
+		if arg == "--prepare" {
+			if parsed.prepare {
+				return mutationCopyArgs{}, false
+			}
+			parsed.prepare = true
+			continue
+		}
+		if arg == "--prepare-timeout" {
+			if prepareTimeoutSeen || i+1 >= len(args) || args[i+1] == "" {
+				return mutationCopyArgs{}, false
+			}
+			seconds, ok := parseMutationCopyPrepareTimeout(args[i+1])
+			if !ok {
+				return mutationCopyArgs{}, false
+			}
+			prepareTimeoutSeen = true
+			parsed.prepareTimeoutSeconds = seconds
+			i++
 			continue
 		}
 		if arg == "--source" || arg == "--dest" || arg == "--link" || arg == "--exclude" {
@@ -640,7 +825,31 @@ func parseMutationCopyArgs(args []string) (mutationCopyArgs, bool) {
 	if parsed.printPath && positionalSeen {
 		return mutationCopyArgs{}, false
 	}
+	// --prepare-timeout bounds the prepare run; without --prepare it would
+	// bound nothing, so the pairing the usage line shows is enforced.
+	if prepareTimeoutSeen && !parsed.prepare {
+		return mutationCopyArgs{}, false
+	}
 	return parsed, true
+}
+
+// parseMutationCopyPrepareTimeout reads a --prepare-timeout value: decimal
+// seconds in the contract range 1..3600 (the default is applied when the
+// flag is absent).
+func parseMutationCopyPrepareTimeout(value string) (int, bool) {
+	if value == "" {
+		return 0, false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return 0, false
+		}
+	}
+	seconds, err := strconv.Atoi(value)
+	if err != nil || seconds < 1 || seconds > mutationCopyPrepareTimeoutMaxSeconds {
+		return 0, false
+	}
+	return seconds, true
 }
 
 func validMutationCopyExclude(pattern string) bool {
@@ -659,12 +868,14 @@ type mutationCopyLinkRequest struct {
 }
 
 type mutationCopyResult struct {
-	Copy     string             `json:"copy"`
-	Root     string             `json:"root,omitempty"`
-	Source   string             `json:"source"`
-	Files    int                `json:"files"`
-	Excluded int                `json:"excluded"`
-	Links    []mutationCopyLink `json:"links"`
+	Copy        string             `json:"copy"`
+	Root        string             `json:"root,omitempty"`
+	Source      string             `json:"source"`
+	Files       int                `json:"files"`
+	Excluded    int                `json:"excluded"`
+	Links       []mutationCopyLink `json:"links"`
+	PrepareLog  string             `json:"prepare_log,omitempty"`
+	PrepareExit *int               `json:"prepare_exit,omitempty"`
 }
 
 func mutationCopyUsageError() int {
