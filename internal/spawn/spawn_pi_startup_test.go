@@ -1,6 +1,7 @@
 package spawn
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -324,6 +325,73 @@ func TestSpawnAuthBehindUntrustedStreamLog(t *testing.T) {
 			for _, call := range calls {
 				if len(call.Argv) >= 2 && call.Argv[0] == "pane" && call.Argv[1] == "close" {
 					t.Fatalf("auth pane was closed: %#v", calls)
+				}
+			}
+		})
+	}
+}
+
+// TestHcPiAuthSelectorStartupBlocked is SOH-685 E2: an hc pi whose
+// post-ready screen shows the authentication selector spawns as
+// blocked_at_startup with the sign-in-required evidence and the one
+// warning naming the Escape dismissal — never ready, never typed into,
+// the terminal left open. The composer control keeps today's ready.
+func TestHcPiAuthSelectorStartupBlocked(t *testing.T) {
+	const selector = "Select authentication method for Radius:\n" +
+		"→ Sign in with an account\n" +
+		"  Sign in with an API key\n" +
+		"  Sign in with Radius\n" +
+		"↑↓ navigate  enter select  esc cancel\n" +
+		"model • high\n"
+	for _, tc := range []struct {
+		name, screen string
+		blocked      bool
+	}{
+		{name: "auth selector", screen: selector, blocked: true},
+		{name: "composer", screen: "model • high\n❯ \n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+			payload, err := json.Marshal(map[string]any{"text": tc.screen, "complete": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules := append(hcFixtureRules(),
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(payload)},
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "40", "--json"}, Stdout: string(payload)},
+				fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+				fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`},
+			)
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			exit, out, stderr, calls := spawnHcExitWithConn(t, bin, []string{"worker"}, ctx, env, cwd, newFakeSpawnRPCConn())
+			for _, c := range calls {
+				if len(c.Argv) > 0 && slices.Contains([]string{"send", "keys", "kill", "rm"}, c.Argv[0]) {
+					t.Fatalf("spawn acted on the terminal: %v", c.Argv)
+				}
+			}
+			if tc.blocked {
+				if exit == nil || exit.Code != 7 {
+					t.Fatalf("exit=%+v out=%q stderr=%q", exit, out, stderr)
+				}
+				if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) ||
+					!strings.Contains(out.String(), `"reason":"sign-in-required"`) ||
+					!strings.Contains(out.String(), "Select authentication method for Radius:") ||
+					!strings.Contains(out.String(), "Sign in with Radius") {
+					t.Fatalf("blocked JSON or screen missing: %s", out)
+				}
+				want := "agent 'worker' (pi) startup is blocked: pi is asking how to sign in (authentication selector); no input was sent; press Escape in the worker terminal (hc keys t7 esc) to dismiss it, or sign in yourself, then dispatch again"
+				if !strings.Contains(stderr.String(), want) {
+					t.Fatalf("warning missing %q: %s", want, stderr)
+				}
+			} else {
+				if exit != nil || !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+					t.Fatalf("exit=%+v out=%q stderr=%q", exit, out, stderr)
+				}
+				if strings.Contains(out.String(), "startup_evidence") || strings.Contains(stderr.String(), "authentication selector") {
+					t.Fatalf("composer spawn was refused: out=%s stderr=%s", out, stderr)
 				}
 			}
 		})
