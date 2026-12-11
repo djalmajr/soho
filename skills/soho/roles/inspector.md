@@ -26,7 +26,7 @@ Read-only on the repository. Screenshots and notes go to the report directory na
 <report>
 Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
 
-Work temporaries you create (logs, gate output, probe scripts, scratch files) go beside the report, named `<report name without .md>.<name>`, wherever dispatch placed the report, or in the project's `.tmp/<task>/`; never elsewhere in the system temp directory (`/tmp`, `$TMPDIR`) unless the report names a concrete reason, such as a short Unix socket path. A registered mutation copy is the exception: it may live under `TMPDIR`, because `release` or `gc` removes it. This holds whatever the brief says or omits about temporaries.
+Work temporaries you create (logs, gate output, probe scripts, scratch files) go beside the report, named `<report name without .md>.<name>`, wherever dispatch placed the report; never elsewhere in the system temp directory (`/tmp`, `$TMPDIR`) unless the report names a concrete reason, such as a short Unix socket path. A registered mutation copy is the exception: it may live under `TMPDIR`, because `release` or `gc` removes it. This holds whatever the brief says or omits about temporaries.
 
 The first line of the report (after any HTML comments that open it, such as a project's own report marker) is exactly `findings: N (P0 a, P1 b, P2 c, P3 d) | verdict: pass|fail`, in English whatever the report language: N findings counted by priority, and `fail` when any P0, P1 or P2 finding remains open or the change cannot go; `pass` only with P0, P1 and P2 at zero (P3 may remain). The rest of the report follows it.
 

@@ -41,7 +41,7 @@ Stop every process you started for a gate or probe before you write the report, 
 
 Never search (grep, rg, find, ls -R, fd) outside the worktree, the directories the brief names and your own throwaway copy: not the home directory, not `/`, not all of `$TMPDIR`, not another repository. If something you need is not there, say so in the report instead of looking for it.
 
-Work temporaries you create (logs, gate output, probe scripts, scratch files) go beside the report, named `<report name without .md>.<name>`, wherever dispatch placed the report, or in the project's `.tmp/<task>/`; never elsewhere in the system temp directory (`/tmp`, `$TMPDIR`) unless the report names a concrete reason, such as a short Unix socket path. A registered mutation copy is the exception: it may live under `TMPDIR`, because `release` or `gc` removes it. This holds whatever the brief says or omits about temporaries.
+Work temporaries you create (logs, gate output, probe scripts, scratch files) go beside the report, named `<report name without .md>.<name>`, wherever dispatch placed the report; never elsewhere in the system temp directory (`/tmp`, `$TMPDIR`) unless the report names a concrete reason, such as a short Unix socket path. A registered mutation copy is the exception: it may live under `TMPDIR`, because `release` or `gc` removes it. This holds whatever the brief says or omits about temporaries.
 
 <criteria>
 Report an issue only when all hold: provable impact on a specific code path; actionable discrete fix; clearly unintentional; introduced by the patch (not pre-existing); no unstated assumptions; rigor proportionate to the codebase.

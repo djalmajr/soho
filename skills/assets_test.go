@@ -929,12 +929,12 @@ func TestEmbeddedDigestUsesSkillRelativeNames(t *testing.T) {
 	}
 }
 
-// SOH-702: the temporaries rule lives in every editing and checking role and
-// in the default lane roles (inspector, scouter), so
-// it holds when a brief's own fragments drop the template line about it.
+// SOH-702: the temporaries rule lives in every edit-mode and checking role and
+// in the default lane roles (inspector, scouter), so it holds when a brief's
+// own fragments drop the template line about it.
 func TestRolesKeepTemporariesOutOfSystemTemp(t *testing.T) {
 	const rule = "never elsewhere in the system temp directory (`/tmp`, `$TMPDIR`) unless the report names a concrete reason"
-	for _, name := range []string{"implementer.md", "critical-implementer.md", "reviewer.md", "security-reviewer.md", "tester.md", "validator.md", "inspector.md", "scouter.md"} {
+	for _, name := range []string{"implementer.md", "critical-implementer.md", "reviewer.md", "security-reviewer.md", "tester.md", "validator.md", "inspector.md", "scouter.md", "designer.md", "tasker.md"} {
 		if body := roleBody(t, name); !strings.Contains(body, rule) {
 			t.Errorf("%s: no temporaries rule", name)
 		}
