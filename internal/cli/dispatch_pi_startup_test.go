@@ -84,11 +84,16 @@ func TestDispatchHcPiSelectorExplainedOnFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name, screen string
 		stillStart   bool
+		writeFailed  bool
 		wantCode     int
 		wantTerminal string
 	}{
 		{name: "not received with selector", screen: piAuthSelectorScreen, wantCode: 15, wantTerminal: "reached"},
 		{name: "still starting with selector", screen: piAuthSelectorScreen, stillStart: true, wantCode: 4, wantTerminal: "t7"},
+		// Review 2 F5: a send failure that does not prove a refusal before
+		// write (here exit 1 mid-write) may have typed the prompt, so the
+		// message must not claim nothing was sent.
+		{name: "send failed mid-write with selector", screen: piAuthSelectorScreen, writeFailed: true, wantCode: 4, wantTerminal: "reached"},
 		{name: "not received with composer", screen: piComposerScreen, wantCode: 15},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,7 +105,12 @@ func TestDispatchHcPiSelectorExplainedOnFailure(t *testing.T) {
 			if tc.stillStart {
 				send.Stdout = ""
 				send.Code = 5
-				send.Stderr = `{"error":{"kind":"unavailable","message":"worker is still starting: its output has not settled"}}`
+				send.Stderr = `{"error":{"kind":"unavailable","message":"worker is still starting: its output has not settled (nothing was typed)"}}`
+			}
+			if tc.writeFailed {
+				send.Stdout = ""
+				send.Code = 1
+				send.Stderr = `{"error":{"kind":"io","message":"connection reset while writing"}}`
 			}
 			f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
 				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
@@ -126,7 +136,7 @@ func TestDispatchHcPiSelectorExplainedOnFailure(t *testing.T) {
 				if !strings.Contains(errText, want) || (tc.wantTerminal == "reached" && strings.Contains(errText, "nothing was sent")) {
 					t.Fatalf("stderr missing the selector message (or claims nothing was sent): %q", errText)
 				}
-				if !strings.Contains(out, `"wait_status":"not-received"`) && !tc.stillStart {
+				if !strings.Contains(out, `"wait_status":"not-received"`) && !tc.stillStart && !tc.writeFailed {
 					t.Fatalf("stdout missing not-received: %s", out)
 				}
 			} else if strings.Contains(errText, "authentication selector") {
@@ -176,7 +186,7 @@ func TestDispatchHcNonPiSelectorScreenKeepsOriginalFailure(t *testing.T) {
 			if tc.stillStart {
 				send.Stdout = ""
 				send.Code = 5
-				send.Stderr = `{"error":{"kind":"unavailable","message":"worker is still starting: its output has not settled"}}`
+				send.Stderr = `{"error":{"kind":"unavailable","message":"worker is still starting: its output has not settled (nothing was typed)"}}`
 			}
 			f := newDispatchHcFixture(t, append(guardProbeRules(), []fakecli.Rule{
 				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},

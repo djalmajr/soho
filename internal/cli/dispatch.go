@@ -1777,12 +1777,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if busyRefusal {
 			warning = promptRep.Err.Message
 		}
-		// SOH-685 correction: an hc pi send refused for an unsettled start
-		// (`still starting: its output has not settled`) gets the selector
+		// SOH-685 correction: a failed hc pi send gets the selector
 		// explanation when the failure-time screen read shows pi's
 		// authentication selector — same exit code, no success-path read.
+		// "nothing was sent" is claimed only when the failure proves no
+		// byte reached the terminal; any other failure may have written.
 		if hcMode && kind == "pi" && !busyRefusal {
-			if msg := piLoginFailureMessage(env, agent, at(1)); msg != "" {
+			if msg := piLoginFailureMessage(env, agent, at(1), hcbackend.SendRefusedBeforeWrite(promptRep.Err)); msg != "" {
 				warning = msg
 			}
 		}
@@ -3372,13 +3373,16 @@ func piNotReceivedScreen(env platform.Env, agent string) (cause, selectorMsg str
 // piLoginFailureMessage is the submit-failed twin of piNotReceivedScreen:
 // one failure-time visible read, the selector message when pi's
 // authentication selector owns the screen, else "".
-func piLoginFailureMessage(env platform.Env, agent, terminal string) string {
+func piLoginFailureMessage(env platform.Env, agent, terminal string, refusedBeforeWrite bool) string {
 	screen, ok := piFailureScreen(env, agent)
 	if !ok {
 		return ""
 	}
 	if ev := startup.EvaluatePiLogin(screen, true); !ev.Refuses() {
 		return ""
+	}
+	if !refusedBeforeWrite {
+		return piSelectorReachedMessage(agent, true)
 	}
 	return piSelectorMessage(agent, terminal)
 }
