@@ -17,7 +17,15 @@ import (
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
 // malformed `soho queue` invocation; it lists both subcommands.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] -- <command> [args…] | soho queue status [--json]"
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] -- <command> [args…] | soho queue status [--json]"
+
+// maxHoldWarnRepeat is how often the over-limit warning repeats while a
+// payload still holds the slot. Tests shorten it (restored with cleanup).
+var maxHoldWarnRepeat = 15 * time.Minute
+
+// maxHoldStopGrace is the wait between SIGTERM and SIGKILL under
+// --stop. Tests shorten it (restored with cleanup).
+var maxHoldStopGrace = 10 * time.Second
 
 // RunConfig carries the resolved machine values for one `queue run`:
 // Dir empty selects DefaultDir, Slots < 1 is treated as 1 by Options,
@@ -25,15 +33,16 @@ const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--lab
 // selects the process environment), and Cwd empty selects the process
 // working directory. cli.go builds it from the user configuration file.
 type RunConfig struct {
-	Dir   string
-	Slots int
-	Aging time.Duration
-	Env   platform.Env
-	Cwd   string
+	Dir     string
+	Slots   int
+	Aging   time.Duration
+	MaxHold time.Duration // <= 0 disables unless --max-hold overrides
+	Env     platform.Env
+	Cwd     string
 }
 
 func (c RunConfig) options() Options {
-	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, Env: c.env()}
+	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, MaxHold: c.MaxHold, Env: c.env()}
 }
 
 func (c RunConfig) env() platform.Env {
@@ -58,9 +67,43 @@ func (c RunConfig) envList() []string {
 }
 
 type runRequest struct {
-	priority Priority
-	label    string
-	argv     []string
+	priority   Priority
+	label      string
+	argv       []string
+	maxHold    time.Duration
+	hasMaxHold bool
+	stop       bool
+}
+
+// effectiveMaxHold resolves the per-call --max-hold override over the
+// configured limit. It reports a problem when --stop is asked without
+// an effective non-zero limit.
+func (r runRequest) effectiveMaxHold(configured time.Duration) (time.Duration, string) {
+	limit := configured
+	if r.hasMaxHold {
+		limit = r.maxHold
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	if r.stop && limit == 0 {
+		return 0, "--stop requires a non-zero max hold (set --max-hold or queue_max_hold_minutes)"
+	}
+	return limit, ""
+}
+
+func parseMaxHoldValue(v string) (time.Duration, string) {
+	if v == "0" {
+		return 0, ""
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Sprintf("invalid --max-hold %q: must be a duration from 1s to 24h, or 0", v)
+	}
+	if d < time.Second || d > 24*time.Hour {
+		return 0, fmt.Sprintf("invalid --max-hold %q: must be a duration from 1s to 24h, or 0", v)
+	}
+	return d, ""
 }
 
 func usageError(stderr io.Writer, problem string) int {
@@ -87,6 +130,9 @@ func parseRunArgs(args []string) (runRequest, string) {
 	rest := args[1:]
 	priority := PriorityNormal
 	label := ""
+	var maxHold time.Duration
+	hasMaxHold := false
+	stop := false
 	sep := -1
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -121,6 +167,23 @@ func parseRunArgs(args []string) (runRequest, string) {
 				v = strings.TrimPrefix(arg, "--label=")
 			}
 			label = v
+		case arg == "--stop":
+			stop = true
+		case arg == "--max-hold" || strings.HasPrefix(arg, "--max-hold="):
+			v := strings.TrimPrefix(arg, "--max-hold=")
+			if arg == "--max-hold" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--max-hold needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			d, problem := parseMaxHoldValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			maxHold = d
+			hasMaxHold = true
 		default:
 			return runRequest{}, fmt.Sprintf("unknown argument %q", arg)
 		}
@@ -135,11 +198,12 @@ func parseRunArgs(args []string) (runRequest, string) {
 	if label == "" {
 		label = filepath.Base(argv[0])
 	}
-	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...)}, ""
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop}, ""
 }
 
 // Run executes `soho queue run …` (args are what follows `queue`) and
-// returns the exit code the contract assigns: the payload's code, 125
+// returns the exit code the contract assigns: the payload's code, 124
+// when --stop ended it past the max hold, 125
 // when it cannot start, 128+signal when it is killed by one, 130/143/129
 // when SIGINT/SIGTERM/SIGHUP ends a wait, and 2 on usage or an invalid
 // machine value surfaced by the caller.
@@ -154,6 +218,9 @@ func Run(args []string, opts RunConfig, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if problem != "" {
+		return usageError(stderr, problem)
+	}
+	if _, problem := req.effectiveMaxHold(opts.MaxHold); problem != "" {
 		return usageError(stderr, problem)
 	}
 	return runWithQueue(req, opts, stdout, stderr)

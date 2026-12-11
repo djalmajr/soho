@@ -33,6 +33,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		cwd = dir
 	}
 	label := sanitizeForLine(req.label)
+	maxHoldLimit, _ := req.effectiveMaxHold(opts.MaxHold)
 
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -64,7 +65,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		if fg {
 			signal.Notify(sigCh, syscall.SIGQUIT)
 		}
-		outcome := runChild(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg)
+		outcome := runChild(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit)
 		if fg {
 			signal.Reset(syscall.SIGQUIT)
 		}
@@ -83,6 +84,9 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// self-signal somehow does not kill soho, fall back to the
 	// child's 128+signal code.
 	finishOutcome := func(outcome childOutcome, fg bool) int {
+		if outcome.maxHoldStopped {
+			return 124
+		}
 		if fg && outcome.signaled && (outcome.signal == syscall.SIGINT || outcome.signal == syscall.SIGQUIT) {
 			dieBySignal(outcome.signal)
 			time.Sleep(200 * time.Millisecond)
@@ -98,6 +102,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 
 	project := sanitizeForLine(projectOf(cwd, opts.envList()))
 	options := opts.options()
+	options.MaxHold = maxHoldLimit
 	ticket, err := Enqueue(options, req.priority, req.label, project)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)
@@ -215,7 +220,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 // the child's pid only, never to the shared group. In background
 // mode the payload gets its own group (Setpgid) and signals are
 // forwarded to that group; the terminal is likewise untouched.
-func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool) childOutcome {
+func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration) childOutcome {
 	cmd := exec.Command(req.argv[0], req.argv[1:]...)
 	cmd.Dir = cwd
 	cmd.Env = envWithHeld(baseEnv)
@@ -256,22 +261,142 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	// the buffered channel keeps it and the goroutine above drains it,
 	// but a signal delivered between Start and here is already queued.
 
+	// Max-hold monitor: measured from the hold start (the acquired
+	// hold's Since; a nested direct run has no hold, so from now).
+	// Warning mode only prints to stderr and never touches the payload.
+	// --stop sends SIGTERM (group in background mode, pid only in
+	// foreground mode), waits the grace, then SIGKILL (in background
+	// mode even when the leader already exited during the grace: the
+	// rest of the grace is waited out and the group is killed if it
+	// still has members), and the outcome
+	// becomes 124 even if the payload exits during the grace. The
+	// signal forwarder above keeps running through the grace, so
+	// signals to soho behave as usual while it waits.
+	var maxHoldStopped atomic.Bool
+	monitorDone := make(chan struct{})
+	if maxHold <= 0 {
+		close(monitorDone)
+	} else {
+		holdStart := time.Now()
+		if hold != nil && !hold.Since.IsZero() {
+			holdStart = hold.Since
+		}
+		signalTarget := func(sig syscall.Signal) {
+			if fg {
+				forwardToPid(pid, sig)
+			} else {
+				forwardToGroup(pid, sig)
+			}
+		}
+		go func() {
+			defer close(monitorDone)
+			timer := time.NewTimer(time.Until(holdStart.Add(maxHold)))
+			defer timer.Stop()
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+			}
+			select {
+			case <-done:
+				return
+			default:
+			}
+			labelText := sanitizeForLine(req.label)
+			if req.stop {
+				_, _ = fmt.Fprintf(stderr, "soho queue: %s passed max hold %s; stopping it\n", labelText, maxHold.String())
+				maxHoldStopped.Store(true)
+				signalTarget(syscall.SIGTERM)
+				grace := maxHoldStopGrace
+				if grace < 0 {
+					grace = 0
+				}
+				gt := time.NewTimer(grace)
+				defer gt.Stop()
+				select {
+				case <-done:
+					if fg {
+						return
+					}
+					// The leader is reaped (done closes only after
+					// Wait), but a descendant in its group may
+					// have ignored SIGTERM and still hold the
+					// slot lock. Wait out the rest of the grace
+					// below, then kill the group if it still has
+					// members (its id cannot be reused while they
+					// exist).
+					<-gt.C
+				case <-gt.C:
+				}
+				if fg {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					signalTarget(syscall.SIGKILL)
+					return
+				}
+				if syscall.Kill(-pid, 0) == nil {
+					forwardToGroup(pid, syscall.SIGKILL)
+				}
+				return
+			}
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				_, _ = fmt.Fprintf(stderr, "soho queue: %s has held the slot for %s, over max hold %s\n", labelText, formatMaxHoldAge(time.Since(holdStart)), maxHold.String())
+				repeat := maxHoldWarnRepeat
+				if repeat <= 0 {
+					repeat = 15 * time.Minute
+				}
+				rt := time.NewTimer(repeat)
+				select {
+				case <-done:
+					rt.Stop()
+					return
+				case <-rt.C:
+				}
+			}
+		}()
+	}
+
 	waitErr := cmd.Wait()
 	close(done)
 	<-forwardDone
+	<-monitorDone
 	if hold != nil {
 		runtime.KeepAlive(hold)
 	}
-	return outcomeOf(cmd, waitErr)
+	out := outcomeOf(cmd, waitErr)
+	if maxHoldStopped.Load() {
+		out.maxHoldStopped = true
+		out.code = 124
+	}
+	return out
 }
 
 // childOutcome is how the payload ended: its exit code per the
 // contract (128+signal when killed), plus the killing signal when
 // the payload died of one.
 type childOutcome struct {
-	code     int
-	signal   syscall.Signal
-	signaled bool
+	code           int
+	signal         syscall.Signal
+	signaled       bool
+	maxHoldStopped bool
+}
+
+func formatMaxHoldAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d >= time.Second {
+		return d.Truncate(time.Second).String()
+	}
+	return d.Truncate(time.Millisecond).String()
 }
 
 func outcomeOf(cmd *exec.Cmd, waitErr error) childOutcome {

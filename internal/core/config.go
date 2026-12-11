@@ -125,7 +125,7 @@ var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 // queueMachineKeys are the SOH-511 queue machine keys: like jobMachineKeys
 // they are read only from the user configuration file and stay out of
 // ConfigScalarKeys, so `soho config` keeps the frozen listing order.
-var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes"}
+var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes"}
 
 // nudgeKeys are the SOH-588 stalled-worker nudge keys. Like startupDialogKeys
 // they stay out of ConfigScalarKeys, so `soho config` keeps the row order
@@ -775,6 +775,13 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		}
 		_, err := strconv.ParseInt(value, 10, 64)
 		return err == nil
+	case key == "queue_max_hold_minutes":
+		// 0 disables the max-hold warning/stop; otherwise 1..1440 minutes.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 1440
 	default:
 		return true
 	}

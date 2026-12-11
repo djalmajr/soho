@@ -55,7 +55,7 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		if err != nil {
 			platform.Die("config get: "+err.Error(), 2)
 		}
-	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes":
+	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes" || key == "queue_max_hold_minutes":
 		values, err := queueMachineValues(env)
 		if err != nil {
 			var platformExit *platform.ExitError
@@ -97,8 +97,9 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 	_, _ = fmt.Fprintf(platform.Stdout, "%s\n", value)
 }
 
-// queueMachineValues is the raw string of the three queue machine keys:
-// the defaults (queue_dir empty, queue_slots 1, queue_aging_minutes 60)
+// queueMachineValues is the raw string of the four queue machine keys:
+// the defaults (queue_dir empty, queue_slots 1, queue_aging_minutes 60,
+// queue_max_hold_minutes 60)
 // overridden only by the user configuration file, before any validation
 // or expansion, like job.MachineValues. An unreadable user file is an
 // error with code 2.
@@ -109,9 +110,10 @@ func queueMachineValues(env platform.Env) (map[string]string, error) {
 		return nil, &platform.ExitError{Msg: "queue: cannot read user configuration", Code: 2}
 	}
 	values := map[string]string{
-		"queue_dir":           "",
-		"queue_slots":         "1",
-		"queue_aging_minutes": "60",
+		"queue_dir":              "",
+		"queue_slots":            "1",
+		"queue_aging_minutes":    "60",
+		"queue_max_hold_minutes": "60",
 	}
 	for _, pair := range pairs {
 		if _, known := values[pair.Key]; known {
@@ -137,7 +139,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho queue: %v\n", err)
 		return queue.RunConfig{}, 2
 	}
-	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes"} {
+	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes"} {
 		if !core.ConfigValueOk(key, values[key], nil, "") {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho queue: invalid %s %q\n", key, values[key])
 			return queue.RunConfig{}, 2
@@ -153,10 +155,12 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 	}
 	slots, _ := strconv.Atoi(values["queue_slots"])
 	agingMin, _ := strconv.Atoi(values["queue_aging_minutes"])
+	maxHoldMin, _ := strconv.Atoi(values["queue_max_hold_minutes"])
 	return queue.RunConfig{
-		Dir:   dir,
-		Slots: slots,
-		Aging: time.Duration(agingMin) * time.Minute,
-		Env:   env,
+		Dir:     dir,
+		Slots:   slots,
+		Aging:   time.Duration(agingMin) * time.Minute,
+		MaxHold: time.Duration(maxHoldMin) * time.Minute,
+		Env:     env,
 	}, 0
 }
