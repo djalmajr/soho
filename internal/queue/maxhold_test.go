@@ -77,7 +77,25 @@ func TestMaxHoldQueueRunHelper(t *testing.T) {
 		}
 	}
 	var args []string
-	if err := json.Unmarshal([]byte(os.Getenv("TEST_MAXHOLD_ARGS_JSON")), &args); err != nil {
+	if os.Getenv("TEST_MAXHOLD_TTY") == "1" {
+		// Foreground (--stop) run driven by plain env vars, so a
+		// /bin/sh starter script can launch it without JSON quoting:
+		// MH_PIDFILE is where the payload records its pid; MH_TRAP=1
+		// makes the payload ignore SIGTERM (grace seam above), any
+		// other value gives the standard sleep payload.
+		label := os.Getenv("MH_LABEL")
+		if label == "" {
+			label = "fgstop"
+		}
+		pidFile := os.Getenv("MH_PIDFILE")
+		var payload []string
+		if os.Getenv("MH_TRAP") == "1" {
+			payload = []string{"/bin/sh", "-c", `trap "" TERM; echo $$ > "$1"; while :; do sleep 0.2; done`, "sh", pidFile}
+		} else {
+			payload = []string{os.Args[0], helperFlag + "sleep", pidFile}
+		}
+		args = append([]string{"run", "--label", label, "--max-hold", "1s", "--stop", "--"}, payload...)
+	} else if err := json.Unmarshal([]byte(os.Getenv("TEST_MAXHOLD_ARGS_JSON")), &args); err != nil {
 		os.Exit(91)
 	}
 	cfg := RunConfig{Dir: os.Getenv("TEST_MAXHOLD_DIR"), Slots: 1, Env: platform.EnvFromOS()}
@@ -363,4 +381,52 @@ func TestMaxHoldStopSIGKILLAfterGrace(t *testing.T) {
 		t.Fatalf("stderr=%q, want the stopping line", q.stderr())
 	}
 	waitPidGone(t, payloadPid, "trapping payload")
+}
+
+// F1: the leader dies on SIGTERM during the grace but a grandchild in
+// the same group ignores it. --stop must still SIGKILL the group after
+// the grace: soho exits 124 only after the grandchild is gone and the
+// slot is free (stdout/stderr are files, as in production, so Wait
+// reaps the leader without waiting for the grandchild).
+func TestMaxHoldStopGroupKilledAfterLeaderExits(t *testing.T) {
+	qdir, o := queueDir(t)
+	p := projectDir(t)
+	leaderPidFile := filepath.Join(p, "leader.pid")
+	gcPidFile := filepath.Join(p, "gc.pid")
+	script := fmt.Sprintf(`/bin/sh -c 'trap "" TERM; echo $$ > %q; while :; do sleep 0.2; done' sh %q & trap 'exit 0' TERM; echo $$ > %q; wait`, gcPidFile, gcPidFile, leaderPidFile)
+	args := []string{"run", "--label", "mh-f1", "--max-hold", "1s", "--stop", "--", "sh", "-c", script}
+	q := startMaxHoldQueueRun(t, p, qdir, 0, 0, 300, args)
+	leaderPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, leaderPidFile)))
+	gcPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, gcPidFile)))
+	t.Cleanup(func() { killRecordedPid(leaderPid); killRecordedPid(gcPid) })
+
+	var code int
+	select {
+	case err := <-q.done:
+		code = exitCodeOf(t, err)
+	case <-time.After(6 * time.Second):
+		killRecordedPid(leaderPid)
+		killRecordedPid(gcPid)
+		<-q.done
+		t.Fatalf("queue run did not finish within 6s; stderr=%q", q.stderr())
+	}
+	if code != 124 {
+		t.Fatalf("code=%d stderr=%q, want 124 under --stop", code, q.stderr())
+	}
+	if !strings.Contains(q.stderr(), "mh-f1 passed max hold 1s; stopping it") {
+		t.Fatalf("stderr=%q, want the stopping line", q.stderr())
+	}
+	waitPidGone(t, leaderPid, "leader")
+	waitPidGone(t, gcPid, "TERM-ignoring grandchild")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, err := Read(o)
+		if err == nil && len(snap.Holders) == 1 && !snap.Holders[0].Held {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot still held after --stop finished: %+v", snap.Holders)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

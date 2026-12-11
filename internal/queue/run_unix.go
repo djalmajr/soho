@@ -265,7 +265,10 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	// hold's Since; a nested direct run has no hold, so from now).
 	// Warning mode only prints to stderr and never touches the payload.
 	// --stop sends SIGTERM (group in background mode, pid only in
-	// foreground mode), waits the grace, then SIGKILL, and the outcome
+	// foreground mode), waits the grace, then SIGKILL (in background
+	// mode even when the leader already exited during the grace: the
+	// rest of the grace is waited out and the group is killed if it
+	// still has members), and the outcome
 	// becomes 124 even if the payload exits during the grace. The
 	// signal forwarder above keeps running through the grace, so
 	// signals to soho behave as usual while it waits.
@@ -312,15 +315,31 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 				defer gt.Stop()
 				select {
 				case <-done:
-					return
+					if fg {
+						return
+					}
+					// The leader is reaped (done closes only after
+					// Wait), but a descendant in its group may
+					// have ignored SIGTERM and still hold the
+					// slot lock. Wait out the rest of the grace
+					// below, then kill the group if it still has
+					// members (its id cannot be reused while they
+					// exist).
+					<-gt.C
 				case <-gt.C:
 				}
-				select {
-				case <-done:
+				if fg {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					signalTarget(syscall.SIGKILL)
 					return
-				default:
 				}
-				signalTarget(syscall.SIGKILL)
+				if syscall.Kill(-pid, 0) == nil {
+					forwardToGroup(pid, syscall.SIGKILL)
+				}
 				return
 			}
 			for {

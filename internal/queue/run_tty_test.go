@@ -764,6 +764,69 @@ sleep 30`
 	}
 }
 
+// --- F2 (SOH-511 slice 4 review): --stop in foreground mode signals
+// the payload pid only, exits 124 and leaves the terminal's foreground
+// group and the sibling job untouched. The trap case proves the
+// SIGKILL after the (env-shortened) grace reaches the pid: the payload
+// ignores SIGTERM, so only SIGKILL can end it.
+func TestRunTTYMaxHoldStopForeground(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		trap string
+	}{
+		{"dies-on-term", "0"},
+		{"traps-term", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qdir, o := queueDir(t)
+			p := projectDir(t)
+			script := "BIN=$1; QDIR=$2; P=$3\n" + `sleep 30 & echo $! > "$P/sib.pid"
+` +
+				`SOHO_MAXHOLD_HELPER=1 TEST_MAXHOLD_DIR=$QDIR TEST_MAXHOLD_TTY=1 TEST_MAXHOLD_GRACE_MS=300 MH_TRAP=` + tc.trap + ` MH_PIDFILE=$P/payload.pid "$BIN" -test.run=^TestMaxHoldQueueRunHelper$ -test.count=1 &
+SOHO=$!
+echo $SOHO > "$P/soho.pid"
+wait $SOHO
+echo $? > "$P/code"
+sleep 30`
+			proc := startShellStarter(t, p, qdir, script)
+			fgBefore := ttyForeground(t, proc.master)
+			if fgBefore != proc.cmd.Process.Pid {
+				t.Fatalf("foreground = %d, want starter shell group %d (soho must run in the foreground job)", fgBefore, proc.cmd.Process.Pid)
+			}
+			sibPid := recordPid(t, filepath.Join(p, "sib.pid"))
+			sohoPid := recordPid(t, filepath.Join(p, "soho.pid"))
+			payloadPid := recordPid(t, filepath.Join(p, "payload.pid"))
+			if pgid := psField(t, sohoPid, "pgid"); pgid != fgBefore {
+				t.Fatalf("soho pgid = %d, want the foreground group %d (foreground mode premise)", pgid, fgBefore)
+			}
+			waitRunningLine(t, proc, "fgstop")
+
+			pollFile(t, filepath.Join(p, "code"), "124")
+			if !strings.Contains(proc.stderr(), "fgstop passed max hold 1s; stopping it") {
+				t.Fatalf("stderr=%q, want the stopping line", proc.stderr())
+			}
+			waitPidGone(t, payloadPid, "foreground payload")
+			if err := syscall.Kill(sibPid, 0); err != nil {
+				t.Fatalf("sibling pid %d was signalled by the foreground stop: %v", sibPid, err)
+			}
+			if fg := ttyForeground(t, proc.master); fg != fgBefore {
+				t.Fatalf("foreground after run = %d, want unchanged %d", fg, fgBefore)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				snap, err := Read(o)
+				if err == nil && len(snap.Holders) == 1 && !snap.Holders[0].Held {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("slot still held after foreground --stop: %+v", snap.Holders)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+}
+
 // --- F3: background job of a terminal takes the Setpgid path ---
 
 func psField(t *testing.T, pid int, field string) int {
