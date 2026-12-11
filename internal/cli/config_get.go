@@ -75,6 +75,11 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 			platform.Die("config get: "+err.Error(), 2)
 		}
 		value = values[key]
+	case key == "copy_setup":
+		// copy.setup prints what `mutation-copy --prepare` would run: the
+		// project file's command via core.CopySetup, never the
+		// SOHO_COPY_SETUP environment layer the generic read would show.
+		value = core.CopySetup(configCtx)
 	case key == "job_auto_cleanup", key == "job_human_input_minutes":
 		// The same resolution the job's autoCloseSettings makes over the
 		// cwd's layered configuration.

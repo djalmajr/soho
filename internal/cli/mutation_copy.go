@@ -2,16 +2,20 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -431,7 +435,7 @@ func runMutationCopy(args []string, env platform.Env) int {
 	var prepareLog string
 	var prepareExit *int
 	if parsed.prepare {
-		logPath, logErr := mutationCopyPrepareLogPath(env, cwd, dest)
+		logPath, logErr := mutationCopyPrepareLogPath(env, cwd, root, dest)
 		if logErr != "" {
 			return failIO(logErr)
 		}
@@ -447,10 +451,21 @@ func runMutationCopy(args []string, env platform.Env) int {
 		if timeoutSeconds == 0 {
 			timeoutSeconds = mutationCopyPrepareTimeoutDefaultSeconds
 		}
-		runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
+		// The run's context carries the timeout and soho's own interruption:
+		// a signal to soho (its tree is in its own process group, so a
+		// terminal signal would never reach it) cancels the run, the owned
+		// runner ends the whole tree, and the failure path below exits 6 so
+		// the deferred cleanup removes the command-created copy. Without
+		// this, Go's default signal action would exit soho at once and
+		// leave the setup tree running unbounded in an orphaned copy.
+		baseCtx, cancelBase := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
+		runCtx, stop := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		res, runErr := validateRunOwned(runCtx, shPath, []string{"-c", copySetup}, eval.OwnedProcessOptions{Dir: dest, Env: env.List(), Output: logFile})
-		timedOut := runCtx.Err() == context.DeadlineExceeded
-		cancel()
+		runCtxErr := runCtx.Err()
+		stop()
+		cancelBase()
+		timedOut := errors.Is(runCtxErr, context.DeadlineExceeded)
+		interrupted := errors.Is(runCtxErr, context.Canceled)
 		_ = logFile.Close()
 		prepareFailed := func(reason string) int {
 			_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: prepare failed (%s); log: %s\n", reason, logPath)
@@ -458,6 +473,8 @@ func runMutationCopy(args []string, env platform.Env) int {
 		}
 		var exitErr *exec.ExitError
 		switch {
+		case interrupted:
+			return prepareFailed("interrupted")
 		case timedOut:
 			return prepareFailed(fmt.Sprintf("timed out after %ds", timeoutSeconds))
 		case !res.Started:
@@ -603,12 +620,18 @@ func warnMutationCopyDest(dest, cwd string, env platform.Env) {
 }
 
 // mutationCopyPrepareLogPath resolves the prepare log for dest:
-// <state dir>/prepare/<copy base name>.log. The state dir is the caller's
-// registry destination when spawn forwarded one (the same resolution the
-// registration uses), else the resolved state dir for cwd; a resolution
-// that cannot be proved falls back to the state root so the log still has
-// its one home. The returned reason is "" on success.
-func mutationCopyPrepareLogPath(env platform.Env, cwd, dest string) (string, string) {
+// <state dir>/prepare/<root base>-<short hash of dest>.log. The name is
+// unique per copy: the lifecycle root's base (soho-mutation-N for automatic
+// copies) plus a hash of the absolute copy path, so two sibling-layout runs
+// of one source — whose nested copies share the source's base name — and
+// two caller --dest copies with the same base in different directories
+// never share (and overwrite) one log. A rerun against the same dest
+// reuses its name. The state dir is the caller's registry destination when
+// spawn forwarded one (the same resolution the registration uses), else
+// the resolved state dir for cwd; a resolution that cannot be proved falls
+// back to the state root so the log still has its one home. The returned
+// reason is "" on success.
+func mutationCopyPrepareLogPath(env platform.Env, cwd, root, dest string) (string, string) {
 	sd := registryDestination(env)
 	if sd == "" {
 		sd = mutationCopyStateDir(env, cwd)
@@ -623,7 +646,9 @@ func mutationCopyPrepareLogPath(env platform.Env, cwd, dest string) (string, str
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", "prepare log directory cannot be created: " + err.Error()
 	}
-	return filepath.Join(dir, filepath.Base(dest)+".log"), ""
+	sum := sha256.Sum256([]byte(dest))
+	name := filepath.Base(root) + "-" + hex.EncodeToString(sum[:])[:8] + ".log"
+	return filepath.Join(dir, name), ""
 }
 
 // mutationCopyStateDir resolves the state dir for cwd without dying: a
