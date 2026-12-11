@@ -15,16 +15,41 @@ import (
 const FxNativeProfile = "fx-native-v1"
 
 // ResolveFxNative returns the fx native profile. An explicit model rides as
-// the exact --model pair; every other interactive flag stays with the
-// spawn's kind tables. It reads nothing and mutates nothing.
-func ResolveFxNative(model string) (Profile, error) {
+// the exact --model pair, preceded by the pinned --provider gateway pair so
+// the launch does not inherit whatever provider the user's fx settings name.
+// A provider the user already named in userArgs (the configured args.fx or
+// role/lane args plus the CLI native args) wins: no gateway pair is added,
+// so the merged argv never carries two --provider flags. With no model
+// nothing is added. Every other interactive flag stays with the spawn's
+// kind tables. It reads nothing and mutates nothing.
+func ResolveFxNative(model string, userArgs []string) (Profile, error) {
 	if model == "" {
 		return Profile{Name: FxNativeProfile}, nil
 	}
 	if err := validateFxFlagValue(model); err != nil {
 		return Profile{}, err
 	}
-	return Profile{Name: FxNativeProfile, ModelArgs: []string{"--model", model}}, nil
+	args := []string{}
+	if !fxUserNamesProvider(userArgs) {
+		args = append(args, "--provider", "gateway")
+	}
+	args = append(args, "--model", model)
+	return Profile{Name: FxNativeProfile, ModelArgs: args}, nil
+}
+
+// fxUserNamesProvider reports whether userArgs already carry a --provider
+// flag in flag position. Values of value-taking flags are skipped, so a
+// provider-shaped value token never counts as the user's own provider.
+func fxUserNamesProvider(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--provider" {
+			return true
+		}
+		if fxValueFlags[args[i]] || fxRepeatableFlags[args[i]] {
+			i++
+		}
+	}
+	return false
 }
 
 // fxValueFlags are the pinned interactive flags that take one separate

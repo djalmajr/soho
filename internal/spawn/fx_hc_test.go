@@ -29,23 +29,46 @@ const fxReadyRecord = `{"address":"t7","state":"live","reported":true,"labels":{
 // the only added child-environment override.
 func TestSpawnHcFxNativeLaunch(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		argv    []string
-		wantEnv func(state, worker string) map[string]any
+		name      string
+		argv      []string
+		configure func(ctx *core.Config)
+		wantFx    []string
+		wantEnv   func(state, worker string) map[string]any
 	}{
-		{"inherit", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto"},
+		{"inherit", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto"}, nil,
+			[]string{"--permission-mode", "auto", "--provider", "gateway", "--model", "vercel/gpt-5", "--effort", "high"},
 			func(state, _ string) map[string]any {
 				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
 			}},
-		{"mcp none", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto", "--mcp", "none"},
+		{"mcp none", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto", "--mcp", "none"}, nil,
+			[]string{"--permission-mode", "auto", "--provider", "gateway", "--model", "vercel/gpt-5", "--effort", "high"},
 			func(state, _ string) map[string]any {
 				// FX_HOME is checked separately: the leaf carries a
 				// per-launch random suffix.
 				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
 			}},
+		// E2: a --provider in args.fx wins; the generated gateway pair is
+		// not added, so the argv carries exactly one --provider.
+		{"user provider wins", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto"},
+			func(ctx *core.Config) {
+				ctx.Entries["args_fx"] = core.ConfigEntry{Value: "--provider codex", Source: "project"}
+			},
+			[]string{"--permission-mode", "auto", "--model", "vercel/gpt-5", "--effort", "high", "--provider", "codex"},
+			func(state, _ string) map[string]any {
+				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
+			}},
+		// E3: with no model, no --provider is added.
+		{"no model adds no provider", []string{"fx", "--approvals", "auto"}, nil,
+			[]string{"--permission-mode", "auto"},
+			func(state, _ string) map[string]any {
+				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cwd, bin, state, env, ctx := hcSpawnFixture(t, "fx", "fx")
+			if tc.configure != nil {
+				tc.configure(ctx)
+			}
 			if runtime.GOOS == "windows" {
 				env["PATHEXT"] = ".exe"
 			}
@@ -78,7 +101,7 @@ func TestSpawnHcFxNativeLaunch(t *testing.T) {
 			if runtime.GOOS == "windows" {
 				exe += ".exe"
 			}
-			wantArgv := []string{exe, "--permission-mode", "auto", "--model", "vercel/gpt-5", "--effort", "high"}
+			wantArgv := append([]string{exe}, tc.wantFx...)
 			got := hcRunArgv(t, conn)
 			if strings.Join(got, "\x00") != strings.Join(wantArgv, "\x00") {
 				t.Fatalf("argv=%q, want %q", got, wantArgv)

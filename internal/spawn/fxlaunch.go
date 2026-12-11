@@ -19,8 +19,11 @@ import (
 // launch profile resolves — before any reuse commit, pane creation or Core
 // start, so a refused request (and a refused reopen preflight) leaves the
 // existing worker untouched. It reads only the requested MCP policy and the
-// workspace directory: no config, no provider, no user home.
-func resolveFxSpawnLaunchProfile(mcp, cwd, model string, env platform.Env) (kinds.LaunchProfile, error) {
+// workspace directory: no config, no provider, no user home. userArgs are
+// the already-resolved configured native args (args.fx and the role/lane
+// args) plus the CLI native args, so the profile resolver can pin the
+// gateway provider only when the user did not name one themselves.
+func resolveFxSpawnLaunchProfile(mcp, cwd, model string, env platform.Env, userArgs []string) (kinds.LaunchProfile, error) {
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		return kinds.LaunchProfile{}, errors.New("spawn: fx workers require native Core (SOHO_TRANSPORT=hc); the legacy Herdr TUI has no fx launch path yet — spawn fx from a native Core session")
 	}
@@ -40,7 +43,7 @@ func resolveFxSpawnLaunchProfile(mcp, cwd, model string, env platform.Env) (kind
 			return kinds.LaunchProfile{}, fmt.Errorf("spawn: fx mcp=none refused: cannot inspect the project's .mcp.json (%v); absence cannot be proved", err)
 		}
 	}
-	return launchprofile.ResolveFxNative(model)
+	return launchprofile.ResolveFxNative(model, userArgs)
 }
 
 // preflightFxNativeArgs states, in one clear message, the first token of the

@@ -19,17 +19,33 @@ func TestFxNativeProfile(t *testing.T) {
 		}
 	})
 
-	t.Run("resolver carries only the model pair", func(t *testing.T) {
-		p, err := ResolveFxNative("vercel/gpt-5")
+	t.Run("resolver pins the gateway provider before the model pair", func(t *testing.T) {
+		p, err := ResolveFxNative("vercel/gpt-5", nil)
 		if err != nil || p.Name != FxNativeProfile || len(p.ExtraArgs) != 0 || len(p.EnvOverrides) != 0 ||
-			len(p.ModelArgs) != 2 || p.ModelArgs[0] != "--model" || p.ModelArgs[1] != "vercel/gpt-5" {
+			len(p.ModelArgs) != 4 || p.ModelArgs[0] != "--provider" || p.ModelArgs[1] != "gateway" ||
+			p.ModelArgs[2] != "--model" || p.ModelArgs[3] != "vercel/gpt-5" {
 			t.Fatalf("resolved %+v err=%v", p, err)
 		}
-		if p, err := ResolveFxNative(""); err != nil || p.Name != FxNativeProfile || len(p.ModelArgs) != 0 {
+		// E2: a provider the user named wins; no gateway pair is added.
+		p, err = ResolveFxNative("meta/muse-ember-1.1", []string{"--provider", "codex"})
+		if err != nil || len(p.ModelArgs) != 2 || p.ModelArgs[0] != "--model" || p.ModelArgs[1] != "meta/muse-ember-1.1" {
+			t.Fatalf("user provider resolved %+v err=%v", p, err)
+		}
+		// A --provider token consumed as another flag's value is not the
+		// user's provider flag; the gateway pin still applies.
+		p, err = ResolveFxNative("m", []string{"--profile", "--provider"})
+		if err != nil || len(p.ModelArgs) != 4 || p.ModelArgs[0] != "--provider" || p.ModelArgs[1] != "gateway" {
+			t.Fatalf("value-shaped provider resolved %+v err=%v", p, err)
+		}
+		// E3: with no model nothing is added, user provider or not.
+		if p, err := ResolveFxNative("", nil); err != nil || p.Name != FxNativeProfile || len(p.ModelArgs) != 0 {
 			t.Fatalf("empty model resolved %+v err=%v (no flag may be invented)", p, err)
 		}
+		if p, err := ResolveFxNative("", []string{"--provider", "codex"}); err != nil || len(p.ModelArgs) != 0 {
+			t.Fatalf("empty model with user provider resolved %+v err=%v", p, err)
+		}
 		for _, bad := range []string{"-x", "a\nb", "a\x00b", strings.Repeat("x", 1025)} {
-			if _, err := ResolveFxNative(bad); !errors.Is(err, ErrInvalidNativeProfile) {
+			if _, err := ResolveFxNative(bad, nil); !errors.Is(err, ErrInvalidNativeProfile) {
 				t.Fatalf("model %q err=%v, want the fixed refusal", bad, err)
 			}
 		}
@@ -40,6 +56,7 @@ func TestFxNativeProfile(t *testing.T) {
 		for _, args := range [][]string{
 			{},
 			{"--model", "vercel/gpt-5"},
+			{"--provider", "gateway", "--model", "meta/muse-ember-1.1"},
 			{"--effort", "high"},
 			{"--permission-mode", "auto"},
 			{"--ask"},
