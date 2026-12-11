@@ -29,18 +29,19 @@ const fxReadyRecord = `{"address":"t7","state":"live","reported":true,"labels":{
 // the only added child-environment override.
 func TestSpawnHcFxNativeLaunch(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		argv      []string
-		configure func(ctx *core.Config)
-		wantFx    []string
-		wantEnv   func(state, worker string) map[string]any
+		name         string
+		argv         []string
+		configure    func(ctx *core.Config)
+		configureEnv func(env platform.Env)
+		wantFx       []string
+		wantEnv      func(state, worker string) map[string]any
 	}{
-		{"inherit", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto"}, nil,
+		{"inherit", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto"}, nil, nil,
 			[]string{"--permission-mode", "auto", "--provider", "gateway", "--model", "vercel/gpt-5", "--effort", "high"},
 			func(state, _ string) map[string]any {
 				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
 			}},
-		{"mcp none", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto", "--mcp", "none"}, nil,
+		{"mcp none", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto", "--mcp", "none"}, nil, nil,
 			[]string{"--permission-mode", "auto", "--provider", "gateway", "--model", "vercel/gpt-5", "--effort", "high"},
 			func(state, _ string) map[string]any {
 				// FX_HOME is checked separately: the leaf carries a
@@ -52,13 +53,42 @@ func TestSpawnHcFxNativeLaunch(t *testing.T) {
 		{"user provider wins", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto"},
 			func(ctx *core.Config) {
 				ctx.Entries["args_fx"] = core.ConfigEntry{Value: "--provider codex", Source: "project"}
+			}, nil,
+			[]string{"--permission-mode", "auto", "--model", "vercel/gpt-5", "--effort", "high", "--provider", "codex"},
+			func(state, _ string) map[string]any {
+				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
+			}},
+		// F1: a --provider in the role args alone wins the same way.
+		{"role provider wins", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto"},
+			func(ctx *core.Config) {
+				ctx.Entries["role_fx_args"] = core.ConfigEntry{Value: "--provider codex", Source: "project"}
+			}, nil,
+			[]string{"--permission-mode", "auto", "--model", "vercel/gpt-5", "--effort", "high", "--provider", "codex"},
+			func(state, _ string) map[string]any {
+				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
+			}},
+		// F1: a --provider in the lane args alone wins the same way.
+		{"lane provider wins", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto"},
+			func(ctx *core.Config) {
+				ctx.Entries["lane_build_roles"] = core.ConfigEntry{Value: "fx", Source: "project"}
+				ctx.Entries["lane_build_kind"] = core.ConfigEntry{Value: "fx", Source: "project"}
+				ctx.Entries["lane_build_args"] = core.ConfigEntry{Value: "--provider codex", Source: "project"}
+				ctx.Entries["lane_build_panes"] = core.ConfigEntry{Value: "1", Source: "project"}
+				ctx.Order = append(ctx.Order, "lane_build_roles", "lane_build_kind", "lane_build_args", "lane_build_panes")
 			},
+			func(env platform.Env) { env["SOHO_LANES"] = "on" },
+			[]string{"--permission-mode", "auto", "--model", "vercel/gpt-5", "--effort", "high", "--provider", "codex"},
+			func(state, _ string) map[string]any {
+				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
+			}},
+		// F1: a --provider in the CLI native args alone wins the same way.
+		{"cli provider wins", []string{"fx", "--model", "vercel/gpt-5", "--effort", "high", "--approvals", "auto", "--", "--provider", "codex"}, nil, nil,
 			[]string{"--permission-mode", "auto", "--model", "vercel/gpt-5", "--effort", "high", "--provider", "codex"},
 			func(state, _ string) map[string]any {
 				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
 			}},
 		// E3: with no model, no --provider is added.
-		{"no model adds no provider", []string{"fx", "--approvals", "auto"}, nil,
+		{"no model adds no provider", []string{"fx", "--approvals", "auto"}, nil, nil,
 			[]string{"--permission-mode", "auto"},
 			func(state, _ string) map[string]any {
 				return map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "fx"}
@@ -68,6 +98,9 @@ func TestSpawnHcFxNativeLaunch(t *testing.T) {
 			cwd, bin, state, env, ctx := hcSpawnFixture(t, "fx", "fx")
 			if tc.configure != nil {
 				tc.configure(ctx)
+			}
+			if tc.configureEnv != nil {
+				tc.configureEnv(env)
 			}
 			if runtime.GOOS == "windows" {
 				env["PATHEXT"] = ".exe"
