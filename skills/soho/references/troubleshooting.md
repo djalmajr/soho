@@ -352,6 +352,17 @@ Only `Files changed` sections make claims: naming a file in another section neve
 - **Now:** give the copy its own build output (for example, `CARGO_TARGET_DIR=<copy>/target`) and run `soho mutation-guard <copy>` before mutating. If the guard fails, do not mutate.
 - **Do:** report the shared-artifact configuration. Never automatically clean a shared cache or the source tree's build output as recovery.
 
+## `doctor` warns mutation copies will lack the installed dependencies
+
+- **Symptom:** `doctor` prints `mutation copies of this project will lack its installed dependencies (found <lockfile>); set copy.setup in .agents/soho.conf (for example the install command) or use mutation-copy --link`, naming the first of `bun.lock`, `bun.lockb`, `package-lock.json`, `pnpm-lock.yaml` or `yarn.lock` found at the project root.
+- **Cause:** the project root carries a known dependency lockfile and the project file declares no `copy.setup`; a mutation copy excludes ignored files, so the installed dependencies are not in it unless they are installed there or linked in. The warning stays silent outside a Git project and once `copy.setup` is declared in the project file (an environment value never counts).
+- **Do:** either set `copy.setup=<install command>` in `.agents/soho.conf` and create copies with `soho mutation-copy --print-path --prepare`, or link the installed dependencies in with `soho mutation-copy --link <relpath>=<target>`; see [preparing a mutation copy](mutation-copies.md#prepare-a-mutation-copy-with-copysetup).
+
+## `mutation-copy --prepare` fails: `prepare failed`, exit 6
+
+- **Symptom:** stderr prints `mutation-copy: prepare failed (<reason>); log: <path>` and the command exits 6, with `<reason>` naming what ended the run (a non-zero exit, a signal, `timed out after <n>s`, an interruption, or a process tree that could not be proved ended); stdout stays empty in both output modes.
+- **Do:** read the log at the named path — the prepare log under the state directory's `prepare/` directory, named for the copy — fix the declared `copy.setup` command or pass a larger `--prepare-timeout <seconds>` (1 to 3600, default 600), and rerun; a copy the command itself created is removed on this failure, while a caller-owned `--dest` is kept, and a successful rerun re-runs the isolation guard before printing the path.
+
 ## The orchestrator cannot commit while workers edit the same tree
 
 - **Symptom:** a pre-commit hook that checks the whole tree (typecheck, related tests) fails on another worker's work in progress (a test in its red step, a half-made edit), not on the approved slice.
