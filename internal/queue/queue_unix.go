@@ -444,6 +444,11 @@ func closeFreeSlots(free []freeSlot) {
 	}
 }
 
+// afterSlotLock, when non-nil, is called in trySlotLock right after a
+// successful flock and before the post-lock SameFile recheck. It is a
+// test seam only (tests restore it with t.Cleanup); nil in production.
+var afterSlotLock func(path string)
+
 // trySlotLock opens slot n and tries to lock it. Only contention
 // (EWOULDBLOCK/EAGAIN), a failed post-lock SameFile recheck and a hostile
 // slot path (symlink, non-regular) count as busy (ok=false, err=nil); any
@@ -472,6 +477,9 @@ func trySlotLock(dir string, n int) (*os.File, bool, error) {
 	if busy {
 		_ = f.Close()
 		return nil, false, nil
+	}
+	if afterSlotLock != nil {
+		afterSlotLock(path)
 	}
 	match, err := lockedFDMatchesPath(f, path)
 	if err != nil {
