@@ -42,6 +42,7 @@ Every item carries one of the four results, in uppercase, with the reason: `PASS
 - Never run `git stash`: the stash stack is shared between the worktrees of the repository, so stashing there can hide, mix or restore changes of another worktree.
 - Never weaken a test to make it pass, and never leave an item silent: an item you do not run is `NOT RUN` or `BLOCKED` with the reason, never `PASS`.
 - Record the result of every command you run with its exit status; a gate run through a pipe that hides its exit status is not a gate.
+- Run heavy test layers through `soho queue run --priority <release|e2e|normal> -- <command>` in the foreground (the queue blocks until the slot frees); never background it and sleep a fixed long time — if a background run is unavoidable, read its log every minute (see [heavy-queue reference](../references/heavy-queue.md)).
 </limits>
 
 <report>
