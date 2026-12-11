@@ -34,9 +34,11 @@ import (
 // and allows one short footer read for the observed variant, while unreadable
 // database evidence falls back to the footer, read immediately and retried
 // while the worker has not drawn a usable footer yet. SOH-574: a footer of
-// another model decides only when two consecutive reads show the same other
-// model, because opencode can show its last-used model for a short while
-// until a slow provider catalog loads.
+// another model decides only when the same other model has been seen on
+// every read for at least openCodeModelMismatchStable, because opencode
+// can show its last-used model for about 0.6 s until a slow provider
+// catalog loads (fix round 1: the earlier two-read count at 150 ms spacing
+// still confirmed a 0.3-0.6 s stale footer).
 
 const (
 	openCodeModelQueryTimeoutMS = 5000
@@ -60,6 +62,11 @@ const (
 	// verified database match: it may only supply the observed variant, never
 	// override the canonical database model.
 	openCodeModelFooterReadCap = 150 * time.Millisecond
+	// openCodeModelMismatchStable is how long the same other-model footer
+	// must be seen on every read before it counts as a mismatch (SOH-574):
+	// opencode shows its last-used model for about 0.6 s, so two reads
+	// 150 ms apart cannot tell a stale footer from a stable wrong model.
+	openCodeModelMismatchStable = time.Second
 )
 
 var (
@@ -96,7 +103,10 @@ type openCodeModelCheck struct {
 // nothing and touches no other terminal. Every observation is bounded by
 // deadline, the caller's launch instant plus its startup budget: the database
 // is read once, and the footer is read immediately, then retried while it
-// yields no usable model or only a first, unconfirmed other-model footer.
+// yields no usable model or only an other-model footer not yet seen for
+// openCodeModelMismatchStable (SOH-574 fix round 1).
+// A window or deadline shorter than that stability bound can never confirm
+// a mismatch, so it ends unreadable instead.
 // Each footer read uses the shorter of
 // openCodeModelRetryWindow and the budget left, and a reply received after
 // that bound is discarded.
@@ -119,11 +129,14 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 	// Unreadable database evidence: the footer decides. Retry while the
 	// worker has not drawn a usable footer yet. A footer of another model
 	// is only a candidate (SOH-574): opencode briefly shows its last-used
-	// model until a slow provider catalog loads, so a mismatch needs two
-	// consecutive reads showing the same other model; a changed footer
-	// restarts the count and an unreadable read clears it. A matching
-	// footer verifies at once, and a candidate the window ends on stays
-	// unreadable. Every read, the immediate first one included, is bounded
+	// model until a slow provider catalog loads, so a mismatch needs the
+	// same other model on every read for at least
+	// openCodeModelMismatchStable (1 s, past the ~0.6 s stale footer),
+	// measured from the first read that showed it; a changed footer or an
+	// unreadable read restarts that clock. A matching footer verifies at
+	// once, and a candidate the window ends on stays unreadable — so a
+	// window or deadline leaving less than the stability time can never
+	// confirm a mismatch. Every read, the immediate first one included, is bounded
 	// by the observation window: the earlier of openCodeModelRetryWindow
 	// from here and the startup deadline left.
 	retryUntil := time.Now().Add(openCodeModelRetryWindow)
@@ -131,20 +144,26 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 		retryUntil = deadline
 	}
 	candidate := ""
+	var candidateSince time.Time
 	for {
 		footer, variant := openCodeFooterRead(rt, target, retryUntil, 0)
 		if footer != "" {
 			if openCodeFooterModelMatches(providerWanted, idWanted, footer) {
 				return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
 			}
-			if footer == candidate {
-				// candidate is non-empty here: the empty footer takes the
-				// else branch below and never reaches this comparison.
+			readAt := time.Now()
+			if footer != candidate {
+				// A new other model (candidate is empty here when the
+				// empty footer took the else branch below): its
+				// stability clock starts at this read.
+				candidate = footer
+				candidateSince = readAt
+			} else if readAt.Sub(candidateSince) >= openCodeModelMismatchStable {
 				return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
 			}
-			candidate = footer
 		} else {
 			candidate = ""
+			candidateSince = time.Time{}
 		}
 		now := time.Now()
 		if !now.Before(retryUntil) {
