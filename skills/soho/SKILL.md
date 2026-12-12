@@ -560,7 +560,7 @@ soho setup --no-hooks           # instruction block only
 | pi | `.pi/extensions/soho-inbound.ts` | `session_start`, then the first `before_agent_start` | `soho hook reminder --pi`, `soho hook doctor --pi` | Once per new session, gives the model the reminder and `doctor` warnings inside Herdr; a failure warns and the session goes on |
 | `grok`, `agy`, `opencode`, `copilot` | none | — | — | `doctor` warns that a live worker of that kind `is not protected` |
 
-With `--codex` or `--pi`, `reminder` and `doctor` stay silent in a pane that holds a roster row: the reminder says to delegate and the warnings are for the orchestrator, so a worker acts on neither. The peer check always runs. Claude Code workers still get both.
+With `--codex` or `--pi`, `reminder` and `doctor` stay silent in a pane that holds a roster row: the reminder says to delegate and the warnings are for the orchestrator, so a worker acts on neither. The peer check always runs. Claude Code workers still get both. A prompt that is only `<hc>…</hc>` notes or legacy `[soho:peer:` lines prints no reminder.
 
 `setup` updates an older install: it replaces `soho hook inbound --codex` with the two Codex lines, keeps other hooks, and rewrites the pi extension. Until then `doctor` still counts the old Codex line as protected and names what is missing.
 
