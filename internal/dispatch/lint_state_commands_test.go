@@ -225,3 +225,16 @@ func TestStateCommandTruncatesAndQuotesControls(t *testing.T) {
 		t.Errorf("control-quoted warning = %q, want one naming 'npm\\tci'", got)
 	}
 }
+
+// TestStateCommandMixedSourcesKeepBriefOrder pins decision 5's brief order
+// when both sources hit: Verify hits are collected first, so without the
+// final sort an Expected result command on an earlier line would be listed
+// after them (review F1).
+func TestStateCommandMixedSourcesKeepBriefOrder(t *testing.T) {
+	body := "# Goal\nDo it.\n# Expected result\nRun `pnpm dev`.\n# Forbidden\nNo commit or push.\n# Report\nDone.\nVerify: npm ci → ok\n"
+	brief := writeStateCommandBrief(t, body)
+	got := stateCommandWarnings(lintStateCommandBrief(brief, "warn", true))
+	if len(got) != 1 || !strings.Contains(got[0], "'pnpm dev' (line 4), 'npm ci' (line 9)") {
+		t.Fatalf("warnings = %q, want 'pnpm dev' (line 4) before 'npm ci' (line 9)", got)
+	}
+}
