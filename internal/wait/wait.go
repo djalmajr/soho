@@ -1966,9 +1966,18 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				if lane == "" {
 					lane = core.LaneOfRole(ctx, role, env)
 				}
-				jsonLine(jsonjs.O("agent", agent, "status", "quota", "report", report, "lane", lane, "kind", kind, "model", model, "match", match, "renewal", renewal))
+				fallback := quotaFallback(sd, agent, ctx, env, cwd, role)
+				line := jsonjs.O("agent", agent, "status", "quota", "report", report, "lane", lane, "kind", kind, "model", model, "match", match, "renewal", renewal)
+				if fallback != "" {
+					line.Set("fallback", fallback)
+				}
+				jsonLine(line)
 				settle(agent)
-				sendWarning(fmt.Sprintf("quota: agent '%s' lane=%s kind=%s model=%s : %s%s", agent, showOr(lane, "?"), kind, showOr(model, "?"), match, renewalSuffix(renewal)))
+				fallbackSuffix := ""
+				if fallback != "" {
+					fallbackSuffix = "; fallback: " + fallback
+				}
+				sendWarning(fmt.Sprintf("quota: agent '%s' lane=%s kind=%s model=%s : %s%s%s", agent, showOr(lane, "?"), kind, showOr(model, "?"), match, renewalSuffix(renewal), fallbackSuffix))
 				if WaitRank(11) > WaitRank(rc) {
 					rc = 11
 				}
@@ -2181,6 +2190,24 @@ func showOr(value, fallback string) string {
 	}
 	return value
 }
+
+// quotaFallback returns the lane fallback command for a quota stop, or ""
+// when the role's configured fallback (fallback_edit for edit roles,
+// fallback_review for read-only roles) is unset. fallbackForRole alone
+// synthesizes a default-kind command for an unset value, so the quota
+// lines gate on the configured value first: no configured fallback, no
+// fallback field. It reads config only and adds no writes.
+func quotaFallback(sd, agent string, ctx *core.Config, env platform.Env, cwd, role string) string {
+	key := "fallback_edit"
+	if !core.RoleIsEditReadOnly(role, env, cwd) {
+		key = "fallback_review"
+	}
+	if core.Cfg(ctx, key, "", env) == "" {
+		return ""
+	}
+	return fallbackForRole(sd, agent, ctx, env, cwd, role)
+}
+
 func renewalSuffix(value string) string {
 	if value != "" {
 		return "; renewal: " + value
