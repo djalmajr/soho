@@ -16,8 +16,14 @@ import (
 // trust screen keeps the generic blocked line and never the
 // claude folder-trust line.
 func TestSpawnHcClaudeTrustNonClaudeKindKeepsGenericLine(t *testing.T) {
-	const statusBlocked = `{"address":"t7","name":"reviewer","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":"blocked","msg":"permission prompt","app":"codex"},"pid":54449}`
-	cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "codex")
+	for _, kind := range []string{"codex", "grok"} {
+		t.Run(kind, func(t *testing.T) { spawnHcTrustNonClaudeKind(t, kind) })
+	}
+}
+
+func spawnHcTrustNonClaudeKind(t *testing.T, kind string) {
+	statusBlocked := `{"address":"t7","name":"reviewer","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":"blocked","msg":"permission prompt","app":"` + kind + `"},"pid":54449}`
+	cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", kind)
 	body, _ := json.Marshal(map[string]string{"text": claudeTrustScreen})
 	conn := newFakeSpawnRPCConn()
 	seedWorkerExitReceipt(t, conn)
@@ -44,7 +50,7 @@ func TestSpawnHcClaudeTrustNonClaudeKindKeepsGenericLine(t *testing.T) {
 		t.Fatalf("missing generic blocked line: %s", stderr)
 	}
 	if strings.Contains(stderr.String(), "folder-trust dialog") {
-		t.Fatalf("claude folder-trust line present for kind codex: %s", stderr)
+		t.Fatalf("claude folder-trust line present for kind %s: %s", kind, stderr)
 	}
 	for _, call := range calls {
 		switch call.Argv[0] {

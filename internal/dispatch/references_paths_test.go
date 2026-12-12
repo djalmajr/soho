@@ -88,10 +88,6 @@ func TestComposePromptReferencePathsMissingStaysRelative(t *testing.T) {
 	}
 }
 
-// TestRewriteReferencePathsLeavesCodeSpans is E3: a `../references/` string
-// inside inline code is unchanged while the same target outside code is
-// rewritten. The shipped role files hold no such case, so the helper is
-// exercised directly.
 // TestRewriteReferencePathsRelativeSkillDirIsAbsolutized is E3: a relative
 // SOHO_SKILL_DIR that exists from the test working directory rewrites to
 // an absolute target.
@@ -149,8 +145,21 @@ func TestRewriteReferencePathsDoubleBacktickSpanClosesOnlyOnSameRun(t *testing.T
 	if got != want {
 		t.Fatalf("code-span closing mismatch:\n got: %q\nwant: %q", got, want)
 	}
+	// A longer inner run (three backticks inside a two-backtick span) does
+	// not close the span either: only a run of the same length does.
+	longer := "span ``a ``` ../references/review-severity.md `` " +
+		"after ../references/review-severity.md end.\n"
+	wantLonger := "span ``a ``` ../references/review-severity.md `` " +
+		"after " + abs + " end.\n"
+	if got := RewriteReferencePaths(longer, env); got != wantLonger {
+		t.Fatalf("longer inner run closed the span:\n got: %q\nwant: %q", got, wantLonger)
+	}
 }
 
+// TestRewriteReferencePathsLeavesCodeSpans is E3: a `../references/` string
+// inside inline code is unchanged while the same target outside code is
+// rewritten. The shipped role files hold no such case, so the helper is
+// exercised directly.
 func TestRewriteReferencePathsLeavesCodeSpans(t *testing.T) {
 	skill, env := referenceSkillDir(t, "review-severity.md", "heavy-queue.md")
 	abs := filepath.Join(skill, "references", "review-severity.md")
