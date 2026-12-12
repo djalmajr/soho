@@ -2830,6 +2830,15 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				return transport.StartupDialogBlocked
 			}
 		}
+		if kind == "claude" {
+			start.StartupDialog = func(_ context.Context, _, screen string) transport.StartupDialogAction {
+				if !isClaudeTrustDialog(screen) {
+					return transport.StartupDialogContinue
+				}
+				o.hooksBlocked = fmt.Sprintf("spawn: claude '%s' is waiting at its folder-trust dialog for %s; soho does not answer it: open the worker from a trusted folder, or ask the owner to trust this repository in Claude Code, then retry", o.name, o.cwd)
+				return transport.StartupDialogBlocked
+			}
+		}
 		callerMS, ok := core.ParseTimeoutMS(o.timeout)
 		if !ok || callerMS <= 0 {
 			callerMS = 60_000
