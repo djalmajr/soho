@@ -30,17 +30,20 @@ var hookStdin io.Reader = os.Stdin
 // (peerauth) and may block it; the reminder itself stays Herdr-only. With
 // --codex or --pi the reminder and the doctor stay silent in a worker pane:
 // the reminder says to delegate and the doctor's warnings are for the
-// orchestrator, and a worker acts on neither; the peer check always runs.
+// orchestrator, and a worker acts on neither; the peer check always runs and
+// the reminder stays silent on prompts that are only hc notes or legacy
+// peer-tag lines; a prompt with no readable text keeps the reminder.
 func cmdHook(args []string, env platform.Env, cwd string) int {
 	codex := len(args) == 2 && (args[1] == "--codex" || args[1] == "--pi")
 	if (len(args) != 1 && !codex) || (args[0] != "reminder" && args[0] != "doctor" && args[0] != "inbound") {
 		platform.Die("usage: hook reminder|doctor|inbound [--codex|--pi]", 2)
 	}
 	if args[0] != "doctor" {
-		if hookInbound(env, cwd, codex) {
+		blocked, prompt := hookInbound(env, cwd, codex)
+		if blocked {
 			return 0
 		}
-		if args[0] == "reminder" && backend.New(env).Runtime.Caller().Inside {
+		if args[0] == "reminder" && backend.New(env).Runtime.Caller().Inside && (prompt == nil || !hookPromptOnlyNotesOrPeer(*prompt)) {
 			if !(codex && hookCallerInRoster(env, cwd)) {
 				fmt.Fprintln(platform.Stdout, hookReminder)
 			}
@@ -138,18 +141,19 @@ type hookBlock struct {
 }
 
 // hookInbound runs the peer check on the hook's stdin and reports whether it
-// blocked the prompt. It reads the stdin first and only the prompt: a prompt
-// with no peer header reads no configuration and creates nothing. A stdin
+// blocked the prompt, with the prompt it read (nil when there was none). It
+// reads the stdin first and only the prompt: a prompt with no peer header
+// reads no configuration and creates nothing. A stdin
 // over hookInputLimit is not interpreted and is blocked whole (hookTooLarge).
 // A stdin of up to that size that is not the JSON of a UserPromptSubmit does
 // not come from a prompt: it passes, with a line in the friction log.
-func hookInbound(env platform.Env, cwd string, codex bool) bool {
+func hookInbound(env platform.Env, cwd string, codex bool) (bool, *string) {
 	input, tooLarge, read := readHookInput()
 	if !read {
-		return false
+		return false, nil
 	}
 	if tooLarge {
-		return hookTooLarge(env, cwd, codex)
+		return hookTooLarge(env, cwd, codex), nil
 	}
 	target := cwd
 	if project := env.Get("CLAUDE_PROJECT_DIR"); project != "" {
@@ -160,13 +164,13 @@ func hookInbound(env platform.Env, cwd string, codex bool) bool {
 	var in hookPromptInput
 	if err := json.Unmarshal(input, &in); err != nil || in.HookEventName != "UserPromptSubmit" || in.Prompt == nil {
 		hookFriction(readEnv, target, "hook inbound: stdin is not the JSON of a UserPromptSubmit; nothing was checked")
-		return false
+		return false, nil
 	}
 	if env.Get("CLAUDE_PROJECT_DIR") == "" && in.Cwd != "" {
 		target = in.Cwd
 	}
 	if len(peerauth.FindHeaders(*in.Prompt)) == 0 {
-		return false
+		return false, in.Prompt
 	}
 	userFile := core.EffectiveUserConfigFile(platform.Current(), env, core.UserSelection{})
 	src := peerauth.Source{
@@ -201,9 +205,9 @@ func hookInbound(env platform.Env, cwd string, codex bool) bool {
 	}
 	if outcome.Block {
 		writeHookBlock(outcome, codex)
-		return true
+		return true, in.Prompt
 	}
-	return false
+	return false, in.Prompt
 }
 
 // hookTooLarge decides a stdin over hookInputLimit, which was read only up to
@@ -270,4 +274,56 @@ func hookFriction(env platform.Env, target, message string) {
 		}()
 	}
 	core.Warn(message, logFile, "hook")
+}
+
+// hookPromptOnlyNotesOrPeer reports whether a prompt is only hc notes or
+// legacy peer-tag lines, with no user text of its own: one or more
+// `<hc>…</hc>` blocks (the opening tag is `<hc>` or `<hc` plus attributes)
+// separated only by whitespace, or lines that each start with the legacy
+// `[soho:peer:` tag. Any other non-whitespace text, an unclosed `<hc>`, and
+// an empty prompt keep the reminder.
+func hookPromptOnlyNotesOrPeer(prompt string) bool {
+	if hookPromptOnlyHCBlocks(prompt) {
+		return true
+	}
+	lines := 0
+	for _, line := range strings.Split(prompt, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "[soho:peer:") {
+			return false
+		}
+		lines++
+	}
+	return lines > 0
+}
+
+// hookPromptOnlyHCBlocks reports whether the trimmed prompt is one or more
+// `<hc …>…</hc>` blocks separated only by whitespace.
+func hookPromptOnlyHCBlocks(prompt string) bool {
+	rest := strings.TrimSpace(prompt)
+	blocks := 0
+	for rest != "" {
+		if !strings.HasPrefix(rest, "<hc") || len(rest) < 4 {
+			return false
+		}
+		switch rest[3] {
+		case '>', ' ', '\t', '\r', '\n', '\f', '\v':
+		default:
+			return false
+		}
+		gt := strings.IndexByte(rest, '>')
+		if gt < 0 {
+			return false
+		}
+		closeIdx := strings.Index(rest[gt+1:], "</hc>")
+		if closeIdx < 0 {
+			return false
+		}
+		blocks++
+		rest = strings.TrimSpace(rest[gt+1+closeIdx+len("</hc>"):])
+	}
+	return blocks > 0
 }
