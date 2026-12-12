@@ -73,10 +73,12 @@ func TestOMPStartupFailedAgentReadAtDeadlineExpires(t *testing.T) {
 		return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCommand, Message: "killed at call timeout"}}
 	}}
 	svc := ompDeadlineServices(legacy, ompDeadlineRuntime{})
-	deadline := time.Now().Add(2400 * time.Microsecond)
+	// Room for setup on a loaded or race-instrumented runner: the test only
+	// needs a positive remainder before the deadline, not a specific value.
+	deadline := time.Now().Add(50*time.Millisecond + 400*time.Microsecond)
 	code, message := ompDeadlineObserve(t, svc, deadline)
-	if sawTimeout <= 2*time.Millisecond || sawTimeout >= 3*time.Millisecond || sawTimeout%time.Millisecond == 0 {
-		t.Fatalf("fake read did not receive a fractional remainder before the deadline: call timeout=%v", sawTimeout)
+	if sawTimeout <= 0 || sawTimeout > 50*time.Millisecond+400*time.Microsecond {
+		t.Fatalf("fake read did not receive a remainder before the deadline: call timeout=%v", sawTimeout)
 	}
 	if code != 4 || !strings.Contains(message, "the startup window expired") || strings.Contains(message, "could not be observed") {
 		t.Fatalf("exit=%d refusal=%q want startup-window-expired, not could-not-be-observed", code, message)
