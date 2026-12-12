@@ -25,9 +25,11 @@ import (
 	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
-// cmdHandoff is `soho handoff <terminal>` (SOH-504): the orchestrator of an
+// cmdHandoff is `soho handoff <terminal> [--plan]` (SOH-504): the orchestrator of an
 // hc session hands the orchestration to another live terminal of the same
-// project. Every refusal runs before the first change; after it, in order,
+// project. With --plan (before or after the terminal) it runs the same
+// checks and prints what the handoff would do without changing anything.
+// Every refusal runs before the first change; after it, in order,
 // the target is labeled with the session, the label is read back, the
 // private orchestrator record is rewritten with the target's identity (the
 // session start is preserved), the summary is published atomically at
@@ -38,15 +40,33 @@ import (
 // a non-hc transport, 3 a refusal of the caller or the target, 4 state
 // unavailable or unreadable, 6 a partial result after the first change.
 func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) int {
-	if len(argv) != 1 || argv[0] == "" || argv[0][0] == '-' {
-		platform.Die("handoff: usage: soho handoff <terminal>", 2)
+	plan := false
+	targetArg := ""
+	for _, arg := range argv {
+		switch {
+		case arg == "--plan":
+			if plan {
+				platform.Die("handoff: usage: soho handoff <terminal> [--plan]", 2)
+			}
+			plan = true
+		case arg == "" || arg[0] == '-':
+			platform.Die("handoff: usage: soho handoff <terminal> [--plan]", 2)
+		default:
+			if targetArg != "" {
+				platform.Die("handoff: usage: soho handoff <terminal> [--plan]", 2)
+			}
+			targetArg = arg
+		}
+	}
+	if targetArg == "" {
+		platform.Die("handoff: usage: soho handoff <terminal> [--plan]", 2)
 	}
 	// The transport refusal comes before any transport call: a non-hc
 	// invocation never reaches hc.
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		platform.Die("handoff: needs transport=hc; nothing was changed", 2)
 	}
-	target := argv[0]
+	target := targetArg
 	if !transport.ValidTerminalName(target) {
 		platform.Die("handoff: "+strconv.Quote(target)+" is not a valid Core terminal name; nothing was changed", 2)
 	}
@@ -142,6 +162,45 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 		name = target
 	}
 
+	// --plan: the checks above are the whole contract. From here it only
+	// reads — the terminal listing, the recorded wakes, the state dir
+	// pointers, the checklists and the resource listing — all through the
+	// same helpers the real path uses, and prints the summary it would
+	// write. No label call, no record rewrite, no summary write, no wake
+	// close, no terminal start or kill.
+	if plan {
+		summary, _, err := buildHandoffSummary(svc, stateDir, session, caller, target, root, roster, record.Name, env)
+		if err != nil {
+			platform.Die("handoff: "+err.Error()+"; nothing was changed", 4)
+		}
+		data, err := json.MarshalIndent(summary, "", "  ")
+		if err != nil {
+			platform.Die("handoff: the summary could not be encoded: "+err.Error()+"; nothing was changed", 4)
+		}
+		summaryObj, err := jsonjs.Parse(data)
+		if err != nil {
+			platform.Die("handoff: the summary could not be encoded: "+err.Error()+"; nothing was changed", 4)
+		}
+		wakesToClose := make([]any, 0, len(summary.Wakes))
+		for _, wake := range summary.Wakes {
+			wakesToClose = append(wakesToClose, wake.Terminal)
+		}
+		out := jsonjs.O(
+			"handoff", "planned",
+			"session", session,
+			"from", caller,
+			"to", target,
+			"summary_path", filepath.Join(stateDir, "handoff.json"),
+			"wakes_to_close", wakesToClose,
+			"rearm", handoffRearmCommands(summary.Wakes),
+			"children", handoffChildrenJSON(summary.Children),
+			"summary", summaryObj,
+		)
+		_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
+		_, _ = fmt.Fprintln(platform.Stdout, "handoff plan: nothing was changed; run 'soho handoff "+target+"' to do it")
+		return 0
+	}
+
 	// From here on every failure is a partial result (exit 6) that says what
 	// already changed; the command never answers success without proof.
 
@@ -183,39 +242,11 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 	// 3. The summary snapshot: the live listing, the recorded wakes of the
 	// caller (before any of them is closed), the pointers and the resource
 	// registries, then the atomic write of <state>/handoff.json.
-	listing := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{})
-	if listing.Err != nil || !listing.Valid {
-		cause := "the terminal listing is invalid"
-		if listing.Err != nil {
-			cause = listing.Err.Error()
-		}
-		platform.Die("handoff: the orchestration moved to "+target+" but the terminal listing failed ("+cause+"); the summary is missing", 6)
-	}
-	wakes, err := handoffRecordedWakes(stateDir, listing.Value, caller)
+	summary, checklists, err := buildHandoffSummary(svc, stateDir, session, caller, target, root, roster, record.Name, env)
 	if err != nil {
-		platform.Die("handoff: the orchestration moved to "+target+" but the recorded wakes could not be read: "+err.Error()+"; the summary is missing", 6)
+		platform.Die("handoff: the orchestration moved to "+target+" but "+err.Error()+"; the summary is missing", 6)
 	}
-	reports, tasks, err := handoffPointers(stateDir)
-	if err != nil {
-		platform.Die("handoff: the orchestration moved to "+target+" but the state dir could not be listed: "+err.Error()+"; the summary is missing", 6)
-	}
-	// The open checklist items ride along in the same step: they are read
-	// here, before the summary is written, and never fail the handoff.
-	checklists := handoffChecklists(stateDir, roster, record.Name, env)
-	summary := handoffSummary{
-		Session:     session,
-		From:        caller,
-		To:          target,
-		Timestamp:   platform.Now().UTC().UnixMilli(),
-		ProjectRoot: root,
-		Workers:     handoffWorkers(roster, listing.Value),
-		Reports:     reports,
-		Tasks:       tasks,
-		Checklists:  checklists,
-		Wakes:       wakes,
-		Children:    handoffChildren(svc, listing.Value, caller, target, roster, wakes),
-		Resources:   handoffResourceListing(stateDir),
-	}
+	wakes := summary.Wakes
 	data, err := json.MarshalIndent(summary, "", "  ")
 	if err != nil {
 		platform.Die("handoff: the orchestration moved to "+target+" but the summary could not be encoded: "+err.Error(), 6)
@@ -234,20 +265,8 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 
 	// 5. One machine-readable line, then the guidance line for the new
 	// orchestrator's terminal.
-	rearm := make([]any, 0, len(wakes))
-	for _, wake := range wakes {
-		if wake.Rearm != "" {
-			rearm = append(rearm, wake.Rearm)
-		}
-	}
-	children := make([]any, 0, len(summary.Children))
-	for _, child := range summary.Children {
-		argv := make([]any, len(child.Argv))
-		for i, arg := range child.Argv {
-			argv[i] = arg
-		}
-		children = append(children, jsonjs.O("name", child.Name, "address", child.Address, "argv", argv))
-	}
+	rearm := handoffRearmCommands(wakes)
+	children := handoffChildrenJSON(summary.Children)
 	closedWakes := make([]any, 0, len(closed))
 	for _, address := range closed {
 		closedWakes = append(closedWakes, address)
@@ -277,6 +296,73 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 		_, _ = fmt.Fprintf(platform.Stdout, "soho: next in %s: read %s%s\n", target, summaryPath, openChecklistSuffix)
 	}
 	return 0
+}
+
+// buildHandoffSummary reads everything the summary holds: the live listing,
+// the recorded wakes of the caller (before any of them is closed), the
+// pointers, the resource registries and the open checklist items. Both the
+// real handoff and --plan build the summary here, so the preview cannot
+// drift from what the real path writes.
+func buildHandoffSummary(svc transport.Services, stateDir, session, caller, target, root string, roster []core.RosterRow, recordName string, env platform.Env) (handoffSummary, []handoffChecklist, error) {
+	listing := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{})
+	if listing.Err != nil || !listing.Valid {
+		cause := "the terminal listing is invalid"
+		if listing.Err != nil {
+			cause = listing.Err.Error()
+		}
+		return handoffSummary{}, nil, fmt.Errorf("the terminal listing failed (%s)", cause)
+	}
+	wakes, err := handoffRecordedWakes(stateDir, listing.Value, caller)
+	if err != nil {
+		return handoffSummary{}, nil, fmt.Errorf("the recorded wakes could not be read: %w", err)
+	}
+	reports, tasks, err := handoffPointers(stateDir)
+	if err != nil {
+		return handoffSummary{}, nil, fmt.Errorf("the state dir could not be listed: %w", err)
+	}
+	// The open checklist items ride along in the same step: they are read
+	// here, before the summary is written, and never fail the handoff.
+	checklists := handoffChecklists(stateDir, roster, recordName, env)
+	summary := handoffSummary{
+		Session:     session,
+		From:        caller,
+		To:          target,
+		Timestamp:   platform.Now().UTC().UnixMilli(),
+		ProjectRoot: root,
+		Workers:     handoffWorkers(roster, listing.Value),
+		Reports:     reports,
+		Tasks:       tasks,
+		Checklists:  checklists,
+		Wakes:       wakes,
+		Children:    handoffChildren(svc, listing.Value, caller, target, roster, wakes),
+		Resources:   handoffResourceListing(stateDir),
+	}
+	return summary, checklists, nil
+}
+
+// handoffRearmCommands is the JSON form of the rearm command of each wake
+// whose record names its agents.
+func handoffRearmCommands(wakes []handoffWake) []any {
+	rearm := make([]any, 0, len(wakes))
+	for _, wake := range wakes {
+		if wake.Rearm != "" {
+			rearm = append(rearm, wake.Rearm)
+		}
+	}
+	return rearm
+}
+
+// handoffChildrenJSON is the JSON form of the summary's other live children.
+func handoffChildrenJSON(children []handoffChild) []any {
+	out := make([]any, 0, len(children))
+	for _, child := range children {
+		argv := make([]any, len(child.Argv))
+		for i, arg := range child.Argv {
+			argv[i] = arg
+		}
+		out = append(out, jsonjs.O("name", child.Name, "address", child.Address, "argv", argv))
+	}
+	return out
 }
 
 // handoffSummary is the <state>/handoff.json document: everything the new
