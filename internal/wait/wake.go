@@ -92,11 +92,15 @@ func wakeChildArgs(agents []string, timeoutMs int64, anyDone bool) []string {
 // The child ends with the caller's program (no one else could receive its
 // note) and notifies the caller on exit. A plain --wake first stops this
 // caller's previous recorded wakes (kill then rm through the transport) and
-// arms exactly the requested agents; --add keeps the older reconciliation,
-// skipping covered agents and answering already-armed when none remain. A
-// finished child of the caller with the new name is removed first, best
-// effort; a live one makes the run answer name_taken, reported as
-// already-armed with nothing started.
+// arms the requested agents plus the still-rostered agents those wakes were
+// watching (carried, in recorded order); --add keeps the older
+// reconciliation, skipping covered agents and answering already-armed when
+// none remain. An agent whose current report is already complete is not
+// armed: it is named already-complete and the caller settles it with a
+// foreground wait; when every agent is excluded nothing is armed and no
+// previous wake is stopped. A finished child of the caller with the new
+// name is removed first, best effort; a live one makes the run answer
+// name_taken, reported as already-armed with nothing started.
 func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Config, env platform.Env, cwd, sd string) int {
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		core.DieFriction("wait: --wake needs the native transport (SOHO_TRANSPORT=hc)", 2, "", "wait")
@@ -116,6 +120,25 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	}
 	if refused {
 		return 2
+	}
+	// SOH-706: an agent whose current task report is already complete needs
+	// no watcher — a foreground wait settles it at once. Exclude it before
+	// anything is stopped or armed; carried agents get the same check
+	// below, once the stopped wakes name them.
+	requested := agents
+	agents = nil
+	alreadyComplete := make(map[string]bool)
+	for _, agent := range requested {
+		if report, complete := alreadyCompleteReport(sd, agent); complete {
+			alreadyComplete[agent] = true
+			jsonLine(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
+			continue
+		}
+		agents = append(agents, agent)
+	}
+	if len(agents) == 0 {
+		jsonLine(jsonjs.O("wake", "not-armed", "reason", "every agent already has a complete report"))
+		return 0
 	}
 	stateDir := wakeStateDir(ctx, env, cwd)
 	svc := wakeServices(env)
@@ -157,7 +180,24 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 		return 0
 	}
 	agents = remaining
-	unwatched := unwatchedWakeAgents(stopped.agents, agents, sd)
+	// SOH-635: agents the replaced wakes were still watching ride along in
+	// the new wake instead of losing their watcher. The roster filter is
+	// unwatchedWakeAgents'; a carried agent with an already complete report
+	// is excluded like a requested one. An agent already excluded above is
+	// covered by the requested set here, so it is never carried or named
+	// twice.
+	var carried []string
+	if !add {
+		for _, agent := range unwatchedWakeAgents(stopped.agents, requested, sd) {
+			if report, complete := alreadyCompleteReport(sd, agent); complete {
+				alreadyComplete[agent] = true
+				jsonLine(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
+				continue
+			}
+			carried = append(carried, agent)
+		}
+		agents = append(agents, carried...)
+	}
 	ms := int64(timeoutMs)
 	name := WakeName(agents)
 	runCtx := context.Background()
@@ -189,9 +229,8 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 		core.DieFriction(fmt.Sprintf("wait: --wake started child '%s' but could not record its agents: %v; check it before arming again", rep.Value, err), 4, "", "wait")
 	}
 	armLine := jsonjs.O("wake", "armed", "agents", stringsAny(agents), "terminal", rep.Value, "name", name, "timeout_ms", ms, "replaced", stringsAny(replaced))
-	if len(unwatched) > 0 {
-		armLine.Set("unwatched", stringsAny(unwatched))
-		fmt.Fprintf(platform.Stderr, "soho: wait: this wake replaced the wake(s) of %s; to keep watching them, rearm with: soho wait %s --wake --add\n", strings.Join(unwatched, ", "), strings.Join(unwatched, " "))
+	if len(carried) > 0 {
+		armLine.Set("carried", stringsAny(carried))
 	}
 	jsonLine(armLine)
 	return 0
@@ -555,12 +594,29 @@ func wakeRecordedAgents(dir *os.Root, name string, info os.FileInfo) []string {
 	return agents
 }
 
+// alreadyCompleteReport names the agent's current task report when that
+// report is already complete, by the same tests a foreground wait uses to
+// settle one (report_complete.go): the recorded-role final shape
+// (reportCompleteForTask) or the atomic completion marker with its shape
+// where the role declares one (atomicReportFinished). A missing,
+// unreadable, empty, .part or still-partial report is never complete.
+func alreadyCompleteReport(sd, agent string) (string, bool) {
+	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
+	if report == "" || strings.HasSuffix(report, ".part") {
+		return "", false
+	}
+	if reportCompleteForTask(sd, agent, report) || atomicReportFinished(sd, agent, report) {
+		return report, true
+	}
+	return "", false
+}
+
 // unwatchedWakeAgents names the recorded agents of stopped wakes that the
 // new wake does not cover and that the current roster still accepts (the
-// same RosterLine lookup CmdWait uses to accept a name). Record order is kept
-// and a name repeated across records counts once. It probes no status and
-// claims nothing about whether an agent finished: an --add rearm is safe
-// either way, since --add only adds and a finished wake exits at once.
+// same RosterLine lookup CmdWait uses to accept a name): the carry-over set
+// of SOH-635. Record order is kept and a name repeated across records
+// counts once. It probes no status; the caller applies the
+// already-complete check to each name itself.
 func unwatchedWakeAgents(recorded, armed []string, sd string) []string {
 	covered := make(map[string]bool, len(armed))
 	for _, agent := range armed {
