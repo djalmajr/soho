@@ -245,3 +245,131 @@ func TestVerifySkipControlRealChangeRuns(t *testing.T) { // E7 control: a real c
 		t.Fatalf("a real-change report did not run its Verify line: %v", err)
 	}
 }
+
+func TestVerifySkipBlockedByScopeNoneStatementRuns(t *testing.T) { // round-1 E1/F1; mutation: restore prefix scan
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	brief := verifyBrief(dir, "Verify: touch "+marker+" → ok")
+	report := "# Report\n\nblocked-by-scope: none. The gate passes as-is and nothing is outside the slice.\n\n## Files changed\n- `internal/wait/verify.go` — touched\n"
+	f := newVerifyFixture(t, metricsImplementerRoster, report, brief)
+	out, _, _, code := f.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	items := verifyItems(t, verifyDoneLine(t, out))
+	if len(items) != 1 {
+		t.Fatalf("want 1 item, got %v", items)
+	}
+	assertVerified(t, items[0], 7, "touch "+marker)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a blocked-by-scope: none report did not run its Verify line: %v", err)
+	}
+}
+
+func TestVerifySkipListItemBlockedByScopeSkips(t *testing.T) { // round-1 E3/F1; mutation: ignore list items
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	brief := verifyBrief(dir, "Verify: touch "+marker+" → ok")
+	report := "# Report\n\n- blocked-by-scope: internal/other/file.go:3 — needs a change outside owned files\n\n## Files changed\n- `internal/wait/verify.go` — touched\n"
+	f := newVerifyFixture(t, metricsImplementerRoster, report, brief)
+	out, _, _, code := f.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	items := verifyItems(t, verifyDoneLine(t, out))
+	if len(items) != 1 {
+		t.Fatalf("want 1 item, got %v", items)
+	}
+	assertStatus(t, items[0], "not-run", "report is blocked by scope")
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("gate ran despite list-item blocked-by-scope report (stat err=%v)", err)
+	}
+}
+
+func TestVerifyNoTestsTextExpectationNoRunFails(t *testing.T) { // round-1 E4/F2; mutation: text-path condition false
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	script := writeFakeGateScript(t, dir, "", "testing: warning: no tests to run\nPASS\n")
+	brief := verifyBrief(dir, "Verify: "+script+" test ./x/ -run '^TestMissing$' → PASS")
+	f := newVerifyFixture(t, metricsImplementerRoster, metricsImplementerReport, brief)
+	out, _, _, code := f.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	items := verifyItems(t, verifyDoneLine(t, out))
+	if len(items) != 1 {
+		t.Fatalf("want 1 item, got %v", items)
+	}
+	assertStatus(t, items[0], "failed", "no test matched -run")
+}
+
+func TestVerifySkipFilesChangedNonePlusRealFileRuns(t *testing.T) { // round-1 E5/F2; mutation: len(items) >= 1
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	brief := verifyBrief(dir, "Verify: touch "+marker+" → ok")
+	report := "# Report\n\n## Files changed\n\nNone\n- `internal/wait/verify.go` — touched\n"
+	f := newVerifyFixture(t, metricsImplementerRoster, report, brief)
+	out, _, _, code := f.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	items := verifyItems(t, verifyDoneLine(t, out))
+	if len(items) != 1 {
+		t.Fatalf("want 1 item, got %v", items)
+	}
+	assertVerified(t, items[0], 7, "touch "+marker)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a None-plus-real-file report did not run its Verify line: %v", err)
+	}
+}
+
+func TestVerifyNoTestsJSONRanVerified(t *testing.T) { // round-1 E6/F3 ran; mutation: ignore -json
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	stdout := "{\"Action\":\"run\",\"Package\":\"example/x\",\"Test\":\"TestThing\"}\n" +
+		"{\"Action\":\"pass\",\"Package\":\"example/x\",\"Test\":\"TestThing\",\"Elapsed\":0}\n" +
+		"{\"Action\":\"output\",\"Package\":\"example/x\",\"Output\":\"testing: warning: no tests to run\\n\"}\n" +
+		"{\"Action\":\"pass\",\"Package\":\"example/x\",\"Elapsed\":0.01}\n" +
+		"not a json line\n"
+	script := writeFakeGateScript(t, dir, stdout, "")
+	brief := verifyBrief(dir, "Verify: "+script+" test ./x/ -json -run '^TestThing$' → ok")
+	f := newVerifyFixture(t, metricsImplementerRoster, metricsImplementerReport, brief)
+	out, _, _, code := f.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	items := verifyItems(t, verifyDoneLine(t, out))
+	if len(items) != 1 {
+		t.Fatalf("want 1 item, got %v", items)
+	}
+	assertVerified(t, items[0], 7, script+" test ./x/ -json -run '^TestThing$'")
+}
+
+func TestVerifyNoTestsJSONNoRunFails(t *testing.T) { // round-1 E6/F3 no-run; mutation: ignore -json package events
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	stdout := "{\"Action\":\"run\",\"Package\":\"example/x\"}\n" +
+		"{\"Action\":\"output\",\"Package\":\"example/x\",\"Output\":\"testing: warning: no tests to run\\n\"}\n" +
+		"{\"Action\":\"pass\",\"Package\":\"example/x\",\"Elapsed\":0.01}\n"
+	script := writeFakeGateScript(t, dir, stdout, "")
+	brief := verifyBrief(dir, "Verify: "+script+" test ./x/ -json -run '^TestMissing$' → ok")
+	f := newVerifyFixture(t, metricsImplementerRoster, metricsImplementerReport, brief)
+	out, _, _, code := f.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	items := verifyItems(t, verifyDoneLine(t, out))
+	if len(items) != 1 {
+		t.Fatalf("want 1 item, got %v", items)
+	}
+	assertStatus(t, items[0], "failed", "no test matched -run")
+}

@@ -33,6 +33,7 @@ import (
 	"github.com/djalmajr/soho/internal/gate"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/reportscan"
 )
 
 const (
@@ -489,7 +490,7 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 				if !ok {
 					return verifyItem(v, "not-run", "gate evidence unreadable")
 				}
-				if verifyNoTestRan(output) {
+				if verifyNoTestRanForCommand(v.Command, output) {
 					return verifyItem(v, "failed", "no test matched -run")
 				}
 			}
@@ -503,7 +504,7 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 		return verifyItem(v, "not-run", "gate evidence unreadable")
 	}
 	if strings.Contains(string(stdout)+string(stderr), v.Text) {
-		if res.NativeExit == 0 && verifyGoTestRunCommand(v.Command) && verifyNoTestRan(string(stdout)+string(stderr)) {
+		if res.NativeExit == 0 && verifyGoTestRunCommand(v.Command) && verifyNoTestRanForCommand(v.Command, string(stdout)+string(stderr)) {
 			return verifyItem(v, "failed", "no test matched -run")
 		}
 		return verifyItem(v, "verified", "")
@@ -577,6 +578,57 @@ func verifyGoTestRunCommand(command string) bool {
 	return hasRun && hasTest
 }
 
+// verifyGoTestJSONCommand reports whether a Verify: command's go test
+// arguments include -json.
+func verifyGoTestJSONCommand(command string) bool {
+	for _, field := range strings.Fields(command) {
+		if field == "-json" || field == "--json" || strings.HasPrefix(field, "-json=") || strings.HasPrefix(field, "--json=") {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyNoTestRanForCommand decides the no-run from the command's output
+// form: -json output is read from its JSON events, anything else keeps the
+// text rules of verifyNoTestRan.
+func verifyNoTestRanForCommand(command, output string) bool {
+	if verifyGoTestJSONCommand(command) {
+		return verifyNoTestRanJSON(output)
+	}
+	return verifyNoTestRan(output)
+}
+
+// verifyNoTestRanJSON reports whether -json gate output ran no test: at
+// least one run/pass/fail event with a non-empty Test field means a test
+// ran; lines that do not parse as JSON are ignored, and a package-level
+// run/pass/fail event with no test event at all is a no-run.
+func verifyNoTestRanJSON(output string) bool {
+	ran := false
+	seen := false
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var event struct {
+			Action string `json:"Action"`
+			Test   string `json:"Test"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &event); err != nil {
+			continue
+		}
+		switch event.Action {
+		case "run", "pass", "fail":
+			seen = true
+			if event.Test != "" {
+				ran = true
+			}
+		}
+	}
+	return seen && !ran
+}
+
 // verifyNoTestRan reports whether gate output shows that no package ran a
 // test (SOH-676): every package line is `ok … [no tests to run]` or
 // `? … [no test files]`, or the output carries `testing: warning: no tests
@@ -621,21 +673,19 @@ func verifyReportText(sd, agent, report string) string {
 }
 
 // verifyReportSkipReason is the SOH-670 skip: "" when the report changed
-// something, else the not-run reason every line takes. A `blocked-by-scope:`
-// line at the start of a line outside fenced code blocks the report; a
-// `## Files changed` section whose only item is `None` (case-insensitive)
-// changed nothing.
+// something, else the not-run reason every line takes. A scope block as
+// read by the canonical reportscan.BlockedByScope (the reader wait
+// publishes as blocked_by_scope) blocks the report; a `## Files changed`
+// section whose only item is `None` (case-insensitive) changed nothing.
 func verifyReportSkipReason(text string) string {
 	if text == "" {
 		return ""
 	}
+	if len(reportscan.BlockedByScope(text)) > 0 {
+		return "report is blocked by scope"
+	}
 	lines := strings.Split(text, "\n")
 	mask := verifyFenceMask(lines)
-	for i, line := range lines {
-		if !mask[i] && strings.HasPrefix(strings.TrimSuffix(line, "\r"), "blocked-by-scope:") {
-			return "report is blocked by scope"
-		}
-	}
 	for i, line := range lines {
 		if mask[i] {
 			continue
