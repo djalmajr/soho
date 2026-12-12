@@ -33,6 +33,7 @@ import (
 	"github.com/djalmajr/soho/internal/gate"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/reportscan"
 )
 
 const (
@@ -153,6 +154,13 @@ func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.
 			sendWarning("verify: could not claim the report of '" + agent + "': " + err.Error())
 		}
 		return verifySummary{}
+	}
+	// SOH-670: a report that changed nothing runs no line. The claim above
+	// is still taken, so a later settle does not run them either.
+	if reason := verifyReportSkipReason(verifyReportText(sd, agent, report)); reason != "" {
+		items := allVerifyItems(verifies, reason)
+		line.Set("verify", items)
+		return summarizeVerify(items, "")
 	}
 	items, logDir := runVerifyItems(sd, agent, body, verifies, child, ctx, env)
 	line.Set("verify", items)
@@ -477,6 +485,15 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 	}
 	if v.Expect == "exit" {
 		if res.NativeExit == v.ExitCode {
+			if res.NativeExit == 0 && verifyGoTestRunCommand(v.Command) {
+				output, ok := readGateOutput(prefix)
+				if !ok {
+					return verifyItem(v, "not-run", "gate evidence unreadable")
+				}
+				if verifyNoTestRanForCommand(v.Command, output) {
+					return verifyItem(v, "failed", "no test matched -run")
+				}
+			}
 			return verifyItem(v, "verified", "")
 		}
 		return verifyItem(v, "failed", fmt.Sprintf("exit %d, expected %d", res.NativeExit, v.ExitCode))
@@ -487,6 +504,9 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 		return verifyItem(v, "not-run", "gate evidence unreadable")
 	}
 	if strings.Contains(string(stdout)+string(stderr), v.Text) {
+		if res.NativeExit == 0 && verifyGoTestRunCommand(v.Command) && verifyNoTestRanForCommand(v.Command, string(stdout)+string(stderr)) {
+			return verifyItem(v, "failed", "no test matched -run")
+		}
 		return verifyItem(v, "verified", "")
 	}
 	return verifyItem(v, "failed", "output lacks "+v.Text)
@@ -524,6 +544,185 @@ func readGateResult(path string) (gateResult, error) {
 		return gateResult{}, err
 	}
 	return res, nil
+}
+
+// readGateOutput reads a gate run's stdout plus stderr evidence.
+func readGateOutput(prefix string) (string, bool) {
+	stdout, outErr := os.ReadFile(prefix + ".stdout")
+	stderr, errErr := os.ReadFile(prefix + ".stderr")
+	if outErr != nil || errErr != nil {
+		return "", false
+	}
+	return string(stdout) + string(stderr), true
+}
+
+// verifyGoTestRunCommand reports whether a Verify: command is a go test run
+// filtered by -run (SOH-676): the direct `go test` form, or a contained
+// wrapper whose arguments carry the literal token `test` followed by more
+// arguments and a `-run` flag among them.
+func verifyGoTestRunCommand(command string) bool {
+	fields := strings.Fields(command)
+	if len(fields) >= 2 && fields[0] == "go" && fields[1] == "test" {
+		return true
+	}
+	hasRun := false
+	hasTest := false
+	for i, field := range fields {
+		if field == "-run" || strings.HasPrefix(field, "-run=") || field == "--run" || strings.HasPrefix(field, "--run=") {
+			hasRun = true
+		}
+		if field == "test" && i+1 < len(fields) {
+			hasTest = true
+		}
+	}
+	return hasRun && hasTest
+}
+
+// verifyGoTestJSONCommand reports whether a Verify: command's go test
+// arguments include -json.
+func verifyGoTestJSONCommand(command string) bool {
+	for _, field := range strings.Fields(command) {
+		if field == "-json" || field == "--json" || strings.HasPrefix(field, "-json=") || strings.HasPrefix(field, "--json=") {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyNoTestRanForCommand decides the no-run from the command's output
+// form: -json output is read from its JSON events, anything else keeps the
+// text rules of verifyNoTestRan.
+func verifyNoTestRanForCommand(command, output string) bool {
+	if verifyGoTestJSONCommand(command) {
+		return verifyNoTestRanJSON(output)
+	}
+	return verifyNoTestRan(output)
+}
+
+// verifyNoTestRanJSON reports whether -json gate output ran no test: at
+// least one run/pass/fail event with a non-empty Test field means a test
+// ran; lines that do not parse as JSON are ignored, and a package-level
+// run/pass/fail event with no test event at all is a no-run.
+func verifyNoTestRanJSON(output string) bool {
+	ran := false
+	seen := false
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var event struct {
+			Action string `json:"Action"`
+			Test   string `json:"Test"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &event); err != nil {
+			continue
+		}
+		switch event.Action {
+		case "run", "pass", "fail":
+			seen = true
+			if event.Test != "" {
+				ran = true
+			}
+		}
+	}
+	return seen && !ran
+}
+
+// verifyNoTestRan reports whether gate output shows that no package ran a
+// test (SOH-676): every package line is `ok … [no tests to run]` or
+// `? … [no test files]`, or the output carries `testing: warning: no tests
+// to run`, and no `ok …` line without `[no tests to run]` exists. A run
+// where at least one package ran tests is not a no-run.
+func verifyNoTestRan(output string) bool {
+	ran := false
+	noTest := false
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if strings.Contains(trimmed, "testing: warning: no tests to run") {
+			noTest = true
+			continue
+		}
+		isOK := strings.HasPrefix(trimmed, "ok ") || strings.HasPrefix(trimmed, "ok\t")
+		isUnknown := strings.HasPrefix(trimmed, "? ") || strings.HasPrefix(trimmed, "?\t")
+		if !isOK && !isUnknown {
+			continue
+		}
+		if strings.Contains(trimmed, "[no tests to run]") || strings.Contains(trimmed, "[no test files]") {
+			noTest = true
+			continue
+		}
+		if isOK {
+			ran = true
+		}
+	}
+	if ran {
+		return false
+	}
+	return noTest
+}
+
+// verifyReportText reads the settled report's text for the SOH-670 skip
+// check; an unreadable report reads as empty and runs its lines as today.
+func verifyReportText(sd, agent, report string) string {
+	text, err := core.ReadReportText(sd, agent, report)
+	if err != nil {
+		return ""
+	}
+	return text
+}
+
+// verifyReportSkipReason is the SOH-670 skip: "" when the report changed
+// something, else the not-run reason every line takes. A scope block as
+// read by the canonical reportscan.BlockedByScope (the reader wait
+// publishes as blocked_by_scope) blocks the report; a `## Files changed`
+// section whose only item is `None` (case-insensitive) changed nothing.
+func verifyReportSkipReason(text string) string {
+	if text == "" {
+		return ""
+	}
+	if len(reportscan.BlockedByScope(text)) > 0 {
+		return "report is blocked by scope"
+	}
+	lines := strings.Split(text, "\n")
+	mask := verifyFenceMask(lines)
+	for i, line := range lines {
+		if mask[i] {
+			continue
+		}
+		m := completeHeading.FindStringSubmatch(strings.TrimRight(line, "\r"))
+		if m == nil || strings.ToLower(strings.TrimSpace(m[2])) != "files changed" {
+			continue
+		}
+		items := []string{}
+		for j := i + 1; j < len(lines); j++ {
+			if !mask[j] && completeHeading.MatchString(strings.TrimRight(lines[j], "\r")) {
+				break
+			}
+			if mask[j] {
+				continue
+			}
+			if item := strings.TrimSpace(lines[j]); item != "" {
+				items = append(items, item)
+			}
+		}
+		if len(items) == 1 && verifyNoneItem(items[0]) {
+			return "report changed nothing"
+		}
+		return ""
+	}
+	return ""
+}
+
+// verifyNoneItem reports whether one Files changed item is just `None`:
+// an optional list marker and backticks around it do not change that.
+func verifyNoneItem(item string) bool {
+	item = strings.TrimSpace(item)
+	for _, marker := range []string{"- ", "* ", "+ "} {
+		item = strings.TrimPrefix(item, marker)
+	}
+	item = strings.Trim(strings.TrimSpace(item), "`")
+	return strings.EqualFold(item, "none")
 }
 
 // verifyItem is one entry of the wait line's verify array (decision 7): the

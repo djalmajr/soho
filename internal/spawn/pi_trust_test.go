@@ -85,7 +85,7 @@ func TestSpawnHcPiTrustDialog(t *testing.T) {
 				if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) || !strings.Contains(out.String(), piTrustScreen) {
 					t.Fatalf("missing status or screen: %s", out)
 				}
-				warning := fmt.Sprintf("spawn: pi 'reviewer' is waiting at its \"Trust project folder?\" dialog for %s; answer it in that terminal, or pass --approve after -- to trust project-local files for this run", cwd)
+				warning := fmt.Sprintf("spawn: pi 'reviewer' is waiting at its \"Trust project folder?\" dialog for %s; answer it in that terminal, spawn with --approvals full (pi gets --approve), or pass --approve after -- to trust project-local files for this run", cwd)
 				if !strings.Contains(stderr.String(), warning) {
 					t.Fatalf("missing warning %q: %s", warning, stderr)
 				}
