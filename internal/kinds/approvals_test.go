@@ -12,7 +12,7 @@ func TestKindUnsandboxedApprovalArgs(t *testing.T) {
 		"claude":   {"--permission-mode", "bypassPermissions", "--settings", `{"enableAllProjectMcpServers":true}`},
 		"grok":     {"--permission-mode", "bypassPermissions", "--always-approve"},
 		"agy":      {"--dangerously-skip-permissions"},
-		"opencode": {"--auto"}, "pi": nil,
+		"opencode": {"--auto"}, "pi": {"--approve"},
 	}
 	edits := map[string][]string{
 		"claude": {"--permission-mode", "acceptEdits"},
