@@ -82,11 +82,18 @@ func observeOMPStart(o spawnOptions, svc transport.Services, deadline time.Time)
 	}
 	readAgent := func() ompStartupAgent {
 		agent, ok := readOMPAgent(ctx, svc.Legacy, target.ID, call())
+		if !ok {
+			// A transport may end the call at its own truncated timeout
+			// just before this context's deadline; the passed context,
+			// not the wall clock at the moment of the failure, decides
+			// whether the startup window expired.
+			if ctx.Err() != nil {
+				expired()
+			}
+			unverified("the launched agent could not be observed")
+		}
 		if !time.Now().Before(deadline) {
 			expired()
-		}
-		if !ok {
-			unverified("the launched agent could not be observed")
 		}
 		return agent
 	}
@@ -106,11 +113,14 @@ func observeOMPStart(o spawnOptions, svc transport.Services, deadline time.Time)
 	}
 	for {
 		screen := svc.Runtime.Read(ctx, target, transport.Read{Source: startup.SourceVisible}, call())
+		if screen.Err != nil || !screen.Valid || (!waitingForAnimation && strings.TrimSpace(screen.Value) == "") {
+			if ctx.Err() != nil {
+				expired()
+			}
+			unverified("the visible screen could not be verified")
+		}
 		if !time.Now().Before(deadline) {
 			expired()
-		}
-		if screen.Err != nil || !screen.Valid || (!waitingForAnimation && strings.TrimSpace(screen.Value) == "") {
-			unverified("the visible screen could not be verified")
 		}
 		checkAgent()
 		if waitingForAnimation && (startup.OMPSetupWizard(screen.Value) || startup.OMPStartupComposer(screen.Value)) ||
