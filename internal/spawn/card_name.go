@@ -28,9 +28,9 @@ var cardFunctions = map[string]string{
 	"sub-orchestrator":     "orch",
 }
 
-// cardNamePattern is the roster naming pattern spawn advises: a subject
-// followed by one known function and an optional numeric collision suffix.
-var cardNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*-(impl|crit|rev|sec|scout|res|test|doc|ui|val|task|insp|orch)(-[0-9]+)?$`)
+// cardNamePattern is the roster naming pattern spawn advises: a hyphen-joined
+// subject followed by one known function and an optional qualifier token.
+var cardNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*-(impl|crit|rev|sec|scout|res|test|doc|ui|val|task|insp|orch|smoke)(-[a-z0-9]+)?$`)
 
 // CardAgentName derives <subject>-<function> from a card key and a role. The
 // subject is the key lowercased with every character outside [a-z0-9] removed;
