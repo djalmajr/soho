@@ -1408,14 +1408,13 @@ func TestHCNativeModelProfile(t *testing.T) {
 func TestDispatchHcPiNotReceivedNamesScreenProviderError(t *testing.T) {
 	cases := []struct {
 		name, kind, screen, wantCause string
-		noRead                        bool // the kind must not earn a screen read at all
 	}{
 		{name: "key error on screen", screen: "starting pi\nError: No API key found for opencode-go.\n", wantCause: "Error: No API key found for opencode-go."},
 		{name: "last matching line wins", screen: "Error: No API key found for old.\nx\nError: Failed to resolve API key for provider\n", wantCause: "Error: Failed to resolve API key for provider"},
 		{name: "clean screen unchanged", screen: "pi idle\n"},
 		{name: "read failure unchanged", screen: ""},
 		{name: "secret on the line is redacted", screen: "Error: No API key found for opencode-go api_key=sk-abc123def\n", wantCause: "Error: No API key found for opencode-go api_key=[redacted]"},
-		{name: "other kinds keep no read", kind: "grok", screen: "Error: No API key found for opencode-go.\n", noRead: true},
+		{name: "other kinds name no pi key error", kind: "grok", screen: "Error: No API key found for opencode-go.\n"}, // SOH-721: other kinds read the screen once, and a pi key-error line is not a quota or provider error for them
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1466,13 +1465,6 @@ func TestDispatchHcPiNotReceivedNamesScreenProviderError(t *testing.T) {
 				}
 			} else if !strings.Contains(errText, warnLine) {
 				t.Fatalf("stderr=%q, want %q", errText, warnLine)
-			}
-			if tc.noRead {
-				for _, c := range f.hcCalls(t) {
-					if len(c.Argv) > 0 && c.Argv[0] == "read" && len(c.Argv) > 1 && c.Argv[1] == "worker" {
-						t.Fatalf("not-received read the %s worker's screen: %v", kind, c.Argv)
-					}
-				}
 			}
 			f.assertHcNeverTouchedHerdr(t)
 		})

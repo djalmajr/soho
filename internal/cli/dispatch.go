@@ -3370,8 +3370,15 @@ func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, si
 	// a line leaves the result exactly as it was.
 	cause := ""
 	selectorMsg := ""
-	if kind == "pi" && len(knownSeq) == 0 {
-		cause, selectorMsg = piNotReceivedScreen(env, agent)
+	if len(knownSeq) == 0 {
+		if kind == "pi" {
+			cause, selectorMsg = piNotReceivedScreen(env, agent)
+		} else {
+			// SOH-721: every other kind names a quota or provider-error
+			// line on its screen the same way; the pi path above stays
+			// first and unchanged.
+			cause = notReceivedScreenCause(env, agent)
+		}
 	}
 	obj := jsonjs.O("wait_status", "not-received", "agent", agent, "role", role, "kind", kind, "composed_prompt", composed, "report", report, "task_report", taskReport, "report_exists", nonEmpty(report))
 	if cause != "" {
@@ -3412,6 +3419,28 @@ func piNotReceivedScreen(env platform.Env, agent string) (cause, selectorMsg str
 		return "", ""
 	}
 	return text.SanitizeCause(text.RedactSecrets(line)), ""
+}
+
+// notReceivedScreenCause is SOH-721's non-pi twin of the naming above:
+// one visible read through the same one-shot backend, then the quota
+// classifier, then the provider-error classifier, each of which already
+// returns the matched line sanitized and secret-redacted. It passes an
+// empty state because the read carries no state word (the probe's
+// QuotaDetect("idle", ...) precedent); both classifiers' own line rules
+// still apply. Empty when the read fails or no line matches, leaving the
+// result exactly as it was.
+func notReceivedScreenCause(env platform.Env, agent string) string {
+	screen, ok := piFailureScreen(env, agent)
+	if !ok || screen == "" {
+		return ""
+	}
+	if q := provider.QuotaDetect("", screen); q != nil && len(q) > 0 && q[0] != "" {
+		return text.SanitizeCause(q[0])
+	}
+	if d := provider.ProviderDetect("", screen); d != nil && d.Status == "provider-error" {
+		return text.SanitizeCause(d.Cause)
+	}
+	return ""
 }
 
 // piLoginFailureMessage is the submit-failed twin of piNotReceivedScreen:
