@@ -351,7 +351,7 @@ func matchLayerResult(rest string) (result, reason string, ok bool) {
 		if rest == candidate || rest == candidate+"." {
 			return candidate, "", true
 		}
-		for _, separator := range []string{": ", " — ", " – ", " ("} {
+		for _, separator := range []string{": ", ". ", " — ", " – ", " ("} {
 			if !strings.HasPrefix(rest, candidate+separator) {
 				continue
 			}
