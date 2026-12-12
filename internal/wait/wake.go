@@ -127,9 +127,10 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	// below, once the stopped wakes name them.
 	requested := agents
 	agents = nil
+	workspaceEnv := derivedWorkspaceEnv(ctx, env, cwd)
 	alreadyComplete := make(map[string]bool)
 	for _, agent := range requested {
-		if report, complete := alreadyCompleteReport(sd, agent); complete {
+		if report, complete := alreadyCompleteReport(sd, agent, ctx, workspaceEnv); complete {
 			alreadyComplete[agent] = true
 			jsonLine(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
 			continue
@@ -189,7 +190,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	var carried []string
 	if !add {
 		for _, agent := range unwatchedWakeAgents(stopped.agents, requested, sd) {
-			if report, complete := alreadyCompleteReport(sd, agent); complete {
+			if report, complete := alreadyCompleteReport(sd, agent, ctx, workspaceEnv); complete {
 				alreadyComplete[agent] = true
 				jsonLine(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
 				continue
@@ -600,7 +601,17 @@ func wakeRecordedAgents(dir *os.Root, name string, info os.FileInfo) []string {
 // (reportCompleteForTask) or the atomic completion marker with its shape
 // where the role declares one (atomicReportFinished). A missing,
 // unreadable, empty, .part or still-partial report is never complete.
-func alreadyCompleteReport(sd, agent string) (string, bool) {
+// The precedence mirrors the foreground wait: an active collaboration on
+// the agent's roster pane (readCollaboration) and a failed submission
+// (submitFailureState) both come before the report tests, so a stale
+// complete report in either state is never already-complete.
+func alreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env) (string, bool) {
+	if _, ok := readCollaboration(sd, field(strings.Split(core.RosterLine(sd, agent), "\t"), 1), ctx, workspaceEnv, "", nil); ok {
+		return "", false
+	}
+	if submitFailureState(sd, agent, nil) != "" {
+		return "", false
+	}
 	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
 	if report == "" || strings.HasSuffix(report, ".part") {
 		return "", false

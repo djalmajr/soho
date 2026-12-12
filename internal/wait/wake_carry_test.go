@@ -7,13 +7,16 @@ package wait
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -299,5 +302,176 @@ func TestWakeAlreadyCompleteCarriedAgentExcluded(t *testing.T) {
 	}
 	if len(conn.runs(t)) != 1 {
 		t.Fatalf("runs=%v, want one child", conn.runs(t))
+	}
+}
+
+// E1: an agent in an active collaboration (reviewing) whose report on disk
+// is complete is not already-complete — the foreground wait would keep it
+// pending as collaborating, so the wake arms it. The finished control names
+// the same complete report already-complete, so the collaboration is the
+// only discriminating variable.
+func TestWakeAlreadyCompleteCollaborationReviewing(t *testing.T) {
+	complete := func(t *testing.T, phase string) bool {
+		t.Helper()
+		f, report := activeStatusFixture(t, collabFixtureOptions{workspaceID: "ws", policyMode: "policy"}, phase, "received")
+		if err := os.WriteFile(report, []byte("# Report\n\n## Files changed\n\n- x\n\n<!-- soho:report-complete -->\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, done := alreadyCompleteReport(f.sd, "author", f.ctx, func() platform.Env { return f.env })
+		return done
+	}
+	if complete(t, collaboration.Reviewing) {
+		t.Fatal("reviewing agent with a complete report counted already-complete")
+	}
+	if !complete(t, collaboration.Finished) {
+		t.Fatal("finished agent with a complete report not counted already-complete")
+	}
+}
+
+// E1 (cmdWake): the same precedence arms the collaborating agent instead of
+// answering already-complete/not-armed with no watcher started.
+func TestWakeCollaborationCompleteReportArmed(t *testing.T) {
+	f, conn := wakeCarryFixture(t, map[string]string{})
+	writeCurrentReport(t, f, "a1", wakeCarryCompleteBody)
+	f.env["HERDR_WORKSPACE_ID"] = "sW"
+	cwd, err := filepath.EvalSymlinks(f.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := collaboration.Store{StateDir: f.sd}
+	created, err := store.Create(collaboration.Assignment{
+		Author: collaboration.Participant{
+			Name: "a1", Pane: "p0a", Role: "implementer", Kind: "claude",
+			Family: "anthropic", Started: "2026-10-04T12:00:00Z", Model: "claude-sonnet-4-5",
+			Session: collaboration.Hash([]byte("pi\x00s-1")), Cwd: cwd,
+		},
+		Reviewer: collaboration.Participant{
+			Name: "a2", Pane: "p0b", Role: "reviewer", Kind: "grok",
+			Family: "xai", Started: "2026-10-04T12:00:05Z", Model: "grok-4",
+			Session: collaboration.Hash([]byte("pi\x00s-2")), Cwd: cwd,
+		},
+		Workspace: "sW", Root: cwd, BriefHash: "0", Paths: []string{cwd}, MaxRounds: 3,
+	})
+	if err != nil {
+		t.Fatalf("seed collaboration: %v", err)
+	}
+	if _, err := store.Update(created.ID, created.Generation, func(a *collaboration.Assignment) error {
+		a.Phase = collaboration.Reviewing
+		a.Round = 1
+		a.Revision = "rev-1"
+		return nil
+	}); err != nil {
+		t.Fatalf("set reviewing phase: %v", err)
+	}
+	code, msg, out, stderr := f.cmd(t, "a1", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q stderr=%q out=%q, want armed", code, msg, stderr, out)
+	}
+	if strings.Contains(out, "already-complete") {
+		t.Fatalf("collaborating agent counted already-complete: %q", out)
+	}
+	arm := wakeJSON(t, out)
+	if got := stringsOf(arm["agents"]); !reflect.DeepEqual(got, []string{"a1"}) {
+		t.Fatalf("agents=%v, want [a1] armed (line %v)", got, arm)
+	}
+	if len(conn.runs(t)) != 1 {
+		t.Fatalf("runs=%v, want one child", conn.runs(t))
+	}
+}
+
+// E2: a failed submission state with an old complete report is armed, never
+// already-complete — the foreground wait settles it as not-received from the
+// marker, not from the previous task's report.
+func TestWakeSubmitFailureCompleteReportArmed(t *testing.T) {
+	f, conn := wakeCarryFixture(t, map[string]string{})
+	writeCurrentReport(t, f, "a1", wakeCarryCompleteBody)
+	marker := fmt.Sprintf("123 %s -\n", strings.Repeat("a", 64))
+	if err := os.MkdirAll(filepath.Join(f.sd, "wait"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "wait", "a1.submit-failed"), []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, msg, out, stderr := f.cmd(t, "a1", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q stderr=%q out=%q, want armed", code, msg, stderr, out)
+	}
+	if strings.Contains(out, "already-complete") {
+		t.Fatalf("failed-submission agent counted already-complete: %q", out)
+	}
+	arm := wakeJSON(t, out)
+	if got := stringsOf(arm["agents"]); !reflect.DeepEqual(got, []string{"a1"}) {
+		t.Fatalf("agents=%v, want [a1] armed (line %v)", got, arm)
+	}
+	if len(conn.runs(t)) != 1 {
+		t.Fatalf("runs=%v, want one child", conn.runs(t))
+	}
+}
+
+// E3: a report complete by its recorded role shape alone (an implementer's
+// `## Files changed`, no completion marker) is already-complete.
+func TestWakeAlreadyCompleteRoleShapeOnly(t *testing.T) {
+	f, conn := wakeCarryFixture(t, map[string]string{})
+	roster := "a1\tp0a\tclaude\timplementer\n" +
+		"a2\tp0a\tclaude\tnorole\n" +
+		"a3\tp0a\tclaude\tnorole\n"
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report := writeCurrentReport(t, f, "a1", "# Report\n\n## Files changed\n\n- x\n")
+	code, msg, out, stderr := f.cmd(t, "a1", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q stderr=%q, want exit 0", code, msg, stderr)
+	}
+	lines := wakeJSONLines(t, out)
+	if len(lines) != 2 {
+		t.Fatalf("lines=%v, want already-complete + not-armed", lines)
+	}
+	if lines[0]["agent"] != "a1" || lines[0]["status"] != "already-complete" || lines[0]["report"] != report {
+		t.Fatalf("already-complete line=%v, want a1 report %s", lines[0], report)
+	}
+	if lines[1]["wake"] != "not-armed" {
+		t.Fatalf("not-armed line=%v", lines[1])
+	}
+	if len(conn.runs(t)) != 0 {
+		t.Fatalf("runs=%v, want no child started", conn.runs(t))
+	}
+}
+
+// E4: a complete requested agent that the replaced wake also recorded is
+// named already-complete exactly once — the requested set excludes it from
+// the carry candidates.
+func TestWakeCompleteRequestedInReplacedWakeNamedOnce(t *testing.T) {
+	f, conn := wakeCarryFixture(t, map[string]string{"t9": "a1\n"})
+	writeCurrentReport(t, f, "a1", wakeCarryCompleteBody)
+	code, msg, out, stderr := f.cmd(t, "a1", "a3", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q stderr=%q out=%q", code, msg, stderr, out)
+	}
+	lines := wakeJSONLines(t, out)
+	complete := 0
+	for _, line := range lines {
+		if line["status"] == "already-complete" {
+			complete++
+			if line["agent"] != "a1" {
+				t.Fatalf("already-complete line=%v, want only a1", line)
+			}
+		}
+	}
+	if complete != 1 {
+		t.Fatalf("already-complete lines=%d, want exactly 1 (out %q)", complete, out)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("lines=%v, want already-complete + armed", lines)
+	}
+	arm := lines[1]
+	if got := stringsOf(arm["agents"]); !reflect.DeepEqual(got, []string{"a3"}) {
+		t.Fatalf("agents=%v, want [a3] only (line %v)", got, arm)
+	}
+	if _, ok := arm["carried"]; ok {
+		t.Fatalf("complete requested agent carried again: %v", arm)
+	}
+	if len(conn.runs(t)) != 1 {
+		t.Fatalf("runs=%v, want one child for a3", conn.runs(t))
 	}
 }
