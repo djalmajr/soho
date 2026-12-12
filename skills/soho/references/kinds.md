@@ -63,15 +63,17 @@ For Codex, `full` keeps the `workspace-write` sandbox (`.git` read-only) and onl
 | `ask` | no flags | no flags | no flags | no flags | no flags | no flags | `--permission-mode ask` |
 | `edits` | `--permission-mode acceptEdits` | `-s workspace-write -a on-request` | `--permission-mode acceptEdits` | `--mode accept-edits` | warning, no flags | warning, no flags | refused: fx has no edits approval mode (ask\|auto\|full) |
 | `auto` | `--permission-mode auto` | `--approve-for-me` | `--permission-mode auto` | `--mode auto` | no flags | `--auto` | `--permission-mode auto` |
-| `full` | `--permission-mode bypassPermissions --settings {"enableAllProjectMcpServers":true}` | `-s workspace-write -a never` | `--permission-mode bypassPermissions --always-approve` | `--dangerously-skip-permissions` | no flags | `--auto` | `--permission-mode full-access` |
-| `unsandboxed` | `--permission-mode bypassPermissions --settings {"enableAllProjectMcpServers":true}` | `-s danger-full-access -a never` | warning, runs as full: `--permission-mode bypassPermissions --always-approve` | warning, runs as full: `--dangerously-skip-permissions` | warning, runs as full | warning, runs as full: `--auto` | `--permission-mode full-access` |
+| `full` | `--permission-mode bypassPermissions --settings {"enableAllProjectMcpServers":true}` | `-s workspace-write -a never` | `--permission-mode bypassPermissions --always-approve` | `--dangerously-skip-permissions` | `--approve` | `--auto` | `--permission-mode full-access` |
+| `unsandboxed` | `--permission-mode bypassPermissions --settings {"enableAllProjectMcpServers":true}` | `-s danger-full-access -a never` | warning, runs as full: `--permission-mode bypassPermissions --always-approve` | warning, runs as full: `--dangerously-skip-permissions` | warning, runs as full: `--approve` | warning, runs as full: `--auto` | `--permission-mode full-access` |
 <!-- approvals-table:end -->
 
 `approvals: edits` maps to claude `--permission-mode acceptEdits`, codex `-s workspace-write -a on-request`, grok `--permission-mode acceptEdits`, agy `--mode accept-edits`. `pi` and `opencode` have no edits mode: spawn warns, the mode is a no-op (pi) or refused in the mapping (opencode).
 
 `approvals: unsandboxed` is the owner's explicit choice above `full`, never the default. Codex maps it to `-s danger-full-access -a never`; Claude keeps the `full` mapping. Grok, agy, pi and opencode retain their `full` arguments and warn `<kind> has no separate sandbox switch; approvals=unsandboxed runs as full`; that fallback does not establish sandbox removal. `doctor` warns for each effective `approvals`, `role.<role>.approvals` or `lane.<lane>.approvals` key set to `unsandboxed`, identifying the owner's choice. Initial prompts and amendments omit all Codex sandbox notes when roster column 10 records `unsandboxed`; native args appended after the approval mapping can still change the CLI's sandbox.
 
-Not bypassed by the skill (pass after `--` if you accept it): Codex `--dangerously-bypass-hook-trust`; first-visit workspace-trust dialogs.
+For `pi`, `full` and `unsandboxed` pass `--approve`, which trusts the project-local files (`.pi/` extensions, including the managed `soho-inbound.ts`) for that run only, so a folder missing from `~/.pi/agent/trust.json` opens without the "Trust project folder?" dialog; `ask`, `edits` and `auto` keep the dialog, which spawn reports as blocked.
+
+Not bypassed by the skill (pass after `--` if you accept it): Codex `--dangerously-bypass-hook-trust`; first-visit workspace-trust dialogs of the other kinds.
 
 ## Codex sandbox limits (`-s workspace-write`)
 
