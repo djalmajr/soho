@@ -4,7 +4,9 @@
 // The workflow uses it to scope a pull request check: the packages that
 // contain changed .go files (or an embedded file under them), plus every
 // package in the module that imports one of them transitively, whether the
-// import is production, in-package test or external test. A change
+// import is production, in-package test or external test, plus any
+// whole-tree package (see wholeTreePackages) whenever the diff has a
+// Go-relevant change. A change
 // to go.mod, go.sum or .github/workflows/** makes every package affected,
 // and a diff with no Go-relevant change prints nothing (the caller then
 // runs no tests and passes). Uses git and go list -json ./... as child
@@ -34,6 +36,13 @@ type goPackage struct {
 	TestImports  []string `json:"TestImports"`
 	XTestImports []string `json:"XTestImports"`
 }
+
+// wholeTreePackages lists, relative to the module root, packages whose
+// tests inspect the whole source tree and import none of the packages they
+// inspect, so reverse-import expansion alone would miss them: archtest walks
+// every source file, and skills checks the file:line citations its
+// references make into internal/.
+var wholeTreePackages = []string{"internal/archtest", "skills"}
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
@@ -83,6 +92,7 @@ func run(args []string, stdout io.Writer) error {
 		return nil
 	}
 	affected := reverseExpansion(direct, packages)
+	addWholeTreePackages(affected, packages, root)
 
 	var out []string
 	for _, p := range packages {
@@ -97,6 +107,23 @@ func run(args []string, stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// addWholeTreePackages marks every listed package whose module-relative
+// directory is on wholeTreePackages as affected; an entry that go list does
+// not report (a later rename) is skipped.
+func addWholeTreePackages(affected map[string]bool, packages []goPackage, root string) {
+	for _, p := range packages {
+		rel, err := relativeDir(root, p.Dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range wholeTreePackages {
+			if rel == entry {
+				affected[p.ImportPath] = true
+			}
+		}
+	}
 }
 
 // allPackagesTrigger reports whether the diff touches go.mod, go.sum or
