@@ -10,7 +10,7 @@ import (
 // diffMergeDiscounted reports which of candidates an in-progress merge
 // brought in and the worker left unchanged, so the outside-Owned audit
 // does not charge the worker for them. It recomputes the merge with
-// `git merge-tree --write-tree HEAD MERGE_HEAD` (Git 2.38 or newer): a
+// `git merge-tree -z --write-tree HEAD MERGE_HEAD` (Git 2.38 or newer): a
 // candidate is discounted only when it is not in conflict in that merge
 // (nor still unmerged in the index), its tree entry exists in the merge
 // result (or the merge deleted it and the worker did not recreate it),
@@ -27,7 +27,7 @@ func diffMergeDiscounted(env platform.Env, tree string, root *os.Root, candidate
 	// merge-tree exits 1 when the recomputed merge has conflicts, so the
 	// shared gitOutput (success only) cannot judge this probe: accept
 	// 0 and 1 and read the tree OID and conflict list from stdout.
-	r := platform.RunCli("git", append([]string{"-C", tree}, "merge-tree", "--write-tree", "HEAD", "MERGE_HEAD"), platform.RunOptions{Env: CleanGitEnv(env), TimeoutMs: 5000})
+	r := platform.RunCli("git", append([]string{"-C", tree}, "merge-tree", "-z", "--write-tree", "HEAD", "MERGE_HEAD"), platform.RunOptions{Env: CleanGitEnv(env), TimeoutMs: 5000})
 	if r.NotFound || r.TimedOut || r.Error != "" || r.Status == nil || (*r.Status != 0 && *r.Status != 1) {
 		return nil, false
 	}
@@ -85,23 +85,23 @@ func diffMergeDiscounted(env platform.Env, tree string, root *os.Root, candidate
 	return discounted, true
 }
 
-// diffParseMergeTree reads `git merge-tree --write-tree` stdout: the
-// result tree OID on the first line, then one
-// "<mode> <oid> <stage>\t<path>" line per conflicted entry, ended by a
-// blank line before the informational messages. It returns "" when the
-// first line is not a tree OID.
+// diffParseMergeTree reads `git merge-tree -z --write-tree` stdout:
+// NUL-separated records whose first is the result tree OID, then one
+// "<mode> <oid> <stage>\t<path>" record per conflicted entry (the path
+// raw, never C-quoted), ended by an empty record before the
+// informational messages, which it does not parse. It returns "" when
+// the first record is not a tree OID.
 func diffParseMergeTree(out string) (string, map[string]bool) {
 	conflicted := map[string]bool{}
-	lines := strings.Split(out, "\n")
-	if len(lines) == 0 {
+	records := strings.Split(out, "\x00")
+	if len(records) == 0 {
 		return "", conflicted
 	}
-	oid := strings.TrimSpace(lines[0])
+	oid := strings.TrimSpace(records[0])
 	if !diffHeadRE.MatchString(oid) {
 		return "", conflicted
 	}
-	for _, line := range lines[1:] {
-		line = strings.TrimSuffix(line, "\r")
+	for _, line := range records[1:] {
 		if line == "" {
 			break
 		}
