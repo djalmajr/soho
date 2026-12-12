@@ -65,11 +65,17 @@ func twoAgentObserveFixture(t *testing.T) (*observeFixture, string) {
 	return o, otherReport
 }
 
-// hcGetPolls counts the recorded fake hc `get <agent> --json` polls.
-func hcGetPolls(t *testing.T, o *observeFixture, agent string) int {
-	t.Helper()
+// hcGetPolls counts the recorded fake hc `get <agent> --json` polls. It
+// runs in the writer goroutine, so it never fails the test: a calls file
+// that is missing or caught mid-write counts as no poll yet, and the next
+// tick reads it again.
+func hcGetPolls(o *observeFixture, agent string) int {
+	calls, err := fakecli.ReadCalls(filepath.Join(o.bin, "hc.calls.jsonl"))
+	if err != nil {
+		return 0
+	}
 	n := 0
-	for _, c := range o.hcCalls(t) {
+	for _, c := range calls {
 		if len(c.Argv) == 3 && c.Argv[0] == "get" && c.Argv[1] == agent && c.Argv[2] == "--json" {
 			n++
 		}
@@ -89,7 +95,7 @@ func writeReportsMidWait(t *testing.T, o *observeFixture, otherReport string, al
 		defer close(done)
 		deadline := time.Now().Add(4 * time.Second)
 		for time.Now().Before(deadline) {
-			if hcGetPolls(t, o, "other") >= 2 {
+			if hcGetPolls(o, "other") >= 2 {
 				break
 			}
 			time.Sleep(5 * time.Millisecond)
