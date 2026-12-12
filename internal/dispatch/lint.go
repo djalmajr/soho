@@ -615,7 +615,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 					roots = append(roots, root)
 				}
 			}
-			result.UnseenPaths = unseenPathWarnings(brief, body, workerTree, roots)
+			result.UnseenPaths = unseenPathWarningsWithEnv(brief, body, workerTree, roots, env)
 			result.Warnings = append(result.Warnings, result.UnseenPaths...)
 		}
 	}
@@ -1033,10 +1033,42 @@ func referenceLintFindings(body string, env platform.Env) []string {
 	return findings
 }
 
+// unseenPathWarnings is unseenPathWarningsWithEnv over the OS environment:
+// the existing callers and tests that carry no Env keep their signature.
 func unseenPathWarnings(brief, body, workerCwd string, roots []string) []string {
+	return unseenPathWarningsWithEnv(brief, body, workerCwd, roots, platform.EnvFromOS())
+}
+
+// baselineDeletedPaths returns the worker-tree relative paths deleted by
+// the diff from the declared Baseline to HEAD (SOH-610): a brief citing a
+// path the slice deleted is correct, not a stale citation. The baseline
+// crosses to Git as one argv operand after the option list (never a
+// shell); a ref starting with `-` is refused, so Git never reads it as an
+// option. A missing Baseline, a refused ref, or a failed/timed-out Git
+// call returns nil, and the caller warns as today.
+func baselineDeletedPaths(body, workerCwd string, env platform.Env) map[string]bool {
+	value, found := declaredBaselineValue(body)
+	if !found || value == "" || strings.HasPrefix(value, "-") {
+		return nil
+	}
+	res := ReferenceGit(env, "-C", workerCwd, "diff", "--name-only", "--diff-filter=D", value+"...HEAD")
+	if res.NotFound || res.TimedOut || res.Status == nil || *res.Status != 0 {
+		return nil
+	}
+	deleted := map[string]bool{}
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			deleted[p] = true
+		}
+	}
+	return deleted
+}
+
+func unseenPathWarningsWithEnv(brief, body, workerCwd string, roots []string, env platform.Env) []string {
 	lines := strings.Split(body, "\n")
 	out := []string{}
 	seen := map[string]bool{}
+	deleted := baselineDeletedPaths(body, workerCwd, env)
 	add := func(value string, line int, inline bool, text string) {
 		candidate := strings.TrimRight(strings.TrimSpace(value), "),.;:")
 		if candidate == "" || filepath.IsAbs(candidate) {
@@ -1047,6 +1079,11 @@ func unseenPathWarnings(brief, body, workerCwd string, roots []string) []string 
 			return
 		}
 		if _, err := os.Stat(filepath.Join(workerCwd, candidate)); err == nil {
+			return
+		}
+		if deleted[filepath.ToSlash(candidate)] || deleted[filepath.ToSlash(filepath.Clean(candidate))] {
+			// SOH-610: the slice deleted this path from the declared
+			// Baseline; citing it is the point, not a stale citation.
 			return
 		}
 		absolute, matchedRoot := "", ""
