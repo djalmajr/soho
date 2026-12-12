@@ -92,6 +92,65 @@ func TestComposePromptReferencePathsMissingStaysRelative(t *testing.T) {
 // inside inline code is unchanged while the same target outside code is
 // rewritten. The shipped role files hold no such case, so the helper is
 // exercised directly.
+// TestRewriteReferencePathsRelativeSkillDirIsAbsolutized is E3: a relative
+// SOHO_SKILL_DIR that exists from the test working directory rewrites to
+// an absolute target.
+func TestRewriteReferencePathsRelativeSkillDirIsAbsolutized(t *testing.T) {
+	root := t.TempDir()
+	rel := filepath.Join(root, "skill")
+	ref := filepath.Join(rel, "references", "review-severity.md")
+	if err := os.MkdirAll(filepath.Dir(ref), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ref, []byte("# Reference\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	env := platform.Env{"SOHO_SKILL_DIR": "skill"}
+	got := RewriteReferencePaths("Link [severity](../references/review-severity.md).\n", env)
+	want := "Link [severity](" + ref + ").\n"
+	if got != want {
+		t.Fatalf("relative SOHO_SKILL_DIR rewrite mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if !filepath.IsAbs(ref) {
+		t.Fatalf("expected target %q is not absolute", ref)
+	}
+}
+
+// TestRewriteReferencePathsPrecedingPathByteGuardsPrefix is E4: the
+// ../references/ prefix right after a path byte is not a link target,
+// while the same prefix at a boundary rewrites.
+func TestRewriteReferencePathsPrecedingPathByteGuardsPrefix(t *testing.T) {
+	skill, env := referenceSkillDir(t, "review-severity.md")
+	abs := filepath.Join(skill, "references", "review-severity.md")
+	body := "glued x../references/review-severity.md kept; " +
+		"bare xreferences/review-severity.md kept; " +
+		"plain ../references/review-severity.md rewritten.\n"
+	got := RewriteReferencePaths(body, env)
+	want := "glued x../references/review-severity.md kept; " +
+		"bare xreferences/review-severity.md kept; " +
+		"plain " + abs + " rewritten.\n"
+	if got != want {
+		t.Fatalf("preceding-byte guard mismatch:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestRewriteReferencePathsDoubleBacktickSpanClosesOnlyOnSameRun is E5: a
+// two-backtick span holding a single backtick stays code until the
+// two-backtick run closes it; the path after the span rewrites.
+func TestRewriteReferencePathsDoubleBacktickSpanClosesOnlyOnSameRun(t *testing.T) {
+	skill, env := referenceSkillDir(t, "review-severity.md")
+	abs := filepath.Join(skill, "references", "review-severity.md")
+	body := "span ``code ` ../references/review-severity.md `` " +
+		"after ../references/review-severity.md end.\n"
+	got := RewriteReferencePaths(body, env)
+	want := "span ``code ` ../references/review-severity.md `` " +
+		"after " + abs + " end.\n"
+	if got != want {
+		t.Fatalf("code-span closing mismatch:\n got: %q\nwant: %q", got, want)
+	}
+}
+
 func TestRewriteReferencePathsLeavesCodeSpans(t *testing.T) {
 	skill, env := referenceSkillDir(t, "review-severity.md", "heavy-queue.md")
 	abs := filepath.Join(skill, "references", "review-severity.md")

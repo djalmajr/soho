@@ -50,6 +50,9 @@ func RewriteReferencePaths(body string, env platform.Env) string {
 			if filePart != "" && strings.HasSuffix(filePart, ".md") {
 				if !resolved {
 					skillDir = platform.SkillDir(env)
+					if abs, err := filepath.Abs(skillDir); err == nil {
+						skillDir = abs
+					}
 					resolved = true
 				}
 				candidate := filepath.Join(skillDir, "references", filepath.FromSlash(filePart))
