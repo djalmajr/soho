@@ -34,6 +34,11 @@ var (
 		regexp.MustCompile(`you've reached your( specified)?( (workspace )?api)? usage limits?`),
 		regexp.MustCompile(`\b402\b.*\b(insufficient|payment required|funds)\b|\b(insufficient|payment required|funds)\b.*\b402\b`),
 		regexp.MustCompile(`insufficient (account )?(funds|balance|credits)`),
+		regexp.MustCompile(`free usage limit reached`),
+		regexp.MustCompile(`used (today's|today’s|your) free messages`),
+		regexp.MustCompile(`usage limit reached`),
+		regexp.MustCompile(`out of credits`),
+		regexp.MustCompile(`credit balance is too low`),
 	}
 	renewalLineRes = []*regexp.Regexp{
 		regexp.MustCompile(`resets? (at|in|on) `),
@@ -96,7 +101,25 @@ func QuotaPhraseQuoted(line string, re *regexp.Regexp) bool {
 	if len(post) > 0 {
 		next = post[0]
 	}
-	return (previous == '"' && next == '"') || (previous == '\'' && next == '\'') || (previous == '`' && next == '`')
+	if (previous == '"' && next == '"') || (previous == '\'' && next == '\'') || (previous == '`' && next == '`') {
+		return true
+	}
+	// A broader pattern can match a sub-phrase inside a quoted string
+	// (the `usage limit reached` inside `"Free usage limit reached"`):
+	// an odd number of unescaped double quotes before the match plus a
+	// closing quote right after it still means a quoted literal.
+	if strings.HasPrefix(post, `"`) {
+		open := 0
+		for i := 0; i < len(pre); i++ {
+			if pre[i] == '"' && (i == 0 || pre[i-1] != '\\') {
+				open++
+			}
+		}
+		if open%2 == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func utf16Length(value string) int {
