@@ -80,3 +80,69 @@ func TestSpawnCodexArgsOverrideApprovals(t *testing.T) {
 		})
 	}
 }
+
+// SOH-708: approvals=full and unsandboxed pass pi --approve once, and a user
+// who already passes --approve or -a (args.pi or after --) does not get it twice.
+func TestSpawnPiApproveOnFullApprovals(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, config string
+		tail               []string
+		approve, short     int
+	}{
+		{"full", "full", "", nil, 1, 0},
+		{"unsandboxed", "unsandboxed", "", nil, 1, 0},
+		{"auto", "auto", "", nil, 0, 0},
+		{"ask", "ask", "", nil, 0, 0},
+		{"full-config-approve", "full", "--approve", nil, 1, 0},
+		{"full-tail-short", "unsandboxed", "", []string{"-a"}, 0, 1},
+		{"full-other-args", "full", "--verbose", nil, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSpawnFixture(t, freshSpawnRules())
+			configureSpawnFixture(t, &f)
+			f.env["HOME"], f.env["USERPROFILE"], f.env["XDG_CONFIG_HOME"], f.env["TMPDIR"] = f.root, f.root, f.root, f.root
+			if _, err := fakecli.Install(t, f.bin, "pi", nil); err != nil {
+				t.Fatal(err)
+			}
+			front := fmt.Sprintf("---\nkind: pi\napprovals: %s\n---\n", tc.mode)
+			if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte(front), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f.env["SOHO_ARGS_PI"] = tc.config
+			args := []string{"worker", "--name", "worker", "--fresh"}
+			if len(tc.tail) > 0 {
+				args = append(append(args, "--"), tc.tail...)
+			}
+			code, stdout, stderr, calls := runCmdSpawn(t, f, args)
+			assertSpawnReady(t, code, stdout, stderr)
+			var got []string
+			started := false
+			for _, call := range calls {
+				if len(call.Argv) > 2 && call.Argv[0] == "agent" && call.Argv[1] == "start" {
+					started = true
+					for i, arg := range call.Argv {
+						if arg == "--" {
+							got = call.Argv[i+1:]
+							break
+						}
+					}
+				}
+			}
+			if !started {
+				t.Fatalf("no agent start call; stderr=%q", stderr)
+			}
+			approve, short := 0, 0
+			for _, arg := range got {
+				switch arg {
+				case "--approve":
+					approve++
+				case "-a":
+					short++
+				}
+			}
+			if approve != tc.approve || short != tc.short {
+				t.Fatalf("agent argv=%q: --approve x%d -a x%d, want x%d and x%d", got, approve, short, tc.approve, tc.short)
+			}
+		})
+	}
+}
