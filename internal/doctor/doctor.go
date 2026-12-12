@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -678,7 +679,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	doctorHandoffOrchestrators(ctx, svc, env, cwd, s)
 	doctorBackgroundBinding(ctx, env, cwd, s)
 	doctorDoneOpen(ctx, svc, env, cwd, s)
-	doctorCopiesDirAdvice(ctx, env, s)
+	doctorCopiesDirAdvice(ctx, env, cwd, s)
 	doctorCopySetupWarning(ctx, env, cwd, s)
 	doctorCopiesPressure(ctx, env, cwd, s)
 	doctorCopyProcesses(ctx, env, cwd, s)
@@ -2103,10 +2104,22 @@ func doctorWorkerCwds(ctx *core.Config, svc transport.Services, env platform.Env
 }
 
 // doctorCopiesDirAdvice runs the copies_dir advice: the world-writable TMPDIR
-// suggestion of copies_dir.go and the project-only warning below.
-func doctorCopiesDirAdvice(ctx *core.Config, env platform.Env, s *Say) {
+// suggestion of copies_dir.go, the project-only warning below and the
+// socket-path length check on the effective copies root.
+func doctorCopiesDirAdvice(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	doctorCopiesDir(ctx, env, s)
 	doctorCopiesDirProjectOnly(ctx, env, s)
+	doctorCopiesSocket(ctx, env, cwd, s)
+}
+
+// doctorCopiesSocket warns once when the effective copies root
+// (copies_dir, or TMPDIR when unset) plus core's margin passes the
+// platform's Unix socket path limit: socket tests inside a mutation copy
+// under such a root can fail only in the copy.
+func doctorCopiesSocket(ctx *core.Config, env platform.Env, cwd string, s *Say) {
+	if warning := core.CopiesSocketRootWarning(ctx, env, cwd, runtime.GOOS); warning != "" {
+		s.Warning(warning)
+	}
 }
 
 // doctorCopiesDirProjectOnly warns when copies_dir comes from the project
