@@ -122,11 +122,13 @@ jobs:
       - name: Race detector
         if: matrix.suite == 'race'
         shell: pwsh
-        # The documented local gate keeps the 30-minute package watchdog. The
-        # hosted Windows runner needs more: internal/cli alone reached it
-        # there, so the watchdog is 60 minutes on every hosted runner.
+        # The documented local gate keeps the 60-minute package watchdog, and
+        # so does every hosted runner except Windows, where it is 120 minutes:
+        # there internal/cli passed 60 minutes under the race detector on
+        # 2026-12-12 (run 49003829145: 1954 of its 2007 top-level tests
+        # finished in 3596s, none over 68s; SOH-724).
         run: |
-          if ($IsWindows) { go test -race -v -timeout=60m ./... } else { go test -race -timeout=60m ./... }
+          if ($IsWindows) { go test -race -v -timeout=120m ./... } else { go test -race -timeout=60m ./... }
           if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
       - name: Free disk after the tests
         if: always() && runner.os == 'Windows'
