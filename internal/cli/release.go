@@ -276,6 +276,14 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	pane, kind, created, wdir := field(1), field(2), field(5), field(6)
 	burst := field(12) == "burst"
 	closes := closePane || burst && created == "1"
+	// SOH-698: on native Core, --force is the abandonment path, so it also
+	// closes a terminal soho created; a foreign terminal is never closed
+	// and is named on stderr before the released line below.
+	forcedForeign := hcMode && force && created != "1"
+	if hcMode && force && created == "1" {
+		closes = true
+		closePane = true
+	}
 	// SOH-560: a pointer naming a nested shape that is not this worker's own
 	// counts as no report here: an ineligible nested file never lets release
 	// treat a missing report as delivered (flat and scratch keep their
@@ -481,6 +489,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	}
 
 	releaseLeftoverWorktrees(wdir, env)
+	if forcedForeign {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: '%s' was forced out of the roster; its terminal %s was not created by soho and stays open\n", agent, pane)
+	}
 	_, _ = fmt.Fprintf(platform.Stdout, "released %s\n", agent)
 	return 0
 }
