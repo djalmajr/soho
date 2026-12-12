@@ -176,7 +176,7 @@ func TestFullApprovalsMapForEveryKind(t *testing.T) {
 		"codex":    {"-s", "workspace-write", "-a", "never"},
 		"grok":     {"--permission-mode", "bypassPermissions", "--always-approve"},
 		"agy":      {"--dangerously-skip-permissions"},
-		"pi":       nil,
+		"pi":       {"--approve"},
 		"opencode": {"--auto"},
 	}
 	for kind, expected := range want {
