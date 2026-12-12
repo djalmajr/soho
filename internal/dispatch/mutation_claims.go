@@ -206,6 +206,10 @@ func mutationIndentedCode(line string) bool {
 // mutationClaimEntries inventories the first Expected result section: one
 // entry per list item, plus one entry per prose block (consecutive non-blank
 // lines that are not a list item, a heading, a quoted line or a fenced line).
+// A prose block before the first list item whose last line ends with a colon
+// is a lead sentence introducing the list (SOH-709) when the section holds at
+// least one list item, and holds no entry; any other prose block, prose after
+// a list item and a prose-only section keep counting.
 // The same pass classifies the `n/a: <reason>` markers: one valid marker is an
 // exemption and holds no entry, and several markers do not add up to one
 // exemption, so a section with no result entries and repeated markers leaves a
@@ -216,12 +220,26 @@ func mutationClaimEntries(visible []string, aliases map[string][]string) ([]muta
 	if !ok {
 		return nil, false
 	}
+	hasListItem := false
+	for i := start + 1; i < end; i++ {
+		if _, ok := mutationListContent(visible[i]); ok {
+			hasListItem = true
+			break
+		}
+	}
 	var entries []mutationClaimEntry
 	truncated := false
 	proseStart := 0
+	proseLast := ""
+	seenListItem := false
 	naCount, naFirst := 0, 0
 	closeProse := func() {
 		if proseStart == 0 {
+			return
+		}
+		if !seenListItem && hasListItem && strings.HasSuffix(strings.TrimSpace(proseLast), ":") {
+			// A lead sentence introducing the list: no entry.
+			proseStart = 0
 			return
 		}
 		if len(entries) >= mutationClaimInventoryLimit {
@@ -259,9 +277,11 @@ func mutationClaimEntries(visible []string, aliases map[string][]string) ([]muta
 			if proseStart == 0 {
 				proseStart = i + 1
 			}
+			proseLast = line
 			continue
 		}
 		closeProse()
+		seenListItem = true
 		if len(entries) >= mutationClaimInventoryLimit {
 			return entries, true
 		}

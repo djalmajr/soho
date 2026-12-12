@@ -57,9 +57,9 @@ func TestNameOutsidePattern(t *testing.T) {
 		}
 	}
 	cases := map[string]string{
-		"build":     fmt.Sprintf("spawn: agent name 'build' is not <subject>-<function>[-<n>] (for example soh427-impl); pass --card <KEY> to derive it"),
-		"review":    fmt.Sprintf("spawn: agent name 'review' is not <subject>-<function>[-<n>] (for example soh427-impl); pass --card <KEY> to derive it"),
-		"my-worker": fmt.Sprintf("spawn: agent name 'my-worker' is not <subject>-<function>[-<n>] (for example soh427-impl); pass --card <KEY> to derive it"),
+		"build":     fmt.Sprintf("spawn: agent name 'build' is not <subject>-<function>[-<qualifier>] (for example soh427-impl); pass --card <KEY> to derive it"),
+		"review":    fmt.Sprintf("spawn: agent name 'review' is not <subject>-<function>[-<qualifier>] (for example soh427-impl); pass --card <KEY> to derive it"),
+		"my-worker": fmt.Sprintf("spawn: agent name 'my-worker' is not <subject>-<function>[-<qualifier>] (for example soh427-impl); pass --card <KEY> to derive it"),
 		"wake-x":    "spawn: agent name 'wake-x' uses the reserved prefix 'wake-' (soho's own wake and helper terminals); name workers <subject>-<function>, for example soh427-impl, or pass --card <KEY>",
 		"soho-x":    "spawn: agent name 'soho-x' uses the reserved prefix 'soho-' (soho's own wake and helper terminals); name workers <subject>-<function>, for example soh427-impl, or pass --card <KEY>",
 	}
