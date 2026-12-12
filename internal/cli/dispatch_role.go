@@ -288,8 +288,8 @@ func guardOMPDispatchPolicy(cols []string, role, rosterRole, agent string, expli
 	core.DieFriction(fmt.Sprintf("dispatch: brief asks for role '%s', but '%s' has no verified managed OMP opening policy, so its %s policy cannot be proven; --role cannot change a launch policy. Nothing was sent. %s", role, agent, filepath.Base(requested), remedy), 2, frictionLogPath, "dispatch")
 }
 
-func amendmentRoleHeader(roleFile, role, agent string) string {
-	return fmt.Sprintf("The role instructions below replace the role instructions of your previous dispatch.\n\n# Role: %s\n\nYou are running as the `%s` role, agent name `%s`.\n\n%s\n\n", core.FmGet(roleFile, "name"), role, agent, core.RoleBody(roleFile))
+func amendmentRoleHeader(roleFile, role, agent string, env platform.Env) string {
+	return fmt.Sprintf("The role instructions below replace the role instructions of your previous dispatch.\n\n# Role: %s\n\nYou are running as the `%s` role, agent name `%s`.\n\n%s\n\n", core.FmGet(roleFile, "name"), role, agent, dispatch.RewriteReferencePaths(core.RoleBody(roleFile), env))
 }
 
 // warnSecurityBrief advises on the launch effort for a declared security edit.
