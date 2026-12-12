@@ -183,10 +183,10 @@ func TestResolveRenamedReportNestedOwnDir(t *testing.T) {
 	}
 	peerDir := filepath.Join(sd, "reports", "other")
 	for path, body := range map[string]string{
-		filepath.Join(dir, "worker-answer.md"):         "# own rename\n",
-		filepath.Join(sd, "reports", "worker-flat.md"): "# flat sibling\n",
-		filepath.Join(peerDir, "worker-peer.md"):       "# peer dir\n",
-		filepath.Join(dir, "worker-staged.md.part"):    "# publication in progress\n",
+		filepath.Join(dir, "worker-20261211T133458.md"):           "# own rename\n",
+		filepath.Join(sd, "reports", "worker-20261211T133503.md"): "# flat sibling\n",
+		filepath.Join(peerDir, "worker-20261211T133504.md"):       "# peer dir\n",
+		filepath.Join(dir, "worker-staged.md.part"):               "# publication in progress\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
@@ -201,16 +201,16 @@ func TestResolveRenamedReportNestedOwnDir(t *testing.T) {
 	}
 	later := info.ModTime().Add(time.Second)
 	for _, path := range []string{
-		filepath.Join(dir, "worker-answer.md"),
-		filepath.Join(sd, "reports", "worker-flat.md"),
-		filepath.Join(peerDir, "worker-peer.md"),
+		filepath.Join(dir, "worker-20261211T133458.md"),
+		filepath.Join(sd, "reports", "worker-20261211T133503.md"),
+		filepath.Join(peerDir, "worker-20261211T133504.md"),
 	} {
 		if err := os.Chtimes(path, later, later); err != nil {
 			t.Fatal(err)
 		}
 	}
 	report, warn := resolveRenamedReport(sd, "worker", expected, platform.Env{})
-	if report != filepath.Join(dir, "worker-answer.md") {
+	if report != filepath.Join(dir, "worker-20261211T133458.md") {
 		t.Fatalf("report=%q, want the rename inside the worker's own nested dir", report)
 	}
 	if !strings.Contains(warn, expected) {

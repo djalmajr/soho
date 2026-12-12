@@ -79,10 +79,18 @@ func refusalAtSettlement(sd, agent string, ctx *core.Config, env platform.Env, c
 	if marker == "" {
 		return "", "", ""
 	}
+	return marker, "the provider refused this task: " + marker, fallbackForRole(sd, agent, ctx, env, cwd, role)
+}
+
+// fallbackForRole builds the lane-fallback command for an agent's role:
+// edit roles read fallback_edit, read-only roles fallback_review (the same
+// selection refusalAtSettlement has always made). It reads no screen and
+// adds no writes.
+func fallbackForRole(sd, agent string, ctx *core.Config, env platform.Env, cwd, role string) string {
 	key := "fallback_edit"
 	if !core.RoleIsEditReadOnly(role, env, cwd) {
 		key = "fallback_review"
 	}
 	kind := field(strings.Split(core.RosterLine(sd, agent), "\t"), 2)
-	return marker, "the provider refused this task: " + marker, fallbackCommand(agent, kind, core.Cfg(ctx, key, "", env))
+	return fallbackCommand(agent, kind, core.Cfg(ctx, key, "", env))
 }

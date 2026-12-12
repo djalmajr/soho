@@ -1,0 +1,255 @@
+// Package queue is a host-wide (per OS user) queue for heavy jobs: a
+// private directory holding waiting tickets and flock-held slots, so only
+// a configured number of heavy jobs run at a time across every project.
+package queue
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// Priority ranks a queued job. Lower runs first.
+type Priority int
+
+const (
+	PriorityRelease Priority = 0
+	PriorityE2E     Priority = 1
+	PriorityNormal  Priority = 2
+)
+
+// ParsePriority accepts exactly "release", "e2e" or "normal".
+func ParsePriority(s string) (Priority, error) {
+	switch s {
+	case "release":
+		return PriorityRelease, nil
+	case "e2e":
+		return PriorityE2E, nil
+	case "normal":
+		return PriorityNormal, nil
+	default:
+		return 0, fmt.Errorf("invalid priority %q: must be one of release, e2e, normal", s)
+	}
+}
+
+func (p Priority) String() string {
+	switch p {
+	case PriorityRelease:
+		return "release"
+	case PriorityE2E:
+		return "e2e"
+	case PriorityNormal:
+		return "normal"
+	default:
+		return "unknown"
+	}
+}
+
+// ErrUnsupported is returned by every queue operation on Windows.
+var ErrUnsupported = errors.New("queue is not supported on this platform")
+
+// Options configures queue operations.
+type Options struct {
+	Dir      string
+	Slots    int           // < 1 is treated as 1
+	Aging    time.Duration // <= 0 disables aging
+	MaxHold  time.Duration // <= 0 records no max hold
+	Env      platform.Env
+	Now      func() time.Time // nil = time.Now
+	Liveness func(pid int) (identity string, live platform.ProcLiveness)
+}
+
+// Ticket is one waiter's place in the queue.
+type Ticket struct {
+	Name     string
+	Priority Priority
+	Arrival  time.Time
+	PID      int
+	Identity string
+	Label    string
+	Project  string
+
+	dir string
+}
+
+// Hold is an acquired slot. File is the locked descriptor; pass it to a
+// payload through exec.Cmd.ExtraFiles so the slot stays held while the
+// payload (or its children holding the descriptor) live.
+//
+// The caller must keep the Hold referenced (or call Release) for as long
+// as the slot is needed: Hold.File is the locked descriptor itself, held
+// by an *os.File finalizer, so a dropped Hold is closed by the garbage
+// collector and frees the slot while the holder record remains on disk
+// (the record is advisory only).
+type Hold struct {
+	File    *os.File
+	Slot    int
+	Ticket  Ticket
+	Since   time.Time
+	MaxHold time.Duration
+
+	dir      string
+	released bool
+}
+
+// Holder describes one slot in a Snapshot or Position.
+type Holder struct {
+	Slot    int
+	Ticket  Ticket // from the holder record; zero when missing or unreadable
+	Since   time.Time
+	MaxHold time.Duration // 0 = none or unreadable record
+	Held    bool          // the slot lock is held right now (probe)
+}
+
+// Position is a waiter's current place in the queue.
+type Position struct {
+	Rank    int // 0-based among live waiters in effective order
+	Waiting int
+	Holders []Holder
+}
+
+// Snapshot is a point-in-time view of holders and waiters.
+type Snapshot struct {
+	Holders []Holder
+	Waiting []Ticket // effective order
+}
+
+type ticketJSON struct {
+	Priority  Priority `json:"priority"`
+	ArrivalNS int64    `json:"arrival_ns"`
+	PID       int      `json:"pid"`
+	Identity  string   `json:"identity"`
+	Label     string   `json:"label"`
+	Project   string   `json:"project"`
+}
+
+type holderJSON struct {
+	ticketJSON
+	SinceNS        int64  `json:"since_ns"`
+	SinceRFC       string `json:"since,omitempty"`
+	MaxHoldSeconds int64  `json:"max_hold_seconds"`
+}
+
+func (t ticketJSON) toTicket(name, dir string) Ticket {
+	return Ticket{
+		Name:     name,
+		Priority: t.Priority,
+		Arrival:  time.Unix(0, t.ArrivalNS).UTC(),
+		PID:      t.PID,
+		Identity: t.Identity,
+		Label:    t.Label,
+		Project:  t.Project,
+		dir:      dir,
+	}
+}
+
+func ticketFromTicket(t Ticket) ticketJSON {
+	return ticketJSON{
+		Priority:  t.Priority,
+		ArrivalNS: t.Arrival.UnixNano(),
+		PID:       t.PID,
+		Identity:  t.Identity,
+		Label:     t.Label,
+		Project:   t.Project,
+	}
+}
+
+func ticketName(p Priority, arrival time.Time, pid int) string {
+	return fmt.Sprintf("%d-%019d-%d.json", int(p), arrival.UnixNano(), pid)
+}
+
+func effectivePriority(t Ticket, now time.Time, aging time.Duration) Priority {
+	if aging > 0 && t.Priority == PriorityNormal && now.Sub(t.Arrival) > aging {
+		return PriorityE2E
+	}
+	return t.Priority
+}
+
+// Order returns a sorted copy of ts by effective priority (with aging),
+// then arrival, then PID, then name. The input is not modified.
+func Order(ts []Ticket, now time.Time, aging time.Duration) []Ticket {
+	out := make([]Ticket, len(ts))
+	copy(out, ts)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if ea, eb := effectivePriority(a, now, aging), effectivePriority(b, now, aging); ea != eb {
+			return ea < eb
+		}
+		if !a.Arrival.Equal(b.Arrival) {
+			return a.Arrival.Before(b.Arrival)
+		}
+		if a.PID != b.PID {
+			return a.PID < b.PID
+		}
+		return a.Name < b.Name
+	})
+	return out
+}
+
+type resolvedOptions struct {
+	dir      string
+	slots    int
+	aging    time.Duration
+	maxHold  time.Duration
+	env      platform.Env
+	now      func() time.Time
+	liveness func(pid int) (string, platform.ProcLiveness)
+}
+
+func (o Options) resolve() (resolvedOptions, error) {
+	dir := o.Dir
+	if dir == "" {
+		d, err := DefaultDir(o.Env)
+		if err != nil {
+			return resolvedOptions{}, err
+		}
+		dir = d
+	}
+	slots := o.Slots
+	if slots < 1 {
+		slots = 1
+	}
+	now := o.Now
+	if now == nil {
+		now = time.Now
+	}
+	live := o.Liveness
+	if live == nil {
+		env := o.Env
+		live = func(pid int) (string, platform.ProcLiveness) {
+			id, _, liveness := platform.ProcStartIdentity(pid, env)
+			return id, liveness
+		}
+	}
+	return resolvedOptions{
+		dir:      dir,
+		slots:    slots,
+		aging:    o.Aging,
+		maxHold:  o.MaxHold,
+		env:      o.Env,
+		now:      now,
+		liveness: live,
+	}, nil
+}
+
+// isLive reports whether a waiter's ticket survives a liveness scan:
+// ProcGone or a running pid with a different recorded identity drop the
+// ticket; ProcUnknown keeps it. The current process's own tickets go
+// through the same comparison, so a stale ticket left by a dead process
+// whose pid was reused by this process is dropped like any other: the
+// liveness read of the own pid can only be running, never gone.
+func (r resolvedOptions) isLive(t Ticket) bool {
+	identity, live := r.liveness(t.PID)
+	switch live {
+	case platform.ProcGone:
+		return false
+	case platform.ProcRunning:
+		return t.Identity == "" || identity == t.Identity
+	default: // ProcUnknown and anything else: keep.
+		return true
+	}
+}

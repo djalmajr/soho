@@ -65,6 +65,34 @@ func ParseOpenCodeModels(stdout string) []string {
 	return ids
 }
 
+var (
+	errFxMalformed = errors.New("malformed output")
+	errFxNoModels  = errors.New("listed no models")
+)
+
+// ParseFxModels reads the ids array from `fx models --json`, keeping fx's
+// order. Invalid JSON, a missing or null ids key, or a non-string-array ids
+// value rejects the whole response as malformed; an empty array reports no
+// models.
+func ParseFxModels(stdout string) ([]string, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil || doc == nil {
+		return nil, errFxMalformed
+	}
+	raw, ok := doc["ids"]
+	if !ok || string(raw) == "null" {
+		return nil, errFxMalformed
+	}
+	var ids []string
+	if err := json.Unmarshal(raw, &ids); err != nil {
+		return nil, errFxMalformed
+	}
+	if len(ids) == 0 {
+		return nil, errFxNoModels
+	}
+	return ids, nil
+}
+
 func ParseGrokModels(stdout string) []string {
 	re := regexp.MustCompile("grok-[0-9][0-9a-z.-]*")
 	set := map[string]bool{}
@@ -89,7 +117,7 @@ func ModelsCacheFile(kind string, env platform.Env) string {
 }
 
 // ModelIDs reads the model list of the kind, honoring the 1-hour copy in
-// TMPDIR for the kinds whose source is a CLI. pi and opencode have no source
+// TMPDIR for the kinds whose source is a CLI. pi, opencode and fx have no source
 // in resolution: their specs pass through and only ListModels runs their CLI.
 // codex never uses the copy:
 // its source is the local ~/.codex/models_cache.json, which is cheap to
@@ -102,7 +130,7 @@ func ModelIDs(kind string, env platform.Env) []string {
 
 // ModelListError is a failed CLI-backed model listing. Reason is one of
 // "failed (exit N)", "timed out", "not found", "listed no models" or
-// "malformed output" (the OMP catalog only).
+// "malformed output" (the OMP and fx JSON catalogs).
 type ModelListError struct {
 	Kind    string
 	Command string
@@ -111,11 +139,11 @@ type ModelListError struct {
 
 func (e *ModelListError) Error() string { return e.Command + " " + e.Reason }
 
-// ListModels serves the explicit `soho models` command. pi and opencode
+// ListModels serves the explicit `soho models` command. pi, opencode and fx
 // always run their listing CLI here: no models cache is read or written.
 // Other kinds keep ModelIDs' existing behavior.
 func ListModels(kind string, env platform.Env) ([]string, error) {
-	if kind == "pi" || kind == "opencode" {
+	if kind == "pi" || kind == "opencode" || kind == "fx" {
 		return listCLIModels(kind, env)
 	}
 	ids, _, err := modelIDs(kind, env, false)
@@ -123,17 +151,20 @@ func ListModels(kind string, env platform.Env) ([]string, error) {
 }
 
 func modelListCommand(kind string) string {
-	if kind == "pi" {
+	switch kind {
+	case "pi":
 		return "pi --list-models"
+	case "fx":
+		return "fx models --json"
 	}
 	return "opencode models"
 }
 
-// modelListFallbackMs is the pi and opencode listing timeout when
+// modelListFallbackMs is the pi, opencode and fx listing timeout when
 // SOHO_MODELS_TIMEOUT is unset or unusable; tests lower it.
 var modelListFallbackMs = 20000
 
-// listCLIModels runs an always-fresh pi or opencode listing. It is reachable
+// listCLIModels runs an always-fresh pi, opencode or fx listing. It is reachable
 // only from ListModels: resolution and spawn never call it. No models cache
 // file is read, created or rewritten, even when a stale one is present.
 func listCLIModels(kind string, env platform.Env) ([]string, error) {
@@ -142,8 +173,11 @@ func listCLIModels(kind string, env platform.Env) ([]string, error) {
 		return nil, &ModelListError{Kind: kind, Command: modelListCommand(kind), Reason: reason}
 	}
 	exe, args := "opencode", []string{"models"}
-	if kind == "pi" {
+	switch kind {
+	case "pi":
 		exe, args = "pi", []string{"--list-models"}
+	case "fx":
+		exe, args = "fx", []string{"models", "--json"}
 	}
 	r := platform.RunCli(exe, args, platform.RunOptions{Env: env, TimeoutMs: timeout})
 	if r.NotFound {
@@ -160,9 +194,19 @@ func listCLIModels(kind string, env platform.Env) ([]string, error) {
 		return fail(fmt.Sprintf("failed (exit %d)", code))
 	}
 	var out []string
-	if kind == "pi" {
+	switch kind {
+	case "pi":
 		out = ParsePiModels(r.Stdout)
-	} else {
+	case "fx":
+		parsed, parseErr := ParseFxModels(r.Stdout)
+		if parseErr != nil {
+			if errors.Is(parseErr, errFxNoModels) {
+				return fail("listed no models")
+			}
+			return fail("malformed output")
+		}
+		out = parsed
+	default:
 		out = ParseOpenCodeModels(r.Stdout)
 	}
 	if len(out) == 0 {
@@ -171,7 +215,7 @@ func listCLIModels(kind string, env platform.Env) ([]string, error) {
 	return out, nil
 }
 
-// modelListTimeout is shared by the pi/opencode and OMP explicit listings.
+// modelListTimeout is shared by the pi/opencode/fx and OMP explicit listings.
 // An unset, unparsable, non-positive or sub-millisecond override keeps the
 // fallback: RunCli applies no deadline at all for 0 ms.
 func modelListTimeout(env platform.Env) int {
@@ -350,7 +394,7 @@ type agyProbeLookup struct {
 }
 
 func lookupModelIDs(kind string, env platform.Env, skipCopy bool, probe *agyProbeLookup) ([]string, bool, error) {
-	if kind == "pi" || kind == "opencode" || kind == "omp" {
+	if kind == "pi" || kind == "opencode" || kind == "omp" || kind == "fx" {
 		return nil, false, nil
 	}
 	file := ModelsCacheFile(kind, env)

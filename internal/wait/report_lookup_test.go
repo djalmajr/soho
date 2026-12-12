@@ -81,7 +81,7 @@ func (f *renameLookupFixture) pointerMtime(t *testing.T) time.Time {
 // naming both paths.
 func TestResolveRenamedReportAcceptsSingleCandidate(t *testing.T) {
 	f := newRenameLookupFixture(t, false)
-	found := f.writeReport(t, "worker-answer.md", time.Second)
+	found := f.writeReport(t, "worker-20261211T133458.md", time.Second)
 	report, warn := resolveRenamedReport(f.sd, f.agent, f.expected, platform.Env{})
 	if report != found {
 		t.Fatalf("report=%q, want the renamed candidate %q", report, found)
@@ -99,7 +99,7 @@ func TestResolveRenamedReportAcceptsSingleCandidate(t *testing.T) {
 // later pass, and a different expected path warns on its own again.
 func TestResolveRenamedReportWarnsOncePerPair(t *testing.T) {
 	f := newRenameLookupFixture(t, false)
-	found := f.writeReport(t, "worker-answer.md", time.Second)
+	found := f.writeReport(t, "worker-20261211T133458.md", time.Second)
 	_, warn := resolveRenamedReport(f.sd, f.agent, f.expected, platform.Env{})
 	if warn == "" {
 		t.Fatal("the first pass produced no warning")
@@ -123,8 +123,8 @@ func TestResolveRenamedReportWarnsOncePerPair(t *testing.T) {
 // path, warns once, and names neither candidate as accepted.
 func TestResolveRenamedReportRefusesTwoCandidates(t *testing.T) {
 	f := newRenameLookupFixture(t, false)
-	first := f.writeReport(t, "worker-answer.md", time.Second)
-	second := f.writeReport(t, "worker-final.md", 2*time.Second)
+	first := f.writeReport(t, "worker-20261211T133458.md", time.Second)
+	second := f.writeReport(t, "worker-20261211T133459.md", 2*time.Second)
 	report, warn := resolveRenamedReport(f.sd, f.agent, f.expected, platform.Env{})
 	if report != f.expected {
 		t.Fatalf("report=%q, want the dispatched path kept while %q and %q compete", report, first, second)
@@ -142,8 +142,8 @@ func TestResolveRenamedReportRefusesTwoCandidates(t *testing.T) {
 // candidates sit beside it; no warning is produced.
 func TestResolveRenamedReportExpectedAlwaysWins(t *testing.T) {
 	f := newRenameLookupFixture(t, true)
-	f.writeReport(t, "worker-answer.md", time.Second)
-	f.writeReport(t, "worker-final.md", 2*time.Second)
+	f.writeReport(t, "worker-20261211T133458.md", time.Second)
+	f.writeReport(t, "worker-20261211T133459.md", 2*time.Second)
 	report, warn := resolveRenamedReport(f.sd, f.agent, f.expected, platform.Env{})
 	if report != f.expected {
 		t.Fatalf("report=%q, want the expected report untouched", report)
@@ -158,13 +158,13 @@ func TestResolveRenamedReportExpectedAlwaysWins(t *testing.T) {
 // same second) proves nothing about this dispatch and is never chosen.
 func TestResolveRenamedReportCutoffIsStrict(t *testing.T) {
 	f := newRenameLookupFixture(t, false)
-	f.writeReport(t, "worker-old.md", -time.Hour)
+	f.writeReport(t, "worker-20261211T133458.md", -time.Hour)
 	report, warn := resolveRenamedReport(f.sd, f.agent, f.expected, platform.Env{})
 	if report != f.expected || warn != "" {
 		t.Fatalf("a report written before the dispatch was taken: (%q, %q)", report, warn)
 	}
 	f2 := newRenameLookupFixture(t, false)
-	f2.writeReport(t, "worker-same.md", 0)
+	f2.writeReport(t, "worker-20261211T133458.md", 0)
 	if report, _ := resolveRenamedReport(f2.sd, f2.agent, f2.expected, platform.Env{}); report != f2.expected {
 		t.Fatalf("a candidate on the dispatch instant was taken: %q", report)
 	}
@@ -175,13 +175,13 @@ func TestResolveRenamedReportCutoffIsStrict(t *testing.T) {
 // the candidate set; with no candidate left the dispatched path stands.
 func TestResolveRenamedReportOnlyTheWorkersOwnFiles(t *testing.T) {
 	f := newRenameLookupFixture(t, false)
-	for _, name := range []string{"reviewer-answer.md", "worker-notes.txt", "worker-empty.md", "worker-dir.md"} {
+	for _, name := range []string{"reviewer-answer.md", "worker-notes.txt", "worker-20261211T133501.md", "worker-20261211T133502.md"} {
 		path := filepath.Join(f.dir, name)
 		var err error
 		switch name {
-		case "worker-dir.md":
+		case "worker-20261211T133502.md":
 			err = os.Mkdir(path, 0o700)
-		case "worker-empty.md":
+		case "worker-20261211T133501.md":
 			err = os.WriteFile(path, nil, 0o600)
 		default:
 			err = os.WriteFile(path, []byte("x\n"), 0o600)
@@ -194,7 +194,7 @@ func TestResolveRenamedReportOnlyTheWorkersOwnFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Chtimes(filepath.Join(f.dir, "worker-dir.md"), f.pointerMtime(t).Add(time.Second), f.pointerMtime(t).Add(time.Second)); err != nil {
+	if err := os.Chtimes(filepath.Join(f.dir, "worker-20261211T133502.md"), f.pointerMtime(t).Add(time.Second), f.pointerMtime(t).Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	report, warn := resolveRenamedReport(f.sd, f.agent, f.expected, platform.Env{})
@@ -208,7 +208,7 @@ func TestResolveRenamedReportOnlyTheWorkersOwnFiles(t *testing.T) {
 // keeps the path and stays silent. An empty report path is left alone.
 func TestResolveRenamedReportNeedsTheDispatchPointer(t *testing.T) {
 	f := newRenameLookupFixture(t, false)
-	f.writeReport(t, "worker-answer.md", time.Second)
+	f.writeReport(t, "worker-20261211T133458.md", time.Second)
 	if err := os.Remove(f.pointer); err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestRenamedReportWaitEndToEnd(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(dispatched+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	found := filepath.Join(reportDir, "worker-own-stamp.md")
+	found := filepath.Join(reportDir, "worker-20261211T133458.md")
 	if err := os.WriteFile(found, []byte("# Report\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

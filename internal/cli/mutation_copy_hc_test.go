@@ -133,7 +133,7 @@ func TestMutationCopyHCRefusals(t *testing.T) {
 				f.env["SOHO_NOWRITE"] = "1"
 			case "arguments":
 				args = append(args, "--unknown")
-				want = "soho: usage: mutation-copy [--source <dir>] [--dest <dir>] [--print-path] [--exclude <glob>]... [--link <relpath>=<target>]...\n"
+				want = "soho: usage: mutation-copy [--source <dir>] [--dest <dir>] [--print-path] [--prepare [--prepare-timeout <seconds>]] [--exclude <glob>]... [--link <relpath>=<target>]...\n"
 			case "source":
 				args[1] = f.home
 				want = "mutation-copy: refusing source '" + f.home + "': HOME or above it\n"

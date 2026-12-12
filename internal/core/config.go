@@ -122,10 +122,20 @@ var inventoryKeys = []string{"inventory", "inventory_name"}
 // Fallback assistant keys stay outside the frozen configuration listing order.
 var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 
+// queueMachineKeys are the SOH-511 queue machine keys: like jobMachineKeys
+// they are read only from the user configuration file and stay out of
+// ConfigScalarKeys, so `soho config` keeps the frozen listing order.
+var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes"}
+
 // nudgeKeys are the SOH-588 stalled-worker nudge keys. Like startupDialogKeys
 // they stay out of ConfigScalarKeys, so `soho config` keeps the row order
 // pinned by the frozen parity oracle; config set and config get accept them.
 var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
+
+// loopKeys is the SOH-683 loop-detection key. Like nudgeKeys it stays out of
+// ConfigScalarKeys, so `soho config` keeps the row order pinned by the frozen
+// parity oracle; config set and config get accept it.
+var loopKeys = []string{"loop_detect_minutes"}
 
 // KnownKinds mirrors kinds.KnownKinds as the active worker catalog; the
 // retired Cursor and Gemini CLI entries left both lists in 0.5.0, and
@@ -492,6 +502,34 @@ func CompactTimeoutMS(ctx *Config, env platform.Env) int64 {
 	return CompactTimeoutDefaultMS
 }
 
+// CopySetup returns the copy.setup command `soho mutation-copy --prepare`
+// runs in the copy (SOH-603), read from the project file layer only: the
+// environment layer (SOHO_COPY_SETUP) never supplies a command to run, and
+// neither do the defaults, user or session layers. The entry is stored
+// normalized (copy_setup) however the file spells it.
+func CopySetup(ctx *Config) string {
+	if ctx == nil {
+		return ""
+	}
+	value := ""
+	for _, layer := range ctx.Layers {
+		if layer.Source != "project" {
+			continue
+		}
+		if entry, ok := layer.Entries["copy_setup"]; ok {
+			value = entry.Value
+		}
+	}
+	if value != "" || len(ctx.Layers) > 0 {
+		return value
+	}
+	// A hand-built context without layers: the entry's own source decides.
+	if entry, ok := ctx.Entries["copy_setup"]; ok && entry.Source == "project" {
+		return entry.Value
+	}
+	return ""
+}
+
 func CfgSource(ctx *Config, key string, env platform.Env) string {
 	if env.Get("SOHO_"+strings.ToUpper(key)) != "" {
 		return "env"
@@ -512,6 +550,13 @@ func ConfigKeyOk(key string) bool {
 	// config entries (config set, session set, setup --set) without joining
 	// the frozen listing order; its file spelling keeps the dot.
 	if key == "setup.block" {
+		return true
+	}
+	// copy.setup declares the shell command `soho mutation-copy --prepare`
+	// runs in a mutation copy (SOH-603): known to the config entries
+	// without joining the frozen listing order; its file spelling keeps
+	// the dot, and CopySetup reads the normalized entry.
+	if key == "copy.setup" {
 		return true
 	}
 	for _, scalar := range ConfigScalarKeys {
@@ -545,6 +590,16 @@ func ConfigKeyOk(key string) bool {
 		}
 	}
 	for _, scalar := range nudgeKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range loopKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range queueMachineKeys {
 		if scalar == key {
 			return true
 		}
@@ -622,6 +677,10 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// A non-negative integer; 0 disables the stalled-worker nudge (SOH-588).
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
+	case key == "loop_detect_minutes":
+		// A non-negative integer; 0 turns loop detection off (SOH-683).
+		_, err := strconv.ParseInt(value, 10, 64)
+		return decimalRE.MatchString(value) && err == nil
 	case key == "nudge_idle_seconds":
 		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
 		return positiveDecimalRE.MatchString(value)
@@ -635,6 +694,10 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return value == "canonical" || value == "local"
 	case key == "setup.block":
 		return value == "full" || value == "short"
+	case key == "copy.setup":
+		// One line of shell (the generic ban above already refuses a
+		// newline, tab or '#'); the consumer re-checks nothing here.
+		return true
 	case key == "inbound":
 		return value == "auto" || value == "off"
 	case key == "caller_check":
@@ -695,6 +758,30 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return value == "on" || value == "off"
 	case key == "job_human_input_minutes":
 		return jobHumanInputMinutesValueOk(value)
+	case key == "queue_dir":
+		// Empty selects queue.DefaultDir; otherwise an absolute or ~/
+		// path. A relative path is invalid.
+		return value == "" || value == "~" || filepath.IsAbs(value) || strings.HasPrefix(value, "~/") || strings.HasPrefix(value, `~\`)
+	case key == "queue_slots":
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 1
+	case key == "queue_aging_minutes":
+		// 0 disables aging; any non-negative decimal is accepted.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		_, err := strconv.ParseInt(value, 10, 64)
+		return err == nil
+	case key == "queue_max_hold_minutes":
+		// 0 disables the max-hold warning/stop; otherwise 1..1440 minutes.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 1440
 	default:
 		return true
 	}

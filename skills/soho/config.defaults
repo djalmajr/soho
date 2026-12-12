@@ -250,6 +250,8 @@ idle_alert_minutes=20
 nudge_max=2
 # Seconds the stopped worker must stay still — and its .part staging file stale — before each push.
 nudge_idle_seconds=90
+# Minutes a working worker may keep emitting the same announcing text, with the screen changing but at least 60% of its last 30 non-empty lines exact duplicates, before wait settles it as looping (exit 6) with the lane-fallback command; 0 turns detection off.
+loop_detect_minutes=10
 
 # Optional first per-worker E2E port (1024..65000); empty disables reservation.
 e2e_port_base=
@@ -366,6 +368,11 @@ state_dir=.soho
 
 # Comma-separated Git glob pathspecs excluded before mutation-copy reads files.
 mutation_copy_exclude=
+
+# Shell command `soho mutation-copy --prepare` runs (sh -c) in the copy, for
+# example an offline dependency install; read from the project file only,
+# never the environment. Bound by --prepare-timeout (default 600 seconds).
+copy.setup=
 
 # Language the workers must write reports in (empty = language of the brief).
 report_language=

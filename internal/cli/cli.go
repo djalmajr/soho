@@ -23,6 +23,7 @@ import (
 	"github.com/djalmajr/soho/internal/peer"
 	"github.com/djalmajr/soho/internal/platform"
 	pluginpkg "github.com/djalmajr/soho/internal/plugin"
+	queuepkg "github.com/djalmajr/soho/internal/queue"
 	"github.com/djalmajr/soho/internal/setup"
 	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/stats"
@@ -46,7 +47,7 @@ var knownCommands = map[string]bool{
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
 	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
-	"tmp": true, "worktree": true,
+	"tmp": true, "worktree": true, "queue": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -285,7 +286,7 @@ func Run(args []string, env platform.Env) (code int) {
 		// transport is the configured worker transport for this directory
 		// (DJA-603); the other fields are fixed for this binary.
 		cwd, _ := os.Getwd()
-		_, _ = fmt.Fprintf(platform.Stdout, "{\"schema\":1,\"worker_collaboration\":1,\"ephemeral_job\":1,\"job_events\":1,\"inventory\":1,\"report_json\":1,\"team_json\":1,\"config_dry_run\":1,\"config_unset\":1,\"roster_workers\":1,\"roster_detached\":1,\"release_json\":1,\"transport\":%q}\n", core.TransportModeAt(env, cwd))
+		_, _ = fmt.Fprintf(platform.Stdout, "{\"schema\":1,\"worker_collaboration\":1,\"ephemeral_job\":1,\"job_events\":1,\"inventory\":1,\"report_json\":1,\"team_json\":1,\"config_dry_run\":1,\"config_unset\":1,\"roster_workers\":1,\"roster_detached\":1,\"release_json\":1,\"queue\":1,\"transport\":%q}\n", core.TransportModeAt(env, cwd))
 		return 0
 	}
 
@@ -350,6 +351,30 @@ func Run(args []string, env platform.Env) (code int) {
 			return 0
 		}
 		return gate.Run(args[1:], platform.Stdout, platform.Stderr)
+	}
+	// queue needs no Herdr context and no configuration: like gate it runs
+	// before the project is read and before the transport guard, so it
+	// works outside Herdr on either transport. `run` writes tickets and
+	// slot records, so SOHO_NOWRITE=1 refuses it; `status` never writes
+	// and is admitted under NOWRITE in both forms. Its machine keys are
+	// read from the user configuration file only (buildQueueRunConfig).
+	if command == "queue" {
+		isStatus := len(args) > 1 && args[1] == "status"
+		if decisionEnv.Get("SOHO_NOWRITE") == "1" && !isStatus {
+			dieNowriteGenericRefusal(command, args)
+		}
+		if len(args) > 1 && (args[1] == "--help" || args[1] == "-h") {
+			_, _ = io.WriteString(platform.Stdout, commandHelp(command))
+			return 0
+		}
+		queueConfig, code := buildQueueRunConfig(decisionEnv)
+		if code != 0 {
+			return code
+		}
+		if isStatus {
+			return queuepkg.Status(args[1:], queueConfig, platform.Stdout, platform.Stderr)
+		}
+		return queuepkg.Run(args[1:], queueConfig, platform.Stdout, platform.Stderr)
 	}
 	var configCtx *core.Config
 	commandCwd, _ := os.Getwd()

@@ -1621,7 +1621,7 @@ func diffCitedClaims(tree string, claims []diffFileClaim, changed map[string]boo
 	return out
 }
 
-// diffFileClaim is one backticked entry of a Files changed section after the
+// diffFileClaim is one entry of a Files changed section after the
 // audit's path normalization: the tree-relative spelling and whether the
 // entry carried the folder marker (a trailing separator). The marker stays
 // apart because the cited-unchanged check compares exact files only, while
@@ -1631,11 +1631,59 @@ type diffFileClaim struct {
 	folder bool
 }
 
+// diffBareItemRE matches a list item line: "- ", "* " or "1. " after
+// optional indentation, capturing the rest of the line.
+var diffBareItemRE = regexp.MustCompile(`^\s*(?:[-*]|[0-9]+\.)\s+(.*)$`)
+
+// diffBareClaimToken returns the bare first token of a list item when it
+// looks like a path (SOH-684): the token ends at the first space, a `: `
+// or `:` at the end, or an em/en dash; one trailing `:` or `,` is stripped.
+// It counts only when it contains `/` or `.` (or, on win32, a backslash
+// separator), carries no spaces or backticks, and is not a URL. The caller
+// runs it through the same TreeRelative normalization as a backticked
+// path, so hostile spellings (escaping, absolute) are refused identically.
+// A backticked first token is left to the backtick scan, which finds it
+// anywhere in the item.
+func diffBareClaimToken(line, goos string) string {
+	m := diffBareItemRE.FindStringSubmatch(line)
+	if m == nil {
+		return ""
+	}
+	rest := m[1]
+	if rest == "" || strings.HasPrefix(rest, "`") {
+		return ""
+	}
+	end := len(rest)
+	for i := 0; i < len(rest); i++ {
+		switch {
+		case rest[i] == ' ' || rest[i] == '\t':
+			end = i
+		case rest[i] == ':' && (i+1 == len(rest) || rest[i+1] == ' ' || rest[i+1] == '\t'):
+			end = i
+		case strings.HasPrefix(rest[i:], "—") || strings.HasPrefix(rest[i:], "–"):
+			end = i
+		}
+		if end < len(rest) {
+			break
+		}
+	}
+	token := strings.TrimSuffix(rest[:end], ",")
+	if token == "" || strings.Contains(token, "`") || strings.Contains(token, "://") {
+		return ""
+	}
+	if !strings.Contains(token, "/") && !strings.Contains(token, ".") && !(goos == "win32" && strings.Contains(token, `\`)) {
+		return ""
+	}
+	return token
+}
+
 // diffFileClaims scans the report's Files changed sections with the audit's
-// heading, fence and forbidden rules and returns the normalized backticked
-// entries in report order, plus whether a section was recognized at all.
-// Entries that normalize to nothing (outside the recorded tree, or an
-// unreadable spelling) are dropped: report text never redirects the walk.
+// heading, fence and forbidden rules and returns the normalized entries in
+// report order — backticked paths anywhere in an item, plus a bare path as
+// a list item's first token (SOH-684) — plus whether a section was
+// recognized at all. Entries that normalize to nothing (outside the
+// recorded tree, or an unreadable spelling) are dropped: report text never
+// redirects the walk.
 func diffFileClaims(tree, report string) ([]diffFileClaim, bool) {
 	goos := platform.Current()
 	claims := []diffFileClaim{}
@@ -1671,6 +1719,11 @@ func diffFileClaims(tree, report string) ([]diffFileClaim, bool) {
 		}
 		if !inChanged || forbiddenLevel > 0 {
 			continue
+		}
+		if token := diffBareClaimToken(line, goos); token != "" {
+			if file := TreeRelative(token, tree, goos); file != "" {
+				claims = append(claims, diffFileClaim{rel: file, folder: OwnedEntryIsFolder(token, goos)})
+			}
 		}
 		for _, m := range diffTokenRE.FindAllStringSubmatch(line, -1) {
 			file := TreeRelative(m[1], tree, goos)

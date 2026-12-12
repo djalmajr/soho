@@ -1,6 +1,6 @@
 // Package startup assesses agent screens for startup barriers. The Cursor
 // assessment is shared by spawn, dispatch and wait on every platform. Spawn
-// and dispatch also recognize the Agy sign-in selector, and the managed OMP
+// and dispatch also recognize the Agy and pi sign-in selectors, and the managed OMP
 // first-use wizard grammar is shared by the legacy spawn observation window
 // and the hc readiness gate. Consumers map refusing verdicts onto their
 // existing blocked paths.

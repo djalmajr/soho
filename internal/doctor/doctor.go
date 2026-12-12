@@ -532,6 +532,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 		}
 	}
 	doctorOpenCodeTabs(ctx, env, used, s)
+	doctorFxAuth(ctx, env, used, s)
 	if persisted := core.PersistedRetiredKindKeys(ctx, env); len(persisted) > 0 {
 		s.Warning("retired-kind config kept on disk (inert, never rewritten automatically): " + strings.Join(persisted, ", ") + " — remove those keys or re-point them to an active kind")
 	}
@@ -678,6 +679,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	doctorBackgroundBinding(ctx, env, cwd, s)
 	doctorDoneOpen(ctx, svc, env, cwd, s)
 	doctorCopiesDirAdvice(ctx, env, s)
+	doctorCopySetupWarning(ctx, env, cwd, s)
 	doctorCopiesPressure(ctx, env, cwd, s)
 	doctorCopyProcesses(ctx, env, cwd, s)
 	doctorLeftovers(ctx, env, cwd, s)

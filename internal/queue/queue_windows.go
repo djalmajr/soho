@@ -1,0 +1,55 @@
+//go:build windows
+
+package queue
+
+import (
+	"context"
+	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// DefaultDir is unsupported on Windows.
+func DefaultDir(env platform.Env) (string, error) {
+	return "", ErrUnsupported
+}
+
+// EnsureDir is unsupported on Windows.
+func EnsureDir(dir string) error {
+	return ErrUnsupported
+}
+
+// Enqueue is unsupported on Windows.
+func Enqueue(o Options, p Priority, label, project string) (*Ticket, error) {
+	return nil, ErrUnsupported
+}
+
+// Remove is unsupported on Windows.
+func (t *Ticket) Remove() error {
+	return ErrUnsupported
+}
+
+// Release is unsupported on Windows.
+func (h *Hold) Release() error {
+	return ErrUnsupported
+}
+
+// TryAcquire is unsupported on Windows.
+func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
+	return nil, false, ErrUnsupported
+}
+
+// Acquire is unsupported on Windows.
+func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWait func(Position)) (*Hold, error) {
+	return nil, ErrUnsupported
+}
+
+// Read is unsupported on Windows.
+func Read(o Options) (Snapshot, error) {
+	return Snapshot{}, ErrUnsupported
+}
+
+// ReadOnly is unsupported on Windows.
+func ReadOnly(o Options) (Snapshot, error) {
+	return Snapshot{}, ErrUnsupported
+}

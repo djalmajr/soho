@@ -1,0 +1,79 @@
+# Heavy-job queue (`soho queue`)
+
+The queue gives a heavy job — a full test suite, an end-to-end run, a long build — exclusive use of one of a small number of slots on this machine, per OS user and across every project, so two projects' suites never run at the same time by accident (with the default `queue_slots=1`, exactly one heavy job runs at a time for the user).
+
+```text
+soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] -- <command> [args…]
+soho queue status [--json]
+```
+
+`queue run` waits for its turn, then runs the command directly (no shell) in the caller's directory with stdin, stdout and stderr inherited, and exits with the command's exit code; `queue status` shows who holds a slot and who is waiting, and never writes anything.
+
+## `queue run`: priority, label and order
+
+- Priorities are `release`, `e2e` and `normal`, in that order; the default is `normal`, and any other value is a usage error (exit 2).
+- Within a priority, jobs run in arrival order across projects; while waiting, the queue prints a line with the time, the position in the queue and who holds the slot.
+- A `normal` job that has waited longer than `queue_aging_minutes` (default 60) competes as `e2e`, still by its own arrival time, so an aged waiter is marked `*` in `queue status` and cannot be passed forever by newer `e2e` jobs; `queue_aging_minutes=0` turns aging off.
+- `--label <text>` is only the name shown in `queue status` (and in max-hold warnings); without it, the label is the base name of the command.
+- A nested call from inside a queued command runs directly without queueing again, but only when the inherited slot descriptor proves the slot is really held; the environment variable alone is not proof.
+
+## Exit codes and signals
+
+- The payload's own exit code is preserved.
+- `125` when the command cannot start.
+- `128 + signal` when the command is killed by a signal.
+- While waiting (before the slot is acquired), SIGINT, SIGTERM or SIGHUP removes the ticket and exits `130`, `143` or `129` respectively, without touching anyone else's turn.
+- In the foreground (soho is the foreground job of its controlling terminal), terminal Ctrl-C and Ctrl-\ reach the command directly, Ctrl-Z stops soho and the command together like any foreground job (`fg` resumes them), SIGTERM and SIGHUP sent to soho alone are forwarded to the command's pid only, and when the command dies of SIGINT or SIGQUIT soho ends by the same signal, so a calling script stops instead of looping into the next queue run.
+- In the background (no controlling terminal, or soho is a background job), the command gets its own process group and SIGINT, SIGTERM and SIGHUP sent to soho are forwarded to that group; soho then exits normally with `128 + signal`.
+- `124` when `--stop` ends the command past the max hold (below), and `2` on usage errors or an invalid machine value; `1` when the queue state itself cannot be read or taken.
+
+## The slot and its descendants
+
+The slot is a lock descriptor the command inherits (fd 3), so the slot stays held while `queue run` or any descendant of the command that inherited the descriptor is alive — even if the `queue run` supervisor is killed — and frees when the last holder dies; a descendant that detaches and keeps running in the background therefore keeps holding the slot. `queue status` then shows the slot `held` without a holder: when the command exits normally the supervisor removes the holder record (text `-` cells, JSON `{"slot":n,"held":true}`), and when the supervisor itself was killed the surviving record names the supervisor's pid, not the descendant's.
+
+## Max hold
+
+- The configured limit is `queue_max_hold_minutes` (default 60; `0` disables it), and `--max-hold <duration>` overrides it for one call (`1s` to `24h`, or `0` to disable for that call).
+- Past the limit, the default is warning only: a line goes to stderr naming the label, how long the slot has been held and the limit, and it repeats every 15 minutes while the command keeps holding the slot; `queue status` likewise shows the hold as over the limit.
+- `--stop` (only with a non-zero effective limit, from `--max-hold` or the configuration) makes the limit end the run instead: at the limit soho prints why it is stopping, sends SIGTERM (to the command's pid in the foreground, to its process group in the background), waits a 10-second grace, then sends SIGKILL, and exits `124` even if the command exits during the grace.
+
+## `queue status`
+
+Text output is a `SLOT STATE PRIORITY LABEL PROJECT PID SINCE` table (a free slot shows `-` cells), a blank line, then either `waiting: none` or a `POS PRIORITY LABEL PROJECT PID AGE` table in effective order, with an aged waiter's priority marked `*` and a `* aged` footnote when any waiter is aged.
+
+With `--json`, the output is one object: `schema` (1), `slots`, `holders` (one per slot: `slot`, `held`, and when held also `priority`, `label`, `project`, `pid`, `since` as RFC 3339, `age_seconds`, `max_hold_seconds` and `over_max_hold`), and `waiting` (in effective order: `position`, `priority`, `aged`, `label`, `project`, `pid`, `arrival` as RFC 3339 and `age_seconds`).
+
+`queue status` is read-only in both forms — it creates and removes nothing, runs under `SOHO_NOWRITE=1`, on either transport and outside Herdr — and exits 0, or 2 on usage errors, or 1 when the snapshot cannot be read; `queue run` refuses `SOHO_NOWRITE=1` because it writes tickets and slot records, and both commands run before the transport guard, so both work on the legacy TUI and on native Core (`hc`) alike, and `capabilities` reports `"queue":1`.
+
+## Machine configuration
+
+The four keys are read from the user configuration file only — never the project file, the session layer or the environment — and `soho config get <key>` prints exactly what the queue reads, including the defaults; an invalid value exits 2 naming the key.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `queue_dir` | empty | Queue state directory; empty selects `$XDG_STATE_HOME/soho/queue` when `XDG_STATE_HOME` is absolute, else `~/.local/state/soho/queue`; a leading `~` expands from the user's home, and a relative path is invalid. |
+| `queue_slots` | `1` | How many heavy jobs may hold a slot at once for this user; must be at least 1. |
+| `queue_aging_minutes` | `60` | Minutes a `normal` waiter waits before competing as `e2e`; `0` disables aging. |
+| `queue_max_hold_minutes` | `60` | Minutes a slot may be held before the max-hold warning (or `--stop`); `0` disables it, otherwise 1 to 1440. |
+
+Because the default directory lives under the user's own home, each OS user on the machine has a separate queue and separate slots by default.
+
+## Worker discipline
+
+Run `soho queue run …` in the foreground: the queue blocks until the slot frees, and the call returns when the command ends. Never background it and sleep a fixed long time instead; if a background run is unavoidable, read its log every minute so a finished or failed run is noticed promptly.
+
+## Migrating a project queue script
+
+Soho ships no shell script, so a project that has its own `heavy-run.sh` (or similar) keeps the script and replaces its body with the one line that delegates to the queue, keeping whatever label and argument conventions the script already has:
+
+```sh
+exec soho queue run --priority normal --label "${label:-heavy}" -- "$@"
+```
+
+Use `--priority release` or `--priority e2e` where the script runs release or end-to-end suites, and set `label` from the script's own arguments.
+
+Prefer calling `soho queue run` directly in briefs instead of through a wrapper, so the priority is explicit at every call site. A project-local queue and `soho queue` do not see or exclude each other, so migrate every caller to the new queue together rather than mixing both on the same machine.
+
+## Platforms
+
+The queue is supported on macOS and Linux; on Windows both subcommands print `soho queue: not supported on Windows yet` and exit 2, with Windows support tracked separately.

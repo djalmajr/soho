@@ -3,10 +3,16 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/job"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/queue"
 )
 
 // configGetKeyOk is the `config get` key criterion: exactly the keys
@@ -49,6 +55,16 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		if err != nil {
 			platform.Die("config get: "+err.Error(), 2)
 		}
+	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes" || key == "queue_max_hold_minutes":
+		values, err := queueMachineValues(env)
+		if err != nil {
+			var platformExit *platform.ExitError
+			if errors.As(err, &platformExit) && platformExit != nil {
+				platform.Die(platformExit.Msg, platformExit.Code)
+			}
+			platform.Die("config get: "+err.Error(), 2)
+		}
+		value = values[key]
 	case key == "machine_label" || key == "job_orgs" || key == "job_repos_root" || key == "job_timeout" || key == "job_blocked_timeout" || key == "job_finishing_timeout" || key == "job_wake_cmd":
 		values, err := job.MachineValues(platform.Current(), env, core.UserSelection{})
 		if err != nil {
@@ -59,6 +75,11 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 			platform.Die("config get: "+err.Error(), 2)
 		}
 		value = values[key]
+	case key == "copy_setup":
+		// copy.setup prints what `mutation-copy --prepare` would run: the
+		// project file's command via core.CopySetup, never the
+		// SOHO_COPY_SETUP environment layer the generic read would show.
+		value = core.CopySetup(configCtx)
 	case key == "job_auto_cleanup", key == "job_human_input_minutes":
 		// The same resolution the job's autoCloseSettings makes over the
 		// cwd's layered configuration.
@@ -74,4 +95,72 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		value = core.Cfg(configCtx, key, "", env)
 	}
 	_, _ = fmt.Fprintf(platform.Stdout, "%s\n", value)
+}
+
+// queueMachineValues is the raw string of the four queue machine keys:
+// the defaults (queue_dir empty, queue_slots 1, queue_aging_minutes 60,
+// queue_max_hold_minutes 60)
+// overridden only by the user configuration file, before any validation
+// or expansion, like job.MachineValues. An unreadable user file is an
+// error with code 2.
+func queueMachineValues(env platform.Env) (map[string]string, error) {
+	file := core.EffectiveUserConfigFile(platform.Current(), env, core.UserSelection{})
+	pairs, err := core.ReadConfigFilePairs(file)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, &platform.ExitError{Msg: "queue: cannot read user configuration", Code: 2}
+	}
+	values := map[string]string{
+		"queue_dir":              "",
+		"queue_slots":            "1",
+		"queue_aging_minutes":    "60",
+		"queue_max_hold_minutes": "60",
+	}
+	for _, pair := range pairs {
+		if _, known := values[pair.Key]; known {
+			values[pair.Key] = pair.Value
+		}
+	}
+	return values, nil
+}
+
+// buildQueueRunConfig resolves the RunConfig for `soho queue run` from
+// the user configuration file alone (queueMachineValues). An invalid
+// value prints a line naming the key to stderr and reports exit 2.
+// queue_dir expands a leading ~ from the selected home; empty stays
+// empty so queue.DefaultDir decides.
+func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
+	values, err := queueMachineValues(env)
+	if err != nil {
+		var platformExit *platform.ExitError
+		if errors.As(err, &platformExit) && platformExit != nil {
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: %s\n", platformExit.Msg)
+			return queue.RunConfig{}, platformExit.Code
+		}
+		_, _ = fmt.Fprintf(platform.Stderr, "soho queue: %v\n", err)
+		return queue.RunConfig{}, 2
+	}
+	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes"} {
+		if !core.ConfigValueOk(key, values[key], nil, "") {
+			_, _ = fmt.Fprintf(platform.Stderr, "soho queue: invalid %s %q\n", key, values[key])
+			return queue.RunConfig{}, 2
+		}
+	}
+	dir := values["queue_dir"]
+	if dir == "~" {
+		dir = core.SelectedHomeDir(platform.Current(), env, core.UserSelection{})
+	} else if rest, ok := strings.CutPrefix(dir, "~/"); ok {
+		dir = filepath.Join(core.SelectedHomeDir(platform.Current(), env, core.UserSelection{}), filepath.FromSlash(rest))
+	} else if rest, ok := strings.CutPrefix(dir, `~\`); ok {
+		dir = filepath.Join(core.SelectedHomeDir(platform.Current(), env, core.UserSelection{}), filepath.FromSlash(strings.ReplaceAll(rest, `\`, "/")))
+	}
+	slots, _ := strconv.Atoi(values["queue_slots"])
+	agingMin, _ := strconv.Atoi(values["queue_aging_minutes"])
+	maxHoldMin, _ := strconv.Atoi(values["queue_max_hold_minutes"])
+	return queue.RunConfig{
+		Dir:     dir,
+		Slots:   slots,
+		Aging:   time.Duration(agingMin) * time.Minute,
+		MaxHold: time.Duration(maxHoldMin) * time.Minute,
+		Env:     env,
+	}, 0
 }

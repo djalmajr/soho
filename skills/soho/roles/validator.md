@@ -16,6 +16,7 @@ You validate one change on the exact commit the brief names, the way the project
 - Read-only on the repository: never edit its files, and run there only what `VALIDATION.md` says to run; builds and installs the file does not name happen in a throwaway copy, when the file needs them at all.
 - A log, probe or receipt the report cites goes beside the report as `<report name without .md>.<name>`, never only inside a throwaway copy: `release` removes the copy, and the next round must still be able to read it.
 - Run `soho validate` on the commit first: it runs the file's `## Test layers` command layers as `sh -c` at the project root, in file order, without stopping at a failure, and reports one result per layer plus the worst overall (exit 0 PASS, 1 FAIL, 5 BLOCKED or NOT RUN), with the per-layer logs and the `summary.json` under a `validation/<stamp>/` evidence directory in the state root; then work the file's `## Items` one by one, and a layer that is not `PASS` keeps its result on the item it belongs to.
+- Run heavy suites and other long commands the file names through `soho queue run --priority <release|e2e|normal> -- <command>` in the foreground (the queue blocks until the slot frees); never background it and sleep a fixed long time — if a background run is unavoidable, read its log every minute (see [heavy-queue reference](../references/heavy-queue.md)).
 </provenance>
 
 <results>

@@ -988,8 +988,15 @@ func fieldAt(values []string, i int) string {
 
 // warnStartupBlocked prints the reason the start was refused and leaves the
 // pane open for the operator. The retired kinds never reach a start, so the
-// only refusing verdicts here come from the Agy sign-in selector.
-func warnStartupBlocked(name, kind, state string, ev startup.Evaluation, ctx *core.Config, env platform.Env) {
+// only refusing verdicts here come from the Agy and pi sign-in selectors.
+func warnStartupBlocked(name, kind, state, terminal string, ev startup.Evaluation, ctx *core.Config, env platform.Env) {
+	if kind == "pi" && ev.Reason == startup.ReasonSignInRequired {
+		if terminal == "" {
+			terminal = "<terminal>"
+		}
+		Warn(fmt.Sprintf("agent '%s' (pi) startup is blocked: pi is asking how to sign in (authentication selector); no input was sent; press Escape in the worker terminal (hc keys %s esc) to dismiss it, or sign in yourself, then dispatch again", name, terminal), ctx, env, "spawn")
+		return
+	}
 	if ev.Reason == startup.ReasonSignInRequired {
 		Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: Agy requires Google OAuth sign-in (state %s); no input was sent; complete sign-in in the pane", name, kind, state), ctx, env, "spawn")
 		return
@@ -1051,7 +1058,7 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 	}
 	out.Set("startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
 	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
-	warnStartupBlocked(name, kind, state, ev, ctx, env)
+	warnStartupBlocked(name, kind, state, "", ev, ctx, env)
 	_, _ = fmt.Fprint(platform.Stdout, screen)
 	platform.Die("", 7)
 }
@@ -2265,7 +2272,22 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			}
 			agyLoginScreen = reply.Value
 			startupGate, startupGateEv, blocked = true, ev, true
-			warnStartupBlocked(o.name, kind, lastState, ev, ctx, env)
+			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
+		}
+	}
+	// SOH-685: a fresh hc pi can report ready while pi's authentication
+	// selector owns its screen (the Radius intro morph's login offer).
+	// The hc start already read the visible screen once the worker was up
+	// (piStartScreen, for the key check and the thinking footer); that
+	// same read decides this gate — no new read, no new wait. A refusing
+	// verdict takes the same blocked path as the Agy selector above: the
+	// terminal stays open, no key is ever sent to choose for the operator.
+	piLoginScreen := ""
+	if kind == "pi" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked && o.piStartScreenTried {
+		if ev := startup.EvaluatePiLogin(o.piStartScreen, o.piStartScreenOK); ev.Refuses() {
+			piLoginScreen = o.piStartScreen
+			startupGate, startupGateEv, blocked = true, ev, true
+			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
 		}
 	}
 	contextWindow := ""
@@ -2420,6 +2442,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			screen = o.outputText(lastScreen)
 		} else if agyLoginScreen != "" {
 			screen = agyLoginScreen
+		} else if piLoginScreen != "" {
+			screen = piLoginScreen
 		} else if env.Get("SOHO_TRANSPORT") == "hc" {
 			reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible", Lines: lines}, transport.Call{})
 			if reply.Err != nil || !reply.Valid {
