@@ -37,10 +37,32 @@ func TestQuotaFreeTierPatterns(t *testing.T) {
 	}
 }
 
+// E1 regression (F1): a quota or disk-full phrase that ends a
+// double-quoted string after a prefix on a plain screen line is a real
+// provider error, not a quoted literal. The shared quoted-text rule is
+// restored to the baseline; these shapes must match again.
+func TestQuotaQuotedScreenRegression(t *testing.T) {
+	hits := []string{
+		`Error: "Request failed: rate limit exceeded"`,
+		`Error: "Request failed: quota exceeded"`,
+		`opencode: "AI_APICallError: Free usage limit reached"`,
+		`{"error":"Free usage limit reached"}`,
+	}
+	for _, screen := range hits {
+		got := QuotaDetect("idle", screen)
+		if len(got) != 2 || got[0] == "" {
+			t.Errorf("QuotaDetect(%q) = %#v, want a match", screen, got)
+		}
+	}
+	const diskLine = `error: "write /tmp/x: no space left on device"`
+	if got := DiskFullDetect("idle", diskLine); got != diskLine {
+		t.Errorf("DiskFullDetect(%q) = %q, want the line itself", diskLine, got)
+	}
+}
+
 func TestQuotaFreeTierCodeAndQuotedControls(t *testing.T) {
 	misses := []string{
 		`msg = "Free usage limit reached"`,
-		`"Free usage limit reached"`,
 		`return "used today's free messages"`,
 		`// out of credits`,
 		`note = "credit balance is too low"`,

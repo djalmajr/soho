@@ -101,6 +101,43 @@ func TestQuotaWaitReviewerUsesFallbackReview(t *testing.T) {
 	}
 }
 
+// E3/F2: with only fallback_review set, a reviewer gets the fallback
+// field and an implementer does not. This fails if the gate always
+// reads fallback_edit.
+func TestQuotaWaitOnlyFallbackReviewReviewer(t *testing.T) {
+	code, out, errOut := runQuotaWait(t, "Free usage limit reached. Upgrade to continue.\n", "reviewer", map[string]core.ConfigEntry{
+		"fallback_review": {Value: "claude sonnet medium"},
+	})
+	wantFallback := "soho reopen worker --kind claude --model sonnet --effort medium --redispatch"
+	if code != 11 {
+		t.Fatalf("wait code=%d out=%q stderr=%q, want 11", code, out, errOut)
+	}
+	for _, want := range []string{
+		`"status":"quota"`,
+		`"fallback":"` + wantFallback + `"`,
+		"; fallback: " + wantFallback,
+	} {
+		if !strings.Contains(out+errOut, want) {
+			t.Fatalf("missing %q in out=%q stderr=%q", want, out, errOut)
+		}
+	}
+}
+
+func TestQuotaWaitOnlyFallbackReviewImplementer(t *testing.T) {
+	code, out, errOut := runQuotaWait(t, "Free usage limit reached. Upgrade to continue.\n", "implementer", map[string]core.ConfigEntry{
+		"fallback_review": {Value: "claude sonnet medium"},
+	})
+	if code != 11 {
+		t.Fatalf("wait code=%d out=%q stderr=%q, want 11", code, out, errOut)
+	}
+	if !strings.Contains(out, `"status":"quota"`) {
+		t.Fatalf("wait output=%q, want quota status", out)
+	}
+	if strings.Contains(out, `"fallback"`) || strings.Contains(errOut, "; fallback:") {
+		t.Fatalf("only fallback_review set must emit no fallback for implementer: out=%q stderr=%q", out, errOut)
+	}
+}
+
 // Decision 3: the status quota line carries the same fallback field when
 // the role's fallback is configured, and none when it is not.
 func TestQuotaStatusNamesFallback(t *testing.T) {

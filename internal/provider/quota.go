@@ -101,25 +101,7 @@ func QuotaPhraseQuoted(line string, re *regexp.Regexp) bool {
 	if len(post) > 0 {
 		next = post[0]
 	}
-	if (previous == '"' && next == '"') || (previous == '\'' && next == '\'') || (previous == '`' && next == '`') {
-		return true
-	}
-	// A broader pattern can match a sub-phrase inside a quoted string
-	// (the `usage limit reached` inside `"Free usage limit reached"`):
-	// an odd number of unescaped double quotes before the match plus a
-	// closing quote right after it still means a quoted literal.
-	if strings.HasPrefix(post, `"`) {
-		open := 0
-		for i := 0; i < len(pre); i++ {
-			if pre[i] == '"' && (i == 0 || pre[i-1] != '\\') {
-				open++
-			}
-		}
-		if open%2 == 1 {
-			return true
-		}
-	}
-	return false
+	return (previous == '"' && next == '"') || (previous == '\'' && next == '\'') || (previous == '`' && next == '`')
 }
 
 func utf16Length(value string) int {
