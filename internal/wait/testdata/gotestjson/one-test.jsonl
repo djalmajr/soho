@@ -1,0 +1,8 @@
+{"Time":"2026-12-12T19:58:24.900393-03:00","Action":"start","Package":"x/a"}
+{"Time":"2026-12-12T19:58:25.139315-03:00","Action":"run","Package":"x/a","Test":"TestA"}
+{"Time":"2026-12-12T19:58:25.139395-03:00","Action":"output","Package":"x/a","Test":"TestA","Output":"=== RUN   TestA\n","OutputType":"frame"}
+{"Time":"2026-12-12T19:58:25.139443-03:00","Action":"output","Package":"x/a","Test":"TestA","Output":"--- PASS: TestA (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-12T19:58:25.139456-03:00","Action":"pass","Package":"x/a","Test":"TestA","Elapsed":0}
+{"Time":"2026-12-12T19:58:25.139464-03:00","Action":"output","Package":"x/a","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-12T19:58:25.139811-03:00","Action":"output","Package":"x/a","Output":"ok  \tx/a\t0.239s\n"}
+{"Time":"2026-12-12T19:58:25.141868-03:00","Action":"pass","Package":"x/a","Elapsed":0.241}
