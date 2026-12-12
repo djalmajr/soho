@@ -52,6 +52,7 @@ func TestWakeReplacesOnlyTheRecordedWakeOfThisCaller(t *testing.T) {
 		{Argv: []string{"ls", "--json"}, Call: 1, Stdout: `{"terminals":[]}`},
 		{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[{"address":"t9","name":"wake-w1","state":"live","parent":"t1"}]}`},
 		notFoundRule("wake-w1"), notFoundRule("wake-w2"),
+		notFoundRule(WakeName([]string{"w2", "w1"})),
 	}
 	f := newWakeFixture(t, conn, []string{"w1", "w2"}, append(rules, hcCloseRules("t9")...)...)
 	if code, msg, _, stderr := f.cmd(t, "w1", "--wake", "--timeout", "600000"); code != 0 || msg != "" {
@@ -75,14 +76,17 @@ func TestWakeReplacesOnlyTheRecordedWakeOfThisCaller(t *testing.T) {
 	if _, err := os.Stat(oldRecord); !os.IsNotExist(err) {
 		t.Fatalf("old record remains: %v", err)
 	}
-	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t10")); err != nil || string(data) != "w2\n" {
-		t.Fatalf("new record=%q err=%v, want w2", data, err)
+	if got := stringsOf(arm["carried"]); !reflect.DeepEqual(got, []string{"w1"}) {
+		t.Fatalf("carried=%v, want [w1] (the replaced wake's pending agent rides along)", got)
+	}
+	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t10")); err != nil || string(data) != "w2\nw1\n" {
+		t.Fatalf("new record=%q err=%v, want w2\\nw1", data, err)
 	}
 	runs := conn.runs(t)
-	if len(runs) != runsBefore+1 || runs[len(runs)-1]["name"] != "wake-w2" {
-		t.Fatalf("runs=%v, want one new wake-w2", runs)
+	if len(runs) != runsBefore+1 || runs[len(runs)-1]["name"] != WakeName([]string{"w2", "w1"}) {
+		t.Fatalf("runs=%v, want one new %s", runs, WakeName([]string{"w2", "w1"}))
 	}
-	wantArgv := []string{platform.LauncherPath(f.env), "wait", "w2", "--timeout", "600000", "--observe"}
+	wantArgv := []string{platform.LauncherPath(f.env), "wait", "w2", "w1", "--timeout", "600000", "--observe"}
 	if got := stringsOf(runs[len(runs)-1]["argv"]); !reflect.DeepEqual(got, wantArgv) {
 		t.Fatalf("argv=%q want %q", got, wantArgv)
 	}

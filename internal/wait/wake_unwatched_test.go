@@ -1,11 +1,10 @@
 package wait
 
-// SOH-465 v2: a plain --wake that replaces this caller's recorded live wakes
-// names the replaced agents that the new wake does not cover and that the
-// current roster still accepts. It makes no status probe and claims nothing
-// about their state; the suggested rearm uses --add, which is safe either
-// way. The fake hc and fake terminal.run stand in for Core; no real terminal
-// is killed.
+// SOH-635: a plain --wake that replaces this caller's recorded live wakes
+// carries the replaced agents that the new wake does not cover and that the
+// current roster still accepts, instead of leaving them unwatched (the
+// SOH-465 behavior this file used to pin). The fake hc and fake
+// terminal.run stand in for Core; no real terminal is killed.
 
 import (
 	"os"
@@ -47,6 +46,9 @@ func wakeReplaceFixture(t *testing.T, records map[string]string) (*wakeFixture, 
 	rules := []fakecli.Rule{
 		{Argv: []string{"ls", "--json"}, Stdout: live},
 		notFoundRule("wake-a1"), notFoundRule("wake-a2"), notFoundRule("wake-a3"),
+		notFoundRule(WakeName([]string{"a3", "a1"})),
+		notFoundRule(WakeName([]string{"a3", "a2"})),
+		notFoundRule(WakeName([]string{"a3", "a1", "a2"})),
 	}
 	rules = append(rules, hcCloseRules("t9")...)
 	rules = append(rules, hcCloseRules("t10")...)
@@ -72,8 +74,8 @@ func assertNoStatusCalls(t *testing.T, f *wakeFixture, calls [][]string) {
 }
 
 // Acceptance 1: a2 was released from the roster, a1 is still there. Only a1
-// is unwatched, on stdout's JSON and in the exact stderr rearm line. The
-// replacement is unchanged: both old wakes are stopped and one child armed.
+// is carried into the new wake. Both old wakes are stopped, one child is
+// armed for a3 a1, and no rearm hint is printed.
 func TestWakeReplaceNamesOnlyRosterAgents(t *testing.T) {
 	f, conn := wakeReplaceFixture(t, map[string]string{"t9": "a1\n", "t10": "a2\n"})
 	core.RosterRemove(f.sd, "a2")
@@ -83,46 +85,46 @@ func TestWakeReplaceNamesOnlyRosterAgents(t *testing.T) {
 		t.Fatalf("code=%d msg=%q stderr=%q", code, msg, stderr)
 	}
 	arm := wakeJSON(t, out)
-	assertStringSet(t, "unwatched", stringsOf(arm["unwatched"]), "a1")
+	assertStringSet(t, "carried", stringsOf(arm["carried"]), "a1")
 	assertStringSet(t, "replaced", stringsOf(arm["replaced"]), "t9", "t10")
-	want := "soho: wait: this wake replaced the wake(s) of a1; to keep watching them, rearm with: soho wait a1 --wake --add\n"
-	if stderr != want {
-		t.Fatalf("stderr=%q, want %q", stderr, want)
+	if _, ok := arm["unwatched"]; ok {
+		t.Fatalf("arm line still carries unwatched: %v", arm)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr=%q, want no rearm hint", stderr)
 	}
 	assertNoStatusCalls(t, f, f.hcArgvs(t)[callsBefore:])
-	if runs := conn.runs(t); len(runs) != 1 || runs[0]["name"] != "wake-a3" {
-		t.Fatalf("runs=%v, want one wake-a3", runs)
+	if runs := conn.runs(t); len(runs) != 1 || runs[0]["name"] != WakeName([]string{"a3", "a1"}) {
+		t.Fatalf("runs=%v, want one %s", runs, WakeName([]string{"a3", "a1"}))
 	}
 
-	// The suggestion is accepted by the CLI and only adds a second wake: the
-	// first wake's record stays, nothing is killed or removed by --add.
+	// --add for the carried agent answers already-armed: the union wake
+	// already covers it, nothing is killed or removed, and no second
+	// child is armed.
 	conn.response = wakeRPCHello + "\n" + `{"jsonrpc":"2.0","id":2,"result":{"address":"t11"}}` + "\n"
 	argv := []string{"a1", "--wake", "--add"}
-	if at := strings.LastIndex(stderr, "soho wait "); at >= 0 {
-		argv = strings.Fields(strings.TrimSpace(stderr[at+len("soho wait "):]))
-	}
 	callsBefore = len(f.hcArgvs(t))
-	retryCode, retryMsg, retryOut, _ := f.cmd(t, argv...)
+	runsBefore := len(conn.runs(t))
+	retryCode, retryMsg, retryOut, retryStderr := f.cmd(t, argv...)
 	if retryCode != 0 || retryMsg != "" {
-		t.Fatalf("suggested rearm argv %v: code=%d msg=%q out=%q, want 0", argv, retryCode, retryMsg, retryOut)
+		t.Fatalf("--add argv %v: code=%d msg=%q out=%q, want 0", argv, retryCode, retryMsg, retryOut)
 	}
-	retry := wakeJSON(t, retryOut)
-	if retry["wake"] != "armed" || retry["agents"] == nil {
-		t.Fatalf("suggested rearm line=%v, want armed", retry)
+	if strings.Contains(retryOut, "carried") || strings.Contains(retryOut, "unwatched") {
+		t.Fatalf("--add line claimed carried/unwatched: %q", retryOut)
 	}
-	if got := stringsOf(retry["unwatched"]); len(got) != 0 {
-		t.Fatalf("suggested rearm claimed unwatched=%v", got)
+	if len(conn.runs(t)) != runsBefore {
+		t.Fatalf("--add armed a second child for the covered a1: runs=%v", conn.runs(t))
+	}
+	if !strings.Contains(retryStderr, "already armed (t9)") {
+		t.Fatalf("--add stderr=%q, want already armed (t9)", retryStderr)
 	}
 	for _, argv := range f.hcArgvs(t)[callsBefore:] {
 		if argv[0] == "kill" || argv[0] == "rm" {
 			t.Fatalf("--add closed a terminal: %v", argv)
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t9")); err != nil || string(data) != "a3\n" {
-		t.Fatalf("first wake record=%q err=%v, want a3", data, err)
-	}
-	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t11")); err != nil || string(data) != "a1\n" {
-		t.Fatalf("added wake record=%q err=%v, want a1", data, err)
+	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t9")); err != nil || string(data) != "a3\na1\n" {
+		t.Fatalf("first wake record=%q err=%v, want a3\\na1", data, err)
 	}
 }
 
@@ -268,18 +270,21 @@ func TestWakeReplaceUnwatchedIsDeduplicated(t *testing.T) {
 			}
 		}
 	}
-	got := stringsOf(arm["unwatched"])
-	assertStringSet(t, "unwatched", got, "a1", "a2")
+	got := stringsOf(arm["carried"])
+	assertStringSet(t, "carried", got, "a1", "a2")
 	if len(got) != len(seen) {
-		t.Fatalf("unwatched=%v has duplicates; records hold %v", got, seen)
+		t.Fatalf("carried=%v has duplicates; records hold %v", got, seen)
 	}
-	if cmd := "soho wait " + strings.Join(got, " ") + " --wake --add"; !strings.Contains(stderr, cmd) {
-		t.Fatalf("stderr=%q, want %q", stderr, cmd)
+	if _, ok := arm["unwatched"]; ok {
+		t.Fatalf("arm line still carries unwatched: %v", arm)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr=%q, want no rearm hint", stderr)
 	}
 }
 
-// The rearm suggestion excludes the newly armed name, an already-covered
-// name, a released name, a blank record and a malformed non-roster name.
+// The carry excludes the newly armed name, an already-covered name, a
+// released name, a blank record and a malformed non-roster name.
 func TestWakeReplaceUnwatchedMembership(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -305,6 +310,9 @@ func TestWakeReplaceUnwatchedMembership(t *testing.T) {
 			}
 			arm := wakeJSON(t, out)
 			if len(tc.want) == 0 {
+				if _, ok := arm["carried"]; ok {
+					t.Fatalf("carried must be absent (line %v)", arm)
+				}
 				if _, ok := arm["unwatched"]; ok {
 					t.Fatalf("unwatched must be absent (line %v)", arm)
 				}
@@ -312,9 +320,9 @@ func TestWakeReplaceUnwatchedMembership(t *testing.T) {
 					t.Fatalf("stderr=%q, want empty", stderr)
 				}
 			} else {
-				assertStringSet(t, "unwatched", stringsOf(arm["unwatched"]), tc.want...)
-				if cmd := "soho wait " + strings.Join(tc.want, " ") + " --wake --add"; !strings.Contains(stderr, cmd) {
-					t.Fatalf("stderr=%q, want %q", stderr, cmd)
+				assertStringSet(t, "carried", stringsOf(arm["carried"]), tc.want...)
+				if stderr != "" {
+					t.Fatalf("stderr=%q, want no rearm hint", stderr)
 				}
 			}
 		})
