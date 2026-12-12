@@ -2839,7 +2839,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				if !isPiTrustDialog(screen) {
 					return transport.StartupDialogContinue
 				}
-				o.hooksBlocked = fmt.Sprintf("spawn: pi '%s' is waiting at its \"Trust project folder?\" dialog for %s; answer it in that terminal, or pass --approve after -- to trust project-local files for this run", o.name, o.cwd)
+				o.hooksBlocked = fmt.Sprintf("spawn: pi '%s' is waiting at its \"Trust project folder?\" dialog for %s; answer it in that terminal, spawn with --approvals full (pi gets --approve), or pass --approve after -- to trust project-local files for this run", o.name, o.cwd)
 				return transport.StartupDialogBlocked
 			}
 		}
@@ -3681,6 +3681,16 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		if flag := kinds.CodexApprovalOverrideFlag(nativeArgs); flag != "" {
 			approvalsForArgs = "ask"
 			warn(fmt.Sprintf("spawn: codex args already set the sandbox or approvals (%s); approvals=%s adds nothing for '%s'", flag, o.approvals, o.name), ctx, env, "spawn")
+		}
+	}
+	if kind == "pi" && (o.approvals == "full" || o.approvals == "unsandboxed") {
+		// SOH-708: full maps pi to --approve; a user who already passes it
+		// (args.pi=--approve, the earlier workaround) gets it once.
+		for _, arg := range append(strings.Fields(native), o.native...) {
+			if arg == "--approve" || arg == "-a" {
+				approvalsForArgs = "auto"
+				break
+			}
 		}
 	}
 	// Only spawn's sandbox fallback is a once-per-session note: kinds keeps
