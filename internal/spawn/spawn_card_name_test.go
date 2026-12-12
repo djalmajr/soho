@@ -174,7 +174,7 @@ func TestSpawnCardRejectsNameAndBadKey(t *testing.T) {
 }
 
 func TestSpawnNameAdvisoryOnlyForExplicitName(t *testing.T) {
-	const advisory = "soho: warning: spawn: agent name 'build' is not <subject>-<function>[-<n>] (for example soh427-impl); pass --card <KEY> to derive it"
+	const advisory = "soho: warning: spawn: agent name 'build' is not <subject>-<function>[-<qualifier>] (for example soh427-impl); pass --card <KEY> to derive it"
 	t.Run("explicit name warns", func(t *testing.T) {
 		f := cardSpawnFixture(t, "")
 		code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"implementer", "--name", "build"})

@@ -3,6 +3,7 @@ package doctor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -678,7 +680,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	doctorHandoffOrchestrators(ctx, svc, env, cwd, s)
 	doctorBackgroundBinding(ctx, env, cwd, s)
 	doctorDoneOpen(ctx, svc, env, cwd, s)
-	doctorCopiesDirAdvice(ctx, env, s)
+	doctorCopiesDirAdvice(ctx, env, cwd, s)
 	doctorCopySetupWarning(ctx, env, cwd, s)
 	doctorCopiesPressure(ctx, env, cwd, s)
 	doctorCopyProcesses(ctx, env, cwd, s)
@@ -1528,7 +1530,7 @@ func doctorProjectRoles(env platform.Env, cwd string, s *Say) {
 			continue
 		}
 		projectInfo, err := os.Stat(path)
-		if err != nil || !projectInfo.ModTime().Before(skillInfo.ModTime()) {
+		if err != nil {
 			continue
 		}
 		projectBody, pe := os.ReadFile(path)
@@ -1536,8 +1538,34 @@ func doctorProjectRoles(env platform.Env, cwd string, s *Say) {
 		if pe != nil || se != nil || bytes.Equal(projectBody, skillBody) {
 			continue
 		}
-		s.Warning(fmt.Sprintf("project role %s overrides the skill's and is older than it (%s < %s); diff them or move your additions to .agents/soho-roles/%s.append.md", role, projectInfo.ModTime().UTC().Format(time.RFC3339), skillInfo.ModTime().UTC().Format(time.RFC3339), role))
+		current := fmt.Sprintf("%x", sha256.Sum256(skillBody))[:12]
+		basedOn := core.FmGet(path, "based_on")
+		switch {
+		case basedOn != "" && !validRoleBasedOn(basedOn):
+			s.Warning(fmt.Sprintf("project role %s has malformed based_on %q in its frontmatter; expected 12 lowercase hex characters (the first 12 hex characters of the skill role's SHA-256)", role, basedOn))
+		case basedOn != "" && basedOn == current:
+			continue
+		case basedOn != "":
+			s.Warning(fmt.Sprintf("project role %s was reviewed against skill role %s, and the skill's role is now %s; compare with %s and update based_on", role, basedOn, current, skill))
+			continue
+		}
+		if !projectInfo.ModTime().Before(skillInfo.ModTime()) {
+			continue
+		}
+		s.Warning(fmt.Sprintf("project role %s overrides the skill's and is older than it (%s < %s); diff them or move your additions to .agents/soho-roles/%s.append.md, or record based_on: %s in its frontmatter to keep it on purpose", role, projectInfo.ModTime().UTC().Format(time.RFC3339), skillInfo.ModTime().UTC().Format(time.RFC3339), role, current))
 	}
+}
+
+func validRoleBasedOn(value string) bool {
+	if len(value) != 12 {
+		return false
+	}
+	for _, c := range value {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func doctorDiscardedModels(ctx *core.Config, env platform.Env, cwd string, s *Say) {
@@ -2103,10 +2131,22 @@ func doctorWorkerCwds(ctx *core.Config, svc transport.Services, env platform.Env
 }
 
 // doctorCopiesDirAdvice runs the copies_dir advice: the world-writable TMPDIR
-// suggestion of copies_dir.go and the project-only warning below.
-func doctorCopiesDirAdvice(ctx *core.Config, env platform.Env, s *Say) {
+// suggestion of copies_dir.go, the project-only warning below and the
+// socket-path length check on the effective copies root.
+func doctorCopiesDirAdvice(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	doctorCopiesDir(ctx, env, s)
 	doctorCopiesDirProjectOnly(ctx, env, s)
+	doctorCopiesSocket(ctx, env, cwd, s)
+}
+
+// doctorCopiesSocket warns once when the effective copies root
+// (copies_dir, or TMPDIR when unset) plus core's margin passes the
+// platform's Unix socket path limit: socket tests inside a mutation copy
+// under such a root can fail only in the copy.
+func doctorCopiesSocket(ctx *core.Config, env platform.Env, cwd string, s *Say) {
+	if warning := core.CopiesSocketRootWarning(ctx, env, cwd, runtime.GOOS); warning != "" {
+		s.Warning(warning)
+	}
 }
 
 // doctorCopiesDirProjectOnly warns when copies_dir comes from the project
