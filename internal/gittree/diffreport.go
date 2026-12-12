@@ -229,6 +229,22 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 			}
 		}
 	}
+	// An in-progress merge is not the worker's edit: files it brought in
+	// untouched (and not in conflict) are not charged below. A failed or
+	// absent merge probe leaves the list unchanged.
+	mergeNotCounted := 0
+	if len(outside) > 0 {
+		if discounted, ok := diffMergeDiscounted(env, tree, root, outside); ok && len(discounted) > 0 {
+			mergeNotCounted = len(discounted)
+			kept := outside[:0]
+			for _, file := range outside {
+				if !discounted[file] {
+					kept = append(kept, file)
+				}
+			}
+			outside = kept
+		}
+	}
 	text, err := core.ReadScratchReport(report)
 	if err != nil {
 		return nil
@@ -265,7 +281,11 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 	}
 	if len(outside) > 0 {
 		out.Set("outside_owned", outside)
-		core.Warn(fmt.Sprintf("worktree files changed during the task for '%s' outside its Owned files: %s", agent, diffNames(outside)), logFile, command)
+		warning := fmt.Sprintf("worktree files changed during the task for '%s' outside its Owned files: %s", agent, diffNames(outside))
+		if mergeNotCounted > 0 {
+			warning += fmt.Sprintf(" (%d files from the in-progress merge not counted)", mergeNotCounted)
+		}
+		core.Warn(warning, logFile, command)
 	}
 	if len(uncited) > 0 {
 		out.Set("uncited_changed", uncited)
