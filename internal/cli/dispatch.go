@@ -3366,17 +3366,17 @@ func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, si
 	// one-shot backend markNotReceived already uses for the seq. A call site
 	// that passed a known seq holds the worker lifecycle lock and gets no
 	// fresh read (the same rule as markNotReceived's state read); a failed
-	// read, a kind that does not print these lines, or a screen without such
-	// a line leaves the result exactly as it was.
+	// read or a screen without such a line leaves the result exactly as it
+	// was. SOH-721: non-pi kinds too, idle workers only (never a working screen).
 	cause := ""
 	selectorMsg := ""
 	if len(knownSeq) == 0 {
 		if kind == "pi" {
 			cause, selectorMsg = piNotReceivedScreen(env, agent)
-		} else {
+		} else if !wasWorking {
 			// SOH-721: every other kind names a quota or provider-error
-			// line on its screen the same way; the pi path above stays
-			// first and unchanged.
+			// line on its screen the same way, idle workers only; the pi
+			// path above stays first and unchanged.
 			cause = notReceivedScreenCause(env, agent)
 		}
 	}
@@ -3424,11 +3424,11 @@ func piNotReceivedScreen(env platform.Env, agent string) (cause, selectorMsg str
 // notReceivedScreenCause is SOH-721's non-pi twin of the naming above:
 // one visible read through the same one-shot backend, then the quota
 // classifier, then the provider-error classifier, each of which already
-// returns the matched line sanitized and secret-redacted. It passes an
-// empty state because the read carries no state word (the probe's
-// QuotaDetect("idle", ...) precedent); both classifiers' own line rules
-// still apply. Empty when the read fails or no line matches, leaving the
-// result exactly as it was.
+// returns the matched line sanitized and secret-redacted. The caller
+// reaches it only when the worker was not working, so the classifiers'
+// working guard is enforced by that gate; the empty state passed here
+// carries no state word. Empty when the read fails or no line matches,
+// leaving the result exactly as it was.
 func notReceivedScreenCause(env platform.Env, agent string) string {
 	screen, ok := piFailureScreen(env, agent)
 	if !ok || screen == "" {
