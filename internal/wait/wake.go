@@ -104,6 +104,19 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	if math.IsNaN(timeoutMs) || math.IsInf(timeoutMs, 0) || timeoutMs < 0 {
 		core.DieFriction("wait: --wake needs a finite --timeout", 2, "", "wait")
 	}
+	// SOH-703: a live dispatch refusal names itself and arms nothing —
+	// not even the agents without a refusal in this call — because the
+	// caller fixes the brief first. No previous wake is stopped either.
+	refused := false
+	for _, agent := range agents {
+		if record := liveRefusal(sd, agent); record != nil {
+			jsonLine(refusedLine(agent, record))
+			refused = true
+		}
+	}
+	if refused {
+		return 2
+	}
 	stateDir := wakeStateDir(ctx, env, cwd)
 	svc := wakeServices(env)
 	var runner transport.ChildRunner

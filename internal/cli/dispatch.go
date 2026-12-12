@@ -255,6 +255,39 @@ func reviewGuardProbeWindow(b *dispatchWaitBudget) time.Duration {
 }
 
 func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, cwd string, behavior dispatchOptions) (code int) {
+	// SOH-703: a pre-send refusal (an *platform.ExitError with code 2
+	// panicking before the task report pointer is published) leaves a
+	// record wait can name, instead of vanishing so a later wait settles
+	// on the worker's previous report. The handler re-panics the same
+	// value, so the exit code and the original message are unchanged.
+	// It records only once the agent and the state dir are both resolved:
+	// an unknown option panicking before the agent is parsed (or before
+	// the state dir resolves) records nothing. Registered first, so it
+	// runs last, after the lifecycle lock and any --no-wait recovery.
+	var refusedAgent, refusedSD, refusedBrief string
+	published := false
+	defer func() {
+		value := recover()
+		if value == nil {
+			return
+		}
+		exitErr, ok := value.(*platform.ExitError)
+		if !ok || exitErr.Code != 2 || published || refusedAgent == "" || refusedSD == "" {
+			panic(value)
+		}
+		priorCurrent := ""
+		if pointer := taskreport.ReadTaskReportPointer(refusedSD, refusedAgent); pointer != nil {
+			if current, ok := pointer.Get("current"); ok {
+				if text, ok := current.(string); ok {
+					priorCurrent = text
+				}
+			}
+		}
+		// SOH-703 correction (F1): record only — no extra stderr line, so
+		// every refusal stays byte-identical to the baseline.
+		_ = dispatch.RecordRefusal(refusedSD, refusedAgent, refusedBrief, exitErr.Msg, priorCurrent, platform.Now())
+		panic(value)
+	}()
 	// The agent and the brief are the first two arguments that are neither
 	// an option nor an option's value, so options may come before them.
 	// --cwd is refused below, but its value is still skipped here so the
@@ -290,6 +323,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		core.DieFriction("dispatch: unexpected argument "+positional[2]+" (usage: dispatch <agent> <brief.md> [options])", 2, frictionLogPath, "dispatch")
 	}
 	agent, brief := positional[0], positional[1]
+	refusedAgent, refusedBrief = agent, brief
 	role, timeoutRaw := "", ""
 	noWait, amend, compact, resend, queue, allowFullContext := false, false, false, false, false, false
 	whenIdle := false
@@ -370,6 +404,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// collaboration cleanup or interaction with the worker.
 	platform.LauncherPath(env)
 	sd := core.StateDirPath(ctx, env, cwd)
+	refusedSD = sd
 	ceilingSD = sd
 	unlockLifecycle := func() {}
 	if env.Get("SOHO_TRANSPORT") == "hc" {
@@ -1191,6 +1226,8 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if err := taskreport.WriteTaskReportPointer(sd, agent, pointer); err != nil {
 		panic(err)
 	}
+	published = true
+	dispatch.ClearRefusal(sd, agent)
 	if _, err := taskreport.SyncTaskReport(sd, agent); err != nil {
 		panic(err)
 	}
@@ -1264,6 +1301,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return
 		}
 		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		// SOH-703 (F2): the restored pointer supersedes the published one,
+		// so the exit-2 refusal below is recorded against it.
+		published = false
 		if equal != "" {
 			core.DieFriction(equal, 2, frictionLogPath, "dispatch")
 		}
@@ -1638,6 +1678,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 
 		if !identityConfirmed {
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			published = false // SOH-703 (F2): restored pointer supersedes the published one
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
 	}
