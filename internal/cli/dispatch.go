@@ -398,6 +398,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	explicitRole := role != ""
 	if st, err := os.Stat(brief); err != nil || !st.Mode().IsRegular() {
+		if strings.Contains(brief, "\n") || strings.HasPrefix(brief, "# ") {
+			core.DieFriction("brief not found: the argument looks like the brief's text, not its path; pass the path of the brief file", 2, frictionLogPath, "dispatch")
+		}
 		core.DieFriction("brief not found: "+brief, 2, frictionLogPath, "dispatch")
 	}
 	// Resolve the native command before any compact step, task state,
