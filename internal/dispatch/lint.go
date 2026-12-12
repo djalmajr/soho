@@ -578,6 +578,14 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d runs a whole suite (%s); name the packages or add a -run filter", brief, v.Line, v.Command))
 		}
 	}
+	// SOH-718: a read-only role asked to run a state-changing command is
+	// warned, never refused, in warn and strict alike; brief_lint=off
+	// silences it above like the other findings.
+	if options.ReadOnly {
+		if warning := stateChangingCommandWarning(brief, body, verifies, aliases); warning != "" {
+			result.Warnings = append(result.Warnings, warning)
+		}
+	}
 	// SOH-597 (stage 1, decisions 2, 3 and 4): an edit-role brief's Scope
 	// query: and Removes: lines run against the lint tree and the paths they
 	// find outside Owned files join the fault list — warn warns, strict
