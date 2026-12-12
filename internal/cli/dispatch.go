@@ -1182,7 +1182,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	composition := dispatch.Compose(roleFile, role, agent, briefRaw, report, ctx, env, kind, args, approvals, shared, sd)
 	if amend {
 		composition = dispatch.ComposeAmend(briefRaw, report, amendmentOriginalBrief(sd, priorPointer), role, ctx, env, kind, args, approvals, shared, agent, sd)
-		composition.Prompt = strings.Replace(composition.Prompt, "# Amendment to your current brief\n\n", "# Amendment to your current brief\n\n"+amendmentRoleHeader(roleFile, role, agent), 1)
+		composition.Prompt = strings.Replace(composition.Prompt, "# Amendment to your current brief\n\n", "# Amendment to your current brief\n\n"+amendmentRoleHeader(roleFile, role, agent, env), 1)
 	}
 	prompt := composition.Prompt
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)

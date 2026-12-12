@@ -3,6 +3,7 @@ package doctor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1529,7 +1530,7 @@ func doctorProjectRoles(env platform.Env, cwd string, s *Say) {
 			continue
 		}
 		projectInfo, err := os.Stat(path)
-		if err != nil || !projectInfo.ModTime().Before(skillInfo.ModTime()) {
+		if err != nil {
 			continue
 		}
 		projectBody, pe := os.ReadFile(path)
@@ -1537,8 +1538,34 @@ func doctorProjectRoles(env platform.Env, cwd string, s *Say) {
 		if pe != nil || se != nil || bytes.Equal(projectBody, skillBody) {
 			continue
 		}
-		s.Warning(fmt.Sprintf("project role %s overrides the skill's and is older than it (%s < %s); diff them or move your additions to .agents/soho-roles/%s.append.md", role, projectInfo.ModTime().UTC().Format(time.RFC3339), skillInfo.ModTime().UTC().Format(time.RFC3339), role))
+		current := fmt.Sprintf("%x", sha256.Sum256(skillBody))[:12]
+		basedOn := core.FmGet(path, "based_on")
+		switch {
+		case basedOn != "" && !validRoleBasedOn(basedOn):
+			s.Warning(fmt.Sprintf("project role %s has malformed based_on %q in its frontmatter; expected 12 lowercase hex characters (the first 12 hex characters of the skill role's SHA-256)", role, basedOn))
+		case basedOn != "" && basedOn == current:
+			continue
+		case basedOn != "":
+			s.Warning(fmt.Sprintf("project role %s was reviewed against skill role %s, and the skill's role is now %s; compare with %s and update based_on", role, basedOn, current, skill))
+			continue
+		}
+		if !projectInfo.ModTime().Before(skillInfo.ModTime()) {
+			continue
+		}
+		s.Warning(fmt.Sprintf("project role %s overrides the skill's and is older than it (%s < %s); diff them or move your additions to .agents/soho-roles/%s.append.md, or record based_on: %s in its frontmatter to keep it on purpose", role, projectInfo.ModTime().UTC().Format(time.RFC3339), skillInfo.ModTime().UTC().Format(time.RFC3339), role, current))
 	}
+}
+
+func validRoleBasedOn(value string) bool {
+	if len(value) != 12 {
+		return false
+	}
+	for _, c := range value {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func doctorDiscardedModels(ctx *core.Config, env platform.Env, cwd string, s *Say) {
