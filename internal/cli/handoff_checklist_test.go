@@ -573,3 +573,36 @@ func TestHandoffChecklistGuidance(t *testing.T) {
 		}
 	})
 }
+
+// Exactly 200 open items, in either source, are kept whole: nothing is
+// dropped, so there is no truncation note (review F1 of round 201647).
+func TestHandoffChecklistExactlyTwoHundredIsNotTruncated(t *testing.T) {
+	t.Run("claude-code", func(t *testing.T) {
+		config := t.TempDir()
+		dir := filepath.Join(config, "tasks", handoffChecklistSessionID)
+		for i := 1; i <= 200; i++ {
+			handoffChecklistWrite(t, filepath.Join(dir, fmt.Sprintf("%d.json", i)),
+				fmt.Sprintf(`{"id":"%d","subject":"t%d","description":"","status":"pending"}`, i, i))
+		}
+		env := platform.Env{"CLAUDE_CONFIG_DIR": config, "CLAUDE_CODE_SESSION_ID": handoffChecklistSessionID}
+		got := handoffOrchestratorChecklist("orch", env)
+		if len(got.Items) != 200 || got.Unavailable != "" {
+			t.Fatalf("items = %d unavailable = %q, want 200 and no note", len(got.Items), got.Unavailable)
+		}
+	})
+	t.Run("notes", func(t *testing.T) {
+		stateDir := t.TempDir()
+		report := filepath.Join(stateDir, "reports", "worker1.md")
+		var body strings.Builder
+		for i := 0; i < 200; i++ {
+			fmt.Fprintf(&body, "- [ ] item%03d\n", i)
+		}
+		handoffChecklistWrite(t, report+".notes.txt", body.String())
+		pointer, _ := json.Marshal(map[string]any{"version": 1, "task_report": report})
+		handoffChecklistWrite(t, filepath.Join(stateDir, "task-report-worker1.json"), string(pointer)+"\n")
+		worker := handoffChecklists(stateDir, handoffChecklistRoster("worker1"), "orch", platform.Env{})[1]
+		if len(worker.Items) != 200 || worker.Unavailable != "" {
+			t.Fatalf("items = %d unavailable = %q, want 200 and no note", len(worker.Items), worker.Unavailable)
+		}
+	})
+}
