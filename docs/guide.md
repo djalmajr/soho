@@ -393,7 +393,7 @@ This is an index, not a command sequence: each item names one decision or check 
 - State the effective `approvals` level the workers will run with ([Configuration](#configuration)).
 - Set the limit you accept for a blocked worker: `soho wait` reports `blocked` (exit 7), and a question is never answered for the worker ([Waiting for workers](#waiting-for-workers)).
 - Stop at a clean point: integrate and review the current slice, then commit it yourself; workers never commit or push ([skill: Orchestrator flow](../skills/soho/SKILL.md#orchestrator-flow--soho-objective)).
-- On native Core, arm a wake and end the turn: `soho wait <agent> --wake` arms exactly the named agents and replaces this caller's earlier wakes; with `--add`, agents already covered by a live wake of this caller are skipped and the rest get their own wake ([skill: Commands](../skills/soho/SKILL.md#commands)).
+- On native Core, arm a wake and end the turn: `soho wait <agent> --wake` replaces this caller's earlier wakes and arms one child for the named agents plus the still-pending agents of the wakes it replaced (listed in `carried`); an agent whose report is already complete is not armed (`already-complete`, and `not-armed` when no agent is left), so run `soho wait <agent>` for it; with `--add`, agents already covered by a live wake of this caller are skipped and the rest get their own wake ([skill: Commands](../skills/soho/SKILL.md#commands)).
 - On the legacy TUI `--wake` is refused (exit 2): wait in the foreground with `soho wait <agent>` ([Waiting for workers](#waiting-for-workers)).
 
 ### In the morning

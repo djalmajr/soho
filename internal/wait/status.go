@@ -374,6 +374,7 @@ type agentStatusResult struct {
 	quotaModel        string
 	quotaMatch        string
 	quotaRenewal      string
+	quotaFallback     string
 	diskFull          string
 	mirror            bool
 	restart           stateProbe
@@ -499,6 +500,7 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 	state, cause := "", ""
 	var terminal string // the probe's state word when the branch probed (F3)
 	match, renewal, kind, model, lane, question := "", "", "", "", "", ""
+	quotaFallbackText := ""
 	quota := false
 	var p *provider.Detection
 	if reportNonEmptyFor(req, agent, report) {
@@ -628,9 +630,11 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 				// SOH-559: the annotation is the row's effective lane; the
 				// recorded column cannot restore or replace it.
 				lane = core.StatusLane(ctx, env, req.cwd, taskRoleFor(req, agent, fields), field(fields, 11))
+				quotaFallbackText = quotaFallback(sd, agent, ctx, env, req.cwd, taskRoleFor(req, agent, fields))
 				res.quota = true
 				res.quotaLane, res.quotaKind, res.quotaModel = lane, kind, model
 				res.quotaMatch, res.quotaRenewal = match, renewal
+				res.quotaFallback = quotaFallbackText
 				rc = 11
 			} else {
 				res.diskFull = stop.diskFull
@@ -709,7 +713,11 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 		ageFields = append(ageFields, "activity_changed", true)
 	}
 	if quota {
-		res.line = statusJsonLine(agent, "quota", report, append([]any{"lane", lane, "kind", kind, "model", model, "match", match, "renewal", renewal}, ageFields...)...)
+		quotaFields := []any{"lane", lane, "kind", kind, "model", model, "match", match, "renewal", renewal}
+		if quotaFallbackText != "" {
+			quotaFields = append(quotaFields, "fallback", quotaFallbackText)
+		}
+		res.line = statusJsonLine(agent, "quota", report, append(quotaFields, ageFields...)...)
 		res.state = "quota"
 	} else if p != nil {
 		if p.Status == "provider-refusal" || p.Cause == provider.LostConnectionCause {
