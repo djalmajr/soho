@@ -102,5 +102,5 @@ func NameOutsidePattern(name string) string {
 	if cardNamePattern.MatchString(name) {
 		return ""
 	}
-	return fmt.Sprintf("spawn: agent name '%s' is not <subject>-<function>[-<n>] (for example soh427-impl); pass --card <KEY> to derive it", name)
+	return fmt.Sprintf("spawn: agent name '%s' is not <subject>-<function>[-<qualifier>] (for example soh427-impl); pass --card <KEY> to derive it", name)
 }

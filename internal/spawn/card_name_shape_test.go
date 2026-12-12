@@ -25,6 +25,7 @@ func TestCardNameShapeStillWarns(t *testing.T) {
 		"soh427",
 		"SOH-427-impl",
 		"soh427-implx",
+		"soh427--impl",
 		"soh427-impl-",
 	} {
 		if got := NameOutsidePattern(name); got == "" {
