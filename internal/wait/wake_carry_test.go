@@ -408,6 +408,36 @@ func TestWakeSubmitFailureCompleteReportArmed(t *testing.T) {
 	}
 }
 
+// E2 (SOH-716): the same precedence for the `unknown` submit-failure
+// state — a malformed marker (`garbage`) cannot authorize treating the
+// previous task's complete report as this task's completion, so the
+// agent is armed, never already-complete. The well-formed marker case is
+// TestWakeSubmitFailureCompleteReportArmed above.
+func TestWakeSubmitFailureMalformedMarkerCompleteReportArmed(t *testing.T) {
+	f, conn := wakeCarryFixture(t, map[string]string{})
+	writeCurrentReport(t, f, "a1", wakeCarryCompleteBody)
+	if err := os.MkdirAll(filepath.Join(f.sd, "wait"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "wait", "a1.submit-failed"), []byte("garbage\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, msg, out, stderr := f.cmd(t, "a1", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q stderr=%q out=%q, want armed", code, msg, stderr, out)
+	}
+	if strings.Contains(out, "already-complete") {
+		t.Fatalf("malformed-marker agent counted already-complete: %q", out)
+	}
+	arm := wakeJSON(t, out)
+	if got := stringsOf(arm["agents"]); !reflect.DeepEqual(got, []string{"a1"}) {
+		t.Fatalf("agents=%v, want [a1] armed (line %v)", got, arm)
+	}
+	if len(conn.runs(t)) != 1 {
+		t.Fatalf("runs=%v, want one child", conn.runs(t))
+	}
+}
+
 // E3: a report complete by its recorded role shape alone (an implementer's
 // `## Files changed`, no completion marker) is already-complete.
 func TestWakeAlreadyCompleteRoleShapeOnly(t *testing.T) {
