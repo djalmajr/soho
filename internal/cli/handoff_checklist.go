@@ -30,9 +30,10 @@ type handoffChecklistItem struct {
 }
 
 const (
-	handoffChecklistMaxItems = 200
-	handoffChecklistMaxBytes = 1 << 20
-	handoffChecklistNone     = "the orchestrator's harness keeps no readable checklist"
+	handoffChecklistMaxItems     = 200
+	handoffChecklistMaxTaskFiles = 2000
+	handoffChecklistMaxBytes     = 1 << 20
+	handoffChecklistNone         = "the orchestrator's harness keeps no readable checklist"
 )
 
 // handoffChecklists assembles the summary's checklist sources: the
@@ -136,11 +137,23 @@ func handoffOrchestratorChecklist(orchestratorName string, env platform.Env) han
 		numeric bool
 	}
 	kept := []pending{}
+	// Collect every open item first (bounded by the number of task files
+	// read), then sort by id and only then cut to the item cap: capping
+	// during the walk would keep the lexically first files, not the
+	// lowest ids.
+	filesRead := 0
 	for _, file := range entries {
 		name := file.Name()
 		if !strings.HasSuffix(name, ".json") {
 			continue
 		}
+		if filesRead >= handoffChecklistMaxTaskFiles {
+			if entry.Unavailable == "" {
+				entry.Unavailable = "more than 2000 task files"
+			}
+			break
+		}
+		filesRead++
 		data, status := handoffReadRegularCapped(filepath.Join(dir, name))
 		if status != handoffReadOK {
 			if entry.Unavailable == "" {
@@ -163,10 +176,6 @@ func handoffOrchestratorChecklist(orchestratorName string, env platform.Env) han
 		}
 		if task.Status != "pending" && task.Status != "in_progress" {
 			continue
-		}
-		if len(kept) >= handoffChecklistMaxItems {
-			entry.Unavailable = fmt.Sprintf("truncated at %d items", handoffChecklistMaxItems)
-			break
 		}
 		text := printable(task.Subject)
 		if description := printable(task.Description); description != "" {
@@ -194,6 +203,10 @@ func handoffOrchestratorChecklist(orchestratorName string, env platform.Env) han
 		}
 		return kept[i].idText < kept[j].idText
 	})
+	if len(kept) > handoffChecklistMaxItems {
+		kept = kept[:handoffChecklistMaxItems]
+		entry.Unavailable = fmt.Sprintf("truncated at %d items", handoffChecklistMaxItems)
+	}
 	for _, item := range kept {
 		entry.Items = append(entry.Items, item.item)
 	}
@@ -260,16 +273,18 @@ func handoffWorkerChecklist(stateDir, agent string) (handoffChecklist, bool) {
 		entry.Unavailable = "notes file unreadable"
 		return entry, true
 	}
+	// Notes keep file order, so the cap is the only step that moves to the
+	// end: collect every open line, then cut.
 	for _, line := range strings.Split(string(data), "\n") {
 		item, open, done := handoffNotesLine(line)
 		if done || !open {
 			continue
 		}
-		if len(entry.Items) >= handoffChecklistMaxItems {
-			entry.Unavailable = fmt.Sprintf("truncated at %d items", handoffChecklistMaxItems)
-			break
-		}
 		entry.Items = append(entry.Items, item)
+	}
+	if len(entry.Items) > handoffChecklistMaxItems {
+		entry.Items = entry.Items[:handoffChecklistMaxItems]
+		entry.Unavailable = fmt.Sprintf("truncated at %d items", handoffChecklistMaxItems)
 	}
 	return entry, true
 }
