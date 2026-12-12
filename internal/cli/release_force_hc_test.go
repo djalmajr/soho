@@ -48,6 +48,9 @@ func TestReleaseForceHcClosesCreatedTerminal(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
 	}
+	if strings.Contains(errText, "was forced out of the roster") {
+		t.Fatalf("stderr=%q: a soho-created terminal must not get the forced-out line", errText)
+	}
 	if !strings.Contains(out, "closed terminal t7\n") {
 		t.Fatalf("stdout=%q, want the closed terminal line", out)
 	}
@@ -163,6 +166,9 @@ func TestReleaseForceLegacyKeepsPane(t *testing.T) {
 	}
 	if len(callsTo(r.calls, "pane", "close", "p-worker")) != 0 {
 		t.Fatalf("legacy --force closed the pane: %#v", r.calls)
+	}
+	if strings.Contains(r.stderr, "was forced out of the roster") {
+		t.Fatalf("stderr=%q: the legacy transport must not get the forced-out line", r.stderr)
 	}
 	if strings.Contains(r.stdout, "closed pane") {
 		t.Fatalf("stdout=%q reports a legacy close", r.stdout)
