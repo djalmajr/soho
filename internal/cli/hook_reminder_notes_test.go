@@ -23,6 +23,8 @@ func TestHookReminderSilentOnNotesOnlyPrompts(t *testing.T) {
 		{"boundary whitespace and CRLF", " \t\r\n<hc>t1 exited (exit 0)</hc>\r\n\r\n<hc from=\"a/t2\">hi</hc> \r\n", false},
 		{"legacy peer-tag lines only", "[soho:peer:abc123] hello\n[soho:peer:def456] world", false},
 		{"legacy peer-tag line plus user text", "[soho:peer:abc123] hello\npode fazer o merge", true},
+		{"other tag starting with hc is not a note", "<hcx>t1 exited (exit 0)</hcx>", true},
+		{"legacy peer tag mid-line is user text", "hello [soho:peer:abc123] world", true},
 		{"empty prompt", "", true},
 		{"whitespace only prompt", " \n\t\r\n", true},
 	}
