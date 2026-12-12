@@ -125,3 +125,13 @@ func TestGrokModelsResolveCustomID(t *testing.T) {
 		t.Fatalf("missing id warning = %v, want the no-match warning", warns)
 	}
 }
+
+// A header followed by unbulleted `grok-… - description` rows (an older
+// listing shape) falls back to the grok-… regex instead of listing nothing.
+func TestParseGrokModelsHeaderWithoutBulletsFallsBack(t *testing.T) {
+	listing := "Available models:\ngrok-4.7 - xAI Grok 4.7 (default)\ngrok-4.6 - older release\n"
+	got := ParseGrokModels(listing)
+	if len(got) != 2 {
+		t.Fatalf("ParseGrokModels=%v, want grok-4.7 and grok-4.6", got)
+	}
+}

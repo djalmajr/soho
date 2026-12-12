@@ -103,8 +103,9 @@ var grokListItemRE = regexp.MustCompile(`^[-*][ \t]+([A-Za-z0-9][A-Za-z0-9._:/-]
 // carries an `Available models:` header, only the list items after it
 // count, so custom ids the CLI lists (qwen…, hy…) are kept beside the
 // grok-… ones and the `Default model:` and login lines are never items.
-// Without that header it falls back to the historical grok-… regex over
-// the whole output, still never harvesting the `Default model:` line.
+// Without that header, or with a header followed by no bullet item, it
+// falls back to the historical grok-… regex over the whole output, still
+// never harvesting the `Default model:` line.
 func ParseGrokModels(stdout string) []string {
 	lines := strings.Split(ansiSGR.ReplaceAllString(stdout, ""), "\n")
 	set := map[string]bool{}
@@ -129,7 +130,10 @@ func ParseGrokModels(stdout string) []string {
 				}
 			}
 		}
-	} else {
+	}
+	// A header followed by no bullet item (an older listing that prints
+	// `grok-… - description` rows) falls back to the historical regex.
+	if len(set) == 0 {
 		re := regexp.MustCompile("grok-[0-9][0-9a-z.-]*")
 		for _, line := range lines {
 			if strings.HasPrefix(strings.TrimSpace(line), "Default model:") {
