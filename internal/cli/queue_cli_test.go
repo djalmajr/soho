@@ -41,7 +41,11 @@ func TestQueueCLIHelpAndRefusals(t *testing.T) {
 	}
 
 	code, _, errOut = runIn(t, []string{"queue"}, env, cwd)
-	if code != 2 || !strings.Contains(errOut, "usage: soho queue run") {
+	if runtime.GOOS == "windows" {
+		if code != 2 || !strings.Contains(errOut, "not supported on Windows") {
+			t.Fatalf("windows bare queue code=%d err=%q, want unsupported at 2", code, errOut)
+		}
+	} else if code != 2 || !strings.Contains(errOut, "usage: soho queue run") {
 		t.Fatalf("bare queue code=%d err=%q, want usage at 2", code, errOut)
 	}
 
