@@ -2421,19 +2421,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		if o.launchProfile.Name != "" && env.Get("SOHO_TRANSPORT") != "hc" && agyLoginScreen == "" {
 			core.DieFriction("spawn: configured launch not ready; target remains managed", 7, "", "")
 		}
-		if hooksBlocked != "" {
-			Warn(hooksBlocked, ctx, env, "spawn")
-		} else if !startupGate {
-			// The gate already printed the precise warning when it refused
-			// the start; the generic line names the other startup dialogs.
-			if env.Get("SOHO_TRANSPORT") == "hc" {
-				Warn(fmt.Sprintf("agent '%s' is blocked during startup (update prompt, login, trust dialog…). Screen follows; ask the user before answering it, then: hc read %s", o.name, o.pane), ctx, env, "spawn")
-			} else if hint := startup.TrustHint(o.name, kind, lastScreen); hint != "" {
-				Warn(fmt.Sprintf("agent '%s' is blocked during startup (update prompt, login, trust dialog…). Screen follows; %s", o.name, hint), ctx, env, "spawn")
-			} else {
-				Warn(fmt.Sprintf("agent '%s' is blocked during startup (update prompt, login, trust dialog…). Screen follows; ask the user before answering it, then: herdr agent send-keys %s <keys>; herdr agent wait %s --timeout 60000", o.name, o.name, o.name), ctx, env, "spawn")
-			}
-		}
+		showAgyBanner := false
 		lines := intPtr(40)
 		var screen string
 		if ompSetup {
@@ -2454,11 +2442,36 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			} else {
 				screen = o.outputText(reply.Value)
 				if kind == "agy" && o.pane != "" && isAgyPromoBanner(reply.Value) {
-					Warn(fmt.Sprintf("agy '%s' is showing a promotional banner (esc to dismiss); dismiss it with 'hc keys %s esc', then dispatch", o.name, o.pane), ctx, env, "spawn")
+					showAgyBanner = true
 				}
 			}
 		} else {
 			screen = agentReadText(svc.Runtime, o.name, "visible", lines)
+		}
+		// Claude's hooks can report the hc state blocked while its trust
+		// dialog is up, so the backend returns blocked before the
+		// StartupDialog read ever runs the claude callback and
+		// hooksBlocked stays empty. This screen is the one already read
+		// above to print after the warning; check it before warning so
+		// a trust dialog names itself instead of the generic line.
+		if hooksBlocked == "" && kind == "claude" && isClaudeTrustDialog(screen) {
+			hooksBlocked = fmt.Sprintf("spawn: claude '%s' is waiting at its folder-trust dialog for %s; soho does not answer it: open the worker from a trusted folder, or ask the owner to trust this repository in Claude Code, then retry", o.name, o.cwd)
+		}
+		if hooksBlocked != "" {
+			Warn(hooksBlocked, ctx, env, "spawn")
+		} else if !startupGate {
+			// The gate already printed the precise warning when it refused
+			// the start; the generic line names the other startup dialogs.
+			if env.Get("SOHO_TRANSPORT") == "hc" {
+				Warn(fmt.Sprintf("agent '%s' is blocked during startup (update prompt, login, trust dialog…). Screen follows; ask the user before answering it, then: hc read %s", o.name, o.pane), ctx, env, "spawn")
+			} else if hint := startup.TrustHint(o.name, kind, lastScreen); hint != "" {
+				Warn(fmt.Sprintf("agent '%s' is blocked during startup (update prompt, login, trust dialog…). Screen follows; %s", o.name, hint), ctx, env, "spawn")
+			} else {
+				Warn(fmt.Sprintf("agent '%s' is blocked during startup (update prompt, login, trust dialog…). Screen follows; ask the user before answering it, then: herdr agent send-keys %s <keys>; herdr agent wait %s --timeout 60000", o.name, o.name, o.name), ctx, env, "spawn")
+			}
+		}
+		if showAgyBanner {
+			Warn(fmt.Sprintf("agy '%s' is showing a promotional banner (esc to dismiss); dismiss it with 'hc keys %s esc', then dispatch", o.name, o.pane), ctx, env, "spawn")
 		}
 		_, _ = fmt.Fprint(platform.Stdout, screen)
 		platform.Die("", 7)

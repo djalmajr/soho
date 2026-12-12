@@ -9,6 +9,9 @@ func isClaudeTrustDialog(screen string) bool {
 		for _, cursor := range []string{"❯", ">", "→"} {
 			line = strings.TrimSpace(strings.TrimPrefix(line, cursor))
 		}
+		if strings.Contains(line, "Is this a project you created or one you trust?") {
+			question = true
+		}
 		switch line {
 		case "Do you trust the files in this folder?":
 			question = true
