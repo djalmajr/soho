@@ -93,12 +93,55 @@ func ParseFxModels(stdout string) ([]string, error) {
 	return ids, nil
 }
 
+// grokListItemRE matches one list item of `grok models`: `- <id>` or
+// `* <id>`, optionally followed by ` (default)` (and any trailing text
+// after it, which is not part of the id). An id is a single token; an
+// item with spaces inside it does not match.
+var grokListItemRE = regexp.MustCompile(`^[-*][ \t]+([A-Za-z0-9][A-Za-z0-9._:/-]*)(?:[ \t]+\(default\)(?:[ \t]+.*)?)?$`)
+
+// ParseGrokModels reads the ids `grok models` lists. When the output
+// carries an `Available models:` header, only the list items after it
+// count, so custom ids the CLI lists (qwen…, hy…) are kept beside the
+// grok-… ones and the `Default model:` and login lines are never items.
+// Without that header, or with a header followed by no bullet item, it
+// falls back to the historical grok-… regex over the whole output, still
+// never harvesting the `Default model:` line.
 func ParseGrokModels(stdout string) []string {
-	re := regexp.MustCompile("grok-[0-9][0-9a-z.-]*")
+	lines := strings.Split(ansiSGR.ReplaceAllString(stdout, ""), "\n")
 	set := map[string]bool{}
-	for _, line := range strings.Split(ansiSGR.ReplaceAllString(stdout, ""), "\n") {
-		for _, id := range re.FindAllString(line, -1) {
-			set[id] = true
+	hasHeader := false
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "Available models:" {
+			hasHeader = true
+			break
+		}
+	}
+	if hasHeader {
+		inList := false
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "Available models:" {
+				inList = true
+				continue
+			}
+			if inList {
+				if m := grokListItemRE.FindStringSubmatch(trimmed); m != nil {
+					set[m[1]] = true
+				}
+			}
+		}
+	}
+	// A header followed by no bullet item (an older listing that prints
+	// `grok-… - description` rows) falls back to the historical regex.
+	if len(set) == 0 {
+		re := regexp.MustCompile("grok-[0-9][0-9a-z.-]*")
+		for _, line := range lines {
+			if strings.HasPrefix(strings.TrimSpace(line), "Default model:") {
+				continue
+			}
+			for _, id := range re.FindAllString(line, -1) {
+				set[id] = true
+			}
 		}
 	}
 	ids := make([]string, 0, len(set))
