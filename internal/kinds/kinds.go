@@ -435,13 +435,14 @@ func KindApprovalArgs(kind, mode string, warn WarnFunc) ([]string, error) {
 		"agy:edits":     {"--mode", "accept-edits"},
 		"agy:full":      {"--dangerously-skip-permissions"},
 		"opencode:full": {"--auto"},
+		"pi:full":       {"--approve"},
 	}
 	key := kind + ":" + mode
 	if args, ok := values[key]; ok {
 		return append([]string(nil), args...), nil
 	}
 	switch key {
-	case "pi:full", "pi:auto":
+	case "pi:auto":
 		return nil, nil
 	case "pi:edits":
 		warn("pi has no approval prompts (its tools run as-is); approvals=edits is a no-op (restrict tools with --tools/--exclude-tools after --)")
