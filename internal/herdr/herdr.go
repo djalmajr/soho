@@ -76,7 +76,24 @@ func runWithTimeout(args []string, env platform.Env, timeout time.Duration, call
 	if len(callCtx) > 0 {
 		ctx = callCtx[0]
 	}
-	return platform.RunCli("herdr", args, platform.RunOptions{Env: env, Context: ctx, TimeoutMs: int(timeout / time.Millisecond)})
+	return platform.RunCli("herdr", args, platform.RunOptions{Env: env, Context: ctx, TimeoutMs: legacyTimeoutMsUp(timeout)})
+}
+
+// legacyTimeoutMsUp converts a duration to whole milliseconds without ever
+// shortening it: a positive duration becomes the smallest whole number of
+// milliseconds that is not shorter (1.5 ms -> 2, 0.3 ms -> 1, 5 ms -> 5),
+// so a caller deadline ending at time.Until(deadline) cannot kill the child
+// up to a millisecond early. Zero or negative stays at the truncated value
+// the plain conversion produced.
+func legacyTimeoutMsUp(d time.Duration) int {
+	if d <= 0 {
+		return int(d / time.Millisecond)
+	}
+	ms := d / time.Millisecond
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	return int(ms)
 }
 func parsed(s string) any { v, _ := jsonjs.Parse([]byte(s)); return v }
 func get(v any, keys ...string) any {
