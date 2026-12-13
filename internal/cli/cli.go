@@ -869,9 +869,9 @@ func dieNowriteGenericRefusal(command string, args []string) {
 // config (the listing) and config get <key>, copies and procs, roles with
 // the optional --json, friction with only the read options, collect <agent>
 // with its options, status with agent names, gc without --yes, and the
-// read-only update --check and --plan. Every other shape is rejected before
-// any command runs, so a rejected invocation writes nothing (not even a
-// friction line).
+// read-only update --check and --plan, and handoff --plan. Every other
+// shape is rejected before any command runs, so a rejected invocation
+// writes nothing (not even a friction line).
 func nowriteReadInvocation(args []string) bool {
 	if len(args) == 0 {
 		return false
@@ -931,6 +931,14 @@ func nowriteReadInvocation(args []string) bool {
 		return nowriteCollectRead(args[1:])
 	case "gc":
 		return nowriteFlagOnly(args[1:], []string{"--older-than"}, []string{"--include-unregistered", "--verbose"})
+	case "handoff":
+		// SOH-729: only the --plan preview runs here — exactly one terminal
+		// argument that does not start with "-", plus --plan, before or
+		// after the terminal. The real handoff and every other shape stay
+		// refused.
+		return len(args) == 3 &&
+			((args[2] == "--plan" && args[1] != "" && !strings.HasPrefix(args[1], "-")) ||
+				(args[1] == "--plan" && args[2] != "" && !strings.HasPrefix(args[2], "-")))
 	}
 	return false
 }
