@@ -3366,12 +3366,19 @@ func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, si
 	// one-shot backend markNotReceived already uses for the seq. A call site
 	// that passed a known seq holds the worker lifecycle lock and gets no
 	// fresh read (the same rule as markNotReceived's state read); a failed
-	// read, a kind that does not print these lines, or a screen without such
-	// a line leaves the result exactly as it was.
+	// read or a screen without such a line leaves the result exactly as it
+	// was. SOH-721: non-pi kinds too, idle workers only (never a working screen).
 	cause := ""
 	selectorMsg := ""
-	if kind == "pi" && len(knownSeq) == 0 {
-		cause, selectorMsg = piNotReceivedScreen(env, agent)
+	if len(knownSeq) == 0 {
+		if kind == "pi" {
+			cause, selectorMsg = piNotReceivedScreen(env, agent)
+		} else if !wasWorking {
+			// SOH-721: every other kind names a quota or provider-error
+			// line on its screen the same way, idle workers only; the pi
+			// path above stays first and unchanged.
+			cause = notReceivedScreenCause(env, agent)
+		}
 	}
 	obj := jsonjs.O("wait_status", "not-received", "agent", agent, "role", role, "kind", kind, "composed_prompt", composed, "report", report, "task_report", taskReport, "report_exists", nonEmpty(report))
 	if cause != "" {
@@ -3412,6 +3419,28 @@ func piNotReceivedScreen(env platform.Env, agent string) (cause, selectorMsg str
 		return "", ""
 	}
 	return text.SanitizeCause(text.RedactSecrets(line)), ""
+}
+
+// notReceivedScreenCause is SOH-721's non-pi twin of the naming above:
+// one visible read through the same one-shot backend, then the quota
+// classifier, then the provider-error classifier, each of which already
+// returns the matched line sanitized and secret-redacted. The caller
+// reaches it only when the worker was not working, so the classifiers'
+// working guard is enforced by that gate; the empty state passed here
+// carries no state word. Empty when the read fails or no line matches,
+// leaving the result exactly as it was.
+func notReceivedScreenCause(env platform.Env, agent string) string {
+	screen, ok := piFailureScreen(env, agent)
+	if !ok || screen == "" {
+		return ""
+	}
+	if q := provider.QuotaDetect("", screen); q != nil && len(q) > 0 && q[0] != "" {
+		return text.SanitizeCause(q[0])
+	}
+	if d := provider.ProviderDetect("", screen); d != nil && d.Status == "provider-error" {
+		return text.SanitizeCause(d.Cause)
+	}
+	return ""
 }
 
 // piLoginFailureMessage is the submit-failed twin of piNotReceivedScreen:
