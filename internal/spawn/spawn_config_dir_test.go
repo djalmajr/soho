@@ -535,9 +535,17 @@ func TestConfigDirCodexModelFromConfigDirCache(t *testing.T) {
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
 	dir := configDirFixtureDir(t)
 	// The config dir's cache lists the model with levels up to medium; the
-	// home cache (HOME=root in the fixture) does not list it at all.
+	// home cache (HOME=root in the fixture) lists only another model, so a
+	// resolution against the home cache warns that nothing matches.
 	cache := `{"models":[{"slug":"gpt-cfgdir","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]}]}`
 	if err := os.WriteFile(filepath.Join(dir, "models_cache.json"), []byte(cache), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	homeCodex := filepath.Join(env["HOME"], ".codex")
+	if err := os.MkdirAll(homeCodex, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeCodex, "models_cache.json"), []byte(`{"models":[{"slug":"gpt-home","supported_reasoning_levels":[{"effort":"max"}]}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
