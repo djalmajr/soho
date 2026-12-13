@@ -58,7 +58,7 @@ func (r laneReuseRequest) forModel(model string) laneReuseRequest {
 }
 
 func (r laneReuseRequest) eligible(f []string, state string) bool {
-	if state != "idle" && state != "done" || envDropMarker(f) != "" {
+	if state != "idle" && state != "done" || envDropMarker(f) != "" || configDirMarker(f) != "" {
 		return false
 	}
 	if r.kind == "omp" && fieldAt(f, 2) == "omp" {

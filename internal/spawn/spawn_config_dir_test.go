@@ -1,0 +1,364 @@
+package spawn
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/kinds"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
+)
+
+// SOH-727: a claude/codex worker pointed at its own profile directory via
+// --config-dir or role/lane config_dir, on native Core only.
+
+func configDirFixtureDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "profile")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestConfigDirFlagClaudeHc(t *testing.T) {
+	skipUnlessWorkerExitSupervisorBuilt(t)
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "claude")
+	dir := configDirFixtureDir(t)
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: workerExitRecord("claude", "idle")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(t, conn)
+	out, _, _ := spawnHcWithConn(t, bin, []string{"worker", "--config-dir", dir}, ctx, env, cwd, conn)
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	wantEnv := map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "worker", "CLAUDE_CONFIG_DIR": dir}
+	if !reflect.DeepEqual(params["env"], wantEnv) {
+		t.Fatalf("env=%v, want exactly %v", params["env"], wantEnv)
+	}
+	if !spawnJSONHasField(t, out.String(), `"config_dir": "`+dir+`"`) || !spawnJSONHasField(t, out.String(), `"config_dir_from": "flag"`) {
+		t.Fatalf("spawn JSON missing config_dir fields: %s", out.String())
+	}
+	f := rosterRow(t, state, "sX")
+	if len(f) != 22 || f[configDirColumn] != configDirPrefix+dir {
+		t.Fatalf("roster row=%q, want %q at column %d", f, configDirPrefix+dir, configDirColumn)
+	}
+}
+
+func TestConfigDirLaneCodexHc(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
+	dir := configDirFixtureDir(t)
+	env["SOHO_LANES"] = "on"
+	env["SOHO_LANE_REVIEW_ROLES"] = "reviewer"
+	env["SOHO_LANE_REVIEW_KIND"] = "codex"
+	env["SOHO_LANE_REVIEW_PANES"] = "2"
+	env["SOHO_LANE_REVIEW_CONFIG_DIR"] = dir
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(t, conn)
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	out, _, _ := spawnHcWithConn(t, bin, []string{"reviewer"}, ctx, env, cwd, conn)
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envGot, _ := params["env"].(map[string]any)
+	if envGot["CODEX_HOME"] != dir {
+		t.Fatalf("env=%v, want CODEX_HOME=%q", envGot, dir)
+	}
+	if _, leaked := envGot["CLAUDE_CONFIG_DIR"]; leaked {
+		t.Fatalf("env=%v must not carry CLAUDE_CONFIG_DIR for a codex worker", envGot)
+	}
+	if !spawnJSONHasField(t, out.String(), `"config_dir_from": "lane.review.config_dir"`) {
+		t.Fatalf("spawn JSON missing lane origin: %s", out.String())
+	}
+	f := rosterRow(t, state, "sX")
+	if len(f) != 22 || f[configDirColumn] != configDirPrefix+dir {
+		t.Fatalf("roster row=%q, want marker at column %d", f, configDirColumn)
+	}
+}
+
+func TestConfigDirRefusalsBeforeTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		argv    func(dir string) []string
+		dir     func(t *testing.T) string
+		prepare func(env platform.Env)
+		wantMsg string
+	}{
+		{
+			name:    "pi kind",
+			kind:    "pi",
+			argv:    func(dir string) []string { return []string{"worker", "--config-dir", dir} },
+			dir:     func(t *testing.T) string { return configDirFixtureDir(t) },
+			wantMsg: "spawn: config_dir is not supported for kind 'pi' (claude and codex only)",
+		},
+		{
+			name: "legacy transport",
+			kind: "claude",
+			argv: func(dir string) []string { return []string{"worker", "--config-dir", dir} },
+			dir:  func(t *testing.T) string { return configDirFixtureDir(t) },
+			prepare: func(env platform.Env) {
+				env["SOHO_TRANSPORT"] = "herdr"
+				env["SOHO_CALLER_CHECK"] = "off"
+			},
+			wantMsg: "spawn: config_dir needs transport=hc",
+		},
+		{
+			name:    "relative path",
+			kind:    "claude",
+			argv:    func(string) []string { return []string{"worker", "--config-dir", "relative/profile"} },
+			dir:     func(t *testing.T) string { return configDirFixtureDir(t) },
+			wantMsg: ": not absolute",
+		},
+		{
+			name: "missing directory",
+			kind: "claude",
+			argv: func(dir string) []string { return []string{"worker", "--config-dir", dir} },
+			dir: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "gone")
+			},
+			wantMsg: ": not a directory",
+		},
+		{
+			name: "file instead of directory",
+			kind: "codex",
+			argv: func(dir string) []string { return []string{"worker", "--config-dir", dir} },
+			dir: func(t *testing.T) string {
+				file := filepath.Join(t.TempDir(), "profile-file")
+				if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return file
+			},
+			wantMsg: ": not a directory",
+		},
+		{
+			name: "env-drop conflict",
+			kind: "claude",
+			argv: func(dir string) []string {
+				return []string{"worker", "--fresh", "--env-drop", "CLAUDE_CONFIG_DIR", "--config-dir", dir}
+			},
+			dir:     func(t *testing.T) string { return configDirFixtureDir(t) },
+			wantMsg: "spawn: config_dir conflicts with --env-drop",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", tc.kind)
+			if _, err := fakecli.Install(t, bin, "hc", hcFixtureRules()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.prepare != nil {
+				tc.prepare(env)
+			}
+			dir := tc.dir(t)
+			conn := newFakeSpawnRPCConn()
+			exit, out, _, _ := spawnHcExitWithConn(t, bin, tc.argv(dir), ctx, env, cwd, conn)
+			if exit == nil || exit.Code != 2 || !strings.Contains(exit.Msg, tc.wantMsg) {
+				t.Fatalf("exit=%+v out=%s, want code 2 containing %q", exit, out.String(), tc.wantMsg)
+			}
+			if conn.getConnectCount() != 0 || len(conn.getWritten()) != 0 {
+				t.Fatal("refusal started a terminal")
+			}
+			if line := rosterRowMaybe(t, state); strings.Contains(line, "worker") {
+				t.Fatalf("refusal wrote a roster row: %q", line)
+			}
+		})
+	}
+}
+
+func rosterRowMaybe(t *testing.T, state string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(state, "sX", "agents.tsv"))
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func TestConfigDirConflictsWithEnvFromAndLaunchProfile(t *testing.T) {
+	dir := configDirFixtureDir(t)
+	env := platform.Env{"SOHO_TRANSPORT": "hc"}
+
+	code, msg := configuredExit(func() {
+		preflightSpawnConfigDir(spawnOptions{configDir: dir, envFrom: []string{"CLAUDE_CONFIG_DIR"}}, "claude", kinds.LaunchProfile{}, env)
+	})
+	if code != 2 || msg != "spawn: config_dir conflicts with --env-from" {
+		t.Fatalf("env-from conflict: code=%d msg=%q", code, msg)
+	}
+
+	code, msg = configuredExit(func() {
+		profile := kinds.LaunchProfile{Name: "profiled", EnvOverrides: map[string]string{"CODEX_HOME": "/elsewhere"}}
+		preflightSpawnConfigDir(spawnOptions{configDir: dir}, "codex", profile, env)
+	})
+	if code != 2 || msg != "spawn: config_dir conflicts with a launch profile environment override" {
+		t.Fatalf("launch profile conflict: code=%d msg=%q", code, msg)
+	}
+}
+
+func TestConfigDirReuseNever(t *testing.T) {
+	dir := configDirFixtureDir(t)
+	markerRow := make([]string, 22)
+	copy(markerRow, []string{"worker", "t7", "codex", "reviewer", "openai", "1", dir, "now", "", "auto", "reviewer", "review", "", "", "high", "inherit"})
+	markerRow[configDirColumn] = configDirPrefix + dir
+	line := strings.Join(markerRow, "\t")
+	env := platform.Env{"SOHO_TRANSPORT": "hc"}
+
+	if emitReuse(t.TempDir(), line, "reviewer", "codex", "", "default", env, nil) {
+		t.Fatal("emitReuse reused a config-dir worker")
+	}
+
+	code, msg := configuredExit(func() {
+		gateConfiguredReuse(nil, line, spawnOptions{}, "codex", nil, env)
+	})
+	if code != 2 || !strings.Contains(msg, "config directory") {
+		t.Fatalf("gateConfiguredReuse on a marked row: code=%d msg=%q", code, msg)
+	}
+
+	code, msg = configuredExit(func() {
+		gateConfiguredReuse(nil, strings.Join(markerRow[:16], "\t"), spawnOptions{configDir: dir}, "codex", nil, env)
+	})
+	if code != 2 || !strings.Contains(msg, "config directory") {
+		t.Fatalf("gateConfiguredReuse for a config-dir request: code=%d msg=%q", code, msg)
+	}
+}
+
+func TestConfigDirSpawnDoesNotReuseIdlePlainOrMarked(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		markIdle   bool
+		withConfig bool
+	}{
+		{name: "plain spawn skips a marked idle worker", markIdle: true},
+		{name: "config-dir spawn skips a plain idle worker", withConfig: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, state, env, ctx := hcReuseFixture(t, "2")
+			dir := configDirFixtureDir(t)
+			roster := filepath.Join(state, "sX", "agents.tsv")
+			body, err := os.ReadFile(roster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.markIdle {
+				lines := strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
+				fields := strings.Split(lines[len(lines)-1], "\t")
+				for len(fields) < configDirColumn {
+					fields = append(fields, "")
+				}
+				fields = append(fields, configDirPrefix+dir)
+				lines[len(lines)-1] = strings.Join(fields, "\t")
+				body = []byte(strings.Join(lines, "\n") + "\n")
+				if err := os.WriteFile(roster, body, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunNewWorker + "\n")
+			seedWorkerExitReceiptAt(t, conn, "t8")
+			argv := []string{"reviewer", "--name", "b"}
+			if tc.withConfig {
+				argv = append(argv, "--config-dir", dir)
+			}
+			out, _, _ := spawnHcWithConn(t, bin, argv, ctx, env, cwd, conn)
+			if spawnJSONHasField(t, out.String(), `"reused": true`) {
+				t.Fatalf("spawn reused the idle worker: %s", out.String())
+			}
+			if len(parseAllTerminalRunReqs(t, conn.getWritten())) != 1 {
+				t.Fatalf("want exactly one fresh terminal.run: %s", conn.getWritten())
+			}
+			if coreRosterLine(t, state, "a") == "" || coreRosterLine(t, state, "b") == "" {
+				t.Fatal("roster must keep the idle worker and add the fresh one")
+			}
+		})
+	}
+}
+
+func coreRosterLine(t *testing.T, state, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(state, "sX", "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, name+"\t") {
+			return line
+		}
+	}
+	return ""
+}
+
+func TestConfigDirRosterCodecAndOverridesCopy(t *testing.T) {
+	dir := configDirFixtureDir(t)
+	for _, cols := range []int{0, 8, 16, 20} {
+		fields := make([]string, cols)
+		got, err := RosterConfigDir(fields)
+		if got != "" || err != nil {
+			t.Fatalf("%d-column row: got=%q err=%v, want empty control", cols, got, err)
+		}
+	}
+	fields := make([]string, 22)
+	fields[20] = "ai-jail:v1:/somewhere/private"
+	fields[21] = configDirPrefix + dir
+	got, err := RosterConfigDir(fields)
+	if got != dir || err != nil {
+		t.Fatalf("round trip: got=%q err=%v", got, err)
+	}
+	for _, bad := range []string{
+		"config-dir:v2:" + dir,
+		configDirPrefix + "relative/profile",
+		configDirPrefix + dir + "\textra",
+		configDirPrefix,
+		"other:" + dir,
+	} {
+		fields[21] = bad
+		if _, err := RosterConfigDir(fields); err == nil {
+			t.Fatalf("malformed marker %q accepted", bad)
+		}
+	}
+
+	base := map[string]string{"EXISTING": "1"}
+	o := spawnOptions{configDir: dir}
+	out := configDirOverrides(o, "claude", base)
+	if out["CLAUDE_CONFIG_DIR"] != dir || out["EXISTING"] != "1" {
+		t.Fatalf("overrides=%v", out)
+	}
+	if _, mutated := base["CLAUDE_CONFIG_DIR"]; mutated {
+		t.Fatalf("base map was mutated: %v", base)
+	}
+	if untouched := configDirOverrides(spawnOptions{}, "claude", base); len(untouched) != 1 {
+		t.Fatalf("no-config overrides=%v, want the base untouched", untouched)
+	}
+}
+
+func TestConfigDirControlWithoutConfigDir(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(t, conn)
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	out, _, _ := spawnHcWithConn(t, bin, []string{"reviewer"}, ctx, env, cwd, conn)
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	wantEnv := map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_REGISTRY_DIR": filepath.Join(state, "sX"), "SOHO_AGENT": "reviewer"}
+	if !reflect.DeepEqual(params["env"], wantEnv) {
+		t.Fatalf("control env=%v, want exactly %v", params["env"], wantEnv)
+	}
+	if strings.Contains(out.String(), "config_dir") {
+		t.Fatalf("control JSON carries config_dir: %s", out.String())
+	}
+	f := rosterRow(t, state, "sX")
+	if len(f) != 16 {
+		t.Fatalf("control roster row has %d columns, want the baseline 16: %q", len(f), f)
+	}
+}

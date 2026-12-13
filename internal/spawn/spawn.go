@@ -783,7 +783,7 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 			return ""
 		}
 		nm := at(0)
-		if nm == "" || name != "" && nm != name || at(2) != kind || at(6) != workerCwd || envDropMarker(f) != "" {
+		if nm == "" || name != "" && nm != name || at(2) != kind || at(6) != workerCwd || envDropMarker(f) != "" || configDirMarker(f) != "" {
 			continue
 		}
 		if !effortMatches(f, wantEffort) {
@@ -887,7 +887,7 @@ func EmitReuse(name, role, kind string, ctx *core.Config, env platform.Env, cwd 
 func emitReuse(sd, line, role, kind, qualifiedProfile, modelChoice string, env platform.Env, verify func()) bool {
 	f := strings.Split(line, "\t")
 	name, prev := fieldAt(f, 0), fieldAt(f, 3)
-	if name == "" || envDropMarker(f) != "" || kind == "omp" && verify == nil {
+	if name == "" || envDropMarker(f) != "" || configDirMarker(f) != "" || kind == "omp" && verify == nil {
 		return false
 	}
 	if env.Get("SOHO_TRANSPORT") == "hc" && !core.WorkerLifecycleHeld(sd, name) {
@@ -1069,6 +1069,9 @@ func reuseSelected(svc transport.Services, sd, line string, o spawnOptions, kind
 		if envDropMarker(strings.Split(current, "\t")) != "" {
 			refuseSpawnEnvDrop("worker has an environment removal policy; use --fresh")
 		}
+		if configDirMarker(strings.Split(current, "\t")) != "" {
+			refuseSpawnConfigDir("worker has a config directory; use --fresh")
+		}
 		refuseStaleReuse(name)
 	}
 	qualifiedProfile := gateConfiguredReuse(svc.Terminal, line, o, kind, configuredArgs, env)
@@ -1094,6 +1097,9 @@ func gateConfiguredReuse(rt transport.Runtime, line string, o spawnOptions, kind
 	f := strings.Split(line, "\t")
 	if envDropMarker(f) != "" {
 		refuseSpawnEnvDrop("worker has an environment removal policy; use --fresh")
+	}
+	if configDirMarker(f) != "" || o.configDir != "" {
+		refuseSpawnConfigDir("worker has a config directory; use --fresh")
 	}
 	if o.launchProfile.Name == "" || env.Get("SOHO_TRANSPORT") == "hc" {
 		return ""
@@ -1124,6 +1130,8 @@ type spawnOptions struct {
 	native                                                                                                               []string
 	envFrom                                                                                                              []string
 	envDrop                                                                                                              []string
+	configDir                                                                                                            string
+	configDirFrom                                                                                                        string
 	// workerExe is the absolute worker executable the native launch will run,
 	// resolved from the caller's environment before any environment removal
 	// applies (the same lookup the transport's Start performs); the catalog
@@ -1164,7 +1172,7 @@ type spawnOptions struct {
 // spawnValueOption is the authoritative option/value grammar; values may look like flags.
 func spawnValueOption(arg string) bool {
 	switch arg {
-	case "--env-from", "--env-drop", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail":
+	case "--env-from", "--env-drop", "--config-dir", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail":
 		return true
 	}
 	return false
@@ -1265,6 +1273,11 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 			o.pane, o.paneSet = v, true
 		case "--timeout":
 			o.timeout = v
+		case "--config-dir":
+			if v == "" {
+				configDirRefusal(v, "not absolute")
+			}
+			o.configDir = v
 		case "--ai-jail":
 			if v == "" {
 				refuseSpawnJail(jailSessionMessage)
@@ -1398,7 +1411,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		core.DieFriction(fmt.Sprintf("spawn: role '%s' is not in any lane (panes=%s). Add it with lane.<name>.roles, or set lanes=off.", o.role, core.PanesValue(ctx, env)), 3, "", "")
 	}
 	// Refuse invalid native arguments before starting a worker or writing its state.
-	early := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
+	early := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals, ConfigDir: o.configDir})
 	if retired := agentexec.RetiredKind(early.Kind); retired != "" {
 		platform.Die("spawn: "+agentexec.RetiredMessage(retired), 2)
 	}
@@ -1459,7 +1472,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	callerGatePhase = false
 	core.ResolveRole(o.role, env, cwd)
 	flagModel := o.model
-	res := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
+	res := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals, ConfigDir: o.configDir})
+	o.configDir, o.configDirFrom = res.ConfigDir, res.ConfigDirFrom
 	// A managed native OMP spawn is admitted only through the versioned
 	// profile resolved and validated below. An ordinary (empty-profile) OMP
 	// start under hc stays explicitly unsupported in the backend.
@@ -1588,6 +1602,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if !admissionOnly {
 		reuseDir = core.StateDirForRead(ctx, env, cwd)
 	}
+	if o.configDir != "" {
+		o.reuse = "off"
+	}
 	if o.reuse == "" {
 		o.reuse = core.Cfg(ctx, "reuse_workers", "on", env)
 	}
@@ -1704,6 +1721,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		core.DieFriction(profileErr.Error(), 2, "", "spawn")
 	}
 	preflightSpawnWorkerExe(&o, kind, profile, env)
+	preflightSpawnConfigDir(o, kind, profile, env)
 	preflightSpawnJail(&o, kind, profile, ctx, env, cwd)
 	var configuredArgs []string
 	if profile.Name != "" {
@@ -2189,6 +2207,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		row = append(row, marker)
 	}
+	if marker := configDirRowMarker(o); marker != "" {
+		for len(row) < configDirColumn {
+			row = append(row, "")
+		}
+		row = append(row, marker)
+	}
 	core.RosterAppend(sd, row)
 	// A spawn that re-rosters a released pane (spawn --pane on it) retires
 	// the pane's released-panes row.
@@ -2381,6 +2405,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// profile's environment never reaches the JSON or the roster. The
 		// crush native profile discloses the same way (issue 565).
 		out.Set("launch_profile", o.launchProfile.Name)
+	}
+	if o.configDir != "" {
+		out.Set("config_dir", o.configDir)
+		out.Set("config_dir_from", o.configDirFrom)
 	}
 	if e2ePort != "" {
 		out.Set("e2e_port", e2ePort)
@@ -2774,6 +2802,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				overrides[name] = value
 			}
 		}
+		overrides = configDirOverrides(*o, kind, overrides)
 		attemptArgs := args
 		if managed != nil {
 			// Only the actual argv carries the generated asset; never the

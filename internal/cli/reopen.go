@@ -80,6 +80,10 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if jailErr != nil {
 		platform.Die("reopen: "+jailErr.Error(), 2)
 	}
+	configDir, configDirErr := spawn.RosterConfigDir(fields)
+	if configDirErr != nil {
+		platform.Die("reopen: "+configDirErr.Error(), 2)
+	}
 	field := func(index int) string {
 		if index < len(fields) {
 			return fields[index]
@@ -235,6 +239,9 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		// preflight below re-admits it (tool, paths, identity) before the
 		// release half can touch the old worker.
 		spawnArgs = append(spawnArgs, "--ai-jail", jailDir)
+	}
+	if configDir != "" {
+		spawnArgs = append(spawnArgs, "--config-dir", configDir)
 	}
 	if native != "" {
 		spawnArgs = append(spawnArgs, "--")

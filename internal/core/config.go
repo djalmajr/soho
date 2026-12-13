@@ -144,7 +144,7 @@ var loopKeys = []string{"loop_detect_minutes"}
 var KnownKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode", "omp", "fx", "crush"}
 var EffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
 
-var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
+var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
 var decimalRE = regexp.MustCompile(`^[0-9]+$`)
 var positiveDecimalRE = regexp.MustCompile(`^[1-9][0-9]*$`)
 
@@ -620,6 +620,15 @@ func ConfigRolesOk(raw string, env platform.Env, cwd string) bool {
 	return true
 }
 
+// ConfigDirValueOk reports whether a role.<role>.config_dir or
+// lane.<lane>.config_dir value is an absolute, clean path carrying no NUL,
+// CR, LF or tab (it is stored in one roster field and handed to the worker
+// as a single environment value).
+func ConfigDirValueOk(value string) bool {
+	return value != "" && filepath.IsAbs(value) && filepath.Clean(value) == value &&
+		!strings.ContainsAny(value, "\x00\r\n\t")
+}
+
 func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 	if key == "opencode_tui_profile" {
 		_, err := launchprofile.ResolveTUIProfile(value)
@@ -686,6 +695,8 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return positiveDecimalRE.MatchString(value)
 	case key == "approvals" || (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".approvals"):
 		return value == "ask" || value == "edits" || value == "auto" || value == "full" || value == "unsandboxed"
+	case (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".config_dir"):
+		return ConfigDirValueOk(value)
 	case key == "max_workers" || key == "provider_retries" || key == "provider_retry_delay" || key == "prompt_check_seconds" || key == "prompt_settle_seconds" || key == "stuck_warn_minutes" || key == "pressure_disk_free_percent" || key == "pressure_swap_percent" || key == "pressure_refuse_disk_free_percent" || key == "pressure_refuse_swap_percent" || key == "footprint_warn_gb":
 		return decimalRE.MatchString(value)
 	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell":
