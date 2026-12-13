@@ -80,6 +80,10 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if jailErr != nil {
 		platform.Die("reopen: "+jailErr.Error(), 2)
 	}
+	configDir, configDirErr := spawn.RosterConfigDir(fields)
+	if configDirErr != nil {
+		platform.Die("reopen: "+configDirErr.Error(), 2)
+	}
 	field := func(index int) string {
 		if index < len(fields) {
 			return fields[index]
@@ -88,6 +92,13 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	role, pane, wkind, model, wdir, native := field(3), field(1), field(2), field(8), field(6), field(13)
 	effort, mcp := field(14), field(15)
+	// A stored config dir names the old kind's profile directory: carrying
+	// it to a different kind would hand a Claude profile to CODEX_HOME (or
+	// the reverse). Refuse before any destructive step, like the jail
+	// kind-transition refusal below; the same kind (or no --kind) re-carries.
+	if configDir != "" && kindOverride != "" && kindOverride != wkind {
+		platform.Die(fmt.Sprintf("reopen: '%s' has a config dir for kind '%s'; changing the kind would hand it to '%s'. Release it and spawn the new kind instead", agent, wkind, kindOverride), 2)
+	}
 	// The retired role refuses before the release half closes anything: the
 	// row's role is the spawn's own role argument, reopen carries no --role
 	// override, and the spawn half would refuse the role anyway, so an old
@@ -235,6 +246,9 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		// preflight below re-admits it (tool, paths, identity) before the
 		// release half can touch the old worker.
 		spawnArgs = append(spawnArgs, "--ai-jail", jailDir)
+	}
+	if configDir != "" {
+		spawnArgs = append(spawnArgs, "--config-dir", configDir)
 	}
 	if native != "" {
 		spawnArgs = append(spawnArgs, "--")

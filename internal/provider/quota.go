@@ -39,6 +39,9 @@ var (
 		regexp.MustCompile(`usage limit reached`),
 		regexp.MustCompile(`out of credits`),
 		regexp.MustCompile(`credit balance is too low`),
+		// SOH-721: an ended provider subscription (no renewal time is
+		// parsed for it; the renewal parsing above stays unchanged).
+		regexp.MustCompile(`subscription\b[^.]{0,80}\bhas (ended|expired)`),
 	}
 	renewalLineRes = []*regexp.Regexp{
 		regexp.MustCompile(`resets? (at|in|on) `),

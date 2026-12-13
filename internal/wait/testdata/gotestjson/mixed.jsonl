@@ -1,0 +1,11 @@
+{"Time":"2026-12-12T19:58:24.170321-03:00","Action":"start","Package":"x/a"}
+{"Time":"2026-12-12T19:58:24.17049-03:00","Action":"run","Package":"x/a","Test":"TestA"}
+{"Time":"2026-12-12T19:58:24.170499-03:00","Action":"output","Package":"x/a","Test":"TestA","Output":"=== RUN   TestA\n","OutputType":"frame"}
+{"Time":"2026-12-12T19:58:24.170521-03:00","Action":"output","Package":"x/a","Test":"TestA","Output":"--- PASS: TestA (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-12T19:58:24.170529-03:00","Action":"pass","Package":"x/a","Test":"TestA","Elapsed":0}
+{"Time":"2026-12-12T19:58:24.170537-03:00","Action":"output","Package":"x/a","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-12T19:58:24.170541-03:00","Action":"output","Package":"x/a","Output":"ok  \tx/a\t(cached)\n"}
+{"Time":"2026-12-12T19:58:24.170546-03:00","Action":"pass","Package":"x/a","Elapsed":0}
+{"Time":"2026-12-12T19:58:24.170516-03:00","Action":"start","Package":"x/b"}
+{"Time":"2026-12-12T19:58:24.17058-03:00","Action":"output","Package":"x/b","Output":"?   \tx/b\t[no test files]\n"}
+{"Time":"2026-12-12T19:58:24.170596-03:00","Action":"skip","Package":"x/b","Elapsed":0}

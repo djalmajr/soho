@@ -189,12 +189,15 @@ func TestDispatchHcStartupStopObservation(t *testing.T) {
 		complete, arrived            bool
 		wantCode, wantReads          int
 	}{
-		{"healthy", "codex", "ready", "", true, false, 15, 1},
-		{"scrollback only", "codex", "ready", codexConfigScreen, true, false, 15, 1},
-		{"stale on screen", "codex", codexConfigScreen + "\nReady for a new turn", "", true, false, 15, 1},
-		{"incomplete", "codex", codexConfigScreen, codexConfigScreen, false, false, 15, 1},
-		{"live draft", "codex", codexConfigScreen + "\n› Continue my draft", codexConfigScreen, true, false, 15, 1},
-		{"late idle", "codex", "ready", "", true, false, 15, 0},
+		// SOH-721: every codex not-received (exit 15) also takes the one
+		// provider cause read after the send that pi already took
+		// (SOH-532), on top of the startup diagnostic read where one runs.
+		{"healthy", "codex", "ready", "", true, false, 15, 2},
+		{"scrollback only", "codex", "ready", codexConfigScreen, true, false, 15, 2},
+		{"stale on screen", "codex", codexConfigScreen + "\nReady for a new turn", "", true, false, 15, 2},
+		{"incomplete", "codex", codexConfigScreen, codexConfigScreen, false, false, 15, 2},
+		{"live draft", "codex", codexConfigScreen + "\n› Continue my draft", codexConfigScreen, true, false, 15, 2},
+		{"late idle", "codex", "ready", "", true, false, 15, 1},
 		// pi earns no startup diagnostic (its kind is not a StartupStop
 		// kind), but a pi not-received does take SOH-532's one provider
 		// cause read after the send: one visible read, and this screen
@@ -202,7 +205,7 @@ func TestDispatchHcStartupStopObservation(t *testing.T) {
 		{"other kind", "pi", codexConfigScreen, codexConfigScreen, true, false, 15, 1},
 		{"send confirms arrival", "codex", codexConfigScreen, codexConfigScreen, true, true, 0, 0},
 		{"turn rises", "codex", codexConfigScreen, codexConfigScreen, true, false, 0, 0},
-		{"ceiling exhausted", "codex", codexConfigScreen, codexConfigScreen, true, false, 15, 0},
+		{"ceiling exhausted", "codex", codexConfigScreen, codexConfigScreen, true, false, 15, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			send := `{"turn":7,"started":false}`

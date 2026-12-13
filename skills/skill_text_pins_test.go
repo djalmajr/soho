@@ -1,0 +1,48 @@
+package skill
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestSkillTextPins pins the sentences corrected in commit 69af5134 so
+// bringing the old text back fails a gate instead of surviving silently.
+func TestSkillTextPins(t *testing.T) {
+	root := ".."
+	read := func(rel string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		return string(data)
+	}
+
+	skillMD := read("skills/soho/SKILL.md")
+	if strings.Contains(skillMD, "`reopen` remains refused") {
+		t.Fatalf("skills/soho/SKILL.md contains the corrected-away reopen sentence")
+	}
+
+	reviewer := read("skills/soho/roles/reviewer.md")
+	step5 := ""
+	for _, line := range strings.Split(reviewer, "\n") {
+		if strings.HasPrefix(line, "5. ") {
+			step5 = line
+			break
+		}
+	}
+	if step5 == "" {
+		t.Fatalf("skills/soho/roles/reviewer.md has no numbered step 5")
+	}
+	if strings.Contains(step5, "even when the brief names only focused tests") {
+		t.Fatalf("reviewer step 5 contains the corrected-away focused-gates phrase: %s", step5)
+	}
+
+	severity := read("skills/soho/references/review-severity.md")
+	clause := "confined to test code and only rejecting an equivalent, harmless input, it is P3 unless it hides a real regression"
+	if !strings.Contains(severity, clause) {
+		t.Fatalf("skills/soho/references/review-severity.md misses the test-only severity clause %q", clause)
+	}
+}

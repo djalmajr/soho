@@ -19,6 +19,7 @@ import (
 // Group admission compares the resolved request to each worker's opening settings.
 type laneReuseRequest struct {
 	role, lane, kind, model, effort, approvals, mcp, workerCwd, sd, nativeArgs string
+	configDir                                                                  string
 	kindFlag                                                                   bool
 	ompPolicyPath                                                              string
 	ompLegacy                                                                  transport.LegacyTransport
@@ -31,7 +32,7 @@ type laneReuseRequest struct {
 func newLaneReuseRequest(o spawnOptions, res core.RoleSettings, sd, nativeArgs string, ctx *core.Config, env platform.Env, cwd string) laneReuseRequest {
 	return laneReuseRequest{
 		role: o.role, lane: res.Lane, kind: res.Kind, model: o.model, effort: o.effort, approvals: o.approvals, mcp: o.mcp,
-		workerCwd: o.cwd, sd: sd, nativeArgs: nativeArgs, kindFlag: o.kind != "", ctx: ctx, env: env, processCwd: cwd,
+		workerCwd: o.cwd, sd: sd, nativeArgs: nativeArgs, configDir: o.configDir, kindFlag: o.kind != "", ctx: ctx, env: env, processCwd: cwd,
 		ompPolicyPath: o.ompPolicyPath, ompSeen: make(map[string]ompReuseState),
 	}
 }
@@ -58,7 +59,7 @@ func (r laneReuseRequest) forModel(model string) laneReuseRequest {
 }
 
 func (r laneReuseRequest) eligible(f []string, state string) bool {
-	if state != "idle" && state != "done" || envDropMarker(f) != "" {
+	if state != "idle" && state != "done" || envDropMarker(f) != "" || configDirMarker(f) != "" {
 		return false
 	}
 	if r.kind == "omp" && fieldAt(f, 2) == "omp" {
@@ -372,7 +373,11 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 		p.action, p.busyName = "busy", d.Name
 		if d.Candidate != "" && o.reuse != "on" {
 			p.busyName = d.Candidate
-			p.busyHint = fmt.Sprintf("lane '%s' already has idle worker '%s'. Release it before --fresh, or dispatch on it. Run 'wait %s', then dispatch.", r.lane, d.Candidate, d.Candidate)
+			if r.configDir != "" {
+				p.busyHint = fmt.Sprintf("lane '%s' already has idle worker '%s', and a spawn with a config dir never reuses a worker. Release it, then spawn again.", r.lane, d.Candidate)
+			} else {
+				p.busyHint = fmt.Sprintf("lane '%s' already has idle worker '%s'. Release it before --fresh, or dispatch on it. Run 'wait %s', then dispatch.", r.lane, d.Candidate, d.Candidate)
+			}
 		} else if d.Capacity != 0 {
 			p.busyHint = fmt.Sprintf("lane '%s' is full (%d of %d: %s). Run 'wait %s', then dispatch.", r.lane, d.N, d.Capacity, strings.Join(d.Occupants, " "), d.Name)
 		}
