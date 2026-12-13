@@ -1,0 +1,126 @@
+package gittree_test
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// addOtherTask records a second task in the same state dir briefs folder:
+// its own composed brief (naming its agent the way dispatch composes it)
+// and sidecar, and optionally a roster row. briefTime is the dispatch
+// (brief mtime) the settle-time comparison reads.
+func addOtherTask(t *testing.T, f *diffFixture, agent, stem string, inRoster bool, briefTime time.Time) {
+	t.Helper()
+	briefs := filepath.Dir(f.sidecar)
+	brief := "# Role\n\nYou are running as the `implementer` role, agent name `" + agent + "`, inside a multi-agent run.\n# Brief\n# Owned files\n- `src/b.go`\n# Report contract\nComplete.\n"
+	diffWrite(t, filepath.Join(briefs, stem+".md"), brief)
+	if err := os.Chtimes(filepath.Join(briefs, stem+".md"), briefTime, briefTime); err != nil {
+		t.Fatal(err)
+	}
+	diffWrite(t, filepath.Join(briefs, stem+".dispatch.json"), fmt.Sprintf(`{"git_tree":%q,"git_head":%q,"git_branch":"main","role":"implementer"}`, f.tree, f.head))
+	if inRoster {
+		roster := filepath.Join(f.state, "agents.tsv")
+		rows, err := os.ReadFile(roster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := agent + "\tp9\tcodex\timplementer\topenai\t0\t" + f.tree + "\tnow\n"
+		diffWrite(t, roster, string(rows)+row)
+	}
+}
+
+func otherOwnerFixture(t *testing.T) *diffFixture {
+	t.Helper()
+	owned := "# Owned files\n- `src/a.go`\n"
+	report := "Done.\n\n## Files changed\n- `src/a.go`\n- `src/b.go`\n"
+	f := newDiffFixture(t, owned, report, "implementer")
+	diffWrite(t, filepath.Join(f.tree, "src", "a.go"), "package a\n// worker a\n")
+	diffWrite(t, filepath.Join(f.tree, "src", "b.go"), "package b\n// worker b\n")
+	return f
+}
+
+func TestDiffOtherOwnerMovedToOwnedByOther(t *testing.T) { // E1
+	f := otherOwnerFixture(t)
+	addOtherTask(t, f, "other-worker", "other-worker-fixture", true, time.Unix(1700000100, 0))
+	value, _, stderr := f.wait(t)
+	if value["outside_owned"] != nil {
+		t.Fatalf("outside_owned=%v want absent (stderr=%q)", value["outside_owned"], stderr)
+	}
+	if want := map[string]any{"src/b.go": "other-worker"}; !reflect.DeepEqual(value["owned_by_other"], want) {
+		t.Fatalf("owned_by_other=%v want %v (stderr=%q)", value["owned_by_other"], want, stderr)
+	}
+	wantLine := "worktree files changed during the task for 'worker' belong to other workers' Owned files: src/b.go (other-worker)"
+	if !strings.Contains(stderr, wantLine) {
+		t.Fatalf("stderr=%q want line %q", stderr, wantLine)
+	}
+	if strings.Contains(stderr, "outside its Owned files") {
+		t.Fatalf("stderr=%q must not carry the outside warning", stderr)
+	}
+}
+
+func TestDiffOtherOwnerRosterLeftKeepsOutside(t *testing.T) { // E2
+	f := otherOwnerFixture(t)
+	addOtherTask(t, f, "other-worker", "other-worker-fixture", false, time.Unix(1700000100, 0))
+	value, _, stderr := f.wait(t)
+	if want := []any{"src/b.go"}; !reflect.DeepEqual(value["outside_owned"], want) {
+		t.Fatalf("outside_owned=%v want %v (stderr=%q)", value["outside_owned"], want, stderr)
+	}
+	if value["owned_by_other"] != nil {
+		t.Fatalf("owned_by_other=%v want absent", value["owned_by_other"])
+	}
+	wantLine := "worktree files changed during the task for 'worker' outside its Owned files: src/b.go"
+	if !strings.Contains(stderr, wantLine) {
+		t.Fatalf("stderr=%q want line %q", stderr, wantLine)
+	}
+	if strings.Contains(stderr, "belong to other workers") {
+		t.Fatalf("stderr=%q must not carry the other-owner warning", stderr)
+	}
+}
+
+func TestDiffOtherOwnerUnownedFileStaysOutside(t *testing.T) { // E3 control
+	f := otherOwnerFixture(t)
+	addOtherTask(t, f, "other-worker", "other-worker-fixture", true, time.Unix(1700000100, 0))
+	diffWrite(t, filepath.Join(f.tree, "forbidden.go"), "package forbidden\n// changed\n")
+	value, _, stderr := f.wait(t)
+	if want := []any{"forbidden.go"}; !reflect.DeepEqual(value["outside_owned"], want) {
+		t.Fatalf("outside_owned=%v want %v (stderr=%q)", value["outside_owned"], want, stderr)
+	}
+	if want := map[string]any{"src/b.go": "other-worker"}; !reflect.DeepEqual(value["owned_by_other"], want) {
+		t.Fatalf("owned_by_other=%v want %v (stderr=%q)", value["owned_by_other"], want, stderr)
+	}
+	if !strings.Contains(stderr, "outside its Owned files: forbidden.go") {
+		t.Fatalf("stderr=%q want the outside warning for forbidden.go", stderr)
+	}
+}
+
+func TestDiffOtherOwnerUnreadableSidecarSkipped(t *testing.T) { // E4
+	f := otherOwnerFixture(t)
+	addOtherTask(t, f, "other-worker", "other-worker-fixture", true, time.Unix(1700000100, 0))
+	diffWrite(t, filepath.Join(filepath.Dir(f.sidecar), "other-worker-fixture.dispatch.json"), "not json{\n")
+	value, _, stderr := f.wait(t)
+	if want := []any{"src/b.go"}; !reflect.DeepEqual(value["outside_owned"], want) {
+		t.Fatalf("outside_owned=%v want %v (stderr=%q)", value["outside_owned"], want, stderr)
+	}
+	if value["owned_by_other"] != nil {
+		t.Fatalf("owned_by_other=%v want absent", value["owned_by_other"])
+	}
+}
+
+func TestDiffOtherOwnerDispatchedAfterSettleKeepsOutside(t *testing.T) {
+	f := otherOwnerFixture(t)
+	// The other task's dispatch (its brief mtime) is after this report's
+	// mtime, so it cannot own files changed during this task.
+	addOtherTask(t, f, "other-worker", "other-worker-fixture", true, time.Now().Add(2*time.Hour))
+	value, _, stderr := f.wait(t)
+	if want := []any{"src/b.go"}; !reflect.DeepEqual(value["outside_owned"], want) {
+		t.Fatalf("outside_owned=%v want %v (stderr=%q)", value["outside_owned"], want, stderr)
+	}
+	if value["owned_by_other"] != nil {
+		t.Fatalf("owned_by_other=%v want absent", value["owned_by_other"])
+	}
+}
