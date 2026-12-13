@@ -486,7 +486,8 @@ func reportResumo(text string) string {
 
 // reportItems extracts the orchestrator report items: the lines outside
 // fenced code blocks that carry exactly one of the [done], [partial], [env] or
-// [skipped] markers, numbered in file order. The item text is the line with
+// [skipped] markers, or that start (after the list bullet) with one, numbered
+// in file order. The item text is the line with
 // the marker, the leading list and table syntax and the surrounding
 // whitespace removed, cut to 280 code points.
 func reportItems(text string) []Item {
@@ -514,10 +515,21 @@ func reportItems(text string) []Item {
 	return items
 }
 
-// singleItemMarker reports the marker of a line carrying exactly one report
-// marker, or "" for a line with none or with two or more (a doubled marker
-// of the same kind included), which the brief skips.
+// leadingItemMarker matches a report marker at the start of an item: the
+// list bullet (or numbered or table prefix, as reportItemPrefix allows)
+// followed by the marker.
+var leadingItemMarker = regexp.MustCompile(`^\s*(?:[-*][ \t]+|[0-9]+\.[ \t]+|\|[ \t]*)\[(done|partial|env|skipped)\]`)
+
+// singleItemMarker reports the marker of a report item line. A line whose
+// item starts with a marker takes that leading marker, whatever markers
+// appear later in its text. A line without a leading marker keeps the
+// exactly-one rule: it reports its marker only when the line carries
+// exactly one of [done], [partial], [env] or [skipped], and "" otherwise
+// (a doubled marker of the same kind included), which the brief skips.
 func singleItemMarker(line string) string {
+	if match := leadingItemMarker.FindStringSubmatch(line); match != nil {
+		return itemMarkerState(match[1], line)
+	}
 	total := strings.Count(line, "[done]") + strings.Count(line, "[partial]") + strings.Count(line, "[env]") + strings.Count(line, "[skipped]")
 	if total != 1 {
 		return ""
@@ -528,13 +540,22 @@ func singleItemMarker(line string) string {
 	case strings.Contains(line, "[partial]"):
 		return "partial"
 	case strings.Contains(line, "[env]"):
+		return itemMarkerState("env", line)
+	default:
+		return "skipped"
+	}
+}
+
+// itemMarkerState maps a marker to the item state: an [env] marker with no
+// reason after it counts as partial, every other marker is its own state.
+func itemMarkerState(marker, line string) string {
+	if marker == "env" {
 		if reportscan.EnvHasReason(line) {
 			return "env"
 		}
 		return "partial"
-	default:
-		return "skipped"
 	}
+	return marker
 }
 
 // openQuestions is the resumo of the question events with a seq greater than

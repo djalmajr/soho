@@ -129,6 +129,7 @@ To change a brief a worker already has, busy or finished, write the amendment to
 - `capabilities --json`;
 - `evidence <inventory.json>` (it routes before configuration and transport setup);
 - `release-status [--json] [--branch <name>] [--no-pr]` (the read-only release facts; the forge half runs through `gh` with a bounded timeout, and a missing gh, a non-GitHub remote or an error or a timeout leaves the local facts reported with the forge facts unknown, exit 0);
+- `handoff <terminal> --plan` and `handoff --plan <terminal>` (the preview changes nothing; every other `handoff` form is refused);
 - `hook reminder`, `hook doctor` and `hook inbound` (a refused peer message makes the hook append one line to the receiver's peer log in the user configuration directory, and nothing else; an accepted message writes nothing).
 
 The CLI then never writes to the project or the state: no `.gitignore` entry, no state directory, no friction log and no task-report sync. A state directory that does not exist reads as empty. Every other invocation exits 2 with a message that lists the accepted ones. Without the env, the CLI behaves exactly as before.

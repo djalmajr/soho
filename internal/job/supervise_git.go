@@ -724,6 +724,12 @@ func (s *Supervisor) finalize(status string) {
 	if snap.State.WorkspaceID == "" || s.Herdr == nil || snap.State.WorkspaceClosed {
 		return
 	}
+	// The close watch's own panes are captured now, while the job
+	// worktree still exists: in production the roster read is a
+	// subprocess whose cwd is that worktree, so a read after the
+	// removal below could not start. The close decision itself still
+	// runs after the removal (and after folder_retained).
+	jobPanes, jobPanesOk := s.jobPanes(snap.State)
 	if snap.State.AutoCleanupOn() && snap.State.Modo == "worktree" && released {
 		// The worktree removal: only when the release of this pass ended
 		// clean (the same gate as the cleanup event), in worktree mode,
@@ -788,7 +794,7 @@ func (s *Supervisor) finalize(status string) {
 			}
 			return
 		}
-	} else if !s.closeWatchMayClose(snap.State, events) {
+	} else if !s.closeWatchMayClose(snap.State, events, jobPanes, jobPanesOk) {
 		// The close decision: the automatic close watch over the
 		// workspace's panes (the job's own panes ignored). The watch
 		// keeps the workspace open when it asks for human input.
@@ -902,7 +908,9 @@ func (s *Supervisor) workspaceListed(workspaceID string) (bool, error) {
 // workspace's panes (the Panes method, type-asserted on the Herdr
 // client) and reports whether the workspace may be closed this pass. A
 // client without the method, a failed pane read, or a failed roster read
-// closes as today, with one fixed friction line each. Otherwise the
+// closes as today, with one fixed friction line each. The job's own
+// panes are the caller's capture (jobPanes/jobPanesOk, read before the
+// worktree removal in finalize), not a read taken here. Otherwise the
 // job's own panes — the workspace root pane and the rostered workers of
 // this workspace — are ignored, and the watch's decisions drive the
 // pass: wait sleeps the poll through the supervisor's clock and
@@ -910,7 +918,7 @@ func (s *Supervisor) workspaceListed(workspaceID string) (bool, error) {
 // at most one per job, the log deduplicates it) appends the event and
 // keeps the workspace open. A restart in the middle of a wait starts the
 // observation again, which is conservative.
-func (s *Supervisor) closeWatchMayClose(st State, events []Event) bool {
+func (s *Supervisor) closeWatchMayClose(st State, events []Event, jobPanes map[string]bool, jobPanesOk bool) bool {
 	lister, ok := s.Herdr.(interface {
 		Panes(workspaceID string) ([]herdrPane, error)
 	})
@@ -918,8 +926,7 @@ func (s *Supervisor) closeWatchMayClose(st State, events []Event) bool {
 		s.frictionf("job: the Herdr client has no pane list; closing the workspace without the close watch")
 		return true
 	}
-	jobPanes, ok := s.jobPanes(st)
-	if !ok {
+	if !jobPanesOk {
 		s.frictionf("job: the roster could not be read; closing the workspace without the close watch")
 		return true
 	}
