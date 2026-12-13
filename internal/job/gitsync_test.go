@@ -3,7 +3,9 @@ package job
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -147,6 +149,65 @@ func TestGitSyncPush(t *testing.T) {
 		}
 		if got := j.bareReflog(t); got != reflogBefore {
 			t.Fatalf("the bare reflog changed on an up-to-date push:\nbefore %q\nafter  %q", reflogBefore, got)
+		}
+		assertSyncPostconditions(t, j)
+	})
+
+	t.Run("a commit landing between the head read and the push waits for the next pass", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			// The window needs a delegating fake git first on the PATH;
+			// the runner does not start a .cmd wrapper there, so Head()
+			// fails before the window. The refspec logic is the same on
+			// every platform and runs on macOS and Linux.
+			t.Skip("needs a delegating fake git; the runner does not start .cmd wrappers on Windows")
+		}
+		j := newJobSyncFixture(t, nil)
+		sha0 := j.commitIn(t, "first")
+		// A fake git first on the PATH: on the first ls-remote (the read
+		// between Push's head read and its push) it lands an empty
+		// commit in the worktree with the real git, then delegates
+		// every call to the real git. The marker keeps it to once.
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatalf("locate the real git: %v", err)
+		}
+		wrapDir := t.TempDir()
+		marker := filepath.Join(wrapDir, "window-commit.done")
+		shellQuote := func(p string) string {
+			return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+		}
+		name := "git"
+		wrapper := "#!/bin/sh\n" +
+			"for a in \"$@\"; do\n" +
+			"  if [ \"$a\" = \"ls-remote\" ] && [ ! -e " + shellQuote(marker) + " ]; then\n" +
+			"    : > " + shellQuote(marker) + "\n" +
+			"    " + shellQuote(realGit) + " -C " + shellQuote(j.dir) + " commit -q --allow-empty -m window-commit || exit $?\n" +
+			"  fi\n" +
+			"done\n" +
+			"exec " + shellQuote(realGit) + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(wrapDir, name), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := j.sync.Env.Clone()
+		env["PATH"] = wrapDir + string(os.PathListSeparator) + env.Get("PATH")
+		j.sync.Env = env
+		res, err := j.sync.Push()
+		if err != nil || !res.Pushed || res.Rejected || res.Head != sha0 {
+			t.Fatalf("first Push = %+v err=%v, want pushed with the read head %q", res, err, sha0)
+		}
+		sha1 := j.head(t)
+		if sha1 == sha0 {
+			t.Fatal("setup: the window commit did not land (the head is still sha0)")
+		}
+		if got := j.remoteRef(t); got != sha0 {
+			t.Fatalf("remote ref = %q, want the read head %q (the window commit %q waits for the next pass)", got, sha0, sha1)
+		}
+		res, err = j.sync.Push()
+		if err != nil || !res.Pushed || res.Rejected || res.Head != sha1 {
+			t.Fatalf("second Push = %+v err=%v, want pushed with %q", res, err, sha1)
+		}
+		if got := j.remoteRef(t); got != sha1 {
+			t.Fatalf("remote ref = %q, want %q after the second push", got, sha1)
 		}
 		assertSyncPostconditions(t, j)
 	})

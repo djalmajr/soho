@@ -460,7 +460,7 @@ func lookupModelIDs(kind string, env platform.Env, skipCopy bool, probe *agyProb
 	var out []string
 	switch kind {
 	case "codex":
-		name := filepath.Join(platform.HomeDir(platform.Current(), env), ".codex", "models_cache.json")
+		name := codexModelsCacheFile(env)
 		var data struct {
 			Models []struct {
 				Slug any `json:"slug"`
@@ -851,7 +851,7 @@ func codexModels(env platform.Env) []cachedCodexModel {
 	var data struct {
 		Models []cachedCodexModel `json:"models"`
 	}
-	file := filepath.Join(platform.HomeDir(platform.Current(), env), ".codex", "models_cache.json")
+	file := codexModelsCacheFile(env)
 	b, err := os.ReadFile(file)
 	if err != nil || json.Unmarshal(b, &data) != nil {
 		return nil
@@ -880,3 +880,13 @@ func CodexEffortCeiling(model string, env platform.Env) string {
 	return "xhigh"
 }
 func isASCIILetter(r rune) bool { return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') }
+
+// codexModelsCacheFile is the codex models cache for env: under an
+// absolute CODEX_HOME when one is set, otherwise the home cache. A
+// relative CODEX_HOME is ignored (SOH-728).
+func codexModelsCacheFile(env platform.Env) string {
+	if home := env.Get("CODEX_HOME"); home != "" && filepath.IsAbs(home) {
+		return filepath.Join(home, "models_cache.json")
+	}
+	return filepath.Join(platform.HomeDir(platform.Current(), env), ".codex", "models_cache.json")
+}

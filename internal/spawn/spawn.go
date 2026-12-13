@@ -1626,7 +1626,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	request := newLaneReuseRequest(o, res, reuseDir, native, ctx, env, cwd)
 	request.ompLegacy = svc.Legacy
 	modelSpec, modelChoice := modelForRequest(flagModel, res)
-	request.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, env, func(string) {})
+	request.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, codexSpawnModelEnv(env, kind, o.configDir), func(string) {})
 	var plan laneSpawnPlan
 	var capacity core.WorkerCapacity
 	var refuseParts []string
@@ -1676,7 +1676,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		canStart := env.Get("SOHO_TRANSPORT") != "hc" || kinds.NativeStatusSupported(kind, nativeProfile)
 		if opens && canStart && len(refuseParts) == 0 && !capacity.Full {
-			modelSpec, modelChoice = ChooseSpawnModel(flagModel, res, ctx, env, cwd, kind, request.effort, warn)
+			modelSpec, modelChoice = ChooseSpawnModel(flagModel, res, ctx, codexSpawnModelEnv(env, kind, o.configDir), cwd, kind, request.effort, warn)
 		}
 	}
 	if len(res.LaneModels) != 0 {
@@ -1684,14 +1684,14 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	o.model = modelSpec
 	if modelSpec != "" {
-		o.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, env, func(msg string) {
+		o.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, codexSpawnModelEnv(env, kind, o.configDir), func(msg string) {
 			warnBeforeAdmission(func() { Warn(msg+"; check "+sources.changeSetting("model", o.role, res), ctx, env, "spawn") })
 		})
 	}
 	if kind == "codex" && o.effort != "" {
-		mc := kinds.CodexEffortCeiling(o.model, env)
+		mc := kinds.CodexEffortCeiling(o.model, codexSpawnModelEnv(env, kind, o.configDir))
 		if kinds.EffortRank(o.effort) > kinds.EffortRank(mc) {
-			if kinds.CodexModelCeiling(o.model, env) != "" {
+			if kinds.CodexModelCeiling(o.model, codexSpawnModelEnv(env, kind, o.configDir)) != "" {
 				warn(fmt.Sprintf("codex model %s supports up to '%s'; effort '%s' clamped (requested by %s)", o.model, mc, o.effort, sources.changeSetting("effort", o.role, res)), ctx, env, "spawn")
 			} else {
 				label := o.model
@@ -3737,6 +3737,13 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		}
 		warn(msg, ctx, env, "spawn")
 	}
+	// SOH-713: for pi with approvals=unsandboxed, the dedupe above is the
+	// only path that switches approvalsForArgs to auto, so KindApprovalArgs
+	// never saw unsandboxed and never emitted the sandbox note; emit it the
+	// same way (launchWarn, once) here.
+	if kind == "pi" && o.approvals == "unsandboxed" && approvalsForArgs == "auto" {
+		launchWarn(sandboxNote)
+	}
 	args := launchArgs(kind, approvalsForArgs, o.model, o.effort, ctx, env, o.launchProfile, launchWarn)
 	if o.ompPolicyPath != "" {
 		args = append(args, "--config", o.ompPolicyPath)
@@ -3963,4 +3970,18 @@ func warnHcStartup(o *spawnOptions, env platform.Env, message string) {
 		logFile = filepath.Join(o.registryDir, "friction.log")
 	}
 	core.Warn(o.outputText(message), logFile, "spawn")
+}
+
+// codexSpawnModelEnv returns the env for a codex spawn's model resolution
+// and effort-ceiling calls: a clone with CODEX_HOME=<config dir> when the
+// spawn has a resolved config dir (the same clone the MCP listing gets),
+// otherwise the caller's env unchanged. The clone never mutates the
+// caller's environment (SOH-728).
+func codexSpawnModelEnv(env platform.Env, kind, configDir string) platform.Env {
+	if kind != "codex" || configDir == "" {
+		return env
+	}
+	clone := env.Clone()
+	clone["CODEX_HOME"] = configDir
+	return clone
 }
