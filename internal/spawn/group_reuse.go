@@ -374,7 +374,7 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 		if d.Candidate != "" && o.reuse != "on" {
 			p.busyName = d.Candidate
 			if r.configDir != "" {
-				p.busyHint = fmt.Sprintf("lane '%s' already has idle worker '%s' without this config dir. Release it, then spawn again.", r.lane, d.Candidate)
+				p.busyHint = fmt.Sprintf("lane '%s' already has idle worker '%s', and a spawn with a config dir never reuses a worker. Release it, then spawn again.", r.lane, d.Candidate)
 			} else {
 				p.busyHint = fmt.Sprintf("lane '%s' already has idle worker '%s'. Release it before --fresh, or dispatch on it. Run 'wait %s', then dispatch.", r.lane, d.Candidate, d.Candidate)
 			}

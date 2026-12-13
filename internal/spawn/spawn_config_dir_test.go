@@ -503,7 +503,7 @@ func TestConfigDirLaneBusyHint(t *testing.T) {
 	if exit == nil || exit.Code != 10 {
 		t.Fatalf("exit=%+v stdout=%q stderr=%q, want lane-busy exit 10", exit, out.String(), stderr.String())
 	}
-	want := "lane 'review' already has idle worker 'a' without this config dir. Release it, then spawn again."
+	want := "lane 'review' already has idle worker 'a', and a spawn with a config dir never reuses a worker. Release it, then spawn again."
 	if !strings.Contains(stderr.String(), want) {
 		t.Fatalf("stderr=%q, want the config-dir busy hint %q", stderr.String(), want)
 	}
