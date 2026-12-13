@@ -602,7 +602,10 @@ func verifyNoTestRanForCommand(command, output string) bool {
 // verifyNoTestRanJSON reports whether -json gate output ran no test: at
 // least one run/pass/fail event with a non-empty Test field means a test
 // ran; lines that do not parse as JSON are ignored, and a package-level
-// run/pass/fail event with no test event at all is a no-run.
+// run/pass/fail or skip event (empty Test) with no test event at all is a
+// no-run — a package-level skip is the real `go test -json` event for a
+// package with no test files. A test-level skip (non-empty Test) does not
+// mean the test ran.
 func verifyNoTestRanJSON(output string) bool {
 	ran := false
 	seen := false
@@ -623,6 +626,10 @@ func verifyNoTestRanJSON(output string) bool {
 			seen = true
 			if event.Test != "" {
 				ran = true
+			}
+		case "skip":
+			if event.Test == "" {
+				seen = true
 			}
 		}
 	}

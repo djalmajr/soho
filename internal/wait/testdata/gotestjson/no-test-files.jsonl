@@ -1,0 +1,3 @@
+{"Time":"2026-12-12T19:58:24.756852-03:00","Action":"start","Package":"x/b"}
+{"Time":"2026-12-12T19:58:24.757052-03:00","Action":"output","Package":"x/b","Output":"?   \tx/b\t[no test files]\n"}
+{"Time":"2026-12-12T19:58:24.757067-03:00","Action":"skip","Package":"x/b","Elapsed":0}

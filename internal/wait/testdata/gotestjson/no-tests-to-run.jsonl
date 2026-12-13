@@ -1,0 +1,5 @@
+{"Time":"2026-12-12T19:58:24.337888-03:00","Action":"start","Package":"x/a"}
+{"Time":"2026-12-12T19:58:24.726509-03:00","Action":"output","Package":"x/a","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-12T19:58:24.726614-03:00","Action":"output","Package":"x/a","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-12T19:58:24.727006-03:00","Action":"output","Package":"x/a","Output":"ok  \tx/a\t0.389s [no tests to run]\n"}
+{"Time":"2026-12-12T19:58:24.728593-03:00","Action":"pass","Package":"x/a","Elapsed":0.391}

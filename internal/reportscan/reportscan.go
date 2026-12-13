@@ -235,7 +235,7 @@ type TestLayersResult struct {
 // TestLayers parses the report's ## Test layers section, outside fenced code
 // blocks: one line per layer in the exact form `- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a`;
 // FAIL, NOT RUN and BLOCKED need a reason with at least one letter or digit
-// after ": ", " — ", " – " or " (", and PASS and n/a accept an ignored note
+// after ": ", ". ", " — ", " – " or " (", and PASS and n/a accept an ignored note
 // after the same separators. A parenthesized text closes with ")". Any
 // other list line in the section is unmarked, and the section ends at the
 // next # or ## title. The form is exact on purpose: the report is not prose,
@@ -351,7 +351,7 @@ func matchLayerResult(rest string) (result, reason string, ok bool) {
 		if rest == candidate || rest == candidate+"." {
 			return candidate, "", true
 		}
-		for _, separator := range []string{": ", " — ", " – ", " ("} {
+		for _, separator := range []string{": ", ". ", " — ", " – ", " ("} {
 			if !strings.HasPrefix(rest, candidate+separator) {
 				continue
 			}

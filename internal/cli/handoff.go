@@ -199,6 +199,9 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 	if err != nil {
 		platform.Die("handoff: the orchestration moved to "+target+" but the state dir could not be listed: "+err.Error()+"; the summary is missing", 6)
 	}
+	// The open checklist items ride along in the same step: they are read
+	// here, before the summary is written, and never fail the handoff.
+	checklists := handoffChecklists(stateDir, roster, record.Name, env)
 	summary := handoffSummary{
 		Session:     session,
 		From:        caller,
@@ -208,6 +211,7 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 		Workers:     handoffWorkers(roster, listing.Value),
 		Reports:     reports,
 		Tasks:       tasks,
+		Checklists:  checklists,
 		Wakes:       wakes,
 		Children:    handoffChildren(svc, listing.Value, caller, target, roster, wakes),
 		Resources:   handoffResourceListing(stateDir),
@@ -259,14 +263,18 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 		"children", children,
 	)
 	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
+	openChecklistSuffix := ""
+	if open := handoffOpenChecklistCount(checklists); open > 0 {
+		openChecklistSuffix = fmt.Sprintf(" (%d open checklist items in the summary)", open)
+	}
 	if len(rearm) > 0 {
 		commands := make([]string, 0, len(rearm))
 		for _, command := range rearm {
 			commands = append(commands, command.(string))
 		}
-		_, _ = fmt.Fprintf(platform.Stdout, "soho: next in %s: read %s and rearm each wake: %s\n", target, summaryPath, strings.Join(commands, " | "))
+		_, _ = fmt.Fprintf(platform.Stdout, "soho: next in %s: read %s and rearm each wake: %s%s\n", target, summaryPath, strings.Join(commands, " | "), openChecklistSuffix)
 	} else {
-		_, _ = fmt.Fprintf(platform.Stdout, "soho: next in %s: read %s\n", target, summaryPath)
+		_, _ = fmt.Fprintf(platform.Stdout, "soho: next in %s: read %s%s\n", target, summaryPath, openChecklistSuffix)
 	}
 	return 0
 }
@@ -275,17 +283,18 @@ func cmdHandoff(argv []string, cfg *core.Config, env platform.Env, cwd string) i
 // orchestrator needs to take over, derived from what the state dir and the
 // listing already hold.
 type handoffSummary struct {
-	Session     string           `json:"session"`
-	From        string           `json:"from"`
-	To          string           `json:"to"`
-	Timestamp   int64            `json:"timestamp"`
-	ProjectRoot string           `json:"project_root"`
-	Workers     []handoffWorker  `json:"workers"`
-	Reports     []string         `json:"reports"`
-	Tasks       []string         `json:"tasks"`
-	Wakes       []handoffWake    `json:"wakes"`
-	Children    []handoffChild   `json:"children"`
-	Resources   handoffResources `json:"resources"`
+	Session     string             `json:"session"`
+	From        string             `json:"from"`
+	To          string             `json:"to"`
+	Timestamp   int64              `json:"timestamp"`
+	ProjectRoot string             `json:"project_root"`
+	Workers     []handoffWorker    `json:"workers"`
+	Reports     []string           `json:"reports"`
+	Tasks       []string           `json:"tasks"`
+	Checklists  []handoffChecklist `json:"checklists"`
+	Wakes       []handoffWake      `json:"wakes"`
+	Children    []handoffChild     `json:"children"`
+	Resources   handoffResources   `json:"resources"`
 }
 
 type handoffWorker struct {
