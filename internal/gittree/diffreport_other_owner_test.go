@@ -124,3 +124,63 @@ func TestDiffOtherOwnerDispatchedAfterSettleKeepsOutside(t *testing.T) {
 		t.Fatalf("owned_by_other=%v want absent", value["owned_by_other"])
 	}
 }
+
+// addOtherReport writes the other task's report file under reports/ with
+// the given mtime — the file whose presence/time decides whether that
+// task was still open during this task (SOH-711 round 1, F2).
+func addOtherReport(t *testing.T, f *diffFixture, stem string, mtime time.Time) {
+	t.Helper()
+	report := filepath.Join(f.state, "reports", stem+".md")
+	diffWrite(t, report, "Other worker report.\n")
+	if err := os.Chtimes(report, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDiffOtherOwnerOwnAgentPreviousTaskKeepsOutside(t *testing.T) { // E1/F1
+	f := otherOwnerFixture(t)
+	// This worker's own earlier task on the same worktree, still with no
+	// report of its own: never "another worker".
+	addOtherTask(t, f, "worker", "worker-previous", false, time.Unix(1600000000, 0))
+	value, _, stderr := f.wait(t)
+	if want := []any{"src/b.go"}; !reflect.DeepEqual(value["outside_owned"], want) {
+		t.Fatalf("outside_owned=%v want %v (stderr=%q)", value["outside_owned"], want, stderr)
+	}
+	if value["owned_by_other"] != nil {
+		t.Fatalf("owned_by_other=%v want absent", value["owned_by_other"])
+	}
+	if strings.Contains(stderr, "belong to other workers") {
+		t.Fatalf("stderr=%q must not credit the worker's own previous task", stderr)
+	}
+}
+
+func TestDiffOtherOwnerFinishedBeforeDispatchKeepsOutside(t *testing.T) { // E2/F2
+	f := otherOwnerFixture(t)
+	addOtherTask(t, f, "other-worker", "other-worker-old", true, time.Unix(1600000000, 0))
+	// Its report was written long before this task was dispatched
+	// (this task's dispatch cutoff is 1700000100): it was already
+	// closed while this task ran, so it owns nothing here.
+	addOtherReport(t, f, "other-worker-old", time.Unix(1600000500, 0))
+	value, _, stderr := f.wait(t)
+	if want := []any{"src/b.go"}; !reflect.DeepEqual(value["outside_owned"], want) {
+		t.Fatalf("outside_owned=%v want %v (stderr=%q)", value["outside_owned"], want, stderr)
+	}
+	if value["owned_by_other"] != nil {
+		t.Fatalf("owned_by_other=%v want absent", value["owned_by_other"])
+	}
+}
+
+func TestDiffOtherOwnerReportAtDispatchCounts(t *testing.T) { // E3/F2 boundary
+	f := otherOwnerFixture(t)
+	addOtherTask(t, f, "other-worker", "other-worker-open", true, time.Unix(1600000000, 0))
+	// Report written exactly at this task's dispatch time (1700000100):
+	// the boundary counts as open during this task.
+	addOtherReport(t, f, "other-worker-open", time.Unix(1700000100, 0))
+	value, _, stderr := f.wait(t)
+	if value["outside_owned"] != nil {
+		t.Fatalf("outside_owned=%v want absent (stderr=%q)", value["outside_owned"], stderr)
+	}
+	if want := map[string]any{"src/b.go": "other-worker"}; !reflect.DeepEqual(value["owned_by_other"], want) {
+		t.Fatalf("owned_by_other=%v want %v (stderr=%q)", value["owned_by_other"], want, stderr)
+	}
+}

@@ -103,3 +103,25 @@ func TestWaitReviewResponsesScopeIgnoresFencedIDs(t *testing.T) {
 		t.Fatalf("fenced IDs widened the scope: %q", out)
 	}
 }
+
+func TestWaitReviewResponsesScopeIgnoresClassVariantLine(t *testing.T) { // E4/F3
+	dir := t.TempDir()
+	reviewPath := filepath.Join(dir, "review.md")
+	writeReviewFile(t, reviewPath, markedReview(4))
+	// The shipped implementer role puts a class-variant evidence line
+	// `- F2.1: \`TestX/case\`` into every composed brief; it names no
+	// plain finding ID, so the check stays whole-review.
+	brief := reviewBrief(reviewPath) + "\nCorrection: fix every finding.\n- F2.1: `TestX/case`\n"
+	f := newMetricsFixture(t, "off", metricsImplementerRoster, responsesReport("- F1: fixed\n"), brief, "")
+	out, errText, rc := f.run(t)
+	if rc != 0 {
+		t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+	}
+	want := `"review_responses":{"fixed":[1],"declined":[],"missing":[2,3,4],"unknown":[],"unmarked":0,"unnumbered":0}`
+	if !strings.Contains(out, want) {
+		t.Fatalf("review_responses missing or wrong: %q", out)
+	}
+	if strings.Contains(out, `"scope"`) {
+		t.Fatalf("class-variant line scoped the check: %q", out)
+	}
+}

@@ -250,7 +250,7 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 	// edit; it leaves outside_owned for the informative owned_by_other key.
 	ownedByOther := map[string]string{}
 	if len(outside) > 0 {
-		ownedByOther = diffOwnedByOther(sidecar, report, tree, env, outside, freshSet)
+		ownedByOther = diffOwnedByOther(sidecar, report, agent, tree, env, dispatched, outside, freshSet)
 		if len(ownedByOther) > 0 {
 			kept := []string{}
 			for _, file := range outside {
@@ -1856,12 +1856,14 @@ var diffAgentNameRE = regexp.MustCompile("agent name `([^`]+)`")
 // task's agent (SOH-711). An owner must be another task of the same
 // session state dir whose sidecar records the same git_tree, whose
 // dispatch time is not later than this report's settle time (its mtime,
-// or now when unreadable), and whose agent is still in the roster.
+// or now when unreadable), whose agent is still in the roster and is not
+// this task's own agent, and which was open during this task
+// (diffOtherTaskOpen).
 // Owned files come from the same diffEffectiveOwnedRead this task uses
 // and coverage from the same diffOwnedCover. When several tasks cover a
 // file the first owner by agent name wins. An unreadable or malformed
 // sidecar of another task is skipped, never fatal: it owns nothing here.
-func diffOwnedByOther(sidecar, report, tree string, env platform.Env, outside []string, freshSet map[string]bool) map[string]string {
+func diffOwnedByOther(sidecar, report, agent, tree string, env platform.Env, dispatched time.Time, outside []string, freshSet map[string]bool) map[string]string {
 	owners := map[string]string{}
 	settle := time.Now()
 	if info, err := core.StatScratchReport(report); err == nil {
@@ -1915,12 +1917,15 @@ func diffOwnedByOther(sidecar, report, tree string, env platform.Env, outside []
 			if otherTree == "" || platform.CanonPath(otherTree, platform.Current()) != platform.CanonPath(tree, platform.Current()) {
 				continue
 			}
-			dispatched, ok := diffDispatchTime(path, o)
-			if !ok || dispatched.After(settle) {
+			otherDispatched, ok := diffDispatchTime(path, o)
+			if !ok || otherDispatched.After(settle) {
+				continue
+			}
+			if !diffOtherTaskOpen(path, o, sd, dispatched) {
 				continue
 			}
 			otherAgent := diffSidecarAgent(path, o, rosterNames)
-			if otherAgent == "" || !roster[otherAgent] {
+			if otherAgent == "" || !roster[otherAgent] || otherAgent == agent {
 				continue
 			}
 			owned, found, ok := diffEffectiveOwnedRead(path, otherAgent, o, auditOwnedSeams(env))
@@ -1999,6 +2004,45 @@ func diffCleanPath(p string) string {
 
 // diffOtherOwnerNames is the warning form of the owned_by_other list:
 // each file with its owner, truncated like diffNames past ten entries.
+// diffOtherTaskOpen reports whether another task was still open during
+// this task (SOH-711 round 1, F2): its report file is absent, or its
+// mtime is not earlier than this task's dispatch time (equal counts as
+// open). The report path follows the sidecar's own task_report
+// recording where it names one outside the stable `.current.md`
+// pointer, else the reports/<stem>.md of the state dir (or beside a
+// scratch sidecar). An existing path whose stat fails for another
+// reason counts as closed (skip), never fatal.
+func diffOtherTaskOpen(sidecar string, o *jsonjs.Object, sd string, dispatched time.Time) bool {
+	stem := strings.TrimSuffix(filepath.Base(sidecar), ".dispatch.json")
+	candidates := []string{}
+	if task, _ := stringField(o, "task_report"); task != "" {
+		if strings.HasSuffix(task, ".current.md") {
+			candidates = append(candidates, filepath.Join(filepath.Dir(task), stem+".md"))
+		} else {
+			candidates = append(candidates, task)
+		}
+	}
+	candidates = append(candidates, filepath.Join(sd, "reports", stem+".md"))
+	if filepath.Base(filepath.Dir(sidecar)) != "briefs" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(sidecar), stem+".md"))
+	}
+	seen := map[string]bool{}
+	for _, p := range candidates {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		info, err := core.StatScratchReport(p)
+		if err == nil {
+			return !info.ModTime().Before(dispatched)
+		}
+		if !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
+}
+
 func diffOtherOwnerNames(files []string, owners map[string]string) string {
 	parts := make([]string, len(files))
 	for i, file := range files {
