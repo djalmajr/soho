@@ -9,7 +9,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-type RoleFlags struct{ Kind, Model, Effort, Approvals string }
+type RoleFlags struct{ Kind, Model, Effort, Approvals, ConfigDir string }
 
 // RoleSettings describes the effective values before CLI-specific normalization.
 type RoleSettings struct {
@@ -22,6 +22,8 @@ type RoleSettings struct {
 	EffortFrom                string
 	Approvals                 string
 	ApprovalsFrom             string
+	ConfigDir                 string
+	ConfigDirFrom             string
 	LaneModels                []string // Populated only when the lane list supplies ModelSpec.
 	DiscardedFrontmatterModel string   // Grouped role model excluded by a different effective kind.
 }
@@ -72,7 +74,7 @@ func ResolveRoleSettings(role string, ctx *Config, env platform.Env, cwd string,
 
 func resolveRoleSettingsInLane(role, lane string, ctx *Config, env platform.Env, cwd string, flags RoleFlags) RoleSettings {
 	file := RoleFile(role, env, cwd)
-	r := RoleSettings{Lane: lane, Kind: flags.Kind, KindFrom: "flag", ModelSpec: flags.Model, ModelFrom: "flag", Effort: flags.Effort, EffortFrom: "flag", Approvals: flags.Approvals, ApprovalsFrom: "flag"}
+	r := RoleSettings{Lane: lane, Kind: flags.Kind, KindFrom: "flag", ModelSpec: flags.Model, ModelFrom: "flag", Effort: flags.Effort, EffortFrom: "flag", Approvals: flags.Approvals, ApprovalsFrom: "flag", ConfigDir: flags.ConfigDir, ConfigDirFrom: "flag"}
 	if r.Kind == "" {
 		r.Kind, r.KindFrom = roleOrLaneSetting(role, lane, "kind", ctx, env)
 		if r.Kind == "" {
@@ -97,6 +99,19 @@ func resolveRoleSettingsInLane(role, lane string, ctx *Config, env platform.Env,
 			} else {
 				r.Approvals = "auto"
 			}
+		}
+	}
+	if r.ConfigDir == "" {
+		value, from := roleOrLaneSetting(role, lane, "config_dir", ctx, env)
+		if value != "" {
+			if strings.HasPrefix(from, "role config") {
+				from = fmt.Sprintf("role.%s.config_dir", role)
+			} else if strings.HasPrefix(from, "lane ") {
+				from = fmt.Sprintf("lane.%s.config_dir", lane)
+			}
+			r.ConfigDir, r.ConfigDirFrom = value, from
+		} else {
+			r.ConfigDirFrom = "default"
 		}
 	}
 	return r
