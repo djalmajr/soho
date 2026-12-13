@@ -48,6 +48,13 @@ func TestReportItemsMarkerLeadingMarkerWins(t *testing.T) {
 		}
 	})
 
+	t.Run("numbered and table items also take their leading marker", func(t *testing.T) {
+		items := reportItems("1. [done] noted [partial] later\n| [partial] | x [done] |\n")
+		if len(items) != 2 || items[0].Estado != "done" || items[1].Estado != "partial" {
+			t.Fatalf("items=%+v, want a done item then a partial item", items)
+		}
+	})
+
 	t.Run("a leading env with no reason counts as partial even with a later marker", func(t *testing.T) {
 		items := reportItems("* [env] [done]\n")
 		if len(items) != 1 || items[0].Estado != "partial" {
