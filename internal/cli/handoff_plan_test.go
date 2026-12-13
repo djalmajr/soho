@@ -454,3 +454,20 @@ func TestHandoffRearmArmsWakeInNewTerminal(t *testing.T) {
 		t.Fatalf("the wake child argv: %q", joinedArgv)
 	}
 }
+
+// TestHandoffPlanReadFailureChangesNothing pins the plan branch's read
+// failure after the checks (here the terminal listing): exit 4, nothing on
+// stdout, the "nothing was changed" suffix and no mutating call. The real
+// path reports the same failure as exit 6, after the label and the record
+// rewrite, so the two must not share the code.
+func TestHandoffPlanReadFailureChangesNothing(t *testing.T) {
+	env, _, fakeDir, record := newHandoffFixture(t, handoffFixtureOpts{plantWakes: true, listing: "not json"})
+	code, out, stderr := runHandoff(t, env, handoffTarget, "--plan")
+	if code != 4 || out != "" {
+		t.Fatalf("code=%d want 4, out=%q stderr=%q", code, out, stderr)
+	}
+	if !strings.HasPrefix(stderr, "soho: handoff: the terminal listing failed (") || !strings.HasSuffix(stderr, "; nothing was changed\n") {
+		t.Fatalf("stderr=%q", stderr)
+	}
+	assertHandoffUntouched(t, env, fakeDir, record)
+}
