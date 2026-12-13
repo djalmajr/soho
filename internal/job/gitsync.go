@@ -244,7 +244,11 @@ func (g *GitSync) Facts() (ReportFacts, error) {
 // starts with "!". Any other failure (the network, the credentials, a missing
 // repository, a timeout, a missing git) is an error code 19 and the caller
 // tries again on the next cycle. It never forces — no --force, no --force-with-lease, no
-// + refspec, no --no-verify — and never retries.
+// + refspec, no --no-verify — and never retries. The push names the
+// head read at the top of the pass by sha, not the symbolic HEAD: a
+// commit landing between that read and the push is not pushed in this
+// pass (the next pass announces and pushes it), so the reported head
+// is always the pushed sha.
 func (g *GitSync) Push() (PushResult, error) {
 	gitEnv := g.gitEnv()
 	if _, ok := platform.FindExecutable("git", gitEnv, platform.Current()); !ok {
@@ -268,7 +272,7 @@ func (g *GitSync) Push() (PushResult, error) {
 	// version and the language). The
 	// optional context runs under the supervisor's cancel observer: a cancel
 	// of it kills this push and reports the cut, not a refusal.
-	result := platform.RunCli("git", []string{"-C", g.Dir, "push", "--porcelain", "origin", "HEAD:refs/heads/" + g.Branch}, platform.RunOptions{Context: g.Context, Env: gitEnv, TimeoutMs: timeoutMs(g.netTimeout())})
+	result := platform.RunCli("git", []string{"-C", g.Dir, "push", "--porcelain", "origin", head + ":refs/heads/" + g.Branch}, platform.RunOptions{Context: g.Context, Env: gitEnv, TimeoutMs: timeoutMs(g.netTimeout())})
 	switch {
 	case !result.NotFound && !result.TimedOut && result.Status != nil && *result.Status == 0:
 		return PushResult{Pushed: true, Head: head}, nil
@@ -287,7 +291,7 @@ func (g *GitSync) Push() (PushResult, error) {
 
 // rejectedRefLine reports whether the `git push --porcelain` output has a
 // ref line the remote refused: the status flag "!" starts the line, followed
-// by a tab ("!\tHEAD:refs/heads/x\t[rejected] (fetch first)").
+// by a tab ("!\t<sha>:refs/heads/x\t[rejected] (fetch first)").
 func rejectedRefLine(stdout string) bool {
 	for _, line := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
 		if strings.HasPrefix(line, "!") {

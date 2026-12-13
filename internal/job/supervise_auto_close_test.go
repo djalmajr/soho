@@ -92,6 +92,35 @@ var closeKill = errors.New("the supervisor ended with its workspace")
 // close watch wait.
 var midWaitCrash = errors.New("crash in the middle of the close watch wait")
 
+// dirDependentOps wraps a teamOps the way production's selfCLI behaves:
+// Roster runs a subprocess with the job worktree as its cwd, so the read
+// fails once that directory no longer exists. Every other call delegates.
+type dirDependentOps struct {
+	inner  teamOps
+	jobDir string
+}
+
+func (o dirDependentOps) EnsureJobLane() error { return o.inner.EnsureJobLane() }
+func (o dirDependentOps) SpawnOrchestrator() (string, error) {
+	return o.inner.SpawnOrchestrator()
+}
+func (o dirDependentOps) Dispatch(name, briefPath string, amend bool) error {
+	return o.inner.Dispatch(name, briefPath, amend)
+}
+func (o dirDependentOps) Status(name string) (string, string, error) {
+	return o.inner.Status(name)
+}
+func (o dirDependentOps) Send(name, path string) error { return o.inner.Send(name, path) }
+func (o dirDependentOps) Release(name string) error    { return o.inner.Release(name) }
+func (o dirDependentOps) ReleaseTeam() error           { return o.inner.ReleaseTeam() }
+func (o dirDependentOps) GC() error                    { return o.inner.GC() }
+func (o dirDependentOps) Roster() ([]rosterRow, error) {
+	if _, err := os.Stat(o.jobDir); err != nil {
+		return nil, err
+	}
+	return o.inner.Roster()
+}
+
 // acFixture wires the auto-close facts over the git sync fixture: the
 // state carries the checkout, the worktree mode, the root pane record,
 // and the one-minute human input wait; the roster carries the job's own
@@ -818,6 +847,57 @@ func TestSuperviseAutoClose(t *testing.T) {
 		assertWorktreeRemoved(t, f)
 		if len(*f.friction) != 0 {
 			t.Fatalf("friction = %v, want none", *f.friction)
+		}
+	})
+
+	t.Run("a foreign pane that changes to the cap asks for human input even though the roster dies with the worktree", func(t *testing.T) {
+		f := newSupGitFixture(t, supGitGhRules)
+		herdr := acFixture(t, f)
+		// Production reads the roster through a subprocess whose cwd is
+		// the job worktree, so that read cannot start once the removal
+		// ran. The wrapper fails Roster exactly then: a close watch that
+		// reads the roster after the removal would take the fallback
+		// (friction line, immediate close) instead of watching the
+		// changing foreign pane to the cap.
+		f.sup.Ops = dirDependentOps{inner: f.team, jobDir: f.job.dir}
+		herdr.PanesFn = func(call int) []herdrPane {
+			return []herdrPane{{"pane-root", 1}, {"pane-x", call}}
+		}
+		f.job.commitIn(t, "feat: first")
+		if _, err := f.store.Transition(supGitID, StatusFinishing); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := f.sup.finishOutcome(StatusDone, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		// The watch ran to the cap on the panes captured before the
+		// removal: eight observations, seven poll sleeps.
+		if herdr.PanesCalls != 8 {
+			t.Fatalf("panes calls = %d, want 8 (seven waits plus the cap observation)", herdr.PanesCalls)
+		}
+		if f.clock.sleeps != 7 {
+			t.Fatalf("clock sleeps = %d, want 7 (the waits to the cap)", f.clock.sleeps)
+		}
+		if len(f.herdr.CloseIDs) != 0 {
+			t.Fatalf("herdr close = %v, want none (the workspace stays open)", f.herdr.CloseIDs)
+		}
+		events := f.events(t)
+		if n := countTipes(events, "needs_attention"); n != 1 {
+			t.Fatalf("needs_attention events = %d, want 1 (%v)", n, eventTipes(events))
+		}
+		na := events[indexOfType(events, "needs_attention")]
+		if na.Refs["motivo"] != "human_input" {
+			t.Fatalf("needs_attention refs.motivo = %q, want human_input", na.Refs["motivo"])
+		}
+		if n := countTipes(events, "workspace_closed"); n != 0 {
+			t.Fatalf("workspace_closed events = %d, want none", n)
+		}
+		// The removal still ran before the close decision.
+		assertWorktreeRemoved(t, f)
+		for _, line := range *f.friction {
+			if strings.Contains(line, "roster could not be read") {
+				t.Fatalf("friction = %v, want no roster-read fallback line", *f.friction)
+			}
 		}
 	})
 
