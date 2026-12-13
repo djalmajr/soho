@@ -184,3 +184,22 @@ func TestDiffOtherOwnerReportAtDispatchCounts(t *testing.T) { // E3/F2 boundary
 		t.Fatalf("owned_by_other=%v want %v (stderr=%q)", value["owned_by_other"], want, stderr)
 	}
 }
+
+// SOH-711 decision 2 [hostile]: an existing report path whose stat is
+// refused (here a directory, which StatScratchReport refuses as not a
+// regular file on every platform) counts the other task as closed, so its
+// file stays outside.
+func TestDiffOtherOwnerRefusedReportStatCountsClosed(t *testing.T) {
+	f := otherOwnerFixture(t)
+	addOtherTask(t, f, "other-worker", "other-worker-dir", true, time.Unix(1600000000, 0))
+	if err := os.MkdirAll(filepath.Join(f.state, "reports", "other-worker-dir.md"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	value, _, stderr := f.wait(t)
+	if want := []any{"src/b.go"}; !reflect.DeepEqual(value["outside_owned"], want) {
+		t.Fatalf("outside_owned=%v owned_by_other=%v, want the file outside: a refused report stat is closed (stderr=%q)", value["outside_owned"], value["owned_by_other"], stderr)
+	}
+	if _, present := value["owned_by_other"]; present {
+		t.Fatalf("owned_by_other=%v, want absent", value["owned_by_other"])
+	}
+}
