@@ -256,7 +256,7 @@ func TestReportFieldsMarkdown(t *testing.T) {
 		}
 	})
 
-	t.Run("a line with two markers is skipped", func(t *testing.T) {
+	t.Run("a list item with two markers takes its leading marker", func(t *testing.T) {
 		s, root := startedJob(t)
 		writeReportMD(t, root, strings.Join([]string{
 			"[done] then [partial]",
@@ -269,7 +269,14 @@ func TestReportFieldsMarkdown(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WriteReport: %v", err)
 		}
-		want := []Item{{N: 1, Item: "[partial] only partial", Estado: "partial"}}
+		// SOH-722: a list item takes its leading marker whatever markers its
+		// text mentions later; a line without a leading item marker still
+		// needs exactly one marker ("[done] then [partial]" stays out).
+		want := []Item{
+			{N: 1, Item: "[partial] [done]", Estado: "partial"},
+			{N: 2, Item: "[partial] only partial", Estado: "partial"},
+			{N: 3, Item: "[done] doubled [done]", Estado: "done"},
+		}
 		if !reflect.DeepEqual(rep.Itens, want) {
 			t.Fatalf("itens = %+v, want %+v", rep.Itens, want)
 		}
