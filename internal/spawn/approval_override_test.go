@@ -88,14 +88,16 @@ func TestSpawnPiApproveOnFullApprovals(t *testing.T) {
 		name, mode, config string
 		tail               []string
 		approve, short     int
+		note               int
 	}{
-		{"full", "full", "", nil, 1, 0},
-		{"unsandboxed", "unsandboxed", "", nil, 1, 0},
-		{"auto", "auto", "", nil, 0, 0},
-		{"ask", "ask", "", nil, 0, 0},
-		{"full-config-approve", "full", "--approve", nil, 1, 0},
-		{"full-tail-short", "unsandboxed", "", []string{"-a"}, 0, 1},
-		{"full-other-args", "full", "--verbose", nil, 1, 0},
+		{"full", "full", "", nil, 1, 0, 0},
+		{"unsandboxed", "unsandboxed", "", nil, 1, 0, 1},
+		{"auto", "auto", "", nil, 0, 0, 0},
+		{"ask", "ask", "", nil, 0, 0, 0},
+		{"full-config-approve", "full", "--approve", nil, 1, 0, 0},
+		{"full-tail-short", "unsandboxed", "", []string{"-a"}, 0, 1, 1},
+		{"unsandboxed-config-approve", "unsandboxed", "--approve", nil, 1, 0, 1},
+		{"full-other-args", "full", "--verbose", nil, 1, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSpawnFixture(t, freshSpawnRules())
@@ -142,6 +144,13 @@ func TestSpawnPiApproveOnFullApprovals(t *testing.T) {
 			}
 			if approve != tc.approve || short != tc.short {
 				t.Fatalf("agent argv=%q: --approve x%d -a x%d, want x%d and x%d", got, approve, short, tc.approve, tc.short)
+			}
+			// SOH-713: approvals=unsandboxed on pi prints the no-sandbox-switch
+			// note once, also when the user's own --approve/-a dedupes the
+			// generated one (approvalsForArgs switches to auto).
+			note := "pi has no separate sandbox switch; approvals=unsandboxed runs as full"
+			if n := strings.Count(stderr, note); n != tc.note {
+				t.Fatalf("unsandboxed note x%d in stderr, want x%d; stderr=%q", n, tc.note, stderr)
 			}
 		})
 	}

@@ -527,3 +527,39 @@ func TestConfigDirLaneBusyHint(t *testing.T) {
 		t.Fatal("busy refusal started a terminal")
 	}
 }
+
+// SOH-728: a codex spawn with --config-dir resolves the model and the
+// effort ceiling from the config dir's models cache (CODEX_HOME=<dir>),
+// not the orchestrator's home cache, and the caller's env is not mutated.
+func TestConfigDirCodexModelFromConfigDirCache(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
+	dir := configDirFixtureDir(t)
+	// The config dir's cache lists the model with levels up to medium; the
+	// home cache (HOME=root in the fixture) does not list it at all.
+	cache := `{"models":[{"slug":"gpt-cfgdir","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "models_cache.json"), []byte(cache), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(t, conn)
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, _ := spawnHcWithConn(t, bin, []string{"reviewer", "--config-dir", dir, "--model", "gpt-cfgdir", "--effort", "high"}, ctx, env, cwd, conn)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn not ready: %s", out.String())
+	}
+	if strings.Contains(stderr.String(), "no codex model matches 'gpt-cfgdir'") {
+		t.Fatalf("model was not resolved from the config dir cache: %s", stderr.String())
+	}
+	wantWarn := "codex model gpt-cfgdir supports up to 'medium'; effort 'high' clamped"
+	if !strings.Contains(stderr.String(), wantWarn) {
+		t.Fatalf("stderr=%q, want the ceiling clamp %q from the config dir cache", stderr.String(), wantWarn)
+	}
+	if _, present := env["CODEX_HOME"]; present {
+		t.Fatal("the spawn mutated the caller's environment with CODEX_HOME")
+	}
+}
