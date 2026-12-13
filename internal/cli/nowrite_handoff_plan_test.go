@@ -46,6 +46,7 @@ func TestNowriteHandoffPlanOtherFormsRefused(t *testing.T) {
 		{"extra argument", []string{"handoff", "t9", "--plan", "extra"}, "handoff (3 extra arguments not allowed)"},
 		{"plan without terminal", []string{"handoff", "--plan"}, "handoff (1 extra argument not allowed)"},
 		{"flag-like terminal", []string{"handoff", "-x", "--plan"}, "handoff (2 extra arguments not allowed)"},
+		{"flag-like terminal after --plan", []string{"handoff", "--plan", "-x"}, "handoff (2 extra arguments not allowed)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out, errOut := nr.runNowrite(t, tc.argv...)
