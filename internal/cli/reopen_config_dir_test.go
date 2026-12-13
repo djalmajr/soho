@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +41,10 @@ func TestReopenConfigDirCarriesStoredChoice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no terminal.run request: %v", err)
 	}
-	if !strings.Contains(string(request), `"CLAUDE_CONFIG_DIR"`) || !strings.Contains(string(request), dir) {
+	// The request is JSON: compare the encoded path, whose backslashes are
+	// escaped on Windows.
+	encodedDir, _ := json.Marshal(dir)
+	if !strings.Contains(string(request), `"CLAUDE_CONFIG_DIR"`) || !strings.Contains(string(request), string(encodedDir)) {
 		t.Fatalf("replacement launch does not carry CLAUDE_CONFIG_DIR=%q:\n%s", dir, request)
 	}
 	if !strings.Contains(out, `"config_dir_from":"flag"`) {
