@@ -577,6 +577,13 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		if briefverify.IsUnfilteredSuite(v.Command) {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d runs a whole suite (%s); name the packages or add a -run filter", brief, v.Line, v.Command))
 		}
+		// SOH-730: Verify lines run without a shell, so a quote passes into
+		// the argument itself. Like the whole-suite warning above it only
+		// warns, never refuses, in warn and strict alike (and brief_lint=off
+		// already returned above).
+		if strings.ContainsAny(v.Command, "'\"") {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d quotes an argument (%s); Verify lines run without a shell, so the quotes become part of the argument: remove them", brief, v.Line, v.Command))
+		}
 	}
 	// SOH-718: a read-only role asked to run a state-changing command is
 	// warned, never refused, in warn and strict alike; brief_lint=off
