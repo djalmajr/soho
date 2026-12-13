@@ -154,6 +154,13 @@ func TestGitSyncPush(t *testing.T) {
 	})
 
 	t.Run("a commit landing between the head read and the push waits for the next pass", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			// The window needs a delegating fake git first on the PATH;
+			// the runner does not start a .cmd wrapper there, so Head()
+			// fails before the window. The refspec logic is the same on
+			// every platform and runs on macOS and Linux.
+			t.Skip("needs a delegating fake git; the runner does not start .cmd wrappers on Windows")
+		}
 		j := newJobSyncFixture(t, nil)
 		sha0 := j.commitIn(t, "first")
 		// A fake git first on the PATH: on the first ls-remote (the read
@@ -170,29 +177,14 @@ func TestGitSyncPush(t *testing.T) {
 			return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 		}
 		name := "git"
-		var wrapper string
-		if runtime.GOOS == "windows" {
-			name = "git.cmd"
-			wrapper = "@echo off\r\n" +
-				"if not exist \"" + marker + "\" (\r\n" +
-				"  echo %*| findstr /C:\"ls-remote\" >nul\r\n" +
-				"  if not errorlevel 1 (\r\n" +
-				"    type nul > \"" + marker + "\"\r\n" +
-				"    \"" + realGit + "\" -C \"" + j.dir + "\" commit -q --allow-empty -m window-commit\r\n" +
-				"  )\r\n" +
-				")\r\n" +
-				"\"" + realGit + "\" %*\r\n" +
-				"exit /b %errorlevel%\r\n"
-		} else {
-			wrapper = "#!/bin/sh\n" +
-				"for a in \"$@\"; do\n" +
-				"  if [ \"$a\" = \"ls-remote\" ] && [ ! -e " + shellQuote(marker) + " ]; then\n" +
-				"    : > " + shellQuote(marker) + "\n" +
-				"    " + shellQuote(realGit) + " -C " + shellQuote(j.dir) + " commit -q --allow-empty -m window-commit || exit $?\n" +
-				"  fi\n" +
-				"done\n" +
-				"exec " + shellQuote(realGit) + " \"$@\"\n"
-		}
+		wrapper := "#!/bin/sh\n" +
+			"for a in \"$@\"; do\n" +
+			"  if [ \"$a\" = \"ls-remote\" ] && [ ! -e " + shellQuote(marker) + " ]; then\n" +
+			"    : > " + shellQuote(marker) + "\n" +
+			"    " + shellQuote(realGit) + " -C " + shellQuote(j.dir) + " commit -q --allow-empty -m window-commit || exit $?\n" +
+			"  fi\n" +
+			"done\n" +
+			"exec " + shellQuote(realGit) + " \"$@\"\n"
 		if err := os.WriteFile(filepath.Join(wrapDir, name), []byte(wrapper), 0o755); err != nil {
 			t.Fatal(err)
 		}
