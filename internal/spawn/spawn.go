@@ -3768,7 +3768,17 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		// from mcp_servers.*; a restricted launch turns them off per process,
 		// before the per-server args and whatever the listing returns.
 		args = append(args, "-c", "features.apps=false")
-		mcpArgs, ok, reason, stayOn, projectOnly, missing := codexMcpTranslate(env, o.cwd, keep)
+		// SOH-727: with a config dir the worker reads CODEX_HOME=<config dir>,
+		// so every listing of this spawn (initial, neutral and the override
+		// check, plus codexProjectAbove) runs with that same home. The clone
+		// keeps the caller's environment untouched; without a config dir the
+		// env passes through byte-identical.
+		mcpEnv := env
+		if o.configDir != "" {
+			mcpEnv = env.Clone()
+			mcpEnv["CODEX_HOME"] = o.configDir
+		}
+		mcpArgs, ok, reason, stayOn, projectOnly, missing := codexMcpTranslate(mcpEnv, o.cwd, keep)
 		stayOnTail := "they stay on, the others are off"
 		if len(keep) > 0 {
 			stayOnTail = "they stay on; the others outside the list are off"

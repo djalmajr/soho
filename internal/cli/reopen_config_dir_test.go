@@ -80,3 +80,29 @@ func TestReopenConfigDirRefusesMalformedBeforeClosing(t *testing.T) {
 		})
 	}
 }
+
+// F2: reopen --kind to a different kind refuses before closing the old
+// worker; the stored profile belongs to the row kind's variable.
+func TestReopenConfigDirRefusesKindChange(t *testing.T) {
+	f := newReopenHcFixture(t)
+	dir := filepath.Join(t.TempDir(), "claude-profile")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configDirReopenRow(t, f, "config-dir:v1:"+dir)
+	before, err := os.ReadFile(filepath.Join(f.sd, "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errText := f.run(t, "reopen", "worker", "--kind", "codex")
+	want := "reopen: 'worker' has a config dir for kind 'claude'; changing the kind would hand it to 'codex'. Release it and spawn the new kind instead"
+	if code != 2 || out != "" || !strings.Contains(errText, want) {
+		t.Fatalf("exit=%d stdout=%q stderr=%q, want code 2 containing %q", code, out, errText, want)
+	}
+	if after, err := os.ReadFile(filepath.Join(f.sd, "agents.tsv")); err != nil || string(after) != string(before) {
+		t.Fatalf("the refusal changed the roster: %q (%v)", after, err)
+	}
+	if verbs := reopenHcVerbLog(t, f); strings.Contains(verbs, "kill") || strings.Contains(verbs, "rm ") {
+		t.Fatalf("the refusal closed the old worker: %q", verbs)
+	}
+}

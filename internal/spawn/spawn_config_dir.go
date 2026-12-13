@@ -77,8 +77,9 @@ func configDirRefusal(path, reason string) {
 
 // preflightSpawnConfigDir validates the resolved config_dir before any
 // terminal, roster write or reuse emission: kind, transport, syntax, the
-// directory itself, and conflicts with --env-drop, --env-from and the launch
-// profile's environment overrides.
+// directory itself, and conflicts with --env-drop, --env-from, --ai-jail
+// (claude: the jail delivers its session directory through the same
+// CLAUDE_CONFIG_DIR variable) and the launch profile's environment overrides.
 func preflightSpawnConfigDir(o spawnOptions, kind string, profile kinds.LaunchProfile, env platform.Env) {
 	if o.configDir == "" {
 		return
@@ -89,6 +90,9 @@ func preflightSpawnConfigDir(o spawnOptions, kind string, profile kinds.LaunchPr
 	}
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		platform.Die("spawn: config_dir needs transport=hc", 2)
+	}
+	if kind == "claude" && o.aiJail != "" {
+		refuseSpawnConfigDir("config_dir and --ai-jail both set CLAUDE_CONFIG_DIR; choose one")
 	}
 	path := o.configDir
 	if strings.ContainsAny(path, "\x00\r\n\t") {

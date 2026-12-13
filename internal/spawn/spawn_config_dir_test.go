@@ -362,3 +362,158 @@ func TestConfigDirControlWithoutConfigDir(t *testing.T) {
 		t.Fatalf("control roster row has %d columns, want the baseline 16: %q", len(f), f)
 	}
 }
+
+// F1: --ai-jail delivers its session directory through CLAUDE_CONFIG_DIR, so
+// a claude spawn with both options refuses before any terminal or state.
+func TestConfigDirAiJailRefusal(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "claude")
+	if _, err := fakecli.Install(t, bin, "hc", hcFixtureRules()); err != nil {
+		t.Fatal(err)
+	}
+	dir := configDirFixtureDir(t)
+	jailDir := configDirFixtureDir(t)
+	conn := newFakeSpawnRPCConn()
+	exit, out, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--config-dir", dir, "--ai-jail", jailDir}, ctx, env, cwd, conn)
+	want := "spawn: config_dir and --ai-jail both set CLAUDE_CONFIG_DIR; choose one"
+	if exit == nil || exit.Code != 2 || exit.Msg != want {
+		t.Fatalf("exit=%+v out=%s, want code 2 %q", exit, out.String(), want)
+	}
+	if conn.getConnectCount() != 0 || len(conn.getWritten()) != 0 {
+		t.Fatal("refusal started a terminal")
+	}
+	if line := rosterRowMaybe(t, state); strings.Contains(line, "worker") {
+		t.Fatalf("refusal wrote a roster row: %q", line)
+	}
+}
+
+// F3: every `codex mcp list` call of a spawn with a config dir runs with
+// CODEX_HOME=<config dir>; without one, no CODEX_HOME is added.
+func TestConfigDirCodexMcpListEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		withConfig bool
+	}{
+		{name: "with config dir", withConfig: true},
+		{name: "without config dir", withConfig: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
+			dir := configDirFixtureDir(t)
+			for _, stub := range []string{"codex", "codex.exe"} {
+				_ = os.Remove(filepath.Join(bin, stub))
+			}
+			if _, err := fakecli.InstallWithOptions(t, bin, "codex", []fakecli.Rule{
+				{Argv: []string{"mcp", "list", "--json"}, Stdout: `[{"name":"alpha","enabled":true}]`},
+				{AnyArgs: true},
+			}, fakecli.InstallOptions{CaptureEnv: []string{"CODEX_HOME"}}); err != nil {
+				t.Fatal(err)
+			}
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			seedWorkerExitReceipt(t, conn)
+			rules := append(hcFixtureRules(),
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")},
+			)
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			argv := []string{"reviewer", "--mcp", "none"}
+			if tc.withConfig {
+				argv = append(argv, "--config-dir", dir)
+			}
+			out, _, _ := spawnHcWithConn(t, bin, argv, ctx, env, cwd, conn)
+			if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+				t.Fatalf("spawn not ready: %s", out.String())
+			}
+			calls, err := fakecli.ReadCalls(filepath.Join(bin, "codex.calls.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			listCalls := 0
+			for _, call := range calls {
+				joined := strings.Join(call.Argv, " ")
+				if !strings.Contains(joined, "mcp list") {
+					continue
+				}
+				listCalls++
+				value, present := call.Env["CODEX_HOME"]
+				if tc.withConfig && (!present || value != dir) {
+					t.Fatalf("codex mcp list call %v saw CODEX_HOME=%q present=%v, want %q", call.Argv, value, present, dir)
+				}
+				if !tc.withConfig && present {
+					t.Fatalf("codex mcp list call %v unexpectedly saw CODEX_HOME=%q", call.Argv, value)
+				}
+			}
+			if listCalls == 0 {
+				t.Fatalf("no codex mcp list call recorded in %v", calls)
+			}
+			if _, present := env["CODEX_HOME"]; present {
+				t.Fatal("the spawn mutated the caller's environment")
+			}
+		})
+	}
+}
+
+// F4: a marked idle worker is the only occupant of a one-slot lane, so a
+// plain unnamed spawn reports lane-busy instead of reusing it.
+func TestConfigDirLaneOneSlotMarkedBusy(t *testing.T) {
+	cwd, bin, state, env, ctx := hcReuseFixture(t, "1")
+	dir := configDirFixtureDir(t)
+	roster := filepath.Join(state, "sX", "agents.tsv")
+	body, err := os.ReadFile(roster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
+	fields := strings.Split(lines[len(lines)-1], "\t")
+	for len(fields) < configDirColumn {
+		fields = append(fields, "")
+	}
+	fields = append(fields, configDirPrefix+dir)
+	lines[len(lines)-1] = strings.Join(fields, "\t")
+	marked := []byte(strings.Join(lines, "\n") + "\n")
+	if err := os.WriteFile(roster, marked, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn()
+	exit, out, stderr, _ := spawnHcExitWithConn(t, bin, []string{"reviewer"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 10 {
+		t.Fatalf("exit=%+v stdout=%q stderr=%q, want lane-busy exit 10", exit, out.String(), stderr.String())
+	}
+	if !strings.Contains(out.String(), `"status":"busy"`) || !strings.Contains(out.String(), `"lane":"review"`) || !strings.Contains(out.String(), `"name":"a"`) {
+		t.Fatalf("want the busy JSON for the lane occupant: %q", out.String())
+	}
+	if strings.Contains(stderr.String(), "reusing idle") {
+		t.Fatalf("the marked worker was reused: %q", stderr.String())
+	}
+	if len(conn.getWritten()) != 0 || conn.getConnectCount() != 0 {
+		t.Fatal("busy refusal started a terminal")
+	}
+	if after, err := os.ReadFile(roster); err != nil || string(after) != string(marked) {
+		t.Fatalf("the refusal changed the roster: %q (%v)", after, err)
+	}
+}
+
+// F5: a config-dir spawn into a full lane gets the config-dir busy hint;
+// the suggestion never names --fresh, a flag the user did not pass.
+func TestConfigDirLaneBusyHint(t *testing.T) {
+	cwd, bin, _, env, ctx := hcReuseFixture(t, "1")
+	dir := configDirFixtureDir(t)
+	conn := newFakeSpawnRPCConn()
+	exit, out, stderr, _ := spawnHcExitWithConn(t, bin, []string{"reviewer", "--config-dir", dir}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 10 {
+		t.Fatalf("exit=%+v stdout=%q stderr=%q, want lane-busy exit 10", exit, out.String(), stderr.String())
+	}
+	want := "lane 'review' already has idle worker 'a' without this config dir. Release it, then spawn again."
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr=%q, want the config-dir busy hint %q", stderr.String(), want)
+	}
+	if strings.Contains(stderr.String(), "before --fresh") {
+		t.Fatalf("the hint names --fresh, which the user did not pass: %q", stderr.String())
+	}
+	if !strings.Contains(out.String(), `"status":"busy"`) {
+		t.Fatalf("want the busy JSON: %q", out.String())
+	}
+	if len(conn.getWritten()) != 0 || conn.getConnectCount() != 0 {
+		t.Fatal("busy refusal started a terminal")
+	}
+}
