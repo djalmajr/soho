@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -93,6 +94,8 @@ func TestConfigDirRefusalsBeforeTerminal(t *testing.T) {
 		dir     func(t *testing.T) string
 		prepare func(env platform.Env)
 		wantMsg string
+		// windowsMsg, when set, replaces wantMsg on Windows.
+		windowsMsg string
 	}{
 		{
 			name:    "pi kind",
@@ -149,6 +152,9 @@ func TestConfigDirRefusalsBeforeTerminal(t *testing.T) {
 			},
 			dir:     func(t *testing.T) string { return configDirFixtureDir(t) },
 			wantMsg: "spawn: config_dir conflicts with --env-drop",
+			// --env-drop exists only on macOS and Linux, so Windows refuses
+			// the flag itself first: still exit 2 before any terminal.
+			windowsMsg: "spawn: --env-drop requires native Core on macOS or Linux",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,8 +168,12 @@ func TestConfigDirRefusalsBeforeTerminal(t *testing.T) {
 			dir := tc.dir(t)
 			conn := newFakeSpawnRPCConn()
 			exit, out, _, _ := spawnHcExitWithConn(t, bin, tc.argv(dir), ctx, env, cwd, conn)
-			if exit == nil || exit.Code != 2 || !strings.Contains(exit.Msg, tc.wantMsg) {
-				t.Fatalf("exit=%+v out=%s, want code 2 containing %q", exit, out.String(), tc.wantMsg)
+			wantMsg := tc.wantMsg
+			if runtime.GOOS == "windows" && tc.windowsMsg != "" {
+				wantMsg = tc.windowsMsg
+			}
+			if exit == nil || exit.Code != 2 || !strings.Contains(exit.Msg, wantMsg) {
+				t.Fatalf("exit=%+v out=%s, want code 2 containing %q", exit, out.String(), wantMsg)
 			}
 			if conn.getConnectCount() != 0 || len(conn.getWritten()) != 0 {
 				t.Fatal("refusal started a terminal")
