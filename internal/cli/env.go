@@ -7,7 +7,9 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"os/exec"
 	"runtime"
+	"runtime/debug"
 	"strings"
+	"time"
 )
 
 const envVersionTimeoutMs = 10000
@@ -38,7 +40,7 @@ func uname(args ...string) string {
 }
 func cmdEnv(ctx *core.Config, env platform.Env, cwd string) {
 	lines := []string{}
-	lines = append(lines, "soho: "+versionOr(envRun("git", []string{"-C", platform.SkillDir(env), "log", "-1", "--format=%h %cs"}, env), strings.TrimPrefix(strings.TrimSpace(versionText(version, vcsRevision())), "soho ")))
+	lines = append(lines, "soho: "+sohoEnvVersion(env))
 	lines = append(lines, "herdr: "+versionOr(envRun("herdr", []string{"--version"}, env), "unknown"))
 	osType := uname("-s")
 	if osType == "unknown" {
@@ -63,4 +65,76 @@ func cmdEnv(ctx *core.Config, env platform.Env, cwd string) {
 	lines = append(lines, fmt.Sprintf("config: layout=%s reuse_workers=%s approvals=%s auto_approve=%s brief_lint=%s", core.Cfg(ctx, "layout", "split", env), core.Cfg(ctx, "reuse_workers", "on", env), core.Cfg(ctx, "approvals", "auto", env), core.Cfg(ctx, "auto_approve", "off", env), core.Cfg(ctx, "brief_lint", "warn", env)))
 	_, _ = fmt.Fprintln(platform.Stdout, strings.Join(lines, "\n"))
 	_ = cwd
+}
+
+// envBuildInfo is the subset of the binary's Go build info that
+// sohoEnvVersion prints: the VCS revision, time and modified flag the
+// toolchain stamps into a build made from a checkout.
+type envBuildInfo struct {
+	revision string
+	time     string
+	modified bool
+}
+
+// readEnvBuildInfo reads this binary's build info. Tests replace it to
+// inject a revision, time and modified flag without building a binary.
+var readEnvBuildInfo = func() envBuildInfo {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return envBuildInfo{}
+	}
+	var out envBuildInfo
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			out.revision = setting.Value
+		case "vcs.time":
+			out.time = setting.Value
+		case "vcs.modified":
+			out.modified = setting.Value == "true"
+		}
+	}
+	return out
+}
+
+// sohoEnvVersion is the version text after "soho: " in the env output.
+// When the build info carries a VCS revision, it prints the binary's own
+// revision (first 8 characters) and build date, plus " (modified)" for a
+// dirty tree, preceded by the ldflags version on a release build. Only
+// without a build-info revision does it fall back to the skill dir's
+// git log, and then to versionText, as env printed before.
+func sohoEnvVersion(env platform.Env) string {
+	if info := readEnvBuildInfo(); info.revision != "" {
+		revision := info.revision
+		if len(revision) > 8 {
+			revision = revision[:8]
+		}
+		parts := []string{}
+		if version != "" && version != "dev" {
+			parts = append(parts, version)
+		}
+		parts = append(parts, revision)
+		if date := envBuildInfoDate(info.time); date != "" {
+			parts = append(parts, date)
+		}
+		text := strings.Join(parts, " ")
+		if info.modified {
+			text += " (modified)"
+		}
+		return text
+	}
+	return versionOr(envRun("git", []string{"-C", platform.SkillDir(env), "log", "-1", "--format=%h %cs"}, env), strings.TrimPrefix(strings.TrimSpace(versionText(version, vcsRevision())), "soho "))
+}
+
+// envBuildInfoDate formats a vcs.time build setting as YYYY-MM-DD. The
+// toolchain stamps RFC 3339; anything else keeps its first 10 characters
+// when it has them, so a stamped date never grows a time suffix.
+func envBuildInfoDate(stamped string) string {
+	if parsed, err := time.Parse(time.RFC3339, stamped); err == nil {
+		return parsed.Format("2006-01-02")
+	}
+	if len(stamped) >= 10 {
+		return stamped[:10]
+	}
+	return stamped
 }

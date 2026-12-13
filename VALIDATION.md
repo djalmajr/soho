@@ -79,7 +79,7 @@ Use a dedicated, disposable repository that the maintainer controls, referred to
 - With `--mode worktree` (the default), the job creates `<checkout>/.worktrees/job-<id>` on branch `job/<id>`, where `<checkout>` is `<job_repos_root>/<org>/<sandbox-repo>`.
 - The supervisor pushes `job/<id>` to the sandbox remote even when the job made no commit; the remote branch then points at the base commit.
 - A job with at least one commit also opens one draft pull request in the sandbox. Nothing is merged and nothing is marked ready for review.
-- The worktree, the local branch and `jobs/<id>/` are kept; none of them is removed automatically.
+- At cleanup the job worktree is removed when automatic cleanup is on (the default), the mode is worktree and the worktree is the job's own, clean and pushed (or already gone); `limpeza.worktree` in `report.json` then reports `removed`. When automatic cleanup is off, in workspace mode, or the removal is refused (for example a dirty or unpushed tree), the worktree is kept and `limpeza.worktree` reports `kept`. The local branch `job/<id>` and `jobs/<id>/` are kept in all cases; the branch is never deleted.
 - Pushes never use `--force`.
 - `--mode workspace` is only for jobs that change no code and refuses a dirty or locked checkout. This validation uses the default worktree mode.
 
