@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,7 +45,8 @@ func checkReviewResponses(sd, agent, report, reportText string, line *jsonjs.Obj
 	}
 	// Only the composed brief's Review: line decides, and only an edit role
 	// answers: a read role or an unreadable role is no role.
-	declared := declaredBriefReview(composedBriefBody(sd, report))
+	briefBody := composedBriefBody(sd, report)
+	declared := declaredBriefReview(briefBody)
 	if declared == "" || !core.RoleIsEditReadOnly(role, env, cwd) {
 		return
 	}
@@ -65,6 +67,14 @@ func checkReviewResponses(sd, agent, report, reportText string, line *jsonjs.Obj
 	fixed, declined := responses.Fixed, responses.Declined
 	missing := reviewNumbersMissing(reviewNumbers, fixed, declined)
 	unknown := reviewNumbersUnknown(reviewNumbers, fixed, declined)
+	// SOH-711: a correction brief that names finding IDs scopes this
+	// check to them — another worker's findings are not missing here,
+	// and an answer to an unnamed ID is not unknown.
+	scope := briefFindingScope(briefBody)
+	if len(scope) > 0 {
+		missing = reviewNumbersScopedMissing(scope, reviewNumbers, fixed, declined)
+		unknown = reviewNumbersScopedUnknown(scope, reviewNumbers, fixed, declined)
+	}
 	unnumbered := int(reviewHeader.Findings) - len(reviewNumbers)
 	if unnumbered < 0 {
 		unnumbered = 0
@@ -82,6 +92,9 @@ func checkReviewResponses(sd, agent, report, reportText string, line *jsonjs.Obj
 		"unmarked", responses.Unmarked,
 		"unnumbered", unnumbered,
 	)
+	if len(scope) > 0 {
+		review.Set("scope", reviewNumberArray(scope))
+	}
 	if len(withheld) > 0 {
 		review.Set("fixed_without_variant_evidence", variantWithheldEntries(withheld))
 	}
@@ -223,4 +236,84 @@ func formatFindingNumbers(numbers []int) string {
 		parts[i] = fmt.Sprintf("F%d", n)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// briefFindingRE matches a finding ID as reportscan.FindingMarks reads
+// its number: F<n> with n at least 1, as a word of its own. A class
+// variant F<n>.<m> is not the finding ID F<n> here.
+var briefFindingRE = regexp.MustCompile(`\bF([0-9]+)`)
+
+// briefFindingScope lists the finding IDs the composed brief body names
+// outside fenced code, ascending and deduplicated; empty when it names
+// none (the check then keeps its whole-review behavior).
+func briefFindingScope(body string) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	fence := ""
+	for _, raw := range strings.Split(body, "\n") {
+		if fence != "" {
+			if close := metricsFenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
+				fence = ""
+			}
+			continue
+		}
+		if open := metricsFenceOpen.FindStringSubmatch(raw); open != nil {
+			fence = open[1]
+			continue
+		}
+		for _, loc := range briefFindingRE.FindAllStringSubmatchIndex(raw, -1) {
+			if end := loc[1]; end+1 < len(raw) && raw[end] == '.' && raw[end+1] >= '0' && raw[end+1] <= '9' {
+				continue
+			}
+			n, err := strconv.Atoi(raw[loc[2]:loc[3]])
+			if err != nil || n < 1 || seen[n] {
+				continue
+			}
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// reviewNumbersScopedMissing lists the in-scope review numbers the
+// report never answered, in review report order.
+func reviewNumbersScopedMissing(scope, reviewNumbers, fixed, declined []int) []int {
+	inScope := map[int]bool{}
+	for _, n := range scope {
+		inScope[n] = true
+	}
+	answered := map[int]bool{}
+	for _, n := range append(append([]int{}, fixed...), declined...) {
+		answered[n] = true
+	}
+	out := []int{}
+	for _, n := range reviewNumbers {
+		if inScope[n] && !answered[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// reviewNumbersScopedUnknown lists the answered in-scope numbers the
+// review does not have, in answer order. An answer to an unnamed ID is
+// never unknown under a scoped brief.
+func reviewNumbersScopedUnknown(scope, reviewNumbers, fixed, declined []int) []int {
+	review := map[int]bool{}
+	for _, n := range reviewNumbers {
+		review[n] = true
+	}
+	inScope := map[int]bool{}
+	for _, n := range scope {
+		inScope[n] = true
+	}
+	out := []int{}
+	for _, n := range append(append([]int{}, fixed...), declined...) {
+		if inScope[n] && !review[n] {
+			out = append(out, n)
+		}
+	}
+	return out
 }

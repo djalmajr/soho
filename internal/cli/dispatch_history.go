@@ -307,7 +307,7 @@ func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicat
 	}
 	out.Set("auto_approved", approved)
 	if last != nil {
-		for _, key := range []string{"question", "lane", "model", "match", "renewal", "cause", "next", "refused", "retries", "head_moved", "diff_stat", "outside_owned", "cited_unchanged", "committed_during_task"} {
+		for _, key := range []string{"question", "lane", "model", "match", "renewal", "cause", "next", "refused", "retries", "head_moved", "diff_stat", "outside_owned", "owned_by_other", "cited_unchanged", "committed_during_task"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}

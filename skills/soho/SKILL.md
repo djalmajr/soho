@@ -187,7 +187,7 @@ The top-level orchestrator is not spawned by the skill; launch it yourself with 
 
 ## Detecting completion (report contract and active assignments)
 
-The optional `Orchestrator files` brief section uses the Owned files pattern rules: the settled audit excludes its paths from `outside_owned` and its warning, gives Owned precedence on overlap, and still counts the changes for citations and `committed_during_task`.
+The optional `Orchestrator files` brief section uses the Owned files pattern rules: the settled audit excludes its paths from `outside_owned` and its warning, gives Owned precedence on overlap, and still counts the changes for citations and `committed_during_task`. Files that another worker's task, open on the same worktree during this task, owns go to `owned_by_other` with their owner instead, and a correction brief that names finding IDs is checked only against those IDs.
 
 In `Owned files`, `- inherit: previous brief` adds the immediately previous task's Owned patterns for the same worker and worktree; dispatch warns when no previous task is available.
 

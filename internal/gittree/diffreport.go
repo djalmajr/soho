@@ -203,8 +203,8 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 		return nil
 	}
 	outside := []string{}
+	freshSet := make(map[string]bool, len(fresh))
 	if hasOwned {
-		freshSet := make(map[string]bool, len(fresh))
 		for _, name := range fresh {
 			freshSet[name] = true
 		}
@@ -239,6 +239,22 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 			kept := outside[:0]
 			for _, file := range outside {
 				if !discounted[file] {
+					kept = append(kept, file)
+				}
+			}
+			outside = kept
+		}
+	}
+	// SOH-711: after the merge discount, a file another live task on the
+	// same worktree owns is that worker's change, not this task's outside
+	// edit; it leaves outside_owned for the informative owned_by_other key.
+	ownedByOther := map[string]string{}
+	if len(outside) > 0 {
+		ownedByOther = diffOwnedByOther(sidecar, report, agent, tree, env, dispatched, outside, freshSet)
+		if len(ownedByOther) > 0 {
+			kept := []string{}
+			for _, file := range outside {
+				if _, other := ownedByOther[file]; !other {
 					kept = append(kept, file)
 				}
 			}
@@ -286,6 +302,19 @@ func DiffReport(sidecar, agent, report string, env platform.Env, logFile, comman
 			warning += fmt.Sprintf(" (%d files from the in-progress merge not counted)", mergeNotCounted)
 		}
 		core.Warn(warning, logFile, command)
+	}
+	if len(ownedByOther) > 0 {
+		files := make([]string, 0, len(ownedByOther))
+		for file := range ownedByOther {
+			files = append(files, file)
+		}
+		sort.Strings(files)
+		other := jsonjs.O()
+		for _, file := range files {
+			other.Set(file, ownedByOther[file])
+		}
+		out.Set("owned_by_other", other)
+		core.Warn(fmt.Sprintf("worktree files changed during the task for '%s' belong to other workers' Owned files: %s", agent, diffOtherOwnerNames(files, ownedByOther)), logFile, command)
 	}
 	if len(uncited) > 0 {
 		out.Set("uncited_changed", uncited)
@@ -1817,4 +1846,210 @@ func diffUncitedClaims(tree string, claims []diffFileClaim, recognized bool, cha
 	}
 	sort.Strings(out)
 	return out
+}
+
+// diffAgentNameRE reads the agent name dispatch composes into a brief:
+// "agent name `<agent>`".
+var diffAgentNameRE = regexp.MustCompile("agent name `([^`]+)`")
+
+// diffOwnedByOther maps each outside file another task owns to that
+// task's agent (SOH-711). An owner must be another task of the same
+// session state dir whose sidecar records the same git_tree, whose
+// dispatch time is not later than this report's settle time (its mtime,
+// or now when unreadable), whose agent is still in the roster and is not
+// this task's own agent, and which was open during this task
+// (diffOtherTaskOpen).
+// Owned files come from the same diffEffectiveOwnedRead this task uses
+// and coverage from the same diffOwnedCover. When several tasks cover a
+// file the first owner by agent name wins. An unreadable or malformed
+// sidecar of another task is skipped, never fatal: it owns nothing here.
+func diffOwnedByOther(sidecar, report, agent, tree string, env platform.Env, dispatched time.Time, outside []string, freshSet map[string]bool) map[string]string {
+	owners := map[string]string{}
+	settle := time.Now()
+	if info, err := core.StatScratchReport(report); err == nil {
+		settle = info.ModTime()
+	}
+	sd := diffStateDir(sidecar, report)
+	if sd == "" {
+		return owners
+	}
+	roster := map[string]bool{}
+	rosterNames := []string{}
+	for _, row := range core.RosterRows(sd) {
+		if name := strings.Split(row, "\t")[0]; name != "" && !roster[name] {
+			roster[name] = true
+			rosterNames = append(rosterNames, name)
+		}
+	}
+	if len(rosterNames) == 0 {
+		return owners
+	}
+	type candidate struct {
+		agent string
+		owned []string
+	}
+	candidates := []candidate{}
+	dirs := []string{filepath.Dir(sidecar)}
+	if briefs := filepath.Join(sd, "briefs"); briefs != filepath.Dir(sidecar) {
+		dirs = append(dirs, briefs)
+	}
+	seen := map[string]bool{diffCleanPath(sidecar): true}
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".dispatch.json") {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			if key := diffCleanPath(path); seen[key] {
+				continue
+			} else {
+				seen[key] = true
+			}
+			o := read(path)
+			if o == nil {
+				continue
+			}
+			otherTree, _ := stringField(o, "git_tree")
+			if otherTree == "" || platform.CanonPath(otherTree, platform.Current()) != platform.CanonPath(tree, platform.Current()) {
+				continue
+			}
+			otherDispatched, ok := diffDispatchTime(path, o)
+			if !ok || otherDispatched.After(settle) {
+				continue
+			}
+			if !diffOtherTaskOpen(path, o, sd, dispatched) {
+				continue
+			}
+			otherAgent := diffSidecarAgent(path, o, rosterNames)
+			if otherAgent == "" || !roster[otherAgent] || otherAgent == agent {
+				continue
+			}
+			owned, found, ok := diffEffectiveOwnedRead(path, otherAgent, o, auditOwnedSeams(env))
+			if !ok || !found {
+				continue
+			}
+			candidates = append(candidates, candidate{otherAgent, owned})
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].agent < candidates[j].agent })
+	for _, c := range candidates {
+		for _, file := range outside {
+			if _, taken := owners[file]; taken {
+				continue
+			}
+			for _, pattern := range c.owned {
+				if diffOwnedCover(pattern, file, freshSet) {
+					owners[file] = c.agent
+					break
+				}
+			}
+		}
+	}
+	return owners
+}
+
+// diffSidecarAgent names the agent a sidecar's task ran as: the recorded
+// agent field when present, else the composed brief's agent name, else
+// the longest roster name the sidecar stem starts with.
+func diffSidecarAgent(sidecar string, o *jsonjs.Object, rosterNames []string) string {
+	if name, ok := stringField(o, "agent"); ok && strings.TrimSpace(name) != "" {
+		return strings.TrimSpace(name)
+	}
+	if text, err := diffComposedBriefRead(sidecar, core.ReadScratchReport); err == nil {
+		if m := diffAgentNameRE.FindStringSubmatch(text); m != nil {
+			return strings.TrimSpace(m[1])
+		}
+	}
+	stem := strings.TrimSuffix(filepath.Base(sidecar), ".dispatch.json")
+	best := ""
+	for _, name := range rosterNames {
+		if (stem == name || strings.HasPrefix(stem, name+"-")) && len(name) > len(best) {
+			best = name
+		}
+	}
+	return best
+}
+
+// diffStateDir resolves the session state dir of a sidecar/report pair:
+// the parent of the briefs (or reports) folder, when it carries the
+// roster; "" when neither location does.
+func diffStateDir(sidecar, report string) string {
+	candidates := []string{}
+	if filepath.Base(filepath.Dir(sidecar)) == "briefs" {
+		candidates = append(candidates, filepath.Dir(filepath.Dir(sidecar)))
+	}
+	if filepath.Base(filepath.Dir(report)) == "reports" {
+		candidates = append(candidates, filepath.Dir(filepath.Dir(report)))
+	}
+	for _, sd := range candidates {
+		if sd != "" {
+			if _, err := os.Lstat(filepath.Join(sd, "agents.tsv")); err == nil {
+				return sd
+			}
+		}
+	}
+	return ""
+}
+
+func diffCleanPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
+// diffOtherOwnerNames is the warning form of the owned_by_other list:
+// each file with its owner, truncated like diffNames past ten entries.
+// diffOtherTaskOpen reports whether another task was still open during
+// this task (SOH-711 round 1, F2): its report file is absent, or its
+// mtime is not earlier than this task's dispatch time (equal counts as
+// open). The report path follows the sidecar's own task_report
+// recording where it names one outside the stable `.current.md`
+// pointer, else the reports/<stem>.md of the state dir (or beside a
+// scratch sidecar). An existing path whose stat fails for another
+// reason counts as closed (skip), never fatal.
+func diffOtherTaskOpen(sidecar string, o *jsonjs.Object, sd string, dispatched time.Time) bool {
+	stem := strings.TrimSuffix(filepath.Base(sidecar), ".dispatch.json")
+	candidates := []string{}
+	if task, _ := stringField(o, "task_report"); task != "" {
+		if strings.HasSuffix(task, ".current.md") {
+			candidates = append(candidates, filepath.Join(filepath.Dir(task), stem+".md"))
+		} else {
+			candidates = append(candidates, task)
+		}
+	}
+	candidates = append(candidates, filepath.Join(sd, "reports", stem+".md"))
+	if filepath.Base(filepath.Dir(sidecar)) != "briefs" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(sidecar), stem+".md"))
+	}
+	seen := map[string]bool{}
+	for _, p := range candidates {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		info, err := core.StatScratchReport(p)
+		if err == nil {
+			return !info.ModTime().Before(dispatched)
+		}
+		if !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
+}
+
+func diffOtherOwnerNames(files []string, owners map[string]string) string {
+	parts := make([]string, len(files))
+	for i, file := range files {
+		parts[i] = file + " (" + owners[file] + ")"
+	}
+	if len(parts) <= 10 {
+		return strings.Join(parts, ", ")
+	}
+	return strings.Join(parts[:10], ", ") + fmt.Sprintf(", \u2026 (+%d more)", len(parts)-10)
 }
