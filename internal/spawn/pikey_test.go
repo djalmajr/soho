@@ -347,3 +347,31 @@ func TestSoh662PiKeyDeclarationForms(t *testing.T) {
 		})
 	}
 }
+
+// TestSoh662PiKeyDroppedByEnvDropRefuses is the SOH-662 third-review F1
+// point fix: a declared key that this spawn removes with --env-drop is
+// absent from the worker even when the Core has it, so the spawn refuses
+// (exit 7) before starting, without probing the Core.
+func TestSoh662PiKeyDroppedByEnvDropRefuses(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	writePiKeyModels(t, cwd, piKeyModelsBody("$OPENCODE_API_KEY"))
+	calls := 0
+	stubPiKeyProbe(t, true, &calls)
+	if _, err := fakecli.Install(t, bin, "hc", piKeySpawnRules()); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn()
+	exit, out, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--model", "opencode-go/subq-savant-1.4-free", "--fresh", "--env-drop", "OPENCODE_API_KEY"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v out=%q stderr=%q", exit, out, stderr)
+	}
+	if !strings.Contains(stderr.String(), "OPENCODE_API_KEY") {
+		t.Errorf("refusal does not name the variable: %s", stderr)
+	}
+	if calls != 0 {
+		t.Errorf("core probe calls=%d, want 0 (the drop decides)", calls)
+	}
+	if runs := parseAllTerminalRunReqs(t, conn.getWritten()); len(runs) != 0 {
+		t.Errorf("terminal.run requests=%d, want 0 (refused before start)", len(runs))
+	}
+}

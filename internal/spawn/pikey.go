@@ -114,8 +114,15 @@ var piKeyProbeCore = func(env platform.Env, variable string) bool {
 // profile override handed to this spawn, a login shell that loads the
 // profile (hc only), the Core environment under transport=hc (probed, the
 // way doctor checks it), or the caller's environment on the legacy
-// transport, whose pane shell inherits it.
+// transport, whose pane shell inherits it. A variable this spawn removes
+// with --env-drop is absent whatever its source: the drop is applied at
+// exec, after the snapshot, the profile and the login shell.
 func piKeyVariablePresent(o *spawnOptions, env platform.Env, variable string) bool {
+	for _, dropped := range o.envDrop {
+		if dropped == variable {
+			return false
+		}
+	}
 	if value, ok := o.envSnapshot[variable]; ok && value != "" {
 		return true
 	}
