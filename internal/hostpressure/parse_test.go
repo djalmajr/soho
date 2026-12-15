@@ -290,6 +290,130 @@ func TestSoh509FromSourcesUnsupportedOSIsSchemaOnly(t *testing.T) {
 	}
 }
 
+// F2 (SOH-509 review): the reviewer's boundary probe, ported as one
+// subtest per variant. Each asserts the guide contract: the affected
+// field is null/unavailable, independent fields keep their values, and
+// nothing wraps to zero or a plausible-looking number.
+func TestSoh509BoundaryVariants(t *testing.T) {
+	with := func(mut func(map[string]string)) Snapshot {
+		sources := fixtureSources()
+		mut(sources.Files)
+		return FromSources(sources, fixtureNow(), "linux")
+	}
+
+	t.Run("V1_psi_avg_above_100_unavailable", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[CPUPressurePath] = "some avg10=100.01 avg60=1.34 avg300=2.45 total=6789\nfull avg10=0.00 avg60=0.11 avg300=0.22 total=1234\n"
+		})
+		if snap.PSI.CPU.Some.Available || snap.PSI.CPU.Some.Avg10Percent != nil {
+			t.Errorf("V1 avg>100: cpu.some=%+v, want unavailable/null", snap.PSI.CPU.Some)
+		}
+		if !snap.PSI.Memory.Full.Available {
+			t.Errorf("V1: memory.full lost")
+		}
+	})
+
+	t.Run("V8_psi_avg_exactly_100_available", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[CPUPressurePath] = "some avg10=100 avg60=100.00 avg300=100 total=5\n"
+		})
+		if !snap.PSI.CPU.Some.Available || snap.PSI.CPU.Some.Avg10Percent == nil || *snap.PSI.CPU.Some.Avg10Percent != 100 {
+			t.Errorf("V8 avg==100: cpu.some=%+v, want available 100", snap.PSI.CPU.Some)
+		}
+	})
+
+	t.Run("V2_psi_total_overflow_unavailable", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[MemoryPressurePath] = "some avg10=3.50 avg60=0.00 avg300=0.00 total=99\nfull avg10=1.25 avg60=0.00 avg300=0.00 total=99999999999999999999\n"
+		})
+		if snap.PSI.Memory.Full.Available || snap.PSI.Memory.Full.TotalUSec != nil {
+			t.Errorf("V2 total overflow: memory.full=%+v, want unavailable/null", snap.PSI.Memory.Full)
+		}
+		if !snap.PSI.Memory.Some.Available {
+			t.Errorf("V2: memory.some lost")
+		}
+	})
+
+	t.Run("V3_swapfree_above_swaptotal_used_null", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[MeminfoPath] = "MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\nSwapTotal: 100 kB\nSwapFree: 200 kB\n"
+		})
+		if !snap.Swap.Available || snap.Swap.TotalBytes == nil || *snap.Swap.TotalBytes != 100*1024 || snap.Swap.UsedBytes != nil {
+			t.Errorf("V3 swapfree>total: swap=%+v, want total=102400 used=null available=true", snap.Swap)
+		}
+	})
+
+	t.Run("V4_negative_meminfo_null", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[MeminfoPath] = "MemTotal: 16384000 kB\nMemAvailable: -5 kB\nSwapTotal: 524288 kB\nSwapFree: 262144 kB\n"
+		})
+		if snap.Memory.AvailableBytes != nil || snap.Memory.TotalBytes == nil {
+			t.Errorf("V4 negative: memory=%+v, want available_bytes=null total set", snap.Memory)
+		}
+	})
+
+	t.Run("V5_malformed_psi_line_after_valid_unavailable", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[CPUPressurePath] = "some avg10=0.12 avg60=1.34 avg300=2.45 total=6789\nsome garbage\n"
+		})
+		if snap.PSI.CPU.Some.Available {
+			t.Errorf("V5 malformed-after-valid: cpu.some=%+v, want unavailable", snap.PSI.CPU.Some)
+		}
+	})
+
+	t.Run("V6_vmstat_extra_field_null", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[VMStatPath] = "pswpin 123 extra\npswpout 456\n"
+		})
+		if snap.SwapIO.InPagesTotal != nil || snap.SwapIO.OutPagesTotal == nil || *snap.SwapIO.OutPagesTotal != 456 {
+			t.Errorf("V6 vmstat extra field: swap_io=%+v, want in=null out=456", snap.SwapIO)
+		}
+	})
+
+	t.Run("V7_meminfo_missing_kb_unit_null", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[MeminfoPath] = "MemTotal: 16384000 kB\nMemAvailable: 8192000\nSwapTotal: 524288 kB\nSwapFree: 262144 kB\n"
+		})
+		if snap.Memory.AvailableBytes != nil || snap.Memory.TotalBytes == nil {
+			t.Errorf("V7 missing kB: memory=%+v, want available_bytes=null total set", snap.Memory)
+		}
+	})
+
+	// Untried variants named by the review: duplicate valid lines are
+	// last-wins in the parser (the kernel does not duplicate, but a
+	// duplicated fixture must not resurrect a superseded value), and
+	// meminfo may separate fields with tabs.
+	t.Run("V9_duplicate_valid_meminfo_last_wins", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[MeminfoPath] = "MemTotal: 16384000 kB\nMemAvailable: 1111 kB\nMemAvailable: 2222 kB\nSwapTotal: 524288 kB\nSwapFree: 262144 kB\n"
+		})
+		if got := requireValue(t, "memory.available_bytes", snap.Memory.AvailableBytes); got != 2222*1024 {
+			t.Errorf("V9 duplicate meminfo: available_bytes=%d, want last-wins %d", got, 2222*1024)
+		}
+	})
+
+	t.Run("V9_duplicate_valid_psi_last_wins", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[CPUPressurePath] = "some avg10=1.00 avg60=1.00 avg300=1.00 total=11\nsome avg10=2.00 avg60=1.34 avg300=2.45 total=22\n"
+		})
+		if !snap.PSI.CPU.Some.Available || requireValue(t, "cpu.some.total_usec", snap.PSI.CPU.Some.TotalUSec) != 22 {
+			t.Errorf("V9 duplicate psi: cpu.some=%+v, want last-wins total=22", snap.PSI.CPU.Some)
+		}
+	})
+
+	t.Run("V10_tab_separated_meminfo", func(t *testing.T) {
+		snap := with(func(f map[string]string) {
+			f[MeminfoPath] = "MemTotal:\t16384000\tkB\nMemAvailable:\t8192000\tkB\nSwapTotal:\t524288\tkB\nSwapFree:\t262144\tkB\n"
+		})
+		if got := requireValue(t, "memory.total_bytes", snap.Memory.TotalBytes); got != 16384000*1024 {
+			t.Errorf("V10 tab-separated: total_bytes=%d, want %d", got, 16384000*1024)
+		}
+		if got := requireValue(t, "memory.available_bytes", snap.Memory.AvailableBytes); got != 8192000*1024 {
+			t.Errorf("V10 tab-separated: available_bytes=%d, want %d", got, 8192000*1024)
+		}
+	})
+}
+
 func TestSoh509ReadBounded(t *testing.T) {
 	if _, ok := readBounded(filepath.Join(t.TempDir(), "missing")); ok {
 		t.Fatal("missing file reported as read")
