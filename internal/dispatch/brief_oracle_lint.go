@@ -29,8 +29,12 @@ var roundTripWords = []string{
 }
 
 var oraclePhrases = []string{
-	"equivalent", "same as before", "same behavior", "same behaviour",
-	"unchanged behavior", "equivalente", "igual a antes",
+	"equivalent to", "equivalent behavior", "equivalent behaviour",
+	"equivalent result", "equivalent output", "behaves the same",
+	"same as before", "same behavior", "same behaviour",
+	"unchanged behavior", "equivalente a", "equivalente ao",
+	"equivalente à", "equivalentes a", "comportamento equivalente",
+	"resultado equivalente", "saída equivalente", "igual a antes",
 	"mesmo comportamento",
 }
 

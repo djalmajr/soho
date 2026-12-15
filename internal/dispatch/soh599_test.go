@@ -174,7 +174,9 @@ func TestSoh599RoundTripWarning(t *testing.T) {
 }
 
 // TestSoh599OracleWarning is E4 and the appliance #145 card case (E6): an
-// "equivalent" criterion with no Oracle: line warns.
+// equivalence claim with no Oracle: line warns; a bare "equivalent" /
+// "equivalente" that claims nothing (a surviving mutant, an equivalent
+// command, "N14 é equivalente") stays silent.
 func TestSoh599OracleWarning(t *testing.T) {
 	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "x\n"})
 	cases := []struct {
@@ -183,20 +185,39 @@ func TestSoh599OracleWarning(t *testing.T) {
 		extra    []string
 		want     bool
 	}{
-		{"equivalent, no Oracle", "Behavior is equivalent to before.", nil, true},
-		{"mesmo comportamento, no Oracle", "O comportamento é o mesmo comportamento de antes.", nil, true},
-		{"EQUIVALENTE maiúsculo", "Resultado EQUIVALENTE ao anterior.", nil, true},
+		{"equivalent to the release response (#145), no Oracle", "The output is equivalent to the release response.", nil, true},
+		{"equivalent behavior", "Equivalent behavior is preserved.", nil, true},
+		{"equivalent behaviour", "Equivalent behaviour is preserved.", nil, true},
+		{"equivalent result", "An equivalent result is produced.", nil, true},
+		{"equivalent output", "Equivalent output is produced.", nil, true},
+		{"behaves the same", "The appliance behaves the same on boot.", nil, true},
+		{"same as before", "The output is the same as before.", nil, true},
 		{"same behavior", "Same behavior as before.", nil, true},
-		{"with Oracle line", "Behavior is equivalent.", []string{"Oracle: status, body and headers; out: header order"}, false},
-		{"with fora separator", "Behavior is equivalent.", []string{"Oracle: status e corpo; fora: ordem dos cabeçalhos"}, false},
-		{"Oracle with empty compared part", "Behavior is equivalent.", []string{"Oracle: ; out: header order"}, true},
-		{"word inside fenced code only", "Done.\n\n```\nequivalent\n```", nil, false},
+		{"same behaviour", "Same behaviour as before.", nil, true},
+		{"unchanged behavior", "Unchanged behavior on boot.", nil, true},
+		{"equivalente a", "O resultado é equivalente a antes.", nil, true},
+		{"equivalente ao", "Resultado EQUIVALENTE ao anterior.", nil, true},
+		{"equivalente à", "O comportamento é equivalente à versão anterior.", nil, true},
+		{"equivalentes a", "Resultados equivalentes a antes foram mantidos.", nil, true},
+		{"comportamento equivalente", "O comportamento equivalente foi mantido.", nil, true},
+		{"resultado equivalente", "Resultado equivalente foi mantido.", nil, true},
+		{"saída equivalente", "Saída equivalente foi mantida.", nil, true},
+		{"igual a antes", "A saída é igual a antes.", nil, true},
+		{"mesmo comportamento, no Oracle", "O comportamento é o mesmo comportamento de antes.", nil, true},
+		{"with Oracle line", "Behavior is equivalent to before.", []string{"Oracle: status, body and headers; out: header order"}, false},
+		{"with fora separator", "Behavior is equivalent to before.", []string{"Oracle: status e corpo; fora: ordem dos cabeçalhos"}, false},
+		{"Oracle with empty compared part", "Behavior is equivalent to before.", []string{"Oracle: ; out: header order"}, true},
+		{"claim inside fenced code only", "Done.\n\n```\nequivalent to before\n```", nil, false},
 		{"equivalents is not the whole word", "The equivalents table is unchanged.", nil, false},
 		{"equivalent_behavior identifier is silent", "The equivalent_behavior check is renamed.", nil, false},
 		{"docs equivalent path is silent", "Update docs/equivalent today.", nil, false},
-		{"inline code equivalent is silent", "The brief `equivalent` check is renamed.", nil, false},
-		{"indented Oracle does not silence", "Behavior is equivalent.", []string{" Oracle: status; out: header order"}, true},
-		{"list item Oracle does not silence", "Behavior is equivalent.", []string{"- Oracle: status; out: header order"}, true},
+		{"equivalent tool does not match equivalent to", "The equivalent tool is renamed.", nil, false},
+		{"inline code equivalent to is silent", "The brief `equivalent to before` check is renamed.", nil, false},
+		{"indented Oracle does not silence", "Behavior is equivalent to before.", []string{" Oracle: status; out: header order"}, true},
+		{"list item Oracle does not silence", "Behavior is equivalent to before.", []string{"- Oracle: status; out: header order"}, true},
+		{"mutant killed, survived or equivalent is silent", "The mutant is killed, survived or equivalent.", nil, false},
+		{"or equivalent command is silent", "Run the acceptance command or equivalent.", nil, false},
+		{"N14 é equivalente is silent", "N14 é equivalente: não precisa de teste.", nil, false},
 		{"no claim", "The flag is renamed.", nil, false},
 	}
 	for _, tc := range cases {
@@ -215,7 +236,7 @@ func TestSoh599OracleWarning(t *testing.T) {
 		})
 	}
 	env["SOHO_BRIEF_LINT"] = "off"
-	file := soh599Brief(t, repo, "backend", "Do it.", "Behavior is equivalent.", nil, []string{"a.txt"})
+	file := soh599Brief(t, repo, "backend", "Do it.", "Behavior is equivalent to before.", nil, []string{"a.txt"})
 	if got := soh599Lint(t, file, env, BriefLintOptions{}); soh599Warns(got.Warnings, soh599OracleWarning) {
 		t.Errorf("off: Warnings = %#v, want silence", got.Warnings)
 	}
