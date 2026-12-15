@@ -607,7 +607,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	for _, item := range ignored {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("brief_lint_aliases: ignored '%s' (use Section=Heading|Heading)", item))
 	}
-	// A path with spaces in Worktree: or Review: is read only up to its
+	// A path with spaces in Worktree:, Review: or Previous: is read only up to its
 	// first field. Say so when the full path names something real and the
 	// first field does not; the parsed value is unchanged and this is never
 	// a strict refusal.
@@ -813,6 +813,18 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Review: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
 		}
 	}
+	// SOH-618: a Previous: line carries the worker's own earlier report as
+	// context for a retry. It follows the Review: grammar and the same
+	// warning contract — a relative or malformed path, or a file that does
+	// not exist, warns and never refuses — but settle never treats it as a
+	// review, so no Review responses are counted from it.
+	if value, found := declaredPreviousValue(body); found {
+		if !filepath.IsAbs(value) {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Previous: line that is not an absolute path: %s", brief, text.SanitizeCause(value)))
+		} else if _, statErr := os.Stat(value); statErr != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Previous: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
+		}
+	}
 	// SOH-534: an edit-role fix brief (one that declares a Review: line)
 	// lists the neighboring cases the fix must preserve under exactly one
 	// Class variants section. The findings join the fault list: warn warns,
@@ -909,6 +921,52 @@ func mutationClaimWarnings(briefPath, body string, aliases map[string][]string) 
 	return out
 }
 
+// declaredPreviousValue returns the value of the first Previous: line
+// outside fenced code blocks, read the way declaredReviewValue reads
+// Review:: the path between backticks when the value starts with one (an
+// unclosed quote is absent), else the first field. It applies no
+// absoluteness check; that is the caller's decision. found is true when a
+// Previous: line was present.
+func declaredPreviousValue(body string) (value string, found bool) {
+	lines := strings.Split(body, "\n")
+	fenced := briefFenceMask(lines)
+	for i, line := range lines {
+		if fenced[i] || !strings.HasPrefix(line, "Previous:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "Previous:"))
+		if raw == "" {
+			return "", true
+		}
+		if rest, quoted := strings.CutPrefix(raw, "`"); quoted {
+			tree, _, closed := strings.Cut(rest, "`")
+			if !closed {
+				return "", true
+			}
+			return tree, true
+		}
+		if fields := strings.Fields(raw); len(fields) > 0 {
+			return fields[0], true
+		}
+		return "", true
+	}
+	return "", false
+}
+
+// DeclaredPrevious returns the absolute path in the first Previous: line
+// outside fenced code blocks, read the way DeclaredReview reads Review::
+// the path between backticks when the value is quoted, else the first
+// field. A relative or malformed path has no previous report, and the
+// first declaration decides. SOH-618: the previous report is context for
+// a retry, never a review to answer.
+func DeclaredPrevious(body string) string {
+	value, _ := declaredPreviousValue(body)
+	if filepath.IsAbs(value) {
+		return value
+	}
+	return ""
+}
+
 // spacedPathHints names the one-line correction for an unquoted Worktree:
 // or Review: value whose full path exists while its first field does not.
 // The two fields keep their grammar: a quoted value is already whole, and
@@ -917,7 +975,7 @@ func spacedPathHints(brief, body string) []string {
 	lines := strings.Split(body, "\n")
 	fenced := briefFenceMask(lines)
 	hints := []string{}
-	for _, field := range []string{"Worktree", "Review"} {
+	for _, field := range []string{"Worktree", "Review", "Previous"} {
 		prefix := field + ":"
 		seen := false
 		for i, line := range lines {

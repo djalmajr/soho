@@ -273,6 +273,10 @@ func explainRecommendation(ctx *core.Config, env platform.Env) []string {
 	default:
 		out = append(out, "Recommendation: 4 panels - three builders and one reviewer. With 3 panels there is room for two builders and one reviewer.")
 	}
+	// SOH-633: say when the workers' own hooks are turned off.
+	if value := core.WorkerHooksOff(ctx, "", env); value != "" {
+		out = append(out, "Hooks turned off in the workers: "+value+" (worker.hooks_off; a role.<role>.hooks_off key changes one role).")
+	}
 	if !core.LanesEnabled(ctx, env) {
 		return append(out, "Each agent keeps its own assistant instead of sharing one panel.")
 	}

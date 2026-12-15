@@ -88,6 +88,11 @@ func TestBriefLintSpacedPathHint(t *testing.T) {
 		got, brief := lint(t, "brief.md", "Review: "+review+"\n")
 		assertHint(t, got, brief, "Review", 1, review)
 	})
+	// SOH-618: Previous: carries the same backtick grammar as Review:.
+	t.Run("absolute Previous", func(t *testing.T) {
+		got, brief := lint(t, "brief.md", "Previous: "+review+"\n")
+		assertHint(t, got, brief, "Previous", 1, review)
+	})
 	t.Run("absolute with a prose note", func(t *testing.T) {
 		got, brief := lint(t, "brief.md", "Worktree: "+spaced+" (the slice)\n")
 		assertHint(t, got, brief, "Worktree", 1, spaced)

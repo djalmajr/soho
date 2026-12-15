@@ -17,6 +17,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/doctor"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -1440,6 +1441,10 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		return 2
 	}
 	sd := core.StateDir(ctx, env, cwd)
+	// SOH-435: the caller's orphan worker terminals (native Core only;
+	// empty on the legacy transport), listed below and, with --yes,
+	// closed when registered and idle or done.
+	workerTerminals := doctor.OrphanWorkerTerminals(ctx, svc, env, cwd)
 	// The pressure line goes out first, on every run (stdout): the s85
 	// warning text when the disk or the swap passed the configured limits
 	// (same keys, defaults and strictness), or a "none" line with the
@@ -1581,7 +1586,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		// Nothing to remove or stop: only the line itself, no total and no
 		// hint (G1). Registry activity counts: the sweep's own lines above
 		// are work gc did, so the closing line would contradict them.
-		if !snapshotActivity && registryActivity == 0 && collectActivity == 0 && len(candidates) == 0 && len(unregistered) == 0 && len(orphan) == 0 && len(workerExitRoots) == 0 && !gcOrphansWouldStop(orphanProcs, threshold, now) {
+		if !snapshotActivity && registryActivity == 0 && collectActivity == 0 && len(candidates) == 0 && len(unregistered) == 0 && len(orphan) == 0 && len(workerExitRoots) == 0 && len(workerTerminals) == 0 && !gcOrphansWouldStop(orphanProcs, threshold, now) {
 			_, _ = fmt.Fprintln(platform.Stdout, "nothing to remove")
 			printInUse()
 			gcPrintOrphanProcs(orphanProcs, threshold, now)
@@ -1708,6 +1713,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			}
 		}
 		gcPrintOrphanProcs(orphanProcs, threshold, now)
+		gcPrintWorkerTerminals(workerTerminals)
 		gcPrintUnverified(unverifiedCopies, unverifiedProcs)
 		return 0
 	}
@@ -1981,7 +1987,8 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	if procsHandled > 0 {
 		_, _ = fmt.Fprintf(platform.Stdout, "process lines handled: %d\n", procsHandled)
 	}
-	if !snapshotActivity && registryActivity == 0 && collectActivity == 0 && !removedAny && procsHandled == 0 && orphansStopped == 0 {
+	workersClosed := gcCloseWorkerTerminals(ctx, workerTerminals, env, cwd, svc)
+	if !snapshotActivity && registryActivity == 0 && collectActivity == 0 && !removedAny && procsHandled == 0 && orphansStopped == 0 && workersClosed == 0 {
 		// --yes with nothing removed or stopped: the dry run's closing line.
 		// Registry activity counts, as in the dry run.
 		_, _ = fmt.Fprintln(platform.Stdout, "nothing to remove")

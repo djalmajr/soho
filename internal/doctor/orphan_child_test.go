@@ -28,10 +28,11 @@ func TestDoctorNativeOrphanChildren(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "agents.tsv"), []byte("rostered\tt6\tclaude\timplementer\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Only child-assistant/t2 has a released-panes row. The wake-named and
-	// unregistered assistant children are live, assistant-looking children
-	// of the caller but release never recorded them, so the suggested
-	// `soho release <name> --close` would refuse for them.
+	// Only child-assistant/t2 has a released-panes row (assistant-2's row
+	// names another terminal), so only it gets the `soho release <name>
+	// --close` line. Since SOH-435 the unregistered assistant children are
+	// reported too, with the by-hand close; the wake-named children, the
+	// shell, the rostered, the finished and another parent's are not.
 	writeDoctorReleasedPanes(t, root, "child-assistant\tt2\tcodex\tnow", "assistant-2\tt11\tcodex\tnow")
 	listing := `{"terminals":[
 		{"address":"t2","name":"child-assistant","state":"live","parent":"t1","labels":{"soho.session":"ws"},"status":{"state":"idle","app":"claude-code"}},
@@ -55,7 +56,9 @@ func TestDoctorNativeOrphanChildren(t *testing.T) {
 	var out strings.Builder
 	s := &Say{Out: &out}
 	doctorNativeOrphanChildren(&core.Config{Entries: map[string]core.ConfigEntry{}}, backend.New(env), env, root, s)
-	want := "warn   orphan terminal: 'child-assistant' (t2, idle) is not in the roster; close it with: soho release child-assistant --close\n"
+	want := "warn   orphan terminal: 'child-assistant' (t2, idle) is not in the roster; close it with: soho release child-assistant --close\n" +
+		"warn   orphan terminal: 'assistant-1' (t9, idle) is not in the roster or the released registry; close it by hand with: hc kill t9 && hc rm t9\n" +
+		"warn   orphan terminal: 'assistant-2' (t10, idle) is not in the roster or the released registry; close it by hand with: hc kill t10 && hc rm t10\n"
 	if out.String() != want {
 		t.Fatalf("warnings=%q want %q", out.String(), want)
 	}
