@@ -24,6 +24,33 @@ func TestCallerGateLineNativeOtherTerminal(t *testing.T) {
 	}
 }
 
+// TestCallerGateLineNativeMissesDeclared is F1: the generic native
+// misses-declared reason renders HC_TERMINAL_ID text, never the legacy
+// HERDR_PANE_ID line.
+func TestCallerGateLineNativeMissesDeclared(t *testing.T) {
+	res := herdr.CallerCheck{State: herdr.CallerMismatch, Pane: "t1", ShellPID: 4242, Reason: nativeMissesDeclaredReason}
+	want := "HC_TERMINAL_ID='t1' is a live terminal but this process does not run in it (its process tree does not reach the terminal's process 4242); the id was inherited from another process, such as a forked session. "
+	if got := callerGateLine(res); got != want {
+		t.Fatalf("callerGateLine=%q, want %q", got, want)
+	}
+	if !IsNativeCallerReason(res.Reason) {
+		t.Fatalf("IsNativeCallerReason(%q)=false, want true", res.Reason)
+	}
+}
+
+// TestCallerGateLineNativeReusedPID is F1: the reused-pid reason says the
+// tree did reach the pid, with a different start time.
+func TestCallerGateLineNativeReusedPID(t *testing.T) {
+	res := herdr.CallerCheck{State: herdr.CallerMismatch, Pane: "t1", ShellPID: 4242, Reason: nativeReusedPIDReason}
+	want := "HC_TERMINAL_ID='t1' is a live terminal but this process does not run in it (its process tree reaches the terminal's pid 4242 with a different start time, so the pid was reused); the id was inherited from another process, such as a forked session. "
+	if got := callerGateLine(res); got != want {
+		t.Fatalf("callerGateLine=%q, want %q", got, want)
+	}
+	if !IsNativeCallerReason(res.Reason) || IsNativeCallerReason(herdr.CallerReasonSharedCodexExecutor) {
+		t.Fatalf("IsNativeCallerReason misclassifies the reused or shared-codex reason")
+	}
+}
+
 func TestCallerGateLineLegacySharedCodexUnchanged(t *testing.T) {
 	// E6 control: the legacy shared-Codex description is untouched.
 	res := herdr.CallerCheck{

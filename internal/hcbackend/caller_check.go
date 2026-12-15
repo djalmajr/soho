@@ -47,6 +47,16 @@ const (
 // shared-Codex reason stays reserved for the legacy backend.
 const CallerReasonOtherTerminal = "native caller in another terminal"
 
+// CallerReasonMissesDeclared and CallerReasonReusedPID are the two
+// generic native mismatch reasons: the chain never reaches the declared
+// terminal's pid, or it reaches that pid but the process behind it started
+// outside the terminal's creation window (a reused pid). core renders
+// both with HC_TERMINAL_ID text, never the legacy pane text (SOH-224 F1).
+const (
+	CallerReasonMissesDeclared = "tree does not reach the caller terminal's process"
+	CallerReasonReusedPID      = "tree reaches the caller terminal's pid with a different start time"
+)
+
 func callerStartMatches(startMS, createdMS int64) bool {
 	return startMS >= createdMS-callerStartSkewMS && startMS <= createdMS+callerStartWindowMS
 }
@@ -101,12 +111,37 @@ func (b *backend) checkCaller(ctx context.Context, call transport.Call) transpor
 	if !ok || addressOf(obj) == "" || stateOf(obj) == "finished" {
 		return unknown("caller terminal unavailable")
 	}
+	// F2a: the declared value may be the terminal's name (as `soho bind`
+	// records it), not its <type>N address. Compare by the record's
+	// address from here on, so the declared terminal is never counted as
+	// its own "other terminal" and results name the address.
+	declared = addressOf(obj)
 	pid64 := nativePIDOf(out)
 	createdMS := createdMSOf(out)
 	if pid64 <= 0 || pid64 > int64(^uint(0)>>1) || createdMS <= 0 {
 		return unknown("caller terminal identity unavailable")
 	}
 	pid := int(pid64)
+
+	// F2b: a Claude Code background job's identity is a soho binding
+	// record, not its ancestry. enforceBackgroundJobIdentity
+	// (internal/cli/bind.go) swaps HC_TERMINAL_ID only from a valid,
+	// still-live binding, and refuses an unbound job under
+	// caller_check=refuse before any gated command runs (warn/off already
+	// continue with the binding gate's own notice). The bound terminal's
+	// pid is therefore never in this daemon-spawned process's ancestry,
+	// so an ancestry walk would refuse a validly bound job by
+	// construction; the binding seam has already verified this identity.
+	// The record read above still proves the terminal is live; only the
+	// ancestry walk is skipped.
+	if b.env.Get("CLAUDE_JOB_DIR") != "" {
+		return transport.CallerCheck{
+			State:    string(herdr.CallerVerified),
+			Pane:     declared,
+			ShellPID: pid,
+			Reason:   "bound background job identity",
+		}
+	}
 
 	self := os.Getpid()
 	if b.caller.pidFn != nil {
@@ -131,7 +166,7 @@ func (b *backend) checkCaller(ctx context.Context, call transport.Call) transpor
 	// Another live terminal of this Core in the chain makes the claimed
 	// identity ambiguous, exactly the legacy shared-executor case: refuse
 	// naming both terminals, ahead of a declared-terminal match.
-	for _, other := range b.callerOtherTerminals(ctx, call, declared) {
+	for _, other := range b.callerOtherTerminals(ctx, call, declared, inChain) {
 		if !inChain[other.pid] {
 			continue
 		}
@@ -151,7 +186,7 @@ func (b *backend) checkCaller(ctx context.Context, call transport.Call) transpor
 			State:    string(herdr.CallerMismatch),
 			Pane:     declared,
 			ShellPID: pid,
-			Reason:   "tree does not reach the caller terminal's process",
+			Reason:   CallerReasonMissesDeclared,
 		}
 	}
 	startMS, ok := b.callerStartOf(pid)
@@ -163,7 +198,7 @@ func (b *backend) checkCaller(ctx context.Context, call transport.Call) transpor
 			State:    string(herdr.CallerMismatch),
 			Pane:     declared,
 			ShellPID: pid,
-			Reason:   "tree reaches the caller terminal's pid with a different start time",
+			Reason:   CallerReasonReusedPID,
 		}
 	}
 	return transport.CallerCheck{
@@ -193,10 +228,20 @@ type callerOtherTerminal struct {
 	createdMS int64
 }
 
+// callerOtherTerminalGets bounds the `hc get` fallback below (F3): an
+// `hc ls` record without top-level pid/created_ms is completed with one
+// get, but only for this many candidates, so a large listing on a shared
+// Core cannot turn the caller check into a get per terminal.
+const callerOtherTerminalGets = 16
+
 // callerOtherTerminals lists the live local terminals of this Core other
-// than the declared one, best effort: a failed listing names no other
-// terminal, and the declared-terminal outcome below still decides.
-func (b *backend) callerOtherTerminals(ctx context.Context, call transport.Call, declared string) []callerOtherTerminal {
+// than the declared one (compared by record address, F2a), best effort: a
+// failed listing names no other terminal, and the declared-terminal
+// outcome below still decides. An ls record that carries no top-level
+// pid/created_ms (the repository's own ls fixture shape carries
+// foreground.pid instead) is completed with one bounded `hc get` of its
+// address (F3), never by trusting the nested foreground pid.
+func (b *backend) callerOtherTerminals(ctx context.Context, call transport.Call, declared string, inChain map[int]bool) []callerOtherTerminal {
 	out, err := b.run(ctx, call, "ls")
 	if err != nil {
 		return nil
@@ -218,6 +263,7 @@ func (b *backend) callerOtherTerminals(ctx context.Context, call transport.Call,
 		return nil
 	}
 	records := listRecords(out)
+	gets := 0
 	var others []callerOtherTerminal
 	for i, item := range list {
 		rec, ok := item.(*jsonjs.Object)
@@ -234,6 +280,23 @@ func (b *backend) callerOtherTerminals(ctx context.Context, call transport.Call,
 		pid64 := nativePIDOf(string(records[i]))
 		createdMS := createdMSOf(string(records[i]))
 		if pid64 <= 0 || createdMS <= 0 {
+			if gets >= callerOtherTerminalGets {
+				continue
+			}
+			gets++
+			got, err := b.run(ctx, call, "get", address)
+			if err != nil {
+				continue
+			}
+			pid64 = nativePIDOf(got)
+			createdMS = createdMSOf(got)
+		}
+		if pid64 <= 0 || createdMS <= 0 {
+			continue
+		}
+		// A known pid outside the chain cannot be the reaching terminal;
+		// skipping it here keeps the candidate list to the chain's pids.
+		if !inChain[int(pid64)] {
 			continue
 		}
 		others = append(others, callerOtherTerminal{address: address, pid: int(pid64), createdMS: createdMS})

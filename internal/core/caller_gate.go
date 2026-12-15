@@ -50,9 +50,37 @@ func CallerCheckMode(ctx *Config, env platform.Env) string {
 // transports never produce it.
 const nativeOtherTerminalReason = "native caller in another terminal"
 
+// The two generic native mismatch reasons (hcbackend.CallerReasonMissesDeclared
+// and CallerReasonReusedPID, SOH-224 F1): the chain misses the declared
+// terminal's pid, or reaches the pid with a different start time. Both
+// render native HC_TERMINAL_ID text; neither may fall through to the
+// legacy HERDR_PANE_ID line, which is false on hc (no pane, no shell pid,
+// and for a reused pid the tree did reach the pid).
+const (
+	nativeMissesDeclaredReason = "tree does not reach the caller terminal's process"
+	nativeReusedPIDReason      = "tree reaches the caller terminal's pid with a different start time"
+)
+
+// IsNativeCallerReason reports whether reason is one of the native
+// (hcbackend) caller-mismatch reasons the gate and doctor render with
+// HC_TERMINAL_ID text.
+func IsNativeCallerReason(reason string) bool {
+	return reason == nativeOtherTerminalReason || reason == nativeMissesDeclaredReason || reason == nativeReusedPIDReason
+}
+
+// CallerMismatchLine is callerGateLine exported for the doctor, which
+// repeats the gate's mismatch text instead of its own (SOH-224 F1).
+func CallerMismatchLine(res herdr.CallerCheck) string { return callerGateLine(res) }
+
 func callerGateLine(res herdr.CallerCheck) string {
 	if res.Reason == nativeOtherTerminalReason && res.ShownIn != "" {
 		return fmt.Sprintf("HC_TERMINAL_ID='%s' claims this process runs in it, but its process tree reaches terminal '%s'; the id was inherited from another process, such as a forked session. ", res.Pane, res.ShownIn)
+	}
+	if res.Reason == nativeMissesDeclaredReason {
+		return fmt.Sprintf("HC_TERMINAL_ID='%s' is a live terminal but this process does not run in it (its process tree does not reach the terminal's process %d); the id was inherited from another process, such as a forked session. ", res.Pane, res.ShellPID)
+	}
+	if res.Reason == nativeReusedPIDReason {
+		return fmt.Sprintf("HC_TERMINAL_ID='%s' is a live terminal but this process does not run in it (its process tree reaches the terminal's pid %d with a different start time, so the pid was reused); the id was inherited from another process, such as a forked session. ", res.Pane, res.ShellPID)
 	}
 	if res.Reason == herdr.CallerReasonSharedCodexExecutor {
 		return SharedCodexCallerDescription(res.Pane, res.CodexSession, res.ShownIn)
@@ -144,7 +172,7 @@ func callerGateWithState(command string, ctx *Config, env platform.Env, cwd stri
 		return
 	}
 	fix := callerGateFix
-	if check.Reason == nativeOtherTerminalReason {
+	if IsNativeCallerReason(check.Reason) {
 		fix = " Run soho from the terminal that hosts this agent, or set caller_check=warn"
 	} else if check.Reason == herdr.CallerReasonSharedCodexExecutor {
 		fix = " For intentional nested codex exec, caller_check=warn is available."
