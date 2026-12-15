@@ -77,9 +77,8 @@ func NewWithClient(env platform.Env, client *hc.Client) transport.Services {
 // remaining Transport/Runtime methods this slice does not implement refuse
 // as unsupported.
 type backend struct {
-	env    platform.Env
-	client *hc.Client
-
+	env          platform.Env
+	client       *hc.Client
 	sessionMu    sync.Mutex
 	sessionDone  bool
 	sessionValue string
@@ -89,6 +88,7 @@ type backend struct {
 	readyRemaining    func(time.Time) time.Duration
 	readyContext      func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	envDropExecutable func() (string, error)
+	caller            callerState
 }
 
 // Compile-time proof of the optional capability the Grok effort preflight
@@ -691,11 +691,11 @@ func (b *backend) Current(ctx context.Context, call transport.Call) transport.Re
 	return transport.Reply[transport.Caller]{Err: unsupported("Current")}
 }
 
-// CheckCaller is not supported with transport=hc: the caller-pane
-// verification the Herdr backend runs has no hc equivalent this slice
-// implements.
+// CheckCaller verifies the calling process runs in the terminal
+// HC_TERMINAL_ID claims (SOH-224, caller_check.go) with the legacy
+// contract; unknown when its ancestry cannot be read.
 func (b *backend) CheckCaller(ctx context.Context, call transport.Call) transport.Reply[transport.CallerCheck] {
-	return transport.Reply[transport.CallerCheck]{Err: unsupported("CheckCaller")}
+	return b.checkCallerNative(ctx, call)
 }
 
 // List returns the terminals of the caller's soho session: `hc ls` filtered
@@ -929,13 +929,13 @@ func (b *backend) sendGuarded(ctx context.Context, target transport.Target, send
 	address := addr(target)
 	args := []string{"send", "--if", guard, "--", address, send.Text}
 	var resolved *jsonjs.Object
-	if guard == hc.GuardIdle {
+	if guard == hc.GuardIdle || guard == hc.GuardReady { // SOH-496: ready resolves its selector too
 		if record, getErr := b.client.Run(shared, "get", address); getErr == nil {
 			if obj, ok := terminalObject(record); ok && nativeStateOf(obj) != "finished" {
 				resolved = obj
 				if raw, ok := obj.Get("status"); ok {
 					if status, ok := raw.(*jsonjs.Object); ok {
-						if state, ok := status.Get("state"); ok && state == "done" {
+						if state, ok := status.Get("state"); ok && guard == hc.GuardIdle && state == "done" {
 							args = []string{"send", "--", address, send.Text}
 						}
 					}
