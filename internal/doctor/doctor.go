@@ -704,7 +704,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// With lanes off, a configured Pi documenter can spawn with the role's
 	// default mcp: none even when no other effective role uses Pi. Keep the
 	// informational usedKinds list and its planner exclusion untouched.
-	if !piUsed && !core.LanesEnabled(ctx, env) && core.ResolvedRoleKind("documenter", ctx, env, cwd) == "pi" {
+	if !piUsed && !core.LanesEnabled(ctx, env) && doctorDocumenterUsesPi(ctx, env, cwd) {
 		piUsed = true
 	}
 	if standalone && piUsed {
@@ -1233,7 +1233,7 @@ func usedKinds(ctx *core.Config, env platform.Env, cwd string) []string {
 					continue
 				}
 				seen[n] = true
-				if v := core.ResolvedRoleKind(n, ctx, env, cwd); v != "" {
+				if v := core.ResolveRoleSettings(n, ctx, env, cwd, core.RoleFlags{}).Kind; v != "" {
 					set[v] = true
 				}
 			}
@@ -1245,6 +1245,13 @@ func usedKinds(ctx *core.Config, env platform.Env, cwd string) []string {
 	}
 	textutil.SortUTF16(out)
 	return out
+}
+
+// doctorDocumenterUsesPi reports whether the documenter resolves to pi
+// with lanes off, through the same effective-kind resolution spawn uses
+// (a distributed frontmatter kind yields to lane.build.kind, SOH-507).
+func doctorDocumenterUsesPi(ctx *core.Config, env platform.Env, cwd string) bool {
+	return core.ResolveRoleSettings("documenter", ctx, env, cwd, core.RoleFlags{}).Kind == "pi"
 }
 
 func doctorCanRepairPreset(dest, where string, env platform.Env, cwd string) bool {
@@ -1674,6 +1681,29 @@ func doctorFeedback(ctx *core.Config, env platform.Env, s *Say) {
 	}
 }
 
+// doctorConfigKeyPresent reports whether a config key is set for doctor's
+// args-key choices: a non-empty effective value (the environment counts,
+// an empty environment value reads as absent everywhere), or a loaded
+// layer naming the key even with an empty value. That mirrors spawn's
+// configLayerPresent (SOH-567): a present-but-empty role.<role>.args
+// suppresses lane.<lane>.args, so doctor must not fall back to the lane
+// key behind it. A hand-built Config without Layers keeps the legacy
+// empty-means-absent reading of its entries, as spawn does.
+func doctorConfigKeyPresent(ctx *core.Config, normalized string, env platform.Env) bool {
+	if ctx == nil {
+		return false
+	}
+	if core.Cfg(ctx, normalized, "", env) != "" {
+		return true
+	}
+	for i := len(ctx.Layers) - 1; i >= 0; i-- {
+		if _, ok := ctx.Layers[i].Entries[normalized]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func doctorRoleOverrides(lane string, roles []string, ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	seen := map[string]bool{}
 	for _, role := range roles {
@@ -1687,7 +1717,7 @@ func doctorRoleOverrides(lane string, roles []string, ctx *core.Config, env plat
 		}
 		roleArgs := "role." + role + ".args"
 		groupArgs := "lane." + lane + ".args"
-		if core.Cfg(ctx, core.NormalizeKey(roleArgs), "", env) != "" && core.Cfg(ctx, core.NormalizeKey(groupArgs), "", env) != "" {
+		if doctorConfigKeyPresent(ctx, core.NormalizeKey(roleArgs), env) && core.Cfg(ctx, core.NormalizeKey(groupArgs), "", env) != "" {
 			printRoleOverride(roleArgs, groupArgs, ctx, env, s)
 		}
 		laneKind := core.Cfg(ctx, core.LaneKey(lane, "kind"), "", env)
@@ -1916,7 +1946,7 @@ func doctorCodexNetwork(ctx *core.Config, env platform.Env, cwd string, s *Say) 
 		args := spawn.ConfigNativeArgs("codex", res.Lane, role, ctx, env, cwd, nil)
 		if len(dispatch.SandboxNotes("codex", args, res.Approvals)) > 1 {
 			key := "role." + role + ".args"
-			if res.Lane != "" && core.Cfg(ctx, core.NormalizeKey(key), "", env) == "" {
+			if res.Lane != "" && !doctorConfigKeyPresent(ctx, core.NormalizeKey(key), env) {
 				key = "lane." + res.Lane + ".args"
 			}
 			s.Warning(fmt.Sprintf("config: %s runs on codex without network: it cannot open a local port, so the UI and e2e tests do not run (listen EPERM); set %s=-c sandbox_workspace_write.network_access=true, or run the e2e yourself", role, key))
@@ -2140,7 +2170,7 @@ func doctorWorkerCwds(ctx *core.Config, svc transport.Services, env platform.Env
 // suggestion of copies_dir.go, the project-only warning below and the
 // socket-path length check on the effective copies root.
 func doctorCopiesDirAdvice(ctx *core.Config, env platform.Env, cwd string, s *Say) {
-	doctorCopiesDir(ctx, env, s)
+	doctorCopiesDir(ctx, env, cwd, s)
 	doctorCopiesDirProjectOnly(ctx, env, s)
 	doctorCopiesSocket(ctx, env, cwd, s)
 }

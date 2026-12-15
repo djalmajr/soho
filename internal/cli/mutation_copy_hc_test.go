@@ -64,7 +64,7 @@ func TestMutationCopyHCNativeRun(t *testing.T) {
 				args = append(args, "--print-path")
 			}
 			code, out, stderr := runMutationCopyCmd(t, f, f.source, nil, args...)
-			if code != 0 || stderr != "" {
+			if code != 0 {
 				t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
 			}
 			rows, err := core.ReadCopies(sd)
@@ -81,6 +81,9 @@ func TestMutationCopyHCNativeRun(t *testing.T) {
 			}
 			if out != want {
 				t.Fatalf("stdout=%q want=%q", out, want)
+			}
+			if stderr != mutationCopySizeLine(row.Path) {
+				t.Fatalf("stderr=%q; want only the SOH-441 size line for %q", stderr, row.Path)
 			}
 			for name, data := range map[string]string{".gitignore": "ignored.txt\n", "tracked.txt": "modified\n", "new.txt": "new\n", "sub/deep.txt": "deep\n", ".agents/soho.conf": "mutation_copy_exclude=configured.txt\n"} {
 				got, err := os.ReadFile(filepath.Join(row.Path, name))
@@ -302,6 +305,7 @@ func TestMutationCopyHCRegistrationFallback(t *testing.T) {
 					t.Fatalf("queue=%q", raw)
 				}
 			}
+			want += mutationCopySizeLine(dest)
 			if code != 0 || out != dest+"\n" || stderr != want {
 				t.Fatalf("exit=%d stdout=%q stderr=%q want=%q", code, out, stderr, want)
 			}

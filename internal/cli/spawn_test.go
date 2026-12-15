@@ -61,7 +61,7 @@ func TestSpawnEntryCatchJavaScriptCases(t *testing.T) {
 		var out, errOut strings.Builder
 		platform.Stdout, platform.Stderr = &out, &errOut
 		t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
-		code := Run([]string{"spawn", "implementer"}, env)
+		code := Run([]string{"spawn", "implementer", "--kind", "grok"}, env) // an explicit kind keeps the SOH-507 guidance line out of this passthrough case
 		if code != 29 || errOut.Len() != 0 || out.Len() != 0 {
 			t.Fatalf("exit=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 		}

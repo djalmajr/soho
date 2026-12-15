@@ -805,6 +805,9 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				}
 			}
 		}
+		if !modeLocal && validationWouldCreate(root, env) {
+			_, _ = fmt.Fprintf(platform.Stdout, "# would create: %s\n", validationFilePath(root))
+		}
 		return
 	}
 	if !modeLocal {
@@ -875,6 +878,9 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 			_, _ = fmt.Fprintln(platform.Stdout, "soho: setup: the versioned Claude Code and Codex hooks call soho; anyone who opens a clone in those assistants without soho installed (a teammate, a contributor, an assistant run in CI) sees a hook error on every prompt; 'soho setup --guard-hooks' (needs sh) keeps those hooks quiet there, and 'soho setup --local' keeps them out of the repository")
 		}
 	}
+	// SOH-255: after the block and hooks, the canonical setup creates a
+	// missing VALIDATION.md from the template; --local never reaches here.
+	ensureValidationFile(root, env)
 	writeCanonicalStateIgnore(ctx, env, cwd, cache)
 	_, _ = fmt.Fprintf(platform.Stdout, "state dir ignored: %s/\n", core.StateDirSetting(ctx, env, cwd))
 	_, _ = fmt.Fprintln(platform.Stdout, "note: Claude Code, Codex and pi run the peer checks; Grok and agy only read the instruction file.")
