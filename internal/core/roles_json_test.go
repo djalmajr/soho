@@ -145,7 +145,11 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 			if open < 0 || !strings.HasSuffix(from, ")") {
 				return ""
 			}
-			return from[open+2 : len(from)-1]
+			switch layer := from[open+2 : len(from)-1]; layer {
+			case "project", "user", "session":
+				return layer
+			}
+			return ""
 		}
 		if got("kind_layer") != wantLayer(fromFields[2]) || got("model_layer") != wantLayer(fromFields[3]) || got("effort_layer") != wantLayer(fromFields[4]) {
 			t.Fatalf("roles[%d] layers diverge:\ngot   kind_layer=%q model_layer=%q effort_layer=%q\nwant kind_layer=%q model_layer=%q effort_layer=%q (from %q)",
@@ -175,5 +179,24 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 	again, againErr := capture(t, func() { CmdRoles(env, repo) })
 	if againErr != "" || again != textOut {
 		t.Fatalf("roles text changed after the JSON run: %q vs %q", again, textOut)
+	}
+}
+
+// SOH-497 review F1: only a configuration layer is a layer; a fallback origin
+// such as model.<kind>.worker (defaults) or (builtin) shows none.
+func TestRoleJSONLayerLiteralOrigins(t *testing.T) {
+	for from, want := range map[string]string{
+		"role config (session)":        "session",
+		"lane build (project)":         "project",
+		"role config (user)":           "user",
+		"model.grok.worker (defaults)": "",
+		"model.codex.worker (builtin)": "",
+		"effort.grok (env)":            "",
+		"role file":                    "",
+		"":                             "",
+	} {
+		if got := roleJSONLayer(from); got != want {
+			t.Errorf("roleJSONLayer(%q) = %q, want %q", from, got, want)
+		}
 	}
 }

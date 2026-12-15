@@ -202,7 +202,7 @@ export function roleOrigin(row) {
   }
   const layer = row.kind_from === "role" ? (row.kind_layer ?? "")
     : row.model_from === "role" ? (row.model_layer ?? "")
-    : (row.kind_layer || row.model_layer || "");
+    : "";
   return { inherits: false, layer };
 }
 

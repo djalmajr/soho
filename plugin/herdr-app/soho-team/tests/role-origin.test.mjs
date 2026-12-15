@@ -46,6 +46,37 @@ test("E2 roleOrigin: the deciding layer is the role's, never the group's", () =>
     "");
 });
 
+test("F1.1 roleOrigin: group kind with fallback defaults model carries no layer", () => {
+  assert.deepEqual(
+    M.roleOrigin({ kind_from: "group", model_from: "model.grok.worker (defaults)", kind_layer: "project", model_layer: "defaults" }),
+    { inherits: false, layer: "" });
+});
+
+test("F1.2 roleOrigin: role file kind with fallback defaults model carries no layer", () => {
+  assert.deepEqual(
+    M.roleOrigin({ kind_from: "role file", model_from: "model.grok.worker (defaults)", kind_layer: "", model_layer: "defaults" }),
+    { inherits: false, layer: "" });
+});
+
+test("F1.3 roleOrigin: default kind with group model carries no layer", () => {
+  assert.deepEqual(
+    M.roleOrigin({ kind_from: "default", model_from: "group", kind_layer: "", model_layer: "project" }),
+    { inherits: false, layer: "" });
+});
+
+test("F1.4 roleOrigin: role user model with fallback defaults kind keeps user layer", () => {
+  assert.deepEqual(
+    M.roleOrigin({ kind_from: "default", model_from: "role", kind_layer: "", model_layer: "user" }),
+    { inherits: false, layer: "user" });
+  assert.equal(M.roleLayerLabel(M.roleOrigin({ kind_from: "default", model_from: "role", kind_layer: "", model_layer: "user" }).layer), "usuário");
+});
+
+test("F1.5 roleOrigin: both group inherits with no layer", () => {
+  assert.deepEqual(
+    M.roleOrigin({ kind_from: "group", model_from: "group", kind_layer: "project", model_layer: "project" }),
+    { inherits: true, layer: "" });
+});
+
 test("E2 roleOrigin: defaults and role file carry no layer", () => {
   assert.deepEqual(M.roleOrigin({ kind_from: "default", model_from: "default" }),
     { inherits: false, layer: "" });
@@ -147,6 +178,19 @@ test("E3 row: usuário and raw layers render, defaults render no label", () => {
   const plain = textOf("role-planner");
   assert.ok(plain.includes("codex · sol"));
   assert.ok(!/projeto|usuário|sessão/.test(plain), `defaults show no layer label: ${plain}`);
+});
+
+test("E3 row: fallback model origins F1.1-F1.3 show kind and model with no layer label", () => {
+  const groupFallback = { ...overriding, role: "fallbackg", kind_from: "group", model_from: "model.grok.worker (defaults)", kind_layer: "project", model_layer: "defaults" };
+  const roleFileFallback = { ...overriding, role: "fallbackr", kind_from: "role file", model_from: "model.grok.worker (defaults)", kind_layer: "", model_layer: "defaults" };
+  const defaultKindGroupModel = { ...overriding, role: "fallbackd", kind_from: "default", model_from: "group", kind_layer: "", model_layer: "project" };
+  const app = appFor([groupFallback, roleFileFallback, defaultKindGroupModel]);
+  const textOf = (id) => stringsOf(findRecord(V.renderList(app, T, fakeCx()), id)).join(" | ");
+  for (const [id, label] of [["role-fallbackg", "F1.1"], ["role-fallbackr", "F1.2"], ["role-fallbackd", "F1.3"]]) {
+    const text = textOf(id);
+    assert.ok(text.includes("codex · sol"), `${label} row shows its kind and model: ${text}`);
+    assert.ok(!/projeto|usuário|sessão|defaults/.test(text), `${label} row shows no layer label: ${text}`);
+  }
 });
 
 test("E3 row: narrow grouped and narrow list keep herda and the layer label", () => {

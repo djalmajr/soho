@@ -512,9 +512,11 @@ func roleJSONSource(from string) string {
 	}
 }
 
-// roleJSONLayer is the layer inside the trailing parentheses of a raw
-// origin ("role config (session)" -> "session", "lane build (project)"
-// -> "project"), or "" when the origin carries none (defaults, role file).
+// roleJSONLayer is the configuration layer inside the trailing parentheses
+// of a raw origin ("role config (session)" -> "session", "lane build
+// (project)" -> "project"), or "" when the origin names no configuration
+// layer: a role file, or a fallback such as "model.grok.worker (defaults)"
+// or "(builtin)", which no project, user or session file decided.
 func roleJSONLayer(from string) string {
 	if !strings.HasSuffix(from, ")") {
 		return ""
@@ -523,7 +525,11 @@ func roleJSONLayer(from string) string {
 	if open < 0 {
 		return ""
 	}
-	return from[open+2 : len(from)-1]
+	switch layer := from[open+2 : len(from)-1]; layer {
+	case "project", "user", "session":
+		return layer
+	}
+	return ""
 }
 
 // rolesJSONArray is the single projection behind the legacy roles JSON and
