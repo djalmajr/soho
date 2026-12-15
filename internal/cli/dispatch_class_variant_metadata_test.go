@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/dispatch"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
@@ -371,6 +373,68 @@ func TestDispatchClassVariantsMetadata(t *testing.T) {
 			t.Fatalf("review sidecar recorded class_variant_ids = %#v", got)
 		}
 	})
+}
+
+// TestDispatchClassVariantsNotReceivedKeepsAttemptRole covers SOH-651:
+// the not-received rewrite of an attempt whose sidecar path was taken
+// over by a concurrent dispatch with the same brief digest keeps the
+// first attempt's own role and publishes none of the other dispatch's
+// class-variant IDs, in both orders; an uncontended attempt keeps its
+// own role and IDs (the control).
+func TestDispatchClassVariantsNotReceivedKeepsAttemptRole(t *testing.T) {
+	const digest = "digest-shared"
+	run := func(t *testing.T, firstRole string, firstIDs []string, secondRole string, secondIDs []string, attemptRole string) map[string]any {
+		t.Helper()
+		dir := t.TempDir()
+		sd := filepath.Join(dir, "sd")
+		for _, sub := range []string{"wait", "briefs"} {
+			if err := os.MkdirAll(filepath.Join(sd, sub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sidecar := filepath.Join(sd, "briefs", "worker-20260101T000000.dispatch.json")
+		if err := writeDispatchSidecarAttempt(dispatchAuthorContext{}, sidecar, "pi", "model", "high", "task", digest, "session", firstRole, firstIDs); err != nil {
+			t.Fatal(err)
+		}
+		if secondRole != "" {
+			if err := writeDispatchSidecarAttempt(dispatchAuthorContext{}, sidecar, "pi", "model", "high", "task", digest, "session", secondRole, secondIDs); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out, errText bytes.Buffer
+		oldOut, oldErr := platform.Stdout, platform.Stderr
+		platform.Stdout, platform.Stderr = &out, &errText
+		code := dispatchNotReceived("worker", attemptRole, "pi", "composed.md", "", "task", sd, sidecar, "", "model", "high", "session", digest, platform.Env{}, false, false, "no evidence", "3")
+		platform.Stdout, platform.Stderr = oldOut, oldErr
+		if code != 15 {
+			t.Fatalf("code=%d out=%s stderr=%s", code, out.String(), errText.String())
+		}
+		return readClassVariantSidecar(t, sidecar)
+	}
+	for _, tc := range []struct {
+		name                  string
+		firstRole, secondRole string
+		firstIDs, secondIDs   []string
+		attemptRole           string
+		wantIDs               []string
+	}{
+		{name: "implementer overwritten by scouter", firstRole: "implementer", firstIDs: []string{"F2.1"}, secondRole: "scouter", secondIDs: []string{"F4.2"}, attemptRole: "implementer"},
+		{name: "scouter overwritten by implementer", firstRole: "scouter", firstIDs: []string{"F4.2"}, secondRole: "implementer", secondIDs: []string{"F2.1"}, attemptRole: "scouter"},
+		{name: "uncontended control keeps its IDs", firstRole: "implementer", firstIDs: []string{"F2.1"}, attemptRole: "implementer", wantIDs: []string{"F2.1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			side := run(t, tc.firstRole, tc.firstIDs, tc.secondRole, tc.secondIDs, tc.attemptRole)
+			if got := side["role"]; got != tc.attemptRole {
+				t.Fatalf("role = %v, want the attempt's own %q", got, tc.attemptRole)
+			}
+			if got := decodeClassVariantIDs(t, side); !slices.Equal(got, tc.wantIDs) {
+				t.Fatalf("class_variant_ids = %#v, want %#v", got, tc.wantIDs)
+			}
+			if got := side["arrival"]; got != "not-received" {
+				t.Fatalf("arrival = %v, want not-received", got)
+			}
+		})
+	}
 }
 
 // reopenRecordCorrection records a composed brief whose Brief section is
