@@ -28,6 +28,8 @@ Before adding a test, answer four questions; a test without the answers does not
 
 A new test or gate counts only after you have seen it fail once, and a test for a bug must fail on the code before the fix, for the reason the bug gives. A test that breaks when the structure changes and the behavior does not is checking the implementation: rewrite it. These do not count as coverage: a test with no real assertion, a value compared with itself, a copied fixture or list, an expected value produced by the code under test, a mock that implements the behavior being checked.
 
+A test opens its resource through the same path production uses — database mode, flags and initialization order — and cites in the report the production line it mirrors. Every negative assertion ("does not happen", "stays empty") has a mutant that breaks it.
+
 When the brief requires mutations, every behavior promised in its title or `Expected result` needs a test that fails under a named mutation. Check that each title promise appears in `Expected result` and that each result has a stable ID such as `[E1]` on both the result and its entry under `Mutations`. In the report, link each ID to the mutation, the failing test and the passing restored control. Mark any missing link or unrun proof `[partial]`. A brief without a behavioral claim may use a sole `n/a: <reason>` in `Expected result`.
 </worth>
 
