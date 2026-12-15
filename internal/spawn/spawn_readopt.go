@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
@@ -19,11 +20,20 @@ import (
 // registry, instead of opening a new worker and losing its context.
 //
 // It reports true when the re-adopt finished the spawn (the caller returns).
-// A failed check for a live released worker is a refusal (exit 2, nothing
-// opened, registry untouched), never a silent fresh spawn. A pane that is
-// gone drops its registry row, warns once and falls through to the ordinary
-// spawn. Without both flags — or without a registry row for the name — it
-// does nothing and today's behavior (including the orphan warning) is kept.
+// Every registry row for the name is considered in file order: a gone or
+// renamed pane drops its row (with the gone warning) and the next row is
+// tried; the first row that passes every check is adopted. When no row
+// passes, a live released worker's first failed check is a refusal (exit 2,
+// nothing opened, registry untouched), never a silent fresh spawn. Without
+// both flags — or without a registry row for the name — it does nothing and
+// today's behavior (including the orphan warning) is kept.
+//
+// The adopted roster row is the row `release` kept in the registry at
+// release time, restored byte-for-byte (extended columns included): the
+// registry row without a stored roster line (released by an older soho)
+// cannot prove its opening settings and is refused. Explicitly passed
+// opening settings (--model, --effort, --approvals, --mcp, --kind, user args
+// after --) must equal the stored row's; unset flags never refuse.
 //
 // Lifetime: the roster row is written first and the registry row removed
 // second (ReleasedPanesForget). A crash between them leaves a stale registry
@@ -43,14 +53,13 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 		return false
 	}
 	released := core.ReleasedPanes(ctx, env, cwd)
-	var row *core.ReleasedPane
-	for i := range released {
-		if released[i].Name == o.name {
-			row = &released[i]
-			break
+	candidates := []core.ReleasedPane{}
+	for _, row := range released {
+		if row.Name == o.name {
+			candidates = append(candidates, row)
 		}
 	}
-	if row == nil {
+	if len(candidates) == 0 {
 		return false
 	}
 	if core.RosterLine(sd, o.name) != "" {
@@ -70,66 +79,128 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 		}
 		core.DieFriction(fmt.Sprintf("spawn: released worker '%s' cannot be re-adopted: agent list failed (%s); release it with --close or pick another name", o.name, text.SanitizeCause(cause)), 4, "", "spawn")
 	}
-	var live *transport.Terminal
-	for i := range reply.Value {
-		if reply.Value[i].PaneID == row.Pane {
-			live = &reply.Value[i]
-			break
+	firstFailure := ""
+	for _, row := range candidates {
+		var live *transport.Terminal
+		for i := range reply.Value {
+			if reply.Value[i].PaneID == row.Pane {
+				live = &reply.Value[i]
+				break
+			}
 		}
-	}
-	if live == nil || live.Name != o.name {
-		// The released terminal is gone (or its pane now carries another
-		// agent, which is never adopted): drop the stale row and spawn
-		// normally with one warning.
+		if live == nil || live.Name != o.name {
+			// The released terminal is gone (or its pane now carries another
+			// agent, which is never adopted): drop the stale row, warn once
+			// per dropped row and try the next row for this name.
+			core.ReleasedPanesForget(ctx, env, cwd, row.Pane)
+			Warn(fmt.Sprintf("spawn: released worker '%s' (%s) is gone; starting a new worker", o.name, row.Pane), ctx, env, "spawn")
+			continue
+		}
+		failure := ""
+		liveCwd := live.Cwd
+		if liveCwd == "" {
+			liveCwd = live.CurrentCwd
+		}
+		liveKind := kinds.KindFromProgramHints(live.ProgramHints)
+		if liveKind == "" {
+			liveKind = row.Kind
+		}
+		switch {
+		case live.State != "idle" && live.State != "done":
+			failure = "busy"
+		case !readoptSamePath(liveCwd, o.cwd):
+			failure = fmt.Sprintf("cwd differs (%s vs %s)", liveCwd, o.cwd)
+		case liveKind != kind:
+			failure = fmt.Sprintf("kind differs (%s vs %s)", liveKind, kind)
+		case env.Get("SOHO_TRANSPORT") == "hc" && !readoptNativeParent(svc, env, live):
+			failure = "not a child of this terminal"
+		}
+		fields := []string(nil)
+		if failure == "" && row.Row == "" {
+			failure = "released before its settings were kept"
+		}
+		if failure == "" {
+			fields = strings.Split(row.Row, "\t")
+			failure = readoptSettingsFailure(o, row, fields, kind, liveKind, lane, modelChoice, ctx, env, cwd)
+		}
+		if failure != "" {
+			if firstFailure == "" {
+				firstFailure = failure
+			}
+			continue
+		}
+		if ompReadOnly {
+			finishAdmission()
+		}
+		// Restore exactly the roster row kept at release (extended columns
+		// included), keeping the pane, kind and cwd of the live terminal.
+		core.RosterAppend(sd, fields)
 		core.ReleasedPanesForget(ctx, env, cwd, row.Pane)
-		Warn(fmt.Sprintf("spawn: released worker '%s' (%s) is gone; starting a new worker", o.name, row.Pane), ctx, env, "spawn")
-		return false
-	}
-	if live.State != "idle" && live.State != "done" {
-		refuse("busy")
-	}
-	liveCwd := live.Cwd
-	if liveCwd == "" {
-		liveCwd = live.CurrentCwd
-	}
-	if !readoptSamePath(liveCwd, o.cwd) {
-		refuse(fmt.Sprintf("cwd differs (%s vs %s)", liveCwd, o.cwd))
-	}
-	liveKind := kinds.KindFromProgramHints(live.ProgramHints)
-	if liveKind == "" {
-		liveKind = row.Kind
-	}
-	if liveKind != kind {
-		refuse(fmt.Sprintf("kind differs (%s vs %s)", liveKind, kind))
-	}
-	if env.Get("SOHO_TRANSPORT") == "hc" {
-		caller := svc.Runtime.Caller().PaneID
-		if caller == "" {
-			caller = env.Get("HC_TERMINAL_ID")
+		sameTreeEditors(o.name, o.role, liveCwd, sd, env, cwd, ctx)
+		family := fieldAt(fields, 4)
+		if family == "" {
+			family = kinds.AgentFamily(kind, fieldAt(fields, 8))
 		}
-		if !live.ParentKnown || live.Parent != caller {
-			refuse("not a child of this terminal")
+		out := jsonjs.O("name", o.name, "pane_id", row.Pane, "kind", kind, "role", o.role, "family", family, "reused", true, "readopted", true, "effort", defaultValue(fieldAt(fields, 14), "default"), "model", defaultValue(fieldAt(fields, 8), "default"), "model_choice", modelChoice, "approvals", defaultValue(fieldAt(fields, 9), "auto"), "mcp", fieldAt(fields, 15), "agent_args", fieldAt(fields, 13), "status", "reused")
+		_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
+		return true
+	}
+	if firstFailure != "" {
+		refuse(firstFailure)
+	}
+	return false
+}
+
+// readoptNativeParent reports whether a native Core terminal is a child of
+// the calling terminal.
+func readoptNativeParent(svc transport.Services, env platform.Env, live *transport.Terminal) bool {
+	caller := svc.Runtime.Caller().PaneID
+	if caller == "" {
+		caller = env.Get("HC_TERMINAL_ID")
+	}
+	return live.ParentKnown && live.Parent == caller
+}
+
+// readoptSettingsFailure checks the stored roster row against the live
+// terminal and the caller's explicit opening settings. It returns "" when
+// the row may be restored. A setting counts as explicit when the flag was
+// passed: --model is labelled "flag" by the model choice, --kind survives
+// unresolved in o.kind, user args after -- are o.native, and --effort,
+// --approvals and --mcp set their own flag bits, so a flag equal to the
+// role's default still counts. Unset flags never fail.
+func readoptSettingsFailure(o spawnOptions, row core.ReleasedPane, fields []string, kind, liveKind, lane, modelChoice string, ctx *core.Config, env platform.Env, cwd string) string {
+	if len(fields) < 16 || fields[0] != row.Name || fields[1] != row.Pane {
+		return fmt.Sprintf("stored row identity differs (%s/%s vs %s/%s)", fieldAt(fields, 0), fieldAt(fields, 1), row.Name, row.Pane)
+	}
+	storedKind := fields[2]
+	if o.kind != "" && o.kind != storedKind {
+		return fmt.Sprintf("kind differs (%s vs %s)", storedKind, o.kind)
+	}
+	if modelChoice == "flag" && o.model != fields[8] {
+		return fmt.Sprintf("model differs (%s vs %s)", fields[8], o.model)
+	}
+	if o.effortSet {
+		want := o.effort
+		if want != "" {
+			want = clampSpawnEffort(want, kind, core.Cfg(ctx, "max_effort", "max", env))
+		}
+		if want != fields[14] {
+			return fmt.Sprintf("effort differs (%s vs %s)", fields[14], want)
 		}
 	}
-	if ompReadOnly {
-		finishAdmission()
+	if o.approvalsSet && o.approvals != fields[9] {
+		return fmt.Sprintf("approvals differs (%s vs %s)", fields[9], o.approvals)
 	}
-	workerCwd := liveCwd
-	native := ""
-	if o.launchProfile.Name != "" || kind == "omp" {
-		native = o.nativeArgsSnapshot
-	} else {
-		native = ConfigNativeArgs(kind, lane, o.role, ctx, env, cwd, nil)
+	if o.mcpSet && core.McpCanonical(o.mcp) != fields[15] {
+		return fmt.Sprintf("mcp differs (%s vs %s)", fields[15], core.McpCanonical(o.mcp))
 	}
-	// The roster row a fresh spawn of this worker would write, keeping the
-	// pane, kind and cwd of the live terminal.
-	fields := []string{o.name, row.Pane, kind, o.role, kinds.AgentFamily(kind, o.model), boolInt(false), workerCwd, core.NowStamp(platform.Now()), o.model, defaultValue(o.approvals, "auto"), o.role, lane, boolText(burst), native, o.effort, o.mcp}
-	core.RosterAppend(sd, fields)
-	core.ReleasedPanesForget(ctx, env, cwd, row.Pane)
-	sameTreeEditors(o.name, o.role, workerCwd, sd, env, cwd, ctx)
-	out := jsonjs.O("name", o.name, "pane_id", row.Pane, "kind", kind, "role", o.role, "family", kinds.AgentFamily(kind, o.model), "reused", true, "readopted", true, "effort", defaultValue(o.effort, "default"), "model", defaultValue(o.model, "default"), "model_choice", modelChoice, "approvals", defaultValue(o.approvals, "auto"), "agent_args", native, "status", "reused")
-	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
-	return true
+	if storedKind != liveKind {
+		return fmt.Sprintf("kind differs (%s vs %s)", storedKind, liveKind)
+	}
+	if len(o.native) > 0 {
+		return fmt.Sprintf("args differs (%s vs %s)", fields[13], strings.Join(o.native, " "))
+	}
+	return ""
 }
 
 // readoptSamePath compares two directories the way dispatch compares a
