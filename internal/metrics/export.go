@@ -36,9 +36,9 @@ var exportForKeys = []string{"kind", "model", "effort", "family"}
 
 // exportItemsKeys are the only keys kept from the input `items` object (the
 // done/partial/skipped counters part 1 writes, env for environment-limited
-// items, DJA-340, and origins for the finding origin counts, DJA-684
+// items, DJA-340, decisions for SOH-750 decision items, and origins for the finding origin counts, DJA-684
 // slice B, projected to exportOriginsKeys).
-var exportItemsKeys = []string{"done", "partial", "skipped", "env", "origins"}
+var exportItemsKeys = []string{"done", "partial", "skipped", "env", "decisions", "origins"}
 
 // exportOriginsKeys are the only keys kept from the input `items.origins`
 // object (the finding origin counts; a class slug never reaches the
