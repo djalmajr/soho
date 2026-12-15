@@ -2170,7 +2170,7 @@ func doctorWorkerCwds(ctx *core.Config, svc transport.Services, env platform.Env
 // suggestion of copies_dir.go, the project-only warning below and the
 // socket-path length check on the effective copies root.
 func doctorCopiesDirAdvice(ctx *core.Config, env platform.Env, cwd string, s *Say) {
-	doctorCopiesDir(ctx, env, s)
+	doctorCopiesDir(ctx, env, cwd, s)
 	doctorCopiesDirProjectOnly(ctx, env, s)
 	doctorCopiesSocket(ctx, env, cwd, s)
 }

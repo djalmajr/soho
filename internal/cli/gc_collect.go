@@ -83,24 +83,19 @@ func gcCollectListingFor(svc transport.Services) gcCollectListing {
 	if termsRep.Err != nil || !termsRep.Valid {
 		return gcCollectListing{}
 	}
-	// An empty pane list beside live runtime terminals is inconsistent:
-	// every live terminal occupies a pane, so the pane read failed
-	// silently (the legacy list answers empty on failure) and absence
-	// from it proves nothing (F4).
-	if len(panesRep.Value) == 0 && len(termsRep.Value) > 0 {
-		return gcCollectListing{}
-	}
 	listing := gcCollectListing{panes: map[string]bool{}, ok: true}
 	for _, view := range panesRep.Value {
 		if view.PaneID != "" {
 			listing.panes[view.PaneID] = true
 		}
 	}
+	live := 0
 	for _, term := range termsRep.Value {
 		switch term.NativeState {
 		case "finished", "gone", "closed":
 			continue
 		}
+		live++
 		cwd := term.CurrentCwd
 		if cwd == "" {
 			cwd = term.Cwd
@@ -118,6 +113,15 @@ func gcCollectListingFor(svc transport.Services) gcCollectListing {
 		if term.PaneID != "" {
 			listing.panes[term.PaneID] = true
 		}
+	}
+	// An empty pane list beside live runtime terminals is inconsistent:
+	// every live terminal occupies a pane, so the pane read failed
+	// silently (the legacy list answers empty on failure) and absence
+	// from it proves nothing (F4). Only live terminals count here: a
+	// listing of finished terminals alone occupies no pane, so it is
+	// treated like an empty runtime listing (SOH-746).
+	if len(panesRep.Value) == 0 && live > 0 {
+		return gcCollectListing{}
 	}
 	return listing
 }

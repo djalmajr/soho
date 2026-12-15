@@ -94,7 +94,8 @@ func TestWorkerStateRegistryValues(t *testing.T) {
 					if !strings.Contains(raw, "\n"+want+"\t") || !strings.Contains(raw, "\t"+owner+"\tp-worker\t") || !strings.Contains(stderr, "queued for the orchestrator") {
 						t.Fatalf("queue=%q stderr=%q want destination=%q owner=%q", raw, stderr, want, owner)
 					}
-				} else if stderr != "" {
+				} else if stderr != "" && !(command == "mutation-copy" && stderr == mutationCopySizeLine(copyDir)) {
+					// SOH-441: mutation-copy prints exactly its size line.
 					t.Fatalf("new warning: %q", stderr)
 				}
 				if command == "procs" {

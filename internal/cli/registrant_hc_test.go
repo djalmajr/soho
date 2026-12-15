@@ -202,6 +202,15 @@ func registrantExpect(t *testing.T, target registrantTarget, env platform.Env, o
 	if code != 0 || out != wantOut {
 		t.Fatalf("%s: code=%d out=%q (want %q) err=%q", target.cmd, code, out, wantOut, errOut)
 	}
+	// SOH-441: mutation-copy also prints its size line on stderr; it must
+	// appear exactly once, and the ownerless checks below read the rest.
+	if target.cmd == "mutation-copy" {
+		size := mutationCopySizeLine(strings.TrimSuffix(out, "\n"))
+		if strings.Count(errOut, size) != 1 {
+			t.Fatalf("%s: stderr=%q; want the size line %q exactly once", target.cmd, errOut, size)
+		}
+		errOut = strings.Replace(errOut, size, "", 1)
+	}
 	gotOwner, gotPane, origin := target.row(t)
 	if gotOwner != owner || gotPane != pane || origin != target.origin {
 		t.Fatalf("%s: row owner=%q pane=%q origin=%q; want owner=%q pane=%q origin=%q", target.cmd, gotOwner, gotPane, origin, owner, pane, target.origin)
@@ -557,7 +566,7 @@ func TestRegistrationLegacyDyingLookupKeepsPreviousBehavior(t *testing.T) {
 		}
 		dest := filepath.Join(f.tmp, "soho-mutation-legacy-copy")
 		code, out, errOut := runMutationCopyCmd(t, f, f.source, platform.Env{"SOHO_REGISTRY_DIR": registry, "SOHO_AGENT": "worker"}, "--source", f.source, "--dest", dest, "--print-path")
-		if code != 0 || out != dest+"\n" || errOut != "mutation-copy: copy not registered (herdr pane current failed (exit 1)); remove it yourself when done\n" {
+		if code != 0 || out != dest+"\n" || errOut != "mutation-copy: copy not registered (herdr pane current failed (exit 1)); remove it yourself when done\n"+mutationCopySizeLine(dest) {
 			t.Fatalf("code=%d out=%q err=%q; want the copy printed and 'copy not registered'", code, out, errOut)
 		}
 		if rows, err := core.ReadCopies(registry); err != nil || len(rows) != 0 {
