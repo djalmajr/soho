@@ -18,7 +18,7 @@ func TestAcceptedHeadingsWarning(t *testing.T) {
 	}
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
 	got := BriefLintFindings(file, ctx, platform.Env{"SOHO_BRIEF_LINT_ALIASES": "Goal=Pedido do dono|Goal|objetivo"}, BriefLintOptions{}).MissingMessage
-	want := "brief " + file + " is missing sections: [Goal] [Forbidden] — the worker does not know what the slice is for; nothing keeps the worker out of other files — accepted headings: Goal: Goal, Objetivo, Meta, Pedido do dono; Forbidden: Forbidden, Non-goals, Constraints, Proibido, Proibidos, Fora do escopo, Restrições; add your own with brief_lint_aliases=<Section>=<Heading>|<Heading>"
+	want := "brief " + file + " is missing sections: [Goal] [Forbidden] — the worker does not know what the slice is for; nothing keeps the worker out of other files — accepted headings: soho lint --aliases lists them"
 	if got != want {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
@@ -45,8 +45,14 @@ func TestPaddedAliasListedAsItMatches(t *testing.T) {
 	if err := os.WriteFile(missing, []byte("## Expected result\nDone\n## Owned files\n- a.go\n## Forbidden\nx\n## Report\nNo commit.\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := BriefLintFindings(missing, ctx, env, BriefLintOptions{}).MissingMessage; !strings.Contains(got, "Goal: Goal, Objetivo, Meta, Pedido do dono;") {
-		t.Fatalf("listed spelling: %q", got)
+	if got := BriefLintFindings(missing, ctx, env, BriefLintOptions{}).MissingMessage; !strings.Contains(got, "missing sections: [Goal]") {
+		t.Fatalf("missing Goal: %q", got)
+	}
+	// SOH-593: the spelling is listed by `soho lint --aliases`, not the warning.
+	sections2, _ := ParseBriefLintAliases("Goal= Pedido do dono")
+	listed := strings.Join(BriefAcceptedHeadings(sections2), "\n")
+	if !strings.Contains(listed, "Goal: Goal, Objetivo, Meta, Pedido do dono\n") {
+		t.Fatalf("listed spelling: %q", listed)
 	}
 	pasted := filepath.Join(dir, "pasted.md")
 	if err := os.WriteFile(pasted, []byte("##  Pedido do dono\nDo it\n## Expected result\nDone\n## Owned files\n- a.go\n## Forbidden\nx\n## Report\nNo commit.\n"), 0600); err != nil {

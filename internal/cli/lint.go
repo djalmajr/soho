@@ -21,11 +21,19 @@ const lintOwnedFilesRoleHint = "; a read-only role needs none: soho lint %s --ro
 func cmdLint(args []string, ctx *core.Config, env platform.Env, cwd string) int {
 	brief := ""
 	briefSeen := false
+	showAliases := false
 	role, agent := "implementer", ""
 	explicitRole, explicitAgent := false, false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch arg {
+		case "--aliases":
+			// SOH-593: list the accepted section headings and stop; the
+			// missing-section warning names this flag instead of the list.
+			if showAliases {
+				platform.DieFriction(lintUsage, 2)
+			}
+			showAliases = true
 		case "--role", "--agent":
 			// A flag value is an argument, never a help token or another flag:
 			// -h, --help and anything else starting with - are usage errors.
@@ -50,6 +58,13 @@ func cmdLint(args []string, ctx *core.Config, env platform.Env, cwd string) int 
 			}
 			briefSeen, brief = true, arg
 		}
+	}
+	if showAliases {
+		aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
+		for _, line := range dispatch.BriefAcceptedHeadings(aliases) {
+			fmt.Fprintln(platform.Stdout, line)
+		}
+		return 0
 	}
 	if brief == "" {
 		platform.DieFriction(lintUsage, 2)

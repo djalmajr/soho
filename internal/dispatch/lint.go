@@ -232,7 +232,10 @@ func BriefMissingSections(body string, readOnly bool, aliases map[string][]strin
 	}
 	var missing strings.Builder
 	for _, label := range checks {
-		if !hasBriefSectionHeading(body, label, aliases) && !(label == "Forbidden" && hasForbiddenLabel(body)) {
+		// SOH-593: a read-only role's Questions/Perguntas or What to check/
+		// O que conferir section satisfies Expected result for that role
+		// only; an edit role still needs the real heading.
+		if !hasBriefSectionHeading(body, label, aliases) && !(label == "Forbidden" && hasForbiddenLabel(body)) && !(label == "Expected result" && readOnly && hasReadOnlyExpectedResultHeading(body)) {
 			fmt.Fprintf(&missing, " [%s]", label)
 		}
 	}
@@ -256,33 +259,11 @@ func MissingSectionsReasons(missing string) string {
 	return strings.Join(reasons, "; ")
 }
 
-// missingAcceptedHeadings renders only standard missing sections, deduplicated
-// using the same normalization as heading matching.
-func missingAcceptedHeadings(missing string, aliases map[string][]string) string {
-	var sections []string
-	for _, match := range missingSectionPattern.FindAllStringSubmatch(missing, -1) {
-		label := match[1]
-		if _, ok := briefSectionHeadings[label]; !ok {
-			continue
-		}
-		seen := map[string]bool{}
-		var headings []string
-		for _, group := range [][]string{briefSectionHeadings[label], briefSectionPortugueseHeadings[label], aliases[label]} {
-			for _, heading := range group {
-				key := normalizeBriefHeading(heading)
-				if key != "" && !seen[key] {
-					seen[key] = true
-					headings = append(headings, heading)
-				}
-			}
-		}
-		sections = append(sections, label+": "+strings.Join(headings, ", "))
-	}
-	if len(sections) == 0 {
-		return ""
-	}
-	return "accepted headings: " + strings.Join(sections, "; ") + "; add your own with brief_lint_aliases=<Section>=<Heading>|<Heading>"
-}
+// SOH-593: the missing-section warning stays one line: it names the
+// missing sections and the command that lists the accepted headings
+// (`soho lint --aliases`, BriefAcceptedHeadings) instead of spelling the
+// whole alias list out on every brief.
+const missingAcceptedHeadingsHint = "accepted headings: soho lint --aliases lists them"
 
 // FailureMatrixMissing checks only a level 1-3 Failure matrix section.
 func FailureMatrixMissing(body string) []string {
@@ -728,7 +709,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// is the way to own nothing, so only a section with none of the three
 	// warns; an empty section warns too. This one is a strict refusal, unlike
 	// the per-item warnings above.
-	if !options.ReadOnly && ownedLines != nil && !gittree.InheritsPrevious(body) && !gittree.OwnedSectionDeclaresScope(ownedLines, lintTree) {
+	if !options.ReadOnly && ownedLines != nil && !gittree.InheritsPrevious(body) && !gittree.OwnedSectionDeclaresScopeAnchored(ownedLines, lintTree) {
 		message := fmt.Sprintf("brief %s: Owned files names no path; list paths or globs, write '- inherit: previous brief', or write '- None.' when the slice edits no file", brief)
 		result.Warnings = append(result.Warnings, message)
 		result.UnseenPaths = append(result.UnseenPaths, message)
@@ -790,6 +771,12 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	if warning := sohoForbiddenPathsWarning(brief, body, aliases); warning != "" {
 		result.Warnings = append(result.Warnings, warning)
 	}
+	// SOH-542: a Type: docs brief names its canonical sources so each
+	// legal, license or product term can be checked at the source.
+	// Warning only, for edit and read-only roles alike, never a refusal.
+	if BriefType(body) == "docs" && !hasCanonicalSourcesLine(body) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has Type: docs and no 'Canonical sources:' line: name the canonical source of each legal, license or product term (LICENSE, legal pages, i18n, code)", brief))
+	}
 	if !options.ReadOnly {
 		result.Warnings = append(result.Warnings, TypeSectionWarnings(brief, body)...)
 		// SOH-530: for the same edit-role briefs whose Type: requires a
@@ -849,8 +836,8 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	if reasons := MissingSectionsReasons(missingList); reasons != "" {
 		message += " — " + reasons
 	}
-	if accepted := missingAcceptedHeadings(missing, aliases); accepted != "" {
-		message += " — " + accepted
+	if hasStandardMissingSection(missing) {
+		message += " — " + missingAcceptedHeadingsHint
 	}
 	if result.MissingMessage != "" {
 		result.MissingMessage += "; "
@@ -1307,8 +1294,11 @@ func briefHeadingLevel(line string) int {
 // historical root stat warning, which never refuses. A file at the root
 // counts as a candidate, and a directory at the root is folder scope.
 func ownedItemLintWarnings(brief, tree string, lines []string, env platform.Env) (warnings, faults []string) {
-	messages := gittree.OwnedItemLintMessages(lines, tree)
-	bareNames := gittree.OwnedBareNames(lines, tree)
+	// SOH-593: the lint reads an item's backticked path only when the item
+	// is anchored by a path at its start; a backticked name inside a
+	// parenthesized note (or after prose) is not a path item.
+	messages := gittree.OwnedItemLintMessagesAnchored(lines, tree)
+	bareNames := gittree.OwnedBareNamesAnchored(lines, tree)
 	warnings = make([]string, 0, len(messages)+len(bareNames))
 	for _, message := range messages {
 		warnings = append(warnings, fmt.Sprintf("brief %s: Owned files item %s", brief, message))

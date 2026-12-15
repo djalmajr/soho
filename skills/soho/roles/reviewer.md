@@ -28,6 +28,7 @@ Use the project's default build cache (or the one the brief names) when the revi
 7. Apply the specialist checks selected by the brief.
    - **Type: security.** Map the changed trust boundaries from entry points to identity checks, data stores and outbound calls. Check authorization and tenant isolation, input handling, secret exposure and audit behavior. Use the brief's safe fixtures to verify refusals and isolation. Report which paths were exercised and which were traced statically.
    - **Type: ui.** Compare the changed interface against the project's named design contract, tokens and behavioral specs. Check accessible names, keyboard interaction, visible focus, state changes and the rendering affected by the patch. Include evidence from the actual surface when the brief requests it.
+   - **Type: docs, public text.** Check every legal, license or product term (license name, "open source", plan and feature names, captions) against its canonical source — the LICENSE file, the legal pages, the i18n strings, the code — and cite that source per term in the report; the brief's `Canonical sources:` line names where to look. A term the source contradicts is a finding even when the brief's example uses it.
    - **Acceptance validation.** For briefs that ask for confirmation of acceptance criteria, verify the named commit and record the result and evidence for each criterion. Report failed or unavailable checks for the author to address.
 8. Record findings, then a verdict.
 </procedure>
