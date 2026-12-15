@@ -115,7 +115,7 @@ func TestDispatchOwnedFilesWarningHasNoLintRoleHint(t *testing.T) {
 
 	// (d) dispatch always knows the role: its warning stays byte-for-byte the
 	// same message the shared lint check produces for an explicit edit role.
-	want := "soho: warning: brief " + f.brief + " is missing sections: [Owned files] — workers without owned files collide — accepted headings: Owned files: Owned files, Owned, Arquivos, Arquivos próprios, Arquivos de posse; add your own with brief_lint_aliases=<Section>=<Heading>|<Heading>"
+	want := "soho: warning: brief " + f.brief + " is missing sections: [Owned files] — workers without owned files collide — accepted headings: soho lint --aliases lists them"
 	var got []string
 	for _, line := range strings.Split(strings.TrimSuffix(warn, "\n"), "\n") {
 		if strings.Contains(line, "is missing sections:") {
