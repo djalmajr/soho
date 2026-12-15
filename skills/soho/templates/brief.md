@@ -92,6 +92,7 @@ Do not choose. Mark the item `partial`, list the gap and the options you see und
 
 <!-- read-only roles (the reviewers, the inspector) may omit this section; the dispatch lint skips it for them -->
 <!-- One path per line, no brace expansion: `src/lib/{a,b}.ts` is two lines. -->
+<!-- `- inherit: <absolute path to a brief>` copies that brief's Owned files entries at dispatch (backtick the path when it contains spaces); a nested inherit there is dropped with a warning. -->
 - `path/to/file.ts` — what changes here
 - `path/to/new-file.test.ts` — new
 

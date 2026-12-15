@@ -751,6 +751,25 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		core.DieFriction("could not read brief: "+brief, 2, frictionLogPath, "dispatch")
 	}
 	briefRaw := platform.DecodeText(briefBytes)
+	// SOH-427: expand "- inherit: <path>" Owned directives textually,
+	// before composing, so every consumer of the composed brief (the
+	// audit, scope readers) sees plain paths and the shared Owned reader
+	// stays untouched. A target that cannot be read or has no entries
+	// drops its directive line: under brief_lint=warn dispatch warns and
+	// sends, under strict it refuses with exit 2 before any send.
+	{
+		aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
+		expanded, inheritWarnings, inheritFailures := dispatch.ExpandInheritOwned(brief, briefRaw, aliases)
+		briefRaw = expanded
+		if mode := core.Cfg(ctx, "brief_lint", "warn", env); mode != "off" {
+			if mode == "strict" && len(inheritFailures) > 0 {
+				core.DieFriction(strings.Join(inheritFailures, "; ")+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+			}
+			for _, warning := range inheritWarnings {
+				core.Warn(warning, frictionLogPath, "dispatch")
+			}
+		}
+	}
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
 	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
@@ -837,9 +856,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	var amendmentBody string
 	if amend {
 		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
-		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody)})
+		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody), ExpandedBody: briefRaw})
 	} else {
-		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
+		lintOptions := dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env)
+		lintOptions.ExpandedBody = briefRaw
+		findings = dispatch.BriefLintFindings(brief, ctx, env, lintOptions)
 	}
 	if findings.Mode != "off" {
 		for _, w := range findings.Warnings {
