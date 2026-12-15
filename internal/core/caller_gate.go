@@ -45,7 +45,15 @@ func CallerCheckMode(ctx *Config, env platform.Env) string {
 // session check (DJA-406) found: the two Claude Code sessions when no
 // continued-in record links them, and the one other pane that shows this
 // process's session. The suggestion is only text; no pane is ever switched.
+// nativeOtherTerminalReason is the hcbackend other-terminal mismatch
+// reason (SOH-224, hcbackend.CallerReasonOtherTerminal); the legacy
+// transports never produce it.
+const nativeOtherTerminalReason = "native caller in another terminal"
+
 func callerGateLine(res herdr.CallerCheck) string {
+	if res.Reason == nativeOtherTerminalReason && res.ShownIn != "" {
+		return fmt.Sprintf("HC_TERMINAL_ID='%s' claims this process runs in it, but its process tree reaches terminal '%s'; the id was inherited from another process, such as a forked session. ", res.Pane, res.ShownIn)
+	}
 	if res.Reason == herdr.CallerReasonSharedCodexExecutor {
 		return SharedCodexCallerDescription(res.Pane, res.CodexSession, res.ShownIn)
 	}
@@ -136,7 +144,9 @@ func callerGateWithState(command string, ctx *Config, env platform.Env, cwd stri
 		return
 	}
 	fix := callerGateFix
-	if check.Reason == herdr.CallerReasonSharedCodexExecutor {
+	if check.Reason == nativeOtherTerminalReason {
+		fix = " Run soho from the terminal that hosts this agent, or set caller_check=warn"
+	} else if check.Reason == herdr.CallerReasonSharedCodexExecutor {
 		fix = " For intentional nested codex exec, caller_check=warn is available."
 	}
 	logFile := ""
