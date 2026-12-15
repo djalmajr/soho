@@ -45,11 +45,13 @@ func TestSoh435DoctorWarnsUnregisteredAndCwdGoneChildren(t *testing.T) {
 	}
 	idle := `"status":{"state":"idle","app":"codex"}`
 	working := `"status":{"state":"working","app":"codex"}`
+	fgGone := fmt.Sprintf(`"status":{"state":"idle","app":"codex"},"foreground":{"name":"codex","cwd":%q}`, gone)
 	listing := `{"terminals":[` + strings.Join([]string{
 		term("t2", "reg-idle", `"t1"`, root, idle),
 		term("t3", "reg-gone", `"t1"`, gone, idle),
 		term("t4", "stray", `"t1"`, root, idle),
 		term("t5", "stray-gone", `"t1"`, gone, idle),
+		term("t12", "stray-fg-gone", `"t1"`, root, fgGone),
 		term("t6", "child-shell", `"t1"`, root, `"foreground":{"name":"zsh"}`),
 		term("t7", "wake-w1", `"t1"`, root, idle),
 		term("t8", "unknown-parent", `42`, root, idle),
@@ -72,6 +74,7 @@ func TestSoh435DoctorWarnsUnregisteredAndCwdGoneChildren(t *testing.T) {
 		"warn   orphan terminal: 'reg-gone' (t3, idle) is not in the roster (released without --close; its cwd no longer exists); close it with: soho release reg-gone --close",
 		"warn   orphan terminal: 'stray' (t4, idle) is not in the roster or the released registry; close it by hand with: hc kill t4 && hc rm t4",
 		"warn   orphan terminal: 'stray-gone' (t5, idle) is not in the roster or the released registry; its cwd no longer exists; close it by hand with: hc kill t5 && hc rm t5",
+		"warn   orphan terminal: 'stray-fg-gone' (t12, idle) is not in the roster or the released registry; its cwd no longer exists; close it by hand with: hc kill t12 && hc rm t12",
 		"warn   orphan terminal: 'reg-working' (t10, working) is not in the roster; close it with: soho release reg-working --close",
 	}, "\n") + "\n"
 	if out.String() != want {
