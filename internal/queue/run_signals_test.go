@@ -528,6 +528,112 @@ func TestMaxHoldStopGraceSignalKillsGroup(t *testing.T) {
 	waitPidGone(t, payloadPid, "TERM-ignoring payload")
 }
 
+// --- SOH-697 F2: SIGINT to soho during the background grace kills
+// the group and exits 130 (the background SIGTERM arm is above) ---
+
+func TestMaxHoldStopGraceSIGINTKillsGroup(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	pidFile := filepath.Join(p, "sigint.pid")
+	script := fmt.Sprintf(`trap "" INT TERM; echo $$ > %q; while :; do sleep 0.2; done`, pidFile)
+	args := []string{"run", "--label", "grace-sigint", "--max-hold", "1s", "--stop", "--", "sh", "-c", script}
+	q := startMaxHoldQueueRun(t, p, qdir, 0, 0, 5000, args)
+	payloadPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, pidFile)))
+	t.Cleanup(func() { killRecordedPid(payloadPid) })
+	deadline := time.Now().Add(9 * time.Second)
+	for !strings.Contains(q.stderr(), "grace-sigint passed max hold 1s; stopping it") {
+		if time.Now().After(deadline) {
+			t.Fatalf("stopping line never appeared; stderr=%q", q.stderr())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Let the monitor enter the grace (inGrace) before signalling.
+	time.Sleep(100 * time.Millisecond)
+	sigAt := time.Now()
+	q.signal(t, syscall.SIGINT)
+	var code int
+	select {
+	case err := <-q.done:
+		code = exitCodeOf(t, err)
+	case <-time.After(3 * time.Second):
+		killRecordedPid(payloadPid)
+		<-q.done
+		t.Fatalf("soho did not return promptly after SIGINT during the grace (stderr=%q)", q.stderr())
+	}
+	if elapsed := time.Since(sigAt); elapsed >= 2*time.Second {
+		t.Fatalf("returned %s after SIGINT during the grace, want <2s", elapsed)
+	}
+	if code != 130 {
+		t.Fatalf("code=%d stderr=%q, want 130 (the signal path's result for SIGINT)", code, q.stderr())
+	}
+	waitPidGone(t, payloadPid, "INT-ignoring payload")
+}
+
+// --- SOH-697 F2: SIGTERM to soho alone during the foreground grace
+// kills the payload pid only and exits 143 promptly (the grace here
+// is 5s, so a missing interrupt arm returns 124 after the grace) ---
+
+func TestRunTTYMaxHoldStopGraceSignalForegroundSIGTERM(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	script := "BIN=$1; QDIR=$2; P=$3\n" + `sleep 30 & echo $! > "$P/sib.pid"
+` +
+		`SOHO_MAXHOLD_HELPER=1 TEST_MAXHOLD_DIR=$QDIR TEST_MAXHOLD_TTY=1 TEST_MAXHOLD_GRACE_MS=5000 MH_TRAP=1 MH_LABEL=fgracesig MH_PIDFILE=$P/payload.pid "$BIN" -test.run=^TestMaxHoldQueueRunHelper$ -test.count=1 &
+SOHO=$!
+echo $SOHO > "$P/soho.pid"
+wait $SOHO
+echo $? > "$P/code"
+sleep 30`
+	proc := startShellStarter(t, p, qdir, script)
+	fgBefore := ttyForeground(t, proc.master)
+	if fgBefore != proc.cmd.Process.Pid {
+		t.Fatalf("foreground = %d, want starter shell group %d (soho must run in the foreground job)", fgBefore, proc.cmd.Process.Pid)
+	}
+	sibPid := recordPid(t, filepath.Join(p, "sib.pid"))
+	sohoPid := recordPid(t, filepath.Join(p, "soho.pid"))
+	payloadPid := recordPid(t, filepath.Join(p, "payload.pid"))
+	if pgid := psField(t, sohoPid, "pgid"); pgid != fgBefore {
+		t.Fatalf("soho pgid = %d, want the foreground group %d (foreground mode premise)", pgid, fgBefore)
+	}
+	waitRunningLine(t, proc, "fgracesig")
+	deadline := time.Now().Add(9 * time.Second)
+	for !strings.Contains(proc.stderr(), "fgracesig passed max hold 1s; stopping it") {
+		if time.Now().After(deadline) {
+			t.Fatalf("stopping line never appeared; stderr=%q", proc.stderr())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Let the monitor enter the grace (inGrace) before signalling.
+	time.Sleep(100 * time.Millisecond)
+	sigAt := time.Now()
+	if err := syscall.Kill(sohoPid, syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM soho pid %d: %v", sohoPid, err)
+	}
+	codePath := filepath.Join(p, "code")
+	var code string
+	for {
+		data, _ := os.ReadFile(codePath)
+		code = strings.TrimSpace(string(data))
+		if code != "" {
+			break
+		}
+		if time.Since(sigAt) > 3*time.Second {
+			t.Fatalf("soho did not return promptly after SIGTERM during the foreground grace (stderr=%q)", proc.stderr())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if elapsed := time.Since(sigAt); elapsed >= 2*time.Second {
+		t.Fatalf("returned %s after SIGTERM during the grace, want <2s (5s grace)", elapsed)
+	}
+	if code != "143" {
+		t.Fatalf("code=%q stderr=%q, want 143 (the signal path's result for SIGTERM)", code, proc.stderr())
+	}
+	waitPidGone(t, payloadPid, "foreground payload")
+	if err := syscall.Kill(sibPid, 0); err != nil {
+		t.Fatalf("sibling pid %d was signalled by the foreground grace interrupt: %v", sibPid, err)
+	}
+}
+
 // --- SOH-687 E4: the background foregrounding sentence is in the help ---
 
 func TestQueueUsageBackgroundForegroundSentence(t *testing.T) {

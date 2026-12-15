@@ -339,9 +339,25 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 					}
 					signalTarget(syscall.SIGKILL)
 				}
+				// drainGrace records a grace signal the forwarder
+				// already queued but the select below lost to a
+				// simultaneous done/expiry, so the outcome keeps
+				// the signal's 128+signal instead of 124. A
+				// pending signal is drained without blocking; the
+				// kill it triggers is a no-op on a dead payload.
+				drainGrace := func() bool {
+					select {
+					case s := <-graceInterrupt:
+						killOnSignal(s)
+						return true
+					default:
+						return false
+					}
+				}
 				if fg {
 					select {
 					case <-done:
+						drainGrace()
 						return
 					case s := <-graceInterrupt:
 						killOnSignal(s)
@@ -350,8 +366,12 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 					}
 					select {
 					case <-done:
+						drainGrace()
 						return
 					default:
+					}
+					if drainGrace() {
+						return
 					}
 					signalTarget(syscall.SIGKILL)
 					return
@@ -370,6 +390,7 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 					case <-leaderDone:
 						leaderDone = nil
 						if syscall.Kill(-pid, 0) != nil {
+							drainGrace()
 							return
 						}
 					case s := <-graceInterrupt:
@@ -379,9 +400,13 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 						graceExpired = true
 					case <-ticker.C:
 						if syscall.Kill(-pid, 0) != nil {
+							drainGrace()
 							return
 						}
 					}
+				}
+				if drainGrace() {
+					return
 				}
 				if syscall.Kill(-pid, 0) == nil {
 					forwardToGroup(pid, syscall.SIGKILL)
