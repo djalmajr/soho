@@ -981,3 +981,21 @@ func TestDoctorDiscardedModelsUseTheEffectiveModelsList(t *testing.T) {
 		t.Fatalf("control warnings=%q\nwant        %q", out.String(), want)
 	}
 }
+
+// [E5] (SOH-549) On Windows doctor warns that workers run without
+// worker-exit supervision; on other platforms it prints nothing.
+func TestSoh549DoctorWindowsUnsupervisedWarns(t *testing.T) {
+	var win, other strings.Builder
+	doctorWindowsUnsupervised(&Say{Out: &win}, "windows")
+	doctorWindowsUnsupervised(&Say{Out: &other}, "darwin")
+	want := "warn   on Windows workers run without worker-exit supervision: no launch receipt and no cooperative close when the worker exits\n"
+	if win.String() != want {
+		t.Fatalf("windows doctor=%q, want %q", win.String(), want)
+	}
+	if other.String() != "" {
+		t.Fatalf("darwin doctor=%q, want silence", other.String())
+	}
+	if got := windowsUnsupervisedWarning("linux"); got != "" {
+		t.Fatalf("linux warning=%q, want empty", got)
+	}
+}

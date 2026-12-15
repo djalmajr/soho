@@ -192,6 +192,53 @@ func TestConfigGetUnknownKeyAndUsage(t *testing.T) {
 	}
 }
 
+func TestConfigGetGateKeysPrintProjectLayerOnly(t *testing.T) {
+	// gate.preflight and gate.queue are project keys: the gate reads
+	// only the project layer, so config get prints exactly that -
+	// nothing for a user-only or environment-only preflight, and
+	// off for a user-only or environment-only queue.
+	t.Run("user_only", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "gate_preflight=user-cmd\ngate_queue=on\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "gate.preflight"}, env, cwd)
+		if code != 0 || out != "\n" || errOut != "" {
+			t.Fatalf("gate.preflight code=%d out=%q err=%q, want empty", code, out, errOut)
+		}
+		code, out, errOut = runIn(t, []string{"config", "get", "gate.queue"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("gate.queue code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+	t.Run("env_only", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		env["SOHO_GATE_PREFLIGHT"] = "env-cmd"
+		env["SOHO_GATE_QUEUE"] = "on"
+		code, out, errOut := runIn(t, []string{"config", "get", "gate.preflight"}, env, cwd)
+		if code != 0 || out != "\n" || errOut != "" {
+			t.Fatalf("gate.preflight code=%d out=%q err=%q, want empty", code, out, errOut)
+		}
+		code, out, errOut = runIn(t, []string{"config", "get", "gate.queue"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("gate.queue code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+	t.Run("project_file", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "gate_preflight=user-cmd\ngate_queue=off\n")
+		env["SOHO_GATE_PREFLIGHT"] = "env-cmd"
+		env["SOHO_GATE_QUEUE"] = "off"
+		writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "gate_preflight=project-cmd\ngate_queue=on\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "gate.preflight"}, env, cwd)
+		if code != 0 || out != "project-cmd\n" || errOut != "" {
+			t.Fatalf("gate.preflight code=%d out=%q err=%q, want project-cmd", code, out, errOut)
+		}
+		code, out, errOut = runIn(t, []string{"config", "get", "gate.queue"}, env, cwd)
+		if code != 0 || out != "on\n" || errOut != "" {
+			t.Fatalf("gate.queue code=%d out=%q err=%q, want on", code, out, errOut)
+		}
+	})
+}
+
 func TestConfigGetUnreadableUserFileDiesLikeTheJob(t *testing.T) {
 	// A directory where the user file belongs cannot be read as a file on
 	// any platform, root included (a chmod 0 file stays readable on
