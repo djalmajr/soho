@@ -636,6 +636,219 @@ sleep 30`
 
 // --- SOH-687 E4: the background foregrounding sentence is in the help ---
 
+// --- SOH-737 E3/F1: only a signal recorded at/after grace start beats 124 ---
+//
+// Signals are placed in sigCh (the existing runChild seam) while the
+// payload -- which traps TERM/INT away -- is still running. The
+// forwarder records each interrupting signal (before forwarding)
+// with a monotonic stamp; the monitor publishes the grace-start
+// stamp with inGrace. A pre-grace signal the payload ignores and
+// survives through the max-hold SIGTERM keeps the documented 124
+// when the payload exits during the grace; a signal recorded during
+// the grace yields its 128+signal instead.
+func runSoh737Child(t *testing.T, script string, maxHold, sigAt time.Duration, sig os.Signal) childOutcome {
+	t.Helper()
+	oldGrace := maxHoldStopGrace
+	maxHoldStopGrace = 5 * time.Second
+	t.Cleanup(func() { maxHoldStopGrace = oldGrace })
+	req := runRequest{
+		label:      "soh737-race",
+		argv:       []string{"sh", "-c", script},
+		maxHold:    maxHold,
+		hasMaxHold: true,
+		stop:       true,
+	}
+	sigCh := make(chan os.Signal, 4)
+	// syncBuffer: the max-hold monitor and the exec copy goroutine both
+	// write stderr while the payload lives (SOH-737 review F1).
+	var outBuf, errBuf syncBuffer
+	done := make(chan childOutcome, 1)
+	go func() {
+		done <- runChild(req, t.TempDir(), testenv.CleanEnv(t), nil, sigCh, &outBuf, &errBuf, false, maxHold)
+	}()
+	time.Sleep(sigAt)
+	if sig != nil {
+		sigCh <- sig
+	}
+	select {
+	case out := <-done:
+		return out
+	case <-time.After(8 * time.Second):
+		t.Fatalf("runChild did not return (stderr=%q)", errBuf.String())
+		return childOutcome{}
+	}
+}
+
+func TestSoh737PreGraceSignalKeeps124(t *testing.T) {
+	cases := []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"SIGTERM", syscall.SIGTERM},
+		{"SIGINT", syscall.SIGINT},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Signal at 50ms, max hold at 150ms: recorded before the
+			// grace starts, ignored by the payload, which exits 7
+			// during the grace. Documented result: 124.
+			out := runSoh737Child(t, `trap "" TERM INT; sleep 0.6; exit 7`, 150*time.Millisecond, 50*time.Millisecond, tc.sig)
+			if out.code != 124 {
+				t.Fatalf("code=%d, want 124 (pre-grace ignored signal; payload exited 7 during grace)", out.code)
+			}
+		})
+	}
+}
+
+func TestSoh737DuringGraceSignalYieldsSignalCode(t *testing.T) {
+	cases := []struct {
+		name string
+		sig  syscall.Signal
+		want int
+	}{
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGINT", syscall.SIGINT, 130},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Signal at 300ms: the grace started at the 150ms max
+			// hold, so the recording is stamped after grace start
+			// and its 128+signal beats 124.
+			out := runSoh737Child(t, `trap "" TERM INT; sleep 0.6; exit 7`, 150*time.Millisecond, 300*time.Millisecond, tc.sig)
+			if out.code != tc.want {
+				t.Fatalf("code=%d, want %d (during-grace %s), not 124", out.code, tc.want, tc.name)
+			}
+		})
+	}
+}
+
+func TestSoh737PreGraceSignalExitsBeforeMaxHoldKeepsPayloadCode(t *testing.T) {
+	// Signal at 50ms, payload exits 7 at ~100ms, max hold at 2s: the
+	// stop never fires, so the payload's own code stands.
+	out := runSoh737Child(t, `trap "" TERM INT; sleep 0.1; exit 7`, 2*time.Second, 50*time.Millisecond, syscall.SIGTERM)
+	if out.code != 7 {
+		t.Fatalf("code=%d, want 7 (payload exited before the max hold)", out.code)
+	}
+}
+
+func TestSoh737SighupDuringGraceNotCredited(t *testing.T) {
+	// SIGHUP forwards but is never an interrupting record: during the
+	// grace it earns no credit and the stop still reports 124.
+	out := runSoh737Child(t, `trap "" TERM INT HUP; sleep 0.6; exit 7`, 150*time.Millisecond, 300*time.Millisecond, syscall.SIGHUP)
+	if out.code != 124 {
+		t.Fatalf("code=%d, want 124 (SIGHUP during grace is not credited)", out.code)
+	}
+}
+
+// TestSoh737CreditedSignalGraceQualifier pins the stamp comparison:
+// a record at or before the grace-start stamp is pre-grace, one
+// after it is credited, and no record earns nothing.
+func TestSoh737CreditedSignalGraceQualifier(t *testing.T) {
+	pack := func(seq uint64, sig syscall.Signal) uint64 { return seq<<8 | uint64(sig) }
+	cases := []struct {
+		name    string
+		packed  uint64
+		grace   uint64
+		wantSig syscall.Signal
+		wantOk  bool
+	}{
+		{"pre_grace_stamp", pack(1, syscall.SIGTERM), 2, 0, false},
+		{"at_grace_start_stamp", pack(2, syscall.SIGTERM), 2, 0, false},
+		{"during_grace_stamp", pack(3, syscall.SIGTERM), 2, syscall.SIGTERM, true},
+		{"during_grace_sigint", pack(4, syscall.SIGINT), 2, syscall.SIGINT, true},
+		{"no_record", 0, 2, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSig, gotOk := creditedSignal(tc.packed, tc.grace)
+			if gotSig != tc.wantSig || gotOk != tc.wantOk {
+				t.Fatalf("creditedSignal(packed=%d, grace=%d) = (%d, %v), want (%d, %v)", tc.packed, tc.grace, gotSig, gotOk, tc.wantSig, tc.wantOk)
+			}
+		})
+	}
+}
+
+// TestSoh737DrainRecorded covers both drain windows of SOH-737:
+// a signal still buffered as done closes (the forwarder's drain)
+// and a signal arriving after the forwarder exited (the final
+// drain). Both call drainRecorded; discarding instead of
+// recording in the helper fails both subtests.
+func TestSoh737DrainRecorded(t *testing.T) {
+	t.Run("buffered_as_done_closes", func(t *testing.T) {
+		sigCh := make(chan os.Signal, 4)
+		sigCh <- syscall.SIGTERM
+		sigCh <- syscall.SIGINT
+		var got []os.Signal
+		drainRecorded(sigCh, func(s os.Signal) bool { got = append(got, s); return true })
+		if len(got) != 2 || got[0] != syscall.SIGTERM || got[1] != syscall.SIGINT {
+			t.Fatalf("recorded=%v, want [SIGTERM SIGINT]", got)
+		}
+		if len(sigCh) != 0 {
+			t.Fatalf("sigCh still holds %d signals after drain", len(sigCh))
+		}
+	})
+	t.Run("after_forwarder_exit", func(t *testing.T) {
+		sigCh := make(chan os.Signal, 4)
+		var got []os.Signal
+		record := func(s os.Signal) bool { got = append(got, s); return true }
+		// The forwarder's done-close drain runs first and finds
+		// nothing; the signal lands only afterwards, and the
+		// final drain (same helper) must still record it.
+		drainRecorded(sigCh, record)
+		sigCh <- syscall.SIGTERM
+		drainRecorded(sigCh, record)
+		if len(got) != 1 || got[0] != syscall.SIGTERM {
+			t.Fatalf("recorded=%v, want [SIGTERM]", got)
+		}
+	})
+}
+
+// --- SOH-737 E4/F2: a grace signal kills the whole group, grandchild included ---
+
+func TestSoh737GraceSignalKillsGrandchildGroup(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	gcFile := filepath.Join(p, "gc.pid")
+	leaderFile := filepath.Join(p, "leader.pid")
+	script := fmt.Sprintf(`trap "" TERM; ( trap "" TERM; while :; do sleep 0.2; done ) & echo $! > %q; echo $$ > %q; while :; do sleep 0.2; done`, gcFile, leaderFile)
+	args := []string{"run", "--label", "soh737-gc", "--max-hold", "1s", "--stop", "--", "sh", "-c", script}
+	q := startMaxHoldQueueRun(t, p, qdir, 0, 0, 5000, args)
+	gcPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, gcFile)))
+	leaderPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, leaderFile)))
+	t.Cleanup(func() { killRecordedPid(gcPid); killRecordedPid(leaderPid) })
+	if gcPid <= 1 || leaderPid <= 1 || gcPid == leaderPid {
+		t.Fatalf("gc=%d leader=%d, want two distinct live pids", gcPid, leaderPid)
+	}
+	deadline := time.Now().Add(9 * time.Second)
+	for !strings.Contains(q.stderr(), "soh737-gc passed max hold 1s; stopping it") {
+		if time.Now().After(deadline) {
+			t.Fatalf("stopping line never appeared; stderr=%q", q.stderr())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	sigAt := time.Now()
+	q.signal(t, syscall.SIGTERM)
+	var code int
+	select {
+	case err := <-q.done:
+		code = exitCodeOf(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("soho did not return promptly after SIGTERM during the grace (stderr=%q)", q.stderr())
+	}
+	if elapsed := time.Since(sigAt); elapsed >= 2*time.Second {
+		t.Fatalf("returned %s after SIGTERM during the grace, want <2s (5s grace)", elapsed)
+	}
+	if code != 143 {
+		t.Fatalf("code=%d stderr=%q, want 143", code, q.stderr())
+	}
+	// The discriminating F2 assertion: the TERM-ignoring grandchild
+	// in the payload's group is gone. Killing only the leader
+	// (forwardToPid) leaves it alive here, well before grace expiry.
+	waitPidGone(t, gcPid, "TERM-ignoring grandchild")
+	waitPidGone(t, leaderPid, "TERM-ignoring leader")
+}
+
 func TestQueueUsageBackgroundForegroundSentence(t *testing.T) {
 	const sentence = "A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 	if !strings.Contains(QueueUsage, sentence) {

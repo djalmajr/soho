@@ -2767,6 +2767,7 @@ func startHcAgent(ctx *core.Config, o *spawnOptions, kind string, env platform.E
 
 func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string, svc transport.Services) {
 	rt := svc.Terminal
+	warnWindowsUnsupervised(runtime.GOOS, kind, env, o.registryDir)
 	base := o.name
 	// A managed channel is prepared before terminal.run, from the caller's
 	// private state dir, and is attached only to this launch's actual argv.
@@ -2781,6 +2782,31 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// again below, before the first terminal.run.
 	workerJail := stageWorkerJail(o)
 	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
+	// SOH-571: a worker-exit that dies before its launch receipt is retried
+	// with a new terminal and a new root; the failed attempt is preserved
+	// for inspection, never closed or removed. spawn_retries bounds the
+	// retries (default 2, 0 off).
+	maxWorkerExitRetries := core.SpawnRetries(ctx, env)
+	workerExitRetriesUsed := 0
+	var failedWorkerExitTerminals []string
+	// retryWorkerExit preserves the failed attempt named in the warning,
+	// waits, prepares the next attempt's root and renames o.name so the
+	// next terminal.run does not collide with the preserved one. It
+	// reports false only when no free name remains.
+	retryWorkerExit := func(failedAddress string) bool {
+		failedWorkerExitTerminals = append(failedWorkerExitTerminals, failedAddress)
+		step := workerExitStepReached(kind, workerSession)
+		warnHcStartup(o, env, fmt.Sprintf("spawn: managed worker-exit terminal %s left for inspection: %s; step reached: %s; retrying with a new terminal (attempt %d of %d)", failedAddress, failedAddress, step, workerExitRetriesUsed+2, maxWorkerExitRetries+1))
+		time.Sleep(spawnRetryDelay(workerExitRetriesUsed))
+		workerExitRetriesUsed++
+		workerSession = prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
+		next, found := nextHcName(o.name, env)
+		if !found {
+			return false
+		}
+		o.name = next
+		return true
+	}
 	// The crush isolated layers and the model pin are created here, after
 	// every guard and profile validation has refused what cannot launch and
 	// before the first terminal.run attempt: a refused or reused spawn
@@ -2993,7 +3019,21 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			}
 			o.pane = rep.Value
 			if workerSession != nil {
-				joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
+				if failure := joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance); failure != nil {
+					if failure.retryable() && workerExitRetriesUsed < maxWorkerExitRetries {
+						failedSession := workerSession
+						recordWorkerExit(o.registryDir, rep.Value, failedSession)
+						if retryWorkerExit(rep.Value) {
+							continue
+						}
+						core.DieFriction(workerExitFinalMessage(workerExitJoinRefusal(rep.Value, failedSession.Root, failure.detail), kind, failedSession, workerExitRetriesUsed, failedWorkerExitTerminals, o.role, o.model, ctx, env), 4, "", "spawn")
+					}
+					if failure.retryable() {
+						failedWorkerExitTerminals = append(failedWorkerExitTerminals, rep.Value)
+						core.DieFriction(workerExitFinalMessage(workerExitJoinRefusal(rep.Value, workerSession.Root, failure.detail), kind, workerSession, workerExitRetriesUsed+1, failedWorkerExitTerminals, o.role, o.model, ctx, env), 4, "", "spawn")
+					}
+					core.DieFriction(workerExitJoinRefusal(rep.Value, workerSession.Root, failure.detail), 4, "", "spawn")
+				}
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
 			if nativeOMPManaged(kind, env) {
@@ -3064,7 +3104,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			if workerSession != nil {
 				if kind == "codex" {
 					// The dialog may block readiness after the supervisor has published its receipt.
-					joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
+					if failure := joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance); failure != nil {
+						core.DieFriction(workerExitJoinRefusal(rep.Value, workerSession.Root, failure.detail), 4, "", "spawn")
+					}
 				}
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
@@ -3102,7 +3144,23 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// poll. Keep the terminal and its private root for inspection.
 			root := workerSession.Root
 			if rep.Value != "" {
-				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+				failedSession := workerSession
+				recordWorkerExit(o.registryDir, rep.Value, failedSession)
+				// SOH-571 correction: only the departed-before-receipt
+				// start failure retries. A startup timeout with the
+				// worker still live at its dialog, and every other
+				// start failure, returns at once below.
+				retryableStart := workerExitStartFailureRetryable(svc, failedSession, rep.Value, rep.Err)
+				if retryableStart && workerExitRetriesUsed < maxWorkerExitRetries {
+					if retryWorkerExit(rep.Value) {
+						continue
+					}
+					core.DieFriction(workerExitFinalMessage(workerExitRefusal(rep.Value, root), kind, failedSession, workerExitRetriesUsed, failedWorkerExitTerminals, o.role, o.model, ctx, env), 4, "", "spawn")
+				}
+				if retryableStart {
+					failedWorkerExitTerminals = append(failedWorkerExitTerminals, rep.Value)
+					core.DieFriction(workerExitFinalMessage(workerExitRefusal(rep.Value, root), kind, failedSession, workerExitRetriesUsed+1, failedWorkerExitTerminals, o.role, o.model, ctx, env), 4, "", "spawn")
+				}
 				core.DieFriction(workerExitRefusal(rep.Value, root), 4, "", "spawn")
 			}
 			discardManaged()

@@ -395,6 +395,18 @@ func AnalyzeReport(ctx ReportWarningContext) ReportAnalysis {
 	if out.FindingMarks != nil {
 		out.Warnings = append(out.Warnings, FindingMarkWarnings(ctx.Agent, out.FindingMarks.Unmarked)...)
 	}
+	if ctx.Role == "implementer" || ctx.Role == "critical-implementer" {
+		// The citation root is the worker's recorded worktree (or roster
+		// cwd), never this command's cwd: same resolution as wait.
+		pointer := settledReportPointer(ctx.StateDir, ctx.Agent)
+		if root := settledCitationRoot(ctx.StateDir, ctx.Agent, ctx.Report, pointer, ctx.Env); root != "" {
+			out.Warnings = append(out.Warnings, CitationWarnings(ctx.Agent, ctx.Text, root)...)
+		}
+	}
+	if ctx.EditRole {
+		extra := BlockedOwnedWarnings(ctx.Agent, ctx.Text, OwnedFilesFromBrief(composedBriefBody(ctx.StateDir, ctx.Report)))
+		out.Warnings = append(out.Warnings, extra...)
+	}
 
 	body := composedBriefBody(ctx.StateDir, ctx.Report)
 	declared := declaredBriefReview(body)
