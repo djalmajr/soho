@@ -11,7 +11,9 @@ import (
 // (never refuses, not under brief_lint=strict) when the brief lacks the
 // section its Type: line requires, or the Mutations section for backend and
 // security. Read-only roles and amendments (PathsOnly) get no warning; the
-// check reads the brief only.
+// check reads the brief only. SOH-443: `Type: test` (a slice that changes
+// only tests, fixtures or test CI) requires no Risk markers section and
+// Mutations is optional, a mutant list in any section.
 
 type typeSectionSpec struct {
 	title   string // English title: the warning name and the match prefix
@@ -73,13 +75,20 @@ var mutationTypes = map[string]bool{"backend": true, "security": true}
 // security. Warnings only: the caller appends them to Warnings, never to the
 // refusal message.
 func TypeSectionWarnings(briefPath, body string) []string {
+	lines := strings.Split(body, "\n")
+	mask := briefFenceMask(lines)
+	// SOH-443: `test` joins the shared Type vocabulary, but that vocabulary
+	// lives in internal/wait (BriefType); until it lists `test`, this
+	// exemption reads the first Type line itself so a test-only brief is
+	// never asked for Risk markers or Mutations.
+	if firstTypeLineValue(lines, mask) == "test" {
+		return nil
+	}
 	typ := BriefType(body)
 	spec, ok := typeSectionSpecs[typ]
 	if !ok {
 		return nil
 	}
-	lines := strings.Split(body, "\n")
-	mask := briefFenceMask(lines)
 	var out []string
 	check := func(spec typeSectionSpec) {
 		start, end, found := findTypeSection(lines, mask, spec.title, spec.synonym)
@@ -117,6 +126,23 @@ func TypeSectionWarnings(briefPath, body string) []string {
 		check(mutationSectionSpec)
 	}
 	return out
+}
+
+// firstTypeLineValue returns the trimmed value of the first `Type:` line
+// outside fenced code (the line may be indented), or "" when there is
+// none. It mirrors BriefType's first-line rule for the `test` value the
+// shared vocabulary does not list yet (SOH-443).
+func firstTypeLineValue(lines []string, mask []bool) string {
+	for i, line := range lines {
+		if mask[i] {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Type:") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "Type:"))
+		}
+	}
+	return ""
 }
 
 // typeSectionTitleMatches accepts the title, case- and accent-insensitively,
