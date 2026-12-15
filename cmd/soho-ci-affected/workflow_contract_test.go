@@ -100,6 +100,10 @@ func TestSoh739WorkflowContract(t *testing.T) {
 		"HEAD^{tree}",
 		"HEAD^2^{tree}",
 		"check-runs",
+		// SOH-739 F1: the check runs are read on HEAD^2 (parents[1]), and the
+		// pushed commit is fetched with its parents (a depth-1 clone hides them).
+		"/commits/${parents[1]}/check-runs",
+		"git fetch --depth 2 origin \"${{ github.sha }}\"",
 		"go run ./cmd/soho-ci-affected push-decision",
 		"::notice::",
 		"HEAD^2",
@@ -114,6 +118,15 @@ func TestSoh739WorkflowContract(t *testing.T) {
 	// skip too is the E1 mutation).
 	if strings.Contains(check, "startsWith(needs.push-decision.outputs.decision") {
 		t.Errorf("check.yml: no step or job may be gated on the blanket skip decision")
+	}
+	for _, banned := range []string{
+		"/commits/${{ github.sha }}/check-runs",
+		"/commits/${{ github.event.before }}/check-runs",
+		"git fetch --depth 1 origin \"${{ github.sha }}\"",
+	} {
+		if strings.Contains(check, banned) {
+			t.Errorf("check.yml: the push decision must not use %q (SOH-739 F1)", banned)
+		}
 	}
 	// Every work step of the matrix job (checkout, toolchain, cache,
 	// disk, formatting/vet, native, race, disk-after = 8) is gated off

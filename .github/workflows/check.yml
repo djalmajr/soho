@@ -40,7 +40,9 @@ jobs:
           git init -q .
           git config core.autocrlf false
           git remote add origin "https://github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${{ github.sha }}" || true
+          # Depth 2: at depth 1 the pushed commit is the shallow boundary and Git
+          # reports it without parents, which would always decide "run".
+          git fetch --depth 2 origin "${{ github.sha }}" || true
           git checkout -q --detach "${{ github.sha }}" || true
           parents=()
           tokens=$(git rev-list --parents -n 1 HEAD 2>/dev/null || true)
@@ -52,7 +54,9 @@ jobs:
             git fetch -q --depth 1 origin "${parents[1]}" || true
             head2_tree=$(git rev-parse 'HEAD^2^{tree}' 2>/dev/null || true)
           fi
-          checks_json=$(gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs?per_page=100" --jq '{check_runs: [.check_runs[] | {name: .name, status: .status, conclusion: .conclusion}]}' 2>/dev/null || true)
+          checks_json=""
+          # The pull request's matrix ran on HEAD^2, the merged head, not on the pushed merge commit.
+          if (( ${#parents[@]} >= 2 )); then checks_json=$(gh api "repos/${{ github.repository }}/commits/${parents[1]}/check-runs?per_page=100" --jq '{check_runs: [.check_runs[] | {name: .name, status: .status, conclusion: .conclusion}]}' 2>/dev/null || true); fi
           if [[ -z "$checks_json" ]]; then checks_json='{"check_runs":[]}'; fi
           parents_json='[]'
           if (( ${#parents[@]} > 0 )); then parents_json=$(printf '%s\n' "${parents[@]}" | jq -R . | jq -s .); fi
