@@ -23,6 +23,7 @@ const (
 const (
 	KindScopeQuery = "Scope query"
 	KindRemoves    = "Removes"
+	KindChanges    = "Changes"
 	KindSweep      = "Sweep"
 )
 
@@ -38,6 +39,14 @@ type ScopeQuery struct {
 // Removes is one well-formed Removes: line: the 1-based line it was read
 // from and its identifiers, comma-separated and trimmed, in order.
 type Removes struct {
+	Line        int
+	Identifiers []string
+}
+
+// Changes is one well-formed Changes: line (SOH-599): read exactly like a
+// Removes: line, for identifiers whose semantics or contract change instead
+// of disappearing.
+type Changes struct {
 	Line        int
 	Identifiers []string
 }
@@ -64,6 +73,7 @@ type Malformed struct {
 type Scope struct {
 	Queries   []ScopeQuery
 	Removes   []Removes
+	Changes   []Changes
 	Sweep     *Sweep
 	Malformed []Malformed
 }
@@ -92,6 +102,8 @@ func Parse(body string) Scope {
 			parseScopeQuery(i+1, strings.TrimPrefix(line, "Scope query:"), &scope)
 		case strings.HasPrefix(line, "Removes:"):
 			parseRemoves(i+1, strings.TrimPrefix(line, "Removes:"), &scope)
+		case strings.HasPrefix(line, "Changes:"):
+			parseChanges(i+1, strings.TrimPrefix(line, "Changes:"), &scope)
 		case strings.HasPrefix(line, "Sweep:"):
 			parseSweep(i+1, strings.TrimPrefix(line, "Sweep:"), sweepSeen, &scope)
 			sweepSeen = true
@@ -249,6 +261,23 @@ func scopePathspecReason(p string) string {
 // stand: the malformed one never runs in the lint nor enters the probe
 // (SOH-622 decision 1).
 func parseRemoves(line int, value string, scope *Scope) {
+	if identifiers := parseIdentList(line, value, KindRemoves, &scope.Malformed); len(identifiers) > 0 {
+		scope.Removes = append(scope.Removes, Removes{Line: line, Identifiers: identifiers})
+	}
+}
+
+// parseChanges reads one Changes: line (SOH-599) with the same identifier
+// rule as parseRemoves.
+func parseChanges(line int, value string, scope *Scope) {
+	if identifiers := parseIdentList(line, value, KindChanges, &scope.Malformed); len(identifiers) > 0 {
+		scope.Changes = append(scope.Changes, Changes{Line: line, Identifiers: identifiers})
+	}
+}
+
+// parseIdentList reads the comma-separated identifiers of one Removes: or
+// Changes: line, appending one malformed finding per refused identifier (and
+// one for a line with no identifier at all) and returning the allowed ones.
+func parseIdentList(line int, value, kind string, malformed *[]Malformed) []string {
 	var identifiers []string
 	sawToken := false
 	for _, part := range strings.Split(value, ",") {
@@ -258,18 +287,15 @@ func parseRemoves(line int, value string, scope *Scope) {
 		}
 		sawToken = true
 		if reason := removesIdentifierReason(identifier); reason != "" {
-			scope.Malformed = append(scope.Malformed, Malformed{line, KindRemoves, fmt.Sprintf("Removes identifier %s is not allowed (%s)", identifier, reason)})
+			*malformed = append(*malformed, Malformed{line, kind, fmt.Sprintf("%s identifier %s is not allowed (%s)", kind, identifier, reason)})
 			continue
 		}
 		identifiers = append(identifiers, identifier)
 	}
-	if len(identifiers) > 0 {
-		scope.Removes = append(scope.Removes, Removes{Line: line, Identifiers: identifiers})
-		return
+	if len(identifiers) == 0 && !sawToken {
+		*malformed = append(*malformed, Malformed{line, kind, "no identifier"})
 	}
-	if !sawToken {
-		scope.Malformed = append(scope.Malformed, Malformed{line, KindRemoves, "no identifier"})
-	}
+	return identifiers
 }
 
 // removesIdentifierReason returns why one Removes identifier is not allowed,
