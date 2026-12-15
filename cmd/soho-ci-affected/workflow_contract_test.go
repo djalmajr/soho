@@ -105,7 +105,9 @@ func TestSoh739WorkflowContract(t *testing.T) {
 		"/commits/${parents[1]}/check-runs",
 		// The guard and the URL are pinned together: HEAD^2 is read only when
 		// the pushed commit has two parents (a merge), never with one.
-		`if (( ${#parents[@]} >= 2 )); then checks_json=$(gh api "repos/${{ github.repository }}/commits/${parents[1]}/check-runs`,
+		// The whole check-runs line is pinned (guard, URL, page size, jq
+		// projection and fail-safe fallback), so no variant of it slips by.
+		`if (( ${#parents[@]} >= 2 )); then checks_json=$(gh api "repos/${{ github.repository }}/commits/${parents[1]}/check-runs?per_page=100" --jq '{check_runs: [.check_runs[] | {name: .name, status: .status, conclusion: .conclusion}]}' 2>/dev/null || true); fi`,
 		"git fetch --depth 2 origin \"${{ github.sha }}\"",
 		"go run ./cmd/soho-ci-affected push-decision",
 		"::notice::",
