@@ -65,11 +65,14 @@ func BlockedByScope(text string) []string {
 // blocked-by-scope marker in report order: the file the marker names,
 // without any `:line` and without the change. This loose reader feeds
 // only the owned-files warning, so it recognizes the no-line form
-// BlockedByScope leaves out of the summary. The file is the first path
-// token after the marker, ending at `:<digits>` or at whitespace, so a
-// second path later on the same line never joins the first file's
-// name. A `blocked-by-scope: none` statement (`none`, `None.`,
-// `none — nothing blocked`) is not a marker anywhere and yields no file.
+// BlockedByScope leaves out of the summary. The file is everything up
+// to the `:<line>` that precedes the ` — ` separator (or the end),
+// with backticks stripped and a trailing comma removed, so a path
+// with spaces comes out whole and a second path later on the same line
+// never joins the first file's name. A `blocked-by-scope: none`
+// statement (`none`, `None.`, `none — nothing blocked`) is not a
+// marker anywhere and yields no file; `none:<line>` names a file
+// called none and does yield it.
 func BlockedByScopeFiles(text string) []string {
 	var result []string
 	walker := sectionWalker{}
@@ -82,17 +85,74 @@ func BlockedByScopeFiles(text string) []string {
 		if match == nil {
 			continue
 		}
-		fields := strings.Fields(match[1])
-		if len(fields) == 0 {
-			continue
-		}
-		file := blockedLineRE.ReplaceAllString(strings.Trim(fields[0], "`"), "")
-		file = strings.TrimSuffix(file, ",")
-		if file != "" && !blockedNoneFile(file) {
+		if file, ok := blockedScopeFile(match[1]); ok {
 			result = append(result, file)
 		}
 	}
 	return result
+}
+
+// blockedScopeFile extracts the file part from the text after
+// `blocked-by-scope: `. The ` — ` (or ` – `) separator, when present,
+// ends the file head, so a spaced path is taken whole up to that
+// separator; without a separator only a trailing `:<line>` at the end
+// anchors a spaced path, and the first-token form keeps the no-dash
+// spelling parsed before. A trailing comma or backtick after the
+// `:line` (or at the end of the head) is stripped before the line.
+func blockedScopeFile(rest string) (string, bool) {
+	s := strings.TrimSpace(rest)
+	if s == "" {
+		return "", false
+	}
+	head, hasSeparator := s, false
+	for _, sep := range []string{" \u2014 ", " \u2013 "} {
+		if at := strings.Index(s, sep); at >= 0 {
+			head, hasSeparator = s[:at], true
+			break
+		}
+	}
+	if !hasSeparator {
+		for _, sep := range []string{" \u2014", " \u2013"} {
+			if strings.HasSuffix(s, sep) {
+				head, hasSeparator = strings.TrimSuffix(s, sep), true
+				break
+			}
+		}
+	}
+	head = strings.TrimSpace(head)
+	// A trailing comma or backtick may sit after the `:line` (or after a
+	// backticked path), so strip both repeatedly before looking for it.
+	for {
+		trimmed := strings.TrimRight(strings.TrimSpace(head), "`,")
+		if trimmed == head {
+			break
+		}
+		head = trimmed
+	}
+	if loc := blockedLineRE.FindStringIndex(head); loc != nil {
+		file := strings.Trim(strings.TrimSuffix(strings.TrimSpace(head[:loc[0]]), ","), "`")
+		// A `:line` makes the head a file marker even when the file is
+		// literally called `none` (`none:3`): only the bare none
+		// statement is suppressed below.
+		return file, file != ""
+	}
+	if hasSeparator {
+		file := strings.Trim(strings.TrimSuffix(head, ","), "`")
+		if file != "" && strings.TrimSpace(file) != "" && !blockedNoneFile(file) {
+			return file, true
+		}
+		return "", false
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return "", false
+	}
+	file := blockedLineRE.ReplaceAllString(strings.Trim(fields[0], "`"), "")
+	file = strings.TrimSuffix(file, ",")
+	if file != "" && !blockedNoneFile(file) {
+		return file, true
+	}
+	return "", false
 }
 
 // blockedNoneFile reports whether an extracted marker file is the
