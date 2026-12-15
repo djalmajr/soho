@@ -190,6 +190,29 @@ export function saveFailureMessage(applied, rejected, notTried, detail) {
   return `${[done, refused, left].filter(Boolean).join("; ")}.`;
 }
 
+// A role inherits when both its assistant and its model come from the
+// group (lane); effort does not decide inheritance. Otherwise the layer
+// shown is the one that decided the role's own value — the kind layer when
+// the kind is the role's, else the model layer when the model is — never
+// the group's layer. No layer (defaults, role file) stays "".
+export function roleOrigin(row) {
+  if (!row || typeof row !== "object") return { inherits: false, layer: "" };
+  if (row.kind_from === "group" && row.model_from === "group") {
+    return { inherits: true, layer: "" };
+  }
+  const layer = row.kind_from === "role" ? (row.kind_layer ?? "")
+    : row.model_from === "role" ? (row.model_layer ?? "")
+    : (row.kind_layer || row.model_layer || "");
+  return { inherits: false, layer };
+}
+
+const LAYER_LABELS = { project: "projeto", user: "usuário", session: "sessão" };
+
+export function roleLayerLabel(layer) {
+  if (!layer) return "";
+  return LAYER_LABELS[layer] ?? layer;
+}
+
 export function laneLabel(lane) {
   if (!lane) return "";
   return LANE_LABELS[lane] ?? lane.charAt(0).toUpperCase() + lane.slice(1);

@@ -135,6 +135,31 @@ func TestPanelTeamLanesProjection(t *testing.T) {
 		t.Fatalf("lanes[1].name = %v, want review", name)
 	}
 
+	// The layer keys ride on each role object (lane values decided at the
+	// project layer here); the lane objects above keep their pinned shape.
+	{
+		rolesValue, _ := obj.Get("roles")
+		roleRows, _ := rolesValue.([]any)
+		seen := map[string]bool{}
+		for _, row := range roleRows {
+			rowObj := panelObjectField(t, row, "role row")
+			name, _ := rowObj.Get("role")
+			keys := rowObj.Keys()
+			if strings.Join(keys[len(keys)-3:], ",") != "kind_layer,model_layer,effort_layer" {
+				t.Fatalf("role %v trailing keys = %v, want kind_layer,model_layer,effort_layer", name, keys)
+			}
+			for _, layerKey := range []string{"kind_layer", "model_layer", "effort_layer"} {
+				if layer, _ := rowObj.Get(layerKey); layer != "project" {
+					t.Fatalf("role %v.%s = %#v, want project (lane config)", name, layerKey, layer)
+				}
+			}
+			seen[name.(string)] = true
+		}
+		if !seen["designer"] || !seen["reviewer"] {
+			t.Fatalf("panel roles missing lane members, seen = %v", seen)
+		}
+	}
+
 	// The lane order is LaneNames' order, and unassigned_roles comes from
 	// each role's own resolution, not from a lane loop position.
 	rolesValue, _ = obj.Get("roles")

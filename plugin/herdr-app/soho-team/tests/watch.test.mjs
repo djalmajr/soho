@@ -593,6 +593,81 @@ test("round 2 F4: closing with a held refresh and pending change prevents public
   assert.equal(x.panel.refreshInFlight, 0);
 });
 
+// SOH-499: a manual continuation pending when the panel closes publishes
+// nothing and notifies nobody, in the success and the error path alike.
+test("SOH-499 E4: closing while Open config is pending publishes nothing", async (t) => {
+  const { panel, cx } = await boot(t);
+  let releaseRead;
+  const gate = new Promise((resolve) => { releaseRead = resolve; });
+  t.after(releaseRead);
+  H.state.readText = async () => { await gate; return "late config"; };
+  const tabBefore = panel.tab;
+  const done = panel.openConfig({ origin: panel.originOf("team"), path: PROJECT }, cx);
+  await flush(cx);
+  assert.ok(H.state.calls.some((c) => c.name === "readTextFile"), "the config read started");
+  await panel.close(cx);
+  const notifies = cx.notifies;
+  releaseRead();
+  await done;
+  await flush(cx);
+  assert.notEqual(panel.data.configText, "late config", "nothing was published after close");
+  assert.equal(panel.tab, tabBefore, "no tab switch after close");
+  assert.equal(cx.notifies, notifies, "no notify after close");
+});
+
+test("SOH-499 E4: closing while Open config fails publishes no error", async (t) => {
+  const { panel, cx } = await boot(t);
+  let releaseRead;
+  const gate = new Promise((resolve) => { releaseRead = resolve; });
+  t.after(releaseRead);
+  H.state.readText = async () => { await gate; throw new Error("read boom"); };
+  const done = panel.openConfig({ origin: panel.originOf("team"), path: PROJECT }, cx);
+  await flush(cx);
+  assert.ok(H.state.calls.some((c) => c.name === "readTextFile"), "the config read started");
+  await panel.close(cx);
+  const notifies = cx.notifies;
+  releaseRead();
+  await done;
+  await flush(cx);
+  assert.equal(panel.errors.config ?? "", "", "no diagnostic was published after close");
+  assert.notEqual(panel.data.configText, "late config", "nothing was published after close");
+  assert.equal(cx.notifies, notifies, "no notify after close");
+});
+
+for (const mode of ["success", "non-zero exit", "exec throws"]) {
+  test(`SOH-499 E5: closing while a generic action is pending (${mode}) publishes nothing`, async (t) => {
+    const { panel, cx } = await boot(t);
+    let releaseExec;
+    const gate = new Promise((resolve) => { releaseExec = resolve; });
+    t.after(releaseExec);
+    const read = H.state.exec;
+    H.state.exec = async (name, args) => {
+      if (args.join(" ") === "release impl-1 --close") {
+        await gate;
+        if (mode === "exec throws") throw new Error("exec boom");
+        if (mode === "non-zero exit") return { code: 3, stdout: "", stderr: "action boom" };
+        return ok({});
+      }
+      return read(name, args);
+    };
+    const succeeded = [];
+    const done = panel.runAction(cx, "close:impl-1", ["release", "impl-1", "--close"], "roster",
+      () => succeeded.push(true), "impl-1 closed", null, { origin: panel.originOf("team") });
+    await flush(cx);
+    assert.equal(panel.busy.has("close:impl-1"), true, "the action is pending");
+    await panel.close(cx);
+    const notifies = cx.notifies;
+    releaseExec();
+    await done;
+    await flush(cx);
+    assert.deepEqual(succeeded, [], "no success callback ran after close");
+    assert.equal(panel.noticeItem?.text ?? "", "", "no notice was shown after close");
+    assert.equal(panel.errors.roster ?? "", "", "no diagnostic was published after close");
+    assert.equal(panel.busy.has("close:impl-1"), false, "the busy state still cleared");
+    assert.equal(cx.notifies, notifies, "no notify after close");
+  });
+}
+
 test("round 2 F4: closing in the debounce window cancels the timer and exits the loop", async (t) => {
   const { panel, cx } = await boot(t);
   assert.ok(H.emit(PROJECT_DIR, [PROJECT]));

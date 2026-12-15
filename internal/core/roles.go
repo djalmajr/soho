@@ -512,6 +512,20 @@ func roleJSONSource(from string) string {
 	}
 }
 
+// roleJSONLayer is the layer inside the trailing parentheses of a raw
+// origin ("role config (session)" -> "session", "lane build (project)"
+// -> "project"), or "" when the origin carries none (defaults, role file).
+func roleJSONLayer(from string) string {
+	if !strings.HasSuffix(from, ")") {
+		return ""
+	}
+	open := strings.LastIndex(from, " (")
+	if open < 0 {
+		return ""
+	}
+	return from[open+2 : len(from)-1]
+}
+
 // rolesJSONArray is the single projection behind the legacy roles JSON and
 // the panel's extended read: same rows, order, key order and empty values.
 func rolesJSONArray(rows []roleTableRow) []any {
@@ -532,6 +546,9 @@ func rolesJSONArray(rows []roleTableRow) []any {
 			"source", row.Source,
 			"approvals", res.Approvals,
 			"approvals_from", roleJSONSource(res.ApprovalsFrom),
+			"kind_layer", roleJSONLayer(res.KindFrom),
+			"model_layer", roleJSONLayer(res.ModelFrom),
+			"effort_layer", roleJSONLayer(res.EffortFrom),
 		))
 	}
 	return roles
