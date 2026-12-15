@@ -1148,6 +1148,9 @@ type spawnOptions struct {
 	launchProfile      kinds.LaunchProfile
 	nativeArgsSnapshot string
 	loginShell         string
+	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
+	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
+	hooksOff string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1523,6 +1526,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// shell. Refused here, before any warning, reuse or terminal; the roster
 	// and the JSON keep the agent's own argv.
 	o.loginShell = resolveLoginShell(ctx, env, kind)
+	o.hooksOff = core.WorkerHooksOff(ctx, o.role, env)
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -1944,6 +1948,16 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
 		}
 	}
+	// SOH-662: pi 1.8 resolves its key only at the first request, so a
+	// startup screen that drew clean proves nothing about the key. When
+	// models.json declares the variable the model's provider key comes
+	// from, it must be present in the worker's effective environment
+	// before this fresh spawn (spawn or reopen --fresh) reports ready.
+	if kind == "pi" {
+		if decl, declared := piProviderKeyVariable(env, o.model); declared && !piKeyVariablePresent(&o, env, decl.variable) {
+			refusePiKeyMissing(&o, env, decl)
+		}
+	}
 	native, agentArgs := freshSpawnArgs(o, lane, kind, ctx, env, cwd, res, false)
 	if kind == "omp" {
 		if nativeOMPManaged(kind, env) {
@@ -2095,6 +2109,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	launchAt := time.Now()
 	blocked := false
+	if env.Get("SOHO_TRANSPORT") != "hc" && o.hooksOff != "" {
+		// SOH-633: the legacy backends hand the agent its argv and offer no
+		// exec wrapper at this layer, so the variable cannot be set here.
+		Warn(fmt.Sprintf("spawn: worker.hooks_off=%s is not applied on the legacy transport; SOHO_HOOKS_OFF is not set for '%s'", o.hooksOff, o.name), ctx, env, "spawn")
+	}
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
 		// the worker's first reported status. Confirmed blocked starts stay
@@ -2824,6 +2843,23 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		discardWorkerExit(o.registryDir, workerSession)
 		workerSession = nil
 	}
+	// SOH-633: with worker.hooks_off set, the worker command becomes
+	// `env SOHO_HOOKS_OFF=<value> <command…>` (the Core refuses SOHO_*
+	// overrides). The wrapper can only ride the resolved-executable seam
+	// when nothing downstream re-reads the argv: a launch profile is
+	// validated against it by the backend, and the worker-exit supervisor
+	// and the jail derive their child argv from it. Those launches keep
+	// the plain command and say so; the backend wrap point is separate.
+	hooksOffProgram, hooksOffWorker := "", ""
+	if o.hooksOff != "" {
+		if o.launchProfile.Name == "" && workerJail == nil && workerSession == nil {
+			hooksOffProgram = resolveEnvProgram(env)
+			hooksOffWorker = resolveWorkerExe(kind, env)
+		}
+		if hooksOffProgram == "" || hooksOffWorker == "" {
+			warnHcStartup(o, env, fmt.Sprintf("spawn: worker.hooks_off=%s cannot be applied to this %s launch; SOHO_HOOKS_OFF is not set for '%s'", o.hooksOff, kind, o.name))
+		}
+	}
 	for tries := 0; ; tries++ {
 		// SOH-201 phase B: forward the resolved launch profile's name and its
 		// explicit per-child env overrides; the zero profile and nil
@@ -2843,9 +2879,15 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
+		if hooksOffProgram != "" {
+			attemptArgs = hooksOffWrappedArgs(hooksOffAssignment(o.hooksOff), hooksOffWorker, attemptArgs)
+		}
 		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
+		}
+		if hooksOffProgram != "" {
+			start.ResolvedExecutable = hooksOffProgram
 		}
 		if workerSession != nil {
 			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root, Adapter: workerExitAdapter(kind, env)}
