@@ -86,6 +86,11 @@ type BriefLintOptions struct {
 	// Role is the dispatched role name (SOH-400): the credentials-channel
 	// check keys on it, never on the brief title.
 	Role string
+	// ExpandedBody, when set by dispatch, is the brief text after
+	// ExpandInheritOwned replaced every "- inherit: <path>" directive by
+	// the target's entries; the lint then measures and checks that text
+	// instead of the file, so the slice size counts the expanded entries.
+	ExpandedBody string
 }
 
 // BriefLintResult is the diagnostic payload shared by lint and dispatch.
@@ -560,6 +565,9 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		bodyBytes = nil
 	}
 	body := strings.ToValidUTF8(string(bodyBytes), "\uFFFD")
+	if options.ExpandedBody != "" {
+		body = options.ExpandedBody
+	}
 	// The first candidate that is an existing directory is the tree: a
 	// stale declared Worktree falls through to the worker's own directory,
 	// the one dispatch records (R587).
@@ -572,6 +580,9 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	var sliceFacts *sliceSizeFacts
 	if !options.ReadOnly && !options.PathsOnly {
 		facts := briefSliceSizeFacts(body, aliases, lintTree)
+		if options.ExpandedBody == "" {
+			facts = adjustSliceFactsForInherit(body, aliases, lintTree, facts)
+		}
 		sliceFacts = &facts
 		sidecarSliceRecord = &sliceSizeRecord{Paths: facts.Paths, Dirs: facts.Dirs}
 	} else {
@@ -607,6 +618,18 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		result.Warnings = append(result.Warnings, warning)
 	}
 	result.MissingMessage = strings.Join(referenceLintFindings(body, env), "; ")
+	// SOH-427: an "- inherit: <path>" directive is checked, not expanded,
+	// here: the target must exist as a regular file under the limit and
+	// carry Owned entries. Dispatch expands a valid directive before
+	// composing and passes that text as ExpandedBody, so it never
+	// re-checks one. The fault rides the MissingMessage channel: warn
+	// warns, strict refuses with exit 2 and nothing is sent.
+	for _, problem := range inheritValidationProblems(brief, body, aliases) {
+		if result.MissingMessage != "" {
+			result.MissingMessage += "; "
+		}
+		result.MissingMessage += problem
+	}
 	// SOH-587 (decision 4): a malformed Verify: line is a fault like the
 	// malformed Reference: ones above — warn warns, strict refuses. A
 	// whole-suite Verify command is a warning that never refuses,
@@ -715,7 +738,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// is the way to own nothing, so only a section with none of the three
 	// warns; an empty section warns too. This one is a strict refusal, unlike
 	// the per-item warnings above.
-	if !options.ReadOnly && ownedLines != nil && !gittree.InheritsPrevious(body) && !gittree.OwnedSectionDeclaresScopeAnchored(ownedLines, lintTree) {
+	if !options.ReadOnly && ownedLines != nil && !gittree.InheritsPrevious(body) && len(inheritPathDirectives(body, aliases)) == 0 && !gittree.OwnedSectionDeclaresScopeAnchored(ownedLines, lintTree) {
 		message := fmt.Sprintf("brief %s: Owned files names no path; list paths or globs, write '- inherit: previous brief', or write '- None.' when the slice edits no file", brief)
 		result.Warnings = append(result.Warnings, message)
 		result.UnseenPaths = append(result.UnseenPaths, message)
@@ -1357,7 +1380,16 @@ func briefHeadingLevel(line string) int {
 // channel. When git cannot list the tree, the check falls back to the
 // historical root stat warning, which never refuses. A file at the root
 // counts as a candidate, and a directory at the root is folder scope.
-func ownedItemLintWarnings(brief, tree string, lines []string, env platform.Env) (warnings, faults []string) {
+func ownedItemLintWarnings(brief, tree string, input []string, env platform.Env) (warnings, faults []string) {
+	// SOH-427: an "- inherit: <path>" directive names a brief, not a path
+	// the item readers can tokenize; inheritValidationProblems checks it.
+	var lines []string
+	for _, line := range input {
+		if _, isPath, _ := parseInheritLine(line); isPath {
+			continue
+		}
+		lines = append(lines, line)
+	}
 	// SOH-593: the lint reads an item's backticked path only when the item
 	// is anchored by a path at its start; a backticked name inside a
 	// parenthesized note (or after prose) is not a path item.
