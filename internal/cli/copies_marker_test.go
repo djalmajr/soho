@@ -101,7 +101,9 @@ func TestMutationCopyDestDiscoveryWarning(t *testing.T) {
 			if wantWarning != "" && !strings.Contains(stderr, wantWarning) {
 				t.Fatalf("stderr=%q; want the discovery warning %q", stderr, wantWarning)
 			}
-			if wantLines := markerLines + boolInt(wantWarning != ""); stderrLines(stderr) != wantLines {
+			// SOH-441: the size line is always the last stderr line, after
+			// any marker/discovery warnings, so the count grows by one.
+			if wantLines := markerLines + boolInt(wantWarning != "") + 1; stderrLines(stderr) != wantLines {
 				t.Fatalf("stderr=%q; want %d warning line(s)", stderr, wantLines)
 			}
 			if rows := f.copiesRows(t); len(rows) != 1 || rows[0].Path != dest || rows[0].Owner != "worker" {
@@ -132,7 +134,7 @@ func TestMutationCopyDestWarningUsesCallerConfig(t *testing.T) {
 			case "automatic placement":
 				code, out, stderr := f.run(t, f.env, "mutation-copy", "--source", source, "--print-path")
 				dest := strings.TrimSuffix(out, "\n")
-				if code != 0 || stderr != "" || filepath.Dir(dest) != sourceRoot ||
+				if code != 0 || stderr != mutationCopySizeLine(dest) || filepath.Dir(dest) != sourceRoot ||
 					!strings.HasPrefix(filepath.Base(dest), "soho-mutation-") {
 					t.Fatalf("automatic placement: exit=%d stdout=%q stderr=%q; want a copy under %q", code, out, stderr, sourceRoot)
 				}
@@ -332,14 +334,14 @@ func checkExplicitCopyDiscovery(t *testing.T, f *copiesFixture, source, request,
 	} else if !strings.Contains(gcOut, "\n"+scanPath+"  ") || !strings.Contains(gcOut, wantOrigin+"\n") {
 		t.Fatalf("gc missed %q (%s) after registry loss: %s", scanPath, wantOrigin, gcOut)
 	}
-	if wantLines := boolInt(wantWarning != ""); stderrLines(stderr) != wantLines {
-		t.Fatalf("mutation-copy stderr=%q; want %d line(s)", stderr, wantLines)
-	}
+	// SOH-441: exact stderr is the discovery warning (if any) followed by
+	// the size line; the size line is always last.
+	wantStderr := mutationCopySizeLine(resolved)
 	if wantWarning != "" {
-		last := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
-		if got := last[len(last)-1] + "\n"; got != wantWarning {
-			t.Fatalf("mutation-copy stderr=%q; want the discovery warning %q as the last line", stderr, wantWarning)
-		}
+		wantStderr = wantWarning + wantStderr
+	}
+	if stderr != wantStderr {
+		t.Fatalf("mutation-copy stderr=%q; want exactly %q", stderr, wantStderr)
 	}
 }
 
