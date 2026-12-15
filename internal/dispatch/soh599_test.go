@@ -196,7 +196,7 @@ func TestSoh599OracleWarning(t *testing.T) {
 		{"same behaviour", "Same behaviour as before.", nil, true},
 		{"unchanged behavior", "Unchanged behavior on boot.", nil, true},
 		{"equivalente a", "O resultado é equivalente a antes.", nil, true},
-		{"equivalente ao", "Resultado EQUIVALENTE ao anterior.", nil, true},
+		{"equivalente ao", "O tempo de resposta fica EQUIVALENTE ao da versão anterior.", nil, true},
 		{"equivalente à", "O comportamento é equivalente à versão anterior.", nil, true},
 		{"equivalentes a", "Resultados equivalentes a antes foram mantidos.", nil, true},
 		{"comportamento equivalente", "O comportamento equivalente foi mantido.", nil, true},
