@@ -26,6 +26,10 @@ type RoleSettings struct {
 	ConfigDirFrom             string
 	LaneModels                []string // Populated only when the lane list supplies ModelSpec.
 	DiscardedFrontmatterModel string   // Grouped role model excluded by a different effective kind.
+	// KindFromDistributedFrontmatter marks a kind that came only from the
+	// shipped skill role file's frontmatter: no flag, role key or lane
+	// decided it (SOH-507).
+	KindFromDistributedFrontmatter bool
 }
 
 // ResolvedRoleKind reads a role's own kind from configuration or frontmatter.
@@ -79,7 +83,19 @@ func resolveRoleSettingsInLane(role, lane string, ctx *Config, env platform.Env,
 		r.Kind, r.KindFrom = roleOrLaneSetting(role, lane, "kind", ctx, env)
 		if r.Kind == "" {
 			if value := FmGet(file, "kind"); value != "" {
-				r.Kind, r.KindFrom = value, "role file"
+				if roleFileIsDistributed(role, file, env, cwd) {
+					// SOH-507: a kind that comes only from the distributed
+					// frontmatter yields to lane.build.kind when one is
+					// configured, with lanes on or off. An operator role
+					// file (project or SOHO_ROLES) still wins below.
+					if buildKind := Cfg(ctx, LaneKey("build", "kind"), "", env); buildKind != "" && lane != "build" {
+						r.Kind, r.KindFrom = buildKind, fmt.Sprintf("lane build (%s)", CfgSource(ctx, LaneKey("build", "kind"), env))
+					} else {
+						r.Kind, r.KindFrom, r.KindFromDistributedFrontmatter = value, "role file", true
+					}
+				} else {
+					r.Kind, r.KindFrom = value, "role file"
+				}
 			}
 		}
 	}
@@ -87,7 +103,8 @@ func resolveRoleSettingsInLane(role, lane string, ctx *Config, env platform.Env,
 		r.Effort, r.EffortFrom = resolveRoleEffort(role, lane, r.Kind, file, ctx, env)
 	}
 	if r.ModelSpec == "" {
-		r.ModelSpec, r.ModelFrom, r.LaneModels, r.DiscardedFrontmatterModel = resolveRoleModel(role, lane, r.Kind, file, flags.Kind != "", ctx, env)
+		frontKindMismatch := r.Kind != "" && r.Kind != FmGet(file, "kind") && roleFileIsDistributed(role, file, env, cwd)
+		r.ModelSpec, r.ModelFrom, r.LaneModels, r.DiscardedFrontmatterModel = resolveRoleModel(role, lane, r.Kind, file, flags.Kind != "", frontKindMismatch, ctx, env)
 	}
 	if r.Approvals == "" {
 		r.Approvals, r.ApprovalsFrom = roleOrLaneSetting(role, lane, "approvals", ctx, env)
@@ -117,6 +134,17 @@ func resolveRoleSettingsInLane(role, lane string, ctx *Config, env platform.Env,
 	return r
 }
 
+// DistributedKindGuidance is the one-line guidance for a spawn whose kind
+// came only from the distributed role file's frontmatter (SOH-507): it
+// names the role, the chosen kind and its source, and how to set one.
+// It returns "" for every other resolution.
+func DistributedKindGuidance(role string, res RoleSettings) string {
+	if !res.KindFromDistributedFrontmatter || res.Kind == "" {
+		return ""
+	}
+	return fmt.Sprintf("soho: warning: role '%s' kind '%s' comes from the distributed role file frontmatter (role file); set role.%s.kind or lane.build.kind to choose another kind", role, res.Kind, role)
+}
+
 // ConfiguredRoleEffort resolves effort for a worker whose kind is already
 // known, including workers opened before the current configuration.
 func ConfiguredRoleEffort(role, lane, kind string, ctx *Config, env platform.Env, cwd string) string {
@@ -138,7 +166,7 @@ func resolveRoleEffort(role, lane, kind, file string, ctx *Config, env platform.
 	return "", "default"
 }
 
-func resolveRoleModel(role, lane, kind, file string, kindFlag bool, ctx *Config, env platform.Env) (spec, from string, models []string, discardedFrontmatter string) {
+func resolveRoleModel(role, lane, kind, file string, kindFlag, frontKindMismatch bool, ctx *Config, env platform.Env) (spec, from string, models []string, discardedFrontmatter string) {
 	if !kindFlag {
 		// Roles outside lanes keep their existing kind-layer rule.
 		roleModelKey := "role_" + strings.ReplaceAll(role, "-", "_") + "_model"
@@ -153,7 +181,7 @@ func resolveRoleModel(role, lane, kind, file string, kindFlag bool, ctx *Config,
 		}
 		frontKindMatches := kind == FmGet(file, "kind")
 		if lane == "" {
-			frontKindMatches = kindLayer == 0
+			frontKindMatches = kindLayer == 0 && !frontKindMismatch
 		}
 		if value := FmGet(file, "model"); value != "" {
 			if frontKindMatches {
