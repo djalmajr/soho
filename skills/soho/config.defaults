@@ -196,6 +196,9 @@ verify=on
 # (timeout)); positive integer, a larger value runs as 3600.
 verify_timeout_seconds=300
 
+# Layers the project proves only in CI, as a comma-separated list of layer names.
+# test_layers.ci=e2e,coverage
+
 # Default approvals for roles that do not set one: auto. Choices: ask | edits | auto | full | unsandboxed.
 # unsandboxed is the owner's explicit choice to run without a sandbox where mapped; doctor warns about this key, role.<role>.approvals and lane.<lane>.approvals.
 approvals=auto
