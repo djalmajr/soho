@@ -1681,6 +1681,29 @@ func doctorFeedback(ctx *core.Config, env platform.Env, s *Say) {
 	}
 }
 
+// doctorConfigKeyPresent reports whether a config key is set for doctor's
+// args-key choices: a non-empty effective value (the environment counts,
+// an empty environment value reads as absent everywhere), or a loaded
+// layer naming the key even with an empty value. That mirrors spawn's
+// configLayerPresent (SOH-567): a present-but-empty role.<role>.args
+// suppresses lane.<lane>.args, so doctor must not fall back to the lane
+// key behind it. A hand-built Config without Layers keeps the legacy
+// empty-means-absent reading of its entries, as spawn does.
+func doctorConfigKeyPresent(ctx *core.Config, normalized string, env platform.Env) bool {
+	if ctx == nil {
+		return false
+	}
+	if core.Cfg(ctx, normalized, "", env) != "" {
+		return true
+	}
+	for i := len(ctx.Layers) - 1; i >= 0; i-- {
+		if _, ok := ctx.Layers[i].Entries[normalized]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func doctorRoleOverrides(lane string, roles []string, ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	seen := map[string]bool{}
 	for _, role := range roles {
@@ -1694,7 +1717,7 @@ func doctorRoleOverrides(lane string, roles []string, ctx *core.Config, env plat
 		}
 		roleArgs := "role." + role + ".args"
 		groupArgs := "lane." + lane + ".args"
-		if core.Cfg(ctx, core.NormalizeKey(roleArgs), "", env) != "" && core.Cfg(ctx, core.NormalizeKey(groupArgs), "", env) != "" {
+		if doctorConfigKeyPresent(ctx, core.NormalizeKey(roleArgs), env) && core.Cfg(ctx, core.NormalizeKey(groupArgs), "", env) != "" {
 			printRoleOverride(roleArgs, groupArgs, ctx, env, s)
 		}
 		laneKind := core.Cfg(ctx, core.LaneKey(lane, "kind"), "", env)
@@ -1923,7 +1946,7 @@ func doctorCodexNetwork(ctx *core.Config, env platform.Env, cwd string, s *Say) 
 		args := spawn.ConfigNativeArgs("codex", res.Lane, role, ctx, env, cwd, nil)
 		if len(dispatch.SandboxNotes("codex", args, res.Approvals)) > 1 {
 			key := "role." + role + ".args"
-			if res.Lane != "" && core.Cfg(ctx, core.NormalizeKey(key), "", env) == "" {
+			if res.Lane != "" && !doctorConfigKeyPresent(ctx, core.NormalizeKey(key), env) {
 				key = "lane." + res.Lane + ".args"
 			}
 			s.Warning(fmt.Sprintf("config: %s runs on codex without network: it cannot open a local port, so the UI and e2e tests do not run (listen EPERM); set %s=-c sandbox_workspace_write.network_access=true, or run the e2e yourself", role, key))
