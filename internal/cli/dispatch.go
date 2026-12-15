@@ -1186,6 +1186,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	prompt := composition.Prompt
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
+	prompt = dispatchPreviousPrompt(prompt, briefRaw)
 	if port := core.RosterE2EPort(cols); port != "" {
 		prompt += "\nUse E2E_PORT=" + port + " (already exported in your shell) for any local server or e2e run; never the project's default port.\n"
 	}
@@ -3131,6 +3132,22 @@ func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *js
 	}
 	return writeReportPointer(lastPath, string(priorLast))
 }
+
+// dispatchPreviousPrompt attaches a Previous: declaration (SOH-618) to
+// the composed prompt as context: the worker's own earlier report for a
+// retry brief, named so the worker reads it in full. It is context only,
+// never a review to answer — settle counts no Review responses from it
+// and warns nothing about its missing review header. A brief without a
+// valid absolute Previous: line (or with Review: alone) keeps its prompt
+// byte-identical.
+func dispatchPreviousPrompt(prompt, body string) string {
+	previous := dispatch.DeclaredPrevious(body)
+	if previous == "" {
+		return prompt
+	}
+	return prompt + "\nPrevious attempt report (context only, not a review to answer): " + previous + "\n"
+}
+
 func writeDispatchError(agent, role, kind, composed, report, taskReport, sd, raw string, code int, warning string) int {
 	obj := jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "composed_prompt", composed, "report", report, "task_report", taskReport, "report_exists", false, "raw", raw)
 	markReportVolatile(obj, report, sd)

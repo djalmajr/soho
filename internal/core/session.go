@@ -71,7 +71,7 @@ func CmdSession(argv []string, ctx *Config, env platform.Env, cwd string) {
 // with hyphens (lane.review.args --add-dir /x): only an argument before the
 // key, or after a value that does not begin with a hyphen, is an unknown
 // option, and a "--" ends option parsing for what follows.
-func parseSessionPair(argv []string, command string) (key, value string, sawValue bool) {
+func parseSessionPair(argv []string, command string) (key, value string, sawValue, inline bool) {
 	noOptions := false
 	for _, arg := range argv {
 		if !noOptions && arg == "--" {
@@ -84,6 +84,7 @@ func parseSessionPair(argv []string, command string) (key, value string, sawValu
 		if key == "" {
 			if eq := strings.IndexByte(arg, '='); eq > 0 {
 				key, value = arg[:eq], arg[eq+1:]
+				inline = true
 				sawValue = value != ""
 			} else {
 				key = arg
@@ -98,7 +99,7 @@ func parseSessionPair(argv []string, command string) (key, value string, sawValu
 			platform.Die(fmt.Sprintf("%s: unexpected argument '%s'", command, arg), 2)
 		}
 	}
-	return key, value, sawValue
+	return key, value, sawValue, inline
 }
 
 // refuseSessionStateInSkill makes session set/clear exit 2 with the skill
@@ -124,12 +125,20 @@ func CmdSessionSet(argv []string, ctx *Config, env platform.Env, cwd string) {
 	if !tuiSelector {
 		refuseSessionStateInSkill(ctx, env, cwd, "session set")
 	}
-	key, value, sawValue := parseSessionPair(argv, "session set")
+	key, value, sawValue, inline := parseSessionPair(argv, "session set")
 	key, value, sawValue = SplitPairArg(key, value, sawValue, "session set")
-	if key == "" || !sawValue {
+	if key == "" || (!sawValue && !inline) {
 		platform.Die("usage: session set <key> <value> | <key>=<value>", 2)
 	}
-	if value == "" {
+	// SOH-567 parity with config set: an explicit empty value is accepted
+	// for the args keys (configEmptyValueOk), in both spellings; every
+	// other key keeps refusing, the inline spelling with the usage line
+	// it always got and the two-argument spelling with the empty-value
+	// refusal.
+	if value == "" && !configEmptyValueOk(key) {
+		if inline {
+			platform.Die("usage: session set <key> <value> | <key>=<value>", 2)
+		}
 		platform.Die("session set: empty value", 2)
 	}
 	if !ConfigKeyOk(key) {

@@ -14,11 +14,13 @@ var (
 	blockedScopeRE      = regexp.MustCompile(`blocked-by-scope: (\S.*:[0-9]+ [—–] \S.*)$`)
 	blockedScopeLooseRE = regexp.MustCompile(`blocked-by-scope: (\S.*)$`)
 	blockedLineRE       = regexp.MustCompile(`:[0-9]+(?:-[0-9]+)?$`)
+	blockedLineCandRE   = regexp.MustCompile(`:[0-9]+(?:-[0-9]+)?`)
 	partialMarker       = regexp.MustCompile("[`*]*\\[partial\\][`*]*")
 	envMarker           = regexp.MustCompile("[`*]*\\[env\\][`*]*")
 	doneMarker          = regexp.MustCompile("[`*]*\\[done\\][`*]*")
 	skippedMarker       = regexp.MustCompile("[`*]*\\[skipped\\][`*]*")
-	anyItemState        = regexp.MustCompile(`\[(?:done|partial|env|skipped)\]`)
+	decisionMarker      = regexp.MustCompile("[`*]*\\[decision\\][`*]*")
+	anyItemState        = regexp.MustCompile(`\[(?:done|partial|env|skipped|decision)\]`)
 	stateBefore         = regexp.MustCompile(`^[ \t]*(?:[-*+][ \t]+|[0-9]+\.[ \t]+|#{1,6}[ \t]+|>[ \t]*|\[[ xX]\][ \t]+)?[ \t]*$`)
 	cellBefore          = regexp.MustCompile(`\|[ \t]*$`)
 	cellAfter           = regexp.MustCompile(`^[ \t]*(?:\||$)`)
@@ -33,6 +35,7 @@ var (
 	// (four is code), an optional closing sequence, and an empty title
 	// allowed. Setext headings are not recognized (R572).
 	limitHeadingRE   = regexp.MustCompile(`^ {0,3}(#{1,2})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$`)
+	listItemRE       = regexp.MustCompile(`^(?:[-*+][ \t]+|[0-9]+[.)][ \t]+)`)
 	layerBulletRE    = regexp.MustCompile(`^[-*+][ \t]+`)
 	ruledOutBulletRE = regexp.MustCompile(`^[-*+][ \t]+`)
 	layerNumberRE    = regexp.MustCompile(`^[0-9]+[.)][ \t]+`)
@@ -63,11 +66,15 @@ func BlockedByScope(text string) []string {
 // blocked-by-scope marker in report order: the file the marker names,
 // without any `:line` and without the change. This loose reader feeds
 // only the owned-files warning, so it recognizes the no-line form
-// BlockedByScope leaves out of the summary. The file is the first path
-// token after the marker, ending at `:<digits>` or at whitespace, so a
+// BlockedByScope leaves out of the summary. The file is everything up
+// to the `:<line>` boundary before the earliest ` — `, ` – ` or
+// ` - ` separator (or the end), with backticks stripped and a
+// trailing comma removed, so a path with spaces comes out whole and a
 // second path later on the same line never joins the first file's
-// name. A `blocked-by-scope: none` statement (`none`, `None.`,
-// `none — nothing blocked`) is not a marker anywhere and yields no file.
+// name. A `blocked-by-scope: none`
+// statement (`none`, `None.`, `none — nothing blocked`) is not a
+// marker anywhere and yields no file; `none:<line>` names a file
+// called none and does yield it.
 func BlockedByScopeFiles(text string) []string {
 	var result []string
 	walker := sectionWalker{}
@@ -80,17 +87,115 @@ func BlockedByScopeFiles(text string) []string {
 		if match == nil {
 			continue
 		}
-		fields := strings.Fields(match[1])
-		if len(fields) == 0 {
-			continue
-		}
-		file := blockedLineRE.ReplaceAllString(strings.Trim(fields[0], "`"), "")
-		file = strings.TrimSuffix(file, ",")
-		if file != "" && !blockedNoneFile(file) {
+		if file, ok := blockedScopeFile(match[1]); ok {
 			result = append(result, file)
 		}
 	}
 	return result
+}
+
+// blockedScopeLineFile finds the :<line> boundary in a head that a
+// separator already ended: the first candidate followed by a comma, a
+// backtick or the end of the head, else the first candidate followed
+// by a space or tab. The comma/backtick/end pass in head order keeps a
+// comma list's first path and the canonical trailing :line, while a
+// spaced path whose earlier segment ends in digits keeps its trailing
+// :line because that segment's candidate is followed only by a space.
+func blockedScopeLineFile(head string) (string, bool) {
+	locs := blockedLineCandRE.FindAllStringIndex(head, -1)
+	pick := -1
+	for i, loc := range locs {
+		if loc[1] == len(head) || head[loc[1]] == ',' || head[loc[1]] == '`' {
+			pick = i
+			break
+		}
+	}
+	if pick < 0 {
+		for i, loc := range locs {
+			if loc[1] < len(head) && (head[loc[1]] == ' ' || head[loc[1]] == '\t') {
+				pick = i
+				break
+			}
+		}
+	}
+	if pick < 0 {
+		return "", false
+	}
+	file := strings.Trim(strings.TrimSuffix(strings.TrimSpace(head[:locs[pick][0]]), ","), "`")
+	return file, true
+}
+
+// blockedScopeFile extracts the file part from the text after
+// `blocked-by-scope: `. The earliest ` — `, ` – ` or ` - ` separator
+// (in spaced or end-of-line form), when present, ends the file head,
+// so a spaced path is taken whole up to that separator; without a
+// separator only a trailing `:<line>` at the end anchors a spaced
+// path, and the first-token form keeps the no-dash spelling parsed
+// before. With a separator the `:<line>` boundary is the first
+// candidate followed by a comma, a backtick or the end of the head
+// (so a comma list keeps its first path), falling back to the first
+// candidate followed by a space (so extra words after the `:line`
+// keep the file parsed before). A trailing comma or backtick after
+// the `:line` (or at the end of the head) is stripped before the line.
+func blockedScopeFile(rest string) (string, bool) {
+	s := strings.TrimSpace(rest)
+	if s == "" {
+		return "", false
+	}
+	head, hasSeparator := s, false
+	sepAt := -1
+	for _, sep := range []string{" \u2014", " \u2013", " -"} {
+		if at := strings.Index(s, sep); at >= 0 && (sepAt < 0 || at < sepAt) {
+			sepAt = at
+		}
+	}
+	if sepAt >= 0 {
+		head, hasSeparator = s[:sepAt], true
+	}
+	head = strings.TrimSpace(head)
+	if hasSeparator {
+		if file, found := blockedScopeLineFile(head); found {
+			return file, file != ""
+		}
+		for {
+			trimmed := strings.TrimRight(strings.TrimSpace(head), "`,")
+			if trimmed == head {
+				break
+			}
+			head = trimmed
+		}
+		file := strings.Trim(strings.TrimSuffix(head, ","), "`")
+		if file != "" && strings.TrimSpace(file) != "" && !blockedNoneFile(file) {
+			return file, true
+		}
+		return "", false
+	}
+	// A trailing comma or backtick may sit after the `:line` (or after a
+	// backticked path), so strip both repeatedly before looking for it.
+	for {
+		trimmed := strings.TrimRight(strings.TrimSpace(head), "`,")
+		if trimmed == head {
+			break
+		}
+		head = trimmed
+	}
+	if loc := blockedLineRE.FindStringIndex(head); loc != nil {
+		file := strings.Trim(strings.TrimSuffix(strings.TrimSpace(head[:loc[0]]), ","), "`")
+		// A `:line` makes the head a file marker even when the file is
+		// literally called `none` (`none:3`): only the bare none
+		// statement is suppressed below.
+		return file, file != ""
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return "", false
+	}
+	file := blockedLineRE.ReplaceAllString(strings.Trim(fields[0], "`"), "")
+	file = strings.TrimSuffix(file, ",")
+	if file != "" && !blockedNoneFile(file) {
+		return file, true
+	}
+	return "", false
 }
 
 // blockedNoneFile reports whether an extracted marker file is the
@@ -103,14 +208,23 @@ func blockedNoneFile(file string) bool {
 // PartialCount counts report lines that state a [partial] item outside fenced
 // code blocks. A line counts at most once.
 func PartialCount(text string) int {
-	partial, _ := limitCounts(text)
+	partial, _, _ := limitCounts(text)
 	return partial
 }
 
 // EnvCount counts reason-bearing environment limitations in item positions.
 func EnvCount(text string) int {
-	_, env := limitCounts(text)
+	_, env, _ := limitCounts(text)
 	return env
+}
+
+// DecisionCount counts report lines that state a [decision] item outside
+// fenced code blocks (SOH-439): an open decision for the owner or the
+// orchestrator, counted apart from partial and env. A line counts at most
+// once.
+func DecisionCount(text string) int {
+	_, _, decision := limitCounts(text)
+	return decision
 }
 
 type reportSection uint8
@@ -131,12 +245,23 @@ type sectionWalker struct {
 	fenceChar  byte
 	fenceLen   int
 	inComment  bool
+	inListItem bool
 	section    reportSection
 	hiddenLine bool
 }
 
 func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 	w.hiddenLine = false
+	// The HTML comment state is tracked before fences (SOH-491): a fence
+	// opener inside a comment that later closes hides nothing, so no fence
+	// opens while a comment is open.
+	if w.inComment {
+		w.hiddenLine = true
+		if strings.Contains(raw, "-->") {
+			w.inComment = false
+		}
+		return w.section, true
+	}
 	if open := fenceOpen.FindStringSubmatch(raw); !w.inFence && open != nil {
 		w.inFence, w.fenceChar, w.fenceLen = true, open[1][0], len(open[1])
 		return w.section, false
@@ -147,19 +272,28 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 		}
 		return w.section, false
 	}
-	hidden := w.inComment
-	if w.inComment {
-		if strings.Contains(raw, "-->") {
-			w.inComment = false
-		}
-	} else if at := strings.Index(raw, "<!--"); at >= 0 && !strings.Contains(raw[at+4:], "-->") {
+	if at := strings.Index(raw, "<!--"); at >= 0 && !strings.Contains(raw[at+4:], "-->") {
 		w.inComment = true
 	}
-	w.hiddenLine = hidden
-	if hidden {
+	line := strings.TrimRight(raw, "\r")
+	if strings.TrimSpace(line) == "" {
+		w.inListItem = false
 		return w.section, true
 	}
-	m := limitHeadingRE.FindStringSubmatch(strings.TrimRight(raw, "\r"))
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	m := limitHeadingRE.FindStringSubmatch(line)
+	// A heading indented two or more spaces as a tight list continuation
+	// (SOH-491) belongs to the item, not a section boundary; a blank line
+	// ends the tight item, so an indented heading after one still ends or
+	// opens a section as before.
+	if w.inListItem && indent >= 2 && m != nil {
+		return w.section, true
+	}
+	if listItemRE.MatchString(line) {
+		w.inListItem = true
+	} else if indent < 2 {
+		w.inListItem = false
+	}
 	if m == nil {
 		return w.section, true
 	}
@@ -175,6 +309,7 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 	}
 	if len(m[1]) <= 2 {
 		w.section = sectionOutside
+		w.inListItem = false
 	}
 	return w.section, true
 }
@@ -209,7 +344,7 @@ func RuledOutCount(text string) int {
 	return count
 }
 
-func limitCounts(text string) (partial, env int) {
+func limitCounts(text string) (partial, env, decision int) {
 	if text == "" {
 		return
 	}
@@ -226,6 +361,9 @@ func limitCounts(text string) (partial, env int) {
 		}
 		if marks["env"] {
 			env++
+		}
+		if marks["decision"] {
+			decision++
 		}
 	}
 	return

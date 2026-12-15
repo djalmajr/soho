@@ -137,6 +137,13 @@ var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
 // parity oracle; config set and config get accept it.
 var loopKeys = []string{"loop_detect_minutes"}
 
+// hooksOffKeys is the SOH-633 worker.hooks_off key: the global checklist /
+// feedback hooks a worker inherits turned off. Like loopKeys it stays out of
+// ConfigScalarKeys, so `soho config` keeps the frozen listing order; config
+// set and config get accept it, and role.<role>.hooks_off selects the
+// per-role value through dottedKeyRE.
+var hooksOffKeys = []string{"worker.hooks_off"}
+
 // spawnRetryKeys is the SOH-571 spawn retry key. Like loopKeys it stays out
 // of ConfigScalarKeys, so `soho config` keeps the frozen listing order;
 // config set and config get accept it.
@@ -172,7 +179,7 @@ var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
 var KnownKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode", "omp", "fx", "crush"}
 var EffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
 
-var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
+var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir|hooks_off)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
 var decimalRE = regexp.MustCompile(`^[0-9]+$`)
 var positiveDecimalRE = regexp.MustCompile(`^[1-9][0-9]*$`)
 
@@ -431,6 +438,35 @@ func OpenCodeTUIProfile(ctx *Config, env platform.Env) (string, error) {
 // the key accepts (trust, block).
 func HooksReviewModeOk(value string) bool {
 	return value == "trust" || value == "block"
+}
+
+// HooksOffValueOk reports whether a worker.hooks_off (or
+// role.<role>.hooks_off) value is one the global hooks understand
+// (SOH-633): checklist, feedback or all. Anything else is refused by
+// config set and warned by doctor.
+func HooksOffValueOk(value string) bool {
+	return value == "checklist" || value == "feedback" || value == "all"
+}
+
+// WorkerHooksOff resolves the effective worker.hooks_off for a role
+// (SOH-633): a valid role.<role>.hooks_off wins, then a valid
+// worker.hooks_off. An absent or invalid value resolves to "" (no
+// SOHO_HOOKS_OFF is passed); doctor warns about the invalid one.
+// The loader stores keys normalized (NormalizeKey: "." and "-" become
+// "_"), so the lookups use the stored spelling — the same
+// role_<role>_<attr> shape the roles code builds — never the dotted
+// spelling a user writes in the file.
+func WorkerHooksOff(ctx *Config, role string, env platform.Env) string {
+	if role != "" {
+		key := "role_" + strings.ReplaceAll(role, "-", "_") + "_hooks_off"
+		if value := Cfg(ctx, key, "", env); HooksOffValueOk(value) {
+			return value
+		}
+	}
+	if value := Cfg(ctx, "worker_hooks_off", "", env); HooksOffValueOk(value) {
+		return value
+	}
+	return ""
 }
 
 // TransportValueOk reports whether a transport value is one of the two the
@@ -745,6 +781,11 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range hooksOffKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	for _, scalar := range spawnRetryKeys {
 		if scalar == key {
 			return true
@@ -891,6 +932,13 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
 		_, err := strconv.ParseInt(value, 10, 64)
 		return positiveDecimalRE.MatchString(value) && err == nil
+	case key == "worker.hooks_off" || key == "worker_hooks_off" ||
+		(strings.HasPrefix(key, "role.") && strings.HasSuffix(key, ".hooks_off")) ||
+		(strings.HasPrefix(key, "role_") && strings.HasSuffix(key, "_hooks_off")):
+		// Both spellings: config set validates the dotted key the user
+		// typed, and a caller holding the loader's normalized stored
+		// key must meet the same gate.
+		return HooksOffValueOk(value)
 	case key == "approvals" || (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".approvals"):
 		return value == "ask" || value == "edits" || value == "auto" || value == "full" || value == "unsandboxed"
 	case (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".config_dir"):
@@ -1100,11 +1148,27 @@ func jobTimeoutValueOk(value string) bool {
 // row counts (1 to 9) separated by commas, no spaces. The empty value is
 // valid too: it is the default grid (an empty pane_columns in a config
 // file resolves to the empty default through the normal empty-value
-// fallback; `config set` still refuses empty values for every key).
+// fallback; `config set` still refuses empty values for every key but
+// the args keys, whose empty value is an explicit override (SOH-567)).
 var paneColumnsRE = regexp.MustCompile(`^[1-9](,[1-9]){0,5}$`)
 
 func paneColumnsValueOk(value string) bool {
 	return value == "" || value == "auto" || paneColumnsRE.MatchString(value)
+}
+
+// configEmptyValueOk reports whether key may be set to an explicit empty
+// value: only the args keys (args.<kind>, lane.<name>.args and
+// role.<role>.args), where an empty value is an explicit override that
+// stops inheritance from lower layers (SOH-567). Every other key keeps
+// refusing an empty value.
+func configEmptyValueOk(key string) bool {
+	if !dottedKeyRE.MatchString(key) {
+		return false
+	}
+	if strings.HasPrefix(key, "args.") {
+		return true
+	}
+	return (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".args")
 }
 
 // jobFinishingTimeoutValueOk is the contract range for the terminal
@@ -1911,7 +1975,7 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 	if key == "" || !sawValue {
 		return fail("usage: config set <key> <value> | <key>=<value> [--project|--user] (default --project; for this session only: soho session set)")
 	}
-	if value == "" {
+	if value == "" && !configEmptyValueOk(key) {
 		if inline {
 			// An inline assignment that carries nothing is the usage error it
 			// always was; the tokens after it stay options, so a following
@@ -2092,6 +2156,44 @@ func splitRawLines(raw []byte) [][]byte {
 	return lines
 }
 
+// configUnsetStillAppliesLine is the one stderr line `config unset` prints
+// after removing key from the where layer when another layer still defines
+// it (SOH-567): the value and layer that now apply, rendered exactly as
+// the `soho config` listing renders the key (raw value, listing source),
+// or "" when nothing else defines it. The environment wins over the file
+// layers; among the files the highest layer naming the key wins, and an
+// explicitly empty args key still counts as defining it because it blocks
+// every layer below it.
+func configUnsetStillAppliesLine(key, where string, env platform.Env, cwd string) string {
+	normalized := NormalizeKey(key)
+	if value := env.Get(configEnvName(normalized)); value != "" {
+		return fmt.Sprintf("config unset: %s still applies from env: %s\n", key, value)
+	}
+	ctx := LoadConfig(env, cwd)
+	for i := len(ctx.Layers) - 1; i >= 0; i-- {
+		layer := ctx.Layers[i]
+		if layer.Source == where {
+			continue
+		}
+		entry, present := layer.Entries[normalized]
+		if !present {
+			continue
+		}
+		if entry.Value == "" && !configEmptyValueOk(key) {
+			return ""
+		}
+		value, source := entry.Value, layer.Source
+		for _, scalar := range ConfigScalarKeys {
+			if scalar == normalized {
+				value, source = configListingValueSource(&ctx, normalized, env, cwd)
+				break
+			}
+		}
+		return fmt.Sprintf("config unset: %s still applies from %s: %s\n", key, source, value)
+	}
+	return ""
+}
+
 // CmdConfigUnset removes exactly the key's assignment lines from the selected
 // file. Every other byte — CRLF endings, comments, blank lines and a last
 // line without a newline — is copied unchanged: the removed line takes only
@@ -2188,6 +2290,9 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 		platform.Die(fmt.Sprintf("config unset: could not rewrite %s (file left untouched)", file), 4)
 	}
 	fmt.Fprintf(platform.Stdout, "unset %s in %s\n", key, file)
+	if line := configUnsetStillAppliesLine(key, where, env, cwd); line != "" {
+		fmt.Fprint(platform.Stderr, line)
+	}
 }
 
 // LoadLocalConfigReadOnly loads the configuration a caller resolves its

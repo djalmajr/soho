@@ -33,6 +33,7 @@ const (
 	WarningLiveProcess  = "live-process"
 	WarningCitation     = "citation"
 	WarningBlockedOwned = "blocked-by-scope-owned"
+	WarningCopyEvidence = "copy-evidence"
 )
 
 // LiveRegisteredProcWarnings builds one warning per registry row the
@@ -67,19 +68,59 @@ func LiveRegisteredProcWarningsForPane(agent, pane string, rows []core.ProcRow, 
 }
 
 // MergeProcRows joins the registry rows with the still-queued
-// registrations of the same state dir, dropping exact duplicates, in
-// registry order first.
+// registrations of the same state dir, in registry order first. Rows
+// are deduplicated by the canonical process key (pid + start time,
+// core.ProcRow.Key): a queue row and a registry row for the same
+// process merge into one, keeping the richer row (the same pid with a
+// different start time stays a second process). The merged row keeps
+// the position of its first occurrence. On equal richness the first
+// row (the registry row, in this order) is kept, but its empty
+// Owner/Pane/Created are filled from the other row, so no attribution
+// the other row carries is lost.
 func MergeProcRows(registered, queued []core.ProcRow) []core.ProcRow {
 	out := []core.ProcRow{}
-	seen := map[core.ProcRow]bool{}
+	indexByKey := map[string]int{}
 	for _, row := range append(append([]core.ProcRow{}, registered...), queued...) {
-		if seen[row] {
+		if at, seen := indexByKey[row.Key()]; seen {
+			when, kept := procRowRichness(row), procRowRichness(out[at])
+			switch {
+			case when > kept:
+				out[at] = row
+			case when == kept:
+				out[at].Owner = fillProcField(out[at].Owner, row.Owner)
+				out[at].Pane = fillProcField(out[at].Pane, row.Pane)
+				out[at].Created = fillProcField(out[at].Created, row.Created)
+			}
 			continue
 		}
-		seen[row] = true
+		indexByKey[row.Key()] = len(out)
 		out = append(out, row)
 	}
 	return out
+}
+
+// procRowRichness counts the populated fields that can differ between
+// two rows for the same process: name, owner, pane and creation time,
+// where "" and "-" (the registry's absent markers) count as missing.
+// Pid and start time are the shared key and never differ here.
+func procRowRichness(row core.ProcRow) int {
+	rich := 0
+	for _, field := range []string{row.Name, row.Owner, row.Pane, row.Created} {
+		if field != "" && field != "-" {
+			rich++
+		}
+	}
+	return rich
+}
+
+// fillProcField returns fill when kept counts as missing ("" or the
+// registry's "-" absent marker, as in procRowRichness) and fill is
+// populated; otherwise it keeps kept.
+func fillProcField(kept, fill string) string {
+	if (kept == "" || kept == "-") && fill != "" && fill != "-" {
+		return fill
+	}
+	return kept
 }
 
 // settledWorkspaceID is the workspace id of a settled state dir,
@@ -398,4 +439,103 @@ func BlockedOwnedWarnings(agent, text string, owned []string) []ReportWarning {
 		}
 	}
 	return out
+}
+
+// CopyEvidenceWarnings builds at most one warning (SOH-430): when the
+// report cites an absolute path inside a mutation copy registered to the
+// same agent, the cited evidence (a log, a probe, a receipt) would vanish
+// when release removes the copy. The first such cited path, in report
+// order, is named. A copy registered to another agent, an ownerless row
+// or a relative registry path never warns. Cited paths are only cleaned
+// lexically (filepath.Clean resolves `..` without touching the file
+// system), so a `..` that escapes the copy never matches and no symlink
+// is ever followed.
+func CopyEvidenceWarnings(agent, text string, rows []core.CopyRow) []ReportWarning {
+	own := []string{}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if row.Owner != agent || !filepath.IsAbs(row.Path) {
+			continue
+		}
+		clean := filepath.Clean(row.Path)
+		if !seen[clean] {
+			seen[clean] = true
+			own = append(own, clean)
+		}
+	}
+	if len(own) == 0 {
+		return []ReportWarning{}
+	}
+	for _, cited := range citedAbsolutePaths(text) {
+		for _, cp := range own {
+			if cited == cp || strings.HasPrefix(cited, cp+string(filepath.Separator)) {
+				return []ReportWarning{{WarningCopyEvidence, fmt.Sprintf("report of '%s' cites '%s', inside a mutation copy registered to '%s' that is removed at release: keep the cited evidence beside the report, never only inside the copy", agent, cited, agent)}}
+			}
+		}
+	}
+	return []ReportWarning{}
+}
+
+// SettledCopyEvidenceWarnings reads the copy registry of the state dir
+// bounded and without following symlinks (core.ReadCopiesLimited) and
+// builds the copy-evidence warning. An unreadable, symlinked, oversize or
+// malformed registry abstains silently, like the other settle-time reads.
+func SettledCopyEvidenceWarnings(agent, text, stateDir string) []ReportWarning {
+	rows, err := core.ReadCopiesLimited(stateDir, 1<<20)
+	if err != nil {
+		return []ReportWarning{}
+	}
+	return CopyEvidenceWarnings(agent, text, rows)
+}
+
+// citedAbsolutePaths extracts, in order and without duplicates, the
+// absolute paths a report cites outside fenced code and HTML comments
+// (reportscan.VisibleLines, SOH-430 correction F5): whitespace, backtick,
+// quote, bracket and comma delimited tokens (a comma joins two cited
+// paths into one token, so it splits them), with trailing sentence
+// punctuation and a trailing `:<line>` or `:<start>-<end>` citation
+// stripped, cleaned lexically so `..` segments resolve on paper only.
+func citedAbsolutePaths(text string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, line := range reportscan.VisibleLines(text) {
+		for _, token := range strings.FieldsFunc(line, func(r rune) bool {
+			if unicode.IsSpace(r) {
+				return true
+			}
+			switch r {
+			case '`', '\'', '"', '<', '>', '(', ')', '[', ']', '{', '}', '|', ',':
+				return true
+			}
+			return false
+		}) {
+			token = stripCitedLineTail(token)
+			if !filepath.IsAbs(token) {
+				continue
+			}
+			clean := filepath.Clean(token)
+			if !seen[clean] {
+				seen[clean] = true
+				out = append(out, clean)
+			}
+		}
+	}
+	return out
+}
+
+// stripCitedLineTail drops trailing sentence punctuation and a trailing
+// `:<line>` or `:<start>-<end>` citation tail from one token.
+func stripCitedLineTail(token string) string {
+	token = strings.TrimRight(token, ".,;:)")
+	if at := strings.LastIndex(token, ":"); at > 1 {
+		tail := token[at+1:]
+		start, _, hasRange := strings.Cut(tail, "-")
+		isNumber := func(s string) bool {
+			return s != "" && strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) < 0
+		}
+		if isNumber(start) && (!hasRange || isNumber(tail[len(start)+1:])) {
+			token = token[:at]
+		}
+	}
+	return strings.TrimRight(token, ".,;:)")
 }
