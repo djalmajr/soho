@@ -1013,6 +1013,13 @@ func rawReply(r platform.RunResult) transport.Reply[string] {
 // Explicit launch profiles or overrides instead use the private configured
 // protocol, independently validating input and probing local capability.
 func (b *backend) Start(ctx context.Context, start transport.Start, call transport.Call) transport.Reply[string] {
+	// SOH-749: the legacy transport cannot apply worker.hooks_off (the
+	// kind's canonical executable always runs and everything after "--"
+	// is its argument), so the argv stays exactly as before and a valid
+	// set key warns here, once, on both arms.
+	if platform.HooksOffValueOk(start.HooksOff) {
+		_, _ = platform.Stderr.Write([]byte("soho: warning: spawn: worker.hooks_off=" + start.HooksOff + " is not applied on the legacy transport; SOHO_HOOKS_OFF is not set for '" + start.Name + "'\n"))
+	}
 	if configuredStart(start) {
 		return b.startConfigured(ctx, start, call)
 	}

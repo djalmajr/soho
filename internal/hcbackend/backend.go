@@ -2135,6 +2135,21 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		argv := platform.WorkerEnvExecArgv(envDrop, program, args)
 		program, args = helper, append([]string{platform.WorkerEnvExecMode}, argv...)
 	}
+	// SOH-749: worker.hooks_off wraps the program here — at the EnvDrop
+	// point, after the launch profile, the supervisor and the jail have
+	// derived their argv from the agent's own, and before the login
+	// shell — so the worker starts as
+	// `env SOHO_HOOKS_OFF=<value> <program> <args…>` and inherits the
+	// variable through every layer below. An invalid value is ignored;
+	// an unresolvable `env` keeps the plain command and warns (no
+	// refusal).
+	if start.HooksOff != "" {
+		if wrappedProgram, wrappedArgs, ok := platform.HooksOffWrap(b.env, program, args, start.HooksOff); ok {
+			program, args = wrappedProgram, wrappedArgs
+		} else if platform.HooksOffValueOk(start.HooksOff) {
+			fmt.Fprintf(platform.Stderr, "soho: warning: worker.hooks_off=%s cannot be applied to this %s launch; SOHO_HOOKS_OFF is not set for '%s'\n", start.HooksOff, start.Kind, start.Name)
+		}
+	}
 	if start.LoginShell != "" {
 		program, args = loginShellLaunch(start.LoginShell, program, args)
 	}

@@ -146,6 +146,38 @@ func TestSoh633HooksOffResolver(t *testing.T) {
 	}
 }
 
+// TestSoh749HooksOffPlainNoOldWarning is E5+E7 at the spawn seam: the
+// plain native launch still wraps (now in the backend), and neither old
+// warning ("cannot be applied to this … launch" / "is not applied on the
+// legacy transport") prints when the wrap applies.
+func TestSoh749HooksOffPlainNoOldWarning(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	ctx.Entries = map[string]core.ConfigEntry{"worker_hooks_off": {Value: "all"}}
+	if _, err := fakecli.Install(t, bin, "env", nil); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(map[string]any{"text": "ready\n", "complete": true})
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(payload)},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn()
+	exit, out, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker"}, ctx, env, cwd, conn)
+	if exit != nil || !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("exit=%+v out=%q stderr=%q", exit, out, stderr)
+	}
+	if strings.Contains(stderr.String(), "cannot be applied") || strings.Contains(stderr.String(), "is not applied on the legacy transport") {
+		t.Fatalf("old hooks_off warning printed: stderr=%q", stderr.String())
+	}
+	argv := terminalRunArgv(t, conn)
+	if len(argv) < 3 || filepath.Base(argv[0]) != "env" || argv[1] != "SOHO_HOOKS_OFF=all" || filepath.Base(argv[2]) != "pi" {
+		t.Fatalf("argv=%q, want env SOHO_HOOKS_OFF=all <pi> …", argv)
+	}
+}
+
 func TestSoh633HooksOffEnvMissingWarnsPlain(t *testing.T) {
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
 	ctx.Entries = map[string]core.ConfigEntry{"worker_hooks_off": {Value: "checklist"}}
