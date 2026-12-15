@@ -35,13 +35,17 @@ func TestWorkflowContract(t *testing.T) {
 		}
 	}
 
-	// check.yml: the full matrix job runs only when full, and the scoped
-	// job runs only when not full.
-	if countOf(check, "if: "+full+"\n") != 1 {
-		t.Errorf("check.yml: full-job condition %q must appear exactly once, got %d", full, countOf(check, "if: "+full+"\n"))
+	// check.yml: the full matrix job runs only when full (on push it always
+	// runs; passed entries skip their steps instead, SOH-739 round 1), and
+	// the scoped job runs only when not full and not on ready_for_review.
+	if !strings.Contains(check, "needs: push-decision") {
+		t.Errorf("check.yml: full matrix job must need the push-decision job")
 	}
-	if !strings.Contains(check, "if: ${{ !("+full+") }}\n") {
-		t.Errorf("check.yml: scoped-job condition must negate the full condition inside ${{ }}")
+	if !strings.Contains(check, "github.event.pull_request.draft == false") {
+		t.Errorf("check.yml: full matrix job must keep the draft == false filter")
+	}
+	if !strings.Contains(check, "if: ${{ github.event.action != 'ready_for_review' && !("+full+") }}\n") {
+		t.Errorf("check.yml: scoped-job condition must exclude ready_for_review and negate the full condition inside ${{ }}")
 	}
 	// The scoped job tests the merge of the pull request into its base
 	// (github.sha), not the head commit: a head that predates a tool added to
@@ -69,6 +73,96 @@ func TestWorkflowContract(t *testing.T) {
 	}
 
 	// container-image.yml: the image job runs only when full.
+	if countOf(image, "if: "+full+"\n") != 1 {
+		t.Errorf("container-image.yml: image-job condition must appear exactly once, got %d", countOf(image, "if: "+full+"\n"))
+	}
+}
+
+// TestSoh739WorkflowContract pins E6/F1: on push the matrix job always
+// runs, but every work step of an entry HEAD^2 already passed is gated
+// off per entry (with a notice naming HEAD^2), while an entry HEAD^2 did
+// not run (macos-15/race, excluded on pull requests) is never gated by
+// the skip. The scoped job excludes ready_for_review, and the matrix job
+// and the image workflow keep it.
+func TestSoh739WorkflowContract(t *testing.T) {
+	root := filepath.Join("..", "..")
+	check := readWorkflow(t, root, "check.yml")
+	image := readWorkflow(t, root, "container-image.yml")
+
+	for _, want := range []string{
+		"push-decision:",
+		"if: github.event_name == 'push'",
+		"needs: push-decision",
+		"passed: ${{ steps.decide.outputs.passed }}",
+		"needs.push-decision.outputs.passed",
+		"always()",
+		"checks: read",
+		"HEAD^{tree}",
+		"HEAD^2^{tree}",
+		"check-runs",
+		// SOH-739 F1: the check runs are read on HEAD^2 (parents[1]), and the
+		// pushed commit is fetched with its parents (a depth-1 clone hides them).
+		"/commits/${parents[1]}/check-runs",
+		// The guard and the URL are pinned together: HEAD^2 is read only when
+		// the pushed commit has two parents (a merge), never with one.
+		// The whole check-runs line is pinned (guard, URL, page size, jq
+		// projection and fail-safe fallback), so no variant of it slips by.
+		`if (( ${#parents[@]} >= 2 )); then checks_json=$(gh api "repos/${{ github.repository }}/commits/${parents[1]}/check-runs?per_page=100" --jq '{check_runs: [.check_runs[] | {name: .name, status: .status, conclusion: .conclusion}]}' 2>/dev/null || true); fi`,
+		"git fetch --depth 2 origin \"${{ github.sha }}\"",
+		"go run ./cmd/soho-ci-affected push-decision",
+		"::notice::",
+		"HEAD^2",
+		"Already passed on HEAD^2",
+	} {
+		if !strings.Contains(check, want) {
+			t.Errorf("check.yml: missing %q", want)
+		}
+	}
+	// The matrix job itself is not skipped on push any more: no blanket
+	// skip gate may appear anywhere (gating macos-15/race steps on the
+	// skip too is the E1 mutation).
+	if strings.Contains(check, "startsWith(needs.push-decision.outputs.decision") {
+		t.Errorf("check.yml: no step or job may be gated on the blanket skip decision")
+	}
+	for _, banned := range []string{
+		"/commits/${{ github.sha }}/check-runs",
+		"/commits/${{ github.event.before }}/check-runs",
+		"git fetch --depth 1 origin \"${{ github.sha }}\"",
+	} {
+		if strings.Contains(check, banned) {
+			t.Errorf("check.yml: the push decision must not use %q (SOH-739 F1)", banned)
+		}
+	}
+	// Every work step of the matrix job (checkout, toolchain, cache,
+	// disk, formatting/vet, native, race, disk-after = 8) is gated off
+	// for an entry in the passed list, keyed per entry so an entry not
+	// in the list (macos-15/race) always runs.
+	const gated = "!contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite))"
+	if got := countOf(check, gated); got != 8 {
+		t.Errorf("check.yml: per-entry passed gating must appear on all 8 matrix work steps, got %d", got)
+	}
+	if got := countOf(check, "contains(needs.push-decision.outputs.passed"); got != 9 {
+		t.Errorf("check.yml: passed contains must appear on 8 work steps plus the already-passed notice step, got %d", got)
+	}
+	// The decision step must not fail the workflow on bad input: the Go
+	// command exits 0 with `run`, and the step falls back to `run` too.
+	if !strings.Contains(check, "|| echo run") {
+		t.Errorf("check.yml: decision step must fall back to run on failure")
+	}
+	// Scoped excludes ready_for_review; the full matrix keeps the trigger
+	// (types list) and the draft == false filter that fires on it.
+	if !strings.Contains(check, "github.event.action != 'ready_for_review'") {
+		t.Errorf("check.yml: scoped job must exclude ready_for_review")
+	}
+	if !strings.Contains(check, "types: [opened, synchronize, reopened, ready_for_review]") {
+		t.Errorf("check.yml: trigger must keep ready_for_review for the matrix job")
+	}
+	// The image workflow keeps its triggers and job unchanged: the Go
+	// matrix decision does not apply to its Image checks with no new code.
+	if strings.Contains(image, "push-decision") {
+		t.Errorf("container-image.yml: must not gate on the Go push decision")
+	}
+	const full = `github.event_name == 'push' || (github.base_ref == 'main' && github.event.pull_request.draft == false)`
 	if countOf(image, "if: "+full+"\n") != 1 {
 		t.Errorf("container-image.yml: image-job condition must appear exactly once, got %d", countOf(image, "if: "+full+"\n"))
 	}
