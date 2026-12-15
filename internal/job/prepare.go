@@ -2,12 +2,14 @@ package job
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -92,6 +94,44 @@ func PrepareFailure(err error) (step, detail string, ok bool) {
 	}
 	step, ok = strings.CutPrefix(exitErr.Msg, prepareMsgPrefix)
 	return step, exitErr.Detail, ok
+}
+
+// neededJobRoles is every role a job start needs before any worker
+// runs: the team lanes' roles in order (the job lane excluded, as in
+// teamRoles), then job-orchestrator, the role the supervisor itself
+// spawns in the job lane (EnsureJobLane). Each name appears once.
+func neededJobRoles(pairs []core.ConfigPair) []string {
+	roles := teamRoles(pairs)
+	for _, role := range roles {
+		if role == jobOrchestratorRoleName {
+			return roles
+		}
+	}
+	return append(roles, jobOrchestratorRoleName)
+}
+
+const jobOrchestratorRoleName = "job-orchestrator"
+
+// checkJobRoles refuses, as a preparation failure, the first needed role
+// that does not resolve from cwd: not in the project's .agents/soho-roles/,
+// not in SOHO_ROLES, and not in the resolved skill's roles/ (the
+// core.RoleFile order the spawn path uses). The message names the role
+// and the skill directory and source it resolved from, so a stale
+// installed skill shadowing the bundled one (SOH-21) is visible at the
+// refusal instead of failing later, after a success-looking start.
+// Starter calls it with the prepared worktree (based on the job's base)
+// after Prepare, so a project role committed in the job's repository —
+// cloned, or only on the base branch — resolves here. The check itself
+// only reads.
+func checkJobRoles(env platform.Env, cwd string, roles []string) error {
+	for _, role := range roles {
+		if role == "" || core.RoleFile(role, env, cwd) != "" {
+			continue
+		}
+		dir, source := platform.SkillDirSource(env)
+		return prepareError(fmt.Sprintf("role '%s' not found in the skill at %s (source %s); add the role to the project's .agents/soho-roles/, to SOHO_ROLES, or update the skill", role, dir, source))
+	}
+	return nil
 }
 
 // validPrepareID applies the Dir id rule: the contract regex, and "." / ".."

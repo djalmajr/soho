@@ -526,6 +526,9 @@ func runMutationCopy(args []string, env platform.Env) int {
 	}
 	worker, terminal, workspace := registerMutationCopy(env, cwd, source, root)
 	finaliseCopyOriginMarker(markerPath, project, source, worker, terminal, workspace)
+	// SOH-441: the copy's size goes to stderr, never stdout, so a
+	// --print-path consumer still captures exactly one path line.
+	_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: copy size %s\n", humanSize(copyDirSize(dest)))
 	if parsed.printPath {
 		_, _ = fmt.Fprintln(platform.Stdout, dest)
 	} else {
