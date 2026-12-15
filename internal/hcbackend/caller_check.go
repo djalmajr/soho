@@ -17,8 +17,10 @@ package hcbackend
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -234,6 +236,40 @@ type callerOtherTerminal struct {
 // Core cannot turn the caller check into a get per terminal.
 const callerOtherTerminalGets = 16
 
+// callerOtherCandidate is one eligible ls record of callerOtherTerminals:
+// its index in the listing, its top-level pid/created_ms as listed (either
+// may be missing), and hintPID, the pid the listing itself offers for
+// ordering the get fallback — the top-level pid when present, else the
+// nested foreground pid. The hint is never trusted as identity (SOH-740):
+// a candidate is named only from its `hc get` pid/created_ms.
+type callerOtherCandidate struct {
+	index     int
+	address   string
+	pid       int64
+	createdMS int64
+	hintPID   int64
+}
+
+// foregroundPIDOf reads the nested foreground.pid of one ls record with
+// the same strict positive-integer rule as nativePIDOf. It is an ordering
+// hint only: nativePIDOf deliberately never substitutes it for the
+// top-level pid, and neither does the caller check.
+func foregroundPIDOf(record string) int64 {
+	var rec struct {
+		Foreground struct {
+			PID json.RawMessage `json:"pid"`
+		} `json:"foreground"`
+	}
+	if err := json.Unmarshal([]byte(record), &rec); err != nil {
+		return 0
+	}
+	pid, err := strconv.ParseInt(strings.TrimSpace(string(rec.Foreground.PID)), 10, 64)
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
 // callerOtherTerminals lists the live local terminals of this Core other
 // than the declared one (compared by record address, F2a), best effort: a
 // failed listing names no other terminal, and the declared-terminal
@@ -241,6 +277,20 @@ const callerOtherTerminalGets = 16
 // pid/created_ms (the repository's own ls fixture shape carries
 // foreground.pid instead) is completed with one bounded `hc get` of its
 // address (F3), never by trusting the nested foreground pid.
+//
+// SOH-740: the bounded gets are spent on chain candidates first — a
+// candidate whose listing pid hint (top-level, else foreground) is in
+// the caller's ancestor chain is probed ahead of every other candidate,
+// in listing order within each group, so a chain terminal at the end of
+// a listing longer than the bound is still reached. When the listing
+// gives no hint at all (no candidate's pid hint is in the chain), the
+// partition is empty and the probes keep the listing order unchanged.
+// cwd/name cannot order the fallback: nothing in the chain maps them to
+// an ancestor pid (only parent pids and start times are read), so a pid
+// hint is the only chain-candidate signal the listing can give. The
+// bound, the chain filter and the start-time check are unchanged, and
+// the returned candidates keep listing order, so a chain found early
+// names the same terminal as before.
 func (b *backend) callerOtherTerminals(ctx context.Context, call transport.Call, declared string, inChain map[int]bool) []callerOtherTerminal {
 	out, err := b.run(ctx, call, "ls")
 	if err != nil {
@@ -263,8 +313,9 @@ func (b *backend) callerOtherTerminals(ctx context.Context, call transport.Call,
 		return nil
 	}
 	records := listRecords(out)
-	gets := 0
-	var others []callerOtherTerminal
+	// Collect the eligible candidates first (SOH-740): the bounded gets
+	// below are ordered, not spent in listing order.
+	var candidates []callerOtherCandidate
 	for i, item := range list {
 		rec, ok := item.(*jsonjs.Object)
 		if !ok {
@@ -278,28 +329,71 @@ func (b *backend) callerOtherTerminals(ctx context.Context, call transport.Call,
 			continue
 		}
 		pid64 := nativePIDOf(string(records[i]))
-		createdMS := createdMSOf(string(records[i]))
-		if pid64 <= 0 || createdMS <= 0 {
-			if gets >= callerOtherTerminalGets {
-				continue
-			}
-			gets++
-			got, err := b.run(ctx, call, "get", address)
-			if err != nil {
-				continue
-			}
-			pid64 = nativePIDOf(got)
-			createdMS = createdMSOf(got)
+		hintPID := pid64
+		if hintPID <= 0 {
+			hintPID = foregroundPIDOf(string(records[i]))
 		}
+		candidates = append(candidates, callerOtherCandidate{
+			index: i, address: address, pid: pid64,
+			createdMS: createdMSOf(string(records[i])), hintPID: hintPID,
+		})
+	}
+	// Partition the candidates needing a get into chain candidates
+	// (pid hint in the ancestor chain) and the rest, each group keeping
+	// listing order; with no chain candidate the probe order is the
+	// listing order, exactly as before.
+	var chainProbes, restProbes []callerOtherCandidate
+	type foundOther struct {
+		index int
+		other callerOtherTerminal
+	}
+	var found []foundOther
+	for _, cand := range candidates {
+		if cand.pid > 0 && cand.createdMS > 0 {
+			// Complete in the listing: no get spent. A known pid outside
+			// the chain cannot be the reaching terminal; skipping it
+			// here keeps the candidate list to the chain's pids.
+			if inChain[int(cand.pid)] {
+				found = append(found, foundOther{cand.index, callerOtherTerminal{address: cand.address, pid: int(cand.pid), createdMS: cand.createdMS}})
+			}
+			continue
+		}
+		if cand.hintPID > 0 && inChain[int(cand.hintPID)] {
+			chainProbes = append(chainProbes, cand)
+		} else {
+			restProbes = append(restProbes, cand)
+		}
+	}
+	gets := 0
+	for _, cand := range append(chainProbes, restProbes...) {
+		if gets >= callerOtherTerminalGets {
+			break
+		}
+		gets++
+		got, err := b.run(ctx, call, "get", cand.address)
+		if err != nil {
+			continue
+		}
+		pid64 := nativePIDOf(got)
+		createdMS := createdMSOf(got)
 		if pid64 <= 0 || createdMS <= 0 {
 			continue
 		}
 		// A known pid outside the chain cannot be the reaching terminal;
 		// skipping it here keeps the candidate list to the chain's pids.
+		// The hint that ordered this probe is not trusted here: only the
+		// get's own pid, filtered by the chain, names a candidate.
 		if !inChain[int(pid64)] {
 			continue
 		}
-		others = append(others, callerOtherTerminal{address: address, pid: int(pid64), createdMS: createdMS})
+		found = append(found, foundOther{cand.index, callerOtherTerminal{address: cand.address, pid: int(pid64), createdMS: createdMS}})
+	}
+	// Return in listing order, as before: probe order decides which
+	// candidates the bound reaches, never which one is named first.
+	sort.SliceStable(found, func(a, b int) bool { return found[a].index < found[b].index })
+	others := make([]callerOtherTerminal, 0, len(found))
+	for _, f := range found {
+		others = append(others, f.other)
 	}
 	return others
 }
