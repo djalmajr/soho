@@ -33,7 +33,7 @@ func TestSoh659InspectorCapturesFailedWaitEvidence(t *testing.T) {
 	body := roleBody(t, "inspector.md")
 	for _, phrase := range []string{
 		"When a wait fails, before teardown, navigation or a retry",
-		"screenshot",
+		"capture a screenshot, the observed URL",
 		"observed URL",
 		"bounded excerpt of visible text or the accessibility tree",
 		"last relevant requests (method, sanitized path, status)",
