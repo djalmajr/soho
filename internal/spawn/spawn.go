@@ -194,6 +194,14 @@ func Warn(message string, ctx *core.Config, env platform.Env, command string) {
 	core.Warn(message, filepath.Join(core.StateDirPath(ctx, env, mustGetwd()), "friction.log"), command)
 }
 
+// warnDistributedKind prints the SOH-507 guidance line once per spawn when
+// the kind came only from the distributed role file's frontmatter.
+func warnDistributedKind(role string, res core.RoleSettings) {
+	if line := core.DistributedKindGuidance(role, res); line != "" {
+		_, _ = fmt.Fprintln(platform.Stderr, line)
+	}
+}
+
 // warnOnce retains the spawn adapter while the marker implementation is shared.
 var warnOnce = func(key, message string, ctx *core.Config, env platform.Env, cwd string, admissionOnly bool, warn func(string, *core.Config, platform.Env, string)) {
 	core.WarnOnce(key, func() string { return core.StateDirPath(ctx, env, cwd) }, env, admissionOnly, func() { warn(message, ctx, env, "spawn") })
@@ -1522,6 +1530,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "" {
 		core.DieFriction(fmt.Sprintf("role %s has no default kind; pass --kind", o.role), 3, "", "")
 	}
+	warnBeforeAdmission(func() { warnDistributedKind(o.role, res) })
 	// R316: login_shell=on starts a native worker through the caller's login
 	// shell. Refused here, before any warning, reuse or terminal; the roster
 	// and the JSON keep the agent's own argv.

@@ -1148,11 +1148,27 @@ func jobTimeoutValueOk(value string) bool {
 // row counts (1 to 9) separated by commas, no spaces. The empty value is
 // valid too: it is the default grid (an empty pane_columns in a config
 // file resolves to the empty default through the normal empty-value
-// fallback; `config set` still refuses empty values for every key).
+// fallback; `config set` still refuses empty values for every key but
+// the args keys, whose empty value is an explicit override (SOH-567)).
 var paneColumnsRE = regexp.MustCompile(`^[1-9](,[1-9]){0,5}$`)
 
 func paneColumnsValueOk(value string) bool {
 	return value == "" || value == "auto" || paneColumnsRE.MatchString(value)
+}
+
+// configEmptyValueOk reports whether key may be set to an explicit empty
+// value: only the args keys (args.<kind>, lane.<name>.args and
+// role.<role>.args), where an empty value is an explicit override that
+// stops inheritance from lower layers (SOH-567). Every other key keeps
+// refusing an empty value.
+func configEmptyValueOk(key string) bool {
+	if !dottedKeyRE.MatchString(key) {
+		return false
+	}
+	if strings.HasPrefix(key, "args.") {
+		return true
+	}
+	return (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".args")
 }
 
 // jobFinishingTimeoutValueOk is the contract range for the terminal
@@ -1959,7 +1975,7 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 	if key == "" || !sawValue {
 		return fail("usage: config set <key> <value> | <key>=<value> [--project|--user] (default --project; for this session only: soho session set)")
 	}
-	if value == "" {
+	if value == "" && !configEmptyValueOk(key) {
 		if inline {
 			// An inline assignment that carries nothing is the usage error it
 			// always was; the tokens after it stay options, so a following
@@ -2140,6 +2156,44 @@ func splitRawLines(raw []byte) [][]byte {
 	return lines
 }
 
+// configUnsetStillAppliesLine is the one stderr line `config unset` prints
+// after removing key from the where layer when another layer still defines
+// it (SOH-567): the value and layer that now apply, rendered exactly as
+// the `soho config` listing renders the key (raw value, listing source),
+// or "" when nothing else defines it. The environment wins over the file
+// layers; among the files the highest layer naming the key wins, and an
+// explicitly empty args key still counts as defining it because it blocks
+// every layer below it.
+func configUnsetStillAppliesLine(key, where string, env platform.Env, cwd string) string {
+	normalized := NormalizeKey(key)
+	if value := env.Get(configEnvName(normalized)); value != "" {
+		return fmt.Sprintf("config unset: %s still applies from env: %s\n", key, value)
+	}
+	ctx := LoadConfig(env, cwd)
+	for i := len(ctx.Layers) - 1; i >= 0; i-- {
+		layer := ctx.Layers[i]
+		if layer.Source == where {
+			continue
+		}
+		entry, present := layer.Entries[normalized]
+		if !present {
+			continue
+		}
+		if entry.Value == "" && !configEmptyValueOk(key) {
+			return ""
+		}
+		value, source := entry.Value, layer.Source
+		for _, scalar := range ConfigScalarKeys {
+			if scalar == normalized {
+				value, source = configListingValueSource(&ctx, normalized, env, cwd)
+				break
+			}
+		}
+		return fmt.Sprintf("config unset: %s still applies from %s: %s\n", key, source, value)
+	}
+	return ""
+}
+
 // CmdConfigUnset removes exactly the key's assignment lines from the selected
 // file. Every other byte — CRLF endings, comments, blank lines and a last
 // line without a newline — is copied unchanged: the removed line takes only
@@ -2236,6 +2290,9 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 		platform.Die(fmt.Sprintf("config unset: could not rewrite %s (file left untouched)", file), 4)
 	}
 	fmt.Fprintf(platform.Stdout, "unset %s in %s\n", key, file)
+	if line := configUnsetStillAppliesLine(key, where, env, cwd); line != "" {
+		fmt.Fprint(platform.Stderr, line)
+	}
 }
 
 // LoadLocalConfigReadOnly loads the configuration a caller resolves its
