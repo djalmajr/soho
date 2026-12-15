@@ -137,6 +137,19 @@ var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
 // parity oracle; config set and config get accept it.
 var loopKeys = []string{"loop_detect_minutes"}
 
+// spawnRetryKeys is the SOH-571 spawn retry key. Like loopKeys it stays out
+// of ConfigScalarKeys, so `soho config` keeps the frozen listing order;
+// config set and config get accept it.
+var spawnRetryKeys = []string{"spawn_retries"}
+
+// SpawnRetriesDefault and SpawnRetriesMax bound spawn_retries (SOH-571): the
+// default retries a spawn whose worker-exit dies before its launch receipt
+// twice; 0 turns the retry off and SpawnRetriesMax is the cap.
+const (
+	SpawnRetriesDefault = 2
+	SpawnRetriesMax     = 3
+)
+
 // testLayersCIKeys is the SOH-734 test_layers.ci key: the comma-separated
 // list of layers the project proves only in CI. Like loopKeys it stays out of
 // ConfigScalarKeys, so `soho config` keeps the frozen listing order; config
@@ -732,6 +745,11 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range spawnRetryKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	for _, scalar := range testLayersCIKeys {
 		if scalar == key {
 			return true
@@ -748,6 +766,22 @@ func ConfigKeyOk(key string) bool {
 		}
 	}
 	return dottedKeyRE.MatchString(key)
+}
+
+// SpawnRetries resolves spawn_retries (SOH-571): a value config set would
+// refuse (not a decimal, or above the cap) falls back to the default with a
+// warning, like the pressure thresholds. 0 turns the retry off.
+func SpawnRetries(ctx *Config, env platform.Env) int {
+	raw := Cfg(ctx, "spawn_retries", strconv.Itoa(SpawnRetriesDefault), env)
+	if !ConfigValueOk("spawn_retries", raw, env, "") {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: warning: invalid value '%s' for spawn_retries; using the default %d\n", raw, SpawnRetriesDefault)
+		return SpawnRetriesDefault
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return SpawnRetriesDefault
+	}
+	return n
 }
 
 func ConfigRolesOk(raw string, env platform.Env, cwd string) bool {
@@ -833,6 +867,14 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// A non-negative integer; 0 turns loop detection off (SOH-683).
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
+	case key == "spawn_retries":
+		// An integer from 0 to SpawnRetriesMax (SOH-571): 0 turns the
+		// before-receipt spawn retry off, the maximum is the cap.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= SpawnRetriesMax
 	case key == "test_layers.ci":
 		// The layers proved only in CI (SOH-734): a comma-separated list of
 		// layer names; the empty value means none.

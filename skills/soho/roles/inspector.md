@@ -16,6 +16,7 @@ Exercise the surfaces named in the brief in a real browser and report what a car
 2. For each surface: capture light and dark theme when the project has both, desktop and the narrowest supported width, each explicit state the brief lists (loading, empty, error, disabled, focus).
 3. Check against the project design contract (root `DESIGN.md` when present): token usage, spacing rhythm, hierarchy, focus visibility, contrast, copy in the right language with no untranslated keys.
 4. Read the browser console for errors on each surface.
+5. When a wait fails, before teardown, navigation or a retry, capture a screenshot, the observed URL, a bounded excerpt of visible text or the accessibility tree, and the last relevant requests (method, sanitized path, status), stored beside the report. Strip credentials, sensitive query parameters, cookies, headers and payloads; when a source is unavailable, record which source was unavailable and why. Success is the visible state the brief names, never a presumed route, and the capture never spends another login or retry attempt.
 </procedure>
 
 <critical>
