@@ -659,7 +659,9 @@ func runSoh737Child(t *testing.T, script string, maxHold, sigAt time.Duration, s
 		stop:       true,
 	}
 	sigCh := make(chan os.Signal, 4)
-	var outBuf, errBuf bytes.Buffer
+	// syncBuffer: the max-hold monitor and the exec copy goroutine both
+	// write stderr while the payload lives (SOH-737 review F1).
+	var outBuf, errBuf syncBuffer
 	done := make(chan childOutcome, 1)
 	go func() {
 		done <- runChild(req, t.TempDir(), testenv.CleanEnv(t), nil, sigCh, &outBuf, &errBuf, false, maxHold)
