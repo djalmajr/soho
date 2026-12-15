@@ -223,8 +223,8 @@ func TestMutationCopyRegistersTheCopy(t *testing.T) {
 	dest := filepath.Join(f.tmp, "soho-mutation-mcopy")
 	overrides := platform.Env{"SOHO_DIR": state, "SOHO_SKILL_DIR": skill, "HERDR_WORKSPACE_ID": "ws", "HERDR_PANE_ID": "p-worker"}
 	code, out, errOut := runMutationCopyCmd(t, f, f.source, overrides, "--source", f.source, "--dest", dest)
-	if code != 0 || errOut != "" {
-		t.Fatalf("code=%d out=%q err=%q; want a silent success with today's stdout", code, out, errOut)
+	if code != 0 || errOut != mutationCopySizeLine(dest) {
+		t.Fatalf("code=%d out=%q err=%q; want only the SOH-441 size line on stderr with today's stdout", code, out, errOut)
 	}
 	if got := decodedCopy(t, out); got.Copy != dest || got.Source != f.source || got.Files != 3 {
 		t.Fatalf("stdout differs from today: %q", out)
@@ -248,8 +248,8 @@ func TestMutationCopyRegistersTheCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, errOut = runMutationCopyCmd(t, f, f.source, overrides, "--source", f.source, "--dest", dest)
-	if code != 0 || errOut != "" {
-		t.Fatalf("second run code=%d out=%q err=%q", code, out, errOut)
+	if code != 0 || errOut != mutationCopySizeLine(dest) {
+		t.Fatalf("second run code=%d out=%q err=%q; want only the SOH-441 size line", code, out, errOut)
 	}
 	rows, err = core.ReadCopies(filepath.Join(state, "ws"))
 	if err != nil || len(rows) != 1 || rows[0].Path != dest || rows[0].Owner != "worker2" {
@@ -293,8 +293,11 @@ func TestMutationCopyOutsideHerdrKeepsTodayOutput(t *testing.T) {
 	if got.Copy != dest || got.Source != f.source || got.Files != 3 {
 		t.Fatalf("stdout differs from today: %q", out)
 	}
-	if !strings.Contains(errOut, "mutation-copy: copy not registered (herdr CLI not found in PATH); remove it yourself when done") {
-		t.Fatalf("stderr=%q; want the not-registered warning", errOut)
+	// The discovery warning precedes the registration warning (dest is
+	// not prefixed); the SOH-441 size line is last and exact.
+	if !strings.Contains(errOut, "mutation-copy: copy not registered (herdr CLI not found in PATH); remove it yourself when done\n") ||
+		strings.Count(errOut, "mutation-copy: copy size ") != 1 || !strings.HasSuffix(errOut, mutationCopySizeLine(dest)) {
+		t.Fatalf("stderr=%q; want the not-registered warning and exactly the SOH-441 size line last", errOut)
 	}
 	if _, err := os.Stat(filepath.Join(state, "ws", "copies.tsv")); !os.IsNotExist(err) {
 		t.Fatalf("the registry was written outside Herdr: %v", err)
@@ -1541,8 +1544,8 @@ func TestMutationCopyRecordsTheOwnersTask(t *testing.T) {
 	overrides := platform.Env{"SOHO_DIR": state, "SOHO_SKILL_DIR": skill, "HERDR_WORKSPACE_ID": "ws", "HERDR_PANE_ID": "p-worker"}
 
 	// Without the owner's pointer the two columns are "-".
-	if code, out, errOut := runMutationCopyCmd(t, f, f.source, overrides, "--source", f.source, "--dest", dest); code != 0 || errOut != "" {
-		t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+	if code, out, errOut := runMutationCopyCmd(t, f, f.source, overrides, "--source", f.source, "--dest", dest); code != 0 || errOut != mutationCopySizeLine(dest) {
+		t.Fatalf("code=%d out=%q err=%q; want only the SOH-441 size line", code, out, errOut)
 	}
 	rows, err := core.ReadCopies(sd)
 	if err != nil || len(rows) != 1 || rows[0].Owner != "worker" || rows[0].Task != "-" || rows[0].Report != "-" {
@@ -1556,8 +1559,8 @@ func TestMutationCopyRecordsTheOwnersTask(t *testing.T) {
 	if err := os.RemoveAll(dest); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, errOut := runMutationCopyCmd(t, f, f.source, overrides, "--source", f.source, "--dest", dest); code != 0 || errOut != "" {
-		t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+	if code, out, errOut := runMutationCopyCmd(t, f, f.source, overrides, "--source", f.source, "--dest", dest); code != 0 || errOut != mutationCopySizeLine(dest) {
+		t.Fatalf("code=%d out=%q err=%q; want only the SOH-441 size line", code, out, errOut)
 	}
 	rows, err = core.ReadCopies(sd)
 	if err != nil || len(rows) != 1 || rows[0].Path != dest || rows[0].Task != task || rows[0].Report != current {
@@ -2375,8 +2378,8 @@ func TestMutationCopyQueuesWhenTheStateDirRefusesWrites(t *testing.T) {
 		restore()
 		queue := core.PendingCopiesFile(f.env, "ws")
 		wantLine := "mutation-copy: the state dir " + sd + " is not writable from here; the registration is queued for the orchestrator in " + queue + "\n"
-		if code != 0 || errOut != wantLine {
-			t.Fatalf("code=%d err=%q; want 0 and only the queue line %q", code, errOut, wantLine)
+		if code != 0 || errOut != wantLine+mutationCopySizeLine(dest) {
+			t.Fatalf("code=%d err=%q; want 0 and the queue line plus the SOH-441 size line %q", code, errOut, wantLine+mutationCopySizeLine(dest))
 		}
 		if got := decodedCopy(t, out); got.Copy != dest || got.Source != f.source {
 			t.Fatalf("stdout differs from today: %q", out)
@@ -2429,8 +2432,8 @@ func TestMutationCopyQueuesWhenTheStateDirRefusesWrites(t *testing.T) {
 		f, _, overrides, dest := setup(t)
 		refuseCopiesRegistry(t, errors.New("disk full"))
 		code, _, errOut := runMutationCopyCmd(t, f, f.source, overrides, "--source", f.source, "--dest", dest)
-		if code != 0 || errOut != "mutation-copy: copy not registered (disk full); remove it yourself when done\n" {
-			t.Fatalf("code=%d err=%q; want today's warning", code, errOut)
+		if code != 0 || errOut != "mutation-copy: copy not registered (disk full); remove it yourself when done\n"+mutationCopySizeLine(dest) {
+			t.Fatalf("code=%d err=%q; want today's warning plus the SOH-441 size line", code, errOut)
 		}
 		if _, err := os.Stat(core.PendingCopiesFile(f.env, "ws")); !os.IsNotExist(err) {
 			t.Fatalf("a non-permission error wrote the queue: %v", err)
@@ -2636,7 +2639,7 @@ func TestARefusedQueueDirectory(t *testing.T) {
 		queueOwnedByAnother(t)
 		refuseCopiesRegistry(t, nil)
 		code, _, errOut := runMutationCopyCmd(t, f, f.source, overrides, "--source", f.source, "--dest", dest)
-		want := "the queue failed too: queue: refusing " + dir + ": it belongs to another user); remove it yourself when done\n"
+		want := "the queue failed too: queue: refusing " + dir + ": it belongs to another user); remove it yourself when done\n" + mutationCopySizeLine(dest)
 		if code != 0 || !strings.HasPrefix(errOut, "mutation-copy: copy not registered (") || !strings.HasSuffix(errOut, want) {
 			t.Fatalf("code=%d err=%q; want the not-registered warning with the refusal", code, errOut)
 		}

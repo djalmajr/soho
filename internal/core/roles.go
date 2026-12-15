@@ -299,6 +299,25 @@ func roleSource(role, file string, env platform.Env, cwd string) string {
 	return source
 }
 
+// roleFileIsDistributed reports whether the selected role file is the
+// shipped skill's, told apart by source path from the operator's project
+// (.agents/soho-roles) and SOHO_ROLES role files, which win over any lane
+// fallback as an operator choice (SOH-507).
+func roleFileIsDistributed(role, file string, env platform.Env, cwd string) bool {
+	if file == "" {
+		return false
+	}
+	clean := filepath.Clean(file)
+	project := filepath.Join(platform.ProjectRoot(env, cwd), ".agents", "soho-roles", role+".md")
+	if clean == filepath.Clean(project) {
+		return false
+	}
+	if extra := env.Get("SOHO_ROLES"); extra != "" && clean == filepath.Clean(filepath.Join(extra, role+".md")) {
+		return false
+	}
+	return true
+}
+
 func RoleIsEdit(role string, env platform.Env, cwd string) bool {
 	if hasWord(EditRoles, role) {
 		return true
