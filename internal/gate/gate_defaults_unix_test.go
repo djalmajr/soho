@@ -95,6 +95,18 @@ func TestSoh540VerifiedHeldSlotRealDefaults(t *testing.T) {
 			t.Fatal("verifiedHeldSlot = false for a locked slot inherited as fd 3, want true")
 		}
 	})
+	t.Run("fresh_open_of_locked_slot_is_false", func(t *testing.T) {
+		// Reviewer probe port (round-3 F1a): the holder locks the slot;
+		// fd 3 is a second, unlocked open of the same path. The busy-path
+		// check passes, so only the final fd-3 flock distinguishes this
+		// fresh description from the holder's held one (mutant MB).
+		qdir, slot := heldQueueDir(t)
+		_ = openSlotFile(t, slot, true)         // holder locks the slot
+		foreign := openSlotFile(t, slot, false) // fresh description, unlocked
+		if runHeldCheck(t, foreign, qdir, "direct") {
+			t.Fatal("verifiedHeldSlot = true for a fresh unlocked description of a locked slot file, want false")
+		}
+	})
 	t.Run("unlocked_fd_3_same_file_is_false", func(t *testing.T) {
 		qdir, slot := heldQueueDir(t)
 		f := openSlotFile(t, slot, false)
@@ -135,9 +147,12 @@ func TestSoh540VerifiedHeldSlotRealDefaults(t *testing.T) {
 
 // TestSoh540DefaultWaitContextCanceledBySIGINT runs helper subprocesses
 // on the production waitContext default and signals only that recorded
-// PID: SIGINT (in the production list) cancels the context, so the
-// helper exits 125; SIGQUIT (outside the list) must not cancel it —
-// a NotifyContext registered for every signal would cancel there too.
+// PID: each of SIGINT, SIGTERM and SIGHUP (in the production list)
+// cancels the context, so the helper exits 125 with the cancellation
+// recorded; SIGQUIT (outside the list, ignored by the helper itself)
+// must not cancel it — the helper then exits 3 after its bounded
+// wait with nothing recorded. A NotifyContext registered for every
+// signal would cancel on SIGQUIT too (mutant M3).
 func TestSoh540DefaultWaitContextCanceledBySIGINT(t *testing.T) {
 	run := func(t *testing.T, sig syscall.Signal) (error, string, string) {
 		t.Helper()
@@ -187,18 +202,32 @@ func TestSoh540DefaultWaitContextCanceledBySIGINT(t *testing.T) {
 			return nil, "", ""
 		}
 	}
-	t.Run("sigint_cancels", func(t *testing.T) {
-		err, recorded, out := run(t, syscall.SIGINT)
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 125 {
-			t.Fatalf("helper ended err=%v out=%s, want exit 125 from the canceled wait context", err, out)
-		}
-		if !strings.Contains(recorded, "context canceled") {
-			t.Fatalf("helper recorded %q, want the context cancellation", recorded)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"sigint_cancels", syscall.SIGINT},
+		{"sigterm_cancels", syscall.SIGTERM},
+		{"sighup_cancels", syscall.SIGHUP},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			err, recorded, out := run(t, tc.sig)
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 125 {
+				t.Fatalf("helper ended err=%v out=%s, want exit 125 from the canceled wait context", err, out)
+			}
+			if !strings.Contains(recorded, "context canceled") {
+				t.Fatalf("helper recorded %q, want the context cancellation", recorded)
+			}
+		})
+	}
 	t.Run("sigquit_does_not_cancel", func(t *testing.T) {
-		_, recorded, _ := run(t, syscall.SIGQUIT)
+		err, recorded, out := run(t, syscall.SIGQUIT)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+			t.Fatalf("helper ended err=%v out=%s, want exit 3: SIGQUIT ignored by the helper must survive its bounded wait uncanceled", err, out)
+		}
 		if recorded != "" {
 			t.Fatalf("helper recorded %q after SIGQUIT, want no cancellation: the production waitContext listens to SIGINT/SIGTERM/SIGHUP only", recorded)
 		}

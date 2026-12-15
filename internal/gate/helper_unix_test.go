@@ -32,6 +32,11 @@ func helperPlatform(mode string, args []string) int {
 		// args[0]: readiness file; args[1]: file receiving ctx.Err().
 		// Runs the production waitContext default: exits 125 when a
 		// signal to this process cancels it, 3 after a bounded wait.
+		// SIGQUIT is ignored here first, so the negative subtest proves
+		// non-cancellation cleanly (exit 3, nothing recorded) instead of
+		// dying from SIGQUIT's default action; a waitContext that
+		// registered SIGQUIT would still cancel through NotifyContext.
+		signal.Ignore(syscall.SIGQUIT)
 		ctx, stop := gateRunConfig{}.waitContext()
 		defer stop()
 		if err := os.WriteFile(args[0], []byte("ready"), 0o600); err != nil {
