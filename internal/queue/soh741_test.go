@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -90,6 +91,167 @@ func TestSoh741PreGraceSignalCrossingGraceStartKeeps124(t *testing.T) {
 	if out.code != 124 || !out.maxHoldStopped {
 		t.Fatalf("code=%d maxHoldStopped=%v, want 124/true (pre-grace signal crossing inGrace earns no credit)", out.code, out.maxHoldStopped)
 	}
+}
+
+// --- SOH-741 F1 (correction): the monitor stays in the grace after
+// an uncredited interrupt and the expiry kill still lands ---
+//
+// runSoh741UncreditedGrace holds a pre-grace SIGTERM (recorded before
+// graceStartSeq, queued to graceInterrupt only after the monitor's
+// own grace SIGTERM lands) while the payload traps TERM (logs it and
+// keeps looping for ~12s, far past the shortened grace) and never
+// exits on its own. Correct code: killOnSignal returns false for the
+// crossing record, both loops continue, the grace timer expires and
+// the expiry SIGKILL (fg pid / bg group) ends the payload: 124, no
+// completion. A mutant that returns from the monitor on the
+// uncredited record never kills it, so runChild blocks in Wait and
+// this helper fails on its timeout (cleanup then kills the payload).
+// holdAfterTerm2 additionally delays the crossing record's queueing
+// until just before grace expiry, exercising the expiry drainGrace
+// sites. secondCredited sends a second, credited SIGTERM right after
+// the grace SIGTERM lands (while the uncredited record may still
+// occupy the 1-buffer graceInterrupt): whether it is queued and
+// kills at once or dropped from that channel and credited via
+// receivedPacked at expiry, the result is 143 and the payload is
+// gone well before its loop ends, so the assertion holds in either
+// interleaving.
+func runSoh741UncreditedGrace(t *testing.T, fg bool, holdAfterTerm2 time.Duration, secondCredited bool) {
+	t.Helper()
+	dir := t.TempDir()
+	termFile := filepath.Join(dir, "terms")
+	doneFile := filepath.Join(dir, "completed")
+	pidFile := filepath.Join(dir, "payload.pid")
+	script := fmt.Sprintf(`trap 'echo x >> %q' TERM INT; echo $$ > %q; n=0; while [ $n -lt 240 ]; do sleep 0.05; n=$((n+1)); done; echo done >> %q; exit 7`, termFile, pidFile, doneFile)
+
+	oldGrace := maxHoldStopGrace
+	maxHoldStopGrace = 800 * time.Millisecond
+	t.Cleanup(func() { maxHoldStopGrace = oldGrace })
+	t.Cleanup(func() {
+		pid, err := strconv.Atoi(strings.TrimSpace(readSoh741File(pidFile)))
+		if err == nil && pid > 1 && !pidGone(pid) {
+			killRecordedPid(pid)
+		}
+	})
+
+	var held atomic.Bool
+	var timedOut atomic.Bool
+	afterRecordForTest = func() {
+		if !held.CompareAndSwap(false, true) {
+			return
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			if data, err := os.ReadFile(termFile); err == nil && strings.Count(string(data), "\n") >= 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				timedOut.Store(true)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if holdAfterTerm2 > 0 {
+			time.Sleep(holdAfterTerm2)
+		}
+	}
+	t.Cleanup(func() { afterRecordForTest = nil })
+
+	req := runRequest{
+		label:      "soh741-uncredited-grace",
+		argv:       []string{"sh", "-c", script},
+		maxHold:    250 * time.Millisecond,
+		hasMaxHold: true,
+		stop:       true,
+	}
+	sigCh := make(chan os.Signal, 4)
+	var outBuf, errBuf syncBuffer
+	done := make(chan childOutcome, 1)
+	go func() {
+		done <- runChild(req, t.TempDir(), testenv.CleanEnv(t), nil, sigCh, &outBuf, &errBuf, fg, 250*time.Millisecond)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	sigCh <- syscall.SIGTERM
+	var secondSent bool
+	if secondCredited {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			if data, err := os.ReadFile(termFile); err == nil && strings.Count(string(data), "\n") >= 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		sigCh <- syscall.SIGTERM
+		secondSent = true
+	}
+	var out childOutcome
+	select {
+	case out = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("runChild did not return: monitor left the grace on the uncredited interrupt without the expiry kill (terms=%q stderr=%q)", readSoh741File(termFile), errBuf.String())
+	}
+	if timedOut.Load() {
+		t.Fatalf("pre-grace signal never crossed the grace publication (terms=%q stderr=%q)", readSoh741File(termFile), errBuf.String())
+	}
+	if secondCredited && !secondSent {
+		t.Fatalf("second credited signal was never sent (terms=%q stderr=%q)", readSoh741File(termFile), errBuf.String())
+	}
+	if _, err := os.Stat(doneFile); err == nil {
+		t.Fatalf("payload completed its own loop during the grace: the expiry kill never landed (code=%d stderr=%q)", out.code, errBuf.String())
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(readSoh741File(pidFile)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("payload pid unreadable (%q: %v stderr=%q)", readSoh741File(pidFile), err, errBuf.String())
+	}
+	waitPidGone(t, pid, "TERM-ignoring payload")
+	wantCode, wantStopped := 124, true
+	if secondCredited {
+		wantCode, wantStopped = 143, false
+	}
+	if out.code != wantCode || out.maxHoldStopped != wantStopped {
+		t.Fatalf("code=%d maxHoldStopped=%v, want %d/%v (stderr=%q)", out.code, out.maxHoldStopped, wantCode, wantStopped, errBuf.String())
+	}
+}
+
+// F1.1 fg loop: returning from the foreground monitor on the
+// uncredited record (instead of continuing) leaves this payload
+// alive past the grace and runChild blocks in Wait -> timeout.
+func TestSoh741UncreditedGraceInterruptExpiryKillForeground(t *testing.T) {
+	runSoh741UncreditedGrace(t, true, 0, false)
+}
+
+// F1.2 bg loop: same mutant in the background loop.
+func TestSoh741UncreditedGraceInterruptExpiryKillBackground(t *testing.T) {
+	runSoh741UncreditedGrace(t, false, 0, false)
+}
+
+// F1.3 fg expiry drain: the uncredited record is queued just
+// before grace expiry, so the fg expiry drainGrace is the site
+// that consumes it; returning there instead of falling through to
+// the expiry SIGKILL leaves the payload alive -> timeout.
+func TestSoh741UncreditedGraceInterruptAtExpiryForeground(t *testing.T) {
+	runSoh741UncreditedGrace(t, true, 650*time.Millisecond, false)
+}
+
+// F1.4 bg expiry drain: same expiry-intent interleaving in the
+// background loop's expiry drainGrace.
+func TestSoh741UncreditedGraceInterruptAtExpiryBackground(t *testing.T) {
+	runSoh741UncreditedGrace(t, false, 650*time.Millisecond, false)
+}
+
+// F1.5 fg second credited signal: a credited SIGTERM sent while
+// the uncredited record may still occupy graceInterrupt still
+// decides the exit (143) and the payload does not survive.
+func TestSoh741SecondCreditedGraceInterruptAfterUncreditedForeground(t *testing.T) {
+	runSoh741UncreditedGrace(t, true, 0, true)
+}
+
+// F1.6 bg second credited signal: same interleaving in the
+// background loop.
+func TestSoh741SecondCreditedGraceInterruptAfterUncreditedBackground(t *testing.T) {
+	runSoh741UncreditedGrace(t, false, 0, true)
 }
 
 func readSoh741File(path string) string {
