@@ -2,7 +2,11 @@
 
 package gate
 
-import "os/exec"
+import (
+	"os/exec"
+
+	queuepkg "github.com/djalmajr/soho/internal/queue"
+)
 
 // chmodMayFail is true on Windows, where file modes are not POSIX modes.
 const chmodMayFail = true
@@ -27,6 +31,10 @@ func killDirect(cmd *exec.Cmd) {
 		_ = cmd.Process.Kill()
 	}
 }
+
+// verifiedHeldSlot is always false on Windows: the queue is
+// unsupported there, so no slot can be held through fd 3.
+func verifiedHeldSlot(_ queuepkg.Options) bool { return false }
 
 // signalName is empty on Windows: there are no signals.
 func signalName(_ interface{ Sys() any }) string { return "" }

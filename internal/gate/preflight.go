@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -19,17 +21,55 @@ import (
 	queuepkg "github.com/djalmajr/soho/internal/queue"
 )
 
+// gateGOOS is the platform the queue branch reads (SOH-540 F4);
+// tests swap it to exercise the Windows warning on any host.
+var gateGOOS = runtime.GOOS
+
 // gateRunConfig is what one gate run reads before its main command:
 // the gate.preflight value (SOH-604), whether the main command takes
-// the host-wide queue slot (SOH-540), and the two seams tests replace
-// (the slot acquisition and the PATH lookup the inferences use). A nil
-// Acquire selects the real queue slot; a nil LookPath selects
-// exec.LookPath over the caller's PATH.
+// the host-wide queue slot (SOH-540), and the seams tests replace
+// (the slot acquisition, the PATH lookup the inferences use, the
+// verified held-slot predicate and the wait context). A nil Acquire
+// selects the real queue slot; a nil LookPath selects exec.LookPath
+// over the caller's PATH; a nil HeldSlot selects the verified fd-3
+// check; a nil WaitContext selects a signal-cancellable context.
 type gateRunConfig struct {
-	Preflight string
-	QueueOn   bool
-	Acquire   func() (func(), error)
-	LookPath  func(string) (string, error)
+	Preflight   string
+	QueueOn     bool
+	Acquire     func(ctx context.Context) (func(), error)
+	LookPath    func(string) (string, error)
+	HeldSlot    func() bool
+	WaitContext func() (context.Context, context.CancelFunc)
+}
+
+// waitContext returns the context the queue-slot wait runs under: a
+// signal-cancellable one in production, so a SIGINT/SIGTERM while
+// waiting cancels Acquire, which removes the ticket (SOH-604 F5).
+func (c gateRunConfig) waitContext() (context.Context, context.CancelFunc) {
+	if c.WaitContext != nil {
+		return c.WaitContext()
+	}
+	return signal.NotifyContext(context.Background(), interruptSignals()...)
+}
+
+// alreadyHeld reports whether this process already holds a verified
+// queue slot (SOH-540 F2): SOHO_QUEUE_HELD=1 alone is never proof;
+// fd 3 must be a held slot lock of this queue (verifiedHeldSlot,
+// the same check `soho queue run` applies). HeldSlot replaces only
+// the verified predicate in tests; the environment half still applies.
+func (c gateRunConfig) alreadyHeld(workdir string) bool {
+	env := platform.EnvFromOS()
+	if env.Get("SOHO_QUEUE_HELD") != "1" {
+		return false
+	}
+	if c.HeldSlot != nil {
+		return c.HeldSlot()
+	}
+	opts, err := gateQueueOptions(env)
+	if err != nil {
+		return false
+	}
+	return verifiedHeldSlot(opts)
 }
 
 // resolveGateConfig reads the gate keys for a run in dir (the gate's
@@ -61,7 +101,7 @@ func resolveGateConfig(dir string) gateRunConfig {
 // failure stops the gate with exit 125 in the caller, naming the
 // command, its exit code and its first stderr line. Without the key,
 // only the two inferences apply; with neither, nothing changes.
-func runPreflight(cfg gateRunConfig, workdir string, stderr io.Writer) bool {
+func runPreflight(cfg gateRunConfig, workdir string, stderr io.Writer, deadline time.Time, bound time.Duration) bool {
 	if strings.TrimSpace(cfg.Preflight) != "" {
 		commands, ok := core.ParseGatePreflight(cfg.Preflight)
 		if !ok {
@@ -69,7 +109,7 @@ func runPreflight(cfg gateRunConfig, workdir string, stderr io.Writer) bool {
 			return false
 		}
 		for _, argv := range commands {
-			if message := runPreflightCommand(argv, workdir); message != "" {
+			if message := runPreflightCommand(argv, workdir, deadline, bound); message != "" {
 				_, _ = fmt.Fprintf(stderr, "%s\n", message)
 				return false
 			}
@@ -92,10 +132,15 @@ func (c gateRunConfig) lookPath() func(string) (string, error) {
 
 const preflightCaptureLimit = 1 << 20
 
-// runPreflightCommand runs one preflight argv directly (no shell) and
-// returns "" on success or the failure line naming the command.
-func runPreflightCommand(argv []string, workdir string) string {
-	cmd := exec.Command(argv[0], argv[1:]...)
+// runPreflightCommand runs one preflight argv directly (no shell)
+// under the gate bound's remaining time: a command still running at
+// the deadline is killed (CommandContext) and reported by name with
+// the timeout (SOH-604 F3). It returns "" on success or the failure
+// line naming the command.
+func runPreflightCommand(argv []string, workdir string, deadline time.Time, bound time.Duration) string {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	if workdir != "" {
 		cmd.Dir = workdir
 	}
@@ -108,6 +153,9 @@ func runPreflightCommand(argv []string, workdir string) string {
 		return ""
 	}
 	name := strings.Join(argv, " ")
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Sprintf("soho: gate: preflight failed: %s timed out after %s", name, bound)
+	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		message := fmt.Sprintf("soho: gate: preflight failed: %s exited %d", name, exitErr.ExitCode())
@@ -180,7 +228,7 @@ func inferredPreflightFailure(workdir string, lookPath func(string) (string, err
 // four queue machine keys like buildQueueRunConfig in the CLI. The
 // returned release frees it; the caller defers it, so success,
 // failure and a signal that ends the supervised run all release.
-func acquireQueueSlot(workdir string) (func(), error) {
+func acquireQueueSlot(ctx context.Context, workdir string) (func(), error) {
 	env := platform.EnvFromOS()
 	opts, err := gateQueueOptions(env)
 	if err != nil {
@@ -197,7 +245,7 @@ func acquireQueueSlot(workdir string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	hold, err := queuepkg.Acquire(context.Background(), opts, ticket, 2*time.Second, nil)
+	hold, err := queuepkg.Acquire(ctx, opts, ticket, 2*time.Second, nil)
 	if err != nil {
 		return nil, err
 	}

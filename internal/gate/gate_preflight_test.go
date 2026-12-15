@@ -2,11 +2,13 @@ package gate
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 )
@@ -233,7 +235,7 @@ type fakeQueue struct {
 	err             error
 }
 
-func (f *fakeQueue) acquire() (func(), error) {
+func (f *fakeQueue) acquire(ctx context.Context) (func(), error) {
 	f.takes++
 	if f.orderFile != "" {
 		appendLine(f.orderFile, "take")
@@ -331,4 +333,165 @@ func TestSoh540GateQueueAcquireFailureStopsMain(t *testing.T) {
 	if fq.takes != 1 || fq.releases != 0 {
 		t.Fatalf("takes=%d releases=%d, want 1/0 (no hold to release)", fq.takes, fq.releases)
 	}
+}
+
+func TestSoh604PreflightHangingPastBoundExit125(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "main-ran")
+	cfg := gateRunConfig{Preflight: preflightString("sleep-ms", "10000")}
+	done := make(chan outcome, 1)
+	go func() { done <- runGateCfg(t, cfg, filepath.Join(dir, "run"), "1s", helperArgs("touch", marker)...) }()
+	select {
+	case got := <-done:
+		if got.code != 125 {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want 125", got.code, got.out, got.errOut)
+		}
+		for _, want := range []string{"preflight failed", "sleep-ms", "timed out", "1s"} {
+			if !strings.Contains(got.errOut, want) {
+				t.Fatalf("stderr %q lacks %q", got.errOut, want)
+			}
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("hanging preflight did not end the gate within 6s (bound is 1s)")
+	}
+	assertNoMarker(t, marker)
+}
+
+func TestSoh604PreflightFinishingWithinBoundRunsMain(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "main-ran")
+	cfg := gateRunConfig{Preflight: preflightString("sleep-ms", "50")}
+	got := runGateCfg(t, cfg, filepath.Join(dir, "run"), "30s", helperArgs("touch", marker)...)
+	if got.code != 0 {
+		t.Fatalf("code=%d stderr=%q, want the gate to run", got.code, got.errOut)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("main did not run after an in-time preflight")
+	}
+}
+
+func TestSoh540GateQueueInsideHeldSlotSkipsTake(t *testing.T) {
+	t.Setenv("SOHO_QUEUE_HELD", "1")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "main-ran")
+	fq := &fakeQueue{}
+	cfg := gateRunConfig{QueueOn: true, Acquire: fq.acquire, HeldSlot: func() bool { return true }}
+	got := runGateCfg(t, cfg, filepath.Join(dir, "run"), "30s", helperArgs("touch", marker)...)
+	if got.code != 0 {
+		t.Fatalf("code=%d stderr=%q, want the main command to run", got.code, got.errOut)
+	}
+	if fq.takes != 0 || fq.releases != 0 {
+		t.Fatalf("takes=%d releases=%d, want 0/0 inside a held slot", fq.takes, fq.releases)
+	}
+	if n := strings.Count(got.errOut, "already holding a slot"); n != 1 {
+		t.Fatalf("stderr %q mentions the held slot %d times, want once", got.errOut, n)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("main did not run inside the held slot")
+	}
+}
+
+func TestSoh540GateQueueUnverifiedHeldEnvStillTakes(t *testing.T) {
+	t.Setenv("SOHO_QUEUE_HELD", "1")
+	dir := t.TempDir()
+	fq := &fakeQueue{}
+	cfg := gateRunConfig{QueueOn: true, Acquire: fq.acquire, HeldSlot: func() bool { return false }}
+	got := runGateCfg(t, cfg, filepath.Join(dir, "run"), "30s", helperArgs("echo")...)
+	if got.code != 0 || fq.takes != 1 || fq.releases != 1 {
+		t.Fatalf("code=%d takes=%d releases=%d stderr=%q, want 0/1/1: the variable alone is no proof", got.code, fq.takes, fq.releases, got.errOut)
+	}
+}
+
+func TestSoh540GateQueueOutsideHeldSlotTakes(t *testing.T) {
+	t.Setenv("SOHO_QUEUE_HELD", "")
+	dir := t.TempDir()
+	fq := &fakeQueue{}
+	cfg := gateRunConfig{QueueOn: true, Acquire: fq.acquire, HeldSlot: func() bool { return true }}
+	got := runGateCfg(t, cfg, filepath.Join(dir, "run"), "30s", helperArgs("echo")...)
+	if got.code != 0 || fq.takes != 1 || fq.releases != 1 {
+		t.Fatalf("code=%d takes=%d releases=%d stderr=%q, want 0/1/1 outside a held slot", got.code, fq.takes, fq.releases, got.errOut)
+	}
+}
+
+func setGateGOOS(t *testing.T, goos string) {
+	t.Helper()
+	old := gateGOOS
+	gateGOOS = goos
+	t.Cleanup(func() { gateGOOS = old })
+}
+
+func TestSoh540GateQueueWindowsWarnsAndRunsWithoutSlot(t *testing.T) {
+	setGateGOOS(t, "windows")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "main-ran")
+	fq := &fakeQueue{}
+	cfg := gateRunConfig{QueueOn: true, Acquire: fq.acquire}
+	got := runGateCfg(t, cfg, filepath.Join(dir, "run"), "30s", helperArgs("touch", marker)...)
+	if got.code != 0 {
+		t.Fatalf("code=%d stderr=%q, want the main command to run without a slot", got.code, got.errOut)
+	}
+	if fq.takes != 0 || fq.releases != 0 {
+		t.Fatalf("takes=%d releases=%d, want 0/0 on Windows", fq.takes, fq.releases)
+	}
+	if n := strings.Count(got.errOut, "not supported on Windows"); n != 1 {
+		t.Fatalf("stderr %q warns about Windows %d times, want once", got.errOut, n)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("main did not run on the Windows path")
+	}
+}
+
+func TestSoh540GateQueueNonWindowsUnchanged(t *testing.T) {
+	setGateGOOS(t, "darwin")
+	dir := t.TempDir()
+	fq := &fakeQueue{}
+	cfg := gateRunConfig{QueueOn: true, Acquire: fq.acquire}
+	got := runGateCfg(t, cfg, filepath.Join(dir, "run"), "30s", helperArgs("echo")...)
+	if got.code != 0 || fq.takes != 1 || fq.releases != 1 {
+		t.Fatalf("code=%d takes=%d releases=%d stderr=%q, want the slot taken as before", got.code, fq.takes, fq.releases, got.errOut)
+	}
+}
+
+func TestSoh540GateQueueWaitCanceledRemovesTicket(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "main-ran")
+	entered := make(chan struct{})
+	removals := 0
+	acquire := func(ctx context.Context) (func(), error) {
+		close(entered)
+		<-ctx.Done()
+		removals++
+		return nil, ctx.Err()
+	}
+	waitCtx, cancel := context.WithCancel(context.Background())
+	cfg := gateRunConfig{
+		QueueOn: true,
+		Acquire: acquire,
+		WaitContext: func() (context.Context, context.CancelFunc) {
+			return waitCtx, cancel
+		},
+	}
+	done := make(chan outcome, 1)
+	go func() { done <- runGateCfg(t, cfg, filepath.Join(dir, "run"), "30s", helperArgs("touch", marker)...) }()
+	select {
+	case <-entered:
+	case <-time.After(6 * time.Second):
+		t.Fatal("gate never started waiting for the slot")
+	}
+	cancel()
+	select {
+	case got := <-done:
+		if got.code != 125 {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want 125", got.code, got.out, got.errOut)
+		}
+		if !strings.Contains(got.errOut, "queue") {
+			t.Fatalf("stderr %q does not name the queue wait", got.errOut)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("canceled slot wait did not end the gate within 6s")
+	}
+	if removals != 1 {
+		t.Fatalf("ticket removals=%d, want 1 after the canceled wait", removals)
+	}
+	assertNoMarker(t, marker)
 }

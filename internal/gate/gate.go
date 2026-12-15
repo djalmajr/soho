@@ -10,6 +10,7 @@ package gate
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -138,20 +139,41 @@ func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gate
 	if problem != "" {
 		return usageError(stderr, "%s", problem)
 	}
-	if !runPreflight(cfg, dir, stderr) {
+	// The bound's deadline starts at the gate run: every preflight
+	// command runs under the time remaining of it (SOH-604 F3).
+	deadline := time.Now().Add(req.bound)
+	if !runPreflight(cfg, dir, stderr, deadline, req.bound) {
 		return exitNotRun
 	}
 	if cfg.QueueOn {
-		acquire := cfg.Acquire
-		if acquire == nil {
-			acquire = func() (func(), error) { return acquireQueueSlot(dir) }
+		switch {
+		case gateGOOS == "windows":
+			// The queue is unsupported on Windows (SOH-604 F4): warn
+			// once and run the main command without a slot instead of
+			// failing every gate on ErrUnsupported.
+			_, _ = fmt.Fprintf(stderr, "soho: gate: warning: gate.queue is not supported on Windows; running without a queue slot\n")
+		case cfg.alreadyHeld(dir):
+			// Inside `soho queue run` this process already holds the
+			// slot (SOH-540 F2): take no second slot against itself.
+			_, _ = fmt.Fprintf(stderr, "soho: gate: queue: already holding a slot; running the main command directly\n")
+		default:
+			acquire := cfg.Acquire
+			if acquire == nil {
+				acquire = func(ctx context.Context) (func(), error) { return acquireQueueSlot(ctx, dir) }
+			}
+			// The wait runs under a signal-cancellable context
+			// (SOH-604 F5): an interruption while waiting cancels
+			// Acquire, which removes the ticket, and this path exits
+			// with the gate's signal code (125) below.
+			waitCtx, stopWait := cfg.waitContext()
+			release, err := acquire(waitCtx)
+			stopWait()
+			if err != nil {
+				_, _ = fmt.Fprintf(stderr, "soho: gate: queue: %v\n", err)
+				return exitNotRun
+			}
+			defer release()
 		}
-		release, err := acquire()
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "soho: gate: queue: %v\n", err)
-			return exitNotRun
-		}
-		defer release()
 	}
 	cwd := dir
 	if cwd == "" {
