@@ -471,6 +471,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	if core.TransportMode(ctx, env) == "hc" {
 		doctorHcTransport(env, s)
 	}
+	doctorWindowsUnsupervised(s, runtime.GOOS)
 	home := platform.HomeDir(platform.Current(), env)
 	doctorSohoSkill(env, s)
 	skill := ""
@@ -2137,6 +2138,25 @@ func doctorCopiesDirAdvice(ctx *core.Config, env platform.Env, cwd string, s *Sa
 	doctorCopiesDir(ctx, env, s)
 	doctorCopiesDirProjectOnly(ctx, env, s)
 	doctorCopiesSocket(ctx, env, cwd, s)
+}
+
+// windowsUnsupervisedWarning is the one-line SOH-549 warning text for a
+// platform, or "" where worker-exit supervision exists: on Windows the
+// supervised kinds run without a launch receipt or cooperative close.
+func windowsUnsupervisedWarning(goos string) string {
+	if goos != "windows" {
+		return ""
+	}
+	return "on Windows workers run without worker-exit supervision: no launch receipt and no cooperative close when the worker exits"
+}
+
+// doctorWindowsUnsupervised warns once (one line) on Windows that workers
+// run unsupervised there (SOH-549), like doctorCopiesSocket receives its
+// GOOS from the caller seam.
+func doctorWindowsUnsupervised(s *Say, goos string) {
+	if warning := windowsUnsupervisedWarning(goos); warning != "" {
+		s.Warning(warning)
+	}
 }
 
 // doctorCopiesSocket warns once when the effective copies root
