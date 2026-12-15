@@ -68,19 +68,59 @@ func LiveRegisteredProcWarningsForPane(agent, pane string, rows []core.ProcRow, 
 }
 
 // MergeProcRows joins the registry rows with the still-queued
-// registrations of the same state dir, dropping exact duplicates, in
-// registry order first.
+// registrations of the same state dir, in registry order first. Rows
+// are deduplicated by the canonical process key (pid + start time,
+// core.ProcRow.Key): a queue row and a registry row for the same
+// process merge into one, keeping the richer row (the same pid with a
+// different start time stays a second process). The merged row keeps
+// the position of its first occurrence. On equal richness the first
+// row (the registry row, in this order) is kept, but its empty
+// Owner/Pane/Created are filled from the other row, so no attribution
+// the other row carries is lost.
 func MergeProcRows(registered, queued []core.ProcRow) []core.ProcRow {
 	out := []core.ProcRow{}
-	seen := map[core.ProcRow]bool{}
+	indexByKey := map[string]int{}
 	for _, row := range append(append([]core.ProcRow{}, registered...), queued...) {
-		if seen[row] {
+		if at, seen := indexByKey[row.Key()]; seen {
+			when, kept := procRowRichness(row), procRowRichness(out[at])
+			switch {
+			case when > kept:
+				out[at] = row
+			case when == kept:
+				out[at].Owner = fillProcField(out[at].Owner, row.Owner)
+				out[at].Pane = fillProcField(out[at].Pane, row.Pane)
+				out[at].Created = fillProcField(out[at].Created, row.Created)
+			}
 			continue
 		}
-		seen[row] = true
+		indexByKey[row.Key()] = len(out)
 		out = append(out, row)
 	}
 	return out
+}
+
+// procRowRichness counts the populated fields that can differ between
+// two rows for the same process: name, owner, pane and creation time,
+// where "" and "-" (the registry's absent markers) count as missing.
+// Pid and start time are the shared key and never differ here.
+func procRowRichness(row core.ProcRow) int {
+	rich := 0
+	for _, field := range []string{row.Name, row.Owner, row.Pane, row.Created} {
+		if field != "" && field != "-" {
+			rich++
+		}
+	}
+	return rich
+}
+
+// fillProcField returns fill when kept counts as missing ("" or the
+// registry's "-" absent marker, as in procRowRichness) and fill is
+// populated; otherwise it keeps kept.
+func fillProcField(kept, fill string) string {
+	if (kept == "" || kept == "-") && fill != "" && fill != "-" {
+		return fill
+	}
+	return kept
 }
 
 // settledWorkspaceID is the workspace id of a settled state dir,
