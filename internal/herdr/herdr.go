@@ -4,6 +4,7 @@ package herdr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -608,11 +609,52 @@ func PaneSendText(pane, text string, env platform.Env, callCtx ...context.Contex
 func PaneSendKeys(pane, keys string, env platform.Env, callCtx ...context.Context) bool {
 	return ok(run([]string{"pane", "send-keys", pane, keys}, env, callCtx...))
 }
-func AgentPrompt(agent, prompt string, env platform.Env) AgentPromptResult {
-	r := platform.RunCli("herdr", []string{"agent", "prompt", agent, prompt}, platform.RunOptions{Env: env, TimeoutMs: int(Timeout / time.Millisecond), MergeOutput: true})
+
+// AgentPrompt runs one bare `agent prompt`. An optional call context
+// bounds it together with the fixed Timeout ceiling: the effective
+// deadline is the earlier of the caller's remaining time and Timeout,
+// so a caller deadline already passed (or expiring mid-prompt) stops
+// the prompt instead of waiting out the full Timeout. Without a
+// context the behaviour is exactly the former fixed-Timeout run.
+func AgentPrompt(agent, prompt string, env platform.Env, callCtx ...context.Context) AgentPromptResult {
+	started := time.Now()
+	timeout := Timeout
+	opts := platform.RunOptions{Env: env, MergeOutput: true}
+	var ctx context.Context
+	// promptFailure reports why the prompt stopped: a cancelled caller
+	// context is a cancellation after the elapsed time, never the
+	// full Timeout ceiling as a timeout (SOH-735 F3); a deadline (or
+	// no context) keeps the timeout message at the shown budget.
+	promptFailure := func() AgentPromptResult {
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return AgentPromptResult{false, fmt.Sprintf("herdr agent prompt cancelled after %s", time.Since(started).Truncate(time.Millisecond))}
+		}
+		shown := timeout
+		if shown < 0 {
+			shown = 0
+		}
+		return AgentPromptResult{false, timeoutMsg("agent prompt", shown)}
+	}
+	if len(callCtx) > 0 && callCtx[0] != nil {
+		ctx = callCtx[0]
+		opts.Context = ctx
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			if remaining := time.Until(deadline); remaining < timeout {
+				timeout = remaining
+			}
+		}
+		if ctx.Err() != nil {
+			return promptFailure()
+		}
+	}
+	opts.TimeoutMs = legacyTimeoutMsUp(timeout)
+	if opts.TimeoutMs <= 0 {
+		opts.TimeoutMs = 1
+	}
+	r := platform.RunCli("herdr", []string{"agent", "prompt", agent, prompt}, opts)
 	raw := strings.TrimRight(r.Stdout, "\n")
 	if r.TimedOut {
-		return AgentPromptResult{false, timeoutMsg("agent prompt", Timeout)}
+		return promptFailure()
 	}
 	return AgentPromptResult{ok(r), raw}
 }

@@ -137,11 +137,31 @@ var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
 // parity oracle; config set and config get accept it.
 var loopKeys = []string{"loop_detect_minutes"}
 
+// spawnRetryKeys is the SOH-571 spawn retry key. Like loopKeys it stays out
+// of ConfigScalarKeys, so `soho config` keeps the frozen listing order;
+// config set and config get accept it.
+var spawnRetryKeys = []string{"spawn_retries"}
+
+// SpawnRetriesDefault and SpawnRetriesMax bound spawn_retries (SOH-571): the
+// default retries a spawn whose worker-exit dies before its launch receipt
+// twice; 0 turns the retry off and SpawnRetriesMax is the cap.
+const (
+	SpawnRetriesDefault = 2
+	SpawnRetriesMax     = 3
+)
+
 // testLayersCIKeys is the SOH-734 test_layers.ci key: the comma-separated
 // list of layers the project proves only in CI. Like loopKeys it stays out of
 // ConfigScalarKeys, so `soho config` keeps the frozen listing order; config
 // set and config get accept it, spelled with its dot.
 var testLayersCIKeys = []string{"test_layers.ci"}
+
+// gateKeys are the SOH-604/SOH-540 gate keys: gate.preflight (the commands
+// `soho gate` runs before the long suite) and gate.queue (whether the
+// gate's main command takes the host-wide queue slot). Like testLayersCIKeys
+// they stay out of ConfigScalarKeys, so `soho config` keeps the frozen
+// listing order; config set and config get accept them, spelled with dots.
+var gateKeys = []string{"gate.preflight", "gate.queue"}
 
 var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
@@ -596,6 +616,66 @@ func TestLayersCI(ctx *Config) []string {
 	return names
 }
 
+// ParseGatePreflight parses a gate.preflight value (SOH-604): commands
+// separated by ';', each split into argv on whitespace, without a shell
+// (quotes and shell operators are ordinary argv bytes). The empty value
+// parses to no commands. Any empty command — a leading, trailing or
+// doubled ';' — refuses the whole value.
+func ParseGatePreflight(value string) ([][]string, bool) {
+	if strings.TrimSpace(value) == "" {
+		return nil, true
+	}
+	parts := strings.Split(value, ";")
+	commands := make([][]string, 0, len(parts))
+	for _, part := range parts {
+		argv := strings.Fields(part)
+		if len(argv) == 0 {
+			return nil, false
+		}
+		commands = append(commands, argv)
+	}
+	return commands, true
+}
+
+// gateProjectValue is the project-layer value of a normalized gate key:
+// the last project layer wins, and a hand-built context without layers
+// falls back to the entry's own source. The gate keys are project keys
+// (SOH-604, SOH-540): no environment, user, defaults or session value
+// supplies a command to run or takes the slot.
+func gateProjectValue(ctx *Config, key string) string {
+	if ctx == nil {
+		return ""
+	}
+	if len(ctx.Layers) > 0 {
+		value := ""
+		for _, layer := range ctx.Layers {
+			if layer.Source != "project" {
+				continue
+			}
+			if entry, ok := layer.Entries[key]; ok {
+				value = entry.Value
+			}
+		}
+		return value
+	}
+	if entry, ok := ctx.Entries[key]; ok && entry.Source == "project" {
+		return entry.Value
+	}
+	return ""
+}
+
+// GatePreflight returns the gate.preflight value of the project layer
+// (SOH-604), read like CopySetup: never from the environment.
+func GatePreflight(ctx *Config) string {
+	return gateProjectValue(ctx, "gate_preflight")
+}
+
+// GateQueueOn reports whether the project layer sets gate.queue=on
+// (SOH-540); absent or any other value is off, the default.
+func GateQueueOn(ctx *Config) bool {
+	return gateProjectValue(ctx, "gate_queue") == "on"
+}
+
 func CfgSource(ctx *Config, key string, env platform.Env) string {
 	if env.Get("SOHO_"+strings.ToUpper(key)) != "" {
 		return "env"
@@ -665,7 +745,17 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range spawnRetryKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	for _, scalar := range testLayersCIKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range gateKeys {
 		if scalar == key {
 			return true
 		}
@@ -676,6 +766,22 @@ func ConfigKeyOk(key string) bool {
 		}
 	}
 	return dottedKeyRE.MatchString(key)
+}
+
+// SpawnRetries resolves spawn_retries (SOH-571): a value config set would
+// refuse (not a decimal, or above the cap) falls back to the default with a
+// warning, like the pressure thresholds. 0 turns the retry off.
+func SpawnRetries(ctx *Config, env platform.Env) int {
+	raw := Cfg(ctx, "spawn_retries", strconv.Itoa(SpawnRetriesDefault), env)
+	if !ConfigValueOk("spawn_retries", raw, env, "") {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: warning: invalid value '%s' for spawn_retries; using the default %d\n", raw, SpawnRetriesDefault)
+		return SpawnRetriesDefault
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return SpawnRetriesDefault
+	}
+	return n
 }
 
 func ConfigRolesOk(raw string, env platform.Env, cwd string) bool {
@@ -761,10 +867,26 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// A non-negative integer; 0 turns loop detection off (SOH-683).
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
+	case key == "spawn_retries":
+		// An integer from 0 to SpawnRetriesMax (SOH-571): 0 turns the
+		// before-receipt spawn retry off, the maximum is the cap.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= SpawnRetriesMax
 	case key == "test_layers.ci":
 		// The layers proved only in CI (SOH-734): a comma-separated list of
 		// layer names; the empty value means none.
 		return TestLayersCIValueOk(value)
+	case key == "gate.preflight":
+		// The preflight commands (SOH-604): `;`-separated commands, each
+		// split into argv without a shell; the empty value means none.
+		_, ok := ParseGatePreflight(value)
+		return ok
+	case key == "gate.queue":
+		// Whether `soho gate` takes the queue slot (SOH-540).
+		return value == "on" || value == "off"
 	case key == "nudge_idle_seconds":
 		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
 		_, err := strconv.ParseInt(value, 10, 64)

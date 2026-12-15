@@ -71,7 +71,7 @@ func cmdLint(args []string, ctx *core.Config, env platform.Env, cwd string) int 
 			}
 		}
 	}
-	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd)}
+	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role}
 	if explicitAgent {
 		// A passive reader never creates a roster, pointer or state dir. An
 		// unadmitted state path must not fall back to a relative agents.tsv
