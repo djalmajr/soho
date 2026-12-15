@@ -380,8 +380,22 @@ func workerExitMemoryPressure(ctx *core.Config, env platform.Env) string {
 	}
 	limit := 80
 	if raw := core.Cfg(ctx, "pressure_swap_percent", "80", env); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
-			limit = n
+		// Digits only, like the core's decimalRE in internal/core/config.go:
+		// strconv.Atoi alone would accept a sign, so "+0" would turn the
+		// clause off and "+85" would become the limit 85. A signed (or
+		// otherwise non-decimal) value is invalid and keeps the default,
+		// the way core's pressureThreshold treats it.
+		digits := true
+		for _, r := range raw {
+			if r < '0' || r > '9' {
+				digits = false
+				break
+			}
+		}
+		if digits {
+			if n, err := strconv.Atoi(raw); err == nil {
+				limit = n
+			}
 		}
 	}
 	// pressure_swap_percent=0 disables the swap reading (mirroring
