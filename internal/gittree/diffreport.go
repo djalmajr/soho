@@ -394,7 +394,7 @@ func diffEffectiveOwnedRead(sidecar, agent string, o *jsonjs.Object, seams owned
 			}
 		}
 	}
-	return owned, found, ok
+	return seams.resolveBareOwnedAtHead(o, owned), found, ok
 }
 
 // EffectiveOwned resolves the recorded task scope, including inherited entries.
@@ -1456,6 +1456,118 @@ func OwnedBareNames(lines []string, root string) []string {
 		}
 	}
 	return out
+}
+
+// IsBareOwnedName reports whether a recorded Owned pattern is a bare file
+// name: no path separator and no glob character, so it names a file by its
+// base name alone. Folder markers (a trailing separator), the root pattern
+// and the in-memory new-tests pattern are not bare names.
+func IsBareOwnedName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.Contains(name, "\x00") && !strings.ContainsAny(name, `/\\*?[]`)
+}
+
+// BareNameCandidates returns, in input order, the files whose base name
+// equals name. A file at the root counts: its path is the name itself.
+func BareNameCandidates(files []string, name string) []string {
+	var out []string
+	for _, file := range files {
+		if file != "" && path.Base(file) == name {
+			out = append(out, file)
+		}
+	}
+	return out
+}
+
+// TrackedFiles lists the tracked files of the tree with `git ls-files`.
+// The name is never passed to a shell: git runs with argv, a timeout and
+// the cleaned Git environment gitOutput already uses.
+func TrackedFiles(env platform.Env, tree string) ([]string, bool) {
+	out, ok := gitOutput(env, tree, "ls-files", "-z")
+	if !ok {
+		return nil, false
+	}
+	return splitNulNames(out), true
+}
+
+// FilesAtHead lists the files recorded at head with
+// `git ls-tree -r --name-only`, so a tree that moved on after dispatch does
+// not change the answer. head must be a full object id (diffHeadRE).
+func FilesAtHead(env platform.Env, tree, head string) ([]string, bool) {
+	if tree == "" || !diffHeadRE.MatchString(head) {
+		return nil, false
+	}
+	out, ok := gitOutput(env, tree, "ls-tree", "-r", "--name-only", "-z", head)
+	if !ok {
+		return nil, false
+	}
+	return splitNulNames(out), true
+}
+
+func splitNulNames(out string) []string {
+	var names []string
+	for _, name := range strings.Split(out, "\x00") {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// OwnedBareCandidates resolves a bare Owned name against the tracked files
+// of the live tree: the candidates whose base name equals it, in
+// `git ls-files` order. ok is false when git cannot list the tree.
+func OwnedBareCandidates(env platform.Env, tree, name string) ([]string, bool) {
+	files, ok := TrackedFiles(env, tree)
+	if !ok {
+		return nil, false
+	}
+	return BareNameCandidates(files, name), true
+}
+
+// OwnedBareCandidatesAtHead resolves a bare Owned name against the files
+// recorded at head: the settle-time form of OwnedBareCandidates, pinned to
+// the dispatch's recorded git_head (SOH-634).
+func OwnedBareCandidatesAtHead(env platform.Env, tree, head, name string) ([]string, bool) {
+	files, ok := FilesAtHead(env, tree, head)
+	if !ok {
+		return nil, false
+	}
+	return BareNameCandidates(files, name), true
+}
+
+// resolveBareOwnedAtHead rewrites each bare Owned pattern of the settled
+// audit to its single candidate at the recorded git_head. Zero or several
+// candidates leave the pattern as recorded (today's root-file behavior), so
+// nothing gets silently wider. Only the audit seams (auditRoots) resolve:
+// the lint and dispatch overlap readers keep the live-tree lookup.
+func (s ownedReadSeams) resolveBareOwnedAtHead(o *jsonjs.Object, owned []string) []string {
+	if !s.auditRoots || o == nil {
+		return owned
+	}
+	tree, _ := stringField(o, "git_tree")
+	head, _ := stringField(o, "git_head")
+	if tree == "" || !diffHeadRE.MatchString(head) {
+		return owned
+	}
+	var files []string
+	loaded := false
+	for i, pattern := range owned {
+		if !IsBareOwnedName(pattern) {
+			continue
+		}
+		if !loaded {
+			var ok bool
+			files, ok = FilesAtHead(s.env, tree, head)
+			if !ok {
+				return owned
+			}
+			loaded = true
+		}
+		if candidates := BareNameCandidates(files, pattern); len(candidates) == 1 {
+			owned[i] = candidates[0]
+		}
+	}
+	return owned
 }
 
 func diffOwnedCut(value string, max int) string {

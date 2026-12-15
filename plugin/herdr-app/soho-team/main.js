@@ -709,7 +709,7 @@ export default class SohoPanel extends View {
 
   // Every state-changing action goes through here: no work while checking, and
   // a write runs only for the identity it was opened from (F1). The busy state
-  // always clears with a notify (F2).
+  // always clears, with a notify while the origin is still alive (F2, SOH-499).
   async runAction(cx, key, args, section, onSuccess, text, undo, capture, opts = {}) {
     if (checking()) return;
     if (!this.captureCurrent(capture)) { this.refuse(cx); return; }
@@ -727,7 +727,7 @@ export default class SohoPanel extends View {
     return this.spawnFrom(cx, async (ctx) => {
       try {
         const r = await exec("soho", args, { cwd: context.folder || undefined, on: context.machine, timeout: 20000 });
-        if (!this.current(origin)) return;
+        if (!this.alive(origin)) return;
         if (r.code !== 0) {
           // The diagnostic belongs to the source that started the action, so a
           // source that left the screen paints nothing (F5, R3-F5).
@@ -742,10 +742,10 @@ export default class SohoPanel extends View {
         if (text) this.showNotice(text, undo, ctx);
         this.refresh(ctx, { reconcile: true });
       } catch (e) {
-        if (this.current(origin) && kept()) this.errors[errorKey] = firstLines(e?.message ?? e);
+        if (this.alive(origin) && kept()) this.errors[errorKey] = firstLines(e?.message ?? e);
       } finally {
         this.busy.delete(key);
-        this.notifySafe(ctx);
+        if (this.alive(origin)) this.notifySafe(ctx);
       }
     });
   }
@@ -1282,12 +1282,12 @@ export default class SohoPanel extends View {
     return this.spawnFrom(cx, async (ctx) => {
       try {
         const text = await readTextFile(path, { on: context.machine });
-        if (!this.current(bound)) return;
+        if (!this.alive(bound)) return;
         this.publish("configText", text ?? `Config file is empty: ${path}`, bound);
         this.tab = "config";
         ctx.notify();
       } catch (e) {
-        if (!this.current(bound)) return;
+        if (!this.alive(bound)) return;
         this.errors.config = firstLines(e?.message ?? e);
         ctx.notify();
       }

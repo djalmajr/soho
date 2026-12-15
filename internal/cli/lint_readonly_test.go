@@ -86,7 +86,7 @@ func TestLintReadOnlyRoleReportsEditConflict(t *testing.T) {
 	}
 	// An edit role keeps its own findings for a typed brief and gets no conflict.
 	rc, out, errText = run("lint", typed, "--role", "implementer")
-	if rc != 1 || out != "" || strings.Contains(errText, "asks for edits") || !strings.Contains(errText, "no 'Risk markers' section") {
+	if rc != 1 || out != "" || strings.Contains(errText, "asks for edits") || !strings.Contains(errText, "no '## Risk markers' section") {
 		t.Fatalf("typed brief with an edit role: rc=%d out=%q stderr=%q", rc, out, errText)
 	}
 

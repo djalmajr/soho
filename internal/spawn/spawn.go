@@ -1126,12 +1126,15 @@ func defaultValue(value, fallback string) string {
 type spawnOptions struct {
 	role, name, kind, direction, ratio, cwd, pane, timeout, effort, model, approvals, reuse, tabLabel, mcp, card, aiJail string
 	nameSet, cardSet, cwdSet, reuseSet, paneSet                                                                          bool
-	force                                                                                                                bool
-	native                                                                                                               []string
-	envFrom                                                                                                              []string
-	envDrop                                                                                                              []string
-	configDir                                                                                                            string
-	configDirFrom                                                                                                        string
+	// effortSet, approvalsSet and mcpSet say the flag was passed, even with
+	// the value the role resolves by default (a re-adopt compares only those).
+	effortSet, approvalsSet, mcpSet bool
+	force                           bool
+	native                          []string
+	envFrom                         []string
+	envDrop                         []string
+	configDir                       string
+	configDirFrom                   string
 	// workerExe is the absolute worker executable the native launch will run,
 	// resolved from the caller's environment before any environment removal
 	// applies (the same lookup the transport's Start performs); the catalog
@@ -1243,13 +1246,13 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 			if detail := core.McpValueError(v); detail != "" {
 				core.DieFriction("spawn: invalid --mcp '"+text.SanitizeCause(v)+"': "+detail, 2, "", "")
 			}
-			o.mcp = v
+			o.mcp, o.mcpSet = v, true
 		case "--effort":
-			o.effort = v
+			o.effort, o.effortSet = v, true
 		case "--model":
 			o.model = v
 		case "--approvals":
-			o.approvals = v
+			o.approvals, o.approvalsSet = v, true
 		case "--name":
 			o.name, o.nameSet = v, true
 		case "--card":
@@ -1778,6 +1781,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		o.registryDir = sd
 	}
 	burst := plan.burst
+	// SOH-627: --reuse --name re-adopts a released-but-open worker before
+	// any lane/name decision re-roles or suffixes it away.
+	if tryReadoptReleasedWorker(svc, sd, o, kind, lane, modelChoice, burst, ompReadOnly, finishAdmission, ctx, env, cwd) {
+		return
+	}
 	var explainMismatch func()
 	var occupiedNames []string
 	if plan.action != "" {

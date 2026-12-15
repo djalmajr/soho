@@ -480,7 +480,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		// other state files, so the orphan commands know this project
 		// released it. A pane the skill did not create (spawn --pane) is
 		// never registered: release --close must never close it later.
-		core.ReleasedPanesRecord(ctx, env, cwd, agent, pane, field(2))
+		core.ReleasedPanesRecord(ctx, env, cwd, agent, pane, field(2), line)
 		if hcMode {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: terminal %s stays open outside the roster; close it later with: soho release %s --close\n", pane, agent)
 		} else {

@@ -35,7 +35,7 @@ The slot is a lock descriptor the command inherits (fd 3), so the slot stays hel
 
 - The configured limit is `queue_max_hold_minutes` (default 60; `0` disables it), and `--max-hold <duration>` overrides it for one call (`1s` to `24h`, or `0` to disable for that call).
 - Past the limit, the default is warning only: a line goes to stderr naming the label, how long the slot has been held and the limit, and it repeats every 15 minutes while the command keeps holding the slot; `queue status` likewise shows the hold as over the limit.
-- `--stop` (only with a non-zero effective limit, from `--max-hold` or the configuration) makes the limit end the run instead: at the limit soho prints why it is stopping, sends SIGTERM (to the command's pid in the foreground, to its process group in the background), waits a 10-second grace, then sends SIGKILL, and exits `124` even if the command exits during the grace.
+- `--stop` (only with a non-zero effective limit, from `--max-hold` or the configuration) makes the limit end the run instead: at the limit soho prints why it is stopping, sends SIGTERM (to the command's pid in the foreground, to its process group in the background), waits a 10-second grace, then sends SIGKILL, and exits `124` even if the command exits during the grace — except that in the background the grace ends as soon as the process group is empty, and a SIGTERM to soho during the grace (or a SIGINT, in the background; a foreground Ctrl-C reaches the command itself) kills the group (the pid, in the foreground) at once and exits `128` plus the signal number instead of `124`.
 
 ## `queue status`
 
