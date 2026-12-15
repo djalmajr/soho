@@ -1778,6 +1778,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		o.registryDir = sd
 	}
 	burst := plan.burst
+	// SOH-627: --reuse --name re-adopts a released-but-open worker before
+	// any lane/name decision re-roles or suffixes it away.
+	if tryReadoptReleasedWorker(svc, sd, o, kind, lane, modelChoice, burst, ompReadOnly, finishAdmission, ctx, env, cwd) {
+		return
+	}
 	var explainMismatch func()
 	var occupiedNames []string
 	if plan.action != "" {
