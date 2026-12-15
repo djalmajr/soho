@@ -3,9 +3,9 @@ package cli
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -48,15 +48,8 @@ func cmdSendHc(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			if a == "--file" {
 				file = argv[i]
 			} else {
-				ms, ok := core.ParseTimeoutMS(argv[i])
+				ms, ok := sendHcTimeoutMS(argv[i])
 				if !ok {
-					if n, err := strconv.Atoi(argv[i]); err == nil && n > 0 {
-						ms = int64(n)
-					} else {
-						platform.Die("send: --timeout expects the wait in milliseconds or a duration such as 90s, 30m or 2h", 2)
-					}
-				}
-				if ms <= 0 {
 					platform.Die("send: --timeout expects the wait in milliseconds or a duration such as 90s, 30m or 2h", 2)
 				}
 				timeoutMS = int(ms)
@@ -89,42 +82,53 @@ func cmdSendHc(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if body == "" {
 		platform.Die("send: empty message (pass the message words or --file <path>)", 2)
 	}
-	if skill := core.StateInSkill(ctx, env, cwd); skill != "" {
-		platform.Die(fmt.Sprintf("the state dir '%s' would be inside the soho skill ('%s'); run soho from the project's directory (nothing was sent)", core.StateRootPath(ctx, env, cwd), skill), 2)
+	machine, id, shown := "", "", target
+	// A Core address needs no caller session: with no HC_TERMINAL_ID it is
+	// sent as given, without resolving a state dir. A roster name still
+	// needs the caller's session and dies on its resolution below.
+	statelessAddress := false
+	if env.Get("HC_TERMINAL_ID") == "" {
+		if m, addrID, ok := hcCoreAddress(target); ok {
+			machine, id, statelessAddress = m, addrID, true
+		}
 	}
-	core.CallerGate("send", ctx, env, cwd)
-	sd := core.StateDirPath(ctx, env, cwd)
-	if _, err := os.ReadFile(filepath.Join(sd, "agents.tsv")); err != nil && !os.IsNotExist(err) {
-		platform.Die("send: worker registration is unreadable; nothing was sent", 4)
-	}
-	// A rostered worker reports through its report file, not by message:
-	// refuse before any send, as the legacy send does.
-	if caller := env.Get("HC_TERMINAL_ID"); caller != "" {
-		for _, row := range core.RosterRows(sd) {
-			parts := strings.Split(row, "\t")
-			if len(parts) > 3 && parts[1] == caller && parts[3] != "" && parts[3] != "-" && parts[3] != "sub-orchestrator" {
-				name := parts[0]
-				if name == "" || name == "-" {
-					name = "registered-worker"
+	if !statelessAddress {
+		if skill := core.StateInSkill(ctx, env, cwd); skill != "" {
+			platform.Die(fmt.Sprintf("the state dir '%s' would be inside the soho skill ('%s'); run soho from the project's directory (nothing was sent)", core.StateRootPath(ctx, env, cwd), skill), 2)
+		}
+		core.CallerGate("send", ctx, env, cwd)
+		sd := core.StateDirPath(ctx, env, cwd)
+		if _, err := os.ReadFile(filepath.Join(sd, "agents.tsv")); err != nil && !os.IsNotExist(err) {
+			platform.Die("send: worker registration is unreadable; nothing was sent", 4)
+		}
+		// A rostered worker reports through its report file, not by message:
+		// refuse before any send, as the legacy send does.
+		if caller := env.Get("HC_TERMINAL_ID"); caller != "" {
+			for _, row := range core.RosterRows(sd) {
+				parts := strings.Split(row, "\t")
+				if len(parts) > 3 && parts[1] == caller && parts[3] != "" && parts[3] != "-" && parts[3] != "sub-orchestrator" {
+					name := parts[0]
+					if name == "" || name == "-" {
+						name = "registered-worker"
+					}
+					platform.Die(fmt.Sprintf("send: '%s' is a worker of this team (role %s): a worker reports through its report file, not by message (nothing was sent)", name, parts[3]), 2)
 				}
-				platform.Die(fmt.Sprintf("send: '%s' is a worker of this team (role %s): a worker reports through its report file, not by message (nothing was sent)", name, parts[3]), 2)
 			}
 		}
-	}
-	machine, id, shown := "", "", target
-	if line := core.RosterLine(sd, target); line != "" {
-		parts := strings.Split(line, "\t")
-		if len(parts) > 1 {
-			id = parts[1]
-		}
-		if id == "" || id == "-" {
+		if line := core.RosterLine(sd, target); line != "" {
+			parts := strings.Split(line, "\t")
+			if len(parts) > 1 {
+				id = parts[1]
+			}
+			if id == "" || id == "-" {
+				platform.Die(fmt.Sprintf("send: no agent named '%s' in this session's roster; nothing was sent", target), 4)
+			}
+			shown = id
+		} else if m, addrID, ok := hcCoreAddress(target); ok {
+			machine, id = m, addrID
+		} else {
 			platform.Die(fmt.Sprintf("send: no agent named '%s' in this session's roster; nothing was sent", target), 4)
 		}
-		shown = id
-	} else if m, addrID, ok := hcCoreAddress(target); ok {
-		machine, id = m, addrID
-	} else {
-		platform.Die(fmt.Sprintf("send: no agent named '%s' in this session's roster; nothing was sent", target), 4)
 	}
 	svc := backend.New(env)
 	ctxTimeout, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMS)*time.Millisecond)
@@ -161,6 +165,28 @@ func cmdSendHc(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	fmt.Fprintf(platform.Stdout, "sent to %s\n", shown)
 	return 0
+}
+
+// sendHcTimeoutMS reads --timeout with the legacy send grammar: a plain
+// millisecond count (the JS Number() spellings 1e3, 12.0 and 0x10 included,
+// through peer.ParsePositiveInt) or a duration such as 500ms, 2s, 30m or 2h
+// (through core.ParseTimeoutMS). Zero and malformed values are refused, as
+// the legacy parser refuses them.
+func sendHcTimeoutMS(raw string) (int64, bool) {
+	ms, ok := core.ParseTimeoutMS(raw)
+	if ok && (ms <= 0 || ms > int64(math.MaxInt)) {
+		ok = false // send keeps its positive minimum, and a plain number its int range
+	}
+	if !ok {
+		// The JS Number() spellings (1e3, 12.0, 0x10) stay accepted as
+		// plain milliseconds; a unit needs ParseTimeoutMS.
+		n, ok2 := peer.ParsePositiveInt(raw)
+		if !ok2 {
+			return 0, false
+		}
+		ms = int64(n)
+	}
+	return ms, true
 }
 
 // hcCoreAddress reads a Core terminal address: <machine>/<id> or a bare
