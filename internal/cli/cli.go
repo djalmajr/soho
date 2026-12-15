@@ -16,6 +16,7 @@ import (
 	evidencepkg "github.com/djalmajr/soho/internal/evidence"
 	"github.com/djalmajr/soho/internal/gate"
 	"github.com/djalmajr/soho/internal/herdr"
+	"github.com/djalmajr/soho/internal/hostpressure"
 	"github.com/djalmajr/soho/internal/job"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
@@ -47,7 +48,7 @@ var knownCommands = map[string]bool{
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
 	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
-	"tmp": true, "worktree": true, "queue": true,
+	"tmp": true, "worktree": true, "queue": true, "pressure": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -281,6 +282,12 @@ func Run(args []string, env platform.Env) (code int) {
 	// enter caller, managed-job, current-project or friction setup.
 	if len(args) > 0 && args[0] == "inventory" {
 		return cmdInventory(args[1:], job.WithoutLaunchLocators(env))
+	}
+	// The host snapshot is another standalone read: it loads no config,
+	// state, caller identity or transport, so it runs without Herdr and
+	// under NOWRITE on every supported build.
+	if len(args) > 0 && args[0] == "pressure" {
+		return cmdPressure(args[1:])
 	}
 	if len(args) == 1 && args[0] == "--version" {
 		_, _ = io.WriteString(platform.Stdout, versionText(version, vcsRevision()))
@@ -776,6 +783,28 @@ func Run(args []string, env platform.Env) (code int) {
 	return 2
 }
 
+// cmdPressure prints one versioned JSON snapshot of read-only host data.
+// The OS reads are bounded and owned by hostpressure; misuse exits 2 before
+// any read, and a valid snapshot exits 0 even when every metric is
+// unavailable.
+func cmdPressure(args []string) int {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		_, _ = io.WriteString(platform.Stdout, commandHelp("pressure"))
+		return 0
+	}
+	if len(args) != 1 || args[0] != "--json" {
+		platform.Die("usage: soho pressure --json", 2)
+	}
+	body, err := json.Marshal(hostpressure.Collect(platform.Now()))
+	if err != nil {
+		platform.Die("pressure: unavailable", 4)
+	}
+	if _, err := platform.Stdout.Write(append(body, '\n')); err != nil {
+		platform.Die("pressure: unavailable", 4)
+	}
+	return 0
+}
+
 // transportModeFor resolves the worker transport for the configuration a
 // command loaded and records it on the env the command and its helpers
 // receive (DJA-604 stage 2b): every downstream backend.New(env) sees the
@@ -912,6 +941,9 @@ var nowriteReadShapes = []nowriteReadShape{
 	{label: "'inventory --json'", command: "inventory", match: func(args []string) bool {
 		return len(args) == 2 && args[1] == "--json"
 	}},
+	{label: "'pressure --json'", command: "pressure", match: func(args []string) bool {
+		return len(args) == 2 && args[1] == "--json"
+	}},
 	{label: "'hook reminder|doctor|inbound [--codex|--pi]'", command: "hook", match: func(args []string) bool {
 		// Advisory and never blocking: an exit 2 from a UserPromptSubmit
 		// hook would block the host assistant's prompt. The --codex/--pi
@@ -1008,7 +1040,7 @@ func nowriteReadList() string {
 // procs, roles with the optional --json, friction with only the read
 // options, collect <agent> with its options, status with agent names, gc
 // without --yes, collaborate status, capabilities --json, the read-only
-// update --check and --plan, release-status and handoff --plan. Every other
+// update --check and --plan, release-status, handoff --plan and pressure --json. Every other
 // shape is rejected before any command runs, so a rejected invocation
 // writes nothing (not even a friction line).
 func nowriteReadInvocation(args []string) bool {
