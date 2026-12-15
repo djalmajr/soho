@@ -46,7 +46,7 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 	// absent from both outputs.
 	env, repo := fixture(t)
 	conf := filepath.Join(repo, ".agents", "soho.conf")
-	write(t, conf, "lane.build.roles=designer,tasker\nlane.build.kind=pi\nlane.build.model=lane-model\nlane.build.effort=xhigh\nlane.docs.roles=custom\n")
+	write(t, conf, "lane.build.roles=designer,tasker\nlane.build.kind=pi\nlane.build.model=lane-model\nlane.build.effort=xhigh\nrole.designer.model=role-model\nlane.docs.roles=custom\n")
 	customFile := filepath.Join(repo, ".agents", "soho-roles", "custom.md")
 	write(t, customFile, "---\nmode: edit\n---\n")
 
@@ -88,7 +88,7 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 		t.Fatalf("roles JSON has %d roles, text table has %d rows:\n%s", len(arr), len(textRows), jsonOut)
 	}
 
-	wantFirst := `{"role":"custom","kind":"","model":"","effort":"","mode":"edit","lane":"docs","kind_from":"default","model_from":"default","effort_from":"default","file":` + jsonjs.Stringify(customFile) + `,"source":"project","approvals":"auto","approvals_from":"approvals (defaults)"}`
+	wantFirst := `{"role":"custom","kind":"","model":"","effort":"","mode":"edit","lane":"docs","kind_from":"default","model_from":"default","effort_from":"default","file":` + jsonjs.Stringify(customFile) + `,"source":"project","approvals":"auto","approvals_from":"approvals (defaults)","kind_layer":"","model_layer":"","effort_layer":""}`
 	if !strings.Contains(jsonOut, wantFirst) {
 		t.Fatalf("first JSON role does not pin the key order and the empty values as \"\":\ngot  %s\nwant it to contain %s", jsonOut, wantFirst)
 	}
@@ -101,7 +101,7 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 		if !ok {
 			t.Fatalf("roles[%d] is %T, want object", i, entry)
 		}
-		if keys := role.Keys(); strings.Join(keys, ",") != "role,kind,model,effort,mode,lane,kind_from,model_from,effort_from,file,source,approvals,approvals_from" {
+		if keys := role.Keys(); strings.Join(keys, ",") != "role,kind,model,effort,mode,lane,kind_from,model_from,effort_from,file,source,approvals,approvals_from,kind_layer,model_layer,effort_layer" {
 			t.Fatalf("roles[%d] key order = %v", i, keys)
 		}
 		name, kind, model, effort, mode, from := rolesTextRow(t, textRows[i])
@@ -140,6 +140,28 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 			t.Fatalf("roles[%d] from fields diverge:\ngot   source=%q kind_from=%q model_from=%q effort_from=%q file=%q\nwant source=%q kind_from=%q model_from=%q effort_from=%q file=%q",
 				i, got("source"), got("kind_from"), got("model_from"), got("effort_from"), got("file"), fromFields[1], fromFields[2], fromFields[3], fromFields[4], fromFields[5])
 		}
+		wantLayer := func(from string) string {
+			open := strings.LastIndex(from, " (")
+			if open < 0 || !strings.HasSuffix(from, ")") {
+				return ""
+			}
+			switch layer := from[open+2 : len(from)-1]; layer {
+			case "project", "user", "session", "env":
+				return layer
+			}
+			return ""
+		}
+		if got("kind_layer") != wantLayer(fromFields[2]) || got("model_layer") != wantLayer(fromFields[3]) || got("effort_layer") != wantLayer(fromFields[4]) {
+			t.Fatalf("roles[%d] layers diverge:\ngot   kind_layer=%q model_layer=%q effort_layer=%q\nwant kind_layer=%q model_layer=%q effort_layer=%q (from %q)",
+				i, got("kind_layer"), got("model_layer"), got("effort_layer"), wantLayer(fromFields[2]), wantLayer(fromFields[3]), wantLayer(fromFields[4]), from)
+		}
+		if name == "designer" && (got("model_from") != "role" || got("model_layer") != "project" || got("kind_from") != "group" || got("kind_layer") != "project" || got("effort_layer") != "project") {
+			t.Fatalf("designer layers = kind_from=%q kind_layer=%q model_from=%q model_layer=%q effort_layer=%q, want role/project model and group/project kind/effort",
+				got("kind_from"), got("kind_layer"), got("model_from"), got("model_layer"), got("effort_layer"))
+		}
+		if name == "custom" && (got("kind_layer") != "" || got("model_layer") != "" || got("effort_layer") != "") {
+			t.Fatalf("custom layers = %q/%q/%q, want all empty for defaults", got("kind_layer"), got("model_layer"), got("effort_layer"))
+		}
 		wantLane := ""
 		switch name {
 		case "designer", "tasker":
@@ -157,5 +179,24 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 	again, againErr := capture(t, func() { CmdRoles(env, repo) })
 	if againErr != "" || again != textOut {
 		t.Fatalf("roles text changed after the JSON run: %q vs %q", again, textOut)
+	}
+}
+
+// SOH-497 review F1: only a configuration layer is a layer; a fallback origin
+// such as model.<kind>.worker (defaults) or (builtin) shows none.
+func TestRoleJSONLayerLiteralOrigins(t *testing.T) {
+	for from, want := range map[string]string{
+		"role config (session)":        "session",
+		"lane build (project)":         "project",
+		"role config (user)":           "user",
+		"model.grok.worker (defaults)": "",
+		"model.codex.worker (builtin)": "",
+		"effort.grok (env)":            "env",
+		"role file":                    "",
+		"":                             "",
+	} {
+		if got := roleJSONLayer(from); got != want {
+			t.Errorf("roleJSONLayer(%q) = %q, want %q", from, got, want)
+		}
 	}
 }

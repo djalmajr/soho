@@ -31,6 +31,7 @@ func TestBriefRenderFields(t *testing.T) {
 		"Ship the change.",
 		"Context: The layout is frozen.",
 		"## Decisions already made",
+		"These are settled: do not record them as `decision` events.",
 		"keep the flag named --yes",
 		"a hash conflict exits 20",
 		"## Acceptance criteria",
@@ -64,6 +65,23 @@ func TestBriefRenderFields(t *testing.T) {
 	}
 	if missing := dispatch.BriefMissingSections(body2, false, nil); missing != "" {
 		t.Fatalf("minimal brief lint gaps:%s", missing)
+	}
+}
+
+func TestBriefSettledDecisionsRoleText(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "roles", "job-orchestrator.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		"`decision` for a decision taken during the job",
+		"the brief's `## Decisions already made` are settled and are never re-published as `decision`",
+		"(cite them in a `note` when useful)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("job-orchestrator.md missing %q", want)
+		}
 	}
 }
 
