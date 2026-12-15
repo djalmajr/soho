@@ -289,6 +289,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	// treat a missing report as delivered (flat and scratch keep their
 	// historical behavior).
 	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
+	// SOH-434: capture the open task before RetireTaskReportPointer below
+	// clears it, so a forced release can name what may still be held.
+	openTask := releaseOpenTask(sd, agent)
 	// A participant of an active collaboration is never released — not with
 	// --force: the cycle only ends through an explicit stop and finalize
 	// verdict, and a release must not pretend that outcome. Agents outside
@@ -491,6 +494,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	releaseLeftoverWorktrees(wdir, env)
 	if forcedForeign {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: '%s' was forced out of the roster; its terminal %s was not created by soho and stays open\n", agent, pane)
+	}
+	if force && openTask {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: '%s' had an open task; anything it took outside soho (a lock, a lease, a queue ticket) is still held — check the project's holders\n", agent)
 	}
 	_, _ = fmt.Fprintf(platform.Stdout, "released %s\n", agent)
 	return 0
@@ -1170,4 +1176,23 @@ func releaseLeftoverRowPath(row string, integrated map[string]bool) string {
 		}
 	}
 	return best
+}
+
+// releaseOpenTask reports whether the worker still has an open task
+// (SOH-434): a task-report pointer whose current report is set is the
+// canonical signal (retirement clears it); without a valid pointer, a
+// task-<agent> title file that wait has not marked done (no trailing
+// check) counts, mirroring MarkTaskDone's settled marker.
+func releaseOpenTask(sd, agent string) bool {
+	if pointer := taskreport.ReadTaskReportPointer(sd, agent); pointer != nil {
+		current, _ := pointer.Get("current")
+		open, _ := current.(string)
+		return open != ""
+	}
+	raw, err := os.ReadFile(filepath.Join(sd, "task-"+agent))
+	if err != nil {
+		return false
+	}
+	text := strings.TrimSpace(string(raw))
+	return text != "" && !strings.HasSuffix(text, "✓")
 }
