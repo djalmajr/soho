@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -466,9 +467,31 @@ func nativeOMPManaged(kind string, env platform.Env) bool {
 // must be written before any Core terminal exists. It appends exactly one -e
 // pair carrying the private copy; a missing or unverifiable asset refuses the
 // launch instead of silently running an unobserved worker.
+// ompNoFollowOpenSupported reports whether this platform has the atomic
+// no-follow open the managed OMP launch binding needs (SOH-549). It probes
+// platform.OpenRegularFileNoFollow on a path that does not exist: where the
+// open exists the probe answers not-exist, where it does not the platform
+// returns errors.ErrUnsupported before touching the filesystem. A variable
+// so same-package tests can refuse on a supported host.
+var ompNoFollowOpenSupported = func() bool {
+	probe := filepath.Join(os.TempDir(), "soho-omp-nofollow-probe-missing")
+	_, err := platform.OpenRegularFileNoFollow(probe)
+	return !errors.Is(err, errors.ErrUnsupported)
+}
+
+// ompPlatformUnsupportedText is the SOH-549 refusal detail: managed OMP
+// needs the no-follow open, so it is not supported on this platform.
+const ompPlatformUnsupportedText = "managed OMP is not supported on this platform"
+
 func armOMPEventsCore(o *spawnOptions, env platform.Env, cwd, sd string, agentArgs []string) []string {
 	refuse := func(detail string) {
 		core.DieFriction("spawn: cannot confirm the managed native OMP observer before launch: "+detail+"; nothing was launched", 4, "", "spawn")
+	}
+	// SOH-549: refuse before writing anything when the platform has no
+	// no-follow open; writing first would leave a binding the reader
+	// itself refuses.
+	if !ompNoFollowOpenSupported() {
+		refuse(ompPlatformUnsupportedText)
 	}
 	if o.ompPolicyPath == "" {
 		refuse("the managed policy was not verified")
@@ -579,6 +602,9 @@ func joinManagedOMPCore(o *spawnOptions, svc transport.Services, ctx *core.Confi
 }
 
 func refuseOMPReuse() {
+	if !ompNoFollowOpenSupported() {
+		core.DieFriction("spawn: "+ompPlatformUnsupportedText, 2, "", "spawn")
+	}
 	core.DieFriction("spawn: worker has no matching verified managed OMP launch; reopen it or release it before reusing that name", 2, "", "spawn")
 }
 
