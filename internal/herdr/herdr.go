@@ -4,6 +4,7 @@ package herdr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -616,10 +617,26 @@ func PaneSendKeys(pane, keys string, env platform.Env, callCtx ...context.Contex
 // the prompt instead of waiting out the full Timeout. Without a
 // context the behaviour is exactly the former fixed-Timeout run.
 func AgentPrompt(agent, prompt string, env platform.Env, callCtx ...context.Context) AgentPromptResult {
+	started := time.Now()
 	timeout := Timeout
 	opts := platform.RunOptions{Env: env, MergeOutput: true}
+	var ctx context.Context
+	// promptFailure reports why the prompt stopped: a cancelled caller
+	// context is a cancellation after the elapsed time, never the
+	// full Timeout ceiling as a timeout (SOH-735 F3); a deadline (or
+	// no context) keeps the timeout message at the shown budget.
+	promptFailure := func() AgentPromptResult {
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return AgentPromptResult{false, fmt.Sprintf("herdr agent prompt cancelled after %s", time.Since(started).Truncate(time.Millisecond))}
+		}
+		shown := timeout
+		if shown < 0 {
+			shown = 0
+		}
+		return AgentPromptResult{false, timeoutMsg("agent prompt", shown)}
+	}
 	if len(callCtx) > 0 && callCtx[0] != nil {
-		ctx := callCtx[0]
+		ctx = callCtx[0]
 		opts.Context = ctx
 		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 			if remaining := time.Until(deadline); remaining < timeout {
@@ -627,11 +644,7 @@ func AgentPrompt(agent, prompt string, env platform.Env, callCtx ...context.Cont
 			}
 		}
 		if ctx.Err() != nil {
-			shown := timeout
-			if shown < 0 {
-				shown = 0
-			}
-			return AgentPromptResult{false, timeoutMsg("agent prompt", shown)}
+			return promptFailure()
 		}
 	}
 	opts.TimeoutMs = legacyTimeoutMsUp(timeout)
@@ -641,11 +654,7 @@ func AgentPrompt(agent, prompt string, env platform.Env, callCtx ...context.Cont
 	r := platform.RunCli("herdr", []string{"agent", "prompt", agent, prompt}, opts)
 	raw := strings.TrimRight(r.Stdout, "\n")
 	if r.TimedOut {
-		shown := timeout
-		if shown < 0 {
-			shown = 0
-		}
-		return AgentPromptResult{false, timeoutMsg("agent prompt", shown)}
+		return promptFailure()
 	}
 	return AgentPromptResult{ok(r), raw}
 }

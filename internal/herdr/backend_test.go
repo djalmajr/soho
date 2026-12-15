@@ -224,6 +224,48 @@ func TestSoh735SendReturnsByCallerDeadline(t *testing.T) {
 	})
 }
 
+// TestSoh735CancelledPromptReportsCancellation: a context cancelled
+// (not deadline-expired) reports the cancellation and the elapsed
+// time, never the 30s ceiling as a timeout (F3); a deadline expiry
+// keeps the timeout message.
+func TestSoh735CancelledPromptReportsCancellation(t *testing.T) {
+	t.Run("cancel during a slow prompt", func(t *testing.T) {
+		env := newFake(t, "herdr", []fakecli.Rule{{Argv: []string{"agent", "prompt", "a", "hello"}, Delay: 5000, Stdout: "ok\n"}})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { time.Sleep(150 * time.Millisecond); cancel() }()
+		start := time.Now()
+		raw := AgentPrompt("a", "hello", env, ctx)
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("cancelled prompt took %s (fake sleeps 5s), want return by the cancellation", elapsed)
+		}
+		if raw.Ok {
+			t.Fatalf("cancelled prompt = %#v, want failure", raw)
+		}
+		if !strings.Contains(raw.Raw, "cancelled") || strings.Contains(raw.Raw, "timed out") || strings.Contains(raw.Raw, "30s") {
+			t.Fatalf("cancelled prompt raw=%q, want a cancellation message without the 30s timeout claim", raw.Raw)
+		}
+	})
+	t.Run("already cancelled at entry", func(t *testing.T) {
+		env := newFake(t, "herdr", []fakecli.Rule{{Argv: []string{"agent", "prompt", "a", "hello"}, Delay: 5000, Stdout: "ok\n"}})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		raw := AgentPrompt("a", "hello", env, ctx)
+		if raw.Ok || !strings.Contains(raw.Raw, "cancelled") || strings.Contains(raw.Raw, "30s") {
+			t.Fatalf("already-cancelled prompt = %#v, want a cancellation message without the 30s timeout claim", raw)
+		}
+	})
+	t.Run("deadline expiry still reports a timeout", func(t *testing.T) {
+		env := newFake(t, "herdr", []fakecli.Rule{{Argv: []string{"agent", "prompt", "a", "hello"}, Delay: 5000, Stdout: "ok\n"}})
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		raw := AgentPrompt("a", "hello", env, ctx)
+		if raw.Ok || !strings.Contains(raw.Raw, "timed out after") || strings.Contains(raw.Raw, "cancelled") {
+			t.Fatalf("deadline-expired prompt = %#v, want the timeout message, not a cancellation", raw)
+		}
+	})
+}
+
 // TestBackendRead: the read family wraps AgentReadOK and PaneRead.
 func TestBackendRead(t *testing.T) {
 	lines := 20

@@ -176,7 +176,7 @@ DupMiss(i) ==
 \* (dupStatus): the dup-status-submitted experiment flips the value the
 \* duplicate reports and SubmittedMeansDelivered must catch it, so the
 \* invariant is falsifiable for the status value, not only for the refusal.
-\* The refusal condition (settledAt below with a non-working fresh read)
+\* The refusal condition (settledAt below with a fresh read showing neither working nor blocked)
 \* appears here unguarded as the negative-control witness: under the intact
 \* guard DuplicateResult can only run when it is FALSE.
 DuplicateResult(i) ==
@@ -192,7 +192,7 @@ DuplicateResult(i) ==
 \* requires the settlement waitFor RECORDED (the settled-at marker the
 \* report-time write leaves, modeled by settledAt) and the fresh status read
 \* SettledWithoutReport takes at call time to prove the worker neither working nor blocked (SOH-735: blocked keeps the duplicate path, SOH-554);
-\* s.state[1] # "working" is that fresh read's decision here (the model's
+\* s.state[1] # "working" /\ s.state[1] # "blocked" (neither working nor blocked) is that fresh read's decision here (the model's
 \* state words for this scenario are idle, working, blocked and done; the
 \* code's inconclusive words unavailable and unknown have no model
 \* counterpart). The task and its report presence are unchanged, so the next
@@ -385,7 +385,7 @@ WaitHasReport == ~s.badWait
 ActiveAssignmentOwnsCompletion == ~s.badActiveWait /\ ~s.badActiveRelease
 \* SOH-547: two facts, each with its own negative control. (1) A re-dispatch
 \* of a task whose recorded settlement (settledAt) still stands with a
-\* non-working worker is refused with exit 2 before any write
+\* worker neither working nor blocked is refused with exit 2 before any write
 \* (internal/cli/dispatch_history.go:221-231): a duplicate that skips that
 \* refusal claims a result for a task whose report this path will never
 \* produce; removing the dup-settled-refusal guard is the control
