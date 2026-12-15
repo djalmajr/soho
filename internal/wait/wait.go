@@ -80,7 +80,7 @@ func SettledWithoutReport(sd, agent string, env platform.Env) bool {
 		return false
 	}
 	switch readState(backend.New(env), agent).State {
-	case "idle", "blocked", "done", "gone", "error":
+	case "idle", "done", "gone", "error":
 		return true
 	default:
 		return false
@@ -1893,7 +1893,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// again and nothing is emitted this round, like the
 				// capacity retry. The counter is the persisted wait-file,
 				// so the --wake observer shares the budget.
-				push, stalled, hold := nudgeAtSettlement(sd, agent, report, task, ctx, env, svc)
+				push, stalled, hold := nudgeAtSettlement(sd, agent, report, task, ctx, env, svc, deadline)
 				if push || hold {
 					last[agent] = "working"
 					pending = append(pending, agent)
