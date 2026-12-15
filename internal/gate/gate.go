@@ -125,9 +125,33 @@ func RunIn(dir string, args []string, stdout, stderr io.Writer) int {
 }
 
 func run(dir string, args []string, stdout, stderr io.Writer) int {
+	return runWithConfig(dir, args, stdout, stderr, resolveGateConfig(dir))
+}
+
+// runWithConfig is run over an explicit gateRunConfig (the tests'):
+// the preflight (SOH-604) runs before anything is created, then the
+// queue slot (SOH-540) is taken when gate.queue=on — the preflight
+// never holds it — and released on every return after the take,
+// success, failure and the interrupted run alike.
+func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gateRunConfig) int {
 	req, problem := parse(args)
 	if problem != "" {
 		return usageError(stderr, "%s", problem)
+	}
+	if !runPreflight(cfg, dir, stderr) {
+		return exitNotRun
+	}
+	if cfg.QueueOn {
+		acquire := cfg.Acquire
+		if acquire == nil {
+			acquire = func() (func(), error) { return acquireQueueSlot(dir) }
+		}
+		release, err := acquire()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "soho: gate: queue: %v\n", err)
+			return exitNotRun
+		}
+		defer release()
 	}
 	cwd := dir
 	if cwd == "" {
