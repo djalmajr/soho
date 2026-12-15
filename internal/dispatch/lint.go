@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -30,6 +31,10 @@ var briefSectionHeadings = map[string][]string{
 	"Owned files":     {"Owned files", "Owned"},
 	"Forbidden":       {"Forbidden", "Non-goals", "Constraints"},
 	"Report":          {"Report"},
+	// SOH-568: Checklist is a recognized section for heading matching and
+	// configured aliases, but it is not in lintSectionOrder: a missing
+	// Checklist warns (see BriefLintFindings), it never refuses.
+	"Checklist": {"Checklist"},
 }
 
 var briefSectionPortugueseHeadings = map[string][]string{
@@ -38,6 +43,7 @@ var briefSectionPortugueseHeadings = map[string][]string{
 	"Owned files":     {"Arquivos"},
 	"Forbidden":       {"Proibido", "Proibidos", "Fora do escopo", "Restrições"},
 	"Report":          {"Relatório"},
+	"Checklist":       {"Lista de tarefas"},
 }
 
 var lintSectionOrder = []string{"Goal", "Expected result", "Owned files", "Forbidden", "Report"}
@@ -121,7 +127,9 @@ func ParseBriefLintAliases(value string) (map[string][]string, []string) {
 			}
 		}
 		valid := false
-		for _, section := range lintSectionOrder {
+		// Checklist (SOH-568) is aliasable like the lint sections even
+		// though it never joins the missing-section refusal list.
+		for _, section := range append(slices.Clone(lintSectionOrder), "Checklist") {
 			if name == section {
 				valid = true
 				break
@@ -479,6 +487,59 @@ func isIdentifierByte(b byte) bool {
 	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+// sohoForbiddenPathPatterns are the denial phrases (already in the
+// normalized heading form: lowercased, marks stripped) that deny a path
+// soho needs itself — the mutation-copy location under /tmp or TMPDIR,
+// anything outside the worktree, or temporaries confined to .tmp.
+var sohoForbiddenPathPatterns = []string{
+	"/tmp", "tmpdir", "outside the worktree", "fora do worktree",
+	"nunca /tmp", "so em .tmp", "only in .tmp", "somente em .tmp",
+}
+
+// sohoForbiddenPathsWarning is the SOH-602 lint: one warning, naming the
+// exception the composed prompt's paths block already grants, when a
+// Forbidden line (in the Forbidden section or a Forbidden label line,
+// never a fenced example) denies one of those paths. The brief text is
+// untrusted input here: the scan only ever warns.
+func sohoForbiddenPathsWarning(brief, body string, aliases map[string][]string) string {
+	lines := strings.Split(body, "\n")
+	mask := briefFenceMask(lines)
+	inForbidden, level := false, 0
+	for i, line := range lines {
+		if mask[i] {
+			continue
+		}
+		if title, ok := briefHeadingTitle(line); ok {
+			lv := briefHeadingLevel(line)
+			if BriefSectionTitleMatches(title, "Forbidden", aliases) {
+				inForbidden, level = true, lv
+				continue
+			}
+			if inForbidden && lv <= level {
+				inForbidden = false
+			}
+		}
+		candidate := inForbidden
+		if !candidate {
+			negative, _, _ := ownedLabel(line)
+			candidate = negative
+		}
+		if !candidate {
+			continue
+		}
+		// The copies the paths block grants live under the resolved
+		// copies_dir or TMPDIR; a line confining temporaries to .tmp or
+		// banning /tmp, TMPDIR or outside-the-worktree denies them.
+		normalized := normalizeBriefHeading(line)
+		for _, pattern := range sohoForbiddenPathPatterns {
+			if strings.Contains(normalized, pattern) {
+				return fmt.Sprintf("brief %s: a Forbidden line denies a path soho needs (/tmp, TMPDIR or outside the worktree); the composed prompt already allows the report directory, mutation copies and `.tmp/<task>/` inside the worktree whatever Forbidden says", brief)
+			}
+		}
+	}
+	return ""
+}
+
 // BriefLintFindings computes the diagnostics used by both lint and dispatch.
 // LintTree is the tree a brief's Owned paths resolve against: the first
 // existing directory among the brief's declared Worktree, the inherited
@@ -713,6 +774,19 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// The per-Type section warnings are for edit roles only (the PathsOnly
 	// amendment already returned above); they never join the refusal
 	// message, even in strict mode.
+	if !options.ReadOnly && !hasBriefSectionHeading(body, "Checklist", aliases) {
+		// SOH-568: an edit-role brief without a Checklist section still
+		// warns — the composed prompt adds the worker's native checklist
+		// line — but it never refuses, brief_lint=strict included, so the
+		// warning stays off the MissingMessage/UnseenPaths channels.
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has no '## Checklist' section: the composed prompt adds the worker's native checklist line; add the section to list the items yourself", brief))
+	}
+	// SOH-602: a Forbidden line that denies a path soho needs warns once,
+	// naming the exception the composed prompt's paths block already
+	// grants. Warning only, for edit and read-only roles alike.
+	if warning := sohoForbiddenPathsWarning(brief, body, aliases); warning != "" {
+		result.Warnings = append(result.Warnings, warning)
+	}
 	if !options.ReadOnly {
 		result.Warnings = append(result.Warnings, TypeSectionWarnings(brief, body)...)
 		// SOH-530: for the same edit-role briefs whose Type: requires a

@@ -32,7 +32,7 @@ func TestLintCommandReadOnlyAndExitModes(t *testing.T) {
 			}
 		}
 		brief := filepath.Join(root, "brief with spaces.md")
-		valid := "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n"
+		valid := "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
 		if err := os.WriteFile(brief, []byte(valid), 0o600); err != nil {
 			t.Fatal(err)
 		}

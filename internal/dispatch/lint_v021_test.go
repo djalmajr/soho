@@ -54,7 +54,7 @@ func defaultsCtx(t *testing.T, overrides map[string]string) *core.Config {
 
 // ptBRBrief uses the five Portuguese headings of the shipped default
 // (Arquivos próprios only the default accepts) plus the "Sem commit" line.
-const ptBRBrief = "## Objetivo\nFazer a fatia.\n## Resultado esperado\nFeito.\n## Arquivos próprios\nsrc/a.go\n## Proibido\nSem commit.\n## Relatório\nFeito.\n"
+const ptBRBrief = "## Objetivo\nFazer a fatia.\n## Resultado esperado\nFeito.\n## Arquivos próprios\nsrc/a.go\n## Proibido\nSem commit.\n## Relatório\nFeito.\n## Lista de tarefas\n- [ ] um\n"
 
 func TestShippedPortugueseDefaultAliases(t *testing.T) {
 	t.Run("the shipped default adds the Portuguese headings the built-in map rejects", func(t *testing.T) {
@@ -136,7 +136,7 @@ func TestShippedPortugueseDefaultAliases(t *testing.T) {
 }
 
 func TestUnfilledPlaceholderMarks(t *testing.T) {
-	const body = "# Goal\nDispatch to AGENT_NAME.\n# Expected result\nObserved.\n# Owned files\nnone\n# Forbidden\nNo commit or push.\n# Report\nDone.\nworktree: WORKTREE_PATH\n"
+	const body = "# Goal\nDispatch to AGENT_NAME.\n# Expected result\nObserved.\n# Owned files\nnone\n# Forbidden\nNo commit or push.\n# Report\nDone.\nworktree: WORKTREE_PATH\n## Checklist\n- [ ] one\n"
 	write := func(t *testing.T, value string) string {
 		file := filepath.Join(t.TempDir(), "brief.md")
 		if err := os.WriteFile(file, []byte(value), 0o600); err != nil {
