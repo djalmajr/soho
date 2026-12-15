@@ -345,7 +345,7 @@ func TestReportWritingRolesBoundLogCitations(t *testing.T) {
 // critical-implementer and tester carry, so wait warned about their valid
 // report lines. All five roles now use the same paragraph.
 func TestReportRolesCarryTheTestLayersRule(t *testing.T) {
-	const rule = "When the project has a `VALIDATION.md`, the report carries a `## Test layers` section with one line per layer the file declares, in the form `- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a`, with `: <reason>` (or ` — <reason>` or ` – <reason>`) after FAIL, NOT RUN and BLOCKED, and an optional note after PASS or n/a using the same separators. A layer the brief reserves to the orchestrator (the app run of a `UI lifecycle` section, for example) is `n/a: reserved to the orchestrator` with the brief section that reserves it, not `NOT RUN`: `NOT RUN` is for a layer you should have run and did not. A layer line takes no item state: `- unit: [done] PASS` is a line without a result, so item states (`[done]`, `[partial]`, …) stay on the items, not on the layers; and a layer the worker did not run is `NOT RUN`, never `PASS`. The `wait` warns when a layer did not pass, a section line has no result, or the section is missing from a report of a role that declares layers — it only warns: it never blocks and never runs anything."
+	const rule = "When the project has a `VALIDATION.md`, the report carries a `## Test layers` section with one line per layer the file declares, in the form `- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a|CI-only`, with `: <reason>` (or ` — <reason>` or ` – <reason>`) after FAIL, NOT RUN and BLOCKED, and an optional note after PASS or n/a using the same separators. `CI-only: <job>` for a layer the project proves only in CI (counted apart, never a non-pass), named by the brief or the project's `test_layers.ci` key; such a layer is reported as `- <layer>: CI-only: <job>` — never `NOT RUN` and never run locally to fill the line. A layer the brief reserves to the orchestrator (the app run of a `UI lifecycle` section, for example) is `n/a: reserved to the orchestrator` with the brief section that reserves it, not `NOT RUN`: `NOT RUN` is for a layer you should have run and did not. A layer line takes no item state: `- unit: [done] PASS` is a line without a result, so item states (`[done]`, `[partial]`, …) stay on the items, not on the layers; and a layer the worker did not run is `NOT RUN`, never `PASS`. The `wait` warns when a layer did not pass, a section line has no result, or the section is missing from a report of a role that declares layers — it only warns: it never blocks and never runs anything."
 	for _, name := range []string{"implementer.md", "critical-implementer.md", "reviewer.md", "security-reviewer.md"} {
 		t.Run(name, func(t *testing.T) {
 			if got := strings.Count(roleBody(t, name), rule); got != 1 {
@@ -354,8 +354,45 @@ func TestReportRolesCarryTheTestLayersRule(t *testing.T) {
 		})
 	}
 	// tester.md keeps its own shorter wording, but still states the line form.
-	if body := roleBody(t, "tester.md"); !strings.Contains(body, "- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a") {
+	if body := roleBody(t, "tester.md"); !strings.Contains(body, "- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a|CI-only") {
 		t.Fatal("tester.md lost the Test layers line form")
+	}
+}
+
+// SOH-734B: heavy suites run locally only when the brief or the project's
+// role append asks for it; a layer the project proves only in CI is reported
+// CI-only, never run locally to fill the line.
+func TestHeavySuiteRolesGateLocalRunsOnTheBrief(t *testing.T) {
+	old := map[string]string{
+		"implementer.md":          "Run heavy suites and other long commands through",
+		"critical-implementer.md": "Run heavy suites and other long commands through",
+		"tester.md":               "Run heavy test layers through",
+		"validator.md":            "Run heavy suites and other long commands the file names through",
+	}
+	for _, name := range []string{"implementer.md", "critical-implementer.md", "tester.md", "validator.md"} {
+		t.Run(name, func(t *testing.T) {
+			body := roleBody(t, name)
+			if strings.Contains(body, old[name]) {
+				t.Fatalf("%s still tells the worker to run heavy suites locally unconditionally", name)
+			}
+			for _, needle := range []string{"only when the brief", "`test_layers.ci`", "CI-only"} {
+				if !strings.Contains(body, needle) {
+					t.Fatalf("%s lost %q", name, needle)
+				}
+			}
+		})
+	}
+	if body := roleBody(t, "reviewer.md"); !strings.Contains(body, "read that layer's result in the PR's CI run") {
+		t.Fatal("reviewer.md does not read CI-only layers from the PR's CI run")
+	}
+	data, err := fs.ReadFile(resources, "SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"CI-only: <job>", "`test_layers.ci`"} {
+		if !strings.Contains(string(data), needle) {
+			t.Fatalf("SKILL.md lost %q", needle)
+		}
 	}
 }
 
