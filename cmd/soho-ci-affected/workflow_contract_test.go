@@ -103,6 +103,9 @@ func TestSoh739WorkflowContract(t *testing.T) {
 		// SOH-739 F1: the check runs are read on HEAD^2 (parents[1]), and the
 		// pushed commit is fetched with its parents (a depth-1 clone hides them).
 		"/commits/${parents[1]}/check-runs",
+		// The guard and the URL are pinned together: HEAD^2 is read only when
+		// the pushed commit has two parents (a merge), never with one.
+		`if (( ${#parents[@]} >= 2 )); then checks_json=$(gh api "repos/${{ github.repository }}/commits/${parents[1]}/check-runs`,
 		"git fetch --depth 2 origin \"${{ github.sha }}\"",
 		"go run ./cmd/soho-ci-affected push-decision",
 		"::notice::",
