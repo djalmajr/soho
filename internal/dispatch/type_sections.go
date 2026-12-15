@@ -84,7 +84,7 @@ func TypeSectionWarnings(briefPath, body string) []string {
 	check := func(spec typeSectionSpec) {
 		start, end, found := findTypeSection(lines, mask, spec.title, spec.synonym)
 		if !found {
-			out = append(out, fmt.Sprintf("brief %s has Type: %s and no '%s' section: %s", briefPath, typ, spec.title, spec.reason))
+			out = append(out, fmt.Sprintf("brief %s has Type: %s and no '## %s' section (or '## %s', heading level 1–3): %s", briefPath, typ, spec.title, spec.synonym, spec.reason))
 			return
 		}
 		if sectionWholeNA(lines, mask, start, end) {
