@@ -260,6 +260,11 @@ func scopeProbeRuleFor(briefRaw string) string {
 			checks = append(checks, "git grep -n -F -e '"+ident+"'")
 		}
 	}
+	for _, c := range scope.Changes {
+		for _, ident := range c.Identifiers {
+			checks = append(checks, "git grep -n -F -e '"+ident+"'")
+		}
+	}
 	if len(checks) == 0 {
 		return ""
 	}

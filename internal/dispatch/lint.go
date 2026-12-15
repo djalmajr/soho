@@ -645,6 +645,12 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// return above runs nothing, a read-only role runs nothing (it owns no
 	// files to check against) and an amendment keeps the original brief's
 	// scope.
+	// SOH-599: the Round trip: and Oracle: warnings (brief_oracle_lint.go):
+	// warnings only, never a refusal, strict included; brief_lint=off
+	// already returned above.
+	if !options.ReadOnly && !options.PathsOnly {
+		result.Warnings = append(result.Warnings, briefOracleWarnings(brief, body, aliases)...)
+	}
 	if !options.ReadOnly && !options.PathsOnly {
 		scopeWarnings, scopeMissing := scopeLint(brief, body, aliases, lintTree, env)
 		result.Warnings = append(result.Warnings, scopeWarnings...)
@@ -1535,12 +1541,12 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 	// already authorized. '- None.' is not inheritance: it keeps comparing
 	// as the empty scope.
 	if gittree.InheritsPrevious(body) {
-		if len(scope.Queries) > 0 || len(scope.Removes) > 0 {
+		if len(scope.Queries) > 0 || len(scope.Removes) > 0 || len(scope.Changes) > 0 {
 			warnings = append(warnings, "Scope query not compared: Owned files inherits the previous brief")
 		}
 		return warnings, missing
 	}
-	if lintTree == "" || (len(scope.Queries) == 0 && len(scope.Removes) == 0) {
+	if lintTree == "" || (len(scope.Queries) == 0 && len(scope.Removes) == 0 && len(scope.Changes) == 0) {
 		// Without a known tree there is nowhere to run the queries; the
 		// Owned item warnings stay silent the same way.
 		return warnings, missing
@@ -1563,22 +1569,39 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 			missing = append(missing, fmt.Sprintf("Scope query line %d finds %d path(s) outside Owned files: %s", q.Line, len(outside), scopeListPaths(outside)))
 		}
 	}
+	// SOH-599: Changes: probes like Removes: (same bounded git grep, same
+	// budget) but the fault names Changes: and says "is used" — the
+	// identifier's semantics changed, it was not removed.
+	type identProbe struct {
+		kind  string
+		ident string
+		verb  string
+	}
+	var probes []identProbe
 	for _, r := range scope.Removes {
 		for _, ident := range r.Identifiers {
-			timeout, ok := budget.allow()
-			if !ok {
-				continue
-			}
-			result := runScopeQuery(env, lintTree, []string{"grep", "-l", "-z", "-F", "-e", ident}, timeout)
-			if result.Stopped != "" {
-				warnings = append(warnings, fmt.Sprintf("Removes '%s' stopped at %s", ident, result.Stopped))
-			}
-			if result.GitErr != "" {
-				warnings = append(warnings, fmt.Sprintf("Removes '%s': git failed: %s", ident, result.GitErr))
-			}
-			if outside := scopeOutsideOwned(result.Paths, owned); len(outside) > 0 {
-				missing = append(missing, fmt.Sprintf("Removes '%s' is still used in %d path(s) outside Owned files: %s", ident, len(outside), scopeListPaths(outside)))
-			}
+			probes = append(probes, identProbe{"Removes", ident, "is still used"})
+		}
+	}
+	for _, c := range scope.Changes {
+		for _, ident := range c.Identifiers {
+			probes = append(probes, identProbe{"Changes", ident, "is used"})
+		}
+	}
+	for _, probe := range probes {
+		timeout, ok := budget.allow()
+		if !ok {
+			continue
+		}
+		result := runScopeQuery(env, lintTree, []string{"grep", "-l", "-z", "-F", "-e", probe.ident}, timeout)
+		if result.Stopped != "" {
+			warnings = append(warnings, fmt.Sprintf("%s '%s' stopped at %s", probe.kind, probe.ident, result.Stopped))
+		}
+		if result.GitErr != "" {
+			warnings = append(warnings, fmt.Sprintf("%s '%s': git failed: %s", probe.kind, probe.ident, result.GitErr))
+		}
+		if outside := scopeOutsideOwned(result.Paths, owned); len(outside) > 0 {
+			missing = append(missing, fmt.Sprintf("%s '%s' %s in %d path(s) outside Owned files: %s", probe.kind, probe.ident, probe.verb, len(outside), scopeListPaths(outside)))
 		}
 	}
 	if budget.stopped {
