@@ -82,7 +82,7 @@ func TestLintAgentInheritOwnedFiles(t *testing.T) {
 	// when no state dir is admitted.
 	write("agents.tsv", "stray\tw0:p9\tcodex\timplementer\topenai\t0\t"+workerCwd+"\tnow\tgpt-5\ttask\timplementer\n")
 
-	const inheritBody = "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\n- inherit: previous brief\n# Forbidden\nNo commit/push.\n# Report\nDone.\n"
+	const inheritBody = "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\n- inherit: previous brief\n# Forbidden\nNo commit/push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
 	withTree := func(tree string) string { return "Worktree: `" + tree + "`\n" + inheritBody }
 	write("inherit.md", inheritBody)
 	write("plain.md", strings.Replace(inheritBody, "- inherit: previous brief", "- prior.md", 1))
@@ -269,7 +269,7 @@ func TestLintAgentInheritOwnedFiles(t *testing.T) {
 		strict := env.Clone()
 		strict["SOHO_BRIEF_LINT"] = "strict"
 		diagnostic := func(brief string) string {
-			return "brief " + brief + " line 11 cites 'main-only.txt', which the worker in " + workerCwd +
+			return "brief " + brief + " line 13 cites 'main-only.txt', which the worker in " + workerCwd +
 				" does not find at that relative path; a matching path exists at " + filepath.Join(root, "main-only.txt") +
 				" under checkout " + root + ", outside the worker tree; use it only if this brief intends that file"
 		}
