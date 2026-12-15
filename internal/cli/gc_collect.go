@@ -83,6 +83,13 @@ func gcCollectListingFor(svc transport.Services) gcCollectListing {
 	if termsRep.Err != nil || !termsRep.Valid {
 		return gcCollectListing{}
 	}
+	// An empty pane list beside live runtime terminals is inconsistent:
+	// every live terminal occupies a pane, so the pane read failed
+	// silently (the legacy list answers empty on failure) and absence
+	// from it proves nothing (F4).
+	if len(panesRep.Value) == 0 && len(termsRep.Value) > 0 {
+		return gcCollectListing{}
+	}
 	listing := gcCollectListing{panes: map[string]bool{}, ok: true}
 	for _, view := range panesRep.Value {
 		if view.PaneID != "" {
@@ -103,6 +110,13 @@ func gcCollectListingFor(svc transport.Services) gcCollectListing {
 		}
 		if term.Target.ID != "" {
 			listing.panes[term.Target.ID] = true
+		}
+		// The runtime leg also names the terminal's pane: on the legacy
+		// transport the pane list can read empty on failure while the
+		// agent list still proves the pane live, so absence from the
+		// pane list alone must not prove a tmps owner finished (F4).
+		if term.PaneID != "" {
+			listing.panes[term.PaneID] = true
 		}
 	}
 	return listing
@@ -128,12 +142,12 @@ func gcCollect(sd, cwd string, env platform.Env, svc transport.Services, yes boo
 		core.Warn(fmt.Sprintf("gc: could not resolve the project root (%v); no registered worktree or task directory was collected", err), frictionLogPath, "gc")
 		return 0
 	}
-	worktrees, _, err := core.ReadWorktrees(sd, cwd)
+	worktrees, _, err := core.ReadWorktrees(sd, root)
 	if err != nil {
 		core.Warn(fmt.Sprintf("gc: cannot read the worktree registry (%v); no worktree was collected", err), frictionLogPath, "gc")
 		worktrees = nil
 	}
-	tmps, _, err := core.ReadTmps(sd, cwd)
+	tmps, _, err := core.ReadTmps(sd, root)
 	if err != nil {
 		core.Warn(fmt.Sprintf("gc: cannot read the tmp registry (%v); no task directory was collected", err), frictionLogPath, "gc")
 		tmps = nil
@@ -283,6 +297,13 @@ func (ctx *gcCollectCtx) evaluateTmp(row core.TmpRow) (int, string) {
 	}
 	finished, live, assessed := ctx.tmpOwnerFinished(row)
 	if !assessed {
+		// A "-" owner whose terminal could not be checked because the
+		// listing failed is a candidate held back with its reason, like
+		// the worktree counterpart; the unverified pane and the
+		// no-roster named owner stay skips by design (F2).
+		if row.Owner == "-" && row.Pane != registrantUnverifiedPane && !ctx.listing.ok {
+			return gcCollectKept, "could not check the live terminals"
+		}
 		return gcCollectSkip, ""
 	}
 	if live {
@@ -360,7 +381,7 @@ func (ctx *gcCollectCtx) removeWorktree(row core.WorktreeRow) (int, string) {
 			return gcCollectKept, "removal failed: " + gitFailureCause(run)
 		}
 	}
-	if err := core.DropWorktrees(ctx.sd, ctx.cwd, row.Path); err != nil {
+	if err := core.DropWorktrees(ctx.sd, ctx.root, row.Path); err != nil {
 		core.Warn(fmt.Sprintf("gc: removed worktree %s but could not drop its registry line (%v)", row.Path, err), frictionLogPath, "gc")
 	}
 	return gcCollectRemoved, ""
@@ -383,7 +404,7 @@ func (ctx *gcCollectCtx) removeTmp(row core.TmpRow) (int, string) {
 	if err := os.RemoveAll(row.Path); err != nil {
 		return gcCollectKept, fmt.Sprintf("removal failed: %v", err)
 	}
-	if err := gcDropTmpLine(ctx.sd, ctx.cwd, row.Path); err != nil {
+	if err := gcDropTmpLine(ctx.sd, ctx.root, row.Path); err != nil {
 		core.Warn(fmt.Sprintf("gc: removed tmp %s but could not drop its registry line (%v)", row.Path, err), frictionLogPath, "gc")
 	}
 	return gcCollectRemoved, ""

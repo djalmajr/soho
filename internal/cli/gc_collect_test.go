@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/transport"
 )
 
@@ -467,4 +469,353 @@ func TestSoh581RecheckKeepsDirtiedWorktree(t *testing.T) {
 			t.Fatalf("rows=%#v; want the line kept", rows)
 		}
 	})
+}
+
+// gcCollectSetFailedListing swaps in a listing whose read failed.
+func gcCollectSetFailedListing(t *testing.T) {
+	t.Helper()
+	old := gcCollectListingHook
+	gcCollectListingHook = func(transport.Services) gcCollectListing {
+		return gcCollectListing{}
+	}
+	t.Cleanup(func() { gcCollectListingHook = old })
+}
+
+// F1: gc run from a repository subdirectory (or through a symlinked
+// spelling of the root) still scopes the registry reads and drops by
+// the resolved project root: the registered worktree and tmp row are
+// listed, removed under --yes, and their lines dropped.
+func TestSoh581SubdirCwdCollects(t *testing.T) {
+	register := func(t *testing.T, f *copiesFixture) (wt, dir string) {
+		t.Helper()
+		gcCollectOriginMain(t, f)
+		wt = gcCollectAddWorktree(t, f, "subdir-wt", "")
+		dir = filepath.Join(f.repo, ".tmp", "subdir-task")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := core.UpsertTmp(f.stateDir(t), f.repo, core.TmpRow{Path: dir, Owner: "-", Pane: "t-gone", Created: "2026-01-01T00:00:00Z"}); err != nil {
+			t.Fatal(err)
+		}
+		return wt, dir
+	}
+
+	t.Run("worktree and tmp from a subdirectory", func(t *testing.T) {
+		f := gcRegistryFixture(t)
+		gcCollectSetListing(t, nil, nil)
+		wt, dir := register(t, f)
+		sub := filepath.Join(f.repo, "sub", "dir")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f.cwd = sub
+
+		code, out, errOut := f.run(t, f.env, "gc")
+		if code != 0 || !strings.Contains(out, "gc: collect: would remove worktree "+wt+"\n") || !strings.Contains(out, "gc: collect: would remove tmp "+dir+"\n") {
+			code2, out2, err2 := f.run(t, f.env, "gc", "--yes")
+			t.Fatalf("code=%d out=%q err=%q (yes: code=%d out=%q err=%q); want both would-remove lines from a subdirectory cwd", code, out, errOut, code2, out2, err2)
+		}
+		code, out, errOut = f.run(t, f.env, "gc", "--yes")
+		if code != 0 || !strings.Contains(out, "gc: collect: removed worktree "+wt+"\n") || !strings.Contains(out, "gc: collect: removed tmp "+dir+"\n") {
+			t.Fatalf("code=%d out=%q err=%q; want both removed lines from a subdirectory cwd", code, out, errOut)
+		}
+		for _, path := range []string{wt, dir} {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("%s still there (err %v)", path, err)
+			}
+		}
+		if rows, _, err := core.ReadWorktrees(f.stateDir(t), f.repo); err != nil || len(rows) != 0 {
+			t.Fatalf("worktree rows=%#v err=%v; want the line dropped", rows, err)
+		}
+		if rows, _, err := core.ReadTmps(f.stateDir(t), f.repo); err != nil || len(rows) != 0 {
+			t.Fatalf("tmp rows=%#v err=%v; want the line dropped", rows, err)
+		}
+	})
+
+	t.Run("symlinked root spelling", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation needs privilege on windows")
+		}
+		f := gcRegistryFixture(t)
+		gcCollectSetListing(t, nil, nil)
+		wt, _ := register(t, f)
+		sub := filepath.Join(f.repo, "sub", "dir")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(f.root, "linkrepo")
+		if err := os.Symlink(f.repo, link); err != nil {
+			t.Fatal(err)
+		}
+		f.cwd = filepath.Join(link, "sub", "dir")
+
+		code, out, errOut := f.run(t, f.env, "gc", "--yes")
+		if code != 0 || !strings.Contains(out, "gc: collect: removed worktree "+wt+"\n") {
+			t.Fatalf("code=%d out=%q err=%q; want the worktree removed through a symlinked root spelling", code, out, errOut)
+		}
+	})
+}
+
+// F1 (sweep): the baseline registry sweep also scopes by the resolved
+// project root, so gone lines are reported from a subdirectory cwd.
+func TestSoh581RegistrySweepFromSubdir(t *testing.T) {
+	f := gcRegistryFixture(t)
+	gcCollectSetListing(t, nil, nil)
+	gone := filepath.Join(f.repo, ".tmp", "gone-task")
+	if err := os.MkdirAll(gone, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gcRegistryRegisterTmp(t, f, gone)
+	if err := os.RemoveAll(gone); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(f.repo, "sub", "dir")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.cwd = sub
+
+	code, out, errOut := f.run(t, f.env, "gc", "--yes")
+	want := "gc: registry: dropped tmp line " + gone + " (path is gone)\n"
+	if code != 0 || !strings.Contains(out, want) {
+		t.Fatalf("code=%d out=%q err=%q; want %q from a subdirectory cwd", code, out, errOut, want)
+	}
+}
+
+// F2/F3a: a failed listing lists candidates as kept with the reason,
+// for a clean merged worktree and for every "-"-owner tmp pane shape;
+// the unverified pane stays an unlisted skip.
+func TestSoh581ListingFailureKept(t *testing.T) {
+	t.Run("worktree", func(t *testing.T) {
+		f := gcRegistryFixture(t)
+		gcCollectSetFailedListing(t)
+		gcCollectOriginMain(t, f)
+		wt := gcCollectAddWorktree(t, f, "unlisted-wt", "")
+		want := "gc: collect: kept worktree " + wt + " (could not check the live terminals)\n"
+		for _, args := range [][]string{{"gc"}, {"gc", "--yes"}} {
+			code, out, errOut := f.run(t, f.env, args...)
+			if code != 0 || !strings.Contains(out, want) {
+				t.Fatalf("args=%v code=%d out=%q err=%q; want %q", args, code, out, errOut, want)
+			}
+			if _, err := os.Lstat(wt); err != nil {
+				t.Fatalf("args=%v: the worktree was removed on a failed listing: %v", args, err)
+			}
+		}
+	})
+
+	for name, pane := range map[string]string{"pane id": "t-gone", "empty pane": "", "dash pane": "-"} {
+		t.Run("tmp "+name, func(t *testing.T) {
+			f := gcRegistryFixture(t)
+			gcCollectSetFailedListing(t)
+			dir := filepath.Join(f.repo, ".tmp", "listed-fail-task")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := core.UpsertTmp(f.stateDir(t), f.cwd, core.TmpRow{Path: dir, Owner: "-", Pane: pane, Created: "2026-01-01T00:00:00Z"}); err != nil {
+				t.Fatal(err)
+			}
+			want := "gc: collect: kept tmp " + dir + " (could not check the live terminals)\n"
+			for _, args := range [][]string{{"gc"}, {"gc", "--yes"}} {
+				code, out, errOut := f.run(t, f.env, args...)
+				if code != 0 || !strings.Contains(out, want) {
+					t.Fatalf("args=%v code=%d out=%q err=%q; want %q", args, code, out, errOut, want)
+				}
+				if _, err := os.Lstat(dir); err != nil {
+					t.Fatalf("args=%v: the task dir was removed on a failed listing: %v", args, err)
+				}
+			}
+		})
+	}
+
+	t.Run("tmp unverified pane stays unlisted", func(t *testing.T) {
+		f := gcRegistryFixture(t)
+		gcCollectSetFailedListing(t)
+		dir := filepath.Join(f.repo, ".tmp", "unverified-task")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := core.UpsertTmp(f.stateDir(t), f.cwd, core.TmpRow{Path: dir, Owner: "-", Pane: registrantUnverifiedPane, Created: "2026-01-01T00:00:00Z"}); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := f.run(t, f.env, "gc", "--yes")
+		if code != 0 || strings.Contains(out, "collect:") || strings.Contains(out, dir) {
+			t.Fatalf("code=%d out=%q err=%q; want the unverified row unlisted", code, out, errOut)
+		}
+		if _, err := os.Lstat(dir); err != nil {
+			t.Fatalf("the unverified task dir was removed: %v", err)
+		}
+	})
+}
+
+// F3b: a named-owner tmp row follows the roster owner's state: gone is
+// collected, a working owner is kept with its reason.
+func TestSoh581NamedOwnerTmp(t *testing.T) {
+	setup := func(t *testing.T, rules []fakecli.Rule) (*copiesFixture, string) {
+		t.Helper()
+		f := newCopiesFixture(t, rules)
+		f.stateDir(t)
+		f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+		gcCollectSetListing(t, nil, nil)
+		dir := filepath.Join(f.repo, ".tmp", "named-task")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := core.UpsertTmp(f.stateDir(t), f.cwd, core.TmpRow{Path: dir, Owner: "worker", Pane: "p-worker", Created: "2026-01-01T00:00:00Z"}); err != nil {
+			t.Fatal(err)
+		}
+		return f, dir
+	}
+
+	t.Run("gone owner collected", func(t *testing.T) {
+		f, dir := setup(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stderr: agentGoneJSON, Code: 1}})
+		code, out, errOut := f.run(t, f.env, "gc")
+		if code != 0 || !strings.Contains(out, "gc: collect: would remove tmp "+dir+"\n") {
+			t.Fatalf("code=%d out=%q err=%q; want the would-remove line for a gone named owner", code, out, errOut)
+		}
+		code, out, errOut = f.run(t, f.env, "gc", "--yes")
+		if code != 0 || !strings.Contains(out, "gc: collect: removed tmp "+dir+"\n") {
+			t.Fatalf("code=%d out=%q err=%q; want the removed line for a gone named owner", code, out, errOut)
+		}
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			t.Fatalf("task dir still there (err %v)", err)
+		}
+		if rows, _, err := core.ReadTmps(f.stateDir(t), f.repo); err != nil || len(rows) != 0 {
+			t.Fatalf("rows=%#v err=%v; want the line dropped", rows, err)
+		}
+	})
+
+	t.Run("working owner kept", func(t *testing.T) {
+		f, dir := setup(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+		want := "gc: collect: kept tmp " + dir + " (its owning session is live)\n"
+		for _, args := range [][]string{{"gc"}, {"gc", "--yes"}} {
+			code, out, errOut := f.run(t, f.env, args...)
+			if code != 0 || !strings.Contains(out, want) {
+				t.Fatalf("args=%v code=%d out=%q err=%q; want %q", args, code, out, errOut, want)
+			}
+			if _, err := os.Lstat(dir); err != nil {
+				t.Fatalf("args=%v: the working owner's task dir was removed: %v", args, err)
+			}
+		}
+	})
+}
+
+// F3c: inside one --yes run, removeTmp rechecks before removing: a
+// terminal that starts working inside the task dir keeps it.
+func TestSoh581TmpRecheckInsideYesRun(t *testing.T) {
+	f := gcRegistryFixture(t)
+	dir := filepath.Join(f.repo, ".tmp", "recheck-task")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.UpsertTmp(f.stateDir(t), f.cwd, core.TmpRow{Path: dir, Owner: "-", Pane: "t-gone", Created: "2026-01-01T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	old := gcCollectListingHook
+	gcCollectListingHook = func(transport.Services) gcCollectListing {
+		calls++
+		if calls == 1 {
+			return gcCollectListing{panes: map[string]bool{}, ok: true}
+		}
+		return gcCollectListing{panes: map[string]bool{}, cwds: []string{dir}, ok: true}
+	}
+	t.Cleanup(func() { gcCollectListingHook = old })
+
+	code, out, errOut := f.run(t, f.env, "gc", "--yes")
+	want := "gc: collect: kept tmp " + dir + " (a live terminal works inside it)\n"
+	if code != 0 || !strings.Contains(out, want) {
+		t.Fatalf("code=%d out=%q err=%q; want %q", code, out, errOut, want)
+	}
+	if calls < 2 {
+		t.Fatalf("listing calls=%d; want the recheck refresh inside the --yes run", calls)
+	}
+	if _, err := os.Lstat(dir); err != nil {
+		t.Fatalf("the task dir was removed despite the recheck: %v", err)
+	}
+	if rows := gcCollectTmpRows(t, f); len(rows) != 1 {
+		t.Fatalf("rows=%#v; want the line kept", rows)
+	}
+}
+
+// gcCollectFakeWindow answers an empty but valid pane list: the legacy
+// pane list failing silently shape (F4).
+type gcCollectFakeWindow struct {
+	transport.Window
+	panes []transport.View
+}
+
+func (w gcCollectFakeWindow) ListPanes(context.Context, transport.Scope, transport.Call) transport.Reply[[]transport.View] {
+	panes := w.panes
+	if panes == nil {
+		panes = []transport.View{}
+	}
+	return transport.Reply[[]transport.View]{Value: panes, Valid: true}
+}
+
+// gcCollectFakeTransport answers the runtime listing with one terminal
+// whose pane the empty pane list does not name.
+type gcCollectFakeTransport struct {
+	transport.Transport
+	terminals []transport.Terminal
+}
+
+func (svc gcCollectFakeTransport) List(context.Context, transport.Scope, transport.Call) transport.Reply[[]transport.Terminal] {
+	return transport.Reply[[]transport.Terminal]{Value: svc.terminals, Valid: true}
+}
+
+// F4: when the pane list silently reads empty, the runtime listing's
+// PaneID still proves the "-" owner's pane live, so its task dir is
+// kept instead of collected on absence.
+func TestSoh581LegacyEmptyPaneListKeepsLiveOwner(t *testing.T) {
+	f := gcRegistryFixture(t)
+	dir := filepath.Join(f.repo, ".tmp", "legacy-live-task")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The pane list holds another pane but not the owner's: the runtime
+	// leg's PaneID is the only proof the owner's pane is live.
+	svc := transport.Services{
+		Window: gcCollectFakeWindow{panes: []transport.View{{PaneID: "t-other"}}},
+		Runtime: gcCollectFakeTransport{terminals: []transport.Terminal{{
+			Target: transport.Target{ID: "worker"},
+			PaneID: "t-live",
+			Cwd:    f.repo,
+		}}},
+	}
+	listing := gcCollectListingFor(svc)
+	if !listing.ok || !listing.panes["t-live"] {
+		t.Fatalf("listing=%#v; want ok with the runtime PaneID proven live", listing)
+	}
+	ctx := &gcCollectCtx{sd: f.stateDir(t), root: f.repo, listing: listing}
+	verdict, reason := ctx.evaluateTmp(core.TmpRow{Path: dir, Owner: "-", Pane: "t-live"})
+	if verdict != gcCollectKept || reason != "its owning session is live" {
+		t.Fatalf("verdict=%d reason=%q; want kept (its owning session is live)", verdict, reason)
+	}
+}
+
+// F4 variant: the runtime terminal carries no pane id. The empty pane
+// list beside a live terminal is inconsistent, so the listing as a
+// whole is unproved and the candidate is kept on that reason.
+func TestSoh581LegacyEmptyPaneListInconsistentFailsListing(t *testing.T) {
+	f := gcRegistryFixture(t)
+	dir := filepath.Join(f.repo, ".tmp", "legacy-live-task")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	svc := transport.Services{
+		Window: gcCollectFakeWindow{},
+		Runtime: gcCollectFakeTransport{terminals: []transport.Terminal{{
+			Target: transport.Target{ID: "worker"},
+			Cwd:    f.repo,
+		}}},
+	}
+	listing := gcCollectListingFor(svc)
+	if listing.ok {
+		t.Fatalf("listing=%#v; want a failed listing when live terminals sit beside an empty pane list", listing)
+	}
+	ctx := &gcCollectCtx{sd: f.stateDir(t), root: f.repo, listing: listing}
+	verdict, reason := ctx.evaluateTmp(core.TmpRow{Path: dir, Owner: "-", Pane: "t-live"})
+	if verdict != gcCollectKept || reason != "could not check the live terminals" {
+		t.Fatalf("verdict=%d reason=%q; want kept (could not check the live terminals)", verdict, reason)
+	}
 }
