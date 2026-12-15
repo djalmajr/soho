@@ -1679,6 +1679,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				checkReportSize(sd, agent, report)
 				partial := reportscan.PartialCount(text)
 				envCount := reportscan.EnvCount(text)
+				decisionCount := reportscan.DecisionCount(text)
 				header := reportscan.ReviewHeader(text)
 				line := jsonjs.O("agent", agent, "status", "done", "report", report)
 				if blocked := reportscan.BlockedByScope(text); len(blocked) > 0 {
@@ -1732,6 +1733,11 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				}
 				if envCount > 0 {
 					line.Set("env", envCount)
+				}
+				// SOH-439: [decision] items count apart; they never count as
+				// partial and never change verdict_effective below.
+				if decisionCount > 0 {
+					line.Set("decisions", decisionCount)
 				}
 				// SOH-588 decision 7: the accepted push count of the task,
 				// additive and only when the task was nudged.
@@ -1814,6 +1820,16 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				}
 				for _, warning := range BlockedOwnedWarnings(agent, text, OwnedFilesFromBrief(composedBriefBody(sd, report))) {
 					sendWarning(warning.Message)
+				}
+				// SOH-430: evidence cited inside the worker's own registered
+				// mutation copy does not survive release; warn once per report.
+				for _, warning := range SettledCopyEvidenceWarnings(agent, text, sd) {
+					marker := warning.Kind + "-warned"
+					prev, _ := readWaitFile(sd, agent, marker)
+					if prev != report {
+						sendWarning(warning.Message)
+						writeWaitFile(sd, agent, marker, report+"\n")
+					}
 				}
 				if core.RoleIsEditReadOnly(role, env, cwd) {
 					// Still-queued registrations are read with the same identity check;
