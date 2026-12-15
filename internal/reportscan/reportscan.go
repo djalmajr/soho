@@ -12,6 +12,7 @@ import (
 
 var (
 	blockedScopeRE = regexp.MustCompile(`blocked-by-scope: (\S.*:[0-9]+ [—–] \S.*)$`)
+	blockedFileRE  = regexp.MustCompile(`^(.*):[0-9]+ [—–] `)
 	partialMarker  = regexp.MustCompile("[`*]*\\[partial\\][`*]*")
 	envMarker      = regexp.MustCompile("[`*]*\\[env\\][`*]*")
 	doneMarker     = regexp.MustCompile("[`*]*\\[done\\][`*]*")
@@ -48,6 +49,29 @@ func BlockedByScope(text string) []string {
 		}
 		if match := blockedScopeRE.FindStringSubmatch(strings.TrimSpace(line)); match != nil {
 			result = append(result, "blocked by scope: "+match[1])
+		}
+	}
+	return result
+}
+
+// BlockedByScopeFiles returns the file part of each actionable
+// blocked-by-scope marker BlockedByScope finds, in report order: the
+// `<file>:<line>` the marker names, without the line or the change.
+func BlockedByScopeFiles(text string) []string {
+	var result []string
+	walker := sectionWalker{}
+	for _, line := range strings.Split(text, "\n") {
+		section, content := walker.advance(line)
+		if !content || section == sectionRuledOut {
+			continue
+		}
+		match := blockedScopeRE.FindStringSubmatch(strings.TrimSpace(line))
+		if match == nil {
+			continue
+		}
+		loc := blockedFileRE.FindStringSubmatch(match[1])
+		if loc != nil {
+			result = append(result, loc[1])
 		}
 	}
 	return result

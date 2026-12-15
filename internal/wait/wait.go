@@ -1800,6 +1800,28 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 						sendWarning(warning.Message)
 					}
 				}
+				// SOH-44: every backticked file:line claim of an implementer
+				// or critical-implementer report, checked against the
+				// worktree. SOH-539: a blocked-by-scope marker naming a
+				// file the brief owned. SOH-544: the worker's registered
+				// processes still running at settlement. Warnings only:
+				// no status, exit code or verdict changes, and nothing is
+				// signalled.
+				if role == "implementer" || role == "critical-implementer" {
+					for _, warning := range CitationWarnings(agent, text, cwd) {
+						sendWarning(warning.Message)
+					}
+				}
+				for _, warning := range BlockedOwnedWarnings(agent, text, OwnedFilesFromBrief(composedBriefBody(sd, report))) {
+					sendWarning(warning.Message)
+				}
+				if core.RoleIsEditReadOnly(role, env, cwd) {
+					if rows, err := core.ReadProcs(sd); err == nil {
+						for _, warning := range LiveRegisteredProcWarnings(agent, rows, env) {
+							sendWarning(warning.Message)
+						}
+					}
+				}
 				// SOH-587 stage b3 (decision 4): with verify=on the failed lines
 				// join the partial count the metrics record; the report's own
 				// partial warning above counts only what the report marked.

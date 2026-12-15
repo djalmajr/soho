@@ -395,6 +395,15 @@ func AnalyzeReport(ctx ReportWarningContext) ReportAnalysis {
 	if out.FindingMarks != nil {
 		out.Warnings = append(out.Warnings, FindingMarkWarnings(ctx.Agent, out.FindingMarks.Unmarked)...)
 	}
+	if ctx.Role == "implementer" || ctx.Role == "critical-implementer" {
+		if ctx.Cwd != "" {
+			out.Warnings = append(out.Warnings, CitationWarnings(ctx.Agent, ctx.Text, ctx.Cwd)...)
+		}
+	}
+	if ctx.EditRole {
+		extra := BlockedOwnedWarnings(ctx.Agent, ctx.Text, OwnedFilesFromBrief(composedBriefBody(ctx.StateDir, ctx.Report)))
+		out.Warnings = append(out.Warnings, extra...)
+	}
 
 	body := composedBriefBody(ctx.StateDir, ctx.Report)
 	declared := declaredBriefReview(body)
