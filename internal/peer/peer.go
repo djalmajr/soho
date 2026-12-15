@@ -2358,6 +2358,12 @@ func parsePositiveInt(value string) (int, bool) {
 	return int(number), true
 }
 
+// ParsePositiveInt is parsePositiveInt for the native send handler, which
+// keeps the legacy --timeout spellings without a second parser.
+func ParsePositiveInt(value string) (int, bool) {
+	return parsePositiveInt(value)
+}
+
 func CmdFind(argv []string, env platform.Env) int {
 	words := []string{}
 	machines := []string{sessionref.LocalMachine}
