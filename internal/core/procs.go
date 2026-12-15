@@ -45,6 +45,12 @@ type ProcRow struct {
 // different line.
 func (r ProcRow) key() string { return strconv.Itoa(r.Pid) + "\t" + r.Started }
 
+// Key returns the canonical identity of a registry row: pid and start
+// time. Two rows with the same key are the same process even when their
+// other fields differ; the same pid with a different start time is a
+// different (reused-pid) process.
+func (r ProcRow) Key() string { return r.key() }
+
 func (r ProcRow) fields() []string {
 	return []string{strconv.Itoa(r.Pid), r.Started, r.Name, r.Owner, r.Pane, r.Created}
 }

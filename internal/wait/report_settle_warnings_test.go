@@ -2,10 +2,13 @@ package wait
 
 import (
 	"fmt"
+	"github.com/djalmajr/soho/internal/testutil"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
@@ -174,22 +177,72 @@ func TestFix2SettledWorkspaceIDFromStateDir(t *testing.T) {
 	}
 }
 
+// TestSoh544LiveChildHelper runs only as the live child of
+// TestSoh544OwnerlessAndQueuedProcWarns: it sleeps briefly so the
+// parent can read its pid and start time as a running process. In the
+// parent run (no marker) it returns at once. Re-executing the test
+// binary keeps the fixture portable (no external sleep binary), in
+// the manner of internal/core's liveness helper.
+func TestSoh544LiveChildHelper(t *testing.T) {
+	if os.Getenv("SOH544_LIVE_CHILD") != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+}
+
+// soh544LiveChild starts one short-lived live child process (the test
+// binary re-executed as TestSoh544LiveChildHelper, sleeping), reads
+// its start time with platform.ReadProc, and stops it in t.Cleanup by
+// the pid it started. Each call yields a distinct pid, so rows for
+// different processes never share the canonical pid+start-time key.
+func soh544LiveChild(t *testing.T, env platform.Env) (int, string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestSoh544LiveChildHelper$", "-test.timeout=60s")
+	cmd.Env = append(testutil.CleanEnv(t), "SOH544_LIVE_CHILD=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		started, live := platform.ReadProc(pid, env)
+		if live == platform.ProcRunning && started != "" {
+			return pid, started
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("live child %d never read running (live=%v, started=%q)", pid, live, started)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // TestSoh544OwnerlessAndQueuedProcWarns: an ownerless row of the
-// worker's pane and a still-queued registration warn once each (the
-// queued duplicate of a registered row does not double-warn); an
-// ownerless row of another pane and a dead row stay silent.
+// worker's pane and a still-queued registration warn once each; a
+// queue row and a registry row sharing pid and start time (the same
+// process, differing only in the sparser Created field) warn once,
+// not twice; an ownerless row of another pane and a dead row stay
+// silent. Every row that stands for a different process carries its
+// own live child pid and start time, so the canonical-key merge
+// (pid + start time) cannot collapse distinct processes into one.
 func TestSoh544OwnerlessAndQueuedProcWarns(t *testing.T) {
 	env := soh544Env()
-	self := os.Getpid()
-	started, live := platform.ReadProc(self, env)
-	if live != platform.ProcRunning {
-		t.Fatalf("the test process itself must read running (live=%v)", live)
-	}
+	ownerlessPid, ownerlessStarted := soh544LiveChild(t, env)
+	otherPanePid, otherPaneStarted := soh544LiveChild(t, env)
+	dupPid, dupStarted := soh544LiveChild(t, env)
+	queuedPid, queuedStarted := soh544LiveChild(t, env)
 	sd := t.TempDir()
-	dup := core.ProcRow{Pid: self, Started: started, Name: "dupcmd --evil secret-token", Owner: "worker", Pane: "p1", Created: "c1"}
+	dup := core.ProcRow{Pid: dupPid, Started: dupStarted, Name: "dupcmd --evil secret-token", Owner: "worker", Pane: "p1", Created: "c1"}
 	rows := []core.ProcRow{
-		{Pid: self, Started: started, Name: "sleep --evil secret-token", Owner: "-", Pane: "p1", Created: "c2"},
-		{Pid: self, Started: started, Name: "otherpane secret-token", Owner: "-", Pane: "p9", Created: "c3"},
+		{Pid: ownerlessPid, Started: ownerlessStarted, Name: "sleep --evil secret-token", Owner: "-", Pane: "p1", Created: "c2"},
+		{Pid: otherPanePid, Started: otherPaneStarted, Name: "otherpane secret-token", Owner: "-", Pane: "p9", Created: "c3"},
 		{Pid: soh544GonePid(t, env), Started: "Sat Oct  3 00:00:00 2026", Name: "gone", Owner: "-", Pane: "p1", Created: "c4"},
 		dup,
 	}
@@ -197,10 +250,12 @@ func TestSoh544OwnerlessAndQueuedProcWarns(t *testing.T) {
 		t.Fatal(err)
 	}
 	queueEnv := platform.Env{"PATH": env.Get("PATH"), "TMPDIR": t.TempDir()}
-	if _, err := core.QueueProc(queueEnv, "ws", sd, dup); err != nil {
+	dupQueued := dup
+	dupQueued.Created = ""
+	if _, err := core.QueueProc(queueEnv, "ws", sd, dupQueued); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := core.QueueProc(queueEnv, "ws", sd, core.ProcRow{Pid: self, Started: started, Name: "queuedcmd", Owner: "worker", Pane: "p1", Created: "c5"}); err != nil {
+	if _, err := core.QueueProc(queueEnv, "ws", sd, core.ProcRow{Pid: queuedPid, Started: queuedStarted, Name: "queuedcmd", Owner: "worker", Pane: "p1", Created: "c5"}); err != nil {
 		t.Fatal(err)
 	}
 	got := SettledLiveProcWarnings("worker", "p1", sd, "ws", queueEnv)
