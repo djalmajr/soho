@@ -69,6 +69,53 @@ func copySetupHintFor(role string, ctx *core.Config) string {
 	return copySetupHint
 }
 
+// sohoPathsBlock is the fixed soho paths block of SOH-602: every composed
+// prompt for an edit or a review role names the paths soho itself needs
+// — the report directory, the mutation-copy location (the resolved
+// copies_dir, or TMPDIR when the key is unset) and .tmp/<task>/ inside
+// the worktree — as allowed whatever the brief's Forbidden says. An
+// invalid copies_dir falls back to the temp directory rather than
+// failing the dispatch: the block still states the exception.
+func sohoPathsBlock(role, report string, ctx *core.Config, env platform.Env) string {
+	cwd, _ := os.Getwd()
+	if !core.RoleIsEdit(role, env, cwd) && !core.IsReviewRole(role) {
+		return ""
+	}
+	copies, _, err := core.CopiesParent(ctx, env, cwd)
+	if err != nil || copies == "" {
+		copies = env.Get("TMPDIR")
+		if copies == "" {
+			copies = os.TempDir()
+		}
+	}
+	return fmt.Sprintf("- Soho paths that stay allowed whatever the brief's Forbidden says:\n  - the report directory `%s`;\n  - mutation copies under `%s`;\n  - `.tmp/<task>/` inside the worktree.\n", filepath.Dir(report), copies)
+}
+
+// checklistLineFor is the per-kind native checklist line of SOH-568: one
+// line for the kinds with a native task list, none for pi, omp, agy or
+// any other kind, and none at all when the brief already carries a
+// Checklist section (the same heading matching, aliases included, the
+// lint uses for the other sections).
+func checklistLineFor(kind, briefRaw string, ctx *core.Config, env platform.Env) string {
+	aliases, _ := ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
+	if hasBriefSectionHeading(briefRaw, "Checklist", aliases) {
+		return ""
+	}
+	const common = "Open the list at the start with one item per criterion or decision and one for the report; mark an item in progress when starting it and done only with its proof run."
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "claude":
+		return "- Use `TaskCreate`/`TaskUpdate` for your native task list (if they are not listed, load them with `ToolSearch` `select:TaskCreate,TaskUpdate`). " + common + "\n"
+	case "codex":
+		return "- Use `update_plan` for your native task list (if the tool is absent, go on without it). " + common + "\n"
+	case "opencode":
+		return "- Use `todowrite` for your native task list. " + common + "\n"
+	case "grok":
+		return "- Use `todo_write` for your native task list. " + common + "\n"
+	default:
+		return ""
+	}
+}
+
 // Composition is what the composer hands its caller: the rendered prompt
 // plus the decisions made while composing it, carried out structurally so
 // the caller never has to search the rendered text (GH-565). A brief, a
@@ -136,7 +183,18 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	fmt.Fprintf(&out, "# Role: %s\n\n", core.FmGet(roleFile, "name"))
 	fmt.Fprintf(&out, "You are running as the `%s` role, agent name `%s`, inside a multi-agent run coordinated by an orchestrator that cannot see your terminal.\n\n", role, agent)
 	out.WriteString(RewriteReferencePaths(core.RoleBodyFor(role, env, "", roleFile), env))
-	out.WriteString("\n\n# Brief\n\n")
+	// SOH-602: the fixed soho paths block and, SOH-568, the per-kind native
+	// checklist line sit after the role text and before the brief, so the
+	// brief's own Forbidden or missing Checklist never reads as denying
+	// them. With neither (a kind without a native list and a role that
+	// neither edits nor reviews) the prompt is byte-identical to before.
+	preBrief := sohoPathsBlock(role, report, ctx, env) + checklistLineFor(kind, briefRaw, ctx, env)
+	out.WriteString("\n\n")
+	if preBrief != "" {
+		out.WriteString(preBrief)
+		out.WriteString("\n")
+	}
+	out.WriteString("# Brief\n\n")
 	out.WriteString(briefRaw)
 	out.WriteString("\n\n# Report contract\n\n")
 	fmt.Fprintf(&out, "- Write your report as Markdown to `%s` (create parent directories if needed) following the `<report>` section of your role. Give every item its state as `[done]`, `[partial]`, `[env]`, `[skipped]` or `[decision]` (an open decision for the owner or the orchestrator, never a gap), followed by the reason.\n", report)

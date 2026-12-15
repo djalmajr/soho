@@ -65,7 +65,7 @@ func boolCount(value bool) int {
 
 func TestDeclaredTestLayersLintStaysQuiet(t *testing.T) {
 	brief := filepath.Join(t.TempDir(), "brief.md")
-	body := "# Goal\nDo it.\n\nTest layers: not-a-layer, ANY Name, 42\n\n# Expected result\nDone.\n# Owned files\n\nnone\n# Forbidden\n\nNo commit.\n# Report\n\ndone\n"
+	body := "# Goal\nDo it.\n\nTest layers: not-a-layer, ANY Name, 42\n\n# Expected result\nDone.\n# Owned files\n\nnone\n# Forbidden\n\nNo commit.\n# Report\n\ndone\n## Checklist\n- [ ] one\n"
 	if err := os.WriteFile(brief, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}

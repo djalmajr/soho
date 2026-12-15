@@ -143,7 +143,7 @@ func TestDispatchHintsR3Consumer(t *testing.T) {
 }
 
 func TestDispatchHintsR3DirectoryLint(t *testing.T) {
-	h := newTM3bHarness(t, strings.Replace(tm3bFullBrief(), "internal/a.go", "- docs/", 1))
+	h := newTM3bHarness(t, strings.Replace(tm3bFullBrief(), "internal/a.go", "- docs/", 1)+"## Checklist\n- [ ] one\n")
 	for _, d := range []string{filepath.Join(h.root, "docs"), filepath.Join(h.root, "worker")} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			t.Fatal(err)
