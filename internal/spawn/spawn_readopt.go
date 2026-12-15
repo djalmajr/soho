@@ -93,7 +93,7 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 			// agent, which is never adopted): drop the stale row, warn once
 			// per dropped row and try the next row for this name.
 			core.ReleasedPanesForget(ctx, env, cwd, row.Pane)
-			Warn(fmt.Sprintf("spawn: released worker '%s' (%s) is gone; starting a new worker", o.name, row.Pane), ctx, env, "spawn")
+			Warn(fmt.Sprintf("spawn: released worker '%s' (%s) is gone; ignoring its registry row", o.name, row.Pane), ctx, env, "spawn")
 			continue
 		}
 		failure := ""
@@ -171,6 +171,12 @@ func readoptNativeParent(svc transport.Services, env platform.Env, live *transpo
 func readoptSettingsFailure(o spawnOptions, row core.ReleasedPane, fields []string, kind, liveKind, lane, modelChoice string, ctx *core.Config, env platform.Env, cwd string) string {
 	if len(fields) < 16 || fields[0] != row.Name || fields[1] != row.Pane {
 		return fmt.Sprintf("stored row identity differs (%s/%s vs %s/%s)", fieldAt(fields, 0), fieldAt(fields, 1), row.Name, row.Pane)
+	}
+	// The restored row keeps its own role: a re-adopt under another role
+	// would print a role the roster contradicts (ordinary reuse commits the
+	// requested role instead, which a byte-for-byte restore cannot).
+	if fields[3] != o.role {
+		return fmt.Sprintf("role differs (%s vs %s)", fields[3], o.role)
 	}
 	storedKind := fields[2]
 	if o.kind != "" && o.kind != storedKind {

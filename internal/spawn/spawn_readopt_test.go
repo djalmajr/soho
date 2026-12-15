@@ -255,7 +255,7 @@ func TestSpawnReadoptGonePaneDropsRowAndSpawns(t *testing.T) {
 	if !spawnJSONHasField(t, stdout, `"created_pane": true`) {
 		t.Fatalf("the spawn did not proceed to a new pane:\n%s", stdout)
 	}
-	want := "spawn: released worker 'build-2' (ws:p2) is gone; starting a new worker"
+	want := "spawn: released worker 'build-2' (ws:p2) is gone; ignoring its registry row"
 	if !strings.Contains(stderr, want) {
 		t.Fatalf("missing the gone warning %q in:\n%s", want, stderr)
 	}
@@ -491,7 +491,7 @@ func TestSpawnReadoptAdoptsSecondRowWhenFirstIsRenamed(t *testing.T) {
 	if !spawnJSONHasField(t, stdout, `"readopted": true`) || !spawnJSONHasField(t, stdout, `"pane_id": "ws:p3"`) {
 		t.Fatalf("the live second row was not adopted:\n%s", stdout)
 	}
-	want := "spawn: released worker 'build-2' (ws:p2) is gone; starting a new worker"
+	want := "spawn: released worker 'build-2' (ws:p2) is gone; ignoring its registry row"
 	if strings.Count(stderr, want) != 1 {
 		t.Fatalf("the gone warning for the first row was not printed exactly once:\n%s", stderr)
 	}
@@ -528,7 +528,7 @@ func TestSpawnReadoptRenamedPaneIsNotAdopted(t *testing.T) {
 	if strings.Contains(stdout, `"readopted": true`) || !spawnJSONHasField(t, stdout, `"created_pane": true`) {
 		t.Fatalf("the renamed pane was adopted or no fresh worker opened:\n%s", stdout)
 	}
-	want := "spawn: released worker 'build-2' (ws:p2) is gone; starting a new worker"
+	want := "spawn: released worker 'build-2' (ws:p2) is gone; ignoring its registry row"
 	if !strings.Contains(stderr, want) {
 		t.Fatalf("missing the gone warning %q in:\n%s", want, stderr)
 	}
@@ -603,5 +603,37 @@ func TestSpawnReadoptRefusesExplicitDefaultThatDiffersFromStored(t *testing.T) {
 			}
 			assertNoTerminalOpened(t, calls)
 		})
+	}
+}
+
+// Review round 2 F1: a re-adopt under another role is refused; the restored
+// row keeps the released worker's role, so the spawn would print a role the
+// roster contradicts.
+func TestSpawnReadoptRefusesRoleMismatch(t *testing.T) {
+	f := readoptFixture(t, "idle", "grok", "")
+	code, message, calls := runCmdSpawnExpectError(t, f, []string{"implementer", "--reuse", "--name", "build-2"})
+	if code != 2 || !strings.Contains(message, "role differs (worker vs implementer)") {
+		t.Fatalf("exit=%d message=%q, want a role refusal", code, message)
+	}
+	assertNoTerminalOpened(t, calls)
+	if rows := rosterRowsOf(t, f); len(rows) != 0 {
+		t.Fatalf("a roster row was written by the refusal: %v", rows)
+	}
+}
+
+// Review round 2 F3: a stored row whose kind differs from the live terminal's
+// kind (a corrupt or hostile registry row) is refused.
+func TestSpawnReadoptRefusesStoredKindDifferentFromLive(t *testing.T) {
+	f := readoptFixture(t, "idle", "grok", "")
+	stored := readoptStoredFields(f.cwd)
+	stored[2] = "codex"
+	writeReleasedPanesFixture(t, &f, releasedRegistryLine(stored[0], stored[1], "grok", strings.Join(stored, "\t")))
+	code, message, calls := runCmdSpawnExpectError(t, f, []string{"worker", "--reuse", "--name", "build-2"})
+	if code != 2 || !strings.Contains(message, "kind differs (codex vs grok)") {
+		t.Fatalf("exit=%d message=%q, want a stored-kind refusal", code, message)
+	}
+	assertNoTerminalOpened(t, calls)
+	if rows := rosterRowsOf(t, f); len(rows) != 0 {
+		t.Fatalf("a roster row was written by the refusal: %v", rows)
 	}
 }
