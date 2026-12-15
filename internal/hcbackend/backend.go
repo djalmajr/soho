@@ -89,6 +89,29 @@ type backend struct {
 	readyContext      func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	envDropExecutable func() (string, error)
 	caller            callerState
+	// hooksOffWarned remembers the (agent name, hooks_off value) pairs this
+	// instance has already warned about, so spawn retries on the same
+	// backend instance do not repeat the unresolvable-`env` warning
+	// (SOH-749 F3). One instance serves one invocation's retries.
+	hooksOffMu     sync.Mutex
+	hooksOffWarned map[string]bool
+}
+
+// warnHooksOffOnce records a (agent name, value) hooks_off warning the
+// first time this backend instance sees the pair and reports whether the
+// caller should print it.
+func (b *backend) warnHooksOffOnce(name, value string) bool {
+	b.hooksOffMu.Lock()
+	defer b.hooksOffMu.Unlock()
+	if b.hooksOffWarned == nil {
+		b.hooksOffWarned = map[string]bool{}
+	}
+	key := name + "\x00" + value
+	if b.hooksOffWarned[key] {
+		return false
+	}
+	b.hooksOffWarned[key] = true
+	return true
 }
 
 // Compile-time proof of the optional capability the Grok effort preflight
@@ -2134,6 +2157,21 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 		}
 		argv := platform.WorkerEnvExecArgv(envDrop, program, args)
 		program, args = helper, append([]string{platform.WorkerEnvExecMode}, argv...)
+	}
+	// SOH-749: worker.hooks_off wraps the program here — at the EnvDrop
+	// point, after the launch profile, the supervisor and the jail have
+	// derived their argv from the agent's own, and before the login
+	// shell — so the worker starts as
+	// `env SOHO_HOOKS_OFF=<value> <program> <args…>` and inherits the
+	// variable through every layer below. An invalid value is ignored;
+	// an unresolvable `env` keeps the plain command and warns (no
+	// refusal).
+	if start.HooksOff != "" {
+		if wrappedProgram, wrappedArgs, ok := platform.HooksOffWrap(b.env, program, args, start.HooksOff); ok {
+			program, args = wrappedProgram, wrappedArgs
+		} else if platform.HooksOffValueOk(start.HooksOff) && b.warnHooksOffOnce(start.Name, start.HooksOff) {
+			fmt.Fprintf(platform.Stderr, "soho: warning: worker.hooks_off=%s cannot be applied to this %s launch; SOHO_HOOKS_OFF is not set for '%s'\n", start.HooksOff, start.Kind, start.Name)
+		}
 	}
 	if start.LoginShell != "" {
 		program, args = loginShellLaunch(start.LoginShell, program, args)

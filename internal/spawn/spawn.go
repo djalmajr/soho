@@ -2135,11 +2135,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	launchAt := time.Now()
 	blocked := false
-	if env.Get("SOHO_TRANSPORT") != "hc" && o.hooksOff != "" {
-		// SOH-633: the legacy backends hand the agent its argv and offer no
-		// exec wrapper at this layer, so the variable cannot be set here.
-		Warn(fmt.Sprintf("spawn: worker.hooks_off=%s is not applied on the legacy transport; SOHO_HOOKS_OFF is not set for '%s'", o.hooksOff, o.name), ctx, env, "spawn")
-	}
+	// SOH-749: worker.hooks_off rides on transport.Start.HooksOff. The
+	// native Core backend wraps the worker program itself on every launch
+	// type; the legacy Herdr backend never wraps and only warns that the
+	// value is not applied.
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
 		// the worker's first reported status. Confirmed blocked starts stay
@@ -2756,7 +2755,7 @@ func startAgent(o spawnOptions, kind string, env platform.Env, created bool, arg
 			// encoded by a departing agent's kitty keyboard mode.
 			_ = rt.SendText(context.Background(), transport.Target{ID: o.pane}, "\x15", transport.Call{})
 		}
-		rep := rt.Start(context.Background(), transport.Start{Name: o.name, Kind: kind, PaneID: o.pane, Timeout: o.timeout, Args: args}, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
+		rep := rt.Start(context.Background(), transport.Start{Name: o.name, Kind: kind, PaneID: o.pane, Timeout: o.timeout, Args: args, HooksOff: o.hooksOff}, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
 		out := rep.Value
 		proc := rep.Process
 		if !proc.NotFound && proc.Status != nil && *proc.Status == 0 {
@@ -2869,23 +2868,12 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		discardWorkerExit(o.registryDir, workerSession)
 		workerSession = nil
 	}
-	// SOH-633: with worker.hooks_off set, the worker command becomes
-	// `env SOHO_HOOKS_OFF=<value> <command…>` (the Core refuses SOHO_*
-	// overrides). The wrapper can only ride the resolved-executable seam
-	// when nothing downstream re-reads the argv: a launch profile is
-	// validated against it by the backend, and the worker-exit supervisor
-	// and the jail derive their child argv from it. Those launches keep
-	// the plain command and say so; the backend wrap point is separate.
-	hooksOffProgram, hooksOffWorker := "", ""
-	if o.hooksOff != "" {
-		if o.launchProfile.Name == "" && workerJail == nil && workerSession == nil {
-			hooksOffProgram = resolveEnvProgram(env)
-			hooksOffWorker = resolveWorkerExe(kind, env)
-		}
-		if hooksOffProgram == "" || hooksOffWorker == "" {
-			warnHcStartup(o, env, fmt.Sprintf("spawn: worker.hooks_off=%s cannot be applied to this %s launch; SOHO_HOOKS_OFF is not set for '%s'", o.hooksOff, kind, o.name))
-		}
-	}
+	// SOH-749: with worker.hooks_off set, the native Core backend wraps the
+	// worker command as `env SOHO_HOOKS_OFF=<value> <command…>` at its own wrap
+	// point (after the profile validation, the worker-exit supervisor and
+	// the jail derive their argv, before the login shell). Spawn only
+	// hands the resolved value over on the Start; the argv it validates
+	// and persists stays the agent's own, unwrapped.
 	for tries := 0; ; tries++ {
 		// SOH-201 phase B: forward the resolved launch profile's name and its
 		// explicit per-child env overrides; the zero profile and nil
@@ -2905,15 +2893,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
-		if hooksOffProgram != "" {
-			attemptArgs = hooksOffWrappedArgs(hooksOffAssignment(o.hooksOff), hooksOffWorker, attemptArgs)
-		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
-		}
-		if hooksOffProgram != "" {
-			start.ResolvedExecutable = hooksOffProgram
 		}
 		if workerSession != nil {
 			start.WorkerExit = &transport.WorkerExitLaunch{Root: workerSession.Root, Adapter: workerExitAdapter(kind, env)}
