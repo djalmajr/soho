@@ -59,6 +59,30 @@ func Citations(text string) []Citation {
 	return out
 }
 
+// VisibleLines returns the report lines outside fenced code, with HTML
+// comment spans removed (the same masking Citations applies): a line that
+// opens a comment hides the rest of that span, text after a carried
+// comment closes is visible again, and fence markers or fenced lines
+// yield nothing. It lets callers scan cited paths without warning on a
+// path quoted inside a fence or a comment (SOH-430 correction, F5).
+func VisibleLines(text string) []string {
+	out := []string{}
+	walker := sectionWalker{}
+	for raw := range strings.SplitSeq(text, "\n") {
+		wasInComment := walker.inComment
+		_, content := walker.advance(raw)
+		if !content {
+			continue
+		}
+		line, visible := visibleCitationLine(strings.TrimSuffix(raw, "\r"), wasInComment)
+		if !visible {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
 // visibleCitationLine strips HTML comment spans from one content line for
 // the citation scan only (the shared walker and its other scans keep
 // their baseline behavior): a line that opens a comment hides the rest

@@ -12,7 +12,7 @@ import (
 
 func TestInheritPreviousLintHintOption(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "brief.md")
-	body := "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- inherit: previous brief\n# Forbidden\nNo commit or push.\n# Report\nDone.\n"
+	body := "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- inherit: previous brief\n# Forbidden\nNo commit or push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestInheritPreviousLintHintOption(t *testing.T) {
 
 func TestInheritPreviousLint(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "brief.md")
-	body := "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- inherit: previous brief\n# Forbidden\nNo commit or push.\n# Report\nDone.\n"
+	body := "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- inherit: previous brief\n# Forbidden\nNo commit or push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}

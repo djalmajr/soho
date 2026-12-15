@@ -13,7 +13,7 @@ import (
 // A review brief names the ref it is measured against. The warning is a
 // lint finding for edit and read-only roles alike, never a refusal.
 func TestBriefLintBaselineLine(t *testing.T) {
-	wellFormed := "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n"
+	wellFormed := "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
 
 	writeBrief := func(t *testing.T, body string) string {
