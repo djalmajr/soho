@@ -133,13 +133,15 @@ func piKeyVariablePresent(o *spawnOptions, env platform.Env, variable string) bo
 
 // piKeyMissingRefusal is the exit-7 refusal line when the declared key
 // variable is absent from the worker's effective environment. It names the
-// provider and the variable, never a value, and the two remedies the key
-// can actually arrive by: an explicit --env-from handoff on a fresh spawn,
-// and (when no login shell is in effect) login_shell=on.
+// provider and the variable, never a value. The remedy never forwards the
+// key with --env-from (the spawn help forbids forwarding API keys): it
+// tells the user to make the variable visible to the Herdr Core, or (when
+// no login shell is in effect) to set login_shell=on when the key lives
+// in the login shell's profile, then release and spawn fresh.
 func piKeyMissingRefusal(o *spawnOptions, env platform.Env, decl piKeyDeclaration) string {
-	message := fmt.Sprintf("spawn: pi provider '%s' reads its API key from %s, which is not set in the worker's environment; release it first ('soho release --close'), then spawn fresh with --env-from %s", decl.provider, decl.variable, decl.variable)
+	message := fmt.Sprintf("spawn: pi provider '%s' reads its API key from %s, which is not set in the worker's environment; make %s visible to the Herdr Core (export it in the environment where the Core starts), then release it first ('soho release --close') and spawn fresh", decl.provider, decl.variable, decl.variable)
 	if env.Get("SOHO_TRANSPORT") == "hc" && o.loginShell == "" {
-		message += ", or set login_shell=on (soho config set login_shell on, or --user) so the login shell loads the profile"
+		message += ", or set login_shell=on (soho config set login_shell on, or --user) when the key lives in the login shell's profile so the login shell loads it"
 	}
 	return message
 }

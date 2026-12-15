@@ -1,6 +1,7 @@
 package spawn
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -78,10 +79,13 @@ func TestSoh662RefusesPiKeyAbsentFromWorkerEnv(t *testing.T) {
 			if exit == nil || exit.Code != 7 {
 				t.Fatalf("exit=%+v out=%q stderr=%q", exit, out, stderr)
 			}
-			for _, want := range []string{"opencode-go", "OPENCODE_API_KEY", "release --close", "--env-from OPENCODE_API_KEY", "login_shell=on"} {
+			for _, want := range []string{"opencode-go", "OPENCODE_API_KEY", "release --close", "visible to the Herdr Core", "login_shell=on", "login shell's profile"} {
 				if !strings.Contains(stderr.String(), want) {
 					t.Errorf("refusal missing %q: %s", want, stderr)
 				}
+			}
+			if strings.Contains(stderr.String(), "--env-from") {
+				t.Errorf("refusal must not remedy with --env-from (never forward API keys): %s", stderr)
 			}
 			if strings.Contains(out.String()+stderr.String(), soh662Secret) {
 				t.Errorf("key value leaked: out=%q stderr=%q", out, stderr)
@@ -93,6 +97,52 @@ func TestSoh662RefusesPiKeyAbsentFromWorkerEnv(t *testing.T) {
 				t.Errorf("terminal.run requests=%d, want 0 (refused before start)", len(runs))
 			}
 		})
+	}
+}
+
+// TestSoh662ReopenPreflightRefusesPiKeyAbsent is the SOH-662 F1 probe:
+// PreflightFreshSpawnReopen runs before reopen release --close, so it must
+// refuse (exit 7) a pi worker whose declared key variable is absent from
+// the worker's effective environment while the old worker is still open.
+func TestSoh662ReopenPreflightRefusesPiKeyAbsent(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	writePiKeyModels(t, cwd, piKeyModelsBody("$OPENCODE_API_KEY"))
+	env["OPENCODE_API_KEY"] = soh662Secret
+	calls := 0
+	stubPiKeyProbe(t, false, &calls)
+	if _, err := fakecli.Install(t, bin, "hc", piKeySpawnRules()); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	oldStdout, oldStderr := platform.Stdout, platform.Stderr
+	platform.Stdout, platform.Stderr = &stderr, &stderr
+	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldStdout, oldStderr })
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		PreflightFreshSpawnReopen([]string{"worker", "--model", "opencode-go/subq-savant-1.4-free"}, ctx, env, cwd)
+	}()
+	platform.Stdout, platform.Stderr = oldStdout, oldStderr
+	if recovered == nil {
+		t.Fatalf("preflight did not refuse missing pi key (probe calls=%d); reopen would close old worker first", calls)
+	}
+	exit, ok := recovered.(*platform.ExitError)
+	if !ok || exit.Code != 7 {
+		t.Fatalf("preflight refusal=%#v, want exit 7", recovered)
+	}
+	for _, want := range []string{"OPENCODE_API_KEY", "release --close"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("preflight refusal missing %q: %s", want, stderr.String())
+		}
+	}
+	if strings.Contains(stderr.String(), "--env-from") {
+		t.Errorf("preflight refusal must not remedy with --env-from: %s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), soh662Secret) {
+		t.Errorf("key value leaked in refusal: %s", stderr.String())
+	}
+	if calls != 1 {
+		t.Errorf("core probe calls=%d, want 1", calls)
 	}
 }
 

@@ -70,6 +70,36 @@ func TestHooksOffWarnings(t *testing.T) {
 	}
 }
 
+// TestHooksOffWarningsRoleEnvOverride is the SOH-662 F2 probe: the per-role
+// invalid-value warning must read the EFFECTIVE value through core.Cfg
+// (env override beats file), like the worker warning does.
+func TestHooksOffWarningsRoleEnvOverride(t *testing.T) {
+	t.Run("bogus file overridden by valid env", func(t *testing.T) {
+		ctx := &core.Config{Entries: map[string]core.ConfigEntry{"role_implementer_hooks_off": {Value: "bogus"}}}
+		joined := strings.Join(hooksOffWarnings(ctx, platform.Env{"SOHO_ROLE_IMPLEMENTER_HOOKS_OFF": "all"}), "\n")
+		if strings.Contains(joined, `role.implementer.hooks_off="bogus" is invalid`) {
+			t.Errorf("false invalid warning despite valid env override:\n%s", joined)
+		}
+		if !strings.Contains(joined, "turns the checklist hook off for edit role 'implementer'") {
+			t.Errorf("effective env value 'all' should warn about checklist for implementer:\n%s", joined)
+		}
+	})
+	t.Run("valid file overridden by bogus env", func(t *testing.T) {
+		ctx := &core.Config{Entries: map[string]core.ConfigEntry{"role_implementer_hooks_off": {Value: "all"}}}
+		joined := strings.Join(hooksOffWarnings(ctx, platform.Env{"SOHO_ROLE_IMPLEMENTER_HOOKS_OFF": "bogus"}), "\n")
+		if !strings.Contains(joined, `role.implementer.hooks_off="bogus" is invalid`) {
+			t.Errorf("missing invalid warning for bogus env override:\n%s", joined)
+		}
+	})
+	t.Run("bogus env override with no file entry", func(t *testing.T) {
+		ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+		joined := strings.Join(hooksOffWarnings(ctx, platform.Env{"SOHO_ROLE_IMPLEMENTER_HOOKS_OFF": "bogus"}), "\n")
+		if !strings.Contains(joined, `role.implementer.hooks_off="bogus" is invalid`) {
+			t.Errorf("missing invalid warning for env-only bogus role override:\n%s", joined)
+		}
+	})
+}
+
 func TestHooksOffWarningsEnvOverride(t *testing.T) {
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
 	joined := strings.Join(hooksOffWarnings(ctx, platform.Env{"SOHO_WORKER_HOOKS_OFF": "bogus"}), "\n")

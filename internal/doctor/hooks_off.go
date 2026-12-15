@@ -26,15 +26,27 @@ func hooksOffWarnings(ctx *core.Config, env platform.Env) []string {
 		warnings = append(warnings, fmt.Sprintf("worker.hooks_off=%q is invalid; use checklist, feedback or all (the worker inherits hooks as configured otherwise)", value))
 	}
 	if ctx != nil {
-		var keys []string
+		keySet := make(map[string]bool)
 		for key := range ctx.Entries {
 			if strings.HasPrefix(key, "role_") && strings.HasSuffix(key, "_hooks_off") {
-				keys = append(keys, key)
+				keySet[key] = true
 			}
+		}
+		// A role override that exists only in the environment has no file
+		// entry to scan; collect it the way core kindEntries does, so the
+		// warning follows the effective value either way (F2).
+		for name := range env {
+			if strings.HasPrefix(name, "SOHO_ROLE_") && strings.HasSuffix(name, "_HOOKS_OFF") {
+				keySet[strings.ToLower(core.NormalizeKey(strings.TrimPrefix(name, "SOHO_")))] = true
+			}
+		}
+		var keys []string
+		for key := range keySet {
+			keys = append(keys, key)
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			if value := ctx.Entries[key].Value; value != "" && !core.HooksOffValueOk(value) {
+			if value := core.Cfg(ctx, key, "", env); value != "" && !core.HooksOffValueOk(value) {
 				shown := "role." + strings.TrimSuffix(strings.TrimPrefix(key, "role_"), "_hooks_off") + ".hooks_off"
 				warnings = append(warnings, fmt.Sprintf("%s=%q is invalid; use checklist, feedback or all (the worker inherits hooks as configured otherwise)", shown, value))
 			}
