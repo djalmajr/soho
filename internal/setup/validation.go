@@ -49,6 +49,25 @@ func warnValidationBlocked(target, kind string) {
 	core.Warn(fmt.Sprintf("%s is a %s: left untouched; remove it and run setup again to create VALIDATION.md from the template", target, kind), "", "setup")
 }
 
+// validationFileWrite is the single write of the template bytes. A test
+// overrides it to inject a failing write and prove the partial file is
+// removed (the pattern of writeSharedExcludeAt).
+var validationFileWrite = func(f *os.File, data []byte) (int, error) {
+	return f.Write(data)
+}
+
+// warnValidationWriteFailed removes the partial file this call created
+// (the O_EXCL create proved ownership) so the next setup does not keep a
+// truncated copy forever, then warns. The "left absent" claim is made
+// only when the removal succeeded.
+func warnValidationWriteFailed(target, template string, err error) {
+	if removeErr := os.Remove(target); removeErr != nil {
+		core.Warn(fmt.Sprintf("could not create %s from the template at %s: %s (removing the partial file failed: %s)", target, template, err, removeErr), "", "setup")
+		return
+	}
+	core.Warn(fmt.Sprintf("could not create %s from the template at %s: %s (VALIDATION.md left absent)", target, template, err), "", "setup")
+}
+
 // ensureValidationFile creates <root>/VALIDATION.md from the shipped
 // template when no entry exists there, prints one line saying so, and
 // otherwise leaves the entry untouched.
@@ -94,13 +113,13 @@ func ensureValidationFile(root string, env platform.Env) {
 		core.Warn(fmt.Sprintf("could not create %s from the template at %s: %s (VALIDATION.md left absent)", target, template, err), "", "setup")
 		return
 	}
-	if _, err := file.Write(data); err != nil {
+	if _, err := validationFileWrite(file, data); err != nil {
 		_ = file.Close()
-		core.Warn(fmt.Sprintf("could not create %s from the template at %s: %s (VALIDATION.md left absent)", target, template, err), "", "setup")
+		warnValidationWriteFailed(target, template, err)
 		return
 	}
 	if err := file.Close(); err != nil {
-		core.Warn(fmt.Sprintf("could not create %s from the template at %s: %s (VALIDATION.md left absent)", target, template, err), "", "setup")
+		warnValidationWriteFailed(target, template, err)
 		return
 	}
 	_, _ = fmt.Fprintf(platform.Stdout, "created: %s\n", target)

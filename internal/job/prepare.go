@@ -119,7 +119,10 @@ const jobOrchestratorRoleName = "job-orchestrator"
 // and the skill directory and source it resolved from, so a stale
 // installed skill shadowing the bundled one (SOH-21) is visible at the
 // refusal instead of failing later, after a success-looking start.
-// The check only reads: it writes nothing.
+// Starter calls it with the prepared worktree (based on the job's base)
+// after Prepare, so a project role committed in the job's repository —
+// cloned, or only on the base branch — resolves here. The check itself
+// only reads.
 func checkJobRoles(env platform.Env, cwd string, roles []string) error {
 	for _, role := range roles {
 		if role == "" || core.RoleFile(role, env, cwd) != "" {

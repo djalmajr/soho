@@ -27,7 +27,7 @@ func soh21ExitCode(t *testing.T, err error) int {
 	return exit.Code
 }
 
-func TestSoh21MissingRoleRefusesBeforeAnythingWritten(t *testing.T) {
+func TestSoh21MissingRoleRefusesBeforeWorkerStarts(t *testing.T) {
 	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
 	fake := startFake()
 	stateRoot := t.TempDir()
@@ -50,12 +50,15 @@ func TestSoh21MissingRoleRefusesBeforeAnythingWritten(t *testing.T) {
 	if store != nil {
 		t.Fatalf("store=%v, want nil (nothing recorded)", store)
 	}
-	if fake.ListCalls != 0 || len(fake.CreateCalls) != 0 || len(fake.RunCalls) != 0 {
-		t.Fatalf("herdr called before refusal: list=%d create=%v run=%v", fake.ListCalls, fake.CreateCalls, fake.RunCalls)
+	// The reachability probe (step 1) may run; no workspace is created
+	// and no pane runs before the refusal.
+	if len(fake.CreateCalls) != 0 || len(fake.RunCalls) != 0 {
+		t.Fatalf("herdr started something before refusal: create=%v run=%v", fake.CreateCalls, fake.RunCalls)
 	}
-	if _, err := os.Stat(f.checkout()); !os.IsNotExist(err) {
-		t.Fatalf("checkout created on refusal (err=%v)", err)
-	}
+	// SOH-255 correction (F1): the preflight now runs after the clone
+	// in step 2, so the checkout itself may exist — it is the one
+	// preparation write a refusal may leave. Nothing the job started
+	// (directory, record, worker) survives the refusal.
 	if _, err := os.Stat(filepath.Join(stateRoot, "jobs", "job-1")); !os.IsNotExist(err) {
 		t.Fatalf("job directory created on refusal (err=%v)", err)
 	}
@@ -180,5 +183,131 @@ func TestSoh21RoleResolutionOrder(t *testing.T) {
 	want := []string{"implementer", "scouter", "reviewer", "job-orchestrator"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("neededJobRoles=%v, want %v", got, want)
+	}
+}
+
+// soh21PushRole commits .agents/soho-roles/<role>.md on branch in the
+// fixture's bare remote, creating the branch from the seed commit when
+// create is set.
+func soh21PushRole(t *testing.T, f *prepareFixture, branch, role string, create bool) {
+	t.Helper()
+	seed := filepath.Join(t.TempDir(), "seed")
+	if out, err := f.git(f.root, "clone", "-q", f.bare, seed); err != nil {
+		t.Fatalf("seed clone: %s: %v", out, err)
+	}
+	if create {
+		if out, err := f.git(seed, "checkout", "-q", "-b", branch); err != nil {
+			t.Fatalf("seed branch: %s: %v", out, err)
+		}
+	} else if out, err := f.git(seed, "checkout", "-q", branch); err != nil {
+		t.Fatalf("seed checkout: %s: %v", out, err)
+	}
+	roleFile := filepath.Join(seed, ".agents", "soho-roles", role+".md")
+	if err := os.MkdirAll(filepath.Dir(roleFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(roleFile, []byte("---\nkind: pi\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", ".agents/soho-roles/" + role + ".md"},
+		{"commit", "-q", "-m", "add role " + role},
+		{"push", "-q", "origin", branch},
+	} {
+		if out, err := f.git(seed, args...); err != nil {
+			t.Fatalf("seed %v: %s: %v", args, out, err)
+		}
+	}
+}
+
+// F1 variant: no local checkout yet, and the custom role exists only
+// in the repository being cloned. The post-clone preflight (from the
+// prepared worktree) must find it and the job starts.
+func TestSoh21ProjectRoleInClonedRepoStarts(t *testing.T) {
+	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
+	soh21PushRole(t, f, "main", "probe-role", false)
+	fake := startFake()
+	stateRoot := t.TempDir()
+	var friction []string
+	s := startStarter(t, f, fake, stateRoot, &friction)
+
+	st, _, err := s.Start(soh21Request("probe-role"))
+	if err != nil {
+		t.Fatalf("Start with the project role in the cloned repo: %v", err)
+	}
+	if st.Status != StatusRunning {
+		t.Fatalf("status=%q, want running", st.Status)
+	}
+	if len(fake.RunCalls) != 1 {
+		t.Fatalf("RunCalls=%d, want the supervisor launch", len(fake.RunCalls))
+	}
+}
+
+// F1 variant: the checkout exists but sits on a branch without the
+// role; only the job's base branch carries it. The preflight from the
+// prepared worktree (based on main) must find it.
+func TestSoh21ProjectRoleOnlyOnBaseBranchStarts(t *testing.T) {
+	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
+	// `other` branches off the seed commit before the role lands on main.
+	seed := filepath.Join(t.TempDir(), "seed")
+	if out, err := f.git(f.root, "clone", "-q", f.bare, seed); err != nil {
+		t.Fatalf("seed clone: %s: %v", out, err)
+	}
+	for _, args := range [][]string{
+		{"checkout", "-q", "-b", "other"},
+		{"push", "-q", "origin", "other"},
+	} {
+		if out, err := f.git(seed, args...); err != nil {
+			t.Fatalf("seed %v: %s: %v", args, out, err)
+		}
+	}
+	soh21PushRole(t, f, "main", "probe-role", false)
+	checkout := f.cloneCheckout()
+	if out, err := f.git(checkout, "checkout", "-q", "other"); err != nil {
+		t.Fatalf("checkout other: %s: %v", out, err)
+	}
+	fake := startFake()
+	stateRoot := t.TempDir()
+	var friction []string
+	s := startStarter(t, f, fake, stateRoot, &friction)
+
+	st, _, err := s.Start(soh21Request("probe-role"))
+	if err != nil {
+		t.Fatalf("Start with the project role only on the base branch: %v", err)
+	}
+	if st.Status != StatusRunning {
+		t.Fatalf("status=%q, want running", st.Status)
+	}
+	if len(fake.RunCalls) != 1 {
+		t.Fatalf("RunCalls=%d, want the supervisor launch", len(fake.RunCalls))
+	}
+}
+
+// F1 variant: checkout already present and the role missing
+// everywhere. The post-prepare preflight refuses before any worker
+// or workspace, and the job ends failed by that refusal.
+func TestSoh21MissingRoleExistingCheckoutRefusesBeforeWorker(t *testing.T) {
+	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
+	f.cloneCheckout()
+	fake := startFake()
+	stateRoot := t.TempDir()
+	var friction []string
+	s := startStarter(t, f, fake, stateRoot, &friction)
+
+	_, store, err := s.Start(soh21Request("missing-role-soh21"))
+	if err == nil {
+		t.Fatal("Start accepted a role missing everywhere")
+	}
+	if code := soh21ExitCode(t, err); code != ExitPrepare {
+		t.Fatalf("exit=%d, want %d (err=%v)", code, ExitPrepare, err)
+	}
+	if !strings.Contains(err.Error(), "missing-role-soh21") {
+		t.Fatalf("refusal %q does not name the role", err.Error())
+	}
+	if len(fake.CreateCalls) != 0 || len(fake.RunCalls) != 0 {
+		t.Fatalf("herdr started something before refusal: create=%v run=%v", fake.CreateCalls, fake.RunCalls)
+	}
+	if store == nil {
+		t.Fatal("store=nil, want the failed record of the refusal")
 	}
 }

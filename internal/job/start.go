@@ -95,16 +95,15 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 		return State{}, nil, herdrExit(msg)
 	}
 
-	// 0b. SOH-21 role preflight: every role this job needs (the team
-	// lanes' roles and job-orchestrator) must resolve before anything
-	// is written, cloned, recorded or launched. Resolution reads from
-	// the job checkout, whose project .agents/soho-roles/ is the first
-	// source when the checkout already exists.
+	// 0b. SOH-21 role preflight runs after Prepare (steps 2 and 6),
+	// from the prepared worktree: a custom role committed in the job's
+	// repository (possibly only on the job's base branch) resolves
+	// there, while a checkout that does not exist yet — or is on
+	// another branch — cannot answer for it. The check below only
+	// computes the needed roles; checkJobRoles runs once the prepared
+	// checkout exists and before any worker or workspace starts.
 	checkout := filepath.Join(s.Machine.ReposRoot, req.Org, req.Repo)
 	needed := neededJobRoles(core.ConfigTextPairs([]byte(teamSessionText(req.Team.Pairs))))
-	if err := checkJobRoles(s.Env, checkout, needed); err != nil {
-		return State{}, nil, err
-	}
 
 	// 1. The server must be reachable before anything is written or run;
 	// the reachability query is the only subprocess of this step.
@@ -124,6 +123,14 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 			return State{}, nil, err
 		}
 		preparedIt = true
+		// SOH-21: the clone just landed, so the project roles it carries
+		// resolve from the prepared worktree (based on the job's base).
+		// A still-missing role refuses here, before the job directory,
+		// any record or any worker exists; the clone itself is the one
+		// preparation write a refusal may leave behind.
+		if err := checkJobRoles(s.Env, prepared.Dir, needed); err != nil {
+			return State{}, nil, err
+		}
 	}
 
 	// 3. The start lock, held until Start returns (defer, panics included):
@@ -202,6 +209,15 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 	if !preparedIt {
 		prepared, err = s.Preparer.Prepare(prepareRequest(req))
 		if err != nil {
+			_, _ = store.Fail(req.ID, err.Error(), prepareExitCode(err))
+			frictionPrepare(jobDir, err)
+			return State{}, store, err
+		}
+		// SOH-21: same preflight as step 2, from the worktree this
+		// prepare based on the job's base — the checkout's own branch
+		// may lack a role the base branch carries. It still runs
+		// before any workspace or worker.
+		if err := checkJobRoles(s.Env, prepared.Dir, needed); err != nil {
 			_, _ = store.Fail(req.ID, err.Error(), prepareExitCode(err))
 			frictionPrepare(jobDir, err)
 			return State{}, store, err

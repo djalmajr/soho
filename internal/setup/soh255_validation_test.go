@@ -2,6 +2,7 @@ package setup
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -170,5 +171,59 @@ func TestSoh255SetupPlanListsValidationCreation(t *testing.T) {
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("plan created VALIDATION.md (err=%v)", err)
+	}
+}
+
+// F2: the --dry-run preview (not only --plan) lists the VALIDATION.md
+// creation line driven by validationWouldCreate, and creates nothing.
+// The reviewer's mutant (validationWouldCreate returns false) fails
+// the first assertion.
+func TestSoh255SetupDryRunListsValidationCreation(t *testing.T) {
+	root, env, ctx := setupWriteFixture(t)
+	target := soh255Target(t, root)
+	code, stdout, msg := runSetupWrite([]string{"--no-hooks", "--dry-run"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("dry-run code=%d msg=%q out=%q", code, msg, stdout)
+	}
+	if !strings.Contains(stdout, "# would create: "+target) {
+		t.Fatalf("dry-run lacks the would-create line for %s: %q", target, stdout)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("dry-run created VALIDATION.md (err=%v)", err)
+	}
+	// With the file already there, the dry-run lists no creation.
+	if err := os.WriteFile(target, []byte("mine\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, msg = runSetupWrite([]string{"--no-hooks", "--dry-run"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("second dry-run code=%d msg=%q", code, msg)
+	}
+	if strings.Contains(stdout, "# would create: "+target) {
+		t.Fatalf("dry-run would create over an existing VALIDATION.md: %q", stdout)
+	}
+}
+
+// F3: when the template write fails after the O_EXCL create, the
+// partial file this call created is removed, so the "left absent"
+// warning is true and the next setup does not keep a truncated copy.
+func TestSoh255SetupRemovesPartialValidationOnWriteFailure(t *testing.T) {
+	original := validationFileWrite
+	t.Cleanup(func() { validationFileWrite = original })
+	validationFileWrite = func(f *os.File, data []byte) (int, error) {
+		n, _ := f.Write(data[:4])
+		return n, errors.New("simulated write failure")
+	}
+	root, env, ctx := setupWriteFixture(t)
+	target := soh255Target(t, root)
+	code, _, msg := runSetupWrite(nil, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("setup code=%d msg=%q", code, msg)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("partial VALIDATION.md left behind after write failure (err=%v)", err)
+	}
+	if !strings.Contains(msg, "left absent") {
+		t.Fatalf("warning does not claim absence after cleanup: %q", msg)
 	}
 }
