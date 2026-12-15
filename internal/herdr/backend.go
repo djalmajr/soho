@@ -311,9 +311,17 @@ func (b *backend) Get(ctx context.Context, target transport.Target, call transpo
 }
 
 // Send submits a prompt to the terminal and returns the merged output. It
-// ignores send.Queue: the herdr send has no idle guard to lift.
+// ignores send.Queue: the herdr send has no idle guard to lift. The
+// caller's context bounds the prompt (AgentPrompt caps it at Timeout),
+// so a slow legacy prompt cannot hold the caller past its deadline;
+// call.Timeout bounds it the same way when no nearer deadline is set.
 func (b *backend) Send(ctx context.Context, target transport.Target, send transport.Send, call transport.Call) transport.Reply[string] {
-	res := AgentPrompt(target.ID, send.Text, b.env)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, timeoutFor(call))
+	defer cancel()
+	res := AgentPrompt(target.ID, send.Text, b.env, sendCtx)
 	if !res.Ok {
 		return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureCommand, Message: res.Raw}}
 	}
