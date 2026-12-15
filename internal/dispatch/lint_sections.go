@@ -47,13 +47,20 @@ func acceptedHeadingsFor(label string, aliases map[string][]string) []string {
 // BriefAcceptedHeadings lists the accepted headings per lint section, one
 // "Section: heading, heading" line per section in lint order, Checklist
 // last. It backs `soho lint --aliases` (SOH-593): the list the
-// missing-section warning used to spell out in full.
+// missing-section warning used to spell out in full. The read-only
+// Expected-result headings get their own line right after Expected
+// result, marked read-only: they satisfy the check for read-only roles
+// only, so the hinted command can reveal them.
 func BriefAcceptedHeadings(aliases map[string][]string) []string {
 	sections := append([]string{}, lintSectionOrder...)
 	sections = append(sections, "Checklist")
 	out := make([]string, 0, len(sections))
 	for _, label := range sections {
 		out = append(out, label+": "+strings.Join(acceptedHeadingsFor(label, aliases), ", "))
+		if label == "Expected result" {
+			readOnly := append(append([]string{}, readOnlyExpectedResultEnglish...), readOnlyExpectedResultPortuguese...)
+			out = append(out, "Expected result (read-only roles): "+strings.Join(readOnly, ", "))
+		}
 	}
 	return out
 }

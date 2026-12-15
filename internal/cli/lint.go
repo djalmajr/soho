@@ -60,7 +60,18 @@ func cmdLint(args []string, ctx *core.Config, env platform.Env, cwd string) int 
 		}
 	}
 	if showAliases {
-		aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
+		aliases, ignored := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
+		// A configured alias that was dropped (empty or invalid) is named
+		// once on stderr, as BriefLintFindings warns, instead of silently
+		// vanishing from the listing.
+		seen := map[string]bool{}
+		for _, item := range ignored {
+			if seen[item] {
+				continue
+			}
+			seen[item] = true
+			fmt.Fprintf(platform.Stderr, "soho: warning: %s\n", text.QuoteControls(fmt.Sprintf("brief_lint_aliases: ignored '%s' (use Section=Heading|Heading)", item)))
+		}
 		for _, line := range dispatch.BriefAcceptedHeadings(aliases) {
 			fmt.Fprintln(platform.Stdout, line)
 		}

@@ -36,10 +36,13 @@ func TestDispatchTM3bOwnedPathsAndOverlap(t *testing.T) {
 		}
 	})
 	// JS: "ownedPaths: common Portuguese No, Sem, and Fora openers keep their paths"
+	// SOH-593/F1 correction: a bullet item that opens with prose names no
+	// backticked path in any reader (the lint already read it that way);
+	// the historical wide-rule pin is migrated to the anchored rule.
 	t.Run("ownedPaths: common Portuguese No, Sem, and Fora openers keep their paths", func(t *testing.T) {
 		got := ownedPaths("## Arquivos\n- Não editar `internal/a.go`\n- Sem alterar `internal/b.go`\n- Fora do escopo `internal/c.go`\n", nil)
-		if !reflect.DeepEqual(got, []string{"internal/a.go", "internal/b.go", "internal/c.go"}) {
-			t.Fatalf("Portuguese opener paths=%v", got)
+		if !reflect.DeepEqual(got, []string{}) {
+			t.Fatalf("Portuguese opener paths=%v, want none (prose-opened items name no path)", got)
 		}
 	})
 	// JS: "dispatch: the owned-files overlap warn fires for a file-name glob of the pending brief"

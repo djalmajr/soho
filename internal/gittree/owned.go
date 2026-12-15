@@ -12,11 +12,16 @@ import (
 // the item ("(só os campos novos do `dispatch.json`)"), are not path
 // items. Every form the lint accepts today at the start of an item stays
 // accepted: a backticked path, a bare path, a glob, "- inherit: previous
-// brief" and "- None.". The settled audit reader (OwnedItemPaths in
-// diffreport.go) keeps the wider historical rule; the lint applies this
-// anchored rule through the three readers below, which mask the
-// ineligible spans to the non-path token `x` and reuse the shared token
-// rule, so warning text still names the original item.
+// brief" and "- None.". One reader rule serves every bullet-item
+// consumer: the lint, the settled audit (OwnedItemPathsAnchored for
+// bullet items in diffreport.go), the slice-size counter and the
+// dispatch scope reader all apply this anchored rule, so a path the
+// lint masks cannot slip into scope through another reader. Plain
+// (non-bullet) section lines keep the wide OwnedItemPaths reader in the
+// audit and scope readers, as the historical cases pin.
+// The lint readers below mask the ineligible spans to the non-path token
+// `x` before reusing the shared token rule, so warning text still names
+// the original item.
 
 // maskAnchoredOwnedLine returns line with every ineligible backticked
 // span replaced by `x`: spans inside parentheses, and — when the item is
@@ -74,6 +79,80 @@ func ownedItemAnchored(line string) bool {
 
 func ownedLintTokensAnchored(line, root string) ([]string, bool) {
 	return ownedItemLintTokens(maskAnchoredOwnedLine(line), root)
+}
+
+// OwnedItemLintTokensAnchored is the lint's token reader for one Owned
+// item line, exported so the slice-size counter (internal/dispatch)
+// counts exactly the paths the lint counts instead of mirroring the scan.
+func OwnedItemLintTokensAnchored(line, root string) ([]string, bool) {
+	return ownedLintTokensAnchored(line, root)
+}
+
+// OwnedItemPathsAnchored is OwnedItemPaths with the lint's anchored rule:
+// the quoted tokens first pass anchoredOwnedQuoted, so an item that
+// starts with prose or a parenthesis names no backticked path and a span
+// inside parentheses never counts; the first-token fallback of
+// OwnedItemPaths still names a plain path before a note. The audit's
+// labeled branch and the dispatch scope reader call it for bullet items,
+// so a bulleted Owned item reads the same in every reader.
+func OwnedItemPathsAnchored(item string, quoted []string, root string, recordedRoots map[string]bool) []string {
+	filtered := anchoredOwnedQuoted(item, quoted)
+	if len(filtered) == 0 && len(quoted) > 0 {
+		// Every span was masked, but a plain path before the note still
+		// declares scope ("src/a.go (see `x`)"); OwnedItemPaths would
+		// return nil for an empty token list instead of falling back.
+		return ownedItemFirstTokenPath(item)
+	}
+	return OwnedItemPaths(item, filtered, root, recordedRoots)
+}
+
+// anchoredOwnedQuoted filters the backticked tokens of one Owned item to
+// the spans the anchored rule admits: every span outside parentheses when
+// the item starts with a path (backticked or plain), and no span when it
+// starts with prose or a parenthesis. Parenthesis depth is counted over
+// the item text before each span, exactly as maskAnchoredOwnedLine counts
+// it over the line, so a `(` inside an earlier span masks later spans in
+// every reader alike. Quoted tokens are matched to the admitted spans as
+// a subsequence, so a caller that withheld a span (an assignment value in
+// the dispatch scope reader) never gets it back, and a token the caller
+// passed synthetically is dropped rather than widening scope. An item
+// with no backticked span leaves the tokens untouched for such callers.
+func anchoredOwnedQuoted(item string, quoted []string) []string {
+	matches := diffTokenRE.FindAllStringSubmatchIndex(item, -1)
+	if len(matches) == 0 {
+		return quoted
+	}
+	anchored := ownedItemAnchored(item)
+	var eligible []string
+	for _, m := range matches {
+		depth := 0
+		for _, r := range item[:m[0]] {
+			switch r {
+			case '(':
+				depth++
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+		if anchored && depth == 0 {
+			eligible = append(eligible, item[m[2]:m[3]])
+		}
+	}
+	out := make([]string, 0, len(quoted))
+	j := 0
+	for _, token := range quoted {
+		for j < len(eligible) && eligible[j] != token {
+			j++
+		}
+		if j >= len(eligible) {
+			break
+		}
+		out = append(out, token)
+		j++
+	}
+	return out
 }
 
 // OwnedItemLintMessagesAnchored is OwnedItemLintMessages with the
