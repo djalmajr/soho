@@ -42,16 +42,45 @@ func ConfigNativeArgs(kind, lane, role string, ctx *core.Config, env platform.En
 	return args
 }
 
+// configLayerPresent reports whether any loaded layer names the
+// normalized key, even with an empty value (SOH-567). Presence is read
+// from the layers, the loaded config's provenance: a hand-built context
+// without layers keeps the legacy empty-means-absent reading of its
+// entries, and the environment is covered by the caller's non-empty
+// Cfg value (an empty environment value reads as absent everywhere).
+func configLayerPresent(ctx *core.Config, normalized string) bool {
+	if ctx == nil {
+		return false
+	}
+	for i := len(ctx.Layers) - 1; i >= 0; i-- {
+		if _, ok := ctx.Layers[i].Entries[normalized]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func configNativeArgsSource(kind, lane, role string, ctx *core.Config, env platform.Env, cwd string, onDrop func(key, own string)) (args, source string) {
 	scopedKey := "role." + role + ".args"
 	scoped := core.Cfg(ctx, core.NormalizeKey(scopedKey), "", env)
 	var own string
+	// explicitEmpty is a present-but-empty scoped entry: it is set, so it
+	// stops inheritance from the layers below it in the scoped chain
+	// (role over lane, lane over args.<kind>) instead of falling through
+	// the way Cfg's empty-means-absent reading falls through (SOH-567).
+	explicitEmpty := false
 	if scoped != "" {
 		own = core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{}).Kind
+	} else if configLayerPresent(ctx, core.NormalizeKey(scopedKey)) {
+		explicitEmpty = true
 	} else if lane != "" {
 		scopedKey = "lane." + lane + ".args"
 		scoped = core.Cfg(ctx, core.LaneKey(lane, "args"), "", env)
-		own = core.Cfg(ctx, core.LaneKey(lane, "kind"), "", env)
+		if scoped != "" {
+			own = core.Cfg(ctx, core.LaneKey(lane, "kind"), "", env)
+		} else if configLayerPresent(ctx, core.LaneKey(lane, "args")) {
+			explicitEmpty = true
+		}
 	}
 	if scoped != "" && own != kind {
 		if onDrop != nil {
@@ -60,9 +89,11 @@ func configNativeArgsSource(kind, lane, role string, ctx *core.Config, env platf
 		scoped = ""
 	}
 	var tokens, sources []string
-	if words := strings.Fields(core.Cfg(ctx, "args_"+kind, "", env)); len(words) != 0 {
-		tokens = words
-		sources = append(sources, "args."+kind)
+	if !explicitEmpty {
+		if words := strings.Fields(core.Cfg(ctx, "args_"+kind, "", env)); len(words) != 0 {
+			tokens = words
+			sources = append(sources, "args."+kind)
+		}
 	}
 	if words := strings.Fields(scoped); len(words) != 0 {
 		tokens = append(tokens, words...)
