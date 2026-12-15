@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/djalmajr/soho/internal/jsonjs"
@@ -32,6 +33,30 @@ type backend struct {
 	// lets a test observe the exact run — argv and run options — without
 	// starting a process.
 	runner func(exe string, args []string, opts platform.RunOptions) platform.RunResult
+	// hooksOffWarned remembers the (agent name, hooks_off value) pairs this
+	// instance has already warned about, so spawn retries on the same
+	// backend instance do not repeat the legacy-transport warning (SOH-749
+	// F3). One instance serves one invocation's retries.
+	hooksOffMu     sync.Mutex
+	hooksOffWarned map[string]bool
+}
+
+// warnHooksOffOnce prints the legacy hooks_off warning the first time this
+// backend instance sees a given (agent name, value) pair, and reports
+// whether it printed.
+func (b *backend) warnHooksOffOnce(name, value string) bool {
+	b.hooksOffMu.Lock()
+	defer b.hooksOffMu.Unlock()
+	if b.hooksOffWarned == nil {
+		b.hooksOffWarned = map[string]bool{}
+	}
+	key := name + "\x00" + value
+	if b.hooksOffWarned[key] {
+		return false
+	}
+	b.hooksOffWarned[key] = true
+	_, _ = platform.Stderr.Write([]byte("soho: warning: spawn: worker.hooks_off=" + value + " is not applied on the legacy transport; SOHO_HOOKS_OFF is not set for '" + name + "'\n"))
+	return true
 }
 
 // New builds the Herdr transport services for one invocation over env. It
@@ -1016,9 +1041,10 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 	// SOH-749: the legacy transport cannot apply worker.hooks_off (the
 	// kind's canonical executable always runs and everything after "--"
 	// is its argument), so the argv stays exactly as before and a valid
-	// set key warns here, once, on both arms.
+	// set key warns here, at most once per (agent name, value) per backend
+	// instance, on both arms.
 	if platform.HooksOffValueOk(start.HooksOff) {
-		_, _ = platform.Stderr.Write([]byte("soho: warning: spawn: worker.hooks_off=" + start.HooksOff + " is not applied on the legacy transport; SOHO_HOOKS_OFF is not set for '" + start.Name + "'\n"))
+		b.warnHooksOffOnce(start.Name, start.HooksOff)
 	}
 	if configuredStart(start) {
 		return b.startConfigured(ctx, start, call)

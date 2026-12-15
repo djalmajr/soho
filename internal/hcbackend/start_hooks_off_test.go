@@ -152,7 +152,7 @@ func TestSoh749HooksOffJailLaunch(t *testing.T) {
 	wantJail := append([]string{}, jailFixedFlags...)
 	wantJail = append(wantJail, "--map", f.binDir, "--map", f.gitDir)
 	wantJail = append(wantJail, "--rw-map", f.worktree, "--rw-map", f.session, "--rw-map", f.report)
-	wantJail = append(wantJail, "--env", "TERM_PROGRAM", "--env", "TERM_PROGRAM_VERSION", "--env", "CLAUDE_CONFIG_DIR")
+	wantJail = append(wantJail, "--env", "TERM_PROGRAM", "--env", "TERM_PROGRAM_VERSION", "--env", "CLAUDE_CONFIG_DIR", "--env", "SOHO_HOOKS_OFF")
 	wantJail = append(wantJail, "--", f.claude, "--model", "provider/model")
 	wantTail := append([]string{workerexit.Mode, "--root", root, "--", f.aiJail}, wantJail...)
 	if len(got) != 3+len(wantTail) || got[0] != envExe || got[1] != "SOHO_HOOKS_OFF=all" || got[2] == "" ||
@@ -209,6 +209,21 @@ func TestSoh749HooksOffUnsetKeepsArgv(t *testing.T) {
 	}
 }
 
+func TestSoh749HooksOffJailForwardedNames(t *testing.T) {
+	// F1 variants: a valid hooks_off value appends the name-only forward;
+	// unset or invalid keeps the forwarded list (and thus the jail argv)
+	// byte-identical.
+	base := []string{"TERM_PROGRAM", "TERM_PROGRAM_VERSION", jailSessionEnvName}
+	if got := jailForwardedNames(transport.Start{HooksOff: "all"}); !reflect.DeepEqual(got, append(append([]string(nil), base...), "SOHO_HOOKS_OFF")) {
+		t.Fatalf("valid forwarded = %q, want base + SOHO_HOOKS_OFF", got)
+	}
+	for _, value := range []string{"", "bogus"} {
+		if got := jailForwardedNames(transport.Start{HooksOff: value}); !reflect.DeepEqual(got, base) {
+			t.Fatalf("forwarded for %q = %q, want unchanged %q", value, got, base)
+		}
+	}
+}
+
 func TestSoh749HooksOffEnvMissingWarnsPlain(t *testing.T) {
 	// The env program cannot be resolved on this PATH: the start keeps the
 	// plain command (no refusal) and warns that the variable is not set.
@@ -239,5 +254,40 @@ func TestSoh749HooksOffEnvMissingWarnsPlain(t *testing.T) {
 	want := []string{exe, "--model", "m"}
 	if got := hooksRunTokens(t, conn); !reflect.DeepEqual(got, want) {
 		t.Fatalf("terminal.run argv = %q, want plain %q", got, want)
+	}
+}
+
+func TestSoh749HooksOffWarningOncePerNameValuePerInstance(t *testing.T) {
+	// F3 (native arm): two Start calls on the same backend instance with the
+	// same (name, value) warn once; a different value warns again.
+	dir := filepath.Join(t.TempDir(), "bin")
+	installFakeAgentExecutable(t, dir, "claude")
+	env, conn, _ := startEnv(t, []fakecli.Rule{
+		{Argv: []string{"get", "t7", "--json"}, Stdout: startReadyIdle},
+	})
+	env["PATH"] = dir + string(filepath.ListSeparator) + env["PATH"]
+	if runtime.GOOS == "windows" {
+		env["PATHEXT"] = ".exe"
+	}
+	var stderr bytes.Buffer
+	previous := platform.Stderr
+	platform.Stderr = &stderr
+	t.Cleanup(func() { platform.Stderr = previous })
+	b := newBackend(env, conn)
+	start := transport.Start{Name: "w7", Kind: "claude", Timeout: "3000", Args: []string{"--model", "m"}, HooksOff: "checklist"}
+	for i := 0; i < 2; i++ {
+		if rep := b.Start(context.Background(), start, transport.Call{}); rep.Err != nil || !rep.Valid {
+			t.Fatalf("Start %d = %+v, want ready", i, rep)
+		}
+	}
+	if n := strings.Count(stderr.String(), "worker.hooks_off=checklist"); n != 1 {
+		t.Fatalf("warning lines for same (name,value) = %d, want 1: stderr=%q", n, stderr.String())
+	}
+	start.HooksOff = "all"
+	if rep := b.Start(context.Background(), start, transport.Call{}); rep.Err != nil || !rep.Valid {
+		t.Fatalf("Start different value = %+v, want ready", rep)
+	}
+	if n := strings.Count(stderr.String(), "worker.hooks_off="); n != 2 {
+		t.Fatalf("warning lines after different value = %d, want 2: stderr=%q", n, stderr.String())
 	}
 }

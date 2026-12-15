@@ -7,16 +7,18 @@ import (
 // SOH-633: worker.hooks_off (or role.<role>.hooks_off) turns the global
 // checklist / feedback hooks off for a worker. The worker inherits the
 // Core's environment and the Core refuses SOHO_* overrides, so the
-// variable cannot travel as an environment override: the backends wrap
-// the worker command instead (SOH-749), and the worker becomes
+// variable cannot travel as an environment override: the native Core
+// backend wraps the worker command instead (SOH-749), and the worker
+// becomes
 //
 //	env SOHO_HOOKS_OFF=<value> <command…>
 //
-// Absent or invalid, the command is unchanged and no variable is set.
-// The wrap itself lives in internal/platform (the assignment text, the
-// wrapped-argv shape and the `env` resolution) so spawn and both
-// backends share one implementation; these helpers keep the spawn-side
-// names.
+// The legacy Herdr backend never wraps: it warns that the value is not
+// applied and keeps the release argv. Absent or invalid, the command is
+// unchanged and no variable is set. The wrap itself lives in
+// internal/platform (the assignment text, the wrapped-argv shape and the
+// `env` resolution) so spawn and the native backend share one
+// implementation; these helpers keep the spawn-side names.
 
 // hooksOffAssignment is the single environment assignment the wrapper adds.
 func hooksOffAssignment(value string) string {

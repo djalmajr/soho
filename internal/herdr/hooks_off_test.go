@@ -133,3 +133,38 @@ func TestSoh749LegacyKeepsArgvAndWarns(t *testing.T) {
 		}
 	})
 }
+
+func TestSoh749LegacyHooksOffWarningOncePerNameValuePerInstance(t *testing.T) {
+	// F3 (legacy arm): two Start calls on the same backend instance with the
+	// same (name, value) warn once; a different value warns again.
+	root := t.TempDir()
+	want := []string{"agent", "start", "worker", "--kind", "pi", "--pane", "p2", "--timeout", "120", "--", "-m", "fast"}
+	if _, err := fakecli.Install(t, root, "herdr", []fakecli.Rule{
+		{Argv: want, Stdout: `{"result":{"started":true}}`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{}
+	for _, entry := range fakecli.Env([]string{"HOME=" + root, "USERPROFILE=" + root, "XDG_CONFIG_HOME=" + root, "TMPDIR=" + root}, root) {
+		k, v, _ := strings.Cut(entry, "=")
+		env[k] = v
+	}
+	stderr := captureLegacyStderr(t)
+	svc := New(env)
+	start := transport.Start{Name: "worker", Kind: "pi", PaneID: "p2", Timeout: "120", Args: []string{"-m", "fast"}, HooksOff: "feedback"}
+	for i := 0; i < 2; i++ {
+		if got := svc.Terminal.Start(context.Background(), start, transport.Call{}); !got.Valid || got.Err != nil {
+			t.Fatalf("start %d = %+v, want ready (stderr=%q)", i, got, stderr.String())
+		}
+	}
+	if n := strings.Count(stderr.String(), legacyHooksOffWarning); n != 1 {
+		t.Fatalf("warning lines for same (name,value) = %d, want 1: %q", n, stderr.String())
+	}
+	start.HooksOff = "checklist"
+	if got := svc.Terminal.Start(context.Background(), start, transport.Call{}); !got.Valid || got.Err != nil {
+		t.Fatalf("start different value = %+v, want ready", got)
+	}
+	if n := strings.Count(stderr.String(), legacyHooksOffWarning); n != 2 {
+		t.Fatalf("warning lines after different value = %d, want 2: %q", n, stderr.String())
+	}
+}

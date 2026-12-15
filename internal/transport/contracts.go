@@ -321,18 +321,20 @@ type Start struct {
 	EnvDrop []string
 
 	// HooksOff is the resolved worker.hooks_off value ("checklist",
-	// "feedback" or "all"); empty means nothing changes. When set, the
+	// "feedback" or "all"); empty means nothing changes. The native Core
 	// backend wraps the worker program — after any launch-profile
 	// validation, worker-exit supervisor and jail have derived their
 	// argv, at the same point EnvDrop is applied and before any login
 	// shell — so the worker starts as
-	// `env SOHO_HOOKS_OFF=<value> <program> <args…>`. The Core refuses
-	// SOHO_* environment overrides, so the variable travels as an
-	// assignment in the wrapped argv, never in EnvOverrides. The
-	// backend re-checks the value and ignores an invalid one; when the
-	// `env` program cannot be resolved the start keeps the plain
-	// command and warns, without refusing. The argv in Args stays the
-	// agent's own, unwrapped.
+	// `env SOHO_HOOKS_OFF=<value> <program> <args…>`; a jailed launch
+	// additionally forwards the SOHO_HOOKS_OFF name into the jail. The
+	// legacy Herdr backend never wraps: it keeps the release argv and
+	// warns that the value is not applied. The Core refuses SOHO_*
+	// environment overrides, so the variable travels as an assignment in
+	// the wrapped argv, never in EnvOverrides. Each backend re-checks the
+	// value and ignores an invalid one; when the native `env` program
+	// cannot be resolved the start keeps the plain command and warns,
+	// without refusing. The argv in Args stays the agent's own, unwrapped.
 	HooksOff string
 
 	// WorkerExit, when non-nil, asks the native backend to start this worker

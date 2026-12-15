@@ -3,11 +3,13 @@ package platform
 import "path/filepath"
 
 // SOH-749: the single source of the worker.hooks_off wrap, shared by the
-// spawn helpers and both transport backends. It lives in this leaf
-// package because the backends cannot import spawn (spawn imports them)
-// nor core (core reaches the backends through internal/backend), so
-// neither the assignment text nor the value gate nor the `env` program
-// resolution can live in either of those packages.
+// spawn helpers and the native Core backend. The legacy Herdr backend
+// never wraps (it warns and keeps the release argv); it shares only the
+// value gate here. It lives in this leaf package because the backends
+// cannot import spawn (spawn imports them) nor core (core reaches the
+// backends through internal/backend), so neither the assignment text nor
+// the value gate nor the `env` program resolution can live in either of
+// those packages.
 
 // HooksOffValueOk reports whether a worker.hooks_off value is one the
 // global hooks understand (SOH-633): checklist, feedback or all. It

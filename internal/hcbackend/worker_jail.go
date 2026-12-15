@@ -82,13 +82,32 @@ var jailFixedFlags = []string{"--clean", "--no-mise", "--no-worktree", "--no-age
 // forward, so the value never travels on argv.
 const jailSessionEnvName = "CLAUDE_CONFIG_DIR"
 
-// jailForwardedEnvNames are the only environment names forwarded into the
-// jail, in this exact order: the two terminal identity names readiness
-// needs and the private session directory. Core socket, registry and agent
-// control markers are never forwarded. EnvDrop removes names outside the
-// jail, so any overlap with a forwarded name is refused before the terminal
-// exists: the value would be gone while the forward still names it.
+// jailForwardedEnvNames are the always-forwarded environment names, in this
+// exact order: the two terminal identity names readiness needs and the
+// private session directory. Core socket, registry and agent control
+// markers are never forwarded. EnvDrop removes names outside the jail, so
+// any overlap with a forwarded name is refused before the terminal exists:
+// the value would be gone while the forward still names it.
 var jailForwardedEnvNames = []string{"TERM_PROGRAM", "TERM_PROGRAM_VERSION", jailSessionEnvName}
+
+// jailHooksOffEnvName is forwarded into the jail only when this launch
+// carries a valid worker.hooks_off value (SOH-749): the native backend's
+// outer `env SOHO_HOOKS_OFF=<value>` wrap sets the variable on the
+// supervisor/jail process, outside the jail, and this name-only forward
+// (like CLAUDE_CONFIG_DIR) carries it to the jailed assistant. Unset or
+// invalid leaves the jail argv byte-identical.
+const jailHooksOffEnvName = "SOHO_HOOKS_OFF"
+
+// jailForwardedNames returns this launch's forwarded jail env names: the
+// always-forwarded names, plus the hooks-off name when the launch's
+// worker.hooks_off value is valid.
+func jailForwardedNames(start transport.Start) []string {
+	names := append([]string(nil), jailForwardedEnvNames...)
+	if platform.HooksOffValueOk(start.HooksOff) {
+		names = append(names, jailHooksOffEnvName)
+	}
+	return names
+}
 
 // jailUnsupported, jailExecutableUnavailable, jailUnavailable and
 // jailLaunchInvalid are the fixed, value-free refusals. They name no path,
@@ -360,7 +379,7 @@ func (b *backend) jailAdmit(ctx context.Context, start transport.Start, program 
 	for _, name := range start.EnvDrop {
 		dropped[name] = true
 	}
-	for _, name := range jailForwardedEnvNames {
+	for _, name := range jailForwardedNames(start) {
 		if dropped[name] {
 			return none, jailLaunchInvalid()
 		}
@@ -398,7 +417,8 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	}
 	env[jailSessionEnvName] = admitted.session
 
-	argv := make([]string, 0, len(jailFixedFlags)+2*len(admitted.readOnly)+len(jailForwardedEnvNames)+2+len(args))
+	forwarded := jailForwardedNames(start)
+	argv := make([]string, 0, len(jailFixedFlags)+2*len(admitted.readOnly)+len(forwarded)+2+len(args))
 	argv = append(argv, jailFixedFlags...)
 	for _, ro := range admitted.readOnly {
 		argv = append(argv, "--map", ro)
@@ -406,7 +426,7 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	for _, rw := range admitted.writable {
 		argv = append(argv, "--rw-map", rw)
 	}
-	for _, name := range jailForwardedEnvNames {
+	for _, name := range forwarded {
 		argv = append(argv, "--env", name)
 	}
 	argv = append(argv, "--")

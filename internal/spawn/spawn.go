@@ -2135,8 +2135,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	launchAt := time.Now()
 	blocked := false
-	// SOH-749: worker.hooks_off rides on transport.Start.HooksOff and each
-	// backend applies the wrap itself, on every launch type and transport.
+	// SOH-749: worker.hooks_off rides on transport.Start.HooksOff. The
+	// native Core backend wraps the worker program itself on every launch
+	// type; the legacy Herdr backend never wraps and only warns that the
+	// value is not applied.
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
 		// the worker's first reported status. Confirmed blocked starts stay
@@ -2866,8 +2868,8 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		discardWorkerExit(o.registryDir, workerSession)
 		workerSession = nil
 	}
-	// SOH-749: with worker.hooks_off set, the backend wraps the worker
-	// command as `env SOHO_HOOKS_OFF=<value> <command…>` at its own wrap
+	// SOH-749: with worker.hooks_off set, the native Core backend wraps the
+	// worker command as `env SOHO_HOOKS_OFF=<value> <command…>` at its own wrap
 	// point (after the profile validation, the worker-exit supervisor and
 	// the jail derive their argv, before the login shell). Spawn only
 	// hands the resolved value over on the Start; the argv it validates

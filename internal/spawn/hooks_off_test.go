@@ -205,3 +205,27 @@ func TestSoh633HooksOffEnvMissingWarnsPlain(t *testing.T) {
 		t.Fatalf("argv=%q, want the plain pi program", argv)
 	}
 }
+
+// TestSoh749HooksOffConfiguredLegacyWarnsOnce is F2 at the spawn seam: a
+// legacy configured spawn (launch profile set, legacy transport) carries
+// worker.hooks_off on its transport.Start, so the legacy backend warning
+// fires exactly once. The request builder assertion also covers the
+// configured preflight, which builds its request the same way.
+func TestSoh749HooksOffConfiguredLegacyWarnsOnce(t *testing.T) {
+	if got := configuredSpawnRequest(spawnOptions{name: "worker", hooksOff: "checklist"}, "opencode", nil); got.HooksOff != "checklist" {
+		t.Fatalf("configuredSpawnRequest HooksOff = %q, want %q", got.HooksOff, "checklist")
+	}
+	body := `{"id":"configured-start","result":{"type":"agent_configured_started","agent":{"name":"worker","agent":"opencode","pane_id":"p-target","terminal_id":"actual-terminal","agent_status":"idle","interactive_ready":true,"launch_profile":"opencode-primary-v2"}}}`
+	f := configuredFixture(t, []fakecli.Rule{
+		{Argv: []string{"status", "server", "--json"}, Stdout: spawnCapability},
+		{Argv: []string{"agent", "start-configured"}, ArgvPrefix: true, Stdout: body},
+	})
+	f.ctx.Entries["worker_hooks_off"] = core.ConfigEntry{Value: "all"}
+	code, out, stderr, _ := runCmdSpawn(t, f, configuredArgs("p-target"))
+	if code != 0 || !spawnJSONHasField(t, out, `"status": "ready"`) {
+		t.Fatalf("exit=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if n := strings.Count(stderr, "spawn: worker.hooks_off=all is not applied on the legacy transport"); n != 1 {
+		t.Fatalf("legacy configured warning lines = %d, want exactly 1: stderr=%q", n, stderr)
+	}
+}
