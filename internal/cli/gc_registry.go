@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -40,7 +41,15 @@ func gcRegistryLines(sd, cwd string, env platform.Env, yes bool) int {
 	if core.Nowrite(env) {
 		return 0
 	}
-	return gcDropGoneTmpLines(sd, cwd, yes) + gcDropGoneWorktreeLines(sd, cwd, yes)
+	// Scope the registry reads by the resolved project root, not the
+	// caller's cwd, so a run from any repository subdirectory sees the
+	// same rows as a run from the root (the F1 pattern gcCollect fixes).
+	root, err := filepath.EvalSymlinks(platform.ProjectRoot(env, cwd))
+	if err != nil {
+		core.Warn(fmt.Sprintf("gc: could not resolve the project root (%v); no registry line was dropped", err), frictionLogPath, "gc")
+		return 0
+	}
+	return gcDropGoneTmpLines(sd, root, yes) + gcDropGoneWorktreeLines(sd, root, yes)
 }
 
 func gcDropGoneTmpLines(sd, cwd string, yes bool) int {

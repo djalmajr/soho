@@ -77,6 +77,9 @@ type BriefLintOptions struct {
 	// InheritedWorktree is the tree of the original brief, for an amendment:
 	// one that declares no Worktree: line of its own keeps the original's.
 	InheritedWorktree string
+	// Role is the dispatched role name (SOH-400): the credentials-channel
+	// check keys on it, never on the brief title.
+	Role string
 }
 
 // BriefLintResult is the diagnostic payload shared by lint and dispatch.
@@ -721,6 +724,11 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		// section warnings above: the warnings channel, never the refusal.
 		result.Warnings = append(result.Warnings, mutationClaimWarnings(brief, body, aliases)...)
 	}
+	// SOH-400: a validator brief naming login, sign-up or accounts warns
+	// once when it has no Credentials: channel line. Warnings only, for
+	// the read-only validator too: never the refusal message, not even
+	// under strict.
+	result.Warnings = append(result.Warnings, CredentialsWarnings(brief, body, options.Role)...)
 	// A Review: line the wait cannot answer from: a relative or malformed
 	// path (absent to the wait) or a file that does not exist. It is a
 	// warning, never a refusal — the wait simply skips the check.

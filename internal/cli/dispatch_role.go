@@ -50,7 +50,7 @@ func openDispatchRole(sd, agent string) string {
 func readOnlyEditSignals(body, role string) (signals []string, suggested, remedy string) {
 	typeValue := dispatch.BriefType(body)
 	switch typeValue {
-	case "mechanical", "backend", "docs":
+	case "mechanical", "backend", "docs", "test": // SOH-443: a test slice edits files
 		signals = append(signals, "Type: "+typeValue)
 	case "ui":
 		if !core.IsReviewRole(role) {
