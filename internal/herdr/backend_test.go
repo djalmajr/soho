@@ -177,6 +177,53 @@ func TestBackendSendAndKeys(t *testing.T) {
 	})
 }
 
+// TestSoh735SendReturnsByCallerDeadline: the legacy Send passes its
+// context to AgentPrompt (E1, boundary = deadline already passed),
+// so a prompt that sleeps past the caller's deadline returns by the
+// deadline instead of holding the caller toward the 30s ceiling.
+func TestSoh735SendReturnsByCallerDeadline(t *testing.T) {
+	t.Run("slow prompt returns by the caller deadline", func(t *testing.T) {
+		env := newFake(t, "herdr", []fakecli.Rule{{Argv: []string{"agent", "prompt", "a", "hello"}, Delay: 5000, Stdout: "ok\n"}})
+		svc := New(env)
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		got := svc.Runtime.Send(ctx, transport.Target{ID: "a"}, transport.Send{Text: "hello"}, transport.Call{})
+		elapsed := time.Since(start)
+		if elapsed > 3*time.Second {
+			t.Fatalf("send took %s past a 150ms deadline (fake sleeps 5s), want return by the deadline", elapsed)
+		}
+		if got.Valid || got.Err == nil {
+			t.Fatalf("got=%#v, want a deadline failure", got)
+		}
+	})
+	t.Run("deadline already passed returns at once", func(t *testing.T) {
+		env := newFake(t, "herdr", []fakecli.Rule{{Argv: []string{"agent", "prompt", "a", "hello"}, Delay: 5000, Stdout: "ok\n"}})
+		svc := New(env)
+		ctx, cancel := context.WithTimeout(context.Background(), -time.Second)
+		defer cancel()
+		start := time.Now()
+		got := svc.Runtime.Send(ctx, transport.Target{ID: "a"}, transport.Send{Text: "hello"}, transport.Call{})
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("expired-deadline send took %s, want an immediate failure", elapsed)
+		}
+		if got.Valid || got.Err == nil {
+			t.Fatalf("got=%#v, want a deadline failure", got)
+		}
+		if raw := AgentPrompt("a", "hello", env, ctx); raw.Ok {
+			t.Fatalf("AgentPrompt with an expired context = %#v, want failure", raw)
+		}
+	})
+	t.Run("no deadline: a fast prompt still succeeds", func(t *testing.T) {
+		env := newFake(t, "herdr", []fakecli.Rule{{Argv: []string{"agent", "prompt", "a", "hello"}, Stdout: "ok\n"}})
+		svc := New(env)
+		got := svc.Runtime.Send(context.Background(), transport.Target{ID: "a"}, transport.Send{Text: "hello"}, transport.Call{})
+		if !got.Valid || got.Value != "ok" {
+			t.Fatalf("got=%#v, want the prompt output", got)
+		}
+	})
+}
+
 // TestBackendRead: the read family wraps AgentReadOK and PaneRead.
 func TestBackendRead(t *testing.T) {
 	lines := 20

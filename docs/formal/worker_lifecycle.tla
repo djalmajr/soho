@@ -181,8 +181,8 @@ DupMiss(i) ==
 \* guard DuplicateResult can only run when it is FALSE.
 DuplicateResult(i) ==
   /\ s.pc[i] = "dup-result"
-  /\ ~(s.settledAt /\ s.state[1] # "working")        \* MUTATE dup-settled-refusal
-  /\ s' = [s EXCEPT !.badSubmitted = @ \/ (s.settledAt /\ s.state[1] # "working"),
+  /\ ~(s.settledAt /\ s.state[1] # "working" /\ s.state[1] # "blocked") \* MUTATE dup-settled-refusal
+  /\ s' = [s EXCEPT !.badSubmitted = @ \/ (s.settledAt /\ s.state[1] # "working" /\ s.state[1] # "blocked"),
              !.dupStatus = "duplicate",              \* MUTATE dup-status-submitted
              !.pc[i] = "end"]
 
@@ -191,14 +191,14 @@ DuplicateResult(i) ==
 \* 2 and the --resend hint before any write, and sends nothing. SOH-547 F1: it
 \* requires the settlement waitFor RECORDED (the settled-at marker the
 \* report-time write leaves, modeled by settledAt) and the fresh status read
-\* SettledWithoutReport takes at call time to prove the worker not working;
+\* SettledWithoutReport takes at call time to prove the worker neither working nor blocked (SOH-735: blocked keeps the duplicate path, SOH-554);
 \* s.state[1] # "working" is that fresh read's decision here (the model's
 \* state words for this scenario are idle, working, blocked and done; the
 \* code's inconclusive words unavailable and unknown have no model
 \* counterpart). The task and its report presence are unchanged, so the next
 \* action sees the same facts.
 DuplicateRefusal(i) ==
-  /\ s.pc[i] = "dup-result" /\ s.settledAt /\ s.state[1] # "working"
+  /\ s.pc[i] = "dup-result" /\ s.settledAt /\ s.state[1] # "working" /\ s.state[1] # "blocked"
   /\ s' = [s EXCEPT !.pc[i] = "end"]
 
 \* The Core guard is checked at the write, after the earlier Go read.

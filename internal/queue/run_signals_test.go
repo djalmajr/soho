@@ -636,6 +636,106 @@ sleep 30`
 
 // --- SOH-687 E4: the background foregrounding sentence is in the help ---
 
+// --- SOH-737 E3: a signal recorded as done closes is not lost to 124 ---
+
+// The signal is placed in sigCh (the existing runChild seam) while
+// the payload -- which traps TERM/INT away -- is still running and
+// the stop grace has not drained it: the forwarder records it
+// atomically before forwarding, the monitor's drains never see it
+// on graceInterrupt, and the payload then exits on its own as done
+// closes. The result must read the recorded signal (143/130), not
+// the --stop 124 the grace expiry path would otherwise report.
+func TestSoh737SignalRecordedAsDoneClosesYieldsSignalCode(t *testing.T) {
+	cases := []struct {
+		name string
+		sig  syscall.Signal
+		want int
+	}{
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGINT", syscall.SIGINT, 130},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldGrace := maxHoldStopGrace
+			maxHoldStopGrace = 5 * time.Second
+			t.Cleanup(func() { maxHoldStopGrace = oldGrace })
+			req := runRequest{
+				label:      "soh737-race",
+				argv:       []string{"sh", "-c", `trap "" TERM INT; sleep 0.6; exit 7`},
+				maxHold:    150 * time.Millisecond,
+				hasMaxHold: true,
+				stop:       true,
+			}
+			sigCh := make(chan os.Signal, 4)
+			var outBuf, errBuf bytes.Buffer
+			done := make(chan childOutcome, 1)
+			go func() {
+				done <- runChild(req, t.TempDir(), testenv.CleanEnv(t), nil, sigCh, &outBuf, &errBuf, false, 150*time.Millisecond)
+			}()
+			// Land the signal in sigCh's buffer before the payload
+			// exits (done) and before the grace drains can take it:
+			// the forwarder records and forwards it (the payload
+			// ignores it), then the payload exits 7 on its own.
+			time.Sleep(50 * time.Millisecond)
+			sigCh <- tc.sig
+			select {
+			case out := <-done:
+				if out.code != tc.want {
+					t.Fatalf("code=%d (stderr=%q), want %d, not 124", out.code, errBuf.String(), tc.want)
+				}
+			case <-time.After(6 * time.Second):
+				t.Fatalf("runChild did not return (stderr=%q)", errBuf.String())
+			}
+		})
+	}
+}
+
+// --- SOH-737 E4/F2: a grace signal kills the whole group, grandchild included ---
+
+func TestSoh737GraceSignalKillsGrandchildGroup(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	gcFile := filepath.Join(p, "gc.pid")
+	leaderFile := filepath.Join(p, "leader.pid")
+	script := fmt.Sprintf(`trap "" TERM; ( trap "" TERM; while :; do sleep 0.2; done ) & echo $! > %q; echo $$ > %q; while :; do sleep 0.2; done`, gcFile, leaderFile)
+	args := []string{"run", "--label", "soh737-gc", "--max-hold", "1s", "--stop", "--", "sh", "-c", script}
+	q := startMaxHoldQueueRun(t, p, qdir, 0, 0, 5000, args)
+	gcPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, gcFile)))
+	leaderPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, leaderFile)))
+	t.Cleanup(func() { killRecordedPid(gcPid); killRecordedPid(leaderPid) })
+	if gcPid <= 1 || leaderPid <= 1 || gcPid == leaderPid {
+		t.Fatalf("gc=%d leader=%d, want two distinct live pids", gcPid, leaderPid)
+	}
+	deadline := time.Now().Add(9 * time.Second)
+	for !strings.Contains(q.stderr(), "soh737-gc passed max hold 1s; stopping it") {
+		if time.Now().After(deadline) {
+			t.Fatalf("stopping line never appeared; stderr=%q", q.stderr())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	sigAt := time.Now()
+	q.signal(t, syscall.SIGTERM)
+	var code int
+	select {
+	case err := <-q.done:
+		code = exitCodeOf(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("soho did not return promptly after SIGTERM during the grace (stderr=%q)", q.stderr())
+	}
+	if elapsed := time.Since(sigAt); elapsed >= 2*time.Second {
+		t.Fatalf("returned %s after SIGTERM during the grace, want <2s (5s grace)", elapsed)
+	}
+	if code != 143 {
+		t.Fatalf("code=%d stderr=%q, want 143", code, q.stderr())
+	}
+	// The discriminating F2 assertion: the TERM-ignoring grandchild
+	// in the payload's group is gone. Killing only the leader
+	// (forwardToPid) leaves it alive here, well before grace expiry.
+	waitPidGone(t, gcPid, "TERM-ignoring grandchild")
+	waitPidGone(t, leaderPid, "TERM-ignoring leader")
+}
+
 func TestQueueUsageBackgroundForegroundSentence(t *testing.T) {
 	const sentence = "A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 	if !strings.Contains(QueueUsage, sentence) {
