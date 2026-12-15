@@ -68,6 +68,60 @@ func TestLayerCIKeyWarnings(t *testing.T) {
 	})
 }
 
+// TestLayerAnalyzeReportCIHonorsTestLayersCI is the reviewer's F1 probe
+// as a real test: AnalyzeReport promises the warnings wait would print
+// now, so a CI-layer NOT RUN silenced by wait must not warn here either
+// (E1), and without the key it still warns (E2 control). The raw layer
+// counts AnalyzeReport returns are unchanged by the CI key.
+func TestLayerAnalyzeReportCIHonorsTestLayersCI(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeConf := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, ".agents", "soho.conf"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sidecar := jsonjs.Stringify(jsonjs.O("git_head", strings.Repeat("a", 40), "git_branch", "main", "git_tree", root))
+	const report = "# Report\n\n## Test layers\n- unit: PASS\n- e2e: NOT RUN: CI runs it\n"
+	analyze := func(t *testing.T) ReportAnalysis {
+		t.Helper()
+		f := newMetricsFixture(t, "off", metricsImplementerRoster, report, metricsBriefBackend, sidecar)
+		return AnalyzeReport(ReportWarningContext{
+			Agent: "worker", Report: f.report, Text: report, StateDir: f.sd, Role: "implementer", Env: f.env,
+		})
+	}
+
+	t.Run("E1: with test_layers.ci=e2e, AnalyzeReport does not warn on the CI-layer NOT RUN", func(t *testing.T) {
+		writeConf("test_layers.ci=e2e\n")
+		analysis := analyze(t)
+		for _, w := range analysis.Warnings {
+			if strings.Contains(w.Message, "e2e NOT RUN") {
+				t.Fatalf("AnalyzeReport warned on a CI-layer NOT RUN that wait silences: %q", w.Message)
+			}
+		}
+		// The counts projection is unchanged: the raw NOT RUN count stands.
+		if analysis.Layers.NotRun != 1 || analysis.Layers.CIOnly != 0 {
+			t.Fatalf("AnalyzeReport layer counts changed: not_run=%d ci_only=%d, want 1/0", analysis.Layers.NotRun, analysis.Layers.CIOnly)
+		}
+	})
+	t.Run("E2: without the key, AnalyzeReport still warns on that line", func(t *testing.T) {
+		writeConf("max_workers=3\n")
+		analysis := analyze(t)
+		found := false
+		for _, w := range analysis.Warnings {
+			if strings.Contains(w.Message, "(e2e NOT RUN)") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("AnalyzeReport did not warn without test_layers.ci: %q", messagesOf(analysis.Warnings))
+		}
+	})
+}
+
 func TestLayerCITestLayersCIForReport(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {

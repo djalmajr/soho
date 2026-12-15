@@ -139,7 +139,7 @@ func TestWaitTestLayersAllPassIsQuiet(t *testing.T) { // scenario 6
 		if !strings.Contains(out, `"test_layers":{"pass":0,"fail":0,"not_run":0,"blocked":0,"na":0,"unmarked":2,"ci_only":0}`) {
 			t.Fatalf("test_layers missing or wrong: %q", out)
 		}
-		if !strings.Contains(errText, "report of 'worker' has 2 Test layers line(s) without a result; expected '- <layer>: <RESULT>[: reason]' with one of PASS, FAIL, NOT RUN, BLOCKED or n/a, a reason after FAIL, NOT RUN and BLOCKED, an optional note after PASS or n/a, and ': ', ' — ', ' – ' or ' (' before the text (first: \"- unit: **PASS**\"; unknown result word)") {
+		if !strings.Contains(errText, "report of 'worker' has 2 Test layers line(s) without a result; expected '- <layer>: <RESULT>[: reason]' with one of PASS, FAIL, NOT RUN, BLOCKED, CI-only or n/a, a reason after FAIL, NOT RUN, BLOCKED and CI-only, an optional note after PASS or n/a, and ': ', ' — ', ' – ' or ' (' before the text (first: \"- unit: **PASS**\"; unknown result word)") {
 			t.Fatalf("missing the unmarked warning with the form and the first line: %q", errText)
 		}
 		if strings.Contains(errText, "did not pass") {

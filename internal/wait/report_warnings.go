@@ -201,7 +201,7 @@ func testLayerWarnings(agent string, layers reportscan.TestLayersResult, declare
 		if layers.FirstUnmarkedReason != "" {
 			reason = "; " + layers.FirstUnmarkedReason
 		}
-		out = append(out, ReportWarning{WarningTestLayersUnmarked, fmt.Sprintf("report of '%s' has %d Test layers line(s) without a result; expected '- <layer>: <RESULT>[: reason]' with one of PASS, FAIL, NOT RUN, BLOCKED or n/a, a reason after FAIL, NOT RUN and BLOCKED, an optional note after PASS or n/a, and ': ', ' — ', ' – ' or ' (' before the text (first: %s%s)", agent, layers.Unmarked, unmarkedExample(layers.FirstUnmarked), reason)})
+		out = append(out, ReportWarning{WarningTestLayersUnmarked, fmt.Sprintf("report of '%s' has %d Test layers line(s) without a result; expected '- <layer>: <RESULT>[: reason]' with one of PASS, FAIL, NOT RUN, BLOCKED, CI-only or n/a, a reason after FAIL, NOT RUN, BLOCKED and CI-only, an optional note after PASS or n/a, and ': ', ' — ', ' – ' or ' (' before the text (first: %s%s)", agent, layers.Unmarked, unmarkedExample(layers.FirstUnmarked), reason)})
 	}
 	if hasValidation && validation != "PASS" {
 		out = append(out, ReportWarning{WarningValidation, fmt.Sprintf("validation of '%s' is %s: read it before commit, push or release", agent, validation)})
@@ -382,10 +382,14 @@ func AnalyzeReport(ctx ReportWarningContext) ReportAnalysis {
 
 	out.Warnings = append(out.Warnings, ItemWarnings(ctx.Agent, out.Partial, out.EnvCount, out.Header, ctx.ReviewRole)...)
 	declaredLayers := declaredTestLayersForReport(ctx.StateDir, ctx.Report)
+	var ciLayers []string
+	if out.Layers.Found {
+		ciLayers = ciTestLayersForReport(ctx.StateDir, ctx.Report)
+	}
 	missingSection := !out.Layers.Found && missingSectionWarns(ctx.Role, testLayersRoot(ctx.StateDir, ctx.Report))
 	warnings := TestLayerWarnings(ctx.Agent, out.Layers, out.Validation, out.HasValidation, missingSection)
-	if len(declaredLayers) > 0 {
-		warnings = TestLayerWarningsWithDeclared(ctx.Agent, out.Layers, declaredLayers, out.Validation, out.HasValidation, missingSection)
+	if len(declaredLayers) > 0 || len(ciLayers) > 0 {
+		warnings = TestLayerWarningsWithCI(ctx.Agent, out.Layers, declaredLayers, ciLayers, out.Validation, out.HasValidation, missingSection)
 	}
 	out.Warnings = append(out.Warnings, warnings...)
 	if out.FindingMarks != nil {
