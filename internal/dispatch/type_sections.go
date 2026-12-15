@@ -77,10 +77,10 @@ var mutationTypes = map[string]bool{"backend": true, "security": true}
 func TypeSectionWarnings(briefPath, body string) []string {
 	lines := strings.Split(body, "\n")
 	mask := briefFenceMask(lines)
-	// SOH-443: `test` joins the shared Type vocabulary, but that vocabulary
-	// lives in internal/wait (BriefType); until it lists `test`, this
-	// exemption reads the first Type line itself so a test-only brief is
-	// never asked for Risk markers or Mutations.
+	// SOH-443: a test-only brief is never asked for Risk markers or
+	// Mutations. The shared vocabulary (wait.BriefType) lists `test` and
+	// typeSectionSpecs has no entry for it, so the lookup below already
+	// returns nil; this early return states the rule where it is read.
 	if firstTypeLineValue(lines, mask) == "test" {
 		return nil
 	}
@@ -130,8 +130,8 @@ func TypeSectionWarnings(briefPath, body string) []string {
 
 // firstTypeLineValue returns the trimmed value of the first `Type:` line
 // outside fenced code (the line may be indented), or "" when there is
-// none. It mirrors BriefType's first-line rule for the `test` value the
-// shared vocabulary does not list yet (SOH-443).
+// none. It mirrors BriefType's first-line rule for the `test` value
+// (SOH-443).
 func firstTypeLineValue(lines []string, mask []bool) string {
 	for i, line := range lines {
 		if mask[i] {
