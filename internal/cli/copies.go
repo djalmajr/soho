@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,7 +96,54 @@ func checkCopyPath(path string, env platform.Env, cwd string) (string, string) {
 			return "", gitRepositoryCause
 		}
 	}
+	if nestedCopyGitRefusal(resolved, false) {
+		return "", gitRepositoryCause
+	}
 	return resolved, ""
+}
+
+// nestedCopyDirs are the nested-copy directories under a registered
+// lifecycle root (SOH-501): a sibling-layout mutation copy registers its
+// root while the copy itself sits at root/<suffix>, the suffix being the
+// last components of the source the origin marker beside the root names.
+// Every suffix length whose directory exists (and is not a symlink) is a
+// candidate; only the true placement exists in practice.
+func nestedCopyDirs(resolved string) []string {
+	_, source, ok := readOriginMarker(originMarkerPath(resolved))
+	if !ok || !filepath.IsAbs(source) {
+		return nil
+	}
+	parts := []string{}
+	for _, part := range strings.Split(filepath.Clean(source), string(os.PathSeparator)) {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	out := []string{}
+	for d := 1; d <= len(parts); d++ {
+		cand := filepath.Join(append([]string{resolved}, parts[len(parts)-d:]...)...)
+		if cand == resolved {
+			continue
+		}
+		if info, err := os.Lstat(cand); err == nil && info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+// nestedCopyGitRefusal reports whether a nested copy under resolved holds
+// a .git at its top (SOH-501): the veto at the registered path alone
+// misses a repository created at the top of the nested copy the JSON
+// calls copy. allowEmptyGit mirrors the caller's empty-.git exception.
+func nestedCopyGitRefusal(resolved string, allowEmptyGit bool) bool {
+	for _, nested := range nestedCopyDirs(resolved) {
+		gitDir := filepath.Join(nested, ".git")
+		if gitInfo, gitErr := os.Lstat(gitDir); gitErr == nil && gitRefusal(gitInfo, gitDir, allowEmptyGit) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // protectedIdentityRefusal compares protected directories by os.SameFile,
@@ -237,6 +285,56 @@ func removeVerifiedCopy(resolved string, parentInfo fs.FileInfo) error {
 		_ = root.Remove(marker)
 	}
 	return nil
+}
+
+// removePrepareLogForRoot removes a copy's prepare log
+// (<state>/prepare/<MutationCopyPrepareLogName(root)>) after the copy
+// itself is gone (SOH-691 part B): never before, so a failed removal
+// keeps the log. A missing log (or prepare directory) is silence. The
+// removal runs through the same state-dir confinement as the other
+// state files: the prepare directory is opened descriptor-bound and
+// proved to be the directory that was stat'd, the entry is removed by
+// name inside it, and a symlinked log is removed as a link, never
+// followed out of prepare/.
+func removePrepareLogForRoot(sd string, env platform.Env, root string) {
+	if root == "" {
+		return
+	}
+	dirs := []string{sd}
+	if hint := registryDestination(env); hint != "" && filepath.Clean(hint) != filepath.Clean(sd) {
+		dirs = append(dirs, hint)
+	}
+	for _, dir := range dirs {
+		removePrepareLogFromStateDir(dir, root)
+	}
+}
+
+func removePrepareLogFromStateDir(sd, root string) {
+	prepareDir := filepath.Join(sd, "prepare")
+	info, err := os.Lstat(prepareDir)
+	if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+		return
+	}
+	fd, err := os.OpenRoot(prepareDir)
+	if err != nil {
+		return
+	}
+	defer fd.Close()
+	dir, err := fd.Open(".")
+	if err != nil {
+		return
+	}
+	opened, err := dir.Stat()
+	_ = dir.Close()
+	if err != nil || !os.SameFile(opened, info) {
+		return
+	}
+	name := MutationCopyPrepareLogName(root)
+	entry, err := fd.Lstat(name)
+	if err != nil || entry.IsDir() {
+		return
+	}
+	_ = fd.Remove(name)
 }
 
 // openVerifiedParent opens a descriptor of the copy's parent (os.OpenRoot)
@@ -400,13 +498,57 @@ func cmdCopies(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		return copiesList(ctx, env, cwd)
 	}
 	if argv[0] == "release" {
-		return copiesRelease(argv[1:], ctx, env, cwd)
+		return copiesReleaseCmd(argv[1:], ctx, env, cwd)
 	}
 	if argv[0] != "add" {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: %s\n", copiesUsage)
 		return 2
 	}
 	return copiesAdd(argv[1:], ctx, env, cwd)
+}
+
+// copiesReleaseCmd is the copies release dispatch (SOH-691 part B):
+// copiesRelease validates and removes each copy; this wrapper then
+// removes the prepare log of every released copy (the requested paths
+// and the registry children they covered), and only on success, so a
+// failed or refused release keeps its log with its copy. A copy whose
+// removal left a discard behind fails the release (exit 4), so its log
+// is kept by the same rule.
+func copiesReleaseCmd(paths []string, ctx *core.Config, env platform.Env, cwd string) int {
+	sd := registryDestination(env)
+	if sd == "" {
+		sd = core.StateDir(ctx, env, cwd)
+	}
+	rowsBefore, _ := core.ReadCopies(sd)
+	code := copiesRelease(paths, ctx, env, cwd)
+	if code != 0 {
+		return code
+	}
+	for _, row := range rowsBefore {
+		if !copyReleasedBy(row.Path, paths) {
+			continue
+		}
+		if _, err := os.Lstat(row.Path); !os.IsNotExist(err) {
+			continue
+		}
+		removePrepareLogForRoot(sd, env, row.Path)
+	}
+	return code
+}
+
+// copyReleasedBy reports whether releasing the typed paths covered the
+// registered path: as typed, canonically (the way copies add resolves
+// it), or as a child of a released parent.
+func copyReleasedBy(registered string, paths []string) bool {
+	for _, typed := range paths {
+		if registered == typed || inside(typed, registered) {
+			return true
+		}
+		if canonical, ok := canonicalCopyPath(typed); ok && (registered == canonical || inside(canonical, registered)) {
+			return true
+		}
+	}
+	return false
 }
 
 // copiesList prints one line per registered copy, "<path>  <owner>  <age>
@@ -819,6 +961,7 @@ func gcRemoveIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, svc tr
 		gcDiscardLeft(discard, copyErrorCause(err), env, cwd)
 		return false
 	}
+	removePrepareLogForRoot(sd, env, cand.path)
 	_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", cand.path, humanSize(cand.size))
 	return true
 }
@@ -1441,13 +1584,31 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 		removable := 0
 		dropLines := 0
+		// SOH-399: the preview walks the candidates in the order --yes
+		// removes them, keeping the paths already planned for removal; a
+		// later candidate's guard ignores a blocker among them. A blocker
+		// from the snapshot sweep is not modelled that way: its kept line
+		// says it depends on that earlier removal.
+		plannedRemovals := []string{}
+		plannedSnapshots := gcPlannedSnapshotPaths(sd, env, cwd)
 		if len(candidates) > 0 {
 			gcMeasureCopies(candidatePaths, func(i int, size int64) {
 				cand := candidates[i]
 				cand.size = size
 				if held := guarded[cand.path]; held != "" {
-					_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", cand.path, held)
-					return
+					blocker, isHolds := gcHoldsBlocker(held)
+					switch {
+					case isHolds && gcPathPlanned(blocker, plannedRemovals):
+						// Planned for an earlier removal: fall through to
+						// the same checks --yes runs after that removal.
+					case isHolds && gcIsPlannedSnapshot(blocker, plannedSnapshots):
+						_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", cand.path, gcDependsCause)
+						keptCount++
+						return
+					default:
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", cand.path, held)
+						return
+					}
 				}
 				// The same guard the removal phase runs (checkedCopyFor): a
 				// copy it refuses is a kept line, not a promise.
@@ -1459,10 +1620,12 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 					}
 				} else {
 					dropLines++
+					plannedRemovals = append(plannedRemovals, cand.path)
 					_, _ = fmt.Fprintf(platform.Stdout, "would drop the line of %s (already gone from disk)\n", cand.path)
 					return
 				}
 				removable++
+				plannedRemovals = append(plannedRemovals, cand.path)
 				total += size
 				if cand.idle != nil {
 					_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  %s  %s\n", cand.path, humanSize(cand.size), cand.owner, humanAge(cand.age), gcIdleOwnerMark)
@@ -1503,10 +1666,21 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 						return
 					}
 					if held != "" {
-						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", entry.path, held)
-						return
+						blocker, isHolds := gcHoldsBlocker(held)
+						switch {
+						case isHolds && gcPathPlanned(blocker, plannedRemovals):
+							// The blocker is a candidate removed earlier
+							// in --yes order (SOH-399): model it.
+						case isHolds && gcIsPlannedSnapshot(blocker, plannedSnapshots):
+							_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", entry.path, gcDependsCause)
+							return
+						default:
+							_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", entry.path, held)
+							return
+						}
 					}
 					eligible = true
+					plannedRemovals = append(plannedRemovals, entry.path)
 				}
 				listing.print(entry, size)
 			})
@@ -1603,6 +1777,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			// Nothing is left on disk: the line only leaves the registry.
 			removedLines[cand.path] = true
 			removedAny = true
+			removePrepareLogForRoot(sd, env, cand.path)
 			_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", cand.path, humanSize(0))
 			continue
 		}
@@ -1610,6 +1785,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			if _, err := os.Lstat(cand.path); os.IsNotExist(err) {
 				stagedDescendants[cand.path] = cand.row
 				removedAny = true
+				removePrepareLogForRoot(sd, env, cand.path)
 				_, _ = fmt.Fprintf(platform.Stdout, "removed %s (with %s)\n", cand.path, ancestor)
 				continue
 			}
@@ -1656,6 +1832,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		removedAny = true
 		removedOnDisk = true
 		freed += cand.size
+		removePrepareLogForRoot(sd, env, cand.path)
 		_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", cand.path, humanSize(cand.size))
 	}
 	if len(removedLines) > 0 || len(stagedDescendants) > 0 {
@@ -1726,6 +1903,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				removedOnDisk = true
 				volumes.removed(entry.path)
 				freed += entry.size
+				removePrepareLogForRoot(sd, env, entry.path)
 				_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", entry.path, humanSize(entry.size))
 			}
 		} else {
@@ -2050,6 +2228,68 @@ func gcKeptGuardLine(path, cause string) {
 	_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s%s)\n", path, cause, gcKeptGuardSuffix)
 }
 
+// gcDependsCause is the kept-line cause of a preview candidate whose
+// blocker is removed by an earlier phase the candidate walk does not
+// model (the snapshot sweep): --yes rechecks and may remove it, so the
+// preview must not promise it the way a modelled planned removal does.
+const gcDependsCause = "depends on an earlier removal"
+
+// gcHoldsBlocker extracts the held path from a deletion-guard held line
+// ("holds <path> registered by <owner>").
+func gcHoldsBlocker(held string) (string, bool) {
+	if !strings.HasPrefix(held, "holds ") {
+		return "", false
+	}
+	rest := held[len("holds "):]
+	i := strings.LastIndex(rest, " registered by ")
+	if i <= 0 {
+		return "", false
+	}
+	return rest[:i], true
+}
+
+// gcPathPlanned reports whether blocker is a path already planned for
+// removal, or inside one (SOH-399).
+func gcPathPlanned(blocker string, planned []string) bool {
+	for _, p := range planned {
+		if inside(p, blocker) {
+			return true
+		}
+	}
+	return false
+}
+
+// gcPlannedSnapshotPaths are the worktree and patch paths of the orphan
+// snapshots the gc sweep removes before the candidates (the same
+// validation the sweep runs): a candidate held only by one of them
+// depends on that earlier removal (SOH-399).
+func gcPlannedSnapshotPaths(sd string, env platform.Env, cwd string) []string {
+	rows, err := readReviewSnapshots(sd)
+	if err != nil {
+		return nil
+	}
+	out := []string{}
+	for _, row := range rows {
+		if len(row) < 4 || row[0] == "" || core.RosterLine(sd, row[0]) != "" {
+			continue
+		}
+		if _, err := validateReviewSnapshot(sd, row, env, cwd); err != nil {
+			continue
+		}
+		out = append(out, row[1], row[3])
+	}
+	return out
+}
+
+func gcIsPlannedSnapshot(blocker string, planned []string) bool {
+	for _, p := range planned {
+		if snapshotPathsEqual(blocker, p, runtime.GOOS == "windows") {
+			return true
+		}
+	}
+	return false
+}
+
 // copyErrorCause is the reason a kept line gives for a failed removal.
 func copyErrorCause(err error) string {
 	if errors.Is(err, errCopyChanged) {
@@ -2177,6 +2417,9 @@ func checkCopyPathFor(path string, env platform.Env, cwd string, allowEmptyGit b
 		if gitRefusal(gitInfo, filepath.Join(resolved, ".git"), allowEmptyGit) != "" {
 			return "", gitRepositoryCause
 		}
+	}
+	if nestedCopyGitRefusal(resolved, allowEmptyGit) {
+		return "", gitRepositoryCause
 	}
 	return resolved, ""
 }
