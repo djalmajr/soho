@@ -518,6 +518,12 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 			}
 		}
 	}
+	if !modeLocal {
+		// SOH-255: list the VALIDATION.md creation the canonical setup
+		// would do, without doing it (before the ignore block below,
+		// whose no-change path returns early).
+		planValidationFile(root, env)
+	}
 	if modeLocal {
 		if localPlan != nil && localPlan.path != "" {
 			if localPlan.after != localPlan.before {

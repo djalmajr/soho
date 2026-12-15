@@ -95,6 +95,17 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 		return State{}, nil, herdrExit(msg)
 	}
 
+	// 0b. SOH-21 role preflight: every role this job needs (the team
+	// lanes' roles and job-orchestrator) must resolve before anything
+	// is written, cloned, recorded or launched. Resolution reads from
+	// the job checkout, whose project .agents/soho-roles/ is the first
+	// source when the checkout already exists.
+	checkout := filepath.Join(s.Machine.ReposRoot, req.Org, req.Repo)
+	needed := neededJobRoles(core.ConfigTextPairs([]byte(teamSessionText(req.Team.Pairs))))
+	if err := checkJobRoles(s.Env, checkout, needed); err != nil {
+		return State{}, nil, err
+	}
+
 	// 1. The server must be reachable before anything is written or run;
 	// the reachability query is the only subprocess of this step.
 	if !s.Herdr.ServerReachable() {
@@ -103,7 +114,6 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 
 	// 2. A missing checkout is prepared (and cloned) now, before the job
 	// directory is created: the job directory lives in the checkout.
-	checkout := filepath.Join(s.Machine.ReposRoot, req.Org, req.Repo)
 	preparedIt := false
 	var prepared Prepared
 	if _, err := os.Stat(checkout); os.IsNotExist(err) {
