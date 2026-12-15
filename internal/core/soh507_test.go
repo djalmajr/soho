@@ -111,6 +111,27 @@ func TestSoh507OwnLaneKindBeatsBuildFallback(t *testing.T) {
 	}
 }
 
+func TestSoh507UiReviewerBuildFallbackDiscardsFrontmatterModel(t *testing.T) {
+	env, repo := fixture(t)
+	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lanes=off\nlane.build.kind=pi\n")
+	ctx := LoadConfig(env, repo)
+	res := ResolveRoleSettings("ui-reviewer", &ctx, env, repo, RoleFlags{})
+	if res.Kind != "pi" {
+		t.Fatalf("F2a: kind=%q from=%q, want pi from lane build", res.Kind, res.KindFrom)
+	}
+	if res.ModelSpec != "" {
+		t.Fatalf("F2a: model=%q from=%q, want empty (agy frontmatter model discarded on build fallback)", res.ModelSpec, res.ModelFrom)
+	}
+	// Control: without lane.build.kind the frontmatter kind and model stand.
+	env2, repo2 := fixture(t)
+	write(t, filepath.Join(repo2, ".agents", "soho.conf"), "lanes=off\n")
+	ctx2 := LoadConfig(env2, repo2)
+	res2 := ResolveRoleSettings("ui-reviewer", &ctx2, env2, repo2, RoleFlags{})
+	if res2.Kind != "agy" || res2.ModelSpec != "gemini|sonnet" {
+		t.Fatalf("F2a control: %+v, want agy with frontmatter model gemini|sonnet", res2)
+	}
+}
+
 func TestSoh507RolesShowsBuildFallbackSource(t *testing.T) {
 	env, repo := fixture(t)
 	write(t, filepath.Join(repo, ".agents", "soho.conf"), "lanes=off\nlane.build.kind=pi\n")

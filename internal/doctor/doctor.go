@@ -704,7 +704,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// With lanes off, a configured Pi documenter can spawn with the role's
 	// default mcp: none even when no other effective role uses Pi. Keep the
 	// informational usedKinds list and its planner exclusion untouched.
-	if !piUsed && !core.LanesEnabled(ctx, env) && core.ResolvedRoleKind("documenter", ctx, env, cwd) == "pi" {
+	if !piUsed && !core.LanesEnabled(ctx, env) && doctorDocumenterUsesPi(ctx, env, cwd) {
 		piUsed = true
 	}
 	if standalone && piUsed {
@@ -1233,7 +1233,7 @@ func usedKinds(ctx *core.Config, env platform.Env, cwd string) []string {
 					continue
 				}
 				seen[n] = true
-				if v := core.ResolvedRoleKind(n, ctx, env, cwd); v != "" {
+				if v := core.ResolveRoleSettings(n, ctx, env, cwd, core.RoleFlags{}).Kind; v != "" {
 					set[v] = true
 				}
 			}
@@ -1245,6 +1245,13 @@ func usedKinds(ctx *core.Config, env platform.Env, cwd string) []string {
 	}
 	textutil.SortUTF16(out)
 	return out
+}
+
+// doctorDocumenterUsesPi reports whether the documenter resolves to pi
+// with lanes off, through the same effective-kind resolution spawn uses
+// (a distributed frontmatter kind yields to lane.build.kind, SOH-507).
+func doctorDocumenterUsesPi(ctx *core.Config, env platform.Env, cwd string) bool {
+	return core.ResolveRoleSettings("documenter", ctx, env, cwd, core.RoleFlags{}).Kind == "pi"
 }
 
 func doctorCanRepairPreset(dest, where string, env platform.Env, cwd string) bool {
