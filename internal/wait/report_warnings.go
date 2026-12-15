@@ -155,7 +155,7 @@ func ItemWarnings(agent string, partial, envCount int, header *reportscan.Review
 // order. A brief with no declared list keeps today's rule: every non-pass
 // entry warns.
 func TestLayerWarnings(agent string, layers reportscan.TestLayersResult, validation string, hasValidation, missingSection bool) []ReportWarning {
-	return testLayerWarnings(agent, layers, nil, false, validation, hasValidation, missingSection)
+	return testLayerWarnings(agent, layers, nil, false, nil, validation, hasValidation, missingSection)
 }
 
 // TestLayerWarningsWithDeclared applies the brief's declared list: a NOT RUN
@@ -164,17 +164,25 @@ func TestLayerWarnings(agent string, layers reportscan.TestLayersResult, validat
 // test_layers counts never change. Names are compared the way layerName
 // renders them for the warning.
 func TestLayerWarningsWithDeclared(agent string, layers reportscan.TestLayersResult, declared []string, validation string, hasValidation, missingSection bool) []ReportWarning {
-	return testLayerWarnings(agent, layers, declared, true, validation, hasValidation, missingSection)
+	return testLayerWarnings(agent, layers, declared, true, nil, validation, hasValidation, missingSection)
 }
 
-func testLayerWarnings(agent string, layers reportscan.TestLayersResult, declared []string, filter bool, validation string, hasValidation, missingSection bool) []ReportWarning {
+// TestLayerWarningsWithCI applies the brief's declared list and the
+// project's test_layers.ci key together: a NOT RUN entry silences when the
+// layer is undeclared in the brief or listed as CI-only by the project.
+// FAIL and BLOCKED always warn, whatever either list says.
+func TestLayerWarningsWithCI(agent string, layers reportscan.TestLayersResult, declared, ci []string, validation string, hasValidation, missingSection bool) []ReportWarning {
+	return testLayerWarnings(agent, layers, declared, len(declared) > 0, ci, validation, hasValidation, missingSection)
+}
+
+func testLayerWarnings(agent string, layers reportscan.TestLayersResult, declared []string, filter bool, ci []string, validation string, hasValidation, missingSection bool) []ReportWarning {
 	out := []ReportWarning{}
 	if layers.Found {
 		nonPass := layers.NonPass
-		if filter {
+		if filter || len(ci) > 0 {
 			nonPass = make([]reportscan.LayerResult, 0, len(layers.NonPass))
 			for _, entry := range layers.NonPass {
-				if entry.Result == "NOT RUN" && !declaredLayerName(declared, entry.Name) {
+				if entry.Result == "NOT RUN" && (declaredLayerName(ci, entry.Name) || (filter && !declaredLayerName(declared, entry.Name))) {
 					continue
 				}
 				nonPass = append(nonPass, entry)
@@ -193,7 +201,7 @@ func testLayerWarnings(agent string, layers reportscan.TestLayersResult, declare
 		if layers.FirstUnmarkedReason != "" {
 			reason = "; " + layers.FirstUnmarkedReason
 		}
-		out = append(out, ReportWarning{WarningTestLayersUnmarked, fmt.Sprintf("report of '%s' has %d Test layers line(s) without a result; expected '- <layer>: <RESULT>[: reason]' with one of PASS, FAIL, NOT RUN, BLOCKED or n/a, a reason after FAIL, NOT RUN and BLOCKED, an optional note after PASS or n/a, and ': ', ' — ', ' – ' or ' (' before the text (first: %s%s)", agent, layers.Unmarked, unmarkedExample(layers.FirstUnmarked), reason)})
+		out = append(out, ReportWarning{WarningTestLayersUnmarked, fmt.Sprintf("report of '%s' has %d Test layers line(s) without a result; expected '- <layer>: <RESULT>[: reason]' with one of PASS, FAIL, NOT RUN, BLOCKED, CI-only or n/a, a reason after FAIL, NOT RUN, BLOCKED and CI-only, an optional note after PASS or n/a, and ': ', ' — ', ' – ' or ' (' before the text (first: %s%s)", agent, layers.Unmarked, unmarkedExample(layers.FirstUnmarked), reason)})
 	}
 	if hasValidation && validation != "PASS" {
 		out = append(out, ReportWarning{WarningValidation, fmt.Sprintf("validation of '%s' is %s: read it before commit, push or release", agent, validation)})
@@ -374,10 +382,14 @@ func AnalyzeReport(ctx ReportWarningContext) ReportAnalysis {
 
 	out.Warnings = append(out.Warnings, ItemWarnings(ctx.Agent, out.Partial, out.EnvCount, out.Header, ctx.ReviewRole)...)
 	declaredLayers := declaredTestLayersForReport(ctx.StateDir, ctx.Report)
+	var ciLayers []string
+	if out.Layers.Found {
+		ciLayers = ciTestLayersForReport(ctx.StateDir, ctx.Report)
+	}
 	missingSection := !out.Layers.Found && missingSectionWarns(ctx.Role, testLayersRoot(ctx.StateDir, ctx.Report))
 	warnings := TestLayerWarnings(ctx.Agent, out.Layers, out.Validation, out.HasValidation, missingSection)
-	if len(declaredLayers) > 0 {
-		warnings = TestLayerWarningsWithDeclared(ctx.Agent, out.Layers, declaredLayers, out.Validation, out.HasValidation, missingSection)
+	if len(declaredLayers) > 0 || len(ciLayers) > 0 {
+		warnings = TestLayerWarningsWithCI(ctx.Agent, out.Layers, declaredLayers, ciLayers, out.Validation, out.HasValidation, missingSection)
 	}
 	out.Warnings = append(out.Warnings, warnings...)
 	if out.FindingMarks != nil {
