@@ -18,7 +18,10 @@ import (
 //     and that carries no Oracle: line, warns that the compared surface and
 //     what is left out must be named.
 //
-// Both match whole words/phrases only: "formatter" never matches "format".
+// Both match whole words/phrases only: "formatter" never matches "format",
+// a path or identifier neighbour (`internal/cache/store.go`, `write_file`)
+// is a continuation, not a boundary, and text inside backticks never
+// counts as a trigger.
 
 var roundTripWords = []string{
 	"persist", "write", "writes", "save", "saved", "state file", "cache",
@@ -77,7 +80,7 @@ func sectionText(lines []string, mask []bool, label string, aliases map[string][
 			}
 		}
 		if !mask[i] {
-			body = append(body, lines[i])
+			body = append(body, maskSweepInlineCode(lines[i]))
 		}
 	}
 	return strings.Join(body, "\n")
@@ -91,8 +94,10 @@ func normalizeOracleText(s string) string {
 }
 
 // hasWholePhrase reports whether the normalized text holds any of the phrases
-// as whole words: the character before and after the match must not be a
-// letter or a digit.
+// as whole words, under the sweep neighbour rule (review F4/F1): a letter,
+// digit or one of `/ . - _` before the match blocks it; after the match a
+// letter, digit or one of `/ - _` blocks it, and `.` blocks only before a
+// letter or digit, so the `.` ending a sentence still counts.
 func hasWholePhrase(normalized string, phrases []string) bool {
 	runes := []rune(normalized)
 	for _, phrase := range phrases {
@@ -111,11 +116,21 @@ func hasWholePhrase(normalized string, phrases []string) bool {
 			if !match {
 				continue
 			}
-			if i > 0 && (unicode.IsLetter(runes[i-1]) || unicode.IsDigit(runes[i-1])) {
+			if i > 0 && (unicode.IsLetter(runes[i-1]) || unicode.IsDigit(runes[i-1]) || strings.ContainsRune(sweepWordNeighbourChars, runes[i-1])) {
 				continue
 			}
-			if end := i + len(needle); end < len(runes) && (unicode.IsLetter(runes[end]) || unicode.IsDigit(runes[end])) {
-				continue
+			if end := i + len(needle); end < len(runes) {
+				if unicode.IsLetter(runes[end]) || unicode.IsDigit(runes[end]) {
+					continue
+				}
+				switch runes[end] {
+				case '/', '-', '_':
+					continue
+				case '.':
+					if end+1 < len(runes) && (unicode.IsLetter(runes[end+1]) || unicode.IsDigit(runes[end+1])) {
+						continue
+					}
+				}
 			}
 			return true
 		}
@@ -171,22 +186,25 @@ func hasOracleLine(lines []string, mask []bool) bool {
 	return false
 }
 
-// oracleLineValue returns the value of a `<prefix>` line (matched
-// case-insensitively after trimming leading blanks) outside fenced code.
+// oracleLineValue returns the value of a `<prefix>` line starting at
+// column 0 (matched case-insensitively), outside fenced code, like
+// `Changes:`. An indented or list-item line never counts.
 func oracleLineValue(line, prefix string) (string, bool) {
-	trimmed := strings.TrimLeft(line, " \t")
-	lower := normalizeBriefHeading(trimmed)
+	lower := normalizeBriefHeading(line)
 	if !strings.HasPrefix(lower, prefix) {
 		return "", false
 	}
-	return strings.TrimSpace(trimmed[len(prefix):]), true
+	return strings.TrimSpace(line[len(prefix):]), true
 }
 
-// cutOracleNA reports whether value is an `n/a:` waiver and returns its
-// reason.
+// cutOracleNA reports whether value is an `n/a:` waiver (a bare `n/a` is
+// a waiver with an empty reason) and returns its reason.
 func cutOracleNA(value string) (string, bool) {
 	trimmed := strings.TrimSpace(value)
 	lower := normalizeBriefHeading(trimmed)
+	if lower == "n/a" {
+		return "", true
+	}
 	if rest, ok := strings.CutPrefix(lower, "n/a:"); ok {
 		// The reason is read from the folded copy: naReasonValid only asks
 		// for a letter or a digit.
