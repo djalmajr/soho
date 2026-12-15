@@ -449,39 +449,53 @@ func SettledCopyEvidenceWarnings(agent, text, stateDir string) []ReportWarning {
 }
 
 // citedAbsolutePaths extracts, in order and without duplicates, the
-// absolute paths a report cites: whitespace, backtick, quote and bracket
-// delimited tokens, with trailing sentence punctuation and a trailing
-// `:<line>` citation stripped, cleaned lexically so `..` segments resolve
-// on paper only.
+// absolute paths a report cites outside fenced code and HTML comments
+// (reportscan.VisibleLines, SOH-430 correction F5): whitespace, backtick,
+// quote, bracket and comma delimited tokens (a comma joins two cited
+// paths into one token, so it splits them), with trailing sentence
+// punctuation and a trailing `:<line>` or `:<start>-<end>` citation
+// stripped, cleaned lexically so `..` segments resolve on paper only.
 func citedAbsolutePaths(text string) []string {
 	out := []string{}
 	seen := map[string]bool{}
-	for _, token := range strings.FieldsFunc(text, func(r rune) bool {
-		if unicode.IsSpace(r) {
-			return true
-		}
-		switch r {
-		case '`', '\'', '"', '<', '>', '(', ')', '[', ']', '{', '}', '|':
-			return true
-		}
-		return false
-	}) {
-		token = strings.TrimRight(token, ".,;:)")
-		if at := strings.LastIndex(token, ":"); at > 2 {
-			digits := token[at+1:]
-			if digits != "" && strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
-				token = token[:at]
+	for _, line := range reportscan.VisibleLines(text) {
+		for _, token := range strings.FieldsFunc(line, func(r rune) bool {
+			if unicode.IsSpace(r) {
+				return true
 			}
-		}
-		token = strings.TrimRight(token, ".,;:)")
-		if !filepath.IsAbs(token) {
-			continue
-		}
-		clean := filepath.Clean(token)
-		if !seen[clean] {
-			seen[clean] = true
-			out = append(out, clean)
+			switch r {
+			case '`', '\'', '"', '<', '>', '(', ')', '[', ']', '{', '}', '|', ',':
+				return true
+			}
+			return false
+		}) {
+			token = stripCitedLineTail(token)
+			if !filepath.IsAbs(token) {
+				continue
+			}
+			clean := filepath.Clean(token)
+			if !seen[clean] {
+				seen[clean] = true
+				out = append(out, clean)
+			}
 		}
 	}
 	return out
+}
+
+// stripCitedLineTail drops trailing sentence punctuation and a trailing
+// `:<line>` or `:<start>-<end>` citation tail from one token.
+func stripCitedLineTail(token string) string {
+	token = strings.TrimRight(token, ".,;:)")
+	if at := strings.LastIndex(token, ":"); at > 1 {
+		tail := token[at+1:]
+		start, _, hasRange := strings.Cut(tail, "-")
+		isNumber := func(s string) bool {
+			return s != "" && strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) < 0
+		}
+		if isNumber(start) && (!hasRange || isNumber(tail[len(start)+1:])) {
+			token = token[:at]
+		}
+	}
+	return strings.TrimRight(token, ".,;:)")
 }

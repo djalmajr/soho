@@ -80,6 +80,106 @@ func TestSoh430OtherCopyAndNoCopyStaySilent(t *testing.T) {
 	}
 }
 
+// TestSoh430CitedPathMaskedShapesStaySilent (F5): a cited path inside a
+// fenced code block or inside an HTML comment earns no warning; only
+// visible citations count.
+func TestSoh430CitedPathMaskedShapesStaySilent(t *testing.T) {
+	sd := t.TempDir()
+	copyDir := soh430Registry(t, sd, "worker")
+	cited := filepath.Join(copyDir, "logs", "run.log")
+	for name, text := range map[string]string{
+		"fenced":            "```\n- cited `" + cited + "`\n```\n",
+		"comment":           "<!-- cited `" + cited + "` -->\n- [done] nothing cited\n",
+		"multiline-comment": "<!--\n`" + cited + "`\n-->\n- [done] nothing cited\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := SettledCopyEvidenceWarnings("worker", text, sd); len(got) != 0 {
+				t.Fatalf("hidden citation warned: %v", got)
+			}
+		})
+	}
+}
+
+// TestSoh430CitedPathRangeTailAndCommaSplit (F5): a `:12-20` tail is
+// stripped so the warning names the clean path, and a comma-joined pair
+// splits into separate tokens so the warning names the first path alone,
+// never the joined token.
+func TestSoh430CitedPathRangeTailAndCommaSplit(t *testing.T) {
+	sd := t.TempDir()
+	copyDir := soh430Registry(t, sd, "worker")
+	first := filepath.Join(copyDir, "logs", "run.log")
+	second := filepath.Join(copyDir, "logs", "other.log")
+	cases := []struct{ name, text, absent string }{
+		{"range-tail", "- cited `" + first + ":12-20`\n", ":12-20"},
+		{"comma-joined", "- cited `" + first + "," + second + "`\n", second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SettledCopyEvidenceWarnings("worker", tc.text, sd)
+			if len(got) != 1 {
+				t.Fatalf("warnings = %v, want exactly one", got)
+			}
+			if !strings.Contains(got[0].Message, "'"+first+"'") {
+				t.Fatalf("warning %q does not name the clean first path %q", got[0].Message, first)
+			}
+			if tc.absent != "" && strings.Contains(got[0].Message, tc.absent) {
+				t.Fatalf("warning %q still carries %q", got[0].Message, tc.absent)
+			}
+		})
+	}
+}
+
+// soh430SettleFixture builds a metrics fixture (worker implementer)
+// whose report cites first inside its own registered copy in sd.
+func soh430SettleFixture(t *testing.T) (*metricsFixture, string) {
+	t.Helper()
+	m := newMetricsFixture(t, "off", metricsImplementerRoster, "# Report\n", metricsBriefBackend, "")
+	copyDir := soh430Registry(t, m.sd, "worker")
+	first := filepath.Join(copyDir, "logs", "run.log")
+	body := "# Report\n\n- [done] cited `" + first + "`\n"
+	if err := os.WriteFile(m.report, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return m, first
+}
+
+// TestSoh430SettleWarnsForOwnCopyCitation (F3): the settle consumer
+// itself emits exactly one copy-evidence warning naming the cited path
+// inside the worker's own registered copy. Deleting the settle loop in
+// wait.go (mutant D) must fail this test.
+func TestSoh430SettleWarnsForOwnCopyCitation(t *testing.T) {
+	m, first := soh430SettleFixture(t)
+	_, stderr, code := m.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if n := strings.Count(stderr, "inside a mutation copy registered"); n != 1 {
+		t.Fatalf("copy-evidence warnings on stderr = %d, want 1: %q", n, stderr)
+	}
+	if !strings.Contains(stderr, first) || !strings.Contains(stderr, "removed at release") {
+		t.Fatalf("warning lacks cited path or release clause: %q", stderr)
+	}
+}
+
+// TestSoh430SettleCopyWarningOncePerReportSecondWaitSilent (F2): a
+// second wait on the same report repeats no copy-evidence warning; the
+// `-warned` marker gates it once per report like the partial warning.
+func TestSoh430SettleCopyWarningOncePerReportSecondWaitSilent(t *testing.T) {
+	m, _ := soh430SettleFixture(t)
+	if _, stderr, code := m.run(t); code != 0 {
+		t.Fatalf("first run code=%d stderr=%q", code, stderr)
+	} else if n := strings.Count(stderr, "inside a mutation copy registered"); n != 1 {
+		t.Fatalf("first wait copy-evidence warnings = %d, want 1: %q", n, stderr)
+	}
+	_, stderr, code := m.run(t)
+	if code != 0 {
+		t.Fatalf("second run code=%d stderr=%q", code, stderr)
+	}
+	if n := strings.Count(stderr, "inside a mutation copy registered"); n != 0 {
+		t.Fatalf("second wait repeated the copy-evidence warning %d times: %q", n, stderr)
+	}
+}
+
 // TestSoh430DotDotEscapeAndSymlinkedRegistry: a cited path whose `..`
 // segments escape the copy never warns, and a symlinked copies.tsv is
 // never followed (the settled read abstains) (E3, hostile).

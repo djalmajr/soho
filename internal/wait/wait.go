@@ -1824,7 +1824,12 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// SOH-430: evidence cited inside the worker's own registered
 				// mutation copy does not survive release; warn once per report.
 				for _, warning := range SettledCopyEvidenceWarnings(agent, text, sd) {
-					sendWarning(warning.Message)
+					marker := warning.Kind + "-warned"
+					prev, _ := readWaitFile(sd, agent, marker)
+					if prev != report {
+						sendWarning(warning.Message)
+						writeWaitFile(sd, agent, marker, report+"\n")
+					}
 				}
 				if core.RoleIsEditReadOnly(role, env, cwd) {
 					// Still-queued registrations are read with the same identity check;
