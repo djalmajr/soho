@@ -60,7 +60,7 @@ func TestDeclaredTestLayersWarning(t *testing.T) {
 				if strings.Contains(errText, "did not pass") {
 					t.Fatalf("undeclared NOT RUN still warned: %q", errText)
 				}
-				if !strings.Contains(out, `"test_layers":{"pass":2,"fail":0,"not_run":1,"blocked":0,"na":0,"unmarked":0}`) {
+				if !strings.Contains(out, `"test_layers":{"pass":2,"fail":0,"not_run":1,"blocked":0,"na":0,"unmarked":0,"ci_only":0}`) {
 					t.Fatalf("the published counts changed: %q", out)
 				}
 				return

@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/briefverify"
@@ -77,7 +78,16 @@ func verifyCorePath(ctx *core.Config, env platform.Env) *verifyCore {
 	// SOHO_DIR or SOHO_STATE_DIR sets it, "" otherwise; a root the wake
 	// contract refuses ends the run the way it ends the wake.
 	cwd, _ := os.Getwd()
-	return &verifyCore{runner: runner, runtime: svc.Runtime, launcher: platform.LauncherPath(env), stateDir: wakeStateDir(ctx, env, cwd), path: env.Get("PATH")}
+	// SOH-696: a PATH that is not valid UTF-8 makes Core refuse the child
+	// (internal/hc/terminal_run.go), losing every Verify item. Leave it
+	// out of the child's environment instead and warn once, here at the
+	// once-per-run resolution, without ever printing the raw value.
+	path := env.Get("PATH")
+	if path != "" && !utf8.ValidString(path) {
+		sendWarning("verify: PATH is not valid UTF-8; the Verify child runs without it")
+		path = ""
+	}
+	return &verifyCore{runner: runner, runtime: svc.Runtime, launcher: platform.LauncherPath(env), stateDir: wakeStateDir(ctx, env, cwd), path: path}
 }
 
 // verifyResultPoll is the result poll interval.
