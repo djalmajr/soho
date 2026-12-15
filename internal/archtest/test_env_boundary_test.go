@@ -70,6 +70,7 @@ var testEnvExceptions = []testEnvException{
 	{"internal/workerexit/legacy_rollback_unix_test.go", "legacyInstallRefusalFault", "Getenv", "The re-executed wrapper fixture reads the fault and child directory explicitly supplied by the parent fixture."},
 	{"internal/workerexit/opencode_supervise_test.go", "init", "Getenv", "The re-executed supervisor fixture reads the process-mode marker and child-mode marker explicitly supplied by the parent fixture before TestMain."},
 	{"internal/workerexit/opencode_supervise_test.go", "init", "Environ", "The re-executed supervisor fixture forwards its controlled child environment explicitly supplied by the parent fixture before TestMain."},
+	{"internal/wait/report_settle_warnings_test.go", "TestSoh544LiveChildHelper", "Getenv", "The re-executed sleeper reads the child marker explicitly supplied by soh544LiveChild; the child environment is built with CleanEnv."},
 	{"internal/wait/wake_signal_unix_test.go", "TestWakeObserveSignalHelper", "Getenv", "The re-executed observe-wait helper reads the helper flag, the binary path and the ready-file path explicitly supplied by the parent signal test."},
 	{"internal/core/compact_phase_test.go", "TestCompactPhaseLivenessChild", "Getenv", "Read the sleeper duration explicitly supplied by the liveness fixture."},
 	{"internal/core/footprint_test.go", "TestFootprintHelper", "Getenv", "Dispatch the process role explicitly supplied by the footprint fixture."},
