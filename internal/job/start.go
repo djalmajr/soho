@@ -113,6 +113,22 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 		return State{}, nil, herdrExit("job: no reachable Herdr server")
 	}
 
+	// 1b. SOH-751: a retry of an id that already exists resolves as a
+	// duplicate before the role preflight below, so a role that
+	// disappeared since the first start cannot turn the retry into a
+	// role refusal. The peek is the lock-free, write-free Snapshot the
+	// held-lock duplicate path already reads with; it only decides
+	// whether step 2 runs. The authoritative duplicate decision (and
+	// any accepted/preparing recovery) still happens in steps 3-4
+	// under the start lock, so two concurrent starts of one new id
+	// still create exactly one job, and a peek that misses a job being
+	// created concurrently falls through to that same locked path.
+	// Any peek error (unknown id, unreadable state) is treated as "no
+	// existing job": step 2 and the locked path then produce the same
+	// refusal or error they produced before.
+	_, peekErr := Open(s.StateRoot(checkout)).Snapshot(req.ID)
+	jobExists := peekErr == nil
+
 	// 2. The checkout and worktree are prepared now, before the job
 	// directory is created: the job directory lives in the checkout,
 	// and the SOH-21 preflight must resolve roles from the prepared
@@ -127,23 +143,30 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 	// recorded job failed with its friction line (the behavior
 	// TestStartPrepareFailureAfterRecord pins) instead of silently
 	// becoming a no-record refusal; only the role refusal below is a
-	// no-record refusal on that path.
-	_, statErr := os.Stat(checkout)
-	checkoutMissing := os.IsNotExist(statErr)
-	prepared, prepareErr := s.Preparer.Prepare(prepareRequest(req))
-	if prepareErr != nil {
-		if checkoutMissing {
-			// Nothing is written: the job directory cannot exist yet.
-			return State{}, nil, prepareErr
+	// no-record refusal on that path. SOH-751: an existing job id
+	// skips this step entirely and resolves as a duplicate in steps
+	// 3-4; a job that does not exist still prepares and runs the role
+	// check here, before anything is recorded.
+	var prepared Prepared
+	var prepareErr error
+	if !jobExists {
+		_, statErr := os.Stat(checkout)
+		checkoutMissing := os.IsNotExist(statErr)
+		prepared, prepareErr = s.Preparer.Prepare(prepareRequest(req))
+		if prepareErr != nil {
+			if checkoutMissing {
+				// Nothing is written: the job directory cannot exist yet.
+				return State{}, nil, prepareErr
+			}
+		} else if err := checkJobRoles(s.Env, prepared.Dir, needed); err != nil {
+			// SOH-21: a role missing everywhere refuses here, before the
+			// job directory, any record or event, or any worker exists,
+			// so the job id stays free for a retry once the role is
+			// added. Both paths check from the prepared worktree — the
+			// existing checkout's own branch may lack a role the base
+			// branch carries.
+			return State{}, nil, err
 		}
-	} else if err := checkJobRoles(s.Env, prepared.Dir, needed); err != nil {
-		// SOH-21: a role missing everywhere refuses here, before the
-		// job directory, any record or event, or any worker exists,
-		// so the job id stays free for a retry once the role is
-		// added. Both paths check from the prepared worktree — the
-		// existing checkout's own branch may lack a role the base
-		// branch carries.
-		return State{}, nil, err
 	}
 
 	// 3. The start lock, held until Start returns (defer, panics included):
