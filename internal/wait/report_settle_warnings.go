@@ -33,6 +33,7 @@ const (
 	WarningLiveProcess  = "live-process"
 	WarningCitation     = "citation"
 	WarningBlockedOwned = "blocked-by-scope-owned"
+	WarningCopyEvidence = "copy-evidence"
 )
 
 // LiveRegisteredProcWarnings builds one warning per registry row the
@@ -395,6 +396,91 @@ func BlockedOwnedWarnings(agent, text string, owned []string) []ReportWarning {
 				out = append(out, ReportWarning{WarningBlockedOwned, fmt.Sprintf("report of '%s' marks '%s' blocked by scope, but that file is in the brief's Owned files: the worker had permission to edit it", agent, file)})
 				break
 			}
+		}
+	}
+	return out
+}
+
+// CopyEvidenceWarnings builds at most one warning (SOH-430): when the
+// report cites an absolute path inside a mutation copy registered to the
+// same agent, the cited evidence (a log, a probe, a receipt) would vanish
+// when release removes the copy. The first such cited path, in report
+// order, is named. A copy registered to another agent, an ownerless row
+// or a relative registry path never warns. Cited paths are only cleaned
+// lexically (filepath.Clean resolves `..` without touching the file
+// system), so a `..` that escapes the copy never matches and no symlink
+// is ever followed.
+func CopyEvidenceWarnings(agent, text string, rows []core.CopyRow) []ReportWarning {
+	own := []string{}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if row.Owner != agent || !filepath.IsAbs(row.Path) {
+			continue
+		}
+		clean := filepath.Clean(row.Path)
+		if !seen[clean] {
+			seen[clean] = true
+			own = append(own, clean)
+		}
+	}
+	if len(own) == 0 {
+		return []ReportWarning{}
+	}
+	for _, cited := range citedAbsolutePaths(text) {
+		for _, cp := range own {
+			if cited == cp || strings.HasPrefix(cited, cp+string(filepath.Separator)) {
+				return []ReportWarning{{WarningCopyEvidence, fmt.Sprintf("report of '%s' cites '%s', inside a mutation copy registered to '%s' that is removed at release: keep the cited evidence beside the report, never only inside the copy", agent, cited, agent)}}
+			}
+		}
+	}
+	return []ReportWarning{}
+}
+
+// SettledCopyEvidenceWarnings reads the copy registry of the state dir
+// bounded and without following symlinks (core.ReadCopiesLimited) and
+// builds the copy-evidence warning. An unreadable, symlinked, oversize or
+// malformed registry abstains silently, like the other settle-time reads.
+func SettledCopyEvidenceWarnings(agent, text, stateDir string) []ReportWarning {
+	rows, err := core.ReadCopiesLimited(stateDir, 1<<20)
+	if err != nil {
+		return []ReportWarning{}
+	}
+	return CopyEvidenceWarnings(agent, text, rows)
+}
+
+// citedAbsolutePaths extracts, in order and without duplicates, the
+// absolute paths a report cites: whitespace, backtick, quote and bracket
+// delimited tokens, with trailing sentence punctuation and a trailing
+// `:<line>` citation stripped, cleaned lexically so `..` segments resolve
+// on paper only.
+func citedAbsolutePaths(text string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, token := range strings.FieldsFunc(text, func(r rune) bool {
+		if unicode.IsSpace(r) {
+			return true
+		}
+		switch r {
+		case '`', '\'', '"', '<', '>', '(', ')', '[', ']', '{', '}', '|':
+			return true
+		}
+		return false
+	}) {
+		token = strings.TrimRight(token, ".,;:)")
+		if at := strings.LastIndex(token, ":"); at > 2 {
+			digits := token[at+1:]
+			if digits != "" && strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+				token = token[:at]
+			}
+		}
+		token = strings.TrimRight(token, ".,;:)")
+		if !filepath.IsAbs(token) {
+			continue
+		}
+		clean := filepath.Clean(token)
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
 		}
 	}
 	return out
