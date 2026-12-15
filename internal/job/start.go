@@ -95,13 +95,15 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 		return State{}, nil, herdrExit(msg)
 	}
 
-	// 0b. SOH-21 role preflight runs after Prepare (steps 2 and 6),
-	// from the prepared worktree: a custom role committed in the job's
+	// 0b. SOH-21 role preflight runs after Prepare (step 2), from the
+	// prepared worktree: a custom role committed in the job's
 	// repository (possibly only on the job's base branch) resolves
 	// there, while a checkout that does not exist yet — or is on
 	// another branch — cannot answer for it. The check below only
 	// computes the needed roles; checkJobRoles runs once the prepared
-	// checkout exists and before any worker or workspace starts.
+	// checkout exists, before the job is recorded and before any
+	// worker or workspace starts, on both the cloned and the
+	// existing-checkout paths.
 	checkout := filepath.Join(s.Machine.ReposRoot, req.Org, req.Repo)
 	needed := neededJobRoles(core.ConfigTextPairs([]byte(teamSessionText(req.Team.Pairs))))
 
@@ -111,26 +113,37 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 		return State{}, nil, herdrExit("job: no reachable Herdr server")
 	}
 
-	// 2. A missing checkout is prepared (and cloned) now, before the job
-	// directory is created: the job directory lives in the checkout.
-	preparedIt := false
-	var prepared Prepared
-	if _, err := os.Stat(checkout); os.IsNotExist(err) {
-		var err error
-		prepared, err = s.Preparer.Prepare(prepareRequest(req))
-		if err != nil {
+	// 2. The checkout and worktree are prepared now, before the job
+	// directory is created: the job directory lives in the checkout,
+	// and the SOH-21 preflight must resolve roles from the prepared
+	// worktree (based on the job's base) before anything is recorded.
+	// A missing checkout is cloned by this prepare; the clone (and the
+	// worktree it prepares) is the one preparation write a role
+	// refusal may leave behind, exactly as on the cloned path.
+	//
+	// A preparation failure on a missing checkout refuses here with
+	// nothing written, as before. On an existing checkout the failure
+	// is deferred to step 6, after the record, so it still ends the
+	// recorded job failed with its friction line (the behavior
+	// TestStartPrepareFailureAfterRecord pins) instead of silently
+	// becoming a no-record refusal; only the role refusal below is a
+	// no-record refusal on that path.
+	_, statErr := os.Stat(checkout)
+	checkoutMissing := os.IsNotExist(statErr)
+	prepared, prepareErr := s.Preparer.Prepare(prepareRequest(req))
+	if prepareErr != nil {
+		if checkoutMissing {
 			// Nothing is written: the job directory cannot exist yet.
-			return State{}, nil, err
+			return State{}, nil, prepareErr
 		}
-		preparedIt = true
-		// SOH-21: the clone just landed, so the project roles it carries
-		// resolve from the prepared worktree (based on the job's base).
-		// A still-missing role refuses here, before the job directory,
-		// any record or any worker exists; the clone itself is the one
-		// preparation write a refusal may leave behind.
-		if err := checkJobRoles(s.Env, prepared.Dir, needed); err != nil {
-			return State{}, nil, err
-		}
+	} else if err := checkJobRoles(s.Env, prepared.Dir, needed); err != nil {
+		// SOH-21: a role missing everywhere refuses here, before the
+		// job directory, any record or event, or any worker exists,
+		// so the job id stays free for a retry once the role is
+		// added. Both paths check from the prepared worktree — the
+		// existing checkout's own branch may lack a role the base
+		// branch carries.
+		return State{}, nil, err
 	}
 
 	// 3. The start lock, held until Start returns (defer, panics included):
@@ -205,23 +218,15 @@ func (s Starter) Start(req StartRequest) (State, *Store, error) {
 		return State{}, store, s.failStored(store, req.ID, "", err)
 	}
 
-	// 6. Prepare the checkout and worktree (already done in step 2).
-	if !preparedIt {
-		prepared, err = s.Preparer.Prepare(prepareRequest(req))
-		if err != nil {
-			_, _ = store.Fail(req.ID, err.Error(), prepareExitCode(err))
-			frictionPrepare(jobDir, err)
-			return State{}, store, err
-		}
-		// SOH-21: same preflight as step 2, from the worktree this
-		// prepare based on the job's base — the checkout's own branch
-		// may lack a role the base branch carries. It still runs
-		// before any workspace or worker.
-		if err := checkJobRoles(s.Env, prepared.Dir, needed); err != nil {
-			_, _ = store.Fail(req.ID, err.Error(), prepareExitCode(err))
-			frictionPrepare(jobDir, err)
-			return State{}, store, err
-		}
+	// 6. The checkout and worktree were prepared in step 2 and the
+	// SOH-21 preflight already passed there. A deferred preparation
+	// failure (existing checkout only; a missing checkout refused in
+	// step 2) ends the recorded job here, with the same records and
+	// friction line the step-6 prepare failure produced before.
+	if prepareErr != nil {
+		_, _ = store.Fail(req.ID, prepareErr.Error(), prepareExitCode(prepareErr))
+		frictionPrepare(jobDir, prepareErr)
+		return State{}, store, prepareErr
 	}
 
 	// Resolve the selected session and the base layers at the prepared

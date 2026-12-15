@@ -283,9 +283,34 @@ func TestSoh21ProjectRoleOnlyOnBaseBranchStarts(t *testing.T) {
 	}
 }
 
+// soh21SkillDir writes a minimal skill carrying the given roles, so a
+// test can add a role later and retry the same job id.
+func soh21SkillDir(t *testing.T, roles ...string) string {
+	t.Helper()
+	skill := t.TempDir()
+	if err := os.WriteFile(filepath.Join(skill, "SKILL.md"), []byte("# soho\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(skill, "roles"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range roles {
+		soh21AddSkillRole(t, skill, role)
+	}
+	return skill
+}
+
+func soh21AddSkillRole(t *testing.T, skill, role string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(skill, "roles", role+".md"), []byte("---\nkind: claude\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // F1 variant: checkout already present and the role missing
-// everywhere. The post-prepare preflight refuses before any worker
-// or workspace, and the job ends failed by that refusal.
+// everywhere. The preflight runs before the job record, so the
+// refusal writes nothing: no store, no job directory, no events —
+// and no worker or workspace.
 func TestSoh21MissingRoleExistingCheckoutRefusesBeforeWorker(t *testing.T) {
 	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
 	f.cloneCheckout()
@@ -307,7 +332,115 @@ func TestSoh21MissingRoleExistingCheckoutRefusesBeforeWorker(t *testing.T) {
 	if len(fake.CreateCalls) != 0 || len(fake.RunCalls) != 0 {
 		t.Fatalf("herdr started something before refusal: create=%v run=%v", fake.CreateCalls, fake.RunCalls)
 	}
-	if store == nil {
-		t.Fatal("store=nil, want the failed record of the refusal")
+	if store != nil {
+		t.Fatalf("store=%v, want nil (nothing recorded)", store)
+	}
+	if _, err := os.Stat(filepath.Join(stateRoot, "jobs", "job-1")); !os.IsNotExist(err) {
+		t.Fatalf("job directory created on refusal (err=%v)", err)
+	}
+	if _, err := os.ReadFile(filepath.Join(stateRoot, "jobs", "job-1", "events.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("events written on refusal (err=%v)", err)
+	}
+}
+
+// F1 retry variant (the reviewer's probe, ported): existing checkout,
+// role missing everywhere, then the role is added to the skill and
+// the same job id and brief start. The refusal must not have burned
+// the id by recording a failed job.
+func TestSoh21MissingRoleExistingCheckoutRetryAfterFixStarts(t *testing.T) {
+	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
+	skill := soh21SkillDir(t, "implementer", "job-orchestrator")
+	f.env["SOHO_SKILL_DIR"] = skill
+	f.cloneCheckout()
+	fake := startFake()
+	stateRoot := t.TempDir()
+	var friction []string
+	s := startStarter(t, f, fake, stateRoot, &friction)
+
+	_, store1, err := s.Start(soh21Request("missing-role-soh21"))
+	if err == nil {
+		t.Fatal("first Start accepted a missing role")
+	}
+	if store1 != nil {
+		t.Fatalf("first refusal returned a store (%v), want nil (nothing recorded)", store1)
+	}
+	if _, err := os.Stat(filepath.Join(stateRoot, "jobs", "job-1")); !os.IsNotExist(err) {
+		t.Fatalf("job directory created on refusal (err=%v)", err)
+	}
+
+	soh21AddSkillRole(t, skill, "missing-role-soh21")
+	st, _, err := s.Start(soh21Request("missing-role-soh21"))
+	if err != nil {
+		t.Fatalf("retry after fixing the role: err=%v status=%q duplicate=%q run=%d", err, st.Status, st.DuplicateOf, len(fake.RunCalls))
+	}
+	if st.Status != StatusRunning {
+		t.Fatalf("retry after fixing the role: status=%q duplicate=%q run=%d create=%d, want running", st.Status, st.DuplicateOf, len(fake.RunCalls), len(fake.CreateCalls))
+	}
+	if len(fake.RunCalls) != 1 || len(fake.CreateCalls) != 1 {
+		t.Fatalf("retry launched run=%d create=%d, want 1 and 1", len(fake.RunCalls), len(fake.CreateCalls))
+	}
+}
+
+// F1 variant, cloned path: the checkout is cloned by the first
+// attempt, the role is missing, and the same id starts once the role
+// is added (the path the earlier tests asserted only no-record for).
+func TestSoh21MissingRoleClonedCheckoutRetryAfterFixStarts(t *testing.T) {
+	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
+	skill := soh21SkillDir(t, "implementer", "job-orchestrator")
+	f.env["SOHO_SKILL_DIR"] = skill
+	fake := startFake()
+	stateRoot := t.TempDir()
+	var friction []string
+	s := startStarter(t, f, fake, stateRoot, &friction)
+
+	_, store1, err := s.Start(soh21Request("missing-role-soh21"))
+	if err == nil {
+		t.Fatal("first Start accepted a missing role")
+	}
+	if store1 != nil {
+		t.Fatalf("first refusal returned a store (%v), want nil (nothing recorded)", store1)
+	}
+	if _, err := os.Stat(filepath.Join(stateRoot, "jobs", "job-1")); !os.IsNotExist(err) {
+		t.Fatalf("job directory created on refusal (err=%v)", err)
+	}
+
+	soh21AddSkillRole(t, skill, "missing-role-soh21")
+	st, _, err := s.Start(soh21Request("missing-role-soh21"))
+	if err != nil {
+		t.Fatalf("retry after fixing the role: err=%v status=%q duplicate=%q run=%d", err, st.Status, st.DuplicateOf, len(fake.RunCalls))
+	}
+	if st.Status != StatusRunning {
+		t.Fatalf("retry after fixing the role: status=%q duplicate=%q run=%d create=%d, want running", st.Status, st.DuplicateOf, len(fake.RunCalls), len(fake.CreateCalls))
+	}
+}
+
+// F1 variant, workspace mode: the prepared dir is the existing
+// checkout itself, and a role missing everywhere still refuses
+// before any record, directory or event.
+func TestSoh21MissingRoleWorkspaceCheckoutRefusesBeforeWorker(t *testing.T) {
+	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
+	f.cloneCheckout()
+	fake := startFake()
+	stateRoot := t.TempDir()
+	var friction []string
+	s := startStarter(t, f, fake, stateRoot, &friction)
+	req := soh21Request("missing-role-soh21")
+	req.Mode = "workspace"
+
+	_, store, err := s.Start(req)
+	if err == nil {
+		t.Fatal("Start accepted a role missing everywhere in workspace mode")
+	}
+	if code := soh21ExitCode(t, err); code != ExitPrepare {
+		t.Fatalf("exit=%d, want %d (err=%v)", code, ExitPrepare, err)
+	}
+	if store != nil {
+		t.Fatalf("store=%v, want nil (nothing recorded)", store)
+	}
+	if len(fake.CreateCalls) != 0 || len(fake.RunCalls) != 0 {
+		t.Fatalf("herdr started something before refusal: create=%v run=%v", fake.CreateCalls, fake.RunCalls)
+	}
+	if _, err := os.Stat(filepath.Join(stateRoot, "jobs", "job-1")); !os.IsNotExist(err) {
+		t.Fatalf("job directory created on refusal (err=%v)", err)
 	}
 }
