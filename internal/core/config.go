@@ -137,6 +137,14 @@ var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
 // parity oracle; config set and config get accept it.
 var loopKeys = []string{"loop_detect_minutes"}
 
+// testLayersCIKeys is the SOH-734 test_layers.ci key: the comma-separated
+// list of layers the project proves only in CI. Like loopKeys it stays out of
+// ConfigScalarKeys, so `soho config` keeps the frozen listing order; config
+// set and config get accept it, spelled with its dot.
+var testLayersCIKeys = []string{"test_layers.ci"}
+
+var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
 // KnownKinds mirrors kinds.KnownKinds as the active worker catalog; the
 // retired Cursor and Gemini CLI entries left both lists in 0.5.0, and
 // agentexec.RetiredKind is the single rule that refuses them on config
@@ -530,6 +538,64 @@ func CopySetup(ctx *Config) string {
 	return ""
 }
 
+// ParseTestLayersCI parses a test_layers.ci value: a comma-separated list
+// of layer names ([a-z0-9_-]+, trimmed); the empty value means none and
+// parses to no names. Any other item — including an empty one from a
+// trailing or doubled comma — refuses the whole value.
+func ParseTestLayersCI(value string) ([]string, bool) {
+	if strings.TrimSpace(value) == "" {
+		return nil, true
+	}
+	names := []string{}
+	for _, part := range strings.Split(value, ",") {
+		name := strings.TrimSpace(part)
+		if !testLayerNameRE.MatchString(name) {
+			return nil, false
+		}
+		names = append(names, name)
+	}
+	return names, true
+}
+
+// TestLayersCIValueOk reports whether a test_layers.ci value is the
+// comma-separated layer list ParseTestLayersCI accepts.
+func TestLayersCIValueOk(value string) bool {
+	_, ok := ParseTestLayersCI(value)
+	return ok
+}
+
+// TestLayersCI returns the test_layers.ci layers of the project or user
+// layer (the project layer wins, however the file spells the key: the entry
+// is stored normalized, test_layers_ci). The defaults, session and
+// environment layers never supply it; an absent or invalid value reads as
+// no layers.
+func TestLayersCI(ctx *Config) []string {
+	if ctx == nil {
+		return nil
+	}
+	value, found := "", false
+	if len(ctx.Layers) > 0 {
+		for _, layer := range ctx.Layers {
+			if layer.Source != "user" && layer.Source != "project" {
+				continue
+			}
+			if entry, ok := layer.Entries["test_layers_ci"]; ok {
+				value, found = entry.Value, true
+			}
+		}
+	} else if entry, ok := ctx.Entries["test_layers_ci"]; ok && (entry.Source == "user" || entry.Source == "project") {
+		value, found = entry.Value, true
+	}
+	if !found {
+		return nil
+	}
+	names, ok := ParseTestLayersCI(value)
+	if !ok {
+		return nil
+	}
+	return names
+}
+
 func CfgSource(ctx *Config, key string, env platform.Env) string {
 	if env.Get("SOHO_"+strings.ToUpper(key)) != "" {
 		return "env"
@@ -595,6 +661,11 @@ func ConfigKeyOk(key string) bool {
 		}
 	}
 	for _, scalar := range loopKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range testLayersCIKeys {
 		if scalar == key {
 			return true
 		}
@@ -690,9 +761,14 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// A non-negative integer; 0 turns loop detection off (SOH-683).
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
+	case key == "test_layers.ci":
+		// The layers proved only in CI (SOH-734): a comma-separated list of
+		// layer names; the empty value means none.
+		return TestLayersCIValueOk(value)
 	case key == "nudge_idle_seconds":
 		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
-		return positiveDecimalRE.MatchString(value)
+		_, err := strconv.ParseInt(value, 10, 64)
+		return positiveDecimalRE.MatchString(value) && err == nil
 	case key == "approvals" || (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".approvals"):
 		return value == "ask" || value == "edits" || value == "auto" || value == "full" || value == "unsandboxed"
 	case (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".config_dir"):

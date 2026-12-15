@@ -635,7 +635,7 @@ func TestSuperviseRelease(t *testing.T) {
 		if n := countTipes(events, "cleanup"); n != 1 {
 			t.Fatalf("cleanup events = %d, want 1", n)
 		}
-		cleanup := events[len(events)-3]
+		cleanup := events[len(events)-4]
 		if cleanup.Tipo != "cleanup" || cleanup.Resumo != "processes released; worktree kept" {
 			t.Fatalf("cleanup event = %+v", cleanup)
 		}
@@ -796,7 +796,7 @@ func TestSuperviseRelease(t *testing.T) {
 		// The final push runs while the job is finishing: its push and
 		// pr_opened events precede the terminal event, so they wake the
 		// dispatcher before the job ends.
-		if got := eventTipes(f.events(t)); !reflect.DeepEqual(got[len(got)-7:], []string{"commit", "push", "pr_opened", "terminal", "cleanup", "folder_retained", "workspace_closed"}) {
+		if got := eventTipes(f.events(t)); !reflect.DeepEqual(got[len(got)-8:], []string{"commit", "push", "pr_opened", "terminal", "cleanup", "folder_retained", "close_watch", "workspace_closed"}) {
 			t.Fatalf("event types = %v, want the final push and pr_opened before terminal", got)
 		}
 

@@ -27,8 +27,8 @@ func TestDispatchTypeSectionWarningsNeverRefuse(t *testing.T) {
 		t.Fatalf("dispatch did not continue: status=%q out=%s", status, out)
 	}
 	for _, want := range []string{
-		"soho: warning: brief " + h.brief + " has Type: backend and no 'Risk markers' section: nothing makes the slice state its risks",
-		"soho: warning: brief " + h.brief + " has Type: backend and no 'Mutations' section: name the mutation and the case that must fail, for each rule",
+		"soho: warning: brief " + h.brief + " has Type: backend and no '## Risk markers' section (or '## Marcadores de risco', heading level 1–3): nothing makes the slice state its risks",
+		"soho: warning: brief " + h.brief + " has Type: backend and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule",
 	} {
 		if !strings.Contains(stderr, want) {
 			t.Fatalf("stderr is missing %q:\n%s", want, stderr)
@@ -129,8 +129,8 @@ func TestLintCommandTypeSectionWarningsExitModes(t *testing.T) {
 		t.Fatalf("strict lint with only the new warnings: code=%d stdout=%q stderr=%q (want code 1, no stdout)", code, out, errOut)
 	}
 	for _, want := range []string{
-		"soho: warning: brief " + brief + " has Type: backend and no 'Risk markers' section: nothing makes the slice state its risks",
-		"soho: warning: brief " + brief + " has Type: backend and no 'Mutations' section: name the mutation and the case that must fail, for each rule",
+		"soho: warning: brief " + brief + " has Type: backend and no '## Risk markers' section (or '## Marcadores de risco', heading level 1–3): nothing makes the slice state its risks",
+		"soho: warning: brief " + brief + " has Type: backend and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule",
 	} {
 		if !strings.Contains(errOut, want) {
 			t.Fatalf("strict stderr is missing %q:\n%s", want, errOut)
@@ -195,7 +195,7 @@ func TestLintCommandMutationsFollowTheRoleMode(t *testing.T) {
 		}
 	}
 	code, _, errOut := run("implementer")
-	want := "soho: warning: brief " + brief + " has Type: security and no 'Mutations' section: name the mutation and the case that must fail, for each rule"
+	want := "soho: warning: brief " + brief + " has Type: security and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule"
 	if code != 1 || !strings.Contains(errOut, want) {
 		t.Fatalf("edit role: code=%d stderr=%q (want code 1 and %q)", code, errOut, want)
 	}

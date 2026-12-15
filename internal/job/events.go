@@ -39,7 +39,7 @@ var eventTypes = map[string]bool{
 	"amend_received": true, "decision": true, "decision_acked": true,
 	"timeout_warning": true, "blocked_warning": true, "failure": true, "note": true, "terminal": true,
 	"cleanup": true, "delivery_uncertain": true, "control_held": true,
-	"workspace_closed": true, "folder_retained": true, "needs_attention": true,
+	"workspace_closed": true, "folder_retained": true, "needs_attention": true, "close_watch": true,
 }
 
 var refKeys = map[string]bool{

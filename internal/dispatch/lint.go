@@ -634,13 +634,26 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, result.UnseenPaths...)
 		}
 	}
-	// Warning only: Owned item warnings are never added to UnseenPaths, so
-	// brief_lint=strict cannot refuse them. The only filesystem check is one
-	// os.Stat per bare name at the worktree root; the tree is never listed.
-	// Without a known tree the warnings stay silent.
+	// SOH-634: a bare Owned name resolves against the tracked files of the
+	// lint tree (one `git ls-files` listing, argv only). One candidate is an
+	// informative warning line, never a refusal; zero or several candidates
+	// are a fault on the MissingMessage channel (warn warns, strict
+	// refuses). Without a known tree, or when git cannot list it, the
+	// warnings stay as they were: one os.Stat per bare name at the root.
 	ownedLines := ownedBriefSectionLines(body, aliases)
 	if lintTree != "" {
-		result.Warnings = append(result.Warnings, ownedItemLintWarnings(brief, lintTree, ownedLines)...)
+		ownedWarnings, ownedFaults := ownedItemLintWarnings(brief, lintTree, ownedLines, env)
+		result.Warnings = append(result.Warnings, ownedWarnings...)
+		for _, fault := range ownedFaults {
+			if options.ReadOnly || options.PathsOnly {
+				result.Warnings = append(result.Warnings, fault)
+			} else {
+				if result.MissingMessage != "" {
+					result.MissingMessage += "; "
+				}
+				result.MissingMessage += fault
+			}
+		}
 	}
 	if options.PathsOnly {
 		return result
@@ -1201,24 +1214,83 @@ func briefHeadingLevel(line string) int {
 	return level
 }
 
-func ownedItemLintWarnings(brief, tree string, lines []string) []string {
+// ownedItemLintWarnings returns the Owned item warnings and the bare-name
+// faults of one brief (SOH-634). A bare name absent at the root resolves
+// against the tracked files of the tree through gittree.OwnedBareCandidates
+// (git ls-files, argv only, the cleaned Git environment): exactly one
+// candidate is an informative warning line naming the resolved path; zero
+// candidates keep the root fault with "no candidate" and several name
+// every candidate (up to 10, then …). Both faults ride the caller's strict
+// channel. When git cannot list the tree, the check falls back to the
+// historical root stat warning, which never refuses. A file at the root
+// counts as a candidate, and a directory at the root is folder scope.
+func ownedItemLintWarnings(brief, tree string, lines []string, env platform.Env) (warnings, faults []string) {
 	messages := gittree.OwnedItemLintMessages(lines, tree)
 	bareNames := gittree.OwnedBareNames(lines, tree)
-	out := make([]string, 0, len(messages)+len(bareNames))
+	warnings = make([]string, 0, len(messages)+len(bareNames))
 	for _, message := range messages {
-		out = append(out, fmt.Sprintf("brief %s: Owned files item %s", brief, message))
+		warnings = append(warnings, fmt.Sprintf("brief %s: Owned files item %s", brief, message))
 	}
 	// A declared tree that does not exist is not a usable worker tree:
 	// checking bare names against it would warn on every name. One stat of
 	// the tree itself guards that case without listing it.
-	if info, err := os.Stat(tree); err == nil && info.IsDir() {
-		for _, name := range bareNames {
-			if _, err := os.Stat(filepath.Join(tree, name)); err != nil {
-				out = append(out, fmt.Sprintf("brief %s: Owned files item '%s' is not a file at the worktree root; write its path from the root", brief, name))
+	if info, err := os.Stat(tree); err != nil || !info.IsDir() {
+		return warnings, faults
+	}
+	var tracked []string
+	trackedOK := false
+	listed := false
+	for _, name := range bareNames {
+		rootInfo, rootErr := os.Stat(filepath.Join(tree, name))
+		if rootErr == nil && rootInfo.IsDir() {
+			continue // a root directory is folder scope, as recorded
+		}
+		if !listed {
+			tracked, trackedOK = gittree.TrackedFiles(env, tree)
+			listed = true
+		}
+		if !trackedOK {
+			if rootErr != nil {
+				warnings = append(warnings, fmt.Sprintf("brief %s: Owned files item '%s' is not a file at the worktree root; write its path from the root", brief, name))
 			}
+			continue
+		}
+		candidates := gittree.BareNameCandidates(tracked, name)
+		if rootErr == nil && !containsString(candidates, name) {
+			candidates = append([]string{name}, candidates...)
+		}
+		switch len(candidates) {
+		case 1:
+			if candidates[0] != name {
+				warnings = append(warnings, fmt.Sprintf("brief %s: Owned files: '%s' resolved to %s", brief, name, candidates[0]))
+			}
+		case 0:
+			faults = append(faults, fmt.Sprintf("brief %s: Owned files item '%s' is not a file at the worktree root; write its path from the root (no candidate named '%s' in the tracked tree)", brief, name, name))
+		default:
+			faults = append(faults, fmt.Sprintf("brief %s: Owned files item '%s' is ambiguous; candidates: %s", brief, name, bareCandidateList(candidates)))
 		}
 	}
-	return out
+	return warnings, faults
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+// bareCandidateList names the candidates of an ambiguous bare Owned name:
+// up to 10, then ….
+func bareCandidateList(candidates []string) string {
+	listed := candidates
+	ellipsis := ""
+	if len(listed) > 10 {
+		listed, ellipsis = listed[:10], ", …"
+	}
+	return strings.Join(listed, ", ") + ellipsis
 }
 
 // SOH-597 (stage 1): the scope lines of a dispatch brief — Scope query:,

@@ -72,6 +72,90 @@ func runStatusJSON(t *testing.T, cfg RunConfig) (string, statusDocJSON) {
 	return raw, doc
 }
 
+// parsedStatusText is the text status output split by column: the
+// holder and waiting tables, each row aligned with its headers.
+// Column boundaries come from the header line's column starts (the
+// tabwriter alignment), so a cell containing spaces (SINCE) stays
+// one cell, unlike strings.Fields.
+type parsedStatusText struct {
+	holderHeaders  []string
+	holders        [][]string
+	waitingHeaders []string
+	waiting        [][]string
+}
+
+func statusColumnStarts(header string) ([]string, []int) {
+	headers := strings.Fields(header)
+	starts := make([]int, len(headers))
+	off := 0
+	for i, h := range headers {
+		idx := strings.Index(header[off:], h)
+		if idx < 0 {
+			starts[i] = off
+			continue
+		}
+		starts[i] = off + idx
+		off = starts[i] + len(h)
+	}
+	return headers, starts
+}
+
+func statusRowCells(line string, starts []int) []string {
+	if len(line) < starts[len(starts)-1] {
+		line += strings.Repeat(" ", starts[len(starts)-1]-len(line))
+	}
+	cells := make([]string, len(starts))
+	for i, start := range starts {
+		end := len(line)
+		if i+1 < len(starts) {
+			end = starts[i+1]
+		}
+		cells[i] = strings.TrimSpace(line[start:end])
+	}
+	return cells
+}
+
+func parseStatusText(t *testing.T, text string) parsedStatusText {
+	t.Helper()
+	var parsed parsedStatusText
+	var starts []int
+	inWaiting := false
+	for _, line := range strings.Split(text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "SLOT\t") || strings.HasPrefix(line, "SLOT "):
+			parsed.holderHeaders, starts = statusColumnStarts(line)
+			inWaiting = false
+		case strings.HasPrefix(line, "POS\t") || strings.HasPrefix(line, "POS "):
+			parsed.waitingHeaders, starts = statusColumnStarts(line)
+			inWaiting = true
+		case strings.TrimSpace(line) == "" || strings.HasPrefix(line, "waiting:") || strings.HasPrefix(line, "* aged"):
+			starts = nil
+		case starts != nil && !inWaiting:
+			parsed.holders = append(parsed.holders, statusRowCells(line, starts))
+		case starts != nil && inWaiting:
+			parsed.waiting = append(parsed.waiting, statusRowCells(line, starts))
+		}
+	}
+	if parsed.holderHeaders == nil {
+		t.Fatalf("status text=%q, want a SLOT header row", text)
+	}
+	return parsed
+}
+
+func statusCell(t *testing.T, headers, row []string, name string) string {
+	t.Helper()
+	for i, h := range headers {
+		if h == name {
+			if i >= len(row) {
+				t.Fatalf("row %v has no %s cell", row, name)
+			}
+			return row[i]
+		}
+	}
+	t.Fatalf("headers %v have no %s column", headers, name)
+	return ""
+}
+
 // E1: a missing queue directory is an empty queue, and status creates
 // nothing (no directory, no lock files).
 func TestStatusEmptyMissingDir(t *testing.T) {
@@ -312,13 +396,39 @@ func TestStatusHolderAndWaiters(t *testing.T) {
 		t.Fatalf("status text code=%d stderr=%q", code, errBuf.String())
 	}
 	text := out.String()
-	for _, want := range []string{"SLOT", "STATE", "PRIORITY", "LABEL", "PROJECT", "PID", "SINCE", "held", "status-holder", "e2e", "POS", "AGE", "wait-release", "wait-normal", "release", "normal"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("status text=%q, want %q", text, want)
-		}
+	parsed := parseStatusText(t, text)
+	if strings.Join(parsed.holderHeaders, " ") != "SLOT STATE PRIORITY LABEL PROJECT PID SINCE" {
+		t.Fatalf("holder headers=%v, want SLOT STATE PRIORITY LABEL PROJECT PID SINCE", parsed.holderHeaders)
 	}
-	if strings.Index(text, "wait-release") > strings.Index(text, "wait-normal") {
-		t.Fatalf("status text=%q, release waiter must precede normal", text)
+	if len(parsed.holders) != 1 {
+		t.Fatalf("holder rows=%v, want exactly one", parsed.holders)
+	}
+	row := parsed.holders[0]
+	cell := func(name string) string { return statusCell(t, parsed.holderHeaders, row, name) }
+	if cell("SLOT") != "0" || cell("STATE") != "held" || cell("PRIORITY") != "e2e" || cell("LABEL") != "status-holder" {
+		t.Fatalf("holder row=%v, want 0 held e2e status-holder in their columns", row)
+	}
+	if cell("PROJECT") != h.Project || cell("PID") != strconv.Itoa(h.PID) {
+		t.Fatalf("holder row=%v, want PROJECT/PID of %+v", row, h)
+	}
+	if since := cell("SINCE"); !strings.Contains(since, " (") || !strings.HasSuffix(since, ")") {
+		t.Fatalf("SINCE cell=%q, want '<time> (<age>)'", since)
+	}
+	if strings.Join(parsed.waitingHeaders, " ") != "POS PRIORITY LABEL PROJECT PID AGE" {
+		t.Fatalf("waiting headers=%v, want POS PRIORITY LABEL PROJECT PID AGE", parsed.waitingHeaders)
+	}
+	if len(parsed.waiting) != 2 {
+		t.Fatalf("waiting rows=%v, want two", parsed.waiting)
+	}
+	for i, wrow := range parsed.waiting {
+		w := doc.Waiting[i]
+		wcell := func(name string) string { return statusCell(t, parsed.waitingHeaders, wrow, name) }
+		if wcell("POS") != strconv.Itoa(w.Position) || wcell("PRIORITY") != w.Priority || wcell("LABEL") != w.Label || wcell("PROJECT") != w.Project || wcell("PID") != strconv.Itoa(w.PID) {
+			t.Fatalf("waiting row %d=%v, want %+v in its columns (release before normal)", i, wrow, w)
+		}
+		if _, err := time.ParseDuration(wcell("AGE")); err != nil {
+			t.Fatalf("waiting row %d AGE=%q: %v", i, wcell("AGE"), err)
+		}
 	}
 	if strings.Contains(text, qdir) {
 		t.Fatalf("status text=%q leaks the queue path", text)

@@ -5,6 +5,8 @@ package job
 // and fake monotonic nows, so no real time elapses.
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -193,4 +195,203 @@ func TestCloseWatchResetsWhenThePanesLeave(t *testing.T) {
 	// needs_attention (41 minutes of the old episode cannot leak in).
 	out, _ = closeWatchStep(panes, job, base.Add(100*time.Minute), closeWatchTestWait, next)
 	wantCloseOutcome(t, out, CloseWatchWait, "")
+}
+
+// closeWatchEventSupervisor wires a Supervisor over a temp-dir store for
+// closeWatchMayClose event tests: the one-minute human-input wait and
+// poll, the fake clock, and a friction sink.
+func closeWatchEventSupervisor(t *testing.T, herdr herdrWorkspaces) (*Supervisor, *Store, *[]string) {
+	t.Helper()
+	root := t.TempDir()
+	clock := &fakeClock{now: time.Date(2026, 10, 9, 10, 0, 0, 0, time.FixedZone("-03:00", -3*3600))}
+	store := Open(root)
+	store.Clock = clock
+	if _, err := store.Start("job-1", []byte(supTestBrief)); err != nil {
+		t.Fatal(err)
+	}
+	var friction []string
+	sup := &Supervisor{
+		Store:    store,
+		ID:       "job-1",
+		Clock:    clock,
+		Poll:     time.Minute,
+		Herdr:    herdr,
+		Friction: func(message string) { friction = append(friction, message) },
+	}
+	return sup, store, &friction
+}
+
+func closeWatchTestState() State {
+	return State{WorkspaceID: "ws-1", RootPane: "pane-root", HumanInputMin: 1}
+}
+
+func closeWatchMotivos(t *testing.T, store *Store) []string {
+	t.Helper()
+	page, err := store.Events("job-1", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, event := range page.Events {
+		if event.Tipo == "close_watch" {
+			out = append(out, event.Refs["motivo"])
+		}
+	}
+	return out
+}
+
+func countEventTipo(events []Event, tipo string) int {
+	n := 0
+	for _, event := range events {
+		if event.Tipo == tipo {
+			n++
+		}
+	}
+	return n
+}
+
+// TestCloseWatchEventClosedAfterWaits proves E1 and E4: a quiet foreign
+// pane makes the watch wait on polls and then close, appending exactly
+// one close_watch with motivo closed (never one per poll).
+func TestCloseWatchEventClosedAfterWaits(t *testing.T) {
+	herdr := &fakeHerdr{}
+	herdr.PanesFn = func(call int) []herdrPane {
+		return []herdrPane{{"pane-root", 1}, {"pane-x", 7}}
+	}
+	sup, store, friction := closeWatchEventSupervisor(t, herdr)
+	if !sup.closeWatchMayClose(closeWatchTestState(), nil, map[string]bool{"pane-root": true}, true) {
+		t.Fatalf("closeWatchMayClose = false, want true (quiet pane closes)\nfriction = %v", *friction)
+	}
+	if herdr.PanesCalls < 2 {
+		t.Fatalf("panes calls = %d, want at least 2 (a wait poll before the close)", herdr.PanesCalls)
+	}
+	if got := closeWatchMotivos(t, store); len(got) != 1 || got[0] != "closed" {
+		t.Fatalf("close_watch motivos = %v, want exactly [closed]", got)
+	}
+	page, err := store.Events("job-1", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending := pendingDecisions(page.Events, 0); len(pending) != 0 {
+		t.Fatalf("pending decisions = %v, want none (close_watch is not a decision)", pending)
+	}
+}
+
+// TestCloseWatchEventNeedsAttention proves E2: a pane changing to the cap
+// keeps the workspace open, appending close_watch needs_attention plus
+// the existing needs_attention human_input, exactly once each.
+func TestCloseWatchEventNeedsAttention(t *testing.T) {
+	herdr := &fakeHerdr{}
+	herdr.PanesFn = func(call int) []herdrPane {
+		return []herdrPane{{"pane-root", 1}, {"pane-x", call}}
+	}
+	sup, store, _ := closeWatchEventSupervisor(t, herdr)
+	if sup.closeWatchMayClose(closeWatchTestState(), nil, map[string]bool{"pane-root": true}, true) {
+		t.Fatal("closeWatchMayClose = true, want false (changing pane to the cap)")
+	}
+	if got := closeWatchMotivos(t, store); len(got) != 1 || got[0] != "needs_attention" {
+		t.Fatalf("close_watch motivos = %v, want exactly [needs_attention]", got)
+	}
+	page, err := store.Events("job-1", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countEventTipo(page.Events, "needs_attention"); n != 1 {
+		t.Fatalf("needs_attention events = %d, want 1", n)
+	}
+	for _, event := range page.Events {
+		if event.Tipo == "needs_attention" && event.Refs["motivo"] != "human_input" {
+			t.Fatalf("needs_attention motivo = %q, want human_input", event.Refs["motivo"])
+		}
+	}
+}
+
+// TestCloseWatchEventNoWatchExits proves E3: each no-watch exit closes,
+// keeps its friction line, and appends close_watch with its motivo.
+func TestCloseWatchEventNoWatchExits(t *testing.T) {
+	t.Run("no_pane_list", func(t *testing.T) {
+		sup, store, friction := closeWatchEventSupervisor(t, &noPanesHerdr{})
+		if !sup.closeWatchMayClose(closeWatchTestState(), nil, map[string]bool{"pane-root": true}, true) {
+			t.Fatal("closeWatchMayClose = false, want true (no pane list closes without the watch)")
+		}
+		if got := closeWatchMotivos(t, store); len(got) != 1 || got[0] != "no_pane_list" {
+			t.Fatalf("close_watch motivos = %v, want exactly [no_pane_list]", got)
+		}
+		found := false
+		for _, line := range *friction {
+			if strings.Contains(line, "has no pane list") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("friction = %v, want the no-pane-list line", *friction)
+		}
+	})
+	t.Run("no_roster", func(t *testing.T) {
+		sup, store, friction := closeWatchEventSupervisor(t, &fakeHerdr{})
+		if !sup.closeWatchMayClose(closeWatchTestState(), nil, nil, false) {
+			t.Fatal("closeWatchMayClose = false, want true (unreadable roster closes without the watch)")
+		}
+		if got := closeWatchMotivos(t, store); len(got) != 1 || got[0] != "no_roster" {
+			t.Fatalf("close_watch motivos = %v, want exactly [no_roster]", got)
+		}
+		found := false
+		for _, line := range *friction {
+			if strings.Contains(line, "roster could not be read") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("friction = %v, want the roster line", *friction)
+		}
+	})
+	t.Run("pane_list_failed", func(t *testing.T) {
+		herdr := &fakeHerdr{PanesErr: errors.New("the pane list failed")}
+		sup, store, friction := closeWatchEventSupervisor(t, herdr)
+		if !sup.closeWatchMayClose(closeWatchTestState(), nil, map[string]bool{"pane-root": true}, true) {
+			t.Fatal("closeWatchMayClose = false, want true (failed pane list closes without the watch)")
+		}
+		if got := closeWatchMotivos(t, store); len(got) != 1 || got[0] != "pane_list_failed" {
+			t.Fatalf("close_watch motivos = %v, want exactly [pane_list_failed]", got)
+		}
+		found := false
+		for _, line := range *friction {
+			if strings.Contains(line, "pane list failed") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("friction = %v, want the pane-list-failed line", *friction)
+		}
+	})
+}
+
+// TestCloseWatchEventAppendFailureKeepsDecision proves E5: a failing
+// append of the close_watch event is friction and never changes the
+// decision.
+func TestCloseWatchEventAppendFailureKeepsDecision(t *testing.T) {
+	oldAppend := appendEventFn
+	appendEventFn = func(dir string, now time.Time, in EventIn) (Event, error) {
+		if in.Tipo == "close_watch" {
+			return Event{}, errors.New("close watch append failed")
+		}
+		return oldAppend(dir, now, in)
+	}
+	t.Cleanup(func() { appendEventFn = oldAppend })
+	sup, store, friction := closeWatchEventSupervisor(t, &fakeHerdr{})
+	if !sup.closeWatchMayClose(closeWatchTestState(), nil, map[string]bool{"pane-root": true}, true) {
+		t.Fatal("closeWatchMayClose = false, want true (the append failure must not change the close decision)")
+	}
+	if got := closeWatchMotivos(t, store); len(got) != 0 {
+		t.Fatalf("close_watch motivos = %v, want none (the append failed)", got)
+	}
+	found := false
+	for _, line := range *friction {
+		if strings.Contains(line, "close watch append failed") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("friction = %v, want the append-failure line", *friction)
+	}
 }

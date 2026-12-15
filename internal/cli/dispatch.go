@@ -2209,7 +2209,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				// showing it (a codex right after spawn --fresh): the blocking dispatch
 				// records the marker and the warning as --no-wait does, then waits for
 				// the report the way soho wait would, which reads that marker.
-				markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, true, false)
+				markNotReceivedWithRole(agent, role, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, true, false)
 				warnNotReceived(agent, whyWorkingNoEvidence, true, true, false)
 			} else if st := readState(svc, agent, transport.Call{Timeout: herdr.Timeout}); !(nonEmpty(report) || ((st.State == "working" || st.State == "blocked") && preSeq != "" && st.Seq != "" && preSeq != st.Seq)) {
 				status = "queued"
@@ -3359,7 +3359,7 @@ func reviewGuardEqualSuppression(f dispatch.ReviewWorktreeFinding) string {
 
 func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking, held bool, why string, knownSeq ...string) int {
 	_ = lane
-	markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, held, knownSeq...)
+	markNotReceivedWithRole(agent, role, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, held, knownSeq...)
 	// SOH-532: when the worker's screen shows a provider key error, the
 	// not-received result names it: a `cause` field and a stderr line with
 	// the last such line of the screen. One visible read through the same
@@ -3497,9 +3497,20 @@ func piSelectorMessage(agent, terminal string) string {
 // waitpkg.PromptHoldMarker where a prompt path could occur: the shared
 // parser stops there before the pointer fallback, so no later wait sends
 // Enter for the held review while the marker keeps its ordinary shape.
+// markNotReceived is the pre-SOH-651 entry, kept only for the caller in
+// dispatch_author_scratch_test.go (outside this slice's owned files),
+// which has no resolved attempt role: it reads the role recorded on the
+// sidecar at the path. Every dispatch path uses markNotReceivedWithRole
+// with the role the dispatch itself resolved (SOH-651): on the legacy
+// transport two concurrent dispatches can share one sidecar path, and
+// the rewrite must never take the other dispatch's role from the path.
 func markNotReceived(agent, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA string, env platform.Env, wasWorking, held bool, knownSeq ...string) {
+	markNotReceivedWithRole(agent, dispatchSidecarRole(sidecar), composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, held, knownSeq...)
+}
+
+func markNotReceivedWithRole(agent, role, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA string, env platform.Env, wasWorking, held bool, knownSeq ...string) {
 	cwd, _ := os.Getwd()
-	if err := writeDispatchSidecarWithAuthorContext(dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}, sidecar, kind, model, effort, taskReport, briefSHA, "accepted", "not-received", session); err != nil {
+	if err := writeDispatchSidecarWithAuthorContext(dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}, sidecar, kind, model, effort, taskReport, briefSHA, "accepted", "not-received", session, role); err != nil {
 		core.Warn(fmt.Sprintf("could not record the not-received arrival in the attempt sidecar %s: %s; the dispatch result stands", sidecar, dispatchCauseOrUnknown(err)), frictionLogPath, "dispatch")
 	}
 	// One state read through the transport, rendered with the same rendering

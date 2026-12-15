@@ -572,11 +572,15 @@ func TestNudgePersistedCounterSharedAcrossWaits(t *testing.T) {
 		nudgeSendRule(),
 	)
 	f.env["SOHO_NUDGE_MAX"] = "1"
-	// The first wait (the foreground one): the push goes out once and the
-	// wait keeps watching until its own timeout.
-	code, out, stderr := f.runWait(t, true, 60*1000)
-	if code != 9 {
-		t.Fatalf("code=%d out=%q stderr=%q, want the keep-watching timeout exit 9", code, out, stderr)
+	// The first wait (the foreground one): the push goes out once and,
+	// the budget spent, the next stop settles it stalled. The budget must
+	// outlast the polls that reach the push (SOH-616): the fake clock
+	// advances one minute per poll and the send is bounded by the
+	// remaining budget, so a 60s budget would already be spent when the
+	// push comes due.
+	code, out, stderr := f.runWait(t, true, 10*60*1000)
+	if code != 6 || !strings.Contains(out, `"cause":"stalled after 1 nudges"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the stalled settlement exit 6 after the one push", code, out, stderr)
 	}
 	if len(nudgeSends(t, f)) != 1 {
 		t.Fatalf("sends=%d, want the one push of the first wait", len(nudgeSends(t, f)))
@@ -609,9 +613,9 @@ func TestNudgePersistedCounterSharedAcrossWaits(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.sd, "task-worker"), []byte("implementer: SOH-588 next task\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, stderr = f.runWait(t, true, 60*1000)
-	if code != 9 {
-		t.Fatalf("code=%d out=%q stderr=%q, want the keep-watching timeout exit 9", code, out, stderr)
+	code, out, stderr = f.runWait(t, true, 10*60*1000)
+	if code != 6 || !strings.Contains(out, `"cause":"stalled after 1 nudges"`) {
+		t.Fatalf("code=%d out=%q stderr=%q, want the new task's push then its stalled settlement exit 6", code, out, stderr)
 	}
 	sends := nudgeSends(t, f)
 	if len(sends) != 2 {
@@ -874,13 +878,13 @@ func TestNudgeConcurrentWaitsSendExactlyOne(t *testing.T) {
 	// The first wait reads the counter, decides the push and enters Send —
 	// holding the lock across the whole sequence.
 	go func() {
-		p, s, h := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc)
+		p, s, h := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(time.Minute))
 		doneA <- nudgeResult{p, s, h}
 	}()
 	<-r.arrived
 	// The second wait evaluates while the first is mid-push.
 	go func() {
-		p, s, h := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc)
+		p, s, h := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(time.Minute))
 		doneB <- nudgeResult{p, s, h}
 	}()
 	// Its result is collected here: the lock turns it away at once, so
@@ -1101,6 +1105,75 @@ func TestNudgeHoldsUntilThePushIsDue(t *testing.T) {
 	}
 	if code != 6 || !strings.Contains(out, `"cause":"stalled after 1 nudges"`) {
 		t.Fatalf("code=%d out=%q, want exit 6 stalled after the one push", code, out)
+	}
+}
+
+// slowNudgeRuntime is the fake transport of the SOH-616 test: Send sleeps
+// far longer than the wait's remaining time but honors the caller's
+// context, the way the real transports run their CLI under it.
+type slowNudgeRuntime struct {
+	transport.Transport
+	sawDeadline bool
+}
+
+func (r *slowNudgeRuntime) Send(ctx context.Context, _ transport.Target, _ transport.Send, _ transport.Call) transport.Reply[string] {
+	_, r.sawDeadline = ctx.Deadline()
+	select {
+	case <-ctx.Done():
+		return transport.Reply[string]{Err: &transport.Failure{Kind: transport.FailureUnavailable, Message: "context deadline exceeded"}}
+	case <-time.After(5 * time.Second):
+		return transport.Reply[string]{Valid: true}
+	}
+}
+
+// TestNudgeSendBoundedByTheWaitDeadline is SOH-616 (E2): the stalled-worker
+// push must not run past the wait's timeout when sending is slow. The fake
+// transport's send sleeps 5s unless its context expires; with 250ms of wait
+// budget left the settlement evaluation returns promptly (the expired send
+// reads as a refusal: push kept watching, no budget consumed), so the wait
+// loop's own deadline check produces the normal timeout result right after.
+func TestNudgeSendBoundedByTheWaitDeadline(t *testing.T) {
+	sd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sd, "wait"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte("worker\tp0a\tclaude\timplementer\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "task-worker"), []byte("implementer: SOH-616 nudge\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "wait", "worker.since"), []byte(strconv.FormatInt(time.Now().Unix()-200, 10)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldFriction := frictionLogFile
+	SetFrictionLogFile(filepath.Join(t.TempDir(), "friction.log"))
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, stderr bytes.Buffer
+	platform.Stdout, platform.Stderr = &out, &stderr
+	t.Cleanup(func() {
+		SetFrictionLogFile(oldFriction)
+		platform.Stdout, platform.Stderr = oldOut, oldErr
+	})
+	env := platform.Env{"SOHO_NUDGE_MAX": "1"}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	r := &slowNudgeRuntime{}
+	svc := transport.Services{Runtime: r}
+	report := filepath.Join(sd, "report.md")
+	started := time.Now()
+	push, stalled, hold := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(250*time.Millisecond))
+	elapsed := time.Since(started)
+	if elapsed > 3*time.Second {
+		t.Fatalf("the settlement evaluation took %v with 250ms of wait budget left, want it bounded by the wait deadline (timeout plus a small margin)", elapsed)
+	}
+	if !r.sawDeadline {
+		t.Fatal("the send context carried no deadline; the nudge must be bounded by the wait's remaining time")
+	}
+	if !push || stalled != 0 || hold {
+		t.Fatalf("nudgeAtSettlement = (%v, %d, %v), want the kept-watching push outcome of an expired send", push, stalled, hold)
+	}
+	if count, _, _ := nudgeState(sd, "worker", "task"); count != 0 {
+		t.Fatalf("nudges count=%d, want 0: the expired send consumed no budget", count)
 	}
 }
 

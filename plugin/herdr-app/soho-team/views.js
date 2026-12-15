@@ -80,10 +80,13 @@ function roleRow(app, row, group, t, cx, origin, { narrow = false, list = false 
   const key = `role-${row.role}`;
   const name = div().id(`${key}-name`).min_w(0).flex_1().truncate()
     .text_size(TEXT.small).text_color(t.foreground).child(row.role);
-  const meta = list
-    ? div().min_w(0).flex_1().truncate().text_size(TEXT.caption).text_color(t.dim)
-      .child(`${row.kind ?? ""} · ${M.shortModel(row.model)}`)
-    : div();
+  const originInfo = M.roleOrigin(row);
+  const layerLabel = M.roleLayerLabel(originInfo.layer);
+  const metaText = originInfo.inherits
+    ? "herda"
+    : `${row.kind ?? ""} · ${M.shortModel(row.model)}${layerLabel ? ` · ${layerLabel}` : ""}`;
+  const meta = div().min_w(0).flex_1().truncate().text_size(TEXT.caption).text_color(t.dim)
+    .child(metaText);
   const controls = h_flex().flex_none().gap(6).items_center()
     .child(div().min_w(72).px(4).text_size(TEXT.caption).text_color(t.muted).child(M.modeLabel(row.mode)))
     .child(effortCell(app, row, group, t, cx, origin));

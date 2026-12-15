@@ -223,6 +223,7 @@ type TestLayersResult struct {
 	Fail     int
 	NotRun   int
 	Blocked  int
+	CIOnly   int
 	NA       int
 	Unmarked int
 	// FirstUnmarked is the first list line of the section that has no
@@ -233,8 +234,8 @@ type TestLayersResult struct {
 }
 
 // TestLayers parses the report's ## Test layers section, outside fenced code
-// blocks: one line per layer in the exact form `- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a`;
-// FAIL, NOT RUN and BLOCKED need a reason with at least one letter or digit
+// blocks: one line per layer in the exact form `- <layer>: PASS|FAIL|NOT RUN|BLOCKED|CI-only|n/a`;
+// FAIL, NOT RUN, BLOCKED and CI-only need a reason with at least one letter or digit
 // after ": ", ". ", " — ", " – " or " (", and PASS and n/a accept an ignored note
 // after the same separators. A parenthesized text closes with ")". Any
 // other list line in the section is unmarked, and the section ends at the
@@ -323,6 +324,11 @@ func parseLayerLine(trim string, out *TestLayersResult) bool {
 	switch result {
 	case "PASS":
 		out.Pass++
+	case "CI-only":
+		if !layerReasonOK(reason) {
+			return false
+		}
+		out.CIOnly++
 	case "n/a":
 		out.NA++
 	case "FAIL", "NOT RUN", "BLOCKED":
@@ -347,7 +353,7 @@ func parseLayerLine(trim string, out *TestLayersResult) bool {
 // parenthesized text is the note or the reason, and it closes with ")". Free
 // text without a separator is not the form.
 func matchLayerResult(rest string) (result, reason string, ok bool) {
-	for _, candidate := range []string{"NOT RUN", "PASS", "FAIL", "BLOCKED", "n/a"} {
+	for _, candidate := range []string{"NOT RUN", "PASS", "FAIL", "BLOCKED", "CI-only", "n/a"} {
 		if rest == candidate || rest == candidate+"." {
 			return candidate, "", true
 		}
@@ -384,10 +390,16 @@ func layerRefusalReason(line string) string {
 	}
 	rest := strings.TrimSpace(body[idx+2:])
 	result, reason, ok := matchLayerResult(rest)
+	if ok && result == "CI-only" && !layerReasonOK(reason) {
+		return "no reason after CI-only"
+	}
 	if ok && (result == "FAIL" || result == "NOT RUN" || result == "BLOCKED") && !layerReasonOK(reason) {
 		return "no reason after FAIL/NOT RUN/BLOCKED"
 	}
 	if !ok {
+		if rest == "CI-only:" {
+			return "no reason after CI-only"
+		}
 		for _, result := range []string{"FAIL", "NOT RUN", "BLOCKED"} {
 			if rest == result+":" {
 				return "no reason after FAIL/NOT RUN/BLOCKED"
