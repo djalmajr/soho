@@ -51,7 +51,7 @@ func TestLintReadOnlyRoleReportsEditConflict(t *testing.T) {
 	}
 	write := func(name, owned, typeLine string) string {
 		p := filepath.Join(root, name)
-		body := typeLine + "# Goal\nSurvey.\n# Expected result\nDone.\n# Owned files\n" + owned + "\n# Forbidden\nNo commit/push.\n# Report\nDone.\n"
+		body := typeLine + "# Goal\nSurvey.\n# Expected result\nDone.\n# Owned files\n" + owned + "\n# Forbidden\nNo commit/push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}

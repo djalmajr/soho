@@ -40,7 +40,7 @@ func Items(text string) []Item {
 		}
 		marks := classifyLine(raw)
 		text := strings.TrimSpace(strings.TrimRight(raw, "\r"))
-		for _, mark := range []string{"partial", "env", "done", "skipped"} {
+		for _, mark := range []string{"partial", "env", "decision", "done", "skipped"} {
 			if marks[mark] {
 				items = append(items, Item{Line: index + 1, Mark: mark, Text: text})
 			}
@@ -51,8 +51,9 @@ func Items(text string) []Item {
 
 // classifyLine is the one per-line item classification: the marks a line
 // carries in item position, using exactly the marker and position rules
-// PartialCount and EnvCount apply. partial and env may both be set; done and
-// skipped are exclusive, and a line naming both yields no mark at all.
+// PartialCount, EnvCount and DecisionCount apply. partial, env and decision
+// may be set together; done and skipped are exclusive, need no other mark,
+// and a line naming both yields no mark at all.
 func classifyLine(raw string) map[string]bool {
 	marks := map[string]bool{}
 	line := lowerASCII(raw)
@@ -74,7 +75,10 @@ func classifyLine(raw string) map[string]bool {
 		}
 		break
 	}
-	if !marks["partial"] && !marks["env"] {
+	if markerPositioned(line, decisionMarker) {
+		marks["decision"] = true
+	}
+	if !marks["partial"] && !marks["env"] && !marks["decision"] {
 		if markerPositioned(line, doneMarker) {
 			marks["done"] = true
 		} else if markerPositioned(line, skippedMarker) {

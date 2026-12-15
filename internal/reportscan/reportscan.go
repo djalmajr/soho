@@ -18,7 +18,8 @@ var (
 	envMarker           = regexp.MustCompile("[`*]*\\[env\\][`*]*")
 	doneMarker          = regexp.MustCompile("[`*]*\\[done\\][`*]*")
 	skippedMarker       = regexp.MustCompile("[`*]*\\[skipped\\][`*]*")
-	anyItemState        = regexp.MustCompile(`\[(?:done|partial|env|skipped)\]`)
+	decisionMarker      = regexp.MustCompile("[`*]*\\[decision\\][`*]*")
+	anyItemState        = regexp.MustCompile(`\[(?:done|partial|env|skipped|decision)\]`)
 	stateBefore         = regexp.MustCompile(`^[ \t]*(?:[-*+][ \t]+|[0-9]+\.[ \t]+|#{1,6}[ \t]+|>[ \t]*|\[[ xX]\][ \t]+)?[ \t]*$`)
 	cellBefore          = regexp.MustCompile(`\|[ \t]*$`)
 	cellAfter           = regexp.MustCompile(`^[ \t]*(?:\||$)`)
@@ -33,6 +34,7 @@ var (
 	// (four is code), an optional closing sequence, and an empty title
 	// allowed. Setext headings are not recognized (R572).
 	limitHeadingRE   = regexp.MustCompile(`^ {0,3}(#{1,2})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$`)
+	listItemRE       = regexp.MustCompile(`^(?:[-*+][ \t]+|[0-9]+[.)][ \t]+)`)
 	layerBulletRE    = regexp.MustCompile(`^[-*+][ \t]+`)
 	ruledOutBulletRE = regexp.MustCompile(`^[-*+][ \t]+`)
 	layerNumberRE    = regexp.MustCompile(`^[0-9]+[.)][ \t]+`)
@@ -103,14 +105,23 @@ func blockedNoneFile(file string) bool {
 // PartialCount counts report lines that state a [partial] item outside fenced
 // code blocks. A line counts at most once.
 func PartialCount(text string) int {
-	partial, _ := limitCounts(text)
+	partial, _, _ := limitCounts(text)
 	return partial
 }
 
 // EnvCount counts reason-bearing environment limitations in item positions.
 func EnvCount(text string) int {
-	_, env := limitCounts(text)
+	_, env, _ := limitCounts(text)
 	return env
+}
+
+// DecisionCount counts report lines that state a [decision] item outside
+// fenced code blocks (SOH-439): an open decision for the owner or the
+// orchestrator, counted apart from partial and env. A line counts at most
+// once.
+func DecisionCount(text string) int {
+	_, _, decision := limitCounts(text)
+	return decision
 }
 
 type reportSection uint8
@@ -131,12 +142,23 @@ type sectionWalker struct {
 	fenceChar  byte
 	fenceLen   int
 	inComment  bool
+	inListItem bool
 	section    reportSection
 	hiddenLine bool
 }
 
 func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 	w.hiddenLine = false
+	// The HTML comment state is tracked before fences (SOH-491): a fence
+	// opener inside a comment that later closes hides nothing, so no fence
+	// opens while a comment is open.
+	if w.inComment {
+		w.hiddenLine = true
+		if strings.Contains(raw, "-->") {
+			w.inComment = false
+		}
+		return w.section, true
+	}
 	if open := fenceOpen.FindStringSubmatch(raw); !w.inFence && open != nil {
 		w.inFence, w.fenceChar, w.fenceLen = true, open[1][0], len(open[1])
 		return w.section, false
@@ -147,19 +169,28 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 		}
 		return w.section, false
 	}
-	hidden := w.inComment
-	if w.inComment {
-		if strings.Contains(raw, "-->") {
-			w.inComment = false
-		}
-	} else if at := strings.Index(raw, "<!--"); at >= 0 && !strings.Contains(raw[at+4:], "-->") {
+	if at := strings.Index(raw, "<!--"); at >= 0 && !strings.Contains(raw[at+4:], "-->") {
 		w.inComment = true
 	}
-	w.hiddenLine = hidden
-	if hidden {
+	line := strings.TrimRight(raw, "\r")
+	if strings.TrimSpace(line) == "" {
+		w.inListItem = false
 		return w.section, true
 	}
-	m := limitHeadingRE.FindStringSubmatch(strings.TrimRight(raw, "\r"))
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	m := limitHeadingRE.FindStringSubmatch(line)
+	// A heading indented two or more spaces as a tight list continuation
+	// (SOH-491) belongs to the item, not a section boundary; a blank line
+	// ends the tight item, so an indented heading after one still ends or
+	// opens a section as before.
+	if w.inListItem && indent >= 2 && m != nil {
+		return w.section, true
+	}
+	if listItemRE.MatchString(line) {
+		w.inListItem = true
+	} else if indent < 2 {
+		w.inListItem = false
+	}
 	if m == nil {
 		return w.section, true
 	}
@@ -175,6 +206,7 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 	}
 	if len(m[1]) <= 2 {
 		w.section = sectionOutside
+		w.inListItem = false
 	}
 	return w.section, true
 }
@@ -209,7 +241,7 @@ func RuledOutCount(text string) int {
 	return count
 }
 
-func limitCounts(text string) (partial, env int) {
+func limitCounts(text string) (partial, env, decision int) {
 	if text == "" {
 		return
 	}
@@ -226,6 +258,9 @@ func limitCounts(text string) (partial, env int) {
 		}
 		if marks["env"] {
 			env++
+		}
+		if marks["decision"] {
+			decision++
 		}
 	}
 	return
