@@ -11,22 +11,24 @@ import (
 )
 
 var (
-	blockedScopeRE = regexp.MustCompile(`blocked-by-scope: (\S.*:[0-9]+ [—–] \S.*)$`)
-	partialMarker  = regexp.MustCompile("[`*]*\\[partial\\][`*]*")
-	envMarker      = regexp.MustCompile("[`*]*\\[env\\][`*]*")
-	doneMarker     = regexp.MustCompile("[`*]*\\[done\\][`*]*")
-	skippedMarker  = regexp.MustCompile("[`*]*\\[skipped\\][`*]*")
-	anyItemState   = regexp.MustCompile(`\[(?:done|partial|env|skipped)\]`)
-	stateBefore    = regexp.MustCompile(`^[ \t]*(?:[-*+][ \t]+|[0-9]+\.[ \t]+|#{1,6}[ \t]+|>[ \t]*|\[[ xX]\][ \t]+)?[ \t]*$`)
-	cellBefore     = regexp.MustCompile(`\|[ \t]*$`)
-	cellAfter      = regexp.MustCompile(`^[ \t]*(?:\||$)`)
-	dashBefore     = regexp.MustCompile("[:\\x{2014}\\x{2013}-][`*]*[ \\t]+$")
-	fenceOpen      = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
-	fenceClose     = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})[ \\t\\r]*$")
-	anyDone        = regexp.MustCompile(`\[done\]`)
-	anySkipped     = regexp.MustCompile(`\[skipped\]`)
-	reviewHeaderRE = regexp.MustCompile(`^findings: ([0-9]+) \(p0 ([0-9]+), p1 ([0-9]+), p2 ([0-9]+), p3 ([0-9]+)\) \| verdict: (pass|fail)$`)
-	layerHeadingRE = regexp.MustCompile(`^#{1,6}[ \t]+`)
+	blockedScopeRE      = regexp.MustCompile(`blocked-by-scope: (\S.*:[0-9]+ [—–] \S.*)$`)
+	blockedScopeLooseRE = regexp.MustCompile(`blocked-by-scope: (\S.*)$`)
+	blockedLineRE       = regexp.MustCompile(`:[0-9]+(?:-[0-9]+)?$`)
+	partialMarker       = regexp.MustCompile("[`*]*\\[partial\\][`*]*")
+	envMarker           = regexp.MustCompile("[`*]*\\[env\\][`*]*")
+	doneMarker          = regexp.MustCompile("[`*]*\\[done\\][`*]*")
+	skippedMarker       = regexp.MustCompile("[`*]*\\[skipped\\][`*]*")
+	anyItemState        = regexp.MustCompile(`\[(?:done|partial|env|skipped)\]`)
+	stateBefore         = regexp.MustCompile(`^[ \t]*(?:[-*+][ \t]+|[0-9]+\.[ \t]+|#{1,6}[ \t]+|>[ \t]*|\[[ xX]\][ \t]+)?[ \t]*$`)
+	cellBefore          = regexp.MustCompile(`\|[ \t]*$`)
+	cellAfter           = regexp.MustCompile(`^[ \t]*(?:\||$)`)
+	dashBefore          = regexp.MustCompile("[:\\x{2014}\\x{2013}-][`*]*[ \\t]+$")
+	fenceOpen           = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
+	fenceClose          = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})[ \\t\\r]*$")
+	anyDone             = regexp.MustCompile(`\[done\]`)
+	anySkipped          = regexp.MustCompile(`\[skipped\]`)
+	reviewHeaderRE      = regexp.MustCompile(`^findings: ([0-9]+) \(p0 ([0-9]+), p1 ([0-9]+), p2 ([0-9]+), p3 ([0-9]+)\) \| verdict: (pass|fail)$`)
+	layerHeadingRE      = regexp.MustCompile(`^#{1,6}[ \t]+`)
 	// An ATX heading of level 1 or 2: up to three spaces of indentation
 	// (four is code), an optional closing sequence, and an empty title
 	// allowed. Setext headings are not recognized (R572).
@@ -37,7 +39,11 @@ var (
 )
 
 // BlockedByScope returns actionable scope markers outside fenced examples
-// and the Ruled out section. Follow-ups stays on its baseline behavior here.
+// and the Ruled out section. Only the well-formed form
+// `<file>:<line> — <change>` is a marker here: a no-line or no-dash
+// spelling stays out of this summary (and therefore out of the verify
+// skip that reads it), exactly as before the owned-files warning
+// learned the looser forms. Follow-ups stays on its baseline behavior here.
 func BlockedByScope(text string) []string {
 	var result []string
 	walker := sectionWalker{}
@@ -51,6 +57,47 @@ func BlockedByScope(text string) []string {
 		}
 	}
 	return result
+}
+
+// BlockedByScopeFiles returns the file part of each actionable
+// blocked-by-scope marker in report order: the file the marker names,
+// without any `:line` and without the change. This loose reader feeds
+// only the owned-files warning, so it recognizes the no-line form
+// BlockedByScope leaves out of the summary. The file is the first path
+// token after the marker, ending at `:<digits>` or at whitespace, so a
+// second path later on the same line never joins the first file's
+// name. A `blocked-by-scope: none` statement (`none`, `None.`,
+// `none — nothing blocked`) is not a marker anywhere and yields no file.
+func BlockedByScopeFiles(text string) []string {
+	var result []string
+	walker := sectionWalker{}
+	for _, line := range strings.Split(text, "\n") {
+		section, content := walker.advance(line)
+		if !content || section == sectionRuledOut {
+			continue
+		}
+		match := blockedScopeLooseRE.FindStringSubmatch(strings.TrimSpace(line))
+		if match == nil {
+			continue
+		}
+		fields := strings.Fields(match[1])
+		if len(fields) == 0 {
+			continue
+		}
+		file := blockedLineRE.ReplaceAllString(strings.Trim(fields[0], "`"), "")
+		file = strings.TrimSuffix(file, ",")
+		if file != "" && !blockedNoneFile(file) {
+			result = append(result, file)
+		}
+	}
+	return result
+}
+
+// blockedNoneFile reports whether an extracted marker file is the
+// `none` statement rather than a file: the token `none` in any case,
+// with a trailing sentence dot (None.), after its `:line` was stripped.
+func blockedNoneFile(file string) bool {
+	return lowerASCII(strings.TrimSuffix(file, ".")) == "none"
 }
 
 // PartialCount counts report lines that state a [partial] item outside fenced

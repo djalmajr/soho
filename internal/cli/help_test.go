@@ -64,7 +64,7 @@ func TestCommandHelpFirstPositionOnly(t *testing.T) {
 	t.Run("send --help prints the send lines", func(t *testing.T) {
 		const want = "  soho send <ref|name> <message…> | --file <path> [--now] [--timeout MS]\n" +
 			"                      [--assignment ID --type review.question]\n" +
-			"                                             # peer message to an agent of any kind (a reference, or a name on the local server); waits for a busy target to settle by default; the target project's inbound=off refuses (exit 18)\n"
+			"                                             # peer message to an agent of any kind (a reference, or a name on the local server); waits for a busy target to settle by default; the target project's inbound=off refuses (exit 18); on transport=hc it resolves a roster name to its terminal, or takes a t… or <machine>/t… address, and sends the text unchanged without waiting\n"
 		code, out, errOut := runIn(t, []string{"send", "--help"}, env, cwd)
 		if code != 0 || out != want || errOut != "" {
 			t.Fatalf("code=%d out=%q err=%q; want the send usage lines on stdout", code, out, errOut)

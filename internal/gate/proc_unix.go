@@ -3,11 +3,17 @@
 package gate
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"unsafe"
+
+	queuepkg "github.com/djalmajr/soho/internal/queue"
 )
 
 // chmodMayFail is false on Unix: the mode of every artifact must be 0600.
@@ -59,6 +65,64 @@ func signalGroup(cmd *exec.Cmd, sig syscall.Signal) {
 		return
 	}
 	_ = groupSignal(-cmd.Process.Pid, sig)
+}
+
+// verifiedHeldSlot reports whether fd 3 is a held slot lock of the
+// queue opts resolves to (SOH-540 F2): fd 3 must be a regular file
+// whose inode matches a <queue dir>/slots/<n>.lock, a fresh
+// non-blocking flock on that path must be busy, and a non-blocking
+// flock on fd 3 itself must succeed (re-locking our own description
+// is a no-op; a foreign fd that merely opened the same unlocked
+// file fails with EWOULDBLOCK). This mirrors heldSlotVerified in
+// internal/queue, which `soho queue run` uses; any doubt is false.
+func verifiedHeldSlot(opts queuepkg.Options) bool {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(3, &st); err != nil {
+		return false
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return false
+	}
+	dir := opts.Dir
+	if dir == "" {
+		d, err := queuepkg.DefaultDir(opts.Env)
+		if err != nil {
+			return false
+		}
+		dir = d
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "slots"))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		if _, err := strconv.Atoi(strings.TrimSuffix(name, ".lock")); err != nil {
+			continue
+		}
+		path := filepath.Join(dir, "slots", name)
+		var pst syscall.Stat_t
+		if err := syscall.Stat(path, &pst); err != nil {
+			continue
+		}
+		if pst.Dev != st.Dev || pst.Ino != st.Ino {
+			continue
+		}
+		f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return false
+		}
+		flockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		_ = f.Close()
+		if !errors.Is(flockErr, syscall.EWOULDBLOCK) && !errors.Is(flockErr, syscall.EAGAIN) {
+			return false
+		}
+		return syscall.Flock(3, syscall.LOCK_EX|syscall.LOCK_NB) == nil
+	}
+	return false
 }
 
 func signalName(state interface{ Sys() any }) string {
