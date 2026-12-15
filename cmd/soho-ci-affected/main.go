@@ -11,6 +11,11 @@
 // and a diff with no Go-relevant change prints nothing (the caller then
 // runs no tests and passes). Uses git and go list -json ./... as child
 // processes and nothing else; no new module dependencies.
+//
+// A first argument of "push-decision" instead reads the push decision
+// JSON (see push_decision.go) on stdin and prints "run" or
+// "skip <HEAD^2>"; that path never changes the affected-packages output
+// above and always exits 0 on malformed input (SOH-739).
 package main
 
 import (
@@ -45,13 +50,21 @@ type goPackage struct {
 var wholeTreePackages = []string{"internal/archtest", "skills"}
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
+	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, stdout io.Writer) error {
+func run(args []string, stdin io.Reader, stdout io.Writer) error {
+	if len(args) > 0 && args[0] == "push-decision" {
+		if len(args) != 1 {
+			// Fail safe, like malformed input: run the matrix.
+			_, err := fmt.Fprintln(stdout, "run")
+			return err
+		}
+		return runPushDecision(stdin, stdout)
+	}
 	flags := flag.NewFlagSet("soho-ci-affected", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	base := flags.String("base", "", "base commit (or ref) to diff from")
