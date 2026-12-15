@@ -2343,30 +2343,53 @@ func doctorProcessName(name string) string {
 	return clean
 }
 
-// doctorNativeOrphanChildren warns once per live hc terminal that is a child
-// of this caller, runs a known assistant, has no roster row and is recorded
-// in the released-panes registry. Under hc a release without --close leaves
-// such a terminal alive with a registry row, the same row soho release
-// <name> --close needs; doctorOrphans above keeps its released-panes contract
-// unchanged.
-func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env platform.Env, cwd string, s *Say) {
+// OrphanWorkerTerminal is one live hc terminal the scan below classified
+// as a worker of the caller that left the roster: a child of the caller,
+// running a known assistant, with no roster row. Registered says the
+// released-panes registry holds its name and address (a release without
+// --close left it alive); CwdGone says a cwd the terminal reports no
+// longer exists.
+type OrphanWorkerTerminal struct {
+	Name       string
+	PaneID     string
+	State      string
+	Registered bool
+	CwdGone    bool
+}
+
+// OrphanWorkerTerminals is the shared scan behind doctor's orphan-child
+// warnings and gc's worker-terminal sweep: live hc children of the caller
+// that run a known assistant (kinds.KindFromProgramHints) and have no
+// roster row, whether or not the released-panes registry still records
+// them. A terminal whose parent is not the caller, whose parent is
+// unknown, that runs no known assistant, or a wake- wrapper of this caller
+// is never returned. Doctor only warns from the result; gc closes only
+// the registered idle or done ones, through the release close path.
+func OrphanWorkerTerminals(ctx *core.Config, svc transport.Services, env platform.Env, cwd string) []OrphanWorkerTerminal {
 	if core.TransportMode(ctx, env) != "hc" {
-		return
+		return nil
 	}
 	caller := env.Get("HC_TERMINAL_ID")
 	if caller == "" {
-		return
+		return nil
 	}
 	listed := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{})
 	if listed.Err != nil || !listed.Valid {
-		return
+		return nil
 	}
 	// Roster and released-registry lookups are read-only; keep the
 	// top-level state-writability probe on the invocation environment.
 	readEnv := env.Clone()
 	readEnv["SOHO_NOWRITE"] = "1"
 	sd := core.StateDirPath(ctx, readEnv, cwd)
+	// An unreadable registry cannot tell a registered terminal from an
+	// unregistered one, so the scan classifies nothing rather than
+	// mislabel the reason.
+	if !releasedRegistryReadable(sd) {
+		return nil
+	}
 	seen := map[string]bool{}
+	out := []OrphanWorkerTerminal{}
 	for _, terminal := range listed.Value {
 		if terminal.PaneID == "" || seen[terminal.PaneID] || terminal.Name == "" {
 			continue
@@ -2374,19 +2397,86 @@ func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env pl
 		if !terminal.ParentKnown || terminal.Parent != caller || terminal.NativeState != "live" {
 			continue
 		}
+		if strings.HasPrefix(terminal.Name, "wake-") {
+			continue
+		}
 		if kinds.KindFromProgramHints(terminal.ProgramHints) == "" || core.RosterLine(sd, terminal.Name) != "" {
 			continue
 		}
-		if !waitpkg.ReleasedPaneRegistered(terminal.Name, terminal.PaneID, ctx, readEnv, cwd) {
+		seen[terminal.PaneID] = true
+		out = append(out, OrphanWorkerTerminal{
+			Name:       terminal.Name,
+			PaneID:     terminal.PaneID,
+			State:      terminal.State,
+			Registered: waitpkg.ReleasedPaneRegistered(terminal.Name, terminal.PaneID, ctx, readEnv, cwd),
+			CwdGone:    terminalCwdGone(terminal),
+		})
+	}
+	return out
+}
+
+// releasedRegistryReadable reports whether the released-panes registry of
+// sd can be read: a missing file reads as an empty registry, an existing
+// file that cannot be read (a directory at its path, a permission error)
+// does not.
+func releasedRegistryReadable(sd string) bool {
+	path := filepath.Join(sd, "released-panes.tsv")
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil || info.IsDir() {
+		return false
+	}
+	_, err = os.ReadFile(path)
+	return err == nil
+}
+
+// terminalCwdGone reports whether a cwd the terminal record reports (its
+// launch cwd or its foreground cwd) no longer exists. An unreported cwd
+// proves nothing.
+func terminalCwdGone(terminal transport.Terminal) bool {
+	for _, reported := range []string{terminal.Cwd, terminal.CurrentCwd} {
+		if reported == "" {
 			continue
 		}
-		seen[terminal.PaneID] = true
-		name := textutil.SanitizeCause(terminal.Name)
-		state := textutil.SanitizeCause(terminal.State)
+		if _, err := os.Stat(reported); errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// doctorNativeOrphanChildren warns once per live hc terminal that is a child
+// of this caller, runs a known assistant and has no roster row, whether or
+// not the released-panes registry still records it. Under hc a release
+// without --close leaves such a terminal alive with a registry row, the
+// same row soho release <name> --close needs; an unregistered terminal
+// gets no release suggestion, because that command would refuse it.
+// doctorOrphans above keeps its released-panes contract unchanged.
+func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env platform.Env, cwd string, s *Say) {
+	for _, child := range OrphanWorkerTerminals(ctx, svc, env, cwd) {
+		name := textutil.SanitizeCause(child.Name)
+		state := textutil.SanitizeCause(child.State)
 		if state == "" {
 			state = "null"
 		}
-		s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) is not in the roster; close it with: soho release %s --close",
-			name, textutil.SanitizeCause(terminal.PaneID), state, name))
+		pane := textutil.SanitizeCause(child.PaneID)
+		if child.Registered {
+			if child.CwdGone {
+				s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) is not in the roster (released without --close; its cwd no longer exists); close it with: soho release %s --close",
+					name, pane, state, name))
+			} else {
+				s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) is not in the roster; close it with: soho release %s --close",
+					name, pane, state, name))
+			}
+			continue
+		}
+		reason := "is not in the roster or the released registry"
+		if child.CwdGone {
+			reason += "; its cwd no longer exists"
+		}
+		s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) %s; close it by hand with: hc kill %s && hc rm %s",
+			name, pane, state, reason, pane, pane))
 	}
 }
