@@ -93,7 +93,7 @@ func TestMutationWorkerStateProcess(t *testing.T) {
 				if !strings.Contains(stderr.String(), "queued for the orchestrator") {
 					t.Fatalf("stderr=%q", stderr.String())
 				}
-			} else if len(rows) != 1 || rows[0].Owner != "worker" || rows[0].Path != dest || rows[0].Pane != "p-worker" || stderr.Len() != 0 {
+			} else if len(rows) != 1 || rows[0].Owner != "worker" || rows[0].Path != dest || rows[0].Pane != "p-worker" || stderr.String() != mutationCopySizeLine(dest) {
 				t.Fatalf("rows=%+v stderr=%q", rows, stderr.String())
 			}
 			if _, err = os.Stat(filepath.Join(f.source, "relative-state", "ws", "copies.tsv")); !os.IsNotExist(err) {
