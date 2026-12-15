@@ -459,7 +459,7 @@ func runMutationCopy(args []string, env platform.Env) int {
 		// this, Go's default signal action would exit soho at once and
 		// leave the setup tree running unbounded in an orphaned copy.
 		baseCtx, cancelBase := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
-		runCtx, stop := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		runCtx, stop := signal.NotifyContext(baseCtx, mutationCopyPrepareSignals()...)
 		res, runErr := validateRunOwned(runCtx, shPath, []string{"-c", copySetup}, eval.OwnedProcessOptions{Dir: dest, Env: env.List(), Output: logFile})
 		runCtxErr := runCtx.Err()
 		stop()
@@ -574,30 +574,27 @@ func mutationCopyCreateLink(rootDir *os.Root, root, rel string, link mutationCop
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	// On Windows os.Symlink inspects an absolute target to choose the
-	// directory flag. Root.Symlink cannot inspect that target. The parent
-	// checks above precede this pathname call; Symlink creates the leaf
-	// exclusively, including if it appears after Lstat.
-	if err := os.Symlink(link.Target, path); err != nil {
-		return err
+	if mutationCopyLinkBeforeCreateHook != nil {
+		mutationCopyLinkBeforeCreateHook()
 	}
-	info, err := rootDir.Lstat(rel)
-	if err != nil {
-		return err
+	return mutationCopyCreateLinkLeaf(rootDir, rel, path, link)
+}
+
+// mutationCopyLinkBeforeCreateHook runs between the parent checks above and
+// the leaf creation; tests use it to swap the parent in that window. It is
+// nil in production.
+var mutationCopyLinkBeforeCreateHook func()
+
+// mutationCopyPrepareSignals is the cancel set for a --prepare run:
+// Interrupt and SIGTERM always; SIGHUP only when it is not already ignored
+// (soho started under nohup), so a hangup does not abort a prepare the
+// caller meant to survive it.
+func mutationCopyPrepareSignals() []os.Signal {
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
 	}
-	if info.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("link destination is not a symlink: %s", path)
-	}
-	if !link.Implicit {
-		info, err = os.Stat(path)
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("link does not resolve to a directory: %s", path)
-		}
-	}
-	return nil
+	return signals
 }
 
 // warnMutationCopyDest reports destinations that gc's unregistered scan
@@ -619,13 +616,21 @@ func warnMutationCopyDest(dest, cwd string, env platform.Env) {
 	_, _ = fmt.Fprintln(platform.Stderr, strings.NewReplacer("\r", "\\r", "\n", "\\n").Replace(warning))
 }
 
+// MutationCopyPrepareLogName names a copy's prepare log from its lifecycle
+// root: <root base>-<first 8 hex of sha256(root)>.log. The registry records
+// the copy root, so copies release and gc derive the log from that row.
+func MutationCopyPrepareLogName(root string) string {
+	sum := sha256.Sum256([]byte(root))
+	return filepath.Base(root) + "-" + hex.EncodeToString(sum[:])[:8] + ".log"
+}
+
 // mutationCopyPrepareLogPath resolves the prepare log for dest:
-// <state dir>/prepare/<root base>-<short hash of dest>.log. The name is
-// unique per copy: the lifecycle root's base (soho-mutation-N for automatic
-// copies) plus a hash of the absolute copy path, so two sibling-layout runs
+// <state dir>/prepare/<MutationCopyPrepareLogName(root)>. The name is
+// unique per copy root: the lifecycle root's base (soho-mutation-N for
+// automatic copies) plus a hash of the root, so two sibling-layout runs
 // of one source — whose nested copies share the source's base name — and
 // two caller --dest copies with the same base in different directories
-// never share (and overwrite) one log. A rerun against the same dest
+// never share (and overwrite) one log. A rerun against the same root
 // reuses its name. The state dir is the caller's registry destination when
 // spawn forwarded one (the same resolution the registration uses), else
 // the resolved state dir for cwd; a resolution that cannot be proved falls
@@ -646,9 +651,7 @@ func mutationCopyPrepareLogPath(env platform.Env, cwd, root, dest string) (strin
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", "prepare log directory cannot be created: " + err.Error()
 	}
-	sum := sha256.Sum256([]byte(dest))
-	name := filepath.Base(root) + "-" + hex.EncodeToString(sum[:])[:8] + ".log"
-	return filepath.Join(dir, name), ""
+	return filepath.Join(dir, MutationCopyPrepareLogName(root)), ""
 }
 
 // mutationCopyStateDir resolves the state dir for cwd without dying: a

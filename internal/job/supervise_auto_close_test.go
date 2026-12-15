@@ -269,7 +269,7 @@ func TestSuperviseAutoClose(t *testing.T) {
 				if n := countTipes(events, "needs_attention"); n != 0 {
 					t.Fatalf("needs_attention events = %d, want none (%v)", n, eventTipes(events))
 				}
-				wantTail := []string{"terminal", "cleanup", "folder_retained", "workspace_closed"}
+				wantTail := []string{"terminal", "cleanup", "folder_retained", "close_watch", "workspace_closed"}
 				if got := eventTipes(events)[len(events)-len(wantTail):]; !reflect.DeepEqual(got, wantTail) {
 					t.Fatalf("event tail = %v, want %v", got, wantTail)
 				}
@@ -544,7 +544,7 @@ func TestSuperviseAutoClose(t *testing.T) {
 		if na.Refs["motivo"] != "dirty" {
 			t.Fatalf("needs_attention refs.motivo = %q, want dirty", na.Refs["motivo"])
 		}
-		wantTail := []string{"cleanup", "needs_attention", "folder_retained", "workspace_closed"}
+		wantTail := []string{"cleanup", "needs_attention", "folder_retained", "close_watch", "workspace_closed"}
 		if got := eventTipes(events)[len(events)-len(wantTail):]; !reflect.DeepEqual(got, wantTail) {
 			t.Fatalf("event tail = %v, want %v", got, wantTail)
 		}
@@ -561,7 +561,7 @@ func TestSuperviseAutoClose(t *testing.T) {
 		// folder_retained or workspace_closed, the worktree stays.
 		f.sup.finalize(StatusDone)
 		events = f.events(t)
-		for _, tipo := range []string{"needs_attention", "folder_retained", "workspace_closed", "cleanup"} {
+		for _, tipo := range []string{"needs_attention", "folder_retained", "close_watch", "workspace_closed", "cleanup"} {
 			if n := countTipes(events, tipo); n != 1 {
 				t.Fatalf("%s events after the retry = %d, want still 1", tipo, n)
 			}

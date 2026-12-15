@@ -851,6 +851,19 @@ func (s *Supervisor) finalize(status string) {
 	}
 }
 
+// appendCloseWatch appends the one close_watch event for a finalize:
+// the close watch's final decision, never one per poll. A failure to
+// append it is friction and never changes the decision.
+func (s *Supervisor) appendCloseWatch(motivo string) {
+	if _, err := s.Store.Append(s.ID, EventIn{
+		Tipo:   "close_watch",
+		Resumo: "close watch: " + motivo,
+		Refs:   map[string]string{"motivo": motivo},
+	}); err != nil {
+		s.frictionf("job: finalize: " + err.Error())
+	}
+}
+
 // appendNeedsAttention appends one needs_attention event with its motivo
 // and wakes the dispatcher for it right away: the terminal path stopped
 // the wake worker before finalize (finishWakes), so an event appended
@@ -924,10 +937,12 @@ func (s *Supervisor) closeWatchMayClose(st State, events []Event, jobPanes map[s
 	})
 	if !ok {
 		s.frictionf("job: the Herdr client has no pane list; closing the workspace without the close watch")
+		s.appendCloseWatch("no_pane_list")
 		return true
 	}
 	if !jobPanesOk {
 		s.frictionf("job: the roster could not be read; closing the workspace without the close watch")
+		s.appendCloseWatch("no_roster")
 		return true
 	}
 	wait := st.HumanInputWait()
@@ -936,6 +951,7 @@ func (s *Supervisor) closeWatchMayClose(st State, events []Event, jobPanes map[s
 		panes, err := lister.Panes(st.WorkspaceID)
 		if err != nil {
 			s.frictionf("job: the workspace pane list failed; closing the workspace without the close watch")
+			s.appendCloseWatch("pane_list_failed")
 			return true
 		}
 		outcome, next := closeWatchStep(panes, jobPanes, s.clk().Now(), wait, watch)
@@ -947,8 +963,10 @@ func (s *Supervisor) closeWatchMayClose(st State, events []Event, jobPanes map[s
 			if !needsAttentionLogged(events, outcome.Motivo) {
 				s.appendNeedsAttention("human input needed", outcome.Motivo)
 			}
+			s.appendCloseWatch("needs_attention")
 			return false
 		default:
+			s.appendCloseWatch("closed")
 			return true
 		}
 	}

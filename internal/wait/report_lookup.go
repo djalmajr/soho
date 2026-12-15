@@ -65,9 +65,11 @@ func resolveRenamedReport(sd, agent, report string, env platform.Env) (string, s
 		if !isRenamedReportName(name, agent) {
 			continue
 		}
-		if nested && !entry.Type().IsRegular() {
-			// Within the worker's own nested dir a candidate must be a real
-			// regular file: the listing never follows a planted link.
+		if !entry.Type().IsRegular() {
+			// SOH-555: a candidate must be a real regular file whether the
+			// lookup is nested or not: the directory entry's own type
+			// (Lstat semantics, never following the link) keeps a planted
+			// link — live or broken — out of the reports folder.
 			continue
 		}
 		path := filepath.Join(dir, name)

@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -398,6 +401,9 @@ func TestMutationCopyPrepareSignalHelper(t *testing.T) {
 	if source == "" || dest == "" {
 		return
 	}
+	if os.Getenv("SOHO_PREPARE_SIGNAL_IGNORE_HUP") == "1" {
+		signal.Ignore(syscall.SIGHUP)
+	}
 	env := platform.Env{}
 	for _, kv := range os.Environ() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
@@ -500,6 +506,140 @@ func TestMutationCopyPrepareInterruptedBySignal(t *testing.T) {
 				t.Fatalf("origin marker remains after interruption: %v", err)
 			}
 		})
+	}
+}
+
+// [E1] SOH-693: with SIGHUP ignored in the soho child (started under
+// nohup), a SIGHUP does not cancel the prepare; SIGTERM still does. The
+// E2 control is TestMutationCopyPrepareInterruptedBySignal's SIGHUP case
+// (not ignored, cancels as before).
+func TestMutationCopyPrepareSIGHUPIgnoredDoesNotCancel(t *testing.T) {
+	requirePrepareSh(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX signals; the signal context is exercised on Unix")
+	}
+	f := newMutationCopyFixture(t)
+	prepareRegistry(t, &f)
+	pidPath := filepath.Join(f.root, "sleeper.pid")
+	writeMutationCopySetup(t, f, "sleep 30 & echo $! > '"+pidPath+"'; wait")
+	dest := filepath.Join(f.root, "copy-hup-ignored")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMutationCopyPrepareSignalHelper$", "-test.count=1")
+	cmd.Dir = f.root
+	cmd.Env = append(f.env.List(),
+		"SOHO_PREPARE_SIGNAL_SOURCE="+f.source,
+		"SOHO_PREPARE_SIGNAL_DEST="+dest,
+		"SOHO_PREPARE_SIGNAL_IGNORE_HUP=1")
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- cmd.Wait() }()
+	stop := func() {
+		select {
+		case <-waitErr:
+		default:
+			_ = cmd.Process.Kill()
+			<-waitErr
+		}
+	}
+	sleeperPid := 0
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && sleeperPid == 0 {
+		if data, err := os.ReadFile(pidPath); err == nil {
+			sleeperPid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		}
+		if sleeperPid == 0 {
+			select {
+			case err := <-waitErr:
+				t.Fatalf("soho child exited before spawning the sleeper: %v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+	if sleeperPid == 0 {
+		stop()
+		t.Fatalf("sleeper pid file never appeared; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		stop()
+		t.Fatalf("signal soho child with SIGHUP: %v", err)
+	}
+	select {
+	case err := <-waitErr:
+		t.Fatalf("soho exited (%v) on SIGHUP despite SIGHUP being ignored; stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	case <-time.After(700 * time.Millisecond):
+	}
+	if !mutationCopyPidAlive(sleeperPid) {
+		stop()
+		t.Fatalf("sleeper pid %d died after SIGHUP to soho; prepare was cancelled", sleeperPid)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		stop()
+		t.Fatalf("signal soho child with SIGTERM: %v", err)
+	}
+	select {
+	case err := <-waitErr:
+		code := 0
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			code = exitErr.ExitCode()
+		} else if err != nil {
+			t.Fatalf("wait soho child: %v", err)
+		}
+		if code != 6 {
+			t.Fatalf("soho exit=%d stdout=%q stderr=%q; want exit 6 (SIGTERM still interrupts)", code, stdout.String(), stderr.String())
+		}
+	case <-time.After(15 * time.Second):
+		_ = cmd.Process.Kill()
+		<-waitErr
+		t.Fatalf("soho child did not exit within 15s of SIGTERM; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "prepare failed (interrupted)") {
+		t.Fatalf("stderr=%q; want prepare failed (interrupted)", stderr.String())
+	}
+	if mutationCopyPidAlive(sleeperPid) {
+		t.Fatalf("sleeper pid %d still running after SIGTERM", sleeperPid)
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("command-created copy remains after SIGTERM: %v", err)
+	}
+}
+
+// [E4] SOH-691 A: the prepare log name is keyed by the copy root the
+// registry records. Two roots with the same base (and the same dest)
+// get different names; the same root gives the same name; the helper
+// matches the path the prepare writes.
+func TestMutationCopyPrepareLogNameKeyedByRoot(t *testing.T) {
+	base := t.TempDir()
+	rootA := filepath.Join(base, "a", "copy")
+	rootB := filepath.Join(base, "b", "copy")
+	dest := filepath.Join(base, "a", "copy", "worktree")
+	nameA := MutationCopyPrepareLogName(rootA)
+	nameB := MutationCopyPrepareLogName(rootB)
+	if nameA == nameB {
+		t.Fatalf("same-base roots %q and %q share log name %q", rootA, rootB, nameA)
+	}
+	if got := MutationCopyPrepareLogName(rootA); got != nameA {
+		t.Fatalf("same root gives %q, want %q", got, nameA)
+	}
+	sum := sha256.Sum256([]byte(rootA))
+	want := "copy-" + hex.EncodeToString(sum[:])[:8] + ".log"
+	if nameA != want {
+		t.Fatalf("MutationCopyPrepareLogName(%q)=%q; want %q", rootA, nameA, want)
+	}
+	registry := t.TempDir()
+	env := platform.Env{"SOHO_REGISTRY_DIR": registry}
+	logPath, reason := mutationCopyPrepareLogPath(env, base, rootA, dest)
+	if reason != "" {
+		t.Fatalf("mutationCopyPrepareLogPath reason=%q", reason)
+	}
+	if filepath.Base(logPath) != nameA {
+		t.Fatalf("prepare log path base=%q; want MutationCopyPrepareLogName(rootA)=%q (logPath=%q)", filepath.Base(logPath), nameA, logPath)
+	}
+	if filepath.Dir(logPath) != filepath.Join(registry, "prepare") {
+		t.Fatalf("prepare log dir=%q; want %q", filepath.Dir(logPath), filepath.Join(registry, "prepare"))
 	}
 }
 

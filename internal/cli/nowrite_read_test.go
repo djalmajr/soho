@@ -300,7 +300,7 @@ func TestNowriteReadCommandsWriteNothing(t *testing.T) {
 // command runs (nothing is written).
 func TestNowriteRejectsWritingInvocations(t *testing.T) {
 	nr := newNowriteReads(t, true)
-	const messagePrefix = "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]'; rejected: "
+	const messagePrefix = "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: "
 	const messageTail = " — unset SOHO_NOWRITE to write\n"
 	cases := []struct {
 		name     string
@@ -541,5 +541,65 @@ func TestGcShowsThePressureLine(t *testing.T) {
 				t.Fatalf("pressure line:\n got:  %q\nwant: %q", got, c.want)
 			}
 		})
+	}
+}
+
+// TestNowriteRefusalNamesEveryAdmittedShape covers SOH-527: every shape
+// nowriteReadInvocation admits is named in the refusal message built
+// from the shared table, so a newly admitted shape cannot be admitted
+// without being named. Each example is an admitted invocation; its
+// token is the phrase that must appear in the message for that shape.
+func TestNowriteRefusalNamesEveryAdmittedShape(t *testing.T) {
+	cases := []struct {
+		argv  []string
+		token string
+	}{
+		{[]string{"doctor"}, "'doctor'"},
+		{[]string{"roster"}, "'roster [--scope workspace|server] [--json]'"},
+		{[]string{"roster", "--scope", "server", "--json"}, "'roster [--scope workspace|server] [--json]'"},
+		{[]string{"explain"}, "'explain'"},
+		{[]string{"config"}, "'config [get <key>]'"},
+		{[]string{"config", "get", "panes"}, "'config [get <key>]'"},
+		{[]string{"config", "set", "panes", "3", "--dry-run"}, "'config set <key> <value> --dry-run [--json]'"},
+		{[]string{"config", "set", "panes=3", "--dry-run", "--json"}, "'config set <key> <value> --dry-run [--json]'"},
+		{[]string{"inventory", "--json"}, "'inventory --json'"},
+		{[]string{"hook", "reminder"}, "'hook reminder|doctor|inbound [--codex|--pi]'"},
+		{[]string{"hook", "doctor", "--codex"}, "'hook reminder|doctor|inbound [--codex|--pi]'"},
+		{[]string{"hook", "inbound", "--pi"}, "'hook reminder|doctor|inbound [--codex|--pi]'"},
+		{[]string{"report", "worker"}, "'report <agent>|--file <path> [--json]'"},
+		{[]string{"report", "--file", "r.md", "--json"}, "'report <agent>|--file <path> [--json]'"},
+		{[]string{"job", "status", "--id", "j1"}, "'job status|wait|events|collect --id <id> [flags]'"},
+		{[]string{"job", "wait", "--id", "j1", "--timeout", "5"}, "'job status|wait|events|collect --id <id> [flags]'"},
+		{[]string{"job", "events", "--id", "j1"}, "'job status|wait|events|collect --id <id> [flags]'"},
+		{[]string{"job", "collect", "--id", "j1", "--md"}, "'job status|wait|events|collect --id <id> [flags]'"},
+		{[]string{"job", "list"}, "'job list [--state <state>]'"},
+		{[]string{"job", "list", "--state", "running"}, "'job list [--state <state>]'"},
+		{[]string{"review-context", "abc"}, "'review-context <range> [--cwd <dir>] without --out'"},
+		{[]string{"review-context", "abc", "--cwd", "/tmp"}, "'review-context <range> [--cwd <dir>] without --out'"},
+		{[]string{"roles"}, "'roles [--json]'"},
+		{[]string{"roles", "--json"}, "'roles [--json]'"},
+		{[]string{"friction", "--level", "error", "--summary"}, "with the read options --since, --level, --command, --agent, --summary, --patterns, --json"},
+		{[]string{"collect", "worker", "--verify"}, "'collect <agent> [--lines N] [--verify]'"},
+		{[]string{"copies"}, "'copies'"},
+		{[]string{"procs"}, "'procs'"},
+		{[]string{"status"}, "'status [agents...]'"},
+		{[]string{"status", "worker"}, "'status [agents...]'"},
+		{[]string{"gc", "--older-than", "1", "--include-unregistered"}, "'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose]"},
+		{[]string{"collaborate", "status", "a1", "--json"}, "'collaborate status <assignment> [--json]'"},
+		{[]string{"capabilities", "--json"}, "'capabilities --json'"},
+		{[]string{"update", "--check", "--json"}, "'update --check [--json] [--channel stable|rc]'"},
+		{[]string{"update", "--plan", "--version", "v1.2.3"}, "'update --plan [--json] [--channel stable|rc] [--version vTAG]'"},
+		{[]string{"release-status", "--json", "--branch", "main", "--no-pr"}, "'release-status [--json] [--branch <name>] [--no-pr]'"},
+		{[]string{"handoff", "--plan", "t1"}, "'handoff --plan <terminal>'"},
+		{[]string{"handoff", "t1", "--plan"}, "'handoff --plan <terminal>'"},
+	}
+	list := nowriteReadList()
+	for _, tc := range cases {
+		if !nowriteReadInvocation(tc.argv) {
+			t.Fatalf("%v should be admitted", tc.argv)
+		}
+		if !strings.Contains(list, tc.token) {
+			t.Fatalf("refusal list does not name %v (missing %q):\n%s", tc.argv, tc.token, list)
+		}
 	}
 }
