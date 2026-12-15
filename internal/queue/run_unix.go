@@ -241,7 +241,13 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	// reader) then also reports an interrupting signal there, so
 	// the monitor can SIGKILL at once instead of waiting the grace.
 	var inGrace atomic.Bool
-	var graceSignal atomic.Int32
+	// graceSignalPacked is the grace-interrupt record packed like
+	// receivedPacked (seq<<8 | signal, SOH-741). It is credited only
+	// when its stamp is after graceStartSeq, exactly as
+	// creditedSignal credits receivedPacked: a signal recorded
+	// before the grace whose forwarding crosses the inGrace
+	// publication does not decide the exit.
+	var graceSignalPacked atomic.Uint64
 	// receivedPacked records the latest interrupting signal taken
 	// from sigCh, packed with a monotonic sequence stamp
 	// (seq<<8 | signal, SOH-737). Recording precedes forwarding: a
@@ -258,7 +264,7 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	var sigSeq atomic.Uint64
 	var graceStartSeq atomic.Uint64
 	var receivedPacked atomic.Uint64
-	recordSignal := func(s os.Signal) bool {
+	recordSignalPacked := func(s os.Signal) (uint64, bool) {
 		interrupt := false
 		forward := func() {}
 		if fg {
@@ -274,24 +280,34 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 			forward = func() { forwardToGroup(pid, s) }
 			interrupt = s == syscall.SIGINT || s == syscall.SIGTERM
 		}
+		var packed uint64
 		if interrupt {
 			if v, ok := s.(syscall.Signal); ok {
 				seq := sigSeq.Add(1)
-				receivedPacked.Store(seq<<8 | uint64(v))
+				packed = seq<<8 | uint64(v)
+				receivedPacked.Store(packed)
 			}
 		}
 		forward()
+		return packed, interrupt
+	}
+	recordSignal := func(s os.Signal) bool {
+		_, interrupt := recordSignalPacked(s)
 		return interrupt
 	}
-	graceInterrupt := make(chan os.Signal, 1)
+	graceInterrupt := make(chan uint64, 1)
 	go func() {
 		defer close(forwardDone)
 		for {
 			select {
 			case s := <-sigCh:
-				if recordSignal(s) && inGrace.Load() {
+				packed, interrupt := recordSignalPacked(s)
+				if afterRecordForTest != nil {
+					afterRecordForTest()
+				}
+				if interrupt && inGrace.Load() {
 					select {
-					case graceInterrupt <- s:
+					case graceInterrupt <- packed:
 					default:
 					}
 				}
@@ -300,7 +316,13 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 				// done closes; drain and record it before
 				// exiting so the result cannot lose it (order
 				// (a) of SOH-737).
+				if beforeForwarderDrainForTest != nil {
+					beforeForwarderDrainForTest()
+				}
 				drainRecorded(sigCh, recordSignal)
+				if afterForwarderDrainForTest != nil {
+					afterForwarderDrainForTest()
+				}
 				return
 			}
 		}
@@ -321,7 +343,7 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	// expires the group is killed. A SIGINT/SIGTERM to soho during
 	// the grace (reported by the forwarder) kills the group/pid at
 	// once and the outcome is the signal path's 128+signal instead
-	// of 124 (see graceSignal below).
+	// of 124 (see graceSignalPacked below).
 	var maxHoldStopped atomic.Bool
 	monitorDone := make(chan struct{})
 	if maxHold <= 0 {
@@ -370,11 +392,18 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 				}
 				gt := time.NewTimer(grace)
 				defer gt.Stop()
-				killOnSignal := func(s os.Signal) {
-					if v, ok := s.(syscall.Signal); ok {
-						graceSignal.Store(int32(v))
+				// killOnSignal credits a grace interrupt only when its
+				// stamp is after graceStartSeq (SOH-741): a signal
+				// recorded before the grace that crossed the inGrace
+				// publication neither kills the payload nor decides
+				// the exit; the stop grace runs on to 124.
+				killOnSignal := func(packed uint64) bool {
+					if _, ok := creditedSignal(packed, graceStartSeq.Load()); !ok {
+						return false
 					}
+					graceSignalPacked.Store(packed)
 					signalTarget(syscall.SIGKILL)
+					return true
 				}
 				// drainGrace records a grace signal the forwarder
 				// already queued but the select below lost to a
@@ -384,22 +413,26 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 				// kill it triggers is a no-op on a dead payload.
 				drainGrace := func() bool {
 					select {
-					case s := <-graceInterrupt:
-						killOnSignal(s)
-						return true
+					case packed := <-graceInterrupt:
+						return killOnSignal(packed)
 					default:
 						return false
 					}
 				}
 				if fg {
-					select {
-					case <-done:
-						drainGrace()
-						return
-					case s := <-graceInterrupt:
-						killOnSignal(s)
-						return
-					case <-gt.C:
+					graceDone := false
+					for !graceDone {
+						select {
+						case <-done:
+							drainGrace()
+							return
+						case packed := <-graceInterrupt:
+							if killOnSignal(packed) {
+								return
+							}
+						case <-gt.C:
+							graceDone = true
+						}
 					}
 					select {
 					case <-done:
@@ -430,9 +463,10 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 							drainGrace()
 							return
 						}
-					case s := <-graceInterrupt:
-						killOnSignal(s)
-						return
+					case packed := <-graceInterrupt:
+						if killOnSignal(packed) {
+							return
+						}
 					case <-gt.C:
 						graceExpired = true
 					case <-ticker.C:
@@ -481,21 +515,27 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	// drainGrace, is still in the buffer; record it now (the
 	// forwarder is gone, so this goroutine is the only reader) so
 	// the result below reads it instead of reporting 124.
+	if beforeFinalDrainForTest != nil {
+		beforeFinalDrainForTest()
+	}
 	drainRecorded(sigCh, recordSignal)
 	if hold != nil {
 		runtime.KeepAlive(hold)
 	}
 	out := outcomeOf(cmd, waitErr)
-	if sig := graceSignal.Load(); sig != 0 {
+	if sig, ok := creditedSignal(graceSignalPacked.Load(), graceStartSeq.Load()); ok {
 		// A signal to soho during the stop grace took over: the
-		// result is the signal path's 128+signal, not 124.
+		// result is the signal path's 128+signal, not 124. The
+		// packed stamp qualifies it (SOH-741): a pre-grace record
+		// that crossed the inGrace publication earns no credit
+		// here either and falls through to 124 below.
 		out.code = 128 + int(sig)
 	} else if sig, ok := creditedSignal(receivedPacked.Load(), graceStartSeq.Load()); ok && maxHoldStopped.Load() {
 		// The forwarder recorded an interrupting signal at or
 		// after grace start that the grace drains lost (SOH-737
 		// orders (a)/(b)): its 128+signal beats 124, and
 		// maxHoldStopped stays clear so finishOutcome keeps this
-		// code (as on the graceSignal path above). A pre-grace
+		// code (as on the graceSignalPacked path above). A pre-grace
 		// recording fails creditedSignal and keeps the 124.
 		out.code = 128 + int(sig)
 	} else if maxHoldStopped.Load() {
@@ -677,6 +717,23 @@ func heldSlotVerified(opts RunConfig) bool {
 // and before the boundary signal check. Test seam only (tests restore
 // it with t.Cleanup); nil in production.
 var afterAcquireForTest func()
+
+// Test seams for SOH-741 drain/grace interleavings (test-only; tests
+// restore them with t.Cleanup; nil in production, where they cost one
+// nil check and never change timing):
+//
+// afterRecordForTest runs in the forwarder after a signal is recorded
+// and before the inGrace check, so a test can hold the crossing of a
+// pre-grace signal over the grace-start publication.
+// beforeForwarderDrainForTest runs in the forwarder's done branch
+// before its drain; afterForwarderDrainForTest runs right after that
+// drain, before the forwarder exits.
+// beforeFinalDrainForTest runs after the forwarder and monitor have
+// exited, before the final drain.
+var afterRecordForTest func()
+var beforeForwarderDrainForTest func()
+var afterForwarderDrainForTest func()
+var beforeFinalDrainForTest func()
 
 func prepareChild(cmd *exec.Cmd, hold *Hold, fg bool) {
 	if !fg {
