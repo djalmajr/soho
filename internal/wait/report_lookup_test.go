@@ -203,6 +203,48 @@ func TestResolveRenamedReportOnlyTheWorkersOwnFiles(t *testing.T) {
 	}
 }
 
+// TestResolveRenamedReportLookupSkipsSymlinks is SOH-555 (E1): a live
+// symlink and a broken symlink planted in the reports folder are both
+// skipped by a non-nested lookup, and the real report file beside them is
+// the one found. With only the links present, the dispatched path stands.
+func TestResolveRenamedReportLookupSkipsSymlinks(t *testing.T) {
+	plantLinks := func(t *testing.T, f *renameLookupFixture) {
+		t.Helper()
+		// The live link's target stands outside the reports folder with
+		// content and a post-dispatch mtime: following it would qualify.
+		target := filepath.Join(f.sd, "outside-target.md")
+		if err := os.WriteFile(target, []byte("# planted target\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := f.pointerMtime(t).Add(time.Second)
+		if err := os.Chtimes(target, at, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(f.dir, "worker-20261211T133458.md")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(f.sd, "no-such-target.md"), filepath.Join(f.dir, "worker-20261211T133459.md")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := newRenameLookupFixture(t, false)
+	plantLinks(t, f)
+	found := f.writeReport(t, "worker-20261211T133502.md", 3*time.Second)
+	report, warn := resolveRenamedReport(f.sd, f.agent, f.expected, platform.Env{})
+	if report != found {
+		t.Fatalf("report=%q, want the real file %q: the planted links must be skipped, not followed or counted ambiguous", report, found)
+	}
+	if !strings.Contains(warn, found) || !strings.Contains(warn, f.expected) {
+		t.Fatalf("warning %q names neither the dispatched nor the found path", warn)
+	}
+	f2 := newRenameLookupFixture(t, false)
+	plantLinks(t, f2)
+	report, warn = resolveRenamedReport(f2.sd, f2.agent, f2.expected, platform.Env{})
+	if report != f2.expected || warn != "" {
+		t.Fatalf("only planted links present: (%q, %q), want the dispatched path kept silently", report, warn)
+	}
+}
+
 // TestResolveRenamedReportNeedsTheDispatchPointer: without the pointer's
 // mtime there is no proof a candidate postdates the dispatch: the lookup
 // keeps the path and stays silent. An empty report path is left alone.
