@@ -168,6 +168,8 @@ func TestOpenCodeJoinBudgetKeepsLargerAllowance(t *testing.T) {
 
 func TestSpawnOpenCodeReceiptMissingUntilDeadline(t *testing.T) {
 	skipUnlessWorkerExitSupervisorBuilt(t) // the missing-receipt deadline refusal is the managed worker-exit join
+	// SOH-571: retries off, so this proves the single-attempt deadline
+	// refusal (the retry itself is proven in spawn_soh571_retry_test.go).
 	// The receipt floor would otherwise hold this 500ms-allowance launch for
 	// the production 45s floor before refusing; shrink it so the deadline
 	// refusal stays prompt while still proving the floored budget expires.
@@ -182,6 +184,7 @@ func TestSpawnOpenCodeReceiptMissingUntilDeadline(t *testing.T) {
 		}
 		return cwd, bin, filepath.Join(env["SOHO_DIR"], "sX"), env, ctx
 	}()
+	ctx.Entries["spawn_retries"] = core.ConfigEntry{Value: "0", Source: "user"}
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 	exit, _, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--model", "provider/model", "--timeout", "500ms"}, ctx, env, cwd, conn)
 	if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "launch allowance elapsed") {
@@ -206,6 +209,7 @@ func TestSpawnOpenCodeRefusesContradictoryReceipt(t *testing.T) {
 func TestSpawnOpenCodeRefusesDepartedWorkerBeforeReceipt(t *testing.T) {
 	skipUnlessWorkerExitSupervisorBuilt(t) // the departed-before-receipt refusal is the managed worker-exit join
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "opencode")
+	ctx.Entries["spawn_retries"] = core.ConfigEntry{Value: "0", Source: "user"} // SOH-571: single-attempt refusal proof
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 1, Stdout: opencodeWorkerRecord("idle")},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Call: 2, Stdout: opencodeWorkerRecord("idle")},
@@ -324,6 +328,7 @@ func TestSpawnOldKindDoesNotWaitForReceipt(t *testing.T) {
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
+	ctx.Entries["spawn_retries"] = core.ConfigEntry{Value: "0", Source: "user"} // SOH-571: retries off keeps the immediate single refusal
 	start := time.Now()
 	exit, _, _, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--timeout", "2s"}, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
 	if exit == nil || exit.Code != 4 || !strings.Contains(exit.Msg, "exact launch receipt is unavailable") {
@@ -521,6 +526,7 @@ func TestSpawnOpenCodeJoinUsesPostVerificationAllowance(t *testing.T) {
 
 	t.Run("refusal at the post-verification deadline keeps the terminal and root", func(t *testing.T) {
 		f := newOpenCodeJoinFixture(t)
+		f.ctx.Entries["spawn_retries"] = core.ConfigEntry{Value: "0", Source: "user"} // SOH-571: single attempt; the enriched final message follows
 		exit, _, stderr, calls, launches := spawnHcObserving(t, f.bin, argv, f.ctx, f.env, f.cwd, f.conn, nil)
 		join := firstJoinGet(t, launches)
 		spent := join.at.Sub(f.runAt)
@@ -540,8 +546,8 @@ func TestSpawnOpenCodeJoinUsesPostVerificationAllowance(t *testing.T) {
 		if exit == nil || exit.Code != 4 {
 			t.Fatalf("exit=%v want exit 4", exit)
 		}
-		if exit.Msg != want {
-			t.Fatalf("diagnostic=%q want %q", exit.Msg, want)
+		if !strings.Contains(exit.Msg, want) || !strings.Contains(exit.Msg, "fallback inside the roster: soho spawn worker --kind pi --model provider/model") {
+			t.Fatalf("diagnostic=%q want prefix %q plus the SOH-571 fallback", exit.Msg, want)
 		}
 		if core.RosterLine(f.session, "worker") != "" {
 			t.Fatal("the refused join registered the worker")

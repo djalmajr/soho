@@ -75,6 +75,18 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 			platform.Die("config get: "+err.Error(), 2)
 		}
 		value = values[key]
+	case key == "gate_preflight":
+		// gate.preflight prints what the gate reads: the project layer's
+		// value via core.GatePreflight, never an environment or user value.
+		value = core.GatePreflight(configCtx)
+	case key == "gate_queue":
+		// gate.queue likewise prints on/off from the project layer only,
+		// exactly what core.GateQueueOn reports to the gate.
+		if core.GateQueueOn(configCtx) {
+			value = "on"
+		} else {
+			value = "off"
+		}
 	case key == "copy_setup":
 		// copy.setup prints what `mutation-copy --prepare` would run: the
 		// project file's command via core.CopySetup, never the

@@ -66,7 +66,7 @@ func dispatchLintOptions(body, workerCwd, cwd, sd, agent, role string, ctx *core
 		tree = cwd
 	}
 	_, previous := dispatchPreviousOwned(sd, agent, tree, taskreport.ReadTaskReportPointer(sd, agent))
-	return dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: previous}
+	return dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: previous}
 }
 
 func dispatchCaptureGit(sidecar, body, workerCwd, cwd, sd, agent, role string, ceiling *dispatchWaitBudget, amend bool, prior *jsonjs.Object, env platform.Env) *jsonjs.Object {

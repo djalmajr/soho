@@ -292,3 +292,134 @@ func TestHcChildGuardSessionLayerTransport(t *testing.T) {
 		})
 	}
 }
+
+// soh545DispatchRules are the fake-Core rules of one child dispatch: the
+// child reports parent tparent, and the parent is the live tparent of
+// session sX (parentStdout overrides the parent record for the gone
+// case). The worker delivery rules mirror TestDispatchHcPreviousReportDone.
+func soh545DispatchRules(parentStdout string) []fakecli.Rule {
+	if parentStdout == "" {
+		parentStdout = `{"address":"tparent","state":"live","labels":{"soho.session":"sX"}}`
+	}
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "tchild", "--json"}, Stdout: `{"address":"tchild","parent":"tparent","state":"live"}`},
+		{Argv: []string{"get", "tparent", "--json"}, Stdout: parentStdout},
+	}
+	return append(rules, guardProbeRules()...)
+}
+
+func soh545DispatchWorkerRules() []fakecli.Rule {
+	return []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, Call: 1, Stdout: hcWorkerGet(7, "idle")},
+		{Argv: []string{"get", "worker", "--json"}, Call: 2, Stdout: hcWorkerGet(7, "idle")},
+		{Argv: []string{"get", "worker", "--json"}, Stdout: hcWorkerGet(7, "done")},
+		{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":true}`},
+		{Argv: []string{"send", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":8,"started":true}`},
+	}
+}
+
+func soh545RegisterParent(t *testing.T, stateBase, terminal string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(stateBase, "sX"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (sessionmeta.Store{StateBase: stateBase, SessionID: "sX"}).Register(sessionmeta.Record{Schema: 1, ProjectRoot: filepath.Dir(stateBase), SessionID: "sX", Terminal: terminal, Name: "orchestrator", Kind: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSoh545DispatchFromChildAdoptsOrchestratorSession is E4: a dispatch
+// from a roster-less child of the registered orchestrator uses the
+// parent's session (the task lands in the parent's state dir), says so
+// once on stderr, and creates no child state.
+func TestSoh545DispatchFromChildAdoptsOrchestratorSession(t *testing.T) {
+	rules := append(soh545DispatchRules(""), soh545DispatchWorkerRules()...)
+	f := newDispatchHcFixture(t, rules)
+	f.env["HC_TERMINAL_ID"] = "tchild"
+	soh545RegisterParent(t, f.state, "tparent")
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+	if code != 0 || dispatchHcOutputStatus(t, out) != "submitted" {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	line := "soho: dispatch: this terminal (tchild) is a child of the orchestrator tparent; using the orchestrator's session sX\n"
+	if strings.Count(stderr, line) != 1 {
+		t.Fatalf("adoption line count=%d stderr=%q", strings.Count(stderr, line), stderr)
+	}
+	briefs, err := os.ReadDir(filepath.Join(f.sd, "briefs"))
+	if err != nil || len(briefs) == 0 {
+		t.Fatalf("task briefs in parent session: %v err=%v", briefs, err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.state, "hc-tchild")); !os.IsNotExist(err) {
+		t.Fatalf("child state was created: %v", err)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+}
+
+// TestSoh545DispatchFromChildRefusesUnregisteredParent is E5: a child
+// whose parent is not a live registered orchestrator exits 4 naming the
+// parent, with nothing written in the parent session.
+func TestSoh545DispatchFromChildRefusesUnregisteredParent(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		parentStdout string
+		terminal     string // "" registers no record at all
+	}{
+		{name: "no record", terminal: ""},
+		{name: "other terminal record", terminal: "tother"},
+		{name: "parent finished", terminal: "tparent", parentStdout: `{"address":"tparent","state":"finished","labels":{"soho.session":"sX"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := append(soh545DispatchRules(tc.parentStdout), soh545DispatchWorkerRules()...)
+			f := newDispatchHcFixture(t, rules)
+			f.env["HC_TERMINAL_ID"] = "tchild"
+			if tc.terminal != "" {
+				soh545RegisterParent(t, f.state, tc.terminal)
+			} else if err := os.MkdirAll(filepath.Join(f.state, "sX"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			before := treePaths(t, f.sd)
+			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
+			want := "soho: dispatch: this terminal (tchild) is a child of tparent, which is not a live registered orchestrator of a soho session; run soho dispatch from the orchestrator's terminal\n"
+			if code != 4 || stderr != want {
+				t.Fatalf("code=%d out=%q stderr=%q, want 4 %q", code, out, stderr, want)
+			}
+			after := treePaths(t, f.sd)
+			if strings.Join(before, "\n") != strings.Join(after, "\n") {
+				t.Fatalf("parent session changed: before=%v after=%v", before, after)
+			}
+			for _, c := range f.hcCalls(t) {
+				if len(c.Argv) > 0 && c.Argv[0] == "send" && !(len(c.Argv) == 2 && c.Argv[1] == "--help") {
+					t.Fatalf("a send reached the worker: %q", c.Argv)
+				}
+			}
+		})
+	}
+}
+
+// TestSoh545SpawnInChildStillRefuses is the E6 control: adoption applies
+// only to dispatch; spawn in the same child still refuses with exit 2.
+func TestSoh545SpawnInChildStillRefuses(t *testing.T) {
+	f := newHcGuardFixture(t)
+	delete(f.env, "SOHO_DIR")
+	f.env["HC_TERMINAL_ID"] = "tchild"
+	f.env["XDG_CONFIG_HOME"] = filepath.Join(f.root, "config")
+	f.env["SOHO_FAKECLI_CONFIG"] = filepath.Join(f.root, "bin")
+	if _, err := fakecli.Install(t, filepath.Join(f.root, "bin"), "hc", []fakecli.Rule{
+		{Argv: []string{"get", "tchild", "--json"}, Stdout: `{"address":"tchild","parent":"tparent","state":"live"}`},
+		{Argv: []string{"get", "tparent", "--json"}, Stdout: `{"address":"tparent","state":"live"}`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(f.root, ".soho")
+	if err := os.MkdirAll(filepath.Join(state, "hc-tparent"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (sessionmeta.Store{StateBase: state, SessionID: "hc-tparent"}).Register(sessionmeta.Record{Schema: 1, ProjectRoot: f.root, SessionID: "hc-tparent", Terminal: "tparent", Name: "orchestrator", Kind: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := f.run(t, "spawn")
+	want := "soho: spawn: this terminal (tchild) is a child of the orchestrator tparent; run soho from the orchestrator's terminal (builds and tests can stay in children)\n"
+	if code != 2 || stderr != want {
+		t.Fatalf("spawn: code=%d stderr=%q, want 2 %q", code, stderr, want)
+	}
+}
