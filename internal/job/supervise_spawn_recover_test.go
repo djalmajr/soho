@@ -72,8 +72,8 @@ func assertRecoveryFailed(t *testing.T, store *Store, jobDir string, team *fakeT
 	want := []string{"accepted", "failure", "terminal", "cleanup"}
 	terminalIdx := len(want) - 2
 	if st.WorkspaceClosed {
-		want = append(want, "folder_retained", "workspace_closed")
-		terminalIdx = len(want) - 4
+		want = append(want, "folder_retained", "close_watch", "workspace_closed")
+		terminalIdx = len(want) - 5
 	}
 	if got := eventTipes(events); !reflect.DeepEqual(got, want) {
 		t.Fatalf("event types = %v, want %v", got, want)
@@ -122,7 +122,7 @@ func TestSuperviseSpawnRecoverZeroCandidatesSinglePaneSpawns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := eventTipes(events); !reflect.DeepEqual(got, []string{"accepted", "worker_spawned", "worker_done", "terminal", "cleanup", "folder_retained", "workspace_closed"}) {
+	if got := eventTipes(events); !reflect.DeepEqual(got, []string{"accepted", "worker_spawned", "worker_done", "terminal", "cleanup", "folder_retained", "close_watch", "workspace_closed"}) {
 		t.Fatalf("event types = %v", got)
 	}
 	if n := countTipe(events, "worker_spawned"); n != 1 {

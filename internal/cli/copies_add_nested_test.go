@@ -7,8 +7,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 func TestCopiesAddNested(t *testing.T) {
@@ -129,6 +131,79 @@ func TestCopiesAddNested(t *testing.T) {
 				data, err := os.ReadFile(filepath.Join(parent, "gate.log"))
 				if err != nil || string(data) != "evidence\n" {
 					t.Fatalf("evidence changed: %q %v", data, err)
+				}
+			}
+		})
+	}
+}
+
+// SOH-501 E4: a sibling-layout mutation copy registers its lifecycle
+// root, while the copy itself sits nested under it. A .git at the top of
+// that nested copy vetoes the gc removal even though the registered
+// root has none; without it the root is removed.
+func TestGcNestedCopyGitVeto(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		git  bool
+	}{
+		{"nested .git vetoes", true},
+		{"no nested .git removed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := gcGuardFixture(t)
+			root := filepath.Join(f.tmp, "root-copy")
+			source := filepath.Join(f.root, "src", "worktree")
+			nested := filepath.Join(root, "worktree")
+			if err := os.MkdirAll(nested, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(nested, "data"), []byte("payload"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.git {
+				if err := os.MkdirAll(filepath.Join(nested, ".git"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeTestOriginMarker(t, root, "project-x", source)
+			f.writeCopies(t, []core.CopyRow{{Path: root, Owner: "ghost", Pane: "-", Created: core.FrictionISO(platform.Now().Add(-3 * time.Hour)), Source: source, Origin: "mutation-copy"}})
+			kept := "kept " + root + " (" + gitRepositoryCause + gcKeptGuardSuffixText + ")"
+
+			code, out, errOut := f.run(t, f.env, "gc")
+			if code != 0 || errOut != "" {
+				t.Fatalf("preview code=%d out=%q err=%q", code, out, errOut)
+			}
+			if tc.git {
+				if !strings.Contains(out, kept+"\n") || strings.Contains(out, "would remove "+root) {
+					t.Fatalf("preview does not veto on the nested .git:\n%s", out)
+				}
+			} else if !strings.Contains(out, "would remove "+root+"  ") || strings.Contains(out, "\nkept ") {
+				t.Fatalf("preview keeps a clean nested copy:\n%s", out)
+			}
+
+			code, out, errOut = f.run(t, f.env, "gc", "--yes")
+			if code != 0 || errOut != "" {
+				t.Fatalf("--yes code=%d out=%q err=%q", code, out, errOut)
+			}
+			if tc.git {
+				if !strings.Contains(out, kept+"\n") {
+					t.Fatalf("--yes does not veto on the nested .git:\n%s", out)
+				}
+				if _, err := os.Stat(filepath.Join(nested, ".git")); err != nil {
+					t.Fatalf("--yes removed through the nested .git: %v", err)
+				}
+				if rows := f.copiesRows(t); len(rows) != 1 {
+					t.Fatalf("registry rows=%v", rows)
+				}
+			} else {
+				if !strings.Contains(out, "removed "+root+"  ") {
+					t.Fatalf("--yes did not remove the clean root:\n%s", out)
+				}
+				if _, err := os.Stat(root); !os.IsNotExist(err) {
+					t.Fatalf("root still there: %v", err)
+				}
+				if rows := f.copiesRows(t); len(rows) != 0 {
+					t.Fatalf("registry rows=%v", rows)
 				}
 			}
 		})

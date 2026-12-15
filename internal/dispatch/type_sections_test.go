@@ -27,15 +27,15 @@ func TestTypeSectionWarnings(t *testing.T) {
 			"backend-missing-both-sections",
 			"Type: backend\n## Goal\nDo it.\n",
 			[]string{
-				"brief " + path + " has Type: backend and no 'Risk markers' section: nothing makes the slice state its risks",
-				"brief " + path + " has Type: backend and no 'Mutations' section: name the mutation and the case that must fail, for each rule",
+				"brief " + path + " has Type: backend and no '## Risk markers' section (or '## Marcadores de risco', heading level 1–3): nothing makes the slice state its risks",
+				"brief " + path + " has Type: backend and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule",
 			},
 		},
 		{
 			"backend-all-markers-missing-mutations",
 			"Type: backend\n" + allMarkers,
 			[]string{
-				"brief " + path + " has Type: backend and no 'Mutations' section: name the mutation and the case that must fail, for each rule",
+				"brief " + path + " has Type: backend and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule",
 			},
 		},
 		{
@@ -305,15 +305,15 @@ func TestTypeSectionWarnings(t *testing.T) {
 			"fenced-title-is-not-a-section",
 			"Type: backend\n```\n## Risk markers\n- [boundary] b\n- [lifetime] l\n- [shared] s\n- [identity] i\n- [hostile] h\n```\n" + mutationsRow,
 			[]string{
-				"brief " + path + " has Type: backend and no 'Risk markers' section: nothing makes the slice state its risks",
+				"brief " + path + " has Type: backend and no '## Risk markers' section (or '## Marcadores de risco', heading level 1–3): nothing makes the slice state its risks",
 			},
 		},
 		{
 			"security-missing-section",
 			"Type: security\n## Goal\nDo it.\n",
 			[]string{
-				"brief " + path + " has Type: security and no 'Input and response' section: nothing lists the inputs and the expected response",
-				"brief " + path + " has Type: security and no 'Mutations' section: name the mutation and the case that must fail, for each rule",
+				"brief " + path + " has Type: security and no '## Input and response' section (or '## Entrada e resposta', heading level 1–3): nothing lists the inputs and the expected response",
+				"brief " + path + " has Type: security and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule",
 			},
 		},
 		{
@@ -340,7 +340,7 @@ func TestTypeSectionWarnings(t *testing.T) {
 			"ui-missing-section-no-mutations-required",
 			"Type: ui\n## Goal\nDo it.\n",
 			[]string{
-				"brief " + path + " has Type: ui and no 'UI lifecycle' section: nothing covers async states or what the tests cannot reproduce",
+				"brief " + path + " has Type: ui and no '## UI lifecycle' section (or '## Ciclo de vida da interface', heading level 1–3): nothing covers async states or what the tests cannot reproduce",
 			},
 		},
 		{
@@ -366,7 +366,7 @@ func TestTypeSectionWarnings(t *testing.T) {
 		{
 			"title-that-only-begins-with-the-required-one-does-not-count",
 			"Type: ui\n## UI lifecycle review\n- [async] a\n- [test-env] b\n",
-			[]string{"brief brief.md has Type: ui and no 'UI lifecycle' section: nothing covers async states or what the tests cannot reproduce"},
+			[]string{"brief brief.md has Type: ui and no '## UI lifecycle' section (or '## Ciclo de vida da interface', heading level 1–3): nothing covers async states or what the tests cannot reproduce"},
 		},
 		{
 			"no-type-line",
@@ -466,8 +466,8 @@ func TestBriefLintFindingsTypeSectionGating(t *testing.T) {
 			t.Fatalf("warnings = %q", got.Warnings)
 		}
 		for _, fragment := range []string{
-			"has Type: backend and no 'Risk markers' section: nothing makes the slice state its risks",
-			"has Type: backend and no 'Mutations' section: name the mutation and the case that must fail, for each rule",
+			"has Type: backend and no '## Risk markers' section (or '## Marcadores de risco', heading level 1–3): nothing makes the slice state its risks",
+			"has Type: backend and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule",
 		} {
 			if !strings.Contains(got.Warnings[0], fragment) && !strings.Contains(got.Warnings[1], fragment) {
 				t.Fatalf("fragment %q not in %q", fragment, got.Warnings)
@@ -516,7 +516,7 @@ func TestBriefLintFindingsMutationsFollowTheRoleMode(t *testing.T) {
 		})
 		t.Run(typ+" edit role: Mutations still warned", func(t *testing.T) {
 			got := run(t, BriefLintOptions{})
-			want := "has Type: " + typ + " and no 'Mutations' section: name the mutation and the case that must fail, for each rule"
+			want := "has Type: " + typ + " and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule"
 			found := false
 			for _, warning := range got.Warnings {
 				found = found || strings.Contains(warning, want)

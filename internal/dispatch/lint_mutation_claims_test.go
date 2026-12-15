@@ -181,7 +181,7 @@ func TestBriefLintMutationClaims(t *testing.T) {
 		got := runMutationClaimLint(t, emptyCtx(), platform.Env{}, BriefLintOptions{}, body)
 		found := false
 		for _, warning := range got.Warnings {
-			found = found || strings.Contains(warning, "has Type: backend and no 'Mutations' section")
+			found = found || strings.Contains(warning, "has Type: backend and no '## Mutations' section")
 		}
 		if !found {
 			t.Fatalf("the per-Type Mutations diagnostic is gone: %q", got.Warnings)

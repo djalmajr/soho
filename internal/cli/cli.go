@@ -860,26 +860,47 @@ func dieNowriteGenericRefusal(command string, args []string) {
 		}
 		extra = fmt.Sprintf(" (%d extra %s not allowed)", count, noun)
 	}
-	platform.Die("soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): the exact 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes, 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]'; rejected: "+shown+extra+" — unset SOHO_NOWRITE to write", 2)
+	platform.Die("soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): "+nowriteReadList()+"; rejected: "+shown+extra+" — unset SOHO_NOWRITE to write", 2)
 }
 
-// nowriteReadInvocation decides, from the shape of the invocation alone, what
-// runs under SOHO_NOWRITE=1: the doctor/roster reads (the plugin's
-// actions, roster with its --scope and --json shapes), the exact explain,
-// config (the listing) and config get <key>, copies and procs, roles with
-// the optional --json, friction with only the read options, collect <agent>
-// with its options, status with agent names, gc without --yes, and the
-// read-only update --check and --plan, and handoff --plan. Every other
-// shape is rejected before any command runs, so a rejected invocation
-// writes nothing (not even a friction line).
-func nowriteReadInvocation(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	switch args[0] {
-	case "inventory":
+// nowriteReadShape is one invocation shape admitted under
+// SOHO_NOWRITE=1. The refusal message and the admission gate share this
+// one table (SOH-527): each entry carries the human-readable label the
+// message prints and the predicate that admits the shape, with the
+// command it belongs to, so a newly admitted shape cannot be admitted
+// without also being named in the refusal. Matching receives the full
+// argv; every predicate below reproduces the shape the pre-table switch
+// admitted, including through the same sub-classifiers.
+type nowriteReadShape struct {
+	label   string
+	command string
+	match   func(args []string) bool
+}
+
+var nowriteReadShapes = []nowriteReadShape{
+	{label: "'doctor'", command: "doctor", match: func(args []string) bool {
+		return nowriteBareOrReviewContext(args)
+	}},
+	{label: "'roster [--scope workspace|server] [--json]'", command: "roster", match: func(args []string) bool {
+		_, _, ok := rosterArgs(args[1:])
+		return ok
+	}},
+	{label: "'explain'", command: "explain", match: func(args []string) bool {
+		return nowriteBareOrReviewContext(args)
+	}},
+	{label: "'config [get <key>]'", command: "config", match: func(args []string) bool {
+		return len(args) == 1 || (len(args) == 3 && args[1] == "get" && args[2] != "")
+	}},
+	{label: "'config set <key> <value> --dry-run [--json]'", command: "config", match: func(args []string) bool {
+		// Only the write-free preview runs under the read-only gate; unset
+		// and a real set are refused. --dry-run must be present, every other
+		// token is the set grammar the preview validates itself.
+		return nowriteConfigSetDryRun(args[1:])
+	}},
+	{label: "'inventory --json'", command: "inventory", match: func(args []string) bool {
 		return len(args) == 2 && args[1] == "--json"
-	case "hook":
+	}},
+	{label: "'hook reminder|doctor|inbound [--codex|--pi]'", command: "hook", match: func(args []string) bool {
 		// Advisory and never blocking: an exit 2 from a UserPromptSubmit
 		// hook would block the host assistant's prompt. The --codex/--pi
 		// forms run the same check and reminder or doctor, so they pass the
@@ -890,48 +911,62 @@ func nowriteReadInvocation(args []string) bool {
 			return false
 		}
 		return len(args) == 2 || (len(args) == 3 && (args[2] == "--codex" || args[2] == "--pi"))
-	case "collaborate":
-		return len(args) >= 3 && len(args) <= 4 && args[1] == "status" && args[2] != "" && !strings.HasPrefix(args[2], "-") && (len(args) == 3 || args[3] == "--json")
-	case "capabilities":
-		return len(args) == 2 && args[1] == "--json"
-	case "report":
+	}},
+	{label: "'report <agent>|--file <path> [--json]'", command: "report", match: func(args []string) bool {
 		_, ok := parseReportArgs(args[1:])
 		return ok
-	case "job":
+	}},
+	{label: "'job status|wait|events|collect --id <id> [flags]'", command: "job", match: func(args []string) bool {
 		return nowriteJobRead(args[1:])
-	case "roster":
-		_, _, ok := rosterArgs(args[1:])
-		return ok
-	case "doctor", "explain", "copies", "procs", "review-context":
+	}},
+	{label: "'job list [--state <state>]'", command: "job", match: func(args []string) bool {
+		return nowriteJobRead(args[1:])
+	}},
+	{label: "'review-context <range> [--cwd <dir>] without --out'", command: "review-context", match: func(args []string) bool {
 		return nowriteBareOrReviewContext(args)
-	case "update":
-		return nowriteUpdateCheck(args[1:])
-	case "release-status":
-		return nowriteReleaseStatus(args[1:])
-	case "config":
-		if len(args) == 1 || (len(args) == 3 && args[1] == "get" && args[2] != "") {
-			return true
-		}
-		// Only the write-free preview runs under the read-only gate; unset
-		// and a real set are refused. --dry-run must be present, every other
-		// token is the set grammar the preview validates itself.
-		return nowriteConfigSetDryRun(args[1:])
-	case "roles":
+	}},
+	{label: "'roles [--json]'", command: "roles", match: func(args []string) bool {
 		return len(args) == 1 || (len(args) == 2 && args[1] == "--json")
-	case "status":
+	}},
+	{label: "'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json", command: "friction", match: func(args []string) bool {
+		return nowriteFlagOnly(args[1:], []string{"--since", "--level", "--command", "--agent"}, []string{"--summary", "--patterns", "--json"})
+	}},
+	{label: "'collect <agent> [--lines N] [--verify]'", command: "collect", match: func(args []string) bool {
+		return nowriteCollectRead(args[1:])
+	}},
+	{label: "'copies'", command: "copies", match: func(args []string) bool {
+		return nowriteBareOrReviewContext(args)
+	}},
+	{label: "'procs'", command: "procs", match: func(args []string) bool {
+		return nowriteBareOrReviewContext(args)
+	}},
+	{label: "'status [agents...]'", command: "status", match: func(args []string) bool {
 		for _, agent := range args[1:] {
 			if agent == "" || strings.HasPrefix(agent, "-") {
 				return false
 			}
 		}
 		return true
-	case "friction":
-		return nowriteFlagOnly(args[1:], []string{"--since", "--level", "--command", "--agent"}, []string{"--summary", "--patterns", "--json"})
-	case "collect":
-		return nowriteCollectRead(args[1:])
-	case "gc":
+	}},
+	{label: "'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose]", command: "gc", match: func(args []string) bool {
 		return nowriteFlagOnly(args[1:], []string{"--older-than"}, []string{"--include-unregistered", "--verbose"})
-	case "handoff":
+	}},
+	{label: "'collaborate status <assignment> [--json]'", command: "collaborate", match: func(args []string) bool {
+		return len(args) >= 3 && len(args) <= 4 && args[1] == "status" && args[2] != "" && !strings.HasPrefix(args[2], "-") && (len(args) == 3 || args[3] == "--json")
+	}},
+	{label: "'capabilities --json'", command: "capabilities", match: func(args []string) bool {
+		return len(args) == 2 && args[1] == "--json"
+	}},
+	{label: "'update --check [--json] [--channel stable|rc]'", command: "update", match: func(args []string) bool {
+		return nowriteUpdateCheck(args[1:])
+	}},
+	{label: "'update --plan [--json] [--channel stable|rc] [--version vTAG]'", command: "update", match: func(args []string) bool {
+		return nowriteUpdateCheck(args[1:])
+	}},
+	{label: "'release-status [--json] [--branch <name>] [--no-pr]'", command: "release-status", match: func(args []string) bool {
+		return nowriteReleaseStatus(args[1:])
+	}},
+	{label: "'handoff --plan <terminal>'", command: "handoff", match: func(args []string) bool {
 		// SOH-729: only the --plan preview runs here — exactly one terminal
 		// argument that does not start with "-", plus --plan, before or
 		// after the terminal. The real handoff and every other shape stay
@@ -939,6 +974,39 @@ func nowriteReadInvocation(args []string) bool {
 		return len(args) == 3 &&
 			((args[2] == "--plan" && args[1] != "" && !strings.HasPrefix(args[1], "-")) ||
 				(args[1] == "--plan" && args[2] != "" && !strings.HasPrefix(args[2], "-")))
+	}},
+}
+
+// nowriteReadList is the refusal message's enumeration of the admitted
+// shapes: every entry of the shared table, in table order.
+func nowriteReadList() string {
+	labels := make([]string, len(nowriteReadShapes))
+	for i, shape := range nowriteReadShapes {
+		labels[i] = shape.label
+	}
+	return strings.Join(labels, ", ")
+}
+
+// nowriteReadInvocation decides, from the shape of the invocation alone, what
+// runs under SOHO_NOWRITE=1: the doctor/roster reads (the plugin's
+// actions, roster with its --scope and --json shapes), the exact explain,
+// config (the listing), config get <key> and the config set --dry-run
+// preview, inventory --json, the advisory hook forms, report, the
+// read-only job subcommands, review-context without --out, copies and
+// procs, roles with the optional --json, friction with only the read
+// options, collect <agent> with its options, status with agent names, gc
+// without --yes, collaborate status, capabilities --json, the read-only
+// update --check and --plan, release-status and handoff --plan. Every other
+// shape is rejected before any command runs, so a rejected invocation
+// writes nothing (not even a friction line).
+func nowriteReadInvocation(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for _, shape := range nowriteReadShapes {
+		if shape.command == args[0] && shape.match(args) {
+			return true
+		}
 	}
 	return false
 }

@@ -60,8 +60,8 @@ func TestHcChildGuard(t *testing.T) {
 					}
 				}
 				calls, err := fakecli.ReadCalls(filepath.Join(f.root, "bin", "hc.calls.jsonl"))
-				if err != nil || len(calls) != 6 {
-					t.Fatalf("two refusals require three lookups each: calls=%v err=%v", calls, err)
+				if err != nil || len(calls) != 8 {
+					t.Fatalf("two refusals require four lookups each: calls=%v err=%v", calls, err)
 				}
 				if code, _, stderr := f.run(t, "help"); code != 0 {
 					t.Fatalf("help: code=%d stderr=%q", code, stderr)
@@ -248,5 +248,47 @@ func TestHcChildWakeObserverWithoutOwnState(t *testing.T) {
 	code, out, stderr := f.run(t, "wait", "missing", "--timeout", "1", "--observe")
 	if strings.Contains(stderr, "child of the orchestrator") {
 		t.Fatalf("observer intercepted: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+}
+
+// TestHcChildGuardSessionLayerTransport covers SOH-569: the child guard
+// resolves the transport through the session layer (core.LoadConfigFor,
+// the loader spawn/init use), so a transport set only in the session's
+// session.conf governs — hc refuses a child spawn, herdr does not.
+func TestHcChildGuardSessionLayerTransport(t *testing.T) {
+	for _, mode := range []string{"hc", "herdr"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newHcGuardFixture(t)
+			delete(f.env, "SOHO_DIR")
+			delete(f.env, "SOHO_TRANSPORT")
+			f.env["HC_TERMINAL_ID"] = "tchild"
+			f.env["XDG_CONFIG_HOME"] = filepath.Join(f.root, "config")
+			f.env["SOHO_FAKECLI_CONFIG"] = filepath.Join(f.root, "bin")
+			f.env["HERDR_WORKSPACE_ID"] = "hc-tparent"
+			if _, err := fakecli.Install(t, filepath.Join(f.root, "bin"), "hc", []fakecli.Rule{{Argv: []string{"get", "tchild", "--json"}, Stdout: `{"address":"tchild","parent":"tparent","state":"live"}`}, {Argv: []string{"get", "tparent", "--json"}, Stdout: `{"address":"tparent","state":"live"}`}}); err != nil {
+				t.Fatal(err)
+			}
+			state := filepath.Join(f.root, ".soho")
+			sd := filepath.Join(state, "hc-tparent")
+			if err := os.MkdirAll(sd, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (sessionmeta.Store{StateBase: state, SessionID: "hc-tparent"}).Register(sessionmeta.Record{Schema: 1, ProjectRoot: f.root, SessionID: "hc-tparent", Terminal: "tparent", Name: "orchestrator", Kind: "claude"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sd, "session.conf"), []byte("transport="+mode+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr := f.run(t, "spawn")
+			refused := strings.Contains(stderr, "child of the orchestrator")
+			if mode == "hc" {
+				want := "soho: spawn: this terminal (tchild) is a child of the orchestrator tparent; run soho from the orchestrator's terminal (builds and tests can stay in children)\n"
+				if code != 2 || stderr != want {
+					t.Fatalf("session transport=hc: code=%d stderr=%q want=%q", code, stderr, want)
+				}
+			} else if refused {
+				t.Fatalf("session transport=herdr: child spawn refused: code=%d stderr=%q", code, stderr)
+			}
+		})
 	}
 }

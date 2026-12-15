@@ -295,6 +295,7 @@ func renderBrief(objetivo, contexto, idioma string, items []aceiteItem, decisoes
 	}
 	if len(decisoes) > 0 {
 		buf.WriteString("\n\n## Decisions already made\n\n")
+		buf.WriteString("These are settled: do not record them as `decision` events.\n")
 		for _, item := range decisoes {
 			buf.WriteString("- " + item + "\n")
 		}

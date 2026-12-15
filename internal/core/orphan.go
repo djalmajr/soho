@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/base64"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -47,6 +48,20 @@ type ReleasedPane struct {
 	Pane     string
 	Kind     string
 	Released string
+	// Row is the agent's full roster line at release time, decoded from the
+	// registry's optional fifth column (base64.StdEncoding, so it holds no
+	// tabs or newlines). Empty when the column is absent (a row released by
+	// an older soho) or undecodable. Only a re-adopt reads it; every other
+	// reader uses the first four columns as before.
+	Row string
+}
+
+// releasedRowArg returns the optional roster line a record caller stored.
+func releasedRowArg(row []string) string {
+	if len(row) > 0 {
+		return row[0]
+	}
+	return ""
 }
 
 const releasedPanesFile = "released-panes.tsv"
@@ -73,7 +88,13 @@ func readReleasedPanes(dir string) []ReleasedPane {
 		if len(f) < 4 || f[0] == "" || f[1] == "" {
 			continue
 		}
-		rows = append(rows, ReleasedPane{Name: f[0], Pane: f[1], Kind: f[2], Released: f[3]})
+		row := ReleasedPane{Name: f[0], Pane: f[1], Kind: f[2], Released: f[3]}
+		if len(f) > 4 && f[4] != "" {
+			if decoded, err := base64.StdEncoding.DecodeString(f[4]); err == nil {
+				row.Row = string(decoded)
+			}
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }
@@ -113,15 +134,15 @@ func releasedPanesWriteErr(ctx *Config, env platform.Env, cwd string, mutate fun
 
 // ReleasedPanesRecord registers a release without --close: one row per
 // (name, pane), a repeated release refreshes the row.
-func ReleasedPanesRecord(ctx *Config, env platform.Env, cwd string, name, pane, kind string) {
+func ReleasedPanesRecord(ctx *Config, env platform.Env, cwd string, name, pane, kind string, row ...string) {
 	releasedPanesWrite(ctx, env, cwd, func(rows []ReleasedPane) []ReleasedPane {
-		for i, row := range rows {
-			if row.Name == name && row.Pane == pane {
+		for i, existing := range rows {
+			if existing.Name == name && existing.Pane == pane {
 				rows = append(rows[:i], rows[i+1:]...)
 				break
 			}
 		}
-		return append(rows, ReleasedPane{Name: name, Pane: pane, Kind: kind, Released: NowStamp(platform.Now())})
+		return append(rows, ReleasedPane{Name: name, Pane: pane, Kind: kind, Released: NowStamp(platform.Now()), Row: releasedRowArg(row)})
 	})
 }
 
@@ -149,7 +170,11 @@ func writeReleasedPanesErr(dir string, rows []ReleasedPane) error {
 	lines := make([]string, 0, len(rows)+1)
 	lines = append(lines, releasedPanesHeader)
 	for _, row := range rows {
-		lines = append(lines, row.Name+"\t"+row.Pane+"\t"+row.Kind+"\t"+row.Released)
+		line := row.Name + "\t" + row.Pane + "\t" + row.Kind + "\t" + row.Released
+		if row.Row != "" {
+			line += "\t" + base64.StdEncoding.EncodeToString([]byte(row.Row))
+		}
+		lines = append(lines, line)
 	}
 	content := ""
 	if len(lines) != 0 {
@@ -161,15 +186,15 @@ func writeReleasedPanesErr(dir string, rows []ReleasedPane) error {
 // ReleasedPanesRecordErr registers a release without --close and reports a
 // bounded registry write failure. It is the Pi failed-start variant of
 // ReleasedPanesRecord; the existing callers keep their panic-on-write behavior.
-func ReleasedPanesRecordErr(ctx *Config, env platform.Env, cwd string, name, pane, kind string) error {
+func ReleasedPanesRecordErr(ctx *Config, env platform.Env, cwd string, name, pane, kind string, row ...string) error {
 	return releasedPanesWriteErr(ctx, env, cwd, func(rows []ReleasedPane) []ReleasedPane {
-		for i, row := range rows {
-			if row.Name == name && row.Pane == pane {
+		for i, existing := range rows {
+			if existing.Name == name && existing.Pane == pane {
 				rows = append(rows[:i], rows[i+1:]...)
 				break
 			}
 		}
-		return append(rows, ReleasedPane{Name: name, Pane: pane, Kind: kind, Released: NowStamp(platform.Now())})
+		return append(rows, ReleasedPane{Name: name, Pane: pane, Kind: kind, Released: NowStamp(platform.Now()), Row: releasedRowArg(row)})
 	})
 }
 

@@ -97,14 +97,31 @@ func copyDeletionGuard(path, owner, sd string, env platform.Env, cwd string) (st
 // refuses a copy holding a registered copy of the same owner. gc sets it
 // for a candidate admitted by the empty-.git exception (gcAllowEmptyGit):
 // that decision was made on an earlier registry read, and a copy registered
-// inside it since then must keep the parent (R593).
+// inside it since then must keep the parent (R593). It returns the first
+// blocker only; the gc preview uses copyDeletionGuardsFor, which returns
+// every blocker, so a planned first blocker cannot hide a second one
+// that persists (SOH-399 F1).
 func copyDeletionGuardFor(path, owner, sd string, env platform.Env, cwd string, anyOwner bool) (string, error) {
+	blockers, err := copyDeletionGuardsMode(path, owner, sd, env, cwd, anyOwner, false)
+	if err != nil || len(blockers) == 0 {
+		return "", err
+	}
+	return blockers[0], nil
+}
+
+// copyDeletionGuardsFor is copyDeletionGuardFor returning every blocker
+// holding the copy, in registry order, for the gc preview.
+func copyDeletionGuardsFor(path, owner, sd string, env platform.Env, cwd string, anyOwner bool) ([]string, error) {
+	return copyDeletionGuardsMode(path, owner, sd, env, cwd, anyOwner, true)
+}
+
+func copyDeletionGuardsMode(path, owner, sd string, env platform.Env, cwd string, anyOwner, all bool) ([]string, error) {
 	if cause := copyAncestorGuard(path, env, cwd); cause != "" {
-		return cause, nil
+		return []string{cause}, nil
 	}
 	target, err := os.Stat(path)
 	if err != nil {
-		return "cannot verify the copy path", nil
+		return []string{"cannot verify the copy path"}, nil
 	}
 	dirs := []string{sd}
 	if hint := registryDestination(env); hint != "" {
@@ -114,30 +131,37 @@ func copyDeletionGuardFor(path, owner, sd string, env platform.Env, cwd string, 
 			dirs = append(dirs, hint)
 		}
 	}
+	blockers := []string{}
 	for _, dir := range dirs {
 		rows, err := core.ReadCopies(dir)
 		if err != nil {
-			return "", fmt.Errorf("cannot read copy registry %s (%v); fix it and retry", core.CopiesFile(dir), err)
+			return nil, fmt.Errorf("cannot read copy registry %s (%v); fix it and retry", core.CopiesFile(dir), err)
 		}
 		for _, row := range rows {
 			if (anyOwner || row.Owner != owner) && copyIdentityInside(target, row.Path) {
 				held, err := os.Stat(row.Path)
 				if err == nil && !os.SameFile(target, held) {
-					return fmt.Sprintf("holds %s registered by %s", row.Path, row.Owner), nil
+					blockers = append(blockers, fmt.Sprintf("holds %s registered by %s", row.Path, row.Owner))
+					if !all {
+						return blockers, nil
+					}
 				}
 			}
 		}
 		snapshots, err := readReviewSnapshots(dir)
 		if err != nil {
-			return "", fmt.Errorf("cannot read snapshot registry %s (%v); fix it and retry", filepath.Join(dir, "snapshots.tsv"), err)
+			return nil, fmt.Errorf("cannot read snapshot registry %s (%v); fix it and retry", filepath.Join(dir, "snapshots.tsv"), err)
 		}
 		for _, row := range snapshots {
 			for _, held := range []string{row[1], row[3]} {
 				if copyIdentityInside(target, held) {
-					return fmt.Sprintf("holds %s registered by %s", held, row[0]), nil
+					blockers = append(blockers, fmt.Sprintf("holds %s registered by %s", held, row[0]))
+					if !all {
+						return blockers, nil
+					}
 				}
 			}
 		}
 	}
-	return "", nil
+	return blockers, nil
 }

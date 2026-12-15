@@ -21,6 +21,15 @@ func TestQueueCLIHelpAndRefusals(t *testing.T) {
 	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") {
 		t.Fatalf("queue --help out=%q, want the queue usage block listing both forms", out)
 	}
+	// SOH-687: the CLI help (internal/cli/usage.go), not only
+	// queue.QueueUsage, carries the background-foregrounding sentence.
+	// In usage.go the sentence ends with ";" before "usage errors
+	// exit 2" (QueueUsage ends it with "."), so assert the wording
+	// without the trailing punctuation.
+	const bgFgSentence = "A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal"
+	if !strings.Contains(out, bgFgSentence) {
+		t.Fatalf("queue --help out=%q, want it to contain %q", out, bgFgSentence)
+	}
 	if !strings.HasPrefix(out, "  soho queue run ") {
 		t.Fatalf("queue --help out=%q, want only the queue usage block", out)
 	}

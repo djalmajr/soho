@@ -396,6 +396,91 @@ func TestGcSummarizesNestedGitCopies(t *testing.T) {
 	}
 }
 
+// SOH-399 E1: an old unregistered parent holding a registered orphan
+// child. The preview used to say kept (holds the child), while --yes
+// removed the child candidate first and then the parent. The preview
+// now models the planned child removal and lists the parent as
+// removable; --yes --include-unregistered removes both.
+func TestGcPreviewModelsUnregisteredParentOfOrphanChild(t *testing.T) {
+	f := gcGuardFixture(t)
+	parent := mkOldUnregCopy(t, f.tmp, "soho-mutation-parent", 10)
+	child := filepath.Join(parent, "inner-copy")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(child, "data"), bytes.Repeat([]byte("x"), 40), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestOriginMarker(t, parent, gitCommonDirOf(t, f.repo, f.env), f.repo)
+	old := platform.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(parent, old, old); err != nil {
+		t.Fatal(err)
+	}
+	f.writeCopies(t, []core.CopyRow{{Path: child, Owner: "ghost", Pane: "-", Created: core.FrictionISO(old), Source: "-", Origin: "mutation-copy"}})
+
+	code, out, errOut := f.run(t, f.env, "gc")
+	if code != 0 || errOut != "" {
+		t.Fatalf("preview code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "would remove "+child+"  40 B  ghost  3h\n") || !strings.Contains(out, parent+"  50 B  3h  this project\n") || strings.Contains(out, parent+": kept:") || strings.Contains(out, "holds "+child) {
+		t.Fatalf("preview does not model the planned child removal:\n%s", out)
+	}
+	if _, err := os.Stat(parent); err != nil {
+		t.Fatalf("preview touched the parent: %v", err)
+	}
+
+	code, out, errOut = f.run(t, f.env, "gc", "--yes", "--include-unregistered")
+	if code != 0 || errOut != "" || !strings.Contains(out, "removed "+child+"  40 B\n") || !strings.Contains(out, "removed "+parent+"  50 B\n") {
+		t.Fatalf("--yes code=%d out=%q err=%q", code, out, errOut)
+	}
+	for _, path := range []string{parent, child} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s still there: %v", path, err)
+		}
+	}
+	if rows := f.copiesRows(t); len(rows) != 0 {
+		t.Fatalf("registry rows=%v", rows)
+	}
+}
+
+// SOH-399 E2: a registered copy holding the patch of an orphan snapshot.
+// The snapshot sweep prints would-remove in the preview but removes no
+// patch there, so the candidate's guard holds it; --yes removes the
+// snapshot first and then the copy. Modelling that ordering is not
+// possible in the candidate walk, so the preview line says the copy
+// depends on the earlier removal instead of a plain kept.
+func TestGcPreviewCopyHoldingSnapshotPatchDependsOnSweep(t *testing.T) {
+	f := newSnapshotFixture(t)
+	obj := f.freeze(t, "worker")
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# header\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Dir(obj["patch"])
+	row := core.CopyRow{Path: parent, Owner: "ghost", Pane: "-", Created: core.FrictionISO(platform.Now().Add(-3 * time.Hour)), Source: "-", Origin: "mutation-copy"}
+	if err := core.UpsertCopies(f.sd, row); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, stderr := f.run(t, "gc")
+	if code != 0 {
+		t.Fatalf("preview code=%d out=%s err=%s", code, out, stderr)
+	}
+	if !strings.Contains(out, "would remove snapshot "+obj["snapshot"]+"\n") || !strings.Contains(out, "kept "+parent+" ("+gcDependsCause+")\n") || strings.Contains(out, parent+": kept: holds") {
+		t.Fatalf("preview does not mark the snapshot dependency:\n%s", out)
+	}
+	if _, err := os.Stat(obj["patch"]); err != nil {
+		t.Fatalf("preview removed the patch: %v", err)
+	}
+
+	code, out, stderr = f.run(t, "gc", "--yes")
+	if code != 0 || !strings.Contains(out, "removed snapshot "+obj["snapshot"]+"\n") || !strings.Contains(out, "removed "+parent+"  ") {
+		t.Fatalf("--yes code=%d out=%s err=%s", code, out, stderr)
+	}
+	if _, err := os.Stat(parent); !os.IsNotExist(err) {
+		t.Fatalf("--yes kept the copy holding the removed patch: %v", err)
+	}
+}
+
 func TestGcPreviewKeptParentExcludesRemovedChild(t *testing.T) {
 	f := gcGuardFixture(t)
 	outer := filepath.Join(f.tmp, "outer")
@@ -504,6 +589,147 @@ func TestGcStagedDescendantReregisteredBeforeBatch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// F1.1: a candidate parent with two registered children, the first an
+// orphan candidate and the second young. The first blocker is planned
+// for an earlier removal, but the second persists, so the preview must
+// keep the parent naming the young child, and --yes must agree.
+func TestGcPreviewCandidateParentSecondBlockerKept(t *testing.T) {
+	f := gcGuardFixture(t)
+	parent := filepath.Join(f.tmp, "parent")
+	child1 := filepath.Join(parent, "inner1")
+	child2 := filepath.Join(parent, "inner2")
+	for _, dir := range []string{child1, child2} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "data"), bytes.Repeat([]byte("x"), 10), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(parent, "data"), bytes.Repeat([]byte("x"), 10), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := core.FrictionISO(platform.Now().Add(-3 * time.Hour))
+	f.writeCopies(t, []core.CopyRow{
+		{Path: child1, Owner: "ghost1", Pane: "-", Created: old, Source: "-", Origin: "mutation-copy"},
+		{Path: child2, Owner: "ghost2", Pane: "-", Created: core.FrictionISO(platform.Now()), Source: "-", Origin: "mutation-copy"},
+		{Path: parent, Owner: "ghostparent", Pane: "-", Created: old, Source: "-", Origin: "mutation-copy"},
+	})
+	kept := parent + ": kept: holds " + child2 + " registered by ghost2\n"
+	code, out, errOut := f.run(t, f.env, "gc")
+	if code != 0 || errOut != "" || !strings.Contains(out, "would remove "+child1+"  10 B  ghost1  3h\n") || !strings.Contains(out, kept) || strings.Contains(out, "would remove "+parent+"  ") || !strings.Contains(out, "total: 10 B\n") || !strings.Contains(out, "kept: 1 copy not removed (listed above)\n") {
+		t.Fatalf("preview code=%d out=%q err=%q", code, out, errOut)
+	}
+	for _, path := range []string{parent, child1, child2} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("preview touched %s: %v", path, err)
+		}
+	}
+	code, out, errOut = f.run(t, f.env, "gc", "--yes")
+	if code != 0 || !strings.Contains(out, "removed "+child1+"  10 B\n") || !strings.Contains(errOut, kept) {
+		t.Fatalf("--yes code=%d out=%q err=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(child1); !os.IsNotExist(err) {
+		t.Fatalf("--yes kept the planned child: %v", err)
+	}
+	for _, path := range []string{parent, child2} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("--yes removed %s held by the young child: %v", path, err)
+		}
+	}
+	if rows := f.copiesRows(t); len(rows) != 2 || rows[0].Path != child2 || rows[1].Path != parent {
+		t.Fatalf("registry rows=%#v; want child2 and parent", rows)
+	}
+}
+
+// F1.2: an unregistered parent with the same two children. The first
+// blocker is planned, the second is young, so the preview keeps the
+// parent naming the young child, and --yes agrees.
+func TestGcPreviewUnregisteredParentSecondBlockerKept(t *testing.T) {
+	f := gcGuardFixture(t)
+	parent := mkOldUnregCopy(t, f.tmp, "soho-mutation-parent", 10)
+	child1 := filepath.Join(parent, "inner1")
+	child2 := filepath.Join(parent, "inner2")
+	for _, dir := range []string{child1, child2} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "data"), bytes.Repeat([]byte("x"), 10), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestOriginMarker(t, parent, gitCommonDirOf(t, f.repo, f.env), f.repo)
+	oldTime := platform.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(parent, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	f.writeCopies(t, []core.CopyRow{
+		{Path: child1, Owner: "ghost1", Pane: "-", Created: core.FrictionISO(oldTime), Source: "-", Origin: "mutation-copy"},
+		{Path: child2, Owner: "ghost2", Pane: "-", Created: core.FrictionISO(platform.Now()), Source: "-", Origin: "mutation-copy"},
+	})
+	kept := parent + ": kept: holds " + child2 + " registered by ghost2\n"
+	code, out, errOut := f.run(t, f.env, "gc")
+	if code != 0 || errOut != "" || !strings.Contains(out, "would remove "+child1+"  10 B  ghost1  3h\n") || !strings.Contains(out, kept) || strings.Contains(out, parent+"  ") {
+		t.Fatalf("preview code=%d out=%q err=%q", code, out, errOut)
+	}
+	for _, path := range []string{parent, child1, child2} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("preview touched %s: %v", path, err)
+		}
+	}
+	code, out, errOut = f.run(t, f.env, "gc", "--yes", "--include-unregistered")
+	if code != 0 || !strings.Contains(out, "removed "+child1+"  10 B\n") || !strings.Contains(errOut, kept) {
+		t.Fatalf("--yes code=%d out=%q err=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(child1); !os.IsNotExist(err) {
+		t.Fatalf("--yes kept the planned child: %v", err)
+	}
+	for _, path := range []string{parent, child2} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("--yes removed %s held by the young child: %v", path, err)
+		}
+	}
+	if rows := f.copiesRows(t); len(rows) != 1 || rows[0].Path != child2 {
+		t.Fatalf("registry rows=%#v; want child2 only", rows)
+	}
+}
+
+// F1.3: both children are planned candidates, so the candidate parent
+// is still would remove, and --yes removes all three.
+func TestGcPreviewCandidateParentBothBlockersPlannedRemoves(t *testing.T) {
+	f := gcGuardFixture(t)
+	parent := filepath.Join(f.tmp, "parent")
+	child1 := filepath.Join(parent, "inner1")
+	child2 := filepath.Join(parent, "inner2")
+	for _, dir := range []string{child1, child2} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := core.FrictionISO(platform.Now().Add(-3 * time.Hour))
+	f.writeCopies(t, []core.CopyRow{
+		{Path: child1, Owner: "ghost1", Pane: "-", Created: old, Source: "-", Origin: "mutation-copy"},
+		{Path: child2, Owner: "ghost2", Pane: "-", Created: old, Source: "-", Origin: "mutation-copy"},
+		{Path: parent, Owner: "ghostparent", Pane: "-", Created: old, Source: "-", Origin: "mutation-copy"},
+	})
+	code, out, errOut := f.run(t, f.env, "gc")
+	if code != 0 || errOut != "" || !strings.Contains(out, "would remove "+child1+"  0 B  ghost1  3h\n") || !strings.Contains(out, "would remove "+child2+"  0 B  ghost2  3h\n") || !strings.Contains(out, "would remove "+parent+"  0 B  ghostparent  3h\n") || strings.Contains(out, "kept") {
+		t.Fatalf("preview code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = f.run(t, f.env, "gc", "--yes")
+	if code != 0 || errOut != "" || !strings.Contains(out, "removed "+child1+"  0 B\n") || !strings.Contains(out, "removed "+child2+"  0 B\n") || !strings.Contains(out, "removed "+parent+"  0 B\n") || strings.Contains(out, "kept") {
+		t.Fatalf("--yes code=%d out=%q err=%q", code, out, errOut)
+	}
+	for _, path := range []string{parent, child1, child2} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s still there: %v", path, err)
+		}
+	}
+	if rows := f.copiesRows(t); len(rows) != 0 {
+		t.Fatalf("registry rows=%#v", rows)
 	}
 }
 

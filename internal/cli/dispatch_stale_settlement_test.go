@@ -179,6 +179,59 @@ func TestDispatchSettledTaskRefusesDuplicate(t *testing.T) {
 			t.Fatalf("agent prompt calls=%d, want 1: %v", got, mustCalls(t, f))
 		}
 	})
+	t.Run("blocked: falls to the duplicate path and the --resend hint works", func(t *testing.T) {
+		// SOH-554 (E4): the fresh read at the duplicate check (agent get
+		// call 1 of this dispatch) says blocked. A blocked worker is not in
+		// the settled set, so the dispatch takes the duplicate path — exit
+		// 0, wait_status=duplicate, the --resend hint — instead of the
+		// settled-task refusal whose --resend then exited 10. Running the
+		// hinted --resend reaches the ordinary dispatch and is accepted.
+		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0",
+			fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Call: 1, Stdout: `{"result":{"agent":{"agent_status":"blocked","state_change_seq":2}}}`})
+		firstDispatch(t, f)
+		seedWaitSettlement(t, f)
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+		if code != 0 || dispatchOutputStatus(t, out) != "duplicate" {
+			t.Fatalf("code=%d out=%s stderr=%s, want exit 0 with wait_status=duplicate for a blocked worker", code, out, errText)
+		}
+		if strings.Contains(errText, "settled without a report") {
+			t.Fatalf("a blocked worker took the settled-task refusal: %s", errText)
+		}
+		want := "soho: dispatch: 'worker' already has this brief open; nothing was sent (use --resend to send it again)"
+		if strings.Count(errText, want+"\n") != 1 {
+			t.Fatalf("stderr=%q, want exactly the duplicate line %q", errText, want)
+		}
+		if got := countDispatchCalls(mustCalls(t, f), "prompt"); got != 1 {
+			t.Fatalf("agent prompt calls=%d, want 1 (the duplicate sends nothing): %v", got, mustCalls(t, f))
+		}
+		// The printed hint, run: --resend is accepted by the ordinary
+		// dispatch (the fixture's later reads are idle), never the settled
+		// refusal or its exit 10.
+		code, out, errText = f.run(t, "worker", f.brief, "--resend", "--no-wait")
+		if code != 0 || dispatchOutputStatus(t, out) != "submitted" {
+			t.Fatalf("the hinted --resend: code=%d out=%q stderr=%q, want exit 0 submitted", code, out, errText)
+		}
+		if got := countDispatchCalls(mustCalls(t, f), "prompt"); got != 2 {
+			t.Fatalf("agent prompt calls=%d, want 2 (the resend sends): %v", got, mustCalls(t, f))
+		}
+	})
+	t.Run("done: control, the settled-task refusal stands", func(t *testing.T) {
+		// SOH-554 (E5): a done worker keeps today's behavior — the fresh
+		// read says done, the settled set still holds it, and the dispatch
+		// refuses with exit 2 and the --resend hint, sending nothing.
+		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0",
+			fakecli.Rule{Argv: []string{"agent", "get", "worker"}, Call: 1, Stdout: `{"result":{"agent":{"agent_status":"done","state_change_seq":2}}}`})
+		firstDispatch(t, f)
+		seedWaitSettlement(t, f)
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+		want := "soho: dispatch: the open task of 'worker' settled without a report; nothing was sent; run: soho dispatch worker <brief> --resend\n"
+		if code != 2 || errText != want {
+			t.Fatalf("code=%d stderr=%q, want exit 2 and exactly %q (nothing sent)", code, errText, want)
+		}
+		if out != "" {
+			t.Fatalf("stdout=%q, want the refusal to print no dispatch JSON", out)
+		}
+	})
 }
 
 // SOH-547 F1 (the reviewer's scenario): one real wait whose last poll saw

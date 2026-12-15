@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -230,7 +231,13 @@ func readFixtureRows(t *testing.T, state string) []ReleasedPane {
 			continue
 		}
 		f := strings.Split(line, "\t")
-		rows = append(rows, ReleasedPane{Name: f[0], Pane: f[1], Kind: f[2], Released: f[3]})
+		row := ReleasedPane{Name: f[0], Pane: f[1], Kind: f[2], Released: f[3]}
+		if len(f) > 4 && f[4] != "" {
+			if decoded, err := base64.StdEncoding.DecodeString(f[4]); err == nil {
+				row.Row = string(decoded)
+			}
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }
@@ -252,6 +259,70 @@ func TestReleasedPanesRecordAndForget(t *testing.T) {
 	ReleasedPanesForget(ctx, env, cwd, "ws:p2")
 	if got := readFixtureRows(t, state); len(got) != 0 {
 		t.Fatalf("forget=%#v want none", got)
+	}
+}
+
+func TestReleasedStoredRowRoundTrip(t *testing.T) {
+	// The roster line kept at release is the registry's fifth column,
+	// base64.StdEncoding (no tabs or newlines), and reads back decoded.
+	env, ctx, cwd, state := releasedPanesWriteFixture(t, []string{"ws:p2", "ws:p3"}, nil)
+	row := "review-3\tws:p2\tgrok\tworker\txai\t0\t/repo\tnow\tm\tfull\tworker\tbuild\t\targs\thigh\tinherit\t18099"
+	ReleasedPanesRecord(ctx, env, cwd, "review-3", "ws:p2", "grok", row)
+	got := ReleasedPanes(ctx, env, cwd)
+	if len(got) != 1 || got[0].Row != row {
+		t.Fatalf("recorded row=%#v want Row %q", got, row)
+	}
+	raw, err := os.ReadFile(filepath.Join(state, releasedPanesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dataLines []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			dataLines = append(dataLines, line)
+		}
+	}
+	if len(dataLines) != 1 {
+		t.Fatalf("registry=%q want one data row", raw)
+	}
+	f := strings.Split(dataLines[0], "\t")
+	if len(f) != 5 || f[4] != base64.StdEncoding.EncodeToString([]byte(row)) {
+		t.Fatalf("registry line=%q want 5 columns with the row base64-encoded", dataLines[0])
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(f[4]); err != nil || string(decoded) != row {
+		t.Fatalf("fifth column decodes to %q (err=%v), want %q", decoded, err, row)
+	}
+	// The error-returning variant stores the row the same way.
+	row2 := "review-4\tws:p3\tgrok\tworker\txai\t0\t/repo\tnow\tm\tfull\tworker\tbuild\t\t\thigh\tinherit"
+	if err := ReleasedPanesRecordErr(ctx, env, cwd, "review-4", "ws:p3", "grok", row2); err != nil {
+		t.Fatal(err)
+	}
+	got = ReleasedPanes(ctx, env, cwd)
+	if len(got) != 2 || got[0].Row != row || got[1].Row != row2 {
+		t.Fatalf("rows=%#v want stored rows %q and %q", got, row, row2)
+	}
+}
+
+func TestReleasedPanesOldAndUndecodableRowsReadEmptyRow(t *testing.T) {
+	// E5 (boundary): an old four-column row and a row whose fifth column is
+	// not base64 both read with an empty Row; a valid fifth column decodes.
+	env, ctx, cwd, _ := releasedPanesWriteFixture(t, nil, nil)
+	state := StateDirPath(ctx, env, cwd)
+	good := "good\tws:p3\tgrok\t20261001T000000\t" + base64.StdEncoding.EncodeToString([]byte("good\tws:p3\tgrok\tworker"))
+	writeFixtureRows(t, state, []string{
+		"old\tws:p1\tgrok\t20261001T000000",
+		"bad\tws:p2\tgrok\t20261001T000000\t%%%not-base64%%%",
+		good,
+	})
+	got := ReleasedPanes(ctx, env, cwd)
+	if len(got) != 3 {
+		t.Fatalf("rows=%#v want 3", got)
+	}
+	if got[0].Row != "" || got[1].Row != "" {
+		t.Fatalf("old/undecodable rows kept a Row: %#v", got)
+	}
+	if got[2].Row != "good\tws:p3\tgrok\tworker" {
+		t.Fatalf("valid row decoded to %q", got[2].Row)
 	}
 }
 
