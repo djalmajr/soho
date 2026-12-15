@@ -60,6 +60,24 @@ func TestSoh742MergeProcRowsDedupByCanonicalKey(t *testing.T) {
 			t.Fatalf("MergeProcRows() = %+v, want %+v", got, want)
 		}
 	})
+	t.Run("equal_richness_keeps_registry_and_fills_owner", func(t *testing.T) {
+		reg := core.ProcRow{Pid: 42, Started: "t1", Name: "sleep", Owner: "-", Pane: "p1", Created: "c"}
+		queued := core.ProcRow{Pid: 42, Started: "t1", Name: "sleep", Owner: "worker", Pane: "-", Created: "c"}
+		got := MergeProcRows([]core.ProcRow{reg}, []core.ProcRow{queued})
+		want := []core.ProcRow{{Pid: 42, Started: "t1", Name: "sleep", Owner: "worker", Pane: "p1", Created: "c"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("MergeProcRows() = %+v, want %+v", got, want)
+		}
+	})
+	t.Run("equal_richness_keeps_registry_and_fills_created", func(t *testing.T) {
+		reg := core.ProcRow{Pid: 42, Started: "t1", Name: "sleep", Owner: "other", Pane: "p1", Created: ""}
+		queued := core.ProcRow{Pid: 42, Started: "t1", Name: "sleep", Owner: "worker", Pane: "-", Created: "c"}
+		got := MergeProcRows([]core.ProcRow{reg}, []core.ProcRow{queued})
+		want := []core.ProcRow{{Pid: 42, Started: "t1", Name: "sleep", Owner: "other", Pane: "p1", Created: "c"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("MergeProcRows() = %+v, want %+v", got, want)
+		}
+	})
 	t.Run("exact_duplicate_still_one_row", func(t *testing.T) {
 		got := MergeProcRows([]core.ProcRow{rich}, []core.ProcRow{rich})
 		want := []core.ProcRow{rich}

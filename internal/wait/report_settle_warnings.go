@@ -73,14 +73,23 @@ func LiveRegisteredProcWarningsForPane(agent, pane string, rows []core.ProcRow, 
 // core.ProcRow.Key): a queue row and a registry row for the same
 // process merge into one, keeping the richer row (the same pid with a
 // different start time stays a second process). The merged row keeps
-// the position of its first occurrence.
+// the position of its first occurrence. On equal richness the first
+// row (the registry row, in this order) is kept, but its empty
+// Owner/Pane/Created are filled from the other row, so no attribution
+// the other row carries is lost.
 func MergeProcRows(registered, queued []core.ProcRow) []core.ProcRow {
 	out := []core.ProcRow{}
 	indexByKey := map[string]int{}
 	for _, row := range append(append([]core.ProcRow{}, registered...), queued...) {
 		if at, seen := indexByKey[row.Key()]; seen {
-			if procRowRichness(row) > procRowRichness(out[at]) {
+			when, kept := procRowRichness(row), procRowRichness(out[at])
+			switch {
+			case when > kept:
 				out[at] = row
+			case when == kept:
+				out[at].Owner = fillProcField(out[at].Owner, row.Owner)
+				out[at].Pane = fillProcField(out[at].Pane, row.Pane)
+				out[at].Created = fillProcField(out[at].Created, row.Created)
 			}
 			continue
 		}
@@ -102,6 +111,16 @@ func procRowRichness(row core.ProcRow) int {
 		}
 	}
 	return rich
+}
+
+// fillProcField returns fill when kept counts as missing ("" or the
+// registry's "-" absent marker, as in procRowRichness) and fill is
+// populated; otherwise it keeps kept.
+func fillProcField(kept, fill string) string {
+	if (kept == "" || kept == "-") && fill != "" && fill != "-" {
+		return fill
+	}
+	return kept
 }
 
 // settledWorkspaceID is the workspace id of a settled state dir,

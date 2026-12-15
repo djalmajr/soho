@@ -14,6 +14,7 @@ var (
 	blockedScopeRE      = regexp.MustCompile(`blocked-by-scope: (\S.*:[0-9]+ [—–] \S.*)$`)
 	blockedScopeLooseRE = regexp.MustCompile(`blocked-by-scope: (\S.*)$`)
 	blockedLineRE       = regexp.MustCompile(`:[0-9]+(?:-[0-9]+)?$`)
+	blockedLineCandRE   = regexp.MustCompile(`:[0-9]+(?:-[0-9]+)?`)
 	partialMarker       = regexp.MustCompile("[`*]*\\[partial\\][`*]*")
 	envMarker           = regexp.MustCompile("[`*]*\\[env\\][`*]*")
 	doneMarker          = regexp.MustCompile("[`*]*\\[done\\][`*]*")
@@ -66,10 +67,11 @@ func BlockedByScope(text string) []string {
 // without any `:line` and without the change. This loose reader feeds
 // only the owned-files warning, so it recognizes the no-line form
 // BlockedByScope leaves out of the summary. The file is everything up
-// to the `:<line>` that precedes the ` — ` separator (or the end),
-// with backticks stripped and a trailing comma removed, so a path
-// with spaces comes out whole and a second path later on the same line
-// never joins the first file's name. A `blocked-by-scope: none`
+// to the `:<line>` boundary before the earliest ` — `, ` – ` or
+// ` - ` separator (or the end), with backticks stripped and a
+// trailing comma removed, so a path with spaces comes out whole and a
+// second path later on the same line never joins the first file's
+// name. A `blocked-by-scope: none`
 // statement (`none`, `None.`, `none — nothing blocked`) is not a
 // marker anywhere and yields no file; `none:<line>` names a file
 // called none and does yield it.
@@ -92,34 +94,82 @@ func BlockedByScopeFiles(text string) []string {
 	return result
 }
 
+// blockedScopeLineFile finds the :<line> boundary in a head that a
+// separator already ended: the first candidate followed by a comma, a
+// backtick or the end of the head, else the first candidate followed
+// by a space or tab. The comma/backtick/end pass in head order keeps a
+// comma list's first path and the canonical trailing :line, while a
+// spaced path whose earlier segment ends in digits keeps its trailing
+// :line because that segment's candidate is followed only by a space.
+func blockedScopeLineFile(head string) (string, bool) {
+	locs := blockedLineCandRE.FindAllStringIndex(head, -1)
+	pick := -1
+	for i, loc := range locs {
+		if loc[1] == len(head) || head[loc[1]] == ',' || head[loc[1]] == '`' {
+			pick = i
+			break
+		}
+	}
+	if pick < 0 {
+		for i, loc := range locs {
+			if loc[1] < len(head) && (head[loc[1]] == ' ' || head[loc[1]] == '\t') {
+				pick = i
+				break
+			}
+		}
+	}
+	if pick < 0 {
+		return "", false
+	}
+	file := strings.Trim(strings.TrimSuffix(strings.TrimSpace(head[:locs[pick][0]]), ","), "`")
+	return file, true
+}
+
 // blockedScopeFile extracts the file part from the text after
-// `blocked-by-scope: `. The ` — ` (or ` – `) separator, when present,
-// ends the file head, so a spaced path is taken whole up to that
-// separator; without a separator only a trailing `:<line>` at the end
-// anchors a spaced path, and the first-token form keeps the no-dash
-// spelling parsed before. A trailing comma or backtick after the
-// `:line` (or at the end of the head) is stripped before the line.
+// `blocked-by-scope: `. The earliest ` — `, ` – ` or ` - ` separator
+// (in spaced or end-of-line form), when present, ends the file head,
+// so a spaced path is taken whole up to that separator; without a
+// separator only a trailing `:<line>` at the end anchors a spaced
+// path, and the first-token form keeps the no-dash spelling parsed
+// before. With a separator the `:<line>` boundary is the first
+// candidate followed by a comma, a backtick or the end of the head
+// (so a comma list keeps its first path), falling back to the first
+// candidate followed by a space (so extra words after the `:line`
+// keep the file parsed before). A trailing comma or backtick after
+// the `:line` (or at the end of the head) is stripped before the line.
 func blockedScopeFile(rest string) (string, bool) {
 	s := strings.TrimSpace(rest)
 	if s == "" {
 		return "", false
 	}
 	head, hasSeparator := s, false
-	for _, sep := range []string{" \u2014 ", " \u2013 "} {
-		if at := strings.Index(s, sep); at >= 0 {
-			head, hasSeparator = s[:at], true
-			break
+	sepAt := -1
+	for _, sep := range []string{" \u2014", " \u2013", " -"} {
+		if at := strings.Index(s, sep); at >= 0 && (sepAt < 0 || at < sepAt) {
+			sepAt = at
 		}
 	}
-	if !hasSeparator {
-		for _, sep := range []string{" \u2014", " \u2013"} {
-			if strings.HasSuffix(s, sep) {
-				head, hasSeparator = strings.TrimSuffix(s, sep), true
-				break
-			}
-		}
+	if sepAt >= 0 {
+		head, hasSeparator = s[:sepAt], true
 	}
 	head = strings.TrimSpace(head)
+	if hasSeparator {
+		if file, found := blockedScopeLineFile(head); found {
+			return file, file != ""
+		}
+		for {
+			trimmed := strings.TrimRight(strings.TrimSpace(head), "`,")
+			if trimmed == head {
+				break
+			}
+			head = trimmed
+		}
+		file := strings.Trim(strings.TrimSuffix(head, ","), "`")
+		if file != "" && strings.TrimSpace(file) != "" && !blockedNoneFile(file) {
+			return file, true
+		}
+		return "", false
+	}
 	// A trailing comma or backtick may sit after the `:line` (or after a
 	// backticked path), so strip both repeatedly before looking for it.
 	for {
@@ -135,13 +185,6 @@ func blockedScopeFile(rest string) (string, bool) {
 		// literally called `none` (`none:3`): only the bare none
 		// statement is suppressed below.
 		return file, file != ""
-	}
-	if hasSeparator {
-		file := strings.Trim(strings.TrimSuffix(head, ","), "`")
-		if file != "" && strings.TrimSpace(file) != "" && !blockedNoneFile(file) {
-			return file, true
-		}
-		return "", false
 	}
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
