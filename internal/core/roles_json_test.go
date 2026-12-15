@@ -146,7 +146,7 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 				return ""
 			}
 			switch layer := from[open+2 : len(from)-1]; layer {
-			case "project", "user", "session":
+			case "project", "user", "session", "env":
 				return layer
 			}
 			return ""
@@ -191,7 +191,7 @@ func TestRoleJSONLayerLiteralOrigins(t *testing.T) {
 		"role config (user)":           "user",
 		"model.grok.worker (defaults)": "",
 		"model.codex.worker (builtin)": "",
-		"effort.grok (env)":            "",
+		"effort.grok (env)":            "env",
 		"role file":                    "",
 		"":                             "",
 	} {

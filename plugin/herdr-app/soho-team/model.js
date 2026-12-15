@@ -206,7 +206,7 @@ export function roleOrigin(row) {
   return { inherits: false, layer };
 }
 
-const LAYER_LABELS = { project: "projeto", user: "usuário", session: "sessão" };
+const LAYER_LABELS = { project: "projeto", user: "usuário", session: "sessão", env: "ambiente" };
 
 export function roleLayerLabel(layer) {
   if (!layer) return "";

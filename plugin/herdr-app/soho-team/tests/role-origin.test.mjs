@@ -86,11 +86,12 @@ test("E2 roleOrigin: defaults and role file carry no layer", () => {
   assert.deepEqual(M.roleOrigin(undefined), { inherits: false, layer: "" });
 });
 
-test("E2 roleLayerLabel: project/user/session translate, other layers stay raw", () => {
+test("E2 roleLayerLabel: project/user/session/env translate, other layers stay raw", () => {
   assert.equal(M.roleLayerLabel("project"), "projeto");
   assert.equal(M.roleLayerLabel("user"), "usuário");
   assert.equal(M.roleLayerLabel("session"), "sessão");
-  assert.equal(M.roleLayerLabel("env"), "env");
+  assert.equal(M.roleLayerLabel("env"), "ambiente");
+  assert.equal(M.roleLayerLabel("other"), "other");
   assert.equal(M.roleLayerLabel(""), "");
   assert.equal(M.roleLayerLabel(undefined), "");
 });
@@ -167,14 +168,14 @@ test("E3 row: an overriding role shows kind, model and the deciding layer label"
   }
 });
 
-test("E3 row: usuário and raw layers render, defaults render no label", () => {
+test("E3 row: usuário and ambiente layers render, defaults render no label", () => {
   const userRole = { ...overriding, role: "tasker", kind_from: "role", kind_layer: "user", model_from: "group", model_layer: "project" };
   const envRole = { ...overriding, role: "custom", lane: "docs", kind_from: "role", kind_layer: "env", model_from: "group", model_layer: "" };
   const plainRole = { ...overriding, role: "planner", lane: "docs", kind_from: "default", kind_layer: "", model_from: "default", model_layer: "" };
   const app = appFor([userRole, envRole, plainRole]);
   const textOf = (id) => stringsOf(findRecord(V.renderList(app, T, fakeCx()), id)).join(" | ");
   assert.ok(textOf("role-tasker").includes("usuário"));
-  assert.ok(textOf("role-custom").includes("env"));
+  assert.ok(textOf("role-custom").includes("ambiente"));
   const plain = textOf("role-planner");
   assert.ok(plain.includes("codex · sol"));
   assert.ok(!/projeto|usuário|sessão/.test(plain), `defaults show no layer label: ${plain}`);
