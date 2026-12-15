@@ -236,11 +236,19 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	pid := cmd.Process.Pid
 	done := make(chan struct{})
 	forwardDone := make(chan struct{})
+	// Grace interruption (SOH-697): the max-hold monitor sets
+	// inGrace before its SIGTERM; the forwarder (the sole sigCh
+	// reader) then also reports an interrupting signal there, so
+	// the monitor can SIGKILL at once instead of waiting the grace.
+	var inGrace atomic.Bool
+	var graceSignal atomic.Int32
+	graceInterrupt := make(chan os.Signal, 1)
 	go func() {
 		defer close(forwardDone)
 		for {
 			select {
 			case s := <-sigCh:
+				interrupt := false
 				if fg {
 					// The child already received terminal
 					// SIGINT/SIGQUIT directly; only signals
@@ -248,9 +256,17 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 					// and only to the child's pid.
 					if s == syscall.SIGTERM || s == syscall.SIGHUP {
 						forwardToPid(pid, s)
+						interrupt = s == syscall.SIGTERM
 					}
 				} else {
 					forwardToGroup(pid, s)
+					interrupt = s == syscall.SIGINT || s == syscall.SIGTERM
+				}
+				if interrupt && inGrace.Load() {
+					select {
+					case graceInterrupt <- s:
+					default:
+					}
 				}
 			case <-done:
 				return
@@ -265,13 +281,15 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	// hold's Since; a nested direct run has no hold, so from now).
 	// Warning mode only prints to stderr and never touches the payload.
 	// --stop sends SIGTERM (group in background mode, pid only in
-	// foreground mode), waits the grace, then SIGKILL (in background
-	// mode even when the leader already exited during the grace: the
-	// rest of the grace is waited out and the group is killed if it
-	// still has members), and the outcome
-	// becomes 124 even if the payload exits during the grace. The
-	// signal forwarder above keeps running through the grace, so
-	// signals to soho behave as usual while it waits.
+	// foreground mode), waits the grace, then SIGKILL, and the
+	// outcome becomes 124 even if the payload exits during the
+	// grace. In background mode the grace ends as soon as the
+	// group is empty (polled with Kill(-pid, 0), the same liveness
+	// check the final kill uses); if members are left when it
+	// expires the group is killed. A SIGINT/SIGTERM to soho during
+	// the grace (reported by the forwarder) kills the group/pid at
+	// once and the outcome is the signal path's 128+signal instead
+	// of 124 (see graceSignal below).
 	var maxHoldStopped atomic.Bool
 	monitorDone := make(chan struct{})
 	if maxHold <= 0 {
@@ -306,6 +324,8 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 			if req.stop {
 				_, _ = fmt.Fprintf(stderr, "soho queue: %s passed max hold %s; stopping it\n", labelText, maxHold.String())
 				maxHoldStopped.Store(true)
+				inGrace.Store(true)
+				defer inGrace.Store(false)
 				signalTarget(syscall.SIGTERM)
 				grace := maxHoldStopGrace
 				if grace < 0 {
@@ -313,22 +333,21 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 				}
 				gt := time.NewTimer(grace)
 				defer gt.Stop()
-				select {
-				case <-done:
-					if fg {
-						return
+				killOnSignal := func(s os.Signal) {
+					if v, ok := s.(syscall.Signal); ok {
+						graceSignal.Store(int32(v))
 					}
-					// The leader is reaped (done closes only after
-					// Wait), but a descendant in its group may
-					// have ignored SIGTERM and still hold the
-					// slot lock. Wait out the rest of the grace
-					// below, then kill the group if it still has
-					// members (its id cannot be reused while they
-					// exist).
-					<-gt.C
-				case <-gt.C:
+					signalTarget(syscall.SIGKILL)
 				}
 				if fg {
+					select {
+					case <-done:
+						return
+					case s := <-graceInterrupt:
+						killOnSignal(s)
+						return
+					case <-gt.C:
+					}
 					select {
 					case <-done:
 						return
@@ -336,6 +355,33 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 					}
 					signalTarget(syscall.SIGKILL)
 					return
+				}
+				// Background: poll the group every 50ms and leave
+				// as soon as it is empty. done only says the leader
+				// was reaped; a descendant may still be in the group
+				// (its id cannot be reused while members exist), so
+				// empty is decided by Kill(-pid, 0) alone.
+				ticker := time.NewTicker(50 * time.Millisecond)
+				defer ticker.Stop()
+				leaderDone := done
+				graceExpired := false
+				for !graceExpired {
+					select {
+					case <-leaderDone:
+						leaderDone = nil
+						if syscall.Kill(-pid, 0) != nil {
+							return
+						}
+					case s := <-graceInterrupt:
+						killOnSignal(s)
+						return
+					case <-gt.C:
+						graceExpired = true
+					case <-ticker.C:
+						if syscall.Kill(-pid, 0) != nil {
+							return
+						}
+					}
 				}
 				if syscall.Kill(-pid, 0) == nil {
 					forwardToGroup(pid, syscall.SIGKILL)
@@ -372,7 +418,11 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 		runtime.KeepAlive(hold)
 	}
 	out := outcomeOf(cmd, waitErr)
-	if maxHoldStopped.Load() {
+	if sig := graceSignal.Load(); sig != 0 {
+		// A signal to soho during the stop grace took over: the
+		// result is the signal path's 128+signal, not 124.
+		out.code = 128 + int(sig)
+	} else if maxHoldStopped.Load() {
 		out.maxHoldStopped = true
 		out.code = 124
 	}

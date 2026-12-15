@@ -5,6 +5,7 @@ package queue
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -461,4 +462,77 @@ func TestRunBackgroundSIGINTReturns130NotSignaled(t *testing.T) {
 		t.Fatalf("background SIGINT queue run = %d (stderr=%q), want 130", code, q.stderr())
 	}
 	_ = payloadPid
+}
+
+// --- SOH-697 E1: the stop grace ends when the group empties ---
+
+func TestMaxHoldStopGraceEndsEarlyWhenGroupEmpty(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	pidFile := filepath.Join(p, "early.pid")
+	script := fmt.Sprintf(`echo $$ > %q; exec sleep 60`, pidFile)
+	args := []string{"run", "--label", "grace-early", "--max-hold", "1s", "--stop", "--", "sh", "-c", script}
+	start := time.Now()
+	q := startMaxHoldQueueRun(t, p, qdir, 0, 0, 5000, args)
+	payloadPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, pidFile)))
+	t.Cleanup(func() { killRecordedPid(payloadPid) })
+	code := q.waitCode(t)
+	elapsed := time.Since(start)
+	if code != 124 {
+		t.Fatalf("code=%d stderr=%q, want 124 under --stop", code, q.stderr())
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("elapsed=%s with a 5s grace, want <2s (group empties right after TERM)", elapsed)
+	}
+	if !strings.Contains(q.stderr(), "grace-early passed max hold 1s; stopping it") {
+		t.Fatalf("stderr=%q, want the stopping line", q.stderr())
+	}
+	waitPidGone(t, payloadPid, "payload")
+}
+
+// --- SOH-697 E3: SIGTERM to soho during the grace kills the group ---
+
+func TestMaxHoldStopGraceSignalKillsGroup(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	pidFile := filepath.Join(p, "sig.pid")
+	script := fmt.Sprintf(`trap "" TERM; echo $$ > %q; while :; do sleep 0.2; done`, pidFile)
+	args := []string{"run", "--label", "grace-sig", "--max-hold", "1s", "--stop", "--", "sh", "-c", script}
+	q := startMaxHoldQueueRun(t, p, qdir, 0, 0, 5000, args)
+	payloadPid, _ := strconv.Atoi(strings.TrimSpace(waitFile(t, pidFile)))
+	t.Cleanup(func() { killRecordedPid(payloadPid) })
+	deadline := time.Now().Add(9 * time.Second)
+	for !strings.Contains(q.stderr(), "grace-sig passed max hold 1s; stopping it") {
+		if time.Now().After(deadline) {
+			t.Fatalf("stopping line never appeared; stderr=%q", q.stderr())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sigAt := time.Now()
+	q.signal(t, syscall.SIGTERM)
+	var code int
+	select {
+	case err := <-q.done:
+		code = exitCodeOf(t, err)
+	case <-time.After(3 * time.Second):
+		killRecordedPid(payloadPid)
+		<-q.done
+		t.Fatalf("soho did not return promptly after SIGTERM during the grace (stderr=%q)", q.stderr())
+	}
+	if elapsed := time.Since(sigAt); elapsed >= 2*time.Second {
+		t.Fatalf("returned %s after SIGTERM during the grace, want <2s", elapsed)
+	}
+	if code != 143 {
+		t.Fatalf("code=%d stderr=%q, want 143 (the signal path's result for SIGTERM)", code, q.stderr())
+	}
+	waitPidGone(t, payloadPid, "TERM-ignoring payload")
+}
+
+// --- SOH-687 E4: the background foregrounding sentence is in the help ---
+
+func TestQueueUsageBackgroundForegroundSentence(t *testing.T) {
+	const sentence = "A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
+	if !strings.Contains(QueueUsage, sentence) {
+		t.Fatalf("QueueUsage=%q, want it to contain %q", QueueUsage, sentence)
+	}
 }
