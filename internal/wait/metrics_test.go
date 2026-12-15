@@ -323,6 +323,22 @@ func TestMetricsForField(t *testing.T) { // mutation: the review line drops the 
 	})
 }
 
+// SOH-443: Type: test joins the shared metrics vocabulary alongside the
+// settled types; unknown values and fenced examples record nothing.
+func TestMetricsBriefTypeTestVocabulary(t *testing.T) {
+	for name, tc := range map[string]struct{ body, want string }{
+		"test type":      {"Type: test\n", "test"},
+		"backend still":  {"Type: backend\n", "backend"},
+		"unknown value":  {"Type: quantum\n", ""},
+		"no type line":   {"# Brief\n", ""},
+		"fenced ignored": {"```\nType: test\n```\nType: backend\n", "backend"},
+	} {
+		if got := BriefType(tc.body); got != tc.want {
+			t.Fatalf("%s: BriefType = %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
 func TestMetricsTypeValue(t *testing.T) { // mutation: accepting any Type: value records unknown slice types
 	t.Run("wait: an unknown Type value keeps the type field out", func(t *testing.T) {
 		brief := strings.Replace(metricsBriefBackend, "Type: backend", "Type: quantum", 1)

@@ -126,6 +126,11 @@ func TestReadOnlyEditSignalsOwnedLineDetail(t *testing.T) {
 	if len(signals) != 1 || signals[0] != "Type: backend" || suggested != "implementer" || remedy != "or drop the 'Type: backend' line and the edit sections from the brief" {
 		t.Fatalf("Type-only signals=%q suggested=%q remedy=%q", signals, suggested, remedy)
 	}
+	// SOH-443: a Type: test brief edits files, so a read-only role refuses it.
+	signals, _, _ = readOnlyEditSignals("Type: test\n## Owned files\nNone.\n## Report\nDone.\n", "reviewer")
+	if len(signals) != 1 || signals[0] != "Type: test" {
+		t.Fatalf("Type: test signals=%q", signals)
+	}
 	// Hostile item text is escaped and cut, with the ellipsis marking the cut.
 	long := strings.Repeat("a", 120)
 	signals, _, _ = readOnlyEditSignals("## Owned files\n- "+long+"\x1b[31m\n", "reviewer")
