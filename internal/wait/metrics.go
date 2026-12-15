@@ -235,7 +235,7 @@ func BriefType(body string) string {
 		}
 		value := strings.TrimSpace(strings.TrimPrefix(line, "Type:"))
 		switch value {
-		case "mechanical", "backend", "ui", "docs", "review", "security":
+		case "mechanical", "backend", "ui", "docs", "review", "security", "test":
 			return value
 		}
 		return ""
