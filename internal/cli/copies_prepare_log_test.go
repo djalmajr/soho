@@ -156,6 +156,71 @@ func TestGcRemovesPrepareLogWithItsCopy(t *testing.T) {
 	})
 }
 
+// SOH-738: the idle-owner lane (gcRemoveIdleOwnerCopy) removes the
+// prepare log only after removeCopy succeeds; a failed removal there
+// keeps the copy (as its discard directory) and its prepare log.
+func TestSoh738IdleOwnerFailedRemovalKeepsCopyAndPrepareLog(t *testing.T) {
+	t.Run("failed removal keeps copy and log", func(t *testing.T) {
+		g := newIdleGc(t, idleRules("idle"))
+		g.register(t)
+		log := writePrepareLogFixture(t, g.sd, g.copy)
+		hidden := filepath.Join(g.f.root, "tmp-hidden")
+		swapped := false
+		oldHook := removeCopyHook
+		t.Cleanup(func() { removeCopyHook = oldHook })
+		removeCopyHook = func(path string) {
+			if swapped {
+				return
+			}
+			swapped = true
+			if err := os.Rename(g.f.tmp, hidden); err != nil {
+				t.Error(err)
+			}
+			if err := os.MkdirAll(g.f.tmp, 0700); err != nil {
+				t.Error(err)
+			}
+		}
+		code, out, errOut := g.f.run(t, g.f.env, "gc", "--yes")
+		if code != 0 || errOut != "" || !strings.Contains(out, "kept ") {
+			t.Fatalf("code=%d out=%q err=%q; want a kept line for the failed idle-owner removal", code, out, errOut)
+		}
+		if !swapped {
+			t.Fatal("the parent-swap hook never ran")
+		}
+		// The copy survives as its discard directory under the swapped
+		// parent, with its data intact.
+		found := false
+		entries, err := os.ReadDir(hidden)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			data, err := os.ReadFile(filepath.Join(hidden, e.Name(), "sub", "a.txt"))
+			if err == nil && string(data) == "0123456789" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("the copy's data is gone; hidden=%v", entries)
+		}
+		assertPresent(t, log)
+	})
+	t.Run("removed copy takes its log", func(t *testing.T) {
+		g := newIdleGc(t, idleRules("idle"))
+		g.register(t)
+		log := writePrepareLogFixture(t, g.sd, g.copy)
+		code, out, errOut := g.f.run(t, g.f.env, "gc", "--yes")
+		if code != 0 || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, "removed "+g.copy) {
+			t.Fatalf("out=%q; want the copy removed", out)
+		}
+		assertAbsent(t, g.copy)
+		assertAbsent(t, log)
+	})
+}
+
 // F2.1: a copy registered only in the pending queue is incorporated
 // by copies release itself; its prepare log goes with it.
 func TestCopiesReleaseQueuedCopyRemovesPrepareLog(t *testing.T) {
