@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,6 +68,46 @@ func TestGcRemovesPrepareLogWithItsCopy(t *testing.T) {
 			t.Fatalf("second gc code=%d", code)
 		}
 	})
+	t.Run("failed removal keeps copy and log", func(t *testing.T) {
+		f := gcGuardFixture(t)
+		copyPath := filepath.Join(f.tmp, "old-copy")
+		if err := os.MkdirAll(copyPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(copyPath, "data"), []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f.writeCopies(t, []core.CopyRow{{Path: copyPath, Owner: "ghost", Pane: "-", Created: core.FrictionISO(platform.Now().Add(-3 * time.Hour)), Source: "-", Origin: "mutation-copy"}})
+		log := writePrepareLogFixture(t, f.stateDir(t), copyPath)
+		hidden := filepath.Join(f.root, "tmp-hidden")
+		swapped := false
+		oldHook := removeCopyHook
+		t.Cleanup(func() { removeCopyHook = oldHook })
+		removeCopyHook = func(path string) {
+			if swapped || path != copyPath {
+				return
+			}
+			swapped = true
+			if err := os.Rename(f.tmp, hidden); err != nil {
+				t.Error(err)
+			}
+			if err := os.MkdirAll(f.tmp, 0700); err != nil {
+				t.Error(err)
+			}
+		}
+		code, out, errOut := f.run(t, f.env, "gc", "--yes")
+		if code != 0 || errOut != "" || !strings.Contains(out, "kept "+copyPath+" (changed after the check)\n") {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+		}
+		if !swapped {
+			t.Fatal("the parent-swap hook never ran")
+		}
+		assertPresent(t, filepath.Join(hidden, "old-copy", "data"))
+		assertPresent(t, log)
+		if rows := f.copiesRows(t); len(rows) != 1 || rows[0].Path != copyPath {
+			t.Fatalf("registry rows=%#v; want the copy line to remain", rows)
+		}
+	})
 	t.Run("kept copy keeps its log", func(t *testing.T) {
 		f := gcGuardFixture(t)
 		copyPath := filepath.Join(f.tmp, "git-copy")
@@ -113,6 +154,34 @@ func TestGcRemovesPrepareLogWithItsCopy(t *testing.T) {
 			t.Fatalf("the symlink target was followed: %q %v", data, err)
 		}
 	})
+}
+
+// F2.1: a copy registered only in the pending queue is incorporated
+// by copies release itself; its prepare log goes with it.
+func TestCopiesReleaseQueuedCopyRemovesPrepareLog(t *testing.T) {
+	f := newCopiesFixture(t, nil)
+	copyPath := filepath.Join(f.tmp, "queued-copy")
+	if err := os.MkdirAll(copyPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sd := f.stateDir(t)
+	if _, err := core.QueueCopy(f.env, "ws", sd, core.CopyRow{Path: copyPath, Owner: "worker", Pane: "p-worker", Created: "2026-01-01T00:00:00Z", Source: "-", Origin: "add"}); err != nil {
+		t.Fatal(err)
+	}
+	if rows := f.copiesRows(t); len(rows) != 0 {
+		t.Fatalf("registry rows=%#v; want queued-only registration", rows)
+	}
+	log := writePrepareLogFixture(t, sd, copyPath)
+	f.env["SOHO_AGENT"] = "worker"
+	code, out, errOut := f.run(t, f.env, "copies", "release", copyPath)
+	if code != 0 {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+	}
+	assertAbsent(t, copyPath)
+	assertAbsent(t, log)
+	if rows := f.copiesRows(t); len(rows) != 0 {
+		t.Fatalf("registry rows=%#v", rows)
+	}
 }
 
 // SOH-691 part B (E5): copies release removes the prepare log after the

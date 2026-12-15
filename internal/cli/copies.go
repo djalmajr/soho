@@ -519,12 +519,13 @@ func copiesReleaseCmd(paths []string, ctx *core.Config, env platform.Env, cwd st
 	if sd == "" {
 		sd = core.StateDir(ctx, env, cwd)
 	}
-	rowsBefore, _ := core.ReadCopies(sd)
-	code := copiesRelease(paths, ctx, env, cwd)
+	// The rows come from copiesRelease after it incorporates the pending
+	// queue, so a queued-only copy's prepare log is removed too (F2).
+	code, rows := copiesRelease(paths, ctx, env, cwd)
 	if code != 0 {
 		return code
 	}
-	for _, row := range rowsBefore {
+	for _, row := range rows {
 		if !copyReleasedBy(row.Path, paths) {
 			continue
 		}
@@ -1496,7 +1497,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 		// the other owned lines are never touched
 	}
-	guarded := map[string]string{}
+	guarded := map[string][]string{}
 	for _, cand := range candidates {
 		if cand.missing {
 			continue
@@ -1504,7 +1505,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		if _, _, cause := checkedCopyFor(cand.path, env, cwd, cand.allowEmptyGit); cause != "" {
 			continue
 		}
-		held, guardErr := copyDeletionGuardFor(cand.path, cand.owner, sd, env, cwd, cand.allowEmptyGit)
+		held, guardErr := copyDeletionGuardsFor(cand.path, cand.owner, sd, env, cwd, cand.allowEmptyGit)
 		if guardErr != nil {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", cand.path, guardErr)
 			return 4
@@ -1595,18 +1596,16 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			gcMeasureCopies(candidatePaths, func(i int, size int64) {
 				cand := candidates[i]
 				cand.size = size
-				if held := guarded[cand.path]; held != "" {
-					blocker, isHolds := gcHoldsBlocker(held)
-					switch {
-					case isHolds && gcPathPlanned(blocker, plannedRemovals):
-						// Planned for an earlier removal: fall through to
-						// the same checks --yes runs after that removal.
-					case isHolds && gcIsPlannedSnapshot(blocker, plannedSnapshots):
-						_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", cand.path, gcDependsCause)
+				if held := guarded[cand.path]; len(held) > 0 {
+					// Every blocker counts: a candidate is promised only
+					// when each one is planned for an earlier removal.
+					if blocker, depends := gcPreviewBlocker(held, plannedRemovals, plannedSnapshots); blocker != "" {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", cand.path, blocker)
 						keptCount++
 						return
-					default:
-						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", cand.path, held)
+					} else if depends {
+						_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", cand.path, gcDependsCause)
+						keptCount++
 						return
 					}
 				}
@@ -1660,22 +1659,19 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 						gcKeptGuardLine(entry.path, cause)
 						return
 					}
-					held, err := copyDeletionGuard(entry.path, "", sd, env, cwd)
+					held, err := copyDeletionGuardsFor(entry.path, "", sd, env, cwd, false)
 					if err != nil {
 						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %v\n", entry.path, err)
 						return
 					}
-					if held != "" {
-						blocker, isHolds := gcHoldsBlocker(held)
-						switch {
-						case isHolds && gcPathPlanned(blocker, plannedRemovals):
-							// The blocker is a candidate removed earlier
-							// in --yes order (SOH-399): model it.
-						case isHolds && gcIsPlannedSnapshot(blocker, plannedSnapshots):
-							_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", entry.path, gcDependsCause)
+					if len(held) > 0 {
+						// Every blocker counts: an entry is eligible only
+						// when each one is planned for an earlier removal.
+						if blocker, depends := gcPreviewBlocker(held, plannedRemovals, plannedSnapshots); blocker != "" {
+							_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", entry.path, blocker)
 							return
-						default:
-							_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", entry.path, held)
+						} else if depends {
+							_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", entry.path, gcDependsCause)
 							return
 						}
 					}
@@ -2233,6 +2229,32 @@ func gcKeptGuardLine(path, cause string) {
 // model (the snapshot sweep): --yes rechecks and may remove it, so the
 // preview must not promise it the way a modelled planned removal does.
 const gcDependsCause = "depends on an earlier removal"
+
+// gcPreviewBlocker decides a preview candidate from every blocker the
+// deletion guard returned: it yields the first blocker line that is
+// neither planned for an earlier removal nor a planned snapshot
+// removal, or, when every remaining blocker is a planned snapshot, the
+// depends outcome. An empty line with depends false means every blocker
+// is planned, so the candidate falls through to the checks --yes runs
+// after those removals (SOH-399 F1).
+func gcPreviewBlocker(held []string, plannedRemovals, plannedSnapshots []string) (string, bool) {
+	depends := false
+	for _, line := range held {
+		blocker, isHolds := gcHoldsBlocker(line)
+		if !isHolds {
+			return line, false
+		}
+		if gcPathPlanned(blocker, plannedRemovals) {
+			continue
+		}
+		if gcIsPlannedSnapshot(blocker, plannedSnapshots) {
+			depends = true
+			continue
+		}
+		return line, false
+	}
+	return "", depends
+}
 
 // gcHoldsBlocker extracts the held path from a deletion-guard held line
 // ("holds <path> registered by <owner>").

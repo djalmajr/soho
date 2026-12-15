@@ -44,12 +44,12 @@ func restoreDiscard(discard, original string, parent fs.FileInfo) error {
 	return nil
 }
 
-// copiesRelease validates the entire request under the registry lock before
-// renaming any entry. Removal happens only after the registry is unlocked.
-func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd string) int {
+// copiesRelease validates under the registry lock before renaming any entry;
+// removal happens after unlock. It returns the post-incorporation rows (F2).
+func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd string) (int, []core.CopyRow) {
 	if len(paths) == 0 {
 		_, _ = fmt.Fprintln(platform.Stderr, "soho: usage: soho copies release <path>...")
-		return 2
+		return 2, nil
 	}
 	sd := registryDestination(env)
 	if sd == "" {
@@ -59,7 +59,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 	orch := core.Cfg(ctx, "orchestrator_name", "orchestrator", env)
 	if caller == "" || caller == orch {
 		_, _ = fmt.Fprintln(platform.Stderr, "copies release: caller must be a copy owner; orchestrators use soho release <agent> or soho gc")
-		return 2
+		return 2, nil
 	}
 	res, err := incorporateCopies(sd, filepath.Base(sd), env, func(row core.CopyRow) (core.CopyRow, string) {
 		resolved, cause := checkCopyPath(row.Path, env, cwd)
@@ -74,7 +74,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(platform.Stderr, "copies release: cannot incorporate pending registrations (%v); nothing removed\n", err)
-		return 4
+		return 4, nil
 	}
 	pendingResultLines("copies release", "copy", res, nil)
 	// Each requested path is resolved once (SOH-464): the queued-registration
@@ -99,7 +99,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			for _, path := range spellings[i] {
 				if dropped.Malformed || dropped.What == path || inside(path, dropped.What) || inside(dropped.What, path) {
 					_, _ = fmt.Fprintf(platform.Stderr, "copies release: unresolved queued registration %q (%s); nothing removed\n", dropped.What, dropped.Cause)
-					return 4
+					return 4, nil
 				}
 			}
 		}
@@ -107,19 +107,19 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 	unlock, err := copiesReleaseLock(sd)
 	if err != nil {
 		_, _ = fmt.Fprintf(platform.Stderr, "copies release: cannot lock registry (%v); nothing removed\n", err)
-		return 4
+		return 4, nil
 	}
 	rows, err := copiesReleaseRead(sd)
 	if err != nil {
 		unlock()
 		_, _ = fmt.Fprintf(platform.Stderr, "copies release: cannot read registry (%v); nothing removed\n", err)
-		return 4
+		return 4, rows
 	}
 	pendingRows, err := copiesReleasePending(sd, filepath.Base(sd), env)
 	if err != nil {
 		unlock()
 		_, _ = fmt.Fprintf(platform.Stderr, "copies release: cannot read pending registrations (%v); nothing removed\n", err)
-		return 4
+		return 4, rows
 	}
 	for _, pending := range pendingRows {
 		for i := range paths {
@@ -127,7 +127,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 				if pending.Path == path || inside(path, pending.Path) || inside(pending.Path, path) {
 					unlock()
 					_, _ = fmt.Fprintf(platform.Stderr, "copies release: pending registration %q overlaps request; nothing removed\n", pending.Path)
-					return 4
+					return 4, rows
 				}
 			}
 		}
@@ -184,7 +184,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 		if reason != "" {
 			unlock()
 			_, _ = fmt.Fprintf(platform.Stderr, "copies release: refusing '%s': %s%s; nothing removed\n", typed, reason, resolvedNote[i])
-			return 2
+			return 2, rows
 		}
 		if _, err := os.Lstat(path); err == nil {
 			if _, _, cause := checkedCopy(path, env, cwd); cause == "" {
@@ -192,12 +192,12 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 				if guardErr != nil {
 					unlock()
 					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", path, guardErr)
-					return 4
+					return 4, rows
 				}
 				if held != "" {
 					unlock()
 					_, _ = fmt.Fprintf(platform.Stderr, "copies release: refusing '%s': %s%s; nothing removed\n", typed, held, resolvedNote[i])
-					return 2
+					return 2, rows
 				}
 			}
 		}
@@ -249,7 +249,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 		if guardErr != nil {
 			unlock()
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", path, guardErr)
-			return 4
+			return 4, rows
 		}
 		if held != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, held)
@@ -286,7 +286,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			}
 			unlock()
 			_, _ = fmt.Fprintf(platform.Stderr, "copies release: cannot update registry (%v)\n", err)
-			return 4
+			return 4, rows
 		}
 	}
 	unlock()
@@ -327,9 +327,9 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 		}
 	}
 	if failed {
-		return 4
+		return 4, rows
 	}
-	return 0
+	return 0, rows
 }
 
 // canonicalCopyPath is the registry spelling of a requested path, resolved
