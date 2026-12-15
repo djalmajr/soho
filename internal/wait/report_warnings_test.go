@@ -45,7 +45,7 @@ func TestReportWarningStringsGolden(t *testing.T) {
 			}, "NOT RUN: host gate", true, false),
 			want: []string{
 				"report of 'worker' lists 2 test layer(s) that did not pass (unit FAIL, race NOT RUN): read them before commit, push or release",
-				"report of 'worker' has 1 Test layers line(s) without a result; expected '- <layer>: <RESULT>[: reason]' with one of PASS, FAIL, NOT RUN, BLOCKED or n/a, a reason after FAIL, NOT RUN and BLOCKED, an optional note after PASS or n/a, and ': ', ' — ', ' – ' or ' (' before the text (first: \"- docs: x\"; unknown result word)",
+				"report of 'worker' has 1 Test layers line(s) without a result; expected '- <layer>: <RESULT>[: reason]' with one of PASS, FAIL, NOT RUN, BLOCKED, CI-only or n/a, a reason after FAIL, NOT RUN, BLOCKED and CI-only, an optional note after PASS or n/a, and ': ', ' — ', ' – ' or ' (' before the text (first: \"- docs: x\"; unknown result word)",
 				"validation of 'worker' is NOT RUN: host gate: read it before commit, push or release",
 			},
 		},

@@ -65,7 +65,9 @@ func readWaitFile(sd, agent, name string) (string, bool) {
 // agent settled without a report: the settled-at marker waitFor writes when
 // it reports settled-no-report (the settlement time and the screen hash it
 // was observed with) is on disk, and a fresh state read taken right here
-// proves the worker is not working (SOH-547 F1). The stable-screen
+// shows the worker idle, done, gone or in error (SOH-547 F1). A blocked
+// worker is left to the duplicate path, whose --resend hint works for it
+// (SOH-554). The stable-screen
 // sidecars are not consulted: every working poll rewrites that pair, so its
 // age alone never decides a settlement. A state read that shows the worker
 // working, and one that proves nothing (unavailable, unknown), keep the
@@ -80,7 +82,7 @@ func SettledWithoutReport(sd, agent string, env platform.Env) bool {
 		return false
 	}
 	switch readState(backend.New(env), agent).State {
-	case "idle", "blocked", "done", "gone", "error":
+	case "idle", "done", "gone", "error":
 		return true
 	default:
 		return false
@@ -1893,7 +1895,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// again and nothing is emitted this round, like the
 				// capacity retry. The counter is the persisted wait-file,
 				// so the --wake observer shares the budget.
-				push, stalled, hold := nudgeAtSettlement(sd, agent, report, task, ctx, env, svc)
+				push, stalled, hold := nudgeAtSettlement(sd, agent, report, task, ctx, env, svc, deadline)
 				if push || hold {
 					last[agent] = "working"
 					pending = append(pending, agent)

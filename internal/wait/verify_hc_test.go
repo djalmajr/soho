@@ -306,6 +306,44 @@ func TestVerifyCoreChildEnvPath(t *testing.T) { // mutation: no Env passed (E1),
 	})
 }
 
+// SOH-696 (E3): a PATH that is not valid UTF-8 must not reach the Verify
+// child (Core refuses the child and every Verify item is lost). The child
+// runs without PATH, exactly one warning prints, and it never contains the
+// raw value; the Verify items still run.
+func TestVerifyCoreChildEnvPathInvalidUTF8(t *testing.T) { // mutation: the invalid PATH is passed through
+	resetVerifyConfigWarned(t)
+	stderr := captureNudgeStderr(t)
+	dir := t.TempDir()
+	logDir := t.TempDir()
+	runner := &fakeVerifyRunner{address: "addr-1"}
+	installVerifyCoreServices(t, runner)
+	env := verifyCoreEnv()
+	raw := string([]byte{'/', 'f', 'i', 'x', 0xff, 0xfe, 'b', 'i', 'n'})
+	env["PATH"] = raw
+	v := briefverify.Verify{Line: 7, Command: "true", Expect: "exit", ExitCode: 0}
+	item := runVerifyItem(dir, logDir, "worker", 1, v, 30*time.Second, verifyCorePath(verifyCoreCtx(), env))
+	status, reason := verifyItemFields(t, item)
+	if status != "verified" || reason != "" {
+		t.Fatalf("status=%q reason=%q, want verified: the Verify items still run without the invalid PATH", status, reason)
+	}
+	runner.mu.Lock()
+	runs := runner.runs
+	runner.mu.Unlock()
+	if len(runs) != 1 {
+		t.Fatalf("%d ChildRuns recorded, want 1", len(runs))
+	}
+	if _, present := runs[0].Env["PATH"]; present {
+		t.Fatalf("child Env = %v, want no PATH entry for a non-UTF-8 PATH", runs[0].Env)
+	}
+	const want = "verify: PATH is not valid UTF-8; the Verify child runs without it"
+	if n := strings.Count(stderr.String(), want); n != 1 {
+		t.Fatalf("the non-UTF-8 warning fired %d times, want exactly once: stderr=%q", n, stderr.String())
+	}
+	if strings.Contains(stderr.String(), raw) {
+		t.Fatalf("stderr=%q leaks the raw invalid PATH value", stderr.String())
+	}
+}
+
 func TestVerifyCoreExitExpectations(t *testing.T) { // mutation: the exit comparison is dropped
 	resetVerifyConfigWarned(t)
 	dir := t.TempDir()

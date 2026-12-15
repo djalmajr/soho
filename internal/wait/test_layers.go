@@ -34,8 +34,19 @@ func checkTestLayers(sd, agent, report, text string, line *jsonjs.Object, role s
 		return // an unreadable report stays exactly as today
 	}
 	layers := reportscan.TestLayers(text)
+	var ciLayers []string
 	if layers.Found {
-		line.Set("test_layers", jsonjs.O("pass", layers.Pass, "fail", layers.Fail, "not_run", layers.NotRun, "blocked", layers.Blocked, "na", layers.NA, "unmarked", layers.Unmarked))
+		ciLayers = ciTestLayersForReport(sd, report)
+	}
+	if layers.Found {
+		ciOnly, notRun := layers.CIOnly, layers.NotRun
+		for _, entry := range layers.NonPass {
+			if entry.Result == "NOT RUN" && declaredLayerName(ciLayers, entry.Name) {
+				ciOnly++
+				notRun--
+			}
+		}
+		line.Set("test_layers", jsonjs.O("pass", layers.Pass, "fail", layers.Fail, "not_run", notRun, "blocked", layers.Blocked, "na", layers.NA, "unmarked", layers.Unmarked, "ci_only", ciOnly))
 	}
 	validation, hasValidation := reportscan.ValidationLine(text)
 	if hasValidation {
@@ -48,8 +59,8 @@ func checkTestLayers(sd, agent, report, text string, line *jsonjs.Object, role s
 	declared := declaredTestLayersForReport(sd, report)
 	missingSection := !layers.Found && missingSectionWarns(role, testLayersRoot(sd, report))
 	warnings := TestLayerWarnings(agent, layers, validation, hasValidation, missingSection)
-	if len(declared) > 0 {
-		warnings = TestLayerWarningsWithDeclared(agent, layers, declared, validation, hasValidation, missingSection)
+	if len(declared) > 0 || len(ciLayers) > 0 {
+		warnings = TestLayerWarningsWithCI(agent, layers, declared, ciLayers, validation, hasValidation, missingSection)
 	}
 	for _, warning := range warnings {
 		sendWarning(warning.Message)
@@ -59,6 +70,19 @@ func checkTestLayers(sd, agent, report, text string, line *jsonjs.Object, role s
 		// lets it repeat on the next poll, never aborting the settlement.
 		_ = os.WriteFile(filepath.Join(sd, "wait", agent+".test-layers-warned"), []byte(report+"\n"), 0o666)
 	}
+}
+
+// ciTestLayersForReport reads the project's test_layers.ci key (SOH-734)
+// for the worker's recorded project root: the effective project or user
+// layer value, loaded from that root. No recorded root reads nothing, and
+// an absent or invalid value reads as no CI layers.
+func ciTestLayersForReport(sd, report string) []string {
+	root := testLayersRoot(sd, report)
+	if root == "" {
+		return nil
+	}
+	ctx := core.LoadConfig(platform.EnvFromOS(), root)
+	return core.TestLayersCI(&ctx)
 }
 
 // missingSectionWarns is the missing-section condition: a role that reports

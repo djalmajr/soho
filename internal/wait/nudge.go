@@ -157,7 +157,7 @@ func nudgeMessage(report string) string {
 // count and push. A held lock (or a lock that cannot be taken) skips the
 // round — the agent keeps being watched and the next round re-reads the
 // counter the holder persisted.
-func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env platform.Env, svc transport.Services) (push bool, stalled int, hold bool) {
+func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env platform.Env, svc transport.Services, deadline time.Time) (push bool, stalled int, hold bool) {
 	// Both keys are resolved before any early return, so an invalid
 	// nudge_idle_seconds warns even when nudge_max=0 turns the push off
 	// (2nd review, F1).
@@ -188,7 +188,14 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 		if int64(count) >= max {
 			return false, count, false
 		}
-		if nudgeSend(svc, address, report) {
+		// SOH-616: the send is bounded by the wait's remaining time: when
+		// the deadline passes during a slow send, the context expires, the
+		// send reads as refused (no budget consumed), and the wait loop's
+		// own deadline check returns its normal timeout result.
+		sendCtx, cancel := context.WithTimeout(context.Background(), deadline.Sub(platform.Now()))
+		sent := nudgeSend(svc, address, report, sendCtx)
+		cancel()
+		if sent {
 			count++
 			nudgeWrite(sd, agent, task, count, refused, platform.Now().Unix())
 			sendWarning(fmt.Sprintf("nudged %s (%d/%d): no report at %s", agent, count, max, report))
@@ -235,8 +242,8 @@ func nudgeClockKnown(sd, agent string) bool {
 // resolves a pane id and refuses an agent that no longer controls it). Only
 // an accepted send returns true (decision 4): every failure consumes no
 // budget.
-func nudgeSend(svc transport.Services, address, report string) bool {
-	sent := svc.Runtime.Send(context.Background(), transport.Target{ID: address}, transport.Send{Text: nudgeMessage(report)}, transport.Call{})
+func nudgeSend(svc transport.Services, address, report string, sendCtx context.Context) bool {
+	sent := svc.Runtime.Send(sendCtx, transport.Target{ID: address}, transport.Send{Text: nudgeMessage(report)}, transport.Call{})
 	return sent.Err == nil
 }
 
