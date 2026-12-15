@@ -232,3 +232,121 @@ func TestSoh427SelfInheritConverges(t *testing.T) {
 		t.Fatalf("own entry missing:\n%s", expanded)
 	}
 }
+
+// F1: a target whose Owned heading is a configured brief_lint_aliases
+// heading (Arquivos próprios, from the shipped defaults) expands; the
+// alias must reach the target scan, not only the brief side.
+func TestSoh427InheritAliasedTargetHeadingExpands(t *testing.T) {
+	root := t.TempDir()
+	target := soh427Write(t, filepath.Join(root, "b1.md"), "# Objetivo\nFazer.\n# Arquivos próprios\n- src/aliased.txt\n# Proibido\nSem commit.\n")
+	briefPath := filepath.Join(root, "brief.md")
+	body := soh427CompleteBrief("- inherit: " + target)
+	soh427Write(t, briefPath, body)
+	aliases, _ := ParseBriefLintAliases(shippedBriefLintDefaults(t)["brief_lint_aliases"])
+	for _, mode := range []string{"warn", "strict"} {
+		t.Run(mode, func(t *testing.T) {
+			expanded, warnings, failures := ExpandInheritOwned(briefPath, body, aliases)
+			if len(failures) != 0 || len(warnings) != 0 {
+				t.Fatalf("mode=%s warnings=%q failures=%q", mode, warnings, failures)
+			}
+			if strings.Contains(expanded, "inherit:") || !strings.Contains(expanded, "- src/aliased.txt") {
+				t.Fatalf("mode=%s expanded:\n%s", mode, expanded)
+			}
+			result := BriefLintFindings(briefPath, defaultsCtx(t, nil), platform.Env{"SOHO_BRIEF_LINT": mode}, BriefLintOptions{})
+			if strings.Contains(result.MissingMessage, "inherit target") {
+				t.Fatalf("mode=%s MissingMessage=%q", mode, result.MissingMessage)
+			}
+		})
+	}
+}
+
+// F2a: the directive sits in the brief's second Owned section.
+func TestSoh427InheritDirectiveInSecondOwnedSection(t *testing.T) {
+	root := t.TempDir()
+	target := soh427Write(t, filepath.Join(root, "b1.md"), "# Owned files\n- src/t1.txt\n")
+	briefPath := filepath.Join(root, "brief.md")
+	body := "# Goal\nDo it.\n# Owned files\n- src/own1.txt\n# Middle\ntext\n# Owned files\n- inherit: " + target + "\n- src/own2.txt\n# Forbidden\nNo commit or push.\n"
+	soh427Write(t, briefPath, body)
+	expanded, _, failures := ExpandInheritOwned(briefPath, body, nil)
+	if len(failures) != 0 {
+		t.Fatalf("failures=%q", failures)
+	}
+	if strings.Contains(expanded, "inherit:") {
+		t.Fatalf("second-section directive not expanded:\n%s", expanded)
+	}
+	for _, want := range []string{"- src/own1.txt", "- src/t1.txt", "- src/own2.txt"} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded missing %q:\n%s", want, expanded)
+		}
+	}
+	if !(strings.Index(expanded, "- src/own1.txt") < strings.Index(expanded, "- src/t1.txt") && strings.Index(expanded, "- src/t1.txt") < strings.Index(expanded, "- src/own2.txt")) {
+		t.Fatalf("entries out of order:\n%s", expanded)
+	}
+}
+
+// F2b: the target carries two Owned sections; both contribute, in order.
+func TestSoh427InheritTargetSecondOwnedSection(t *testing.T) {
+	root := t.TempDir()
+	target := soh427Write(t, filepath.Join(root, "b1.md"), "# Owned files\n- src/t1.txt\n# Middle\ntext\n# Owned files\n- src/t2.txt\n# Forbidden\nNo commit or push.\n")
+	briefPath := filepath.Join(root, "brief.md")
+	body := soh427CompleteBrief("- inherit: " + target + "\n- src/own.txt")
+	soh427Write(t, briefPath, body)
+	// Brief directive in its second Owned section too, mirroring F2's fix shape.
+	body2 := "# Goal\nDo it.\n# Owned files\n- src/own1.txt\n# Middle\ntext\n# Owned files\n- inherit: " + target + "\n# Forbidden\nNo commit or push.\n"
+	expanded, _, failures := ExpandInheritOwned(briefPath, body2, nil)
+	if len(failures) != 0 {
+		t.Fatalf("failures=%q", failures)
+	}
+	if strings.Contains(expanded, "inherit:") {
+		t.Fatalf("directive not expanded:\n%s", expanded)
+	}
+	for _, want := range []string{"- src/own1.txt", "- src/t1.txt", "- src/t2.txt"} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded missing %q:\n%s", want, expanded)
+		}
+	}
+	if !(strings.Index(expanded, "- src/t1.txt") < strings.Index(expanded, "- src/t2.txt")) {
+		t.Fatalf("target entries out of order:\n%s", expanded)
+	}
+	// The single-section brief form expands the same target entries.
+	expanded1, _, failures1 := ExpandInheritOwned(briefPath, body, nil)
+	if len(failures1) != 0 || !strings.Contains(expanded1, "- src/t1.txt") || !strings.Contains(expanded1, "- src/t2.txt") {
+		t.Fatalf("single-section failures=%q expanded:\n%s", failures1, expanded1)
+	}
+}
+
+// F4a: HTML guidance comments from the shipped template are not copied.
+func TestSoh427InheritSkipsTemplateCommentEntries(t *testing.T) {
+	root := t.TempDir()
+	target := soh427Write(t, filepath.Join(root, "b1.md"), "# Owned files\n<!-- read-only roles (the reviewers, the inspector) may omit this section; the dispatch lint skips it for them -->\n<!-- One path per line, no brace expansion: `src/lib/{a,b}.ts` is two lines. -->\n- src/real.txt\n")
+	briefPath := filepath.Join(root, "brief.md")
+	body := soh427CompleteBrief("- inherit: " + target)
+	soh427Write(t, briefPath, body)
+	expanded, warnings, failures := ExpandInheritOwned(briefPath, body, nil)
+	if len(failures) != 0 || len(warnings) != 0 {
+		t.Fatalf("warnings=%q failures=%q", warnings, failures)
+	}
+	if strings.Contains(expanded, "<!--") {
+		t.Fatalf("comment copied into expansion:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, "- src/real.txt") {
+		t.Fatalf("real entry missing:\n%s", expanded)
+	}
+}
+
+// F4b: a target whose Owned section holds only comments has no entries.
+func TestSoh427InheritCommentOnlyTargetHasNoEntries(t *testing.T) {
+	root := t.TempDir()
+	target := soh427Write(t, filepath.Join(root, "b1.md"), "# Owned files\n<!-- read-only roles (the reviewers, the inspector) may omit this section; the dispatch lint skips it for them -->\n<!-- One path per line, no brace expansion: `src/lib/{a,b}.ts` is two lines. -->\n")
+	briefPath := filepath.Join(root, "brief.md")
+	body := soh427CompleteBrief("- inherit: " + target)
+	soh427Write(t, briefPath, body)
+	_, _, failures := ExpandInheritOwned(briefPath, body, nil)
+	if len(failures) != 1 || !strings.Contains(failures[0], "has no Owned files entries") {
+		t.Fatalf("failures=%q", failures)
+	}
+	result := BriefLintFindings(briefPath, &core.Config{Entries: map[string]core.ConfigEntry{}}, platform.Env{}, BriefLintOptions{})
+	if !strings.Contains(result.MissingMessage, failures[0]) {
+		t.Fatalf("lint MissingMessage=%q want %q", result.MissingMessage, failures[0])
+	}
+}

@@ -96,13 +96,13 @@ func inheritPathDirectives(body string, aliases map[string][]string) []inheritDi
 // inheritOwnedEntries returns the Owned entries of a target brief text as
 // "- <entry>" bullets in their original order. A nested inherit of either
 // form is dropped and reported through nested; the caller warns once.
-func inheritOwnedEntries(text string) (entries []string, nested bool) {
+func inheritOwnedEntries(text string, aliases map[string][]string) (entries []string, nested bool) {
 	lines := strings.Split(text, "\n")
-	for _, span := range ownedContentSpans(lines, nil) {
+	for _, span := range ownedContentSpans(lines, aliases) {
 		filtered, _ := OwnedSectionLines(lines[span.start:span.end])
 		for _, line := range filtered {
 			trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-			if trimmed == "" {
+			if trimmed == "" || strings.HasPrefix(trimmed, "<!--") {
 				continue
 			}
 			if _, isHeading := lintHeadingPrefix(trimmed); isHeading {
@@ -142,7 +142,7 @@ func inheritPathIsAbsolute(path string) bool {
 // (opened, read and closed here): an absolute path to a regular file of at
 // most 1 MiB whose final component is not a symlink. problem is the full
 // message naming the brief, the target and the reason, or "" on success.
-func readInheritTarget(brief, target string) (entries []string, nested bool, problem string) {
+func readInheritTarget(brief, target string, aliases map[string][]string) (entries []string, nested bool, problem string) {
 	problemAt := func(reason string) string {
 		return fmt.Sprintf("brief %s: inherit target %s: %s", brief, target, reason)
 	}
@@ -174,7 +174,7 @@ func readInheritTarget(brief, target string) (entries []string, nested bool, pro
 	if len(data) > inheritMaxBytes {
 		return nil, false, problemAt("is larger than 1 MiB")
 	}
-	entries, nested = inheritOwnedEntries(platform.DecodeText(data))
+	entries, nested = inheritOwnedEntries(platform.DecodeText(data), aliases)
 	if len(entries) == 0 {
 		return nil, nested, problemAt("has no Owned files entries")
 	}
@@ -187,7 +187,7 @@ func readInheritTarget(brief, target string) (entries []string, nested bool, pro
 func inheritValidationProblems(brief, body string, aliases map[string][]string) []string {
 	var problems []string
 	for _, directive := range inheritPathDirectives(body, aliases) {
-		if _, _, problem := readInheritTarget(brief, directive.target); problem != "" {
+		if _, _, problem := readInheritTarget(brief, directive.target, aliases); problem != "" {
 			problems = append(problems, problem)
 		}
 	}
@@ -208,7 +208,7 @@ func ExpandInheritOwned(brief, body string, aliases map[string][]string) (string
 	replacements := map[int][]string{}
 	var warnings, failures []string
 	for _, directive := range directives {
-		entries, nested, problem := readInheritTarget(brief, directive.target)
+		entries, nested, problem := readInheritTarget(brief, directive.target, aliases)
 		if nested {
 			warnings = append(warnings, fmt.Sprintf("brief %s: inherit target %s itself inherits; that line was not followed", brief, directive.target))
 		}

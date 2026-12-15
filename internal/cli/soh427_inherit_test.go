@@ -61,7 +61,7 @@ func TestSoh427DispatchInheritStrictRefuses(t *testing.T) {
 	f.env["SOHO_BRIEF_LINT"] = "strict"
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
 	missing := filepath.Join(f.root, "missing.md")
-	reopenDispatchWrite(t, f.brief, "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- inherit: "+missing+"\n# Forbidden\nNo commit or push.\n# Report\nDone.\n")
+	reopenDispatchWrite(t, f.brief, "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- inherit: "+missing+"\n- `src/own.txt`\n# Forbidden\nNo commit or push.\n# Report\nDone.\n")
 	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
 	if code != 2 {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
