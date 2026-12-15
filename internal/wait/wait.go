@@ -1800,6 +1800,28 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 						sendWarning(warning.Message)
 					}
 				}
+				// SOH-44: every backticked file:line claim of an implementer
+				// or critical-implementer report, checked against the
+				// worktree. SOH-539: a blocked-by-scope marker naming a
+				// file the brief owned. SOH-544: the worker's registered
+				// processes still running at settlement. Warnings only:
+				// no status, exit code or verdict changes, and nothing is
+				// signalled.
+				if role == "implementer" || role == "critical-implementer" {
+					for _, warning := range CitationWarnings(agent, text, settledCitationRoot(sd, agent, report, pointer, env)) {
+						sendWarning(warning.Message)
+					}
+				}
+				for _, warning := range BlockedOwnedWarnings(agent, text, OwnedFilesFromBrief(composedBriefBody(sd, report))) {
+					sendWarning(warning.Message)
+				}
+				if core.RoleIsEditReadOnly(role, env, cwd) {
+					// Still-queued registrations are read with the same identity check;
+					// the workspace id is the recorded state dir's last element, never a transport call.
+					for _, warning := range SettledLiveProcWarnings(agent, rosterAddress(sd, agent), sd, settledWorkspaceID(sd), env) {
+						sendWarning(warning.Message)
+					}
+				}
 				// SOH-587 stage b3 (decision 4): with verify=on the failed lines
 				// join the partial count the metrics record; the report's own
 				// partial warning above counts only what the report marked.
@@ -2867,4 +2889,10 @@ func backgroundTaskSnippet(text string, loc []int) string {
 		snippet = snippet[:backgroundTaskSnippetMax]
 	}
 	return string(snippet)
+}
+
+// settledReportPointer reads the current task pointer of an agent, the
+// identity source settledCitationRoot and the evidence audit share.
+func settledReportPointer(sd, agent string) *jsonjs.Object {
+	return taskreport.ReadTaskReportPointer(sd, agent)
 }

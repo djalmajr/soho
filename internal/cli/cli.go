@@ -252,6 +252,10 @@ func Run(args []string, env platform.Env) (code int) {
 	}()
 	env = enforceBackgroundJobIdentity(args, env)
 	refuseOrchestratorChild(args, env)
+	// A dispatch from a roster-less Core child adopts its registered
+	// orchestrator parent's session (SOH-545); every other command and
+	// every terminal with a roster of its own is untouched.
+	env = adoptDispatchParentSession(args, env)
 	// Exact command help does not load configuration, state, or transport.
 	// Keep the existing NOWRITE policy for every invocation.
 	if len(args) == 2 && knownCommands[args[0]] && (args[1] == "--help" || args[1] == "-h") && env.Get("SOHO_NOWRITE") != "1" {
@@ -723,6 +727,9 @@ func Run(args []string, env platform.Env) (code int) {
 		cmdExplain(args[1:], ctx, decisionEnv, commandCwd)
 		return 0
 	case "send":
+		if transportMode == "hc" {
+			return cmdSendHc(args[1:], ctx, decisionEnv, commandCwd)
+		}
 		return peer.CmdSend(args[1:], ctx, decisionEnv, commandCwd)
 	case "find":
 		return peer.CmdFind(args[1:], decisionEnv)
@@ -801,6 +808,11 @@ func transportModeFor(ctx *core.Config, env, decisionEnv platform.Env, cwd strin
 // setup skips TUI plugin migration; mutation-copy uses the guarded copier.
 func hcCommandAllowed(command string) bool {
 	switch command {
+	case "send":
+		// Native peer send (SOH-629): cmdSendHc resolves the roster name
+		// and sends through Core; the assignment form delegates to the
+		// peer package's hc delivery.
+		return true
 	case "model-set":
 		// hc keys accepts single characters and "space", so /model and
 		// /thinking are typed one key at a time on the worker's terminal.

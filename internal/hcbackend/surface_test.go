@@ -63,12 +63,7 @@ func TestSurfaceCoversEveryMethod(t *testing.T) {
 				return outcome{valid: rep.Valid, kind: kind(rep.Err), msg: msg(rep.Err), zero: rep.Value == (transport.Caller{})}
 			},
 		},
-		{
-			"Transport.CheckCaller", wantUnsupported, func(b *backend) outcome {
-				rep := b.CheckCaller(context.Background(), transport.Call{})
-				return outcome{valid: rep.Valid, kind: kind(rep.Err), msg: msg(rep.Err), zero: rep.Value == (transport.CallerCheck{})}
-			},
-		},
+		{"Transport.CheckCaller", wantImplemented, nil},
 		{"Transport.List", wantImplemented, nil},
 		{"Transport.Get", wantImplemented, nil},
 		{"Transport.Send", wantImplemented, nil},

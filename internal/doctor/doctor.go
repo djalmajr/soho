@@ -414,6 +414,11 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 			if res := svc.Runtime.CheckCaller(context.Background(), transport.Call{}).Value; res.State == string(herdr.CallerMismatch) {
 				if res.Reason == herdr.CallerReasonSharedCodexExecutor {
 					s.Warning("Herdr context invalid: " + core.SharedCodexCallerDescription(res.Pane, res.CodexSession, res.ShownIn))
+				} else if core.IsNativeCallerReason(res.Reason) {
+					// SOH-224 F1: a native mismatch repeats the gate's
+					// HC_TERMINAL_ID line; the legacy inherited-HERDR_*
+					// remedy cannot work on hc.
+					s.Warning(strings.TrimSpace(core.CallerMismatchLine(herdr.CallerCheck{State: herdr.CallerMismatch, Pane: res.Pane, ShellPID: res.ShellPID, Reason: res.Reason, ShownIn: res.ShownIn})))
 				} else {
 					s.Warning(fmt.Sprintf("Herdr context invalid: HERDR_PANE_ID='%s' is live but this process does not run in it (its process tree does not reach shell pid %d); fix the inherited HERDR_* environment", res.Pane, res.ShellPID))
 				}

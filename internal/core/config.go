@@ -156,6 +156,13 @@ const (
 // set and config get accept it, spelled with its dot.
 var testLayersCIKeys = []string{"test_layers.ci"}
 
+// gateKeys are the SOH-604/SOH-540 gate keys: gate.preflight (the commands
+// `soho gate` runs before the long suite) and gate.queue (whether the
+// gate's main command takes the host-wide queue slot). Like testLayersCIKeys
+// they stay out of ConfigScalarKeys, so `soho config` keeps the frozen
+// listing order; config set and config get accept them, spelled with dots.
+var gateKeys = []string{"gate.preflight", "gate.queue"}
+
 var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
 // KnownKinds mirrors kinds.KnownKinds as the active worker catalog; the
@@ -609,6 +616,66 @@ func TestLayersCI(ctx *Config) []string {
 	return names
 }
 
+// ParseGatePreflight parses a gate.preflight value (SOH-604): commands
+// separated by ';', each split into argv on whitespace, without a shell
+// (quotes and shell operators are ordinary argv bytes). The empty value
+// parses to no commands. Any empty command — a leading, trailing or
+// doubled ';' — refuses the whole value.
+func ParseGatePreflight(value string) ([][]string, bool) {
+	if strings.TrimSpace(value) == "" {
+		return nil, true
+	}
+	parts := strings.Split(value, ";")
+	commands := make([][]string, 0, len(parts))
+	for _, part := range parts {
+		argv := strings.Fields(part)
+		if len(argv) == 0 {
+			return nil, false
+		}
+		commands = append(commands, argv)
+	}
+	return commands, true
+}
+
+// gateProjectValue is the project-layer value of a normalized gate key:
+// the last project layer wins, and a hand-built context without layers
+// falls back to the entry's own source. The gate keys are project keys
+// (SOH-604, SOH-540): no environment, user, defaults or session value
+// supplies a command to run or takes the slot.
+func gateProjectValue(ctx *Config, key string) string {
+	if ctx == nil {
+		return ""
+	}
+	if len(ctx.Layers) > 0 {
+		value := ""
+		for _, layer := range ctx.Layers {
+			if layer.Source != "project" {
+				continue
+			}
+			if entry, ok := layer.Entries[key]; ok {
+				value = entry.Value
+			}
+		}
+		return value
+	}
+	if entry, ok := ctx.Entries[key]; ok && entry.Source == "project" {
+		return entry.Value
+	}
+	return ""
+}
+
+// GatePreflight returns the gate.preflight value of the project layer
+// (SOH-604), read like CopySetup: never from the environment.
+func GatePreflight(ctx *Config) string {
+	return gateProjectValue(ctx, "gate_preflight")
+}
+
+// GateQueueOn reports whether the project layer sets gate.queue=on
+// (SOH-540); absent or any other value is off, the default.
+func GateQueueOn(ctx *Config) bool {
+	return gateProjectValue(ctx, "gate_queue") == "on"
+}
+
 func CfgSource(ctx *Config, key string, env platform.Env) string {
 	if env.Get("SOHO_"+strings.ToUpper(key)) != "" {
 		return "env"
@@ -684,6 +751,11 @@ func ConfigKeyOk(key string) bool {
 		}
 	}
 	for _, scalar := range testLayersCIKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range gateKeys {
 		if scalar == key {
 			return true
 		}
@@ -807,6 +879,14 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// The layers proved only in CI (SOH-734): a comma-separated list of
 		// layer names; the empty value means none.
 		return TestLayersCIValueOk(value)
+	case key == "gate.preflight":
+		// The preflight commands (SOH-604): `;`-separated commands, each
+		// split into argv without a shell; the empty value means none.
+		_, ok := ParseGatePreflight(value)
+		return ok
+	case key == "gate.queue":
+		// Whether `soho gate` takes the queue slot (SOH-540).
+		return value == "on" || value == "off"
 	case key == "nudge_idle_seconds":
 		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
 		_, err := strconv.ParseInt(value, 10, 64)
