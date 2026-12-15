@@ -65,7 +65,9 @@ func readWaitFile(sd, agent, name string) (string, bool) {
 // agent settled without a report: the settled-at marker waitFor writes when
 // it reports settled-no-report (the settlement time and the screen hash it
 // was observed with) is on disk, and a fresh state read taken right here
-// proves the worker is not working (SOH-547 F1). The stable-screen
+// shows the worker idle, done, gone or in error (SOH-547 F1). A blocked
+// worker is left to the duplicate path, whose --resend hint works for it
+// (SOH-554). The stable-screen
 // sidecars are not consulted: every working poll rewrites that pair, so its
 // age alone never decides a settlement. A state read that shows the worker
 // working, and one that proves nothing (unavailable, unknown), keep the
