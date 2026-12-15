@@ -242,33 +242,65 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	// the monitor can SIGKILL at once instead of waiting the grace.
 	var inGrace atomic.Bool
 	var graceSignal atomic.Int32
+	// receivedPacked records the latest interrupting signal taken
+	// from sigCh, packed with a monotonic sequence stamp
+	// (seq<<8 | signal, SOH-737). Recording precedes forwarding: a
+	// signal the payload ignores is still the user's signal. The
+	// monitor publishes graceStartSeq (the sequence counter value
+	// at grace start) together with inGrace, and the result credits
+	// the record over 124 only when its stamp is after that value:
+	// a signal recorded before the grace (even one the payload
+	// ignores and that is survived through the grace) keeps the
+	// documented 124, while one recorded during or after grace
+	// start -- including a signal that lands while done closes,
+	// sits in sigCh's buffer as the forwarder exits, or arrives
+	// after the monitor's last drainGrace -- yields 128+signal.
+	var sigSeq atomic.Uint64
+	var graceStartSeq atomic.Uint64
+	var receivedPacked atomic.Uint64
+	recordSignal := func(s os.Signal) bool {
+		interrupt := false
+		forward := func() {}
+		if fg {
+			// The child already received terminal
+			// SIGINT/SIGQUIT directly; only signals
+			// sent to soho alone (TERM/HUP) forward,
+			// and only to the child's pid.
+			if s == syscall.SIGTERM || s == syscall.SIGHUP {
+				forward = func() { forwardToPid(pid, s) }
+				interrupt = s == syscall.SIGTERM
+			}
+		} else {
+			forward = func() { forwardToGroup(pid, s) }
+			interrupt = s == syscall.SIGINT || s == syscall.SIGTERM
+		}
+		if interrupt {
+			if v, ok := s.(syscall.Signal); ok {
+				seq := sigSeq.Add(1)
+				receivedPacked.Store(seq<<8 | uint64(v))
+			}
+		}
+		forward()
+		return interrupt
+	}
 	graceInterrupt := make(chan os.Signal, 1)
 	go func() {
 		defer close(forwardDone)
 		for {
 			select {
 			case s := <-sigCh:
-				interrupt := false
-				if fg {
-					// The child already received terminal
-					// SIGINT/SIGQUIT directly; only signals
-					// sent to soho alone (TERM/HUP) forward,
-					// and only to the child's pid.
-					if s == syscall.SIGTERM || s == syscall.SIGHUP {
-						forwardToPid(pid, s)
-						interrupt = s == syscall.SIGTERM
-					}
-				} else {
-					forwardToGroup(pid, s)
-					interrupt = s == syscall.SIGINT || s == syscall.SIGTERM
-				}
-				if interrupt && inGrace.Load() {
+				if recordSignal(s) && inGrace.Load() {
 					select {
 					case graceInterrupt <- s:
 					default:
 					}
 				}
 			case <-done:
+				// A signal may still sit in sigCh's buffer as
+				// done closes; drain and record it before
+				// exiting so the result cannot lose it (order
+				// (a) of SOH-737).
+				drainRecorded(sigCh, recordSignal)
 				return
 			}
 		}
@@ -324,6 +356,11 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 			if req.stop {
 				_, _ = fmt.Fprintf(stderr, "soho queue: %s passed max hold %s; stopping it\n", labelText, maxHold.String())
 				maxHoldStopped.Store(true)
+				// Publish the grace-start sequence with inGrace: a
+				// recording stamped after this value was taken at or
+				// after grace start and beats 124; one stamped at or
+				// before it arrived before the grace and does not.
+				graceStartSeq.Store(sigSeq.Load())
 				inGrace.Store(true)
 				defer inGrace.Store(false)
 				signalTarget(syscall.SIGTERM)
@@ -439,6 +476,12 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	close(done)
 	<-forwardDone
 	<-monitorDone
+	// Final drain (SOH-737 order (b)): a signal that reached sigCh
+	// after the forwarder exited, or after the monitor's last
+	// drainGrace, is still in the buffer; record it now (the
+	// forwarder is gone, so this goroutine is the only reader) so
+	// the result below reads it instead of reporting 124.
+	drainRecorded(sigCh, recordSignal)
 	if hold != nil {
 		runtime.KeepAlive(hold)
 	}
@@ -447,11 +490,51 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 		// A signal to soho during the stop grace took over: the
 		// result is the signal path's 128+signal, not 124.
 		out.code = 128 + int(sig)
+	} else if sig, ok := creditedSignal(receivedPacked.Load(), graceStartSeq.Load()); ok && maxHoldStopped.Load() {
+		// The forwarder recorded an interrupting signal at or
+		// after grace start that the grace drains lost (SOH-737
+		// orders (a)/(b)): its 128+signal beats 124, and
+		// maxHoldStopped stays clear so finishOutcome keeps this
+		// code (as on the graceSignal path above). A pre-grace
+		// recording fails creditedSignal and keeps the 124.
+		out.code = 128 + int(sig)
 	} else if maxHoldStopped.Load() {
 		out.maxHoldStopped = true
 		out.code = 124
 	}
 	return out
+}
+
+// drainRecorded records every signal still buffered in sigCh
+// without blocking (SOH-737 orders (a) and (b)): the forwarder's
+// done-drain calls it as done closes, and the final drain calls
+// it after the forwarder has exited, so a signal that arrived in
+// either window reaches record instead of being lost. record is
+// recordSignal in both call sites.
+func drainRecorded(sigCh <-chan os.Signal, record func(os.Signal) bool) {
+	for {
+		select {
+		case s := <-sigCh:
+			record(s)
+		default:
+			return
+		}
+	}
+}
+
+// creditedSignal unpacks a receivedPacked record (seq<<8 | signal)
+// and reports its signal only when the stamp seq is after
+// graceStartSeq -- i.e. the signal was recorded at or after the
+// grace start the monitor published. A zero record, or a stamp at
+// or before graceStartSeq (a pre-grace signal), earns no credit.
+func creditedSignal(packed, graceStartSeq uint64) (syscall.Signal, bool) {
+	if packed == 0 {
+		return 0, false
+	}
+	if seq := packed >> 8; seq <= graceStartSeq {
+		return 0, false
+	}
+	return syscall.Signal(packed & 0xff), true
 }
 
 // childOutcome is how the payload ended: its exit code per the
