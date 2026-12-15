@@ -126,7 +126,11 @@ func TestOwnedBareCandidatesNotAGitTree(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte("package x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := platform.Env{"PATH": os.Getenv("PATH"), "HOME": dir, "GIT_CONFIG_NOSYSTEM": "1"}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("real git unavailable")
+	}
+	env := platform.Env{"PATH": filepath.Dir(git), "HOME": dir, "GIT_CONFIG_NOSYSTEM": "1"}
 	if _, ok := gittree.OwnedBareCandidates(env, dir, "x.go"); ok {
 		t.Fatal("a non-tree must not list candidates")
 	}
