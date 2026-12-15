@@ -8,7 +8,11 @@ import (
 // Citation is one backticked `path:line` or `path:start-end` claim of a
 // report, outside fenced code and HTML comments: the tree-relative path,
 // the claimed one-based line span and the one-based report line carrying
-// it. Raw is the span as written, without the backticks.
+// it. Raw is the span as written, without the backticks. An extensionless
+// path (Makefile, LICENSE) is a candidate here; whether it is checked
+// depends on the worktree, so callers that warn must apply the existence
+// rule of the citation check (a token with no dot and no slash that is
+// not a file in the tree, such as localhost:8080, stays silent).
 type Citation struct {
 	Path       string
 	Start, End int
@@ -17,26 +21,31 @@ type Citation struct {
 }
 
 // Citations parses every backticked file:line claim of a report, in report
-// order. A span is a citation only when its path is a tree-relative file
-// path (the same rule as an explicit evidence reference: no leading slash,
-// no "..", "." or ".git" component, no backslash or colon) whose last
-// component names a file (it carries a dot), and the part after the final
-// colon is a bare positive decimal or a positive decimal range with
-// end >= start. Absolute paths and parent-relative paths are outside the
-// worktree and are ignored, never read. Spans inside fenced code or HTML
-// comments are ignored, and so are the explicit Test/Mutation reference
-// entries, which the evidence audit already checks. Parsing reads no file.
+// order. A span is a citation when its path is a tree-relative file path
+// (the same rule as an explicit evidence reference: no leading slash, no
+// "..", "." or ".git" component, no backslash or colon) and the part
+// after the final colon is a bare positive decimal or a positive decimal
+// range with end >= start. Absolute paths and parent-relative paths are
+// outside the worktree and are ignored, never read. Spans inside fenced
+// code or HTML comments (including a comment that opens and closes on
+// the citation's own line) are ignored, and so are the explicit
+// Test/Mutation reference entries, which the evidence audit already
+// checks. Parsing reads no file.
 func Citations(text string) []Citation {
 	var out []Citation
 	walker := sectionWalker{}
 	reportLine := 0
 	for raw := range strings.SplitSeq(text, "\n") {
 		reportLine++
+		wasInComment := walker.inComment
 		_, content := walker.advance(raw)
-		if !content || walker.hiddenLine {
+		if !content {
 			continue
 		}
-		line := strings.TrimSuffix(raw, "\r")
+		line, visible := visibleCitationLine(strings.TrimSuffix(raw, "\r"), wasInComment)
+		if !visible {
+			continue
+		}
 		if isExplicitEvidenceLine(line) {
 			continue
 		}
@@ -50,6 +59,33 @@ func Citations(text string) []Citation {
 	return out
 }
 
+// visibleCitationLine strips HTML comment spans from one content line for
+// the citation scan only (the shared walker and its other scans keep
+// their baseline behavior): a line that opens a comment hides the rest
+// of the line, a same-line comment hides only its own span, and text
+// after the close of a comment carried from an earlier line is visible
+// again. visible is false when the line holds no visible text at all.
+func visibleCitationLine(line string, wasInComment bool) (string, bool) {
+	if wasInComment {
+		end := strings.Index(line, "-->")
+		if end < 0 {
+			return "", false
+		}
+		line = line[end+3:]
+	}
+	for {
+		open := strings.Index(line, "<!--")
+		if open < 0 {
+			return line, true
+		}
+		close := strings.Index(line[open+4:], "-->")
+		if close < 0 {
+			return line[:open], true
+		}
+		line = line[:open] + line[open+4+close+3:]
+	}
+}
+
 // isExplicitEvidenceLine reports whether line is an explicit test or
 // mutation reference entry, already audited by EvidenceReferences.
 func isExplicitEvidenceLine(line string) bool {
@@ -57,8 +93,10 @@ func isExplicitEvidenceLine(line string) bool {
 	return strings.HasPrefix(trim, evidenceTestMarker) || strings.HasPrefix(trim, evidenceMutationMarker)
 }
 
-// backtickSpans returns the contents of every single-backtick span of line,
-// in order. An unterminated backtick ends the scan.
+// backtickSpans returns the contents of every backticked span of line,
+// in order, single or double backticks alike: an opening run of n
+// backticks closes at the next run of exactly n. An unterminated run
+// ends the scan.
 func backtickSpans(line string) []string {
 	var out []string
 	for {
@@ -66,13 +104,32 @@ func backtickSpans(line string) []string {
 		if open < 0 {
 			return out
 		}
-		line = line[open+1:]
-		close := strings.IndexByte(line, '`')
-		if close < 0 {
+		run := 1
+		for open+run < len(line) && line[open+run] == '`' {
+			run++
+		}
+		rest := line[open+run:]
+		closeAt := -1
+		for i := 0; i < len(rest); {
+			if rest[i] != '`' {
+				i++
+				continue
+			}
+			j := i + 1
+			for j < len(rest) && rest[j] == '`' {
+				j++
+			}
+			if j-i == run {
+				closeAt = i
+				break
+			}
+			i = j
+		}
+		if closeAt < 0 {
 			return out
 		}
-		out = append(out, line[:close])
-		line = line[close+1:]
+		out = append(out, rest[:closeAt])
+		line = rest[closeAt+run:]
 	}
 }
 
@@ -86,10 +143,6 @@ func parseCitation(span string) (Citation, bool) {
 	}
 	path, spec := span[:colon], span[colon+1:]
 	if !validEvidencePath(path) {
-		return Citation{}, false
-	}
-	base := path[strings.LastIndexByte(path, '/')+1:]
-	if !strings.Contains(base, ".") {
 		return Citation{}, false
 	}
 	startText, endText, hasRange := strings.Cut(spec, "-")

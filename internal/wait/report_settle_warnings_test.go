@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -153,5 +154,230 @@ func TestSoh544CleanReportControl(t *testing.T) {
 	}
 	if got := LiveRegisteredProcWarnings("worker", nil, soh544Env()); len(got) != 0 {
 		t.Fatalf("live-process warnings = %v, want none", got)
+	}
+}
+
+// TestFix2SettledWorkspaceIDFromStateDir: the settle-time workspace
+// id is the recorded state dir's last element (a state dir is the
+// state root joined with the workspace id), resolved with no
+// transport call; a dir with no clean last element yields "".
+func TestFix2SettledWorkspaceIDFromStateDir(t *testing.T) {
+	for _, tc := range []struct{ sd, want string }{
+		{filepath.Join("state", "sW"), "sW"},
+		{"/", ""},
+		{".", ""},
+		{"", ""},
+	} {
+		if got := settledWorkspaceID(tc.sd); got != tc.want {
+			t.Fatalf("settledWorkspaceID(%q) = %q, want %q", tc.sd, got, tc.want)
+		}
+	}
+}
+
+// TestSoh544OwnerlessAndQueuedProcWarns: an ownerless row of the
+// worker's pane and a still-queued registration warn once each (the
+// queued duplicate of a registered row does not double-warn); an
+// ownerless row of another pane and a dead row stay silent.
+func TestSoh544OwnerlessAndQueuedProcWarns(t *testing.T) {
+	env := soh544Env()
+	self := os.Getpid()
+	started, live := platform.ReadProc(self, env)
+	if live != platform.ProcRunning {
+		t.Fatalf("the test process itself must read running (live=%v)", live)
+	}
+	sd := t.TempDir()
+	dup := core.ProcRow{Pid: self, Started: started, Name: "dupcmd --evil secret-token", Owner: "worker", Pane: "p1", Created: "c1"}
+	rows := []core.ProcRow{
+		{Pid: self, Started: started, Name: "sleep --evil secret-token", Owner: "-", Pane: "p1", Created: "c2"},
+		{Pid: self, Started: started, Name: "otherpane secret-token", Owner: "-", Pane: "p9", Created: "c3"},
+		{Pid: soh544GonePid(t, env), Started: "Sat Oct  3 00:00:00 2026", Name: "gone", Owner: "-", Pane: "p1", Created: "c4"},
+		dup,
+	}
+	if err := core.WriteProcs(sd, rows); err != nil {
+		t.Fatal(err)
+	}
+	queueEnv := platform.Env{"PATH": env.Get("PATH"), "TMPDIR": t.TempDir()}
+	if _, err := core.QueueProc(queueEnv, "ws", sd, dup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.QueueProc(queueEnv, "ws", sd, core.ProcRow{Pid: self, Started: started, Name: "queuedcmd", Owner: "worker", Pane: "p1", Created: "c5"}); err != nil {
+		t.Fatal(err)
+	}
+	got := SettledLiveProcWarnings("worker", "p1", sd, "ws", queueEnv)
+	if len(got) != 3 {
+		t.Fatalf("warnings = %v, want 3 (ownerless mine, owned dup once, queued)", got)
+	}
+	joined := ""
+	for _, w := range got {
+		if w.Kind != WarningLiveProcess {
+			t.Fatalf("kind = %q, want %q", w.Kind, WarningLiveProcess)
+		}
+		joined += w.Message + "\n"
+	}
+	for _, want := range []string{"(sleep)", "(dupcmd)", "(queuedcmd)"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("warnings %q lack %s", joined, want)
+		}
+	}
+	for _, silent := range []string{"otherpane", "secret-token", "gone"} {
+		if strings.Contains(joined, silent) {
+			t.Fatalf("warnings %q name %s, which must stay silent", joined, silent)
+		}
+	}
+}
+
+// TestSoh44CitationRootWorkerWorktree: with the caller in the main
+// checkout and the worker's recorded worktree holding a longer file,
+// citations resolve in the worktree (valid there, past end in main);
+// without a sidecar the roster cwd is the root.
+func TestSoh44CitationRootWorkerWorktree(t *testing.T) {
+	worktree := t.TempDir()
+	main := t.TempDir()
+	write := func(dir, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(worktree, "only.go", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n")
+	write(main, "only.go", "1\n2\n")
+	sd := t.TempDir()
+	report := filepath.Join(sd, "reports", "r.md")
+	if err := os.MkdirAll(filepath.Join(sd, "briefs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sidecar := fmt.Sprintf(`{"task_report":"stable/task.md","role":"implementer","submission":"accepted","arrival":"received","git_tree":%q,"git_head":"0123456789abcdef0123456789abcdef01234567"}`, worktree)
+	if err := os.WriteFile(filepath.Join(sd, "briefs", "r.dispatch.json"), []byte(sidecar), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer := jsonjs.O("current", report, "task_report", "stable/task.md", "role", "implementer")
+	root := settledCitationRoot(sd, "worker", report, pointer, soh544Env())
+	if root != worktree {
+		t.Fatalf("citation root = %q, want the recorded worktree %q (never the caller cwd %q)", root, worktree, main)
+	}
+	text := "- valid in worktree `only.go:9`, missing `nope.go:1`.\n"
+	got := CitationWarnings("worker", text, root)
+	if len(got) != 1 || !strings.Contains(got[0].Message, "`nope.go:1`") {
+		t.Fatalf("warnings = %v, want exactly the missing file (only.go:9 is past the main checkout's end but valid in the worktree)", got)
+	}
+	// No sidecar: the worker's roster cwd is the fallback root.
+	rosterDir := t.TempDir()
+	write(rosterDir, "f.go", "1\n2\n3\n4\n5\n")
+	sd2 := t.TempDir()
+	roster := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\n" +
+		"worker\tp1\tpi\timplementer\tf\tp0\t" + rosterDir + "\t2026\n"
+	if err := os.WriteFile(filepath.Join(sd2, "agents.tsv"), []byte(roster), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := settledCitationRoot(sd2, "worker", report, nil, soh544Env()); got != rosterDir {
+		t.Fatalf("fallback citation root = %q, want roster cwd %q", got, rosterDir)
+	}
+}
+
+// TestSoh44ExtensionlessAndDoubleBacktickCitations: Makefile:99 on a
+// 3-line Makefile warns; a missing extensionless token with a dot
+// warns; localhost:8080, host:22 and a missing extensionless token
+// without dot or slash stay silent; a double-backtick missing file
+// warns.
+func TestSoh44ExtensionlessAndDoubleBacktickCitations(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "Makefile"), []byte("one\ntwo\nthree\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "LICENSE"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	text := "- make `Makefile:99` past end, license `LICENSE:1` valid.\n" +
+		"- double ``ghost.go:1`` missing, version `v1.2:3` missing with dot.\n" +
+		"- hosts `localhost:8080` and `host:22` and bare `NopeFile:9` stay silent.\n"
+	got := CitationWarnings("worker", text, root)
+	if len(got) != 3 {
+		t.Fatalf("warnings = %v, want 3 (Makefile past end, ghost, v1.2)", got)
+	}
+	joined := ""
+	for _, w := range got {
+		joined += w.Message + "\n"
+	}
+	for _, want := range []string{"`Makefile:99`", "`ghost.go:1`", "`v1.2:3`"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("warnings %q lack %s", joined, want)
+		}
+	}
+	for _, silent := range []string{"LICENSE", "localhost", "host:22", "NopeFile"} {
+		if strings.Contains(joined, silent) {
+			t.Fatalf("warnings %q name %s, which must stay silent", joined, silent)
+		}
+	}
+}
+
+// TestSoh44CitationInSameLineComment: a citation inside a same-line
+// HTML comment is silent; one after the comment closes on the same
+// line (or after a multi-line comment closes) is checked.
+func TestSoh44CitationInSameLineComment(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("one\ntwo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	text := "- <!-- `ghost.go:1` hidden --> `a.go:99` past end warns.\n" +
+		"<!--\n- `ghost2.go:1` inside multi-line.\n--> `a.go:88` after close warns.\n"
+	got := CitationWarnings("worker", text, root)
+	if len(got) != 2 {
+		t.Fatalf("warnings = %v, want 2 (a.go:99 and a.go:88)", got)
+	}
+	joined := ""
+	for _, w := range got {
+		joined += w.Message + "\n"
+	}
+	for _, want := range []string{"`a.go:99`", "`a.go:88`"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("warnings %q lack %s", joined, want)
+		}
+	}
+	if strings.Contains(joined, "ghost") {
+		t.Fatalf("warnings %q name a commented citation", joined)
+	}
+}
+
+// TestSoh539BlockedWithoutLineNumber: a marker without a line number
+// on an owned file warns once with the clean file name; a marker
+// naming two paths warns for the first file only, cleanly. The Owned
+// files heading spellings the brief lint accepts all parse.
+func TestSoh539BlockedWithoutLineNumber(t *testing.T) {
+	text := "blocked-by-scope: internal/wait/report_warnings.go — smallest change\n" +
+		"blocked-by-scope: internal/wait/x.go:10 — see internal/core/y.go:5 — smallest change\n"
+	got := BlockedOwnedWarnings("worker", text, []string{"internal/wait/"})
+	if len(got) != 2 {
+		t.Fatalf("warnings = %v, want 2 (no-line marker and first-of-two-paths)", got)
+	}
+	if !strings.Contains(got[0].Message, "'internal/wait/report_warnings.go'") {
+		t.Fatalf("first warning = %q, want the clean no-line file name", got[0].Message)
+	}
+	if !strings.Contains(got[1].Message, "'internal/wait/x.go'") || strings.Contains(got[1].Message, "see internal") {
+		t.Fatalf("second warning = %q, want only the first path, clean", got[1].Message)
+	}
+	for _, heading := range []string{"## Owned files", "## Owned Files", "# Owned files", "## Owned", "## Arquivos"} {
+		owned := OwnedFilesFromBrief(heading + "\n\n- internal/wait/\n")
+		if len(owned) != 1 || owned[0] != "internal/wait/" {
+			t.Fatalf("heading %q: owned = %v, want [internal/wait/]", heading, owned)
+		}
+	}
+	// A bullet naming two files owns both.
+	owned := OwnedFilesFromBrief("## Owned files\n\n- internal/wait/, internal/core/\n")
+	if len(owned) != 2 {
+		t.Fatalf("two-file bullet owned = %v, want 2 patterns", owned)
+	}
+	coreText := "blocked-by-scope: internal/core/procs.go — smallest change\n"
+	if got := BlockedOwnedWarnings("worker", coreText, owned); len(got) != 1 {
+		t.Fatalf("warnings = %v, want the second bullet file to warn", got)
+	}
+}
+
+// TestSoh539BlockedOwnedTwoPatternsOneWarning: a file matched by two
+// Owned patterns earns exactly one warning.
+func TestSoh539BlockedOwnedTwoPatternsOneWarning(t *testing.T) {
+	text := "blocked-by-scope: internal/wait/x.go:10 — smallest change\n"
+	got := BlockedOwnedWarnings("worker", text, []string{"internal/wait/", "internal/wait/*.go"})
+	if len(got) != 1 {
+		t.Fatalf("warnings = %v, want exactly one for a file matched by two patterns", got)
 	}
 }

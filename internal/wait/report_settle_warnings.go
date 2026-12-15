@@ -15,10 +15,14 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gittree"
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
+	"github.com/djalmajr/soho/internal/text"
 )
 
 // Warning kinds of the settle-time leftover-process, citation and
@@ -41,15 +45,73 @@ const (
 // the `soho procs stop <pid>` hint; it signals nothing and reads no
 // process beyond the registry rows given.
 func LiveRegisteredProcWarnings(agent string, rows []core.ProcRow, env platform.Env) []ReportWarning {
+	return LiveRegisteredProcWarningsForPane(agent, "", rows, env)
+}
+
+// LiveRegisteredProcWarningsForPane is LiveRegisteredProcWarnings with
+// the worker's roster pane: an ownerless row (Owner "-") whose pane is
+// the worker's pane counts as the worker's, exactly as `procs stop`
+// attributes it by pane. An ownerless row of another pane, a dead or a
+// reused pid stays silent.
+func LiveRegisteredProcWarningsForPane(agent, pane string, rows []core.ProcRow, env platform.Env) []ReportWarning {
 	out := []ReportWarning{}
 	for _, row := range rows {
-		if row.Owner != agent || core.ProcRowState(row, env) != "running" {
+		owned := row.Owner == agent || (row.Owner == "-" && pane != "" && row.Pane != "-" && row.Pane == pane)
+		if !owned || core.ProcRowState(row, env) != "running" {
 			continue
 		}
 		name := procWarningName(row.Name)
 		out = append(out, ReportWarning{WarningLiveProcess, fmt.Sprintf("report of '%s' leaves registered process %d (%s) still running: stop it with 'soho procs stop %d'", agent, row.Pid, name, row.Pid)})
 	}
 	return out
+}
+
+// MergeProcRows joins the registry rows with the still-queued
+// registrations of the same state dir, dropping exact duplicates, in
+// registry order first.
+func MergeProcRows(registered, queued []core.ProcRow) []core.ProcRow {
+	out := []core.ProcRow{}
+	seen := map[core.ProcRow]bool{}
+	for _, row := range append(append([]core.ProcRow{}, registered...), queued...) {
+		if seen[row] {
+			continue
+		}
+		seen[row] = true
+		out = append(out, row)
+	}
+	return out
+}
+
+// settledWorkspaceID is the workspace id of a settled state dir,
+// taken from recorded data only: a state dir is the state root joined
+// with the workspace id (core.StateDirPath), so its last element is
+// that id. Settlement must not resolve it through the transport (an
+// hc `get` on the caller terminal): the settle path makes exactly the
+// transport calls the poll loop made before it, and this read adds
+// none. A last element that is not a clean component yields "" and
+// the still-queued rows stay unread, as when no id is known.
+func settledWorkspaceID(sd string) string {
+	id := filepath.Base(sd)
+	if id == "" || id == "." || id == ".." || id == string(filepath.Separator) {
+		return ""
+	}
+	return id
+}
+
+// SettledLiveProcWarnings reads the worker's registrations at
+// settlement: the registry rows plus any registration still in the
+// pending queue for this state dir (read-only, with the same identity
+// check), attributed by owner or, for an ownerless row, by the worker's
+// roster pane. It writes nothing and signals nothing.
+func SettledLiveProcWarnings(agent, pane, stateDir, workspaceID string, env platform.Env) []ReportWarning {
+	rows, err := core.ReadProcs(stateDir)
+	if err != nil {
+		return []ReportWarning{}
+	}
+	if workspaceID != "" {
+		rows = MergeProcRows(rows, core.PendingProcsFor(stateDir, workspaceID, env))
+	}
+	return LiveRegisteredProcWarningsForPane(agent, pane, rows, env)
 }
 
 // procWarningName reduces a registry name to the command name only: the
@@ -92,6 +154,13 @@ func CitationWarnings(agent, text, root string) []ReportWarning {
 	for _, cit := range citations {
 		lines, regular, ok := citationFileLines(handle, cit.Path)
 		if !ok || !regular {
+			// An extensionless token that resolves to no file and
+			// carries no dot or slash (localhost:8080, host:22) is
+			// not a citation claim; one that does resolve was
+			// checked above, so only path-shaped tokens warn.
+			if !strings.Contains(cit.Path, ".") && !strings.Contains(cit.Path, "/") {
+				continue
+			}
 			out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but that is not a file in the worktree", agent, cit.Raw)})
 			continue
 		}
@@ -137,13 +206,81 @@ func citationFileLines(root *os.Root, name string) (lines int, regular, ok bool)
 	return lines, true, true
 }
 
-// OwnedFilesFromBrief reads the brief's `## Owned files` section: one
-// pattern per bullet (backticks dropped, the first token taken), in
-// brief order. A pattern is a file, a directory prefix or a glob, matched
-// by MatchOwnedFile. Fenced examples do not count.
+// settledCitationRoot resolves the worktree the settled report's
+// citations are checked against: the accepted dispatch's recorded
+// worktree, read from the dispatch sidecar only when it agrees with
+// the accepted dispatch identity (the same identity the SOH-541
+// evidence audit requires: the current pointer naming this report,
+// the sidecar's stable task report and role, an accepted submission
+// whose arrival was not not-received). Without a recorded worktree it
+// falls back to the worker's roster cwd. It never uses the wait
+// caller's cwd: the orchestrator's cwd is its own checkout, not the
+// worker's, and checking there warns falsely or abstains silently.
+func settledCitationRoot(sd, agent, report string, pointer *jsonjs.Object, env platform.Env) string {
+	if tree := sidecarCitationTree(sd, report, pointer); tree != "" {
+		return tree
+	}
+	fields := strings.Split(core.RosterLine(sd, agent), "\t")
+	if len(fields) > 6 {
+		return fields[6]
+	}
+	return ""
+}
+
+// sidecarCitationTree returns the git_tree of the accepted dispatch's
+// sidecar for report, or "" when no sidecar agrees with the pointer
+// identity or the recorded tree is not an absolute path.
+func sidecarCitationTree(sd, report string, pointer *jsonjs.Object) string {
+	identity := evidenceIdentity(report, pointer)
+	if identity.Current == "" {
+		return ""
+	}
+	sidecar := gittree.SidecarInspect(sd, report)
+	if sidecar == "" {
+		return ""
+	}
+	raw, err := core.ReadScratchReportLimited(sidecar, 1<<20)
+	if err != nil {
+		return ""
+	}
+	parsed, err := jsonjs.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	o, ok := parsed.(*jsonjs.Object)
+	if !ok {
+		return ""
+	}
+	field := func(k string) string {
+		v, ok := o.Get(k)
+		s, isStr := v.(string)
+		if !ok || !isStr {
+			return ""
+		}
+		return s
+	}
+	if field("task_report") != identity.TaskReport || field("role") != identity.Role || field("submission") != "accepted" || field("arrival") == "not-received" {
+		return ""
+	}
+	tree := field("git_tree")
+	if !filepath.IsAbs(tree) {
+		return ""
+	}
+	return tree
+}
+
+// OwnedFilesFromBrief reads the brief's Owned files section: one
+// pattern per bullet (backticks dropped, the first token of each
+// comma-separated item taken), in brief order. A pattern is a file, a
+// directory prefix or a glob, matched by MatchOwnedFile. Fenced
+// examples do not count. The heading is matched by the same rule the
+// brief lint uses for that section: an ATX heading whose normalized
+// title starts with "Owned files" or "Owned", or with "Arquivos" at a
+// strict word boundary.
 func OwnedFilesFromBrief(body string) []string {
 	out := []string{}
 	inSection := false
+	sectionLevel := 0
 	fence := ""
 	for _, raw := range strings.Split(body, "\n") {
 		if fence != "" {
@@ -157,28 +294,73 @@ func OwnedFilesFromBrief(body string) []string {
 			continue
 		}
 		trim := strings.TrimSpace(raw)
-		if strings.HasPrefix(trim, "## ") {
-			inSection = trim == "## Owned files"
+		if level, owned := ownedFilesHeading(trim); owned {
+			inSection, sectionLevel = true, level
 			continue
-		}
-		if strings.HasPrefix(trim, "# ") {
+		} else if level > 0 && inSection && level <= sectionLevel {
 			inSection = false
 			continue
 		}
 		if !inSection || trim == "" {
 			continue
 		}
-		entry := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trim, "- "), "* "))
-		fields := strings.Fields(entry)
-		if len(fields) == 0 {
+		if lvl, _ := ownedFilesHeading(trim); lvl > 0 {
+			// A deeper heading inside the section is structure, not a
+			// pattern; its lines still belong to the section.
 			continue
 		}
-		pattern := strings.Trim(fields[0], "`")
-		if pattern != "" {
-			out = append(out, pattern)
+		entry := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trim, "- "), "* "))
+		entry = strings.TrimSpace(strings.TrimPrefix(entry, "+ "))
+		for _, part := range strings.Split(entry, ",") {
+			fields := strings.Fields(part)
+			if len(fields) == 0 {
+				continue
+			}
+			pattern := strings.Trim(fields[0], "` ,")
+			if pattern != "" {
+				out = append(out, pattern)
+			}
 		}
 	}
 	return out
+}
+
+// ownedFilesHeading reports whether trim is an ATX heading (one to three
+// `#`, then a space) the brief lint accepts as the Owned files section,
+// and its level. The title match is the lint's: normalized (lowercased,
+// marks stripped) prefix "owned files"/"owned" without a boundary, or
+// "arquivos" with a strict boundary (the next word char must not be a
+// letter or digit).
+func ownedFilesHeading(trim string) (int, bool) {
+	level := 0
+	for level < len(trim) && level < 4 && trim[level] == '#' {
+		level++
+	}
+	if level < 1 || level > 3 || level >= len(trim) || trim[level] != ' ' {
+		return 0, false
+	}
+	title := strings.TrimSpace(strings.TrimRight(trim[level:], "# \t"))
+	normalized := text.StripMarksNFD(text.JSLower(title))
+	if strings.HasPrefix(normalized, "owned") {
+		return level, true
+	}
+	if strings.HasPrefix(normalized, "arquivos") {
+		rest := strings.TrimLeftFunc(normalized[len("arquivos"):], unicode.IsSpace)
+		if rest == "" {
+			return level, true
+		}
+		if r, _ := firstRune(rest); !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return level, true
+		}
+	}
+	return level, false
+}
+
+func firstRune(s string) (rune, int) {
+	for _, r := range s {
+		return r, len(string(r))
+	}
+	return 0, 0
 }
 
 // MatchOwnedFile reports whether file (a slash-separated tree-relative

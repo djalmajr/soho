@@ -1808,7 +1808,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// no status, exit code or verdict changes, and nothing is
 				// signalled.
 				if role == "implementer" || role == "critical-implementer" {
-					for _, warning := range CitationWarnings(agent, text, cwd) {
+					for _, warning := range CitationWarnings(agent, text, settledCitationRoot(sd, agent, report, pointer, env)) {
 						sendWarning(warning.Message)
 					}
 				}
@@ -1816,10 +1816,10 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					sendWarning(warning.Message)
 				}
 				if core.RoleIsEditReadOnly(role, env, cwd) {
-					if rows, err := core.ReadProcs(sd); err == nil {
-						for _, warning := range LiveRegisteredProcWarnings(agent, rows, env) {
-							sendWarning(warning.Message)
-						}
+					// Still-queued registrations are read with the same identity check;
+					// the workspace id is the recorded state dir's last element, never a transport call.
+					for _, warning := range SettledLiveProcWarnings(agent, rosterAddress(sd, agent), sd, settledWorkspaceID(sd), env) {
+						sendWarning(warning.Message)
 					}
 				}
 				// SOH-587 stage b3 (decision 4): with verify=on the failed lines
@@ -2889,4 +2889,10 @@ func backgroundTaskSnippet(text string, loc []int) string {
 		snippet = snippet[:backgroundTaskSnippetMax]
 	}
 	return string(snippet)
+}
+
+// settledReportPointer reads the current task pointer of an agent, the
+// identity source settledCitationRoot and the evidence audit share.
+func settledReportPointer(sd, agent string) *jsonjs.Object {
+	return taskreport.ReadTaskReportPointer(sd, agent)
 }
