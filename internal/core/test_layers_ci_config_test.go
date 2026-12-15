@@ -79,19 +79,27 @@ func TestConfigNudgeIdleSecondsBound(t *testing.T) {
 			t.Errorf("nudge_idle_seconds=%q must be refused", value)
 		}
 	}
-	// The refusal reaches the config set gate, not only the value check.
-	env := platform.Env{"HOME": t.TempDir()}
+	// The refusal reaches the config set gate, not only the value check. The
+	// gate must refuse on the value itself: a panic for any other reason (a
+	// skill directory that cannot be found, on Windows) is not the refusal.
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
+	env := platform.Env{"SOHO_DIR": filepath.Join(root, ".soho")}
+	project := filepath.Join(root, ".agents", "soho.conf")
+	if err := os.MkdirAll(filepath.Dir(project), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	ctx := LoadConfig(env, root)
 	func() {
 		defer func() {
-			if r := recover(); r == nil {
-				t.Error("config set nudge_idle_seconds 9223372036854775808 must be refused")
+			value := recover()
+			exit, ok := value.(*platform.ExitError)
+			if !ok || exit.Code != 2 || !strings.Contains(exit.Msg, "invalid value '9223372036854775808' for nudge_idle_seconds") {
+				t.Fatalf("nudge_idle_seconds refusal=%#v", value)
 			}
 		}()
-		CmdConfigSet([]string{"nudge_idle_seconds", "9223372036854775808"}, &ctx, env, root)
+		CmdConfigSet([]string{"nudge_idle_seconds", "9223372036854775808"}, nil, env, root)
+		t.Fatal("config set nudge_idle_seconds 9223372036854775808 was accepted")
 	}()
+	if _, err := os.Stat(project); !os.IsNotExist(err) {
+		t.Fatalf("a refused config set wrote %s (err %v)", project, err)
+	}
 }
