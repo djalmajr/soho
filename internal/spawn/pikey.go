@@ -134,16 +134,37 @@ func piKeyVariablePresent(o *spawnOptions, env platform.Env, variable string) bo
 // piKeyMissingRefusal is the exit-7 refusal line when the declared key
 // variable is absent from the worker's effective environment. It names the
 // provider and the variable, never a value. The remedy never forwards the
-// key with --env-from (the spawn help forbids forwarding API keys): it
-// tells the user to make the variable visible to the Herdr Core, or (when
-// no login shell is in effect) to set login_shell=on when the key lives
-// in the login shell's profile, then release and spawn fresh.
+// key with --env-from (the spawn help forbids forwarding API keys): on the
+// native transport it tells the user to make the variable visible to the
+// Herdr Core (and, when no login shell is in effect, to set login_shell=on
+// when the key lives in the login shell's profile); on the legacy
+// transport there is no Core, so it names the worker's own environment —
+// the spawning shell's environment, which the pane inherits — then
+// release and spawn fresh.
 func piKeyMissingRefusal(o *spawnOptions, env platform.Env, decl piKeyDeclaration) string {
-	message := fmt.Sprintf("spawn: pi provider '%s' reads its API key from %s, which is not set in the worker's environment; make %s visible to the Herdr Core (export it in the environment where the Core starts), then release it first ('soho release --close') and spawn fresh", decl.provider, decl.variable, decl.variable)
+	visible := "visible to the worker's environment (export it in the environment that runs this spawn)"
+	if env.Get("SOHO_TRANSPORT") == "hc" {
+		visible = "visible to the Herdr Core (export it in the environment where the Core starts)"
+	}
+	message := fmt.Sprintf("spawn: pi provider '%s' reads its API key from %s, which is not set in the worker's environment; make %s %s, then release it first ('soho release --close') and spawn fresh", decl.provider, decl.variable, decl.variable, visible)
 	if env.Get("SOHO_TRANSPORT") == "hc" && o.loginShell == "" {
 		message += ", or set login_shell=on (soho config set login_shell on, or --user) when the key lives in the login shell's profile so the login shell loads it"
 	}
 	return message
+}
+
+// enforcePiKeyPresent refuses (exit 7) when models.json declares a key
+// variable for the provider of o.model and that variable is absent from
+// the worker's effective environment. Callers invoke it only where the
+// outcome is decided fresh: the admission-only preflight (before reopen
+// closes the old worker) and, for a real spawn, just before
+// freshSpawnArgs — after every reuse, re-adopt, unavailable and pressure
+// return. Peeking at a ReleasedPanes row is not enough: a stale row is
+// dropped below and falls through to a fresh spawn.
+func enforcePiKeyPresent(o *spawnOptions, env platform.Env) {
+	if decl, declared := piProviderKeyVariable(env, o.model); declared && !piKeyVariablePresent(o, env, decl.variable) {
+		refusePiKeyMissing(o, env, decl)
+	}
 }
 
 // refusePiKeyMissing refuses a fresh pi spawn whose declared key variable

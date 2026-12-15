@@ -3,6 +3,7 @@ package spawn
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -195,6 +196,118 @@ func TestSoh662PiKeyReadyWhenPresentOrUndeclared(t *testing.T) {
 				t.Errorf("core probe calls=%d, want %d", calls, wantCalls)
 			}
 		})
+	}
+}
+
+// piReleasedRowFixture is the legacy-transport fixture of the reviewer's
+// F1 probe: one released pi row for build-2 (ws:p2), whose pane now
+// carries liveName, with the declared key variable absent.
+func piReleasedRowFixture(t *testing.T, liveName string) spawnFixture {
+	t.Helper()
+	f := newSpawnFixture(t, nil)
+	rules := append([]fakecli.Rule{}, freshSpawnRules()...)
+	live := fmt.Sprintf(`{"result":{"agents":[{"name":%q,"pane_id":"ws:p2","agent_status":"idle","agent":"pi","cwd":%q}]}}`, liveName, f.cwd)
+	for i := range rules {
+		if len(rules[i].Argv) >= 2 && rules[i].Argv[0] == "agent" && rules[i].Argv[1] == "list" && !rules[i].ArgvPrefix {
+			rules[i].Stdout = live
+		}
+	}
+	rules = append(rules, fakecli.Rule{Argv: []string{"pane", "get", "ws:p2"}, Stdout: `{"result":{"pane":{"pane_id":"ws:p2"}}}`})
+	installHerdrRules(t, f, rules)
+	configureSpawnFixture(t, &f)
+	if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: pi\nmodel: opencode-go/subq-savant-1.4-free\napprovals: ask\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, f.bin, "pi", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.env["HERDR_PANE_ID"] = "p1"
+	f.env["HOME"] = f.root
+	delete(f.env, "OPENCODE_API_KEY")
+	f.roster(t)
+	writePiKeyModels(t, f.cwd, piKeyModelsBody("$OPENCODE_API_KEY"))
+	fields := readoptStoredFields(f.cwd)
+	fields[2] = "pi"
+	fields[8] = "opencode-go/subq-savant-1.4-free"
+	writeStoredReleasedRow(t, &f, fields)
+	return f
+}
+
+// TestSoh662StaleReleasedRowFallsThroughToFreshPiKeyCheck is the F1
+// probe: a stale released row (pane renamed/gone) is dropped by
+// tryReadoptReleasedWorker and spawn falls through to a FRESH pi spawn.
+// With the declared key variable absent, that fresh spawn must refuse
+// exit 7 before any worker opens (legacy transport: the refusal names
+// the worker's own environment, never a Herdr Core).
+func TestSoh662StaleReleasedRowFallsThroughToFreshPiKeyCheck(t *testing.T) {
+	f := piReleasedRowFixture(t, "renamed-1")
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"worker", "--reuse", "--name", "build-2", "--model", "opencode-go/subq-savant-1.4-free"})
+	if code != 7 {
+		t.Fatalf("want exit 7 refusing missing pi key on the fresh fall-through, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	gone := "spawn: released worker 'build-2' (ws:p2) is gone; ignoring its registry row"
+	if !strings.Contains(stderr, gone) {
+		t.Errorf("missing the gone warning %q: %s", gone, stderr)
+	}
+	for _, want := range []string{"opencode-go", "OPENCODE_API_KEY", "visible to the worker's environment (export it in the environment that runs this spawn)", "release --close"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("refusal missing %q: %s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, "Herdr Core") {
+		t.Errorf("legacy refusal must not name the Herdr Core: %s", stderr)
+	}
+	if strings.Contains(stdout, `"ready"`) || strings.Contains(stdout, `"created_pane": true`) {
+		t.Errorf("fresh fall-through reported ready/created: %s", stdout)
+	}
+	assertNoTerminalOpened(t, calls)
+	if rows := rosterRowsOf(t, f); len(rows) != 0 {
+		t.Errorf("roster rows=%v, want none (refused before any worker opens)", rows)
+	}
+}
+
+// TestSoh662LiveReleasedPiRowReadoptsWithoutKeyCheck is the F1 control:
+// a live adoptable released pi worker is re-adopted inside
+// tryReadoptReleasedWorker and never reaches fresh spawn, so it keeps
+// skipping the pi-key check even with the declared variable absent.
+func TestSoh662LiveReleasedPiRowReadoptsWithoutKeyCheck(t *testing.T) {
+	f := piReleasedRowFixture(t, "build-2")
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"worker", "--reuse", "--name", "build-2", "--model", "opencode-go/subq-savant-1.4-free"})
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !spawnJSONHasField(t, stdout, `"readopted": true`) || strings.Contains(stdout, `"created_pane": true`) {
+		t.Fatalf("live released pi worker was not re-adopted: %s", stdout)
+	}
+	assertNoTerminalOpened(t, calls)
+}
+
+// TestSoh662PiKeyRefusalNamesTransportEnvironment pins both remedy
+// texts of F2: the native transport names the Herdr Core, the legacy
+// transport names the worker's own environment.
+func TestSoh662PiKeyRefusalNamesTransportEnvironment(t *testing.T) {
+	decl := piKeyDeclaration{provider: "opencode-go", variable: "OPENCODE_API_KEY"}
+	o := &spawnOptions{}
+	legacy := piKeyMissingRefusal(o, platform.Env{"HOME": t.TempDir()}, decl)
+	for _, want := range []string{"visible to the worker's environment (export it in the environment that runs this spawn)"} {
+		if !strings.Contains(legacy, want) {
+			t.Errorf("legacy refusal missing %q: %s", want, legacy)
+		}
+	}
+	if strings.Contains(legacy, "Herdr Core") {
+		t.Errorf("legacy refusal must not name the Herdr Core: %s", legacy)
+	}
+	if strings.Contains(legacy, "login_shell=on") {
+		t.Errorf("legacy refusal must not prescribe the hc login-shell remedy: %s", legacy)
+	}
+	hc := piKeyMissingRefusal(o, platform.Env{"HOME": t.TempDir(), "SOHO_TRANSPORT": "hc"}, decl)
+	for _, want := range []string{"visible to the Herdr Core (export it in the environment where the Core starts)", "login_shell=on"} {
+		if !strings.Contains(hc, want) {
+			t.Errorf("hc refusal missing %q: %s", want, hc)
+		}
+	}
+	if strings.Contains(hc, "worker's environment (export it in the environment that runs this spawn)") {
+		t.Errorf("hc refusal must not name the legacy spawning environment: %s", hc)
 	}
 }
 

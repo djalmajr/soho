@@ -1750,34 +1750,22 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			preflightConfiguredSpawn(svc.Terminal, o, kind, args)
 		}
 	}
-	// SOH-662 (F1): pi 1.8 resolves its key only at the first request, so a
+	// SOH-662: pi 1.8 resolves its key only at the first request, so a
 	// startup screen that drew clean proves nothing about the key. When
 	// models.json declares the variable the model's provider key comes
 	// from, it must be present in the worker's effective environment before
-	// a fresh spawn (spawn or reopen --fresh) reports ready. This single
-	// check site runs before the admissionOnly return below, so
-	// PreflightFreshSpawnReopen refuses (exit 7) before reopen release
-	// --close closes the old worker; the resolved model, envSnapshot,
-	// launchProfile and loginShell are all settled by here. For a real
-	// spawn the reuse decision is already made (plan/reuseRow above), and
-	// the reuse and re-adopt paths below return without a fresh spawn, so
-	// they keep skipping the check (settled fresh-only scope).
-	if kind == "pi" {
-		readoptCandidate := false
-		if !admissionOnly && o.reuseSet && o.nameSet && o.reuse == "on" && !o.paneSet && len(o.envFrom) == 0 && len(o.envDrop) == 0 && o.configDir == "" && reuseDir != "" && core.RosterLine(reuseDir, o.name) == "" {
-			for _, row := range core.ReleasedPanes(ctx, env, cwd) {
-				if row.Name == o.name {
-					readoptCandidate = true
-					break
-				}
-			}
-		}
-		fresh := (plan.action == "" || plan.action == "open") && reuseRow == "" && unavailable == "" && len(refuseParts) == 0 && !readoptCandidate
-		if admissionOnly || fresh {
-			if decl, declared := piProviderKeyVariable(env, o.model); declared && !piKeyVariablePresent(&o, env, decl.variable) {
-				refusePiKeyMissing(&o, env, decl)
-			}
-		}
+	// a fresh spawn (spawn or reopen --fresh) reports ready. This early
+	// site serves only the admissionOnly preflight: it runs before the
+	// return below, so PreflightFreshSpawnReopen refuses (exit 7) before
+	// reopen release --close closes the old worker; the resolved model,
+	// envSnapshot, launchProfile and loginShell are all settled by here.
+	// A real spawn is checked at the single late site just before
+	// freshSpawnArgs, after every reuse/re-adopt/unavailable/pressure
+	// return — row presence alone must not exempt it, because a stale
+	// released row is dropped by tryReadoptReleasedWorker and falls
+	// through to a fresh spawn (F1 stale-row fall-through).
+	if kind == "pi" && admissionOnly {
+		enforcePiKeyPresent(&o, env)
 	}
 	if admissionOnly {
 		if profile.Name == "" {
@@ -1976,6 +1964,16 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		if nameTaken(o.name) {
 			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
 		}
+	}
+	// SOH-662 late site: every path that returns or dies above (lane and
+	// roster reuse, a successful re-adopt, unavailable, pressure,
+	// capacity) has settled, so reaching here decides a fresh pi launch
+	// — including a stale released row dropped by
+	// tryReadoptReleasedWorker and a different-name plan resolved to
+	// open by selectOpenModel. Check before freshSpawnArgs opens
+	// anything.
+	if kind == "pi" {
+		enforcePiKeyPresent(&o, env)
 	}
 	native, agentArgs := freshSpawnArgs(o, lane, kind, ctx, env, cwd, res, false)
 	if kind == "omp" {
