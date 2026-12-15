@@ -12,6 +12,12 @@ import (
 )
 
 // refuseOrchestratorChild runs before command dispatch and does not initialize state.
+// The transport is resolved with core.LoadConfigFor — the loader spawn
+// and init themselves use for their configuration in cli.go (defaults,
+// user, project and session layers) — so a transport set only in the
+// session layer counts (SOH-569). It previously used
+// core.ChildGuardConfig, which stops at the project layer;
+// ChildGuardConfig stays for its other callers.
 func refuseOrchestratorChild(args []string, env platform.Env) {
 	if len(args) == 0 || (args[0] != "spawn" && args[0] != "init") || (len(args) > 1 && (args[1] == "--help" || args[1] == "-h")) {
 		return
@@ -24,7 +30,7 @@ func refuseOrchestratorChild(args []string, env platform.Env) {
 	if err != nil {
 		return
 	}
-	cfg := core.ChildGuardConfig(env, cwd)
+	cfg := core.LoadConfigFor(env, cwd, core.UserSelection{})
 	if core.TransportMode(&cfg, env) != "hc" {
 		return
 	}
