@@ -1280,6 +1280,14 @@ func OwnedQuotedPaths(item string, tokens []string, root string, recordedRoots m
 // Nothing after that first token adds scope. An item with no backticked
 // token to read (no span, or an assignment value the caller withheld) is left
 // to its caller's plain-token rule and contributes nothing here.
+//
+// This is the wide historical reader: any path-shaped backticked token
+// counts. The bullet-item readers (the audit's labeled branch, the
+// dispatch scope reader) go through OwnedItemPathsAnchored, which first
+// applies the lint's anchored rule, so every bullet item reads the same
+// in the lint, the audit, the slice-size counter and the scope check.
+// Plain (non-bullet) section lines keep this wide reader in the scope
+// and audit readers, as the historical assignment cases pin.
 func OwnedItemPaths(item string, quoted []string, root string, recordedRoots map[string]bool) []string {
 	if len(quoted) == 0 {
 		return nil
@@ -1287,6 +1295,14 @@ func OwnedItemPaths(item string, quoted []string, root string, recordedRoots map
 	if paths := OwnedQuotedPaths(item, quoted, root, recordedRoots); len(paths) > 0 {
 		return paths
 	}
+	return ownedItemFirstTokenPath(item)
+}
+
+// ownedItemFirstTokenPath is the fallback of OwnedItemPaths: the item's
+// first whitespace-separated token when that token is path-shaped and does
+// not open an aside. OwnedItemPathsAnchored reuses it when the anchored
+// rule admits no backticked span ("src/a.go (see `x`)").
+func ownedItemFirstTokenPath(item string) []string {
 	fields := strings.Fields(item)
 	if len(fields) == 0 {
 		return nil
@@ -1643,7 +1659,13 @@ func diffSectionNames(text, tree string, recordedRoots map[string]bool, goos, se
 				tokens = append(tokens, m[1])
 			}
 			if labeled {
-				tokens = OwnedItemPaths(item, tokens, tree, recordedRoots)
+				// Bullet items read with the lint's anchored rule; plain
+				// section lines keep the wide reader (SOH-593/F1).
+				if diffBulletRE.MatchString(line) {
+					tokens = OwnedItemPathsAnchored(item, tokens, tree, recordedRoots)
+				} else {
+					tokens = OwnedItemPaths(item, tokens, tree, recordedRoots)
+				}
 			}
 			for _, token := range tokens {
 				push(token)

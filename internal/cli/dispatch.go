@@ -4671,7 +4671,9 @@ func concreteOwnedPaths(body string, aliases map[string][]string) []string {
 
 // ownedItemValues is the value list of one Owned item: the shared grammar
 // for an item with a backticked note (backticked paths, or its first plain
-// token), or, with concrete, every remaining backticked span as written and a
+// token), through gittree.OwnedItemPaths, which applies the lint's anchored
+// rule — a span inside a parenthesized note, or after prose that opens the
+// item, names no path here either — or, with concrete, every remaining backticked span as written and a
 // plain list item as one value, which is the contract ownedPathsIn had on the
 // base. A line without any backticked span keeps the base plain list-item
 // tokenizer, including every path before or after a prose qualifier.
@@ -4688,6 +4690,12 @@ func ownedItemValues(line, item string, quoted []string, spans int, tree string,
 			return gittree.OwnedPlainPaths(item)
 		}
 		return nil
+	}
+	// Bullet items read with the lint's anchored rule, like the audit;
+	// plain section lines keep the wide reader the historical bare-
+	// identifier assignment cases pin (SOH-593/F1).
+	if regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`).MatchString(line) {
+		return gittree.OwnedItemPathsAnchored(item, quoted, tree, nil)
 	}
 	return gittree.OwnedItemPaths(item, quoted, tree, nil)
 }
