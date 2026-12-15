@@ -555,6 +555,11 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	for _, key := range core.PersistedOrchestratorModelKeys(ctx, env) {
 		s.Warning(key + ": the orchestrator model position was used only by the retired role 'sub-orchestrator'; drop this key")
 	}
+	// SOH-633: an invalid worker.hooks_off value, or the checklist hook
+	// turned off for an edit role.
+	for _, w := range hooksOffWarnings(ctx, env) {
+		s.Warning(w)
+	}
 	declared, warnings := kinds.OwnProviderDoctorLines(ctx, env, cwd)
 	for _, w := range warnings {
 		s.Warning(w)

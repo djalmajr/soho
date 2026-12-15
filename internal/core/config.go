@@ -137,6 +137,13 @@ var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
 // parity oracle; config set and config get accept it.
 var loopKeys = []string{"loop_detect_minutes"}
 
+// hooksOffKeys is the SOH-633 worker.hooks_off key: the global checklist /
+// feedback hooks a worker inherits turned off. Like loopKeys it stays out of
+// ConfigScalarKeys, so `soho config` keeps the frozen listing order; config
+// set and config get accept it, and role.<role>.hooks_off selects the
+// per-role value through dottedKeyRE.
+var hooksOffKeys = []string{"worker.hooks_off"}
+
 // spawnRetryKeys is the SOH-571 spawn retry key. Like loopKeys it stays out
 // of ConfigScalarKeys, so `soho config` keeps the frozen listing order;
 // config set and config get accept it.
@@ -172,7 +179,7 @@ var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
 var KnownKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode", "omp", "fx", "crush"}
 var EffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
 
-var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
+var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir|hooks_off)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
 var decimalRE = regexp.MustCompile(`^[0-9]+$`)
 var positiveDecimalRE = regexp.MustCompile(`^[1-9][0-9]*$`)
 
@@ -431,6 +438,35 @@ func OpenCodeTUIProfile(ctx *Config, env platform.Env) (string, error) {
 // the key accepts (trust, block).
 func HooksReviewModeOk(value string) bool {
 	return value == "trust" || value == "block"
+}
+
+// HooksOffValueOk reports whether a worker.hooks_off (or
+// role.<role>.hooks_off) value is one the global hooks understand
+// (SOH-633): checklist, feedback or all. Anything else is refused by
+// config set and warned by doctor.
+func HooksOffValueOk(value string) bool {
+	return value == "checklist" || value == "feedback" || value == "all"
+}
+
+// WorkerHooksOff resolves the effective worker.hooks_off for a role
+// (SOH-633): a valid role.<role>.hooks_off wins, then a valid
+// worker.hooks_off. An absent or invalid value resolves to "" (no
+// SOHO_HOOKS_OFF is passed); doctor warns about the invalid one.
+// The loader stores keys normalized (NormalizeKey: "." and "-" become
+// "_"), so the lookups use the stored spelling — the same
+// role_<role>_<attr> shape the roles code builds — never the dotted
+// spelling a user writes in the file.
+func WorkerHooksOff(ctx *Config, role string, env platform.Env) string {
+	if role != "" {
+		key := "role_" + strings.ReplaceAll(role, "-", "_") + "_hooks_off"
+		if value := Cfg(ctx, key, "", env); HooksOffValueOk(value) {
+			return value
+		}
+	}
+	if value := Cfg(ctx, "worker_hooks_off", "", env); HooksOffValueOk(value) {
+		return value
+	}
+	return ""
 }
 
 // TransportValueOk reports whether a transport value is one of the two the
@@ -745,6 +781,11 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range hooksOffKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	for _, scalar := range spawnRetryKeys {
 		if scalar == key {
 			return true
@@ -891,6 +932,13 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
 		_, err := strconv.ParseInt(value, 10, 64)
 		return positiveDecimalRE.MatchString(value) && err == nil
+	case key == "worker.hooks_off" || key == "worker_hooks_off" ||
+		(strings.HasPrefix(key, "role.") && strings.HasSuffix(key, ".hooks_off")) ||
+		(strings.HasPrefix(key, "role_") && strings.HasSuffix(key, "_hooks_off")):
+		// Both spellings: config set validates the dotted key the user
+		// typed, and a caller holding the loader's normalized stored
+		// key must meet the same gate.
+		return HooksOffValueOk(value)
 	case key == "approvals" || (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".approvals"):
 		return value == "ask" || value == "edits" || value == "auto" || value == "full" || value == "unsandboxed"
 	case (strings.HasPrefix(key, "lane.") || strings.HasPrefix(key, "role.")) && strings.HasSuffix(key, ".config_dir"):
