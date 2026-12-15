@@ -384,6 +384,12 @@ func workerExitMemoryPressure(ctx *core.Config, env platform.Env) string {
 			limit = n
 		}
 	}
+	// pressure_swap_percent=0 disables the swap reading (mirroring
+	// internal/core/pressure.go, where only 0 turns it off): never claim
+	// memory pressure from a reading the user switched off.
+	if limit <= 0 {
+		return ""
+	}
 	pct := used * 100 / total
 	if pct <= int64(limit) {
 		return ""

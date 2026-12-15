@@ -55,7 +55,22 @@ func runSoh571ClaudeSpawn(t *testing.T, succeedOnRun int, mode string, retries *
 	if retries != nil {
 		ctx.Entries["spawn_retries"] = core.ConfigEntry{Value: fmt.Sprint(*retries), Source: "user"}
 	}
-	rules := append(hcFixtureRules(),
+	rules := hcFixtureRules()
+	if mode == "name-exhausted" {
+		// Every worker-<n> candidate nextHcName may try is already live, so
+		// the retry after the first before-receipt failure finds no free
+		// name and stops with the final message after one terminal.run.
+		var live []string
+		for i := 2; i <= 2+hcNameCandidates; i++ {
+			live = append(live, fmt.Sprintf(`{"address":"t%d","name":"worker-%d","state":"live","labels":{"soho.session":"sX"}}`, 100+i, i))
+		}
+		for i := range rules {
+			if len(rules[i].Argv) > 0 && rules[i].Argv[0] == "ls" {
+				rules[i].Stdout = `{"terminals":[` + strings.Join(live, ",") + `]}`
+			}
+		}
+	}
+	rules = append(rules,
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: managedCoreRecord("t7", "worker", "claude", "idle")},
 	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
@@ -180,6 +195,90 @@ func TestSoh571RetriesOffRunsOneAttempt(t *testing.T) {
 	}
 	if !strings.Contains(res.exit.Msg, "attempts: 1") {
 		t.Fatalf("final message %q lacks attempts: 1", res.exit.Msg)
+	}
+}
+
+// [F2.1] spawn_retries=1 end to end: two attempts, then the final message
+// naming attempts: 2.
+func TestSoh571RetriesOneRunsTwoAttempts(t *testing.T) {
+	one := 1
+	res := runSoh571ClaudeSpawn(t, 0, "", &one, "provider/model")
+	if res.exit == nil || res.exit.Code != 4 {
+		t.Fatalf("exit=%+v want code 4", res.exit)
+	}
+	if res.runs != 2 {
+		t.Fatalf("terminal.run attempts=%d, want 2 with spawn_retries=1", res.runs)
+	}
+	if !strings.Contains(res.exit.Msg, "attempts: 2") {
+		t.Fatalf("final message %q lacks attempts: 2", res.exit.Msg)
+	}
+}
+
+// [F2.2] spawn_retries=3 (the cap) end to end: four attempts, then the final
+// message naming attempts: 4.
+func TestSoh571RetriesCapThreeRunsFourAttempts(t *testing.T) {
+	three := 3
+	res := runSoh571ClaudeSpawn(t, 0, "", &three, "provider/model")
+	if res.exit == nil || res.exit.Code != 4 {
+		t.Fatalf("exit=%+v want code 4", res.exit)
+	}
+	if res.runs != 4 {
+		t.Fatalf("terminal.run attempts=%d, want 4 with spawn_retries=3", res.runs)
+	}
+	if !strings.Contains(res.exit.Msg, "attempts: 4") {
+		t.Fatalf("final message %q lacks attempts: 4", res.exit.Msg)
+	}
+}
+
+// [F2.3] When the retry finds no free hc name (every worker-<n> candidate
+// is live), the spawn stops after the single attempted terminal.run and
+// the final message names attempts: 1, not the configured retries+1.
+func TestSoh571RetryNextHcNameExhaustedAttemptCount(t *testing.T) {
+	two := 2
+	res := runSoh571ClaudeSpawn(t, 0, "name-exhausted", &two, "provider/model")
+	if res.exit == nil || res.exit.Code != 4 {
+		t.Fatalf("exit=%+v want code 4; stderr=%s", res.exit, res.stderr)
+	}
+	if res.runs != 1 {
+		t.Fatalf("terminal.run attempts=%d, want 1 when nextHcName finds no free name", res.runs)
+	}
+	if !strings.Contains(res.exit.Msg, "attempts: 1") {
+		t.Fatalf("final message %q lacks attempts: 1", res.exit.Msg)
+	}
+	if !strings.Contains(res.exit.Msg, "left for inspection: t7") {
+		t.Fatalf("final message %q lacks the failed terminal", res.exit.Msg)
+	}
+}
+
+// [F1] The memory-pressure clause follows the configured limit exactly:
+// above the limit it emits, at the limit it does not, limit 0 (the off
+// switch, mirroring core's pressure guard) never emits at any percentage,
+// an invalid raw value falls back to the default 80, and a limit above
+// 100 emits nothing at a reachable percentage.
+func TestSoh571MemoryPressureLimitZero(t *testing.T) {
+	old := platform.SwapUsage
+	t.Cleanup(func() { platform.SwapUsage = old })
+	cases := []struct {
+		name string
+		raw  string
+		used int64
+		want string
+	}{
+		{"limit80_above_emits", "80", 85, "memory pressure: swap 85% used"},
+		{"limit80_at_emits_nothing", "80", 80, ""},
+		{"limit0_low_emits_nothing", "0", 10, ""},
+		{"limit0_high_emits_nothing", "0", 85, ""},
+		{"invalid_raw_falls_back_to_default", "x", 85, "memory pressure: swap 85% used"},
+		{"limit_above_100_emits_nothing", "150", 85, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &core.Config{Entries: map[string]core.ConfigEntry{"pressure_swap_percent": {Value: tc.raw, Source: "user"}}}
+			platform.SwapUsage = func(platform.Env) (int64, int64, bool) { return tc.used, 100, true }
+			if got := workerExitMemoryPressure(ctx, platform.Env{}); got != tc.want {
+				t.Fatalf("pressure_swap_percent=%q swap=%d%% clause=%q, want %q", tc.raw, tc.used, got, tc.want)
+			}
+		})
 	}
 }
 
