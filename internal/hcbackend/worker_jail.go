@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -211,14 +212,17 @@ func jailVersionAtLeast(version string, major, minor int) bool {
 
 // jailAdmitted is the admission result: the canonical jail program, the
 // read-only mappings (the assistant's own directories first, then the Git
-// metadata), the writable mappings in launch order, and the canonical
-// launch directory and session directory the child environment carries.
+// metadata), the declared worktree read-only paths, the writable
+// mappings, and the canonical launch and session directories.
 type jailAdmitted struct {
 	jailProgram string
 	readOnly    []string
 	writable    []string
 	cwd         string
 	session     string
+	// worktreeReadOnly are the sorted canonical declared paths nested
+	// read-only inside the writable worktree (SOH-623 stage b).
+	worktreeReadOnly []string
 }
 
 // jailAdmit applies every gate and path rule of a jailed launch and is the
@@ -372,6 +376,13 @@ func (b *backend) jailAdmit(ctx context.Context, start transport.Start, program 
 		}
 		readOnly = append(readOnly, cBriefs)
 	}
+	// Declared worktree read-only paths (SOH-623): canonical files or dirs
+	// strictly inside the cwd, overlapping no Git metadata, session, report
+	// or pre-existing read-only grant; anything else refuses the launch.
+	worktreeReadOnly, ok := jailAdmitReadOnlyPaths(jail.ReadOnlyPaths, cCwd, gitDirs, cSession, cReport, readOnly)
+	if !ok {
+		return none, jailLaunchInvalid()
+	}
 	// Environment boundary: no forwarded name may be dropped outside the
 	// jail, and the caller may not pre-empt the session directory with a
 	// different value.
@@ -387,7 +398,7 @@ func (b *backend) jailAdmit(ctx context.Context, start transport.Start, program 
 	if existing, present := envOverrides[jailSessionEnvName]; present && !jailSameDir(existing, cSession) {
 		return none, jailLaunchInvalid()
 	}
-	admitted := jailAdmitted{jailProgram: aiJail, cwd: cCwd, session: cSession, writable: writable}
+	admitted := jailAdmitted{jailProgram: aiJail, cwd: cCwd, session: cSession, writable: writable, worktreeReadOnly: worktreeReadOnly}
 	admitted.readOnly = append(append(make([]string, 0, len(readOnly)+len(gitDirs)), readOnly...), gitDirs...)
 	return admitted, nil
 }
@@ -418,13 +429,18 @@ func (b *backend) wrapWorkerJail(ctx context.Context, start transport.Start, pro
 	env[jailSessionEnvName] = admitted.session
 
 	forwarded := jailForwardedNames(start)
-	argv := make([]string, 0, len(jailFixedFlags)+2*len(admitted.readOnly)+len(forwarded)+2+len(args))
+	argv := make([]string, 0, len(jailFixedFlags)+2*len(admitted.readOnly)+2*len(admitted.worktreeReadOnly)+len(forwarded)+2+len(args))
 	argv = append(argv, jailFixedFlags...)
 	for _, ro := range admitted.readOnly {
 		argv = append(argv, "--map", ro)
 	}
-	for _, rw := range admitted.writable {
+	for i, rw := range admitted.writable {
 		argv = append(argv, "--rw-map", rw)
+		if i == 0 {
+			for _, ro := range admitted.worktreeReadOnly {
+				argv = append(argv, "--map", ro)
+			}
+		}
 	}
 	for _, name := range forwarded {
 		argv = append(argv, "--env", name)
@@ -674,4 +690,69 @@ func jailPathContains(outer, inner string) bool {
 		return false
 	}
 	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// jailMaxReadOnlyPaths bounds the declared read-only maps so argv stays
+// bounded (SOH-623 stage b): past it the launch is refused whole.
+const jailMaxReadOnlyPaths = 256
+
+// jailAdmitReadOnlyPaths admits the declared read-only paths (SOH-623
+// stage b): each must canonicalize as an existing regular file or
+// directory strictly inside the canonical cwd (never the cwd itself),
+// be unique in canonical coordinates, and overlap neither the Git
+// metadata dirs, the session or report dirs, nor any pre-existing
+// read-only grant (launcher, binary or briefs), in either direction.
+// The admitted paths come back sorted. A final-component symlink is
+// refused, as for the brief and report dirs; ancestors resolve through
+// the canonical helpers, so a platform alias above the cwd still lands
+// on the canonical coordinates every containment check here uses.
+func jailAdmitReadOnlyPaths(declared []string, cCwd string, gitDirs []string, cSession, cReport string, existingReadOnly []string) ([]string, bool) {
+	if len(declared) > jailMaxReadOnlyPaths {
+		return nil, false
+	}
+	forbidden := make([]string, 0, len(gitDirs)+2+len(existingReadOnly))
+	forbidden = append(forbidden, gitDirs...)
+	forbidden = append(forbidden, cSession, cReport)
+	forbidden = append(forbidden, existingReadOnly...)
+	seen := make(map[string]bool, len(declared))
+	admitted := make([]string, 0, len(declared))
+	for _, path := range declared {
+		canonical, ok := jailCanonicalReadOnlyPath(path)
+		if !ok || canonical == cCwd || !jailPathContains(cCwd, canonical) {
+			return nil, false
+		}
+		if seen[canonical] {
+			return nil, false
+		}
+		seen[canonical] = true
+		for _, other := range forbidden {
+			if canonical == other || jailPathContains(other, canonical) || jailPathContains(canonical, other) {
+				return nil, false
+			}
+		}
+		admitted = append(admitted, canonical)
+	}
+	sort.Strings(admitted)
+	return admitted, true
+}
+
+// jailCanonicalReadOnlyPath is the file-or-dir twin of jailCanonicalDir
+// and jailCanonicalFile for one declared read-only path: a symlink at the
+// final component is refused whole, then the matching helper resolves
+// the full physical path and requires a real directory or regular file.
+func jailCanonicalReadOnlyPath(path string) (string, bool) {
+	if !jailGrantSyntax(path) {
+		return "", false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+	if info.IsDir() {
+		return jailCanonicalDir(path)
+	}
+	if info.Mode().IsRegular() {
+		return jailCanonicalFile(path)
+	}
+	return "", false
 }

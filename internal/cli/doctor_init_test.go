@@ -15,15 +15,21 @@ import (
 )
 
 func TestDoctorHomeSkillVersion(t *testing.T) {
+	// Deliberate updates for the SOH-269 correction: on a release build the
+	// receipt line replaces the legacy home-skill lines (ok skill: and the
+	// differs tail), so the release, release-candidate and identical cases
+	// pin the receipt (and the absence of the legacy lines); the dev and
+	// other-version cases keep the legacy differs line unchanged.
 	for _, tc := range []struct {
 		name, build, suffix string
 		stale               bool
+		release             bool
 	}{
-		{"release", "v1.2.3", `differs from the skill built into soho v1.2.3; update it with: npx -y skills add "djalmajr/soho#v1.2.3" --global --skill soho -y`, true},
-		{"release candidate", "v1.2.3-rc.13", `differs from the skill built into soho v1.2.3-rc.13; update it with: npx -y skills add "djalmajr/soho#v1.2.3-rc.13" --global --skill soho -y`, true},
-		{"development", "dev", "differs from the skill of this build", true},
-		{"other version", "v1.2.3-evil", "differs from the skill of this build", true},
-		{"identical", "v1.2.3", "", false},
+		{"release", "v1.2.3", "", true, true},
+		{"release candidate", "v1.2.3-rc.13", "", true, true},
+		{"development", "dev", "differs from the skill of this build", true, false},
+		{"other version", "v1.2.3-evil", "differs from the skill of this build", true, false},
+		{"identical", "v1.2.3", "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _ := commandFixture(t)
@@ -55,10 +61,20 @@ func TestDoctorHomeSkillVersion(t *testing.T) {
 				t.Fatalf("doctor exit=%d stdout=%q stderr=%q", code, out.String(), stderr.String())
 			}
 			prefix := "warn   skill: " + dir + " differs"
-			if tc.stale {
+			if tc.release && tc.stale {
+				want := "warn   soho skill: stale (" + dir + "); update the home skill to this release: npx -y skills add \"djalmajr/soho#" + tc.build + "\" --global --skill soho -y"
+				if !strings.Contains(out.String(), want+"\n") || strings.Contains(out.String(), prefix) || strings.Contains(out.String(), "skill: "+dir+" (home)") {
+					t.Fatalf("missing expected receipt warning %q (legacy lines must be gone): %s", want, out.String())
+				}
+			} else if tc.stale {
 				want := "warn   skill: " + dir + " " + tc.suffix
 				if !strings.Contains(out.String(), want+"\n") || (tc.build == "dev" || tc.build == "v1.2.3-evil") && strings.Contains(out.String(), "npx -y skills add") {
 					t.Fatalf("missing expected warning %q: %s", want, out.String())
+				}
+			} else if tc.release {
+				want := "ok     soho skill: current (" + dir + ")"
+				if !strings.Contains(out.String(), want+"\n") || strings.Contains(out.String(), prefix) || strings.Contains(out.String(), "skill: "+dir+" (home)") {
+					t.Fatalf("missing expected receipt %q (legacy lines must be gone): %s", want, out.String())
 				}
 			} else if strings.Contains(out.String(), prefix) {
 				t.Fatalf("identical skill reported stale: %s", out.String())
