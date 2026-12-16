@@ -56,6 +56,17 @@ func TestWorkflowContract(t *testing.T) {
 	if countOf(check, "CHECK_SHA: ${{ github.sha }}\n") != 2 {
 		t.Errorf("check.yml: both jobs must check out github.sha, got %d", countOf(check, "CHECK_SHA: ${{ github.sha }}\n"))
 	}
+	// In pwsh a native-command argument like -timeout=$timeout is passed
+	// literally ("$timeout" reached go test and every full-matrix leg failed
+	// on release PR #816): a variable inside such an argument must be quoted.
+	for _, line := range strings.Split(check, "\n") {
+		if strings.Contains(line, "go test") && strings.Contains(line, "-timeout=$") && !strings.Contains(line, `"-timeout=$`) {
+			t.Errorf("check.yml: quote the -timeout argument that carries a pwsh variable: %s", strings.TrimSpace(line))
+		}
+	}
+	if countOf(check, `"-timeout=$timeout"`) != 3 {
+		t.Errorf("check.yml: the native and race steps must pass \"-timeout=$timeout\" three times, got %d", countOf(check, `"-timeout=$timeout"`))
+	}
 	// A YAML scalar that starts with '!' is a tag, not an expression: GitHub
 	// refuses the workflow. Negations must sit inside ${{ }}.
 	for name, body := range map[string]string{"check.yml": check, "container-image.yml": image} {
@@ -218,8 +229,8 @@ func TestSoh282WorkflowShardContract(t *testing.T) {
 	for _, want := range []string{
 		native,
 		race,
-		"          go test -timeout=$timeout @packages\n",
-		"          if ($IsWindows) { go test -race -v -timeout=$timeout @packages } else { go test -race -timeout=$timeout @packages }\n",
+		"          go test \"-timeout=$timeout\" @packages\n",
+		"          if ($IsWindows) { go test -race -v \"-timeout=$timeout\" @packages } else { go test -race \"-timeout=$timeout\" @packages }\n",
 	} {
 		if got := countOf(check, want); got != 1 {
 			t.Errorf("check.yml: want exactly one step body line %q, got %d", want, got)
