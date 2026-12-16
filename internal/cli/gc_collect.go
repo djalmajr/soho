@@ -116,7 +116,7 @@ func gcCollectListingFor(svc transport.Services) gcCollectListing {
 	}
 	// An empty pane list beside live runtime terminals is inconsistent:
 	// every live terminal occupies a pane, so the pane read failed
-	// silently (the legacy list answers empty on failure) and absence
+	// silently and absence
 	// from it proves nothing (F4). Only live terminals count here: a
 	// listing of finished terminals alone occupies no pane, so it is
 	// treated like an empty runtime listing (SOH-746).

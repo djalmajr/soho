@@ -427,9 +427,9 @@ func dashRowPaneRules(t *testing.T, f *procsFixture, paneRule fakecli.Rule) {
 
 // DJA-697 scenarios 7 and 8: a running "-" row is not a gc orphan while its
 // registered pane is confirmed alive by the machine-wide pane list; a pane
-// that left the list, and a pane the transport cannot confirm (a failed
-// read), keep today's orphan behavior. The same rule governs the dry run
-// and --yes (one classification function).
+// that left the list keeps the orphan behavior, and a pane the transport
+// cannot confirm (a failed read) is unverified and kept, as on hc (SOH-556).
+// The same rule governs the dry run and --yes (one classification function).
 func TestGcDashRowOrphanByPane(t *testing.T) {
 	for _, mode := range []string{"pane-alive", "pane-gone", "pane-unverifiable"} {
 		t.Run(mode, func(t *testing.T) {
@@ -449,6 +449,7 @@ func TestGcDashRowOrphanByPane(t *testing.T) {
 			f.writeProcs(t, row)
 			pressure := "resource pressure: not detected (disk 60% free, limit 15% / 20 GiB; swap 30% used, limit 80%)\n"
 			alive := mode == "pane-alive"
+			unverifiable := mode == "pane-unverifiable"
 			code, out, errOut := f.run(t, "gc")
 			if code != 0 || errOut != "" {
 				t.Fatalf("gc: code=%d err=%q out=%q", code, errOut, out)
@@ -456,6 +457,10 @@ func TestGcDashRowOrphanByPane(t *testing.T) {
 			if alive {
 				if out != pressure+"nothing to remove\n" {
 					t.Fatalf("gc dry run = %q; the pane-alive dash row is not an orphan", out)
+				}
+			} else if unverifiable {
+				if !strings.Contains(out, gcUnverifiedHeader) || !printsPid(out, row.Pid) || strings.Contains(out, "orphan processes:") {
+					t.Fatalf("gc dry run = %q; the unverifiable dash row is unverified, not an orphan", out)
 				}
 			} else if !strings.Contains(out, fmt.Sprintf("orphan processes:\n%d  %s  -  ", row.Pid, row.Name)) ||
 				!strings.Contains(out, "run 'soho gc --yes' to stop them\n") {
@@ -466,7 +471,14 @@ func TestGcDashRowOrphanByPane(t *testing.T) {
 			if code != 0 || errOut != "" {
 				t.Fatalf("gc --yes: code=%d err=%q out=%q", code, errOut, out)
 			}
-			if alive {
+			if unverifiable {
+				if strings.Contains(out, "stopped process") || !procAlive(t, f.env, row.Pid) {
+					t.Fatalf("gc --yes = %q; the unverifiable dash row is kept, nothing signalled", out)
+				}
+				if rows := f.procsRows(t); len(rows) != 1 || rows[0] != row {
+					t.Fatalf("rows changed: %+v", rows)
+				}
+			} else if alive {
 				if out != pressure+"nothing to remove\n" || !procAlive(t, f.env, row.Pid) {
 					t.Fatalf("gc --yes = %q; the pane-alive dash row is kept, nothing signalled", out)
 				}

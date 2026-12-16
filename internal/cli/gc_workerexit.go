@@ -151,10 +151,8 @@ func gcWorkerExitShape(path string) (os.FileInfo, error) {
 // per scan, with the terminalOwnership pattern of the copy registry: a
 // successful, valid listing answers live or absent per recorded address;
 // a failed or invalid read — or no window service — is unknown, and no
-// root is collected on it. Only transport=hc reads it at all: the legacy
-// backend answers a failed or invalid pane list with an empty, valid
-// list, so outside the native transport a listing proves nothing and the
-// receipt rule keeps the root (unknown state).
+// root is collected on it. Only transport=hc reads it at all: outside
+// the native transport the receipt rule keeps the root (unknown state).
 type gcWorkerExitListing struct {
 	ok   bool
 	live map[string]bool
