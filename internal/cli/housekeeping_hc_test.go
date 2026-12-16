@@ -270,7 +270,7 @@ func TestHcGcCopies(t *testing.T) {
 			"removed " + l.missing + "  0 B",
 			gcUnregisteredHeader,
 			l.unreg + "  40 B  3h  no origin marker",
-			"freed: 25 B (logical size; see volume free below)", gcUnchangedVolume(l.oldOrphan),
+			gcUnchangedVolume(l.oldOrphan), "copies removed: 25 B (logical size)",
 		}, "\n") + "\n"
 		if out != want {
 			t.Fatalf("stdout=%q; want\n%s", out, want)
