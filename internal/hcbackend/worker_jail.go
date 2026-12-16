@@ -706,6 +706,18 @@ const jailMaxReadOnlyPaths = 256
 // refused, as for the brief and report dirs; ancestors resolve through
 // the canonical helpers, so a platform alias above the cwd still lands
 // on the canonical coordinates every containment check here uses.
+//
+// On darwin and windows, whose filesystems may fold case and Unicode
+// composition (SOH-770), uniqueness and overlap additionally compare
+// the case-folded canonical path and the filesystem identity, and a
+// non-NFC canonical path is refused: EvalSymlinks preserves the
+// caller's case and composition, so a byte compare alone admits a
+// case variant of a Git-metadata path and a case- or
+// normalization-variant duplicate. golang.org/x/text is not a
+// dependency of this module, so the NFC refusal is the byte-exact
+// fallback jailRefusesNonNFC documents; every fold check can only
+// refuse more than the byte compare, never admit what it refused.
+// Linux keeps the byte comparison.
 func jailAdmitReadOnlyPaths(declared []string, cCwd string, gitDirs []string, cSession, cReport string, existingReadOnly []string) ([]string, bool) {
 	if len(declared) > jailMaxReadOnlyPaths {
 		return nil, false
@@ -714,20 +726,67 @@ func jailAdmitReadOnlyPaths(declared []string, cCwd string, gitDirs []string, cS
 	forbidden = append(forbidden, gitDirs...)
 	forbidden = append(forbidden, cSession, cReport)
 	forbidden = append(forbidden, existingReadOnly...)
+	fold := jailPathsFold()
+	forbidFold := make([]string, len(forbidden))
+	var forbidInfo []os.FileInfo
+	var forbidAncestors [][]os.FileInfo
+	if fold {
+		forbidInfo = make([]os.FileInfo, len(forbidden))
+		forbidAncestors = make([][]os.FileInfo, len(forbidden))
+		for i, other := range forbidden {
+			forbidFold[i] = jailFoldKey(other)
+			if info, err := os.Stat(other); err == nil {
+				forbidInfo[i] = info
+				forbidAncestors[i] = jailAncestorInfos(other)
+			}
+		}
+	}
 	seen := make(map[string]bool, len(declared))
+	var seenInfo []os.FileInfo
 	admitted := make([]string, 0, len(declared))
 	for _, path := range declared {
 		canonical, ok := jailCanonicalReadOnlyPath(path)
 		if !ok || canonical == cCwd || !jailPathContains(cCwd, canonical) {
 			return nil, false
 		}
-		if seen[canonical] {
+		key := canonical
+		var info os.FileInfo
+		var ancestors []os.FileInfo
+		if fold {
+			if jailRefusesNonNFC(canonical) || jailFoldKey(canonical) == jailFoldKey(cCwd) {
+				return nil, false
+			}
+			key = jailFoldKey(canonical)
+			stat, err := os.Stat(canonical)
+			if err != nil {
+				return nil, false
+			}
+			info = stat
+			ancestors = jailAncestorInfos(canonical)
+			for _, prev := range seenInfo {
+				if os.SameFile(prev, info) {
+					return nil, false
+				}
+			}
+		}
+		if seen[key] {
 			return nil, false
 		}
-		seen[canonical] = true
-		for _, other := range forbidden {
+		seen[key] = true
+		if info != nil {
+			seenInfo = append(seenInfo, info)
+		}
+		for i, other := range forbidden {
 			if canonical == other || jailPathContains(other, canonical) || jailPathContains(canonical, other) {
 				return nil, false
+			}
+			if fold && (key == forbidFold[i] || jailPathContains(forbidFold[i], key) || jailPathContains(key, forbidFold[i])) {
+				return nil, false
+			}
+			if fold && forbidInfo[i] != nil {
+				if os.SameFile(info, forbidInfo[i]) || jailSameFileAny(ancestors, forbidInfo[i]) || jailSameFileAny(forbidAncestors[i], info) {
+					return nil, false
+				}
 			}
 		}
 		admitted = append(admitted, canonical)
@@ -736,10 +795,131 @@ func jailAdmitReadOnlyPaths(declared []string, cCwd string, gitDirs []string, cS
 	return admitted, true
 }
 
+// jailPathsFold reports whether the platform filesystem may treat paths
+// that differ only in case or Unicode composition as the same path
+// (darwin APFS, windows NTFS): there, literal comparison is not
+// identity. Linux filesystems distinguish those spellings, so the
+// byte comparison stands.
+func jailPathsFold() bool {
+	return runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+}
+
+// jailFoldKey is the case-folded path the fold comparisons use.
+func jailFoldKey(path string) string {
+	if !jailPathsFold() {
+		return path
+	}
+	return strings.ToLower(path)
+}
+
+// jailAncestorInfos returns the stat of every ancestor directory of
+// path, nearest first, for identity comparison against a grant.
+func jailAncestorInfos(path string) []os.FileInfo {
+	var infos []os.FileInfo
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil {
+			infos = append(infos, info)
+		}
+		if filepath.Dir(dir) == dir {
+			break
+		}
+	}
+	return infos
+}
+
+// jailSameFileAny reports whether target is the same file as any of
+// infos.
+func jailSameFileAny(infos []os.FileInfo, target os.FileInfo) bool {
+	for _, info := range infos {
+		if info != nil && os.SameFile(info, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// jailRefusesNonNFC reports whether a canonical path on a fold
+// platform must be refused as not byte-exact NFC (SOH-770). Without
+// golang.org/x/text (not a dependency here) a decomposed spelling
+// cannot be folded back byte-exactly, so admission refuses a path
+// carrying a combining mark in the principal combining blocks, a
+// composable Hangul jamo sequence, or a canonical singleton form
+// (Ohm, Kelvin and Angstrom signs decompose to a single rune):
+// precomposed spellings such as caf\u00e9 pass, the decomposed
+// cafe\u0301 does not. The filesystem-identity checks in
+// jailAdmitReadOnlyPaths backstop scripts outside those blocks for
+// duplicate and overlap spellings. Refusing more is fail-closed;
+// nothing here admits a path the byte compare refused.
+func jailRefusesNonNFC(path string) bool {
+	var prev rune
+	for _, r := range path {
+		if jailCombiningMark(r) {
+			return true
+		}
+		switch r {
+		case '\u2126', '\u212a', '\u212b':
+			return true
+		}
+		if jailHangulLead(prev) && jailHangulVowel(r) {
+			return true
+		}
+		if jailHangulSyllable(prev) && jailHangulTrailing(r) {
+			return true
+		}
+		prev = r
+	}
+	return false
+}
+
+// jailCombiningMark reports whether r is a combining mark in one of
+// the principal Mn/Me blocks: a decomposed letter carries its accent
+// there, a precomposed letter carries none.
+func jailCombiningMark(r rune) bool {
+	switch {
+	case 0x0300 <= r && r <= 0x036F,
+		0x0483 <= r && r <= 0x0489,
+		0x0591 <= r && r <= 0x05BD, r == 0x05BF,
+		0x05C1 <= r && r <= 0x05C2, 0x05C4 <= r && r <= 0x05C7,
+		0x0610 <= r && r <= 0x061A, 0x064B <= r && r <= 0x065F, r == 0x0670,
+		0x06D6 <= r && r <= 0x06ED,
+		0x1AB0 <= r && r <= 0x1AFF,
+		0x1DC0 <= r && r <= 0x1DFF,
+		0x20D0 <= r && r <= 0x20FF,
+		0xFE00 <= r && r <= 0xFE0F,
+		0xFE20 <= r && r <= 0xFE2F:
+		return true
+	}
+	return false
+}
+
+func jailHangulLead(r rune) bool {
+	return 0x1100 <= r && r <= 0x115F || 0xA960 <= r && r <= 0xA97C
+}
+
+func jailHangulVowel(r rune) bool {
+	return 0x1160 <= r && r <= 0x11A7 || 0xD7B0 <= r && r <= 0xD7C6
+}
+
+func jailHangulTrailing(r rune) bool {
+	return 0x11A8 <= r && r <= 0x11FF || 0xD7CB <= r && r <= 0xD7FB
+}
+
+// jailHangulSyllable reports whether r is a precomposed Hangul
+// syllable with no trailing consonant yet, so a following trailing
+// jamo would compose with it into a decomposed spelling.
+func jailHangulSyllable(r rune) bool {
+	return 0xAC00 <= r && r <= 0xD7A3 && (r-0xAC00)%28 == 0
+}
+
 // jailCanonicalReadOnlyPath is the file-or-dir twin of jailCanonicalDir
 // and jailCanonicalFile for one declared read-only path: a symlink at the
 // final component is refused whole, then the matching helper resolves
 // the full physical path and requires a real directory or regular file.
+// A regular file that already carries a second hard link is refused
+// whole (SOH-770): the jail's read-only map matches the declared path,
+// so a pre-planted alias would write the protected inode through the
+// other name. Directories are unaffected (their link count is not an
+// alias signal).
 func jailCanonicalReadOnlyPath(path string) (string, bool) {
 	if !jailGrantSyntax(path) {
 		return "", false
@@ -752,6 +932,9 @@ func jailCanonicalReadOnlyPath(path string) (string, bool) {
 		return jailCanonicalDir(path)
 	}
 	if info.Mode().IsRegular() {
+		if _, linked := platform.HardlinkIdentity(info); linked {
+			return "", false
+		}
 		return jailCanonicalFile(path)
 	}
 	return "", false
