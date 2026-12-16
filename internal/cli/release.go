@@ -1041,7 +1041,7 @@ func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, s
 // names the given terminal. It is the last-resort check for legacy origin
 // markers written before the workspace line existed: a terminal named in
 // any live session on the machine may belong to another workspace's worker,
-// and a listing whose failure the backend reports (hc) proves nothing, so both answer listed; the legacy herdr backend reports a failed read as an empty listing, which answers not listed.
+// and a listing whose failure the backend reports proves nothing, so both answer listed; both backends report a failed read as an invalid listing (SOH-556).
 func sweepTerminalListed(svc transport.Services, pane string) bool {
 	if svc.Window == nil {
 		return true
