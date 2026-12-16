@@ -96,13 +96,27 @@ func inheritPathDirectives(body string, aliases map[string][]string) []inheritDi
 // inheritOwnedEntries returns the Owned entries of a target brief text as
 // "- <entry>" bullets in their original order. A nested inherit of either
 // form is dropped and reported through nested; the caller warns once.
+// An HTML comment is never an entry (SOH-759): a list item whose content,
+// after the bullet and after an optional positive label, is only an HTML
+// comment is dropped, and so is every line inside a multi-line comment.
+// The shared gittree reader is unchanged; the filter lives here.
 func inheritOwnedEntries(text string, aliases map[string][]string) (entries []string, nested bool) {
 	lines := strings.Split(text, "\n")
 	for _, span := range ownedContentSpans(lines, aliases) {
 		filtered, _ := OwnedSectionLines(lines[span.start:span.end])
+		inComment := false
 		for _, line := range filtered {
 			trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-			if trimmed == "" || strings.HasPrefix(trimmed, "<!--") {
+			if inComment {
+				inComment = scanHTMLCommentState(trimmed, true)
+				continue
+			}
+			if trimmed == "" {
+				continue
+			}
+			onlyComment := htmlCommentOnlyItem(trimmed)
+			inComment = scanHTMLCommentState(trimmed, false)
+			if onlyComment {
 				continue
 			}
 			if _, isHeading := lintHeadingPrefix(trimmed); isHeading {
@@ -116,6 +130,62 @@ func inheritOwnedEntries(text string, aliases map[string][]string) (entries []st
 		}
 	}
 	return entries, nested
+}
+
+// htmlCommentOnlyItem reports whether a line's content — after an optional
+// list bullet and an optional positive Owned label — is only an HTML
+// comment (or several in a row), terminated or still open at the end of
+// the line. A comment beside real content is not comment-only.
+func htmlCommentOnlyItem(trimmed string) bool {
+	content := trimmed
+	for _, marker := range []string{"- ", "* ", "+ "} {
+		if strings.HasPrefix(content, marker) {
+			content = strings.TrimSpace(strings.TrimPrefix(content, marker))
+			break
+		}
+	}
+	if _, positive, rest := ownedLabel(content); positive && rest != "" {
+		content = strings.TrimSpace(rest)
+	}
+	found := false
+	for {
+		content = strings.TrimSpace(content)
+		if !strings.HasPrefix(content, "<!--") {
+			break
+		}
+		found = true
+		end := strings.Index(content[4:], "-->")
+		if end < 0 {
+			return true
+		}
+		content = content[4+end+3:]
+	}
+	return found && content == ""
+}
+
+// scanHTMLCommentState folds one line into the multi-line HTML comment
+// state: it reports whether the line ends inside a comment, following
+// every `<!--` and `-->` token in order (a close followed by a new open
+// on the same line re-enters the comment).
+func scanHTMLCommentState(line string, inComment bool) bool {
+	rest := line
+	for {
+		if inComment {
+			idx := strings.Index(rest, "-->")
+			if idx < 0 {
+				return true
+			}
+			rest = rest[idx+3:]
+			inComment = false
+		} else {
+			idx := strings.Index(rest, "<!--")
+			if idx < 0 {
+				return false
+			}
+			rest = rest[idx+4:]
+			inComment = true
+		}
+	}
 }
 
 func inheritEntryBullet(trimmed string) string {
