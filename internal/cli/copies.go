@@ -1400,7 +1400,7 @@ func (v *gcVolumes) print() {
 		if delta < 0 {
 			delta, sign = -delta, "-"
 		}
-		_, _ = fmt.Fprintf(platform.Stdout, "volume free: %s -> %s (%s%s) on %s\n", humanSize(volume.before), humanSize(volume.after), sign, humanSize(delta), volume.removedParent)
+		_, _ = fmt.Fprintf(platform.Stdout, "volume free: %s -> %s (%s%s, includes other processes' activity) on %s\n", humanSize(volume.before), humanSize(volume.after), sign, humanSize(delta), volume.removedParent)
 	}
 }
 
@@ -1974,8 +1974,8 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	}
 	if removedAny {
 		if volumes.printsAny() {
-			_, _ = fmt.Fprintf(platform.Stdout, "freed: %s (logical size; see volume free below)\n", humanSize(freed))
 			volumes.print()
+			_, _ = fmt.Fprintf(platform.Stdout, "copies removed: %s (logical size)\n", humanSize(freed))
 		} else if !removedOnDisk {
 			// Only registry lines whose copies were already gone: no
 			// volume line follows, so none is promised.

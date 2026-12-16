@@ -189,7 +189,7 @@ func StartOpenCode(ctx context.Context, launch OpenCodeLaunch) (*OpenCodeRuntime
 		}
 	}()
 
-	readyCtx, cancel := context.WithTimeout(ctx, startup)
+	readyCtx, cancel := context.WithTimeoutCause(ctx, startup, errOpenCodeReadyTimeout)
 	defer cancel()
 	url, password, err := r.startServer(readyCtx)
 	if err != nil {
@@ -593,11 +593,20 @@ func (r *OpenCodeRuntime) startServer(ctx context.Context) (string, string, erro
 	}
 }
 
+// errOpenCodeReadyTimeout is the cause stamped on the readiness context
+// when the adapter's own startup budget fires. It is distinct from every
+// caller cause: context.Cause of the ready context names this cause only
+// when the adapter deadline fired first, so awaitReady attributes a done
+// context by that cause alone and never re-reads the parent after Done
+// (a parent cancelled just after the adapter deadline would otherwise
+// steal the timeout's attribution).
+var errOpenCodeReadyTimeout = errors.New("opencode TUI readiness timeout")
+
 // awaitReady reads the private versioned receipt from the attached TUI and
 // requires the exact child PID, terminal and nonce. No config or handshake
 // value is copied into an error or a log. The retained read descriptor pins
 // the validated leaf through cleanup: a replaced file is never removed.
-func (r *OpenCodeRuntime) awaitReady(ctx, parent context.Context, startAt time.Time) error {
+func (r *OpenCodeRuntime) awaitReady(ctx, _ context.Context, startAt time.Time) error {
 	if opencodeReadyWaitHook != nil {
 		opencodeReadyWaitHook()
 	}
@@ -610,14 +619,11 @@ func (r *OpenCodeRuntime) awaitReady(ctx, parent context.Context, startAt time.T
 			if errors.Is(err, os.ErrNotExist) {
 				select {
 				case <-ctx.Done():
-					if parentErr := parent.Err(); parentErr != nil {
-						if errors.Is(parentErr, context.DeadlineExceeded) {
-							return fmt.Errorf("opencode TUI readiness receipt not published: caller deadline exceeded after %s: %w", time.Since(startAt), context.DeadlineExceeded)
-						}
-						return ctx.Err()
+					if errors.Is(context.Cause(ctx), errOpenCodeReadyTimeout) {
+						return fmt.Errorf("opencode TUI readiness receipt not published within %s", r.launch.Startup)
 					}
 					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-						return fmt.Errorf("opencode TUI readiness receipt not published within %s", r.launch.Startup)
+						return fmt.Errorf("opencode TUI readiness receipt not published: caller deadline exceeded after %s: %w", time.Since(startAt), context.DeadlineExceeded)
 					}
 					return ctx.Err()
 				case <-ticker.C:

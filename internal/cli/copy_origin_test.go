@@ -285,7 +285,7 @@ func TestGcUnregisteredOrigin(t *testing.T) {
 			"kept " + other + " (another project: /nonexistent/other)\n" +
 			"removed " + own + "  40 B\n" +
 			"kept: 2 copies not removed (listed above)\n" +
-			"freed: 40 B (logical size; see volume free below)\n" + gcUnchangedVolume(own) + "\n"
+			gcUnchangedVolume(own) + "\n" + "copies removed: 40 B (logical size)\n"
 		if out != want {
 			t.Fatalf("stdout:\n got:  %q\nwant: %q", out, want)
 		}
