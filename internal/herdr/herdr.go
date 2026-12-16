@@ -660,10 +660,10 @@ func AgentPrompt(agent, prompt string, env platform.Env, callCtx ...context.Cont
 	raw := strings.TrimRight(r.Stdout, "\n")
 	// A run stopped by the caller's context takes the failure path
 	// whatever TimedOut says: the Windows runner reports a cancelled
-	// run with TimedOut=false (SOH-760), while Unix sets TimedOut when
-	// it kills the child, so this is unchanged there. A successful run
-	// keeps its result.
-	if r.TimedOut || (ctx != nil && ctx.Err() != nil && !ok(r)) {
+	// run with TimedOut=false (SOH-760). Only a stopped child (signal
+	// or no status of its own) takes that path, so a genuine failure
+	// keeps its own output, and a successful run keeps its result.
+	if r.TimedOut || (ctx != nil && ctx.Err() != nil && !ok(r) && (r.Signal != "" || r.Status == nil)) {
 		return promptFailure()
 	}
 	return AgentPromptResult{ok(r), raw}
