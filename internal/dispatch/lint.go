@@ -2060,30 +2060,81 @@ func readOnlyPathValue(value string) (string, string) {
 }
 
 var readOnlyBulletRE = regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`)
+var readOnlyQuotedRE = regexp.MustCompile("`([^`\\r\\n]+)`")
+
+// readOnlyOwnedToken normalizes one Owned token before the Read-only
+// overlap check the way a declared Read-only path is normalized (review
+// F1): strip surrounding backticks, clean the path, drop a trailing slash
+// (the Owned directory marker), and resolve an absolute item inside the
+// lint tree to its tree-relative spelling; an absolute item outside the
+// tree covers nothing inside it.
+func readOnlyOwnedToken(raw, lintTree string) string {
+	token := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), "`"))
+	if token == "" {
+		return ""
+	}
+	if gittree.PathEntryAbsolute(token, platform.Current()) {
+		token = gittree.TreeRelative(token, lintTree, platform.Current())
+		if token == "" {
+			return ""
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(token))
+	if cleaned == "." || cleaned == ".." {
+		return ""
+	}
+	return cleaned
+}
 
 // readOnlyLintFindings returns the SOH-623 stage c2 faults of a brief's
 // Read-only lines: one per malformed line and one per well-formed path
 // an Owned files item covers (the path itself, a path inside an Owned
 // directory, or a glob match — the scope check's own coverage rule).
-// The scope reader counts bulleted items; plain section lines contribute
-// their path-shaped tokens too, so an unbulleted Owned section overlaps
-// the same way.
+// Both the bulleted items the scope reader counts and the plain section
+// lines contribute their normalized paths, so an unbulleted Owned section
+// overlaps the same way.
 func readOnlyLintFindings(brief, body string, aliases map[string][]string, lintTree string) []string {
 	lines := ReadOnlyLines(body)
 	if len(lines) == 0 {
 		return nil
 	}
-	owned := scopeOwnedItems(body, aliases, lintTree)
-	seenOwned := make(map[string]bool, len(owned))
-	for _, item := range owned {
+	owned := make([]string, 0)
+	seenOwned := make(map[string]bool)
+	addOwned := func(raw string) {
+		item := readOnlyOwnedToken(raw, lintTree)
+		if item == "" || seenOwned[item] {
+			return
+		}
 		seenOwned[item] = true
+		owned = append(owned, item)
 	}
+	for _, item := range scopeOwnedItems(body, aliases, lintTree) {
+		addOwned(item)
+	}
+	// The scope reader counts bulleted items through the lint's anchored
+	// reader; a plain (unbulleted) Owned section line contributes its
+	// paths through the shared OwnedItemPaths reader (backticked spans
+	// included), or its plain path-shaped tokens when it has no span.
 	for _, line := range ownedBriefSectionLines(body, aliases) {
-		for _, p := range gittree.OwnedPlainPaths(strings.TrimSpace(readOnlyBulletRE.ReplaceAllString(line, ""))) {
-			if !seenOwned[p] {
-				seenOwned[p] = true
-				owned = append(owned, p)
+		if readOnlyBulletRE.MatchString(line) {
+			continue
+		}
+		item := strings.TrimSpace(line)
+		if item == "" {
+			continue
+		}
+		var tokens []string
+		if matches := readOnlyQuotedRE.FindAllStringSubmatch(item, -1); len(matches) > 0 {
+			quoted := make([]string, 0, len(matches))
+			for _, m := range matches {
+				quoted = append(quoted, m[1])
 			}
+			tokens = gittree.OwnedItemPaths(item, quoted, lintTree, nil)
+		} else {
+			tokens = gittree.OwnedPlainPaths(item)
+		}
+		for _, p := range tokens {
+			addOwned(p)
 		}
 	}
 	var out []string

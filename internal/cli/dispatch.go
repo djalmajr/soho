@@ -4680,7 +4680,7 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	var spawnErr any
 	func() {
 		defer func() { spawnErr = recover(); platform.Stdout = oldOut }()
-		spawn.CmdSpawn(append([]string{role}, spawnArgs...), ctx, env, cwd)
+		runSpawnCmd(append([]string{role}, spawnArgs...), ctx, env, cwd)
 	}()
 	if spawnErr != nil {
 		panic(spawnErr)
@@ -5098,3 +5098,7 @@ func deriveRunJailReadOnly(briefBody, workerTree string, spawnArgs []string) []s
 	}
 	return slices.Insert(spawnArgs, at, extra...)
 }
+
+// runSpawnCmd is the spawn entry cmdRun calls; tests replace it to observe
+// the spawn arguments `run` hands to spawn.
+var runSpawnCmd = spawn.CmdSpawn

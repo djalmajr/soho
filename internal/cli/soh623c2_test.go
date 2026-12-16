@@ -13,7 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/spawn"
 )
 
 func soh623WriteTreeFile(t *testing.T, tree, rel string) {
@@ -112,6 +114,83 @@ func TestSoh623RunReadOnlyMissingPathRefuses(t *testing.T) {
 		t.Fatalf("code=%d out=%q stderr=%q; want exit 2 naming the missing path, nothing spawned", code, out, errText)
 	}
 	soh592NoSpawnCall(t, filepath.Join(h.root, "bin", "herdr.calls.jsonl"))
+}
+
+// [E1] run --ai-jail with two Read-only lines and a VALIDATION.md passes
+// three --jail-read-only flags to spawn, in order before the native-args
+// separator, through cmdRun's own spawn call site. The --cwd tree holds
+// the files while the caller cwd does not, so it also exercises
+// runWorkerTree's --cwd fallback.
+func TestSoh623RunSpawnsWithJailReadOnlyFlags(t *testing.T) {
+	h := newTM3bHarness(t, tm3bFullBrief()+"Read-only: gate623.sh\nRead-only: sub/accept623.txt\n")
+	prepareRunHarness(t, &h)
+	tree := filepath.Join(h.root, "worker-tree")
+	if err := os.MkdirAll(tree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	soh623WriteTreeFile(t, tree, "VALIDATION.md")
+	soh623WriteTreeFile(t, tree, "gate623.sh")
+	soh623WriteTreeFile(t, tree, "sub/accept623.txt")
+	oldSpawn := runSpawnCmd
+	t.Cleanup(func() { runSpawnCmd = oldSpawn })
+	var got []string
+	var gotCwd string
+	runSpawnCmd = func(argv []string, ctx *core.Config, env platform.Env, cwd string) {
+		got = append([]string(nil), argv...)
+		gotCwd = cwd
+		// The legacy fake transport refuses --ai-jail; strip only the
+		// jail flags from the delegated copy so the fixture still spawns
+		// and dispatches the worker after the observed argv is captured.
+		safe := make([]string, 0, len(argv))
+		for i := 0; i < len(argv); i++ {
+			switch argv[i] {
+			case "--ai-jail", "--jail-read-only":
+				i++
+			default:
+				safe = append(safe, argv[i])
+			}
+		}
+		spawn.CmdSpawn(safe, ctx, env, cwd)
+	}
+	t.Chdir(h.root)
+	code, out, errText := runForTest(t, h, "--ai-jail", "sess623", "--cwd", tree, "--no-wait", "--", "--native")
+	if code != 0 || !strings.Contains(out, `"submitted"`) {
+		t.Fatalf("code=%d out=%q stderr=%q; want the run to complete after spawn", code, out, errText)
+	}
+	want := []string{"implementer", "--ai-jail", "sess623", "--cwd", tree, "--jail-read-only", "VALIDATION.md", "--jail-read-only", "gate623.sh", "--jail-read-only", "sub/accept623.txt", "--", "--native"}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("spawn argv = %q, want %q", got, want)
+	}
+	if n := strings.Count(strings.Join(got, " "), "--jail-read-only"); n != 3 {
+		t.Fatalf("derived %d --jail-read-only flags, want 3: %q", n, got)
+	}
+	if gotCwd != h.root {
+		t.Fatalf("spawn cwd = %q, want caller cwd %q", gotCwd, h.root)
+	}
+}
+
+// [E1] runWorkerTree picks the brief's declared worktree, else the spawn
+// --cwd flag before the native-args separator, else the caller cwd.
+func TestSoh623RunWorkerTreeChoice(t *testing.T) {
+	cases := []struct {
+		name      string
+		spawnArgs []string
+		declared  string
+		cwd       string
+		want      string
+	}{
+		{"declared_wins_over_cwd_flag", []string{"--cwd", "/flag", "--", "--native"}, "/declared", "/caller", "/declared"},
+		{"cwd_flag_before_separator", []string{"--cwd", "/flag", "--", "--native"}, "", "/caller", "/flag"},
+		{"cwd_flag_after_separator_ignored", []string{"--", "--cwd", "/flag"}, "", "/caller", "/caller"},
+		{"caller_cwd_fallback", []string{"--ai-jail", "sess"}, "", "/caller", "/caller"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := runWorkerTree(tc.spawnArgs, tc.declared, tc.cwd); got != tc.want {
+				t.Fatalf("runWorkerTree(%q, %q, %q) = %q, want %q", tc.spawnArgs, tc.declared, tc.cwd, got, tc.want)
+			}
+		})
+	}
 }
 
 // [E2] Without --ai-jail the Read-only lines print one warning and the

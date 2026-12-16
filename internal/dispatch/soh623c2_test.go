@@ -119,7 +119,7 @@ func TestSoh623LintReadOnlyMalformedFaults(t *testing.T) {
 	}
 }
 
-// A well-formed Read-only path outside Owned files is clean, a fenced or
+// [E3] A well-formed Read-only path outside Owned files is clean, a fenced or
 // indented line is not a declaration, and brief_lint=off silences the
 // faults like every other finding.
 func TestSoh623LintReadOnlyCleanAndOff(t *testing.T) {
@@ -131,5 +131,94 @@ func TestSoh623LintReadOnlyCleanAndOff(t *testing.T) {
 	off := soh623Lint(t, offFile, offTree, platform.Env{"SOHO_BRIEF_LINT": "off"})
 	if off.Mode != "off" || off.MissingMessage != "" || len(off.Warnings) != 0 {
 		t.Fatalf("off findings = %#v, want silence", off)
+	}
+}
+
+// [E3] Review F1: every Owned spelling normalizes the same way a Read-only
+// path is cleaned before the overlap check, so an owned file or directory
+// covers the matching declared path under warn and strict alike.
+func TestSoh623LintReadOnlyOverlapVariants(t *testing.T) {
+	cases := []struct {
+		name      string
+		ownedLine string
+		path      string
+	}{
+		{"file_equal", "- internal/x.go", "internal/x.go"},
+		{"file_equal_backticked_bullet", "- `internal/x.go`", "internal/x.go"},
+		{"file_equal_plain_unquoted", "internal/x.go", "internal/x.go"},
+		{"file_equal_plain_backticked", "`internal/x.go`", "internal/x.go"},
+		{"inside_dir_trailing_slash", "- internal/dir/", "internal/dir/gate.sh"},
+		{"dir_equal_with_owned_trailing_slash", "- internal/dir/", "internal/dir"},
+		{"dir_equal_both_trailing_slash", "- internal/dir/", "internal/dir/"},
+		{"dir_equal_backticked_trailing_slash", "- `internal/dir/`", "internal/dir"},
+		{"plain_unbulleted_dir_trailing_slash", "internal/dir/", "internal/dir"},
+		{"dir_equal_no_trailing_slash", "- internal/dir", "internal/dir"},
+		{"owned_dot_slash_prefix", "- ./internal/x.go", "internal/x.go"},
+		{"read_only_dot_slash_prefix", "- internal/x.go", "./internal/x.go"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body := "# Goal\nDo.\n# Expected result\nDone.\n# Owned files\n" + c.ownedLine + "\n# Forbidden\nNo commit/push.\n# Report\nR.\n## Checklist\n- [ ] x\nRead-only: " + c.path + "\n"
+			file, tree := soh623LintBrief(t, body)
+			for _, mode := range []struct {
+				name string
+				env  platform.Env
+			}{
+				{"warn", platform.Env{}},
+				{"strict", platform.Env{"SOHO_BRIEF_LINT": "strict"}},
+			} {
+				got := soh623Lint(t, file, tree, mode.env)
+				if !strings.Contains(got.MissingMessage, "overlaps Owned files item") {
+					t.Errorf("%s: MissingMessage = %q, want the overlap fault", mode.name, got.MissingMessage)
+				}
+				if got.Mode != mode.name {
+					t.Errorf("%s: Mode = %q, want %q", mode.name, got.Mode, mode.name)
+				}
+			}
+		})
+	}
+}
+
+// [E3] Review F1: an absolute Owned item inside the tree covers its
+// tree-relative Read-only spelling for bulleted and plain lines, quoted
+// or not; an absolute item outside the tree covers nothing.
+func TestSoh623LintReadOnlyOverlapAbsoluteOwned(t *testing.T) {
+	tree := t.TempDir()
+	inside := filepath.Join(tree, "internal", "x.go")
+	dirInside := filepath.Join(tree, "internal", "dir")
+	for _, c := range []struct {
+		name      string
+		ownedLine string
+		path      string
+		wantFault bool
+	}{
+		{"bulleted_absolute_file", "- " + inside, "internal/x.go", true},
+		{"backticked_bulleted_absolute_file", "- `" + inside + "`", "internal/x.go", true},
+		{"plain_absolute_file", inside, "internal/x.go", true},
+		{"plain_backticked_absolute_file", "`" + inside + "`", "internal/x.go", true},
+		{"bulleted_absolute_dir_trailing_slash", "- " + dirInside + "/", "internal/dir", true},
+		{"plain_backticked_absolute_dir", "`" + dirInside + "/`", "internal/dir/gate.sh", true},
+		{"absolute_outside_tree", "- " + filepath.Join(filepath.Dir(tree), "outside623", "x.go"), "internal/x.go", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body := "# Goal\nDo.\n# Expected result\nDone.\n# Owned files\n" + c.ownedLine + "\n# Forbidden\nNo commit/push.\n# Report\nR.\n## Checklist\n- [ ] x\nRead-only: " + c.path + "\n"
+			file := filepath.Join(tree, "brief.md")
+			if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []struct {
+				name string
+				env  platform.Env
+			}{
+				{"warn", platform.Env{}},
+				{"strict", platform.Env{"SOHO_BRIEF_LINT": "strict"}},
+			} {
+				got := soh623Lint(t, file, tree, mode.env)
+				flagged := strings.Contains(got.MissingMessage, "overlaps Owned files item")
+				if flagged != c.wantFault {
+					t.Errorf("%s: MissingMessage = %q, overlap flagged=%v want %v", mode.name, got.MissingMessage, flagged, c.wantFault)
+				}
+			}
+		})
 	}
 }
