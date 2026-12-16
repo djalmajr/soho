@@ -714,9 +714,10 @@ const jailMaxReadOnlyPaths = 256
 // caller's case and composition, so a byte compare alone admits a
 // case variant of a Git-metadata path and a case- or
 // normalization-variant duplicate. golang.org/x/text is not a
-// dependency of this module, so the NFC refusal is the byte-exact
-// fallback jailRefusesNonNFC documents; every fold check can only
-// refuse more than the byte compare, never admit what it refused.
+// dependency of this module, so the NFC refusal is the generated-table
+// check jailRefusesNonNFC documents (SOH-771, nfc_table.go); every
+// fold check can only refuse more than the byte compare, never admit
+// what it refused.
 // Linux keeps the byte comparison.
 func jailAdmitReadOnlyPaths(declared []string, cCwd string, gitDirs []string, cSession, cReport string, existingReadOnly []string) ([]string, bool) {
 	if len(declared) > jailMaxReadOnlyPaths {
@@ -839,55 +840,39 @@ func jailSameFileAny(infos []os.FileInfo, target os.FileInfo) bool {
 }
 
 // jailRefusesNonNFC reports whether a canonical path on a fold
-// platform must be refused as not byte-exact NFC (SOH-770). Without
-// golang.org/x/text (not a dependency here) a decomposed spelling
-// cannot be folded back byte-exactly, so admission refuses a path
-// carrying a combining mark in the principal combining blocks, a
-// composable Hangul jamo sequence, or a canonical singleton form
-// (Ohm, Kelvin and Angstrom signs decompose to a single rune):
-// precomposed spellings such as caf\u00e9 pass, the decomposed
-// cafe\u0301 does not. The filesystem-identity checks in
-// jailAdmitReadOnlyPaths backstop scripts outside those blocks for
-// duplicate and overlap spellings. Refusing more is fail-closed;
-// nothing here admits a path the byte compare refused.
+// platform must refuse as not byte-exact NFC (SOH-770, SOH-771).
+// golang.org/x/text is not a dependency of this module, so instead of
+// a full NFC normalization this is the smaller fail-closed table
+// check SOH-771 settled on (nfc_table.go, generated from
+// UnicodeData.txt 17.0.0): a path refuses when it carries a code
+// point with a non-zero canonical combining class, a code point in
+// the composition-exclusion table (a canonical singleton or a
+// primary composite Unicode never recomposes — the Devanagari and
+// Bengali nukta letters U+0958 and U+09DF, whose decomposed
+// spellings U+0915+U+093C and U+09AF+U+09BC carry the nukta marks
+// U+093C/U+09BC and refuse by class), a composable Hangul jamo
+// sequence, or an adjacent primary-composite pair whose second code
+// point has combining class zero. A decomposed spelling of a
+// primary composite is therefore refused in every script: it
+// either carries a non-zero-class mark, spells the pair, or is a
+// Hangul sequence. The check also refuses the NFC-stable spelling
+// of a letter plus a non-composing mark, which is fail-closed and
+// names no alias. Plain ASCII and precomposed Latin-1 such as
+// caf\u00e9 carry none of these and pass, as does a variation
+// selector (combining class zero, not excluded). Nothing here
+// admits a path the byte compare refused.
 func jailRefusesNonNFC(path string) bool {
 	var prev rune
 	for _, r := range path {
-		if jailCombiningMark(r) {
+		if jailRuneInRanges(r, jailNonZeroCCCRanges) || jailRuneInRanges(r, jailCompositionExcludedRanges) {
 			return true
 		}
-		switch r {
-		case '\u2126', '\u212a', '\u212b':
-			return true
-		}
-		if jailHangulLead(prev) && jailHangulVowel(r) {
-			return true
-		}
-		if jailHangulSyllable(prev) && jailHangulTrailing(r) {
+		if (jailHangulLead(prev) && jailHangulVowel(r)) ||
+			(jailHangulSyllable(prev) && jailHangulTrailing(r)) ||
+			jailZeroCCCPair(prev, r) {
 			return true
 		}
 		prev = r
-	}
-	return false
-}
-
-// jailCombiningMark reports whether r is a combining mark in one of
-// the principal Mn/Me blocks: a decomposed letter carries its accent
-// there, a precomposed letter carries none.
-func jailCombiningMark(r rune) bool {
-	switch {
-	case 0x0300 <= r && r <= 0x036F,
-		0x0483 <= r && r <= 0x0489,
-		0x0591 <= r && r <= 0x05BD, r == 0x05BF,
-		0x05C1 <= r && r <= 0x05C2, 0x05C4 <= r && r <= 0x05C7,
-		0x0610 <= r && r <= 0x061A, 0x064B <= r && r <= 0x065F, r == 0x0670,
-		0x06D6 <= r && r <= 0x06ED,
-		0x1AB0 <= r && r <= 0x1AFF,
-		0x1DC0 <= r && r <= 0x1DFF,
-		0x20D0 <= r && r <= 0x20FF,
-		0xFE00 <= r && r <= 0xFE0F,
-		0xFE20 <= r && r <= 0xFE2F:
-		return true
 	}
 	return false
 }
@@ -911,6 +896,47 @@ func jailHangulSyllable(r rune) bool {
 	return 0xAC00 <= r && r <= 0xD7A3 && (r-0xAC00)%28 == 0
 }
 
+// jailMaxReadOnlyDirEntries bounds the walk of one declared directory
+// (SOH-771): past it the launch is refused whole.
+const jailMaxReadOnlyDirEntries = 10000
+
+// jailDirScanRefuses reports whether the canonical declared directory
+// must refuse whole (SOH-771): its contents are walked once, without
+// following a symlink (filepath.Walk stats with Lstat), and a symlink
+// or any other non-regular, non-directory entry inside refuses, as a
+// declared symlink path does today. A regular file anywhere inside
+// that already carries a second hard link refuses too (SOH-770 for a
+// declared file, SOH-771 for a declared directory): the jail's
+// read-only map matches the directory, so a pre-planted alias outside
+// it would write the protected inode through the other name. A
+// directory's own link count is not an alias signal and never
+// refuses by itself.
+func jailDirScanRefuses(canonical string) bool {
+	entries := 0
+	err := filepath.Walk(canonical, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == canonical {
+			return nil
+		}
+		entries++
+		if entries > jailMaxReadOnlyDirEntries {
+			return errors.New("declared directory past the entry bound")
+		}
+		if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
+			return errors.New("declared directory holds a non-regular entry")
+		}
+		if info.Mode().IsRegular() {
+			if _, linked := platform.HardlinkIdentity(info); linked {
+				return errors.New("declared directory holds a hard-linked file")
+			}
+		}
+		return nil
+	})
+	return err != nil
+}
+
 // jailCanonicalReadOnlyPath is the file-or-dir twin of jailCanonicalDir
 // and jailCanonicalFile for one declared read-only path: a symlink at the
 // final component is refused whole, then the matching helper resolves
@@ -918,8 +944,8 @@ func jailHangulSyllable(r rune) bool {
 // A regular file that already carries a second hard link is refused
 // whole (SOH-770): the jail's read-only map matches the declared path,
 // so a pre-planted alias would write the protected inode through the
-// other name. Directories are unaffected (their link count is not an
-// alias signal).
+// other name. A declared directory is scanned the same way (SOH-771,
+// jailDirScanRefuses).
 func jailCanonicalReadOnlyPath(path string) (string, bool) {
 	if !jailGrantSyntax(path) {
 		return "", false
@@ -929,7 +955,11 @@ func jailCanonicalReadOnlyPath(path string) (string, bool) {
 		return "", false
 	}
 	if info.IsDir() {
-		return jailCanonicalDir(path)
+		canonical, ok := jailCanonicalDir(path)
+		if !ok || jailDirScanRefuses(canonical) {
+			return "", false
+		}
+		return canonical, true
 	}
 	if info.Mode().IsRegular() {
 		if _, linked := platform.HardlinkIdentity(info); linked {
