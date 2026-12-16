@@ -164,13 +164,6 @@ func TestSoh771RefusesFoldMissDuplicates(t *testing.T) {
 	}
 }
 
-// TestSoh771RefusesFoldOverlapWithAbsentForbidden drives
-// jailAdmitReadOnlyPaths directly (the function jailAdmit calls)
-// because its discriminating case needs a forbidden path that does
-// not exist at admission — the pending briefs/report coordinates of
-// the read-only preflight — so the identity checks have no FileInfo
-// and only the fold-overlap branch can refuse a declared directory
-// whose folded key contains the folded forbidden path.
 // TestSoh771ZeroCCCPairTableIsSortedAndComplete is the correction
 // round for the SOH-771 review: F2 (the pair table was emitted in
 // composite order, so the binary search missed 15 of 59 entries) and
@@ -275,6 +268,13 @@ func TestSoh771DirScanRefusesPastInjectedEntryBound(t *testing.T) {
 	}
 }
 
+// TestSoh771RefusesFoldOverlapWithAbsentForbidden drives
+// jailAdmitReadOnlyPaths directly (the function jailAdmit calls)
+// because its discriminating case needs a forbidden path that does
+// not exist at admission — the pending briefs/report coordinates of
+// the read-only preflight — so the identity checks have no FileInfo
+// and only the fold-overlap branch can refuse a declared directory
+// whose folded key contains the folded forbidden path.
 func TestSoh771RefusesFoldOverlapWithAbsentForbidden(t *testing.T) {
 	skipUnlessDarwinJail(t)
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -301,5 +301,51 @@ func TestSoh771RefusesFoldOverlapWithAbsentForbidden(t *testing.T) {
 		filepath.Join(base, "session-absent"), filepath.Join(base, "report-absent"),
 		[]string{other}); !ok {
 		t.Fatal("control with a non-overlapping absent forbidden path refused the declared directory")
+	}
+}
+
+// TestSoh771DirScanWalksSubdirectoriesAndCountsGlobally pins the two
+// properties of the read-only directory scan the correction review
+// found undiscriminated (soh771-rev-20261216T065743.md F1): a hard link
+// two levels down refuses, and the entry bound counts every entry of
+// the tree, not each directory on its own.
+func TestSoh771DirScanWalksSubdirectoriesAndCountsGlobally(t *testing.T) {
+	root := t.TempDir()
+	deep := filepath.Join(root, "linked", "sub", "deep")
+	mkdirAll(t, deep)
+	real := filepath.Join(deep, "script.sh")
+	if err := os.WriteFile(real, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(real, filepath.Join(root, "alias.sh")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, linked := platform.HardlinkIdentity(info); !linked {
+		t.Skip("filesystem does not report the second link")
+	}
+	if !jailDirScanRefuses(filepath.Join(root, "linked")) {
+		t.Fatal("hard link two levels down admitted")
+	}
+
+	old := jailMaxReadOnlyDirEntries
+	t.Cleanup(func() { jailMaxReadOnlyDirEntries = old })
+	jailMaxReadOnlyDirEntries = 3
+	tree := filepath.Join(root, "tree")
+	for _, sub := range []string{"a", "b"} {
+		mkdirAll(t, filepath.Join(tree, sub))
+		for i := range 2 {
+			if err := os.WriteFile(filepath.Join(tree, sub, fmt.Sprintf("f%d.txt", i)), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Two directories of two entries each: every directory stays at the
+	// bound of 3, the tree's six entries pass it.
+	if !jailDirScanRefuses(tree) {
+		t.Fatal("tree past the bound admitted (entries counted per directory)")
 	}
 }
