@@ -415,6 +415,61 @@ func sameStrings(got, want []string) bool {
 	return true
 }
 
+// SOH-282: rest-packages is the `rest` shard's package list: every
+// package except the internal/cli tree, sorted, with a sibling such
+// as internal/clix kept in the rest.
+func TestSoh282RestPackagesExcludeInternalCLI(t *testing.T) {
+	root := t.TempDir()
+	pkg := func(importPath, rel string) goPackage {
+		dir := root
+		if rel != "" {
+			dir = filepath.Join(root, filepath.FromSlash(rel))
+		}
+		return goPackage{ImportPath: importPath, Dir: dir}
+	}
+	packages := []goPackage{
+		pkg("example.com/m/internal/cli/sub", "internal/cli/sub"),
+		pkg("example.com/m/internal/other", "internal/other"),
+		pkg("example.com/m/internal/cli", "internal/cli"),
+		pkg("example.com/m", ""),
+		pkg("example.com/m/internal/clix", "internal/clix"),
+		pkg("example.com/m/cmd/tool", "cmd/tool"),
+	}
+	want := []string{
+		"example.com/m",
+		"example.com/m/cmd/tool",
+		"example.com/m/internal/clix",
+		"example.com/m/internal/other",
+	}
+	if got := restPackagePaths(packages, root); !sameStrings(got, want) {
+		t.Fatalf("restPackagePaths = %q, want %q", got, want)
+	}
+}
+
+// SOH-282: the rest-packages subcommand runs through the same binary
+// entry point the workflow uses; the graph fixture has no internal/cli
+// package, so it lists every fixture package.
+func TestSoh282RestPackagesBinaryListsFixturePackages(t *testing.T) {
+	root, _ := setupFixtureRepo(t, "graph")
+	cmd := exec.Command(testBinary, "rest-packages")
+	cmd.Dir = root
+	cmd.Env = fixtureEnv(t)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("rest-packages: %v\n%s", err, out)
+	}
+	want := []string{
+		"example.com/graph/a",
+		"example.com/graph/b",
+		"example.com/graph/c",
+		"example.com/graph/d",
+		"example.com/graph/res",
+	}
+	if got := splitOutput(string(out)); !sameStrings(got, want) {
+		t.Fatalf("rest-packages = %q, want %q", got, want)
+	}
+}
+
 // The whole-tree list names the packages whose tests read the tree without
 // importing it; dropping one lets a card PR break it unnoticed (SOH-701).
 func TestWholeTreePackagesList(t *testing.T) {
