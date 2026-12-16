@@ -105,7 +105,11 @@ func Prepare(stateDir, kind, workspace string) (*Session, error) {
 // SOHO_WORKEREXIT_TEST_PREFIX environment variable is a test-only override:
 // when set it must still start with the owned wx- prefix (and carry no path
 // separator or glob), so test roots stay recognizable to ValidRoot and to
-// the gc scan. Unset keeps the production default byte for byte.
+// the gc scan. An override whose longest possible root would exceed
+// MaxRootBytes is also refused, so Prepare never returns a root no consumer
+// accepts. MkdirTemp appends a decimal suffix of at most 10 digits (a
+// uint32), so the longest root is rootParent + "/" + prefix + 10 digits.
+// Unset keeps the production default byte for byte.
 func prepareRootPrefix() (string, error) {
 	prefix, set := os.LookupEnv(testRootPrefixEnv)
 	if !set {
@@ -113,6 +117,9 @@ func prepareRootPrefix() (string, error) {
 	}
 	if !strings.HasPrefix(prefix, rootPrefix) || strings.ContainsAny(prefix, `/\`) || strings.Contains(prefix, "*") {
 		return "", fmt.Errorf("workerexit: %s must start with %q: %q", testRootPrefixEnv, rootPrefix, prefix)
+	}
+	if len(rootParent)+1+len(prefix)+10 > MaxRootBytes {
+		return "", fmt.Errorf("workerexit: %s too long: %q", testRootPrefixEnv, prefix)
 	}
 	return prefix, nil
 }

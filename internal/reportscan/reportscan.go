@@ -46,7 +46,9 @@ var (
 // `<file>:<line> — <change>` is a marker here: a no-line or no-dash
 // spelling stays out of this summary (and therefore out of the verify
 // skip that reads it), exactly as before the owned-files warning
-// learned the looser forms. Follow-ups stays on its baseline behavior here.
+// learned the looser forms. A marker quoted inside an inline code span
+// is not a marker (SOH-753); a backticked file name after the marker
+// still counts. Follow-ups stays on its baseline behavior here.
 func BlockedByScope(text string) []string {
 	var result []string
 	walker := sectionWalker{}
@@ -55,11 +57,80 @@ func BlockedByScope(text string) []string {
 		if !content || section == sectionRuledOut {
 			continue
 		}
-		if match := blockedScopeRE.FindStringSubmatch(strings.TrimSpace(line)); match != nil {
+		if match := blockedScopeMatch(blockedScopeRE, strings.TrimSpace(line)); match != nil {
 			result = append(result, "blocked by scope: "+match[1])
 		}
 	}
 	return result
+}
+
+// blockedScopeMatch returns the submatches of the first `re` match whose
+// `blocked-by-scope:` starts outside an inline code span on the line, or
+// nil. Each occurrence is tried in order anchored at its own start, so a
+// quoted marker that the regex would otherwise swallow to the end of the
+// line never hides a real marker after the closed span (SOH-753).
+func blockedScopeMatch(re *regexp.Regexp, line string) []string {
+	for from := 0; from < len(line); {
+		at := strings.Index(line[from:], "blocked-by-scope:")
+		if at < 0 {
+			return nil
+		}
+		at += from
+		if !blockedScopeInCode(line, at) {
+			sub := line[at:]
+			if loc := re.FindStringSubmatchIndex(sub); loc != nil && loc[0] == 0 {
+				match := make([]string, len(loc)/2)
+				for i := range match {
+					if loc[2*i] >= 0 {
+						match[i] = sub[loc[2*i]:loc[2*i+1]]
+					}
+				}
+				return match
+			}
+		}
+		from = at + 1
+	}
+	return nil
+}
+
+// blockedScopeInCode reports whether byte offset pos on line lies inside
+// an inline code span: a maximal backtick run opens a span that the next
+// run of the same length closes, an unmatched run leaves the rest of the
+// line in code, and a backslash-escaped run outside a span opens nothing.
+// For the usual single-backtick span this is the odd-backtick rule.
+func blockedScopeInCode(line string, pos int) bool {
+	inSpan, spanLen := false, 0
+	for i := 0; i < pos; {
+		if line[i] != '`' {
+			i++
+			continue
+		}
+		run := 1
+		for i+run < len(line) && line[i+run] == '`' {
+			run++
+		}
+		if !inSpan {
+			if blockedScopeEscaped(line, i) {
+				i += run
+				continue
+			}
+			inSpan, spanLen = true, run
+		} else if run == spanLen {
+			inSpan, spanLen = false, 0
+		}
+		i += run
+	}
+	return inSpan
+}
+
+// blockedScopeEscaped reports whether the byte at i is preceded by an odd
+// number of backslashes, so a backtick run there is escaped literal text.
+func blockedScopeEscaped(line string, i int) bool {
+	escaped := false
+	for j := i - 1; j >= 0 && line[j] == '\\'; j-- {
+		escaped = !escaped
+	}
+	return escaped
 }
 
 // BlockedByScopeFiles returns the file part of each actionable
@@ -71,10 +142,10 @@ func BlockedByScope(text string) []string {
 // ` - ` separator (or the end), with backticks stripped and a
 // trailing comma removed, so a path with spaces comes out whole and a
 // second path later on the same line never joins the first file's
-// name. A `blocked-by-scope: none`
-// statement (`none`, `None.`, `none — nothing blocked`) is not a
-// marker anywhere and yields no file; `none:<line>` names a file
-// called none and does yield it.
+// name. A marker inside an inline code span is skipped (SOH-753).
+// A `blocked-by-scope: none` statement (`none`, `None.`,
+// `none — nothing blocked`) is not a marker anywhere and yields no
+// file; `none:<line>` names a file called none and does yield it.
 func BlockedByScopeFiles(text string) []string {
 	var result []string
 	walker := sectionWalker{}
@@ -83,7 +154,7 @@ func BlockedByScopeFiles(text string) []string {
 		if !content || section == sectionRuledOut {
 			continue
 		}
-		match := blockedScopeLooseRE.FindStringSubmatch(strings.TrimSpace(line))
+		match := blockedScopeMatch(blockedScopeLooseRE, strings.TrimSpace(line))
 		if match == nil {
 			continue
 		}
@@ -95,27 +166,20 @@ func BlockedByScopeFiles(text string) []string {
 }
 
 // blockedScopeLineFile finds the :<line> boundary in a head that a
-// separator already ended: the first candidate followed by a comma, a
-// backtick or the end of the head, else the first candidate followed
-// by a space or tab. The comma/backtick/end pass in head order keeps a
-// comma list's first path and the canonical trailing :line, while a
-// spaced path whose earlier segment ends in digits keeps its trailing
-// :line because that segment's candidate is followed only by a space.
+// separator already ended, in one pass in head order (SOH-755): the
+// first candidate followed by a comma, a backtick, a space, a tab or
+// the end of the head decides the file. A later candidate therefore
+// never wins over an earlier spaced one, even when the words after the
+// first :line end in a second file:line or a comma. A spaced path whose
+// earlier digit segment is followed by a slash still keeps its
+// trailing :line, because that segment is not a candidate here.
 func blockedScopeLineFile(head string) (string, bool) {
 	locs := blockedLineCandRE.FindAllStringIndex(head, -1)
 	pick := -1
 	for i, loc := range locs {
-		if loc[1] == len(head) || head[loc[1]] == ',' || head[loc[1]] == '`' {
+		if loc[1] == len(head) || head[loc[1]] == ',' || head[loc[1]] == '`' || head[loc[1]] == ' ' || head[loc[1]] == '\t' {
 			pick = i
 			break
-		}
-	}
-	if pick < 0 {
-		for i, loc := range locs {
-			if loc[1] < len(head) && (head[loc[1]] == ' ' || head[loc[1]] == '\t') {
-				pick = i
-				break
-			}
 		}
 	}
 	if pick < 0 {
@@ -132,10 +196,10 @@ func blockedScopeLineFile(head string) (string, bool) {
 // separator only a trailing `:<line>` at the end anchors a spaced
 // path, and the first-token form keeps the no-dash spelling parsed
 // before. With a separator the `:<line>` boundary is the first
-// candidate followed by a comma, a backtick or the end of the head
-// (so a comma list keeps its first path), falling back to the first
-// candidate followed by a space (so extra words after the `:line`
-// keep the file parsed before). A trailing comma or backtick after
+// candidate in head order followed by a comma, a backtick, a space,
+// a tab or the end of the head (SOH-755), so a comma list keeps its
+// first path and extra words after the `:line` never move the
+// boundary to a later candidate. A trailing comma or backtick after
 // the `:line` (or at the end of the head) is stripped before the line.
 func blockedScopeFile(rest string) (string, bool) {
 	s := strings.TrimSpace(rest)
