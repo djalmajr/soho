@@ -106,17 +106,17 @@ func gcCollectListingFor(svc transport.Services) gcCollectListing {
 		if term.Target.ID != "" {
 			listing.panes[term.Target.ID] = true
 		}
-		// The runtime leg also names the terminal's pane: on the legacy
-		// transport the pane list can read empty on failure while the
-		// agent list still proves the pane live, so absence from the
-		// pane list alone must not prove a tmps owner finished (F4).
+		// The runtime leg also names the terminal's pane: a pane list can
+		// read empty while the agent list still proves the pane live, so
+		// absence from the pane list alone must not prove a tmps owner
+		// finished (F4).
 		if term.PaneID != "" {
 			listing.panes[term.PaneID] = true
 		}
 	}
 	// An empty pane list beside live runtime terminals is inconsistent:
 	// every live terminal occupies a pane, so the pane read failed
-	// silently (the legacy list answers empty on failure) and absence
+	// silently and absence
 	// from it proves nothing (F4). Only live terminals count here: a
 	// listing of finished terminals alone occupies no pane, so it is
 	// treated like an empty runtime listing (SOH-746).

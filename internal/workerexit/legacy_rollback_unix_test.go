@@ -433,6 +433,7 @@ func TestLegacyGeminiPrepareLateProofRefusalsCloseHandle(t *testing.T) {
 
 func legacyRecordedIndexFixture(t *testing.T, stateDir string) *LegacyLaunch {
 	t.Helper()
+	t.Setenv(testRootPrefixEnv, "wx-test-")
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

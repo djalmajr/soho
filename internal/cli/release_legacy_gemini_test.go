@@ -100,6 +100,7 @@ func legacyProveClaim(t *testing.T, root string) {
 
 func legacyCloseFixture(t *testing.T, id workerexit.Identity, completion bool, foreground ...string) (string, string, platform.Env, transport.Services) {
 	t.Helper()
+	t.Setenv("SOHO_WORKEREXIT_TEST_PREFIX", "wx-test-")
 	env, _ := commandFixture(t)
 	state := filepath.Join(env.Get("SOHO_DIR"), "ws")
 	if err := os.MkdirAll(state, 0o700); err != nil {
