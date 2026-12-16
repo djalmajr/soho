@@ -7,6 +7,7 @@ package wait
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -362,6 +363,54 @@ func BriefHasReference(body string) bool {
 // exactly the same grammar as wait's review-response check.
 func DeclaredReview(body string) string { return declaredBriefReview(body) }
 
+// DeclaredPrevious is the previous-attempt report path declared by the
+// composed brief (SOH-618), read with exactly the same grammar as
+// declaredBriefReview reads Review:: the first Previous: line outside
+// fenced code blocks, the path between backticks when the value is quoted
+// (an unclosed quote has no previous report), else the first field; a
+// relative or malformed path has no previous report, and the first
+// declaration decides. Settle uses it only as context: a Previous: target
+// is never counted as a review and never warns about a missing review
+// header, so DeclaredReview over a Previous:-only brief stays empty.
+func DeclaredPrevious(body string) string { return declaredBriefPrevious(body) }
+
+func declaredBriefPrevious(body string) string {
+	fence := ""
+	for _, raw := range strings.Split(body, "\n") {
+		if fence != "" {
+			if close := metricsFenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
+				fence = ""
+			}
+			continue
+		}
+		if open := metricsFenceOpen.FindStringSubmatch(raw); open != nil {
+			fence = open[1]
+			continue
+		}
+		if !strings.HasPrefix(raw, "Previous:") {
+			continue
+		}
+		value := strings.TrimSpace(strings.TrimPrefix(raw, "Previous:"))
+		if value == "" {
+			return ""
+		}
+		if rest, quoted := strings.CutPrefix(value, "`"); quoted {
+			tree, _, closed := strings.Cut(rest, "`")
+			if !closed || !filepath.IsAbs(tree) {
+				return ""
+			}
+			return tree
+		}
+		if fields := strings.Fields(value); len(fields) > 0 {
+			if filepath.IsAbs(fields[0]) {
+				return fields[0]
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
 // AnalyzeReport parses a report and computes the warnings wait would print
 // now. It reads the report text and the context files, but writes nothing.
 func AnalyzeReport(ctx ReportWarningContext) ReportAnalysis {
@@ -394,6 +443,18 @@ func AnalyzeReport(ctx ReportWarningContext) ReportAnalysis {
 	out.Warnings = append(out.Warnings, warnings...)
 	if out.FindingMarks != nil {
 		out.Warnings = append(out.Warnings, FindingMarkWarnings(ctx.Agent, out.FindingMarks.Unmarked)...)
+	}
+	if ctx.Role == "implementer" || ctx.Role == "critical-implementer" {
+		// The citation root is the worker's recorded worktree (or roster
+		// cwd), never this command's cwd: same resolution as wait.
+		pointer := settledReportPointer(ctx.StateDir, ctx.Agent)
+		if root := settledCitationRoot(ctx.StateDir, ctx.Agent, ctx.Report, pointer, ctx.Env); root != "" {
+			out.Warnings = append(out.Warnings, CitationWarnings(ctx.Agent, ctx.Text, root)...)
+		}
+	}
+	if ctx.EditRole {
+		extra := BlockedOwnedWarnings(ctx.Agent, ctx.Text, OwnedFilesFromBrief(composedBriefBody(ctx.StateDir, ctx.Report)))
+		out.Warnings = append(out.Warnings, extra...)
 	}
 
 	body := composedBriefBody(ctx.StateDir, ctx.Report)

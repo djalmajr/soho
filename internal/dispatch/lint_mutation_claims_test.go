@@ -36,6 +36,7 @@ func mutationClaimBrief(typ, expected, mutations string) string {
 		"# Owned files\ninternal/dispatch/lint.go\n" +
 		"# Forbidden\nDo not commit/push.\n" +
 		"# Report\nWrite it.\n" +
+		"## Checklist\n- [ ] one\n" +
 		own +
 		"# Mutations\n" + mutations + "\n"
 }

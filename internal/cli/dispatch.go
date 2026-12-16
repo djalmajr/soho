@@ -751,6 +751,25 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		core.DieFriction("could not read brief: "+brief, 2, frictionLogPath, "dispatch")
 	}
 	briefRaw := platform.DecodeText(briefBytes)
+	// SOH-427: expand "- inherit: <path>" Owned directives textually,
+	// before composing, so every consumer of the composed brief (the
+	// audit, scope readers) sees plain paths and the shared Owned reader
+	// stays untouched. A target that cannot be read or has no entries
+	// drops its directive line: under brief_lint=warn dispatch warns and
+	// sends, under strict it refuses with exit 2 before any send.
+	{
+		aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
+		expanded, inheritWarnings, inheritFailures := dispatch.ExpandInheritOwned(brief, briefRaw, aliases)
+		briefRaw = expanded
+		if mode := core.Cfg(ctx, "brief_lint", "warn", env); mode != "off" {
+			if mode == "strict" && len(inheritFailures) > 0 {
+				core.DieFriction(strings.Join(inheritFailures, "; ")+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+			}
+			for _, warning := range inheritWarnings {
+				core.Warn(warning, frictionLogPath, "dispatch")
+			}
+		}
+	}
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
 	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
@@ -837,9 +856,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	var amendmentBody string
 	if amend {
 		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
-		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody)})
+		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody), ExpandedBody: briefRaw})
 	} else {
-		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env))
+		lintOptions := dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env)
+		lintOptions.ExpandedBody = briefRaw
+		findings = dispatch.BriefLintFindings(brief, ctx, env, lintOptions)
 	}
 	if findings.Mode != "off" {
 		for _, w := range findings.Warnings {
@@ -1186,6 +1207,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	prompt := composition.Prompt
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
+	prompt = dispatchPreviousPrompt(prompt, briefRaw)
 	if port := core.RosterE2EPort(cols); port != "" {
 		prompt += "\nUse E2E_PORT=" + port + " (already exported in your shell) for any local server or e2e run; never the project's default port.\n"
 	}
@@ -3131,6 +3153,22 @@ func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *js
 	}
 	return writeReportPointer(lastPath, string(priorLast))
 }
+
+// dispatchPreviousPrompt attaches a Previous: declaration (SOH-618) to
+// the composed prompt as context: the worker's own earlier report for a
+// retry brief, named so the worker reads it in full. It is context only,
+// never a review to answer — settle counts no Review responses from it
+// and warns nothing about its missing review header. A brief without a
+// valid absolute Previous: line (or with Review: alone) keeps its prompt
+// byte-identical.
+func dispatchPreviousPrompt(prompt, body string) string {
+	previous := dispatch.DeclaredPrevious(body)
+	if previous == "" {
+		return prompt
+	}
+	return prompt + "\nPrevious attempt report (context only, not a review to answer): " + previous + "\n"
+}
+
 func writeDispatchError(agent, role, kind, composed, report, taskReport, sd, raw string, code int, warning string) int {
 	obj := jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "composed_prompt", composed, "report", report, "task_report", taskReport, "report_exists", false, "raw", raw)
 	markReportVolatile(obj, report, sd)
@@ -3608,7 +3646,7 @@ func emitDispatchResult(agent, role, kind, composed, report, taskReport, status 
 		out.Set("amend", true)
 	}
 	if last != nil {
-		for _, key := range []string{"dialog", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "ruled_out", "idle_alerts", "behavior_changes_omitted"} {
+		for _, key := range []string{"dialog", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "decisions", "ruled_out", "idle_alerts", "behavior_changes_omitted"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}
@@ -4654,7 +4692,9 @@ func concreteOwnedPaths(body string, aliases map[string][]string) []string {
 
 // ownedItemValues is the value list of one Owned item: the shared grammar
 // for an item with a backticked note (backticked paths, or its first plain
-// token), or, with concrete, every remaining backticked span as written and a
+// token), through gittree.OwnedItemPaths, which applies the lint's anchored
+// rule — a span inside a parenthesized note, or after prose that opens the
+// item, names no path here either — or, with concrete, every remaining backticked span as written and a
 // plain list item as one value, which is the contract ownedPathsIn had on the
 // base. A line without any backticked span keeps the base plain list-item
 // tokenizer, including every path before or after a prose qualifier.
@@ -4671,6 +4711,12 @@ func ownedItemValues(line, item string, quoted []string, spans int, tree string,
 			return gittree.OwnedPlainPaths(item)
 		}
 		return nil
+	}
+	// Bullet items read with the lint's anchored rule, like the audit;
+	// plain section lines keep the wide reader the historical bare-
+	// identifier assignment cases pin (SOH-593/F1).
+	if regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`).MatchString(line) {
+		return gittree.OwnedItemPathsAnchored(item, quoted, tree, nil)
 	}
 	return gittree.OwnedItemPaths(item, quoted, tree, nil)
 }

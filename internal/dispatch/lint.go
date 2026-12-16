@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -30,6 +31,10 @@ var briefSectionHeadings = map[string][]string{
 	"Owned files":     {"Owned files", "Owned"},
 	"Forbidden":       {"Forbidden", "Non-goals", "Constraints"},
 	"Report":          {"Report"},
+	// SOH-568: Checklist is a recognized section for heading matching and
+	// configured aliases, but it is not in lintSectionOrder: a missing
+	// Checklist warns (see BriefLintFindings), it never refuses.
+	"Checklist": {"Checklist"},
 }
 
 var briefSectionPortugueseHeadings = map[string][]string{
@@ -38,6 +43,7 @@ var briefSectionPortugueseHeadings = map[string][]string{
 	"Owned files":     {"Arquivos"},
 	"Forbidden":       {"Proibido", "Proibidos", "Fora do escopo", "Restrições"},
 	"Report":          {"Relatório"},
+	"Checklist":       {"Lista de tarefas"},
 }
 
 var lintSectionOrder = []string{"Goal", "Expected result", "Owned files", "Forbidden", "Report"}
@@ -77,6 +83,14 @@ type BriefLintOptions struct {
 	// InheritedWorktree is the tree of the original brief, for an amendment:
 	// one that declares no Worktree: line of its own keeps the original's.
 	InheritedWorktree string
+	// Role is the dispatched role name (SOH-400): the credentials-channel
+	// check keys on it, never on the brief title.
+	Role string
+	// ExpandedBody, when set by dispatch, is the brief text after
+	// ExpandInheritOwned replaced every "- inherit: <path>" directive by
+	// the target's entries; the lint then measures and checks that text
+	// instead of the file, so the slice size counts the expanded entries.
+	ExpandedBody string
 }
 
 // BriefLintResult is the diagnostic payload shared by lint and dispatch.
@@ -121,7 +135,9 @@ func ParseBriefLintAliases(value string) (map[string][]string, []string) {
 			}
 		}
 		valid := false
-		for _, section := range lintSectionOrder {
+		// Checklist (SOH-568) is aliasable like the lint sections even
+		// though it never joins the missing-section refusal list.
+		for _, section := range append(slices.Clone(lintSectionOrder), "Checklist") {
 			if name == section {
 				valid = true
 				break
@@ -221,7 +237,10 @@ func BriefMissingSections(body string, readOnly bool, aliases map[string][]strin
 	}
 	var missing strings.Builder
 	for _, label := range checks {
-		if !hasBriefSectionHeading(body, label, aliases) && !(label == "Forbidden" && hasForbiddenLabel(body)) {
+		// SOH-593: a read-only role's Questions/Perguntas or What to check/
+		// O que conferir section satisfies Expected result for that role
+		// only; an edit role still needs the real heading.
+		if !hasBriefSectionHeading(body, label, aliases) && !(label == "Forbidden" && hasForbiddenLabel(body)) && !(label == "Expected result" && readOnly && hasReadOnlyExpectedResultHeading(body)) {
 			fmt.Fprintf(&missing, " [%s]", label)
 		}
 	}
@@ -245,33 +264,11 @@ func MissingSectionsReasons(missing string) string {
 	return strings.Join(reasons, "; ")
 }
 
-// missingAcceptedHeadings renders only standard missing sections, deduplicated
-// using the same normalization as heading matching.
-func missingAcceptedHeadings(missing string, aliases map[string][]string) string {
-	var sections []string
-	for _, match := range missingSectionPattern.FindAllStringSubmatch(missing, -1) {
-		label := match[1]
-		if _, ok := briefSectionHeadings[label]; !ok {
-			continue
-		}
-		seen := map[string]bool{}
-		var headings []string
-		for _, group := range [][]string{briefSectionHeadings[label], briefSectionPortugueseHeadings[label], aliases[label]} {
-			for _, heading := range group {
-				key := normalizeBriefHeading(heading)
-				if key != "" && !seen[key] {
-					seen[key] = true
-					headings = append(headings, heading)
-				}
-			}
-		}
-		sections = append(sections, label+": "+strings.Join(headings, ", "))
-	}
-	if len(sections) == 0 {
-		return ""
-	}
-	return "accepted headings: " + strings.Join(sections, "; ") + "; add your own with brief_lint_aliases=<Section>=<Heading>|<Heading>"
-}
+// SOH-593: the missing-section warning stays one line: it names the
+// missing sections and the command that lists the accepted headings
+// (`soho lint --aliases`, BriefAcceptedHeadings) instead of spelling the
+// whole alias list out on every brief.
+const missingAcceptedHeadingsHint = "accepted headings: soho lint --aliases lists them"
 
 // FailureMatrixMissing checks only a level 1-3 Failure matrix section.
 func FailureMatrixMissing(body string) []string {
@@ -479,6 +476,59 @@ func isIdentifierByte(b byte) bool {
 	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+// sohoForbiddenPathPatterns are the denial phrases (already in the
+// normalized heading form: lowercased, marks stripped) that deny a path
+// soho needs itself — the mutation-copy location under /tmp or TMPDIR,
+// anything outside the worktree, or temporaries confined to .tmp.
+var sohoForbiddenPathPatterns = []string{
+	"/tmp", "tmpdir", "outside the worktree", "fora do worktree",
+	"nunca /tmp", "so em .tmp", "only in .tmp", "somente em .tmp",
+}
+
+// sohoForbiddenPathsWarning is the SOH-602 lint: one warning, naming the
+// exception the composed prompt's paths block already grants, when a
+// Forbidden line (in the Forbidden section or a Forbidden label line,
+// never a fenced example) denies one of those paths. The brief text is
+// untrusted input here: the scan only ever warns.
+func sohoForbiddenPathsWarning(brief, body string, aliases map[string][]string) string {
+	lines := strings.Split(body, "\n")
+	mask := briefFenceMask(lines)
+	inForbidden, level := false, 0
+	for i, line := range lines {
+		if mask[i] {
+			continue
+		}
+		if title, ok := briefHeadingTitle(line); ok {
+			lv := briefHeadingLevel(line)
+			if BriefSectionTitleMatches(title, "Forbidden", aliases) {
+				inForbidden, level = true, lv
+				continue
+			}
+			if inForbidden && lv <= level {
+				inForbidden = false
+			}
+		}
+		candidate := inForbidden
+		if !candidate {
+			negative, _, _ := ownedLabel(line)
+			candidate = negative
+		}
+		if !candidate {
+			continue
+		}
+		// The copies the paths block grants live under the resolved
+		// copies_dir or TMPDIR; a line confining temporaries to .tmp or
+		// banning /tmp, TMPDIR or outside-the-worktree denies them.
+		normalized := normalizeBriefHeading(line)
+		for _, pattern := range sohoForbiddenPathPatterns {
+			if strings.Contains(normalized, pattern) {
+				return fmt.Sprintf("brief %s: a Forbidden line denies a path soho needs (/tmp, TMPDIR or outside the worktree); the composed prompt already allows the report directory, mutation copies and `.tmp/<task>/` inside the worktree whatever Forbidden says", brief)
+			}
+		}
+	}
+	return ""
+}
+
 // BriefLintFindings computes the diagnostics used by both lint and dispatch.
 // LintTree is the tree a brief's Owned paths resolve against: the first
 // existing directory among the brief's declared Worktree, the inherited
@@ -515,6 +565,9 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		bodyBytes = nil
 	}
 	body := strings.ToValidUTF8(string(bodyBytes), "\uFFFD")
+	if options.ExpandedBody != "" {
+		body = options.ExpandedBody
+	}
 	// The first candidate that is an existing directory is the tree: a
 	// stale declared Worktree falls through to the worker's own directory,
 	// the one dispatch records (R587).
@@ -527,6 +580,9 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	var sliceFacts *sliceSizeFacts
 	if !options.ReadOnly && !options.PathsOnly {
 		facts := briefSliceSizeFacts(body, aliases, lintTree)
+		if options.ExpandedBody == "" {
+			facts = adjustSliceFactsForInherit(body, aliases, lintTree, facts)
+		}
 		sliceFacts = &facts
 		sidecarSliceRecord = &sliceSizeRecord{Paths: facts.Paths, Dirs: facts.Dirs}
 	} else {
@@ -543,7 +599,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	for _, item := range ignored {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("brief_lint_aliases: ignored '%s' (use Section=Heading|Heading)", item))
 	}
-	// A path with spaces in Worktree: or Review: is read only up to its
+	// A path with spaces in Worktree:, Review: or Previous: is read only up to its
 	// first field. Say so when the full path names something real and the
 	// first field does not; the parsed value is unchanged and this is never
 	// a strict refusal.
@@ -562,6 +618,18 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		result.Warnings = append(result.Warnings, warning)
 	}
 	result.MissingMessage = strings.Join(referenceLintFindings(body, env), "; ")
+	// SOH-427: an "- inherit: <path>" directive is checked, not expanded,
+	// here: the target must exist as a regular file under the limit and
+	// carry Owned entries. Dispatch expands a valid directive before
+	// composing and passes that text as ExpandedBody, so it never
+	// re-checks one. The fault rides the MissingMessage channel: warn
+	// warns, strict refuses with exit 2 and nothing is sent.
+	for _, problem := range inheritValidationProblems(brief, body, aliases) {
+		if result.MissingMessage != "" {
+			result.MissingMessage += "; "
+		}
+		result.MissingMessage += problem
+	}
 	// SOH-587 (decision 4): a malformed Verify: line is a fault like the
 	// malformed Reference: ones above — warn warns, strict refuses. A
 	// whole-suite Verify command is a warning that never refuses,
@@ -600,6 +668,12 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// return above runs nothing, a read-only role runs nothing (it owns no
 	// files to check against) and an amendment keeps the original brief's
 	// scope.
+	// SOH-599: the Round trip: and Oracle: warnings (brief_oracle_lint.go):
+	// warnings only, never a refusal, strict included; brief_lint=off
+	// already returned above.
+	if !options.ReadOnly && !options.PathsOnly {
+		result.Warnings = append(result.Warnings, briefOracleWarnings(brief, body, aliases)...)
+	}
 	if !options.ReadOnly && !options.PathsOnly {
 		scopeWarnings, scopeMissing := scopeLint(brief, body, aliases, lintTree, env)
 		result.Warnings = append(result.Warnings, scopeWarnings...)
@@ -664,7 +738,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// is the way to own nothing, so only a section with none of the three
 	// warns; an empty section warns too. This one is a strict refusal, unlike
 	// the per-item warnings above.
-	if !options.ReadOnly && ownedLines != nil && !gittree.InheritsPrevious(body) && !gittree.OwnedSectionDeclaresScope(ownedLines, lintTree) {
+	if !options.ReadOnly && ownedLines != nil && !gittree.InheritsPrevious(body) && len(inheritPathDirectives(body, aliases)) == 0 && !gittree.OwnedSectionDeclaresScopeAnchored(ownedLines, lintTree) {
 		message := fmt.Sprintf("brief %s: Owned files names no path; list paths or globs, write '- inherit: previous brief', or write '- None.' when the slice edits no file", brief)
 		result.Warnings = append(result.Warnings, message)
 		result.UnseenPaths = append(result.UnseenPaths, message)
@@ -713,6 +787,25 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// The per-Type section warnings are for edit roles only (the PathsOnly
 	// amendment already returned above); they never join the refusal
 	// message, even in strict mode.
+	if !options.ReadOnly && !hasBriefSectionHeading(body, "Checklist", aliases) {
+		// SOH-568: an edit-role brief without a Checklist section still
+		// warns — the composed prompt adds the worker's native checklist
+		// line — but it never refuses, brief_lint=strict included, so the
+		// warning stays off the MissingMessage/UnseenPaths channels.
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has no '## Checklist' section: the composed prompt adds the worker's native checklist line; add the section to list the items yourself", brief))
+	}
+	// SOH-602: a Forbidden line that denies a path soho needs warns once,
+	// naming the exception the composed prompt's paths block already
+	// grants. Warning only, for edit and read-only roles alike.
+	if warning := sohoForbiddenPathsWarning(brief, body, aliases); warning != "" {
+		result.Warnings = append(result.Warnings, warning)
+	}
+	// SOH-542: a Type: docs brief names its canonical sources so each
+	// legal, license or product term can be checked at the source.
+	// Warning only, for edit and read-only roles alike, never a refusal.
+	if BriefType(body) == "docs" && !hasCanonicalSourcesLine(body) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has Type: docs and no 'Canonical sources:' line: name the canonical source of each legal, license or product term (LICENSE, legal pages, i18n, code)", brief))
+	}
 	if !options.ReadOnly {
 		result.Warnings = append(result.Warnings, TypeSectionWarnings(brief, body)...)
 		// SOH-530: for the same edit-role briefs whose Type: requires a
@@ -721,6 +814,11 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		// section warnings above: the warnings channel, never the refusal.
 		result.Warnings = append(result.Warnings, mutationClaimWarnings(brief, body, aliases)...)
 	}
+	// SOH-400: a validator brief naming login, sign-up or accounts warns
+	// once when it has no Credentials: channel line. Warnings only, for
+	// the read-only validator too: never the refusal message, not even
+	// under strict.
+	result.Warnings = append(result.Warnings, CredentialsWarnings(brief, body, options.Role)...)
 	// A Review: line the wait cannot answer from: a relative or malformed
 	// path (absent to the wait) or a file that does not exist. It is a
 	// warning, never a refusal — the wait simply skips the check.
@@ -729,6 +827,18 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Review: line that is not an absolute path: %s", brief, text.SanitizeCause(value)))
 		} else if _, statErr := os.Stat(value); statErr != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Review: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
+		}
+	}
+	// SOH-618: a Previous: line carries the worker's own earlier report as
+	// context for a retry. It follows the Review: grammar and the same
+	// warning contract — a relative or malformed path, or a file that does
+	// not exist, warns and never refuses — but settle never treats it as a
+	// review, so no Review responses are counted from it.
+	if value, found := declaredPreviousValue(body); found {
+		if !filepath.IsAbs(value) {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Previous: line that is not an absolute path: %s", brief, text.SanitizeCause(value)))
+		} else if _, statErr := os.Stat(value); statErr != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Previous: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
 		}
 	}
 	// SOH-534: an edit-role fix brief (one that declares a Review: line)
@@ -767,8 +877,8 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	if reasons := MissingSectionsReasons(missingList); reasons != "" {
 		message += " — " + reasons
 	}
-	if accepted := missingAcceptedHeadings(missing, aliases); accepted != "" {
-		message += " — " + accepted
+	if hasStandardMissingSection(missing) {
+		message += " — " + missingAcceptedHeadingsHint
 	}
 	if result.MissingMessage != "" {
 		result.MissingMessage += "; "
@@ -827,6 +937,52 @@ func mutationClaimWarnings(briefPath, body string, aliases map[string][]string) 
 	return out
 }
 
+// declaredPreviousValue returns the value of the first Previous: line
+// outside fenced code blocks, read the way declaredReviewValue reads
+// Review:: the path between backticks when the value starts with one (an
+// unclosed quote is absent), else the first field. It applies no
+// absoluteness check; that is the caller's decision. found is true when a
+// Previous: line was present.
+func declaredPreviousValue(body string) (value string, found bool) {
+	lines := strings.Split(body, "\n")
+	fenced := briefFenceMask(lines)
+	for i, line := range lines {
+		if fenced[i] || !strings.HasPrefix(line, "Previous:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "Previous:"))
+		if raw == "" {
+			return "", true
+		}
+		if rest, quoted := strings.CutPrefix(raw, "`"); quoted {
+			tree, _, closed := strings.Cut(rest, "`")
+			if !closed {
+				return "", true
+			}
+			return tree, true
+		}
+		if fields := strings.Fields(raw); len(fields) > 0 {
+			return fields[0], true
+		}
+		return "", true
+	}
+	return "", false
+}
+
+// DeclaredPrevious returns the absolute path in the first Previous: line
+// outside fenced code blocks, read the way DeclaredReview reads Review::
+// the path between backticks when the value is quoted, else the first
+// field. A relative or malformed path has no previous report, and the
+// first declaration decides. SOH-618: the previous report is context for
+// a retry, never a review to answer.
+func DeclaredPrevious(body string) string {
+	value, _ := declaredPreviousValue(body)
+	if filepath.IsAbs(value) {
+		return value
+	}
+	return ""
+}
+
 // spacedPathHints names the one-line correction for an unquoted Worktree:
 // or Review: value whose full path exists while its first field does not.
 // The two fields keep their grammar: a quoted value is already whole, and
@@ -835,7 +991,7 @@ func spacedPathHints(brief, body string) []string {
 	lines := strings.Split(body, "\n")
 	fenced := briefFenceMask(lines)
 	hints := []string{}
-	for _, field := range []string{"Worktree", "Review"} {
+	for _, field := range []string{"Worktree", "Review", "Previous"} {
 		prefix := field + ":"
 		seen := false
 		for i, line := range lines {
@@ -1224,9 +1380,21 @@ func briefHeadingLevel(line string) int {
 // channel. When git cannot list the tree, the check falls back to the
 // historical root stat warning, which never refuses. A file at the root
 // counts as a candidate, and a directory at the root is folder scope.
-func ownedItemLintWarnings(brief, tree string, lines []string, env platform.Env) (warnings, faults []string) {
-	messages := gittree.OwnedItemLintMessages(lines, tree)
-	bareNames := gittree.OwnedBareNames(lines, tree)
+func ownedItemLintWarnings(brief, tree string, input []string, env platform.Env) (warnings, faults []string) {
+	// SOH-427: an "- inherit: <path>" directive names a brief, not a path
+	// the item readers can tokenize; inheritValidationProblems checks it.
+	var lines []string
+	for _, line := range input {
+		if _, isPath, _ := parseInheritLine(line); isPath {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	// SOH-593: the lint reads an item's backticked path only when the item
+	// is anchored by a path at its start; a backticked name inside a
+	// parenthesized note (or after prose) is not a path item.
+	messages := gittree.OwnedItemLintMessagesAnchored(lines, tree)
+	bareNames := gittree.OwnedBareNamesAnchored(lines, tree)
 	warnings = make([]string, 0, len(messages)+len(bareNames))
 	for _, message := range messages {
 		warnings = append(warnings, fmt.Sprintf("brief %s: Owned files item %s", brief, message))
@@ -1405,12 +1573,12 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 	// already authorized. '- None.' is not inheritance: it keeps comparing
 	// as the empty scope.
 	if gittree.InheritsPrevious(body) {
-		if len(scope.Queries) > 0 || len(scope.Removes) > 0 {
+		if len(scope.Queries) > 0 || len(scope.Removes) > 0 || len(scope.Changes) > 0 {
 			warnings = append(warnings, "Scope query not compared: Owned files inherits the previous brief")
 		}
 		return warnings, missing
 	}
-	if lintTree == "" || (len(scope.Queries) == 0 && len(scope.Removes) == 0) {
+	if lintTree == "" || (len(scope.Queries) == 0 && len(scope.Removes) == 0 && len(scope.Changes) == 0) {
 		// Without a known tree there is nowhere to run the queries; the
 		// Owned item warnings stay silent the same way.
 		return warnings, missing
@@ -1433,22 +1601,39 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 			missing = append(missing, fmt.Sprintf("Scope query line %d finds %d path(s) outside Owned files: %s", q.Line, len(outside), scopeListPaths(outside)))
 		}
 	}
+	// SOH-599: Changes: probes like Removes: (same bounded git grep, same
+	// budget) but the fault names Changes: and says "is used" — the
+	// identifier's semantics changed, it was not removed.
+	type identProbe struct {
+		kind  string
+		ident string
+		verb  string
+	}
+	var probes []identProbe
 	for _, r := range scope.Removes {
 		for _, ident := range r.Identifiers {
-			timeout, ok := budget.allow()
-			if !ok {
-				continue
-			}
-			result := runScopeQuery(env, lintTree, []string{"grep", "-l", "-z", "-F", "-e", ident}, timeout)
-			if result.Stopped != "" {
-				warnings = append(warnings, fmt.Sprintf("Removes '%s' stopped at %s", ident, result.Stopped))
-			}
-			if result.GitErr != "" {
-				warnings = append(warnings, fmt.Sprintf("Removes '%s': git failed: %s", ident, result.GitErr))
-			}
-			if outside := scopeOutsideOwned(result.Paths, owned); len(outside) > 0 {
-				missing = append(missing, fmt.Sprintf("Removes '%s' is still used in %d path(s) outside Owned files: %s", ident, len(outside), scopeListPaths(outside)))
-			}
+			probes = append(probes, identProbe{"Removes", ident, "is still used"})
+		}
+	}
+	for _, c := range scope.Changes {
+		for _, ident := range c.Identifiers {
+			probes = append(probes, identProbe{"Changes", ident, "is used"})
+		}
+	}
+	for _, probe := range probes {
+		timeout, ok := budget.allow()
+		if !ok {
+			continue
+		}
+		result := runScopeQuery(env, lintTree, []string{"grep", "-l", "-z", "-F", "-e", probe.ident}, timeout)
+		if result.Stopped != "" {
+			warnings = append(warnings, fmt.Sprintf("%s '%s' stopped at %s", probe.kind, probe.ident, result.Stopped))
+		}
+		if result.GitErr != "" {
+			warnings = append(warnings, fmt.Sprintf("%s '%s': git failed: %s", probe.kind, probe.ident, result.GitErr))
+		}
+		if outside := scopeOutsideOwned(result.Paths, owned); len(outside) > 0 {
+			missing = append(missing, fmt.Sprintf("%s '%s' %s in %d path(s) outside Owned files: %s", probe.kind, probe.ident, probe.verb, len(outside), scopeListPaths(outside)))
 		}
 	}
 	if budget.stopped {

@@ -414,6 +414,11 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 			if res := svc.Runtime.CheckCaller(context.Background(), transport.Call{}).Value; res.State == string(herdr.CallerMismatch) {
 				if res.Reason == herdr.CallerReasonSharedCodexExecutor {
 					s.Warning("Herdr context invalid: " + core.SharedCodexCallerDescription(res.Pane, res.CodexSession, res.ShownIn))
+				} else if core.IsNativeCallerReason(res.Reason) {
+					// SOH-224 F1: a native mismatch repeats the gate's
+					// HC_TERMINAL_ID line; the legacy inherited-HERDR_*
+					// remedy cannot work on hc.
+					s.Warning(strings.TrimSpace(core.CallerMismatchLine(herdr.CallerCheck{State: herdr.CallerMismatch, Pane: res.Pane, ShellPID: res.ShellPID, Reason: res.Reason, ShownIn: res.ShownIn})))
 				} else {
 					s.Warning(fmt.Sprintf("Herdr context invalid: HERDR_PANE_ID='%s' is live but this process does not run in it (its process tree does not reach shell pid %d); fix the inherited HERDR_* environment", res.Pane, res.ShellPID))
 				}
@@ -471,6 +476,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	if core.TransportMode(ctx, env) == "hc" {
 		doctorHcTransport(env, s)
 	}
+	doctorWindowsUnsupervised(s, runtime.GOOS)
 	home := platform.HomeDir(platform.Current(), env)
 	doctorSohoSkill(env, s)
 	skill := ""
@@ -548,6 +554,11 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	}
 	for _, key := range core.PersistedOrchestratorModelKeys(ctx, env) {
 		s.Warning(key + ": the orchestrator model position was used only by the retired role 'sub-orchestrator'; drop this key")
+	}
+	// SOH-633: an invalid worker.hooks_off value, or the checklist hook
+	// turned off for an edit role.
+	for _, w := range hooksOffWarnings(ctx, env) {
+		s.Warning(w)
 	}
 	declared, warnings := kinds.OwnProviderDoctorLines(ctx, env, cwd)
 	for _, w := range warnings {
@@ -698,7 +709,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// With lanes off, a configured Pi documenter can spawn with the role's
 	// default mcp: none even when no other effective role uses Pi. Keep the
 	// informational usedKinds list and its planner exclusion untouched.
-	if !piUsed && !core.LanesEnabled(ctx, env) && core.ResolvedRoleKind("documenter", ctx, env, cwd) == "pi" {
+	if !piUsed && !core.LanesEnabled(ctx, env) && doctorDocumenterUsesPi(ctx, env, cwd) {
 		piUsed = true
 	}
 	if standalone && piUsed {
@@ -1227,7 +1238,7 @@ func usedKinds(ctx *core.Config, env platform.Env, cwd string) []string {
 					continue
 				}
 				seen[n] = true
-				if v := core.ResolvedRoleKind(n, ctx, env, cwd); v != "" {
+				if v := core.ResolveRoleSettings(n, ctx, env, cwd, core.RoleFlags{}).Kind; v != "" {
 					set[v] = true
 				}
 			}
@@ -1239,6 +1250,13 @@ func usedKinds(ctx *core.Config, env platform.Env, cwd string) []string {
 	}
 	textutil.SortUTF16(out)
 	return out
+}
+
+// doctorDocumenterUsesPi reports whether the documenter resolves to pi
+// with lanes off, through the same effective-kind resolution spawn uses
+// (a distributed frontmatter kind yields to lane.build.kind, SOH-507).
+func doctorDocumenterUsesPi(ctx *core.Config, env platform.Env, cwd string) bool {
+	return core.ResolveRoleSettings("documenter", ctx, env, cwd, core.RoleFlags{}).Kind == "pi"
 }
 
 func doctorCanRepairPreset(dest, where string, env platform.Env, cwd string) bool {
@@ -1668,6 +1686,29 @@ func doctorFeedback(ctx *core.Config, env platform.Env, s *Say) {
 	}
 }
 
+// doctorConfigKeyPresent reports whether a config key is set for doctor's
+// args-key choices: a non-empty effective value (the environment counts,
+// an empty environment value reads as absent everywhere), or a loaded
+// layer naming the key even with an empty value. That mirrors spawn's
+// configLayerPresent (SOH-567): a present-but-empty role.<role>.args
+// suppresses lane.<lane>.args, so doctor must not fall back to the lane
+// key behind it. A hand-built Config without Layers keeps the legacy
+// empty-means-absent reading of its entries, as spawn does.
+func doctorConfigKeyPresent(ctx *core.Config, normalized string, env platform.Env) bool {
+	if ctx == nil {
+		return false
+	}
+	if core.Cfg(ctx, normalized, "", env) != "" {
+		return true
+	}
+	for i := len(ctx.Layers) - 1; i >= 0; i-- {
+		if _, ok := ctx.Layers[i].Entries[normalized]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func doctorRoleOverrides(lane string, roles []string, ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	seen := map[string]bool{}
 	for _, role := range roles {
@@ -1681,7 +1722,7 @@ func doctorRoleOverrides(lane string, roles []string, ctx *core.Config, env plat
 		}
 		roleArgs := "role." + role + ".args"
 		groupArgs := "lane." + lane + ".args"
-		if core.Cfg(ctx, core.NormalizeKey(roleArgs), "", env) != "" && core.Cfg(ctx, core.NormalizeKey(groupArgs), "", env) != "" {
+		if doctorConfigKeyPresent(ctx, core.NormalizeKey(roleArgs), env) && core.Cfg(ctx, core.NormalizeKey(groupArgs), "", env) != "" {
 			printRoleOverride(roleArgs, groupArgs, ctx, env, s)
 		}
 		laneKind := core.Cfg(ctx, core.LaneKey(lane, "kind"), "", env)
@@ -1910,7 +1951,7 @@ func doctorCodexNetwork(ctx *core.Config, env platform.Env, cwd string, s *Say) 
 		args := spawn.ConfigNativeArgs("codex", res.Lane, role, ctx, env, cwd, nil)
 		if len(dispatch.SandboxNotes("codex", args, res.Approvals)) > 1 {
 			key := "role." + role + ".args"
-			if res.Lane != "" && core.Cfg(ctx, core.NormalizeKey(key), "", env) == "" {
+			if res.Lane != "" && !doctorConfigKeyPresent(ctx, core.NormalizeKey(key), env) {
 				key = "lane." + res.Lane + ".args"
 			}
 			s.Warning(fmt.Sprintf("config: %s runs on codex without network: it cannot open a local port, so the UI and e2e tests do not run (listen EPERM); set %s=-c sandbox_workspace_write.network_access=true, or run the e2e yourself", role, key))
@@ -2134,9 +2175,28 @@ func doctorWorkerCwds(ctx *core.Config, svc transport.Services, env platform.Env
 // suggestion of copies_dir.go, the project-only warning below and the
 // socket-path length check on the effective copies root.
 func doctorCopiesDirAdvice(ctx *core.Config, env platform.Env, cwd string, s *Say) {
-	doctorCopiesDir(ctx, env, s)
+	doctorCopiesDir(ctx, env, cwd, s)
 	doctorCopiesDirProjectOnly(ctx, env, s)
 	doctorCopiesSocket(ctx, env, cwd, s)
+}
+
+// windowsUnsupervisedWarning is the one-line SOH-549 warning text for a
+// platform, or "" where worker-exit supervision exists: on Windows the
+// supervised kinds run without a launch receipt or cooperative close.
+func windowsUnsupervisedWarning(goos string) string {
+	if goos != "windows" {
+		return ""
+	}
+	return "on Windows workers run without worker-exit supervision: no launch receipt and no cooperative close when the worker exits"
+}
+
+// doctorWindowsUnsupervised warns once (one line) on Windows that workers
+// run unsupervised there (SOH-549), like doctorCopiesSocket receives its
+// GOOS from the caller seam.
+func doctorWindowsUnsupervised(s *Say, goos string) {
+	if warning := windowsUnsupervisedWarning(goos); warning != "" {
+		s.Warning(warning)
+	}
 }
 
 // doctorCopiesSocket warns once when the effective copies root
@@ -2283,30 +2343,53 @@ func doctorProcessName(name string) string {
 	return clean
 }
 
-// doctorNativeOrphanChildren warns once per live hc terminal that is a child
-// of this caller, runs a known assistant, has no roster row and is recorded
-// in the released-panes registry. Under hc a release without --close leaves
-// such a terminal alive with a registry row, the same row soho release
-// <name> --close needs; doctorOrphans above keeps its released-panes contract
-// unchanged.
-func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env platform.Env, cwd string, s *Say) {
+// OrphanWorkerTerminal is one live hc terminal the scan below classified
+// as a worker of the caller that left the roster: a child of the caller,
+// running a known assistant, with no roster row. Registered says the
+// released-panes registry holds its name and address (a release without
+// --close left it alive); CwdGone says a cwd the terminal reports no
+// longer exists.
+type OrphanWorkerTerminal struct {
+	Name       string
+	PaneID     string
+	State      string
+	Registered bool
+	CwdGone    bool
+}
+
+// OrphanWorkerTerminals is the shared scan behind doctor's orphan-child
+// warnings and gc's worker-terminal sweep: live hc children of the caller
+// that run a known assistant (kinds.KindFromProgramHints) and have no
+// roster row, whether or not the released-panes registry still records
+// them. A terminal whose parent is not the caller, whose parent is
+// unknown, that runs no known assistant, or a wake- wrapper of this caller
+// is never returned. Doctor only warns from the result; gc closes only
+// the registered idle or done ones, through the release close path.
+func OrphanWorkerTerminals(ctx *core.Config, svc transport.Services, env platform.Env, cwd string) []OrphanWorkerTerminal {
 	if core.TransportMode(ctx, env) != "hc" {
-		return
+		return nil
 	}
 	caller := env.Get("HC_TERMINAL_ID")
 	if caller == "" {
-		return
+		return nil
 	}
 	listed := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{})
 	if listed.Err != nil || !listed.Valid {
-		return
+		return nil
 	}
 	// Roster and released-registry lookups are read-only; keep the
 	// top-level state-writability probe on the invocation environment.
 	readEnv := env.Clone()
 	readEnv["SOHO_NOWRITE"] = "1"
 	sd := core.StateDirPath(ctx, readEnv, cwd)
+	// An unreadable registry cannot tell a registered terminal from an
+	// unregistered one, so the scan classifies nothing rather than
+	// mislabel the reason.
+	if !releasedRegistryReadable(sd) {
+		return nil
+	}
 	seen := map[string]bool{}
+	out := []OrphanWorkerTerminal{}
 	for _, terminal := range listed.Value {
 		if terminal.PaneID == "" || seen[terminal.PaneID] || terminal.Name == "" {
 			continue
@@ -2314,19 +2397,86 @@ func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env pl
 		if !terminal.ParentKnown || terminal.Parent != caller || terminal.NativeState != "live" {
 			continue
 		}
+		if strings.HasPrefix(terminal.Name, "wake-") {
+			continue
+		}
 		if kinds.KindFromProgramHints(terminal.ProgramHints) == "" || core.RosterLine(sd, terminal.Name) != "" {
 			continue
 		}
-		if !waitpkg.ReleasedPaneRegistered(terminal.Name, terminal.PaneID, ctx, readEnv, cwd) {
+		seen[terminal.PaneID] = true
+		out = append(out, OrphanWorkerTerminal{
+			Name:       terminal.Name,
+			PaneID:     terminal.PaneID,
+			State:      terminal.State,
+			Registered: waitpkg.ReleasedPaneRegistered(terminal.Name, terminal.PaneID, ctx, readEnv, cwd),
+			CwdGone:    terminalCwdGone(terminal),
+		})
+	}
+	return out
+}
+
+// releasedRegistryReadable reports whether the released-panes registry of
+// sd can be read: a missing file reads as an empty registry, an existing
+// file that cannot be read (a directory at its path, a permission error)
+// does not.
+func releasedRegistryReadable(sd string) bool {
+	path := filepath.Join(sd, "released-panes.tsv")
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil || info.IsDir() {
+		return false
+	}
+	_, err = os.ReadFile(path)
+	return err == nil
+}
+
+// terminalCwdGone reports whether a cwd the terminal record reports (its
+// launch cwd or its foreground cwd) no longer exists. An unreported cwd
+// proves nothing.
+func terminalCwdGone(terminal transport.Terminal) bool {
+	for _, reported := range []string{terminal.Cwd, terminal.CurrentCwd} {
+		if reported == "" {
 			continue
 		}
-		seen[terminal.PaneID] = true
-		name := textutil.SanitizeCause(terminal.Name)
-		state := textutil.SanitizeCause(terminal.State)
+		if _, err := os.Stat(reported); errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// doctorNativeOrphanChildren warns once per live hc terminal that is a child
+// of this caller, runs a known assistant and has no roster row, whether or
+// not the released-panes registry still records it. Under hc a release
+// without --close leaves such a terminal alive with a registry row, the
+// same row soho release <name> --close needs; an unregistered terminal
+// gets no release suggestion, because that command would refuse it.
+// doctorOrphans above keeps its released-panes contract unchanged.
+func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env platform.Env, cwd string, s *Say) {
+	for _, child := range OrphanWorkerTerminals(ctx, svc, env, cwd) {
+		name := textutil.SanitizeCause(child.Name)
+		state := textutil.SanitizeCause(child.State)
 		if state == "" {
 			state = "null"
 		}
-		s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) is not in the roster; close it with: soho release %s --close",
-			name, textutil.SanitizeCause(terminal.PaneID), state, name))
+		pane := textutil.SanitizeCause(child.PaneID)
+		if child.Registered {
+			if child.CwdGone {
+				s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) is not in the roster (released without --close; its cwd no longer exists); close it with: soho release %s --close",
+					name, pane, state, name))
+			} else {
+				s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) is not in the roster; close it with: soho release %s --close",
+					name, pane, state, name))
+			}
+			continue
+		}
+		reason := "is not in the roster or the released registry"
+		if child.CwdGone {
+			reason += "; its cwd no longer exists"
+		}
+		s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) %s; close it by hand with: hc kill %s && hc rm %s",
+			name, pane, state, reason, pane, pane))
 	}
 }

@@ -127,6 +127,10 @@ func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeader
 	if envCount := reportscan.EnvCount(text); envCount > 0 {
 		items.Set("env", envCount)
 	}
+	// SOH-439: [decision] items count apart in the metrics items too.
+	if decisionCount := reportscan.DecisionCount(text); decisionCount > 0 {
+		items.Set("decisions", decisionCount)
+	}
 	if header != nil {
 		// The origin counts join the line under the same condition the wait
 		// line publishes finding_marks (a header finding or a marked line);
@@ -231,7 +235,7 @@ func BriefType(body string) string {
 		}
 		value := strings.TrimSpace(strings.TrimPrefix(line, "Type:"))
 		switch value {
-		case "mechanical", "backend", "ui", "docs", "review", "security":
+		case "mechanical", "backend", "ui", "docs", "review", "security", "test":
 			return value
 		}
 		return ""

@@ -188,9 +188,10 @@ func idleSendArgv(targetID, text string) []string {
 
 // TestBackendSendGuardReady is the matching local runtime: the parser and
 // the serving enum both prove ready, and the send goes out with the ready
-// guard after exactly the two read-only probes.
+// guard after the two read-only probes and the SOH-496 selector get.
 func TestBackendSendGuardReady(t *testing.T) {
 	rules := append(probeRules("", sendHelpNew, schemaDoc(`"idle","working","ready"`, true, false)),
+		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: `{"address":"t7","name":"worker","state":"live","status":{"state":"working"}}`},
 		fakecli.Rule{Argv: readySendArgv("worker", sendPrompt), Stdout: `{"turn":3,"started":true}`})
 	env, calls := fakeHc(t, rules)
 	b := &backend{env: env, client: hc.New(env)}
@@ -198,7 +199,7 @@ func TestBackendSendGuardReady(t *testing.T) {
 	if rep.Err != nil || !rep.Valid || rep.Value != `{"turn":3,"started":true}` {
 		t.Fatalf("rep=%+v", rep)
 	}
-	want := append(idleProbesArgv(), readySendArgv("worker", sendPrompt))
+	want := append(idleProbesArgv(), []string{"get", "worker", "--json"}, readySendArgv("worker", sendPrompt))
 	wantArgv(t, calls(), want)
 }
 
@@ -295,6 +296,7 @@ func TestBackendSendGuardRefusalZeroSend(t *testing.T) {
 // the four read-only calls in order.
 func TestBackendSendMachineTargetReadyRemote(t *testing.T) {
 	rules := append(probeRules("m1", sendHelpNew, schemaDoc(`"idle","working","ready"`, true, true), schemaDoc(`"idle","working","ready"`, true, false)),
+		fakecli.Rule{Argv: []string{"get", "m1/t7", "--json"}, Stdout: `{"address":"m1/t7","name":"worker","state":"live","status":{"state":"working"}}`},
 		fakecli.Rule{Argv: readySendArgv("m1/t7", sendPrompt), Stdout: `{"turn":9,"started":true}`})
 	env, calls := fakeHc(t, rules)
 	b := &backend{env: env, client: hc.New(env)}
@@ -307,6 +309,7 @@ func TestBackendSendMachineTargetReadyRemote(t *testing.T) {
 		{"schema", "--help"},
 		{"schema", "--json"},
 		{"schema", "--on", "m1", "--json"},
+		{"get", "m1/t7", "--json"},
 		readySendArgv("m1/t7", sendPrompt),
 	}
 	wantArgv(t, calls(), want)
@@ -317,6 +320,7 @@ func TestBackendSendMachineTargetReadyRemote(t *testing.T) {
 // same probes run, and the send keeps the qualified address.
 func TestBackendSendQualifiedIDMachineTarget(t *testing.T) {
 	rules := append(probeRules("m1", sendHelpNew, schemaDoc(`"idle","working","ready"`, true, true), schemaDoc(`"idle","working","ready"`, true, false)),
+		fakecli.Rule{Argv: []string{"get", "m1/t7", "--json"}, Stdout: `{"address":"m1/t7","name":"worker","state":"live","status":{"state":"working"}}`},
 		fakecli.Rule{Argv: readySendArgv("m1/t7", sendPrompt), Stdout: `{"turn":9,"started":true}`})
 	env, calls := fakeHc(t, rules)
 	b := &backend{env: env, client: hc.New(env)}
@@ -329,6 +333,7 @@ func TestBackendSendQualifiedIDMachineTarget(t *testing.T) {
 		{"schema", "--help"},
 		{"schema", "--json"},
 		{"schema", "--on", "m1", "--json"},
+		{"get", "m1/t7", "--json"},
 		readySendArgv("m1/t7", sendPrompt),
 	}
 	wantArgv(t, calls(), want)

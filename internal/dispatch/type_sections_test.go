@@ -447,7 +447,7 @@ func TestTypeSectionWarnings(t *testing.T) {
 
 func TestBriefLintFindingsTypeSectionGating(t *testing.T) {
 	// All standard sections present, so only the new check speaks.
-	body := "Type: backend\n# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite it.\n"
+	body := "Type: backend\n# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite it.\n## Checklist\n- [ ] one\n"
 	run := func(t *testing.T, env platform.Env, options BriefLintOptions) BriefLintResult {
 		t.Helper()
 		file := filepath.Join(t.TempDir(), "brief.md")
@@ -566,5 +566,46 @@ func TestMutationsTemplateInstructionMatchesTheTemplate(t *testing.T) {
 	}
 	if got := strings.Count(string(data), "\n"+mutationsTemplateInstruction+"\n"); got != 1 {
 		t.Fatalf("template carries the Mutations instruction line %d times, want 1: update mutationsTemplateInstruction", got)
+	}
+}
+
+// SOH-443 [E1]: a `Type: test` brief needs no Risk markers section and
+// Mutations is optional, a mutant list in any section.
+func TestSoh443TestTypeNeedsNoRiskMarkersOrMutations(t *testing.T) {
+	bodies := []string{
+		"Type: test\n## Goal\nFix the flaky test.\n",
+		"Type: test\n## Expected result\n- mutant: drop the guard; the fixture must fail\n",
+		"Type: test\n## Mutations\n- mutant listed here too\n",
+	}
+	for _, body := range bodies {
+		if got := TypeSectionWarnings("brief.md", body); len(got) != 0 {
+			t.Fatalf("Type: test brief warns: %v (body %q)", got, body)
+		}
+		lines := strings.Split(body, "\n")
+		if got := firstTypeLineValue(lines, briefFenceMask(lines)); got != "test" {
+			t.Fatalf("firstTypeLineValue = %q, want test", got)
+		}
+	}
+}
+
+// SOH-443 [E2]: a `Type: backend` brief keeps its Risk markers and
+// Mutations warnings.
+func TestSoh443BackendKeepsRiskAndMutationsWarnings(t *testing.T) {
+	got := TypeSectionWarnings("brief.md", "Type: backend\n## Goal\nDo it.\n")
+	want := []string{
+		"brief brief.md has Type: backend and no '## Risk markers' section (or '## Marcadores de risco', heading level 1–3): nothing makes the slice state its risks",
+		"brief brief.md has Type: backend and no '## Mutations' section (or '## Mutações', heading level 1–3): name the mutation and the case that must fail, for each rule",
+	}
+	if !equalStringSlices(got, want) {
+		t.Fatalf("backend warnings = %q, want %q", got, want)
+	}
+}
+
+// SOH-443: a fenced `Type: test` example does not exempt the real
+// `Type: backend` line that follows it.
+func TestSoh443FencedTestTypeDoesNotExemptBackend(t *testing.T) {
+	body := "```md\nType: test\n```\nType: backend\n## Goal\nDo it.\n"
+	if got := TypeSectionWarnings("brief.md", body); len(got) != 2 {
+		t.Fatalf("fenced test then backend warnings = %q, want the 2 backend warnings", got)
 	}
 }

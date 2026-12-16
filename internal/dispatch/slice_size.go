@@ -110,32 +110,18 @@ func sliceOwnedPaths(lines []string, root string) []string {
 	return out
 }
 
-// The item grammar mirrors the gittree owned item reader (ownedItemLintTokens
-// in internal/gittree/diffreport.go), which dispatch cannot call because it is
-// unexported there: the same bullet, inherit, new-tests and no-files rules and
-// the same exported path readers.
-var (
-	sliceBulletRE   = regexp.MustCompile(`^\s*(?:[-+*]|[0-9]+[.)])\s+`)
-	sliceTokenRE    = regexp.MustCompile("`([^`\r\n]+)`")
-	sliceNewTestsRE = regexp.MustCompile(`(?i)^new (?:tests|test files)\.?$`)
-)
-
+// sliceOwnedItemTokens counts the paths of one Owned item through the
+// lint's anchored reader (gittree.OwnedItemLintTokensAnchored): the same
+// bullet, inherit, new-tests and no-files exemptions and the same anchored
+// backticked-span rule the brief lint applies, so a path the lint counts
+// is a path the slice size counts — and a parenthesized note names none
+// in both.
 func sliceOwnedItemTokens(line, root string) []string {
-	if strings.TrimSpace(line) == "- inherit: previous brief" || !sliceBulletRE.MatchString(line) {
+	tokens, skip := gittree.OwnedItemLintTokensAnchored(line, root)
+	if skip {
 		return nil
 	}
-	item := strings.TrimSpace(sliceBulletRE.ReplaceAllString(line, ""))
-	if item == "" || sliceNewTestsRE.MatchString(item) || ownedItemDeclaresNoFiles(item) {
-		return nil
-	}
-	if matches := sliceTokenRE.FindAllStringSubmatch(line, -1); len(matches) > 0 {
-		tokens := make([]string, 0, len(matches))
-		for _, m := range matches {
-			tokens = append(tokens, m[1])
-		}
-		return gittree.OwnedItemPaths(item, tokens, root, nil)
-	}
-	return gittree.OwnedPlainPaths(item)
+	return tokens
 }
 
 // sliceOwnedDirs counts the distinct directories the counted paths stand in

@@ -260,7 +260,7 @@ func TestEmptyCodeLinesDoubleBacktickSpans(t *testing.T) {
 func TestBriefLintFindingsModesAndWarnings(t *testing.T) {
 	t.Run("// JS: \"lint: emits dispatch warnings unchanged and creates no state\"", func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "brief.md")
-		if err := os.WriteFile(file, []byte("# Goal\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\n``\n"), 0o600); err != nil {
+		if err := os.WriteFile(file, []byte("# Goal\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\n``\n## Checklist\n- [ ] one\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		env := platform.Env{"SOHO_BRIEF_LINT_ALIASES": "not-an-alias"}
@@ -298,9 +298,11 @@ type lintCorpusRow struct {
 
 var unfilledPlaceholderBracket = regexp.MustCompile(` \[unfilled placeholder '[^']*' \(line [0-9]+\)\]`)
 
-// stripOwnedNoPathWarnings removes the SOH-415 Go-only warning before the
-// frozen JS corpus comparison; the corpus rows predate it and its own test
-// covers the warning and its strict refusal. Other warnings stay strict.
+// stripOwnedNoPathWarnings removes the Go-only warnings before the
+// frozen JS corpus comparison; the corpus rows predate them and their own
+// tests cover them (SOH-415 owned-no-path and its strict refusal, the
+// SOH-597 sweep, the SOH-568 checklist and the SOH-602 forbidden-paths
+// warnings). Other warnings stay strict.
 func stripOwnedNoPathWarnings(warnings []string) []string {
 	out := make([]string, 0, len(warnings))
 	for _, warning := range warnings {
@@ -310,6 +312,11 @@ func stripOwnedNoPathWarnings(warnings []string) []string {
 		// SOH-597: the sweep warning is Go-only too; the frozen JS corpus
 		// predates it, and TestSweep* covers it.
 		if strings.Contains(warning, ": asks for a sweep without a Sweep: line;") {
+			continue
+		}
+		// SOH-568/SOH-602: the checklist and forbidden-paths warnings are
+		// Go-only too; TestSoh568*/TestSoh602* cover them.
+		if strings.Contains(warning, "has no '## Checklist' section") || strings.Contains(warning, ": a Forbidden line denies a path soho needs") {
 			continue
 		}
 		out = append(out, warning)

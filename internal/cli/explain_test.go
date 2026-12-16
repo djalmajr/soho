@@ -262,3 +262,31 @@ func TestLintUsageNamesAgent(t *testing.T) {
 		t.Fatalf("usage lacks %q", want)
 	}
 }
+
+// SOH-633: explain names the workers' hooks_off value when it is set, and
+// says nothing about it otherwise.
+func TestSoh633ExplainHooksOff(t *testing.T) {
+	repo, home := t.TempDir(), t.TempDir()
+	env := platform.Env{
+		"SOHO_SKILL_DIR": testSkillDir(t), "HERDR_WORKSPACE_ID": "ws",
+		"HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": home,
+		"TMPDIR": home, "PATH": home, "SOHO_DIR": filepath.Join(home, "state"),
+	}
+	if err := os.MkdirAll(filepath.Join(repo, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const want = "Hooks turned off in the workers: checklist (worker.hooks_off; a role.<role>.hooks_off key changes one role)."
+	for _, tc := range []struct {
+		conf string
+		show bool
+	}{{"lane.build.kind=grok\n", false}, {"lane.build.kind=grok\nworker.hooks_off=checklist\n", true}, {"lanes=off\nworker.hooks_off=checklist\n", true}} {
+		if err := os.WriteFile(filepath.Join(repo, ".agents", "soho.conf"), []byte(tc.conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx := core.LoadConfig(env, repo)
+		rec := explainRecommendation(&ctx, env)
+		if containsLocal(rec, want) != tc.show {
+			t.Fatalf("conf %q: recommendation=%#v; want the hooks_off line=%v", tc.conf, rec, tc.show)
+		}
+	}
+}

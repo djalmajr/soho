@@ -192,6 +192,53 @@ func TestConfigGetUnknownKeyAndUsage(t *testing.T) {
 	}
 }
 
+func TestConfigGetGateKeysPrintProjectLayerOnly(t *testing.T) {
+	// gate.preflight and gate.queue are project keys: the gate reads
+	// only the project layer, so config get prints exactly that -
+	// nothing for a user-only or environment-only preflight, and
+	// off for a user-only or environment-only queue.
+	t.Run("user_only", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "gate_preflight=user-cmd\ngate_queue=on\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "gate.preflight"}, env, cwd)
+		if code != 0 || out != "\n" || errOut != "" {
+			t.Fatalf("gate.preflight code=%d out=%q err=%q, want empty", code, out, errOut)
+		}
+		code, out, errOut = runIn(t, []string{"config", "get", "gate.queue"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("gate.queue code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+	t.Run("env_only", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		env["SOHO_GATE_PREFLIGHT"] = "env-cmd"
+		env["SOHO_GATE_QUEUE"] = "on"
+		code, out, errOut := runIn(t, []string{"config", "get", "gate.preflight"}, env, cwd)
+		if code != 0 || out != "\n" || errOut != "" {
+			t.Fatalf("gate.preflight code=%d out=%q err=%q, want empty", code, out, errOut)
+		}
+		code, out, errOut = runIn(t, []string{"config", "get", "gate.queue"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("gate.queue code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+	t.Run("project_file", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "gate_preflight=user-cmd\ngate_queue=off\n")
+		env["SOHO_GATE_PREFLIGHT"] = "env-cmd"
+		env["SOHO_GATE_QUEUE"] = "off"
+		writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "gate_preflight=project-cmd\ngate_queue=on\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "gate.preflight"}, env, cwd)
+		if code != 0 || out != "project-cmd\n" || errOut != "" {
+			t.Fatalf("gate.preflight code=%d out=%q err=%q, want project-cmd", code, out, errOut)
+		}
+		code, out, errOut = runIn(t, []string{"config", "get", "gate.queue"}, env, cwd)
+		if code != 0 || out != "on\n" || errOut != "" {
+			t.Fatalf("gate.queue code=%d out=%q err=%q, want on", code, out, errOut)
+		}
+	})
+}
+
 func TestConfigGetUnreadableUserFileDiesLikeTheJob(t *testing.T) {
 	// A directory where the user file belongs cannot be read as a file on
 	// any platform, root included (a chmod 0 file stays readable on
@@ -217,7 +264,7 @@ func TestNowriteConfigGet(t *testing.T) {
 	if code != 0 || out != "\n" || errOut != "" {
 		t.Fatalf("config get job_wake_cmd code=%d out=%q err=%q", code, out, errOut)
 	}
-	const messagePrefix = "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: "
+	const messagePrefix = "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: "
 	const messageTail = " — unset SOHO_NOWRITE to write\n"
 	for _, c := range []struct {
 		argv     []string

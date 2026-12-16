@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	queuepkg "github.com/djalmajr/soho/internal/queue"
 )
 
 func helperPlatform(mode string, args []string) int {
@@ -25,6 +27,46 @@ func helperPlatform(mode string, args []string) int {
 	case "ignoreterm":
 		signal.Ignore(syscall.SIGTERM)
 		time.Sleep(60 * time.Second)
+		return 0
+	case "wait-context-signal":
+		// args[0]: readiness file; args[1]: file receiving ctx.Err().
+		// Runs the production waitContext default: exits 125 when a
+		// signal to this process cancels it, 3 after a bounded wait.
+		// SIGQUIT is ignored here first, so the negative subtest proves
+		// non-cancellation cleanly (exit 3, nothing recorded) instead of
+		// dying from SIGQUIT's default action; a waitContext that
+		// registered SIGQUIT would still cancel through NotifyContext.
+		signal.Ignore(syscall.SIGQUIT)
+		ctx, stop := gateRunConfig{}.waitContext()
+		defer stop()
+		if err := os.WriteFile(args[0], []byte("ready"), 0o600); err != nil {
+			return 97
+		}
+		select {
+		case <-ctx.Done():
+			if err := os.WriteFile(args[1], []byte(ctx.Err().Error()), 0o600); err != nil {
+				return 98
+			}
+			return 125
+		case <-time.After(3 * time.Second):
+			return 3
+		}
+	case "held-check":
+		// args[0]: result file; args[1]: queue dir; args[2]: "direct"
+		// (verifiedHeldSlot) or "already" (alreadyHeld). fd 3 arrives
+		// through ExtraFiles. Writes "true"/"false".
+		var held bool
+		switch args[2] {
+		case "direct":
+			held = verifiedHeldSlot(queuepkg.Options{Dir: args[1]})
+		case "already":
+			held = gateRunConfig{}.alreadyHeld("")
+		default:
+			return 97
+		}
+		if err := os.WriteFile(args[0], []byte(strconv.FormatBool(held)), 0o600); err != nil {
+			return 98
+		}
 		return 0
 	case "self-kill":
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)

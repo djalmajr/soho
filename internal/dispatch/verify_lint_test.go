@@ -27,6 +27,7 @@ func writeVerifyBrief(t *testing.T, dir string, verifyLines ...string) string {
 	for _, line := range verifyLines {
 		body += line + "\n"
 	}
+	body += "## Checklist\n- [ ] one\n"
 	brief := filepath.Join(dir, "brief.md")
 	if err := os.WriteFile(brief, []byte(body), 0o600); err != nil {
 		t.Fatal(err)

@@ -95,6 +95,13 @@ func autoCloseStartFix(t *testing.T, defaultsBody, projectBody, userBody string)
 	f := newPrepareFixture(t, []fakecli.Rule{{Argv: []string{"auth", "status"}}})
 	skill := t.TempDir()
 	writeTeamFile(t, filepath.Join(skill, "config.defaults"), defaultsBody)
+	// The SOH-21 role preflight runs before the auto-close layers are
+	// read, and startRequest needs implementer (lane.build.roles) plus
+	// job-orchestrator (the supervisor's own role): the temp skill must
+	// carry both, or the preflight refuses before the keys under test
+	// are reached.
+	writeTeamFile(t, filepath.Join(skill, "roles", "implementer.md"), "---\nkind: claude\n---\n")
+	writeTeamFile(t, filepath.Join(skill, "roles", "job-orchestrator.md"), "---\nkind: claude\n---\n")
 	f.env["SOHO_SKILL_DIR"] = skill
 	f.cloneCheckout()
 	if projectBody != "" {

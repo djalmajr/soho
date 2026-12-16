@@ -189,3 +189,264 @@ func TestDoctorCopiesDirEnvironmentSatisfiesTheAdvice(t *testing.T) {
 		t.Fatalf("SOHO_COPIES_DIR in the environment still warned: %s", got)
 	}
 }
+
+// SOH-441: the filesystem warning names the effective copies directory and
+// HOME, fires only across devices with a lockfile present (E2), and stays
+// silent on the same device, without a lockfile, or when a device cannot
+// be read (E3). The device reader is injected; HOME is a temp dir.
+func TestSoh441CopiesDirFilesystemWarning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("filesystem check is skipped on Windows")
+	}
+	for _, tc := range []struct {
+		name      string
+		lockfile  string // "" = no lockfile in the project root
+		copiesDev string
+		homeDev   string
+		copiesOK  bool
+		homeOK    bool
+		useCfgDir bool // copies_dir configured instead of the TMPDIR fallback
+		wantWarn  bool
+	}{
+		{name: "different devices with lockfile warns", lockfile: "bun.lock", copiesDev: "2", homeDev: "1", copiesOK: true, homeOK: true, wantWarn: true},
+		{name: "different devices with lockfile via copies_dir warns", lockfile: "package-lock.json", copiesDev: "2", homeDev: "1", copiesOK: true, homeOK: true, useCfgDir: true, wantWarn: true},
+		{name: "same device stays silent", lockfile: "bun.lock", copiesDev: "1", homeDev: "1", copiesOK: true, homeOK: true},
+		{name: "no lockfile stays silent", copiesDev: "2", homeDev: "1", copiesOK: true, homeOK: true},
+		{name: "unreadable copies device stays silent", lockfile: "yarn.lock", copiesDev: "2", homeDev: "1", homeOK: true},
+		{name: "unreadable home device stays silent", lockfile: "pnpm-lock.yaml", copiesDev: "2", homeDev: "1", copiesOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := t.TempDir()
+			if tc.lockfile != "" {
+				if err := os.WriteFile(filepath.Join(project, tc.lockfile), []byte("{}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			home := t.TempDir()
+			tmpDir := t.TempDir()
+			cfgDir := t.TempDir()
+			effective := tmpDir
+			env := platform.Env{"HOME": home, "TMPDIR": tmpDir}
+			if tc.useCfgDir {
+				effective = cfgDir
+				env["SOHO_COPIES_DIR"] = cfgDir
+			}
+			devices := map[string]string{home: tc.homeDev, tmpDir: tc.copiesDev, cfgDir: tc.copiesDev}
+			readable := map[string]bool{}
+			if tc.homeOK {
+				readable[home] = true
+			}
+			if tc.copiesOK {
+				readable[tmpDir] = true
+			}
+			if tc.useCfgDir && tc.copiesOK {
+				readable[cfgDir] = true
+			}
+			old := platform.DiskDevice
+			platform.DiskDevice = func(path string) (string, bool) {
+				if dev, ok := devices[path]; ok && readable[path] {
+					return dev, true
+				}
+				return "", false
+			}
+			t.Cleanup(func() { platform.DiskDevice = old })
+
+			ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+			var out strings.Builder
+			s := &Say{Out: &out}
+			doctorCopiesDirFilesystem(&ctx, env, project, s)
+			got := out.String()
+			if tc.wantWarn {
+				if s.Warn != 1 || strings.Count(got, "warn   ") != 1 {
+					t.Fatalf("warnings=%d output=%q, want exactly one", s.Warn, got)
+				}
+				for _, want := range []string{effective, home, "same filesystem as the package cache", "outside the repository", "copies_dir"} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("warning %q missing %q", got, want)
+					}
+				}
+			} else if got != "" {
+				t.Fatalf("unexpected warning: %q", got)
+			}
+		})
+	}
+}
+
+// soh441FilesystemRun injects a device reader over the given paths and runs
+// the filesystem check directly, returning its output.
+func soh441FilesystemRun(t *testing.T, env platform.Env, cwd string, devices map[string]string, readable map[string]bool) (string, *Say) {
+	t.Helper()
+	old := platform.DiskDevice
+	platform.DiskDevice = func(path string) (string, bool) {
+		if readable[path] {
+			return devices[path], true
+		}
+		return "", false
+	}
+	t.Cleanup(func() { platform.DiskDevice = old })
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+	var out strings.Builder
+	s := &Say{Out: &out}
+	doctorCopiesDirFilesystem(&ctx, env, cwd, s)
+	return out.String(), s
+}
+
+// SOH-441 variant: every lockfile name in the settled list warns on its
+// own, including bun.lockb, which the table above never exercised.
+func TestSoh441CopiesDirFilesystemWarningEveryLockfile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("filesystem check is skipped on Windows")
+	}
+	for _, name := range []string{"bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"} {
+		t.Run(name, func(t *testing.T) {
+			project := t.TempDir()
+			if err := os.WriteFile(filepath.Join(project, name), []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			home := t.TempDir()
+			tmpDir := t.TempDir()
+			env := platform.Env{"HOME": home, "TMPDIR": tmpDir}
+			got, s := soh441FilesystemRun(t, env, project,
+				map[string]string{home: "1", tmpDir: "2"},
+				map[string]bool{home: true, tmpDir: true})
+			if s.Warn != 1 || !strings.Contains(got, tmpDir) || !strings.Contains(got, home) {
+				t.Fatalf("lockfile %s: warnings=%d output=%q, want one warning naming both paths", name, s.Warn, got)
+			}
+		})
+	}
+}
+
+// SOH-441 variants: a directory wearing a lockfile name is not a lockfile;
+// an unset HOME stays silent; and a not-yet-created nested copies_dir
+// resolves its device through the nearest existing ancestor.
+func TestSoh441CopiesDirFilesystemWarningVariants(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("filesystem check is skipped on Windows")
+	}
+	t.Run("lockfile directory stays silent", func(t *testing.T) {
+		project := t.TempDir()
+		if err := os.Mkdir(filepath.Join(project, "bun.lock"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		home, tmpDir := t.TempDir(), t.TempDir()
+		env := platform.Env{"HOME": home, "TMPDIR": tmpDir}
+		got, s := soh441FilesystemRun(t, env, project,
+			map[string]string{home: "1", tmpDir: "2"}, map[string]bool{home: true, tmpDir: true})
+		if s.Warn != 0 || got != "" {
+			t.Fatalf("warnings=%d output=%q, want silence", s.Warn, got)
+		}
+	})
+	t.Run("unset HOME stays silent", func(t *testing.T) {
+		project := t.TempDir()
+		if err := os.WriteFile(filepath.Join(project, "bun.lock"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tmpDir := t.TempDir()
+		env := platform.Env{"TMPDIR": tmpDir}
+		got, s := soh441FilesystemRun(t, env, project,
+			map[string]string{tmpDir: "2"}, map[string]bool{tmpDir: true})
+		if s.Warn != 0 || got != "" {
+			t.Fatalf("warnings=%d output=%q, want silence", s.Warn, got)
+		}
+	})
+	t.Run("nested copies_dir resolves the ancestor device", func(t *testing.T) {
+		project := t.TempDir()
+		if err := os.WriteFile(filepath.Join(project, "package-lock.json"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		home, cfgDir := t.TempDir(), t.TempDir()
+		nested := filepath.Join(cfgDir, "nested", "deeper")
+		env := platform.Env{"HOME": home, "SOHO_COPIES_DIR": nested}
+		got, s := soh441FilesystemRun(t, env, project,
+			map[string]string{home: "1", cfgDir: "2"}, map[string]bool{home: true, cfgDir: true})
+		if s.Warn != 1 || !strings.Contains(got, nested) {
+			t.Fatalf("warnings=%d output=%q, want one warning naming %q", s.Warn, got, nested)
+		}
+	})
+}
+
+// SOH-441 variant: the lockfile probe follows platform.ProjectRoot, so a
+// run from a subdirectory of the project still sees the root lockfile,
+// and a lockfile only in the subdirectory does not count.
+func TestSoh441CopiesDirFilesystemWarningSubdirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("filesystem check is skipped on Windows")
+	}
+	setup := func(t *testing.T, rootLockfile, subLockfile bool) (platform.Env, string, string, string, map[string]string, map[string]bool) {
+		t.Helper()
+		project := t.TempDir()
+		copySetupGitInit(t, project)
+		sub := filepath.Join(project, "sub", "deep")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if rootLockfile {
+			if err := os.WriteFile(filepath.Join(project, "pnpm-lock.yaml"), []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if subLockfile {
+			if err := os.WriteFile(filepath.Join(sub, "pnpm-lock.yaml"), []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		home, tmpDir := t.TempDir(), t.TempDir()
+		env := platform.Env{"HOME": home, "TMPDIR": tmpDir, "PATH": a13GitOnlyPath(t)}
+		return env, sub, home, tmpDir, map[string]string{home: "1", tmpDir: "2"}, map[string]bool{home: true, tmpDir: true}
+	}
+	t.Run("root lockfile warns from a subdirectory", func(t *testing.T) {
+		env, sub, _, _, devices, readable := setup(t, true, false)
+		got, s := soh441FilesystemRun(t, env, sub, devices, readable)
+		if s.Warn != 1 {
+			t.Fatalf("warnings=%d output=%q, want one", s.Warn, got)
+		}
+	})
+	t.Run("subdirectory-only lockfile stays silent", func(t *testing.T) {
+		env, sub, _, _, devices, readable := setup(t, false, true)
+		got, s := soh441FilesystemRun(t, env, sub, devices, readable)
+		if s.Warn != 0 || got != "" {
+			t.Fatalf("warnings=%d output=%q, want silence", s.Warn, got)
+		}
+	})
+}
+
+// SOH-441 integration variant: the warning fires through the full
+// DoctorCheck wiring with the caller's cwd (a subdirectory of the git
+// project), not only when the helper is called directly. Removing the
+// doctorCopiesDirFilesystem call from doctorCopiesDir, or reverting it to
+// os.Getwd(), turns this test red.
+func TestSoh441CopiesDirFilesystemWarningDoctorCheckWiring(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("filesystem check is skipped on Windows")
+	}
+	env, root, ctx := copiesDirConfigFixture(t, "", "")
+	copySetupGitInit(t, root)
+	env["PATH"] = env["PATH"] + string(filepath.ListSeparator) + a13GitOnlyPath(t)
+	if err := os.WriteFile(filepath.Join(root, "bun.lockb"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := env.Get("HOME")
+	tmpDir := t.TempDir()
+	env["TMPDIR"] = tmpDir
+	delete(env, "SOHO_COPIES_DIR")
+	old := platform.DiskDevice
+	platform.DiskDevice = func(path string) (string, bool) {
+		switch path {
+		case home:
+			return "1", true
+		case tmpDir:
+			return "2", true
+		}
+		return "", false
+	}
+	t.Cleanup(func() { platform.DiskDevice = old })
+	got := doctorCheckLayers(t, &ctx, env, sub)
+	want := "mutation copies go to " + tmpDir + ", on a different filesystem than HOME " + home + ":"
+	if n := strings.Count(got, want); n != 1 {
+		t.Fatalf("filesystem warning count=%d, want 1 (%q):\n%s", n, want, got)
+	}
+}

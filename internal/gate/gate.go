@@ -10,6 +10,7 @@ package gate
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -125,9 +126,54 @@ func RunIn(dir string, args []string, stdout, stderr io.Writer) int {
 }
 
 func run(dir string, args []string, stdout, stderr io.Writer) int {
+	return runWithConfig(dir, args, stdout, stderr, resolveGateConfig(dir))
+}
+
+// runWithConfig is run over an explicit gateRunConfig (the tests'):
+// the preflight (SOH-604) runs before anything is created, then the
+// queue slot (SOH-540) is taken when gate.queue=on — the preflight
+// never holds it — and released on every return after the take,
+// success, failure and the interrupted run alike.
+func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gateRunConfig) int {
 	req, problem := parse(args)
 	if problem != "" {
 		return usageError(stderr, "%s", problem)
+	}
+	// The bound's deadline starts at the gate run: every preflight
+	// command runs under the time remaining of it (SOH-604 F3).
+	deadline := time.Now().Add(req.bound)
+	if !runPreflight(cfg, dir, stderr, deadline, req.bound) {
+		return exitNotRun
+	}
+	if cfg.QueueOn {
+		switch {
+		case gateGOOS == "windows":
+			// The queue is unsupported on Windows (SOH-604 F4): warn
+			// once and run the main command without a slot instead of
+			// failing every gate on ErrUnsupported.
+			_, _ = fmt.Fprintf(stderr, "soho: gate: warning: gate.queue is not supported on Windows; running without a queue slot\n")
+		case cfg.alreadyHeld(dir):
+			// Inside `soho queue run` this process already holds the
+			// slot (SOH-540 F2): take no second slot against itself.
+			_, _ = fmt.Fprintf(stderr, "soho: gate: queue: already holding a slot; running the main command directly\n")
+		default:
+			acquire := cfg.Acquire
+			if acquire == nil {
+				acquire = func(ctx context.Context) (func(), error) { return acquireQueueSlot(ctx, dir) }
+			}
+			// The wait runs under a signal-cancellable context
+			// (SOH-604 F5): an interruption while waiting cancels
+			// Acquire, which removes the ticket, and this path exits
+			// with the gate's signal code (125) below.
+			waitCtx, stopWait := cfg.waitContext()
+			release, err := acquire(waitCtx)
+			stopWait()
+			if err != nil {
+				_, _ = fmt.Fprintf(stderr, "soho: gate: queue: %v\n", err)
+				return exitNotRun
+			}
+			defer release()
+		}
 	}
 	cwd := dir
 	if cwd == "" {

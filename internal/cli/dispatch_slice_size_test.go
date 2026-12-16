@@ -77,7 +77,9 @@ func TestReopenPreflightUsesTheLintTreeForAStaleWorktree(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(f.cwd, name), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		fmt.Fprintf(&b, "- update `%s`\n", name)
+		// SOH-593/F1: the item must open with the path; a prose-opened item
+		// ("- update `x`") names no path in any reader, lint included.
+		fmt.Fprintf(&b, "- `%s`\n", name)
 	}
 	b.WriteString("\n# Report contract\n\nwrite the report\n")
 	p := filepath.Join(f.state, "briefs", "worker-20261119T200000.md")

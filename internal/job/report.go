@@ -485,15 +485,24 @@ func reportResumo(text string) string {
 }
 
 // reportItems extracts the orchestrator report items: the lines outside
-// fenced code blocks that carry exactly one of the [done], [partial], [env] or
-// [skipped] markers, or that start (after the list bullet) with one, numbered
-// in file order. The item text is the line with
+// fenced code blocks that carry exactly one of the [done], [partial], [env],
+// [decision] or [skipped] markers, or that start (after the list bullet) with
+// one, numbered in file order. A [decision] item additionally follows
+// reportscan's rule (SOH-750), so a decision inside a fence, a Follow-ups
+// section or a Ruled out section is not an item, exactly as wait does not
+// count it. The item text is the line with
 // the marker, the leading list and table syntax and the surrounding
 // whitespace removed, cut to 280 code points.
 func reportItems(text string) []Item {
 	items := []Item{}
+	decisionLines := map[int]bool{}
+	for _, scanned := range reportscan.Items(text) {
+		if scanned.Mark == "decision" {
+			decisionLines[scanned.Line] = true
+		}
+	}
 	inFence, fenceChar, fenceLen := false, byte(0), 0
-	for _, line := range strings.Split(text, "\n") {
+	for index, line := range strings.Split(text, "\n") {
 		open := reportItemFenceOpen.FindStringSubmatch(line)
 		if !inFence && open != nil {
 			inFence, fenceChar, fenceLen = true, open[1][0], len(open[1])
@@ -506,7 +515,7 @@ func reportItems(text string) []Item {
 			continue
 		}
 		estado := singleItemMarker(line)
-		if estado == "" {
+		if estado == "" || (estado == "decision" && !decisionLines[index+1]) {
 			continue
 		}
 		item := reportItemPrefix.ReplaceAllString(line, "")
@@ -518,19 +527,19 @@ func reportItems(text string) []Item {
 // leadingItemMarker matches a report marker at the start of an item: the
 // list bullet (or numbered or table prefix, as reportItemPrefix allows)
 // followed by the marker.
-var leadingItemMarker = regexp.MustCompile(`^\s*(?:[-*][ \t]+|[0-9]+\.[ \t]+|\|[ \t]*)\[(done|partial|env|skipped)\]`)
+var leadingItemMarker = regexp.MustCompile(`^\s*(?:[-*][ \t]+|[0-9]+\.[ \t]+|\|[ \t]*)\[(done|partial|env|skipped|decision)\]`)
 
 // singleItemMarker reports the marker of a report item line. A line whose
 // item starts with a marker takes that leading marker, whatever markers
 // appear later in its text. A line without a leading marker keeps the
 // exactly-one rule: it reports its marker only when the line carries
-// exactly one of [done], [partial], [env] or [skipped], and "" otherwise
+// exactly one of [done], [partial], [env], [decision] or [skipped], and "" otherwise
 // (a doubled marker of the same kind included), which the brief skips.
 func singleItemMarker(line string) string {
 	if match := leadingItemMarker.FindStringSubmatch(line); match != nil {
 		return itemMarkerState(match[1], line)
 	}
-	total := strings.Count(line, "[done]") + strings.Count(line, "[partial]") + strings.Count(line, "[env]") + strings.Count(line, "[skipped]")
+	total := strings.Count(line, "[done]") + strings.Count(line, "[partial]") + strings.Count(line, "[env]") + strings.Count(line, "[skipped]") + strings.Count(line, "[decision]")
 	if total != 1 {
 		return ""
 	}
@@ -541,6 +550,8 @@ func singleItemMarker(line string) string {
 		return "partial"
 	case strings.Contains(line, "[env]"):
 		return itemMarkerState("env", line)
+	case strings.Contains(line, "[decision]"):
+		return "decision"
 	default:
 		return "skipped"
 	}

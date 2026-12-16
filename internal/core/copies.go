@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -150,6 +151,52 @@ func ReadCopies(stateDir string) ([]CopyRow, error) {
 		}
 		return nil, err
 	}
+	return parseCopies(raw)
+}
+
+// ReadCopiesLimited reads the copy registry bounded to limit bytes and
+// never follows a symlink: a missing registry reads as no rows, while a
+// symlink, a non-regular file, an oversize or a malformed registry is an
+// error and reads nothing (SOH-430). The opened file must be the entry
+// that was checked.
+func ReadCopiesLimited(stateDir string, limit int64) ([]CopyRow, error) {
+	file := CopiesFile(stateDir)
+	info, err := os.Lstat(file)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []CopyRow{}, nil
+		}
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("copies.tsv: %s is not a regular file", file)
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("copies.tsv: %s exceeds the %d-byte cap", file, limit)
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, opened) {
+		return nil, fmt.Errorf("copies.tsv: %s changed after the check", file)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("copies.tsv: %s exceeds the %d-byte cap", file, limit)
+	}
+	return parseCopies(platform.DecodeText(data))
+}
+
+func parseCopies(raw string) ([]CopyRow, error) {
 	out := []CopyRow{}
 	for _, line := range strings.Split(raw, "\n") {
 		if line == "" || line == copiesHeader || line == namedTaskCopiesHeader {

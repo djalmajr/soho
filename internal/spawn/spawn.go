@@ -194,6 +194,14 @@ func Warn(message string, ctx *core.Config, env platform.Env, command string) {
 	core.Warn(message, filepath.Join(core.StateDirPath(ctx, env, mustGetwd()), "friction.log"), command)
 }
 
+// warnDistributedKind prints the SOH-507 guidance line once per spawn when
+// the kind came only from the distributed role file's frontmatter.
+func warnDistributedKind(role string, res core.RoleSettings) {
+	if line := core.DistributedKindGuidance(role, res); line != "" {
+		_, _ = fmt.Fprintln(platform.Stderr, line)
+	}
+}
+
 // warnOnce retains the spawn adapter while the marker implementation is shared.
 var warnOnce = func(key, message string, ctx *core.Config, env platform.Env, cwd string, admissionOnly bool, warn func(string, *core.Config, platform.Env, string)) {
 	core.WarnOnce(key, func() string { return core.StateDirPath(ctx, env, cwd) }, env, admissionOnly, func() { warn(message, ctx, env, "spawn") })
@@ -1148,6 +1156,9 @@ type spawnOptions struct {
 	launchProfile      kinds.LaunchProfile
 	nativeArgsSnapshot string
 	loginShell         string
+	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
+	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
+	hooksOff string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1519,10 +1530,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "" {
 		core.DieFriction(fmt.Sprintf("role %s has no default kind; pass --kind", o.role), 3, "", "")
 	}
+	warnBeforeAdmission(func() { warnDistributedKind(o.role, res) })
 	// R316: login_shell=on starts a native worker through the caller's login
 	// shell. Refused here, before any warning, reuse or terminal; the roster
 	// and the JSON keep the agent's own argv.
 	o.loginShell = resolveLoginShell(ctx, env, kind)
+	o.hooksOff = core.WorkerHooksOff(ctx, o.role, env)
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -1746,6 +1759,23 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			preflightConfiguredSpawn(svc.Terminal, o, kind, args)
 		}
 	}
+	// SOH-662: pi 1.8 resolves its key only at the first request, so a
+	// startup screen that drew clean proves nothing about the key. When
+	// models.json declares the variable the model's provider key comes
+	// from, it must be present in the worker's effective environment before
+	// a fresh spawn (spawn or reopen --fresh) reports ready. This early
+	// site serves only the admissionOnly preflight: it runs before the
+	// return below, so PreflightFreshSpawnReopen refuses (exit 7) before
+	// reopen release --close closes the old worker; the resolved model,
+	// envSnapshot, launchProfile and loginShell are all settled by here.
+	// A real spawn is checked at the single late site just before
+	// freshSpawnArgs, after every reuse/re-adopt/unavailable/pressure
+	// return — row presence alone must not exempt it, because a stale
+	// released row is dropped by tryReadoptReleasedWorker and falls
+	// through to a fresh spawn (F1 stale-row fall-through).
+	if kind == "pi" && admissionOnly {
+		enforcePiKeyPresent(&o, env)
+	}
 	if admissionOnly {
 		if profile.Name == "" {
 			// Legacy requests share their final argv preparation too, including
@@ -1944,6 +1974,16 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			core.DieFriction(fmt.Sprintf("spawn: managed OMP terminal name '%s' is already in use; refusing before any release or mutation", o.name), 4, "", "spawn")
 		}
 	}
+	// SOH-662 late site: every path that returns or dies above (lane and
+	// roster reuse, a successful re-adopt, unavailable, pressure,
+	// capacity) has settled, so reaching here decides a fresh pi launch
+	// — including a stale released row dropped by
+	// tryReadoptReleasedWorker and a different-name plan resolved to
+	// open by selectOpenModel. Check before freshSpawnArgs opens
+	// anything.
+	if kind == "pi" {
+		enforcePiKeyPresent(&o, env)
+	}
 	native, agentArgs := freshSpawnArgs(o, lane, kind, ctx, env, cwd, res, false)
 	if kind == "omp" {
 		if nativeOMPManaged(kind, env) {
@@ -2095,6 +2135,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	launchAt := time.Now()
 	blocked := false
+	// SOH-749: worker.hooks_off rides on transport.Start.HooksOff. The
+	// native Core backend wraps the worker program itself on every launch
+	// type; the legacy Herdr backend never wraps and only warns that the
+	// value is not applied.
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		// DJA-604 2b-2b: Runtime.Start opens the new terminal and waits for
 		// the worker's first reported status. Confirmed blocked starts stay
@@ -2711,7 +2755,7 @@ func startAgent(o spawnOptions, kind string, env platform.Env, created bool, arg
 			// encoded by a departing agent's kitty keyboard mode.
 			_ = rt.SendText(context.Background(), transport.Target{ID: o.pane}, "\x15", transport.Call{})
 		}
-		rep := rt.Start(context.Background(), transport.Start{Name: o.name, Kind: kind, PaneID: o.pane, Timeout: o.timeout, Args: args}, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
+		rep := rt.Start(context.Background(), transport.Start{Name: o.name, Kind: kind, PaneID: o.pane, Timeout: o.timeout, Args: args, HooksOff: o.hooksOff}, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
 		out := rep.Value
 		proc := rep.Process
 		if !proc.NotFound && proc.Status != nil && *proc.Status == 0 {
@@ -2767,6 +2811,7 @@ func startHcAgent(ctx *core.Config, o *spawnOptions, kind string, env platform.E
 
 func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string, svc transport.Services) {
 	rt := svc.Terminal
+	warnWindowsUnsupervised(runtime.GOOS, kind, env, o.registryDir)
 	base := o.name
 	// A managed channel is prepared before terminal.run, from the caller's
 	// private state dir, and is attached only to this launch's actual argv.
@@ -2781,6 +2826,31 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// again below, before the first terminal.run.
 	workerJail := stageWorkerJail(o)
 	workerSession := prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
+	// SOH-571: a worker-exit that dies before its launch receipt is retried
+	// with a new terminal and a new root; the failed attempt is preserved
+	// for inspection, never closed or removed. spawn_retries bounds the
+	// retries (default 2, 0 off).
+	maxWorkerExitRetries := core.SpawnRetries(ctx, env)
+	workerExitRetriesUsed := 0
+	var failedWorkerExitTerminals []string
+	// retryWorkerExit preserves the failed attempt named in the warning,
+	// waits, prepares the next attempt's root and renames o.name so the
+	// next terminal.run does not collide with the preserved one. It
+	// reports false only when no free name remains.
+	retryWorkerExit := func(failedAddress string) bool {
+		failedWorkerExitTerminals = append(failedWorkerExitTerminals, failedAddress)
+		step := workerExitStepReached(kind, workerSession)
+		warnHcStartup(o, env, fmt.Sprintf("spawn: managed worker-exit terminal %s left for inspection: %s; step reached: %s; retrying with a new terminal (attempt %d of %d)", failedAddress, failedAddress, step, workerExitRetriesUsed+2, maxWorkerExitRetries+1))
+		time.Sleep(spawnRetryDelay(workerExitRetriesUsed))
+		workerExitRetriesUsed++
+		workerSession = prepareWorkerExit(ctx, env, kind, o.registryDir, caller.WorkspaceID)
+		next, found := nextHcName(o.name, env)
+		if !found {
+			return false
+		}
+		o.name = next
+		return true
+	}
 	// The crush isolated layers and the model pin are created here, after
 	// every guard and profile validation has refused what cannot launch and
 	// before the first terminal.run attempt: a refused or reused spawn
@@ -2798,6 +2868,12 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		discardWorkerExit(o.registryDir, workerSession)
 		workerSession = nil
 	}
+	// SOH-749: with worker.hooks_off set, the native Core backend wraps the
+	// worker command as `env SOHO_HOOKS_OFF=<value> <command…>` at its own wrap
+	// point (after the profile validation, the worker-exit supervisor and
+	// the jail derive their argv, before the login shell). Spawn only
+	// hands the resolved value over on the Start; the argv it validates
+	// and persists stays the agent's own, unwrapped.
 	for tries := 0; ; tries++ {
 		// SOH-201 phase B: forward the resolved launch profile's name and its
 		// explicit per-child env overrides; the zero profile and nil
@@ -2817,7 +2893,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
 		}
@@ -2993,7 +3069,21 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			}
 			o.pane = rep.Value
 			if workerSession != nil {
-				joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
+				if failure := joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance); failure != nil {
+					if failure.retryable() && workerExitRetriesUsed < maxWorkerExitRetries {
+						failedSession := workerSession
+						recordWorkerExit(o.registryDir, rep.Value, failedSession)
+						if retryWorkerExit(rep.Value) {
+							continue
+						}
+						core.DieFriction(workerExitFinalMessage(workerExitJoinRefusal(rep.Value, failedSession.Root, failure.detail), kind, failedSession, workerExitRetriesUsed, failedWorkerExitTerminals, o.role, o.model, ctx, env), 4, "", "spawn")
+					}
+					if failure.retryable() {
+						failedWorkerExitTerminals = append(failedWorkerExitTerminals, rep.Value)
+						core.DieFriction(workerExitFinalMessage(workerExitJoinRefusal(rep.Value, workerSession.Root, failure.detail), kind, workerSession, workerExitRetriesUsed+1, failedWorkerExitTerminals, o.role, o.model, ctx, env), 4, "", "spawn")
+					}
+					core.DieFriction(workerExitJoinRefusal(rep.Value, workerSession.Root, failure.detail), 4, "", "spawn")
+				}
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
 			if nativeOMPManaged(kind, env) {
@@ -3064,7 +3154,9 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			if workerSession != nil {
 				if kind == "codex" {
 					// The dialog may block readiness after the supervisor has published its receipt.
-					joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance)
+					if failure := joinWorkerExit(o, svc, kind, rep.Value, workerSession, remainingAllowance); failure != nil {
+						core.DieFriction(workerExitJoinRefusal(rep.Value, workerSession.Root, failure.detail), 4, "", "spawn")
+					}
 				}
 				recordWorkerExit(o.registryDir, rep.Value, workerSession)
 			}
@@ -3102,7 +3194,23 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// poll. Keep the terminal and its private root for inspection.
 			root := workerSession.Root
 			if rep.Value != "" {
-				recordWorkerExit(o.registryDir, rep.Value, workerSession)
+				failedSession := workerSession
+				recordWorkerExit(o.registryDir, rep.Value, failedSession)
+				// SOH-571 correction: only the departed-before-receipt
+				// start failure retries. A startup timeout with the
+				// worker still live at its dialog, and every other
+				// start failure, returns at once below.
+				retryableStart := workerExitStartFailureRetryable(svc, failedSession, rep.Value, rep.Err)
+				if retryableStart && workerExitRetriesUsed < maxWorkerExitRetries {
+					if retryWorkerExit(rep.Value) {
+						continue
+					}
+					core.DieFriction(workerExitFinalMessage(workerExitRefusal(rep.Value, root), kind, failedSession, workerExitRetriesUsed, failedWorkerExitTerminals, o.role, o.model, ctx, env), 4, "", "spawn")
+				}
+				if retryableStart {
+					failedWorkerExitTerminals = append(failedWorkerExitTerminals, rep.Value)
+					core.DieFriction(workerExitFinalMessage(workerExitRefusal(rep.Value, root), kind, failedSession, workerExitRetriesUsed+1, failedWorkerExitTerminals, o.role, o.model, ctx, env), 4, "", "spawn")
+				}
 				core.DieFriction(workerExitRefusal(rep.Value, root), 4, "", "spawn")
 			}
 			discardManaged()

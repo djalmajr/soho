@@ -57,6 +57,17 @@ func helper(mode string, args []string) int {
 		data, _ := json.Marshal(args)
 		fmt.Println(string(data))
 		return 0
+	case "preflight-fail":
+		fmt.Fprint(os.Stderr, "missing thing\nsecond line\n")
+		return 7
+	case "record":
+		f, err := os.OpenFile(args[0], os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			return 1
+		}
+		_, _ = fmt.Fprintln(f, args[1])
+		_ = f.Close()
+		return 0
 	case "gate":
 		return Run(args, os.Stdout, os.Stderr)
 	}

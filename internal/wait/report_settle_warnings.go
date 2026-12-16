@@ -1,0 +1,541 @@
+package wait
+
+// Settle-time warnings of SOH-544 (leftover registered processes),
+// SOH-44 (backticked file:line citations) and SOH-539 (blocked-by-scope
+// markers naming an owned file). Pure builders like report_warnings.go:
+// they format strings and read only what their arguments hand them (the
+// registry rows, the report text, one worktree root); gating and output
+// stay with wait's settle path.
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"unicode"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gittree"
+	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/reportscan"
+	"github.com/djalmajr/soho/internal/text"
+)
+
+// Warning kinds of the settle-time leftover-process, citation and
+// blocked-by-scope-owned warnings (SOH-544, SOH-44, SOH-539). All three
+// are warnings only: none carries a marker and none changes a status or
+// an exit code.
+const (
+	WarningLiveProcess  = "live-process"
+	WarningCitation     = "citation"
+	WarningBlockedOwned = "blocked-by-scope-owned"
+	WarningCopyEvidence = "copy-evidence"
+)
+
+// LiveRegisteredProcWarnings builds one warning per registry row the
+// worker (agent) registered and that the registry's identity check
+// (core.ProcRowState: pid, start time, with the name the command line
+// never contributed) still reads as running. A gone, reused or unreadable
+// pid is silent — a reused pid is never named, so a later process behind
+// it is never blamed. The warning names the pid and the command name
+// only (the first field of the stored name, never an argument list) and
+// the `soho procs stop <pid>` hint; it signals nothing and reads no
+// process beyond the registry rows given.
+func LiveRegisteredProcWarnings(agent string, rows []core.ProcRow, env platform.Env) []ReportWarning {
+	return LiveRegisteredProcWarningsForPane(agent, "", rows, env)
+}
+
+// LiveRegisteredProcWarningsForPane is LiveRegisteredProcWarnings with
+// the worker's roster pane: an ownerless row (Owner "-") whose pane is
+// the worker's pane counts as the worker's, exactly as `procs stop`
+// attributes it by pane. An ownerless row of another pane, a dead or a
+// reused pid stays silent.
+func LiveRegisteredProcWarningsForPane(agent, pane string, rows []core.ProcRow, env platform.Env) []ReportWarning {
+	out := []ReportWarning{}
+	for _, row := range rows {
+		owned := row.Owner == agent || (row.Owner == "-" && pane != "" && row.Pane != "-" && row.Pane == pane)
+		if !owned || core.ProcRowState(row, env) != "running" {
+			continue
+		}
+		name := procWarningName(row.Name)
+		out = append(out, ReportWarning{WarningLiveProcess, fmt.Sprintf("report of '%s' leaves registered process %d (%s) still running: stop it with 'soho procs stop %d'", agent, row.Pid, name, row.Pid)})
+	}
+	return out
+}
+
+// MergeProcRows joins the registry rows with the still-queued
+// registrations of the same state dir, in registry order first. Rows
+// are deduplicated by the canonical process key (pid + start time,
+// core.ProcRow.Key): a queue row and a registry row for the same
+// process merge into one, keeping the richer row (the same pid with a
+// different start time stays a second process). The merged row keeps
+// the position of its first occurrence. On equal richness the first
+// row (the registry row, in this order) is kept, but its empty
+// Owner/Pane/Created are filled from the other row, so no attribution
+// the other row carries is lost.
+func MergeProcRows(registered, queued []core.ProcRow) []core.ProcRow {
+	out := []core.ProcRow{}
+	indexByKey := map[string]int{}
+	for _, row := range append(append([]core.ProcRow{}, registered...), queued...) {
+		if at, seen := indexByKey[row.Key()]; seen {
+			when, kept := procRowRichness(row), procRowRichness(out[at])
+			switch {
+			case when > kept:
+				out[at] = row
+			case when == kept:
+				out[at].Owner = fillProcField(out[at].Owner, row.Owner)
+				out[at].Pane = fillProcField(out[at].Pane, row.Pane)
+				out[at].Created = fillProcField(out[at].Created, row.Created)
+			}
+			continue
+		}
+		indexByKey[row.Key()] = len(out)
+		out = append(out, row)
+	}
+	return out
+}
+
+// procRowRichness counts the populated fields that can differ between
+// two rows for the same process: name, owner, pane and creation time,
+// where "" and "-" (the registry's absent markers) count as missing.
+// Pid and start time are the shared key and never differ here.
+func procRowRichness(row core.ProcRow) int {
+	rich := 0
+	for _, field := range []string{row.Name, row.Owner, row.Pane, row.Created} {
+		if field != "" && field != "-" {
+			rich++
+		}
+	}
+	return rich
+}
+
+// fillProcField returns fill when kept counts as missing ("" or the
+// registry's "-" absent marker, as in procRowRichness) and fill is
+// populated; otherwise it keeps kept.
+func fillProcField(kept, fill string) string {
+	if (kept == "" || kept == "-") && fill != "" && fill != "-" {
+		return fill
+	}
+	return kept
+}
+
+// settledWorkspaceID is the workspace id of a settled state dir,
+// taken from recorded data only: a state dir is the state root joined
+// with the workspace id (core.StateDirPath), so its last element is
+// that id. Settlement must not resolve it through the transport (an
+// hc `get` on the caller terminal): the settle path makes exactly the
+// transport calls the poll loop made before it, and this read adds
+// none. A last element that is not a clean component yields "" and
+// the still-queued rows stay unread, as when no id is known.
+func settledWorkspaceID(sd string) string {
+	id := filepath.Base(sd)
+	if id == "" || id == "." || id == ".." || id == string(filepath.Separator) {
+		return ""
+	}
+	return id
+}
+
+// SettledLiveProcWarnings reads the worker's registrations at
+// settlement: the registry rows plus any registration still in the
+// pending queue for this state dir (read-only, with the same identity
+// check), attributed by owner or, for an ownerless row, by the worker's
+// roster pane. It writes nothing and signals nothing.
+func SettledLiveProcWarnings(agent, pane, stateDir, workspaceID string, env platform.Env) []ReportWarning {
+	rows, err := core.ReadProcs(stateDir)
+	if err != nil {
+		return []ReportWarning{}
+	}
+	if workspaceID != "" {
+		rows = MergeProcRows(rows, core.PendingProcsFor(stateDir, workspaceID, env))
+	}
+	return LiveRegisteredProcWarningsForPane(agent, pane, rows, env)
+}
+
+// procWarningName reduces a registry name to the command name only: the
+// first whitespace-separated field, cut at the last path separator.
+func procWarningName(name string) string {
+	fields := strings.Fields(name)
+	if len(fields) == 0 {
+		return "process"
+	}
+	base := fields[0]
+	if at := strings.LastIndexAny(base, "/\\"); at >= 0 {
+		base = base[at+1:]
+	}
+	if base == "" || base == "." {
+		return "process"
+	}
+	return base
+}
+
+// CitationWarnings checks every backticked `path:line` or
+// `path:start-end` claim of a report (reportscan.Citations) against the
+// worktree at root: a path that is not a file there, or a span past the
+// file's end, earns one warning naming the citation. Citations inside
+// fenced code and paths outside the worktree never reach the check, and
+// every read stays inside root (an os.Root handle plus the parser's
+// tree-relative path rule), so hostile report text cannot read outside
+// it. An unreadable root abstains silently, like the evidence audit's
+// not-checked.
+func CitationWarnings(agent, text, root string) []ReportWarning {
+	citations := reportscan.Citations(text)
+	if len(citations) == 0 || root == "" {
+		return []ReportWarning{}
+	}
+	handle, err := os.OpenRoot(root)
+	if err != nil {
+		return []ReportWarning{}
+	}
+	defer func() { _ = handle.Close() }()
+	out := []ReportWarning{}
+	for _, cit := range citations {
+		lines, regular, ok := citationFileLines(handle, cit.Path)
+		if !ok || !regular {
+			// An extensionless token that resolves to no file and
+			// carries no dot or slash (localhost:8080, host:22) is
+			// not a citation claim; one that does resolve was
+			// checked above, so only path-shaped tokens warn.
+			if !strings.Contains(cit.Path, ".") && !strings.Contains(cit.Path, "/") {
+				continue
+			}
+			out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but that is not a file in the worktree", agent, cit.Raw)})
+			continue
+		}
+		if cit.End > lines {
+			out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but line %d is past the end of '%s' (%d lines)", agent, cit.Raw, cit.End, cit.Path, lines)})
+		}
+	}
+	return out
+}
+
+// citationFileLines counts the lines of one tree-relative file through
+// the worktree root handle, without following anything outside it. ok is
+// false when the entry cannot be opened; regular reports whether it is a
+// regular file.
+func citationFileLines(root *os.Root, name string) (lines int, regular, ok bool) {
+	f, err := root.Open(filepath.FromSlash(name))
+	if err != nil {
+		return 0, false, false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, false, true
+	}
+	reader := bufio.NewReader(f)
+	var last byte
+	for {
+		chunk, readErr := reader.ReadBytes('\n')
+		if len(chunk) > 0 {
+			lines += strings.Count(string(chunk), "\n")
+			last = chunk[len(chunk)-1]
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return 0, false, false
+		}
+	}
+	if last != 0 && last != '\n' {
+		lines++
+	}
+	return lines, true, true
+}
+
+// settledCitationRoot resolves the worktree the settled report's
+// citations are checked against: the accepted dispatch's recorded
+// worktree, read from the dispatch sidecar only when it agrees with
+// the accepted dispatch identity (the same identity the SOH-541
+// evidence audit requires: the current pointer naming this report,
+// the sidecar's stable task report and role, an accepted submission
+// whose arrival was not not-received). Without a recorded worktree it
+// falls back to the worker's roster cwd. It never uses the wait
+// caller's cwd: the orchestrator's cwd is its own checkout, not the
+// worker's, and checking there warns falsely or abstains silently.
+func settledCitationRoot(sd, agent, report string, pointer *jsonjs.Object, env platform.Env) string {
+	if tree := sidecarCitationTree(sd, report, pointer); tree != "" {
+		return tree
+	}
+	fields := strings.Split(core.RosterLine(sd, agent), "\t")
+	if len(fields) > 6 {
+		return fields[6]
+	}
+	return ""
+}
+
+// sidecarCitationTree returns the git_tree of the accepted dispatch's
+// sidecar for report, or "" when no sidecar agrees with the pointer
+// identity or the recorded tree is not an absolute path.
+func sidecarCitationTree(sd, report string, pointer *jsonjs.Object) string {
+	identity := evidenceIdentity(report, pointer)
+	if identity.Current == "" {
+		return ""
+	}
+	sidecar := gittree.SidecarInspect(sd, report)
+	if sidecar == "" {
+		return ""
+	}
+	raw, err := core.ReadScratchReportLimited(sidecar, 1<<20)
+	if err != nil {
+		return ""
+	}
+	parsed, err := jsonjs.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	o, ok := parsed.(*jsonjs.Object)
+	if !ok {
+		return ""
+	}
+	field := func(k string) string {
+		v, ok := o.Get(k)
+		s, isStr := v.(string)
+		if !ok || !isStr {
+			return ""
+		}
+		return s
+	}
+	if field("task_report") != identity.TaskReport || field("role") != identity.Role || field("submission") != "accepted" || field("arrival") == "not-received" {
+		return ""
+	}
+	tree := field("git_tree")
+	if !filepath.IsAbs(tree) {
+		return ""
+	}
+	return tree
+}
+
+// OwnedFilesFromBrief reads the brief's Owned files section: one
+// pattern per bullet (backticks dropped, the first token of each
+// comma-separated item taken), in brief order. A pattern is a file, a
+// directory prefix or a glob, matched by MatchOwnedFile. Fenced
+// examples do not count. The heading is matched by the same rule the
+// brief lint uses for that section: an ATX heading whose normalized
+// title starts with "Owned files" or "Owned", or with "Arquivos" at a
+// strict word boundary.
+func OwnedFilesFromBrief(body string) []string {
+	out := []string{}
+	inSection := false
+	sectionLevel := 0
+	fence := ""
+	for _, raw := range strings.Split(body, "\n") {
+		if fence != "" {
+			if close := metricsFenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
+				fence = ""
+			}
+			continue
+		}
+		if open := metricsFenceOpen.FindStringSubmatch(raw); open != nil {
+			fence = open[1]
+			continue
+		}
+		trim := strings.TrimSpace(raw)
+		if level, owned := ownedFilesHeading(trim); owned {
+			inSection, sectionLevel = true, level
+			continue
+		} else if level > 0 && inSection && level <= sectionLevel {
+			inSection = false
+			continue
+		}
+		if !inSection || trim == "" {
+			continue
+		}
+		if lvl, _ := ownedFilesHeading(trim); lvl > 0 {
+			// A deeper heading inside the section is structure, not a
+			// pattern; its lines still belong to the section.
+			continue
+		}
+		entry := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trim, "- "), "* "))
+		entry = strings.TrimSpace(strings.TrimPrefix(entry, "+ "))
+		for _, part := range strings.Split(entry, ",") {
+			fields := strings.Fields(part)
+			if len(fields) == 0 {
+				continue
+			}
+			pattern := strings.Trim(fields[0], "` ,")
+			if pattern != "" {
+				out = append(out, pattern)
+			}
+		}
+	}
+	return out
+}
+
+// ownedFilesHeading reports whether trim is an ATX heading (one to three
+// `#`, then a space) the brief lint accepts as the Owned files section,
+// and its level. The title match is the lint's: normalized (lowercased,
+// marks stripped) prefix "owned files"/"owned" without a boundary, or
+// "arquivos" with a strict boundary (the next word char must not be a
+// letter or digit).
+func ownedFilesHeading(trim string) (int, bool) {
+	level := 0
+	for level < len(trim) && level < 4 && trim[level] == '#' {
+		level++
+	}
+	if level < 1 || level > 3 || level >= len(trim) || trim[level] != ' ' {
+		return 0, false
+	}
+	title := strings.TrimSpace(strings.TrimRight(trim[level:], "# \t"))
+	normalized := text.StripMarksNFD(text.JSLower(title))
+	if strings.HasPrefix(normalized, "owned") {
+		return level, true
+	}
+	if strings.HasPrefix(normalized, "arquivos") {
+		rest := strings.TrimLeftFunc(normalized[len("arquivos"):], unicode.IsSpace)
+		if rest == "" {
+			return level, true
+		}
+		if r, _ := firstRune(rest); !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return level, true
+		}
+	}
+	return level, false
+}
+
+func firstRune(s string) (rune, int) {
+	for _, r := range s {
+		return r, len(string(r))
+	}
+	return 0, 0
+}
+
+// MatchOwnedFile reports whether file (a slash-separated tree-relative
+// path) is covered by one Owned files pattern: an exact file, a glob, or
+// a directory given with or without its trailing slash.
+func MatchOwnedFile(file, pattern string) bool {
+	pattern = strings.TrimSuffix(filepath.ToSlash(pattern), "/")
+	if pattern == "" {
+		return false
+	}
+	if strings.ContainsAny(pattern, "*?[") {
+		if ok, err := path.Match(pattern, file); err == nil && ok {
+			return true
+		}
+		return strings.HasPrefix(file, pattern+"/")
+	}
+	return file == pattern || strings.HasPrefix(file, pattern+"/")
+}
+
+// BlockedOwnedWarnings builds one warning per blocked-by-scope marker
+// whose file the brief lists in Owned files: the worker had permission
+// to edit it, so the block needs the evidence a scope refusal requires.
+// A marker naming a file outside Owned files warns nothing here.
+func BlockedOwnedWarnings(agent, text string, owned []string) []ReportWarning {
+	out := []ReportWarning{}
+	if len(owned) == 0 {
+		return out
+	}
+	for _, file := range reportscan.BlockedByScopeFiles(text) {
+		for _, pattern := range owned {
+			if MatchOwnedFile(file, pattern) {
+				out = append(out, ReportWarning{WarningBlockedOwned, fmt.Sprintf("report of '%s' marks '%s' blocked by scope, but that file is in the brief's Owned files: the worker had permission to edit it", agent, file)})
+				break
+			}
+		}
+	}
+	return out
+}
+
+// CopyEvidenceWarnings builds at most one warning (SOH-430): when the
+// report cites an absolute path inside a mutation copy registered to the
+// same agent, the cited evidence (a log, a probe, a receipt) would vanish
+// when release removes the copy. The first such cited path, in report
+// order, is named. A copy registered to another agent, an ownerless row
+// or a relative registry path never warns. Cited paths are only cleaned
+// lexically (filepath.Clean resolves `..` without touching the file
+// system), so a `..` that escapes the copy never matches and no symlink
+// is ever followed.
+func CopyEvidenceWarnings(agent, text string, rows []core.CopyRow) []ReportWarning {
+	own := []string{}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if row.Owner != agent || !filepath.IsAbs(row.Path) {
+			continue
+		}
+		clean := filepath.Clean(row.Path)
+		if !seen[clean] {
+			seen[clean] = true
+			own = append(own, clean)
+		}
+	}
+	if len(own) == 0 {
+		return []ReportWarning{}
+	}
+	for _, cited := range citedAbsolutePaths(text) {
+		for _, cp := range own {
+			if cited == cp || strings.HasPrefix(cited, cp+string(filepath.Separator)) {
+				return []ReportWarning{{WarningCopyEvidence, fmt.Sprintf("report of '%s' cites '%s', inside a mutation copy registered to '%s' that is removed at release: keep the cited evidence beside the report, never only inside the copy", agent, cited, agent)}}
+			}
+		}
+	}
+	return []ReportWarning{}
+}
+
+// SettledCopyEvidenceWarnings reads the copy registry of the state dir
+// bounded and without following symlinks (core.ReadCopiesLimited) and
+// builds the copy-evidence warning. An unreadable, symlinked, oversize or
+// malformed registry abstains silently, like the other settle-time reads.
+func SettledCopyEvidenceWarnings(agent, text, stateDir string) []ReportWarning {
+	rows, err := core.ReadCopiesLimited(stateDir, 1<<20)
+	if err != nil {
+		return []ReportWarning{}
+	}
+	return CopyEvidenceWarnings(agent, text, rows)
+}
+
+// citedAbsolutePaths extracts, in order and without duplicates, the
+// absolute paths a report cites outside fenced code and HTML comments
+// (reportscan.VisibleLines, SOH-430 correction F5): whitespace, backtick,
+// quote, bracket and comma delimited tokens (a comma joins two cited
+// paths into one token, so it splits them), with trailing sentence
+// punctuation and a trailing `:<line>` or `:<start>-<end>` citation
+// stripped, cleaned lexically so `..` segments resolve on paper only.
+func citedAbsolutePaths(text string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, line := range reportscan.VisibleLines(text) {
+		for _, token := range strings.FieldsFunc(line, func(r rune) bool {
+			if unicode.IsSpace(r) {
+				return true
+			}
+			switch r {
+			case '`', '\'', '"', '<', '>', '(', ')', '[', ']', '{', '}', '|', ',':
+				return true
+			}
+			return false
+		}) {
+			token = stripCitedLineTail(token)
+			if !filepath.IsAbs(token) {
+				continue
+			}
+			clean := filepath.Clean(token)
+			if !seen[clean] {
+				seen[clean] = true
+				out = append(out, clean)
+			}
+		}
+	}
+	return out
+}
+
+// stripCitedLineTail drops trailing sentence punctuation and a trailing
+// `:<line>` or `:<start>-<end>` citation tail from one token.
+func stripCitedLineTail(token string) string {
+	token = strings.TrimRight(token, ".,;:)")
+	if at := strings.LastIndex(token, ":"); at > 1 {
+		tail := token[at+1:]
+		start, _, hasRange := strings.Cut(tail, "-")
+		isNumber := func(s string) bool {
+			return s != "" && strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) < 0
+		}
+		if isNumber(start) && (!hasRange || isNumber(tail[len(start)+1:])) {
+			token = token[:at]
+		}
+	}
+	return strings.TrimRight(token, ".,;:)")
+}
