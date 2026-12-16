@@ -13,6 +13,7 @@ import (
 func seedDiscardSession(t *testing.T, kind string) (stateDir string, session *Session) {
 	t.Helper()
 	stateDir = t.TempDir()
+	t.Setenv(testRootPrefixEnv, "wx-test-")
 	session, err := Prepare(stateDir, kind, "sX")
 	if err != nil {
 		t.Fatal(err)

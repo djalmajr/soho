@@ -143,3 +143,22 @@ func isRenamedReportName(name, agent string) bool {
 	_, err := time.Parse("20060102T150405", stamp)
 	return err == nil
 }
+
+// ResolveRenamedReport is the read-only form of resolveRenamedReport for
+// the inspection-path consumers (accept's pre-check through
+// InspectAgentStatus, doctor's done-open check): it returns the exact
+// path wait's poll loop resolves — the pointer report when it is
+// present and eligible, the single newer stamp candidate when the
+// pointer report is missing or empty, the pointer report unchanged
+// when no candidate qualifies or several do, and "" for an ineligible
+// pointer — without emitting the warning or writing its once-marker:
+// the lookup runs under a NOWRITE clone, so WarnOnce never creates the
+// warned/ directory and the computed warning is discarded. Wait's
+// command loop keeps calling resolveRenamedReport directly for the
+// warning it prints; there is one resolution rule, not two.
+func ResolveRenamedReport(sd, agent, report string, env platform.Env) string {
+	readEnv := env.Clone()
+	readEnv["SOHO_NOWRITE"] = "1"
+	resolved, _ := resolveRenamedReport(sd, agent, report, readEnv)
+	return resolved
+}

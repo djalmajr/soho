@@ -487,18 +487,21 @@ var sohoForbiddenPathPatterns = []string{
 
 // sohoForbiddenPathsWarning is the SOH-602 lint: one warning, naming the
 // exception the composed prompt's paths block already grants, when a
-// Forbidden line (in the Forbidden section or a Forbidden label line,
-// never a fenced example) denies one of those paths. The brief text is
-// untrusted input here: the scan only ever warns.
+// Forbidden line (in the Forbidden section, on a Forbidden label line, or
+// among the lines a Forbidden: label introduces, never a fenced example)
+// denies one of those paths. The brief text is untrusted input here: the
+// scan only ever warns.
 func sohoForbiddenPathsWarning(brief, body string, aliases map[string][]string) string {
 	lines := strings.Split(body, "\n")
 	mask := briefFenceMask(lines)
 	inForbidden, level := false, 0
+	inForbiddenLabel := false
 	for i, line := range lines {
 		if mask[i] {
 			continue
 		}
 		if title, ok := briefHeadingTitle(line); ok {
+			inForbiddenLabel = false
 			lv := briefHeadingLevel(line)
 			if BriefSectionTitleMatches(title, "Forbidden", aliases) {
 				inForbidden, level = true, lv
@@ -508,10 +511,19 @@ func sohoForbiddenPathsWarning(brief, body string, aliases map[string][]string) 
 				inForbidden = false
 			}
 		}
-		candidate := inForbidden
-		if !candidate {
-			negative, _, _ := ownedLabel(line)
-			candidate = negative
+		// SOH-748: a negative (Forbidden:) label makes its own line and the
+		// lines that follow candidates — the list under a label alone is
+		// read exactly as items under a Forbidden heading — until the next
+		// label (a positive one ends the scope and is no candidate itself)
+		// or heading (handled above). Blank lines do not end the scope.
+		negative, positive, _ := ownedLabel(line)
+		candidate := inForbidden || inForbiddenLabel
+		if negative {
+			candidate = true
+			inForbiddenLabel = true
+		} else if positive {
+			candidate = inForbidden
+			inForbiddenLabel = false
 		}
 		if !candidate {
 			continue
@@ -730,6 +742,12 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		}
 	}
 	if options.PathsOnly {
+		// SOH-748: an amendment keeps the original brief's scope, but the
+		// SOH-602 paths warning still runs on this path, as it does for a
+		// full brief below (the early return alone once skipped it).
+		if warning := sohoForbiddenPathsWarning(brief, body, aliases); warning != "" {
+			result.Warnings = append(result.Warnings, warning)
+		}
 		return result
 	}
 	// SOH-415: an edit brief with an Owned files section that declares no path

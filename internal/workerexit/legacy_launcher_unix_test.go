@@ -257,6 +257,7 @@ func TestLegacyGeminiPreparesRefusingPreExistingProofDirectory(t *testing.T) {
 }
 
 func TestLegacyGeminiIndexKeepsReplacementAfterUnlink(t *testing.T) {
+	t.Setenv(testRootPrefixEnv, "wx-test-")
 	_, executable, probe := legacyLauncherFixture(t)
 	stateDir := t.TempDir()
 	launch, err := PrepareLegacyLaunch(stateDir, "workspace", executable, probe)

@@ -40,7 +40,7 @@ var knownCommands = map[string]bool{
 	"config": true, "session": true, "roles": true, "role": true, "kinds": true,
 	"models": true, "model": true, "spawn": true, "dispatch": true, "lint": true,
 	"find": true, "run": true, "status": true, "resume": true, "wait": true, "collect": true,
-	"send": true, "stats": true, "release": true, "clean": true, "setup": true,
+	"send": true, "stats": true, "release": true, "accept": true, "clean": true, "setup": true,
 	"doctor": true, "explain": true, "init": true, "title": true, "regrid": true,
 	"roster": true, "friction": true, "feedback": true, "tab-label": true,
 	"layout-plan": true, "env": true, "mutation-guard": true, "mutation-copy": true, "gate": true, "review-snapshot": true, "review-context": true,
@@ -412,7 +412,7 @@ func Run(args []string, env platform.Env) (code int) {
 		commandConfig = &ctx
 	}
 	readOnlyRejectedDoctor := command == "doctor" && decisionEnv.Get("SOHO_NOWRITE") == "1" && len(args) > 1
-	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "tab-label" || command == "stats" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set" || command == "handoff") {
+	if !readOnlyRejectedDoctor && (command == "review-snapshot" || command == "config" || command == "session" || command == "roles" || command == "role" || command == "explain" || command == "layout-plan" || command == "regrid" || command == "tab-label" || command == "stats" || command == "metrics" || command == "collect" || command == "setup" || command == "release" || command == "accept" || command == "doctor" || command == "init" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "lint" || command == "wait" || command == "status" || command == "validate" || command == "model-set" || command == "handoff") {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		configCtx = &ctx
 	}
@@ -521,7 +521,7 @@ func Run(args []string, env platform.Env) (code int) {
 	if command == "hook" {
 		return cmdHook(args[1:], decisionEnv, commandCwd)
 	}
-	if command == "roster" || command == "friction" || command == "title" || command == "clean" || command == "feedback" || command == "regrid" || command == "tab-label" || command == "release" || command == "reopen" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "collect" || command == "init" || command == "wait" || command == "status" || command == "compact" || command == "model-set" || command == "copies" || command == "gc" || command == "procs" || command == "tmp" || command == "worktree" {
+	if command == "roster" || command == "friction" || command == "title" || command == "clean" || command == "feedback" || command == "regrid" || command == "tab-label" || command == "release" || command == "accept" || command == "reopen" || command == "spawn" || command == "dispatch" || command == "resume" || command == "run" || command == "collect" || command == "init" || command == "wait" || command == "status" || command == "compact" || command == "model-set" || command == "copies" || command == "gc" || command == "procs" || command == "tmp" || command == "worktree" {
 		ctx := core.LoadConfigFor(decisionEnv, commandCwd, userSel)
 		commandConfig = &ctx
 		// The herdr environment check belongs to the herdr transport: under
@@ -565,7 +565,7 @@ func Run(args []string, env platform.Env) (code int) {
 		} else if transportMode != "hc" {
 			if !core.Nowrite(decisionEnv) {
 				if _, found := platform.FindExecutable("herdr", decisionEnv, platform.Current()); found {
-					if command == "release" || command == "reopen" {
+					if command == "release" || command == "reopen" || command == "accept" {
 						// Preserve StateDir's existing safety refusals, which run
 						// before any initialization or gitignore update.
 						_, _, formerWaiting := core.FormerStateWaiting(commandConfig, decisionEnv, commandCwd)
@@ -594,7 +594,7 @@ func Run(args []string, env platform.Env) (code int) {
 			}
 		}
 	}
-	if command == "wait" || command == "status" {
+	if command == "wait" || command == "status" || command == "accept" {
 		waitpkg.SetFrictionLogFile(frictionLogPath)
 	}
 	if command == "collect" && transportMode != "hc" {
@@ -698,8 +698,8 @@ func Run(args []string, env platform.Env) (code int) {
 		return cmdTmp(args[1:], ctx, decisionEnv, commandCwd)
 	case "worktree":
 		return cmdWorktree(args[1:], ctx, decisionEnv, commandCwd)
-	case "release":
-		return cmdRelease(args[1:], ctx, decisionEnv, commandCwd)
+	case "release", "accept":
+		return cmdReleaseOrAccept(command, args[1:], ctx, decisionEnv, commandCwd)
 	case "reopen":
 		return cmdReopen(args[1:], ctx, decisionEnv, commandCwd)
 	case "feedback":
@@ -850,7 +850,7 @@ func hcCommandAllowed(command string) bool {
 		return true
 	case "", "help", "-h", "--help":
 		return true
-	case "status", "wait", "spawn", "dispatch", "compact", "release", "reopen", "collaborate", "doctor", "config", "explain", "capabilities", "report", "release-status":
+	case "status", "wait", "spawn", "dispatch", "compact", "release", "accept", "reopen", "collaborate", "doctor", "config", "explain", "capabilities", "report", "release-status":
 		return true
 	case "copies", "gc", "procs", "friction", "roster", "collect":
 		// The housekeeping commands (DJA-604): they read and write soho's own

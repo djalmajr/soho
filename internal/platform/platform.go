@@ -401,18 +401,9 @@ func SkillDirSourceOrEmpty(env Env) (string, string) {
 			return dir, "executable"
 		}
 	}
-	home := env.Get("HOME")
-	if runtime.GOOS == "windows" {
-		home = env.Get("USERPROFILE")
-	}
-	if home != "" {
-		for _, dir := range []string{
-			filepath.Join(home, ".agents", "skills", "soho"),
-			filepath.Join(home, ".claude", "skills", "soho"),
-		} {
-			if isSkillDir(dir) {
-				return dir, "home"
-			}
+	for _, dir := range HomeSkillCandidates(env) {
+		if isSkillDir(dir) {
+			return dir, "home"
 		}
 	}
 	// The bundled fallback is read-only: an already materialized, verified
@@ -565,6 +556,27 @@ func skillDirFromExecutable(executable string) string {
 	}
 	return ""
 }
+
+// HomeSkillCandidates lists the home skill directories skill resolution
+// tries, in its order: .agents first, then .claude. It is empty when the
+// home directory is unknown.
+func HomeSkillCandidates(env Env) []string {
+	home := env.Get("HOME")
+	if runtime.GOOS == "windows" {
+		home = env.Get("USERPROFILE")
+	}
+	if home == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(home, ".agents", "skills", "soho"),
+		filepath.Join(home, ".claude", "skills", "soho"),
+	}
+}
+
+// IsSkillDir reports whether dir holds a skill, with the mark skill
+// resolution uses.
+func IsSkillDir(dir string) bool { return isSkillDir(dir) }
 
 // isSkillDir reports whether dir holds a skill: a regular SKILL.md and a roles
 // directory. It is the single mark both skill lookups use.

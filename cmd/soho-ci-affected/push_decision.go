@@ -32,33 +32,45 @@ type pushDecisionRun struct {
 }
 
 // soh739MatrixEntry is one matrix entry of check.yml. PullRequest is
-// false for the entry the workflow's matrix exclude drops on
-// pull_request (macos-15/race today): it runs only on a push to main, was
-// never run by HEAD^2 as a pull request, and is therefore never counted
-// as passed (F1.3) — a future entry excluded the same way gets the same
-// treatment from this one table.
+// false for the entries the workflow's matrix exclude drops on
+// pull_request (macos-15/race/<shard> today): they run only on a push
+// to main, were never run by HEAD^2 as a pull request, and are
+// therefore never counted as passed (F1.3) — a future entry excluded
+// the same way gets the same treatment from this one table.
 type soh739MatrixEntry struct {
 	OS          string
 	Suite       string
+	Shard       string
 	PullRequest bool
 }
 
-func (e soh739MatrixEntry) CheckName() string { return "Go (" + e.OS + ", " + e.Suite + ")" }
+func (e soh739MatrixEntry) CheckName() string {
+	return "Go (" + e.OS + ", " + e.Suite + ", " + e.Shard + ")"
+}
 
-func (e soh739MatrixEntry) Pair() string { return e.OS + "/" + e.Suite }
+func (e soh739MatrixEntry) Triple() string { return e.OS + "/" + e.Suite + "/" + e.Shard }
 
 // soh739Matrix is the push-to-main matrix of check.yml: every os
 // (ubuntu-24.04, macos-15, windows-2025) crossed with every suite
-// (native, race). A check run of HEAD^2 with any other Go (<os>, <suite>)
-// name is an extra entry and also fails safe to "run".
-var soh739Matrix = []soh739MatrixEntry{
-	{OS: "ubuntu-24.04", Suite: "native", PullRequest: true},
-	{OS: "ubuntu-24.04", Suite: "race", PullRequest: true},
-	{OS: "macos-15", Suite: "native", PullRequest: true},
-	{OS: "macos-15", Suite: "race", PullRequest: false},
-	{OS: "windows-2025", Suite: "native", PullRequest: true},
-	{OS: "windows-2025", Suite: "race", PullRequest: true},
-}
+// (native, race) and every shard (cli, rest; SOH-282). A check run of
+// HEAD^2 with any other Go (<os>, <suite>, <shard>) name is an extra
+// entry and also fails safe to "run".
+var soh739Matrix = func() []soh739MatrixEntry {
+	var out []soh739MatrixEntry
+	for _, osName := range []string{"ubuntu-24.04", "macos-15", "windows-2025"} {
+		for _, suite := range []string{"native", "race"} {
+			for _, shard := range []string{"cli", "rest"} {
+				out = append(out, soh739MatrixEntry{
+					OS:          osName,
+					Suite:       suite,
+					Shard:       shard,
+					PullRequest: !(osName == "macos-15" && suite == "race"),
+				})
+			}
+		}
+	}
+	return out
+}()
 
 // soh739PullRequestEntries derives the pull-request set — the matrix
 // minus every push-only exclusion — in this one place.
@@ -72,14 +84,14 @@ func soh739PullRequestEntries() []soh739MatrixEntry {
 	return out
 }
 
-// runPushDecision prints "skip <HEAD^2> <os>/<suite> …" listing the
-// pull-request entries HEAD^2 already passed, only when the pushed
+// runPushDecision prints "skip <HEAD^2> <os>/<suite>/<shard> …" listing
+// the pull-request entries HEAD^2 already passed, only when the pushed
 // commit has exactly two parents, HEAD and HEAD^2 have equal trees, and
 // every pull-request matrix check run of HEAD^2 completed with success.
-// Push-only entries HEAD^2 did not run (macos-15/race) are not listed and
-// still run on the push. Anything else prints "run". It always exits 0
-// (a write failure aside): the workflow must run the matrix, never
-// fail, on malformed input.
+// Push-only entries HEAD^2 did not run (macos-15/race/<shard>) are not
+// listed and still run on the push. Anything else prints "run". It
+// always exits 0 (a write failure aside): the workflow must run the
+// matrix, never fail, on malformed input.
 func runPushDecision(stdin io.Reader, stdout io.Writer) error {
 	decision := "run"
 	if data, err := io.ReadAll(stdin); err == nil {
@@ -150,14 +162,14 @@ func decidePush(input pushDecisionInput) string {
 		if !seen[e.CheckName()] {
 			return "run"
 		}
-		passed = append(passed, e.Pair())
+		passed = append(passed, e.Triple())
 	}
 	return "skip " + input.Parents[1] + " " + strings.Join(passed, " ")
 }
 
-// isMatrixCheckName reports whether name has the Go (<os>, <suite>) shape
-// of a matrix job. Other check runs (scoped, image, third-party) are not
-// matrix entries and do not count either way.
+// isMatrixCheckName reports whether name has the Go (<os>, <suite>,
+// <shard>) shape of a matrix job. Other check runs (scoped, image,
+// third-party) are not matrix entries and do not count either way.
 func isMatrixCheckName(name string) bool {
 	return strings.HasPrefix(name, "Go (") && strings.HasSuffix(name, ")") && strings.Contains(name, ", ")
 }

@@ -226,8 +226,8 @@ func gcWorkerExitFixture(t *testing.T, terminals ...string) *copiesFixture {
 // only when both PIDs read proved gone and the successful machine-wide
 // listing lacks the receipt's terminal; every doubt keeps. The listing is
 // read only under transport=hc — the legacy transport keeps the root
-// (unknown state) — and a request.sock leaf keeps the root under this rule
-// too, whatever the receipt and the PIDs say.
+// (unknown state) — and a stale request.sock leaf collects under the
+// socket rule only with the same proof; every other socket root stays kept.
 func TestGcWorkerExitReceiptRule(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	gone := map[int]bool{71001: true, 71002: true}
@@ -250,7 +250,7 @@ func TestGcWorkerExitReceiptRule(t *testing.T) {
 		{name: "keeps when the listing is not valid", rep: transport.Reply[[]transport.View]{Valid: false}, supPID: 71001, childPID: 71002},
 		{name: "keeps when there is no window service", noWindow: true, supPID: 71001, childPID: 71002},
 		{name: "keeps when the transport is legacy", rep: gcWorkerExitValidListing(), legacy: true, supPID: 71001, childPID: 71002},
-		{name: "keeps when the socket leaf exists", rep: gcWorkerExitValidListing(), socket: true, supPID: 71001, childPID: 71002},
+		{name: "collects a stale socket root when pids are gone and the terminal is absent", rep: gcWorkerExitValidListing(), socket: true, supPID: 71001, childPID: 71002, want: gcWorkerExitRuleSocketPidsGone},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

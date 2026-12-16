@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 type diffFixture struct {
 	tree, state, report, sidecar, head string
 	env                                platform.Env
+	git                                string
 }
 
 func diffWrite(t *testing.T, file, text string) {
@@ -159,16 +161,17 @@ func newDiffFixtureFiles(t *testing.T, owned, report, role string, files map[str
 	if err != nil {
 		t.Skip("real git unavailable")
 	}
-	target := filepath.Join(bin, filepath.Base(git))
-	if err := os.Symlink(git, target); err != nil {
-		b, e := os.ReadFile(git)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if e = os.WriteFile(target, b, 0755); e != nil {
-			t.Fatal(e)
-		}
+	if abs, err := filepath.Abs(git); err == nil {
+		git = abs
 	}
+	// Never copy or link git into bin: Portable Git's cmd/git.exe is a
+	// launcher bound to its installation and fails with BUG (fork bomb)
+	// when copied out of it (SOH-654). The product resolves git through
+	// the fixture PATH (platform.RunCli -> FindExecutable), so bin stays
+	// first for the fake herdr and the real git's own directory follows:
+	// the intended git is found in place, with no other PATH entry
+	// ahead of it.
+	gitDir := filepath.Dir(git)
 	roles := filepath.Join(root, "roles")
 	diffWrite(t, filepath.Join(roles, "implementer.md"), "---\nmode: edit\n---\nRole\n")
 	if role == "custom-edit" {
@@ -190,7 +193,7 @@ func newDiffFixtureFiles(t *testing.T, owned, report, role string, files map[str
 		diffWrite(t, filepath.Join(state, "agents.tsv"), "# header\nworker\tp1\tcodex\timplementer\topenai\t0\t"+tree+"\tnow\n")
 	}
 	diffWrite(t, side, fmt.Sprintf(`{"git_tree":%q,"git_head":%q,"git_branch":"main","role":%q}`, tree, head, role))
-	env := platform.Env{"PATH": bin, "SOHO_FAKECLI_CONFIG": bin, "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "ws", "SOHO_DIR": filepath.Dir(state), "SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles, "SOHO_SETTLED_GRACE": "0", "SOHO_WAIT_POLL_MS": "1", "SOHO_METRICS": "off", "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": "bad-dir", "GIT_WORK_TREE": "bad-tree", "GIT_INDEX_FILE": "bad-index"}
+	env := platform.Env{"PATH": bin + string(filepath.ListSeparator) + gitDir, "SOHO_FAKECLI_CONFIG": bin, "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "ws", "SOHO_DIR": filepath.Dir(state), "SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles, "SOHO_SETTLED_GRACE": "0", "SOHO_WAIT_POLL_MS": "1", "SOHO_METRICS": "off", "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": "bad-dir", "GIT_WORK_TREE": "bad-tree", "GIT_INDEX_FILE": "bad-index"}
 	env["GORACE"] = fakecli.RaceOptions(env.List())
 	// Audit assertions must not depend on the host's available disk or swap.
 	env["SOHO_PRESSURE_DISK_FREE_PERCENT"] = "0"
@@ -199,7 +202,7 @@ func newDiffFixtureFiles(t *testing.T, owned, report, role string, files map[str
 		t.Fatal(err)
 	}
 	t.Chdir(tree)
-	return &diffFixture{tree, state, reportPath, side, head, env}
+	return &diffFixture{tree, state, reportPath, side, head, env, git}
 }
 
 func (f *diffFixture) wait(t *testing.T) (map[string]any, string, string) {
@@ -564,4 +567,61 @@ func TestDiffReportWaitingDispatchProducer(t *testing.T) {
 	}
 	// Forwarding belongs to two CLI formatters outside this slice's ownership.
 	t.Logf("waiting dispatch exit=%d status=%v artifact exists; diff_stat forwarded=%t cited_unchanged forwarded=%t", code, value["wait_status"], value["diff_stat"] != nil, value["cited_unchanged"] != nil)
+}
+
+// TestSoh654DiffFixtureKeepsRealGitInPlace proves the fixture exposes
+// the real git in place instead of copying or linking it into the
+// private bin: Portable Git's cmd/git.exe is a launcher bound to its
+// installation (BUG (fork bomb) when copied out), and the product
+// resolves git through PATH (platform.RunCli -> FindExecutable), so
+// the fixture puts bin first (fake herdr) and the real git's own
+// directory second, keeping every existing assertion reachable.
+func TestSoh654DiffFixtureKeepsRealGitInPlace(t *testing.T) {
+	f := newDiffFixture(t, "# Owned files\n- `src/b.go`\n", "Completed `src/b.go`.\n", "implementer")
+
+	bin := f.env["SOHO_FAKECLI_CONFIG"]
+	if _, err := os.Lstat(filepath.Join(bin, filepath.Base(f.git))); !os.IsNotExist(err) {
+		t.Fatalf("private bin holds %q (copy or link of git); err=%v", filepath.Join(bin, filepath.Base(f.git)), err)
+	}
+
+	dirs := filepath.SplitList(f.env["PATH"])
+	if len(dirs) != 2 || dirs[0] != bin || dirs[1] != filepath.Dir(f.git) {
+		t.Fatalf("fixture PATH=%q, want private bin first and real git directory second", f.env["PATH"])
+	}
+	resolved, ok := platform.FindExecutable("git", f.env, platform.Current())
+	if !ok || !soh654SamePath(resolved, f.git) {
+		t.Fatalf("product git lookup resolved=%q ok=%v, want the real git %q", resolved, ok, f.git)
+	}
+
+	// Isolation holds: no developer git config or host home leaks in.
+	if f.env["GIT_CONFIG_NOSYSTEM"] != "1" {
+		t.Fatalf("GIT_CONFIG_NOSYSTEM=%q, want 1", f.env["GIT_CONFIG_NOSYSTEM"])
+	}
+	if filepath.Clean(f.env["HOME"]) != filepath.Clean(filepath.Dir(f.tree)) {
+		t.Fatalf("HOME=%q, want the fixture root %q", f.env["HOME"], filepath.Dir(f.tree))
+	}
+
+	// The real git, reached the way the product reaches it (CleanGitEnv
+	// drops the planted GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE selectors),
+	// reads the fixture HEAD.
+	r := platform.RunCli("git", []string{"-C", f.tree, "rev-parse", "HEAD"}, platform.RunOptions{Env: gittree.CleanGitEnv(f.env), TimeoutMs: 5000})
+	status := -1
+	if r.Status != nil {
+		status = *r.Status
+	}
+	if status != 0 || r.TimedOut || r.Error != "" || strings.TrimSpace(r.Stdout) != f.head {
+		t.Fatalf("git rev-parse via fixture env: status=%d timedOut=%v err=%q stdout=%q, want head %q", status, r.TimedOut, r.Error, r.Stdout, f.head)
+	}
+}
+
+// soh654SamePath compares two executable paths the way the file system
+// does: on Windows names are case-insensitive, and the product's lookup
+// builds `git.EXE` from its default PATHEXT while exec.LookPath returns
+// `git.exe`.
+func soh654SamePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
