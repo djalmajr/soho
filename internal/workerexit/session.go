@@ -44,6 +44,9 @@ const (
 	maxIndexBytes = 4096
 	maxIndexFiles = 256
 	rootIDBytes   = 16
+	// testRootPrefixEnv is the test-only override for the root directory
+	// prefix Prepare creates. Production runs never set it.
+	testRootPrefixEnv = "SOHO_WORKEREXIT_TEST_PREFIX"
 )
 
 var (
@@ -71,6 +74,10 @@ type indexRecord struct {
 // platform sun_path limit; the caller's state root keeps only the private
 // index that correlates it with the exact Core address.
 func Prepare(stateDir, kind, workspace string) (*Session, error) {
+	prefix, err := prepareRootPrefix()
+	if err != nil {
+		return nil, err
+	}
 	root, err := indexRoot(stateDir)
 	if err != nil {
 		return nil, err
@@ -78,7 +85,7 @@ func Prepare(stateDir, kind, workspace string) (*Session, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp(rootParent, rootPrefix)
+	dir, err := os.MkdirTemp(rootParent, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +99,22 @@ func Prepare(stateDir, kind, workspace string) (*Session, error) {
 		return nil, err
 	}
 	return &Session{Root: dir, ID: hex.EncodeToString(idBytes), Kind: kind, Workspace: workspace}, nil
+}
+
+// prepareRootPrefix resolves the directory prefix for a new root. The
+// SOHO_WORKEREXIT_TEST_PREFIX environment variable is a test-only override:
+// when set it must still start with the owned wx- prefix (and carry no path
+// separator or glob), so test roots stay recognizable to ValidRoot and to
+// the gc scan. Unset keeps the production default byte for byte.
+func prepareRootPrefix() (string, error) {
+	prefix, set := os.LookupEnv(testRootPrefixEnv)
+	if !set {
+		return rootPrefix, nil
+	}
+	if !strings.HasPrefix(prefix, rootPrefix) || strings.ContainsAny(prefix, `/\`) || strings.Contains(prefix, "*") {
+		return "", fmt.Errorf("workerexit: %s must start with %q: %q", testRootPrefixEnv, rootPrefix, prefix)
+	}
+	return prefix, nil
 }
 
 // RecordLaunch binds a prepared root to the exact address returned by
