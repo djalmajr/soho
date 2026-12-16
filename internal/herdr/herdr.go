@@ -610,6 +610,11 @@ func PaneSendKeys(pane, keys string, env platform.Env, callCtx ...context.Contex
 	return ok(run([]string{"pane", "send-keys", pane, keys}, env, callCtx...))
 }
 
+// agentPromptRunner executes the bare prompt subprocess. It is a
+// variable so tests can fake a runner result the real runner cannot
+// produce on every platform (SOH-760); production uses platform.RunCli.
+var agentPromptRunner = platform.RunCli
+
 // AgentPrompt runs one bare `agent prompt`. An optional call context
 // bounds it together with the fixed Timeout ceiling: the effective
 // deadline is the earlier of the caller's remaining time and Timeout,
@@ -651,9 +656,14 @@ func AgentPrompt(agent, prompt string, env platform.Env, callCtx ...context.Cont
 	if opts.TimeoutMs <= 0 {
 		opts.TimeoutMs = 1
 	}
-	r := platform.RunCli("herdr", []string{"agent", "prompt", agent, prompt}, opts)
+	r := agentPromptRunner("herdr", []string{"agent", "prompt", agent, prompt}, opts)
 	raw := strings.TrimRight(r.Stdout, "\n")
-	if r.TimedOut {
+	// A run stopped by the caller's context takes the failure path
+	// whatever TimedOut says: the Windows runner reports a cancelled
+	// run with TimedOut=false (SOH-760), while Unix sets TimedOut when
+	// it kills the child, so this is unchanged there. A successful run
+	// keeps its result.
+	if r.TimedOut || (ctx != nil && ctx.Err() != nil && !ok(r)) {
 		return promptFailure()
 	}
 	return AgentPromptResult{ok(r), raw}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -25,6 +26,15 @@ func stubPiKeyProbe(t *testing.T, present bool, calls *int) {
 		return present
 	}
 	t.Cleanup(func() { piKeyProbeCore = old })
+}
+
+// pinPiKeyWindowsHome points USERPROFILE at the fixture home too: on
+// Windows platform.HomeDir reads USERPROFILE, not the fixture's HOME, so
+// models.json would be read from the real user home, the key declaration
+// would never be found and the core probe would never run (SOH-760; the
+// legacy fixture in spawn_cases_test.go already sets both).
+func pinPiKeyWindowsHome(env platform.Env, cwd string) {
+	env["USERPROFILE"] = filepath.Dir(cwd)
 }
 
 // writePiKeyModels writes a models.json under the fixture HOME (root is the
@@ -65,6 +75,7 @@ func TestSoh662RefusesPiKeyAbsentFromWorkerEnv(t *testing.T) {
 	for _, apiKey := range []string{"$OPENCODE_API_KEY", "!printenv OPENCODE_API_KEY", "!  printenv   OPENCODE_API_KEY  "} {
 		t.Run(apiKey, func(t *testing.T) {
 			cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+			pinPiKeyWindowsHome(env, cwd)
 			writePiKeyModels(t, cwd, piKeyModelsBody(apiKey))
 			// The caller's own environment carries the key: under
 			// transport=hc that proves nothing about the worker, and
@@ -107,6 +118,7 @@ func TestSoh662RefusesPiKeyAbsentFromWorkerEnv(t *testing.T) {
 // the worker's effective environment while the old worker is still open.
 func TestSoh662ReopenPreflightRefusesPiKeyAbsent(t *testing.T) {
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	pinPiKeyWindowsHome(env, cwd)
 	writePiKeyModels(t, cwd, piKeyModelsBody("$OPENCODE_API_KEY"))
 	env["OPENCODE_API_KEY"] = soh662Secret
 	calls := 0
@@ -165,7 +177,11 @@ func TestSoh662PiKeyReadyWhenPresentOrUndeclared(t *testing.T) {
 		{name: "no models.json", present: false, argv: []string{"worker", "--model", "opencode-go/subq-savant-1.4-free"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "login shell" && runtime.GOOS == "windows" {
+				t.Skip("login_shell=on is not supported on Windows")
+			}
 			cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+			pinPiKeyWindowsHome(env, cwd)
 			if tc.body != "" {
 				writePiKeyModels(t, cwd, tc.body)
 			}
@@ -353,7 +369,11 @@ func TestSoh662PiKeyDeclarationForms(t *testing.T) {
 // absent from the worker even when the Core has it, so the spawn refuses
 // (exit 7) before starting, without probing the Core.
 func TestSoh662PiKeyDroppedByEnvDropRefuses(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("spawn: --env-drop requires native Core on macOS or Linux")
+	}
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	pinPiKeyWindowsHome(env, cwd)
 	writePiKeyModels(t, cwd, piKeyModelsBody("$OPENCODE_API_KEY"))
 	calls := 0
 	stubPiKeyProbe(t, true, &calls)
