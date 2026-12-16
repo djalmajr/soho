@@ -881,6 +881,17 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has Type: review and no 'Baseline: <ref>' line: nothing tells the reviewer which behavior is already on the base", brief))
 		}
 	}
+	// SOH-623 (stage c2): a malformed Read-only: line, or one naming a path
+	// the brief owns, joins the fault list — warn warns, strict refuses —
+	// like the malformed Verify lines above; brief_lint=off already
+	// returned. A read-only role has no Owned scope to overlap, but a
+	// malformed line is malformed either way.
+	for _, finding := range readOnlyLintFindings(brief, body, aliases, lintTree) {
+		if result.MissingMessage != "" {
+			result.MissingMessage += "; "
+		}
+		result.MissingMessage += finding
+	}
 	missing := BriefMissingSections(body, options.ReadOnly, aliases)
 	result.MissingOwnedFiles = strings.Contains(missing, " [Owned files]")
 	placeholderMarks := UnfilledPlaceholders(body, briefLintPlaceholderMarkers(core.Cfg(ctx, "brief_lint_placeholders", "", env)))
@@ -1988,6 +1999,158 @@ func sweepWordFollowedByPath(text string, end int) bool {
 		return end+1 < len(text) && (unicode.IsLetter(next) || unicode.IsDigit(next))
 	}
 	return false
+}
+
+// ReadOnlyLine is one `Read-only:` declaration of a brief (SOH-623 stage
+// c2): Path holds the cleaned tree-relative path of a well-formed line
+// and Malformed the reason a malformed one was refused; exactly one of
+// the two is set. Line is the 1-based line number in the brief.
+type ReadOnlyLine struct {
+	Path      string
+	Line      int
+	Malformed string
+}
+
+// ReadOnlyLines reads the `Read-only: <relative path>` lines of a brief:
+// outside fenced code, starting at column 0, one path per line, relative
+// to the worker tree, with no `..` component and not absolute. A line
+// that breaks the shape is reported malformed instead of read as a path:
+// an empty value, more than one field, an absolute spelling (a leading
+// `/` or `\`, a drive prefix, or the platform's own absolute form), a
+// backslash anywhere, a `..` component, or the tree root itself. A
+// well-formed value is cleaned (`./a.md` reads as `a.md`).
+func ReadOnlyLines(body string) []ReadOnlyLine {
+	lines := strings.Split(body, "\n")
+	mask := briefFenceMask(lines)
+	var out []ReadOnlyLine
+	for i, line := range lines {
+		if mask[i] || !strings.HasPrefix(line, "Read-only:") {
+			continue
+		}
+		entry := ReadOnlyLine{Line: i + 1}
+		value := strings.TrimSpace(strings.TrimSuffix(line[len("Read-only:"):], "\r"))
+		switch {
+		case value == "":
+			entry.Malformed = "empty path"
+		case len(strings.Fields(value)) != 1:
+			entry.Malformed = "want one relative path"
+		default:
+			entry.Path, entry.Malformed = readOnlyPathValue(value)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func readOnlyPathValue(value string) (string, string) {
+	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "\\") || strings.Contains(value, "\\") ||
+		filepath.IsAbs(value) || (len(value) > 1 && value[1] == ':' && isIdentifierByte(value[0])) {
+		return "", "path is absolute"
+	}
+	for _, segment := range strings.Split(value, "/") {
+		if segment == ".." {
+			return "", "path holds a '..' component"
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(value))
+	if cleaned == "." || cleaned == ".." {
+		return "", "path is the tree root, not a path inside the tree"
+	}
+	return cleaned, ""
+}
+
+var readOnlyBulletRE = regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`)
+var readOnlyQuotedRE = regexp.MustCompile("`([^`\\r\\n]+)`")
+
+// readOnlyOwnedToken normalizes one Owned token before the Read-only
+// overlap check the way a declared Read-only path is normalized (review
+// F1): strip surrounding backticks, clean the path, drop a trailing slash
+// (the Owned directory marker), and resolve an absolute item inside the
+// lint tree to its tree-relative spelling; an absolute item outside the
+// tree covers nothing inside it.
+func readOnlyOwnedToken(raw, lintTree string) string {
+	token := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), "`"))
+	if token == "" {
+		return ""
+	}
+	if gittree.PathEntryAbsolute(token, platform.Current()) {
+		token = gittree.TreeRelative(token, lintTree, platform.Current())
+		if token == "" {
+			return ""
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(token))
+	if cleaned == "." || cleaned == ".." {
+		return ""
+	}
+	return cleaned
+}
+
+// readOnlyLintFindings returns the SOH-623 stage c2 faults of a brief's
+// Read-only lines: one per malformed line and one per well-formed path
+// an Owned files item covers (the path itself, a path inside an Owned
+// directory, or a glob match — the scope check's own coverage rule).
+// Both the bulleted items the scope reader counts and the plain section
+// lines contribute their normalized paths, so an unbulleted Owned section
+// overlaps the same way.
+func readOnlyLintFindings(brief, body string, aliases map[string][]string, lintTree string) []string {
+	lines := ReadOnlyLines(body)
+	if len(lines) == 0 {
+		return nil
+	}
+	owned := make([]string, 0)
+	seenOwned := make(map[string]bool)
+	addOwned := func(raw string) {
+		item := readOnlyOwnedToken(raw, lintTree)
+		if item == "" || seenOwned[item] {
+			return
+		}
+		seenOwned[item] = true
+		owned = append(owned, item)
+	}
+	for _, item := range scopeOwnedItems(body, aliases, lintTree) {
+		addOwned(item)
+	}
+	// The scope reader counts bulleted items through the lint's anchored
+	// reader; a plain (unbulleted) Owned section line contributes its
+	// paths through the shared OwnedItemPaths reader (backticked spans
+	// included), or its plain path-shaped tokens when it has no span.
+	for _, line := range ownedBriefSectionLines(body, aliases) {
+		if readOnlyBulletRE.MatchString(line) {
+			continue
+		}
+		item := strings.TrimSpace(line)
+		if item == "" {
+			continue
+		}
+		var tokens []string
+		if matches := readOnlyQuotedRE.FindAllStringSubmatch(item, -1); len(matches) > 0 {
+			quoted := make([]string, 0, len(matches))
+			for _, m := range matches {
+				quoted = append(quoted, m[1])
+			}
+			tokens = gittree.OwnedItemPaths(item, quoted, lintTree, nil)
+		} else {
+			tokens = gittree.OwnedPlainPaths(item)
+		}
+		for _, p := range tokens {
+			addOwned(p)
+		}
+	}
+	var out []string
+	for _, line := range lines {
+		if line.Malformed != "" {
+			out = append(out, fmt.Sprintf("brief %s: malformed Read-only line %d: %s (want one relative path, no '..' component, not absolute)", brief, line.Line, line.Malformed))
+			continue
+		}
+		for _, item := range owned {
+			if scopeOwnedCovers(item, line.Path) {
+				out = append(out, fmt.Sprintf("brief %s: Read-only path '%s' (line %d) overlaps Owned files item '%s'", brief, line.Path, line.Line, item))
+				break
+			}
+		}
+	}
+	return out
 }
 
 // maskSweepInlineCode blanks the text between paired single backticks,
