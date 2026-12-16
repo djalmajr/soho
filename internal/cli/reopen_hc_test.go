@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -260,16 +261,20 @@ func TestReopenRunsReleaseSpawnAndRedispatchUnderHc(t *testing.T) {
 		t.Fatalf("the dispatch JSON did not follow the one-line spawn JSON: %q", out)
 	}
 	want := "soho: reopen: 'worker' was a codex worker; its native args are not passed to claude\n"
-	rootsData, err := os.ReadFile(filepath.Join(f.root, reopenWxRootsFile))
-	if err != nil {
-		t.Fatalf("expected %s after reopen spawn: %v", reopenWxRootsFile, err)
-	}
-	if strings.TrimSpace(string(rootsData)) == "" {
-		t.Fatal("reopen fake recorded no worker-exit roots in " + reopenWxRootsFile)
-	}
-	for _, line := range strings.Split(strings.TrimSpace(string(rootsData)), "\n") {
-		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "/tmp/wx-test-") {
-			t.Fatalf("reopen root %s is not a /tmp/wx-test-* fixture root", line)
+	// Windows workers run without the worker-exit supervisor (SOH-549), so
+	// the spawn allocates no root there and only the other platforms record one.
+	if runtime.GOOS != "windows" {
+		rootsData, err := os.ReadFile(filepath.Join(f.root, reopenWxRootsFile))
+		if err != nil {
+			t.Fatalf("expected %s after reopen spawn: %v", reopenWxRootsFile, err)
+		}
+		if strings.TrimSpace(string(rootsData)) == "" {
+			t.Fatal("reopen fake recorded no worker-exit roots in " + reopenWxRootsFile)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(rootsData)), "\n") {
+			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "/tmp/wx-test-") {
+				t.Fatalf("reopen root %s is not a /tmp/wx-test-* fixture root", line)
+			}
 		}
 	}
 	if strings.Count(errText, want) != 1 {
