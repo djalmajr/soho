@@ -11,6 +11,17 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
+// baseProgram is filepath.Base without a .exe suffix (any case): on
+// Windows the fixture binaries are env.EXE/pi.EXE, so the argv[0] checks
+// below compare program names portably (SOH-760).
+func baseProgram(path string) string {
+	base := filepath.Base(path)
+	if strings.HasSuffix(strings.ToLower(base), ".exe") {
+		return base[:len(base)-len(".exe")]
+	}
+	return base
+}
+
 // terminalRunArgv returns the first terminal.run argv of a spawn conn.
 func terminalRunArgv(t *testing.T, conn *fakeSpawnRPCConn) []string {
 	t.Helper()
@@ -75,14 +86,14 @@ func TestSoh633HooksOffWrapper(t *testing.T) {
 					wantValue = "all"
 				}
 				want := "SOHO_HOOKS_OFF=" + wantValue
-				if len(argv) < 3 || filepath.Base(argv[0]) != "env" || argv[1] != want || filepath.Base(argv[2]) != "pi" {
+				if len(argv) < 3 || baseProgram(argv[0]) != "env" || argv[1] != want || baseProgram(argv[2]) != "pi" {
 					t.Fatalf("argv=%q, want env %s <pi> …", argv, want)
 				}
 			} else {
 				if strings.Contains(joined, "SOHO_HOOKS_OFF") {
 					t.Fatalf("argv=%q, want no SOHO_HOOKS_OFF", argv)
 				}
-				if filepath.Base(argv[0]) != "pi" {
+				if baseProgram(argv[0]) != "pi" {
 					t.Fatalf("argv[0]=%q, want the pi program", argv[0])
 				}
 			}
@@ -173,7 +184,7 @@ func TestSoh749HooksOffPlainNoOldWarning(t *testing.T) {
 		t.Fatalf("old hooks_off warning printed: stderr=%q", stderr.String())
 	}
 	argv := terminalRunArgv(t, conn)
-	if len(argv) < 3 || filepath.Base(argv[0]) != "env" || argv[1] != "SOHO_HOOKS_OFF=all" || filepath.Base(argv[2]) != "pi" {
+	if len(argv) < 3 || baseProgram(argv[0]) != "env" || argv[1] != "SOHO_HOOKS_OFF=all" || baseProgram(argv[2]) != "pi" {
 		t.Fatalf("argv=%q, want env SOHO_HOOKS_OFF=all <pi> …", argv)
 	}
 }
@@ -201,7 +212,7 @@ func TestSoh633HooksOffEnvMissingWarnsPlain(t *testing.T) {
 		t.Fatalf("warning missing: stderr=%q", stderr.String())
 	}
 	argv := terminalRunArgv(t, conn)
-	if filepath.Base(argv[0]) != "pi" || strings.Contains(strings.Join(argv, " "), "SOHO_HOOKS_OFF") {
+	if baseProgram(argv[0]) != "pi" || strings.Contains(strings.Join(argv, " "), "SOHO_HOOKS_OFF") {
 		t.Fatalf("argv=%q, want the plain pi program", argv)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -263,7 +264,19 @@ func appendLine(path, line string) {
 	_ = f.Close()
 }
 
+// skipGateQueueOnWindows gates the queue-slot tests: on Windows the gate
+// warns and runs without a slot (internal/gate/gate.go), and
+// TestSoh540GateQueueWindowsWarnsAndRunsWithoutSlot covers that path on
+// every platform (SOH-760).
+func skipGateQueueOnWindows(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("gate.queue is not supported on Windows; running without a queue slot")
+	}
+}
+
 func TestSoh540GateQueueOnTakesAndReleasesOnSuccess(t *testing.T) {
+	skipGateQueueOnWindows(t)
 	dir := t.TempDir()
 	order := filepath.Join(dir, "order.txt")
 	fq := &fakeQueue{orderFile: order}
@@ -285,6 +298,7 @@ func TestSoh540GateQueueOnTakesAndReleasesOnSuccess(t *testing.T) {
 }
 
 func TestSoh540GateQueueOnReleasesOnFailure(t *testing.T) {
+	skipGateQueueOnWindows(t)
 	dir := t.TempDir()
 	fq := &fakeQueue{}
 	cfg := gateRunConfig{QueueOn: true, Acquire: fq.acquire}
@@ -321,6 +335,7 @@ func TestSoh540GateQueuePreflightRunsBeforeSlot(t *testing.T) {
 }
 
 func TestSoh540GateQueueAcquireFailureStopsMain(t *testing.T) {
+	skipGateQueueOnWindows(t)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "main-ran")
 	fq := &fakeQueue{fail: true, err: errors.New("no slot")}
@@ -371,6 +386,7 @@ func TestSoh604PreflightFinishingWithinBoundRunsMain(t *testing.T) {
 }
 
 func TestSoh540GateQueueInsideHeldSlotSkipsTake(t *testing.T) {
+	skipGateQueueOnWindows(t)
 	t.Setenv("SOHO_QUEUE_HELD", "1")
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "main-ran")
@@ -392,6 +408,7 @@ func TestSoh540GateQueueInsideHeldSlotSkipsTake(t *testing.T) {
 }
 
 func TestSoh540GateQueueUnverifiedHeldEnvStillTakes(t *testing.T) {
+	skipGateQueueOnWindows(t)
 	t.Setenv("SOHO_QUEUE_HELD", "1")
 	dir := t.TempDir()
 	fq := &fakeQueue{}
@@ -403,6 +420,7 @@ func TestSoh540GateQueueUnverifiedHeldEnvStillTakes(t *testing.T) {
 }
 
 func TestSoh540GateQueueOutsideHeldSlotTakes(t *testing.T) {
+	skipGateQueueOnWindows(t)
 	t.Setenv("SOHO_QUEUE_HELD", "")
 	dir := t.TempDir()
 	fq := &fakeQueue{}
@@ -453,6 +471,7 @@ func TestSoh540GateQueueNonWindowsUnchanged(t *testing.T) {
 }
 
 func TestSoh540GateQueueWaitCanceledRemovesTicket(t *testing.T) {
+	skipGateQueueOnWindows(t)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "main-ran")
 	entered := make(chan struct{})
