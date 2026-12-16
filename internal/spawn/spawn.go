@@ -1141,6 +1141,7 @@ type spawnOptions struct {
 	native                          []string
 	envFrom                         []string
 	envDrop                         []string
+	jailReadOnly                    []string
 	configDir                       string
 	configDirFrom                   string
 	// workerExe is the absolute worker executable the native launch will run,
@@ -1186,7 +1187,7 @@ type spawnOptions struct {
 // spawnValueOption is the authoritative option/value grammar; values may look like flags.
 func spawnValueOption(arg string) bool {
 	switch arg {
-	case "--env-from", "--env-drop", "--config-dir", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail":
+	case "--env-from", "--env-drop", "--config-dir", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail", "--jail-read-only":
 		return true
 	}
 	return false
@@ -1297,6 +1298,8 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 				refuseSpawnJail(jailSessionMessage)
 			}
 			o.aiJail = v
+		case "--jail-read-only":
+			o.jailReadOnly = append(o.jailReadOnly, v)
 		}
 	}
 	return o
@@ -2266,6 +2269,9 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		row = append(row, marker)
 	}
 	core.RosterAppend(sd, row)
+	if err := writeJailReadOnlySidecar(&o, sd); err != nil {
+		Warn("spawn: worker jail read-only sidecar could not be written", ctx, env, "spawn")
+	}
 	// A spawn that re-rosters a released pane (spawn --pane on it) retires
 	// the pane's released-panes row.
 	if placement == "given" {
