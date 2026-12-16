@@ -68,45 +68,21 @@ func NpxAdviceLine(tag string) string {
 // the result is re-verified with MatchesEmbedded before anything is
 // reported as refreshed. A dev build never writes: it reports skipped before any state is decided.
 func RefreshHomeSkill(env platform.Env, version string) HomeSkillRefresh {
-	dir := HomeSkillDir(env)
-	res := HomeSkillRefresh{Dir: dir}
-	if !ReleaseVersion(version) {
+	comparison := compareHomeSkill(env, version)
+	res := HomeSkillRefresh{Dir: comparison.Dir}
+	switch comparison.State {
+	case HomeSkillStateSkipped:
 		res.State = RefreshStateSkipped
-		res.Reason = "dev build — the home skill refresh is release-only; the bundle is not written"
+		res.Reason = comparison.Reason
 		return res
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			res.State = RefreshStateMissing
-			return res
-		}
+	case HomeSkillStateMissing:
+		res.State = RefreshStateMissing
+		return res
+	case HomeSkillStateRefused:
 		res.State = RefreshStateRefused
-		res.Reason = err.Error()
+		res.Reason = comparison.Reason
 		return res
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		res.State = RefreshStateRefused
-		res.Reason = "the home skill directory is a symlink; refusing to write through it"
-		return res
-	}
-	if !info.IsDir() {
-		res.State = RefreshStateRefused
-		res.Reason = "the home skill path is not a directory"
-		return res
-	}
-	if err := checkHomeAncestors(platform.HomeDir(platform.Current(), env), dir); err != nil {
-		res.State = RefreshStateRefused
-		res.Reason = err.Error()
-		return res
-	}
-	same, err := skillassets.MatchesEmbedded(dir)
-	if err != nil {
-		res.State = RefreshStateRefused
-		res.Reason = err.Error()
-		return res
-	}
-	if same {
+	case HomeSkillStateCurrent:
 		res.State = RefreshStateVerified
 		return res
 	}
@@ -117,13 +93,13 @@ func RefreshHomeSkill(env platform.Env, version string) HomeSkillRefresh {
 		return res
 	}
 	defer cleanup()
-	count, err := writeBundle(dir, bundle)
+	count, err := writeBundle(comparison.Dir, bundle)
 	if err != nil {
 		res.State = RefreshStateRefused
 		res.Reason = err.Error()
 		return res
 	}
-	same, err = skillassets.MatchesEmbedded(dir)
+	same, err := skillassets.MatchesEmbedded(comparison.Dir)
 	if err != nil {
 		res.State = RefreshStateRefused
 		res.Reason = err.Error()
@@ -136,6 +112,87 @@ func RefreshHomeSkill(env platform.Env, version string) HomeSkillRefresh {
 	}
 	res.State = RefreshStateRefreshed
 	res.Files = count
+	return res
+}
+
+// States of the read-only home skill comparison (CompareHomeSkill).
+const (
+	HomeSkillStateCurrent = "current"
+	HomeSkillStateStale   = "stale"
+	HomeSkillStateMissing = "missing"
+	HomeSkillStateSkipped = "skipped"
+	HomeSkillStateRefused = "refused"
+)
+
+// HomeSkillComparison is the read-only comparison of the home skill
+// directory against the embedded bundle: it writes nothing.
+type HomeSkillComparison struct {
+	// State is one of HomeSkillStateCurrent, HomeSkillStateStale,
+	// HomeSkillStateMissing, HomeSkillStateSkipped or
+	// HomeSkillStateRefused.
+	State string
+	// Dir is the resolved home skill directory.
+	Dir string
+	// Reason is the refusal detail when State is HomeSkillStateRefused,
+	// and the skip reason when State is HomeSkillStateSkipped.
+	Reason string
+}
+
+// CompareHomeSkill reports whether the home skill directory matches the
+// embedded bundle of this build, without writing anything: skipped for a
+// dev build, missing when the directory does not exist, refused when it is
+// not a plain directory (or a link sits anywhere in the path), current
+// when it already matches the embedded bundle, and stale when it differs
+// and needs the refresh. RefreshHomeSkill decides from the same
+// comparison.
+func CompareHomeSkill(env platform.Env, version string) HomeSkillComparison {
+	return compareHomeSkill(env, version)
+}
+
+func compareHomeSkill(env platform.Env, version string) HomeSkillComparison {
+	dir := HomeSkillDir(env)
+	res := HomeSkillComparison{Dir: dir}
+	if !ReleaseVersion(version) {
+		res.State = HomeSkillStateSkipped
+		res.Reason = "dev build — the home skill refresh is release-only; the bundle is not written"
+		return res
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			res.State = HomeSkillStateMissing
+			return res
+		}
+		res.State = HomeSkillStateRefused
+		res.Reason = err.Error()
+		return res
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		res.State = HomeSkillStateRefused
+		res.Reason = "the home skill directory is a symlink; refusing to write through it"
+		return res
+	}
+	if !info.IsDir() {
+		res.State = HomeSkillStateRefused
+		res.Reason = "the home skill path is not a directory"
+		return res
+	}
+	if err := checkHomeAncestors(platform.HomeDir(platform.Current(), env), dir); err != nil {
+		res.State = HomeSkillStateRefused
+		res.Reason = err.Error()
+		return res
+	}
+	same, err := skillassets.MatchesEmbedded(dir)
+	if err != nil {
+		res.State = HomeSkillStateRefused
+		res.Reason = err.Error()
+		return res
+	}
+	if same {
+		res.State = HomeSkillStateCurrent
+		return res
+	}
+	res.State = HomeSkillStateStale
 	return res
 }
 

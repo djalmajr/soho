@@ -796,11 +796,12 @@ func doctorStateDirPath(ctx *core.Config, env platform.Env, cwd string) (dir str
 
 func doctorSohoSkill(env platform.Env, s *Say) {
 	dir, source := platform.SkillDirSourceOrEmpty(env)
-	if dir == "" {
-		return
+	receipt := update.CompareHomeSkill(env, BuildVersion)
+	if dir != "" && !(source == "home" && dir == receipt.Dir && receipt.State == update.HomeSkillStateCurrent) {
+		s.Ok(fmt.Sprintf("skill: %s (%s)", dir, source))
 	}
-	s.Ok(fmt.Sprintf("skill: %s (%s)", dir, source))
-	if source != "home" {
+	printHomeSkillReceipt(receipt, s)
+	if dir == "" || source != "home" {
 		return
 	}
 	same, err := skillassets.MatchesEmbedded(dir)
@@ -2478,5 +2479,27 @@ func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env pl
 		}
 		s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) %s; close it by hand with: hc kill %s && hc rm %s",
 			name, pane, state, reason, pane, pane))
+	}
+}
+
+// printHomeSkillReceipt prints the one SOH-269 receipt line for the home
+// skill: nothing for a dev build (skipped), an ok line when the home skill
+// matches this binary's embedded bundle, and a warning with the npx remedy
+// for this binary's tag when it is stale or missing. It writes nothing.
+func printHomeSkillReceipt(receipt update.HomeSkillComparison, s *Say) {
+	switch receipt.State {
+	case update.HomeSkillStateSkipped:
+	case update.HomeSkillStateCurrent:
+		s.Ok(fmt.Sprintf("soho skill: current (%s)", receipt.Dir))
+	case update.HomeSkillStateStale, update.HomeSkillStateMissing:
+		s.Warning(fmt.Sprintf("soho skill: %s (%s); %s", receipt.State, receipt.Dir, update.NpxAdviceLine(BuildVersion)))
+	case update.HomeSkillStateRefused:
+		reason := receipt.Reason
+		if reason == "" {
+			reason = update.NpxAdviceLine(BuildVersion)
+		}
+		s.Warning(fmt.Sprintf("soho skill: refused (%s); %s", receipt.Dir, reason))
+	default:
+		s.Warning(fmt.Sprintf("soho skill: %s (%s); %s", receipt.State, receipt.Dir, update.NpxAdviceLine(BuildVersion)))
 	}
 }
