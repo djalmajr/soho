@@ -143,8 +143,9 @@ func hasWholePhrase(normalized string, phrases []string) bool {
 }
 
 // hasRoundTripLine reports whether a Round trip: line outside fenced code
-// declares a writer and a reader, or an n/a with a non-empty reason. An
-// empty value, or n/a without a reason, does not count.
+// declares a writer and a reader, or an n/a waiver in the only form that
+// counts (SOH-758): `n/a: <reason>` with a letter or digit in the reason.
+// An empty value, or any other value starting with n/a, does not count.
 func hasRoundTripLine(lines []string, mask []bool) bool {
 	for i, line := range lines {
 		if mask[i] {
@@ -169,7 +170,9 @@ func hasRoundTripLine(lines []string, mask []bool) bool {
 
 // hasOracleLine reports whether an Oracle: line outside fenced code names a
 // non-empty compared part: the text before the first ';' (the separator of
-// out:/fora:), or the whole value when there is none.
+// out:/fora:), or the whole value when there is none. A compared part that
+// starts with n/a counts only as the SOH-758 waiver `n/a: <reason>` with a
+// letter or digit in the reason, exactly as in hasRoundTripLine.
 func hasOracleLine(lines []string, mask []bool) bool {
 	for i, line := range lines {
 		if mask[i] {
@@ -182,6 +185,12 @@ func hasOracleLine(lines []string, mask []bool) bool {
 		compared := value
 		if before, _, found := strings.Cut(value, ";"); found {
 			compared = before
+		}
+		if rest, isNA := cutOracleNA(compared); isNA {
+			if naReasonValid(rest) {
+				return true
+			}
+			continue
 		}
 		if strings.TrimSpace(compared) != "" {
 			return true
@@ -201,18 +210,21 @@ func oracleLineValue(line, prefix string) (string, bool) {
 	return strings.TrimSpace(line[len(prefix):]), true
 }
 
-// cutOracleNA reports whether value is an `n/a:` waiver (a bare `n/a` is
-// a waiver with an empty reason) and returns its reason.
+// cutOracleNA reports whether value starts with `n/a` (any case, read on
+// the folded copy) and returns the reason after `n/a:` when the value has
+// that exact prefix, else an empty reason: `n/a`, `n/a.`, `n/a no state`
+// and `n/a:`/`n/a: .` are n/a starts whose reason never validates, so
+// only `n/a: <reason>` with a letter or digit in the reason counts
+// (SOH-758). The reason is read from the folded copy: naReasonValid only
+// asks for a letter or a digit.
 func cutOracleNA(value string) (string, bool) {
 	trimmed := strings.TrimSpace(value)
 	lower := normalizeBriefHeading(trimmed)
-	if lower == "n/a" {
-		return "", true
+	if !strings.HasPrefix(lower, "n/a") {
+		return "", false
 	}
 	if rest, ok := strings.CutPrefix(lower, "n/a:"); ok {
-		// The reason is read from the folded copy: naReasonValid only asks
-		// for a letter or a digit.
 		return rest, true
 	}
-	return "", false
+	return "", true
 }

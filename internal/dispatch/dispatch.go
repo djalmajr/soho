@@ -74,21 +74,29 @@ func copySetupHintFor(role string, ctx *core.Config) string {
 // — the report directory, the mutation-copy location (the resolved
 // copies_dir, or TMPDIR when the key is unset) and .tmp/<task>/ inside
 // the worktree — as allowed whatever the brief's Forbidden says. An
-// invalid copies_dir falls back to the temp directory rather than
-// failing the dispatch: the block still states the exception.
+// invalid copies_dir (SOH-748) names the key and the CopiesParent reason
+// instead of pointing at TMPDIR: the block still states the exception,
+// and a valid or unset key keeps the text above byte for byte.
 func sohoPathsBlock(role, report string, ctx *core.Config, env platform.Env) string {
 	cwd, _ := os.Getwd()
 	if !core.RoleIsEdit(role, env, cwd) && !core.IsReviewRole(role) {
 		return ""
 	}
 	copies, _, err := core.CopiesParent(ctx, env, cwd)
-	if err != nil || copies == "" {
-		copies = env.Get("TMPDIR")
+	copiesLine := ""
+	if err != nil {
+		reason := strings.TrimPrefix(err.Error(), "invalid copies_dir: ")
+		copiesLine = fmt.Sprintf("  - mutation copies: the configured `copies_dir` is invalid: %s;\n", reason)
+	} else {
 		if copies == "" {
-			copies = os.TempDir()
+			copies = env.Get("TMPDIR")
+			if copies == "" {
+				copies = os.TempDir()
+			}
 		}
+		copiesLine = fmt.Sprintf("  - mutation copies under `%s`;\n", copies)
 	}
-	return fmt.Sprintf("- Soho paths that stay allowed whatever the brief's Forbidden says:\n  - the report directory `%s`;\n  - mutation copies under `%s`;\n  - `.tmp/<task>/` inside the worktree.\n", filepath.Dir(report), copies)
+	return fmt.Sprintf("- Soho paths that stay allowed whatever the brief's Forbidden says:\n  - the report directory `%s`;\n%s  - `.tmp/<task>/` inside the worktree.\n", filepath.Dir(report), copiesLine)
 }
 
 // checklistLineFor is the per-kind native checklist line of SOH-568: one
@@ -301,6 +309,13 @@ func composeAmendment(raw, report, original, role string, ctx *core.Config, env 
 	if DeclaredWorktree(raw) == "" && DeclaredWorktree(original) != "" {
 		out.WriteString(declaredWorktreeLine(original))
 		out.WriteString("\n\n")
+	}
+	// SOH-748: an amendment gets the same soho paths block a full brief
+	// gets, before the amendment text, so an amendment's own Forbidden
+	// never reads as denying the paths soho itself needs.
+	if block := sohoPathsBlock(role, report, ctx, env); block != "" {
+		out.WriteString(block)
+		out.WriteString("\n")
 	}
 	out.WriteString(raw)
 	out.WriteString("\n\n# Report contract\n\n")
