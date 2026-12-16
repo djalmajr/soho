@@ -1035,6 +1035,15 @@ func runResolved(resolved string, args []string, opts RunOptions) (result RunRes
 			result.Status = &status
 		}
 		result.TimedOut = result.Status == nil && result.Signal != ""
+		// Windows has no signals: a child the caller's cancellation
+		// killed exits with a status of 1, indistinguishable from its
+		// own failure. Wait returns the context's error only when the
+		// kill ran, so report that run as stopped, with no status of its
+		// own, the way the .cmd runner does (SOH-760).
+		if platform == "win32" && result.Signal == "" && errors.Is(err, context.Canceled) {
+			result.Status = nil
+			result.Signal = "SIGTERM"
+		}
 		if opts.TimeoutMs > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			result.Error = "ETIMEDOUT"
 			if platform == "win32" {
