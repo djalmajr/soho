@@ -25,6 +25,15 @@ func TestCommandHelpFirstPositionOnly(t *testing.T) {
 		})
 	}
 
+	t.Run("run --help prints the lint, worktree and wake lines", func(t *testing.T) {
+		const want = "  soho run <role> <brief.md> [spawn/dispatch options] [-- <agent args>]\n" +
+			"                                             # lints the brief before spawning (a brief_lint=strict refusal spawns nothing), creates the brief's declared Worktree: when it is missing and spawns there, then dispatches; with --no-wait on native Core it arms soho wait <agent> --wake --any after the dispatch, and without --no-wait it collects\n"
+		code, out, errOut := runIn(t, []string{"run", "--help"}, env, cwd)
+		if code != 0 || out != want || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q; want the run usage lines on stdout", code, out, errOut)
+		}
+	})
+
 	t.Run("dispatch --help prints the legacy compaction scope", func(t *testing.T) {
 		const want = "                                             # --compact compacts an idle worker (claude, codex, pi, opencode, omp) on legacy Herdr before the brief; under transport=hc only a verified managed native Core OMP worker is admitted, proved from its private observer. Other native kinds refuse --compact (exit 2). A timeout (9) or busy worker (10) leaves the brief unsent."
 		code, out, errOut := runIn(t, []string{"dispatch", "--help"}, env, cwd)

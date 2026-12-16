@@ -40,7 +40,7 @@ func treePaths(t *testing.T, root string) []string {
 
 // hcRefusedCommands is every known command the hc entry guard refuses.
 var hcRefusedCommands = []string{
-	"find", "run", "resume",
+	"find", "resume",
 	"stats", "clean",
 	"regrid", "feedback", "tab-label",
 	"layout-plan",
@@ -114,7 +114,7 @@ func TestHcGuardRefusesEveryOtherCommand(t *testing.T) {
 	// their positive/refusal behavior is covered by their command tests.
 	allowed := map[string]bool{
 		"": true, "help": true, "-h": true, "--help": true,
-		"status": true, "wait": true, "spawn": true, "dispatch": true, "compact": true, "release": true, "collaborate": true, "send": true,
+		"status": true, "wait": true, "spawn": true, "dispatch": true, "run": true, "compact": true, "release": true, "collaborate": true, "send": true,
 		"doctor": true, "config": true, "explain": true, "capabilities": true,
 		"init": true, "title": true, "inventory": true,
 		"mutation-copy": true, "review-snapshot": true, "session": true,
