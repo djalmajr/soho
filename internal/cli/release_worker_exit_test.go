@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -88,6 +89,29 @@ func removeWxRootIfFixture(root string) error {
 		return fmt.Errorf("refusing to remove non-directory or symlink at %s", root)
 	}
 	return os.RemoveAll(root)
+}
+
+// soh578DeadPID returns a PID proved not running: it spawns a short-lived
+// child (the test binary running no test), waits for it to exit, and returns
+// its PID, retrying while the PID collides with the fixture supervisor PID
+// or with PID 1 (launchd/init, always running).
+func soh578DeadPID(t *testing.T) int {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 100; attempt++ {
+		cmd := exec.Command(exe, "-test.run=^$", "-test.timeout=60s")
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("dead-pid child: %v", err)
+		}
+		if pid := cmd.Process.Pid; pid > 1 && pid != workerExitSupervisorPID {
+			return pid
+		}
+	}
+	t.Fatal("no dead PID distinct from the fixture supervisor PID")
+	return 0
 }
 
 // TestRemoveWxRootIfFixtureGuard pins the removal invariant of
@@ -178,6 +202,7 @@ type fakeWorkerExitChannel struct {
 // socket. Only subprocesses this test owns are started.
 func addManagedWorkerExit(t *testing.T, f *releaseHcFixture, kind string, supervisorPID int) *fakeWorkerExitChannel {
 	t.Helper()
+	t.Setenv("SOHO_WORKEREXIT_TEST_PREFIX", "wx-test-")
 	session, err := workerexit.Prepare(f.sd, kind, "sX")
 	if err != nil {
 		t.Fatal(err)
@@ -373,7 +398,7 @@ func TestReleaseHcManagedWorkerExitStaleReceipt(t *testing.T) {
 	channel := addManagedWorkerExit(t, f, "claude", workerExitSupervisorPID)
 	stale := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
 		Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
-		SupervisorPID: 1, ChildPID: workerExitSupervisorPID + 1,
+		SupervisorPID: soh578DeadPID(t), ChildPID: workerExitSupervisorPID + 1,
 	}}
 	body, _ := json.Marshal(stale)
 	if err := os.WriteFile(filepath.Join(channel.session.Root, workerexit.ReceiptFile), append(body, '\n'), 0o600); err != nil {

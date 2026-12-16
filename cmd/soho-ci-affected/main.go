@@ -16,6 +16,11 @@
 // JSON (see push_decision.go) on stdin and prints "run" or
 // "skip <HEAD^2>"; that path never changes the affected-packages output
 // above and always exits 0 on malformed input (SOH-739).
+//
+// A first argument of "rest-packages" prints every package of the
+// module except the internal/cli tree, one import path per line,
+// sorted: the `rest` shard of the check.yml matrix runs exactly that
+// list while the `cli` shard runs ./internal/cli/... (SOH-282).
 package main
 
 import (
@@ -64,6 +69,12 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			return err
 		}
 		return runPushDecision(stdin, stdout)
+	}
+	if len(args) > 0 && args[0] == "rest-packages" {
+		if len(args) != 1 {
+			return fmt.Errorf("rest-packages takes no arguments")
+		}
+		return runRestPackages(stdout)
 	}
 	flags := flag.NewFlagSet("soho-ci-affected", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
@@ -202,6 +213,49 @@ func listPackages(root string) ([]goPackage, error) {
 		packages = append(packages, p)
 	}
 	return packages, nil
+}
+
+// runRestPackages prints the import paths of every package outside
+// internal/cli, one per line, sorted (SOH-282): the check.yml `rest`
+// shard passes them to go test, so the list is computed here in Go
+// instead of in pwsh, where a grep -v pipeline would not be portable.
+func runRestPackages(stdout io.Writer) error {
+	root, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
+	packages, err := listPackages(root)
+	if err != nil {
+		return err
+	}
+	if len(packages) == 0 {
+		return fmt.Errorf("go list found no packages")
+	}
+	for _, imp := range restPackagePaths(packages, root) {
+		if _, err := fmt.Fprintln(stdout, imp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// restPackagePaths returns the sorted import paths of the packages
+// whose module-relative directory is not internal/cli or under it.
+// The prefix check keeps a sibling such as internal/clix in the rest.
+func restPackagePaths(packages []goPackage, root string) []string {
+	var out []string
+	for _, p := range packages {
+		rel, err := relativeDir(root, p.Dir)
+		if err != nil {
+			continue
+		}
+		if rel == "internal/cli" || strings.HasPrefix(rel, "internal/cli/") {
+			continue
+		}
+		out = append(out, p.ImportPath)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // printPackages prints every package's import path, sorted, one per line.
