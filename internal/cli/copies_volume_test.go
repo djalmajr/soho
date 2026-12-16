@@ -13,7 +13,7 @@ import (
 )
 
 func gcUnchangedVolume(path string) string {
-	return "volume free: 60.0 GB -> 60.0 GB (+0 B) on " + filepath.Dir(path)
+	return "volume free: 60.0 GB -> 60.0 GB (+0 B, includes other processes' activity) on " + filepath.Dir(path)
 }
 
 func TestGcVolumeFree(t *testing.T) {
@@ -85,9 +85,9 @@ func TestGcVolumeFree(t *testing.T) {
 				if strings.Contains(out, "volume free:") || len(calls) != 0 {
 					t.Fatalf("unexpected volume sample or output: calls=%v out=%q", calls, out)
 				}
-				// A missing line alone leaves nothing on disk: the freed
-				// line says so and points at no volume line.
-				if tc.missing && (!strings.Contains(out, "freed: 0 B (the copies were already gone from disk)\n") || strings.Contains(out, "see volume free below")) {
+				// A missing line alone leaves nothing on disk: the already-gone
+				// line says so, with no volume line and no copies-removed line.
+				if tc.missing && (!strings.Contains(out, "freed: 0 B (the copies were already gone from disk)\n") || strings.Contains(out, "copies removed:")) {
 					t.Fatalf("freed line for a missing entry only: %q", out)
 				}
 				return
@@ -99,10 +99,15 @@ func TestGcVolumeFree(t *testing.T) {
 			if strings.Count(out, "volume free:") != count {
 				t.Fatalf("volume count=%d want=%d out=%q", strings.Count(out, "volume free:"), count, out)
 			}
-			wantFreed := "freed: 21 B (logical size; see volume free below)\n"
-			index := strings.Index(out, wantFreed)
-			if index < 0 || !strings.HasPrefix(out[index+len(wantFreed):], "volume free:") {
-				t.Fatalf("volume lines must follow freed: %q", out)
+			// The volume lines come first; the logical-size line closes
+			// the summary on its own line, right after the last volume.
+			wantCopiesRemoved := "copies removed: 21 B (logical size)\n"
+			index := strings.Index(out, wantCopiesRemoved)
+			if index < 0 || strings.Contains(out, "freed:") {
+				t.Fatalf("copies-removed line missing or old freed line present: %q", out)
+			}
+			if volume := strings.Index(out, "volume free:"); volume < 0 || volume > index {
+				t.Fatalf("volume lines must precede copies removed: %q", out)
 			}
 			for i := 0; i < count; i++ {
 				parent := filepath.Dir(paths[i])
@@ -112,7 +117,7 @@ func TestGcVolumeFree(t *testing.T) {
 					if delta < 0 {
 						sign, delta = "-", -delta
 					}
-					want = fmt.Sprintf("volume free: 100.0 GB -> %s (%s%s) on %s\n", humanSize((100<<30)+tc.delta), sign, humanSize(delta), parent)
+					want = fmt.Sprintf("volume free: 100.0 GB -> %s (%s%s, includes other processes' activity) on %s\n", humanSize((100<<30)+tc.delta), sign, humanSize(delta), parent)
 				}
 				if !strings.Contains(out, want) {
 					t.Fatalf("missing %q in %q", want, out)
