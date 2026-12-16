@@ -116,7 +116,7 @@ func prepareRootPrefix() (string, error) {
 		return rootPrefix, nil
 	}
 	if !strings.HasPrefix(prefix, rootPrefix) || strings.ContainsAny(prefix, `/\`) || strings.Contains(prefix, "*") {
-		return "", fmt.Errorf("workerexit: %s must start with %q: %q", testRootPrefixEnv, rootPrefix, prefix)
+		return "", fmt.Errorf("workerexit: %s must start with %q and contain no path separator or glob star: %q", testRootPrefixEnv, rootPrefix, prefix)
 	}
 	if len(rootParent)+1+len(prefix)+10 > MaxRootBytes {
 		return "", fmt.Errorf("workerexit: %s too long: %q", testRootPrefixEnv, prefix)
