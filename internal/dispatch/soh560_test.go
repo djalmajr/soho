@@ -15,7 +15,7 @@ import (
 // wrapper, shim or link around an interpreter or binary to get past a
 // gate, and an environment-blocked gate reported as [env].
 
-const soh560WriteScopeRule = "- Write only inside the worktree, the report directory and the temporaries the brief names; resolve a symlink's destination before writing through it and treat a destination outside those areas as outside; never create a wrapper, shim or link for an interpreter or binary to get past a gate; a gate blocked by the environment is reported as `[env]` with the command and its output.\n"
+const soh560WriteScopeRule = "- Write files only inside the worktree, the report directory, the temporaries the brief names and the copy and cache locations this prompt allows (your mutation copy, the toolchain's default build cache); resolve a symlink's destination before writing through it and treat a destination outside those areas as outside; never create a wrapper, shim or link for an interpreter or binary to get past a gate; a gate blocked by the environment is reported as `[env]` with the command and its output.\n"
 
 func TestSoh560ComposeCarriesWriteScopeRule(t *testing.T) {
 	role := filepath.Join(t.TempDir(), "role.md")
