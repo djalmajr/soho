@@ -4651,6 +4651,24 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	role, brief := argv[0], argv[1]
 	platform.LauncherPath(env)
 	spawnArgs, dispatchArgs, noWait := splitRunArgs(argv[2:])
+	// SOH-592: lint before spawning, with the same findings function and
+	// exit codes dispatch uses, so a strict refusal costs no pane; then
+	// create the brief's declared worktree when it is missing and spawn
+	// the worker there.
+	briefBody := ""
+	if data, err := os.ReadFile(brief); err == nil {
+		briefBody = platform.DecodeText(data)
+	}
+	declared := dispatch.DeclaredWorktree(briefBody)
+	runLintBeforeSpawn(role, brief, spawnArgs, declared, ctx, env, cwd)
+	if declared != "" {
+		if code := runEnsureDeclaredWorktree(declared, briefBody, ctx, env, cwd); code != 0 {
+			return code
+		}
+		if !runSpawnHasCwd(spawnArgs) {
+			spawnArgs = append(spawnArgs, "--cwd", declared)
+		}
+	}
 	oldOut := platform.Stdout
 	var spawnOut strings.Builder
 	platform.Stdout = &spawnOut
@@ -4673,11 +4691,75 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 	}
 	fmt.Fprintln(platform.Stdout, spawned)
-	_ = cmdDispatch(append([]string{name, brief}, dispatchArgs...), ctx, env, cwd)
+	dispatchCode := cmdDispatch(append([]string{name, brief}, dispatchArgs...), ctx, env, cwd)
 	if !noWait {
 		_ = stats.CmdCollect([]string{name}, stats.CommandContext{Config: ctx, Env: env, Cwd: cwd, FrictionLog: frictionLogPath})
+	} else if dispatchCode == 0 && env.Get("SOHO_TRANSPORT") == "hc" {
+		// SOH-592: on native Core the submitted dispatch arms the same
+		// wake a manual `soho wait <agent> --wake --any` arms (through
+		// CmdWait into cmdWake); its arming line follows the dispatch
+		// JSON. The legacy transport arms nothing.
+		_ = waitpkg.CmdWait([]string{name, "--wake", "--any"}, ctx, env, cwd)
 	}
 	return 0
+}
+
+// runLintBeforeSpawn is the pre-spawn half of dispatch's brief lint
+// (SOH-592): the same BriefLintFindings and brief_lint setting, with the
+// worker cwd the spawn will use (its --cwd flag, else the declared
+// worktree) in place of the roster row dispatch reads after spawning. A
+// strict refusal dies with dispatch's exit 2 before any spawn; warnings
+// print and the run goes on. A role with no role file skips the lint so
+// the spawn keeps refusing it with its own code, as dispatch checks the
+// role before linting.
+func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string, ctx *core.Config, env platform.Env, cwd string) {
+	if core.RoleFile(role, env, cwd) == "" {
+		return
+	}
+	workerCwd := ""
+	for i := 0; i < len(spawnArgs); i++ {
+		if spawnArgs[i] == "--" {
+			break
+		}
+		if spawnArgs[i] == "--cwd" && i+1 < len(spawnArgs) {
+			workerCwd = spawnArgs[i+1]
+			break
+		}
+	}
+	if workerCwd == "" {
+		workerCwd = declared
+	}
+	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd}
+	findings := dispatch.BriefLintFindings(brief, ctx, env, options)
+	if findings.Mode == "off" {
+		return
+	}
+	for _, w := range findings.Warnings {
+		if findings.Mode == "strict" && slices.Contains(findings.UnseenPaths, w) {
+			core.DieFriction(w, 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(w, frictionLogPath, "dispatch")
+	}
+	if findings.MissingMessage != "" {
+		if findings.Mode == "strict" {
+			core.DieFriction(findings.MissingMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(findings.MissingMessage, frictionLogPath, "dispatch")
+	}
+}
+
+// runSpawnHasCwd reports whether the spawn arguments already carry a
+// --cwd flag before the `--` native-args separator.
+func runSpawnHasCwd(spawnArgs []string) bool {
+	for i := 0; i < len(spawnArgs); i++ {
+		if spawnArgs[i] == "--" {
+			return false
+		}
+		if spawnArgs[i] == "--cwd" {
+			return true
+		}
+	}
+	return false
 }
 
 // concreteOwnedPaths is collaborate start's own call path for the concrete
@@ -4724,7 +4806,7 @@ func ownedItemValues(line, item string, quoted []string, spans int, tree string,
 func splitRunArgs(argv []string) ([]string, []string, bool) {
 	spawnArgs, dispatchArgs := []string{}, []string{}
 	noWait := false
-	valueFlags := map[string]bool{"--name": true, "--kind": true, "--direction": true, "--ratio": true, "--cwd": true, "--pane": true, "--effort": true, "--model": true, "--approvals": true, "--tab-label": true, "--mcp": true}
+	valueFlags := map[string]bool{"--name": true, "--kind": true, "--direction": true, "--ratio": true, "--cwd": true, "--pane": true, "--effort": true, "--model": true, "--approvals": true, "--tab-label": true, "--mcp": true, "--ai-jail": true, "--config-dir": true, "--env-from": true}
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		if a == "--" {

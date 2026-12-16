@@ -40,7 +40,7 @@ func treePaths(t *testing.T, root string) []string {
 
 // hcRefusedCommands is every known command the hc entry guard refuses.
 var hcRefusedCommands = []string{
-	"find", "run", "resume",
+	"find", "resume",
 	"stats", "clean",
 	"regrid", "feedback", "tab-label",
 	"layout-plan",

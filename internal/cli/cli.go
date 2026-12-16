@@ -850,7 +850,7 @@ func hcCommandAllowed(command string) bool {
 		return true
 	case "", "help", "-h", "--help":
 		return true
-	case "status", "wait", "spawn", "dispatch", "compact", "release", "reopen", "collaborate", "doctor", "config", "explain", "capabilities", "report", "release-status":
+	case "status", "wait", "spawn", "dispatch", "run", "compact", "release", "reopen", "collaborate", "doctor", "config", "explain", "capabilities", "report", "release-status":
 		return true
 	case "copies", "gc", "procs", "friction", "roster", "collect":
 		// The housekeeping commands (DJA-604): they read and write soho's own

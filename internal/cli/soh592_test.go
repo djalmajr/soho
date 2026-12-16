@@ -1,0 +1,361 @@
+package cli
+
+// SOH-592: `soho run` lints before spawning, creates the brief's
+// declared worktree, arms the wake on native Core with --no-wait, and
+// forwards the spawn value flags --ai-jail, --config-dir and --env-from.
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
+)
+
+func soh592NoSpawnCall(t *testing.T, logPath string) {
+	t.Helper()
+	calls, err := fakecli.ReadCalls(logPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		t.Fatal(err)
+	}
+	for _, call := range calls {
+		if len(call.Argv) >= 2 && call.Argv[0] == "agent" && call.Argv[1] == "start" {
+			t.Fatalf("a worker was spawned: %#v", calls)
+		}
+		if len(call.Argv) >= 2 && ((call.Argv[0] == "pane" && call.Argv[1] == "split") || (call.Argv[0] == "tab" && call.Argv[1] == "create")) {
+			t.Fatalf("a pane was opened: %#v", calls)
+		}
+	}
+}
+
+// [E1] A brief the lint refuses under brief_lint=strict exits with
+// dispatch's lint code (2) and opens no worker.
+func TestSoh592RunLintStrictRefusesBeforeSpawn(t *testing.T) {
+	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
+	bad := "# Goal\n\nDo it.\n# Owned files\n\nnone\n# Forbidden\n\nNo commit or push.\n# Report\n\ndone\n"
+	if err := os.WriteFile(f.brief, []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.env["SOHO_BRIEF_LINT"] = "strict"
+	code, out, errText := runIn(t, []string{"run", "implementer", f.brief, "--no-wait"}, f.env, f.root)
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d out=%q stderr=%q; want dispatch's lint exit 2 with no spawn JSON", code, out, errText)
+	}
+	if !strings.Contains(errText, "missing sections: [Expected result]") || !strings.Contains(errText, "(brief_lint=strict)") {
+		t.Fatalf("stderr=%q, want the strict lint refusal", errText)
+	}
+	soh592NoSpawnCall(t, filepath.Join(f.bin, "herdr.calls.jsonl"))
+}
+
+// [E1 control] The same brief under brief_lint=warn warns and the run
+// goes on to spawn and dispatch.
+func TestSoh592RunLintWarnGoesOn(t *testing.T) {
+	bad := "# Goal\n\nDo it.\n# Owned files\n\nnone\n# Forbidden\n\nNo commit or push.\n# Report\n\ndone\n"
+	h := newTM3bHarness(t, bad)
+	prepareRunHarness(t, &h)
+	h.env["SOHO_BRIEF_LINT"] = "warn"
+	code, out, errText := runForTest(t, h, "--no-wait")
+	if code != 0 || !strings.Contains(errText, "missing sections: [Expected result]") || !strings.Contains(out, `"submitted"`) {
+		t.Fatalf("code=%d out=%q stderr=%q; want the warn-mode run to proceed", code, out, errText)
+	}
+}
+
+// [E4] The three spawn value flags reach spawn in order, repeatable
+// --env-from included, and a missing value is refused like the others.
+func TestSoh592SplitRunArgsSpawnValueFlags(t *testing.T) {
+	spawnArgs, dispatchArgs, noWait := splitRunArgs([]string{"--ai-jail", "jaildir", "--config-dir", "cfgdir", "--env-from", "ONE", "--env-from", "TWO", "--no-wait"})
+	want := "--ai-jail jaildir --config-dir cfgdir --env-from ONE --env-from TWO"
+	if strings.Join(spawnArgs, " ") != want || strings.Join(dispatchArgs, " ") != "--no-wait" || !noWait {
+		t.Fatalf("spawn=%v dispatch=%v noWait=%v; want spawn %q", spawnArgs, dispatchArgs, noWait, want)
+	}
+	for _, flag := range []string{"--ai-jail", "--config-dir", "--env-from"} {
+		if _, _, panicked := splitRunArgsResult([]string{flag}); !panicked {
+			t.Errorf("%s did not reject a missing value", flag)
+		}
+	}
+}
+
+func TestSoh592DeclaredWorktreeBranch(t *testing.T) {
+	for name, tc := range map[string]struct{ body, want string }{
+		"plain":                  {"Worktree: `/a/b/.worktrees/x` (branch soh592slice)\n", "soh592slice"},
+		"backticked-with-commit": {"Worktree: `/a/b` (branch `feat/x`, commit `a4224d0`, on `main`)\n", "feat/x"},
+		"no-annotation":          {"Worktree: `/a/b/.worktrees/x`\n", ""},
+		"fenced-example-only":    {"```md\nWorktree: `/a` (branch fenced)\n```\n", ""},
+		"fenced-then-real":       {"```md\nWorktree: `/a` (branch fenced)\n```\nWorktree: `/b` (branch real)\n", "real"},
+		"bare-path":              {"Worktree: /a/b (branch y)\n", "y"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := declaredWorktreeBranch(tc.body); got != tc.want {
+				t.Fatalf("branch=%q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func soh592Git(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not available on PATH")
+	}
+	cmd := exec.Command(gitPath, args...)
+	cmd.Dir = dir
+	cmd.Env = append(testutil.CleanEnv(t),
+		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@example.invalid",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@example.invalid")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func soh592GitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not available on PATH")
+	}
+	cmd := exec.Command(gitPath, args...)
+	cmd.Dir = dir
+	cmd.Env = append(testutil.CleanEnv(t),
+		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@example.invalid",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@example.invalid")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func soh592WorktreeHarness(t *testing.T, gitInit bool) (tm3bHarness, string) {
+	t.Helper()
+	root := t.TempDir()
+	declared := filepath.Join(root, ".worktrees", "slice592")
+	brief := "# Goal\n\nDo it.\nWorktree: `" + declared + "` (branch soh592slice)\n# Expected result\n\nDone.\n# Owned files\n\nnone\n# Forbidden\n\nNo commit or push.\n# Report\n\ndone\n"
+	h := newTM3bHarnessAt(t, root, brief)
+	prepareRunHarness(t, &h)
+	// worktree add shells out to the real git through the fixture env,
+	// whose PATH otherwise holds only the fake herdr dir.
+	if gitPath, err := exec.LookPath("git"); err == nil {
+		h.env["PATH"] = h.env.Get("PATH") + string(os.PathListSeparator) + filepath.Dir(gitPath) + string(os.PathListSeparator) + "/usr/bin:/bin"
+	}
+	if gitInit {
+		soh592Git(t, root, "init", "-q")
+		soh592Git(t, root, "commit", "-q", "--allow-empty", "-m", "fixture")
+	}
+	return h, declared
+}
+
+// [E2] A brief with Worktree: for a missing directory creates it on a
+// new branch the way worktree add does and spawns the worker there; an
+// existing directory is reused; a creation failure spawns nothing.
+func TestSoh592RunCreatesDeclaredWorktree(t *testing.T) {
+	t.Run("missing directory is created on the annotated branch and spawned in", func(t *testing.T) {
+		h, declared := soh592WorktreeHarness(t, true)
+		t.Chdir(h.root)
+		code, out, errText := runForTest(t, h, "--no-wait")
+		if code != 0 || !strings.Contains(out, `"submitted"`) {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, errText)
+		}
+		if got := soh592GitOut(t, h.root, "branch", "--list", "soh592slice"); !strings.Contains(got, "soh592slice") {
+			t.Fatalf("branch list=%q, want soh592slice created by the run", got)
+		}
+		if got := soh592GitOut(t, declared, "rev-parse", "--abbrev-ref", "HEAD"); got != "soh592slice" {
+			t.Fatalf("declared dir HEAD=%q, want soh592slice", got)
+		}
+		resolved, err := filepath.EvalSymlinks(declared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roster, err := os.ReadFile(filepath.Join(h.ws, "agents.tsv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, line := range strings.Split(string(roster), "\n") {
+			fields := strings.Split(line, "\t")
+			if len(fields) > 6 && fields[0] == "implementer" {
+				found = true
+				if fields[6] != declared && fields[6] != resolved {
+					t.Fatalf("worker cwd=%q, want the declared worktree %q", fields[6], declared)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("no spawned implementer row in roster:\n%s", roster)
+		}
+	})
+
+	t.Run("existing directory is reused untouched", func(t *testing.T) {
+		h, declared := soh592WorktreeHarness(t, true)
+		if err := os.MkdirAll(declared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(declared, "marker.txt"), []byte("keep\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(h.root)
+		code, out, errText := runForTest(t, h, "--no-wait")
+		if code != 0 || !strings.Contains(out, `"submitted"`) {
+			t.Fatalf("code=%d out=%q stderr=%q; want the existing directory reused", code, out, errText)
+		}
+		if got := soh592GitOut(t, h.root, "branch", "--list", "soh592slice"); got != "" {
+			t.Fatalf("branch %q was created for an existing directory", got)
+		}
+		if _, err := os.Stat(filepath.Join(declared, "marker.txt")); err != nil {
+			t.Fatalf("existing directory was disturbed: %v", err)
+		}
+	})
+
+	t.Run("creation failure exits 4 and spawns nothing", func(t *testing.T) {
+		h, _ := soh592WorktreeHarness(t, false)
+		t.Chdir(h.root)
+		code, out, errText := runForTest(t, h, "--no-wait")
+		if code != 4 || out != "" || !strings.Contains(errText, "git worktree add failed") {
+			t.Fatalf("code=%d out=%q stderr=%q; want worktree add's exit 4", code, out, errText)
+		}
+		soh592NoSpawnCall(t, filepath.Join(h.root, "bin", "herdr.calls.jsonl"))
+	})
+}
+
+// [E3] run --no-wait on fake Core prints the wake arming line after
+// the dispatch JSON. The hc entry guard still refuses `run` at the CLI
+// door (internal/cli/cli.go is outside this slice), so the composed
+// cmdRun path is driven directly, as reopen drives its spawn+dispatch.
+func TestSoh592RunNoWaitCoreArmsWake(t *testing.T) {
+	t.Setenv("SOHO_WORKEREXIT_TEST_PREFIX", "wx-test-")
+	root := t.TempDir()
+	cwd, state, bin, roles := filepath.Join(root, "repo"), filepath.Join(root, "state"), filepath.Join(root, "bin"), filepath.Join(root, "roles")
+	sd, home, conf := filepath.Join(state, "sX"), filepath.Join(root, "home"), filepath.Join(root, "conf")
+	for _, dir := range []string{cwd, state, sd, bin, roles, home, conf, filepath.Join(sd, "wait"), filepath.Join(sd, "briefs"), filepath.Join(sd, "reports")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(root)
+	if err := os.WriteFile(filepath.Join(roles, "implementer.md"), []byte("---\n---\nRole body.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brief := filepath.Join(root, "brief.md")
+	if err := os.WriteFile(brief, []byte("# Goal\n\nDo it.\n# Expected result\n\nDone.\n# Owned files\n\nnone\n# Forbidden\n\nNo commit or push.\n# Report\n\ndone\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wxRoots := filepath.Join(root, reopenWxRootsFile)
+	if err := os.WriteFile(wxRoots, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		data, err := os.ReadFile(wxRoots)
+		if err != nil {
+			t.Errorf("expected fixture root list %s: %v", wxRoots, err)
+			return
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if err := removeWxRootIfFixture(line); err != nil {
+				t.Errorf("fixture root %s: %v", line, err)
+				continue
+			}
+			if _, err := os.Lstat(line); err == nil {
+				t.Errorf("fixture root %s still exists after cleanup", line)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("fixture root %s: %v", line, err)
+			}
+		}
+	})
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`},
+		{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
+		{Argv: []string{"ls", "--json"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
+		{Argv: []string{"get", "wake-implementer", "--json"}, Code: 3},
+		{Argv: []string{"get", "implementer", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","name":"implementer","state":"live","turn":7,"reported":true,"status":{"state":"idle"}}`},
+		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: `{"address":"t7","name":"implementer","state":"live","reported":true,"parent":"t1","created_ms":1795828533311,"labels":{"soho.session":"sX"},"status":{"state":"idle","app":"claude"},"pid":54449}`},
+		{Argv: []string{"read", "t7"}, ArgvPrefix: true, Stdout: `{"text":"ready\n"}`},
+		{Argv: []string{"read", "implementer"}, ArgvPrefix: true},
+		{Argv: []string{"send", "--if", "idle", "--json", "--", "implementer"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":true}`},
+	}
+	rules = append(rules, guardProbeRules()...)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, bin, "herdr", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, bin, "claude", nil); err != nil {
+		t.Fatal(err)
+	}
+	rpcRequest := filepath.Join(root, "rpc-request.json")
+	env := platform.Env{
+		"PATH": bin, "HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": conf,
+		"TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin, "SOHO_DIR": state,
+		"GORACE":         fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
+		"SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1", "SOHO_LANES": "off",
+		"SOHO_ROLES": roles, "SOHO_PROMPT_CHECK_SECONDS": "0", "SOHO_WAIT_POLL_MS": "50",
+		"SOHO_BRIEF_LINT":             "off",
+		"SOHO_WORKEREXIT_TEST_PREFIX": "wx-test-",
+		"SOHO_REOPEN_RPC_FRAME":       `{"jsonrpc":"2.0","id":2,"result":{"address":"t7"}}`,
+		"SOHO_REOPEN_RPC_REQUEST":     rpcRequest,
+	}
+	loaded := core.LoadConfigFor(env, cwd, core.UserSelection{})
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, errText bytes.Buffer
+	platform.Stdout, platform.Stderr = &out, &errText
+	code := func() (code int) {
+		defer func() {
+			platform.Stdout, platform.Stderr = oldOut, oldErr
+			if value := recover(); value != nil {
+				if exitErr, ok := value.(*platform.ExitError); ok {
+					code = exitErr.Code
+				} else {
+					panic(value)
+				}
+			}
+		}()
+		return cmdRun([]string{"implementer", brief, "--kind", "claude", "--no-wait"}, &loaded, env, cwd)
+	}()
+	if code != 0 || !strings.Contains(out.String(), `"submitted"`) {
+		calls, _ := fakecli.ReadCalls(filepath.Join(bin, "hc.calls.jsonl"))
+		joined := make([]string, 0, len(calls))
+		for _, call := range calls {
+			joined = append(joined, strings.Join(call.Argv, " "))
+		}
+		t.Fatalf("code=%d out=%q stderr=%q hc=%v; want the spawn+dispatch to complete under fake Core", code, out.String(), errText.String(), joined)
+	}
+	if !strings.Contains(out.String(), `"armed"`) {
+		t.Fatalf("out=%q, want the wake arming line after the dispatch JSON", out.String())
+	}
+	request, err := os.ReadFile(rpcRequest)
+	if err != nil || !strings.Contains(string(request), "wake-implementer") || !strings.Contains(string(request), "--observe") {
+		t.Fatalf("terminal.run request=%q err=%v, want the wake child run", request, err)
+	}
+	if _, err := os.Stat(filepath.Join(bin, "herdr.calls.jsonl")); err == nil {
+		t.Fatal("a legacy herdr call was made under hc")
+	}
+}
+
+// [E3 legacy half] On the legacy transport run --no-wait arms no wake.
+func TestSoh592RunNoWaitLegacyArmsNoWake(t *testing.T) {
+	h := newTM3bHarness(t, tm3bFullBrief())
+	prepareRunHarness(t, &h)
+	code, out, _ := runForTest(t, h, "--no-wait")
+	if code != 0 || !strings.Contains(out, `"submitted"`) {
+		t.Fatalf("code=%d out=%q; want the legacy run to complete", code, out)
+	}
+	if strings.Contains(out, `"armed"`) || strings.Contains(out, `"wake"`) {
+		t.Fatalf("legacy run printed a wake line: %q", out)
+	}
+}
