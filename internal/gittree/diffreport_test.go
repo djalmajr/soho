@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -588,7 +589,7 @@ func TestSoh654DiffFixtureKeepsRealGitInPlace(t *testing.T) {
 		t.Fatalf("fixture PATH=%q, want private bin first and real git directory second", f.env["PATH"])
 	}
 	resolved, ok := platform.FindExecutable("git", f.env, platform.Current())
-	if !ok || filepath.Clean(resolved) != filepath.Clean(f.git) {
+	if !ok || !soh654SamePath(resolved, f.git) {
 		t.Fatalf("product git lookup resolved=%q ok=%v, want the real git %q", resolved, ok, f.git)
 	}
 
@@ -611,4 +612,16 @@ func TestSoh654DiffFixtureKeepsRealGitInPlace(t *testing.T) {
 	if status != 0 || r.TimedOut || r.Error != "" || strings.TrimSpace(r.Stdout) != f.head {
 		t.Fatalf("git rev-parse via fixture env: status=%d timedOut=%v err=%q stdout=%q, want head %q", status, r.TimedOut, r.Error, r.Stdout, f.head)
 	}
+}
+
+// soh654SamePath compares two executable paths the way the file system
+// does: on Windows names are case-insensitive, and the product's lookup
+// builds `git.EXE` from its default PATHEXT while exec.LookPath returns
+// `git.exe`.
+func soh654SamePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
