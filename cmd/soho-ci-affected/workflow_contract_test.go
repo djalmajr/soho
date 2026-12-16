@@ -229,8 +229,8 @@ func TestSoh282WorkflowShardContract(t *testing.T) {
 	for _, want := range []string{
 		native,
 		race,
-		"          go test -timeout=$timeout @packages\n",
-		"          if ($IsWindows) { go test -race -v -timeout=$timeout @packages } else { go test -race -timeout=$timeout @packages }\n",
+		"          go test \"-timeout=$timeout\" @packages\n",
+		"          if ($IsWindows) { go test -race -v \"-timeout=$timeout\" @packages } else { go test -race \"-timeout=$timeout\" @packages }\n",
 	} {
 		if got := countOf(check, want); got != 1 {
 			t.Errorf("check.yml: want exactly one step body line %q, got %d", want, got)
