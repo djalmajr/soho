@@ -11,16 +11,22 @@ import (
 // Soh739 decision constants: independent of the implementation's own list so
 // a change to the expected matrix set in production code fails here.
 // soh739TestPRChecks is the pull-request matrix: every entry except the
-// push-only macos-15/race exclusion in check.yml, in matrix order.
+// push-only macos-15/race exclusion in check.yml, in matrix order
+// (os, then suite, then shard since SOH-282).
 var soh739TestPRChecks = []string{
-	"Go (ubuntu-24.04, native)",
-	"Go (ubuntu-24.04, race)",
-	"Go (macos-15, native)",
-	"Go (windows-2025, native)",
-	"Go (windows-2025, race)",
+	"Go (ubuntu-24.04, native, cli)",
+	"Go (ubuntu-24.04, native, rest)",
+	"Go (ubuntu-24.04, race, cli)",
+	"Go (ubuntu-24.04, race, rest)",
+	"Go (macos-15, native, cli)",
+	"Go (macos-15, native, rest)",
+	"Go (windows-2025, native, cli)",
+	"Go (windows-2025, native, rest)",
+	"Go (windows-2025, race, cli)",
+	"Go (windows-2025, race, rest)",
 }
 
-const soh739TestPassedList = "ubuntu-24.04/native ubuntu-24.04/race macos-15/native windows-2025/native windows-2025/race"
+const soh739TestPassedList = "ubuntu-24.04/native/cli ubuntu-24.04/native/rest ubuntu-24.04/race/cli ubuntu-24.04/race/rest macos-15/native/cli macos-15/native/rest windows-2025/native/cli windows-2025/native/rest windows-2025/race/cli windows-2025/race/rest"
 
 const (
 	soh739Tree    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -87,8 +93,8 @@ func soh739WantRun(t *testing.T, input string) {
 
 // F1.1/E1: two parents, equal trees, every pull-request matrix check of
 // HEAD^2 success (macos-15/race never ran on the pull request) -> skip
-// listing exactly the five passed entries.
-func TestSoh739F11FivePullRequestEntriesSkip(t *testing.T) {
+// listing exactly the ten passed entries.
+func TestSoh739F11TenPullRequestEntriesSkip(t *testing.T) {
 	input := soh739Input(
 		[]string{soh739Parent1, soh739Parent2},
 		soh739Tree, soh739Tree,
@@ -104,12 +110,12 @@ func TestSoh739F11FivePullRequestEntriesSkip(t *testing.T) {
 	}
 }
 
-// F1.2/E2: only four of the five pull-request entries -> run everything.
-func TestSoh739F12FourPullRequestEntriesRun(t *testing.T) {
+// F1.2/E2: only nine of the ten pull-request entries -> run everything.
+func TestSoh739F12NinePullRequestEntriesRun(t *testing.T) {
 	input := soh739Input(
 		[]string{soh739Parent1, soh739Parent2},
 		soh739Tree, soh739Tree,
-		soh739Runs(soh739TestPRChecks[:4]),
+		soh739Runs(soh739TestPRChecks[:9]),
 	)
 	soh739WantRun(t, input)
 }
@@ -119,7 +125,8 @@ func TestSoh739F12FourPullRequestEntriesRun(t *testing.T) {
 // still fails safe to run.
 func TestSoh739F13PushOnlyEntryNeverCountedAsPassed(t *testing.T) {
 	runs := append(soh739Runs(soh739TestPRChecks),
-		soh739Run{Name: "Go (macos-15, race)", Status: "completed", Conclusion: "success"})
+		soh739Run{Name: "Go (macos-15, race, cli)", Status: "completed", Conclusion: "success"},
+		soh739Run{Name: "Go (macos-15, race, rest)", Status: "completed", Conclusion: "success"})
 	out, code := soh739RunBinary(t, soh739Input([]string{soh739Parent1, soh739Parent2}, soh739Tree, soh739Tree, runs))
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0; output %q", code, out)
@@ -128,16 +135,16 @@ func TestSoh739F13PushOnlyEntryNeverCountedAsPassed(t *testing.T) {
 	if strings.TrimSpace(out) != want {
 		t.Fatalf("decision = %q, want %q (push-only entry must not be listed)", strings.TrimSpace(out), want)
 	}
-	if strings.Contains(out, "macos-15/race") {
-		t.Fatalf("decision %q counts the push-only entry as passed", out)
+	if strings.Contains(out, "macos-15/race/cli") || strings.Contains(out, "macos-15/race/rest") {
+		t.Fatalf("decision %q counts a push-only entry as passed", out)
 	}
 	runs[len(runs)-1].Conclusion = "failure"
 	soh739WantRun(t, soh739Input([]string{soh739Parent1, soh739Parent2}, soh739Tree, soh739Tree, runs))
 }
 
 // The pull-request set is derived in one place (soh739Matrix) that this
-// test reads: exactly the five entries above, macos-15/race the only
-// push-only entry.
+// test reads: exactly the ten entries above, macos-15/race/cli and
+// macos-15/race/rest the only push-only entries.
 func TestSoh739PullRequestSetDerivedFromMatrix(t *testing.T) {
 	var pr, pushOnly []string
 	for _, e := range soh739Matrix {
@@ -150,8 +157,9 @@ func TestSoh739PullRequestSetDerivedFromMatrix(t *testing.T) {
 	if strings.Join(pr, "|") != strings.Join(soh739TestPRChecks, "|") {
 		t.Fatalf("pull-request entries = %q, want %q", pr, soh739TestPRChecks)
 	}
-	if len(pushOnly) != 1 || pushOnly[0] != "Go (macos-15, race)" {
-		t.Fatalf("push-only entries = %q, want only Go (macos-15, race)", pushOnly)
+	wantPushOnly := []string{"Go (macos-15, race, cli)", "Go (macos-15, race, rest)"}
+	if strings.Join(pushOnly, "|") != strings.Join(wantPushOnly, "|") {
+		t.Fatalf("push-only entries = %q, want only %q", pushOnly, wantPushOnly)
 	}
 }
 
@@ -171,7 +179,7 @@ func TestSoh739RefusesSkipWhenAMatrixRunIsMissingOrNotSuccessful(t *testing.T) {
 		name string
 		runs []soh739Run
 	}{
-		{"missing windows race", soh739Runs(soh739TestPRChecks[:4])},
+		{"missing windows race rest", soh739Runs(soh739TestPRChecks[:9])},
 		{"no runs", []soh739Run{}},
 	}
 	for _, tc := range cases {
@@ -191,12 +199,12 @@ func TestSoh739RefusesSkipWhenAMatrixRunIsMissingOrNotSuccessful(t *testing.T) {
 		return runs
 	}
 	for _, tc := range []struct{ name, status, conclusion string }{
-		{"Go (ubuntu-24.04, native)", "completed", "failure"},
-		{"Go (macos-15, native)", "completed", "cancelled"},
-		{"Go (windows-2025, race)", "in_progress", ""},
-		{"Go (windows-2025, race)", "queued", ""},
-		{"Go (ubuntu-24.04, race)", "completed", "skipped"},
-		{"Go (ubuntu-24.04, race)", "completed", ""},
+		{"Go (ubuntu-24.04, native, cli)", "completed", "failure"},
+		{"Go (macos-15, native, rest)", "completed", "cancelled"},
+		{"Go (windows-2025, race, rest)", "in_progress", ""},
+		{"Go (windows-2025, race, rest)", "queued", ""},
+		{"Go (ubuntu-24.04, race, cli)", "completed", "skipped"},
+		{"Go (ubuntu-24.04, race, rest)", "completed", ""},
 	} {
 		t.Run(fmt.Sprintf("%s %s/%s", tc.name, tc.status, tc.conclusion), func(t *testing.T) {
 			soh739WantRun(t, soh739Input([]string{soh739Parent1, soh739Parent2}, soh739Tree, soh739Tree, mutate(tc.name, tc.status, tc.conclusion)))
@@ -204,11 +212,11 @@ func TestSoh739RefusesSkipWhenAMatrixRunIsMissingOrNotSuccessful(t *testing.T) {
 	}
 
 	t.Run("extra matrix-shaped run", func(t *testing.T) {
-		runs := append(soh739Runs(soh739TestPRChecks), soh739Run{Name: "Go (plan9, native)", Status: "completed", Conclusion: "success"})
+		runs := append(soh739Runs(soh739TestPRChecks), soh739Run{Name: "Go (plan9, native, cli)", Status: "completed", Conclusion: "success"})
 		soh739WantRun(t, soh739Input([]string{soh739Parent1, soh739Parent2}, soh739Tree, soh739Tree, runs))
 	})
 	t.Run("duplicate failed attempt", func(t *testing.T) {
-		runs := append(soh739Runs(soh739TestPRChecks), soh739Run{Name: "Go (ubuntu-24.04, native)", Status: "completed", Conclusion: "failure"})
+		runs := append(soh739Runs(soh739TestPRChecks), soh739Run{Name: "Go (ubuntu-24.04, native, rest)", Status: "completed", Conclusion: "failure"})
 		soh739WantRun(t, soh739Input([]string{soh739Parent1, soh739Parent2}, soh739Tree, soh739Tree, runs))
 	})
 	t.Run("entry without name", func(t *testing.T) {
@@ -222,6 +230,24 @@ func TestSoh739RefusesSkipWithOneParent(t *testing.T) {
 	soh739WantRun(t, soh739Input([]string{soh739Parent1}, soh739Tree, soh739Tree, soh739Runs(soh739TestPRChecks)))
 	soh739WantRun(t, soh739Input(nil, soh739Tree, soh739Tree, soh739Runs(soh739TestPRChecks)))
 	soh739WantRun(t, soh739Input([]string{soh739Parent1, soh739Parent2, strings.Repeat("3", 40)}, soh739Tree, soh739Tree, soh739Runs(soh739TestPRChecks)))
+}
+
+// SOH-282: the shard is part of every entry name, so HEAD^2 passing
+// only the cli shards (or only the rest shards) of every pull-request
+// entry is not a skip: the other shard never ran.
+func TestSoh282PushDecisionRequiresBothShards(t *testing.T) {
+	for _, shard := range []string{"cli", "rest"} {
+		var names []string
+		for _, name := range soh739TestPRChecks {
+			if strings.HasSuffix(name, ", "+shard+")") {
+				names = append(names, name)
+			}
+		}
+		if len(names) != 5 {
+			t.Fatalf("fixture: %d %s pull-request checks, want 5", len(names), shard)
+		}
+		soh739WantRun(t, soh739Input([]string{soh739Parent1, soh739Parent2}, soh739Tree, soh739Tree, soh739Runs(names)))
+	}
 }
 
 // E5: malformed or empty input runs and exits 0.
