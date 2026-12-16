@@ -230,9 +230,9 @@ func TestSoh592RunCreatesDeclaredWorktree(t *testing.T) {
 }
 
 // [E3] run --no-wait on fake Core prints the wake arming line after
-// the dispatch JSON. The hc entry guard still refuses `run` at the CLI
-// door (internal/cli/cli.go is outside this slice), so the composed
-// cmdRun path is driven directly, as reopen drives its spawn+dispatch.
+// the dispatch JSON. The hc entry guard admits `run`
+// (hcCommandAllowed), so the test drives the public Run entry under
+// hc, through the guard, not cmdRun directly.
 func TestSoh592RunNoWaitCoreArmsWake(t *testing.T) {
 	t.Setenv("SOHO_WORKEREXIT_TEST_PREFIX", "wx-test-")
 	root := t.TempDir()
@@ -310,7 +310,6 @@ func TestSoh592RunNoWaitCoreArmsWake(t *testing.T) {
 		"SOHO_REOPEN_RPC_FRAME":       `{"jsonrpc":"2.0","id":2,"result":{"address":"t7"}}`,
 		"SOHO_REOPEN_RPC_REQUEST":     rpcRequest,
 	}
-	loaded := core.LoadConfigFor(env, cwd, core.UserSelection{})
 	oldOut, oldErr := platform.Stdout, platform.Stderr
 	var out, errText bytes.Buffer
 	platform.Stdout, platform.Stderr = &out, &errText
@@ -325,7 +324,7 @@ func TestSoh592RunNoWaitCoreArmsWake(t *testing.T) {
 				}
 			}
 		}()
-		return cmdRun([]string{"implementer", brief, "--kind", "claude", "--no-wait"}, &loaded, env, cwd)
+		return Run([]string{"run", "implementer", brief, "--kind", "claude", "--no-wait"}, env)
 	}()
 	if code != 0 || !strings.Contains(out.String(), `"submitted"`) {
 		calls, _ := fakecli.ReadCalls(filepath.Join(bin, "hc.calls.jsonl"))
@@ -357,5 +356,120 @@ func TestSoh592RunNoWaitLegacyArmsNoWake(t *testing.T) {
 	}
 	if strings.Contains(out, `"armed"`) || strings.Contains(out, `"wake"`) {
 		t.Fatalf("legacy run printed a wake line: %q", out)
+	}
+}
+
+// [F1] A strict bare-Owned fault with no --cwd flag and no declared
+// Worktree: refuses before spawning: the pre-spawn lint falls back to
+// the caller cwd (spawn's own default tree), so the tree-dependent
+// fault is found before any pane opens, not by dispatch after spawn.
+func TestSoh592RunLintStrictBareOwnedRefusesBeforeSpawn(t *testing.T) {
+	h, _ := soh592WorktreeHarness(t, true)
+	brief := "# Goal\n\nDo it.\n# Expected result\n\nDone.\n# Owned files\n\n- nosuch592.go\n# Forbidden\n\nNo commit or push.\n# Report\n\ndone\n"
+	if err := os.WriteFile(h.brief, []byte(brief), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.env["SOHO_BRIEF_LINT"] = "strict"
+	t.Chdir(h.root)
+	code, out, errText := runForTest(t, h, "--no-wait")
+	if code != 2 || out != "" || !strings.Contains(errText, "nosuch592.go") {
+		t.Fatalf("code=%d out=%q stderr=%q; want dispatch's lint exit 2 with no spawn JSON", code, out, errText)
+	}
+	soh592NoSpawnCall(t, filepath.Join(h.root, "bin", "herdr.calls.jsonl"))
+}
+
+// [F1 variant] A strict bare-Owned fault in a brief whose declared
+// Worktree: does not exist yet refuses before spawning: the declared
+// worktree is created first, so the lint tree is the tree the worker
+// will run in (and dispatch will lint against), not an empty tree.
+func TestSoh592RunLintStrictDeclaredMissingRefusesBeforeSpawn(t *testing.T) {
+	h, declared := soh592WorktreeHarness(t, true)
+	brief := "# Goal\n\nDo it.\nWorktree: `" + declared + "` (branch soh592strict)\n# Expected result\n\nDone.\n# Owned files\n\n- nosuch592.go\n# Forbidden\n\nNo commit or push.\n# Report\n\ndone\n"
+	if err := os.WriteFile(h.brief, []byte(brief), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.env["SOHO_BRIEF_LINT"] = "strict"
+	t.Chdir(h.root)
+	code, out, errText := runForTest(t, h, "--no-wait")
+	if code != 2 || out != "" || !strings.Contains(errText, "nosuch592.go") {
+		t.Fatalf("code=%d out=%q stderr=%q; want dispatch's lint exit 2 with no spawn JSON", code, out, errText)
+	}
+	soh592NoSpawnCall(t, filepath.Join(h.root, "bin", "herdr.calls.jsonl"))
+}
+
+// [F2] With a declared Worktree: and native agent args after `--`,
+// the declared --cwd is inserted before the separator, so spawn stops
+// flag parsing at `--` with the worker already pointed at the
+// worktree, not in the caller cwd with --cwd in the native args.
+func TestSoh592RunDeclaredWorktreeCwdBeforeNativeArgs(t *testing.T) {
+	h, declared := soh592WorktreeHarness(t, true)
+	t.Chdir(h.root)
+	code, out, errText := runForTest(t, h, "--no-wait", "--", "--soh592-probe-arg")
+	if code != 0 || !strings.Contains(out, `"submitted"`) {
+		t.Fatalf("code=%d out=%q stderr=%q; want the run to complete", code, out, errText)
+	}
+	resolved, err := filepath.EvalSymlinks(declared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roster, err := os.ReadFile(filepath.Join(h.ws, "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(roster), "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) > 6 && fields[0] == "implementer" {
+			if fields[6] != declared && fields[6] != resolved {
+				t.Fatalf("worker cwd=%q, want the declared worktree %q (native args after -- must not swallow --cwd)", fields[6], declared)
+			}
+			return
+		}
+	}
+	t.Fatalf("no spawned implementer row in roster:\n%s", roster)
+}
+
+// [F1 variant] An inherited-Owned brief linted for a --reuse spawn
+// does not warn falsely that the worker has no previous task: which
+// worker spawn reuses is unknown pre-spawn, so dispatch's later lint
+// (which knows the worker) owns that warning. The same brief without
+// --reuse keeps the warning.
+func TestSoh592RunLintReuseInheritNoFalseWarning(t *testing.T) {
+	root := t.TempDir()
+	roles := filepath.Join(root, "roles")
+	if err := os.MkdirAll(roles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roles, "implementer.md"), []byte("---\nname: Implementer\nkind: grok\nmode: edit\n---\nRole body.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brief := filepath.Join(root, "brief.md")
+	body := "# Goal\n\nDo it.\n# Expected result\n\nDone.\n# Owned files\n\n- inherit: previous brief\n# Forbidden\n\nNo commit or push.\n# Report\n\ndone\n## Checklist\n\n- [ ] one\n"
+	if err := os.WriteFile(brief, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{
+		"PATH": testutil.HostPath(), "HOME": root, "USERPROFILE": root,
+		"XDG_CONFIG_HOME": filepath.Join(root, "config"), "TMPDIR": root,
+		"SOHO_DIR": filepath.Join(root, "state"), "SOHO_ROLES": roles,
+		"SOHO_BRIEF_LINT": "warn", "HERDR_WORKSPACE_ID": "ws",
+	}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	oldFriction := frictionLogPath
+	frictionLogPath = ""
+	defer func() { frictionLogPath = oldFriction }()
+	lint := func(spawnArgs []string) string {
+		t.Helper()
+		oldOut, oldErr := platform.Stdout, platform.Stderr
+		var out, errText bytes.Buffer
+		platform.Stdout, platform.Stderr = &out, &errText
+		runLintBeforeSpawn("implementer", brief, spawnArgs, "", ctx, env, root)
+		platform.Stdout, platform.Stderr = oldOut, oldErr
+		return errText.String()
+	}
+	if got := lint([]string{"--reuse"}); strings.Contains(got, "no previous task") {
+		t.Fatalf("--reuse lint warned falsely: %q", got)
+	}
+	if got := lint(nil); !strings.Contains(got, "no previous task in this worktree") {
+		t.Fatalf("fresh lint lost the inherit warning: %q", got)
 	}
 }

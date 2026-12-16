@@ -4651,24 +4651,28 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	role, brief := argv[0], argv[1]
 	platform.LauncherPath(env)
 	spawnArgs, dispatchArgs, noWait := splitRunArgs(argv[2:])
-	// SOH-592: lint before spawning, with the same findings function and
-	// exit codes dispatch uses, so a strict refusal costs no pane; then
-	// create the brief's declared worktree when it is missing and spawn
-	// the worker there.
+	// SOH-592: create the brief's declared worktree when it is missing,
+	// then lint before spawning with the same findings function and exit
+	// codes dispatch uses, so a strict refusal costs no pane and the lint
+	// tree is the declared worktree dispatch will lint against.
 	briefBody := ""
 	if data, err := os.ReadFile(brief); err == nil {
 		briefBody = platform.DecodeText(data)
 	}
 	declared := dispatch.DeclaredWorktree(briefBody)
-	runLintBeforeSpawn(role, brief, spawnArgs, declared, ctx, env, cwd)
 	if declared != "" {
 		if code := runEnsureDeclaredWorktree(declared, briefBody, ctx, env, cwd); code != 0 {
 			return code
 		}
 		if !runSpawnHasCwd(spawnArgs) {
-			spawnArgs = append(spawnArgs, "--cwd", declared)
+			at := slices.Index(spawnArgs, "--")
+			if at < 0 {
+				at = len(spawnArgs)
+			}
+			spawnArgs = slices.Insert(spawnArgs, at, "--cwd", declared)
 		}
 	}
+	runLintBeforeSpawn(role, brief, spawnArgs, declared, ctx, env, cwd)
 	oldOut := platform.Stdout
 	var spawnOut strings.Builder
 	platform.Stdout = &spawnOut
@@ -4705,31 +4709,42 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 }
 
 // runLintBeforeSpawn is the pre-spawn half of dispatch's brief lint
-// (SOH-592): the same BriefLintFindings and brief_lint setting, with the
-// worker cwd the spawn will use (its --cwd flag, else the declared
-// worktree) in place of the roster row dispatch reads after spawning. A
-// strict refusal dies with dispatch's exit 2 before any spawn; warnings
-// print and the run goes on. A role with no role file skips the lint so
-// the spawn keeps refusing it with its own code, as dispatch checks the
-// role before linting.
+// (SOH-592): the same BriefLintFindings and brief_lint setting, against
+// the tree the worker will run in -- the declared Worktree, else the
+// spawn --cwd flag, else the caller cwd (spawn's own default) -- in
+// place of the roster row dispatch reads after spawning. A strict
+// refusal dies with dispatch's exit 2 before any spawn; warnings print
+// and the run goes on. A role with no role file skips the lint so the
+// spawn keeps refusing it with its own code, as dispatch checks the
+// role before linting. A --reuse spawn may land on a worker with a
+// previous task, so its inherited-Owned warning is left to dispatch's
+// lint, which knows the worker it spawned.
 func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string, ctx *core.Config, env platform.Env, cwd string) {
 	if core.RoleFile(role, env, cwd) == "" {
 		return
 	}
-	workerCwd := ""
+	flagCwd := ""
+	reuse := false
 	for i := 0; i < len(spawnArgs); i++ {
 		if spawnArgs[i] == "--" {
 			break
 		}
+		if spawnArgs[i] == "--reuse" {
+			reuse = true
+		}
 		if spawnArgs[i] == "--cwd" && i+1 < len(spawnArgs) {
-			workerCwd = spawnArgs[i+1]
+			flagCwd = spawnArgs[i+1]
 			break
 		}
 	}
+	workerCwd := declared
 	if workerCwd == "" {
-		workerCwd = declared
+		workerCwd = flagCwd
 	}
-	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd}
+	if workerCwd == "" {
+		workerCwd = cwd
+	}
+	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: reuse}
 	findings := dispatch.BriefLintFindings(brief, ctx, env, options)
 	if findings.Mode == "off" {
 		return

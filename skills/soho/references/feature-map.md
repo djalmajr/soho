@@ -170,7 +170,7 @@ Generated from the `refused` rows above and from the no-op and unsupported calls
 
 ### Refused commands
 
-The entry guard refuses `clean`, `feedback`, `find`, `job`, `layout-plan`, `metrics`, `plugin`, `regrid`, `resume`, `run`, `stats`, and `tab-label` with exit 2 and the message `<command> does not support transport=hc yet; set transport=herdr or see DJA-604` (`internal/cli/transport_hc_test.go:42-49` `hcRefusedCommands`). The housekeeping commands `collect`, `copies`, `friction`, `gc`, `procs`, and `roster` run on hc (`internal/cli/cli.go:850-855` `hcCommandAllowed`). So do `review-snapshot` and `session` (`internal/cli/cli.go:839-840` `hcCommandAllowed`).
+The entry guard refuses `clean`, `feedback`, `find`, `job`, `layout-plan`, `metrics`, `plugin`, `regrid`, `resume`, `stats`, and `tab-label` with exit 2 and the message `<command> does not support transport=hc yet; set transport=herdr or see DJA-604` (`internal/cli/transport_hc_test.go:42-49` `hcRefusedCommands`). The housekeeping commands `collect`, `copies`, `friction`, `gc`, `procs`, and `roster` run on hc (`internal/cli/cli.go:850-855` `hcCommandAllowed`). So do `review-snapshot` and `session` (`internal/cli/cli.go:839-840` `hcCommandAllowed`).
 
 Native `spawn` and `dispatch` are available separately. Native `compact` and `dispatch --compact` require a verified managed OMP worker (`internal/cli/compact.go:529-538` `cmdCompact`, `internal/cli/dispatch.go:580-583` `cmdDispatchWithOptions`).
 
