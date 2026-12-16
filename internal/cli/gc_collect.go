@@ -106,10 +106,10 @@ func gcCollectListingFor(svc transport.Services) gcCollectListing {
 		if term.Target.ID != "" {
 			listing.panes[term.Target.ID] = true
 		}
-		// The runtime leg also names the terminal's pane: on the legacy
-		// transport the pane list can read empty on failure while the
-		// agent list still proves the pane live, so absence from the
-		// pane list alone must not prove a tmps owner finished (F4).
+		// The runtime leg also names the terminal's pane: a pane list can
+		// read empty while the agent list still proves the pane live, so
+		// absence from the pane list alone must not prove a tmps owner
+		// finished (F4).
 		if term.PaneID != "" {
 			listing.panes[term.PaneID] = true
 		}
