@@ -208,7 +208,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "soho-ci-affected rest-packages failed" }
             if ($packages.Count -eq 0) { throw "soho-ci-affected rest-packages printed no packages" }
           }
-          go test -timeout=$timeout @packages
+          go test "-timeout=$timeout" @packages
           if ($LASTEXITCODE -ne 0) { throw "go test failed" }
       - name: Race detector
         if: ${{ matrix.suite == 'race' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
@@ -227,7 +227,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "soho-ci-affected rest-packages failed" }
             if ($packages.Count -eq 0) { throw "soho-ci-affected rest-packages printed no packages" }
           }
-          if ($IsWindows) { go test -race -v -timeout=$timeout @packages } else { go test -race -timeout=$timeout @packages }
+          if ($IsWindows) { go test -race -v "-timeout=$timeout" @packages } else { go test -race "-timeout=$timeout" @packages }
           if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
       - name: Free disk after the tests
         if: ${{ always() && runner.os == 'Windows' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
