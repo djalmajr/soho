@@ -98,7 +98,8 @@ func gcCloseWorkerTerminals(ctx *core.Config, workers []doctor.OrphanWorkerTermi
 // refusal raised by the close path itself (*platform.ExitError, the
 // pattern releaseAutoRegrid recovers) is turned into the same kept
 // outcome, naming the re-read state when it is no longer idle or done
-// and the refusal otherwise. `soho release` keeps its fatal refusal.
+// and gc's own fixed sentence otherwise: release's refusal text advises
+// `--force`, which gc does not take. `soho release` keeps its refusal.
 func gcReleaseOrphan(worker doctor.OrphanWorkerTerminal, ctx *core.Config, env platform.Env, cwd string, svc transport.Services) (bool, string) {
 	state := readState(svc, worker.Name, transport.Call{Timeout: herdr.Timeout}).State
 	if state != "idle" && state != "done" {
@@ -121,7 +122,7 @@ func gcReleaseOrphan(worker doctor.OrphanWorkerTerminal, ctx *core.Config, env p
 		if state != "idle" && state != "done" {
 			return false, "now " + gcWorkerStateWord(state)
 		}
-		return false, textutil.SanitizeCause(refusal)
+		return false, "close refused; the terminal stays (run soho release " + textutil.SanitizeCause(worker.Name) + " --close to retry)"
 	}
 	if !closed {
 		return false, "no longer listed as a released orphan"
