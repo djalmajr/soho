@@ -88,9 +88,13 @@ func TestSoh618DeclaredPrevious(t *testing.T) {
 	dir := t.TempDir()
 	abs := filepath.Join(dir, "a b.md")
 	other := filepath.Join(dir, "other.md")
+	// The bare case names an unquoted absolute path built with
+	// filepath.Join: a literal /a/b/c.md is not absolute on Windows
+	// (SOH-760).
+	bare := filepath.Join(dir, "a", "b", "c.md")
 	for _, tc := range []struct{ name, body, want string }{
 		{name: "quoted", body: "Previous: `" + abs + "`", want: abs},
-		{name: "bare", body: "Previous: /a/b/c.md", want: "/a/b/c.md"},
+		{name: "bare", body: "Previous: " + bare, want: bare},
 		{name: "relative", body: "Previous: ../prev.md"},
 		{name: "fenced-then-real", body: "```\nPrevious: `" + other + "`\n```\nPrevious: `" + abs + "`", want: abs},
 		{name: "fenced-only", body: "```\nPrevious: `" + other + "`\n```\n"},
