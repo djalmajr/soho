@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -944,12 +945,21 @@ func runResolved(resolved string, args []string, opts RunOptions) (result RunRes
 			}
 			return cmd.Process.Signal(syscall.SIGTERM)
 		}
-	} else {
+	}
+	// killedByCancel records that the caller's cancellation killed the
+	// child; on Windows the kill leaves exit status 1 and Wait returns
+	// that exit error, not the context's (SOH-760).
+	var killedByCancel atomic.Bool
+	if platform == "win32" {
 		cmd.Cancel = func() error {
 			if cmd.Process == nil {
 				return os.ErrProcessDone
 			}
-			return cmd.Process.Kill()
+			err := cmd.Process.Kill()
+			if err == nil {
+				killedByCancel.Store(true)
+			}
+			return err
 		}
 	}
 	cmd.WaitDelay = waitDelay
@@ -1037,10 +1047,9 @@ func runResolved(resolved string, args []string, opts RunOptions) (result RunRes
 		result.TimedOut = result.Status == nil && result.Signal != ""
 		// Windows has no signals: a child the caller's cancellation
 		// killed exits with a status of 1, indistinguishable from its
-		// own failure. Wait returns the context's error only when the
-		// kill ran, so report that run as stopped, with no status of its
-		// own, the way the .cmd runner does (SOH-760).
-		if platform == "win32" && result.Signal == "" && errors.Is(err, context.Canceled) {
+		// own failure, so report that run as stopped, with no status of
+		// its own, the way the .cmd runner does (SOH-760).
+		if platform == "win32" && result.Signal == "" && killedByCancel.Load() && errors.Is(ctx.Err(), context.Canceled) {
 			result.Status = nil
 			result.Signal = "SIGTERM"
 		}
