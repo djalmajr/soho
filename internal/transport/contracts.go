@@ -373,10 +373,11 @@ type Start struct {
 
 // WorkerJailLaunch carries only what the native backend needs to assemble
 // the jail wrapper for one worker: the two directories the worker writes
-// that the worktree itself does not cover. The worktree is the launch Cwd;
-// the assistant binary and the Git metadata mappings are derived from the
-// launch itself. Both paths are absolute directories the caller prepared;
-// private means no other worker or shared registry writes there.
+// that the worktree itself does not cover, plus any declared read-only
+// paths inside the worktree. The worktree is the launch Cwd; the assistant
+// binary and the Git metadata mappings are derived from the launch itself.
+// Both paths are absolute directories the caller prepared; private means no
+// other worker or shared registry writes there.
 type WorkerJailLaunch struct {
 	// SessionDir is the worker's private harness/session directory: the
 	// prearranged Claude session directory (handed to the worker as
@@ -385,6 +386,12 @@ type WorkerJailLaunch struct {
 	// ReportDir is the worker's own report directory, never a shared or
 	// another worker's report tree.
 	ReportDir string
+	// ReadOnlyPaths are absolute paths of existing regular files or
+	// directories strictly inside the launch Cwd that the jail maps
+	// read-only over the writable worktree (SOH-623 stage b). The backend
+	// canonicalizes and admits each one at launch; anything else refuses
+	// the launch. Empty leaves the jail argv unchanged.
+	ReadOnlyPaths []string
 }
 
 // WorkerExitLaunch names the short owned directory that an already prepared
