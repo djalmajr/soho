@@ -196,6 +196,7 @@ func TestSpawnManagedOMPNativeCore(t *testing.T) {
 	})
 
 	t.Run("foreign decision bytes refuse before any terminal", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // armOMPEventsCore refuses the unsupported platform before it ever reads the decision asset (SOH-760)
 		cwd, bin, _, env, ctx, _ := managedOMPFixture(t)
 		asset := filepath.Join(env["SOHO_SKILL_DIR"], "templates", ompevents.DecisionAsset)
 		if err := os.WriteFile(asset, []byte("foreign decision observer\n"), 0o600); err != nil {
