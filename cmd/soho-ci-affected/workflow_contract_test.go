@@ -205,6 +205,26 @@ func TestSoh282WorkflowShardContract(t *testing.T) {
 	if got := countOf(check, "matrix.shard == 'rest' && matrix.suite == 'native'"); got != 1 {
 		t.Errorf("check.yml: gofmt/vet must run exactly once (rest native shard), got %d", got)
 	}
+
+	// The step bodies themselves: which shard runs which packages, the
+	// timeouts, and the race flag. Counting the package patterns alone lets a
+	// swapped shard condition, a changed timeout or a dropped -race pass.
+	shardSelect := `          if ('${{ matrix.shard }}' -eq 'cli') {
+            $packages = @('./internal/cli/...')
+          } else {
+            $packages = @(go run ./cmd/soho-ci-affected rest-packages)`
+	native := "          $timeout = if ($IsWindows) { '60m' } else { '30m' }\n" + shardSelect
+	race := "          $timeout = if ($IsWindows) { '120m' } else { '60m' }\n" + shardSelect
+	for _, want := range []string{
+		native,
+		race,
+		"          go test -timeout=$timeout @packages\n",
+		"          if ($IsWindows) { go test -race -v -timeout=$timeout @packages } else { go test -race -timeout=$timeout @packages }\n",
+	} {
+		if got := countOf(check, want); got != 1 {
+			t.Errorf("check.yml: want exactly one step body line %q, got %d", want, got)
+		}
+	}
 }
 
 func readWorkflow(t *testing.T, root, name string) string {
