@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,7 +45,7 @@ func TestSoh269AcceptCompleteReportClosesWorker(t *testing.T) {
 	if doneAt < 0 || releasedAt < 0 || doneAt > releasedAt {
 		t.Fatalf("stdout=%q; want the wait done line before released", r.stdout)
 	}
-	if !strings.Contains(r.stdout, `"report":"`+report+`"`) {
+	if !strings.Contains(r.stdout, soh269ReportField(report)) {
 		t.Fatalf("stdout=%q; want the settled report %s", r.stdout, report)
 	}
 	if got := callsTo(r.calls, "pane", "close", "p-worker"); len(got) != 1 {
@@ -241,7 +242,7 @@ func TestSoh269AcceptRenamedReportClosesWorker(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("accept exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
 	}
-	if !strings.Contains(r.stdout, `"report":"`+report+`"`) || !strings.Contains(r.stdout, "released worker\n") {
+	if !strings.Contains(r.stdout, soh269ReportField(report)) || !strings.Contains(r.stdout, "released worker\n") {
 		t.Fatalf("stdout=%q; want the wait done line on the renamed report then released", r.stdout)
 	}
 	if got := callsTo(r.calls, "pane", "close", "p-worker"); len(got) != 1 {
@@ -263,7 +264,7 @@ func TestSoh269AcceptRenamedReportKeepRecordsRenamedPath(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
 	}
-	if !strings.Contains(r.stdout, `"report":"`+report+`"`) || !strings.Contains(r.stdout, "kept worker: reuse for the fix round\n") {
+	if !strings.Contains(r.stdout, soh269ReportField(report)) || !strings.Contains(r.stdout, "kept worker: reuse for the fix round\n") {
 		t.Fatalf("stdout=%q; want the renamed done line then the kept line", r.stdout)
 	}
 	if got := callsTo(r.calls, "pane", "close", "p-worker"); len(got) != 0 {
@@ -285,7 +286,7 @@ func TestSoh269AcceptNestedRenamedReport(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
 	}
-	if !strings.Contains(r.stdout, `"report":"`+report+`"`) {
+	if !strings.Contains(r.stdout, soh269ReportField(report)) {
 		t.Fatalf("stdout=%q; want the wait done line on the nested renamed report %s", r.stdout, report)
 	}
 	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
@@ -333,7 +334,7 @@ func TestSoh269AcceptScratchReportPresent(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
 	}
-	if !strings.Contains(r.stdout, `"report":"`+report+`"`) || !strings.Contains(r.stdout, "kept worker: reuse scratch\n") {
+	if !strings.Contains(r.stdout, soh269ReportField(report)) || !strings.Contains(r.stdout, "kept worker: reuse scratch\n") {
 		t.Fatalf("stdout=%q; want the done line on the scratch report then the kept line", r.stdout)
 	}
 	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
@@ -360,7 +361,7 @@ func TestSoh269AcceptScratchGoneMirrorReport(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
 	}
-	if !strings.Contains(r.stdout, `"report":"`+report+`"`) || !strings.Contains(r.stdout, "kept worker: reuse mirror\n") {
+	if !strings.Contains(r.stdout, soh269ReportField(report)) || !strings.Contains(r.stdout, "kept worker: reuse mirror\n") {
 		t.Fatalf("stdout=%q; want the done line on the mirror report then the kept line", r.stdout)
 	}
 	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
@@ -401,11 +402,22 @@ func TestSoh269AcceptNestedPointerReportPresent(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
 	}
-	if !strings.Contains(r.stdout, `"report":"`+report+`"`) {
+	if !strings.Contains(r.stdout, soh269ReportField(report)) {
 		t.Fatalf("stdout=%q; want the done line on the nested pointer report %s", r.stdout, report)
 	}
 	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
 	if len(fields) != 3 || fields[0] != report || fields[2] != "keep: reuse nested pointer" {
 		t.Fatalf("record fields=%q; want the nested pointer report path recorded", fields)
 	}
+}
+
+// soh269ReportField is the "report" member of the settled wait JSON line for
+// path: the path goes through the JSON encoder, so a Windows backslash is
+// escaped exactly as the command prints it.
+func soh269ReportField(path string) string {
+	encoded, err := json.Marshal(path)
+	if err != nil {
+		panic(err)
+	}
+	return `"report":` + string(encoded)
 }
