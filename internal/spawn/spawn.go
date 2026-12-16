@@ -2136,6 +2136,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			warn(message, ctx, env, "spawn")
 		}
 	}
+	// SOH-623 stage c (F2): the name is final by here — every reuse,
+	// refusal and uniqueName return above has settled — so clear any
+	// stale sidecar for it before the launch, jailed or not. A failed
+	// or unjailed launch then leaves no recorded set a later reopen
+	// could replay; the post-success sidecar write below records the
+	// new set.
+	RemoveJailReadOnlySidecar(sd, o.name)
 	launchAt := time.Now()
 	blocked := false
 	// SOH-749: worker.hooks_off rides on transport.Start.HooksOff. The
@@ -2270,6 +2277,21 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	core.RosterAppend(sd, row)
 	if err := writeJailReadOnlySidecar(&o, sd); err != nil {
+		if o.aiJail != "" && len(o.jailReadOnlyResolved()) > 0 {
+			// SOH-623 stage c (F3): reopen replays the read-only set
+			// from this sidecar, so a lost write would silently drop
+			// the maps on the next reopen. Fail closed instead:
+			// close the just-launched worker, retire its roster row
+			// and any partial sidecar, and exit 4 with the fixed
+			// message. No path or error value reaches it.
+			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.pane}, transport.Call{})
+			if closed.Err != nil || !closed.Value {
+				Warn(fmt.Sprintf("spawn: could not close '%s' after the worker jail read-only sidecar could not be written; it may still hold the name '%s'", o.pane, o.name), ctx, env, "spawn")
+			}
+			core.RosterRemove(sd, o.name)
+			RemoveJailReadOnlySidecar(sd, o.name)
+			core.DieFriction("spawn: worker jail read-only sidecar could not be written; closed the just-launched worker", 4, "", "spawn")
+		}
 		Warn("spawn: worker jail read-only sidecar could not be written", ctx, env, "spawn")
 	}
 	// A spawn that re-rosters a released pane (spawn --pane on it) retires

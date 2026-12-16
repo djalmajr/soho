@@ -80,6 +80,19 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if jailErr != nil {
 		platform.Die("reopen: "+jailErr.Error(), 2)
 	}
+	// SOH-623 stage c: the recorded read-only set is read beside the jail
+	// choice, before any destructive step and before the release half
+	// removes the sidecar. A missing sidecar replays no set; a sidecar
+	// that exists but cannot be trusted refuses here (exit 2, fixed
+	// value-free message) rather than reopening without the maps.
+	var jailReadOnlyPaths []string
+	if jailDir != "" {
+		paths, sidecarErr := spawn.ReadJailReadOnlySidecar(sd, agent)
+		if sidecarErr != nil {
+			platform.Die("reopen: "+sidecarErr.Error(), 2)
+		}
+		jailReadOnlyPaths = paths
+	}
 	configDir, configDirErr := spawn.RosterConfigDir(fields)
 	if configDirErr != nil {
 		platform.Die("reopen: "+configDirErr.Error(), 2)
@@ -244,8 +257,14 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if jailDir != "" {
 		// The exact stored directory, never a re-derived one; the shared
 		// preflight below re-admits it (tool, paths, identity) before the
-		// release half can touch the old worker.
+		// release half can touch the old worker. The sidecar's recorded
+		// read-only paths replay in file order, one flag per path; they
+		// ride the same spawnArgs, so the recovery command printed after
+		// a failed replacement spawn carries them too.
 		spawnArgs = append(spawnArgs, "--ai-jail", jailDir)
+		for _, path := range jailReadOnlyPaths {
+			spawnArgs = append(spawnArgs, "--jail-read-only", path)
+		}
 	}
 	if configDir != "" {
 		spawnArgs = append(spawnArgs, "--config-dir", configDir)
