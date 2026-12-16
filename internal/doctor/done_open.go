@@ -98,6 +98,46 @@ func doctorDoneOpen(ctx *core.Config, svc transport.Services, env platform.Env, 
 		if view.State != "done" || !view.ReportReady || view.TerminalState == "unavailable" || view.TerminalState == "gone" {
 			continue
 		}
+		if reason := acceptedKeepReason(source, name, report); reason != "" {
+			s.Ok(fmt.Sprintf("worker %s kept open: %s", name, reason))
+			continue
+		}
 		s.Warning(fmt.Sprintf("worker '%s' finished its task %d min ago and is still open: release it (soho release %s --close), or keep it with a reason you state to the user", name, int64(age/time.Minute), name))
 	}
+}
+
+// acceptedKeepReason reads the worker's acceptance record
+// (<state>/accepted/<agent>) and returns its keep reason when the record
+// names the worker's current report and carries one. The record is one
+// line: report path, RFC3339 acceptance time and, when kept,
+// `keep: <reason>` (tab separated as accept writes it, or space separated).
+// A record for an older report, a malformed record and an unreadable one
+// name nothing, so the done-open warning stays.
+func acceptedKeepReason(source *core.SessionSource, name, report string) string {
+	raw, err := source.ReadMetadata("accepted", name)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimRight(raw, "\n")
+	var recorded, stamp, reason string
+	if fields := strings.Split(line, "\t"); len(fields) >= 2 && strings.Contains(line, "\t") {
+		recorded, stamp = fields[0], fields[1]
+		if len(fields) >= 3 {
+			if text, ok := strings.CutPrefix(fields[2], "keep: "); ok {
+				reason = text
+			}
+		}
+	} else if at := strings.Index(line, " keep: "); at >= 0 {
+		head, text := line[:at], line[at+len(" keep: "):]
+		if cut := strings.LastIndex(head, " "); cut >= 0 {
+			recorded, stamp, reason = head[:cut], head[cut+1:], text
+		}
+	}
+	if recorded == "" || recorded != report || reason == "" {
+		return ""
+	}
+	if _, err := time.Parse(time.RFC3339, stamp); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(reason)
 }
