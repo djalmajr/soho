@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -128,12 +127,10 @@ func cmdBind(args []string, env platform.Env, cwd string) int {
 		platform.Die("bind: this process is not a Claude Code background job; nothing to bind", 2)
 	}
 	cfg := core.ChildGuardConfig(env, cwd)
-	full := false
 	if core.TransportMode(&cfg, env) != "hc" {
 		// The gate also reads the session layer: transport=hc set only in
 		// session.conf refuses the job, so bind must accept it too.
 		cfg = core.LoadConfig(env, cwd)
-		full = true
 	}
 	if core.TransportMode(&cfg, env) != "hc" {
 		platform.Die("bind: needs transport=hc; nothing to bind", 2)
@@ -156,54 +153,12 @@ func cmdBind(args []string, env platform.Env, cwd string) int {
 		platform.Die("bind: terminal "+terminal+" reports no creation time; nothing was changed", 2)
 	}
 	// Record under the state root the gate reads: the same layers, session
-	// included, so a state_dir set in session.conf finds this binding. The
-	// full layered load reads the inherited terminal again (one hc get),
-	// so load it only when the configuration already held is not the full
-	// one and a session layer actually resolves for the inherited
-	// terminal: with no session.conf under the pre-session root the
-	// already-loaded configuration names the same root the gate reads,
-	// and a refusal at the write below makes no hc call at all beyond the
-	// inspection above.
-	root := core.SessionStateRootPath(env, cwd)
-	if full {
-		root = core.StateRootPath(&cfg, env, cwd)
-	} else if bindSessionLayerExists(root, env) {
-		cfg = core.LoadConfig(env, cwd)
-		root = core.StateRootPath(&cfg, env, cwd)
-	}
+	// included, so a state_dir set in session.conf finds this binding.
+	full := core.LoadConfig(env, cwd)
+	root := core.StateRootPath(&full, env, cwd)
 	if err := core.WriteBind(root, core.BindRecord{SessionID: session, Terminal: terminal, TerminalCreatedMS: info.CreatedMS}); err != nil {
 		platform.Die("bind: cannot record the binding: "+err.Error(), 2)
 	}
 	_, _ = io.WriteString(platform.Stdout, fmt.Sprintf("{\"bound\":%q,\"session_id\":%q}\n", terminal, session))
 	return 0
-}
-
-// bindSessionLayerExists reports whether a session.conf exists under the
-// pre-session state root (SessionStateRootPath, the root SessionConfPath
-// joins a workspace to), probing the filesystem only. Resolving the
-// inherited terminal's workspace through hc would itself cost the hc get
-// this probe exists to avoid on the no-session path, so any
-// <workspace>/session.conf under the root counts as resolving: a false
-// positive merely loads the full configuration, while a session file
-// present for the inherited terminal is always seen.
-func bindSessionLayerExists(root string, env platform.Env) bool {
-	candidates := []string{}
-	if terminal := env.Get("HC_TERMINAL_ID"); terminal != "" {
-		candidates = append(candidates, "s-"+terminal, "hc-"+terminal)
-	}
-	for _, candidate := range candidates {
-		if _, err := os.Lstat(filepath.Join(root, candidate, "session.conf")); err == nil {
-			return true
-		}
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if _, err := os.Lstat(filepath.Join(root, entry.Name(), "session.conf")); err == nil {
-			return true
-		}
-	}
-	return false
 }
