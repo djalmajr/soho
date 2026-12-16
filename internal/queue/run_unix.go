@@ -414,6 +414,9 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 				drainGrace := func() bool {
 					select {
 					case packed := <-graceInterrupt:
+						if endOfToleranceDrainForTest != nil {
+							endOfToleranceDrainForTest()
+						}
 						return killOnSignal(packed)
 					default:
 						return false
@@ -439,6 +442,9 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 						drainGrace()
 						return
 					default:
+					}
+					if endOfToleranceDrainForTest != nil {
+						endOfToleranceDrainForTest()
 					}
 					if drainGrace() {
 						return
@@ -475,6 +481,9 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 							return
 						}
 					}
+				}
+				if endOfToleranceDrainForTest != nil {
+					endOfToleranceDrainForTest()
 				}
 				if drainGrace() {
 					return
@@ -734,6 +743,15 @@ var afterRecordForTest func()
 var beforeForwarderDrainForTest func()
 var afterForwarderDrainForTest func()
 var beforeFinalDrainForTest func()
+
+// endOfToleranceDrainForTest, when non-nil, runs in the max-hold
+// monitor at the end of the stop grace (SOH-754): once just before
+// each expiry drainGrace (foreground and background), where a test
+// can hold the monitor while it arranges the queued record, and
+// again inside drainGrace when a drain receives a queued record.
+// Test seam only (tests restore it with t.Cleanup); nil in
+// production.
+var endOfToleranceDrainForTest func()
 
 func prepareChild(cmd *exec.Cmd, hold *Hold, fg bool) {
 	if !fg {
