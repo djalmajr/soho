@@ -66,10 +66,13 @@ var gcWorkerExitRootParent = "/tmp"
 // parents differ), so the two are injected together.
 var gcWorkerExitRootShape = workerexit.ValidRoot
 
-// The two collection rules, as gc names them in the would-remove line.
+// The collection rules, as gc names them in the would-remove line. The
+// socket rule names the stale request.sock leaf so the dry run shows why
+// a socket root is listed.
 const (
-	gcWorkerExitRulePidsGone = "pids gone"
-	gcWorkerExitRuleEmpty    = "empty, 24h+"
+	gcWorkerExitRulePidsGone       = "pids gone"
+	gcWorkerExitRuleSocketPidsGone = "pids gone, stale socket"
+	gcWorkerExitRuleEmpty          = "empty, 24h+"
 )
 
 // gcWorkerExitRoot is one scanned root gc would collect, with the rule
@@ -89,6 +92,11 @@ type gcWorkerExitRoot struct {
 	// checkedAt is the clock the classification read; the empty rule's
 	// age is revalidated against it at removal.
 	checkedAt time.Time
+	// receipt is the receipt the classification proved (terminal, nonce
+	// and both PIDs); the removal keeps the root when the revalidated
+	// receipt differs in any of those fields. It is the zero Receipt
+	// under the empty rule, which proves no readable receipt.
+	receipt workerexit.Receipt
 }
 
 var (
@@ -191,10 +199,12 @@ type gcWorkerExitScanner struct {
 // gcWorkerExitScan lists the worker-exit roots gc would collect under the
 // scanned parent, each with its rule. The whole rule is darwin/linux only;
 // every other platform scans nothing. A root is kept — and never listed —
-// when it fails the shape guard, when a request.sock leaf exists under
-// either rule, when its readable receipt does not prove both PIDs gone
-// with no live terminal under a successful Core listing, or when it has no
-// readable receipt and is younger than the fixed 24 h. A root of another
+// when it fails the shape guard, when a request.sock leaf exists without
+// the socket rule's proof (a readable receipt with both PIDs proved gone
+// and no live terminal under a successful Core listing), when its readable
+// receipt does not prove both PIDs gone with no live terminal under a
+// successful Core listing, or when it has no readable receipt and is
+// younger than the fixed 24 h. A root of another
 // user never appears in the output.
 func gcWorkerExitScan(svc transport.Services, env platform.Env, now time.Time) []gcWorkerExitRoot {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
@@ -215,60 +225,71 @@ func gcWorkerExitScan(svc transport.Services, env platform.Env, now time.Time) [
 		if err != nil {
 			continue
 		}
-		rule := scanner.classify(path, info)
+		rule, receipt := scanner.classify(path, info)
 		if rule == "" {
 			continue
 		}
-		out = append(out, gcWorkerExitRoot{path: path, age: scanner.now.Sub(info.ModTime()), rule: rule, info: info, checkedAt: scanner.now})
+		out = append(out, gcWorkerExitRoot{path: path, age: scanner.now.Sub(info.ModTime()), rule: rule, info: info, checkedAt: scanner.now, receipt: receipt})
 	}
 	return out
 }
 
-// classify answers the rule that collects one shaped root, or "" when the
-// root is kept. A leaf named request.sock keeps the root under either
-// rule, whatever its age and whatever the receipt says: the scan consults
-// it before the receipt and the PIDs, and a read that failed proves
-// nothing about it. The readable-receipt rule then collects a root whose
-// receipt names both PIDs proved gone and a terminal the successful Core
-// listing lacks — the listing is read only under transport=hc, where a
-// failed read cannot mask as an empty one. The no-receipt rule collects a
-// root at the fixed 24 h or older. ProcRunning, ProcUnknown, a failed
-// listing, a non-hc transport, a live terminal, a socket leaf and a young
-// root all keep.
-func (s *gcWorkerExitScanner) classify(path string, info os.FileInfo) string {
-	// The socket keeps the root under any rule: consult it before the
-	// receipt and the PIDs, and keep on any read that is not a proved
-	// absence.
+// classify answers the rule that collects one shaped root and, for the
+// readable-receipt rules, the proved receipt, or "" when the root is
+// kept. A leaf named request.sock collects only under the socket rule:
+// the same proof as the readable-receipt rule (a readable receipt naming
+// both PIDs proved gone and a terminal the successful Core listing lacks
+// — the listing is read only under transport=hc, where a failed read
+// cannot mask as an empty one); every other socket root is kept, including
+// one whose receipt is unreadable, whatever its age, and a socket read
+// that failed proves nothing about the leaf. The no-receipt rule collects
+// a socketless root at the fixed 24 h or older. ProcRunning, ProcUnknown,
+// a failed listing, a non-hc transport, a live terminal and a young root
+// all keep.
+func (s *gcWorkerExitScanner) classify(path string, info os.FileInfo) (string, workerexit.Receipt) {
+	// The socket is consulted before the receipt and the PIDs: a proved
+	// leaf selects the socket rule, and a read that is not a proved
+	// absence keeps the root.
+	hasSocket := false
 	_, lstatErr := os.Lstat(filepath.Join(path, workerexit.SocketFile))
 	switch {
 	case lstatErr == nil:
-		return ""
+		hasSocket = true
 	case !errors.Is(lstatErr, os.ErrNotExist):
-		return ""
+		return "", workerexit.Receipt{}
 	}
 	if receipt, err := workerexit.ReadReceipt(context.Background(), path); err == nil {
 		if !gcWorkerExitPidGone(receipt.SupervisorPID, s.env) || !gcWorkerExitPidGone(receipt.ChildPID, s.env) {
-			return ""
+			return "", workerexit.Receipt{}
 		}
 		if s.listing == nil {
 			s.listing = gcWorkerExitReadListing(s.svc, s.env)
 		}
 		if s.listing.ok && !s.listing.live[receipt.Identity.Terminal] {
-			return gcWorkerExitRulePidsGone
+			if hasSocket {
+				return gcWorkerExitRuleSocketPidsGone, receipt
+			}
+			return gcWorkerExitRulePidsGone, receipt
 		}
-		return ""
+		return "", workerexit.Receipt{}
+	}
+	// A socket root with an unreadable receipt never falls through to the
+	// empty rule: the socket rule is its only collection path.
+	if hasSocket {
+		return "", workerexit.Receipt{}
 	}
 	if s.now.Sub(info.ModTime()) < gcWorkerExitEmptyAge {
-		return ""
+		return "", workerexit.Receipt{}
 	}
-	return gcWorkerExitRuleEmpty
+	return gcWorkerExitRuleEmpty, workerexit.Receipt{}
 }
 
 // gcWorkerExitRemove removes one collected root. The shape guard runs
 // again at removal time, the directory's identity is compared with the
 // FileInfo the scan classified (a replacement under the same name is
 // kept), the socket leaf and the rule's own conditions — the readable
-// receipt with both PIDs proved gone, or the illegible receipt at the
+// receipt, identical to the proved one in terminal, nonce and both PIDs,
+// with both PIDs proved gone again, or the illegible receipt at the
 // fixed 24 h or older — are proved again immediately before the removal,
 // and any divergence keeps the root with errWorkerExitChanged. The
 // directory itself goes through a descriptor of its parent (os.OpenRoot +
@@ -293,18 +314,31 @@ func gcWorkerExitRemove(root gcWorkerExitRoot, env platform.Env) error {
 	if !os.SameFile(root.info, info) {
 		return errWorkerExitChanged
 	}
-	// The socket keeps the root under any rule at removal too: a leaf that
-	// appeared after the scan blocks the removal, and a read that failed
-	// proves nothing about it.
-	if _, sockErr := dir.Lstat(filepath.Join(filepath.Base(root.path), workerexit.SocketFile)); sockErr == nil || !errors.Is(sockErr, os.ErrNotExist) {
+	// A socket leaf blocks the removal under the plain rules: one that
+	// appeared after the scan blocks it, and a read that failed proves
+	// nothing about it. The socket rule already proved the leaf at
+	// classification, and the receipt identity compared below carries
+	// that proof to the removal, so its leaf may still be there.
+	_, sockErr := dir.Lstat(filepath.Join(filepath.Base(root.path), workerexit.SocketFile))
+	switch {
+	case sockErr == nil && root.rule != gcWorkerExitRuleSocketPidsGone:
+		return errWorkerExitChanged
+	case sockErr != nil && !errors.Is(sockErr, os.ErrNotExist):
 		return errWorkerExitChanged
 	}
 	// The rule's conditions are proved again immediately before the
 	// removal; any divergence keeps the root.
 	switch root.rule {
-	case gcWorkerExitRulePidsGone:
+	case gcWorkerExitRulePidsGone, gcWorkerExitRuleSocketPidsGone:
 		receipt, err := workerexit.ReadReceipt(context.Background(), root.path)
 		if err != nil {
+			return errWorkerExitChanged
+		}
+		// Receipt identity: the receipt about to be acted on must be the
+		// one the classification proved. A rewrite naming another
+		// terminal, nonce or PID keeps the root, even when the new
+		// values would pass the reads below on their own.
+		if receipt.Identity != root.receipt.Identity {
 			return errWorkerExitChanged
 		}
 		if !gcWorkerExitPidGone(receipt.SupervisorPID, env) || !gcWorkerExitPidGone(receipt.ChildPID, env) {
