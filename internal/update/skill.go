@@ -187,31 +187,16 @@ func CompareHomeSkillDir(dir, version string) HomeSkillComparison {
 }
 
 // homeSkillReceiptDir picks the home candidate the receipt compares: the
-// first of .agents, .claude that holds a skill (the same order and mark
-// skill resolution uses), or the canonical .agents directory when
-// neither candidate holds one.
+// one skill resolution would pick (platform.HomeSkillCandidates, in order,
+// with platform.IsSkillDir), or the canonical .agents directory when
+// neither candidate holds a skill.
 func homeSkillReceiptDir(env platform.Env) string {
-	home := platform.HomeDir(platform.Current(), env)
-	agents := filepath.Join(home, ".agents", "skills", "soho")
-	if holdsHomeSkill(agents) {
-		return agents
+	for _, dir := range platform.HomeSkillCandidates(env) {
+		if platform.IsSkillDir(dir) {
+			return dir
+		}
 	}
-	claude := filepath.Join(home, ".claude", "skills", "soho")
-	if holdsHomeSkill(claude) {
-		return claude
-	}
-	return agents
-}
-
-// holdsHomeSkill reports whether dir holds a skill: a regular SKILL.md
-// and a roles directory, following symlinks like skill resolution does.
-func holdsHomeSkill(dir string) bool {
-	mark, err := os.Stat(filepath.Join(dir, "SKILL.md"))
-	if err != nil || !mark.Mode().IsRegular() {
-		return false
-	}
-	roles, err := os.Stat(filepath.Join(dir, "roles"))
-	return err == nil && roles.IsDir()
+	return filepath.Join(platform.HomeDir(platform.Current(), env), ".agents", "skills", "soho")
 }
 
 // compareHomeSkill is the strict write-path comparison RefreshHomeSkill

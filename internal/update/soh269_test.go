@@ -254,3 +254,57 @@ func TestSoh269CompareHomeSkillClaudeCandidate(t *testing.T) {
 		}
 	})
 }
+
+// TestSoh269CompareHomeSkillCompetingCandidates pins the receipt's pick when
+// both home candidates exist: it is the directory skill resolution picks
+// (.agents before .claude, and only a directory holding SKILL.md and roles),
+// so the receipt never reports on a skill the binary does not load.
+func TestSoh269CompareHomeSkillCompetingCandidates(t *testing.T) {
+	const release = "v0.3.1-rc.19"
+
+	cases := []struct {
+		name       string
+		agents     string // "current", "stale" or "mark-only" (SKILL.md without roles)
+		claude     string
+		wantState  string
+		wantClaude bool
+	}{
+		{"agents current over claude stale", "current", "stale", HomeSkillStateCurrent, false},
+		{"agents stale over claude current", "stale", "current", HomeSkillStateStale, false},
+		{"agents without roles falls to claude", "mark-only", "current", HomeSkillStateCurrent, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			env := testUpdateEnv(t, home)
+			agents := filepath.Join(home, ".agents", "skills", "soho")
+			claude := filepath.Join(home, ".claude", "skills", "soho")
+			for dir, kind := range map[string]string{agents: tc.agents, claude: tc.claude} {
+				switch kind {
+				case "current":
+					copyBundle(t, dir)
+				case "stale":
+					staleSkillDir(t, dir)
+				case "mark-only":
+					if err := os.MkdirAll(dir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("x\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			want := agents
+			if tc.wantClaude {
+				want = claude
+			}
+			if got, _ := platform.SkillDirSourceOrEmpty(env); got != want {
+				t.Fatalf("skill resolution picked %s, want %s (fixture drifted from the resolver)", got, want)
+			}
+			got := CompareHomeSkill(env, release)
+			if got.State != tc.wantState || got.Dir != want {
+				t.Fatalf("receipt = %s on %s (reason: %s), want %s on %s", got.State, got.Dir, got.Reason, tc.wantState, want)
+			}
+		})
+	}
+}
