@@ -132,8 +132,8 @@ func TestGcInUseAbsentLeavesOutputUnchanged(t *testing.T) {
 	want = strings.Join([]string{
 		gcPressureNone,
 		"removed " + outside + "  40 B",
-		"freed: 40 B (logical size; see volume free below)",
 		gcUnchangedVolume(outside),
+		"copies removed: 40 B (logical size)",
 	}, "\n") + "\n"
 	gcInUseWant(t, code, out, errOut, want)
 }
