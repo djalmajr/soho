@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -89,6 +90,29 @@ func seedWorkerExitReceiptAt(t *testing.T, conn *fakeSpawnRPCConn, address strin
 			return
 		}
 	}
+}
+
+// soh578DeadPID returns a PID proved not running: it spawns a short-lived
+// child (the test binary running no test), waits for it to exit, and returns
+// its PID, retrying while the PID collides with the fixture supervisor PID
+// or with PID 1 (always running).
+func soh578DeadPID(t *testing.T) int {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 100; attempt++ {
+		cmd := exec.Command(exe, "-test.run=^$", "-test.timeout=60s")
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("dead-pid child: %v", err)
+		}
+		if pid := cmd.Process.Pid; pid > 1 && pid != int(workerExitPID) {
+			return pid
+		}
+	}
+	t.Fatal("no dead PID distinct from the fixture supervisor PID")
+	return 0
 }
 
 func TestSpawnNativeClaudeUsesOwnedSupervisor(t *testing.T) {
@@ -231,7 +255,7 @@ func TestSpawnWorkerExitRefusesMismatchedReceipt(t *testing.T) {
 			cleanupWorkerExitRoot(t, root)
 			receipt := workerexit.Receipt{Version: workerexit.Version, Identity: workerexit.Identity{
 				Terminal: "t7", Nonce: "0123456789abcdef0123456789abcdef",
-				SupervisorPID: 1, ChildPID: int(workerExitPID) + 1,
+				SupervisorPID: soh578DeadPID(t), ChildPID: int(workerExitPID) + 1,
 			}}
 			body, _ := json.Marshal(receipt)
 			_ = os.WriteFile(filepath.Join(root, workerexit.ReceiptFile), append(body, '\n'), 0o600)

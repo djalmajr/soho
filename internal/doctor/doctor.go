@@ -898,15 +898,6 @@ func doctorHcTransport(env platform.Env, s *Say) {
 // the user's cli.json does not turn the TUI tabs off itself.
 const openCodeTabsVerifiedVersion = "2.4.5"
 
-// openCodeTabsVersionRE picks the first dotted triple out of the
-// 'opencode --version' output ('opencode v2.4.5' carries the v prefix).
-var openCodeTabsVersionRE = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+`)
-
-// openCodeTabsVersionProbeTimeoutMs bounds the 'opencode --version' probe
-// like the other doctor process probes (10 s); a probe that does not answer
-// in time counts as an unreadable version.
-const openCodeTabsVersionProbeTimeoutMs = 10000
-
 // doctorOpenCodeTabs warns when a managed Core worker may leave TUI tabs:
 // the transport is hc, a role in use carries the opencode kind and the
 // executable is in PATH (the same criteria the kind checks above apply:
@@ -916,7 +907,7 @@ const openCodeTabsVersionProbeTimeoutMs = 10000
 // version may mean the OPENCODE_CLI_CONFIG_CONTENT the Core launch injects
 // is ignored). The warning is one line naming the version (or "unknown"),
 // the effective tabs mode and the cli.json path to set. The check reads the
-// cli.json and runs 'opencode --version' through the platform executor; it
+// cli.json and runs 'opencode --version' through the shared kinds probe; it
 // writes nothing to the cli.json or any other user file.
 func doctorOpenCodeTabs(ctx *core.Config, env platform.Env, used []string, s *Say) {
 	if core.TransportMode(ctx, env) != "hc" {
@@ -944,11 +935,7 @@ func doctorOpenCodeTabs(ctx *core.Config, env platform.Env, used []string, s *Sa
 	if mode == "off" {
 		return
 	}
-	version := ""
-	res := platform.RunCli(kindExe("opencode"), []string{"--version"}, platform.RunOptions{Context: context.Background(), Env: env, TimeoutMs: openCodeTabsVersionProbeTimeoutMs})
-	if res.Error == "" && res.Status != nil && *res.Status == 0 {
-		version = openCodeTabsVersionRE.FindString(res.Stdout)
-	}
+	version, _ := kinds.ProbeOpenCodeVersion(env, kinds.OpenCodeVersionProbeTimeoutMs)
 	if version != "" && openCodeTabsVersionAtLeast(version, openCodeTabsVerifiedVersion) {
 		return
 	}
