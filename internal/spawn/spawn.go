@@ -3797,6 +3797,38 @@ func reserveE2EPort(svc transport.Services, sd string, ctx *core.Config, env pla
 	return ""
 }
 
+// refuseLegacyOpenCodeModel is SOH-645: on the legacy transport, a fresh
+// opencode spawn carrying an explicit model under the legacy TUI profile
+// passes that model as -m, which opencode 2.x rejects at startup. Probe
+// 'opencode --version' once (the shared kinds helper also bounds the
+// doctor probe) before any pane opens; a major version 2 or higher
+// refuses with exit 2, an unreadable version warns once and launches as
+// before. Version 1.x, no model, the v2 profile and the hc transport
+// never probe.
+func refuseLegacyOpenCodeModel(o spawnOptions, kind string, ctx *core.Config, env platform.Env, warn func(string, *core.Config, platform.Env, string)) {
+	if kind != "opencode" || o.model == "" || env.Get("SOHO_TRANSPORT") == "hc" {
+		return
+	}
+	selector, err := core.OpenCodeTUIProfile(ctx, env)
+	if err != nil || selector != "legacy" {
+		return
+	}
+	unreadable := "spawn: could not read the opencode version ('opencode --version' failed, timed out or printed no version); launching with the legacy -m <model> anyway - opencode 2.x rejects that flag, so set opencode_tui_profile=v2 or drop the model if the worker does not start"
+	version, ok := kinds.ProbeOpenCodeVersion(env, kinds.OpenCodeVersionProbeTimeoutMs)
+	if !ok {
+		warn(unreadable, ctx, env, "spawn")
+		return
+	}
+	major, ok := kinds.OpenCodeMajorVersion(version)
+	if !ok {
+		warn(unreadable, ctx, env, "spawn")
+		return
+	}
+	if major >= 2 {
+		core.DieFriction(fmt.Sprintf("opencode %s rejects --model on the legacy launch; set opencode_tui_profile=v2 (soho config set opencode_tui_profile v2) or drop the model", version), 2, "", "spawn")
+	}
+}
+
 // freshSpawnArgs is the shared final legacy/native argv preparation.
 func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env platform.Env, cwd string, res core.RoleSettings, admissionOnly bool) (string, []string) {
 	warn := func(message string, ctx *core.Config, env platform.Env, command string) {
@@ -3804,6 +3836,7 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 			Warn(o.outputText(message), ctx, env, command)
 		}
 	}
+	refuseLegacyOpenCodeModel(o, kind, ctx, env, warn)
 	if kind == "grok" && kinds.GrokClaudeHooksRisk(env, platform.ProjectRoot(env, o.cwd)) == kinds.GrokHooksWarn {
 		warnOnce("grok-claude-hooks", kinds.GrokClaudeHooksWarningText, ctx, env, o.cwd, admissionOnly, warn)
 	}
