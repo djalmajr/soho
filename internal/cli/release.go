@@ -789,7 +789,7 @@ func releaseOpenCodeState(sd, agent, wdir, started string, env platform.Env) {
 	if err != nil {
 		var ambiguous *opencodestate.AmbiguousSessionError
 		if errors.As(err, &ambiguous) {
-			core.Warn(fmt.Sprintf("release: %s of '%s': none was deleted; opencode keeps the sessions and their tabs", err, agent), frictionLogPath, "release")
+			core.Warn(fmt.Sprintf("release: %s of '%s': none was deleted; opencode keeps the sessions and their tabs%s", err, agent, releaseDirectoryCohortSuffix(sd, agent, wdir)), frictionLogPath, "release")
 			return
 		}
 		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not found (%v); opencode keeps the session and its tab", agent, err), frictionLogPath, "release")
@@ -1195,4 +1195,68 @@ func releaseOpenTask(sd, agent string) bool {
 	}
 	text := strings.TrimSpace(string(raw))
 	return text != "" && !strings.HasSuffix(text, "✓")
+}
+
+// releaseDirectoryCohortSuffix is the SOH-630 tail of the ambiguous
+// opencode warning: `; also working in this directory: <name>[, <name>…]`
+// naming every other live roster worker in the released worker's
+// directory, or "" when there is none (the warning then stays
+// byte-identical to its pre-SOH-630 text). The released worker is
+// already out of the roster when this runs, and is excluded by name
+// regardless.
+func releaseDirectoryCohortSuffix(sd, agent, wdir string) string {
+	others := releaseDirectoryCohorts(sd, agent, wdir)
+	if len(others) == 0 {
+		return ""
+	}
+	return "; also working in this directory: " + strings.Join(others, ", ")
+}
+
+// releaseDirectoryCohorts lists, in roster order, the live workers
+// other than agent whose roster directory (column 7, the `wdir` spawn
+// recorded) is the same directory as wdir. A name's live row is its
+// last roster row, the selection `core.RosterLine` makes. Directories
+// compare through `releaseCanonicalDir`.
+func releaseDirectoryCohorts(sd, agent, wdir string) []string {
+	if sd == "" || strings.TrimSpace(wdir) == "" {
+		return nil
+	}
+	target := releaseCanonicalDir(wdir)
+	rows := core.RosterRows(sd)
+	last := map[string]int{}
+	for i, row := range rows {
+		if name, _, _ := strings.Cut(row, "\t"); name != "" {
+			last[name] = i
+		}
+	}
+	cohorts := []string{}
+	for i, row := range rows {
+		fields := strings.Split(row, "\t")
+		if len(fields) <= 6 {
+			continue
+		}
+		name := fields[0]
+		if name == "" || name == agent || last[name] != i {
+			continue
+		}
+		if other := fields[6]; other != "" && releaseCanonicalDir(other) == target {
+			cohorts = append(cohorts, name)
+		}
+	}
+	return cohorts
+}
+
+// releaseCanonicalDir is the directory comparison the settle half made
+// for the shared tree in `diffOwnedByOther`
+// (`internal/gittree/diffreport.go`): `platform.CanonPath` under the
+// current system (cleaned, win32 case- and separator-folded), with
+// symlinks resolved first where the path resolves, so a trailing slash
+// or a `/var` alias still matches. An unresolvable spelling keeps its
+// lexical form.
+func releaseCanonicalDir(p string) string {
+	resolved := p
+	if eval, err := filepath.EvalSymlinks(p); err == nil {
+		resolved = eval
+	}
+	return platform.CanonPath(resolved, platform.Current())
 }
