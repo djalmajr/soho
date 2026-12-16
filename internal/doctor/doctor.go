@@ -797,7 +797,16 @@ func doctorStateDirPath(ctx *core.Config, env platform.Env, cwd string) (dir str
 func doctorSohoSkill(env platform.Env, s *Say) {
 	dir, source := platform.SkillDirSourceOrEmpty(env)
 	receipt := update.CompareHomeSkill(env, BuildVersion)
-	if dir != "" && !(source == "home" && dir == receipt.Dir && receipt.State == update.HomeSkillStateCurrent) {
+	// On a release build the receipt line replaces the legacy home-skill
+	// lines (the ok line and the differs tail) for a skill resolved from
+	// home: one line per condition, one warning for a stale skill. A dev
+	// build (receipt skipped) and a skill resolved from elsewhere keep
+	// the legacy lines unchanged.
+	if source == "home" && dir == receipt.Dir && receipt.State != update.HomeSkillStateSkipped {
+		printHomeSkillReceipt(receipt, s)
+		return
+	}
+	if dir != "" {
 		s.Ok(fmt.Sprintf("skill: %s (%s)", dir, source))
 	}
 	printHomeSkillReceipt(receipt, s)
@@ -2485,7 +2494,9 @@ func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env pl
 // printHomeSkillReceipt prints the one SOH-269 receipt line for the home
 // skill: nothing for a dev build (skipped), an ok line when the home skill
 // matches this binary's embedded bundle, and a warning with the npx remedy
-// for this binary's tag when it is stale or missing. It writes nothing.
+// for this binary's tag when it is stale or missing. The read-only
+// comparison classifies by content, so the receipt never reports refused.
+// It writes nothing.
 func printHomeSkillReceipt(receipt update.HomeSkillComparison, s *Say) {
 	switch receipt.State {
 	case update.HomeSkillStateSkipped:
@@ -2493,12 +2504,6 @@ func printHomeSkillReceipt(receipt update.HomeSkillComparison, s *Say) {
 		s.Ok(fmt.Sprintf("soho skill: current (%s)", receipt.Dir))
 	case update.HomeSkillStateStale, update.HomeSkillStateMissing:
 		s.Warning(fmt.Sprintf("soho skill: %s (%s); %s", receipt.State, receipt.Dir, update.NpxAdviceLine(BuildVersion)))
-	case update.HomeSkillStateRefused:
-		reason := receipt.Reason
-		if reason == "" {
-			reason = update.NpxAdviceLine(BuildVersion)
-		}
-		s.Warning(fmt.Sprintf("soho skill: refused (%s); %s", receipt.Dir, reason))
 	default:
 		s.Warning(fmt.Sprintf("soho skill: %s (%s); %s", receipt.State, receipt.Dir, update.NpxAdviceLine(BuildVersion)))
 	}

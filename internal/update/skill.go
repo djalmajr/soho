@@ -128,26 +128,95 @@ const (
 // directory against the embedded bundle: it writes nothing.
 type HomeSkillComparison struct {
 	// State is one of HomeSkillStateCurrent, HomeSkillStateStale,
-	// HomeSkillStateMissing, HomeSkillStateSkipped or
+	// HomeSkillStateMissing or HomeSkillStateSkipped. The write-path
+	// comparison behind RefreshHomeSkill may also return
 	// HomeSkillStateRefused.
 	State string
 	// Dir is the resolved home skill directory.
 	Dir string
-	// Reason is the refusal detail when State is HomeSkillStateRefused,
-	// and the skip reason when State is HomeSkillStateSkipped.
+	// Reason is the refusal detail when State is HomeSkillStateRefused
+	// (write path only), and the skip reason when State is
+	// HomeSkillStateSkipped.
 	Reason string
 }
 
 // CompareHomeSkill reports whether the home skill directory matches the
 // embedded bundle of this build, without writing anything: skipped for a
-// dev build, missing when the directory does not exist, refused when it is
-// not a plain directory (or a link sits anywhere in the path), current
-// when it already matches the embedded bundle, and stale when it differs
-// and needs the refresh. RefreshHomeSkill decides from the same
-// comparison.
+// dev build, missing when neither home candidate holds the skill,
+// current when the candidate skill resolution would pick (.agents first,
+// then .claude) already matches the embedded bundle, and stale when it
+// differs and needs the refresh. The comparison is read-only, so it
+// follows symlinks and classifies purely by content; the symlink and
+// non-directory refusals stay in RefreshHomeSkill's write path, which
+// decides from the strict comparison instead.
 func CompareHomeSkill(env platform.Env, version string) HomeSkillComparison {
-	return compareHomeSkill(env, version)
+	return CompareHomeSkillDir(homeSkillReceiptDir(env), version)
 }
+
+// CompareHomeSkillDir is CompareHomeSkill for an explicit directory: it
+// follows symlinks (in the directory and its ancestors) and reports
+// current or stale by content, missing when the path does not exist, and
+// skipped for a dev build. It never writes and never reports refused.
+func CompareHomeSkillDir(dir, version string) HomeSkillComparison {
+	res := HomeSkillComparison{Dir: dir}
+	if !ReleaseVersion(version) {
+		res.State = HomeSkillStateSkipped
+		res.Reason = "dev build — the home skill refresh is release-only; the bundle is not written"
+		return res
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			res.State = HomeSkillStateMissing
+			return res
+		}
+		res.State = HomeSkillStateStale
+		return res
+	}
+	if !info.IsDir() {
+		res.State = HomeSkillStateStale
+		return res
+	}
+	same, err := skillassets.MatchesEmbedded(dir)
+	if err == nil && same {
+		res.State = HomeSkillStateCurrent
+		return res
+	}
+	res.State = HomeSkillStateStale
+	return res
+}
+
+// homeSkillReceiptDir picks the home candidate the receipt compares: the
+// first of .agents, .claude that holds a skill (the same order and mark
+// skill resolution uses), or the canonical .agents directory when
+// neither candidate holds one.
+func homeSkillReceiptDir(env platform.Env) string {
+	home := platform.HomeDir(platform.Current(), env)
+	agents := filepath.Join(home, ".agents", "skills", "soho")
+	if holdsHomeSkill(agents) {
+		return agents
+	}
+	claude := filepath.Join(home, ".claude", "skills", "soho")
+	if holdsHomeSkill(claude) {
+		return claude
+	}
+	return agents
+}
+
+// holdsHomeSkill reports whether dir holds a skill: a regular SKILL.md
+// and a roles directory, following symlinks like skill resolution does.
+func holdsHomeSkill(dir string) bool {
+	mark, err := os.Stat(filepath.Join(dir, "SKILL.md"))
+	if err != nil || !mark.Mode().IsRegular() {
+		return false
+	}
+	roles, err := os.Stat(filepath.Join(dir, "roles"))
+	return err == nil && roles.IsDir()
+}
+
+// compareHomeSkill is the strict write-path comparison RefreshHomeSkill
+// decides from: a symlink or a non-directory in the path is refused,
+// never followed.
 
 func compareHomeSkill(env platform.Env, version string) HomeSkillComparison {
 	dir := HomeSkillDir(env)
