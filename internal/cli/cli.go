@@ -565,7 +565,7 @@ func Run(args []string, env platform.Env) (code int) {
 		} else if transportMode != "hc" {
 			if !core.Nowrite(decisionEnv) {
 				if _, found := platform.FindExecutable("herdr", decisionEnv, platform.Current()); found {
-					if command == "release" || command == "reopen" {
+					if command == "release" || command == "reopen" || command == "accept" {
 						// Preserve StateDir's existing safety refusals, which run
 						// before any initialization or gitignore update.
 						_, _, formerWaiting := core.FormerStateWaiting(commandConfig, decisionEnv, commandCwd)

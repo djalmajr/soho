@@ -417,10 +417,25 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 	}
 	if req.source != nil {
 		var unsafe bool
+		pointerReport := report
 		report, unsafe = observeReportInspect(req, agent, report)
 		if unsafe {
 			res.state = "unknown"
 			return res, rc
+		}
+		// SOH-269: the inspection resolves a renamed report exactly as
+		// wait's poll loop does — pointer miss or empty, then the
+		// exactly-one newer stamp candidate in the pointer's own
+		// directory — so accept's pre-check and doctor's done view agree
+		// with the path wait settles. The candidate is adopted only
+		// through the source's confined observation; an absent or
+		// ambiguous lookup keeps the observed report unchanged.
+		if pointerReport != "" && !reportNonEmptyFor(req, agent, report) {
+			if resolved := ResolveRenamedReport(sd, agent, pointerReport, env); resolved != "" && resolved != pointerReport {
+				if info, err := req.source.ObserveReport(agent, resolved); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+					report = resolved
+				}
+			}
 		}
 	} else {
 		// SOH-560: the command path applies the shared pointer decision

@@ -181,6 +181,7 @@ func TestSoh269AcceptUsageErrors(t *testing.T) {
 		{"accept", "worker", "--keep"},
 		{"accept", "worker", "--keep", ""},
 		{"accept", "worker", "--keep", "two\nlines"},
+		{"accept", "worker", "--keep", "reuse\tfor the fix round"},
 		{"accept", "worker", "--bogus"},
 		{"accept", "worker", "other"},
 	} {
@@ -191,5 +192,220 @@ func TestSoh269AcceptUsageErrors(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(f.state, "accepted", "worker")); !os.IsNotExist(err) {
 			t.Fatalf("%v: acceptance record written on a usage error", args)
 		}
+	}
+}
+
+// soh269RenamedFixture builds a worker whose dispatched report name
+// (expectedRel under the state dir) is missing and whose report stands
+// under the given stamp names written after the dispatch (the pointer
+// file's mtime): the SOH-538 renamed-report case wait's poll loop
+// resolves. It returns the fixture and the absolute expected and
+// renamed paths.
+func soh269RenamedFixture(t *testing.T, expectedRel string, renamedRels ...string) (*releaseFixture, string, []string) {
+	t.Helper()
+	f := soh269AcceptFixture(t, "idle", false)
+	expected := filepath.Join(f.state, filepath.FromSlash(expectedRel))
+	renamed := make([]string, len(renamedRels))
+	pointerAt := time.Date(2026, 12, 16, 11, 59, 0, 0, time.UTC)
+	for i, rel := range renamedRels {
+		path := filepath.Join(f.state, filepath.FromSlash(rel))
+		renamed[i] = path
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("done\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := pointerAt.Add(time.Duration(i+1) * time.Minute)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(expected), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pointer := core.LastReportPath(f.state, "worker")
+	if err := os.WriteFile(pointer, []byte(expected+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(pointer, pointerAt, pointerAt); err != nil {
+		t.Fatal(err)
+	}
+	return f, expected, renamed
+}
+
+func TestSoh269AcceptRenamedReportClosesWorker(t *testing.T) {
+	f, _, renamed := soh269RenamedFixture(t, "reports/worker.md", "reports/worker-20261216T120000.md")
+	report := renamed[0]
+	r := f.runCommand(t, "accept", "worker")
+	if r.code != 0 {
+		t.Fatalf("accept exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, `"report":"`+report+`"`) || !strings.Contains(r.stdout, "released worker\n") {
+		t.Fatalf("stdout=%q; want the wait done line on the renamed report then released", r.stdout)
+	}
+	if got := callsTo(r.calls, "pane", "close", "p-worker"); len(got) != 1 {
+		t.Fatalf("pane close calls=%v; want exactly one", got)
+	}
+	if core.RosterLine(f.state, "worker") != "" {
+		t.Fatalf("roster still holds worker after accept closed it")
+	}
+	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
+	if len(fields) != 2 || fields[0] != report {
+		t.Fatalf("record fields=%q; want the renamed report path recorded", fields)
+	}
+}
+
+func TestSoh269AcceptRenamedReportKeepRecordsRenamedPath(t *testing.T) {
+	f, _, renamed := soh269RenamedFixture(t, "reports/worker.md", "reports/worker-20261216T120000.md")
+	report := renamed[0]
+	r := f.runCommand(t, "accept", "worker", "--keep", "reuse for the fix round")
+	if r.code != 0 {
+		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, `"report":"`+report+`"`) || !strings.Contains(r.stdout, "kept worker: reuse for the fix round\n") {
+		t.Fatalf("stdout=%q; want the renamed done line then the kept line", r.stdout)
+	}
+	if got := callsTo(r.calls, "pane", "close", "p-worker"); len(got) != 0 {
+		t.Fatalf("pane close calls=%v; --keep must not close", got)
+	}
+	if core.RosterLine(f.state, "worker") == "" {
+		t.Fatalf("roster lost worker after accept --keep")
+	}
+	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
+	if len(fields) != 3 || fields[0] != report || fields[2] != "keep: reuse for the fix round" {
+		t.Fatalf("record fields=%q; want the renamed report path and the keep reason", fields)
+	}
+}
+
+func TestSoh269AcceptNestedRenamedReport(t *testing.T) {
+	f, _, renamed := soh269RenamedFixture(t, "reports/worker/worker.md", "reports/worker/worker-20261216T120000.md")
+	report := renamed[0]
+	r := f.runCommand(t, "accept", "worker", "--keep", "reuse nested")
+	if r.code != 0 {
+		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, `"report":"`+report+`"`) {
+		t.Fatalf("stdout=%q; want the wait done line on the nested renamed report %s", r.stdout, report)
+	}
+	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
+	if len(fields) != 3 || fields[0] != report || fields[2] != "keep: reuse nested" {
+		t.Fatalf("record fields=%q; want the nested renamed report path recorded", fields)
+	}
+	if core.RosterLine(f.state, "worker") == "" {
+		t.Fatalf("roster lost worker after accept --keep")
+	}
+}
+
+func TestSoh269AcceptAmbiguousRenamedReportsExit9(t *testing.T) {
+	f, _, _ := soh269RenamedFixture(t, "reports/worker.md",
+		"reports/worker-20261216T120000.md", "reports/worker-20261216T120100.md")
+	r := f.runCommand(t, "accept", "worker")
+	want := "soho: accept: worker has no complete report yet; arm soho wait worker --wake\n"
+	if r.code != 9 || r.stdout != "" || r.stderr != want {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want 9 with %q", r.code, r.stdout, r.stderr, want)
+	}
+	if _, err := os.Stat(filepath.Join(f.state, "accepted", "worker")); !os.IsNotExist(err) {
+		t.Fatalf("acceptance record written on an ambiguous renamed report: %v", err)
+	}
+	if core.RosterLine(f.state, "worker") == "" {
+		t.Fatalf("roster lost worker after an ambiguous accept")
+	}
+	if got := callsTo(r.calls, "pane", "close", "p-worker"); len(got) != 0 {
+		t.Fatalf("pane close calls=%v after an ambiguous accept", got)
+	}
+}
+
+func TestSoh269AcceptScratchReportPresent(t *testing.T) {
+	f := soh269AcceptFixture(t, "idle", false)
+	report := filepath.Join(f.env.Get("TMPDIR"), "soho", "ws", "reports", "worker.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(report, []byte("done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer := core.LastReportPath(f.state, "worker")
+	if err := os.WriteFile(pointer, []byte(report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := f.runCommand(t, "accept", "worker", "--keep", "reuse scratch")
+	if r.code != 0 {
+		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, `"report":"`+report+`"`) || !strings.Contains(r.stdout, "kept worker: reuse scratch\n") {
+		t.Fatalf("stdout=%q; want the done line on the scratch report then the kept line", r.stdout)
+	}
+	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
+	if len(fields) != 3 || fields[0] != report || fields[2] != "keep: reuse scratch" {
+		t.Fatalf("record fields=%q; want the scratch report path recorded", fields)
+	}
+}
+
+func TestSoh269AcceptScratchGoneMirrorReport(t *testing.T) {
+	f := soh269AcceptFixture(t, "idle", false)
+	report := filepath.Join(f.state, "reports", "worker.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(report, []byte("done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scratch := filepath.Join(f.env.Get("TMPDIR"), "soho", "ws", "reports", "worker.md")
+	pointer := core.LastReportPath(f.state, "worker")
+	if err := os.WriteFile(pointer, []byte(scratch+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := f.runCommand(t, "accept", "worker", "--keep", "reuse mirror")
+	if r.code != 0 {
+		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, `"report":"`+report+`"`) || !strings.Contains(r.stdout, "kept worker: reuse mirror\n") {
+		t.Fatalf("stdout=%q; want the done line on the mirror report then the kept line", r.stdout)
+	}
+	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
+	if len(fields) != 3 || fields[0] != report || fields[2] != "keep: reuse mirror" {
+		t.Fatalf("record fields=%q; want the mirror report path recorded", fields)
+	}
+}
+
+func TestSoh269AcceptUsageErrorDoesNotInitializeState(t *testing.T) {
+	env, cwd := commandFixture(t)
+	env = herdrInitFixtureOver(t, env, cwd, herdrAgentEntry("orchestrator", "p1", "claude", "ws", cwd))
+	code, out, stderr := runIn(t, []string{"accept"}, env, cwd)
+	if code != 2 || out != "" || !strings.Contains(stderr, "accept: give an agent name") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want the usage refusal", code, out, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(env.Get("SOHO_DIR"), "ws")); !os.IsNotExist(err) {
+		t.Fatalf("accept usage error initialized the state directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, ".gitignore")); !os.IsNotExist(err) {
+		t.Fatalf("accept usage error wrote .gitignore in the project: %v", err)
+	}
+}
+
+func TestSoh269AcceptNestedPointerReportPresent(t *testing.T) {
+	f := soh269AcceptFixture(t, "idle", false)
+	report := filepath.Join(f.state, "reports", "worker", "worker.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(report, []byte("done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer := core.LastReportPath(f.state, "worker")
+	if err := os.WriteFile(pointer, []byte(report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := f.runCommand(t, "accept", "worker", "--keep", "reuse nested pointer")
+	if r.code != 0 {
+		t.Fatalf("accept --keep exit=%d stdout=%q stderr=%q", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, `"report":"`+report+`"`) {
+		t.Fatalf("stdout=%q; want the done line on the nested pointer report %s", r.stdout, report)
+	}
+	fields := strings.Split(strings.TrimRight(soh269Record(t, f), "\n"), "\t")
+	if len(fields) != 3 || fields[0] != report || fields[2] != "keep: reuse nested pointer" {
+		t.Fatalf("record fields=%q; want the nested pointer report path recorded", fields)
 	}
 }

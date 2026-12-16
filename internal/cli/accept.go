@@ -40,7 +40,7 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 				core.DieFriction("accept: --keep expects a reason", 2, frictionLogPath, "accept")
 			}
 			reason := argv[i+1]
-			if strings.TrimSpace(reason) == "" || strings.ContainsAny(reason, "\r\n") {
+			if strings.TrimSpace(reason) == "" || strings.ContainsAny(reason, "\r\n\t") {
 				core.DieFriction("accept: --keep expects a non-empty one-line reason", 2, frictionLogPath, "accept")
 			}
 			keep, keepSet = reason, true

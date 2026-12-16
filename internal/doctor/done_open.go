@@ -81,8 +81,26 @@ func doctorDoneOpen(ctx *core.Config, svc transport.Services, env platform.Env, 
 		report := strings.TrimRight(pointer, "\n")
 		info, err := source.ObserveReport(name, report)
 		if root, approved := source.ApprovedReportRoot(name, report); approved && root == "scratch" && errors.Is(err, os.ErrNotExist) {
-			report = source.StateReportMirror(report, filepath.Base(report))
-			info, err = source.ObserveReport(name, report)
+			// The protected mirror stands in only when it is there to
+			// observe, exactly as wait's observeReport resolves it; a
+			// missing or empty mirror leaves the scratch pointer as the
+			// base for the renamed lookup below.
+			mirror := source.StateReportMirror(report, filepath.Base(report))
+			if minfo, merr := source.ObserveReport(name, mirror); merr == nil && minfo.Mode().IsRegular() && minfo.Size() > 0 {
+				report, info, err = mirror, minfo, nil
+			}
+		}
+		// SOH-269: a report wait settled under its renamed stamp name is
+		// the worker's current report here too, so the acceptance record
+		// accept wrote (naming the renamed path wait printed) compares
+		// against the same resolved path. An absent or ambiguous lookup
+		// keeps the pointer report and the missing observation skips.
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			if resolved := waitpkg.ResolveRenamedReport(source.StateDir(), name, report, readEnv); resolved != "" && resolved != report {
+				if rinfo, rerr := source.ObserveReport(name, resolved); rerr == nil && rinfo.Mode().IsRegular() && rinfo.Size() > 0 {
+					report, info, err = resolved, rinfo, nil
+				}
+			}
 		}
 		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 			continue
