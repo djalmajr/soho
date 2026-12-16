@@ -138,8 +138,8 @@ func TestGcPreviewRemovesAnOutsideCopyLikeYes(t *testing.T) {
 	want = strings.Join([]string{
 		gcPressureNone,
 		"removed " + outside + "  40 B",
-		"freed: 40 B (logical size; see volume free below)",
 		gcUnchangedVolume(outside),
+		"copies removed: 40 B (logical size)",
 	}, "\n") + "\n"
 	if out != want {
 		t.Fatalf("--yes stdout=%q; want\n%s", out, want)
@@ -201,8 +201,8 @@ func TestGcPreviewTotalCountsOnlyWhatYesRemoves(t *testing.T) {
 		"removed " + outside + "  40 B",
 		kept,
 		"kept: 1 copy not removed (listed above)",
-		"freed: 40 B (logical size; see volume free below)",
 		gcUnchangedVolume(outside),
+		"copies removed: 40 B (logical size)",
 	}, "\n") + "\n"
 	if out != want {
 		t.Fatalf("--yes stdout=%q; want\n%s", out, want)
@@ -739,7 +739,7 @@ func TestGcIdleNestedAttribution(t *testing.T) {
 	child.Path = filepath.Join(g.copy, "sub")
 	g.f.writeCopies(t, []core.CopyRow{g.row, child})
 	code, out, stderr := g.f.run(t, g.f.env, "gc", "--yes")
-	if code != 0 || stderr != "" || !strings.Contains(out, "removed "+child.Path+" (with "+g.copy+")\n") || strings.Contains(out, "kept:") || strings.Count(out, "freed: 10 B") != 1 {
+	if code != 0 || stderr != "" || !strings.Contains(out, "removed "+child.Path+" (with "+g.copy+")\n") || strings.Contains(out, "kept:") || strings.Count(out, "copies removed: 10 B") != 1 {
 		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 	}
 	for _, path := range []string{g.copy, child.Path} {
