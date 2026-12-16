@@ -469,6 +469,10 @@ func TestSoh592RunLintReuseInheritNoFalseWarning(t *testing.T) {
 	if got := lint([]string{"--reuse"}); strings.Contains(got, "no previous task") {
 		t.Fatalf("--reuse lint warned falsely: %q", got)
 	}
+	// --reuse after --cwd is still seen (SOH-592 correction review F1).
+	if got := lint([]string{"--cwd", root, "--reuse"}); strings.Contains(got, "no previous task") {
+		t.Fatalf("--cwd then --reuse lint warned falsely: %q", got)
+	}
 	if got := lint(nil); !strings.Contains(got, "no previous task in this worktree") {
 		t.Fatalf("fresh lint lost the inherit warning: %q", got)
 	}

@@ -4734,7 +4734,7 @@ func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string,
 		}
 		if spawnArgs[i] == "--cwd" && i+1 < len(spawnArgs) {
 			flagCwd = spawnArgs[i+1]
-			break
+			i++
 		}
 	}
 	workerCwd := declared
