@@ -171,6 +171,110 @@ func TestSoh771RefusesFoldMissDuplicates(t *testing.T) {
 // the read-only preflight — so the identity checks have no FileInfo
 // and only the fold-overlap branch can refuse a declared directory
 // whose folded key contains the folded forbidden path.
+// TestSoh771ZeroCCCPairTableIsSortedAndComplete is the correction
+// round for the SOH-771 review: F2 (the pair table was emitted in
+// composite order, so the binary search missed 15 of 59 entries) and
+// F1 (no test discriminated the zero-ccc pair branch). It asserts the
+// table is sorted by (first, second) — the order jailZeroCCCPair's
+// binary search assumes — that the lookup finds every entry by
+// iterating the table itself, and that each pair's spelling refuses
+// as non-NFC.
+func TestSoh771ZeroCCCPairTableIsSortedAndComplete(t *testing.T) {
+	for i, pair := range jailZeroCCCPairs {
+		if i > 0 {
+			prev := jailZeroCCCPairs[i-1]
+			if prev.first > pair.first || (prev.first == pair.first && prev.second >= pair.second) {
+				t.Fatalf("jailZeroCCCPairs[%d] = %U+%U does not sort after [%d] = %U+%U", i, pair.first, pair.second, i-1, prev.first, prev.second)
+			}
+		}
+		if !jailZeroCCCPair(pair.first, pair.second) {
+			t.Fatalf("jailZeroCCCPair(%U, %U) = false for table entry %d", pair.first, pair.second, i)
+		}
+		spelling := "x" + string([]rune{pair.first, pair.second}) + ".txt"
+		if !jailRefusesNonNFC(spelling) {
+			t.Fatalf("jailRefusesNonNFC(%q) = false for zero-ccc pair %U+%U", spelling, pair.first, pair.second)
+		}
+	}
+}
+
+// TestSoh771RefusesZeroCCCDecomposedAdmission drives the read-only
+// admission with a path carrying a zero-ccc decomposed pair (neither
+// code point carries a combining class or an exclusion, so only the
+// pair branch of jailRefusesNonNFC can refuse it): the previously
+// missed Oriya pair U+0B47+U+0B56 (U+0B48) of review F2, and the
+// U+0B47+U+0B3E pair (U+0B4B) named in the correction brief. Like the
+// nukta test it skips when the volume does not fold the sequence onto
+// the single code point.
+func TestSoh771RefusesZeroCCCDecomposedAdmission(t *testing.T) {
+	skipUnlessDarwinJail(t)
+	cases := []struct {
+		name    string
+		single  rune
+		letters []rune
+	}{
+		{"previously-missed-oriya-0b47-0b56", '\u0b48', []rune{'\u0b47', '\u0b56'}},
+		{"zero-ccc-pair-0b47-0b3e", '\u0b4b', []rune{'\u0b47', '\u0b3e'}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newJailFixture(t)
+			gate := filepath.Join(f.worktree, "gate")
+			single := filepath.Join(gate, "x"+string(tc.single)+".txt")
+			sequence := filepath.Join(gate, "x"+string(tc.letters)+".txt")
+			soh623Write(t, single)
+			if !soh770SameFile(t, single, sequence) {
+				t.Skip("filesystem does not fold this pair onto the single code point")
+			}
+			rep, conn := soh623Launch(t, f, []string{sequence})
+			soh623Refused(t, rep, conn)
+		})
+	}
+}
+
+// TestSoh771DirScanRefusesPastInjectedEntryBound is the correction
+// round for review F3: the scan used to read and sort every name of
+// one directory before the counter refused. The bound is injected
+// small through jailMaxReadOnlyDirEntries, so the scan refuses as
+// soon as the count passes it — including when the entry that crosses
+// the bound arrives in a second ReadDir chunk, which only a scan
+// that keeps reading chunks and counting across them can refuse.
+func TestSoh771DirScanRefusesPastInjectedEntryBound(t *testing.T) {
+	old := jailMaxReadOnlyDirEntries
+	t.Cleanup(func() { jailMaxReadOnlyDirEntries = old })
+	writePlain := func(dir string, count int) {
+		t.Helper()
+		mkdirAll(t, dir)
+		for i := range count {
+			path := filepath.Join(dir, fmt.Sprintf("f%05d.txt", i))
+			if err := os.WriteFile(path, []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	jailMaxReadOnlyDirEntries = 3
+	small := filepath.Join(t.TempDir(), "small")
+	writePlain(small, 3)
+	if jailDirScanRefuses(small) {
+		t.Fatal("directory at the injected bound refused")
+	}
+	writePlain(small, 4)
+	if !jailDirScanRefuses(small) {
+		t.Fatal("directory past the injected bound admitted")
+	}
+
+	jailMaxReadOnlyDirEntries = jailReadOnlyDirChunk + 1
+	chunked := filepath.Join(t.TempDir(), "chunked")
+	writePlain(chunked, jailReadOnlyDirChunk+1)
+	if jailDirScanRefuses(chunked) {
+		t.Fatal("directory at one entry past a chunk refused")
+	}
+	writePlain(chunked, jailReadOnlyDirChunk+2)
+	if !jailDirScanRefuses(chunked) {
+		t.Fatal("directory crossing the bound in its second chunk admitted")
+	}
+}
+
 func TestSoh771RefusesFoldOverlapWithAbsentForbidden(t *testing.T) {
 	skipUnlessDarwinJail(t)
 	base, err := filepath.EvalSymlinks(t.TempDir())

@@ -896,45 +896,104 @@ func jailHangulSyllable(r rune) bool {
 	return 0xAC00 <= r && r <= 0xD7A3 && (r-0xAC00)%28 == 0
 }
 
-// jailMaxReadOnlyDirEntries bounds the walk of one declared directory
-// (SOH-771): past it the launch is refused whole.
-const jailMaxReadOnlyDirEntries = 10000
+// jailMaxReadOnlyDirEntries bounds the entries read from one declared
+// directory (SOH-771): past it the launch is refused whole. It is a
+// variable, not a constant, so a test can inject a small bound instead
+// of creating ten thousand files to cross it.
+var jailMaxReadOnlyDirEntries = 10000
+
+// jailReadOnlyDirChunk is the number of entries one ReadDir call asks
+// for while scanning a declared directory (SOH-771): entries are
+// counted as they are read and the scan refuses the moment the bound
+// is passed, without reading a further chunk, so one flat directory
+// is never read or sorted whole.
+const jailReadOnlyDirChunk = 256
 
 // jailDirScanRefuses reports whether the canonical declared directory
-// must refuse whole (SOH-771): its contents are walked once, without
-// following a symlink (filepath.Walk stats with Lstat), and a symlink
-// or any other non-regular, non-directory entry inside refuses, as a
-// declared symlink path does today. A regular file anywhere inside
-// that already carries a second hard link refuses too (SOH-770 for a
-// declared file, SOH-771 for a declared directory): the jail's
-// read-only map matches the directory, so a pre-planted alias outside
-// it would write the protected inode through the other name. A
-// directory's own link count is not an alias signal and never
-// refuses by itself.
+// must refuse whole (SOH-771): an explicit stack opens each directory
+// once and reads it in chunks of jailReadOnlyDirChunk, without
+// following a symlink, and a symlink or any other non-regular,
+// non-directory entry inside refuses, as a declared symlink path does
+// today. A regular file anywhere inside that already carries a
+// second hard link refuses too (SOH-770 for a declared file, SOH-771
+// for a declared directory): the jail's read-only map matches the
+// directory, so a pre-planted alias outside it would write the
+// protected inode through the other name. A directory's own link
+// count is not an alias signal and never refuses by itself.
 func jailDirScanRefuses(canonical string) bool {
 	entries := 0
-	err := filepath.Walk(canonical, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	stack := []string{canonical}
+	for len(stack) > 0 {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		file, err := os.Open(dir)
+		if err != nil {
+			return true
 		}
-		if path == canonical {
-			return nil
-		}
-		entries++
-		if entries > jailMaxReadOnlyDirEntries {
-			return errors.New("declared directory past the entry bound")
-		}
-		if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
-			return errors.New("declared directory holds a non-regular entry")
-		}
-		if info.Mode().IsRegular() {
-			if _, linked := platform.HardlinkIdentity(info); linked {
-				return errors.New("declared directory holds a hard-linked file")
+		for {
+			dirEntries, readErr := file.ReadDir(jailReadOnlyDirChunk)
+			for _, entry := range dirEntries {
+				entries++
+				if entries > jailMaxReadOnlyDirEntries {
+					file.Close()
+					return true
+				}
+				if jailDirEntryRefuses(entry, filepath.Join(dir, entry.Name()), &stack) {
+					file.Close()
+					return true
+				}
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				file.Close()
+				return true
+			}
+			if len(dirEntries) == 0 {
+				break
 			}
 		}
-		return nil
-	})
-	return err != nil
+		file.Close()
+	}
+	return false
+}
+
+// jailDirEntryRefuses reports whether one entry read from a declared
+// directory refuses the scan (SOH-771). A subdirectory is pushed onto
+// the stack instead of refusing. The entry type from the directory
+// read decides where the filesystem reported one; a regular file
+// (which reports no type bits) and an entry whose type the
+// filesystem did not report (ModeIrregular) both fall back to Info
+// (an Lstat, as the former whole-directory walk used), which also
+// supplies the hard-link identity a regular file needs.
+func jailDirEntryRefuses(entry os.DirEntry, path string, stack *[]string) bool {
+	typ := entry.Type()
+	if typ&os.ModeIrregular == 0 {
+		if typ&os.ModeSymlink != 0 {
+			return true
+		}
+		if typ.IsDir() {
+			*stack = append(*stack, path)
+			return false
+		}
+		if typ != 0 && !typ.IsRegular() {
+			return true
+		}
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return true
+	}
+	if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
+		return true
+	}
+	if info.IsDir() {
+		*stack = append(*stack, path)
+		return false
+	}
+	_, linked := platform.HardlinkIdentity(info)
+	return linked
 }
 
 // jailCanonicalReadOnlyPath is the file-or-dir twin of jailCanonicalDir
