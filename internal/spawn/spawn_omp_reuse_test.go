@@ -234,6 +234,7 @@ func appendForeignSessionEvent(t *testing.T, path string) {
 }
 
 func TestSpawnNativeOMPReuseRefusesChangedIdentity(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // refuseOMPReuse names the unsupported platform before the identity refusal on Windows (SOH-760)
 	for _, tc := range []struct {
 		name, session string
 		pid           int64
@@ -343,6 +344,7 @@ func TestSpawnNativeOMPReuseOlderRowWithoutReceipt(t *testing.T) {
 }
 
 func TestSpawnNativeOMPReuseMalformedReceiptRefuses(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // refuseOMPReuse names the unsupported platform before the receipt refusal on Windows (SOH-760)
 	f := newNativeReuseFixture(t, managedOMPSessionA)
 	f.writeRow(t, "omp-policy:v3:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
 	eventsBefore := mustRead(t, f.eventFile)
@@ -539,7 +541,7 @@ func (f *nativeReuseFixture) enableModelCapability(t *testing.T) {
 
 func TestSpawnNativeOMPReuseModelIdentity(t *testing.T) {
 	t.Run("matching model and effort reuse", func(t *testing.T) {
-		skipUnlessManagedOMPEvidence(t) // the reuse success path reads the private binding through the no-follow open; the two refusal subtests keep running on Windows
+		skipUnlessManagedOMPEvidence(t) // the reuse success path reads the private binding through the no-follow open
 		f := newNativeReuseFixture(t, managedOMPSessionA)
 		f.enableModelCapability(t)
 		watchModelQuery(t, filepath.Join(f.sd, "omp-events", reuseGeneration), ompFixtureModel, "reported", "low", []string{"low", "high"})
@@ -549,6 +551,7 @@ func TestSpawnNativeOMPReuseModelIdentity(t *testing.T) {
 		}
 	})
 	t.Run("drifted active model refuses reuse", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // refuseOMPReuse names the unsupported platform before the model-identity refusal on Windows (SOH-760)
 		f := newNativeReuseFixture(t, managedOMPSessionA)
 		f.enableModelCapability(t)
 		watchModelQuery(t, filepath.Join(f.sd, "omp-events", reuseGeneration), "fixture-beta/shared", "reported", "low", []string{"low", "high"})
@@ -558,6 +561,7 @@ func TestSpawnNativeOMPReuseModelIdentity(t *testing.T) {
 		}
 	})
 	t.Run("absent model receipt refuses reuse", func(t *testing.T) {
+		skipUnlessManagedOMPEvidence(t) // refuseOMPReuse names the unsupported platform before the absent-receipt refusal on Windows (SOH-760)
 		f := newNativeReuseFixture(t, managedOMPSessionA)
 		f.enableModelCapability(t)
 		exit, out, stderr := f.runSpawn(t)

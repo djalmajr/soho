@@ -252,6 +252,7 @@ func parseAllTerminalRunReqs(t *testing.T, written []byte) []map[string]any {
 // argv.
 func hcSpawnFixture(t *testing.T, role, kind string) (cwd, bin, state string, env platform.Env, ctx *core.Config) {
 	t.Helper()
+	t.Setenv("SOHO_WORKEREXIT_TEST_PREFIX", "wx-test-")
 	root := t.TempDir()
 	cwd = filepath.Join(root, "repo")
 	state = filepath.Join(root, "state")
@@ -283,6 +284,7 @@ func hcSpawnFixture(t *testing.T, role, kind string) (cwd, bin, state string, en
 		"SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles,
 		"SOHO_DIR": state, "SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1",
 		"SOHO_LANES": "off", "SOHO_NOWRITE": "0", "SOHO_WAIT_POLL_MS": "1",
+		"SOHO_WORKEREXIT_TEST_PREFIX": "wx-test-",
 	}
 	ctx = &core.Config{Entries: map[string]core.ConfigEntry{}}
 	return cwd, bin, state, env, ctx

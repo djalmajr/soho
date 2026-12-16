@@ -40,6 +40,7 @@ const (
 	jailUnsupportedMessage = "--ai-jail is unsupported for this launch"
 	jailSessionMessage     = "--ai-jail names a session directory that is not a prepared private directory"
 	jailExecutableMessage  = "--ai-jail requires a resolved absolute worker executable"
+	jailReadOnlyMessage    = "--jail-read-only requires --ai-jail"
 	jailReportMessage      = "spawn: worker jail report directory could not be prepared; nothing was launched"
 )
 
@@ -152,6 +153,9 @@ func jailReportDir(stateDir, name string) string {
 // gate creates nothing, while the launch stages the state and report
 // directories before the backend admits them.
 func preflightSpawnJail(o *spawnOptions, kind string, profile kinds.LaunchProfile, ctx *core.Config, env platform.Env, cwd string) {
+	if len(o.jailReadOnly) > 0 && o.aiJail == "" {
+		refuseSpawnJail(jailReadOnlyMessage)
+	}
 	if o.aiJail == "" {
 		return
 	}
@@ -200,7 +204,7 @@ func preflightSpawnJail(o *spawnOptions, kind string, profile kinds.LaunchProfil
 		// the placeholder root stands in for the session the launch will
 		// prepare; the admission binds the adapter, not the root.
 		WorkerExit: &transport.WorkerExitLaunch{Root: stateDir},
-		WorkerJail: &transport.WorkerJailLaunch{SessionDir: o.aiJail, ReportDir: jailReportDir(stateDir, o.name)},
+		WorkerJail: &transport.WorkerJailLaunch{SessionDir: o.aiJail, ReportDir: jailReportDir(stateDir, o.name), ReadOnlyPaths: o.jailReadOnlyResolved()},
 	}
 	if failure := hcbackend.PreflightWorkerJail(context.Background(), env, looked, start); failure != nil {
 		refuseSpawnJail(failure.Message)
@@ -247,5 +251,141 @@ func stageWorkerJail(o *spawnOptions) *transport.WorkerJailLaunch {
 			}
 		}
 	}
-	return &transport.WorkerJailLaunch{SessionDir: o.aiJail, ReportDir: jailReportDir(o.registryDir, o.name)}
+	return &transport.WorkerJailLaunch{SessionDir: o.aiJail, ReportDir: jailReportDir(o.registryDir, o.name), ReadOnlyPaths: o.jailReadOnlyResolved()}
+}
+
+// jailReadOnlyResolved resolves each declared --jail-read-only path
+// against the worker's cwd: an absolute path passes as given, a relative
+// one joins the worker cwd. No admission happens here; the backend
+// stays the only validator of the resolved list.
+func (o spawnOptions) jailReadOnlyResolved() []string {
+	if len(o.jailReadOnly) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(o.jailReadOnly))
+	for _, p := range o.jailReadOnly {
+		if filepath.IsAbs(p) {
+			out = append(out, p)
+		} else {
+			out = append(out, filepath.Join(o.cwd, p))
+		}
+	}
+	return out
+}
+
+// jailReadOnlySidecarPath is the per-agent sidecar recording the admitted
+// read-only list (SOH-623 stage a): <state dir>/jail-readonly/<agent>.txt,
+// beside the roster, never in the worktree. Reopen replay reads it back
+// through ReadJailReadOnlySidecar; the roster row and marker carry no
+// read-only paths. An empty state directory or a name that fails
+// jailNameBounded names no file: the
+// writer, the remover and the reader all apply the same bound, so an
+// unbounded name can neither escape the sidecar directory nor be joined
+// into a path outside it (SOH-623 stage c, F1).
+func jailReadOnlySidecarPath(stateDir, name string) string {
+	if stateDir == "" || !jailNameBounded(name) {
+		return ""
+	}
+	return filepath.Join(stateDir, "jail-readonly", name+".txt")
+}
+
+// JailReadOnlySidecarPath names the sidecar file for an agent in the
+// given state directory; release removes it through
+// RemoveJailReadOnlySidecar. It returns "" for a name that fails the
+// writer's bound.
+func JailReadOnlySidecarPath(stateDir, name string) string {
+	return jailReadOnlySidecarPath(stateDir, name)
+}
+
+// RemoveJailReadOnlySidecar drops the agent's sidecar file, if any. An
+// unbounded name drops nothing.
+func RemoveJailReadOnlySidecar(stateDir, name string) {
+	filePath := jailReadOnlySidecarPath(stateDir, name)
+	if filePath == "" {
+		return
+	}
+	_ = os.Remove(filePath)
+}
+
+// jailReadOnlySidecarMaxPaths bounds the lines a sidecar may carry: the
+// backend admits at most this many read-only paths per launch, so a
+// longer recorded set can only be corrupt.
+const jailReadOnlySidecarMaxPaths = 256
+
+// errInvalidJailReadOnlySidecar is the one fixed refusal for a sidecar
+// that exists but cannot be trusted; it names no path and no line, so a
+// value from the file never reaches a refusal message.
+var errInvalidJailReadOnlySidecar = errors.New("invalid stored worker jail read-only sidecar")
+
+// ReadJailReadOnlySidecar reads the recorded read-only set for an agent
+// (SOH-623 stage c): one absolute path per line, in file order. A missing
+// sidecar is no set and no error. A sidecar that exists but cannot be
+// read, carries a non-absolute line, or carries more than
+// jailReadOnlySidecarMaxPaths lines is an error, so reopen refuses
+// before closing the old worker instead of reopening without the maps.
+func ReadJailReadOnlySidecar(stateDir, name string) ([]string, error) {
+	filePath := jailReadOnlySidecarPath(stateDir, name)
+	if filePath == "" {
+		return nil, errInvalidJailReadOnlySidecar
+	}
+	body, err := os.ReadFile(filePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errInvalidJailReadOnlySidecar
+	}
+	if len(body) == 0 {
+		return nil, nil
+	}
+	lines := strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
+	if len(lines) > jailReadOnlySidecarMaxPaths {
+		return nil, errInvalidJailReadOnlySidecar
+	}
+	for _, line := range lines {
+		if !filepath.IsAbs(line) {
+			return nil, errInvalidJailReadOnlySidecar
+		}
+	}
+	return lines, nil
+}
+
+// writeJailReadOnlySidecar records the resolved read-only list after a
+// jailed launch succeeds: one absolute path per line in the sidecar
+// above (file 0600, directory 0700). With no declared paths it removes
+// a stale sidecar for the agent name instead of writing one. A plain
+// (unjailed) spawn touches nothing here.
+func writeJailReadOnlySidecar(o *spawnOptions, stateDir string) error {
+	if o.aiJail == "" || stateDir == "" || !jailNameBounded(o.name) {
+		return nil
+	}
+	paths := o.jailReadOnlyResolved()
+	filePath := jailReadOnlySidecarPath(stateDir, o.name)
+	if len(paths) == 0 {
+		_ = os.Remove(filePath)
+		return nil
+	}
+	dir := filepath.Join(stateDir, "jail-readonly")
+	if info, err := os.Lstat(dir); err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+		return errors.New("jail-readonly sidecar directory is not a plain directory")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(filePath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(filePath); err != nil {
+			return err
+		}
+	}
+	body := strings.Join(paths, "\n") + "\n"
+	if err := os.WriteFile(filePath, []byte(body), 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(filePath, 0o600); err != nil {
+		return err
+	}
+	return nil
 }

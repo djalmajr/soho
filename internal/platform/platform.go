@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -400,18 +401,9 @@ func SkillDirSourceOrEmpty(env Env) (string, string) {
 			return dir, "executable"
 		}
 	}
-	home := env.Get("HOME")
-	if runtime.GOOS == "windows" {
-		home = env.Get("USERPROFILE")
-	}
-	if home != "" {
-		for _, dir := range []string{
-			filepath.Join(home, ".agents", "skills", "soho"),
-			filepath.Join(home, ".claude", "skills", "soho"),
-		} {
-			if isSkillDir(dir) {
-				return dir, "home"
-			}
+	for _, dir := range HomeSkillCandidates(env) {
+		if isSkillDir(dir) {
+			return dir, "home"
 		}
 	}
 	// The bundled fallback is read-only: an already materialized, verified
@@ -564,6 +556,27 @@ func skillDirFromExecutable(executable string) string {
 	}
 	return ""
 }
+
+// HomeSkillCandidates lists the home skill directories skill resolution
+// tries, in its order: .agents first, then .claude. It is empty when the
+// home directory is unknown.
+func HomeSkillCandidates(env Env) []string {
+	home := env.Get("HOME")
+	if runtime.GOOS == "windows" {
+		home = env.Get("USERPROFILE")
+	}
+	if home == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(home, ".agents", "skills", "soho"),
+		filepath.Join(home, ".claude", "skills", "soho"),
+	}
+}
+
+// IsSkillDir reports whether dir holds a skill, with the mark skill
+// resolution uses.
+func IsSkillDir(dir string) bool { return isSkillDir(dir) }
 
 // isSkillDir reports whether dir holds a skill: a regular SKILL.md and a roles
 // directory. It is the single mark both skill lookups use.
@@ -944,12 +957,21 @@ func runResolved(resolved string, args []string, opts RunOptions) (result RunRes
 			}
 			return cmd.Process.Signal(syscall.SIGTERM)
 		}
-	} else {
+	}
+	// killedByCancel records that the caller's cancellation killed the
+	// child; on Windows the kill leaves exit status 1 and Wait returns
+	// that exit error, not the context's (SOH-760).
+	var killedByCancel atomic.Bool
+	if platform == "win32" {
 		cmd.Cancel = func() error {
 			if cmd.Process == nil {
 				return os.ErrProcessDone
 			}
-			return cmd.Process.Kill()
+			err := cmd.Process.Kill()
+			if err == nil {
+				killedByCancel.Store(true)
+			}
+			return err
 		}
 	}
 	cmd.WaitDelay = waitDelay
@@ -1035,6 +1057,14 @@ func runResolved(resolved string, args []string, opts RunOptions) (result RunRes
 			result.Status = &status
 		}
 		result.TimedOut = result.Status == nil && result.Signal != ""
+		// Windows has no signals: a child the caller's cancellation
+		// killed exits with a status of 1, indistinguishable from its
+		// own failure, so report that run as stopped, with no status of
+		// its own, the way the .cmd runner does (SOH-760).
+		if platform == "win32" && result.Signal == "" && killedByCancel.Load() && errors.Is(ctx.Err(), context.Canceled) {
+			result.Status = nil
+			result.Signal = "SIGTERM"
+		}
 		if opts.TimeoutMs > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			result.Error = "ETIMEDOUT"
 			if platform == "win32" {

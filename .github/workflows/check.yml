@@ -70,14 +70,14 @@ jobs:
             passed=$(printf '%s' "$decision" | awk '{for (i=3; i<=NF; i++) printf "%s%s", (i>3 ? "," : ""), $i}')
             if [[ -n "$passed" ]]; then
               echo "::notice::On push to main, entries already passed as $head2 (HEAD^2) will skip their steps: $passed"
-              echo "::notice::The push-only entry that HEAD^2 did not run (macos-15/race) still runs in full"
+              echo "::notice::The push-only entries that HEAD^2 did not run (macos-15/race/cli, macos-15/race/rest) still run in full"
             fi
           fi
           echo "decision=$decision" >> "$GITHUB_OUTPUT"
           echo "passed=$passed" >> "$GITHUB_OUTPUT"
           echo "Push decision: $decision"
   check:
-    name: Go (${{ matrix.os }}, ${{ matrix.suite }})
+    name: Go (${{ matrix.os }}, ${{ matrix.suite }}, ${{ matrix.shard }})
     needs: push-decision
     if: ${{ always() && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.draft == false)) }}
     strategy:
@@ -88,13 +88,22 @@ jobs:
         # time budget and disk: one after the other they no longer fit the
         # Windows runner.
         suite: [native, race]
+        # The cli shard runs internal/cli on its own, in parallel with
+        # the rest shard (every other package), so the heavy package no
+        # longer serializes the matrix behind it (SOH-282).
+        shard: [cli, rest]
         # Hosted macOS arm64 runners are capacity-constrained ("The job was
         # not acquired by Runner … even after multiple attempts"): a pull
         # request runs the macOS native suite only, and the macOS race suite
-        # runs on every push to main, before a release is tagged.
+        # runs on every push to main, before a release is tagged. The
+        # exclusion drops both shards.
         exclude:
           - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}
             suite: race
+            shard: cli
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}
+            suite: race
+            shard: rest
     runs-on: ${{ matrix.os }}
     # The Windows race suite takes 105-115 minutes and grows with the tests;
     # at 120 it was cancelled twice on 2026-11-21 before finishing.
@@ -109,13 +118,13 @@ jobs:
       PUSH_PASSED: ${{ needs.push-decision.outputs.passed }}
     steps:
       - name: Already passed on HEAD^2
-        if: ${{ contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        if: ${{ contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         run: |
           $head2 = (@($env:PUSH_DECISION -split ' '))[1]
-          Write-Host "::notice::Go (${{ matrix.os }}, ${{ matrix.suite }}) already passed as $head2 (HEAD^2) on the identical tree; skipping its steps on this push (passed: $env:PUSH_PASSED)"
+          Write-Host "::notice::Go (${{ matrix.os }}, ${{ matrix.suite }}, ${{ matrix.shard }}) already passed as $head2 (HEAD^2) on the identical tree; skipping its steps on this push (passed: $env:PUSH_PASSED)"
       - name: Check out the exact commit
-        if: ${{ !contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        if: ${{ !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         run: |
           git init .
@@ -129,7 +138,7 @@ jobs:
           git checkout --detach "${env:CHECK_SHA}"
           if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
       - name: Resolve the native Go toolchain
-        if: ${{ !contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        if: ${{ !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         run: |
           if (Get-Command go -ErrorAction SilentlyContinue) { return }
@@ -147,7 +156,7 @@ jobs:
           if (-not $bin) { throw "Go is not on PATH and a native Go 1.25 toolcache entry was not found" }
           Add-Content -Path $env:GITHUB_PATH -Value $bin
       - name: Keep the Go build cache and the test temp on the work drive
-        if: ${{ runner.os == 'Windows' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        if: ${{ runner.os == 'Windows' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         run: |
           $cache = Join-Path $env:RUNNER_TEMP 'go-build'
@@ -161,11 +170,12 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "TEMP=$testTmp"
           Add-Content -Path $env:GITHUB_ENV -Value "TMP=$testTmp"
       - name: Free disk before the tests
-        if: ${{ runner.os == 'Windows' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        if: ${{ runner.os == 'Windows' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}
       - name: Formatting and vet
-        if: ${{ matrix.suite == 'native' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        # gofmt/vet run once per os, in the rest native shard (SOH-282).
+        if: ${{ matrix.shard == 'rest' && matrix.suite == 'native' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         run: |
           $files = @(git ls-files '*.go')
@@ -182,7 +192,7 @@ jobs:
           go vet ./...
           if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
       - name: Native tests
-        if: ${{ matrix.suite == 'native' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        if: ${{ matrix.suite == 'native' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         # The documented local gate keeps the 30-minute package watchdog. The
         # hosted Windows runner needs more: internal/cli alone reached it there
@@ -190,10 +200,18 @@ jobs:
         # package in 2475s under 60m), so the watchdog is 60 minutes on the
         # hosted Windows runner and 30 minutes elsewhere.
         run: |
-          if ($IsWindows) { go test -timeout=60m ./... } else { go test -timeout=30m ./... }
+          $timeout = if ($IsWindows) { '60m' } else { '30m' }
+          if ('${{ matrix.shard }}' -eq 'cli') {
+            $packages = @('./internal/cli/...')
+          } else {
+            $packages = @(go run ./cmd/soho-ci-affected rest-packages)
+            if ($LASTEXITCODE -ne 0) { throw "soho-ci-affected rest-packages failed" }
+            if ($packages.Count -eq 0) { throw "soho-ci-affected rest-packages printed no packages" }
+          }
+          go test "-timeout=$timeout" @packages
           if ($LASTEXITCODE -ne 0) { throw "go test failed" }
       - name: Race detector
-        if: ${{ matrix.suite == 'race' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        if: ${{ matrix.suite == 'race' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         # The documented local gate keeps the 60-minute package watchdog, and
         # so does every hosted runner except Windows, where it is 120 minutes:
@@ -201,10 +219,18 @@ jobs:
         # 2026-12-12 (run 49003829145: 1954 of its 2007 top-level tests
         # finished in 3596s, none over 68s; SOH-724).
         run: |
-          if ($IsWindows) { go test -race -v -timeout=120m ./... } else { go test -race -timeout=60m ./... }
+          $timeout = if ($IsWindows) { '120m' } else { '60m' }
+          if ('${{ matrix.shard }}' -eq 'cli') {
+            $packages = @('./internal/cli/...')
+          } else {
+            $packages = @(go run ./cmd/soho-ci-affected rest-packages)
+            if ($LASTEXITCODE -ne 0) { throw "soho-ci-affected rest-packages failed" }
+            if ($packages.Count -eq 0) { throw "soho-ci-affected rest-packages printed no packages" }
+          }
+          if ($IsWindows) { go test -race -v "-timeout=$timeout" @packages } else { go test -race "-timeout=$timeout" @packages }
           if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
       - name: Free disk after the tests
-        if: ${{ always() && runner.os == 'Windows' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite)) }}
+        if: ${{ always() && runner.os == 'Windows' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}
   scoped:

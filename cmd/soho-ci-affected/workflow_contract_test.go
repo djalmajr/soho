@@ -56,6 +56,17 @@ func TestWorkflowContract(t *testing.T) {
 	if countOf(check, "CHECK_SHA: ${{ github.sha }}\n") != 2 {
 		t.Errorf("check.yml: both jobs must check out github.sha, got %d", countOf(check, "CHECK_SHA: ${{ github.sha }}\n"))
 	}
+	// In pwsh a native-command argument like -timeout=$timeout is passed
+	// literally ("$timeout" reached go test and every full-matrix leg failed
+	// on release PR #816): a variable inside such an argument must be quoted.
+	for _, line := range strings.Split(check, "\n") {
+		if strings.Contains(line, "go test") && strings.Contains(line, "-timeout=$") && !strings.Contains(line, `"-timeout=$`) {
+			t.Errorf("check.yml: quote the -timeout argument that carries a pwsh variable: %s", strings.TrimSpace(line))
+		}
+	}
+	if countOf(check, `"-timeout=$timeout"`) != 3 {
+		t.Errorf("check.yml: the native and race steps must pass \"-timeout=$timeout\" three times, got %d", countOf(check, `"-timeout=$timeout"`))
+	}
 	// A YAML scalar that starts with '!' is a tag, not an expression: GitHub
 	// refuses the workflow. Negations must sit inside ${{ }}.
 	for name, body := range map[string]string{"check.yml": check, "container-image.yml": image} {
@@ -137,7 +148,7 @@ func TestSoh739WorkflowContract(t *testing.T) {
 	// disk, formatting/vet, native, race, disk-after = 8) is gated off
 	// for an entry in the passed list, keyed per entry so an entry not
 	// in the list (macos-15/race) always runs.
-	const gated = "!contains(needs.push-decision.outputs.passed, format('{0}/{1}', matrix.os, matrix.suite))"
+	const gated = "!contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard))"
 	if got := countOf(check, gated); got != 8 {
 		t.Errorf("check.yml: per-entry passed gating must appear on all 8 matrix work steps, got %d", got)
 	}
@@ -165,6 +176,65 @@ func TestSoh739WorkflowContract(t *testing.T) {
 	const full = `github.event_name == 'push' || (github.base_ref == 'main' && github.event.pull_request.draft == false)`
 	if countOf(image, "if: "+full+"\n") != 1 {
 		t.Errorf("container-image.yml: image-job condition must appear exactly once, got %d", countOf(image, "if: "+full+"\n"))
+	}
+}
+
+// TestSoh282WorkflowShardContract pins SOH-282 part b: the check matrix
+// gains a shard axis (cli runs ./internal/cli/... in parallel with rest,
+// which runs every other package through soho-ci-affected rest-packages),
+// gofmt/vet run once in the rest native shard, the native and race
+// timeouts are unchanged, and the macOS race exclusion on pull requests
+// drops both shards. The passed gating names entries os/suite/shard.
+func TestSoh282WorkflowShardContract(t *testing.T) {
+	root := filepath.Join("..", "..")
+	check := readWorkflow(t, root, "check.yml")
+
+	for _, want := range []string{
+		"shard: [cli, rest]",
+		"name: Go (${{ matrix.os }}, ${{ matrix.suite }}, ${{ matrix.shard }})",
+		"- os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}\n            suite: race\n            shard: cli",
+		"- os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}\n            suite: race\n            shard: rest",
+		"timeout-minutes: ${{ matrix.os == 'windows-2025' && matrix.suite == 'race' && 180 || 120 }}",
+		"if: ${{ matrix.shard == 'rest' && matrix.suite == 'native' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}",
+	} {
+		if !strings.Contains(check, want) {
+			t.Errorf("check.yml: missing %q", want)
+		}
+	}
+	if strings.Contains(check, "format('{0}/{1}', matrix.os, matrix.suite)") {
+		t.Errorf("check.yml: passed gating must name os/suite/shard, not os/suite")
+	}
+	if got := countOf(check, "contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard))"); got != 9 {
+		t.Errorf("check.yml: os/suite/shard passed gating must appear on 8 work steps plus the already-passed notice step, got %d", got)
+	}
+	if got := countOf(check, "./internal/cli/..."); got != 2 {
+		t.Errorf("check.yml: the cli shard package pattern must appear in the native and race steps, got %d", got)
+	}
+	if got := countOf(check, "go run ./cmd/soho-ci-affected rest-packages"); got != 2 {
+		t.Errorf("check.yml: the rest shard must list packages through soho-ci-affected rest-packages in the native and race steps, got %d", got)
+	}
+	if got := countOf(check, "matrix.shard == 'rest' && matrix.suite == 'native'"); got != 1 {
+		t.Errorf("check.yml: gofmt/vet must run exactly once (rest native shard), got %d", got)
+	}
+
+	// The step bodies themselves: which shard runs which packages, the
+	// timeouts, and the race flag. Counting the package patterns alone lets a
+	// swapped shard condition, a changed timeout or a dropped -race pass.
+	shardSelect := `          if ('${{ matrix.shard }}' -eq 'cli') {
+            $packages = @('./internal/cli/...')
+          } else {
+            $packages = @(go run ./cmd/soho-ci-affected rest-packages)`
+	native := "          $timeout = if ($IsWindows) { '60m' } else { '30m' }\n" + shardSelect
+	race := "          $timeout = if ($IsWindows) { '120m' } else { '60m' }\n" + shardSelect
+	for _, want := range []string{
+		native,
+		race,
+		"          go test \"-timeout=$timeout\" @packages\n",
+		"          if ($IsWindows) { go test -race -v \"-timeout=$timeout\" @packages } else { go test -race \"-timeout=$timeout\" @packages }\n",
+	} {
+		if got := countOf(check, want); got != 1 {
+			t.Errorf("check.yml: want exactly one step body line %q, got %d", want, got)
+		}
 	}
 }
 

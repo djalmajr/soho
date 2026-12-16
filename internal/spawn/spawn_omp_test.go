@@ -301,6 +301,7 @@ func TestSpawnOMPRefusalsBeforeEffects(t *testing.T) {
 }
 
 func TestSpawnOMPRefusesUnverifiedReuse(t *testing.T) {
+	skipUnlessManagedOMPEvidence(t) // refuseOMPReuse names the unsupported platform before the unverified-reuse refusal on Windows (SOH-760)
 	for _, tc := range []struct {
 		name, approvals, receipt string
 		policyVersion            string
@@ -382,6 +383,9 @@ func TestSpawnOMPManagedReuseIdentity(t *testing.T) {
 		{name: "full lane reports recorded and requested approvals", approval: "edits", code: 13},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.code == 2 {
+				skipUnlessManagedOMPEvidence(t) // the code-2 refusal comes from refuseOMPReuse, which names the unsupported platform first on Windows (SOH-760)
+			}
 			var rules []fakecli.Rule
 			if tc.sessionReportedAfterLaunch {
 				rules = append(rules, fakecli.Rule{
@@ -488,6 +492,9 @@ func TestSpawnOMPManagedPolicyReuseAndCapacity(t *testing.T) {
 		{name: "lane cap still counts v1 worker", lane: true, oldPolicy: true, wantCode: 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.wantCode == 2 {
+				skipUnlessManagedOMPEvidence(t) // the code-2 refusal comes from refuseOMPReuse, which names the unsupported platform first on Windows (SOH-760)
+			}
 			session := "replacement-session"
 			if tc.oldPolicy {
 				session = "original-session"

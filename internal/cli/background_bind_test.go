@@ -166,7 +166,7 @@ func bgBind(t *testing.T, f hcGuardFixture, terminal string) {
 func TestBackgroundJobRefusedWithoutBind(t *testing.T) {
 	for _, args := range [][]string{
 		{"spawn", "implementer"}, {"run", "implementer", "brief.md"}, {"status"}, {"wait", "w1", "--wake"},
-		{"wait", "w1"}, {"dispatch", "w1", "brief.md"}, {"init"}, {"title", "x"}, {"release", "w1"},
+		{"wait", "w1"}, {"dispatch", "w1", "brief.md"}, {"init"}, {"title", "x"}, {"release", "w1"}, {"accept", "w1"},
 		{"procs"}, {"copies"}, {"roster"}, {"collect", "w1"}, {"send", "t1", "hi"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {

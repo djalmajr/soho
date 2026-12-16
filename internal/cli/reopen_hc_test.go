@@ -7,9 +7,11 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -137,6 +139,7 @@ type reopenHcFixture struct {
 
 func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 	t.Helper()
+	t.Setenv("SOHO_WORKEREXIT_TEST_PREFIX", "wx-test-")
 	root := t.TempDir()
 	cwd, state, bin, roles := filepath.Join(root, "repo"), filepath.Join(root, "state"), filepath.Join(root, "bin"), filepath.Join(root, "roles")
 	sd, home, conf := filepath.Join(state, "sX"), filepath.Join(root, "home"), filepath.Join(root, "conf")
@@ -197,10 +200,21 @@ func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 	t.Cleanup(func() {
 		data, err := os.ReadFile(wxRoots)
 		if err != nil {
+			t.Errorf("expected fixture root list %s: %v", wxRoots, err)
 			return
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
 			if err := removeWxRootIfFixture(line); err != nil {
+				t.Errorf("fixture root %s: %v", line, err)
+				continue
+			}
+			if _, err := os.Lstat(line); err == nil {
+				t.Errorf("fixture root %s still exists after cleanup", line)
+			} else if !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("fixture root %s: %v", line, err)
 			}
 		}
@@ -211,8 +225,9 @@ func newReopenHcFixture(t *testing.T) *reopenHcFixture {
 		"GORACE":         fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
 		"SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1", "SOHO_LANES": "off",
 		"SOHO_ROLES": roles, "SOHO_PROMPT_CHECK_SECONDS": "0", "SOHO_WAIT_POLL_MS": "50",
-		"SOHO_REOPEN_RPC_FRAME":   `{"jsonrpc":"2.0","id":2,"result":{"address":"t7"}}`,
-		"SOHO_REOPEN_RPC_REQUEST": rpcRequest,
+		"SOHO_WORKEREXIT_TEST_PREFIX": "wx-test-",
+		"SOHO_REOPEN_RPC_FRAME":       `{"jsonrpc":"2.0","id":2,"result":{"address":"t7"}}`,
+		"SOHO_REOPEN_RPC_REQUEST":     rpcRequest,
 	}
 	return &reopenHcFixture{root: root, cwd: cwd, state: state, sd: sd, bin: bin, rpcRequest: rpcRequest, env: env}
 }
@@ -246,6 +261,22 @@ func TestReopenRunsReleaseSpawnAndRedispatchUnderHc(t *testing.T) {
 		t.Fatalf("the dispatch JSON did not follow the one-line spawn JSON: %q", out)
 	}
 	want := "soho: reopen: 'worker' was a codex worker; its native args are not passed to claude\n"
+	// Windows workers run without the worker-exit supervisor (SOH-549), so
+	// the spawn allocates no root there and only the other platforms record one.
+	if runtime.GOOS != "windows" {
+		rootsData, err := os.ReadFile(filepath.Join(f.root, reopenWxRootsFile))
+		if err != nil {
+			t.Fatalf("expected %s after reopen spawn: %v", reopenWxRootsFile, err)
+		}
+		if strings.TrimSpace(string(rootsData)) == "" {
+			t.Fatal("reopen fake recorded no worker-exit roots in " + reopenWxRootsFile)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(rootsData)), "\n") {
+			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "/tmp/wx-test-") {
+				t.Fatalf("reopen root %s is not a /tmp/wx-test-* fixture root", line)
+			}
+		}
+	}
 	if strings.Count(errText, want) != 1 {
 		t.Fatalf("stderr=%q, want exactly one %q", errText, want)
 	}

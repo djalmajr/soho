@@ -796,11 +796,21 @@ func doctorStateDirPath(ctx *core.Config, env platform.Env, cwd string) (dir str
 
 func doctorSohoSkill(env platform.Env, s *Say) {
 	dir, source := platform.SkillDirSourceOrEmpty(env)
-	if dir == "" {
+	receipt := update.CompareHomeSkill(env, BuildVersion)
+	// On a release build the receipt line replaces the legacy home-skill
+	// lines (the ok line and the differs tail) for a skill resolved from
+	// home: one line per condition, one warning for a stale skill. A dev
+	// build (receipt skipped) and a skill resolved from elsewhere keep
+	// the legacy lines unchanged.
+	if source == "home" && dir == receipt.Dir && receipt.State != update.HomeSkillStateSkipped {
+		printHomeSkillReceipt(receipt, s)
 		return
 	}
-	s.Ok(fmt.Sprintf("skill: %s (%s)", dir, source))
-	if source != "home" {
+	if dir != "" {
+		s.Ok(fmt.Sprintf("skill: %s (%s)", dir, source))
+	}
+	printHomeSkillReceipt(receipt, s)
+	if dir == "" || source != "home" {
 		return
 	}
 	same, err := skillassets.MatchesEmbedded(dir)
@@ -888,15 +898,6 @@ func doctorHcTransport(env platform.Env, s *Say) {
 // the user's cli.json does not turn the TUI tabs off itself.
 const openCodeTabsVerifiedVersion = "2.4.5"
 
-// openCodeTabsVersionRE picks the first dotted triple out of the
-// 'opencode --version' output ('opencode v2.4.5' carries the v prefix).
-var openCodeTabsVersionRE = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+`)
-
-// openCodeTabsVersionProbeTimeoutMs bounds the 'opencode --version' probe
-// like the other doctor process probes (10 s); a probe that does not answer
-// in time counts as an unreadable version.
-const openCodeTabsVersionProbeTimeoutMs = 10000
-
 // doctorOpenCodeTabs warns when a managed Core worker may leave TUI tabs:
 // the transport is hc, a role in use carries the opencode kind and the
 // executable is in PATH (the same criteria the kind checks above apply:
@@ -906,7 +907,7 @@ const openCodeTabsVersionProbeTimeoutMs = 10000
 // version may mean the OPENCODE_CLI_CONFIG_CONTENT the Core launch injects
 // is ignored). The warning is one line naming the version (or "unknown"),
 // the effective tabs mode and the cli.json path to set. The check reads the
-// cli.json and runs 'opencode --version' through the platform executor; it
+// cli.json and runs 'opencode --version' through the shared kinds probe; it
 // writes nothing to the cli.json or any other user file.
 func doctorOpenCodeTabs(ctx *core.Config, env platform.Env, used []string, s *Say) {
 	if core.TransportMode(ctx, env) != "hc" {
@@ -934,11 +935,7 @@ func doctorOpenCodeTabs(ctx *core.Config, env platform.Env, used []string, s *Sa
 	if mode == "off" {
 		return
 	}
-	version := ""
-	res := platform.RunCli(kindExe("opencode"), []string{"--version"}, platform.RunOptions{Context: context.Background(), Env: env, TimeoutMs: openCodeTabsVersionProbeTimeoutMs})
-	if res.Error == "" && res.Status != nil && *res.Status == 0 {
-		version = openCodeTabsVersionRE.FindString(res.Stdout)
-	}
+	version, _ := kinds.ProbeOpenCodeVersion(env, kinds.OpenCodeVersionProbeTimeoutMs)
 	if version != "" && openCodeTabsVersionAtLeast(version, openCodeTabsVerifiedVersion) {
 		return
 	}
@@ -2478,5 +2475,23 @@ func doctorNativeOrphanChildren(ctx *core.Config, svc transport.Services, env pl
 		}
 		s.Warning(fmt.Sprintf("orphan terminal: '%s' (%s, %s) %s; close it by hand with: hc kill %s && hc rm %s",
 			name, pane, state, reason, pane, pane))
+	}
+}
+
+// printHomeSkillReceipt prints the one SOH-269 receipt line for the home
+// skill: nothing for a dev build (skipped), an ok line when the home skill
+// matches this binary's embedded bundle, and a warning with the npx remedy
+// for this binary's tag when it is stale or missing. The read-only
+// comparison classifies by content, so the receipt never reports refused.
+// It writes nothing.
+func printHomeSkillReceipt(receipt update.HomeSkillComparison, s *Say) {
+	switch receipt.State {
+	case update.HomeSkillStateSkipped:
+	case update.HomeSkillStateCurrent:
+		s.Ok(fmt.Sprintf("soho skill: current (%s)", receipt.Dir))
+	case update.HomeSkillStateStale, update.HomeSkillStateMissing:
+		s.Warning(fmt.Sprintf("soho skill: %s (%s); %s", receipt.State, receipt.Dir, update.NpxAdviceLine(BuildVersion)))
+	default:
+		s.Warning(fmt.Sprintf("soho skill: %s (%s); %s", receipt.State, receipt.Dir, update.NpxAdviceLine(BuildVersion)))
 	}
 }

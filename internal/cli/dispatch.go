@@ -4651,13 +4651,36 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	role, brief := argv[0], argv[1]
 	platform.LauncherPath(env)
 	spawnArgs, dispatchArgs, noWait := splitRunArgs(argv[2:])
+	// SOH-592: create the brief's declared worktree when it is missing,
+	// then lint before spawning with the same findings function and exit
+	// codes dispatch uses, so a strict refusal costs no pane and the lint
+	// tree is the declared worktree dispatch will lint against.
+	briefBody := ""
+	if data, err := os.ReadFile(brief); err == nil {
+		briefBody = platform.DecodeText(data)
+	}
+	declared := dispatch.DeclaredWorktree(briefBody)
+	if declared != "" {
+		if code := runEnsureDeclaredWorktree(declared, briefBody, ctx, env, cwd); code != 0 {
+			return code
+		}
+		if !runSpawnHasCwd(spawnArgs) {
+			at := slices.Index(spawnArgs, "--")
+			if at < 0 {
+				at = len(spawnArgs)
+			}
+			spawnArgs = slices.Insert(spawnArgs, at, "--cwd", declared)
+		}
+	}
+	runLintBeforeSpawn(role, brief, spawnArgs, declared, ctx, env, cwd)
+	spawnArgs = deriveRunJailReadOnly(briefBody, runWorkerTree(spawnArgs, declared, cwd), spawnArgs)
 	oldOut := platform.Stdout
 	var spawnOut strings.Builder
 	platform.Stdout = &spawnOut
 	var spawnErr any
 	func() {
 		defer func() { spawnErr = recover(); platform.Stdout = oldOut }()
-		spawn.CmdSpawn(append([]string{role}, spawnArgs...), ctx, env, cwd)
+		runSpawnCmd(append([]string{role}, spawnArgs...), ctx, env, cwd)
 	}()
 	if spawnErr != nil {
 		panic(spawnErr)
@@ -4673,11 +4696,86 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 	}
 	fmt.Fprintln(platform.Stdout, spawned)
-	_ = cmdDispatch(append([]string{name, brief}, dispatchArgs...), ctx, env, cwd)
+	dispatchCode := cmdDispatch(append([]string{name, brief}, dispatchArgs...), ctx, env, cwd)
 	if !noWait {
 		_ = stats.CmdCollect([]string{name}, stats.CommandContext{Config: ctx, Env: env, Cwd: cwd, FrictionLog: frictionLogPath})
+	} else if dispatchCode == 0 && env.Get("SOHO_TRANSPORT") == "hc" {
+		// SOH-592: on native Core the submitted dispatch arms the same
+		// wake a manual `soho wait <agent> --wake --any` arms (through
+		// CmdWait into cmdWake); its arming line follows the dispatch
+		// JSON. The legacy transport arms nothing.
+		_ = waitpkg.CmdWait([]string{name, "--wake", "--any"}, ctx, env, cwd)
 	}
 	return 0
+}
+
+// runLintBeforeSpawn is the pre-spawn half of dispatch's brief lint
+// (SOH-592): the same BriefLintFindings and brief_lint setting, against
+// the tree the worker will run in -- the declared Worktree, else the
+// spawn --cwd flag, else the caller cwd (spawn's own default) -- in
+// place of the roster row dispatch reads after spawning. A strict
+// refusal dies with dispatch's exit 2 before any spawn; warnings print
+// and the run goes on. A role with no role file skips the lint so the
+// spawn keeps refusing it with its own code, as dispatch checks the
+// role before linting. A --reuse spawn may land on a worker with a
+// previous task, so its inherited-Owned warning is left to dispatch's
+// lint, which knows the worker it spawned.
+func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string, ctx *core.Config, env platform.Env, cwd string) {
+	if core.RoleFile(role, env, cwd) == "" {
+		return
+	}
+	flagCwd := ""
+	reuse := false
+	for i := 0; i < len(spawnArgs); i++ {
+		if spawnArgs[i] == "--" {
+			break
+		}
+		if spawnArgs[i] == "--reuse" {
+			reuse = true
+		}
+		if spawnArgs[i] == "--cwd" && i+1 < len(spawnArgs) {
+			flagCwd = spawnArgs[i+1]
+			i++
+		}
+	}
+	workerCwd := declared
+	if workerCwd == "" {
+		workerCwd = flagCwd
+	}
+	if workerCwd == "" {
+		workerCwd = cwd
+	}
+	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: reuse}
+	findings := dispatch.BriefLintFindings(brief, ctx, env, options)
+	if findings.Mode == "off" {
+		return
+	}
+	for _, w := range findings.Warnings {
+		if findings.Mode == "strict" && slices.Contains(findings.UnseenPaths, w) {
+			core.DieFriction(w, 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(w, frictionLogPath, "dispatch")
+	}
+	if findings.MissingMessage != "" {
+		if findings.Mode == "strict" {
+			core.DieFriction(findings.MissingMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(findings.MissingMessage, frictionLogPath, "dispatch")
+	}
+}
+
+// runSpawnHasCwd reports whether the spawn arguments already carry a
+// --cwd flag before the `--` native-args separator.
+func runSpawnHasCwd(spawnArgs []string) bool {
+	for i := 0; i < len(spawnArgs); i++ {
+		if spawnArgs[i] == "--" {
+			return false
+		}
+		if spawnArgs[i] == "--cwd" {
+			return true
+		}
+	}
+	return false
 }
 
 // concreteOwnedPaths is collaborate start's own call path for the concrete
@@ -4724,7 +4822,7 @@ func ownedItemValues(line, item string, quoted []string, spans int, tree string,
 func splitRunArgs(argv []string) ([]string, []string, bool) {
 	spawnArgs, dispatchArgs := []string{}, []string{}
 	noWait := false
-	valueFlags := map[string]bool{"--name": true, "--kind": true, "--direction": true, "--ratio": true, "--cwd": true, "--pane": true, "--effort": true, "--model": true, "--approvals": true, "--tab-label": true, "--mcp": true}
+	valueFlags := map[string]bool{"--name": true, "--kind": true, "--direction": true, "--ratio": true, "--cwd": true, "--pane": true, "--effort": true, "--model": true, "--approvals": true, "--tab-label": true, "--mcp": true, "--ai-jail": true, "--jail-read-only": true, "--config-dir": true, "--env-from": true}
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		if a == "--" {
@@ -4927,3 +5025,80 @@ func armOMPDispatchArrival(svc transport.Services, sd, agent, pane, row, marker 
 		return ok && current == 1
 	}
 }
+
+// runWorkerTree is the tree the worker will run in, the same fallback
+// runLintBeforeSpawn lints against: the brief's declared Worktree, else
+// the spawn --cwd flag, else the caller cwd (spawn's own default).
+func runWorkerTree(spawnArgs []string, declared, cwd string) string {
+	if declared != "" {
+		return declared
+	}
+	for i := 0; i < len(spawnArgs); i++ {
+		if spawnArgs[i] == "--" {
+			break
+		}
+		if spawnArgs[i] == "--cwd" && i+1 < len(spawnArgs) {
+			return spawnArgs[i+1]
+		}
+	}
+	return cwd
+}
+
+// deriveRunJailReadOnly derives the spawn --jail-read-only set of a run
+// from its brief (SOH-623 stage c2). Without --ai-jail the brief's
+// Read-only lines change nothing and print one warning. With --ai-jail
+// the set is the worker tree's VALIDATION.md when it exists plus each
+// well-formed Read-only path, de-duplicated in that order, passed as one
+// --jail-read-only per path before the `--` native-args separator; a
+// declared path missing from the worker tree refuses with exit 2 before
+// any spawn. A malformed line contributes no path here: the lint owns
+// it (warn warns, strict refuses, off stays silent).
+func deriveRunJailReadOnly(briefBody, workerTree string, spawnArgs []string) []string {
+	lines := dispatch.ReadOnlyLines(briefBody)
+	hasJail := false
+	at := len(spawnArgs)
+	for i, a := range spawnArgs {
+		if a == "--" {
+			at = i
+			break
+		}
+		if a == "--ai-jail" {
+			hasJail = true
+		}
+	}
+	if !hasJail {
+		if len(lines) > 0 {
+			core.Warn("Read-only lines apply only with --ai-jail", frictionLogPath, "run")
+		}
+		return spawnArgs
+	}
+	paths := []string{}
+	seen := map[string]bool{}
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	if info, err := os.Stat(filepath.Join(workerTree, "VALIDATION.md")); err == nil && !info.IsDir() {
+		add("VALIDATION.md")
+	}
+	for _, line := range lines {
+		if line.Malformed != "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(workerTree, line.Path)); err != nil {
+			core.DieFriction(fmt.Sprintf("run: Read-only path '%s' does not exist in the worker tree; nothing was spawned", line.Path), 2, frictionLogPath, "run")
+		}
+		add(line.Path)
+	}
+	extra := []string{}
+	for _, p := range paths {
+		extra = append(extra, "--jail-read-only", p)
+	}
+	return slices.Insert(spawnArgs, at, extra...)
+}
+
+// runSpawnCmd is the spawn entry cmdRun calls; tests replace it to observe
+// the spawn arguments `run` hands to spawn.
+var runSpawnCmd = spawn.CmdSpawn

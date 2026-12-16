@@ -1141,6 +1141,7 @@ type spawnOptions struct {
 	native                          []string
 	envFrom                         []string
 	envDrop                         []string
+	jailReadOnly                    []string
 	configDir                       string
 	configDirFrom                   string
 	// workerExe is the absolute worker executable the native launch will run,
@@ -1186,7 +1187,7 @@ type spawnOptions struct {
 // spawnValueOption is the authoritative option/value grammar; values may look like flags.
 func spawnValueOption(arg string) bool {
 	switch arg {
-	case "--env-from", "--env-drop", "--config-dir", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail":
+	case "--env-from", "--env-drop", "--config-dir", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail", "--jail-read-only":
 		return true
 	}
 	return false
@@ -1297,6 +1298,8 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 				refuseSpawnJail(jailSessionMessage)
 			}
 			o.aiJail = v
+		case "--jail-read-only":
+			o.jailReadOnly = append(o.jailReadOnly, v)
 		}
 	}
 	return o
@@ -2133,6 +2136,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			warn(message, ctx, env, "spawn")
 		}
 	}
+	// SOH-623 stage c (F2): the name is final by here — every reuse,
+	// refusal and uniqueName return above has settled — so clear any
+	// stale sidecar for it before the launch, jailed or not. A failed
+	// or unjailed launch then leaves no recorded set a later reopen
+	// could replay; the post-success sidecar write below records the
+	// new set.
+	RemoveJailReadOnlySidecar(sd, o.name)
 	launchAt := time.Now()
 	blocked := false
 	// SOH-749: worker.hooks_off rides on transport.Start.HooksOff. The
@@ -2266,6 +2276,24 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		row = append(row, marker)
 	}
 	core.RosterAppend(sd, row)
+	if err := writeJailReadOnlySidecar(&o, sd); err != nil {
+		if o.aiJail != "" && len(o.jailReadOnlyResolved()) > 0 {
+			// SOH-623 stage c (F3): reopen replays the read-only set
+			// from this sidecar, so a lost write would silently drop
+			// the maps on the next reopen. Fail closed instead:
+			// close the just-launched worker, retire its roster row
+			// and any partial sidecar, and exit 4 with the fixed
+			// message. No path or error value reaches it.
+			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.pane}, transport.Call{})
+			if closed.Err != nil || !closed.Value {
+				Warn(fmt.Sprintf("spawn: could not close '%s' after the worker jail read-only sidecar could not be written; it may still hold the name '%s'", o.pane, o.name), ctx, env, "spawn")
+			}
+			core.RosterRemove(sd, o.name)
+			RemoveJailReadOnlySidecar(sd, o.name)
+			core.DieFriction("spawn: worker jail read-only sidecar could not be written; closed the just-launched worker", 4, "", "spawn")
+		}
+		Warn("spawn: worker jail read-only sidecar could not be written", ctx, env, "spawn")
+	}
 	// A spawn that re-rosters a released pane (spawn --pane on it) retires
 	// the pane's released-panes row.
 	if placement == "given" {
@@ -3797,6 +3825,38 @@ func reserveE2EPort(svc transport.Services, sd string, ctx *core.Config, env pla
 	return ""
 }
 
+// refuseLegacyOpenCodeModel is SOH-645: on the legacy transport, a fresh
+// opencode spawn carrying an explicit model under the legacy TUI profile
+// passes that model as -m, which opencode 2.x rejects at startup. Probe
+// 'opencode --version' once (the shared kinds helper also bounds the
+// doctor probe) before any pane opens; a major version 2 or higher
+// refuses with exit 2, an unreadable version warns once and launches as
+// before. Version 1.x, no model, the v2 profile and the hc transport
+// never probe.
+func refuseLegacyOpenCodeModel(o spawnOptions, kind string, ctx *core.Config, env platform.Env, warn func(string, *core.Config, platform.Env, string)) {
+	if kind != "opencode" || o.model == "" || env.Get("SOHO_TRANSPORT") == "hc" {
+		return
+	}
+	selector, err := core.OpenCodeTUIProfile(ctx, env)
+	if err != nil || selector != "legacy" {
+		return
+	}
+	unreadable := "spawn: could not read the opencode version ('opencode --version' failed, timed out or printed no version); launching with the legacy -m <model> anyway - opencode 2.x rejects that flag, so set opencode_tui_profile=v2 or drop the model if the worker does not start"
+	version, ok := kinds.ProbeOpenCodeVersion(env, kinds.OpenCodeVersionProbeTimeoutMs)
+	if !ok {
+		warn(unreadable, ctx, env, "spawn")
+		return
+	}
+	major, ok := kinds.OpenCodeMajorVersion(version)
+	if !ok {
+		warn(unreadable, ctx, env, "spawn")
+		return
+	}
+	if major >= 2 {
+		core.DieFriction(fmt.Sprintf("opencode %s rejects --model on the legacy launch; set opencode_tui_profile=v2 (soho config set opencode_tui_profile v2) or drop the model", version), 2, "", "spawn")
+	}
+}
+
 // freshSpawnArgs is the shared final legacy/native argv preparation.
 func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env platform.Env, cwd string, res core.RoleSettings, admissionOnly bool) (string, []string) {
 	warn := func(message string, ctx *core.Config, env platform.Env, command string) {
@@ -3804,6 +3864,7 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 			Warn(o.outputText(message), ctx, env, command)
 		}
 	}
+	refuseLegacyOpenCodeModel(o, kind, ctx, env, warn)
 	if kind == "grok" && kinds.GrokClaudeHooksRisk(env, platform.ProjectRoot(env, o.cwd)) == kinds.GrokHooksWarn {
 		warnOnce("grok-claude-hooks", kinds.GrokClaudeHooksWarningText, ctx, env, o.cwd, admissionOnly, warn)
 	}

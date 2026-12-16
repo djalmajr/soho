@@ -396,13 +396,20 @@ func (b *backend) Layout(ctx context.Context, pane string, call transport.Call) 
 	return transport.Reply[json.RawMessage]{Value: json.RawMessage(r.Stdout), Valid: true, Process: processResult(r)}
 }
 
-// ListPanes lists panes, scoped as Scope selects.
+// ListPanes lists panes, scoped as Scope selects. A failed listing
+// (a failed run or output with no panes array) is invalid with an
+// error, never a successful empty list, so absence from it proves
+// nothing; a successful empty listing stays valid with no panes.
 func (b *backend) ListPanes(ctx context.Context, scope transport.Scope, call transport.Call) transport.Reply[[]transport.View] {
 	var panes []any
+	var listed bool
 	if scope.All {
-		panes = PaneListAll(b.env)
+		panes, listed = PaneListAllOK(b.env)
 	} else {
-		panes = PaneList(b.env, scope.WorkspaceID)
+		panes, listed = paneListOK(b.env, []string{"pane", "list", "--workspace", scope.WorkspaceID})
+	}
+	if !listed {
+		return transport.Reply[[]transport.View]{Err: &transport.Failure{Kind: transport.FailureUnavailable, Message: "herdr pane list failed"}}
 	}
 	out := make([]transport.View, 0, len(panes))
 	for _, p := range panes {

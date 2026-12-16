@@ -169,24 +169,30 @@ func LiveAgents(env platform.Env, timeout time.Duration) []any {
 	return nil
 }
 func PaneList(env platform.Env, ws string) []any {
-	r := run([]string{"pane", "list", "--workspace", ws}, env)
-	if !ok(r) {
-		return []any{}
-	}
-	if a, yes := get(parsed(r.Stdout), "result", "panes").([]any); yes {
-		return a
-	}
-	return []any{}
+	panes, _ := paneListOK(env, []string{"pane", "list", "--workspace", ws})
+	return panes
 }
 func PaneListAll(env platform.Env) []any {
-	r := run([]string{"pane", "list"}, env)
+	panes, _ := PaneListAllOK(env)
+	return panes
+}
+
+// PaneListAllOK is PaneListAll that also reports whether the read
+// succeeded, for callers that must tell an empty listing from a failed
+// one: a failed run and output with no panes array both report false.
+func PaneListAllOK(env platform.Env) ([]any, bool) {
+	return paneListOK(env, []string{"pane", "list"})
+}
+
+func paneListOK(env platform.Env, args []string) ([]any, bool) {
+	r := run(args, env)
 	if !ok(r) {
-		return []any{}
+		return []any{}, false
 	}
 	if a, yes := get(parsed(r.Stdout), "result", "panes").([]any); yes {
-		return a
+		return a, true
 	}
-	return []any{}
+	return []any{}, false
 }
 func TabList(env platform.Env, ws string) []any {
 	r := run([]string{"tab", "list", "--workspace", ws}, env)
@@ -610,6 +616,11 @@ func PaneSendKeys(pane, keys string, env platform.Env, callCtx ...context.Contex
 	return ok(run([]string{"pane", "send-keys", pane, keys}, env, callCtx...))
 }
 
+// agentPromptRunner executes the bare prompt subprocess. It is a
+// variable so tests can fake a runner result the real runner cannot
+// produce on every platform (SOH-760); production uses platform.RunCli.
+var agentPromptRunner = platform.RunCli
+
 // AgentPrompt runs one bare `agent prompt`. An optional call context
 // bounds it together with the fixed Timeout ceiling: the effective
 // deadline is the earlier of the caller's remaining time and Timeout,
@@ -651,9 +662,14 @@ func AgentPrompt(agent, prompt string, env platform.Env, callCtx ...context.Cont
 	if opts.TimeoutMs <= 0 {
 		opts.TimeoutMs = 1
 	}
-	r := platform.RunCli("herdr", []string{"agent", "prompt", agent, prompt}, opts)
+	r := agentPromptRunner("herdr", []string{"agent", "prompt", agent, prompt}, opts)
 	raw := strings.TrimRight(r.Stdout, "\n")
-	if r.TimedOut {
+	// A run stopped by the caller's context takes the failure path
+	// whatever TimedOut says: the Windows runner reports a cancelled
+	// run with TimedOut=false (SOH-760). Only a stopped child (signal
+	// or no status of its own) takes that path, so a genuine failure
+	// keeps its own output, and a successful run keeps its result.
+	if r.TimedOut || (ctx != nil && ctx.Err() != nil && !ok(r) && (r.Signal != "" || r.Status == nil)) {
 		return promptFailure()
 	}
 	return AgentPromptResult{ok(r), raw}

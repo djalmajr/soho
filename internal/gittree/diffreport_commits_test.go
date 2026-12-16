@@ -15,7 +15,10 @@ import (
 // explicit; no Git configuration, identity, or session is inherited.
 func diffFixtureGit(t *testing.T, f *diffFixture, args ...string) string {
 	t.Helper()
-	cmd := exec.Command(filepath.Join(f.env["PATH"], "git"), append([]string{"-C", f.tree}, args...)...)
+	// f.git is the recorded absolute real git: the fixture PATH now lists
+	// bin plus git's own directory (SOH-654), so it is no longer a
+	// single directory to join "git" onto.
+	cmd := exec.Command(f.git, append([]string{"-C", f.tree}, args...)...)
 	cmd.Env = []string{
 		"PATH=" + testenv.HostPath(), "HOME=" + filepath.Dir(f.tree),
 		"USERPROFILE=" + filepath.Dir(f.tree), "XDG_CONFIG_HOME=" + filepath.Dir(f.tree),
