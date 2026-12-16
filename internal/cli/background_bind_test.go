@@ -256,9 +256,10 @@ func TestBindCommandVerifiesAndRecords(t *testing.T) {
 	if code != 0 || stderr != "" || out != fmt.Sprintf("{\"bound\":%q,\"session_id\":%q}\n", bgShown, bgSessionA) {
 		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 	}
-	// bind reads the shown terminal, then the inherited terminal's session
-	// label to resolve the session layer the gate also reads.
-	if calls := hcCalls(t, bin); strings.Join(calls, "|") != "get "+bgShown+" --json|get "+bgInherit+" --json" {
+	// bind reads the shown terminal; with no session layer under the state
+	// root it reuses the loaded configuration and reads nothing else
+	// (SOH-572).
+	if calls := hcCalls(t, bin); strings.Join(calls, "|") != "get "+bgShown+" --json" {
 		t.Fatalf("hc calls: %v", calls)
 	}
 	root := filepath.Join(f.root, "state")
