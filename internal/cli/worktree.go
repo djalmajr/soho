@@ -87,7 +87,25 @@ func worktreeAdd(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 	if code != 0 {
 		return code
 	}
-	dir := filepath.Join(boundary, name)
+	return worktreeAddAt(filepath.Join(boundary, name), branch, base, branchSeen, baseSeen, ctx, env, cwd, true)
+}
+
+// worktreeAddAt is the creation half of worktreeAdd, shared with `run`
+// (SOH-592): it runs `git -C <root> worktree add` for dir (with -b branch
+// from base under branchSeen, --detach at base under baseSeen alone),
+// registers the worktree and, when printDir, prints the absolute path.
+// A destination that already exists refuses with exit 2 and creates
+// nothing; a failed git run exits 4. When dir sits under
+// <root>/.worktrees the boundary is checked and created first, as add
+// does; a declared dir elsewhere is the caller's explicit path.
+func worktreeAddAt(dir, branch, base string, branchSeen, baseSeen bool, ctx *core.Config, env platform.Env, cwd string, printDir bool) int {
+	root := resolveResourceRoot("worktree add", env, cwd)
+	if rel, err := filepath.Rel(filepath.Join(root, ".worktrees"), dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if _, code := checkResourceBoundary("worktree add", root, ".worktrees", true); code != 0 {
+			return code
+		}
+	}
+	name := filepath.Base(dir)
 	if _, err := os.Lstat(dir); err == nil {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree add: refusing '%s': %s already exists (nothing created)\n", name, dir)
 		return 2
@@ -109,7 +127,9 @@ func worktreeAdd(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree add: git worktree add failed (%s); nothing registered\n", gitFailureCause(run))
 		return 4
 	}
-	_, _ = fmt.Fprintln(platform.Stdout, dir)
+	if printDir {
+		_, _ = fmt.Fprintln(platform.Stdout, dir)
+	}
 	sd := registryDestination(env)
 	if sd == "" {
 		sd = core.StateDir(ctx, env, cwd)
@@ -133,6 +153,59 @@ func worktreeAdd(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 		core.DieFriction(fmt.Sprintf("worktree add: created %s but could not register it (%v)", dir, err), 4, frictionLogPath, "worktree")
 	}
 	return 0
+}
+
+// runEnsureDeclaredWorktree is `run`'s worktree step (SOH-592): a brief
+// that declares Worktree: for a missing directory creates it through
+// the same code as `worktree add` — on the branch its `(branch <name>)`
+// annotation names when it carries one, detached at HEAD otherwise —
+// and an existing directory is reused untouched. A creation failure
+// returns worktree add's exit code (2 exists, 4 git or registry) and
+// the caller spawns nothing. Nothing is printed on success: run's
+// stdout stays the spawn and dispatch JSON sequence.
+func runEnsureDeclaredWorktree(dir, body string, ctx *core.Config, env platform.Env, cwd string) int {
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		return 0
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		core.DieFriction(fmt.Sprintf("worktree add: cannot inspect %s (%v)", dir, err), 4, frictionLogPath, "worktree")
+	}
+	branch := declaredWorktreeBranch(body)
+	return worktreeAddAt(dir, branch, "", branch != "", false, ctx, env, cwd, false)
+}
+
+// declaredWorktreeBranch reads the branch of the first Worktree: line
+// outside fenced code blocks from its `(branch <name>)` annotation, the
+// line DeclaredWorktree reads the path from. The name may be backticked
+// and ends at whitespace, a backtick, a comma or the closing paren. No
+// annotation (or an empty name) returns "".
+func declaredWorktreeBranch(body string) string {
+	fenced := false
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			fenced = !fenced
+			continue
+		}
+		if fenced || !strings.HasPrefix(line, "Worktree:") {
+			continue
+		}
+		rest := line[len("Worktree:"):]
+		idx := strings.Index(rest, "(branch")
+		if idx < 0 {
+			return ""
+		}
+		rest = strings.TrimSpace(rest[idx+len("(branch"):])
+		rest = strings.TrimPrefix(rest, "`")
+		end := len(rest)
+		for i, r := range rest {
+			if r == ' ' || r == '\t' || r == '`' || r == ',' || r == ')' {
+				end = i
+				break
+			}
+		}
+		return strings.TrimSpace(rest[:end])
+	}
+	return ""
 }
 
 // worktreeRm parses `rm <name> [--force]` and removes the worktree soho

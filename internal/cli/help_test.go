@@ -12,9 +12,9 @@ func TestCommandHelpFirstPositionOnly(t *testing.T) {
 		"                      [--ratio F] [--cwd DIR] [--pane ID] [--timeout MS]\n" +
 		"                      [--effort low|medium|high|xhigh|max] [--model M]\n" +
 		"                      [--approvals ask|edits|auto|full|unsandboxed] [--mcp inherit|none|a,b] [--reuse|--fresh]\n" +
-		"                      [--env-from NAME]... [--env-drop NAME]... [--config-dir DIR] [--tab-label TEXT] [--force] [--ai-jail DIR] [-- <native agent args>]\n" +
+		"                      [--env-from NAME]... [--env-drop NAME]... [--config-dir DIR] [--tab-label TEXT] [--force] [--ai-jail DIR] [--jail-read-only PATH]... [-- <native agent args>]\n" +
 		"    --env-drop NAME  Remove a named variable at initial exec after the login profile. Requires --fresh on native Core (macOS/Linux), up to 16 names. This is separate from MCP selection and leaves filesystem and network access in place.\n" +
-		"    --env-from NAME  Copy an explicit executor variable to a fresh native HC Pi child (repeatable; maximum 16 distinct names). Spawn backend diagnostics and printed spawn metadata replace exact handed-off values with [redacted:NAME] (minimum 4 bytes). Split, URL-encoded and base64 forms are not protected. Core admission and pressure warnings are not filtered, and the terminal address is stored in the roster as the backend returned it. Core retains overrides; this is not a vault; forward NONSECRET metadata, never API keys.\n    --ai-jail DIR  Restrict writes for a fresh native macOS Claude worker using ai-jail. DIR is a prepared private session directory. Optional and off by default.\n" +
+		"    --env-from NAME  Copy an explicit executor variable to a fresh native HC Pi child (repeatable; maximum 16 distinct names). Spawn backend diagnostics and printed spawn metadata replace exact handed-off values with [redacted:NAME] (minimum 4 bytes). Split, URL-encoded and base64 forms are not protected. Core admission and pressure warnings are not filtered, and the terminal address is stored in the roster as the backend returned it. Core retains overrides; this is not a vault; forward NONSECRET metadata, never API keys.\n    --ai-jail DIR  Restrict writes for a fresh native macOS Claude worker using ai-jail. DIR is a prepared private session directory. Optional and off by default.\n    --jail-read-only PATH  Map PATH read-only inside the worker jail (repeatable; requires --ai-jail; a relative path resolves against the worker cwd). Optional and off by default.\n" +
 		"                                             # prints its result as one JSON line on stdout (spawn … | tail -1 returns the whole object)\n"
 	for _, flag := range []string{"--help", "-h"} {
 		t.Run("spawn "+flag, func(t *testing.T) {
@@ -24,6 +24,15 @@ func TestCommandHelpFirstPositionOnly(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("run --help prints the lint, worktree and wake lines", func(t *testing.T) {
+		const want = "  soho run <role> <brief.md> [spawn/dispatch options] [-- <agent args>]\n" +
+			"                                             # lints the brief before spawning (a brief_lint=strict refusal spawns nothing), creates the brief's declared Worktree: when it is missing and spawns there, then dispatches; with --no-wait on native Core it arms soho wait <agent> --wake --any after the dispatch, and without --no-wait it collects\n"
+		code, out, errOut := runIn(t, []string{"run", "--help"}, env, cwd)
+		if code != 0 || out != want || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q; want the run usage lines on stdout", code, out, errOut)
+		}
+	})
 
 	t.Run("dispatch --help prints the legacy compaction scope", func(t *testing.T) {
 		const want = "                                             # --compact compacts an idle worker (claude, codex, pi, opencode, omp) on legacy Herdr before the brief; under transport=hc only a verified managed native Core OMP worker is admitted, proved from its private observer. Other native kinds refuse --compact (exit 2). A timeout (9) or busy worker (10) leaves the brief unsent."
