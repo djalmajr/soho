@@ -9,6 +9,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -34,9 +35,11 @@ const soh783HeavyDependencyBytes = 201 * 1024 * 1024
 
 // TestSoh783MutationCopyHeavyDependencyAdvice: the advisory fires for a
 // dependency directory over the bound the copy carries, and stays silent
-// below the bound, when the directory is excluded with --exclude, and
-// when git ignores it — the copy never carries an ignored directory, so
-// the advice never fires for one, whatever its size.
+// below the bound, when the directory is excluded with --exclude, when
+// git ignores it — the copy never carries an ignored directory, so
+// the advice never fires for one, whatever its size — and when an
+// explicit --link replaces the dependency directory (or a directory
+// above it): the link stands in for the contents.
 func TestSoh783MutationCopyHeavyDependencyAdvice(t *testing.T) {
 	t.Run("heavy-carried", func(t *testing.T) {
 		f := newMutationCopyFixture(t)
@@ -90,6 +93,88 @@ func TestSoh783MutationCopyHeavyDependencyAdvice(t *testing.T) {
 		}
 		if _, err := os.Lstat(filepath.Join(dest, "node_modules")); !os.IsNotExist(err) {
 			t.Fatalf("the ignored dependency directory was carried into the copy (lstat err=%v)", err)
+		}
+	})
+	t.Run("linked-heavy-dependency", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks need elevation on Windows without developer mode")
+		}
+		f := newMutationCopyFixture(t)
+		// A tracked entry under node_modules, deleted from the worktree:
+		// the listing still carries the dependency directory, while the
+		// copy skips the file, so the explicit link stands in for the
+		// contents without a destination conflict.
+		if err := os.MkdirAll(filepath.Join(f.source, "node_modules"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.source, "node_modules", "old.bin"), []byte("old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fixtureGit(t, f, f.source, "add", "-A")
+		fixtureGit(t, f, f.source, "commit", "-m", "tracked node_modules entry")
+		if err := os.Remove(filepath.Join(f.source, "node_modules", "old.bin")); err != nil {
+			t.Fatal(err)
+		}
+		// The heavy dependency file: ignored, so the copy never carries
+		// it, but it sizes the directory the advice measures.
+		if err := os.WriteFile(filepath.Join(f.source, ".gitignore"), []byte("ignored.txt\nnode_modules/big.bin\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		soh783SparseFile(t, filepath.Join(f.source, "node_modules", "big.bin"), soh783HeavyDependencyBytes)
+		deps := filepath.Join(f.root, "deps")
+		if err := os.MkdirAll(deps, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(f.root, "copy")
+		code, _, errOut := runMutationCopyCmd(t, f, f.source, nil, "--source", f.source, "--dest", dest, "--link", "node_modules="+deps)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if strings.Contains(errOut, "heavy dependency") {
+			t.Fatalf("stderr gained an advisory for a linked directory over the bound:\n%s", errOut)
+		}
+		if info, err := os.Lstat(filepath.Join(dest, "node_modules")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("node_modules is not the requested symlink: %v %v", info, err)
+		}
+	})
+	t.Run("linked-parent-of-nested-dependency", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks need elevation on Windows without developer mode")
+		}
+		f := newMutationCopyFixture(t)
+		// The same tracked-but-deleted entry under a nested dependency
+		// directory, with the explicit link on the parent directory: the
+		// link covers the dependency directory from above.
+		nested := filepath.Join(f.source, "packages", "app", "node_modules")
+		if err := os.MkdirAll(nested, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nested, "old.bin"), []byte("old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fixtureGit(t, f, f.source, "add", "-A")
+		fixtureGit(t, f, f.source, "commit", "-m", "tracked nested node_modules entry")
+		if err := os.Remove(filepath.Join(nested, "old.bin")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.source, ".gitignore"), []byte("ignored.txt\npackages/app/node_modules/big.bin\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		soh783SparseFile(t, filepath.Join(nested, "big.bin"), soh783HeavyDependencyBytes)
+		deps := filepath.Join(f.root, "deps")
+		if err := os.MkdirAll(deps, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(f.root, "copy")
+		code, _, errOut := runMutationCopyCmd(t, f, f.source, nil, "--source", f.source, "--dest", dest, "--link", "packages/app="+deps)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if strings.Contains(errOut, "heavy dependency") {
+			t.Fatalf("stderr gained an advisory for a directory a linked parent covers:\n%s", errOut)
+		}
+		if info, err := os.Lstat(filepath.Join(dest, "packages", "app")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("packages/app is not the requested symlink: %v %v", info, err)
 		}
 	})
 }

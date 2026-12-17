@@ -6,10 +6,14 @@ package wait
 // before the "not a file in the worktree" warning stands.
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/taskreport"
 )
 
 // soh783Tree writes the fixture worktree of the given slash-separated
@@ -115,5 +119,71 @@ func TestSoh783CitationHostileFilesChangedBasesWarn(t *testing.T) {
 	got := CitationWarnings("worker", text, root)
 	if len(got) != 1 || !strings.Contains(got[0].Message, "`tests/foo.ts:12`") {
 		t.Fatalf("warnings = %v, want the claim to stand against hostile bases", got)
+	}
+}
+
+// TestSoh783SettleOwnedBaseWiring: the production settle path — the
+// settled report analysis, the entry AnalyzeReport serves with the same
+// CitationWarnings wiring wait's settle path uses — hands the composed
+// brief's Owned files to the citation check: a settled implementer
+// report citing `tests/foo.ts:12`, whose citation resolves only through
+// the composed brief's Owned file, gives no citation warning; the mirror
+// case whose brief carries no Owned line warns. Mutant M1 (both settle
+// call sites reduced to CitationWarnings(..., root)) fails this test.
+func TestSoh783SettleOwnedBaseWiring(t *testing.T) {
+	worktree := soh783Tree(t, map[string]string{"packages/ui/tests/foo.ts": soh783Lines(20)})
+	sd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sd, "briefs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(sd, "reports", "soh783.md")
+	sidecar := fmt.Sprintf(`{"task_report":"stable/task.md","role":"implementer","submission":"accepted","arrival":"received","git_tree":%q}`, worktree)
+	if err := os.WriteFile(filepath.Join(sd, "briefs", "soh783.dispatch.json"), []byte(sidecar), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer := jsonjs.O("version", 1, "task_report", "stable/task.md", "current", report, "role", "implementer", "history", []any{})
+	if err := taskreport.WriteTaskReportPointer(sd, "worker", pointer); err != nil {
+		t.Fatal(err)
+	}
+	text := "# Report\n\n- subpackage-relative `tests/foo.ts:12`.\n"
+	analyze := func(t *testing.T, brief string) []ReportWarning {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(sd, "briefs", "soh783.md"), []byte(brief), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		analysis := AnalyzeReport(ReportWarningContext{Agent: "worker", Report: report, Text: text, StateDir: sd, Role: "implementer", Env: soh544Env()})
+		warnings := []ReportWarning{}
+		for _, w := range analysis.Warnings {
+			if w.Kind == WarningCitation {
+				warnings = append(warnings, w)
+			}
+		}
+		return warnings
+	}
+	t.Run("owned-base-resolves", func(t *testing.T) {
+		if got := analyze(t, "# Brief\n\n## Owned files\n\n- `packages/ui/tests/foo.ts`\n"); len(got) != 0 {
+			t.Fatalf("citation warnings = %v, want none: the composed brief's Owned file rescues the subpackage-relative claim", got)
+		}
+	})
+	t.Run("mirror-without-owned-line-warns", func(t *testing.T) {
+		got := analyze(t, "# Brief\n\n## Goal\n\nDo the work.\n")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "`tests/foo.ts:12`") {
+			t.Fatalf("citation warnings = %v, want exactly the unrescued claim without the Owned line", got)
+		}
+	})
+}
+
+// TestSoh783ProbeSpanPastEndViaBase is the review's probe (correction
+// F3): a citation resolved through a base keeps the length check — a
+// span past the resolved file's end warns as at the baseline, naming
+// the resolved path and its length.
+func TestSoh783ProbeSpanPastEndViaBase(t *testing.T) {
+	root := soh783Tree(t, map[string]string{"packages/ui/tests/foo.ts": soh783Lines(20)})
+	got := CitationWarnings("worker", "# R\n\n- `tests/foo.ts:999`.\n", root, "packages/ui/tests/foo.ts")
+	if len(got) == 0 {
+		t.Fatalf("no warning for line 999 of a 20-line file resolved through a base")
+	}
+	if !strings.Contains(got[0].Message, "packages/ui/tests/foo.ts") || !strings.Contains(got[0].Message, "(20 lines)") {
+		t.Fatalf("warnings = %v, want the span warning naming the resolved path and its length", got)
 	}
 }

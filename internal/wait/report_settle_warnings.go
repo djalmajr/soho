@@ -211,8 +211,15 @@ func CitationWarnings(agent, text, root string, bases ...string) []ReportWarning
 				continue
 			}
 			// SOH-783 item 2: a subpackage-relative claim resolves
-			// against the bases before the warning stands.
-			if citationResolvesInBase(handle, cit.Path, resolvers) {
+			// against the bases before the warning stands. A resolved
+			// citation keeps the baseline's span check (SOH-783
+			// correction F3): the resolved file's length bounds it
+			// like a root hit's, so a span past its end warns as at
+			// the baseline.
+			if resolved, inBase := citationResolvesInBase(handle, cit.Path, resolvers); inBase {
+				if baseLines, baseRegular, baseOK := citationFileLines(handle, resolved); baseOK && baseRegular && cit.End > baseLines {
+					out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but line %d is past the end of '%s' (%d lines)", agent, cit.Raw, cit.End, resolved, baseLines)})
+				}
 				continue
 			}
 			out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but that is not a file in the worktree", agent, cit.Raw)})
@@ -367,11 +374,14 @@ func filesChangedHeading(trim string) (int, bool) {
 	return level, strings.HasPrefix(normalized, "files changed")
 }
 
-// citationResolvesInBase reports whether name resolves to a regular file
-// under one of the base directories through the same root handle (SOH-783
-// item 2). Every base is a validated tree-relative directory, so the
-// lookup stays inside the worktree like every other read here.
-func citationResolvesInBase(root *os.Root, name string, bases []string) bool {
+// citationResolvesInBase reports the tree-relative path under which name
+// resolves to a regular file under one of the base directories through
+// the same root handle (SOH-783 item 2), in base order; ok is false when
+// no base resolves it. The resolved path lets the caller keep the
+// baseline's span check on a base-resolved citation (SOH-783 correction
+// F3). Every base is a validated tree-relative directory, so the lookup
+// stays inside the worktree like every other read here.
+func citationResolvesInBase(root *os.Root, name string, bases []string) (string, bool) {
 	for _, base := range bases {
 		joined := name
 		if base != "." {
@@ -387,10 +397,10 @@ func citationResolvesInBase(root *os.Root, name string, bases []string) bool {
 		}
 		_ = f.Close()
 		if regular {
-			return true
+			return joined, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // citationFileLines counts the lines of one tree-relative file through
