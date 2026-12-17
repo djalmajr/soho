@@ -30,6 +30,9 @@ func loginShellFixture(t *testing.T, name string) (cwd, bin, state string, env p
 	cwd, bin, state, env, ctx = hcSpawnFixture(t, "implementer", "pi")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		// SOH-779: the fresh hc pi proves readiness through the pi footer on
+		// its own screen; the fixture answers the start read with it.
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
 	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)

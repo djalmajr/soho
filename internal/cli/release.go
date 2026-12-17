@@ -358,6 +358,13 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 
 	if closes {
 		if created == "1" {
+			// SOH-562 stage e: the --close warning for a slice whose
+			// ledger still carries open P0–P2 findings, printed before
+			// the terminal is closed; it never refuses (decisions 1
+			// and 2), so a plain release without --close is unchanged.
+			if closePane {
+				releaseOpenFindingsWarning(sd, agent)
+			}
 			var observer ompevents.LaunchState
 			if kind == "omp" {
 				observer, _ = ompevents.ReadLaunchState(context.Background(), sd, agent)

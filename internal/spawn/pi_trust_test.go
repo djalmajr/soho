@@ -51,7 +51,7 @@ func TestSpawnHcPiTrustDialog(t *testing.T) {
 		exit                       int
 	}{
 		{"blocked", "pi", piTrustScreen, `{"address":"t7","state":"live","reported":true,"status":null}`, 7},
-		{"ready", "pi", "ready", hcReadyWorker, 0},
+		{"ready", "pi", "ready\nmodel • unavailable\n", hcReadyWorker, 0},
 		{"codex", "codex", piTrustScreen, hcReadyWorker, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
