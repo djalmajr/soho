@@ -690,6 +690,9 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	} else {
 		s.Ok("config: lanes=off (per-role reuse unchanged)")
 	}
+	// SOH-780: one warning per project-layer key of the settled families
+	// that hides a user value, next to the lanes check it extends.
+	doctorConfigOverrides(ctx, env, cwd, s)
 	doctorProjectRoles(env, cwd, s)
 	doctorOrphans(ctx, svc, env, cwd, s)
 	doctorNativeOrphanChildren(ctx, svc, env, cwd, s)
