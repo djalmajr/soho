@@ -177,3 +177,15 @@ func TestSoh795HealthyChainReadsNoServerStatus(t *testing.T) {
 		}
 	}
 }
+
+// TestSoh795RestoredTerminalSameStartAsCore pins the "at or after" boundary
+// of condition (c) (soh795 review F1): a terminal process that started in
+// the same millisecond as the Core is still a restored terminal.
+func TestSoh795RestoredTerminalSameStartAsCore(t *testing.T) {
+	b, _ := soh795Backend(t, []int{9000, 4242, 7777, 1}, map[int]int64{4242: 300000, 7777: 300000},
+		fakecli.Rule{Argv: soh795StatusArgv, Stdout: `{"holder":{"pid":7777,"current":true},"holders":[{"pid":7777,"current":true}]}`})
+	rep := b.CheckCaller(context.Background(), transport.Call{})
+	if rep.Value.State != "verified" || rep.Value.Reason != CallerReasonRestoredTerminal {
+		t.Fatalf("value=%+v, want verified with the restored reason when both started at the same time", rep.Value)
+	}
+}
