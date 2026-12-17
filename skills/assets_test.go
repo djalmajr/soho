@@ -991,9 +991,15 @@ func TestSkillAssetsKeepCodexProviderSection(t *testing.T) {
 		"**A separate home instead of a profile.**",
 		"as an unanchored pattern and, on a match, replaces it with the highest matching id without a warning",
 		"**A profile for a small context window does not turn the base config's MCP servers off.**",
+		"`--mcp none` (or `role.<role>.mcp=none`",
+		"without spaces in a configuration line",
+		"such as `gpt-5` or the bare `mini`",
 	} {
 		if n := strings.Count(string(data), needle); n != 1 {
 			t.Fatalf("references/kinds.md carries %q %d times, want once", needle, n)
 		}
+	}
+	if !strings.Contains(string(data), "`passing it through unchanged`") {
+		t.Fatalf("references/kinds.md no longer names the pass-through warning of an unmatched codex model id")
 	}
 }
