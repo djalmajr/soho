@@ -1003,3 +1003,37 @@ func TestSkillAssetsKeepCodexProviderSection(t *testing.T) {
 		t.Fatalf("references/kinds.md no longer names the pass-through warning of an unmatched codex model id")
 	}
 }
+
+// SOH-774, SOH-777 and SOH-782 (lot D of 0.8.8): the secrets gate, the runner
+// proof and the model test rounds rules must stay in every role and template
+// that carries them, once each.
+func TestSkillAssetsKeepLotDRules(t *testing.T) {
+	const (
+		gitleaks = "When the project has a gitleaks gate"
+		runner   = "lists in the report, under `## Runner proof`"
+		rounds   = "A test slice against an engine, e2e or a model"
+	)
+	cases := []struct {
+		path    string
+		present []string
+	}{
+		{"roles/implementer.md", []string{gitleaks, runner, rounds}},
+		{"roles/critical-implementer.md", []string{gitleaks, runner, rounds}},
+		{"roles/tasker.md", []string{gitleaks}},
+		{"roles/tester.md", []string{gitleaks, rounds}},
+		{"roles/reviewer.md", []string{"**CI-job slices.**", "**Engine, e2e or model test slices.**"}},
+		{"SKILL.md", []string{"For a slice that touches CI, open the PR as a draft before the review", "becomes a card only after a point check confirms the path in the app"}},
+		{"templates/brief.md", []string{"## Runner proof (only when the slice creates or edits a CI job)", "## Model test rounds (only when the slice tests against an engine, e2e or a model)"}},
+	}
+	for _, tc := range cases {
+		data, err := fs.ReadFile(resources, tc.path)
+		if err != nil {
+			t.Fatalf("bundle is missing %s: %v", tc.path, err)
+		}
+		for _, needle := range tc.present {
+			if n := strings.Count(string(data), needle); n != 1 {
+				t.Fatalf("%s carries %q %d times, want once", tc.path, needle, n)
+			}
+		}
+	}
+}
