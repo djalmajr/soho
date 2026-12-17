@@ -903,6 +903,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		core.Warn(reviewGuard.DirtyMessage, frictionLogPath, "dispatch")
 	}
+	// SOH-562 stage c (decision 4): the one call site of the round guard —
+	// a correction round of a slice with open P0–P2 findings must name the
+	// slice's last review on a Review: line. It follows brief_lint (warn
+	// prints one stderr line and the dispatch goes on, strict refuses with
+	// exit 2, off checks nothing) and runs here, after the lint and the
+	// review-worktree guard and before the first write of the dispatch (the
+	// state dir, the composed brief, the task file, the sidecar, the pointer
+	// and the send).
+	guardDispatchRounds(briefRaw, sd, agent, kind, role, amend, noWait, ctx, env, cwd, writer)
 	if timeoutRaw == "" {
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)
 	}
