@@ -61,7 +61,7 @@ func TestDispatchResultCopiesEvidenceReferences(t *testing.T) {
 		writeRoleFixture(t, report, "<!-- report: completed -->\n")
 		dup := &dispatchDuplicate{report: report, composed: "brief.md", duplicateOf: "original.md"}
 		code, out := captureDispatchOutput(t, func() int {
-			return emitDuplicateDispatchResult("worker", "implementer", "implement", dup, last, 0, t.TempDir())
+			return emitDuplicateDispatchResult("worker", "implementer", "implement", dup, last, 0, t.TempDir(), dispatchWriter{})
 		})
 		if code != 0 {
 			t.Fatalf("code=%d out=%s", code, out)
@@ -80,7 +80,7 @@ func TestDispatchResultCopiesEvidenceReferences(t *testing.T) {
 				return emitDispatchResult("worker", "implementer", "implement", "brief.md", "/tmp/report.md", "", "done", false, plain, 0, t.TempDir(), false, false)
 			},
 			"duplicate": func() int {
-				return emitDuplicateDispatchResult("worker", "implementer", "implement", dup, plain, 0, t.TempDir())
+				return emitDuplicateDispatchResult("worker", "implementer", "implement", dup, plain, 0, t.TempDir(), dispatchWriter{})
 			},
 		} {
 			code, out := captureDispatchOutput(t, emit)

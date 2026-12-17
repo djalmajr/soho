@@ -37,7 +37,7 @@ func TestDispatchResultCopiesFindingMarks(t *testing.T) {
 		old := platform.Stdout
 		var out bytes.Buffer
 		platform.Stdout = &out
-		code := emitDuplicateDispatchResult("worker", "reviewer", "review", dup, last, 0, t.TempDir())
+		code := emitDuplicateDispatchResult("worker", "reviewer", "review", dup, last, 0, t.TempDir(), dispatchWriter{})
 		platform.Stdout = old
 		if code != 0 {
 			t.Fatalf("code=%d out=%s", code, out.String())
