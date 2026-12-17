@@ -1178,6 +1178,11 @@ type spawnOptions struct {
 	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
 	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
 	hooksOff string
+	// pathPrepend is the resolved worker.path_prepend value (SOH-781): the
+	// existing absolute directories the native Core backend prepends to the
+	// worker's PATH at exec; nil when the key is absent or not applied (the
+	// legacy transport and Windows warn instead).
+	pathPrepend []string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1462,6 +1467,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			platform.Die(message, 2)
 		}
 	}
+	// SOH-793: the owned codex app-server cannot load a profile, so a codex -p/--profile on transport=hc is refused here, before any terminal opens.
+	refuseCodexProfileOnHC(early.Kind, early.Lane, o.role, o.native, ctx, env, cwd)
 	warn := func(message string, ctx *core.Config, env platform.Env, command string) {
 		if !admissionOnly {
 			Warn(message, ctx, env, command)
@@ -1562,6 +1569,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// and the JSON keep the agent's own argv.
 	o.loginShell = resolveLoginShell(ctx, env, kind)
 	o.hooksOff = core.WorkerHooksOff(ctx, o.role, env)
+	// SOH-781: worker.path_prepend prepends absolute directories to the
+	// native worker's PATH at exec. Resolved and validated here, before any
+	// warning, reuse or terminal; the legacy transport and Windows warn once
+	// that the key is not applied.
+	o.pathPrepend = resolvePathPrepend(ctx, env, warn)
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -2020,6 +2032,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	warnFreshSpawnModelOrigin(o, kind, modelSpec, lane, res, ctx, env, cwd, warn)
 	guardOpenCodeListedModel(&o, ctx, env, kind)
+	// SOH-779 stage a: warn (never refuse) when the resolved pi model is not
+	// listed under its own provider in pi's models.json, or is listed there
+	// without thinking levels while an effort was asked.
+	if kind == "pi" {
+		warnPiModelsJSON(&o, ctx, env, cwd, admissionOnly, warn)
+	}
 	if explainMismatch != nil {
 		explainMismatch()
 	}
@@ -2178,6 +2196,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// managed; ordinary failures close the terminal before exiting.
 		if kind == "fx" {
 			armFxMcpHome(&o, sd)
+			warnFxGatewayKeyAbsent(&o, ctx, env, agentArgs) // SOH-785 stage b: warn before the launch, never refuse.
 		}
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
@@ -2415,6 +2434,18 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			piLoginScreen = o.piStartScreen
 			startupGate, startupGateEv, blocked = true, ev, true
 			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
+		}
+	}
+	// SOH-785 stage b: an fx worker without a reachable gateway key opens
+	// on its sign-in menu. One bounded read of the fresh screen decides
+	// this gate, and a refusing verdict warns only — the spawn status and
+	// the exit code do not change, no key is ever sent, and the remedy
+	// names making the variable visible to the Herdr Core, or
+	// login_shell=on, the same remedy the pi key warning names.
+	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
+		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
+		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
+			Warn(fxSignInScreenWarning(o.name), ctx, env, "spawn")
 		}
 	}
 	contextWindow := ""
@@ -2962,7 +2993,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
 		}

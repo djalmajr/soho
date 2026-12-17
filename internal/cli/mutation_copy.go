@@ -11,8 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +25,15 @@ import (
 	"github.com/djalmajr/soho/internal/eval"
 	"github.com/djalmajr/soho/internal/platform"
 )
+
+// mutationCopyHeavyDependencyBytes is the size over which a dependency
+// directory the copy carries earns the SOH-783 item 3a advice line.
+const mutationCopyHeavyDependencyBytes = 200 * 1024 * 1024
+
+// mutationCopyDependencyNames are the dependency directory names the
+// SOH-783 item 3a advice watches: the directories projects install their
+// dependencies into, which bloat a copy whenever the copy carries them.
+var mutationCopyDependencyNames = []string{"node_modules", ".venv", "vendor", "target"}
 
 const mutationCopyUsage = "usage: mutation-copy [--source <dir>] [--dest <dir>] [--print-path] [--prepare [--prepare-timeout <seconds>]] [--exclude <glob>]... [--link <relpath>=<target>]..."
 
@@ -529,6 +541,12 @@ func runMutationCopy(args []string, env platform.Env) int {
 	// SOH-441: the copy's size goes to stderr, never stdout, so a
 	// --print-path consumer still captures exactly one path line.
 	_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: copy size %s\n", humanSize(copyDirSize(dest)))
+	// SOH-783 item 3a: one advisory line for the heavy dependency
+	// directories the copy carries; stderr, like the size line, and never
+	// a link or an exclude the caller did not ask for.
+	if advice := mutationCopyHeavyDependenciesAdvice(source, mutationCopyCarriedDependencyDirs(result.Stdout, requests), mutationCopyHeavyDependencyBytes); advice != "" {
+		_, _ = fmt.Fprintln(platform.Stderr, advice)
+	}
 	if parsed.printPath {
 		_, _ = fmt.Fprintln(platform.Stdout, dest)
 	} else {
@@ -546,6 +564,90 @@ func mutationCopyRootLink(root, dest, rel string) (string, error) {
 		return "", errors.New("link destination is outside the automatic copy root")
 	}
 	return filepath.Rel(root, path)
+}
+
+// mutationCopyCarriedDependencyDirs returns the dependency directories
+// (node_modules, .venv, vendor, target) the listing carries files under,
+// in sorted order and without duplicates (SOH-783 item 3a): the copy
+// copies the listing, so a dependency directory git ignores — and the
+// copy never carries — never earns the advice, whatever its size. An
+// explicit --link replacing a dependency directory (or a directory above
+// it) also never earns the advice: the link stands in for the contents.
+// A listed path that is itself a dependency directory (a file or symlink
+// named node_modules) contributes nothing; nested dependency directories
+// each count on their own.
+func mutationCopyCarriedDependencyDirs(listing string, requests []mutationCopyLinkRequest) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, rel := range strings.Split(listing, "\x00") {
+		if rel == "" {
+			continue
+		}
+		for dir := path.Dir(filepath.ToSlash(rel)); dir != "."; dir = path.Dir(dir) {
+			if seen[dir] || !slices.Contains(mutationCopyDependencyNames, path.Base(dir)) {
+				continue
+			}
+			seen[dir] = true
+			linked := false
+			for _, request := range requests {
+				if request.path == dir || strings.HasPrefix(dir, request.path+"/") {
+					linked = true
+					break
+				}
+			}
+			if !linked {
+				out = append(out, dir)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// mutationCopyDependencySize sums the logical sizes of the regular files
+// under dir without following symlinked entries, and reports whether the
+// total went over limit: the walk stops counting past the limit (the
+// bounded size check of SOH-783), so an over-limit directory never costs
+// a full walk of it. An unreadable entry contributes nothing and the
+// walk goes on.
+func mutationCopyDependencySize(dir string, limit int64) (int64, bool) {
+	var total int64
+	over := false
+	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry.Type()&fs.ModeSymlink != 0 || !entry.Type().IsRegular() {
+			return nil
+		}
+		if info, infoErr := entry.Info(); infoErr == nil {
+			total += info.Size()
+		}
+		if total > limit {
+			over = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return total, over
+}
+
+// mutationCopyHeavyDependenciesAdvice builds the SOH-783 item 3a advice
+// line: "" when none of the carried dependency directories is over the
+// bounded limit, and one line otherwise, naming each heavy directory and
+// the two escapes the command itself never takes — it never excludes a
+// directory and never links one on its own.
+func mutationCopyHeavyDependenciesAdvice(source string, carried []string, limit int64) string {
+	heavy := []string{}
+	for _, rel := range carried {
+		if _, over := mutationCopyDependencySize(filepath.Join(source, filepath.FromSlash(rel)), limit); over {
+			heavy = append(heavy, rel)
+		}
+	}
+	if len(heavy) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("mutation-copy: heavy dependency directories over 200 MB are in the copy: %s; pass --exclude <dir> and install the dependencies in the copy, or --link <dir>=<target> with a target outside the source", strings.Join(heavy, ", "))
 }
 
 func mutationCopyCreateLink(rootDir *os.Root, root, rel string, link mutationCopyLink) error {
