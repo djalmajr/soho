@@ -62,7 +62,7 @@ func piKeyModelsBody(apiKey string) string {
 // piKeySpawnRules is the ready-path rule set of TestHcPiKeyStartup with a
 // clean screen: the pi 1.8 shape that used to say ready with no key.
 func piKeySpawnRules() []fakecli.Rule {
-	payload, _ := json.Marshal(map[string]any{"text": "ready\n", "complete": true})
+	payload, _ := json.Marshal(map[string]any{"text": "ready\nmodel • unavailable\n", "complete": true})
 	return append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
 		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(payload)},

@@ -904,14 +904,19 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 			}
 			argv = append([]string{argv[0], "--kind", kind}, argv[1:]...)
 			getRecord := opencodePrimaryRecord("t7")
+			readRule := opencodeInputReadyRead()
 			if kind == "pi" {
 				getRecord = hcReadyWorker
+				// SOH-779: the fresh hc pi proves readiness through the pi
+				// footer on its own screen; the pi control answers the start
+				// read with it instead of the opencode input bar.
+				readRule = fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")}
 			}
 			rules := append(hcFixtureRules(),
 				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: getRecord},
 				fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
 				fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`},
-				opencodeInputReadyRead(),
+				readRule,
 			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
