@@ -42,9 +42,11 @@ func TestSoh753BlockedByScopeInlineCode(t *testing.T) {
 			[]string{"a.go"}, []string{"blocked by scope: a.go:1 \u2014 reason"},
 		},
 		{
-			"unclosed_backtick_before_marker_is_not_a_marker",
+			// SOH-762 flipped this case: an unmatched single run is
+			// literal text, so the marker after it counts.
+			"unclosed_backtick_before_marker_counts_as_literal",
 			"- `example blocked-by-scope: a.go:1 \u2014 reason\n",
-			nil, nil,
+			[]string{"a.go"}, []string{"blocked by scope: a.go:1 \u2014 reason"},
 		},
 		{
 			"double_backtick_span_is_not_a_marker",
