@@ -175,13 +175,20 @@ func procWarningName(name string) string {
 // CitationWarnings checks every backticked `path:line` or
 // `path:start-end` claim of a report (reportscan.Citations) against the
 // worktree at root: a path that is not a file there, or a span past the
-// file's end, earns one warning naming the citation. Citations inside
-// fenced code and paths outside the worktree never reach the check, and
-// every read stays inside root (an os.Root handle plus the parser's
-// tree-relative path rule), so hostile report text cannot read outside
-// it. An unreadable root abstains silently, like the evidence audit's
-// not-checked.
-func CitationWarnings(agent, text, root string) []ReportWarning {
+// file's end, earns one warning naming the citation. A citation that is
+// not a file at the worktree root is first tried against the resolution
+// bases (SOH-783 item 2): the caller-supplied base paths — the brief's
+// Owned files — and the report's own Files changed paths, each standing
+// for its directory and every directory above it up to the root, so a
+// subpackage-relative claim (`tests/foo.ts:12` from a report inside
+// packages/ui-races) does not warn when a base resolves it. The
+// warning stands only when no base resolves the citation. Citations
+// inside fenced code and paths outside the worktree never reach the
+// check, and every read stays inside root (an os.Root handle plus the
+// parser's tree-relative path rule and the bases' own validation), so
+// hostile report text cannot read outside it. An unreadable root
+// abstains silently, like the evidence audit's not-checked.
+func CitationWarnings(agent, text, root string, bases ...string) []ReportWarning {
 	citations := reportscan.Citations(text)
 	if len(citations) == 0 || root == "" {
 		return []ReportWarning{}
@@ -191,6 +198,7 @@ func CitationWarnings(agent, text, root string) []ReportWarning {
 		return []ReportWarning{}
 	}
 	defer func() { _ = handle.Close() }()
+	resolvers := citationResolutionBases(text, bases)
 	out := []ReportWarning{}
 	for _, cit := range citations {
 		lines, regular, ok := citationFileLines(handle, cit.Path)
@@ -202,6 +210,11 @@ func CitationWarnings(agent, text, root string) []ReportWarning {
 			if !strings.Contains(cit.Path, ".") && !strings.Contains(cit.Path, "/") {
 				continue
 			}
+			// SOH-783 item 2: a subpackage-relative claim resolves
+			// against the bases before the warning stands.
+			if citationResolvesInBase(handle, cit.Path, resolvers) {
+				continue
+			}
 			out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but that is not a file in the worktree", agent, cit.Raw)})
 			continue
 		}
@@ -210,6 +223,174 @@ func CitationWarnings(agent, text, root string) []ReportWarning {
 		}
 	}
 	return out
+}
+
+// citationResolutionBases returns the directories a citation that is not
+// a file at the worktree root is tried against, in order (SOH-783
+// item 2): the directories of the caller-supplied base paths (the brief's
+// Owned files), then those of the report's Files changed paths. Each
+// base path contributes its own directory and every directory above it
+// up to the worktree root ("."), a base given with a trailing separator
+// standing for itself as well, and duplicates are removed in first-seen
+// order. A base path that is not a clean tree-relative path (an escape,
+// an absolute path, a control character, a ".git" component) is dropped,
+// so no base can redirect a lookup outside the worktree root.
+func citationResolutionBases(text string, supplied []string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	addPath := func(entry string) {
+		entry = stripCitedLineTail(strings.TrimSpace(entry))
+		self := strings.HasSuffix(entry, "/")
+		if self {
+			entry = strings.TrimSuffix(entry, "/")
+		}
+		if !citationBaseEntryValid(entry) {
+			return
+		}
+		dirs := []string{}
+		if self {
+			dirs = append(dirs, entry)
+		}
+		for dir := path.Dir(entry); ; {
+			dirs = append(dirs, dir)
+			if dir == "." {
+				break
+			}
+			parent := path.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+		for _, dir := range dirs {
+			if !seen[dir] {
+				seen[dir] = true
+				out = append(out, dir)
+			}
+		}
+	}
+	for _, entry := range supplied {
+		addPath(entry)
+	}
+	for _, entry := range citationFilesChangedPaths(text) {
+		addPath(entry)
+	}
+	return out
+}
+
+// citationBaseEntryValid reports whether entry is a clean tree-relative
+// path usable as a citation resolution base (SOH-783 item 2): no leading
+// slash, no backslash, no colon and no control character, and no empty,
+// ".", ".." or ".git" component — the citation parser's own rule, so a
+// hostile base can never redirect a lookup outside the worktree root.
+func citationBaseEntryValid(entry string) bool {
+	if entry == "" || strings.HasPrefix(entry, "/") || strings.ContainsAny(entry, "\\:") {
+		return false
+	}
+	if strings.IndexFunc(entry, unicode.IsControl) >= 0 {
+		return false
+	}
+	for _, component := range strings.Split(entry, "/") {
+		if component == "" || component == "." || component == ".." || strings.EqualFold(component, ".git") {
+			return false
+		}
+	}
+	return true
+}
+
+// citationFilesChangedPaths returns the backticked paths of the report's
+// Files changed sections, in report order (SOH-783 item 2): the section
+// opens on an ATX heading (one to three `#`, then a space) whose
+// normalized title starts with "files changed" — the report contract's
+// `## Files changed` list — and closes on any heading of the same or a
+// lower level; a deeper heading inside is structure, and its lines still
+// belong to the section. Fenced code does not count. Each backticked
+// token of a section line becomes a path with a trailing `:<line>` or
+// `:<start>-<end>` citation tail dropped; entries that are not clean
+// tree-relative paths are dropped by the base validation.
+func citationFilesChangedPaths(text string) []string {
+	out := []string{}
+	inSection := false
+	sectionLevel := 0
+	fence := ""
+	for _, raw := range strings.Split(text, "\n") {
+		if fence != "" {
+			if close := metricsFenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
+				fence = ""
+			}
+			continue
+		}
+		if open := metricsFenceOpen.FindStringSubmatch(raw); open != nil {
+			fence = open[1]
+			continue
+		}
+		trim := strings.TrimSpace(raw)
+		if level, changed := filesChangedHeading(trim); changed {
+			inSection, sectionLevel = true, level
+			continue
+		} else if level > 0 && inSection && level <= sectionLevel {
+			inSection = false
+			continue
+		}
+		if !inSection || trim == "" {
+			continue
+		}
+		if lvl, _ := filesChangedHeading(trim); lvl > 0 {
+			continue
+		}
+		for i, segment := range strings.Split(trim, "`") {
+			if i%2 == 0 {
+				continue
+			}
+			if token := strings.TrimSpace(segment); token != "" {
+				out = append(out, token)
+			}
+		}
+	}
+	return out
+}
+
+// filesChangedHeading reports whether trim is an ATX heading (one to
+// three `#`, then a space) whose normalized title starts with "files
+// changed", and its level — the section rule the report contract's
+// `## Files changed` list uses.
+func filesChangedHeading(trim string) (int, bool) {
+	level := 0
+	for level < len(trim) && level < 4 && trim[level] == '#' {
+		level++
+	}
+	if level < 1 || level > 3 || level >= len(trim) || trim[level] != ' ' {
+		return 0, false
+	}
+	title := strings.TrimSpace(strings.TrimRight(trim[level:], "# \t"))
+	normalized := text.StripMarksNFD(text.JSLower(title))
+	return level, strings.HasPrefix(normalized, "files changed")
+}
+
+// citationResolvesInBase reports whether name resolves to a regular file
+// under one of the base directories through the same root handle (SOH-783
+// item 2). Every base is a validated tree-relative directory, so the
+// lookup stays inside the worktree like every other read here.
+func citationResolvesInBase(root *os.Root, name string, bases []string) bool {
+	for _, base := range bases {
+		joined := name
+		if base != "." {
+			joined = base + "/" + name
+		}
+		f, err := root.Open(filepath.FromSlash(joined))
+		if err != nil {
+			continue
+		}
+		regular := false
+		if info, statErr := f.Stat(); statErr == nil {
+			regular = info.Mode().IsRegular()
+		}
+		_ = f.Close()
+		if regular {
+			return true
+		}
+	}
+	return false
 }
 
 // citationFileLines counts the lines of one tree-relative file through
