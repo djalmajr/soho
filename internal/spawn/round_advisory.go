@@ -11,15 +11,17 @@ package spawn
 //
 // The advisory reads only: the roster rows and the transport state the reuse
 // path already reads (lastRosterRows/core.RosterRows and agentGetState), the
-// read-only rounds list and the read-only ledger of internal/rounds, and the
-// dispatch sidecars that record the slice keys. Only live idle workers count
-// — a roster row in this state dir whose transport state the reuse path
-// accepts as idle ("idle" or "done", the states eligible() reads) — and a
-// ledger that cannot be read is skipped silently. Spawn status, the JSON
-// result and the exit code do not change: the lines go to stderr and nothing
-// else is written. The role kind comes from the role's own rule, the same
-// one the dispatch round identity uses: an edit role is the slice's author,
-// a review role its reviewer; a role that is neither gets no advisory.
+// dispatch sidecars that record the slice keys — walked once per spawn in a
+// single pass, never once per slice key — and the read-only ledger of
+// internal/rounds, which is read only for a slice whose last-round worker
+// passes the roster and idle checks. Only live idle workers count — a roster
+// row in this state dir whose transport state the reuse path accepts as
+// idle ("idle" or "done", the states eligible() reads) — and a ledger that
+// cannot be read is skipped silently. Spawn status, the JSON result and the
+// exit code do not change: the lines go to stderr and nothing else is
+// written. The role kind comes from the role's own rule, the same one the
+// dispatch round identity uses: an edit role is the slice's author, a review
+// role its reviewer; a role that is neither gets no advisory.
 
 import (
 	"fmt"
@@ -27,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -64,17 +67,25 @@ func roundAdvisoryHolders(sd, role string, rt transport.Transport, env platform.
 	if sd == "" || rt == nil {
 		return
 	}
-	keys := roundAdvisorySliceKeys(sd)
-	if len(keys) == 0 {
+	// The sidecars are read once per spawn: the single pass indexes every
+	// recorded round by slice key, so no slice key costs another walk of the
+	// state dir (the correction round's F1).
+	index := roundAdvisoryIndex(sd)
+	if len(index) == 0 {
 		return
 	}
+	keys := make([]string, 0, len(index))
+	for key := range index {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
 	rows := lastRosterRows(core.RosterRows(sd))
 	printed := 0
 	for _, key := range keys {
 		if printed >= roundAdvisoryMaxLines {
 			return
 		}
-		worker := roundAdvisoryLastRoundWorker(sd, key, wantKind)
+		worker := roundAdvisoryLastRoundWorker(index[key], wantKind)
 		if worker == "" {
 			continue
 		}
@@ -107,14 +118,40 @@ func roundAdvisoryHolders(sd, role string, rt transport.Transport, env platform.
 	}
 }
 
-// roundAdvisorySliceKeys lists the slice keys recorded in the state dir's
-// dispatch sidecars, sorted: the briefs and reports directories carry the
-// '*.dispatch.json' files the rounds list reads, and each one whose 'slice'
-// object holds a non-empty key contributes it. A sidecar that cannot be read
-// or parsed carries no key and is skipped, never an error.
-func roundAdvisorySliceKeys(sd string) []string {
-	seen := map[string]bool{}
-	var keys []string
+// roundAdvisoryReadSidecar is the confined read the advisory's single pass
+// gives every dispatch sidecar: production keeps core.ReadScratchReport, and
+// the correction round's read-count proof injects a counting reader into it.
+var roundAdvisoryReadSidecar = core.ReadScratchReport
+
+// roundAdvisoryRound is one dispatch round the advisory's single pass
+// recorded for a slice key: the round's role kind, the worker the sidecar
+// name carries (empty when the name carries none) and the name's ordering
+// pieces.
+type roundAdvisoryRound struct {
+	roleKind string
+	worker   string
+	stamp    string
+	suffix   int
+	sidecar  string
+}
+
+// roundAdvisoryIndexed is one sidecar the index kept: its slice key and the
+// round the sidecar records.
+type roundAdvisoryIndexed struct {
+	key   string
+	round roundAdvisoryRound
+}
+
+// roundAdvisoryIndex walks the state dir's dispatch sidecars once and builds
+// the slice key -> rounds map the advisory reads (correction round F1): one
+// read and one parse per sidecar, each key's rounds in the order the rounds
+// package lists them for that key — the stamped names first by dispatch
+// stamp, agent name and name suffix, the unstamped names last. A sidecar
+// that cannot be read or parsed, one without a non-empty slice key and one
+// without a positive integer round carry no round and are skipped, never an
+// error.
+func roundAdvisoryIndex(sd string) map[string][]roundAdvisoryRound {
+	index := map[string][]roundAdvisoryRound{}
 	for _, dir := range []string{filepath.Join(sd, "briefs"), filepath.Join(sd, "reports")} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -128,56 +165,111 @@ func roundAdvisorySliceKeys(sd string) []string {
 			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			raw, err := core.ReadScratchReport(filepath.Join(dir, entry.Name()))
-			if err != nil {
-				continue
-			}
-			value, err := jsonjs.Parse(raw)
-			if err != nil {
-				continue
-			}
-			obj, ok := value.(*jsonjs.Object)
+			path := filepath.Join(dir, entry.Name())
+			rec, ok := roundAdvisoryReadRound(path)
 			if !ok {
 				continue
 			}
-			sliceValue, ok := obj.Get("slice")
-			if !ok {
-				continue
-			}
-			slice, ok := sliceValue.(*jsonjs.Object)
-			if !ok {
-				continue
-			}
-			keyValue, ok := slice.Get("key")
-			key, isStr := keyValue.(string)
-			if !ok || !isStr || key == "" || seen[key] {
-				continue
-			}
-			seen[key] = true
-			keys = append(keys, key)
+			index[rec.key] = append(index[rec.key], rec.round)
 		}
 	}
-	sort.Strings(keys)
-	return keys
+	for key := range index {
+		list := index[key]
+		sort.SliceStable(list, func(i, j int) bool { return roundAdvisoryRoundBefore(list[i], list[j]) })
+	}
+	return index
+}
+
+// roundAdvisoryReadRound reads one sidecar through the advisory's confined
+// read and keeps it when it carries a non-empty slice key and a positive
+// integer round: the round's role kind and the worker and ordering pieces
+// the sidecar name carries.
+func roundAdvisoryReadRound(path string) (roundAdvisoryIndexed, bool) {
+	raw, err := roundAdvisoryReadSidecar(path)
+	if err != nil {
+		return roundAdvisoryIndexed{}, false
+	}
+	value, err := jsonjs.Parse(raw)
+	if err != nil {
+		return roundAdvisoryIndexed{}, false
+	}
+	obj, ok := value.(*jsonjs.Object)
+	if !ok {
+		return roundAdvisoryIndexed{}, false
+	}
+	sliceValue, ok := obj.Get("slice")
+	if !ok {
+		return roundAdvisoryIndexed{}, false
+	}
+	slice, ok := sliceValue.(*jsonjs.Object)
+	if !ok {
+		return roundAdvisoryIndexed{}, false
+	}
+	keyValue, ok := slice.Get("key")
+	key, isStr := keyValue.(string)
+	if !ok || !isStr || key == "" {
+		return roundAdvisoryIndexed{}, false
+	}
+	roundValue, ok := obj.Get("round")
+	if !ok {
+		return roundAdvisoryIndexed{}, false
+	}
+	number, isNum := roundValue.(float64)
+	if !isNum || number < 1 || number != float64(int(number)) {
+		return roundAdvisoryIndexed{}, false
+	}
+	rec := roundAdvisoryRound{sidecar: path}
+	if roleValue, ok := obj.Get("role_kind"); ok {
+		rec.roleKind, _ = roleValue.(string)
+	}
+	if m := roundAdvisorySidecarRE.FindStringSubmatch(filepath.Base(path)); m != nil {
+		rec.worker = m[1]
+		rec.stamp = m[2]
+		if m[3] != "" {
+			rec.suffix, _ = strconv.Atoi(m[3])
+		}
+	}
+	return roundAdvisoryIndexed{key: key, round: rec}, true
+}
+
+// roundAdvisoryRoundBefore mirrors the rounds package's round order: the
+// stamped names first by dispatch stamp, agent name and name suffix, then
+// the sidecar path; names without a stamp come last.
+func roundAdvisoryRoundBefore(r, o roundAdvisoryRound) bool {
+	if r.stamp != o.stamp {
+		if r.stamp == "" {
+			return false
+		}
+		if o.stamp == "" {
+			return true
+		}
+		return r.stamp < o.stamp
+	}
+	if r.worker != o.worker {
+		return r.worker < o.worker
+	}
+	if r.suffix != o.suffix {
+		return r.suffix < o.suffix
+	}
+	return r.sidecar < o.sidecar
 }
 
 // roundAdvisoryLastRoundWorker names the worker of the slice's last round of
-// the given kind: the rounds list is oldest first, so the last recorded
-// round of the kind is the one a correction chains onto. The worker's name
-// comes from the sidecar name the rounds list records; a slice without a
-// round of the kind, or one whose sidecar name carries no worker, names none.
-func roundAdvisoryLastRoundWorker(sd, sliceKey, wantKind string) string {
-	recorded := rounds.List(sd, sliceKey)
+// the given kind: the index keeps a key's rounds oldest first, so the last
+// recorded round of the kind is the one a correction chains onto. The
+// worker's name comes from the sidecar name the index parsed; a slice
+// without a round of the kind, or one whose sidecar name carries no worker,
+// names none.
+func roundAdvisoryLastRoundWorker(recorded []roundAdvisoryRound, wantKind string) string {
 	worker := ""
 	for _, rec := range recorded {
-		if rec.RoleKind != wantKind {
+		if rec.roleKind != wantKind {
 			continue
 		}
-		m := roundAdvisorySidecarRE.FindStringSubmatch(filepath.Base(rec.Sidecar))
-		if m == nil {
+		if rec.worker == "" {
 			continue
 		}
-		worker = m[1]
+		worker = rec.worker
 	}
 	return worker
 }

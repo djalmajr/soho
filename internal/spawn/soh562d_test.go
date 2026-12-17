@@ -11,12 +11,14 @@ package spawn
 // (decision 2).
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -64,10 +66,18 @@ func soh562dRound(t *testing.T, sd, sliceKey, agent, stamp string, round int, ro
 // does not exist.
 func soh562dRoundSidecar(t *testing.T, sd, sliceKey, agent, stamp string, round int, roleKind, reportPath string) {
 	t.Helper()
+	soh562dRoundSidecarIn(t, sd, "briefs", sliceKey, agent, stamp, round, roleKind, reportPath)
+}
+
+// soh562dRoundSidecarIn writes the dispatch sidecar of one round in the
+// given state-dir subdirectory ("briefs" or "reports"), recording the given
+// report path verbatim.
+func soh562dRoundSidecarIn(t *testing.T, sd, dir, sliceKey, agent, stamp string, round int, roleKind, reportPath string) {
+	t.Helper()
 	body := `{"version": 1, "kind": "grok", "submission": "accepted", "slice": {"key": "` + sliceKey +
 		`", "declared": true}, "round": ` + strconv.Itoa(round) + ", \"role_kind\": \"" + roleKind +
 		"\", \"report\": \"" + filepath.ToSlash(reportPath) + "\"}"
-	path := filepath.Join(sd, "briefs", agent+"-"+stamp+".dispatch.json")
+	path := filepath.Join(sd, dir, agent+"-"+stamp+".dispatch.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -360,4 +370,89 @@ func TestSoh562SpawnAdvisorySkipsUnreadableLedger(t *testing.T) {
 		t.Fatalf("an unreadable ledger printed a line: stderr=%q", stderr)
 	}
 	soh562dAssertFresh(t, stdout, calls)
+}
+
+// F2 (review correction): two author rounds of different workers on one
+// slice — round 1 by worker-a, correction round 2 by worker-b, both idle
+// and in the roster — name the last author round's worker: the correction
+// chains onto B, not A. The review's M7 mutant (keep the first author
+// round's worker) fails this test.
+func TestSoh562SpawnAdvisoryNamesLastAuthorRoundWorker(t *testing.T) {
+	f := newSpawnFixture(t, append([]fakecli.Rule{idleHerdrRule("worker-a"), idleHerdrRule("worker-b")}, freshSpawnRules()...))
+	configureSpawnFixture(t, &f)
+	sd := soh562dStateDir(t, f)
+	soh562dRound(t, sd, soh562dSliceKey, "worker-a", "20261217T090000", 1, "author", "# fix round 1\n\n- [done] delivered\n")
+	soh562dRound(t, sd, soh562dSliceKey, "worker-b", "20261217T100000", 2, "author", "# fix round 2\n\n- [done] delivered\n")
+	soh562dRound(t, sd, soh562dSliceKey, "rev-one", "20261217T110000", 3, "reviewer", soh562dOpenReview)
+	f.roster(t, soh562dRow("worker-a", "implementer", "/tmp/elsewhere", "grok-4.7", "high"), soh562dRow("worker-b", "implementer", "/tmp/elsewhere", "grok-4.7", "high"))
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"implementer"})
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	want := soh562dAdvisoryLine("worker-b", soh562dSliceKey, 1)
+	if !strings.Contains(stderr, want) {
+		t.Fatalf("stderr=%q missing the last author round's line %q", stderr, want)
+	}
+	if strings.Contains(stderr, soh562dAdvisoryLine("worker-a", soh562dSliceKey, 1)) {
+		t.Fatalf("the earlier author round's worker was named: stderr=%q", stderr)
+	}
+	soh562dAssertFresh(t, stdout, calls)
+}
+
+// F1 (review correction): the advisory reads the state dir's dispatch
+// sidecars once per spawn — with 300 slice-keyed sidecars across both
+// directories and no roster holder, the injected reader counts exactly one
+// read of every sidecar file and nothing it did not make (decision 5): the
+// per-key rescan the review measured at O(slices × sidecars) is gone.
+func TestSoh562SpawnAdvisoryReadsSidecarsOnce(t *testing.T) {
+	f := newSpawnFixture(t, freshSpawnRules())
+	configureSpawnFixture(t, &f)
+	sd := soh562dStateDir(t, f)
+	const slices = 300
+	wantReads := map[string]bool{}
+	for i := 0; i < slices; i++ {
+		dir := "briefs"
+		if i%2 == 1 {
+			dir = "reports"
+		}
+		agent := fmt.Sprintf("holder-%03d", i)
+		stamp := "20261217T120000"
+		soh562dRoundSidecarIn(t, sd, dir, "soh562d-scale-"+strconv.Itoa(i), agent, stamp, 1, "author",
+			filepath.Join(sd, "reports", agent+"-"+stamp+".md"))
+		wantReads[filepath.Join(sd, dir, agent+"-"+stamp+".dispatch.json")] = true
+	}
+	// No roster holder: every key dies at the roster check, the ledger is
+	// never read, and the only sidecar reads are the single pass's.
+	reads := map[string]int{}
+	old := roundAdvisoryReadSidecar
+	roundAdvisoryReadSidecar = func(path string) ([]byte, error) {
+		data, err := core.ReadScratchReport(path)
+		reads[path]++
+		return data, err
+	}
+	t.Cleanup(func() { roundAdvisoryReadSidecar = old })
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"implementer"})
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if strings.Contains(stderr, "holds slice") {
+		t.Fatalf("a holder-less state dir printed the advisory: stderr=%q", stderr)
+	}
+	soh562dAssertFresh(t, stdout, calls)
+	if len(reads) != slices {
+		t.Fatalf("the advisory read %d files, want exactly %d", len(reads), slices)
+	}
+	for path, n := range reads {
+		if n != 1 {
+			t.Fatalf("sidecar %s read %d times, want exactly once", path, n)
+		}
+		if !wantReads[path] {
+			t.Fatalf("the advisory read a file outside the fixture: %s", path)
+		}
+	}
+	for path := range wantReads {
+		if reads[path] != 1 {
+			t.Fatalf("sidecar %s read %d times, want exactly once", path, reads[path])
+		}
+	}
 }
