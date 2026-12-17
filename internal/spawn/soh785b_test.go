@@ -16,7 +16,8 @@ import (
 
 // SOH-785 stage b: the fx gateway key warning. [E1] covers the pre-launch
 // key check (absent from the snapshot and the Core -> one warning naming
-// the --env-from remedy; present in either -> silent, and the key value
+// the pi remedy — make the variable visible to the Herdr Core, or set
+// login_shell=on; present in either -> silent, and the key value
 // never reaches any output) and [E2] the post-launch sign-in screen
 // warning; [compat] the spawn status and exit code stay unchanged on every
 // path. The screen fixtures are the fx 0.0.20 capture kept beside this
@@ -74,9 +75,12 @@ const fxGatewayKeyFixture = "FAKE fixture gateway key"
 
 // fxGatewayKeyWarning785 and fxSignInWarning785 pin the two warning lines
 // literally: deriving them from the production helpers would make the tests
-// tautological.
-const fxGatewayKeyWarning785 = "soho: warning: spawn: fx worker 'fx' has no AI_GATEWAY_API_KEY; pass --env-from AI_GATEWAY_API_KEY or it opens on the fx sign-in screen"
-const fxSignInWarning785 = "soho: warning: spawn: fx worker 'fx' is on the fx sign-in screen; pass --env-from AI_GATEWAY_API_KEY to open past it, or complete sign-in in the worker terminal"
+// tautological. Neither warning may name --env-from (review F2): the
+// --env-from help forbids forwarding API keys, so the remedy is the pi
+// one — make the variable visible to the Herdr Core, or set
+// login_shell=on when the key lives in the login shell's profile.
+const fxGatewayKeyWarning785 = "soho: warning: spawn: fx worker 'fx' has no AI_GATEWAY_API_KEY; it opens on the fx sign-in screen unless you make AI_GATEWAY_API_KEY visible to the Herdr Core (export it in the environment where the Core starts) or set login_shell=on (soho config set login_shell on, or --user) when the key lives in the login shell's profile so the login shell loads it"
+const fxSignInWarning785 = "soho: warning: spawn: fx worker 'fx' is on the fx sign-in screen; make AI_GATEWAY_API_KEY visible to the Herdr Core (export it in the environment where the Core starts) or set login_shell=on (soho config set login_shell on, or --user) when the key lives in the login shell's profile so the login shell loads it; otherwise complete sign-in in the worker terminal"
 
 // fxReadRule785 answers the post-launch visible screen read with the given
 // screen text, the way the hc backend reads it (read <addr> --lines 0
@@ -99,13 +103,17 @@ func fxCoreProbeRule785(code int) fakecli.Rule {
 
 // fxAssertReadsAndProbe pins the hc call boundary of a key-checking spawn:
 // the session reads, the roster listing, the screen reads and the Core key
-// probe only — no run, connect, pane, tab, focus, keys or send verb, and no
-// herdr call.
+// probe in its exact argv shape only — no other exec, no run, connect,
+// pane, tab, focus, keys or send verb, and no herdr call.
 func fxAssertReadsAndProbe(t *testing.T, bin string, calls []fakecli.Call) {
 	t.Helper()
 	for _, c := range calls {
 		switch c.Argv[0] {
-		case "get", "ls", "kill", "rm", "read", "exec":
+		case "get", "ls", "kill", "rm", "read":
+		case "exec":
+			if !hcKeyProbeCall(c.Argv) {
+				t.Fatalf("hc exec outside the Core key probe shape: %q", c.Argv)
+			}
 		default:
 			t.Fatalf("hc call outside reads, cleanup and the key probe: %q", c.Argv)
 		}
@@ -394,5 +402,131 @@ func TestSoh785SilentForFxComposerScreen(t *testing.T) {
 	}
 	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
 		t.Fatalf("unexpected spawn result: %s", out.String())
+	}
+}
+
+func TestSoh785HcExecBoundaryAdmitsOnlyTheCoreKeyProbe(t *testing.T) {
+	// [F1] correction decision 4: the read-boundary check admits an exec
+	// call only when its argv is exactly the Core key probe piKeyProbeCore
+	// issues (pikey.go:102, absent exit piKeyCoreAbsent=97 at pikey.go:36);
+	// a different exec — any other script, another shell, another exit
+	// code, a missing or non-numeric timeout, extra arguments — fails the
+	// check.
+	probe := fakecli.Call{Argv: []string{"exec", "--timeout", "5", "sh", "-c", `test -n "${AI_GATEWAY_API_KEY:-}" && exit 0 || exit 97`}}
+	otherVarProbe := fakecli.Call{Argv: []string{"exec", "--timeout", "5", "sh", "-c", `test -n "${ANOTHER_KEY:-}" && exit 0 || exit 97`}}
+	if err := hcReadBoundaryError([]fakecli.Call{probe, otherVarProbe}); err != nil {
+		t.Fatalf("the Core key probe must stay inside the read boundary: %v", err)
+	}
+	bad := [][]string{
+		{"exec", "--timeout", "5", "sh", "-c", "echo AI_GATEWAY_API_KEY"},
+		{"exec", "sh", "-c", `test -n "${AI_GATEWAY_API_KEY:-}" && exit 0 || exit 97`},
+		{"exec", "--timeout", "five", "sh", "-c", `test -n "${AI_GATEWAY_API_KEY:-}" && exit 0 || exit 97`},
+		{"exec", "--timeout", "5", "sh", "-c", `test -n "${AI_GATEWAY_API_KEY:-}" && exit 0 || exit 0`},
+		{"exec", "--timeout", "5", "bash", "-c", `test -n "${AI_GATEWAY_API_KEY:-}" && exit 0 || exit 97`},
+		{"exec", "--timeout", "5", "sh", "-c", `test -n "${AI_GATEWAY_API_KEY:-}" && exit 0 || exit 97`, "extra"},
+		{"exec", "--timeout", "5", "sh", "-c", `test -n "${AI_GATEWAY_API_KEY}" && exit 0 || exit 97`},
+	}
+	for _, argv := range bad {
+		if err := hcReadBoundaryError([]fakecli.Call{{Argv: argv}}); err == nil {
+			t.Fatalf("exec %q must fail the read-boundary check", argv)
+		}
+	}
+}
+
+func TestSoh785KeyWarningsNeverNameEnvFrom(t *testing.T) {
+	// [F2] the settled remedy is the pi one (pikey.go's refusal): make the
+	// variable visible to the Herdr Core, or set login_shell=on when the
+	// key lives in the login shell's profile. The --env-from help forbids
+	// forwarding API keys, so no warning text may suggest the key handoff.
+	// Each warning is its own subtest: the two texts are separate anchors
+	// of the finding (fxkey.go's fxGatewayKeyMissingWarning and
+	// fxSignInScreenWarning), and one must not hide the other.
+	for _, tc := range []struct {
+		label string
+		text  string
+	}{
+		{"pre_launch", fxGatewayKeyMissingWarning("fx")},
+		{"sign_in", fxSignInScreenWarning("fx")},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			if strings.Contains(tc.text, "--env-from") {
+				t.Fatalf("%s warning names --env-from: %q", tc.label, tc.text)
+			}
+			if !strings.Contains(tc.text, fxGatewayKeyVariable) {
+				t.Fatalf("%s warning must name the variable: %q", tc.label, tc.text)
+			}
+			if !strings.Contains(tc.text, "Herdr Core") {
+				t.Fatalf("%s warning must name the Herdr Core remedy: %q", tc.label, tc.text)
+			}
+		})
+	}
+}
+
+func TestSoh785BlockedFxStartupGetsNoSignInWarning(t *testing.T) {
+	// [F3] an fx blocked at startup keeps its startup-blocked output: the
+	// sign-in gate stays out (!blocked), so no fx sign-in warning sits on
+	// top of the blocked warning. The screen rule answers the sign-in
+	// menu, so a gate that forgets !blocked would warn (review mutant M2).
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "fx", "fx")
+	stubbed := 0
+	stubPiKeyProbe(t, true, &stubbed)
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"blocked","msg":"Sign in required"}}`},
+		fxReadRule785(t, fxSignInScreen785),
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, out, stderr, calls := spawnHcExitWithConn(t, bin, []string{"fx", "--mcp", "none", "--model", "vercel/gpt-5", "--approvals", "auto"}, ctx, env, cwd, conn)
+	// [compat] the blocked outcome and its exit code are the pre-existing
+	// startup-blocked behavior; the sign-in gate changes neither.
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v, want exit 7 (blocked at startup)", exit)
+	}
+	if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
+		t.Fatalf("stdout missing blocked_at_startup: %q", out.String())
+	}
+	if strings.Contains(stderr.String(), "fx sign-in screen") {
+		t.Fatalf("stderr=%q, want no sign-in warning on a blocked fx start", stderr.String())
+	}
+	// Control: the blocked start still prints its own startup warning.
+	if !strings.Contains(stderr.String(), "blocked during startup") {
+		t.Fatalf("stderr=%q, want the startup-blocked warning", stderr.String())
+	}
+	fxAssertReadsAndProbe(t, bin, calls)
+	if n := fxProbeCalls(t, bin); n != 0 {
+		t.Fatalf("Core probe calls=%d, want none (the stub answered present)", n)
+	}
+}
+
+func TestSoh785KindsFxClauseNeverNamesEnvFrom(t *testing.T) {
+	// [F2] the kinds.md fx paragraph carries the same settled remedy as
+	// the two warnings and is an anchor of the same finding: it must not
+	// offer the --env-from handoff of the gateway key. The paragraph is
+	// kinds.md's only line naming the variable; this pins it so a
+	// regression to the handoff remedy fails a gate.
+	root := filepath.Join("..", "..")
+	data, err := os.ReadFile(filepath.Join(root, "skills", "soho", "references", "kinds.md"))
+	if err != nil {
+		t.Fatalf("read skills/soho/references/kinds.md: %v", err)
+	}
+	clause := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.Contains(line, fxGatewayKeyVariable) {
+			if clause != "" {
+				t.Fatalf("kinds.md names %s on more than one line", fxGatewayKeyVariable)
+			}
+			clause = line
+		}
+	}
+	if clause == "" {
+		t.Fatalf("kinds.md has no clause naming %s", fxGatewayKeyVariable)
+	}
+	if strings.Contains(clause, "--env-from") {
+		t.Fatalf("kinds.md fx clause names --env-from: %q", clause)
+	}
+	if !strings.Contains(clause, "Herdr Core") || !strings.Contains(clause, "login_shell=on") {
+		t.Fatalf("kinds.md fx clause must name the pi remedy (Herdr Core, login_shell=on): %q", clause)
 	}
 }

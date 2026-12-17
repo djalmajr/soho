@@ -13,7 +13,11 @@ import (
 // fresh fx worker whose effective provider is the gateway opens on its
 // sign-in menu when the variable is unreachable. SoHo only warns here —
 // never refuses, never prints or logs the key value, only its presence —
-// and names the --env-from handoff stage a admitted for fx as the remedy.
+// and names the same remedy the pi key warning names (pikey.go's
+// piKeyMissingRefusal): make the variable visible to the Herdr Core, or
+// set login_shell=on when the key lives in the login shell's profile. The
+// remedy never forwards the key with --env-from (the spawn help forbids
+// forwarding API keys).
 
 // fxGatewayKeyVariable is the environment variable the gateway provider
 // reads its key from.
@@ -21,16 +25,19 @@ const fxGatewayKeyVariable = "AI_GATEWAY_API_KEY"
 
 // fxGatewayKeyMissingWarning is the pre-launch warning line when the
 // variable is absent from the worker's effective environment. It names the
-// worker and the variable, never a value.
+// worker and the variable, never a value, and the remedy is the pi one:
+// make the variable visible to the Herdr Core, or set login_shell=on when
+// the key lives in the login shell's profile (fx is native-only, so the
+// Herdr Core is the only Core it can mean).
 func fxGatewayKeyMissingWarning(name string) string {
-	return fmt.Sprintf("spawn: fx worker '%s' has no %s; pass --env-from %s or it opens on the fx sign-in screen", name, fxGatewayKeyVariable, fxGatewayKeyVariable)
+	return fmt.Sprintf("spawn: fx worker '%s' has no %s; it opens on the fx sign-in screen unless you make %s visible to the Herdr Core (export it in the environment where the Core starts) or set login_shell=on (soho config set login_shell on, or --user) when the key lives in the login shell's profile so the login shell loads it", name, fxGatewayKeyVariable, fxGatewayKeyVariable)
 }
 
 // fxSignInScreenWarning is the post-launch warning line when the fresh
 // screen owns the fx sign-in menu. It names the same remedy as the
-// pre-launch warning.
+// pre-launch warning, plus the in-terminal alternative fx itself offers.
 func fxSignInScreenWarning(name string) string {
-	return fmt.Sprintf("spawn: fx worker '%s' is on the fx sign-in screen; pass --env-from %s to open past it, or complete sign-in in the worker terminal", name, fxGatewayKeyVariable)
+	return fmt.Sprintf("spawn: fx worker '%s' is on the fx sign-in screen; make %s visible to the Herdr Core (export it in the environment where the Core starts) or set login_shell=on (soho config set login_shell on, or --user) when the key lives in the login shell's profile so the login shell loads it; otherwise complete sign-in in the worker terminal", name, fxGatewayKeyVariable)
 }
 
 // fxEffectiveProvider returns the provider the merged launch argv names

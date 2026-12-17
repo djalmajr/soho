@@ -2399,7 +2399,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// on its sign-in menu. One bounded read of the fresh screen decides
 	// this gate, and a refusing verdict warns only — the spawn status and
 	// the exit code do not change, no key is ever sent, and the remedy
-	// names the --env-from handoff.
+	// names making the variable visible to the Herdr Core, or
+	// login_shell=on, the same remedy the pi key warning names.
 	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
 		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
 		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
