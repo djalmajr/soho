@@ -99,6 +99,12 @@ func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeader
 	if v := field(roster, 14); v != "" {
 		line.Set("effort", v)
 	}
+	// SOH-784: the verified effective effort of the worker, recorded only
+	// when the roster row carries the column; the requested effort above
+	// keeps its meaning.
+	if v := core.RosterEffortEffective(roster); v != "" {
+		line.Set("effort_effective", v)
+	}
 	if v := field(roster, 4); v != "" {
 		line.Set("family", v)
 	}
