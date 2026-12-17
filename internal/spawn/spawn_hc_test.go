@@ -552,6 +552,12 @@ func TestSpawnHcWorkersRunWithTheHerdrArgv(t *testing.T) {
 			rules := append(hcFixtureRules(),
 				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerStatus},
 			)
+			if tc.kind == "pi" {
+				// SOH-779: the fresh hc pi proves readiness through the pi
+				// footer on its own screen; the fixture answers the start
+				// read with it. The codex control takes no screen read.
+				rules = append(rules, fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")})
+			}
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
@@ -841,6 +847,10 @@ func TestSpawnHcPaneFlagIsIgnored(t *testing.T) {
 			cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "")
 			rules := append(hcFixtureRules(),
 				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+				// SOH-779: the fresh hc pi proves readiness through the pi
+				// footer on its own screen; the fixture answers the start
+				// read with it.
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
 			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
@@ -862,6 +872,9 @@ func TestSpawnHcNameTakenMovesToTheNextFreeSuffix(t *testing.T) {
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		// SOH-779: the fresh hc pi proves readiness through the pi footer on
+		// its own screen; the fixture answers the start read with it.
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
 	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
@@ -1603,6 +1616,9 @@ func TestSpawnHcOrchestratorRenameIsSkipped(t *testing.T) {
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "")
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		// SOH-779: the fresh hc pi proves readiness through the pi footer on
+		// its own screen; the fixture answers the start read with it.
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
 	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
@@ -2313,6 +2329,9 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		wantArgs := hcAgentArgs(t, "worker", res, ctx, env, cwd)
 		rules := append(hcFixtureRules(),
 			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+			// SOH-779: the fresh hc pi proves readiness through the pi footer
+			// on its own screen; the fixture answers the start read with it.
+			fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
 		)
 		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 			t.Fatal(err)
