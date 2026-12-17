@@ -144,6 +144,13 @@ var loopKeys = []string{"loop_detect_minutes"}
 // per-role value through dottedKeyRE.
 var hooksOffKeys = []string{"worker.hooks_off"}
 
+// pathPrependKeys is the SOH-781 worker.path_prepend key: a colon-separated
+// list of absolute directories the native Core backend prepends to the
+// worker's PATH at exec. Like hooksOffKeys it stays out of ConfigScalarKeys,
+// so `soho config` keeps the frozen listing order; config set and config get
+// accept it.
+var pathPrependKeys = []string{"worker.path_prepend"}
+
 // spawnRetryKeys is the SOH-571 spawn retry key. Like loopKeys it stays out
 // of ConfigScalarKeys, so `soho config` keeps the frozen listing order;
 // config set and config get accept it.
@@ -796,6 +803,11 @@ func ConfigKeyOk(key string) bool {
 		}
 	}
 	for _, scalar := range hooksOffKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range pathPrependKeys {
 		if scalar == key {
 			return true
 		}

@@ -1160,6 +1160,11 @@ type spawnOptions struct {
 	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
 	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
 	hooksOff string
+	// pathPrepend is the resolved worker.path_prepend value (SOH-781): the
+	// existing absolute directories the native Core backend prepends to the
+	// worker's PATH at exec; nil when the key is absent or not applied (the
+	// legacy transport and Windows warn instead).
+	pathPrepend []string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1439,6 +1444,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			platform.Die(message, 2)
 		}
 	}
+	// SOH-793: the owned codex app-server cannot load a profile, so a codex -p/--profile on transport=hc is refused here, before any terminal opens.
+	refuseCodexProfileOnHC(early.Kind, early.Lane, o.role, o.native, ctx, env, cwd)
 	warn := func(message string, ctx *core.Config, env platform.Env, command string) {
 		if !admissionOnly {
 			Warn(message, ctx, env, command)
@@ -1539,6 +1546,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// and the JSON keep the agent's own argv.
 	o.loginShell = resolveLoginShell(ctx, env, kind)
 	o.hooksOff = core.WorkerHooksOff(ctx, o.role, env)
+	// SOH-781: worker.path_prepend prepends absolute directories to the
+	// native worker's PATH at exec. Resolved and validated here, before any
+	// warning, reuse or terminal; the legacy transport and Windows warn once
+	// that the key is not applied.
+	o.pathPrepend = resolvePathPrepend(ctx, env, warn)
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -2161,6 +2173,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// managed; ordinary failures close the terminal before exiting.
 		if kind == "fx" {
 			armFxMcpHome(&o, sd)
+			warnFxGatewayKeyAbsent(&o, ctx, env, agentArgs) // SOH-785 stage b: warn before the launch, never refuse.
 		}
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
@@ -2408,6 +2421,18 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "pi" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
 		proofPiReadyStartup(svc, &o, sd, ctx, env)
 	}
+	// SOH-785 stage b: an fx worker without a reachable gateway key opens
+	// on its sign-in menu. One bounded read of the fresh screen decides
+	// this gate, and a refusing verdict warns only — the spawn status and
+	// the exit code do not change, no key is ever sent, and the remedy
+	// names making the variable visible to the Herdr Core, or
+	// login_shell=on, the same remedy the pi key warning names.
+	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
+		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
+		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
+			Warn(fxSignInScreenWarning(o.name), ctx, env, "spawn")
+		}
+	}
 	contextWindow := ""
 	if !blocked && kind == "grok" {
 		// context_window.grok opens the fresh grok with the requested window
@@ -2512,6 +2537,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	if effortEffective != "" {
 		out.Set("effort_effective", effortEffective)
+		// SOH-784: the footer-verified level joins the roster row this spawn
+		// appended, so dispatch and the settled metrics line can record where
+		// the worker actually runs; the requested effort keeps its own column.
+		core.RosterRecordEffortEffective(sd, o.name, effortEffective)
 	}
 	if o.modelCheckRan {
 		// SOH-548: the effective model of a fresh opencode that asked for
@@ -2922,10 +2951,24 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		// overrides leave the child unchanged, and the caller's whole
 		// environment never travels here.
 		overrides := o.launchProfile.EnvOverrides
+		var envFrom map[string]string
 		if o.envSnapshot != nil {
-			overrides = make(map[string]string, len(o.envSnapshot))
-			for name, value := range o.envSnapshot {
-				overrides[name] = value
+			if kind == "fx" {
+				// SOH-785 (F1): fx carries the --env-from snapshot on its
+				// own Start field. EnvOverrides stays the launch profile's
+				// own overrides (the private FX_HOME an --mcp none launch
+				// arms, among them), so the hc backend validates the
+				// profile channel alone and merges the snapshot into the
+				// child environment.
+				envFrom = make(map[string]string, len(o.envSnapshot))
+				for name, value := range o.envSnapshot {
+					envFrom[name] = value
+				}
+			} else {
+				overrides = make(map[string]string, len(o.envSnapshot))
+				for name, value := range o.envSnapshot {
+					overrides[name] = value
+				}
 			}
 		}
 		overrides = configDirOverrides(*o, kind, overrides)
@@ -2935,7 +2978,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvDrop: o.envDrop, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
 		}
