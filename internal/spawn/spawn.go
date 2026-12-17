@@ -1997,6 +1997,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	warnFreshSpawnModelOrigin(o, kind, modelSpec, lane, res, ctx, env, cwd, warn)
 	guardOpenCodeListedModel(&o, ctx, env, kind)
+	// SOH-779 stage a: warn (never refuse) when the resolved pi model is not
+	// listed under its own provider in pi's models.json, or is listed there
+	// without thinking levels while an effort was asked.
+	if kind == "pi" {
+		warnPiModelsJSON(&o, ctx, env, cwd, admissionOnly, warn)
+	}
 	if explainMismatch != nil {
 		explainMismatch()
 	}
