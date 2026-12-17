@@ -292,3 +292,28 @@ func mustGet(t *testing.T, obj *jsonjs.Object, key string) any {
 	}
 	return v
 }
+
+// Review F1 controls: the shipped defaults (panes, lanes) are never a user
+// value, and a key repeated in the project file is listed once.
+func TestSoh780DefaultsAndRepeatedProjectKeys(t *testing.T) {
+	t.Run("defaults are not user values", func(t *testing.T) {
+		env, repo := fixture(t)
+		write(t, filepath.Join(repo, ".agents", "soho.conf"), "panes=2\nlanes=off\n")
+		out, errOut := capture(t, func() { CmdRolesJSON(env, repo) })
+		if errOut != "" || !strings.Contains(out, `"config_overrides":[]`) {
+			t.Fatalf("defaults counted as user values: stderr=%q out=%s", errOut, out)
+		}
+	})
+	t.Run("repeated project key listed once", func(t *testing.T) {
+		env, repo := fixture(t)
+		write(t, platform.UserConfigPath(platform.Current(), env), "panes=6\n")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"), "panes=2\npanes=3\n")
+		out, errOut := capture(t, func() { CmdRolesJSON(env, repo) })
+		if errOut != "" {
+			t.Fatalf("stderr = %q", errOut)
+		}
+		if n := strings.Count(out, `"key":"panes"`); n != 1 {
+			t.Fatalf("panes listed %d times, want 1: %s", n, out)
+		}
+	})
+}
