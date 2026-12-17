@@ -686,6 +686,20 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	if !options.ReadOnly && !options.PathsOnly {
 		result.Warnings = append(result.Warnings, briefOracleWarnings(brief, body, aliases)...)
 	}
+	// SOH-775, SOH-776, SOH-777 and SOH-774: the brief-quality suggestions
+	// (lint_variants.go, lint_readonly_proof.go, lint_runner_proof.go and
+	// lint_gitleaks.go) — warnings only, never a refusal, strict included;
+	// brief_lint=off already returned above, and the same edit-role guard
+	// keeps read-only roles and amendments out. Each of the first three is
+	// silenced by its own line (Variants:, Read-only proof:, Runner proof:)
+	// with the SOH-758 grammar; the gitleaks suggestion is silenced by the
+	// brief mentioning gitleaks or by the tree carrying no gate.
+	if !options.ReadOnly && !options.PathsOnly {
+		result.Warnings = append(result.Warnings, briefVariantsWarnings(brief, body, aliases)...)
+		result.Warnings = append(result.Warnings, briefReadonlyProofWarnings(brief, body, aliases)...)
+		result.Warnings = append(result.Warnings, briefRunnerProofWarnings(brief, body, aliases)...)
+		result.Warnings = append(result.Warnings, briefGitleaksWarnings(brief, body, lintTree)...)
+	}
 	if !options.ReadOnly && !options.PathsOnly {
 		scopeWarnings, scopeMissing := scopeLint(brief, body, aliases, lintTree, env)
 		result.Warnings = append(result.Warnings, scopeWarnings...)
