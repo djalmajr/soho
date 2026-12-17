@@ -228,7 +228,14 @@ func TestSpawnEnvRefusalsBeforeEffects(t *testing.T) {
 					before := envFixtureState(t, state)
 					conn := newFakeSpawnRPCConn()
 					exit, out, stderr, calls := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
-					if exit == nil || exit.Code != 2 || exit.Msg != spawnEnvRefusal || exit.Friction {
+					// SOH-785: the unadmitted kinds refuse with the fixed
+					// message naming the kind; every other refusal keeps the
+					// value-free fixed message.
+					wantRefusal := spawnEnvRefusal
+					if mode == "opencode" || mode == "codex" {
+						wantRefusal = spawnEnvKindRefusal(mode)
+					}
+					if exit == nil || exit.Code != 2 || exit.Msg != wantRefusal || exit.Friction {
 						t.Fatalf("incorrect value-free refusal: %+v", exit)
 					}
 					if out.Len() != 0 || stderr.Len() != 0 || len(calls) != 0 || conn.getConnectCount() != 0 {
