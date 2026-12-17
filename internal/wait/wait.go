@@ -1368,7 +1368,7 @@ func jsonLine(value *jsonjs.Object) {
 	_, _ = platform.Stdout.Write([]byte(jsonjs.Stringify(value) + "\n"))
 }
 
-func emitUnwatched(agents []string, settled map[string]bool, timeoutMs float64) {
+func emitUnwatched(w waitWriter, agents []string, settled map[string]bool, timeoutMs float64) {
 	var unwatched []string
 	for _, agent := range agents {
 		if !settled[agent] {
@@ -1378,7 +1378,7 @@ func emitUnwatched(agents []string, settled map[string]bool, timeoutMs float64) 
 	if len(unwatched) > 0 {
 		args := append([]string{"soho", "wait"}, unwatched...)
 		args = append(args, "--wake", "--any", "--timeout", strconv.FormatInt(int64(timeoutMs), 10))
-		jsonLine(jsonjs.O("unwatched", stringsAny(unwatched), "rearm", strings.Join(args, " ")))
+		w.event(jsonjs.O("unwatched", stringsAny(unwatched), "rearm", strings.Join(args, " ")))
 	}
 }
 
@@ -1431,13 +1431,13 @@ func evidenceReferencesField(audit gittree.EvidenceAudit) *jsonjs.Object {
 // is passed as a value, so this package never imports cli; a nil matcher keeps
 // WaitFor's behavior exactly.
 func WaitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone bool, cwd string, matches gittree.GuardOriginMatcher) int {
-	return waitForWithGuardOrigin(agents, sd, ctx, env, timeoutMs, anyDone, false, cwd, matches)
+	return waitForWithGuardOrigin(agents, sd, ctx, env, timeoutMs, anyDone, false, cwd, matches, waitWriter{})
 }
 
 // waitFor is the wait loop with a nil origin matcher: the behavior guard
 // advisory stays silent.
 func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone, observe bool, cwd string) int {
-	return waitForWithGuardOrigin(agents, sd, ctx, env, timeoutMs, anyDone, observe, cwd, nil)
+	return waitForWithGuardOrigin(agents, sd, ctx, env, timeoutMs, anyDone, observe, cwd, nil, waitWriter{})
 }
 
 // waitForWithGuardOrigin is the wait loop. With observe (the child that
@@ -1446,8 +1446,10 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 // unsettled: only the observe line is printed, and no settling side effect
 // runs, so the orchestrator's own wait after the wake settles it with every
 // field. matches is used only by the writable, non-observe done settlement;
-// nil disables its advisory.
-func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone, observe bool, cwd string, matches gittree.GuardOriginMatcher) int {
+// nil disables its advisory. w is the output writer the caller built at flag
+// parsing (SOH-769): every stdout JSON line this loop prints goes through
+// it; the zero writer keeps today's detailed output byte for byte.
+func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone, observe bool, cwd string, matches gittree.GuardOriginMatcher, w waitWriter) int {
 	if observe {
 		stopSignals := armWakeSignals(agents, int64(timeoutMs), anyDone)
 		defer stopSignals()
@@ -1491,7 +1493,6 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			settledInPass[agent] = true
 		}
 	}
-	emit := jsonLine
 	jsonLine := func(line *jsonjs.Object) {
 		agent, _ := line.Get("agent")
 		count := 0
@@ -1503,7 +1504,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 		if count > 0 {
 			line.Set("idle_alerts", count)
 		}
-		emit(line)
+		w.line(line)
 	}
 	for {
 		pending := []string{}
@@ -1544,7 +1545,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					// The active assignment cannot be verified, or the policy is
 					// off or unreadable: terminal, like unavailable — a stale
 					// report never becomes done.
-					printCollaborationStatus(agent, cs, report)
+					printCollaborationStatus(w, agent, cs, report)
 					settle(agent)
 					if WaitRank(cs.code) > WaitRank(rc) {
 						rc = cs.code
@@ -1554,7 +1555,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					// Actionable: the orchestrator has to decide; the wait ends
 					// with 10, not with the timeout. An ordinary wait keeps the
 					// historical immediate return; --any finishes the pass first.
-					printCollaborationStatus(agent, cs, report)
+					printCollaborationStatus(w, agent, cs, report)
 					settle(agent)
 					if !anyDone {
 						return 10
@@ -1565,7 +1566,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					// preparing, reviewing and fixing stay pending under the
 					// existing timeout; each phase change is reported once.
 					if seenCollab[agent] != cs.assign.Phase {
-						printCollaborationStatus(agent, cs, report)
+						printCollaborationStatus(w, agent, cs, report)
 						seenCollab[agent] = cs.assign.Phase
 					}
 					last[agent] = "collaborating"
@@ -2068,7 +2069,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			}
 		}
 		if anyDone && len(settledInPass) > 0 {
-			emitUnwatched(agents, settledInPass, timeoutMs)
+			emitUnwatched(w, agents, settledInPass, timeoutMs)
 			if actionableCollaboration {
 				return 10
 			}
@@ -2523,6 +2524,10 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 	wake := false
 	add := false
 	observe := false
+	// SOH-769: the output format is parsed once, with the other wait flags,
+	// and becomes the process output state (waitWriter) the emit seams hold;
+	// an invalid value exits 2 here, before any wait runs.
+	format := ""
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		switch arg {
@@ -2549,6 +2554,15 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 			add = true
 		case "--observe":
 			observe = true
+		case "--format":
+			if i+1 >= len(argv) {
+				core.DieFriction("wait: --format expects a value", 2, "", "wait")
+			}
+			format = argv[i+1]
+			if format != "concise" && format != "detailed" {
+				core.DieFriction("wait: --format must be concise or detailed", 2, "", "wait")
+			}
+			i++
 		default:
 			if strings.HasPrefix(arg, "--") {
 				core.DieFriction("wait: unknown option "+arg, 2, "", "wait")
@@ -2617,7 +2631,7 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 	if wake {
 		return cmdWake(agents, timeout, any, add, ctx, env, cwd, sd)
 	}
-	return waitForWithGuardOrigin(agents, sd, ctx, env, timeout, any, observe, cwd, matches)
+	return waitForWithGuardOrigin(agents, sd, ctx, env, timeout, any, observe, cwd, matches, waitWriter{format: format})
 }
 
 // WorkerCwdStat is the filesystem boundary for cwd checks, injectable in tests.

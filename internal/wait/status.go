@@ -123,6 +123,13 @@ func laneVisibleNames(sd string, ctx *core.Config, env platform.Env, cwd string)
 }
 
 func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
+	// SOH-769: status takes no --format — its line is already one short
+	// line — and the flag is a usage error, never a silent ignore.
+	for _, arg := range argv {
+		if arg == "--format" || strings.HasPrefix(arg, "--format=") {
+			core.DieFriction("status: takes no --format: the status line is already one short line", 2, "", "status")
+		}
+	}
 	sd, exists := core.StateDirExisting(ctx, env, cwd)
 	if exists {
 		sd = core.StateDirInitExisting(ctx, env, cwd, sd)
@@ -1174,10 +1181,6 @@ func lastEventDelivery(a *collaboration.Assignment) string {
 	return a.Events[len(a.Events)-1].Delivery
 }
 
-// collaborationStatusLine builds the collaboration line in the JSON form
-// the decision asks for, with the stale report carried as an artifact
-// only: the active line names the assignment, phase, round, revision and
-// the last delivery; the failures carry the cause.
 // snapshotRowFor adapts the inspection's acquired roster snapshot to the
 // row lookup the collaboration participant checks take: the row the
 // snapshot recorded for the name, or no row (the same registration
@@ -1193,21 +1196,35 @@ func snapshotRowFor(source *core.SessionSource) func(name string) []string {
 	}
 }
 
-func collaborationStatusLine(agent string, cs collaborationState, report string) string {
+// collaborationStatusObject builds the collaboration line in the JSON form
+// the decision asks for, with the stale report carried as an artifact
+// only: the active line names the assignment, phase, round, revision and
+// the last delivery; the failures carry the cause. It is the object form
+// the wait path hands to its writer; the status path prints the string
+// form of the same object.
+func collaborationStatusObject(agent string, cs collaborationState, report string) *jsonjs.Object {
 	switch cs.state {
 	case "collaborating":
-		return statusJsonLine(agent, "collaborating", report, "assignment", cs.assign.ID, "phase", cs.assign.Phase, "round", cs.assign.Round, "revision", cs.assign.Revision, "delivery", cs.delivery)
+		return jsonjs.O("agent", agent, "status", "collaborating", "report", report, "assignment", cs.assign.ID, "phase", cs.assign.Phase, "round", cs.assign.Round, "revision", cs.assign.Revision, "delivery", cs.delivery)
 	case "collaboration-unavailable":
-		return statusJsonLine(agent, "collaboration-unavailable", report, "cause", cs.cause)
+		return jsonjs.O("agent", agent, "status", "collaboration-unavailable", "report", report, "cause", cs.cause)
 	default:
-		return statusJsonLine(agent, "collaboration-disabled", report, "cause", cs.cause)
+		return jsonjs.O("agent", agent, "status", "collaboration-disabled", "report", report, "cause", cs.cause)
 	}
 }
 
-// printCollaborationStatus prints the collaboration line through the
-// shared builder (the status and wait paths print the same JSON).
-func printCollaborationStatus(agent string, cs collaborationState, report string) {
-	_, _ = platform.Stdout.Write([]byte(collaborationStatusLine(agent, cs, report)))
+// collaborationStatusLine is the string form of the collaboration line, the
+// serialization of collaborationStatusObject: the status path prints it
+// directly (status takes no --format), byte for byte as always.
+func collaborationStatusLine(agent string, cs collaborationState, report string) string {
+	return jsonjs.Stringify(collaborationStatusObject(agent, cs, report)) + "\n"
+}
+
+// printCollaborationStatus prints the collaboration line through the wait
+// writer (SOH-769): the wait loop's single emitter, concise projection
+// included, instead of a side-channel print of the string form.
+func printCollaborationStatus(w waitWriter, agent string, cs collaborationState, report string) {
+	w.line(collaborationStatusObject(agent, cs, report))
 }
 
 // CollaborationView is the read-only collaboration inspection shared by
