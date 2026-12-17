@@ -582,9 +582,17 @@ func rolesJSONArray(rows []roleTableRow) []any {
 
 // CmdRolesJSON prints the roles table as one compact JSON object on one
 // line (the plugin's read): the same roles, order and values as the text
-// table, with the empty values as "" (the "-" cells are text-only).
+// table, with the empty values as "" (the "-" cells are text-only). The
+// additive SOH-780 config_overrides field follows the roles field: one
+// object per project-layer key of the override families that hides a
+// user-layer value, and an empty list when none is hidden. The roles field,
+// its values and its key order stay exactly as they are.
 func CmdRolesJSON(env platform.Env, cwd string) {
-	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("roles", rolesJSONArray(collectRoles(nil, env, cwd)))))
+	loaded := LoadConfig(env, cwd)
+	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O(
+		"roles", rolesJSONArray(collectRoles(&loaded, env, cwd)),
+		"config_overrides", configOverridesJSON(&loaded),
+	)))
 }
 
 // RoleDeclaredReadOnly reports an explicit mode: read-only while preserving
