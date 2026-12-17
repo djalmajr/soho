@@ -24,6 +24,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/hc"
 	"github.com/djalmajr/soho/internal/platform"
+	setupcmd "github.com/djalmajr/soho/internal/setup"
 	"github.com/djalmajr/soho/internal/validation"
 )
 
@@ -48,7 +49,9 @@ const (
 var validationPathWrappers = map[string]bool{"env": true, "exec": true, "sudo": true}
 
 // validationPathBuiltins are the shell builtins a command may lead with: a
-// token of this set names no program on the PATH (decision 1).
+// token of this set names no program on the PATH (decision 1) and ends the
+// scan — the command is not checked and draws no warning (correction round
+// decision 5).
 var validationPathBuiltins = map[string]bool{"cd": true, "test": true, "[": true, "echo": true, "true": true, "set": true}
 
 // workerCorePathProbe reads the Core environment PATH through one bounded
@@ -78,8 +81,13 @@ var workerCorePathProbe = func(env platform.Env) (string, bool) {
 // apply the key. When that PATH cannot be obtained it prints one line and
 // checks nothing. No VALIDATION.md, no command layer and a template
 // placeholder print nothing; a file this check cannot read prints nothing —
-// the VALIDATION.md check above carries the file's own warning.
+// the VALIDATION.md check above carries the file's own warning. Under a
+// local setup the check is silent too, following the other VALIDATION.md
+// checks (correction round decision 6).
 func doctorValidationPath(ctx *core.Config, env platform.Env, cwd string, s *Say) {
+	if validationPathLocalSetup(ctx, env, cwd) {
+		return
+	}
 	file, err := platform.OpenRegularFile(filepath.Join(platform.ProjectRoot(env, cwd), "VALIDATION.md"))
 	if err != nil {
 		return
@@ -148,6 +156,18 @@ func workerValidationEnv(ctx *core.Config, env platform.Env) (platform.Env, bool
 	return envWithPath(env, nil, callerPath), true
 }
 
+// validationPathLocalSetup is the local-setup decision the doctor's setup
+// checks take (doctorSetupMemo.local, validation.go): an explicit
+// setup_target=local, or a local setup written because the repository
+// tracks no soho file. Under it this check is silent too — no program
+// warning and no unavailable line (correction round decision 6). The run's
+// memo cannot be shared with the three setup checks because the call site
+// lives outside this file, so the decision is recomputed here.
+func validationPathLocalSetup(ctx *core.Config, env platform.Env, cwd string) bool {
+	root := platform.ProjectRoot(env, cwd)
+	return core.Cfg(ctx, "setup_target", "canonical", env) == "local" || setupcmd.ImplicitLocalSetupInEffect(root, ctx, env)
+}
+
 // envWithPath returns a copy of env whose PATH is the prepend directories
 // followed by the base PATH, joined with the platform separator.
 func envWithPath(env platform.Env, prepend []string, basePath string) platform.Env {
@@ -194,15 +214,20 @@ func validationPathPrependDirs(ctx *core.Config, env platform.Env) []string {
 }
 
 // validationPathFirstProgram returns the first program token of a command
-// (decision 1): leading VAR=value assignments, the env/exec/sudo wrappers,
-// the shell builtins of the list and option tokens are skipped; the first
-// token that is none of those is the program — a token with a "/" is the
-// path the caller wrote, everything else is looked up on the worker PATH. A
-// command that carries no such token — empty, or only assignments, wrappers,
-// builtins and options — has no program to check and returns "".
+// (decision 1): leading VAR=value assignments, the env/exec/sudo wrappers
+// and option tokens are skipped; the first token that is none of those is
+// the program — a token with a "/" is the path the caller wrote, everything
+// else is looked up on the worker PATH. A builtin token ends the scan: the
+// command is not checked and draws no warning (correction round decision 5,
+// so `echo ok` is silent and its operand is never looked up). A command
+// that carries no program token — empty, or only assignments, wrappers,
+// options and a builtin — has no program to check and returns "".
 func validationPathFirstProgram(command string) string {
 	for _, token := range strings.Fields(command) {
-		if isValidationPathAssignment(token) || validationPathWrappers[token] || validationPathBuiltins[token] || strings.HasPrefix(token, "-") {
+		if validationPathBuiltins[token] {
+			return ""
+		}
+		if isValidationPathAssignment(token) || validationPathWrappers[token] || strings.HasPrefix(token, "-") {
 			continue
 		}
 		return token

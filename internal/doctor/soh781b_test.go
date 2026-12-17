@@ -153,6 +153,24 @@ func TestSoh781WrapperTokensAndDedupe(t *testing.T) {
 	}
 }
 
+// TestSoh781BuiltinFirstTokenEndsScan covers correction round decision 5: a
+// command whose first program token is a shell builtin is not checked and
+// draws no warning — `echo ok` is silent, and the operand after the builtin
+// is never looked up. The operand rows are the discriminating case: under a
+// scan that skips the builtin and continues, they warn about the operand.
+func TestSoh781BuiltinFirstTokenEndsScan(t *testing.T) {
+	env, root, _ := soh781bFixture(t)
+	soh781bWriteValidation(t, root, "## Test layers\n"+
+		"- unit: `echo ok`\n"+
+		"- integration: `echo soh781-operand-tool ok`\n"+
+		"- contract: `env echo soh781-env-operand`\n"+
+		"- e2e: `cd "+filepath.ToSlash(root)+"`\n"+
+		"- mutation: `[ -f "+filepath.ToSlash(root)+"/VALIDATION.md ]`\n")
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("builtin lines = %q, want none", got)
+	}
+}
+
 // TestSoh781PathPrependMakesProgramSilent covers E2: under transport=hc the
 // worker PATH is the probed Core PATH with worker.path_prepend in front; a
 // program found only in a prepend directory is silent, and without the key
@@ -268,6 +286,42 @@ func TestSoh781NoValidationPrintsNothing(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("the check computed the worker PATH %d times without a command layer, want 0", calls)
+	}
+}
+
+// TestSoh781SilentUnderSetupTargetLocal covers correction round decision 6:
+// under setup_target=local the new check is silent too, following the other
+// VALIDATION.md checks — no program warning on the legacy transport and no
+// unavailable line under hc with a failing probe, which also proves the gate
+// precedes the worker PATH computation. The control is the same root without
+// the key.
+func TestSoh781SilentUnderSetupTargetLocal(t *testing.T) {
+	env, root, _ := soh781bFixture(t)
+	soh781bWriteValidation(t, root, "## Test layers\n- unit: `soh781-any-tool test`\n- integration: n/a: none\n- contract: n/a: none\n- e2e: n/a: none\n- mutation: n/a: none\n")
+	want := soh781Warn("unit", "soh781-any-tool")
+
+	// legacy: the missing program would warn without the key.
+	env["SOHO_SETUP_TARGET"] = "local"
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("setup_target=local lines = %q, want none", got)
+	}
+
+	// hc, the probe fails: still silent — the unavailable line stays quiet.
+	env["SOHO_TRANSPORT"] = "hc"
+	calls := 0
+	stubWorkerCorePath(t, "", false, &calls)
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("setup_target=local hc lines = %q, want none", got)
+	}
+	if calls != 0 {
+		t.Fatalf("the local gate computed the worker PATH %d times, want 0", calls)
+	}
+
+	// Control: without the key, the same root warns.
+	delete(env, "SOHO_TRANSPORT")
+	delete(env, "SOHO_SETUP_TARGET")
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != want {
+		t.Fatalf("control lines = %q, want %q", got, want)
 	}
 }
 
