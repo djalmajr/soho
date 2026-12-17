@@ -63,6 +63,14 @@ func TestSoh761InheritCommentFilterVariants(t *testing.T) {
 			[]string{"<!-->"},
 		},
 		{
+			// Correction review F1: several closed comments in a row are
+			// all split off before the entry.
+			"several leading single line comments then entry",
+			"<!-- a --> <!-- b --> src\n",
+			[]string{"- src"},
+			[]string{"<!--"},
+		},
+		{
 			// Correction round F1, Settled decision 3 as written: a
 			// single-line comment closes on the line and the rest is
 			// re-parsed as an entry (bulleted form).
