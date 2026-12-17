@@ -121,7 +121,10 @@ func setupWriteBlock(file, variant string) string {
 
 func setupWriteHooks(file string, guards ...bool) bool {
 	content := readOrRefuse(file, false)
-	merged := claudeSettingsHooksResult(content, len(guards) > 0 && guards[0])
+	merged := setuptext.SettingsHooksResult(content)
+	if len(guards) > 0 && guards[0] {
+		merged = setuptext.SettingsHooksGuardedResult(content)
+	}
 	if merged == nil {
 		platform.DieFriction("could not merge hooks into "+file, 4)
 	}
@@ -209,7 +212,10 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 	settings := claudeSettingsPath(root, local)
 	if local {
 		old := readOrRefuse(settings, false)
-		next := claudeSettingsHooksResult(old, guard)
+		next := setuptext.SettingsHooksResult(old)
+		if guard {
+			next = setuptext.SettingsHooksGuardedResult(old)
+		}
 		skipped := trackedLocalChange(root, claudeLocalHookRel, env, old, next, cache)
 		changed := false
 		if !skipped {
@@ -228,7 +234,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 		}
 	} else {
 		before := readOrRefuse(settings, false)
-		if claudeSettingsHooksResult(before, false) == nil {
+		if setuptext.SettingsHooksResult(before) == nil {
 			platform.DieFriction("could not merge hooks into "+settings, 4)
 		}
 		after, note := canonicalClaudeHooks(root, before, false, guard)
@@ -759,7 +765,10 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				}
 			} else {
 				before := readOrRefuse(settings, false)
-				after = claudeSettingsHooksResult(before, guard)
+				after = setuptext.SettingsHooksResult(before)
+				if guard {
+					after = setuptext.SettingsHooksGuardedResult(before)
+				}
 				skippedLocalHooks = trackedLocalChange(root, claudeLocalHookRel, env, before, after, cache)
 				if skippedLocalHooks {
 					printSharedHooksDestinationSkipped(root, env, cache)
@@ -926,7 +935,7 @@ func setupPreflight(root string, ctx *core.Config, env platform.Env, cwd string,
 	if hooks {
 		settings := claudeSettingsPath(root, modeLocal)
 		old := readOrRefuse(settings, false)
-		if claudeSettingsHooksResult(old, false) == nil && !(modeLocal && protectedLocalFile(root, claudeLocalHookRel, env, cache)) {
+		if setuptext.SettingsHooksResult(old) == nil && !(modeLocal && protectedLocalFile(root, claudeLocalHookRel, env, cache)) {
 			platform.DieFriction("could not merge hooks into "+settings, 4)
 		}
 		if !modeLocal {

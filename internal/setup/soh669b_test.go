@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/setuptext"
 )
 
 // feedbackRowCount counts every feedback hook entry of either recognized
@@ -144,7 +145,7 @@ func TestSoh669GuardHooksWrapFeedbackHook(t *testing.T) {
 	}
 	file := filepath.Join(root, ".claude", "settings.json")
 	raw := mustReadFile(t, file)
-	if n := strings.Count(decodeHookText(t, []byte(raw)), claudeGuardedHookFeedbackCommand+"\n"); n != 1 {
+	if n := strings.Count(decodeHookText(t, []byte(raw)), setuptext.GuardedHookFeedback()+"\n"); n != 1 {
 		t.Fatalf("guarded setup: guarded feedback rows = %d, want 1:\n%s", n, raw)
 	}
 	if n := feedbackRowCount(t, []byte(raw)); n != 1 {
@@ -181,7 +182,7 @@ func TestSoh669GuardToggleReplacesInPlace(t *testing.T) {
 		t.Fatalf("guarded setup: %d %s %s", code, out, msg)
 	}
 	raw := mustReadFile(t, filepath.Join(root, ".claude", "settings.json"))
-	if n := strings.Count(decodeHookText(t, []byte(raw)), claudeGuardedHookFeedbackCommand+"\n"); n != 1 {
+	if n := strings.Count(decodeHookText(t, []byte(raw)), setuptext.GuardedHookFeedback()+"\n"); n != 1 {
 		t.Fatalf("guarded setup: guarded feedback rows = %d, want 1:\n%s", n, raw)
 	}
 	if n := feedbackRowCount(t, []byte(raw)); n != 1 {
@@ -198,7 +199,7 @@ func TestSoh669RerunReplacesNeverDuplicates(t *testing.T) {
 	root, env, ctx := codexSetupFixture(t)
 	seed := "{\"hooks\":{\"PostToolUse\":[" +
 		"{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}," +
-		"{\"hooks\":[{\"type\":\"command\",\"command\":\"" + claudeGuardedHookFeedbackCommand + "\"}]}]}}\n"
+		"{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.GuardedHookFeedback() + "\"}]}]}}\n"
 	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", seed)
 	if code, out, msg := runSetupWrite(nil, ctx, env, root); code != 0 {
 		t.Fatalf("setup: %d %s %s", code, out, msg)
@@ -222,14 +223,14 @@ func TestSoh669RecognizedFeedbackCommands(t *testing.T) {
 		}
 		return false
 	}
-	if !has(claudeHookFeedbackCommand) || !has(claudeGuardedHookFeedbackCommand) {
+	if !has(setuptext.SetupHookFeedback()) || !has(setuptext.GuardedHookFeedback()) {
 		t.Fatalf("recognizedSohoCommands(PostToolUse) = %q, want both feedback forms", known)
 	}
-	plain := []any{jsonjsRowWithCommand(claudeHookFeedbackCommand, "echo user")}
+	plain := []any{jsonjsRowWithCommand(setuptext.SetupHookFeedback(), "echo user")}
 	if !rowsContainSoho(plain, known) {
 		t.Fatal("rowsContainSoho does not recognize the plain feedback command")
 	}
-	guarded := []any{jsonjsRowWithCommand(claudeGuardedHookFeedbackCommand)}
+	guarded := []any{jsonjsRowWithCommand(setuptext.GuardedHookFeedback())}
 	if !rowsContainSoho(guarded, known) {
 		t.Fatal("rowsContainSoho does not recognize the guarded feedback command")
 	}
@@ -254,7 +255,7 @@ func TestSoh669SharedMigrationDropsFeedbackRow(t *testing.T) {
 	root := t.TempDir()
 	seed := "{\"hooks\":{\"PostToolUse\":[" +
 		"{\"matcher\":\"m\",\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"},{\"type\":\"command\",\"command\":\"echo user hook\"}]}," +
-		"{\"hooks\":[{\"type\":\"command\",\"command\":\"" + claudeGuardedHookFeedbackCommand + "\"}]}" +
+		"{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.GuardedHookFeedback() + "\"}]}" +
 		"]}}\n"
 	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", seed)
 	file, after := sharedHooksMigration(root)
@@ -305,10 +306,10 @@ func TestSoh669RefusesMalformedPostToolUse(t *testing.T) {
 		"{\"hooks\":{\"PostToolUse\":[{\"hooks\":[{\"command\":42}]}]}}\n",
 	}
 	for _, content := range bad {
-		if got := claudeSettingsHooksResult(&content, false); got != nil {
+		if got := setuptext.SettingsHooksResult(&content); got != nil {
 			t.Fatalf("merge accepted a malformed PostToolUse: %s -> %s", content, *got)
 		}
-		if got := claudeSettingsHooksResult(&content, true); got != nil {
+		if got := setuptext.SettingsHooksGuardedResult(&content); got != nil {
 			t.Fatalf("guarded merge accepted a malformed PostToolUse: %s -> %s", content, *got)
 		}
 	}
@@ -334,39 +335,41 @@ func TestSoh669RefusesMalformedPostToolUse(t *testing.T) {
 	}
 }
 
-// TestSoh669FeedbackMergeIsIdempotentAtTheMergeLayer pins the merge itself:
-// feeding the merge its own output returns it byte for byte, in both guard
-// forms, and the guarded merge over an unguarded file upgrades in place.
+// TestSoh669FeedbackMergeIsIdempotentAtTheMergeLayer pins the single-source
+// merge itself (setuptext.SettingsHooksResult after SOH-669 stage b's
+// correction): feeding the merge its own output returns it byte for byte,
+// in both guard forms, and the guarded merge over an unguarded file
+// upgrades in place.
 func TestSoh669FeedbackMergeIsIdempotentAtTheMergeLayer(t *testing.T) {
 	var content *string
-	once := claudeSettingsHooksResult(content, false)
+	once := setuptext.SettingsHooksResult(content)
 	if once == nil {
 		t.Fatal("merge of an empty file refused")
 	}
-	twice := claudeSettingsHooksResult(once, false)
+	twice := setuptext.SettingsHooksResult(once)
 	if twice == nil || *twice != *once {
 		t.Fatalf("merge is not idempotent:\n%s\n---\n%s", *once, *twice)
 	}
-	guarded := claudeSettingsHooksResult(once, true)
-	if guarded == nil || strings.Count(decodeHookText(t, []byte(*guarded)), claudeGuardedHookFeedbackCommand+"\n") != 1 {
+	guarded := setuptext.SettingsHooksGuardedResult(once)
+	if guarded == nil || strings.Count(decodeHookText(t, []byte(*guarded)), setuptext.GuardedHookFeedback()+"\n") != 1 {
 		t.Fatalf("guarded merge did not carry one guarded feedback row:\n%s", *guarded)
 	}
-	if strings.Count(decodeHookText(t, []byte(*guarded)), "\n"+claudeHookFeedbackCommand+"\n") != 0 {
+	if strings.Count(decodeHookText(t, []byte(*guarded)), "\n"+setuptext.SetupHookFeedback()+"\n") != 0 {
 		t.Fatalf("guarded merge stacked a plain feedback row:\n%s", *guarded)
 	}
-	again := claudeSettingsHooksResult(guarded, true)
+	again := setuptext.SettingsHooksGuardedResult(guarded)
 	if again == nil || *again != *guarded {
 		t.Fatalf("guarded merge is not idempotent:\n%s\n---\n%s", *guarded, *again)
 	}
 	// The unguarded merge over the guarded file keeps the guarded form, as
 	// the setuptext merge keeps the guarded reminder and doctor.
-	kept := claudeSettingsHooksResult(guarded, false)
+	kept := setuptext.SettingsHooksResult(guarded)
 	if kept == nil || *kept != *guarded {
 		t.Fatalf("unguarded merge downgraded the guarded row:\n%s\n---\n%s", *guarded, *kept)
 	}
 	// The refusal the setuptext merge names stays the writer's refusal.
 	invalid := "invalid JSON"
-	if claudeSettingsHooksResult(&invalid, false) != nil {
+	if setuptext.SettingsHooksResult(&invalid) != nil {
 		t.Fatal("merge accepted invalid JSON")
 	}
 }

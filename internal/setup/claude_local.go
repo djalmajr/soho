@@ -26,14 +26,6 @@ const claudeDuplicateHooksWarning = "warning: soho hooks run twice; remove the d
 
 var claudeHookEvents = []string{"UserPromptSubmit", "SessionStart", "PostToolUse"}
 
-// The feedback hook (SOH-669) is the native 'soho hook feedback'
-// subcommand, registered as the Claude PostToolUse hook beside the
-// UserPromptSubmit reminder and the SessionStart doctor. The guarded
-// variant carries the same availability guard setuptext builds for the
-// other hooks; both forms are the exact commands the merge recognizes.
-const claudeHookFeedbackCommand = "soho hook feedback"
-const claudeGuardedHookFeedbackCommand = "sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook feedback'"
-
 // claudeHookMaskFull is the mask with every managed event's bit set.
 func claudeHookMaskFull() uint8 {
 	var mask uint8
@@ -75,7 +67,10 @@ func claudeHookMask(content *string) uint8 {
 // canonicalClaudeHooks computes the same merge for plan, preflight and write.
 // A duplicate event requires manual repair; never rewrite either file then.
 func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool) (after *string, note string) {
-	merged := claudeSettingsHooksResult(before, len(guards) > 0 && guards[0])
+	merged := setuptext.SettingsHooksResult(before)
+	if len(guards) > 0 && guards[0] {
+		merged = setuptext.SettingsHooksGuardedResult(before)
+	}
 	if merged == nil {
 		return nil, ""
 	}
@@ -120,142 +115,6 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 	}
 	text := jsonjs.StringifyIndent(doc, 2) + "\n"
 	return &text, claudeLocalHooksNote
-}
-
-// claudeSettingsHooksResult is the Claude settings merge of this package:
-// the setuptext merge of the UserPromptSubmit reminder and the SessionStart
-// doctor, plus the PostToolUse feedback hook (SOH-669), with the same rules
-// the setuptext merge applies to its own events: idempotent replacement of
-// the recognized soho commands, every foreign row, member and order
-// preserved, a row leaves only when its last command was soho's, and a
-// guarded command survives an unguarded merge. It returns nil exactly when
-// the setuptext merge refuses the file or the PostToolUse rows cannot be
-// merged.
-func claudeSettingsHooksResult(content *string, guard bool) *string {
-	var merged *string
-	if guard {
-		merged = setuptext.SettingsHooksGuardedResult(content)
-	} else {
-		merged = setuptext.SettingsHooksResult(content)
-	}
-	if merged == nil {
-		return nil
-	}
-	parsed, err := jsonjs.Parse([]byte(*merged))
-	if err != nil {
-		return nil
-	}
-	doc, ok := parsed.(*jsonjs.Object)
-	if !ok {
-		return nil
-	}
-	hooksValue, _ := doc.Get("hooks")
-	hooks, ok := hooksValue.(*jsonjs.Object)
-	if !ok {
-		return nil
-	}
-	if !putClaudeFeedbackHook(hooks, guard) {
-		return nil
-	}
-	text := jsonjs.StringifyIndent(doc, 2) + "\n"
-	return &text
-}
-
-// putClaudeFeedbackHook merges the PostToolUse feedback row into the hooks
-// object with the rules the setuptext merge applies to one event: a
-// recognized soho command (the plain or the guarded feedback command) is
-// replaced in place by the generated row's command instead of stacking, so
-// a rerun is idempotent; a guarded command survives an unguarded merge, as
-// the setuptext merge keeps the guarded reminder and doctor; every foreign
-// entry keeps its place, its other members and its order; a second
-// recognized entry is dropped instead of stacked; a row leaves only when
-// its last command was soho's; and a missing event gains one row at the
-// end. A non-array event, a non-object row or a non-text command refuses
-// the merge, as the setuptext merge refuses them in its own events.
-func putClaudeFeedbackHook(hooks *jsonjs.Object, guard bool) bool {
-	command := claudeHookFeedbackCommand
-	if guard {
-		command = claudeGuardedHookFeedbackCommand
-	}
-	known := recognizedSohoCommands("PostToolUse")
-	value, exists := hooks.Get("PostToolUse")
-	if !exists || value == nil || isFalseValue(value) {
-		value = []any{}
-	}
-	entries, ok := value.([]any)
-	if !ok {
-		return false
-	}
-	kept := make([]any, 0, len(entries)+1)
-	placed := false
-	for _, entry := range entries {
-		if entry == nil {
-			kept = append(kept, entry)
-			continue
-		}
-		object, ok := entry.(*jsonjs.Object)
-		if !ok {
-			return false
-		}
-		hooksValue, hasHooks := object.Get("hooks")
-		if !hasHooks || hooksValue == nil || isFalseValue(hooksValue) {
-			kept = append(kept, entry)
-			continue
-		}
-		list, ok := hooksValue.([]any)
-		if !ok {
-			return false
-		}
-		filtered := make([]any, 0, len(list))
-		changed := false
-		for _, item := range list {
-			h, ok := item.(*jsonjs.Object)
-			if !ok {
-				filtered = append(filtered, item)
-				continue
-			}
-			c, _ := h.Get("command")
-			if c == nil || isFalseValue(c) || jsonjs.IsUndefined(c) {
-				c = ""
-			}
-			text, ok := c.(string)
-			if !ok {
-				return false
-			}
-			owned := false
-			for _, k := range known {
-				if setuptext.HookCommandMatches(text, k) {
-					owned = true
-					break
-				}
-			}
-			if !owned {
-				filtered = append(filtered, item)
-				continue
-			}
-			changed = true
-			if !placed {
-				// A guarded command survives an unguarded merge: the setuptext
-				// merge keeps the guarded reminder and doctor as they are.
-				if guard || !setuptext.HookCommandMatches(text, claudeGuardedHookFeedbackCommand) {
-					h.Set("command", command)
-				}
-				filtered = append(filtered, item)
-				placed = true
-			}
-		}
-		if !changed {
-			kept = append(kept, entry)
-		} else if len(filtered) > 0 {
-			object.Set("hooks", filtered)
-			kept = append(kept, entry)
-		}
-	}
-	if !placed {
-		kept = append(kept, jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", command)}))
-	}
-	hooks.Set("PostToolUse", kept)
-	return true
 }
 
 // HookFileAction is what a hooks refresh does to one managed file, per the
@@ -312,12 +171,11 @@ func PreviewHooks(env platform.Env, root string, local bool, cache *SetupTrackin
 }
 
 // previewHooksSettings is the writer's decision for the selected Claude
-// settings file. Local mode uses the same claudeSettingsHooksResult merge
-// the local writer performs; canonical mode uses canonicalClaudeHooks,
-// including the split that keeps locally managed events out of the shared
-// file. A missing file is one the refresh creates, so it counts as a write.
-// A file that cannot be read or merged is refused with the writer's own
-// reason.
+// settings file. Local mode uses the same setuptext merge the local writer
+// performs; canonical mode uses canonicalClaudeHooks, including the split
+// that keeps locally managed events out of the shared file. A missing file
+// is one the refresh creates, so it counts as a write. A file that cannot
+// be read or merged is refused with the writer's own reason.
 func previewHooksSettings(root string, local bool, env platform.Env, cache *SetupTracking) HookFileDecision {
 	rel := ".claude/settings.json"
 	if local {
@@ -335,7 +193,7 @@ func previewHooksSettings(root string, local bool, env platform.Env, cache *Setu
 		return refused("could not read " + file + ": " + err.Error())
 	}
 	if local {
-		merged := claudeSettingsHooksResult(before, false)
+		merged := setuptext.SettingsHooksResult(before)
 		if merged == nil {
 			return refused("the hooks file is unreadable or unpaired: " + file)
 		}
@@ -564,7 +422,7 @@ func recognizedSohoCommands(event string) []string {
 	case "SessionStart":
 		return []string{setuptext.SetupHookDoctor(), setuptext.GuardedHookDoctor(), setuptext.PreviousHookDoctor(), setuptext.LegacyHookDoctor()}
 	case "PostToolUse":
-		return []string{claudeHookFeedbackCommand, claudeGuardedHookFeedbackCommand}
+		return []string{setuptext.SetupHookFeedback(), setuptext.GuardedHookFeedback()}
 	}
 	return nil
 }

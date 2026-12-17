@@ -54,7 +54,7 @@ func hookFileContents(rel string, stale bool) string {
 		return "{\"hooks\":{}}\n"
 	case rel == claudeLocalHookRel || rel == ".claude/settings.json":
 		// The current generation carries the PostToolUse feedback hook (SOH-669).
-		return *claudeSettingsHooksResult(nil, false)
+		return *setuptext.SettingsHooksResult(nil)
 	case rel == codexHookRel:
 		return *setuptext.CodexHooksResult(nil)
 	}
@@ -174,7 +174,7 @@ func TestPreviewHooksCanonicalHasNoSkip(t *testing.T) {
 		// SessionStart doctor.
 		shared := jsonjs.StringifyIndent(jsonjs.O("hooks", jsonjs.O(
 			"UserPromptSubmit", []any{jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookReminder())})},
-			"PostToolUse", []any{jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", claudeHookFeedbackCommand)})},
+			"PostToolUse", []any{jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())})},
 		)), 2) + "\n"
 		writeLocalSetupFixtureFile(t, root, ".claude/settings.json", shared)
 		writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, settingsFixtureWithEvent("SessionStart", setuptext.SetupHookDoctor()))
