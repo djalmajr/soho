@@ -72,6 +72,10 @@ func TestSpawnEnvReflectedOutput(t *testing.T) {
 			}
 			if mode == "ready-screen" {
 				status, wantCode = hcReadyWorker, 0
+				// SOH-779: the fresh hc pi proves readiness through the pi
+				// footer on its own screen; the ready control answers the
+				// start read with a screen carrying the footer.
+				read.Stdout = `{"text":` + quotedEnv(text+"\nmodel • unavailable\n") + `}`
 			}
 			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: status}, read)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {

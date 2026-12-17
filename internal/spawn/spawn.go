@@ -2443,6 +2443,14 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
 		}
 	}
+	// SOH-779: after the login gate, a fresh hc pi proves its readiness
+	// through its own visible screen — the pi footer with the model —
+	// bounded by pi_ready_timeout_ms. The proof lives in pi_ready.go; the
+	// reuse and admission paths returned above and the legacy transport
+	// never reach it.
+	if kind == "pi" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
+		proofPiReadyStartup(svc, &o, sd, ctx, env)
+	}
 	// SOH-785 stage b: an fx worker without a reachable gateway key opens
 	// on its sign-in menu. One bounded read of the fresh screen decides
 	// this gate, and a refusing verdict warns only — the spawn status and
