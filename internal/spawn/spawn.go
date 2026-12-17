@@ -1952,6 +1952,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		platform.Die(fmt.Sprintf("spawn: refusing to open a new pane under resource pressure: %s; close idle panes or run 'soho gc', or pass --force", strings.Join(refuseParts, "; ")), 25)
 	}
 	capacity.Enforce()
+	// SOH-562 stage d: the reuse decision has settled — every reuse,
+	// re-adopt, unavailable, pressure and capacity return above has
+	// returned — so this path opens a new worker. Point at any live idle
+	// worker of the same role kind that holds a slice with open P0–P2
+	// findings: stderr advisory lines only (at most three); the spawn
+	// status, the JSON result and the exit code do not change.
+	roundAdvisoryHolders(sd, o.role, svc.Runtime, env, cwd, o.outputText)
 	var orphanLive []transport.Terminal
 	// A worker that was just observed live still owns its name when the
 	// later list is incomplete.
