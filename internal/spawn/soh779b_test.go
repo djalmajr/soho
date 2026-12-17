@@ -406,6 +406,39 @@ func TestSoh779PassesWhenFooterAlreadyVisible(t *testing.T) {
 	_ = rosterRow(t, state, "sX")
 }
 
+// TestSoh779FooterFixturePassesAtOnce is the correction round's fixture
+// proof (decision 5): the ready-path fixture screens the existing pi
+// startup tests now carry — prior content plus the pi footer line, with no
+// thinking level — pass the readiness proof at once. The screen the start
+// already read decides, so the proof spends no read and no poll wait, under
+// the default deadline.
+func TestSoh779FooterFixturePassesAtOnce(t *testing.T) {
+	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	exit, out, stderr, calls := spawnHcExitWithConn(t, bin, []string{"worker"}, ctx, env, cwd, newFakeSpawnRPCConn())
+	if exit != nil {
+		t.Fatalf("exit=%+v out=%q stderr=%q, want ready", exit, out, stderr)
+	}
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("not ready: %s", out)
+	}
+	// Every poll of the wait spends a screen read, so the start read only
+	// proves the proof passed at once — without a poll wait.
+	if reads := soh779CountCalls(calls, "read"); reads != 1 {
+		t.Fatalf("reads=%d, want the start read only: %v", reads, calls)
+	}
+	if soh779CountCalls(calls, "kill") != 0 || soh779CountCalls(calls, "rm") != 0 {
+		t.Fatalf("ready spawn closed the worker: %v", calls)
+	}
+	_ = rosterRow(t, state, "sX")
+}
+
 // TestSoh779LegacyTransportUnchanged is SOH-779 decision 3: the legacy
 // transport never runs the proof — a legacy pi without the footer keeps its
 // ready result.

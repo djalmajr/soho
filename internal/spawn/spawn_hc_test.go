@@ -595,7 +595,10 @@ func TestSpawnHcPiManagedChannelArgvAndIndex(t *testing.T) {
 	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  -e, --extension <file>  load extension\n")
-	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
+	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +630,10 @@ func TestSpawnHcPiWithoutExtensionFlagKeepsLegacyArgv(t *testing.T) {
 	skipUnlessPiManagedChannelHost(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
 	installPiHelp(t, bin, "Usage: pi\n  --model <name>\n")
-	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
+	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
@@ -655,7 +661,10 @@ func TestSpawnHcPiHelpProseIsNotAnExtensionDeclaration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cwd, bin, state, env, ctx := hcSpawnFixture(t, "implementer", "pi")
 			installPiHelp(t, bin, tc.help)
-			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+			rules := append(hcFixtureRules(),
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
+			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
@@ -727,7 +736,9 @@ func TestSpawnHcPiReopenCreatesNewChannel(t *testing.T) {
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "implementer", "--json"}, Stdout: `{"address":"t7","name":"implementer","state":"finished","exit_code":0,"reason":"exited"}`},
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
 		fakecli.Rule{Argv: []string{"get", "t8", "--json"}, Stdout: `{"address":"t8","state":"live","reported":true,"status":{"state":"idle"}}`},
+		fakecli.Rule{Argv: []string{"read", "t8", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
 	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
