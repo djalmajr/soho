@@ -96,7 +96,9 @@ func soh562Int(t *testing.T, side map[string]any, key string) int {
 // of the same declared slice — the first without a Review: line, the second
 // with one — record rounds 1 and 2 in the state dir, the review-role brief
 // records the reviewer role kind, and the round record survives the
-// accepted and not-received rewrites of the attempt.
+// accepted and not-received rewrites of the attempt. The second brief also
+// declares a Worktree: line: the sidecar records it and keeps it through the
+// same rewrite chain.
 func TestSoh562RoundIdentityRecordsRoundsForDeclaredSlice(t *testing.T) {
 	f := newDispatchArrivalFixture(t, "idle", 5, 5, "", "0")
 	review := filepath.Join(f.root, "review-F1.md")
@@ -137,8 +139,10 @@ func TestSoh562RoundIdentityRecordsRoundsForDeclaredSlice(t *testing.T) {
 		t.Fatalf("task_report = %v, want the task's stable report", side["task_report"])
 	}
 
-	// The second brief of the same slice, with a Review: line, dispatched
-	// to the review role: round 2 and the reviewer role kind.
+	// The second brief of the same slice, with a Review: line and a declared
+	// Worktree: line, dispatched to the review role: round 2, the reviewer
+	// role kind, and the declared worktree on the sidecar.
+	tree := t.TempDir()
 	if err := os.WriteFile(filepath.Join(f.root, "roles", "reviewer.md"), []byte("---\nname: Reviewer\nmode: read-only\n---\nRole body.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -146,12 +150,18 @@ func TestSoh562RoundIdentityRecordsRoundsForDeclaredSlice(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.state, "ws", "agents.tsv"), []byte(roster), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	second := soh562WriteBrief(t, f.brief, "Slice: soh562-demo\nReview: "+review+"\n"+soh562BriefBase)
+	second := soh562WriteBrief(t, f.brief, "Slice: soh562-demo\nReview: "+review+"\nWorktree: "+tree+"\n"+soh562BriefBase)
 	code, out, errText = f.run(t, "worker", f.brief, "--no-wait")
 	if code != 15 {
 		t.Fatalf("second dispatch: code=%d out=%s stderr=%s", code, out, errText)
 	}
 	side = soh562Sidecar(t, f.state, second)
+	if side["submission"] != "accepted" || side["arrival"] != "not-received" {
+		t.Fatalf("the second attempt did not go through both rewrites: %#v", side)
+	}
+	if got, _ := side["worktree"].(string); got != tree {
+		t.Fatalf("worktree = %v after the accepted and not-received rewrites, want the declared %s", side["worktree"], tree)
+	}
 	key, declared = soh562Slice(t, side)
 	if key != "soh562-demo" || !declared {
 		t.Fatalf("second slice record = %q declared %v, want soh562-demo declared", key, declared)
@@ -173,6 +183,44 @@ func TestSoh562RoundIdentityRecordsRoundsForDeclaredSlice(t *testing.T) {
 	if listed[0].RoleKind != "author" || listed[1].RoleKind != "reviewer" {
 		t.Fatalf("listed role kinds = %q, %q, want author, reviewer", listed[0].RoleKind, listed[1].RoleKind)
 	}
+}
+
+// TestSoh562WorktreeDeclarationRecordsAndSurvives covers the correction
+// round's F1: the two variants of the Worktree: record the finding names —
+// a brief that declares Worktree: puts the declared absolute path on the
+// sidecar's worktree key, and the accepted and not-received rewrites of the
+// same dispatch keep it (the read-back branch of
+// sidecarDispatchRoundIdentity).
+func TestSoh562WorktreeDeclarationRecordsAndSurvives(t *testing.T) {
+	t.Run("the declared worktree reaches the sidecar", func(t *testing.T) {
+		f := newDispatchArrivalFixture(t, "idle", 5, 5, "", "0")
+		tree := t.TempDir()
+		brief := soh562WriteBrief(t, f.brief, "Worktree: "+tree+"\n"+soh562BriefBase)
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+		if code != 15 {
+			t.Fatalf("dispatch: code=%d out=%s stderr=%s", code, out, errText)
+		}
+		side := soh562Sidecar(t, f.state, brief)
+		if got, _ := side["worktree"].(string); got != tree {
+			t.Fatalf("worktree = %v, want the declared %s", side["worktree"], tree)
+		}
+	})
+	t.Run("the worktree survives the accepted and not-received rewrites", func(t *testing.T) {
+		f := newDispatchArrivalFixture(t, "idle", 5, 5, "", "0")
+		tree := t.TempDir()
+		brief := soh562WriteBrief(t, f.brief, "Worktree: "+tree+"\n"+soh562BriefBase)
+		code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
+		if code != 15 {
+			t.Fatalf("dispatch: code=%d out=%s stderr=%s", code, out, errText)
+		}
+		side := soh562Sidecar(t, f.state, brief)
+		if side["submission"] != "accepted" || side["arrival"] != "not-received" {
+			t.Fatalf("the sidecar did not go through both rewrites: %#v", side)
+		}
+		if got, _ := side["worktree"].(string); got != tree {
+			t.Fatalf("worktree = %v after both rewrites, want the declared %s", side["worktree"], tree)
+		}
+	})
 }
 
 // TestSoh562DerivedSliceKeySharesTaskLineage covers E2: without a Slice:
