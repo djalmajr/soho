@@ -3,23 +3,33 @@ package wait
 // SOH-769: `soho wait --format concise|detailed` (default detailed) through
 // one writer object (output.go) built at flag parsing and handed only to the
 // emit seams. The concise lines below are the settled field set {agent,
-// status, report, verdict, findings, warnings} kept in that order when
-// present and non-empty; the detailed controls are the lines the baseline
-// printed (the emit seams are pure pass-throughs for the zero writer, and
-// the existing wait suite pins the same detailed lines). Every test drives
-// the real CmdWait/CmdStatus entry points, so the flag parse and the writer
-// are exercised together.
+// status, report, verdict, verdict_effective, partial, findings, warnings}
+// kept in that order when present and non-empty (verdict_effective and
+// partial ride right after verdict, stage b review F2); the detailed
+// controls are the lines the baseline printed (the emit seams are pure
+// pass-throughs for the zero writer, and the existing wait suite pins the
+// same detailed lines). Every test drives the real CmdWait/CmdStatus entry
+// points, so the flag parse and the writer are exercised together.
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -146,10 +156,11 @@ func soh769EqualKeys(a, b []string) bool {
 }
 
 // TestSoh769FormatDoneLineBothFormats covers the done emitter: the concise
-// line keeps exactly agent, status, report, verdict and findings (the count
-// rides even at zero) in that order, and drops severity, verdict_effective
-// and every other accreted field; the detailed control is byte-identical
-// between the default run and the explicit --format detailed run.
+// line keeps exactly agent, status, report, verdict, verdict_effective and
+// findings (the count rides even at zero) in that order, and drops severity,
+// every other accreted field and the absent partial count; the detailed
+// control is byte-identical between the default run and the explicit
+// --format detailed run.
 func TestSoh769FormatDoneLineBothFormats(t *testing.T) {
 	run := func(t *testing.T, extra ...string) string {
 		t.Helper()
@@ -191,7 +202,64 @@ func TestSoh769FormatDoneLineBothFormats(t *testing.T) {
 
 	// Concise: exactly the settled field set, in order, with the counts.
 	conciseOut := run(t, "--format", "concise")
-	wantConcise := `{"agent":"worker","status":"done","report":"<sd>/reports/worker.md","verdict":"pass","findings":0}` + "\n"
+	wantConcise := `{"agent":"worker","status":"done","report":"<sd>/reports/worker.md","verdict":"pass","verdict_effective":"pass","findings":0}` + "\n"
+	if conciseOut != wantConcise {
+		t.Fatalf("concise done line=%s, want %s", conciseOut, wantConcise)
+	}
+}
+
+// TestSoh769FormatDonePartialItemBothFormats covers the stage b review F2
+// case: a report carrying a partial item has verdict_effective fail in the
+// detailed line even though the report header says pass; the concise line
+// keeps verdict, verdict_effective and partial right after each other (in
+// the settled order, before findings), so a concise reader never sees pass
+// where the detailed line says fail. The detailed control is byte-identical
+// between the default run and the explicit detailed run.
+func TestSoh769FormatDonePartialItemBothFormats(t *testing.T) {
+	run := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		rules := []fakecli.Rule{
+			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"agent_status":"idle","state_change_seq":5}}}`},
+			{Argv: []string{"agent", "read", "worker"}, ArgvPrefix: true, Stdout: "done screen\n"},
+		}
+		f := newStatusViewFixture(t, "worker\tp0a\tclaude\treviewer\t\t\t\t\t\t\n", rules)
+		report := filepath.Join(f.sd, "reports", "worker.md")
+		if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := reviewReportBody(0, 0, 0, 0, "pass") + "- [partial] one item still open\n"
+		if err := os.WriteFile(report, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.sd, "last-report-worker"), []byte(report+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		argv := append([]string{"worker", "--timeout", "5000"}, extra...)
+		code, out, stderr := soh769RunWait(t, f.cwd, f.ctx, f.env, argv...)
+		if code != 0 {
+			t.Fatalf("done wait exit=%d stdout=%q stderr=%q, want 0", code, out, stderr)
+		}
+		return soh769Normalize(out, f.sd)
+	}
+
+	// Detailed control: the default run and the explicit detailed run are
+	// byte-identical once the fixture paths are normalized, and the partial
+	// item turns the effective verdict fail under the pass header.
+	defaultOut := run(t)
+	detailedOut := run(t, "--format", "detailed")
+	if defaultOut != detailedOut {
+		t.Fatalf("default and --format detailed differ:\ndefault=%s\ndetailed=%s", defaultOut, detailedOut)
+	}
+	for _, want := range []string{`"verdict":"pass"`, `"verdict_effective":"fail"`, `"partial":1`} {
+		if !strings.Contains(detailedOut, want) {
+			t.Fatalf("detailed done line is missing %s: %s", want, detailedOut)
+		}
+	}
+
+	// Concise: verdict, verdict_effective and partial ride in that order,
+	// right after report and before findings.
+	conciseOut := run(t, "--format", "concise")
+	wantConcise := `{"agent":"worker","status":"done","report":"<sd>/reports/worker.md","verdict":"pass","verdict_effective":"fail","partial":1,"findings":0}` + "\n"
 	if conciseOut != wantConcise {
 		t.Fatalf("concise done line=%s, want %s", conciseOut, wantConcise)
 	}
@@ -468,5 +536,357 @@ func TestSoh769StatusRefusesFormat(t *testing.T) {
 		soh769Exit2(t, "status "+strings.Join(argv, " "), "status: takes no --format", func() {
 			CmdStatus(argv, ctx, env, cwd)
 		})
+	}
+}
+
+// TestSoh769FormatWakeObserverArgv covers the --format pass-through to the
+// observer child: when the caller was given a format, the child's argv
+// carries --format <value> before --observe, so the child prints in the same
+// format; when the caller was not given one, nothing is added and the argv
+// stays the one the arming table pins.
+func TestSoh769FormatWakeObserverArgv(t *testing.T) {
+	run := func(t *testing.T, extra ...string) []string {
+		t.Helper()
+		conn := newWakeRPCConn(wakeRPCRun)
+		f := newWakeFixture(t, conn, []string{"w1"}, notFoundRule("wake-w1"))
+		code, msg, out, stderr := f.cmd(t, append([]string{"w1", "--wake", "--timeout", "600000"}, extra...)...)
+		if code != 0 || msg != "" {
+			t.Fatalf("wake exit=%d msg=%q stderr=%q, want 0", code, msg, stderr)
+		}
+		runs := conn.runs(t)
+		if len(runs) != 1 {
+			t.Fatalf("runs=%v, want exactly one child", runs)
+		}
+		if lines := strings.Split(strings.TrimSpace(out), "\n"); len(lines) != 1 || !strings.Contains(lines[0], `"wake":"armed"`) {
+			t.Fatalf("stdout=%q, want exactly one armed line", out)
+		}
+		return stringsOf(runs[0]["argv"])
+	}
+
+	t.Run("flag_given_appends_the_format_value", func(t *testing.T) {
+		argv := run(t, "--format", "concise")
+		want := []string{"wait", "w1", "--timeout", "600000", "--format", "concise", "--observe"}
+		if len(argv) < 2 || argv[0] == "" {
+			t.Fatalf("argv=%q, want the launcher path first", argv)
+		}
+		if got := argv[1:]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("child argv=%q, want %q", got, want)
+		}
+	})
+
+	t.Run("flag_not_given_adds_nothing", func(t *testing.T) {
+		argv := run(t)
+		want := []string{"wait", "w1", "--timeout", "600000", "--observe"}
+		if len(argv) < 2 {
+			t.Fatalf("argv=%q, want the launcher path first", argv)
+		}
+		if got := argv[1:]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("child argv=%q, want %q", got, want)
+		}
+		for _, arg := range argv {
+			if arg == "--format" {
+				t.Fatalf("child argv=%q holds --format without the flag being given", argv)
+			}
+		}
+	})
+
+	t.Run("explicit_detailed_rides_along", func(t *testing.T) {
+		argv := run(t, "--format", "detailed")
+		want := []string{"wait", "w1", "--timeout", "600000", "--format", "detailed", "--observe"}
+		if len(argv) < 2 {
+			t.Fatalf("argv=%q, want the launcher path first", argv)
+		}
+		if got := argv[1:]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("child argv=%q, want %q", got, want)
+		}
+	})
+}
+
+// writeSoh769LiveRefusal plants a live dispatch refusal record for the agent
+// (SOH-703): the record file and the task report pointer whose current still
+// equals the record's prior_current, so liveRefusal answers it.
+func writeSoh769LiveRefusal(t *testing.T, f *wakeFixture, agent string) {
+	t.Helper()
+	current := filepath.Join(f.sd, "reports", agent+".current.md")
+	pointer := jsonjs.O("version", 1, "task_report", filepath.Join(f.sd, "reports", agent+".current.md"), "current", current, "history", []any{})
+	if err := taskreport.WriteTaskReportPointer(f.sd, agent, pointer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.sd, "refused"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{
+		"version":       1,
+		"at":            "2026-12-12T01:30:00Z",
+		"brief":         "/tmp/oversize.md",
+		"message":       "brief /tmp/oversize.md: over the slice size limits",
+		"prior_current": current,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "refused", agent+".json"), append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSoh769FormatWakeRefusedLineBothFormats covers the refused wake emitter
+// (wake.go's SOH-703 line): the refused line carries agent/status/brief/cause
+// and next, so the writer projects it in concise down to agent and status;
+// the detailed control is byte-identical between the default run and the
+// explicit detailed run.
+func TestSoh769FormatWakeRefusedLineBothFormats(t *testing.T) {
+	run := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		conn := newWakeRPCConn(wakeRPCRun)
+		f := newWakeFixture(t, conn, []string{"a1"}, notFoundRule("wake-a1"))
+		writeSoh769LiveRefusal(t, f, "a1")
+		code, msg, out, stderr := f.cmd(t, append([]string{"a1", "--wake", "--timeout", "600000"}, extra...)...)
+		if code != 2 || msg != "" {
+			t.Fatalf("refused wake exit=%d msg=%q stderr=%q, want exit 2", code, msg, stderr)
+		}
+		if len(conn.runs(t)) != 0 {
+			t.Fatalf("a refused wake armed a child: %v", conn.runs(t))
+		}
+		return soh769Normalize(out, f.sd)
+	}
+
+	defaultOut := run(t)
+	detailedOut := run(t, "--format", "detailed")
+	if defaultOut != detailedOut {
+		t.Fatalf("default and --format detailed differ:\ndefault=%s\ndetailed=%s", defaultOut, detailedOut)
+	}
+	for _, want := range []string{`"status":"refused"`, `"brief":"/tmp/oversize.md"`, `"cause"`, `"next"`} {
+		if !strings.Contains(detailedOut, want) {
+			t.Fatalf("detailed refused line is missing %s: %s", want, detailedOut)
+		}
+	}
+
+	conciseOut := run(t, "--format", "concise")
+	if got := strings.TrimSpace(conciseOut); got != `{"agent":"a1","status":"refused"}` {
+		t.Fatalf("concise refused line=%s, want the agent/status projection", got)
+	}
+}
+
+// TestSoh769FormatWakeAlreadyCompleteLinesBothFormats covers the
+// already-complete wake emitters (the requested and the carried loops) and
+// the not-armed structural line: the already-complete line carries
+// agent/status/report/next and the writer projects it in concise down to
+// agent/status/report (its own subtest per loop); the not-armed line is
+// structural and keeps its bytes in both formats (its own subtest); the
+// detailed control is byte-identical between the default run and the
+// explicit detailed run.
+func TestSoh769FormatWakeAlreadyCompleteLinesBothFormats(t *testing.T) {
+	linesOf := func(out string) []string {
+		return strings.Split(strings.TrimSpace(out), "\n")
+	}
+	pick := func(lines []string, marker string) string {
+		t.Helper()
+		for _, line := range lines {
+			if strings.Contains(line, marker) {
+				return line
+			}
+		}
+		return ""
+	}
+
+	// Requested agent already complete: already-complete + not-armed, nothing armed.
+	requested := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		f, conn := wakeCarryFixture(t, map[string]string{"t9": "a1\n"})
+		writeCurrentReport(t, f, "a1", wakeCarryCompleteBody)
+		code, msg, out, stderr := f.cmd(t, append([]string{"a1", "--wake", "--timeout", "600000"}, extra...)...)
+		if code != 0 || msg != "" {
+			t.Fatalf("wake exit=%d msg=%q stderr=%q, want 0", code, msg, stderr)
+		}
+		if len(conn.runs(t)) != 0 {
+			t.Fatalf("an already-complete wake armed a child: %v", conn.runs(t))
+		}
+		return soh769Normalize(out, f.sd)
+	}
+
+	t.Run("requested_agent_line_is_projected", func(t *testing.T) {
+		defaultOut := requested(t)
+		detailedOut := requested(t, "--format", "detailed")
+		if defaultOut != detailedOut {
+			t.Fatalf("default and --format detailed differ:\ndefault=%s\ndetailed=%s", defaultOut, detailedOut)
+		}
+		for _, want := range []string{`"status":"already-complete"`, `"report":`, `"next":"run soho wait a1 to settle it"`} {
+			if !strings.Contains(detailedOut, want) {
+				t.Fatalf("detailed already-complete line is missing %s: %s", want, detailedOut)
+			}
+		}
+		conciseOut := requested(t, "--format", "concise")
+		conciseLines, detailedLines := linesOf(conciseOut), linesOf(detailedOut)
+		if len(conciseLines) != 2 || len(detailedLines) != 2 {
+			t.Fatalf("lines=%q / %q, want already-complete + not-armed", conciseOut, detailedOut)
+		}
+		if got := strings.TrimSpace(conciseLines[0]); !strings.HasPrefix(got, `{`) || strings.Contains(got, `"next"`) || !strings.Contains(got, `"agent":"a1"`) || !strings.Contains(got, `"status":"already-complete"`) || !strings.Contains(got, `"report":`) {
+			t.Fatalf("concise already-complete line=%s, want the agent/status/report projection", got)
+		}
+	})
+
+	t.Run("not_armed_line_is_structural", func(t *testing.T) {
+		defaultOut := requested(t)
+		conciseOut := requested(t, "--format", "concise")
+		detailedNotArmed := pick(linesOf(defaultOut), `"wake":"not-armed"`)
+		conciseNotArmed := pick(linesOf(conciseOut), `"wake":"not-armed"`)
+		if detailedNotArmed == "" || detailedNotArmed != conciseNotArmed {
+			t.Fatalf("not-armed line differs between formats:\ndetailed=%s\nconcise=%s", detailedNotArmed, conciseNotArmed)
+		}
+		for _, want := range []string{`"wake":"not-armed"`, `"reason":"every agent already has a complete report"`} {
+			if !strings.Contains(detailedNotArmed, want) {
+				t.Fatalf("not-armed line is missing %s: %s", want, detailedNotArmed)
+			}
+		}
+	})
+
+	t.Run("carried_agent_line_is_projected", func(t *testing.T) {
+		carried := func(t *testing.T, extra ...string) string {
+			t.Helper()
+			f, _ := wakeCarryFixture(t, map[string]string{"t9": "a1\n"}, notFoundRule(WakeName([]string{"a3"})))
+			writeCurrentReport(t, f, "a1", wakeCarryCompleteBody)
+			code, msg, out, stderr := f.cmd(t, append([]string{"a3", "--wake", "--timeout", "600000"}, extra...)...)
+			if code != 0 || msg != "" {
+				t.Fatalf("wake exit=%d msg=%q stderr=%q, want 0", code, msg, stderr)
+			}
+			return soh769Normalize(out, f.sd)
+		}
+		defaultOut := carried(t)
+		detailedOut := carried(t, "--format", "detailed")
+		if defaultOut != detailedOut {
+			t.Fatalf("default and --format detailed differ:\ndefault=%s\ndetailed=%s", defaultOut, detailedOut)
+		}
+		conciseOut := carried(t, "--format", "concise")
+		conciseLines, detailedLines := linesOf(conciseOut), linesOf(detailedOut)
+		if len(conciseLines) != 2 || len(detailedLines) != 2 {
+			t.Fatalf("lines=%q / %q, want already-complete + armed", conciseOut, detailedOut)
+		}
+		if got := strings.TrimSpace(conciseLines[0]); !strings.HasPrefix(got, `{`) || strings.Contains(got, `"next"`) || !strings.Contains(got, `"agent":"a1"`) || !strings.Contains(got, `"status":"already-complete"`) {
+			t.Fatalf("concise carried already-complete line=%s, want the agent/status/report projection", got)
+		}
+		detailedArmed, conciseArmed := pick(detailedLines, `"wake":"armed"`), pick(conciseLines, `"wake":"armed"`)
+		if detailedArmed == "" || detailedArmed != conciseArmed {
+			t.Fatalf("armed line differs between formats:\ndetailed=%s\nconcise=%s", detailedArmed, conciseArmed)
+		}
+		if !strings.Contains(conciseArmed, `"agents":["a3"]`) || !strings.Contains(conciseArmed, `"replaced":["t9"]`) {
+			t.Fatalf("concise armed line is missing its structural fields: %s", conciseArmed)
+		}
+	})
+}
+
+// TestSoh769FormatWakeAlreadyArmedLineBothFormats covers the already-armed
+// wake emitter (the name_taken answer): the line is structural — it names
+// the live child, not an agent's wait status — so it keeps its bytes in both
+// formats while the writer owns its output.
+func TestSoh769FormatWakeAlreadyArmedLineBothFormats(t *testing.T) {
+	run := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		conn := newWakeRPCConn(wakeRPCTaken)
+		liveChild := `{"address":"t9","name":"wake-w1","state":"live","parent":"t1","status":{"state":"working"}}`
+		f := newWakeFixture(t, conn, []string{"w1"}, fakecli.Rule{Argv: []string{"get", "wake-w1", "--json"}, Stdout: liveChild})
+		code, msg, out, stderr := f.cmd(t, append([]string{"w1", "--wake", "--timeout", "600000"}, extra...)...)
+		if code != 0 || msg != "" {
+			t.Fatalf("already-armed wake exit=%d msg=%q stderr=%q, want 0", code, msg, stderr)
+		}
+		if len(conn.runs(t)) != 1 {
+			t.Fatalf("runs=%v, want exactly one rejected terminal.run", conn.runs(t))
+		}
+		return strings.TrimSpace(out)
+	}
+
+	defaultLine := run(t)
+	conciseLine := run(t, "--format", "concise")
+	if defaultLine != conciseLine {
+		t.Fatalf("the already-armed line differs between formats:\ndefault=%s\nconcise=%s", defaultLine, conciseLine)
+	}
+	got := wakeJSON(t, defaultLine)
+	want := map[string]any{"wake": "already-armed", "agents": []any{"w1"}, "name": "wake-w1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("already-armed JSON %v, want %v", got, want)
+	}
+}
+
+// TestSoh769FormatWakeInterruptedLineHelper runs only as the child of
+// TestSoh769FormatWakeInterruptedLineBothFormats: it installs the real
+// signal handler with the format the env names and terminates itself with
+// SIGTERM; the handler prints the interrupted line through the writer and
+// exits 128+SIGTERM.
+func TestSoh769FormatWakeInterruptedLineHelper(t *testing.T) {
+	if os.Getenv("SOHO_SOH769_INTERRUPTED_HELPER") != "1" {
+		return
+	}
+	stop := armWakeSignals([]string{"w1"}, 600000, false, waitWriter{format: os.Getenv("SOHO_SOH769_INTERRUPTED_FORMAT")})
+	defer stop()
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatalf("find self: %v", err)
+	}
+	if err := self.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal self: %v", err)
+	}
+	time.Sleep(5 * time.Second)
+	t.Fatal("the interrupted handler did not exit the process")
+}
+
+// TestSoh769FormatWakeInterruptedLineBothFormats covers the observer's
+// interrupted line: it is structural, so the handler prints the identical
+// line in both formats (the concise run installs a concise writer behind the
+// same armWakeSignals the observe child runs). The helper subprocess keeps
+// the os.Exit of the handler out of this test process; the detailed line
+// shape is the one TestObserveWaitInterruptedBySignal pins through the whole
+// CmdWait --observe entry point.
+func TestSoh769FormatWakeInterruptedLineBothFormats(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("armWakeSignals installs no handler on Windows (the existing behavior)")
+	}
+	run := func(t *testing.T, format string) string {
+		t.Helper()
+		base := t.TempDir()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSoh769FormatWakeInterruptedLineHelper$")
+		cmd.Env = []string{
+			"PATH=" + testutil.HostPath(),
+			"HOME=" + base, "USERPROFILE=" + base, "TMPDIR=" + base, "XDG_CONFIG_HOME=" + base,
+			"SOHO_SOH769_INTERRUPTED_HELPER=1", "SOHO_SOH769_INTERRUPTED_FORMAT=" + format,
+		}
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waited := make(chan error, 1)
+		go func() { waited <- cmd.Wait() }()
+		var waitErr error
+		select {
+		case waitErr = <-waited:
+		case <-time.After(30 * time.Second):
+			_ = cmd.Process.Kill()
+			<-waited
+			t.Fatalf("the helper did not exit within 30s: stdout/stderr=%q", out.String())
+		}
+		if waitErr != nil {
+			if exit, ok := waitErr.(*exec.ExitError); !ok || exit.ExitCode() != 143 {
+				t.Fatalf("helper wait=%v stdout=%q, want exit 143", waitErr, out.String())
+			}
+		}
+		return out.String()
+	}
+
+	defaultOut := run(t, "")
+	conciseOut := run(t, "concise")
+	if defaultOut != conciseOut {
+		t.Fatalf("the interrupted line differs between formats:\ndefault=%s\nconcise=%s", defaultOut, conciseOut)
+	}
+	lines := strings.Split(strings.TrimSpace(defaultOut), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("stdout=%q, want exactly one interrupted line", defaultOut)
+	}
+	got := wakeJSON(t, lines[0])
+	want := map[string]any{
+		"wake": "interrupted", "signal": "SIGTERM",
+		"agents": []any{"w1"}, "rearm": "soho wait w1 --wake --timeout 600000",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("interrupted JSON %v, want %v", got, want)
 	}
 }

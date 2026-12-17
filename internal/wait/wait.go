@@ -1451,7 +1451,7 @@ func waitFor(agents []string, sd string, ctx *core.Config, env platform.Env, tim
 // it; the zero writer keeps today's detailed output byte for byte.
 func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone, observe bool, cwd string, matches gittree.GuardOriginMatcher, w waitWriter) int {
 	if observe {
-		stopSignals := armWakeSignals(agents, int64(timeoutMs), anyDone)
+		stopSignals := armWakeSignals(agents, int64(timeoutMs), anyDone, w)
 		defer stopSignals()
 	}
 	svc := backend.New(env)
@@ -2629,7 +2629,7 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 		panic(value)
 	}()
 	if wake {
-		return cmdWake(agents, timeout, any, add, ctx, env, cwd, sd)
+		return cmdWake(agents, timeout, any, add, ctx, env, cwd, sd, waitWriter{format: format})
 	}
 	return waitForWithGuardOrigin(agents, sd, ctx, env, timeout, any, observe, cwd, matches, waitWriter{format: format})
 }

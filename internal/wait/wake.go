@@ -72,12 +72,17 @@ func WakeName(agents []string) string {
 
 // wakeChildArgs is the argv after the launcher of the child that runs the
 // non-settling wait: never --wake (the child would arm another child), always
-// --timeout with the explicit millisecond value and --observe.
-func wakeChildArgs(agents []string, timeoutMs int64, anyDone bool) []string {
+// --timeout with the explicit millisecond value and --observe. --format
+// rides along only when the caller was given one (SOH-769), so the child
+// prints in the same format the caller chose; an unnamed format adds nothing.
+func wakeChildArgs(agents []string, timeoutMs int64, anyDone bool, format string) []string {
 	args := append([]string{"wait"}, agents...)
 	args = append(args, "--timeout", strconv.FormatInt(timeoutMs, 10))
 	if anyDone {
 		args = append(args, "--any")
+	}
+	if format != "" {
+		args = append(args, "--format", format)
 	}
 	return append(args, "--observe")
 }
@@ -101,7 +106,14 @@ func wakeChildArgs(agents []string, timeoutMs int64, anyDone bool) []string {
 // previous wake is stopped. A finished child of the caller with the new
 // name is removed first, best effort; a live one makes the run answer
 // name_taken, reported as already-armed with nothing started.
-func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Config, env platform.Env, cwd, sd string) int {
+//
+// SOH-769: every JSON line this command prints goes through w, the writer
+// the caller built at flag parsing — the agent lines (refused and
+// already-complete) carry agent/status/report and are projected by the
+// writer in concise, the structural wake lines (not-armed, already-armed,
+// armed) keep their bytes in both formats. No other business path receives
+// the format value.
+func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Config, env platform.Env, cwd, sd string, w waitWriter) int {
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		core.DieFriction("wait: --wake needs the native transport (SOHO_TRANSPORT=hc)", 2, "", "wait")
 	}
@@ -114,7 +126,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	refused := false
 	for _, agent := range agents {
 		if record := liveRefusal(sd, agent); record != nil {
-			jsonLine(refusedLine(agent, record))
+			w.line(refusedLine(agent, record))
 			refused = true
 		}
 	}
@@ -132,13 +144,13 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	for _, agent := range requested {
 		if report, complete := alreadyCompleteReport(sd, agent, ctx, workspaceEnv); complete {
 			alreadyComplete[agent] = true
-			jsonLine(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
+			w.line(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
 			continue
 		}
 		agents = append(agents, agent)
 	}
 	if len(agents) == 0 {
-		jsonLine(jsonjs.O("wake", "not-armed", "reason", "every agent already has a complete report"))
+		w.event(jsonjs.O("wake", "not-armed", "reason", "every agent already has a complete report"))
 		return 0
 	}
 	stateDir := wakeStateDir(ctx, env, cwd)
@@ -192,7 +204,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 		for _, agent := range unwatchedWakeAgents(stopped.agents, requested, sd) {
 			if report, complete := alreadyCompleteReport(sd, agent, ctx, workspaceEnv); complete {
 				alreadyComplete[agent] = true
-				jsonLine(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
+				w.line(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
 				continue
 			}
 			carried = append(carried, agent)
@@ -209,7 +221,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	rep := runner.RunChild(runCtx, transport.ChildRun{
 		Name:          name,
 		Program:       platform.LauncherPath(env),
-		Args:          wakeChildArgs(agents, ms, anyDone),
+		Args:          wakeChildArgs(agents, ms, anyDone, w.format),
 		Cwd:           cwd,
 		NotifyCaller:  true,
 		OutliveCaller: false,
@@ -217,7 +229,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	}, transport.Call{})
 	if rep.Err != nil {
 		if rep.Err.Kind == transport.FailureConflict {
-			jsonLine(jsonjs.O("wake", "already-armed", "agents", stringsAny(agents), "name", name))
+			w.event(jsonjs.O("wake", "already-armed", "agents", stringsAny(agents), "name", name))
 			return 0
 		}
 		message := "wait: --wake could not start its child terminal '" + name + "': " + rep.Err.Error()
@@ -233,7 +245,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	if len(carried) > 0 {
 		armLine.Set("carried", stringsAny(carried))
 	}
-	jsonLine(armLine)
+	w.event(armLine)
 	return 0
 }
 
@@ -516,7 +528,10 @@ func wakeStateDir(ctx *core.Config, env platform.Env, cwd string) string {
 // validated agents this wait was given; nothing Core printed is echoed.
 // Windows keeps today's behavior: no handler is installed. The returned
 // function removes the handler when a wait returns without a signal.
-func armWakeSignals(agents []string, timeoutMs int64, anyDone bool) func() {
+//
+// SOH-769: the interrupted line is a structural wake line and goes through
+// w.event, so it keeps its bytes in both formats.
+func armWakeSignals(agents []string, timeoutMs int64, anyDone bool, w waitWriter) func() {
 	noop := func() {}
 	if runtime.GOOS == "windows" {
 		return noop
@@ -529,7 +544,7 @@ func armWakeSignals(agents []string, timeoutMs int64, anyDone bool) func() {
 		case <-done:
 		case sig := <-ch:
 			signal.Stop(ch)
-			jsonLine(jsonjs.O("wake", "interrupted", "signal", wakeSignalName(sig), "agents", stringsAny(agents), "rearm", wakeRearmCommand(agents, timeoutMs, anyDone)))
+			w.event(jsonjs.O("wake", "interrupted", "signal", wakeSignalName(sig), "agents", stringsAny(agents), "rearm", wakeRearmCommand(agents, timeoutMs, anyDone)))
 			code := 128
 			if number, ok := sig.(syscall.Signal); ok {
 				code += int(number)

@@ -45,15 +45,18 @@ func (w waitWriter) event(out *jsonjs.Object) {
 }
 
 // conciseWaitObject keeps only the fields the next action uses: agent,
-// status, report, verdict, findings and warnings when present and
-// non-empty, in that order. A field that is absent or empty is dropped
-// rather than printed as a zero: the verdict and findings of a done line
-// ride on the review header, and no detailed wait line carries a warnings
-// field today (wait warnings go to stderr), so the projection invents
-// neither.
+// status, report, verdict, verdict_effective, partial, findings and
+// warnings when present and non-empty, in that order. verdict_effective and
+// partial ride right after verdict (stage b review F2): the effective
+// verdict turns fail on an open partial item or a P0-P2 finding even when
+// the report header says pass, so a concise reader never sees pass where
+// the detailed line says fail. A field that is absent or empty is dropped
+// rather than printed as a zero: the findings count rides even at zero, and
+// no detailed wait line carries a warnings field today (wait warnings go to
+// stderr), so the projection invents neither.
 func conciseWaitObject(line *jsonjs.Object) *jsonjs.Object {
 	concise := jsonjs.O()
-	for _, key := range []string{"agent", "status", "report", "verdict", "findings", "warnings"} {
+	for _, key := range []string{"agent", "status", "report", "verdict", "verdict_effective", "partial", "findings", "warnings"} {
 		v, ok := line.Get(key)
 		if !ok || waitJSONEmpty(v) {
 			continue
