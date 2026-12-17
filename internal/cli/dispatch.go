@@ -966,6 +966,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if len(cols) > 11 {
 		lane = cols[11]
 	}
+	// SOH-784: the verified effective effort column the pi spawn footer check
+	// (or model-set) wrote. An older roster row has no column and records
+	// none; the sidecar writer stamps the record on every sidecar write of
+	// this dispatch.
+	dispatch.SetSidecarEffortEffective(core.RosterEffortEffective(cols))
 	// Compact before any task state is written: a busy worker or a timeout
 	// leaves no pointer to a report that will never come. compactRun ends
 	// some failures (a busy or dead worker, a failed send, a /compact that

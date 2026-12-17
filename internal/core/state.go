@@ -638,3 +638,59 @@ func StateDirForRead(ctx *Config, env platform.Env, cwd string) (dir string) {
 	}
 	return path
 }
+
+// effortEffectiveColumn is the roster column SOH-784 added after the
+// config-dir column 21: the verified effective effort of a worker, written by
+// a fresh pi spawn footer check and refreshed by model-set. A row that lacks
+// the column reads as empty.
+const effortEffectiveColumn = 22
+
+// RosterEffortEffective reads the verified effective effort column of a
+// roster row; a row without the column reads as empty.
+func RosterEffortEffective(fields []string) string {
+	if len(fields) <= effortEffectiveColumn {
+		return ""
+	}
+	return fields[effortEffectiveColumn]
+}
+
+// RosterRecordEffortEffective writes the verified effective effort of one
+// worker in one locked write, expanding the row to the column when it is
+// missing (SOH-784: the fresh spawn path records the footer level on the row
+// it just appended). Rows older than that column keep every other field.
+func RosterRecordEffortEffective(dir, name, effort string) {
+	WithRosterLock(dir, func() {
+		lines := tsvLines(dir)
+		for i, line := range lines {
+			f := strings.Split(line, "\t")
+			if f[0] != name {
+				continue
+			}
+			for len(f) <= effortEffectiveColumn {
+				f = append(f, "")
+			}
+			f[effortEffectiveColumn] = effort
+			lines[i] = strings.Join(f, "\t")
+		}
+		atomicRoster(filepath.Join(dir, "agents.tsv"), lines)
+	})
+}
+
+// RosterUpdateEffortEffective refreshes the verified effective effort of one
+// worker in one locked write, only on rows that already carry the column
+// (SOH-784: model-set refreshes a recorded row). A row without the column
+// keeps its width and reads as empty.
+func RosterUpdateEffortEffective(dir, name, effort string) {
+	WithRosterLock(dir, func() {
+		lines := tsvLines(dir)
+		for i, line := range lines {
+			f := strings.Split(line, "\t")
+			if f[0] != name || len(f) <= effortEffectiveColumn {
+				continue
+			}
+			f[effortEffectiveColumn] = effort
+			lines[i] = strings.Join(f, "\t")
+		}
+		atomicRoster(filepath.Join(dir, "agents.tsv"), lines)
+	})
+}
