@@ -33,6 +33,8 @@ func TestSoh773LintReadOnlyRootAndGlobDir(t *testing.T) {
 		{"abs_root_owned", "- " + tree, "internal/x.go", true},
 		{"abs_root_owned_trailing_slash", "- " + tree + "/", "internal/x.go", true},
 		{"plain_abs_root_owned", tree, "internal/x.go", true},
+		{"question_glob_dir_trailing_slash_inside", "- internal/?/", "internal/d/gate.sh", true},
+		{"class_glob_dir_trailing_slash_inside", "- internal/[a-z]/", "internal/d/gate.sh", true},
 		{"glob_dir_no_slash_inside", "- internal/*", "internal/dir/gate.sh", false},
 		{"glob_dir_trailing_slash_equal_child", "- internal/*/", "internal/dir", false},
 	}
