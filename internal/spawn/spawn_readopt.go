@@ -142,7 +142,7 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 			family = kinds.AgentFamily(kind, fieldAt(fields, 8))
 		}
 		out := jsonjs.O("name", o.name, "pane_id", row.Pane, "kind", kind, "role", o.role, "family", family, "reused", true, "readopted", true, "effort", defaultValue(fieldAt(fields, 14), "default"), "model", defaultValue(fieldAt(fields, 8), "default"), "model_choice", modelChoice, "approvals", defaultValue(fieldAt(fields, 9), "auto"), "mcp", fieldAt(fields, 15), "agent_args", fieldAt(fields, 13), "status", "reused")
-		_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
+		o.jsonWriter.line(out)
 		return true
 	}
 	if firstFailure != "" {

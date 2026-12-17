@@ -892,7 +892,14 @@ func EmitReuse(name, role, kind string, ctx *core.Config, env platform.Env, cwd 
 	return emitReuse(sd, core.RosterLine(sd, name), role, kind, "", "default", env, nil)
 }
 
-func emitReuse(sd, line, role, kind, qualifiedProfile, modelChoice string, env platform.Env, verify func()) bool {
+// emitReuse prints the ready reuse receipt through the spawn writer. The
+// optional writer tail carries the parsed --format choice (SOH-769); without
+// it the receipt is detailed, the byte-identical default.
+func emitReuse(sd, line, role, kind, qualifiedProfile, modelChoice string, env platform.Env, verify func(), writers ...spawnWriter) bool {
+	w := spawnWriter{}
+	if len(writers) != 0 {
+		w = writers[0]
+	}
 	f := strings.Split(line, "\t")
 	name, prev := fieldAt(f, 0), fieldAt(f, 3)
 	if name == "" || envDropMarker(f) != "" || configDirMarker(f) != "" || kind == "omp" && verify == nil {
@@ -923,7 +930,7 @@ func emitReuse(sd, line, role, kind, qualifiedProfile, modelChoice string, env p
 	if port := core.RosterE2EPort(f); port != "" {
 		out.Set("e2e_port", port)
 	}
-	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
+	w.line(out)
 	return true
 }
 
@@ -1019,7 +1026,14 @@ func gateReuse(svc transport.Services, name, role, kind string, ctx *core.Config
 	gateReuseRow(svc, name, role, kind, sd, core.RosterLine(sd, name), ctx, env, cwd)
 }
 
-func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx *core.Config, env platform.Env, cwd string) {
+// gateReuseRow assesses the reuse screen and prints the blocked-at-startup
+// receipt through the spawn writer; the optional writer tail carries the
+// parsed --format choice (SOH-769), detailed without it.
+func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx *core.Config, env platform.Env, cwd string, writers ...spawnWriter) {
+	w := spawnWriter{}
+	if len(writers) != 0 {
+		w = writers[0]
+	}
 	// SOH-201 phase B: a reusable native opencode worker is qualified by its
 	// own terminal record, never by its display name. One Get on the
 	// roster's terminal id; the record's identity must match the queried
@@ -1065,7 +1079,7 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 		out.Set("e2e_port", port)
 	}
 	out.Set("startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
-	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
+	w.line(out)
 	warnStartupBlocked(name, kind, state, "", ev, ctx, env)
 	_, _ = fmt.Fprint(platform.Stdout, screen)
 	platform.Die("", 7)
@@ -1083,7 +1097,7 @@ func reuseSelected(svc transport.Services, sd, line string, o spawnOptions, kind
 		refuseStaleReuse(name)
 	}
 	qualifiedProfile := gateConfiguredReuse(svc.Terminal, line, o, kind, configuredArgs, env)
-	gateReuseRow(svc, name, o.role, kind, sd, line, ctx, env, cwd)
+	gateReuseRow(svc, name, o.role, kind, sd, line, ctx, env, cwd, o.jsonWriter)
 	var verify func()
 	if kind == "omp" {
 		fields := strings.Split(line, "\t")
@@ -1093,7 +1107,7 @@ func reuseSelected(svc transport.Services, sd, line string, o spawnOptions, kind
 			}
 		}
 	}
-	if !emitReuse(sd, line, o.role, kind, qualifiedProfile, modelChoice, env, verify) {
+	if !emitReuse(sd, line, o.role, kind, qualifiedProfile, modelChoice, env, verify, o.jsonWriter) {
 		refuseStaleReuse(name)
 	}
 }
@@ -1138,12 +1152,16 @@ type spawnOptions struct {
 	// the value the role resolves by default (a re-adopt compares only those).
 	effortSet, approvalsSet, mcpSet bool
 	force                           bool
-	native                          []string
-	envFrom                         []string
-	envDrop                         []string
-	jailReadOnly                    []string
-	configDir                       string
-	configDirFrom                   string
+	// jsonWriter is the SOH-769 stdout JSON writer, built at flag parse
+	// with the --format choice; the zero value is detailed. Only the emit
+	// seams use it; no business path receives a format value.
+	jsonWriter    spawnWriter
+	native        []string
+	envFrom       []string
+	envDrop       []string
+	jailReadOnly  []string
+	configDir     string
+	configDirFrom string
 	// workerExe is the absolute worker executable the native launch will run,
 	// resolved from the caller's environment before any environment removal
 	// applies (the same lookup the transport's Start performs); the catalog
@@ -1192,7 +1210,7 @@ type spawnOptions struct {
 // spawnValueOption is the authoritative option/value grammar; values may look like flags.
 func spawnValueOption(arg string) bool {
 	switch arg {
-	case "--env-from", "--env-drop", "--config-dir", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail", "--jail-read-only":
+	case "--env-from", "--env-drop", "--config-dir", "--tab-label", "--effort", "--model", "--approvals", "--name", "--card", "--kind", "--direction", "--ratio", "--cwd", "--pane", "--timeout", "--mcp", "--ai-jail", "--jail-read-only", "--format":
 		return true
 	}
 	return false
@@ -1264,6 +1282,11 @@ func parseArgs(argv []string, cwd string) spawnOptions {
 				core.DieFriction("spawn: invalid --mcp '"+text.SanitizeCause(v)+"': "+detail, 2, "", "")
 			}
 			o.mcp, o.mcpSet = v, true
+		case "--format":
+			if v != "concise" && v != "detailed" {
+				core.DieFriction("spawn: --format must be concise or detailed", 2, "", "")
+			}
+			o.jsonWriter = spawnWriter{format: v}
 		case "--effort":
 			o.effort, o.effortSet = v, true
 		case "--model":
@@ -1444,6 +1467,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			platform.Die(message, 2)
 		}
 	}
+	// SOH-793: the owned codex app-server cannot load a profile, so a codex -p/--profile on transport=hc is refused here, before any terminal opens.
+	refuseCodexProfileOnHC(early.Kind, early.Lane, o.role, o.native, ctx, env, cwd)
 	warn := func(message string, ctx *core.Config, env platform.Env, command string) {
 		if !admissionOnly {
 			Warn(message, ctx, env, command)
@@ -2171,6 +2196,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// managed; ordinary failures close the terminal before exiting.
 		if kind == "fx" {
 			armFxMcpHome(&o, sd)
+			warnFxGatewayKeyAbsent(&o, ctx, env, agentArgs) // SOH-785 stage b: warn before the launch, never refuse.
 		}
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
@@ -2410,6 +2436,18 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
 		}
 	}
+	// SOH-785 stage b: an fx worker without a reachable gateway key opens
+	// on its sign-in menu. One bounded read of the fresh screen decides
+	// this gate, and a refusing verdict warns only — the spawn status and
+	// the exit code do not change, no key is ever sent, and the remedy
+	// names making the variable visible to the Herdr Core, or
+	// login_shell=on, the same remedy the pi key warning names.
+	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
+		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
+		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
+			Warn(fxSignInScreenWarning(o.name), ctx, env, "spawn")
+		}
+	}
 	contextWindow := ""
 	if !blocked && kind == "grok" {
 		// context_window.grok opens the fresh grok with the requested window
@@ -2541,7 +2579,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if startupGate {
 		out.Set("startup_evidence", jsonjs.O(startup.FieldState, lastState, startup.FieldReason, startupGateEv.Reason, startup.FieldSource, startupGateEv.Source))
 	}
-	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(o.outputObject(out)))
+	o.jsonWriter.line(o.outputObject(out))
 	if autoRegrid && core.Cfg(ctx, "regrid", "on", env) == "on" {
 		layout.AutoRegrid(ctx, env, cwd, "regrid after spawn failed; panes left as inserted (see friction)")
 	}
@@ -2765,7 +2803,7 @@ func busyLane(lane, name, hint, role string, ctx *core.Config, env platform.Env,
 	if len(output) != 0 {
 		public = output[0]
 	}
-	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(public.outputObject(jsonjs.O("status", "busy", "lane", lane, "name", name))))
+	public.jsonWriter.line(public.outputObject(jsonjs.O("status", "busy", "lane", lane, "name", name)))
 	if hint == "" {
 		roles := core.Cfg(ctx, "flex_roles", "reviewer,documenter", env)
 		if !has(core.SplitRoles(roles), role) {
