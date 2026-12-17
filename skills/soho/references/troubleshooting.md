@@ -445,7 +445,7 @@ A long-lived team accumulates disk (registered mutation copies that only `releas
 
 ## Shared Codex executor: inherited pane identity is ambiguous
 
-Start or resume Codex orchestrators with `--no-daemon`. After an identity mismatch, stop before acting and verify the intended pane and project; resume the intended session with `codex resume --no-daemon <session>`. Do not copy another pane's identity or set delegation just to bypass a refusal.
+Start or resume Codex orchestrators with `--no-daemon` only when the installed Codex supports it — `soho spawn` adds the flag to a codex worker only when `codex --help` lists it, and `--remote` in the args turns it off — never unconditionally. After an identity mismatch, stop before acting and verify the intended pane and project; resume the intended session with `codex resume --no-daemon <session>`. Do not copy another pane's identity or set delegation just to bypass a refusal.
 
 A complete successful ancestry read containing at least two exact executable basenames `codex` or `codex.exe` (case-insensitive, using native path semantics) produces the dedicated shared-executor mismatch even when the chain reaches the claimed shell. Executable lookup reads kernel paths and filesystem identity metadata, never argv or environment. A valid lower-case UUID `CODEX_THREAD_ID` may suggest exactly one other pane whose Codex `agent_session` has kind `id` and that UUID; this is diagnostic only and never verifies the claim. Invalid or absent metadata, ambiguous matches, malformed responses or lookup failures give no suggestion. These separate reads do not promise race-free process identity.
 
