@@ -2,6 +2,7 @@ package spawn
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -178,8 +179,8 @@ func prepareSpawnEnv(o *spawnOptions, ctx *core.Config, env platform.Env, cwd st
 		refuseSpawnEnv()
 	}
 	res := core.ResolveRoleSettings(o.role, ctx, env, cwd, core.RoleFlags{Kind: o.kind, Model: o.model, Effort: o.effort, Approvals: o.approvals})
-	if res.Kind != "pi" {
-		refuseSpawnEnv()
+	if !spawnEnvKindAdmitted(res.Kind) {
+		refuseSpawnEnvKind(res.Kind)
 	}
 	snapshot := make(map[string]string)
 	spellings := make(map[string]string)
@@ -210,6 +211,30 @@ func prepareSpawnEnv(o *spawnOptions, ctx *core.Config, env platform.Env, cwd st
 		snapshot[name] = value
 	}
 	o.envSnapshot = snapshot
+}
+
+// spawnEnvAdmittedKinds are the kinds whose environment key source soho can
+// prove: pi through its models.json provider declaration and fx through the
+// gateway auth its native launch pins. The admission gate fails closed: any
+// other kind, including an unknown one, is refused by name.
+var spawnEnvAdmittedKinds = []string{"pi", "fx"}
+
+func spawnEnvKindAdmitted(kind string) bool {
+	for _, admitted := range spawnEnvAdmittedKinds {
+		if kind == admitted {
+			return true
+		}
+	}
+	return false
+}
+
+func spawnEnvKindRefusal(kind string) string {
+	return fmt.Sprintf("spawn: --env-from is not supported for kind '%s' (supported: %s)", kind, strings.Join(spawnEnvAdmittedKinds, ", "))
+}
+
+func refuseSpawnEnvKind(kind string) {
+	// No friction flag: the outer CLI must not persist a refusal record.
+	panic(&platform.ExitError{Code: 2, Msg: spawnEnvKindRefusal(kind)})
 }
 
 // outputText belongs to this spawn's admitted snapshot only. Replace in a
