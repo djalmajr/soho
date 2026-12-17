@@ -25,6 +25,8 @@ Use the project's default build cache (or the one the brief names) when the revi
    - **Read the expected value before a preservation operation.** Capture the value before exercising the operation and compare it with the result, including the size, count or identifying field that the contract preserves.
    - **Exercise the symmetric variant of a race.** When a finding or claim depends on concurrency, test the opposite interleaving and record the result or the limit that prevented verification.
    - **Mutate changed behavior beyond the brief's suspected failures.** Check newly changed returns, bounds, comparisons and error branches. Verify that the relevant tests detect each meaningful mutation.
+   - **CI-job slices.** When the patch creates or edits a CI job, check that the job's triggers (`changes`, `paths`) cover the files the new step validates.
+   - **Engine, e2e or model test slices.** In a point check of such a slice, ask for the real probe besides the mutants; a synthetic fixture does not replace it.
 7. Apply the specialist checks selected by the brief.
    - **Type: security.** Map the changed trust boundaries from entry points to identity checks, data stores and outbound calls. Check authorization and tenant isolation, input handling, secret exposure and audit behavior. Use the brief's safe fixtures to verify refusals and isolation. Report which paths were exercised and which were traced statically.
    - **Type: ui.** Compare the changed interface against the project's named design contract, tokens and behavioral specs. Check accessible names, keyboard interaction, visible focus, state changes and the rendering affected by the patch. Include evidence from the actual surface when the brief requests it.

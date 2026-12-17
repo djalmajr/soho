@@ -82,6 +82,16 @@ One row per rule the slice adds or changes: the mutation (what the rule stops do
 
 Give each mutant run and its control a per-run timeout (five minutes, or about twice the control's time; the stack's equivalent elsewhere); a run that reaches it fails as `killed by timeout` with the mutant named, and its processes are stopped before the next run.
 
+## Runner proof (only when the slice creates or edits a CI job)
+
+<!-- Delete this section for any other slice. -->
+The report lists under `## Runner proof` what only the runner proves: system libraries, sandbox limits, shell expansion on the runner.
+
+## Model test rounds (only when the slice tests against an engine, e2e or a model)
+
+<!-- Delete this section for any other slice. -->
+Same build and conditions as the app; a model step only where the app has an `await` or a task boundary, citing `file:line`; no interleaving the app does not produce; liveness beyond terminal states; PASS only after two rounds — a fresh volume, then a second round without re-seed. The report carries `## Model test rounds` with one line per round.
+
 ## When the brief does not decide
 
 Do not choose. Mark the item `partial`, list the gap and the options you see under open questions, and continue with the other items. Never invent names, endpoints, flags, credentials, URLs or requirements.
