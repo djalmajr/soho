@@ -72,6 +72,9 @@ func TestSpawnEnvPublicCLIOutput(t *testing.T) {
 			}
 			if mode == "ready-screen" {
 				status, wantCode = `{"address":"t7","state":"live","reported":true,"status":{"state":"idle"}}`, 0
+				// The SOH-779 readiness proof waits for a pi footer
+				// before a fresh hc spawn is ready.
+				read.Stdout = `{"text":"screen ` + value + `\nmodel • high\n"}`
 			}
 			response := filepath.Join(f.root, "rpc-response.json")
 			if err := os.WriteFile(response, []byte(frame), 0600); err != nil {
