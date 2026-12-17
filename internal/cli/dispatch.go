@@ -33,6 +33,7 @@ import (
 	"github.com/djalmajr/soho/internal/opencodestate"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
+	"github.com/djalmajr/soho/internal/rounds"
 	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/spawn/codexhooks"
 	"github.com/djalmajr/soho/internal/startup"
@@ -1192,7 +1193,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	taskReport := taskReportAfterDispatch(sd, report, amend, priorPointer)
 	taskReport = filepath.Join(reportDir, filepath.Base(taskReport))
 	authorContext := dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}
-	if err := writeDispatchSidecarAttempt(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, session, role, classVariantIDs); err != nil {
+	if err := writeDispatchSidecarAttempt(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, session, role, classVariantIDs, dispatchRoundIdentityFor(briefRaw, sd, role, env, cwd, taskReport, report)); err != nil {
 		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, "couldn't write the attempt sidecar: "+sanitizeDispatchCause(err.Error()), 4,
 			fmt.Sprintf("could not write the attempt sidecar %s: %s", sidecar, sanitizeDispatchCause(err.Error())))
 	}
@@ -2629,16 +2630,20 @@ func writeDispatchSidecarWithTask(path, kind, model, effort, taskReport, briefSH
 }
 
 // writeDispatchSidecarAttempt records the first sidecar write of a dispatch:
-// the attempt, its durable task report and brief hash, and the Class variants
-// IDs captured from the dispatched brief (SOH-534). The IDs are this
-// attempt's own, never read back from a sidecar already at the path, so a
-// retry, a new attempt or another dispatch cannot inherit them.
-func writeDispatchSidecarAttempt(ctx dispatchAuthorContext, path, kind, model, effort, taskReport, briefSHA, session, role string, classVariantIDs []string) error {
+// the attempt, its durable task report and brief hash, the Class variants
+// IDs captured from the dispatched brief (SOH-534) and the round identity
+// record of SOH-562. The IDs are this attempt's own, never read back from a
+// sidecar already at the path, so a retry, a new attempt or another dispatch
+// cannot inherit them.
+func writeDispatchSidecarAttempt(ctx dispatchAuthorContext, path, kind, model, effort, taskReport, briefSHA, session, role string, classVariantIDs []string, roundRecords ...*dispatchRoundIdentity) error {
 	return withDispatchAuthor(path, role, func() error {
 		if err := writeDispatchSidecar(path, kind, model, effort, "attempted", "", session); err != nil {
 			return err
 		}
-		return addTaskToSidecarWithClassVariants(path, taskReport, briefSHA, classVariantIDs, role)
+		if err := addTaskToSidecarWithClassVariants(path, taskReport, briefSHA, classVariantIDs, role); err != nil {
+			return err
+		}
+		return addDispatchRoundIdentity(path, firstDispatchRoundRecord(roundRecords))
 	}, ctx)
 }
 
@@ -2651,13 +2656,19 @@ func writeDispatchSidecarWithAuthorContext(ctx dispatchAuthorContext, path, kind
 	// Class variants IDs recorded at its first write. Read them before
 	// dispatch.WriteSidecar replaces the sidecar, and only from a sidecar
 	// that still carries this attempt's digest and role: a path reused by
-	// another dispatch must not hand its IDs over.
+	// another dispatch must not hand its IDs over. The round identity record
+	// of SOH-562 rides the same rule: read here, written back after the
+	// rewrite, and only from the attempt's own sidecar.
 	classVariantIDs := sidecarClassVariantIDs(path, briefSHA, role)
+	roundRecord := sidecarDispatchRoundIdentity(path, briefSHA, role)
 	return withDispatchAuthor(path, role, func() error {
 		if err := writeDispatchSidecar(path, kind, model, effort, submission, arrival, session); err != nil {
 			return err
 		}
-		return addTaskToSidecarWithClassVariants(path, taskReport, briefSHA, classVariantIDs, role)
+		if err := addTaskToSidecarWithClassVariants(path, taskReport, briefSHA, classVariantIDs, role); err != nil {
+			return err
+		}
+		return addDispatchRoundIdentity(path, roundRecord)
 	}, ctx)
 }
 
@@ -5102,3 +5113,173 @@ func deriveRunJailReadOnly(briefBody, workerTree string, spawnArgs []string) []s
 // runSpawnCmd is the spawn entry cmdRun calls; tests replace it to observe
 // the spawn arguments `run` hands to spawn.
 var runSpawnCmd = spawn.CmdSpawn
+
+// dispatchRoundIdentity is the SOH-562 (decision 2) round identity record of
+// one dispatch, written into its sidecar: the slice the brief belongs to —
+// the declared 'Slice:' key, or the task lineage's key when the brief
+// declares none or its line is malformed — the round number (1 for a brief
+// without a Review: line, one more than the highest round recorded for the
+// same slice in this state dir for a brief with one), the role kind of the
+// brief (author for an edit role, reviewer for a review role), the brief's
+// declared Worktree: and the report path. The worker's session identity is
+// the sidecar's own session field, already recorded.
+type dispatchRoundIdentity struct {
+	SliceKey      string
+	SliceDeclared bool
+	Round         int
+	RoleKind      string
+	Worktree      string
+	Report        string
+}
+
+// dispatchRoundIdentityFor builds the round identity record of the dispatch
+// about to be sent. The role kind comes from the role's own rule: an edit
+// role is the slice's author, a review role its reviewer, and a role that is
+// neither records nothing (a nil record, so no sidecar field). The slice
+// key is the brief's declared 'Slice:' line when it is well formed; without
+// it — or with a malformed line, which the lint faults separately — the key
+// is the task lineage's: the stem of the task's stable report, the same for
+// the original brief and all its amendments (taskReportAfterDispatch), so
+// an amendment chain shares the derived key. The round is 1 without a
+// Review: line and, with one, one more than the highest round recorded for
+// the same slice in this state dir; an unreadable ledger leaves the count
+// at what could be read, never a refusal (stage a carries no guard).
+func dispatchRoundIdentityFor(briefRaw, sd, role string, env platform.Env, cwd, taskReport, report string) *dispatchRoundIdentity {
+	roleKind := ""
+	switch {
+	case core.RoleIsEdit(role, env, cwd):
+		roleKind = "author"
+	case core.IsReviewRole(role):
+		roleKind = "reviewer"
+	}
+	if roleKind == "" {
+		return nil
+	}
+	key := ""
+	declared := false
+	if decl := dispatch.DeclaredSlice(briefRaw); decl.Found && decl.WellFormed {
+		key, declared = decl.Key, true
+	} else {
+		key = strings.TrimSuffix(filepath.Base(taskReport), ".current.md")
+	}
+	round := 1
+	if dispatch.DeclaredReview(briefRaw) != "" {
+		highest := 0
+		for _, recorded := range rounds.List(sd, key) {
+			if recorded.Round > highest {
+				highest = recorded.Round
+			}
+		}
+		round = highest + 1
+	}
+	return &dispatchRoundIdentity{
+		SliceKey:      key,
+		SliceDeclared: declared,
+		Round:         round,
+		RoleKind:      roleKind,
+		Worktree:      dispatch.DeclaredWorktree(briefRaw),
+		Report:        report,
+	}
+}
+
+// firstDispatchRoundRecord picks the record of the optional variadic of the
+// sidecar writers: the one dispatch computed, or nil when it called without
+// one (a test, or a path that composes no record).
+func firstDispatchRoundRecord(records []*dispatchRoundIdentity) *dispatchRoundIdentity {
+	if len(records) == 0 {
+		return nil
+	}
+	return records[0]
+}
+
+// addDispatchRoundIdentity records the round identity on the sidecar just
+// written, the way addTaskToSidecarWithClassVariants keeps the task fields:
+// read, set, write back without following a link (DJA-443). A nil record —
+// a role that is neither edit nor review — writes nothing.
+func addDispatchRoundIdentity(path string, rec *dispatchRoundIdentity) error {
+	if rec == nil {
+		return nil
+	}
+	raw, err := core.ReadScratchReport(path)
+	if err != nil {
+		return err
+	}
+	value, err := jsonjs.Parse(raw)
+	if err != nil {
+		return err
+	}
+	obj, ok := value.(*jsonjs.Object)
+	if !ok {
+		return fmt.Errorf("the sidecar %s is not a JSON object", path)
+	}
+	obj.Set("slice", jsonjs.O("key", rec.SliceKey, "declared", rec.SliceDeclared))
+	obj.Set("round", rec.Round)
+	obj.Set("role_kind", rec.RoleKind)
+	if rec.Worktree != "" {
+		obj.Set("worktree", rec.Worktree)
+	}
+	if rec.Report != "" {
+		obj.Set("report", rec.Report)
+	}
+	return core.WriteScratchFile(path, jsonjs.Stringify(obj)+"\n")
+}
+
+// sidecarDispatchRoundIdentity reads the round identity recorded on an
+// attempt sidecar, so the submission and arrival rewrites of the same
+// dispatch keep it under the SOH-534 retention rule: only a sidecar whose
+// stored brief digest and role match the expected attempt supplies it — a
+// missing, unreadable or malformed sidecar, one without the fields, or one
+// left at the path by another attempt has none.
+func sidecarDispatchRoundIdentity(path, briefSHA, role string) *dispatchRoundIdentity {
+	if briefSHA == "" {
+		return nil
+	}
+	obj := authorObject(path)
+	if obj == nil || authorString(obj, "brief_sha256") != briefSHA || authorString(obj, "role") != role {
+		return nil
+	}
+	sliceValue, ok := obj.Get("slice")
+	if !ok {
+		return nil
+	}
+	slice, ok := sliceValue.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	keyValue, ok := slice.Get("key")
+	key, isStr := keyValue.(string)
+	if !ok || !isStr || key == "" {
+		return nil
+	}
+	roundValue, ok := obj.Get("round")
+	if !ok {
+		return nil
+	}
+	number, isNum := roundValue.(float64)
+	if !isNum || number != float64(int(number)) {
+		return nil
+	}
+	roleKindValue, ok := obj.Get("role_kind")
+	if !ok {
+		return nil
+	}
+	roleKind, isStr := roleKindValue.(string)
+	if !isStr || roleKind == "" {
+		return nil
+	}
+	rec := &dispatchRoundIdentity{SliceKey: key, Round: int(number), RoleKind: roleKind}
+	if declaredValue, ok := slice.Get("declared"); ok {
+		rec.SliceDeclared, _ = declaredValue.(bool)
+	}
+	if v, ok := obj.Get("worktree"); ok {
+		if s, isStr := v.(string); isStr {
+			rec.Worktree = s
+		}
+	}
+	if v, ok := obj.Get("report"); ok {
+		if s, isStr := v.(string); isStr {
+			rec.Report = s
+		}
+	}
+	return rec
+}

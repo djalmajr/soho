@@ -859,6 +859,17 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Previous: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
 		}
 	}
+	// SOH-562 (decision 1): a 'Slice:' line at column 0 outside fenced code
+	// declares the slice the brief's rounds belong to; a line whose value is
+	// not a slice key joins the fault list — warn warns, strict refuses, and
+	// off returned above. A well-formed or absent line is no fault: the
+	// dispatch derives the slice key from the task lineage.
+	if fault := sliceLineFault(brief, body); fault != "" {
+		if result.MissingMessage != "" {
+			result.MissingMessage += "; "
+		}
+		result.MissingMessage += fault
+	}
 	// SOH-534: an edit-role fix brief (one that declares a Review: line)
 	// lists the neighboring cases the fix must preserve under exactly one
 	// Class variants section. The findings join the fault list: warn warns,
