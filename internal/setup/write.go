@@ -228,7 +228,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			migrateSharedHooks(root, env, cache)
 		}
 		if changed {
-			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, PostToolUse feedback)\n", settings)
 		} else if !skipped {
 			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
 		}
@@ -251,7 +251,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			if err := platform.AtomicWrite(settings, *after); err != nil {
 				platform.DieFriction("could not merge hooks into "+settings, 4)
 			}
-			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, PostToolUse feedback)\n", settings)
 			noteUntrackedHookFile(settings, env, false)
 		}
 	}
@@ -311,7 +311,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 	// paths, never the process-global HOME). Resolution only: the binary
 	// is not executed here and PATH is not modified.
 	if _, found := platform.FindExecutable("soho", env, platform.Current()); !found {
-		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor') can run", "", "setup")
+		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor', 'soho hook feedback') can run", "", "setup")
 	}
 	return ready
 }
@@ -748,7 +748,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 		if hooks {
 			if guard {
-				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
+				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookFeedback()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
 			}
 			settings := claudeSettingsPath(root, modeLocal)
 			var after *string
@@ -761,7 +761,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 					_, _ = fmt.Fprintln(platform.Stdout, note)
 				}
 				if note == "" || (after != nil && (before == nil || *after != *before)) {
-					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + PostToolUse hooks\n", settings)
 				}
 			} else {
 				before := readOrRefuse(settings, false)
@@ -773,7 +773,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				if skippedLocalHooks {
 					printSharedHooksDestinationSkipped(root, env, cache)
 				} else {
-					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + PostToolUse hooks\n", settings)
 				}
 			}
 			if modeLocal && !skippedLocalHooks {
