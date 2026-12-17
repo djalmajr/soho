@@ -23,10 +23,12 @@ import (
 //
 // The boundary is a source boundary, not interprocedural proof — the same
 // line of reasoning as the test environment boundary below. A write site
-// counts when the value it writes is produced at the site by a JSON encoder
-// or jsonjs: platform.Stdout.Write or fmt.Fprint* carrying a jsonjs or
-// encoding/json value, json.NewEncoder built on platform.Stdout, or either
-// through a name the enclosing declaration assigned from platform.Stdout.
+// counts when the value it writes is produced by a JSON encoder or jsonjs at
+// the site or in a name the enclosing declaration assigned from one (soh769d
+// review F1): platform.Stdout.Write, fmt.Fprint* to stdout or fmt.Print*
+// carrying a jsonjs or encoding/json value, json.NewEncoder built on
+// platform.Stdout, or either through a name the enclosing declaration
+// assigned from platform.Stdout.
 // A JSON line assembled in another function and printed as a plain string
 // (the status line, the spawn line cmdRun re-emits) is outside the reach of
 // any source check; the writer tests and the command tests are the proof
@@ -159,12 +161,16 @@ func formatWriterSites(rel string, src []byte) ([]formatWriterSite, error) {
 		// alias is a JSON write to stdout.
 		aliases := map[string]bool{}
 		collectFormatWriterAliases(decl, platform, members, aliases)
+		// A name this declaration assigned from a JSON producer carries a
+		// JSON value to the write that prints it a statement later.
+		jsonNames := map[string]string{}
+		collectFormatWriterJSONNames(decl, jsonjsPkg, jsonPkg, members, jsonNames)
 		ast.Inspect(decl, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			if form := formatWriterCallForm(call, platform, jsonjsPkg, jsonPkg, fmtPkg, aliases, members); form != "" {
+			if form := formatWriterCallForm(call, platform, jsonjsPkg, jsonPkg, fmtPkg, aliases, jsonNames, members); form != "" {
 				sites = append(sites, formatWriterSite{rel, function, form, fset.Position(call.Pos()).Line})
 			}
 			return true
@@ -218,6 +224,34 @@ func collectFormatWriterAliases(decl ast.Decl, platform formatWriterPkg, members
 	})
 }
 
+// collectFormatWriterJSONNames records the names a declaration assigned
+// from a JSON producer (the first left-hand name, so data, err :=
+// json.Marshal(o) records data), with the producer's form.
+func collectFormatWriterJSONNames(decl ast.Decl, jsonjsPkg, jsonPkg formatWriterPkg, members map[*ast.Ident]bool, names map[string]string) {
+	record := func(lhs ast.Expr, rhs []ast.Expr) {
+		id, ok := lhs.(*ast.Ident)
+		if !ok || members[id] || id.Name == "_" || len(rhs) != 1 {
+			return
+		}
+		if form := formatWriterJSON(rhs[0], jsonjsPkg, jsonPkg, nil, members); form != "" {
+			names[id.Name] = form
+		}
+	}
+	ast.Inspect(decl, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if len(n.Lhs) > 0 {
+				record(n.Lhs[0], n.Rhs)
+			}
+		case *ast.ValueSpec:
+			if len(n.Names) > 0 {
+				record(n.Names[0], n.Values)
+			}
+		}
+		return true
+	})
+}
+
 // isPkgIdent reports whether the node is a reference to the imported
 // package name: an identifier the parser did not resolve locally, carrying
 // the package's local name and not shadowed by the declaration.
@@ -255,10 +289,14 @@ func isStdoutArg(n ast.Node, platform formatWriterPkg, aliases map[string]bool, 
 // jsonjs call (the line producer of this repository) or an encoding/json
 // encoder or marshal. An empty string means no JSON producer sits in the
 // expression.
-func formatWriterJSON(n ast.Node, jsonjsPkg, jsonPkg formatWriterPkg, members map[*ast.Ident]bool) string {
+func formatWriterJSON(n ast.Node, jsonjsPkg, jsonPkg formatWriterPkg, jsonNames map[string]string, members map[*ast.Ident]bool) string {
 	form := ""
 	ast.Inspect(n, func(node ast.Node) bool {
 		if form != "" {
+			return false
+		}
+		if id, ok := node.(*ast.Ident); ok && !members[id] && jsonNames[id.Name] != "" {
+			form = jsonNames[id.Name]
 			return false
 		}
 		call, ok := node.(*ast.CallExpr)
@@ -287,7 +325,7 @@ func formatWriterJSON(n ast.Node, jsonjsPkg, jsonPkg formatWriterPkg, members ma
 
 // formatWriterCallForm classifies one call: empty when the call is not a
 // direct JSON stdout write.
-func formatWriterCallForm(call *ast.CallExpr, platform, jsonjsPkg, jsonPkg, fmtPkg formatWriterPkg, aliases map[string]bool, members map[*ast.Ident]bool) string {
+func formatWriterCallForm(call *ast.CallExpr, platform, jsonjsPkg, jsonPkg, fmtPkg formatWriterPkg, aliases map[string]bool, jsonNames map[string]string, members map[*ast.Ident]bool) string {
 	sel, isSel := call.Fun.(*ast.SelectorExpr)
 	// json.NewEncoder(platform.Stdout): the encoder built on stdout is the
 	// write, wherever Encode is called.
@@ -303,8 +341,17 @@ func formatWriterCallForm(call *ast.CallExpr, platform, jsonjsPkg, jsonPkg, fmtP
 	// A method call on stdout: platform.Stdout.Write(...) or an alias of it.
 	if isPlatformStdout(sel.X, platform, members) || (isStdoutArg(sel.X, platform, aliases, members)) {
 		for _, arg := range call.Args {
-			if form := formatWriterJSON(arg, jsonjsPkg, jsonPkg, members); form != "" {
+			if form := formatWriterJSON(arg, jsonjsPkg, jsonPkg, jsonNames, members); form != "" {
 				return "stdout." + sel.Sel.Name + " with " + form
+			}
+		}
+		return ""
+	}
+	// fmt.Print*(...) writes to the process stdout (soh769d review F1).
+	if strings.HasPrefix(sel.Sel.Name, "Print") && isPkgIdent(sel.X, fmtPkg, members) {
+		for _, arg := range call.Args {
+			if form := formatWriterJSON(arg, jsonjsPkg, jsonPkg, jsonNames, members); form != "" {
+				return sel.Sel.Name + " with " + form
 			}
 		}
 		return ""
@@ -315,7 +362,7 @@ func formatWriterCallForm(call *ast.CallExpr, platform, jsonjsPkg, jsonPkg, fmtP
 			return ""
 		}
 		for _, arg := range call.Args[1:] {
-			if form := formatWriterJSON(arg, jsonjsPkg, jsonPkg, members); form != "" {
+			if form := formatWriterJSON(arg, jsonjsPkg, jsonPkg, jsonNames, members); form != "" {
 				return sel.Sel.Name + " to stdout with " + form
 			}
 		}
@@ -411,7 +458,12 @@ func TestSoh769FormatWriterChecker(t *testing.T) {
 		{"encoder on stdout", imports + "func f(o any) {\n\tjson.NewEncoder(platform.Stdout).Encode(o)\n}", 1, "f", "json encoder on stdout"},
 		{"aliased stdout", imports + "func f(o *jsonjs.Object) {\n\tout := platform.Stdout\n\tfmt.Fprintln(out, jsonjs.Stringify(o))\n}", 1, "f", "Fprintln to stdout with jsonjs"},
 		{"aliased write method", imports + "func f(o *jsonjs.Object) {\n\tout := platform.Stdout\n\tout.Write([]byte(jsonjs.Stringify(o)))\n}", 1, "f", "stdout.Write with jsonjs"},
-		{"json marshal in write", imports + "func f(o any) {\n\tdata, err := json.Marshal(o)\n\tif err == nil {\n\t\tfmt.Fprintln(platform.Stdout, string(data))\n\t}\n}", 0, "", ""},
+		{"json marshal in write", imports + "func f(o any) {\n\tdata, err := json.Marshal(o)\n\tif err == nil {\n\t\tfmt.Fprintln(platform.Stdout, string(data))\n\t}\n}", 1, "f", "Fprintln to stdout with encoding/json"},
+		{"jsonjs line in a name", imports + "func f(o *jsonjs.Object) {\n\tline := jsonjs.Stringify(o)\n\tfmt.Fprintln(platform.Stdout, line)\n}", 1, "f", "Fprintln to stdout with jsonjs"},
+		{"var line from jsonjs", imports + "func f(o *jsonjs.Object) {\n\tvar line = jsonjs.Stringify(o)\n\tplatform.Stdout.Write([]byte(line))\n}", 1, "f", "stdout.Write with jsonjs"},
+		{"Println with jsonjs", imports + "func f(o *jsonjs.Object) {\n\tfmt.Println(jsonjs.Stringify(o))\n}", 1, "f", "Println with jsonjs"},
+		{"Println of a plain name", imports + "func f(line string) {\n\tfmt.Println(line)\n}", 0, "", ""},
+		{"jsonjs name to stderr", imports + "func f(o *jsonjs.Object) {\n\tline := jsonjs.Stringify(o)\n\tfmt.Fprintln(platform.Stderr, line)\n}", 0, "", ""},
 		{"plain screen text", imports + "func f(screen string) {\n\tfmt.Fprint(platform.Stdout, screen)\n}", 0, "", ""},
 		{"JSON to stderr", imports + "func f(o *jsonjs.Object) {\n\tfmt.Fprintln(platform.Stderr, jsonjs.Stringify(o))\n}", 0, "", ""},
 		{"marshal to a file", imports + "func f(o any, p string) {\n\tdata, err := json.Marshal(o)\n\tif err == nil {\n\t\tos.WriteFile(p, data, 0o600)\n\t}\n}", 0, "", ""},
