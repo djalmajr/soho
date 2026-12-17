@@ -395,6 +395,44 @@ func TestSoh769FormatUnwatchedWakeLineBothFormats(t *testing.T) {
 	}
 }
 
+// TestSoh769FormatWakeArmedLineBothFormats covers the wake arming emitter:
+// the armed line is structural — it names the child terminal the wake arms,
+// not an agent's wait status — so it carries the same bytes in both formats:
+// the default run and the --format concise run print the identical line, and
+// every structural field survives (the concise projection keeps only
+// agent/status/report/verdict/findings/warnings, so it would empty this
+// line). It is the armed-line test the writer round defers here: the guard
+// of the structural pass-through of the arming line.
+func TestSoh769FormatWakeArmedLineBothFormats(t *testing.T) {
+	run := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		conn := newWakeRPCConn(wakeRPCRun)
+		f := newWakeFixture(t, conn, []string{"w1"}, notFoundRule("wake-w1"))
+		code, msg, out, stderr := f.cmd(t, append([]string{"w1", "--wake", "--timeout", "600000"}, extra...)...)
+		if code != 0 || msg != "" {
+			t.Fatalf("wake exit=%d msg=%q stderr=%q, want 0", code, msg, stderr)
+		}
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) != 1 || !strings.Contains(lines[0], `"wake":"armed"`) {
+			t.Fatalf("stdout=%q, want exactly one armed line", out)
+		}
+		return lines[0]
+	}
+
+	defaultLine := run(t)
+	conciseLine := run(t, "--format", "concise")
+	if defaultLine != conciseLine {
+		t.Fatalf("the armed wake line differs between formats:\ndefault=%s\nconcise=%s", defaultLine, conciseLine)
+	}
+	// The structural fields survive in both formats; a projection of this
+	// line would drop all of them (none is in the concise keep-set).
+	for _, want := range []string{`"agents":["w1"]`, `"terminal":"t9"`, `"name":"wake-w1"`, `"timeout_ms":600000`, `"replaced":[]`} {
+		if !strings.Contains(conciseLine, want) {
+			t.Fatalf("concise armed line is missing %s: %s", want, conciseLine)
+		}
+	}
+}
+
 // TestSoh769FormatInvalidValueExits2 covers the flag guard: an invalid
 // --format value, and --format with no value, exit 2 at flag parsing,
 // before any wait runs and before any stdout line.
