@@ -2511,6 +2511,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	if effortEffective != "" {
 		out.Set("effort_effective", effortEffective)
+		// SOH-784: the footer-verified level joins the roster row this spawn
+		// appended, so dispatch and the settled metrics line can record where
+		// the worker actually runs; the requested effort keeps its own column.
+		core.RosterRecordEffortEffective(sd, o.name, effortEffective)
 	}
 	if o.modelCheckRan {
 		// SOH-548: the effective model of a fresh opencode that asked for
