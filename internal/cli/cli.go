@@ -831,8 +831,8 @@ func transportModeFor(ctx *core.Config, env, decisionEnv platform.Env, cwd strin
 // diagnostics and configuration commands (doctor, config, explain,
 // capabilities), the usage and version invocations, the advisory hook, and
 // the commands that never touch the transport (kinds, models, model, roles,
-// role, lint, install, update, env — env reports the herdr version through a
-// one-shot external binary call, never the transport). Every other command
+// role, lint, install, update, env, stats — env reports the herdr version
+// through a one-shot external binary call, stats reads only state files).
 // is refused at the entry with the guard's line.
 // setup skips TUI plugin migration; mutation-copy uses the guarded copier.
 func hcCommandAllowed(command string) bool {
@@ -863,7 +863,7 @@ func hcCommandAllowed(command string) bool {
 		// create and register resources under the project root and read and
 		// write soho's own state; they never touch the worker transport.
 		return true
-	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup":
+	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup", "stats":
 		// validate never touches the worker transport: it reads the project's
 		// VALIDATION.md and runs its declared test layers through sh, like env
 		// runs the herdr binary version probe, never the transport.

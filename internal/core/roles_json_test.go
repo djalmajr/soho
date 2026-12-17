@@ -73,8 +73,8 @@ func TestCmdRolesJSONMatchesTheTextTable(t *testing.T) {
 	if !ok {
 		t.Fatalf("roles JSON root is %T, want object", parsed)
 	}
-	if got := root.Keys(); len(got) != 1 || got[0] != "roles" {
-		t.Fatalf("roles JSON top-level keys = %v, want [roles]", got)
+	if got := root.Keys(); len(got) != 2 || got[0] != "roles" || got[1] != "config_overrides" {
+		t.Fatalf("roles JSON top-level keys = %v, want [roles config_overrides]", got)
 	}
 	roles, ok := root.Get("roles")
 	if !ok {
