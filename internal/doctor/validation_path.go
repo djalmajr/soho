@@ -83,12 +83,14 @@ var workerCorePathProbe = func(env platform.Env) (string, bool) {
 // placeholder print nothing; a file this check cannot read prints nothing —
 // the VALIDATION.md check above carries the file's own warning. Under a
 // local setup the check is silent too, following the other VALIDATION.md
-// checks (correction round decision 6).
+// checks (correction round decision 6). A relative path token resolves
+// against the project root, never against the process cwd (review F1).
 func doctorValidationPath(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	if validationPathLocalSetup(ctx, env, cwd) {
 		return
 	}
-	file, err := platform.OpenRegularFile(filepath.Join(platform.ProjectRoot(env, cwd), "VALIDATION.md"))
+	root := platform.ProjectRoot(env, cwd)
+	file, err := platform.OpenRegularFile(filepath.Join(root, "VALIDATION.md"))
 	if err != nil {
 		return
 	}
@@ -115,7 +117,7 @@ func doctorValidationPath(ctx *core.Config, env platform.Env, cwd string, s *Say
 		if program == "" || warned[program] {
 			continue
 		}
-		if validationPathProgramFound(program, workerEnv) {
+		if validationPathProgramFound(program, workerEnv, root) {
 			continue
 		}
 		warned[program] = true
@@ -257,12 +259,22 @@ func isValidationPathAssignment(token string) bool {
 }
 
 // validationPathProgramFound reports whether the program token resolves on
-// the worker PATH: a token with a "/" is the path the caller wrote and is
-// checked as is — it stands when a file does at it; every other token goes
+// the worker PATH: a token with a "/" is the path the caller wrote — one the
+// shell would expand, starting with "$" or "~", is never checked and stands
+// because the literal token proves nothing about the expansion (review F1),
+// an absolute one stands when a file does at it, and a relative one stands
+// when a file does at it under the project root the VALIDATION.md was read
+// from, never under the process cwd (review F1); every other token goes
 // through the same lookup the doctor's kind check uses
 // (platform.FindExecutable), on the worker environment.
-func validationPathProgramFound(token string, workerEnv platform.Env) bool {
+func validationPathProgramFound(token string, workerEnv platform.Env, root string) bool {
 	if strings.Contains(token, "/") {
+		if strings.HasPrefix(token, "$") || strings.HasPrefix(token, "~") {
+			return true
+		}
+		if !filepath.IsAbs(token) {
+			token = filepath.Join(root, token)
+		}
 		_, err := os.Stat(token)
 		return err == nil
 	}

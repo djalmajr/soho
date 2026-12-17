@@ -9,12 +9,14 @@ package doctor
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 )
 
 const (
@@ -322,6 +324,121 @@ func TestSoh781SilentUnderSetupTargetLocal(t *testing.T) {
 	delete(env, "SOHO_SETUP_TARGET")
 	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != want {
 		t.Fatalf("control lines = %q, want %q", got, want)
+	}
+}
+
+// soh781bGitRoot returns a fresh temporary root that is a git repository:
+// platform.ProjectRoot resolves the fixture root through git, and git
+// reports the resolved spelling on macOS, so the root is returned resolved.
+// The init runs under the hermetic git environment.
+func soh781bGitRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved // git reports the resolved spelling on macOS
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git is required for the project root test: %v", err)
+	}
+	cmd := exec.Command(git, "init", "-q", root)
+	cmd.Env = testutil.HermeticGitEnv(testutil.CleanEnv(t))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s: %v", out, err)
+	}
+	return root
+}
+
+// TestSoh781RelativeProgramResolvesAgainstProjectRoot covers review F1: a
+// program token with a path separator that is not absolute resolves against
+// the project root, never against the process cwd. The check runs with the
+// process cwd in a subdirectory of the root — the way `soho doctor` from a
+// subdirectory was probed: the existing ./scripts/check.sh stays silent and
+// the missing ./scripts/soh781-absent-tool still warns. The old cwd stat
+// warned for the existing script from the subdirectory.
+func TestSoh781RelativeProgramResolvesAgainstProjectRoot(t *testing.T) {
+	root := soh781bGitRoot(t)
+	bin := filepath.Join(root, "bin")
+	home := filepath.Join(root, "home")
+	xdg := filepath.Join(home, ".config")
+	tmp := filepath.Join(root, "tmp")
+	scripts := filepath.Join(root, "scripts")
+	sub := filepath.Join(root, "sub")
+	for _, dir := range []string{bin, home, xdg, tmp, scripts, sub} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	soh781bTool(t, scripts, "check.sh")
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git is required for the project root test: %v", err)
+	}
+	env := platform.Env{
+		"HOME":            home,
+		"USERPROFILE":     home,
+		"XDG_CONFIG_HOME": xdg,
+		"TMPDIR":          tmp,
+		// ProjectRoot resolves the root through git, so git must sit on the
+		// fixture PATH beside the tool directory.
+		"PATH": bin + string(filepath.ListSeparator) + filepath.Dir(git),
+	}
+	soh781bWriteValidation(t, root, "## Test layers\n"+
+		"- unit: `./scripts/check.sh`\n"+
+		"- integration: `./scripts/soh781-absent-tool`\n"+
+		"- contract: n/a: none\n"+
+		"- e2e: n/a: none\n"+
+		"- mutation: n/a: none\n")
+	// The process cwd is a subdirectory of the root: the check must resolve
+	// the relative tokens against the project root, not against it.
+	t.Chdir(sub)
+	got := soh781bRun(t, soh781bEmptyConfig(), env, sub)
+	want := soh781Warn("integration", "./scripts/soh781-absent-tool")
+	if got != want {
+		t.Fatalf("lines = %q, want %q", got, want)
+	}
+}
+
+// TestSoh781ShellExpandedTokensStaySilent covers the review F1 variants:
+// a token the shell would expand — one starting with "$" or "~" — is never
+// checked and draws no warning, because the literal token proves nothing
+// about the expansion. Neither file exists as a literal path: a check that
+// stat'd the literal token would warn for both variants.
+func TestSoh781ShellExpandedTokensStaySilent(t *testing.T) {
+	for _, tc := range []struct{ name, command string }{
+		{"tilde token", "~/bin/soh781-home-tool x"},
+		{"dollar home token", "$HOME/bin/soh781-home-tool x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, root, _ := soh781bFixture(t)
+			soh781bWriteValidation(t, root, "## Test layers\n- unit: `"+tc.command+"`\n- integration: n/a: none\n- contract: n/a: none\n- e2e: n/a: none\n- mutation: n/a: none\n")
+			if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+				t.Fatalf("lines = %q, want none", got)
+			}
+		})
+	}
+}
+
+// TestSoh781OversizeValidationPrintsNothing covers review F2: the 1 MiB
+// read bound — a VALIDATION.md above the bound is not parsed, so its command
+// layers draw no warning even when they name a missing program. The
+// review's M5 mutant (the bound check removed) parses the file and warns
+// for the missing program, failing this test.
+func TestSoh781OversizeValidationPrintsNothing(t *testing.T) {
+	env, root, _ := soh781bFixture(t)
+	content := "## Test layers\n" +
+		"- unit: `soh781-oversize-tool test`\n" +
+		"- integration: n/a: none\n" +
+		"- contract: n/a: none\n" +
+		"- e2e: n/a: none\n" +
+		"- mutation: n/a: none\n" +
+		strings.Repeat("s", validationPathReadLimit+1) + "\n"
+	if len(content) <= validationPathReadLimit {
+		t.Fatalf("fixture size %d does not exceed the read bound %d", len(content), validationPathReadLimit)
+	}
+	soh781bWriteValidation(t, root, content)
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("oversize lines = %q, want none", got)
 	}
 }
 
