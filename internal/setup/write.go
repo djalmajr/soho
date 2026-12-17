@@ -121,10 +121,7 @@ func setupWriteBlock(file, variant string) string {
 
 func setupWriteHooks(file string, guards ...bool) bool {
 	content := readOrRefuse(file, false)
-	merged := setuptext.SettingsHooksResult(content)
-	if len(guards) > 0 && guards[0] {
-		merged = setuptext.SettingsHooksGuardedResult(content)
-	}
+	merged := claudeSettingsHooksResult(content, len(guards) > 0 && guards[0])
 	if merged == nil {
 		platform.DieFriction("could not merge hooks into "+file, 4)
 	}
@@ -212,10 +209,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 	settings := claudeSettingsPath(root, local)
 	if local {
 		old := readOrRefuse(settings, false)
-		next := setuptext.SettingsHooksResult(old)
-		if guard {
-			next = setuptext.SettingsHooksGuardedResult(old)
-		}
+		next := claudeSettingsHooksResult(old, guard)
 		skipped := trackedLocalChange(root, claudeLocalHookRel, env, old, next, cache)
 		changed := false
 		if !skipped {
@@ -228,13 +222,13 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			migrateSharedHooks(root, env, cache)
 		}
 		if changed {
-			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, PostToolUse feedback)\n", settings)
 		} else if !skipped {
 			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
 		}
 	} else {
 		before := readOrRefuse(settings, false)
-		if setuptext.SettingsHooksResult(before) == nil {
+		if claudeSettingsHooksResult(before, false) == nil {
 			platform.DieFriction("could not merge hooks into "+settings, 4)
 		}
 		after, note := canonicalClaudeHooks(root, before, false, guard)
@@ -251,7 +245,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			if err := platform.AtomicWrite(settings, *after); err != nil {
 				platform.DieFriction("could not merge hooks into "+settings, 4)
 			}
-			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, PostToolUse feedback)\n", settings)
 			noteUntrackedHookFile(settings, env, false)
 		}
 	}
@@ -761,19 +755,16 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 					_, _ = fmt.Fprintln(platform.Stdout, note)
 				}
 				if note == "" || (after != nil && (before == nil || *after != *before)) {
-					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + PostToolUse hooks\n", settings)
 				}
 			} else {
 				before := readOrRefuse(settings, false)
-				after = setuptext.SettingsHooksResult(before)
-				if guard {
-					after = setuptext.SettingsHooksGuardedResult(before)
-				}
+				after = claudeSettingsHooksResult(before, guard)
 				skippedLocalHooks = trackedLocalChange(root, claudeLocalHookRel, env, before, after, cache)
 				if skippedLocalHooks {
 					printSharedHooksDestinationSkipped(root, env, cache)
 				} else {
-					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + PostToolUse hooks\n", settings)
 				}
 			}
 			if modeLocal && !skippedLocalHooks {
@@ -935,7 +926,7 @@ func setupPreflight(root string, ctx *core.Config, env platform.Env, cwd string,
 	if hooks {
 		settings := claudeSettingsPath(root, modeLocal)
 		old := readOrRefuse(settings, false)
-		if setuptext.SettingsHooksResult(old) == nil && !(modeLocal && protectedLocalFile(root, claudeLocalHookRel, env, cache)) {
+		if claudeSettingsHooksResult(old, false) == nil && !(modeLocal && protectedLocalFile(root, claudeLocalHookRel, env, cache)) {
 			platform.DieFriction("could not merge hooks into "+settings, 4)
 		}
 		if !modeLocal {
