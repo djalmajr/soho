@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -98,11 +99,42 @@ func TestSoh772ReadRefusesSymlinkedSidecarDirectory(t *testing.T) {
 	}
 }
 
+func TestSoh772ReadRefusesUnsearchableSidecarDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows chmod cannot make a directory unsearchable")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores mode bits")
+	}
+	_, sd := soh772StateDir(t)
+	dir := filepath.Join(sd, "jail-readonly")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The directory check passes (a plain directory exists), then the
+	// sidecar Lstat itself fails: with the directory unsearchable, the
+	// path lookup returns EACCES, which is not ENOENT and must refuse
+	// (SOH-772 fail-open rule), never read as a missing sidecar.
+	if err := os.WriteFile(filepath.Join(dir, "w1.txt"), []byte("/a/b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Restore the mode before t.TempDir removes the tree, so the sidecar
+	// file inside can still be deleted.
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	paths, err := ReadJailReadOnlySidecar(sd, "w1")
+	if !errors.Is(err, errInvalidJailReadOnlySidecar) || paths != nil {
+		t.Fatalf("unsearchable dir = %v, %v; want nil, the fixed sidecar error", paths, err)
+	}
+}
+
 func TestSoh772ReadRefusesSidecarDirectoryThatIsARegularFile(t *testing.T) {
 	_, sd := soh772StateDir(t)
 	// A regular file stands where the sidecar directory belongs: the
-	// sidecar Lstat then fails with ENOTDIR, which is not ENOENT and
-	// must refuse, never read as a missing sidecar.
+	// sidecar directory check refuses it (the Lstat succeeds but the
+	// entry is not a directory), before the sidecar Lstat is reached.
 	if err := os.WriteFile(filepath.Join(sd, "jail-readonly"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
