@@ -1467,6 +1467,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			platform.Die(message, 2)
 		}
 	}
+	// SOH-793: the owned codex app-server cannot load a profile, so a codex -p/--profile on transport=hc is refused here, before any terminal opens.
+	refuseCodexProfileOnHC(early.Kind, early.Lane, o.role, o.native, ctx, env, cwd)
 	warn := func(message string, ctx *core.Config, env platform.Env, command string) {
 		if !admissionOnly {
 			Warn(message, ctx, env, command)
@@ -2194,6 +2196,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// managed; ordinary failures close the terminal before exiting.
 		if kind == "fx" {
 			armFxMcpHome(&o, sd)
+			warnFxGatewayKeyAbsent(&o, ctx, env, agentArgs) // SOH-785 stage b: warn before the launch, never refuse.
 		}
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
@@ -2431,6 +2434,18 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			piLoginScreen = o.piStartScreen
 			startupGate, startupGateEv, blocked = true, ev, true
 			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
+		}
+	}
+	// SOH-785 stage b: an fx worker without a reachable gateway key opens
+	// on its sign-in menu. One bounded read of the fresh screen decides
+	// this gate, and a refusing verdict warns only — the spawn status and
+	// the exit code do not change, no key is ever sent, and the remedy
+	// names making the variable visible to the Herdr Core, or
+	// login_shell=on, the same remedy the pi key warning names.
+	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
+		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
+		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
+			Warn(fxSignInScreenWarning(o.name), ctx, env, "spawn")
 		}
 	}
 	contextWindow := ""

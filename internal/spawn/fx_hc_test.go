@@ -106,6 +106,14 @@ func TestSpawnHcFxNativeLaunch(t *testing.T) {
 				env["PATHEXT"] = ".exe"
 			}
 			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: fxReadyRecord})
+			// The two gateway-pinned subtests run the Core key probe
+			// (piKeyProbeCore) before launch: answer it with the
+			// present exit so the probe is deterministic and its exact
+			// argv shape is what assertHcOnlyReads admits (review F1,
+			// correction decision 4).
+			if tc.name == "inherit" || tc.name == "mcp none" {
+				rules = append(rules, fxCoreProbeRule785(0))
+			}
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
