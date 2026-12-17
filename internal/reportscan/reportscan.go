@@ -94,10 +94,10 @@ func blockedScopeMatch(re *regexp.Regexp, line string) []string {
 }
 
 // blockedScopeInCode reports whether byte offset pos on line lies inside
-// an inline code span: a maximal backtick run opens a span that the next
-// run of the same length closes, an unmatched run leaves the rest of the
-// line in code, and a backslash-escaped run outside a span opens nothing.
-// For the usual single-backtick span this is the odd-backtick rule.
+// an inline code span: a maximal backtick run opens a span that a later
+// run of the same length on the line closes, a run with no such later run
+// is literal text and opens no span (SOH-762), and a backslash-escaped
+// run outside a span opens nothing.
 func blockedScopeInCode(line string, pos int) bool {
 	inSpan, spanLen := false, 0
 	for i := 0; i < pos; {
@@ -114,6 +114,10 @@ func blockedScopeInCode(line string, pos int) bool {
 				i += run
 				continue
 			}
+			if !blockedScopeRunPaired(line, i+run, run) {
+				i += run
+				continue
+			}
 			inSpan, spanLen = true, run
 		} else if run == spanLen {
 			inSpan, spanLen = false, 0
@@ -121,6 +125,31 @@ func blockedScopeInCode(line string, pos int) bool {
 		i += run
 	}
 	return inSpan
+}
+
+// blockedScopeRunPaired reports whether the line holds another run of
+// exactly runLen backticks at or after from, mirroring the forward scan
+// of indexOutsideCode in internal/dispatch: a run with no later run of
+// the same length on the line is literal text and opens no span
+// (SOH-762). The search covers the whole line, so a span whose closing
+// run sits after pos still covers pos and keeps a marker inside it
+// suppressed (SOH-753).
+func blockedScopeRunPaired(line string, from, runLen int) bool {
+	for j := from; j < len(line); {
+		if line[j] != '`' {
+			j++
+			continue
+		}
+		run := 1
+		for j+run < len(line) && line[j+run] == '`' {
+			run++
+		}
+		if run == runLen {
+			return true
+		}
+		j += run
+	}
+	return false
 }
 
 // blockedScopeEscaped reports whether the byte at i is preceded by an odd
