@@ -249,3 +249,25 @@ func TestSoh793ProfileArgErrorScan(t *testing.T) {
 		})
 	}
 }
+
+// TestSoh793RefusesLaneArgsProfileOnHc covers the third configured source of
+// decision 1 (review F1): `-p` in `lane.<name>.args` is refused like
+// `args.codex` and `role.<role>.args`. Dropping the lane from the
+// ConfigNativeArgs call fails it.
+func TestSoh793RefusesLaneArgsProfileOnHc(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "codex")
+	ctx.Entries["lane_build_roles"] = core.ConfigEntry{Value: "worker", Source: "project"}
+	ctx.Entries["lane_build_kind"] = core.ConfigEntry{Value: "codex", Source: "project"}
+	ctx.Entries["lane_build_args"] = core.ConfigEntry{Value: "-p prof", Source: "project"}
+	ctx.Entries["lane_build_panes"] = core.ConfigEntry{Value: "1", Source: "project"}
+	ctx.Order = append(ctx.Order, "lane_build_roles", "lane_build_kind", "lane_build_args", "lane_build_panes")
+	env["SOHO_LANES"] = "on"
+	if _, err := fakecli.Install(t, bin, "hc", hcFixtureRules()); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker"}, ctx, env, cwd, conn)
+	if exit == nil || exit.Code != 2 || exit.Msg != soh793Refusal {
+		t.Fatalf("exit=%+v stderr=%s", exit, stderr.String())
+	}
+}
