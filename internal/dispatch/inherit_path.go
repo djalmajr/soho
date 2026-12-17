@@ -99,6 +99,9 @@ func inheritPathDirectives(body string, aliases map[string][]string) []inheritDi
 // An HTML comment is never an entry (SOH-759): a list item whose content,
 // after the bullet and after an optional positive label, is only an HTML
 // comment is dropped, and so is every line inside a multi-line comment.
+// The rest of a line after a close is fed back through the same parsing, so
+// an entry written after "-->" is kept — on the closing line of a multi-line
+// comment and after a single-line comment that closes on the line (SOH-761).
 // The shared gittree reader is unchanged; the filter lives here.
 func inheritOwnedEntries(text string, aliases map[string][]string) (entries []string, nested bool) {
 	lines := strings.Split(text, "\n")
@@ -106,44 +109,76 @@ func inheritOwnedEntries(text string, aliases map[string][]string) (entries []st
 		filtered, _ := OwnedSectionLines(lines[span.start:span.end])
 		inComment := false
 		for _, line := range filtered {
-			trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-			if inComment {
-				inComment = scanHTMLCommentState(trimmed, true)
-				continue
+			rest := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			for {
+				if inComment {
+					idx := strings.Index(rest, "-->")
+					if idx < 0 {
+						break // the line stays inside the comment
+					}
+					inComment = false
+					// SOH-761: the rest of the line after the close is fed
+					// back through the same parsing, so an entry written
+					// after "-->" on the closing line is kept.
+					rest = strings.TrimSpace(rest[idx+3:])
+					continue
+				}
+				if rest == "" {
+					break
+				}
+				onlyComment := htmlCommentOnlyItem(rest)
+				inComment = scanHTMLCommentState(rest, false)
+				if onlyComment {
+					break
+				}
+				// SOH-761: a single-line comment that closes on the line feeds
+				// the rest of the line back through the same parsing, so an
+				// entry written after "-->" is kept there too.
+				if remainder, ok := singleLineCommentRemainder(rest); ok {
+					rest = remainder
+				}
+				if _, isHeading := lintHeadingPrefix(rest); isHeading {
+					break
+				}
+				if _, _, isAny := parseInheritLine(rest); isAny {
+					nested = true
+					break
+				}
+				entries = append(entries, inheritEntryBullet(rest))
+				break
 			}
-			if trimmed == "" {
-				continue
-			}
-			onlyComment := htmlCommentOnlyItem(trimmed)
-			inComment = scanHTMLCommentState(trimmed, false)
-			if onlyComment {
-				continue
-			}
-			if _, isHeading := lintHeadingPrefix(trimmed); isHeading {
-				continue
-			}
-			if _, _, isAny := parseInheritLine(trimmed); isAny {
-				nested = true
-				continue
-			}
-			entries = append(entries, inheritEntryBullet(trimmed))
 		}
 	}
 	return entries, nested
 }
 
-// htmlCommentOnlyItem reports whether a line's content — after an optional
-// list bullet and an optional positive Owned label — is only an HTML
-// comment (or several in a row), terminated or still open at the end of
-// the line. A comment beside real content is not comment-only.
-func htmlCommentOnlyItem(trimmed string) bool {
-	content := trimmed
+// stripListMarker removes one leading list marker — "- ", "* ", "+ " or a
+// numbered "N. "/"N) " (SOH-761) — and reports the content after it. A
+// decimal point is not a marker: the digit must be followed by "." or ")"
+// and a space.
+func stripListMarker(content string) (string, bool) {
 	for _, marker := range []string{"- ", "* ", "+ "} {
 		if strings.HasPrefix(content, marker) {
-			content = strings.TrimSpace(strings.TrimPrefix(content, marker))
-			break
+			return strings.TrimSpace(content[len(marker):]), true
 		}
 	}
+	digits := 0
+	for digits < len(content) && content[digits] >= '0' && content[digits] <= '9' {
+		digits++
+	}
+	if digits > 0 && digits+1 < len(content) && (content[digits] == '.' || content[digits] == ')') && content[digits+1] == ' ' {
+		return strings.TrimSpace(content[digits+2:]), true
+	}
+	return content, false
+}
+
+// htmlCommentOnlyItem reports whether a line's content — after an optional
+// list bullet (or numbered marker, SOH-761) and an optional positive Owned
+// label — is only an HTML comment (or several in a row), terminated or
+// still open at the end of the line. A comment beside real content is not
+// comment-only.
+func htmlCommentOnlyItem(trimmed string) bool {
+	content, _ := stripListMarker(trimmed)
 	if _, positive, rest := ownedLabel(content); positive && rest != "" {
 		content = strings.TrimSpace(rest)
 	}
@@ -154,19 +189,54 @@ func htmlCommentOnlyItem(trimmed string) bool {
 			break
 		}
 		found = true
-		end := strings.Index(content[4:], "-->")
+		// The close is searched from two characters in, so it may overlap
+		// the opener's trailing "--": "<!-->" and "<!--->" are abrupt empty
+		// comments closed on the spot (SOH-761).
+		end := strings.Index(content[2:], "-->")
 		if end < 0 {
 			return true
 		}
-		content = content[4+end+3:]
+		content = content[2+end+3:]
 	}
 	return found && content == ""
+}
+
+// singleLineCommentRemainder reports the content after the leading HTML
+// comment of a line's item — read like htmlCommentOnlyItem, after an
+// optional list marker and an optional positive Owned label — when the
+// comment closes on the line and content follows it (SOH-761): the rest of
+// a line after a close is fed back through the same parsing. Several closed
+// comments in a row are split off one after another. It reports false when
+// the item has no leading comment, when the leading comment is still open at
+// the end of the line, or when nothing follows it.
+func singleLineCommentRemainder(trimmed string) (string, bool) {
+	content, _ := stripListMarker(trimmed)
+	if _, positive, rest := ownedLabel(content); positive && rest != "" {
+		content = strings.TrimSpace(rest)
+	}
+	// The close is searched from two characters in, like
+	// htmlCommentOnlyItem, so "<!-->" and "<!--->" close on the spot.
+	found := false
+	for strings.HasPrefix(content, "<!--") {
+		end := strings.Index(content[2:], "-->")
+		if end < 0 {
+			return "", false
+		}
+		found = true
+		content = strings.TrimSpace(content[2+end+3:])
+	}
+	if !found || content == "" {
+		return "", false
+	}
+	return content, true
 }
 
 // scanHTMLCommentState folds one line into the multi-line HTML comment
 // state: it reports whether the line ends inside a comment, following
 // every `<!--` and `-->` token in order (a close followed by a new open
-// on the same line re-enters the comment).
+// on the same line re-enters the comment). A close may overlap the
+// opener's trailing "--": "<!-->" and "<!--->" are abrupt empty comments
+// closed on the spot (SOH-761).
 func scanHTMLCommentState(line string, inComment bool) bool {
 	rest := line
 	for {
@@ -182,6 +252,13 @@ func scanHTMLCommentState(line string, inComment bool) bool {
 			if idx < 0 {
 				return false
 			}
+			if end := strings.Index(rest[idx+2:], "-->"); end >= 0 {
+				// The close overlaps the opener or follows it directly:
+				// the comment ends here, abrupt or not.
+				rest = rest[idx+2+end+3:]
+				inComment = false
+				continue
+			}
 			rest = rest[idx+4:]
 			inComment = true
 		}
@@ -189,10 +266,8 @@ func scanHTMLCommentState(line string, inComment bool) bool {
 }
 
 func inheritEntryBullet(trimmed string) string {
-	for _, marker := range []string{"- ", "* ", "+ "} {
-		if strings.HasPrefix(trimmed, marker) {
-			return "- " + strings.TrimSpace(strings.TrimPrefix(trimmed, marker))
-		}
+	if content, ok := stripListMarker(trimmed); ok {
+		return "- " + content
 	}
 	return "- " + trimmed
 }

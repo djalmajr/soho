@@ -320,18 +320,40 @@ var errInvalidJailReadOnlySidecar = errors.New("invalid stored worker jail read-
 // ReadJailReadOnlySidecar reads the recorded read-only set for an agent
 // (SOH-623 stage c): one absolute path per line, in file order. A missing
 // sidecar is no set and no error. A sidecar that exists but cannot be
-// read, carries a non-absolute line, or carries more than
-// jailReadOnlySidecarMaxPaths lines is an error, so reopen refuses
-// before closing the old worker instead of reopening without the maps.
+// read, is not a plain regular file (SOH-772: a symlink, a dangling
+// symlink or any other entry type is refused, never followed), carries a
+// non-absolute line, or carries more than jailReadOnlySidecarMaxPaths
+// lines is an error, so reopen refuses before closing the old worker
+// instead of reopening without the maps.
 func ReadJailReadOnlySidecar(stateDir, name string) ([]string, error) {
 	filePath := jailReadOnlySidecarPath(stateDir, name)
 	if filePath == "" {
 		return nil, errInvalidJailReadOnlySidecar
 	}
-	body, err := os.ReadFile(filePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	// SOH-772: mirror the writer's entry checks. The sidecar directory
+	// must be a plain directory when it exists, and the sidecar itself
+	// must be a plain regular file: ReadFile follows a symlink, and a
+	// dangling symlink reads as ENOENT, which would look like a missing
+	// sidecar and reopen without the maps. Only Lstat ENOENT means missing.
+	dir := filepath.Dir(filePath)
+	if info, err := os.Lstat(dir); err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, errInvalidJailReadOnlySidecar
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, errInvalidJailReadOnlySidecar
 	}
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, errInvalidJailReadOnlySidecar
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errInvalidJailReadOnlySidecar
+	}
+	body, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, errInvalidJailReadOnlySidecar
 	}
