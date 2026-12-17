@@ -198,3 +198,22 @@ func TestSoh768InspectKeepsWorkingWithoutTheAtomicContract(t *testing.T) {
 		f.assertNoCalls(t, "hc")
 	})
 }
+
+// Review F1 control: callers that pass no Source (status, the roster panel)
+// keep today's working answer for an atomic report; only the accept
+// inspection, which holds a confined source, adopts the atomic path.
+func TestSoh768PanelWithoutSourceKeepsWorking(t *testing.T) {
+	f := newSoh768Fixture(t, soh768AtomicReport, true)
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, errOut bytes.Buffer
+	platform.Stdout, platform.Stderr = &out, &errOut
+	panel := InspectAgentPanelStatus(AgentStatusRequest{
+		StateDir: f.sd, SessionID: "ws", Agent: "worker", Cwd: f.cwd,
+		Config: f.ctx, Env: f.env, Services: backend.New(f.env),
+	})
+	platform.Stdout, platform.Stderr = oldOut, oldErr
+	if panel.State != "working" {
+		t.Fatalf("panel without a source = %q, want working", panel.State)
+	}
+	f.assertWaitDirEmpty(t)
+}
