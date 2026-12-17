@@ -978,6 +978,32 @@ func TestRolesKeepTemporariesOutOfSystemTemp(t *testing.T) {
 	}
 }
 
+// SOH-607: the codex section on another provider keeps its transport split,
+// its model-id rewrite rule and its MCP switch, once each.
+func TestSkillAssetsKeepCodexProviderSection(t *testing.T) {
+	data, err := fs.ReadFile(resources, "references/kinds.md")
+	if err != nil {
+		t.Fatalf("bundle is missing references/kinds.md: %v", err)
+	}
+	for _, needle := range []string{
+		"## Codex workers on another provider",
+		"**On native Core the profile flag carries no provider.**",
+		"**A separate home instead of a profile.**",
+		"as an unanchored pattern and, on a match, replaces it with the highest matching id without a warning",
+		"**A profile for a small context window does not turn the base config's MCP servers off.**",
+		"`--mcp none` (or `role.<role>.mcp=none`",
+		"without spaces in a configuration line",
+		"such as `gpt-5` or the bare `mini`",
+	} {
+		if n := strings.Count(string(data), needle); n != 1 {
+			t.Fatalf("references/kinds.md carries %q %d times, want once", needle, n)
+		}
+	}
+	if !strings.Contains(string(data), "`passing it through unchanged`") {
+		t.Fatalf("references/kinds.md no longer names the pass-through warning of an unmatched codex model id")
+	}
+}
+
 // SOH-774, SOH-777 and SOH-782 (lot D of 0.8.8): the secrets gate, the runner
 // proof and the model test rounds rules must stay in every role and template
 // that carries them, once each.

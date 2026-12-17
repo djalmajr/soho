@@ -1444,6 +1444,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			platform.Die(message, 2)
 		}
 	}
+	// SOH-793: the owned codex app-server cannot load a profile, so a codex -p/--profile on transport=hc is refused here, before any terminal opens.
+	refuseCodexProfileOnHC(early.Kind, early.Lane, o.role, o.native, ctx, env, cwd)
 	warn := func(message string, ctx *core.Config, env platform.Env, command string) {
 		if !admissionOnly {
 			Warn(message, ctx, env, command)
