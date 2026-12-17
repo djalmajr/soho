@@ -319,6 +319,11 @@ func stripOwnedNoPathWarnings(warnings []string) []string {
 		if strings.Contains(warning, "has no '## Checklist' section") || strings.Contains(warning, ": a Forbidden line denies a path soho needs") {
 			continue
 		}
+		// SOH-775: the class-variants suggestion is Go-only too; corpus
+		// briefs that speak of parsing predate it, and TestSoh775* covers it.
+		if strings.Contains(warning, "speaks of parsing or matching and carries no '## Class variants' section") {
+			continue
+		}
 		out = append(out, warning)
 	}
 	return out
