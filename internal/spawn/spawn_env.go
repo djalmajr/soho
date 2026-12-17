@@ -17,6 +17,10 @@ import (
 
 const spawnEnvRefusal = "spawn: invalid explicit environment handoff"
 
+// spawnEnvFxHomeRefusal names the one variable the fx launch profile owns;
+// it never carries the supplied value.
+const spawnEnvFxHomeRefusal = "spawn: --env-from cannot hand off FX_HOME to an fx worker"
+
 var spawnEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 const (
@@ -210,6 +214,16 @@ func prepareSpawnEnv(o *spawnOptions, ctx *core.Config, env platform.Env, cwd st
 		}
 		snapshot[name] = value
 	}
+	// SOH-785 (F1): the fx launch profile sets FX_HOME itself (the private
+	// home an --mcp none launch arms), and the backend merges the profile's
+	// entries over the snapshot on a shared name. Refuse the collision at
+	// spawn, before any effect, instead of letting the snapshot silently
+	// lose: the fixed message names the variable and never its value.
+	if res.Kind == "fx" {
+		if _, owned := snapshot["FX_HOME"]; owned {
+			refuseSpawnEnvFxHome()
+		}
+	}
 	o.envSnapshot = snapshot
 }
 
@@ -235,6 +249,11 @@ func spawnEnvKindRefusal(kind string) string {
 func refuseSpawnEnvKind(kind string) {
 	// No friction flag: the outer CLI must not persist a refusal record.
 	panic(&platform.ExitError{Code: 2, Msg: spawnEnvKindRefusal(kind)})
+}
+
+func refuseSpawnEnvFxHome() {
+	// No friction flag: the outer CLI must not persist a refusal record.
+	panic(&platform.ExitError{Code: 2, Msg: spawnEnvFxHomeRefusal})
 }
 
 // outputText belongs to this spawn's admitted snapshot only. Replace in a
