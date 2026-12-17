@@ -140,7 +140,7 @@ func ownedClosingPhrase(text string) bool {
 // any send (SOH-559); the human remedy stays on stderr with exit 2.
 const readOnlyEditRefusalCause = "read-only-edit-conflict"
 
-func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string) {
+func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string, w dispatchWriter) {
 	if !core.RoleDeclaredReadOnly(role, env, cwd) {
 		return
 	}
@@ -166,7 +166,7 @@ func refuseReadOnlyEditBrief(body, brief, agent, kind, role string, explicit, no
 		// the composed prompt and the task pointer exist, so those fields
 		// are empty and report_exists is false. The stderr remedy and exit 2
 		// stay exactly as the foreground command prints them.
-		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "cause", readOnlyEditRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+		w.line(jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "cause", readOnlyEditRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message))
 	}
 	core.DieFriction(message, 2, frictionLogPath, "dispatch")
 }
@@ -204,7 +204,7 @@ const legacyPinRefusalCause = "legacy-role-pin"
 // dispatches (the persisted name itself stays intact), while a retired name
 // left in no lane but carrying role.<name>.* settings refuses with the
 // migration hint before the send.
-func refuseLanelessDispatchRole(agent, kind, role, rosterRole string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string) {
+func refuseLanelessDispatchRole(agent, kind, role, rosterRole string, explicit, noWait bool, ctx *core.Config, env platform.Env, cwd string, w dispatchWriter) {
 	if !core.LanesEnabled(ctx, env) {
 		return
 	}
@@ -241,7 +241,7 @@ func refuseLanelessDispatchRole(agent, kind, role, rosterRole string, explicit, 
 		// The refusal runs before the report pointer, the composed prompt
 		// and the task pointer exist, so those fields are empty and
 		// report_exists is false, as in the read-only/edit refusal.
-		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", failed, "kind", kind, "cause", cause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+		w.line(jsonjs.O("wait_status", "error", "agent", agent, "role", failed, "kind", kind, "cause", cause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message))
 	}
 	core.DieFriction(message, 3, frictionLogPath, "dispatch")
 }

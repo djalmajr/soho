@@ -226,7 +226,7 @@ func findDispatchDuplicate(sd, agent, briefSHA, role string, amend bool) *dispat
 // gone or in error, it refuses with exit 2 instead: only --resend starts that
 // task again (SOH-547). A working or blocked worker is never refused: the
 // duplicate stands (SOH-554).
-func dispatchDuplicateResult(agent, role, kind string, dup *dispatchDuplicate, noWait bool, timeoutRaw string, sd string, ctx *core.Config, env platform.Env, cwd string) int {
+func dispatchDuplicateResult(agent, role, kind string, dup *dispatchDuplicate, noWait bool, timeoutRaw string, sd string, ctx *core.Config, env platform.Env, cwd string, w dispatchWriter) int {
 	if waitpkg.SettledWithoutReport(sd, agent, env) {
 		core.DieFriction("dispatch: the open task of '"+agent+"' settled without a report; nothing was sent; run: soho dispatch "+agent+" <brief> --resend", 2, frictionLogPath, "dispatch")
 	}
@@ -241,7 +241,7 @@ func dispatchDuplicateResult(agent, role, kind string, dup *dispatchDuplicate, n
 		if dup.amendment {
 			obj.Set("amend", true)
 		}
-		fmt.Fprintln(platform.Stdout, jsonjs.Stringify(obj))
+		w.line(obj)
 		return 0
 	}
 	// Wait on the task's current report: last-report-<agent> holds the last
@@ -260,14 +260,20 @@ func dispatchDuplicateResult(agent, role, kind string, dup *dispatchDuplicate, n
 			last, _ = value.(*jsonjs.Object)
 		}
 	}
-	return emitDuplicateDispatchResult(agent, role, kind, dup, last, waitCode, sd)
+	return emitDuplicateDispatchResult(agent, role, kind, dup, last, waitCode, sd, w)
 }
 
 // emitDuplicateDispatchResult mirrors emitDispatchResult for a dispatch that
 // waited on a member it did not send: the wait's own status, fields and exit
 // codes, plus duplicate_of naming the member's composed brief. With no wait
-// status at all it reports duplicate, never a submission (SOH-547).
-func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicate, last *jsonjs.Object, waitCode int, sd string) int {
+// status at all it reports duplicate, never a submission (SOH-547). The
+// optional writer tail carries the parsed --format choice (SOH-769); without
+// it the receipt is detailed, the byte-identical default.
+func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicate, last *jsonjs.Object, waitCode int, sd string, writers ...dispatchWriter) int {
+	w := dispatchWriter{}
+	if len(writers) != 0 {
+		w = writers[0]
+	}
 	status := "duplicate"
 	if last != nil {
 		if v, ok := last.Get("status"); ok {
@@ -314,7 +320,7 @@ func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicat
 			}
 		}
 	}
-	fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
+	w.line(out)
 	switch status {
 	case "blocked":
 		core.Warn(fmt.Sprintf("agent '%s' is blocked on an approval or question; run: herdr agent read %s --source recent-unwrapped --lines 80", agent, agent), frictionLogPath, "dispatch")
