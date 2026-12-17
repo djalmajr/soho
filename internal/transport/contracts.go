@@ -296,6 +296,14 @@ type Start struct {
 	// unchanged. Never the caller's whole environment.
 	EnvOverrides map[string]string
 
+	// EnvFrom is the explicit executor snapshot that `spawn --env-from`
+	// hands over for a kind that carries it on a channel of its own (fx):
+	// the hc backend validates the launch profile against EnvOverrides
+	// alone, then merges this snapshot into the child environment, and a
+	// name both carry keeps the EnvOverrides value. Nil or empty adds
+	// nothing. The legacy Herdr backend ignores it.
+	EnvFrom map[string]string
+
 	// LoginShell is the absolute path of the user's login shell that the
 	// hc backend starts the worker through ("" for off, the worker started
 	// directly). With it set the backend runs
