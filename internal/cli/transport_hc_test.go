@@ -38,10 +38,10 @@ func treePaths(t *testing.T, root string) []string {
 	return paths
 }
 
-// hcRefusedCommands is every known command the hc entry guard refuses.
+// hcRefusedCommands is every known command the hc entry guard refuses; stats left it in SOH-784 (it reads only the state dir's files, the session state under .soho/hc-<id> included, never the transport).
 var hcRefusedCommands = []string{
 	"find", "resume",
-	"stats", "clean",
+	"clean",
 	"regrid", "feedback", "tab-label",
 	"layout-plan",
 	"metrics",
@@ -121,6 +121,10 @@ func TestHcGuardRefusesEveryOtherCommand(t *testing.T) {
 		"copies": true, "gc": true, "procs": true, "friction": true, "roster": true, "collect": true,
 		"kinds": true, "models": true, "model": true, "roles": true, "role": true,
 		"lint": true, "install": true, "env": true, "hook": true, "setup": true,
+		// stats reads only the state dir's files under hc (SOH-784); the
+		// fixture has no hc terminal, so it dies on its own session
+		// resolution, never at the guard.
+		"stats": true,
 		// promote gets past the entry guard only to answer its own
 		// retirement refusal before any gate (promote_retired_test.go).
 		"promote": true,
