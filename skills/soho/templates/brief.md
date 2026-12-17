@@ -8,6 +8,9 @@ Worktree: `<absolute path>` — this line feeds review author measurement (`soho
 <!-- A review brief names the implementer's brief (its path or task pointer) under Sources; without it, the review marks every finding's origin `unknown`. -->
 <!-- A brief may add `Verify: <command> → <expected>` lines outside fenced code, starting at column 0: the format of acceptance criteria that a command checks. The last ` → ` or ` -> ` separates the command from the expected result; `ok` means exit 0, `exit <0-255>` that exit code, and any other expected result is literal text (an `exit` with one field outside 0-255 is malformed); a malformed line is a lint fault (`brief_lint=warn` warns, `strict` refuses). Omit the lines for every other brief. -->
 <!-- A brief may add scope lines outside fenced code, starting at column 0: `Scope query: <command>` — one query per line, the command starting with `git grep` or `git ls-files`, carrying only the option allow-list and relative pathspecs; `Removes: <ident>[, <ident>…]` — the identifiers the slice removes, comma-separated and trimmed; `Sweep: report|fix-owned` — at most one, bounding the `sweep`: `report` (the default) only reports outside `Owned files`, `fix-owned` may fix what it finds inside them. `Changes: <ident>[, <ident>…]` — the identifiers whose semantics or contract change, comma-separated and trimmed, under the same identifier rule as `Removes:`; `Round trip: <writer> → <reader>` (also `->`) — the criterion runs the real reader on what the real writer wrote, and a backend brief that speaks of writing state without the line warns; `Oracle: <what is compared>; out: <what is left out>` (`fora:` accepted in place of `out:`) — names the compared surface when the criterion claims an equivalent result, and a brief without the line warns. The lint runs the queries in the brief's tree and faults the paths they find outside `Owned files` (`brief_lint=warn` warns, `strict` refuses); a `sweep` asked for without a `Sweep:` line warns. Example lines a real brief writes at column 0 outside fenced code: `Scope query: git grep -l <term>` and `Sweep: report` — write your own in their place. Omit the lines for every other brief. -->
+<!-- A brief may add a `Variants: <the neighboring variants>` line outside fenced code: an edit brief that speaks of parsing or matching and carries no `## Class variants` section uses it to declare its variants in one line; `Variants: n/a: <reason>` waives the lint suggestion. -->
+<!-- A brief may add a `Read-only proof: <what measures it>` line outside fenced code: a brief whose Goal or Expected result claims a read-only mode (--check, --dry-run, --plan, "não grava") and carries no `Verify:` line uses it to name the criterion that proves the target files are untouched; `Read-only proof: n/a: <reason>` waives the lint suggestion. -->
+<!-- A brief may add a `Runner proof: <what only the runner proves>` line outside fenced code: a brief whose Owned files include a CI job file (.github/workflows/ or .gitlab-ci.yml) uses it to list what only the CI runner proves and to check the job's triggers cover the files the new step validates; `Runner proof: n/a: <reason>` waives the lint suggestion. -->
 
 <!-- Before dispatching, reread this brief as the worker and run the checklist in references/orchestration-contract.md § Brief checklist: any place where the worker would have to choose is a gap. One slice covers one mechanism; the size alone does not decide. A change to a brief already in flight is its own file, sent with `dispatch <agent> amend.md --amend` — never a hand-rolled prompt. -->
 
@@ -81,6 +84,16 @@ One row per rule the slice adds or changes: the mutation (what the rule stops do
 | <what the rule stops doing> | <the test or check that must fail, named> |
 
 Give each mutant run and its control a per-run timeout (five minutes, or about twice the control's time; the stack's equivalent elsewhere); a run that reaches it fails as `killed by timeout` with the mutant named, and its processes are stopped before the next run.
+
+## Runner proof (only when the slice creates or edits a CI job)
+
+<!-- Delete this section for any other slice. -->
+The report lists under `## Runner proof` what only the runner proves: system libraries, sandbox limits, shell expansion on the runner.
+
+## Model test rounds (only when the slice tests against an engine, e2e or a model)
+
+<!-- Delete this section for any other slice. -->
+Same build and conditions as the app; a model step only where the app has an `await` or a task boundary, citing `file:line`; no interleaving the app does not produce; liveness beyond terminal states; PASS only after two rounds — a fresh volume, then a second round without re-seed. The report carries `## Model test rounds` with one line per round.
 
 ## When the brief does not decide
 
