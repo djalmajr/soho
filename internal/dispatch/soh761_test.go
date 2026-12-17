@@ -10,8 +10,13 @@ import (
 // close "-->" is searched from right after "<!--", so "<!-->" and "<!--->"
 // are abrupt empty comments closed on the spot; and the rest of the line
 // after a close is fed back through the same parsing, so an entry written
-// after "-->" on the closing line is kept. The three SOH-748 review probe
-// variants are table rows below; every SOH-759 row keeps its result.
+// after "-->" is kept — on a multi-line comment's closing line (the SOH-748
+// probe rows) and after a single-line comment that closes on the line
+// (correction round: bulleted, marker-less, non-abrupt "<!---->", no space
+// after the close and an Owned label before it). A leading ". " or ") " is
+// not a list marker: those lines stay entries whole. The three SOH-748
+// review probe variants are table rows below; every SOH-759 row keeps its
+// result.
 
 func TestSoh761InheritCommentFilterVariants(t *testing.T) {
 	cases := []struct {
@@ -50,11 +55,51 @@ func TestSoh761InheritCommentFilterVariants(t *testing.T) {
 		},
 		{
 			// An abrupt comment beside real content on the same line is not
-			// comment-only: the entry is kept (SOH-759 row shape).
+			// comment-only, and the close feeds the rest back: the entry is
+			// kept without the comment (correction round, F1).
 			"abrupt comment sharing a line with a real entry keeps it",
 			"- <!--> src/real.txt\n",
-			[]string{"- <!--> src/real.txt"},
-			nil,
+			[]string{"- src/real.txt"},
+			[]string{"<!-->"},
+		},
+		{
+			// Correction round F1, Settled decision 3 as written: a
+			// single-line comment closes on the line and the rest is
+			// re-parsed as an entry (bulleted form).
+			"bulleted single line comment then entry",
+			"- <!-- a --> - src/x.txt\n",
+			[]string{"- src/x.txt"},
+			[]string{"<!--"},
+		},
+		{
+			// The marker-less single-line form.
+			"markerless single line comment then entry",
+			"<!-- a --> - src/x.txt\n",
+			[]string{"- src/x.txt"},
+			[]string{"<!--"},
+		},
+		{
+			// A non-abrupt "<!---->" close feeds the rest back too.
+			"non abrupt close then entry",
+			"<!----> - src/r.txt\n",
+			[]string{"- src/r.txt"},
+			[]string{"<!--"},
+		},
+		{
+			// No space between the close and the next marker: the entry is
+			// still re-parsed.
+			"close without space then entry",
+			"<!-- a -->- src\n",
+			[]string{"- src"},
+			[]string{"<!--"},
+		},
+		{
+			// An Owned label before the comment is read away like in
+			// htmlCommentOnlyItem, so the entry after the close is kept.
+			"label before comment then entry",
+			"- Owned: <!-- a --> src\n",
+			[]string{"- src"},
+			[]string{"<!--"},
 		},
 		{
 			// Numbered real entries keep their shape: the marker is a list
@@ -69,6 +114,21 @@ func TestSoh761InheritCommentFilterVariants(t *testing.T) {
 			"decimal point is not a list marker",
 			"1.5 src/fake.txt\n",
 			[]string{"- 1.5 src/fake.txt"},
+			nil,
+		},
+		{
+			// Correction round F2: a leading ". " is not a list marker (the
+			// digits > 0 guard of stripListMarker); the line stays whole.
+			"dot prefix is not a list marker",
+			". src/x.txt\n",
+			[]string{"- . src/x.txt"},
+			nil,
+		},
+		{
+			// A leading ") " is not a list marker either.
+			"paren prefix is not a list marker",
+			") src/x.txt\n",
+			[]string{"- ) src/x.txt"},
 			nil,
 		},
 	}

@@ -99,8 +99,9 @@ func inheritPathDirectives(body string, aliases map[string][]string) []inheritDi
 // An HTML comment is never an entry (SOH-759): a list item whose content,
 // after the bullet and after an optional positive label, is only an HTML
 // comment is dropped, and so is every line inside a multi-line comment.
-// The rest of a line after a close is fed back through the same parsing,
-// so an entry written after "-->" on the closing line is kept (SOH-761).
+// The rest of a line after a close is fed back through the same parsing, so
+// an entry written after "-->" is kept — on the closing line of a multi-line
+// comment and after a single-line comment that closes on the line (SOH-761).
 // The shared gittree reader is unchanged; the filter lives here.
 func inheritOwnedEntries(text string, aliases map[string][]string) (entries []string, nested bool) {
 	lines := strings.Split(text, "\n")
@@ -129,6 +130,12 @@ func inheritOwnedEntries(text string, aliases map[string][]string) (entries []st
 				inComment = scanHTMLCommentState(rest, false)
 				if onlyComment {
 					break
+				}
+				// SOH-761: a single-line comment that closes on the line feeds
+				// the rest of the line back through the same parsing, so an
+				// entry written after "-->" is kept there too.
+				if remainder, ok := singleLineCommentRemainder(rest); ok {
+					rest = remainder
 				}
 				if _, isHeading := lintHeadingPrefix(rest); isHeading {
 					break
@@ -192,6 +199,36 @@ func htmlCommentOnlyItem(trimmed string) bool {
 		content = content[2+end+3:]
 	}
 	return found && content == ""
+}
+
+// singleLineCommentRemainder reports the content after the leading HTML
+// comment of a line's item — read like htmlCommentOnlyItem, after an
+// optional list marker and an optional positive Owned label — when the
+// comment closes on the line and content follows it (SOH-761): the rest of
+// a line after a close is fed back through the same parsing. Several closed
+// comments in a row are split off one after another. It reports false when
+// the item has no leading comment, when the leading comment is still open at
+// the end of the line, or when nothing follows it.
+func singleLineCommentRemainder(trimmed string) (string, bool) {
+	content, _ := stripListMarker(trimmed)
+	if _, positive, rest := ownedLabel(content); positive && rest != "" {
+		content = strings.TrimSpace(rest)
+	}
+	// The close is searched from two characters in, like
+	// htmlCommentOnlyItem, so "<!-->" and "<!--->" close on the spot.
+	found := false
+	for strings.HasPrefix(content, "<!--") {
+		end := strings.Index(content[2:], "-->")
+		if end < 0 {
+			return "", false
+		}
+		found = true
+		content = strings.TrimSpace(content[2+end+3:])
+	}
+	if !found || content == "" {
+		return "", false
+	}
+	return content, true
 }
 
 // scanHTMLCommentState folds one line into the multi-line HTML comment
