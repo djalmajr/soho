@@ -1160,6 +1160,11 @@ type spawnOptions struct {
 	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
 	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
 	hooksOff string
+	// pathPrepend is the resolved worker.path_prepend value (SOH-781): the
+	// existing absolute directories the native Core backend prepends to the
+	// worker's PATH at exec; nil when the key is absent or not applied (the
+	// legacy transport and Windows warn instead).
+	pathPrepend []string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1539,6 +1544,11 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// and the JSON keep the agent's own argv.
 	o.loginShell = resolveLoginShell(ctx, env, kind)
 	o.hooksOff = core.WorkerHooksOff(ctx, o.role, env)
+	// SOH-781: worker.path_prepend prepends absolute directories to the
+	// native worker's PATH at exec. Resolved and validated here, before any
+	// warning, reuse or terminal; the legacy transport and Windows warn once
+	// that the key is not applied.
+	o.pathPrepend = resolvePathPrepend(ctx, env, warn)
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -2939,7 +2949,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
 		}
