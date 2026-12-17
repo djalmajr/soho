@@ -311,7 +311,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 	// paths, never the process-global HOME). Resolution only: the binary
 	// is not executed here and PATH is not modified.
 	if _, found := platform.FindExecutable("soho", env, platform.Current()); !found {
-		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor') can run", "", "setup")
+		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor', 'soho hook feedback') can run", "", "setup")
 	}
 	return ready
 }
@@ -748,7 +748,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 		if hooks {
 			if guard {
-				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
+				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookFeedback()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
 			}
 			settings := claudeSettingsPath(root, modeLocal)
 			var after *string

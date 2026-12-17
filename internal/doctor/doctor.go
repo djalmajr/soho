@@ -2039,9 +2039,9 @@ func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *do
 	} else if obsolete {
 		// Each obsolete file already has its own migration warning.
 	} else if ln || setupLocal {
-		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup --local' (UserPromptSubmit reminder + SessionStart doctor)", entry))
+		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup --local' (UserPromptSubmit reminder + SessionStart doctor + PostToolUse feedback)", entry))
 	} else {
-		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup' (UserPromptSubmit reminder + SessionStart doctor)", entry))
+		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup' (UserPromptSubmit reminder + SessionStart doctor + PostToolUse feedback)", entry))
 	}
 }
 

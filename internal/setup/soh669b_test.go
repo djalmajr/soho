@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,7 +19,11 @@ func feedbackRowCount(t *testing.T, raw []byte) int {
 }
 
 // TestSoh669SetupWritesFeedbackHookOnce proves the fresh setup writes the
-// PostToolUse row and a rerun leaves exactly one (SOH-669 E1).
+// PostToolUse row and a rerun leaves exactly one (SOH-669 E1). It pins the
+// 'hooks written' line byte for byte in both modes (review F1: the line
+// must fail when the PostToolUse part is dropped) and pins the codex
+// 'hooks written' line beside it (decision 7 sweep; SOH-669 adds no codex
+// feedback row).
 func TestSoh669SetupWritesFeedbackHookOnce(t *testing.T) {
 	for _, mode := range []struct {
 		name string
@@ -30,10 +35,19 @@ func TestSoh669SetupWritesFeedbackHookOnce(t *testing.T) {
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			root, env, ctx := codexSetupFixture(t)
-			if code, out, msg := runSetupWrite(mode.args, ctx, env, root); code != 0 {
+			code, out, msg := runSetupWrite(mode.args, ctx, env, root)
+			if code != 0 {
 				t.Fatalf("setup: %d %s %s", code, out, msg)
 			}
 			file := filepath.Join(root, filepath.FromSlash(mode.rel))
+			hooksWant := "hooks written: " + file + " (UserPromptSubmit reminder, SessionStart doctor, PostToolUse feedback)\n"
+			if !strings.Contains(out, hooksWant) {
+				t.Fatalf("fresh setup lost the pinned hooks-written line %q:\n%s", hooksWant, out)
+			}
+			codexWant := "hooks written: " + filepath.Join(root, filepath.FromSlash(".codex/hooks.json")) + " (UserPromptSubmit reminder + SessionStart doctor, codex)\n"
+			if !strings.Contains(out, codexWant) {
+				t.Fatalf("fresh setup lost the pinned codex hooks-written line %q:\n%s", codexWant, out)
+			}
 			raw := mustReadFile(t, file)
 			if n := feedbackRowCount(t, []byte(raw)); n != 1 {
 				t.Fatalf("fresh setup: feedback rows = %d, want 1:\n%s", n, raw)
@@ -45,7 +59,7 @@ func TestSoh669SetupWritesFeedbackHookOnce(t *testing.T) {
 			if !strings.Contains(raw, `"PostToolUse"`) {
 				t.Fatalf("fresh setup carries no PostToolUse event:\n%s", raw)
 			}
-			code, out, msg := runSetupWrite(mode.args, ctx, env, root)
+			code, out, msg = runSetupWrite(mode.args, ctx, env, root)
 			if code != 0 {
 				t.Fatalf("rerun: %d %s %s", code, out, msg)
 			}
@@ -371,6 +385,62 @@ func TestSoh669FeedbackMergeIsIdempotentAtTheMergeLayer(t *testing.T) {
 	invalid := "invalid JSON"
 	if setuptext.SettingsHooksResult(&invalid) != nil {
 		t.Fatal("merge accepted invalid JSON")
+	}
+}
+
+// TestSoh669DryRunWouldMergeNamesFeedbackHooks pins the canonical
+// --dry-run would-merge line byte for byte (review F1; the local twin at
+// write.go:776 is pinned by local_tm5_test.go), and the codex would-merge
+// line beside it (decision 7 sweep). The dry run must write nothing.
+func TestSoh669DryRunWouldMergeNamesFeedbackHooks(t *testing.T) {
+	root, env, ctx := codexSetupFixture(t)
+	code, out, msg := runSetupWrite([]string{"--dry-run"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("dry-run: %d %s %s", code, out, msg)
+	}
+	settings := filepath.Join(root, ".claude", "settings.json")
+	want := "\n# would merge into " + settings + ": UserPromptSubmit + SessionStart + PostToolUse hooks\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("canonical dry-run lost the pinned would-merge line %q:\n%s", want, out)
+	}
+	codexWant := "# would merge into " + root + "/.codex/hooks.json: UserPromptSubmit reminder + SessionStart doctor (codex)\n"
+	if !strings.Contains(out, codexWant) {
+		t.Fatalf("canonical dry-run lost the pinned codex would-merge line %q:\n%s", codexWant, out)
+	}
+	if _, err := os.Stat(settings); !os.IsNotExist(err) {
+		t.Fatalf("dry-run wrote the settings file: %v", err)
+	}
+}
+
+// TestSoh669GuardedDryRunHeaderNamesFeedbackHook pins the --dry-run
+// --guard-hooks header: it names the guarded feedback command beside the
+// other guarded commands (review F2), and the four existing entries stay.
+func TestSoh669GuardedDryRunHeaderNamesFeedbackHook(t *testing.T) {
+	root, env, ctx := codexSetupFixture(t)
+	code, out, msg := runSetupWrite([]string{"--dry-run", "--guard-hooks"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("guarded dry-run: %d %s %s", code, out, msg)
+	}
+	header := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "# guarded hooks: ") {
+			header = line
+			break
+		}
+	}
+	if header == "" {
+		t.Fatalf("no guarded hooks header:\n%s", out)
+	}
+	for _, want := range []string{
+		setuptext.GuardedHookReminder(),
+		setuptext.GuardedHookDoctor(),
+		setuptext.GuardedHookFeedback(),
+		setuptext.GuardedHookCodexReminder(),
+		setuptext.GuardedHookCodexDoctor(),
+	} {
+		if !strings.Contains(header, want) {
+			t.Fatalf("guarded header lost %q: %q", want, header)
+		}
 	}
 }
 
