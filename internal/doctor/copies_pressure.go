@@ -16,14 +16,17 @@ import (
 var doctorCopiesSize = core.CopiesDirSize
 var doctorCopiesSizeTimeout = 5 * time.Second
 
+// doctorCopiesVolumeLimit is the total size over which doctor names the
+// unregistered-copy volume even without pressure (SOH-783 item 3b).
+const doctorCopiesVolumeLimit = 1024 * 1024 * 1024
+
 func doctorCopiesPressure(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	workspace := backend.New(env).Runtime.Caller().WorkspaceID
 	stateDir := filepath.Join(core.StateRootPath(ctx, env, cwd), workspace)
 	part, parent := core.CopiesWarningPressure(ctx, env, stateDir)
-	if part == "" {
-		return
+	if part != "" {
+		s.Warning(part + "; 'soho gc --include-unregistered' removes this project's")
 	}
-	s.Warning(part + "; 'soho gc --include-unregistered' removes this project's")
 	if workspace == "" {
 		return
 	}
@@ -35,10 +38,14 @@ func doctorCopiesPressure(ctx *core.Config, env platform.Env, cwd string, s *Say
 	entries := core.UnregisteredCopies(core.CopiesScanDirs(env, cwd), rows, time.Now(), -time.Duration(1<<63-1))
 	parentDevice, parentOK := core.CopiesDevice(parent)
 	// Determine the same git common-directory identity stored in origin markers.
-	result := platform.RunCli("git", []string{"-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"}, platform.RunOptions{Env: env, Cwd: cwd, TimeoutMs: 2000})
+	// Only the pressure listing labels the entries, so the identity is read
+	// then; the volume line below carries no per-entry label.
 	project := ""
-	if result.Status != nil && *result.Status == 0 {
-		project, _ = filepath.EvalSymlinks(strings.TrimSpace(result.Stdout))
+	if part != "" {
+		result := platform.RunCli("git", []string{"-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"}, platform.RunOptions{Env: env, Cwd: cwd, TimeoutMs: 2000})
+		if result.Status != nil && *result.Status == 0 {
+			project, _ = filepath.EvalSymlinks(strings.TrimSpace(result.Stdout))
+		}
 	}
 	type item struct {
 		path, project string
@@ -54,8 +61,10 @@ func doctorCopiesPressure(ctx *core.Config, env platform.Env, cwd string, s *Say
 			continue
 		}
 		label := "other project"
-		if marker, _, ok := core.ReadCopyOriginMarker(entry.Path + ".soho-origin"); ok && project != "" && (marker == project || (platform.Current() == "win32" && strings.EqualFold(marker, project))) {
-			label = "this project"
+		if part != "" {
+			if marker, _, ok := core.ReadCopyOriginMarker(entry.Path + ".soho-origin"); ok && project != "" && (marker == project || (platform.Current() == "win32" && strings.EqualFold(marker, project))) {
+				label = "this project"
+			}
 		}
 		if deadline.Err() != nil {
 			items = append(items, item{path: entry.Path, project: label})
@@ -81,20 +90,36 @@ func doctorCopiesPressure(ctx *core.Config, env platform.Env, cwd string, s *Say
 		}
 		items = append(items, row)
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].known != items[j].known {
-			return items[i].known
+	if part != "" {
+		sort.SliceStable(items, func(i, j int) bool {
+			if items[i].known != items[j].known {
+				return items[i].known
+			}
+			return items[i].size > items[j].size
+		})
+		for i, row := range items {
+			if i == 5 {
+				break
+			}
+			size := "size unknown"
+			if row.known {
+				size = platform.HumanSize(row.size)
+			}
+			fmt.Fprintf(s.Out, "  %s  %s  %s\n", size, row.path, row.project)
 		}
-		return items[i].size > items[j].size
-	})
-	for i, row := range items {
-		if i == 5 {
-			break
-		}
-		size := "size unknown"
+	}
+	// SOH-783 item 3b: the unregistered-copy volume, this project and
+	// others, is named even without pressure once it passes 1 GB. The
+	// total counts the measured sizes only — a copy whose size the deadline
+	// left unknown adds to the count, never to the total — so an unmeasured
+	// pile stays silent rather than claiming a size it cannot prove.
+	total := int64(0)
+	for _, row := range items {
 		if row.known {
-			size = platform.HumanSize(row.size)
+			total += row.size
 		}
-		fmt.Fprintf(s.Out, "  %s  %s  %s\n", size, row.path, row.project)
+	}
+	if total > doctorCopiesVolumeLimit {
+		fmt.Fprintf(s.Out, "  %d unregistered mutation copies, %s total (this project and others); 'soho gc --include-unregistered' removes them\n", len(items), platform.HumanSize(total))
 	}
 }

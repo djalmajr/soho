@@ -1815,7 +1815,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// no status, exit code or verdict changes, and nothing is
 				// signalled.
 				if role == "implementer" || role == "critical-implementer" {
-					for _, warning := range CitationWarnings(agent, text, settledCitationRoot(sd, agent, report, pointer, env)) {
+					for _, warning := range CitationWarnings(agent, text, settledCitationRoot(sd, agent, report, pointer, env), OwnedFilesFromBrief(composedBriefBody(sd, report))...) {
 						sendWarning(warning.Message)
 					}
 				}

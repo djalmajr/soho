@@ -449,7 +449,7 @@ func AnalyzeReport(ctx ReportWarningContext) ReportAnalysis {
 		// cwd), never this command's cwd: same resolution as wait.
 		pointer := settledReportPointer(ctx.StateDir, ctx.Agent)
 		if root := settledCitationRoot(ctx.StateDir, ctx.Agent, ctx.Report, pointer, ctx.Env); root != "" {
-			out.Warnings = append(out.Warnings, CitationWarnings(ctx.Agent, ctx.Text, root)...)
+			out.Warnings = append(out.Warnings, CitationWarnings(ctx.Agent, ctx.Text, root, OwnedFilesFromBrief(composedBriefBody(ctx.StateDir, ctx.Report))...)...)
 		}
 	}
 	if ctx.EditRole {
