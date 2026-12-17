@@ -281,6 +281,18 @@ func settingsWithEvent(event, command string) string {
 	return jsonjs.StringifyIndent(jsonjs.O("hooks", hooks), 2) + "\n"
 }
 
+// settingsWithEventAndFeedback renders a settings file carrying the given
+// event plus the PostToolUse feedback hook (SOH-669): the shared side of a
+// current canonical split carries the events the local file does not
+// manage, the feedback hook among them.
+func settingsWithEventAndFeedback(event, command string) string {
+	hook := jsonjs.O("type", "command", "command", command)
+	row := jsonjs.O("hooks", []any{hook})
+	feedback := jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())})
+	hooks := jsonjs.O(event, []any{row}, "PostToolUse", []any{feedback})
+	return jsonjs.StringifyIndent(jsonjs.O("hooks", hooks), 2) + "\n"
+}
+
 // currentCodex writes the current codex hooks file.
 func currentCodex(t *testing.T, root string) {
 	t.Helper()
@@ -375,7 +387,7 @@ func TestHooksPartForStates(t *testing.T) {
 	})
 	t.Run("canonical split hooks are unchanged (local reminder, shared doctor)", func(t *testing.T) {
 		root := t.TempDir()
-		writeFile(t, root, ".claude/settings.json", settingsWithEvent("SessionStart", setuptext.SetupHookDoctor()))
+		writeFile(t, root, ".claude/settings.json", settingsWithEventAndFeedback("SessionStart", setuptext.SetupHookDoctor()))
 		writeFile(t, root, ".claude/settings.local.json", settingsWithEvent("UserPromptSubmit", setuptext.SetupHookReminder()))
 		currentCodex(t, root)
 		currentPi(t, root)
@@ -386,7 +398,7 @@ func TestHooksPartForStates(t *testing.T) {
 	})
 	t.Run("canonical split hooks are unchanged (local doctor, shared reminder)", func(t *testing.T) {
 		root := t.TempDir()
-		writeFile(t, root, ".claude/settings.json", settingsWithEvent("UserPromptSubmit", setuptext.SetupHookReminder()))
+		writeFile(t, root, ".claude/settings.json", settingsWithEventAndFeedback("UserPromptSubmit", setuptext.SetupHookReminder()))
 		writeFile(t, root, ".claude/settings.local.json", settingsWithEvent("SessionStart", setuptext.SetupHookDoctor()))
 		currentCodex(t, root)
 		currentPi(t, root)

@@ -13,7 +13,11 @@ import (
 
 func TestHcPiKeyStartup(t *testing.T) {
 	cases := []struct {
-		name, kind, screen               string
+		name, kind, screen string
+		// retryScreen answers the bounded SOH-548 retry read when the first
+		// read was inconclusive; the ready-path cases carry the pi footer
+		// line there, so the SOH-779 readiness proof passes at once.
+		retryScreen                      string
 		readFail, fail, login, closeFail bool
 		// wantReads is the post-ready screen reads the key check makes:
 		// one when the read observed a screen, two when the first read was
@@ -26,13 +30,13 @@ func TestHcPiKeyStartup(t *testing.T) {
 		{name: "auth", kind: "pi", screen: "Error: API key auth failed for provider example\n", fail: true},
 		{name: "login shell", kind: "pi", screen: "Failed to resolve API key\n", fail: true, login: true},
 		{name: "close failure", kind: "pi", screen: "No API key found for provider\n", fail: true, closeFail: true},
-		{name: "clean", kind: "pi", screen: "ready\n"},
-		{name: "empty", kind: "pi", wantReads: 2},
-		{name: "wrapped", kind: "pi", screen: "No API key found\n for provider\n"},
-		{name: "case sensitive", kind: "pi", screen: "no API key found for provider\n"},
-		{name: "long", kind: "pi", screen: strings.Repeat("safe\n", 1000)},
+		{name: "clean", kind: "pi", screen: "ready\nmodel • unavailable\n"},
+		{name: "empty", kind: "pi", retryScreen: "model • unavailable\n", wantReads: 2},
+		{name: "wrapped", kind: "pi", screen: "No API key found\n for provider\nmodel • unavailable\n"},
+		{name: "case sensitive", kind: "pi", screen: "no API key found for provider\nmodel • unavailable\n"},
+		{name: "long", kind: "pi", screen: strings.Repeat("safe\n", 1000) + "model • unavailable\n"},
 		{name: "codex", kind: "codex", screen: "No API key found for provider\n"},
-		{name: "read failed", kind: "pi", readFail: true, wantReads: 2},
+		{name: "read failed", kind: "pi", readFail: true, retryScreen: "model • unavailable\n", wantReads: 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -70,7 +74,15 @@ func TestHcPiKeyStartup(t *testing.T) {
 				workerStatus = workerExitRecord("codex", "idle")
 				seedWorkerExitReceipt(t, conn)
 			}
-			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerStatus}, read, kill, fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`})
+			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: workerStatus})
+			if tc.retryScreen != "" {
+				retryPayload, err := json.Marshal(map[string]any{"text": tc.retryScreen, "complete": true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rules = append(rules, fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Call: 2, Stdout: string(retryPayload)})
+			}
+			rules = append(rules, read, kill, fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`})
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
@@ -175,8 +187,8 @@ func TestHcPiKeyLateStartError(t *testing.T) {
 		{name: "error after failed read", firstFail: true, second: "Error: API key auth failed for provider opencode-go\n", wantFail: true, wantReads: 2},
 		{name: "error drawn at ready", first: "Error: Failed to resolve API key for provider\n", wantFail: true, wantReads: 1},
 		{name: "footer drawn at ready", first: "pi model • high\n", wantReads: 1},
-		{name: "late clean screen", first: "", second: "pi ready\n", wantReads: 2},
-		{name: "late still empty", first: "", second: " \n", wantReads: 2},
+		{name: "late clean screen", first: "", second: "pi ready\nmodel • unavailable\n", wantReads: 2},
+		{name: "late still empty", first: "", second: " \nmodel • unavailable\n", wantReads: 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -273,7 +285,7 @@ func TestHcPiEffectiveThinking(t *testing.T) {
 	}{
 		{name: "drawn footer", screen: "model • high\n", retryScreen: "working\n", effort: "high", wantLevel: "high", wantReads: 1},
 		{name: "footer cut mid-draw", screen: "model • hig\n", retryScreen: "model • high\n", effort: "high", wantLevel: "high", wantReads: 2},
-		{name: "footer absent", screen: "ready\n", retryScreen: "working\n", effort: "medium", wantReads: 1},
+		{name: "footer absent", screen: "ready\nmodel • unavailable\n", retryScreen: "working\n", effort: "medium", wantReads: 1},
 		{name: "another level", screen: "model • low\n", retryScreen: "working\n", effort: "high", wantLevel: "low", wantReads: 1, wantWarn: true},
 		{name: "failed start read", retryScreen: "model • high\n", effort: "medium", readFail: true, wantReads: 2, wantLevel: "high", wantWarn: true},
 		{name: "level word in model id", screen: "model-high • unavailable\n", retryScreen: "working\n", effort: "medium", wantReads: 1},

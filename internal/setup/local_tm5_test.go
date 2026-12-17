@@ -178,7 +178,7 @@ func TestSetupLocalTM5Cases(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("hooks preview failed: code=%d out=%q msg=%q", code, out, msg)
 		}
-		if !strings.Contains(out, "# would merge into ") || !strings.Contains(out, "UserPromptSubmit + SessionStart hooks") {
+		if !strings.Contains(out, "# would merge into ") || !strings.Contains(out, "UserPromptSubmit + SessionStart + PostToolUse hooks") {
 			t.Fatalf("hooks preview missing the would-merge line: %q", out)
 		}
 		code, out, msg = runSetupWrite([]string{"--local", "--dry-run", "--no-hooks"}, ctx, env, root)

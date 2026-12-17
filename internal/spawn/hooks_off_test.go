@@ -65,7 +65,9 @@ func TestSoh633HooksOffWrapper(t *testing.T) {
 			if _, err := fakecli.Install(t, bin, "env", nil); err != nil {
 				t.Fatal(err)
 			}
-			payload, _ := json.Marshal(map[string]any{"text": "ready\n", "complete": true})
+			// SOH-779: the screen carries the pi footer so the fresh hc pi
+			// proves readiness at once.
+			payload, _ := json.Marshal(map[string]any{"text": "ready\nmodel • unavailable\n", "complete": true})
 			rules := append(hcFixtureRules(),
 				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
 				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(payload)},
@@ -167,7 +169,9 @@ func TestSoh749HooksOffPlainNoOldWarning(t *testing.T) {
 	if _, err := fakecli.Install(t, bin, "env", nil); err != nil {
 		t.Fatal(err)
 	}
-	payload, _ := json.Marshal(map[string]any{"text": "ready\n", "complete": true})
+	// SOH-779: the screen carries the pi footer so the fresh hc pi
+	// proves readiness at once.
+	payload, _ := json.Marshal(map[string]any{"text": "ready\nmodel • unavailable\n", "complete": true})
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
 		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(payload)},
@@ -195,7 +199,9 @@ func TestSoh633HooksOffEnvMissingWarnsPlain(t *testing.T) {
 	// No fake `env` is installed and PATH is the fixture bin only, so the
 	// wrapper cannot resolve its program: the spawn must warn naming the
 	// unset variable and launch the plain pi command, never a mangled one.
-	payload, _ := json.Marshal(map[string]any{"text": "ready\n", "complete": true})
+	// SOH-779: the screen carries the pi footer so the fresh hc pi
+	// proves readiness at once.
+	payload, _ := json.Marshal(map[string]any{"text": "ready\nmodel • unavailable\n", "complete": true})
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
 		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(payload)},
