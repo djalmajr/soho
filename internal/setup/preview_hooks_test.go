@@ -53,6 +53,7 @@ func hookFileContents(rel string, stale bool) string {
 	case stale:
 		return "{\"hooks\":{}}\n"
 	case rel == claudeLocalHookRel || rel == ".claude/settings.json":
+		// The current generation carries the PostToolUse feedback hook (SOH-669).
 		return *setuptext.SettingsHooksResult(nil)
 	case rel == codexHookRel:
 		return *setuptext.CodexHooksResult(nil)
@@ -168,7 +169,14 @@ func TestPreviewHooksCanonicalHasNoSkip(t *testing.T) {
 	})
 	t.Run("canonical split unchanged", func(t *testing.T) {
 		root, env, _ := setupWriteFixture(t)
-		writeLocalSetupFixtureFile(t, root, ".claude/settings.json", settingsFixtureWithEvent("UserPromptSubmit", setuptext.SetupHookReminder()))
+		// The shared side of a current split carries the two events it manages
+		// plus the PostToolUse feedback hook (SOH-669); the local side the
+		// SessionStart doctor.
+		shared := jsonjs.StringifyIndent(jsonjs.O("hooks", jsonjs.O(
+			"UserPromptSubmit", []any{jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookReminder())})},
+			"PostToolUse", []any{jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())})},
+		)), 2) + "\n"
+		writeLocalSetupFixtureFile(t, root, ".claude/settings.json", shared)
 		writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, settingsFixtureWithEvent("SessionStart", setuptext.SetupHookDoctor()))
 		if d := previewDecision(t, PreviewHooks(env, root, false, &setupTracking{}), ".claude/settings.json"); d.Action != HookFileUnchanged {
 			t.Fatalf("canonical split: action=%d, want Unchanged (the writer keeps the split as it is)", d.Action)

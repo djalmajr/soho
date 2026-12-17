@@ -166,9 +166,13 @@ var setupBlockTextShort = SetupStart + "\n## Multi-agent workflow (soho)\n\n" + 
 // binary itself: no sh, no bash, no Node/Bun engine, no absolute personal
 // path. The runtime native hook (internal/cli hook reminder|doctor) already
 // implements the HERDR_ENV gate, SOHO_NOWRITE and the advisory
-// doctor behavior the old shell one-liners emulated.
+// doctor behavior the old shell one-liners emulated. The feedback hook
+// (SOH-669) is the native 'soho hook feedback' command of the same binary,
+// registered as the Claude PostToolUse hook beside the reminder and the
+// doctor.
 const setupHookReminderText = "soho hook reminder"
 const setupHookDoctorText = "soho hook doctor"
+const setupHookFeedbackText = "soho hook feedback"
 
 // Inert recognized migration data: the exact pre-native herdr-soho shell
 // commands and the exact pre-rename native PATH commands of the herdr-soho
@@ -195,11 +199,19 @@ func SetupBlock() string        { return setupBlockText }
 func SetupHookReminder() string { return setupHookReminderText }
 func SetupHookDoctor() string   { return setupHookDoctorText }
 
+// SetupHookFeedback is the exact generated PostToolUse feedback command
+// (SOH-669): the native 'soho hook feedback' PATH command.
+func SetupHookFeedback() string { return setupHookFeedbackText }
+
 func guardHook(command string) string {
 	return "sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec " + command + "'"
 }
-func GuardedHookReminder() string      { return guardHook(SetupHookReminder()) }
-func GuardedHookDoctor() string        { return guardHook(SetupHookDoctor()) }
+func GuardedHookReminder() string { return guardHook(SetupHookReminder()) }
+func GuardedHookDoctor() string   { return guardHook(SetupHookDoctor()) }
+
+// GuardedHookFeedback is the guarded form of the feedback command, built
+// by the same guardHook the other hooks use.
+func GuardedHookFeedback() string      { return guardHook(SetupHookFeedback()) }
 func GuardedHookCodexReminder() string { return guardHook(SetupHookCodexReminder()) }
 func GuardedHookCodexDoctor() string   { return guardHook(SetupHookCodexDoctor()) }
 
@@ -618,7 +630,11 @@ func installTmpWorktreeRule(content string) string {
 	return content[:start] + block + content[end:]
 }
 
-// SettingsHooksResult merges the generated hooks and returns jq-compatible indented JSON, or nil on invalid input.
+// SettingsHooksResult merges the generated hooks — the UserPromptSubmit
+// reminder, the SessionStart doctor and the PostToolUse feedback hook
+// (SOH-669) — and returns jq-compatible indented JSON, or nil on invalid
+// input. The three rows share one generation: every rule in the merge
+// applies to each of them the same way.
 func SettingsHooksResult(content *string) *string {
 	return settingsHooksResult(content, false)
 }
@@ -1137,12 +1153,13 @@ func settingsHooksResult(content *string, guard bool) *string {
 	if !ok {
 		return nil
 	}
-	reminder, doctor := SetupHookReminder(), SetupHookDoctor()
+	reminder, doctor, feedback := SetupHookReminder(), SetupHookDoctor(), SetupHookFeedback()
 	if guard {
-		reminder, doctor = GuardedHookReminder(), GuardedHookDoctor()
+		reminder, doctor, feedback = GuardedHookReminder(), GuardedHookDoctor(), GuardedHookFeedback()
 	}
 	if !putHook(hooksObject, "UserPromptSubmit", reminder, []string{SetupHookReminder(), GuardedHookReminder(), PreviousHookReminder(), LegacyHookReminder()}, guard) ||
-		!putHook(hooksObject, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) {
+		!putHook(hooksObject, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) ||
+		!putHook(hooksObject, "PostToolUse", feedback, []string{SetupHookFeedback(), GuardedHookFeedback()}, guard) {
 		return nil
 	}
 	result := jsonjs.StringifyIndent(document, 2) + "\n"
@@ -1154,7 +1171,11 @@ func settingsHooksResult(content *string, guard bool) *string {
 // from each row, only the entries that carry the generated command or one
 // of the exact recognized previous/legacy migration commands, so a rerun is
 // idempotent instead of stacking. A row leaves only when its last command
-// was soho's; the new soho entry goes to the end.
+// was soho's; the new soho entry goes to the end. Every generated event
+// goes through this one function: the placement and guarded-survival checks
+// recognize the generated commands of all events
+// (setupHookGeneratedCommands), so the feedback hook follows the same rules
+// as the reminder and the doctor.
 func putHook(hooks *jsonjs.Object, event, command string, recognized []string, guard bool) bool {
 	known := append([]string{command}, recognized...)
 	value, exists := hooks.Get(event)
@@ -1171,7 +1192,12 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 	guardedCommand := GuardedHookReminder()
 	if event == "SessionStart" {
 		guardedCommand = GuardedHookDoctor()
+	} else if event == "PostToolUse" {
+		guardedCommand = GuardedHookFeedback()
 	}
+	generated := setupHookGeneratedCommands()
+	guardedForms := setupHookGuardedCommands()
+	plainForms := setupHookPlainCommands()
 	for _, entry := range entries {
 		row, ok := entry.(*jsonjs.Object)
 		if !ok {
@@ -1188,7 +1214,7 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 			if c == guardedCommand {
 				guardedPresent = true
 			}
-			if c == GuardedHookReminder() || c == GuardedHookDoctor() || c == SetupHookReminder() || c == SetupHookDoctor() {
+			if containsHookCommand(generated, c) {
 				preserve = true
 			}
 		}
@@ -1241,8 +1267,8 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 				continue
 			}
 			changed = true
-			if !placed && (!guardedPresent || (text == GuardedHookReminder() || text == GuardedHookDoctor())) && ((preserve && (text == GuardedHookReminder() || text == GuardedHookDoctor() || (text == SetupHookReminder() || text == SetupHookDoctor()))) || (text != SetupHookReminder() && text != SetupHookDoctor() && (HookCommandMatches(text, SetupHookReminder()) || HookCommandMatches(text, SetupHookDoctor())))) {
-				if guard || (text != GuardedHookReminder() && text != GuardedHookDoctor()) {
+			if !placed && (!guardedPresent || containsHookCommand(guardedForms, text)) && ((preserve && containsHookCommand(generated, text)) || (!containsHookCommand(plainForms, text) && matchesAnyHookCommand(text, plainForms))) {
+				if guard || !containsHookCommand(guardedForms, text) {
 					h.Set("command", command)
 				}
 				filtered = append(filtered, item)
@@ -1261,6 +1287,49 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 	}
 	hooks.Set(event, kept)
 	return true
+}
+
+// The generated commands of every event the settings merge writes, in both
+// forms: the rows' placement, guarded-survival and preservation rules
+// recognize exactly these, so a new event's hook follows the same rules as
+// the reminder and the doctor.
+func setupHookGeneratedCommands() []string {
+	return []string{SetupHookReminder(), GuardedHookReminder(), SetupHookDoctor(), GuardedHookDoctor(), SetupHookFeedback(), GuardedHookFeedback()}
+}
+
+func setupHookGuardedCommands() []string {
+	return []string{GuardedHookReminder(), GuardedHookDoctor(), GuardedHookFeedback()}
+}
+
+func setupHookPlainCommands() []string {
+	return []string{SetupHookReminder(), SetupHookDoctor(), SetupHookFeedback()}
+}
+
+// containsHookCommand reports whether value is one of the given commands
+// (exact text; a non-text value is never one of them).
+func containsHookCommand(commands []string, value any) bool {
+	text, ok := value.(string)
+	if !ok {
+		return false
+	}
+	for _, command := range commands {
+		if text == command {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesAnyHookCommand reports whether the command matches any of the
+// given plain commands under the merge's guarded-form recognition
+// (HookCommandMatches).
+func matchesAnyHookCommand(command string, plains []string) bool {
+	for _, plain := range plains {
+		if HookCommandMatches(command, plain) {
+			return true
+		}
+	}
+	return false
 }
 
 // stripSohoEntries returns the row's hooks list with the soho-recognized

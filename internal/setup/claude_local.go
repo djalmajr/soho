@@ -24,7 +24,16 @@ func claudeSettingsPath(root string, local bool) string {
 const claudeLocalHooksNote = "hooks stay in .claude/settings.local.json; setup --local manages them"
 const claudeDuplicateHooksWarning = "warning: soho hooks run twice; remove the duplicate hooks from .claude/settings.json or .claude/settings.local.json manually"
 
-var claudeHookEvents = []string{"UserPromptSubmit", "SessionStart"}
+var claudeHookEvents = []string{"UserPromptSubmit", "SessionStart", "PostToolUse"}
+
+// claudeHookMaskFull is the mask with every managed event's bit set.
+func claudeHookMaskFull() uint8 {
+	var mask uint8
+	for i := range claudeHookEvents {
+		mask |= 1 << i
+	}
+	return mask
+}
 
 // claudeHookMask uses the same exact command recognition as the hook merge.
 func claudeHookMask(content *string) uint8 {
@@ -73,9 +82,9 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 	if localMask&claudeHookMask(before) != 0 {
 		return before, claudeDuplicateHooksWarning
 	}
-	// If both events are local, there is no shared change at all, including
-	// when the shared file contains unrelated settings.
-	if localMask == 3 {
+	// If every managed event is local, there is no shared change at all,
+	// including when the shared file contains unrelated settings.
+	if localMask == claudeHookMaskFull() {
 		return before, claudeLocalHooksNote
 	}
 	// Preserve the shared value of each locally managed event; merge the
@@ -162,12 +171,11 @@ func PreviewHooks(env platform.Env, root string, local bool, cache *SetupTrackin
 }
 
 // previewHooksSettings is the writer's decision for the selected Claude
-// settings file. Local mode uses the same SettingsHooksResult merge the
-// local writer performs; canonical mode uses canonicalClaudeHooks,
-// including the split that keeps locally managed events out of the shared
-// file. A missing file is one the refresh creates, so it counts as a write.
-// A file that cannot be read or merged is refused with the writer's own
-// reason.
+// settings file. Local mode uses the same setuptext merge the local writer
+// performs; canonical mode uses canonicalClaudeHooks, including the split
+// that keeps locally managed events out of the shared file. A missing file
+// is one the refresh creates, so it counts as a write. A file that cannot
+// be read or merged is refused with the writer's own reason.
 func previewHooksSettings(root string, local bool, env platform.Env, cache *SetupTracking) HookFileDecision {
 	rel := ".claude/settings.json"
 	if local {
@@ -319,7 +327,7 @@ func sharedHooksMigration(root string) (string, *string) {
 	value, _ := document.Get("hooks")
 	hooks := value.(*jsonjs.Object)
 	changed := false
-	for _, event := range []string{"UserPromptSubmit", "SessionStart"} {
+	for _, event := range claudeHookEvents {
 		old, exists := oldHooks.Get(event)
 		oldRows, _ := old.([]any)
 		known := recognizedSohoCommands(event)
@@ -413,6 +421,8 @@ func recognizedSohoCommands(event string) []string {
 		return []string{setuptext.SetupHookReminder(), setuptext.GuardedHookReminder(), setuptext.PreviousHookReminder(), setuptext.LegacyHookReminder()}
 	case "SessionStart":
 		return []string{setuptext.SetupHookDoctor(), setuptext.GuardedHookDoctor(), setuptext.PreviousHookDoctor(), setuptext.LegacyHookDoctor()}
+	case "PostToolUse":
+		return []string{setuptext.SetupHookFeedback(), setuptext.GuardedHookFeedback()}
 	}
 	return nil
 }
