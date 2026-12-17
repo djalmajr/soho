@@ -187,3 +187,35 @@ func TestSoh783ProbeSpanPastEndViaBase(t *testing.T) {
 		t.Fatalf("warnings = %v, want the span warning naming the resolved path and its length", got)
 	}
 }
+
+// TestSoh783WaitSettleOwnedBaseWiring pins the wait settle call site
+// itself (review F1 of round 2): WaitFor on a settled implementer report
+// hands the composed brief's Owned files to the citation check, so a
+// claim resolved only through an Owned file draws no warning, while the
+// same report under a brief without an Owned line warns once. Dropping
+// OwnedFilesFromBrief at the wait.go settle call (mutant M1b) fails it.
+func TestSoh783WaitSettleOwnedBaseWiring(t *testing.T) {
+	run := func(t *testing.T, brief string) string {
+		t.Helper()
+		worktree := soh783Tree(t, map[string]string{"packages/ui/tests/foo.ts": soh783Lines(20)})
+		// The roster's cwd column (the citation root without a sidecar)
+		// is the worker's tree.
+		roster := strings.Replace(metricsImplementerRoster, "anthropic\t\t\t", "anthropic\t\t"+worktree+"\t", 1)
+		m := newMetricsFixture(t, "off", roster, "# Report\n\n- [done] subpackage-relative `tests/foo.ts:12`.\n", brief, "")
+		_, stderr, code := m.run(t)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+		return stderr
+	}
+	t.Run("owned-base-resolves", func(t *testing.T) {
+		if stderr := run(t, "# Brief\n\n## Owned files\n\n- `packages/ui/tests/foo.ts`\n"); strings.Contains(stderr, "tests/foo.ts:12") {
+			t.Fatalf("wait warned about a claim the Owned file resolves: %q", stderr)
+		}
+	})
+	t.Run("mirror-without-owned-line-warns", func(t *testing.T) {
+		if stderr := run(t, "# Brief\n\n## Goal\n\nDo the work.\n"); strings.Count(stderr, "`tests/foo.ts:12`") != 1 {
+			t.Fatalf("wait did not warn once about the unrescued claim: %q", stderr)
+		}
+	})
+}
