@@ -321,7 +321,7 @@ func renderBrief(objetivo, contexto, idioma string, items []aceiteItem, decisoes
 		}
 		buf.WriteString("\n")
 	}
-	buf.WriteString("## Report\n\nWrite the report with one done, partial, or skipped marker per item.\n")
+	buf.WriteString("## Report\n\nWrite the report with one done, partial, env, skipped or decision marker per item.\n")
 	return buf.String()
 }
 

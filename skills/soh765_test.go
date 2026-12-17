@@ -49,3 +49,33 @@ func TestSoh765ScouterReadOnlyKeepsReportException(t *testing.T) {
 		t.Fatalf("skills/soho/roles/scouter.md contains the corrected-away absolute read-only clause")
 	}
 }
+
+// TestSoh765ItemStatesAndNoDaemonPins pins the SOH-765 sentences the
+// orchestrator aligned by hand (soh765a review F1 and F2): every item-state
+// list names the five states reportscan counts, and the --no-daemon rule keeps
+// its condition, including the --remote clause, in every copy of it.
+func TestSoh765ItemStatesAndNoDaemonPins(t *testing.T) {
+	const noDaemon = "Start or resume Codex orchestrators with `--no-daemon` only when the installed Codex supports it — `soho spawn` adds the flag to a codex worker only when `codex --help` lists it, and `--remote` in the args turns it off — never unconditionally."
+	for _, tc := range []struct{ file, want, gone string }{
+		{"skills/soho/SKILL.md", noDaemon, "Start or resume Codex orchestrators with `--no-daemon`. "},
+		{"skills/soho/references/troubleshooting.md", noDaemon, "Start or resume Codex orchestrators with `--no-daemon`. "},
+		{"docs/guide.md", noDaemon, "Start or resume Codex orchestrators with `--no-daemon`. "},
+		{"docs/guide.md", "per-item with five states (`[done]` / `[partial]` / `[env]` / `[skipped]` / `[decision]` + reason)", "three states"},
+		{"skills/soho/roles/job-orchestrator.md", "`[done]`, `[partial]`, `[env]`, `[skipped]` or `[decision]` plus the reason", "`[done]`, `[partial]` or `[skipped]`"},
+		{"skills/soho/references/orchestration-contract.md", "**Per-item report with five states:** `[done]` / `[partial]` / `[env]` / `[skipped]` / `[decision]` + reason.", "three states"},
+		{"skills/soho/roles/implementer.md", "`[done]` / `[partial]` / `[env]` / `[skipped]` / `[decision]` + reason", "three states"},
+		{"skills/soho/roles/critical-implementer.md", "`[done]` / `[partial]` / `[env]` / `[skipped]` / `[decision]` + reason", "three states"},
+		{"skills/soho/roles/designer.md", "`[done]` / `[partial]` / `[env]` / `[skipped]` / `[decision]` + reason", "`[env]` / `[skipped]` + reason"},
+	} {
+		data, err := os.ReadFile(filepath.Join("..", tc.file))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+		if !strings.Contains(string(data), tc.want) {
+			t.Errorf("%s misses %q", tc.file, tc.want)
+		}
+		if strings.Contains(string(data), tc.gone) {
+			t.Errorf("%s still carries the corrected-away %q", tc.file, tc.gone)
+		}
+	}
+}

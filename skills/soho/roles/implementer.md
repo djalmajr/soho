@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Production code for exactly one slice — owned files only, tests first when the brief asks, per-item report with three states.
+description: Production code for exactly one slice — owned files only, tests first when the brief asks, per-item report.
 kind: grok
 mcp: none
 alternatives: [codex, claude]
@@ -100,7 +100,7 @@ Keep the report short: cite at most 40 lines of any log in the report; put the w
 
 Use [env] only when an item cannot execute in this environment because of a named sandbox or platform limit (process identity, local ports, network, native OS or browser); give the reason and the exact command the host must run. An empty [env] reason counts as [partial]. Any gap you could close, failing check or unverified behavior claim stays [partial]. An [env] item alone does not make a review verdict fail. Environment limitations are counted separately, require other proof before commit, push or release, and do not turn verdict_effective into fail.
 
-For every item in the brief: `[done]` / `[partial]` / `[env]` / `[skipped]` + reason. Then: files changed in a `## Files changed` section (path + one line each), tests added or updated, checks run with their result, decisions you had to make, and open questions for the orchestrator. For a change to a shared symbol, persisted data or an exposed format, the checks also name each consumer checked with its test outcome, or the concrete limitation for one that could not be exercised. The `wait` reads only the `## Files changed` section when it checks the report's changed-file claims against the recorded tree, so a file the report merely reads or cites elsewhere is never flagged.
+For every item in the brief: `[done]` / `[partial]` / `[env]` / `[skipped]` / `[decision]` + reason. Then: files changed in a `## Files changed` section (path + one line each), tests added or updated, checks run with their result, decisions you had to make, and open questions for the orchestrator. For a change to a shared symbol, persisted data or an exposed format, the checks also name each consumer checked with its test outcome, or the concrete limitation for one that could not be exercised. The `wait` reads only the `## Files changed` section when it checks the report's changed-file claims against the recorded tree, so a file the report merely reads or cites elsewhere is never flagged.
 
 When the brief declares `Reference:`, include a `## Reference parity` section with one bullet per compared behavior or reference path. Mark each bullet `[same]`, `[diverges: <concrete reason>]` or `[n/a]`; explain every intentional difference and cite the source behavior and the local check. A bare `[diverges]` or an empty reason is unmarked. Read the pinned reference before claiming parity; do not modify the reference repository. The wait checks the section and marks when the report settles, warns about omissions and publishes counts without changing its status or exit code.
 
