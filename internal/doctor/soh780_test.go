@@ -138,6 +138,10 @@ func TestSoh780WarnsWhenProjectHidesUserValues(t *testing.T) {
 			name: "empty project value hides nothing", user: "lanes=on\n", project: "lanes=\n",
 			want: "",
 		},
+		{
+			name: "empty user value is not hidden", user: "panes=\n", project: "panes=2\n",
+			want: "",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, f := soh780Doctor(t, tc.user, tc.project, tc.defaults)
