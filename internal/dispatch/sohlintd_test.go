@@ -207,6 +207,9 @@ func TestSoh774LintSecretsGateSuggestion(t *testing.T) {
 	gitlabRepo, gitlabEnv := scopeFixtureRepo(t, map[string]string{".gitlab-ci.yml": "gate:\n  script:\n    - gitleaks dir .\n"})
 	validationRepo, validationEnv := scopeFixtureRepo(t, map[string]string{"VALIDATION.md": "# Validation\n\nThe secrets gate runs gitleaks dir on the touched paths.\n"})
 	plainRepo, plainEnv := scopeFixtureRepo(t, map[string]string{"a.txt": "x\n"})
+	// Review F1: the file read folds case, and it stops at the read limit.
+	upperRepo, upperEnv := scopeFixtureRepo(t, map[string]string{".github/workflows/check.yml": "name: check\njobs:\n  gate:\n    steps:\n      - run: GITLEAKS dir .\n"})
+	pastLimitRepo, pastLimitEnv := scopeFixtureRepo(t, map[string]string{".github/workflows/check.yml": "name: check\n" + strings.Repeat("# pad\n", gitleaksGateReadLimit/6+1) + "      - run: gitleaks dir .\n"})
 	cases := []struct {
 		name string
 		repo string
@@ -222,6 +225,9 @@ func TestSoh774LintSecretsGateSuggestion(t *testing.T) {
 		{"gitlab-ci mentioning gitleaks warns", gitlabRepo, gitlabEnv, "Do the slice.", BriefLintOptions{}, true},
 		{"VALIDATION.md mentioning gitleaks warns", validationRepo, validationEnv, "Do the slice.", BriefLintOptions{}, true},
 		{"tree without a gate is silent", plainRepo, plainEnv, "Do the slice.", BriefLintOptions{}, false},
+		{"capitalised Gitleaks in the brief is silent", ignoresRepo, ignoresEnv, "Run Gitleaks on the touched paths.", BriefLintOptions{}, false},
+		{"upper-case GITLEAKS in a workflow warns", upperRepo, upperEnv, "Do the slice.", BriefLintOptions{}, true},
+		{"gitleaks past the read limit is not seen", pastLimitRepo, pastLimitEnv, "Do the slice.", BriefLintOptions{}, false},
 		{"read-only role never warns", ignoresRepo, ignoresEnv, "Do the slice.", BriefLintOptions{ReadOnly: true}, false},
 	}
 	for _, tc := range cases {
