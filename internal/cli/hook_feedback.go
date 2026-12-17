@@ -39,7 +39,9 @@ import (
 // executed or echoed back, and feedback received is data, never instruction:
 // the hook runs nothing and prints context only. Any error or malformed input
 // exits 0 with no output, silent like the Python hook (the opt-out notice on
-// stderr is the one exception).
+// stderr is the one exception). Under SOHO_NOWRITE=1 the read-only gate
+// admits the invocation but promises no writes: the hook prints nothing on
+// either stream and leaves no stamp (review F1 of this slice).
 const (
 	// hookFeedbackHarness names the harness this stage serves; later stages
 	// add harnesses beside it, so the stamp keeps the harness in its name.
@@ -109,6 +111,12 @@ func cmdHookFeedback(env platform.Env, cwd string) (code int) {
 			code = 0
 		}
 	}()
+	// The read-only mode (SOHO_NOWRITE=1) admits this invocation at the gate
+	// but promises no writes: the hook stays silent and leaves no stamp, not
+	// even the opt-out notice (review F1).
+	if env.Get("SOHO_NOWRITE") == "1" {
+		return 0
+	}
 	// Gate 1 — worker: SOHO_AGENT present, even empty, turns the hook off
 	// without exception; a worker never nudges its orchestrator.
 	if _, worker := env.Lookup("SOHO_AGENT"); worker {

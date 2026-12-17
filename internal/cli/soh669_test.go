@@ -591,3 +591,65 @@ func TestSoh669HookHelpLine(t *testing.T) {
 		t.Fatalf("hook bogus: code=%d out=%q stderr=%q; want the usage refusal", code, out, stderr)
 	}
 }
+
+// TestSoh669NowriteSilent proves the SOHO_NOWRITE=1 case (review F1 of the
+// SOH-669 stage-a slice): the read-only gate admits `hook feedback`, and the
+// hook itself writes nothing under it — exit 0 with no output on either
+// stream, no stamp and no feedback state dir. The finding's probe combination
+// (SOHO_AGENT set too) stays silent, the flagged form stays refused (the
+// one-argument form only), and the control proves the same event nudges and
+// stamps without the flag, so the silence is the read-only mode's, not a
+// dead hook.
+func TestSoh669NowriteSilent(t *testing.T) {
+	t.Run("nowrite_exit0_silent_no_stamp", func(t *testing.T) {
+		env, cwd := soh669Fixture(t)
+		env["SOHO_NOWRITE"] = "1"
+		code, out, stderr := soh669Run(t, env, cwd, soh669Event(cwd, "nowrite-1", "soho gc"))
+		if code != 0 {
+			t.Fatalf("SOHO_NOWRITE=1: code=%d; want the read-only gate to admit `hook feedback` with exit 0, not the refusal", code)
+		}
+		if out != "" || stderr != "" {
+			t.Fatalf("SOHO_NOWRITE=1: out=%q stderr=%q; want silence on both streams", out, stderr)
+		}
+		if _, err := os.Stat(soh669StampPath(t, env, "nowrite-1")); !os.IsNotExist(err) {
+			t.Fatalf("SOHO_NOWRITE=1 wrote a stamp: err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(env["SOHO_DIR"], "feedback")); !os.IsNotExist(err) {
+			t.Fatalf("SOHO_NOWRITE=1 created the feedback state dir (MkdirAll): err=%v", err)
+		}
+		soh669AssertPythonStateUntouched(t, env)
+	})
+	t.Run("nowrite_with_soho_agent_stays_silent", func(t *testing.T) {
+		env, cwd := soh669Fixture(t)
+		env["SOHO_NOWRITE"] = "1"
+		env["SOHO_AGENT"] = "w1"
+		code, out, stderr := soh669Run(t, env, cwd, soh669Event(cwd, "nowrite-agent", "soho gc"))
+		if code != 0 || out != "" || stderr != "" {
+			t.Fatalf("SOHO_NOWRITE=1 with SOHO_AGENT (the finding's probe combination): code=%d out=%q stderr=%q; want exit 0 and silence", code, out, stderr)
+		}
+		if _, err := os.Stat(soh669StampPath(t, env, "nowrite-agent")); !os.IsNotExist(err) {
+			t.Fatalf("SOHO_NOWRITE=1 with SOHO_AGENT wrote a stamp: err=%v", err)
+		}
+	})
+	t.Run("nowrite_rejects_the_flagged_form", func(t *testing.T) {
+		env, cwd := soh669Fixture(t)
+		env["SOHO_NOWRITE"] = "1"
+		old := hookStdin
+		hookStdin = strings.NewReader(soh669Event(cwd, "nowrite-flag", "soho gc"))
+		defer func() { hookStdin = old }()
+		code, _, stderr := runIn(t, []string{"hook", "feedback", "--codex"}, env, cwd)
+		if code != 2 || !strings.Contains(stderr, "SOHO_NOWRITE=1 is read-only") {
+			t.Fatalf("hook feedback --codex under SOHO_NOWRITE=1: code=%d stderr=%q; want the read-only refusal (the one-argument form only)", code, stderr)
+		}
+	})
+	t.Run("control_without_nowrite_nudges_and_stamps", func(t *testing.T) {
+		env, cwd := soh669Fixture(t)
+		code, out, stderr := soh669Run(t, env, cwd, soh669Event(cwd, "nowrite-control", "soho gc"))
+		if code != 0 || stderr != "" || !strings.HasPrefix(out, `{"hookSpecificOutput":`) {
+			t.Fatalf("control: code=%d out=%q stderr=%q; want the nudge without SOHO_NOWRITE", code, out, stderr)
+		}
+		if _, err := os.Stat(soh669StampPath(t, env, "nowrite-control")); err != nil {
+			t.Fatalf("control stamp missing: %v", err)
+		}
+	})
+}
