@@ -97,8 +97,7 @@ func blockedScopeMatch(re *regexp.Regexp, line string) []string {
 // an inline code span: a maximal backtick run opens a span that a later
 // run of the same length on the line closes, a run with no such later run
 // is literal text and opens no span (SOH-762), and a backslash-escaped
-// run outside a span opens nothing. For the usual single-backtick span
-// this is the odd-backtick rule.
+// run outside a span opens nothing.
 func blockedScopeInCode(line string, pos int) bool {
 	inSpan, spanLen := false, 0
 	for i := 0; i < pos; {
