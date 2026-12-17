@@ -405,7 +405,7 @@ func TestOneBelowLaneCapacityWithMismatchedListedWorkersRotates(t *testing.T) {
 }
 
 func TestSkillExitCodeListNamesModelCap(t *testing.T) {
-	body, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "SKILL.md"))
+	body, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "references", "commands.md"))
 	if err != nil {
 		t.Fatal(err)
 	}

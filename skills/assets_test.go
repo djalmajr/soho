@@ -886,18 +886,21 @@ func TestMutationRunsCarryPerRunTimeout(t *testing.T) {
 }
 
 // The count and required paths guard the embedded package boundary, including
-// the OMP policies and both native lifecycle extensions added after the move.
+// the OMP policies, both native lifecycle extensions added after the move, and
+// the two references SOH-765 stage b moved the SKILL.md bodies into.
 func TestEmbeddedTreeBeforePackageMove(t *testing.T) {
 	files, _, err := bundledFiles()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 43 {
-		t.Fatalf("embedded file count = %d, want 43", len(files))
+	if len(files) != 45 {
+		t.Fatalf("embedded file count = %d, want 45", len(files))
 	}
 	found := map[string]bool{
 		"SKILL.md":                               false,
 		"roles/implementer.md":                   false,
+		"references/commands.md":                 false,
+		"references/configuration.md":            false,
 		"templates/omp-managed-v2.yml":           false,
 		"templates/omp-managed-v3.yml":           false,
 		"templates/omp-managed-read-only-v1.yml": false,

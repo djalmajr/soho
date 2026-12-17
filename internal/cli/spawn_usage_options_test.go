@@ -115,7 +115,7 @@ func TestSpawnUsageNamesEveryParserOption(t *testing.T) {
 func TestSpawnSynopsisInSkillNamesEveryParserOption(t *testing.T) {
 	values, flags := spawnParserOptions(t)
 	_, file, _, _ := runtime.Caller(0)
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(file), "..", "..", "skills", "soho", "SKILL.md"))
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(file), "..", "..", "skills", "soho", "references", "commands.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,9 +131,9 @@ func TestSpawnSynopsisInSkillNamesEveryParserOption(t *testing.T) {
 		}
 	}
 	if len(synopsis) != 1 {
-		t.Fatalf("want exactly one `soho spawn <role> …` synopsis line in a fenced block of skills/soho/SKILL.md, found %d", len(synopsis))
+		t.Fatalf("want exactly one `soho spawn <role> …` synopsis line in a fenced block of skills/soho/references/commands.md, found %d", len(synopsis))
 	}
 	// The trailing comment explains options; the synopsis is what precedes it.
 	command, _, _ := strings.Cut(synopsis[0], "   #")
-	requireNamedWithShape(t, "the spawn synopsis line of skills/soho/SKILL.md", command, values, flags)
+	requireNamedWithShape(t, "the spawn synopsis line of skills/soho/references/commands.md", command, values, flags)
 }

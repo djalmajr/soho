@@ -1033,7 +1033,7 @@ func TestConfigNativeArgsAgainstGroupKind(t *testing.T) {
 }
 
 func TestSkillDocumentsGroupNativeArgsKindScope(t *testing.T) {
-	body, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "SKILL.md"))
+	body, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "references", "configuration.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
