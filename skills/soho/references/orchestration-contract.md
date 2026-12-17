@@ -12,7 +12,7 @@ Tool-agnostic rules for delegating work to other agents. This skill's scripts an
 ## The contract of each task
 
 5. **Contract, not description.** Goal, owned files, forbidden files, local sources by path, applicable project rules, checks the worker may run, and the report format.
-6. **Per-item report with three states:** `[done]` / `[partial]` / `[skipped]` + reason. The brackets are what `wait` counts: a report with `[partial]` items is flagged. "Skipped because the capability/data/API does not exist" is a correct answer; pretending is the only wrong one.
+6. **Per-item report with five states:** `[done]` / `[partial]` / `[env]` / `[skipped]` / `[decision]` + reason. The brackets are what `wait` counts: a report with `[partial]` items is flagged. "Skipped because the capability/data/API does not exist" is a correct answer; pretending is the only wrong one.
 7. **No dead triggers.** A button, tab, command, or shortcut without real capability behind it is skipped and reported, never stubbed.
 8. **No global validation mid-flight.** Parallel agents run only checks on their own files; the full suite, the formatter, and global gates run once at integration.
 
