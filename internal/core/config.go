@@ -730,9 +730,9 @@ func CfgSource(ctx *Config, key string, env platform.Env) string {
 }
 
 func ConfigKeyOk(key string) bool {
-	// Keep the frozen config listing order while accepting the copy policy
-	// and the passive update check.
-	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" {
+	// Keep the frozen config listing order while accepting the copy policy,
+	// the passive update check and the SOH-780 quiet switch.
+	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" || key == "config_override_warnings" {
 		return true
 	}
 	// setup.block selects the instruction-block variant (G1): known to the
@@ -957,7 +957,7 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return ConfigDirValueOk(value)
 	case key == "max_workers" || key == "provider_retries" || key == "provider_retry_delay" || key == "prompt_check_seconds" || key == "prompt_settle_seconds" || key == "stuck_warn_minutes" || key == "pressure_disk_free_percent" || key == "pressure_swap_percent" || key == "pressure_refuse_disk_free_percent" || key == "pressure_refuse_swap_percent" || key == "footprint_warn_gb":
 		return decimalRE.MatchString(value)
-	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell":
+	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings":
 		return value == "on" || value == "off"
 	case key == "setup_target":
 		return value == "canonical" || value == "local"
