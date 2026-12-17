@@ -259,3 +259,31 @@ func TestSoh562ReleaseCloseSilentForSupersededAuthor(t *testing.T) {
 		t.Fatalf("release status=%d stdout=%q stderr=%q roster=%q", r.code, r.stdout, r.stderr, core.RosterLine(f.state, "worker"))
 	}
 }
+
+// TestSoh562ReleasePlainBurstKeepsSilent pins the closePane guard at the call
+// site (soh562e review F1): a burst worker is closed by a plain release
+// without --close, and that close still prints no open-findings warning,
+// because decision 1 limits the warning to --close.
+func TestSoh562ReleasePlainBurstKeepsSilent(t *testing.T) {
+	f := newSoh562eFixture(t, "worker", "reviewer")
+	roster := filepath.Join(f.state, "agents.tsv")
+	raw, err := os.ReadFile(roster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := releaseRow("worker", "p-worker", "1", "implementer", false, "/tmp/work")
+	burst := releaseRow("worker", "p-worker", "1", "implementer", true, "/tmp/work")
+	if !strings.Contains(string(raw), plain) {
+		t.Fatalf("fixture roster lacks the worker row:\n%s", raw)
+	}
+	if err := os.WriteFile(roster, []byte(strings.Replace(string(raw), plain, burst, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	soh562eRound(t, f.state, "soh562e-x", "worker", "20261217T090000", 1, "author", "# impl round 1\n\n- [done] delivered\n")
+	soh562eRound(t, f.state, "soh562e-x", "reviewer", "20261217T100000", 2, "reviewer", soh562eReviewBody)
+	addReleaseReport(t, f.state, "worker", false)
+	r := f.run(t, "worker")
+	if r.code != 0 || strings.Contains(r.stderr, "holds slice") || len(callsTo(r.calls, "pane", "close", "p-worker")) != 1 {
+		t.Fatalf("plain release of a burst worker: status=%d stderr=%q calls=%#v", r.code, r.stderr, r.calls)
+	}
+}
