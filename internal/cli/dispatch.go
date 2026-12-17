@@ -297,7 +297,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		switch {
-		case a == "--role" || a == "--timeout" || a == "--cwd":
+		case a == "--role" || a == "--timeout" || a == "--cwd" || a == "--format":
 			options = append(options, a)
 			if i+1 < len(argv) {
 				i++
@@ -326,6 +326,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	agent, brief := positional[0], positional[1]
 	refusedAgent, refusedBrief = agent, brief
 	role, timeoutRaw := "", ""
+	// SOH-769: the run's output state — one writer for every dispatch
+	// stdout JSON line, built at flag parse and handed only to the emit
+	// seams. The zero value is the detailed default.
+	var writer dispatchWriter
 	noWait, amend, compact, resend, queue, allowFullContext := false, false, false, false, false, false
 	whenIdle := false
 	timeoutGiven := false
@@ -333,13 +337,17 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		switch a {
-		case "--role", "--timeout":
+		case "--role", "--timeout", "--format":
 			if i+1 >= len(argv) {
 				core.DieFriction("dispatch: "+a+" expects a value", 2, frictionLogPath, "dispatch")
 			}
 			i++
 			v := argv[i]
 			switch a {
+			case "--format":
+				// SOH-769: parsed once, before any effect: an invalid value
+				// exits 2 here, with no task file and no send.
+				writer = newDispatchWriter(v)
 			case "--role":
 				role = v
 			case "--timeout":
@@ -549,7 +557,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// after the target and the requested role resolve (roster, --role or the
 	// amend's recorded task role) and before the first transport call, task
 	// state write or prompt input.
-	refuseLanelessDispatchRole(agent, at(2), role, at(3), explicitRole, noWait, ctx, env, cwd)
+	refuseLanelessDispatchRole(agent, at(2), role, at(3), explicitRole, noWait, ctx, env, cwd, writer)
 	// One transport per dispatch: the herdr backend is built after the
 	// collaboration env clone above, so every herdr call sees the same env
 	// the adapter calls used to receive.
@@ -563,7 +571,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if retired := agentexec.RetiredKind(kind); retired != "" {
 		message := fmt.Sprintf("dispatch: '%s': %s; nothing was sent", agent, agentexec.RetiredMessage(retired))
 		if noWait {
-			fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "cause", retiredKindRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message)))
+			writer.line(jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "cause", retiredKindRefusalCause, "composed_prompt", "", "report", "", "task_report", "", "report_exists", false, "raw", message))
 		}
 		core.DieFriction(message, 2, frictionLogPath, "dispatch")
 	}
@@ -772,7 +780,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 	}
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
-	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd)
+	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd, writer)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
 	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, env)
 	// The report and the composed prompt follow the state dir only when the
@@ -836,7 +844,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		st, screen, screenOK := dispatchStartupScreen(agent, svc)
 		agyStartupState = st.State
 		if ev := startup.EvaluateAgyLogin(screen, screenOK); ev.Refuses() {
-			return dispatchStartupRefusal(agent, role, kind, "", "", "", st.State, ev, sd)
+			return dispatchStartupRefusal(agent, role, kind, "", "", "", st.State, ev, sd, writer)
 		}
 	}
 	// SOH-685 correction: no pi screen read happens here on either
@@ -991,7 +999,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			options := compactPhaseDispatchOptions{
 				Agent: agent, Pane: at(1), Kind: kind, Role: role, Lane: lane, Model: model,
 				Brief: brief, SD: sd, TimeoutMS: compactTimeoutMS, Ctx: ctx, Env: env, Cwd: cwd,
-				OMPRecoveryProof: ompRecoveryProof,
+				OMPRecoveryProof: ompRecoveryProof, JSONWriter: writer,
 			}
 			result := dispatchCompactPhase(options)
 			if result.Code != 0 {
@@ -1050,7 +1058,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			// This observes an existing task; it must not reserve the worker
 			// against release or amendments while waiting for its report.
 			unlockLifecycle()
-			return dispatchDuplicateResult(agent, role, kind, dup, noWait, timeoutRaw, sd, ctx, env, cwd)
+			return dispatchDuplicateResult(agent, role, kind, dup, noWait, timeoutRaw, sd, ctx, env, cwd, writer)
 		}
 	}
 	// prompt_check_seconds gates the arrival check below; it also decides
@@ -1200,7 +1208,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	authorContext := dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}
 	if err := writeDispatchSidecarAttempt(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, session, role, classVariantIDs, dispatchRoundIdentityFor(briefRaw, sd, role, env, cwd, taskReport, report)); err != nil {
 		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, "couldn't write the attempt sidecar: "+sanitizeDispatchCause(err.Error()), 4,
-			fmt.Sprintf("could not write the attempt sidecar %s: %s", sidecar, sanitizeDispatchCause(err.Error())))
+			fmt.Sprintf("could not write the attempt sidecar %s: %s", sidecar, sanitizeDispatchCause(err.Error())), writer)
 	}
 	shared := false
 	if live := safeLiveAgents(svc); len(live) > 0 {
@@ -1594,7 +1602,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if !approved {
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			core.Warn(codexhooks.BlockedLine("dispatch", agent, mode), frictionLogPath, "dispatch")
-			return emitDispatchResult(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "codex-hooks-review"), 0, sd, false, false)
+			return emitDispatchResultW(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "codex-hooks-review"), 0, sd, false, false, writer)
 		}
 	}
 	sendCall := transport.Call{}
@@ -1636,7 +1644,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// not-received exit: JSON line, marker, sidecar and task state as any 15,
 	// with the already-read sequence instead of a fresh transport read.
 	sendNotReceivedAtCeiling := func() int {
-		return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "the send did not prove receipt before the --no-wait ceiling", before.Seq)
+		return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "the send did not prove receipt before the --no-wait ceiling", writer, before.Seq)
 	}
 	sendReachedCeiling := func(rep transport.Reply[string]) bool {
 		return rep.Err != nil && sendWindow.abort()
@@ -1654,7 +1662,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if state == "" {
 			state = agyStartupState
 		}
-		return dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, state, ev, sd), true
+		return dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, state, ev, sd, writer), true
 	}
 	checkAgyLogin := func() (int, bool) {
 		if !agyStartupGate {
@@ -1824,7 +1832,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// blocked result.
 		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 		markSubmitFailed()
-		return emitDispatchResult(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "hc-blocked"), 0, sd, false, false)
+		return emitDispatchResultW(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "hc-blocked"), 0, sd, false, false, writer)
 	}
 	if promptRep.Err != nil {
 		finishAgyDelivery()
@@ -1859,13 +1867,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				warning = msg
 			}
 		}
-		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, promptRep.Err.Message, 4, warning)
+		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, promptRep.Err.Message, 4, warning, writer)
 	}
 	ceilingSubmitted = true
 	providerStopResult := func(d *provider.Detection) int {
 		finishAgyDelivery()
 		recordDispatchTask(sd, agent, role, brief, amend, env)
-		return emitDispatchResult(agent, role, kind, composed, report, taskReport, d.Status, amend, jsonjs.O("status", d.Status, "lane", lane, "model", model, "cause", d.Cause), 14, sd, false, false)
+		return emitDispatchResultW(agent, role, kind, composed, report, taskReport, d.Status, amend, jsonjs.O("status", d.Status, "lane", lane, "model", model, "cause", d.Cause), 14, sd, false, false, writer)
 	}
 	if err := writeDispatchSidecarWithAuthorContext(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, "accepted", "", session, role); err != nil {
 		core.Warn(fmt.Sprintf("could not record the accepted submission in the attempt sidecar %s: %s; the prompt went out", sidecar, dispatchCauseOrUnknown(err)), frictionLogPath, "dispatch")
@@ -1921,7 +1929,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return providerStopResult(&provider.Detection{Status: "provider-error", Cause: nativeProviderCause})
 		}
 		if !arrived {
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "no interactive OMP input with a completed native turn under hc")
+			return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "no interactive OMP input with a completed native turn under hc", writer)
 		}
 	} else if hcMode {
 		// An accepted hc send proves arrival with its started flag or
@@ -1931,7 +1939,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if amend && !started {
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
 			markSubmitFailed()
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "hc did not confirm a started turn; inspect the worker before retrying", before.Seq)
+			return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "hc did not confirm a started turn; inspect the worker before retrying", writer, before.Seq)
 		}
 		if !started && checkOn {
 			// The proof must be read inside the window: each get is capped
@@ -1947,7 +1955,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 						}
 					}
 				}
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "no turn started under hc")
+				return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "no turn started under hc", writer)
 			}
 		}
 	} else if checkOn {
@@ -1956,9 +1964,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		notReceived := func(why string) int {
 			finishAgyDelivery()
 			if boundedOMP {
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, why, lastArrivalSeq)
+				return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, why, writer, lastArrivalSeq)
 			}
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, why)
+			return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, why, writer)
 		}
 		// notReceivedHeld is the guard's variant of the same not-received
 		// result: identical JSON, sidecar and pointers, but the marker
@@ -1967,9 +1975,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		notReceivedHeld := func(why string) int {
 			finishAgyDelivery()
 			if boundedOMP {
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, true, why, lastArrivalSeq)
+				return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, true, why, writer, lastArrivalSeq)
 			}
-			return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, true, why)
+			return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, true, why, writer)
 		}
 		// SOH-535: a legacy submission after the arrival wait (the Enter on
 		// a prompt the composer holds, or a repeated prompt) goes out while
@@ -2230,7 +2238,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				// The text was typed: the CLI may run it when the turn ends. Record the
 				// new task before leaving so status, wait and the pane show it.
 				recordDispatchTask(sd, agent, role, brief, amend, env)
-				return dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, true, false, whyWorkingNoEvidence)
+				return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, true, false, whyWorkingNoEvidence, writer)
 			}
 			if !ok {
 				// A target that was already working may have taken the prompt without
@@ -2302,7 +2310,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		last.Set("compact", "failed")
 	}
-	resultCode := emitDispatchResult(agent, role, kind, composed, report, taskReport, status, amend, last, waitCode, sd, enterSent, resent, resentFirst)
+	resultCode := emitDispatchResultW(agent, role, kind, composed, report, taskReport, status, amend, last, waitCode, sd, enterSent, resent, writer, resentFirst)
 	return resultCode
 }
 
@@ -2433,6 +2441,10 @@ type compactPhaseDispatchOptions struct {
 	// pending first-use recovery into the compact phase (GitHub #62
 	// review F2); nil outside the managed OMP recovery path.
 	OMPRecoveryProof *managedOMPCoreID
+	// JSONWriter is the SOH-769 stdout JSON writer, built at flag parse
+	// with the --format choice; the zero value is detailed. Only the
+	// emit seams use it; no business path receives a format value.
+	JSONWriter dispatchWriter
 }
 
 // compactPhaseDispatch wraps compactDispatchStep with the F11 marker: the
@@ -2503,7 +2515,7 @@ func dispatchCompactFailure(options compactPhaseDispatchOptions, result compactS
 	agent, timeoutMS := options.Agent, options.TimeoutMS
 	if result.PiFailure != nil {
 		core.Warn(fmt.Sprintf("compact: '%s' reported %q; nothing was compacted", agent, result.PiFailure.Line), frictionLogPath, "compact")
-		fmt.Fprintln(platform.Stdout, result.PiFailure.JSON)
+		emitCompactPiFailure(result.PiFailure.JSON, options.JSONWriter)
 	}
 	fmt.Fprintf(platform.Stderr, "soho: dispatch: the compact step of '%s' did not finish (exit %d); the brief was not sent\n", agent, result.Code)
 	if result.PiFailure != nil && result.PiFailure.TerminalFailure && result.PhaseMarkerRemoved {
@@ -3185,10 +3197,13 @@ func dispatchPreviousPrompt(prompt, body string) string {
 	return prompt + "\nPrevious attempt report (context only, not a review to answer): " + previous + "\n"
 }
 
-func writeDispatchError(agent, role, kind, composed, report, taskReport, sd, raw string, code int, warning string) int {
+// writeDispatchError is the emit seam of the dispatch write-failure
+// receipt: it prints through the run's writer (SOH-769) — concise under
+// --format concise, the byte-identical detailed line otherwise.
+func writeDispatchError(agent, role, kind, composed, report, taskReport, sd, raw string, code int, warning string, w dispatchWriter) int {
 	obj := jsonjs.O("wait_status", "error", "agent", agent, "role", role, "kind", kind, "composed_prompt", composed, "report", report, "task_report", taskReport, "report_exists", false, "raw", raw)
 	markReportVolatile(obj, report, sd)
-	fmt.Fprintln(platform.Stdout, jsonjs.Stringify(obj))
+	w.line(obj)
 	core.Warn(warning, frictionLogPath, "dispatch")
 	return code
 }
@@ -3368,10 +3383,12 @@ func warnDispatchStartupRefusal(agent, kind, state string, ev startup.Evaluation
 // dispatch here — the retired Cursor startup gate left with the kind,
 // and pi's selector is explained on the failure paths (SOH-685
 // correction), never by a pre-send read.
-func dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, state string, ev startup.Evaluation, sd string) int {
+// dispatchStartupRefusal is the emit seam of the startup refusal: it
+// prints the blocked receipt through the run's writer (SOH-769).
+func dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, state string, ev startup.Evaluation, sd string, w dispatchWriter) int {
 	warnDispatchStartupRefusal(agent, kind, state, ev)
 	last := jsonjs.O("cause", "agy-startup-"+ev.Reason, "startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
-	return emitDispatchResult(agent, role, kind, composed, report, taskReport, "blocked", false, last, 0, sd, false, false)
+	return emitDispatchResultW(agent, role, kind, composed, report, taskReport, "blocked", false, last, 0, sd, false, false, w)
 }
 
 // whyWorkingNoEvidence is the not-received cause of a target that was working
@@ -3411,7 +3428,18 @@ func reviewGuardEqualSuppression(f dispatch.ReviewWorktreeFinding) string {
 		text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree), text.SanitizeCause(f.Baseline))
 }
 
+// dispatchNotReceived is the detailed entry of the not-received seam
+// (SOH-769): the production seams emit through the run's dispatchWriter
+// (dispatchNotReceivedW); this wrapper keeps the byte-identical detailed
+// line for callers without a writer.
 func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking, held bool, why string, knownSeq ...string) int {
+	return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, held, why, dispatchWriter{}, knownSeq...)
+}
+
+// dispatchNotReceivedW is the emit seam of the not-received receipt: it
+// records the attempt, prints through the run's writer (concise under
+// --format concise) and returns 15 (SOH-769).
+func dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA string, env platform.Env, wasWorking, held bool, why string, w dispatchWriter, knownSeq ...string) int {
 	_ = lane
 	markNotReceivedWithRole(agent, role, composed, sd, sidecar, kind, model, effort, taskReport, session, briefSHA, env, wasWorking, held, knownSeq...)
 	// SOH-532: when the worker's screen shows a provider key error, the
@@ -3439,7 +3467,7 @@ func dispatchNotReceived(agent, role, kind, composed, report, taskReport, sd, si
 		obj.Set("cause", cause)
 	}
 	markReportVolatile(obj, report, sd)
-	fmt.Fprintln(platform.Stdout, jsonjs.Stringify(obj))
+	w.line(obj)
 	warnNotReceived(agent, why, wasWorking, false, env.Get("SOHO_TRANSPORT") == "hc")
 	if selectorMsg != "" {
 		core.Warn(selectorMsg, frictionLogPath, "dispatch")
@@ -3634,7 +3662,18 @@ func markReportVolatile(out *jsonjs.Object, report, sd string) {
 	}
 }
 
+// emitDispatchResult is the detailed entry of the dispatch result seam
+// (SOH-769): the production seams emit through the run's dispatchWriter
+// (emitDispatchResultW); this wrapper keeps the byte-identical detailed
+// line for callers without a writer.
 func emitDispatchResult(agent, role, kind, composed, report, taskReport, status string, amend bool, last *jsonjs.Object, waitCode int, sd string, enterSent, resent bool, resentFirst ...bool) int {
+	return emitDispatchResultW(agent, role, kind, composed, report, taskReport, status, amend, last, waitCode, sd, enterSent, resent, dispatchWriter{}, resentFirst...)
+}
+
+// emitDispatchResultW is the emit seam of the dispatch result: it builds
+// the result object, prints it through the run's writer and returns the
+// status's exit code (SOH-769).
+func emitDispatchResultW(agent, role, kind, composed, report, taskReport, status string, amend bool, last *jsonjs.Object, waitCode int, sd string, enterSent, resent bool, w dispatchWriter, resentFirst ...bool) int {
 	if last != nil {
 		if v, ok := last.Get("status"); ok {
 			if s, yes := v.(string); yes {
@@ -3689,7 +3728,7 @@ func emitDispatchResult(agent, role, kind, composed, report, taskReport, status 
 	if slices.Contains(resentFirst, true) {
 		out.Set("resent_first", true)
 	}
-	fmt.Fprintln(platform.Stdout, jsonjs.Stringify(out))
+	w.line(out)
 	switch status {
 	case "blocked":
 		core.Warn(fmt.Sprintf("agent '%s' is blocked on an approval or question; run: herdr agent read %s --source recent-unwrapped --lines 80", agent, agent), frictionLogPath, "dispatch")

@@ -355,7 +355,7 @@ func TestEmitDuplicateDispatchResultWithoutWaitStatusSaysDuplicate(t *testing.T)
 	var buf bytes.Buffer
 	platform.Stdout = &buf
 	t.Cleanup(func() { platform.Stdout = old })
-	code := emitDuplicateDispatchResult("worker", "implementer", "codex", dup, nil, 0, t.TempDir())
+	code := emitDuplicateDispatchResult("worker", "implementer", "codex", dup, nil, 0, t.TempDir(), dispatchWriter{})
 	if code != 0 {
 		t.Fatalf("code=%d out=%q, want the duplicate exit 0", code, buf.String())
 	}

@@ -330,21 +330,90 @@ func hcCallLog(t *testing.T, bin string) []fakecli.Call {
 	return calls
 }
 
-// assertHcOnlyReads pins acceptance of the slice: under transport=hc the spawn
-// may only issue the session gets, the roster ls and cleanup (kill/rm) — no
-// hc run or connect CLI creation, no hc tab, window, focus, keys or pane verb,
-// and no herdr call.
-func assertHcOnlyReads(t *testing.T, bin string, calls []fakecli.Call) {
-	t.Helper()
+// hcKeyProbeCall reports whether argv is exactly the Core key probe
+// piKeyProbeCore issues (pikey.go:102): exec --timeout <n> sh -c <the probe
+// script>, the script being `test -n "${<NAME>:-}" && exit 0 || exit
+// <piKeyCoreAbsent>` for one environment variable name. The probe checks
+// one variable's presence and prints nothing, so this exact shape is the
+// only exec inside the spawn read boundary (review F1, correction decision
+// 4): any other exec argv — another script, another shell, another exit
+// code, a missing or non-numeric timeout, extra arguments — fails the
+// check.
+func hcKeyProbeCall(argv []string) bool {
+	if len(argv) != 6 || argv[0] != "exec" || argv[1] != "--timeout" || argv[3] != "sh" || argv[4] != "-c" {
+		return false
+	}
+	if argv[2] == "" {
+		return false
+	}
+	for i := 0; i < len(argv[2]); i++ {
+		if argv[2][i] < '0' || argv[2][i] > '9' {
+			return false
+		}
+	}
+	const prefix, middle = `test -n "${`, `:-}" && exit 0 || exit `
+	script := argv[5]
+	if !strings.HasPrefix(script, prefix) {
+		return false
+	}
+	rest := script[len(prefix):]
+	cut := strings.Index(rest, middle)
+	if cut <= 0 {
+		return false
+	}
+	name, code := rest[:cut], rest[cut+len(middle):]
+	return hcKeyProbeEnvName(name) && code == fmt.Sprintf("%d", piKeyCoreAbsent)
+}
+
+// hcKeyProbeEnvName reports whether name is a well-formed environment
+// variable name: letters, digits and underscore, never a leading digit.
+func hcKeyProbeEnvName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case c >= '0' && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// hcReadBoundaryError returns the first hc call that leaves the read
+// boundary: only the session gets, the roster ls, cleanup (kill/rm), the
+// screen read and the Core key probe in its exact argv shape (see
+// hcKeyProbeCall) are inside the boundary. assertHcOnlyReads fails on it.
+func hcReadBoundaryError(calls []fakecli.Call) error {
 	for _, c := range calls {
 		switch c.Argv[0] {
 		case "get", "ls", "kill", "rm", "read":
+		case "exec":
+			if !hcKeyProbeCall(c.Argv) {
+				return fmt.Errorf("hc call outside reads, cleanup and the Core key probe: %q", c.Argv)
+			}
 		default:
-			t.Fatalf("hc call outside reads and cleanup: %q", c.Argv)
+			return fmt.Errorf("hc call outside reads and cleanup: %q", c.Argv)
 		}
 		if c.Argv[0] == "run" || c.Argv[0] == "connect" {
-			t.Fatalf("unexpected hc CLI %s call: %v", c.Argv[0], c.Argv)
+			return fmt.Errorf("unexpected hc CLI %s call: %v", c.Argv[0], c.Argv)
 		}
+	}
+	return nil
+}
+
+// assertHcOnlyReads pins acceptance of the slice: under transport=hc the spawn
+// may only issue the session gets, the roster ls, cleanup (kill/rm), the screen
+// read and the Core key probe in its exact argv shape — no other hc exec, no hc
+// run or connect CLI creation, no hc tab, window, focus, keys or pane verb, and
+// no herdr call.
+func assertHcOnlyReads(t *testing.T, bin string, calls []fakecli.Call) {
+	t.Helper()
+	if err := hcReadBoundaryError(calls); err != nil {
+		t.Fatal(err)
 	}
 	if herdr, err := fakecli.ReadCalls(filepath.Join(bin, "herdr.calls.jsonl")); err == nil {
 		if len(herdr) != 0 {
