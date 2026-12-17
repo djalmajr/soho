@@ -567,6 +567,11 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	if declared && len(warnings) == 0 {
 		s.Ok("own providers: no known trap")
 	}
+	// SOH-779 stage a: the same two models.json checks for every pi model
+	// the effective config references.
+	for _, w := range doctorPiModelsWarnings(ctx, env, cwd) {
+		s.Warning(w)
+	}
 	// A state dir inside the skill is a warn, not a probe: the pure path
 	// resolver resolves it without creating anything, and the doctor goes on.
 	// The former state dir waiting for the setup migration is the same: probing
@@ -738,6 +743,9 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// The three setup checks share one memoized local-setup decision;
 	// each root is probed once because tracking runs several git commands.
 	doctorSetupChecks(ctx, env, cwd, s, &doctorSetupMemo{})
+	// SOH-781 stage b: warn when a VALIDATION.md command layer runs a
+	// program the worker PATH does not carry (validation_path.go).
+	doctorValidationPath(ctx, env, cwd, s)
 	doctorStackParts(ctx, env, cwd, s)
 	doctorPeerInbound(ctx, svc, env, cwd, s)
 	doctorFootprint(ctx, svc, env, cwd, s)

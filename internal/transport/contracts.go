@@ -328,6 +328,20 @@ type Start struct {
 	// launch. The legacy Herdr backend ignores it.
 	EnvDrop []string
 
+	// PathPrepend holds the directories worker.path_prepend resolved to,
+	// in order; each is an existing absolute directory the caller validated
+	// before any terminal exists (SOH-781). The native Core backend
+	// prepends them to the child's own PATH at exec by wrapping the
+	// program — after the EnvDrop and HooksOff wraps and before the login
+	// shell, so with login_shell=on the prepend applies after the profile
+	// loads — as `/bin/sh -c 'PATH=<dirs>:$PATH; export PATH; exec "$0"
+	// "$@"'`; the directories travel quoted into the command string, so no
+	// name is parsed, expanded or split by the shell. Empty keeps the
+	// normal launch. The legacy Herdr backend ignores it; the caller warns
+	// there and on Windows that the key is not applied. The argv in Args
+	// stays the agent's own, unwrapped.
+	PathPrepend []string
+
 	// HooksOff is the resolved worker.hooks_off value ("checklist",
 	// "feedback" or "all"); empty means nothing changes. The native Core
 	// backend wraps the worker program — after any launch-profile
