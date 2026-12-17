@@ -6,7 +6,8 @@ package rounds
 // the dispatch writes (internal/cli/dispatch.go) plus the report files they
 // point at, all under the test's temp root: the review header and finding
 // marks of the review report, the ## Review responses section of the answer
-// report.
+// report. Each finding's priority comes from its own report line, so Open
+// carries the P0–P2 ids and OpenP3 the P3 ones.
 
 import (
 	"os"
@@ -249,5 +250,287 @@ func TestSoh562LedgerReviewWithoutHeaderKeepsMarkedIds(t *testing.T) {
 	}
 	if want := []int{1, 2}; !reflect.DeepEqual(got.Open, want) {
 		t.Fatalf("Open = %v, want %v: the marked ids still list", got.Open, want)
+	}
+}
+
+// TestSoh562LedgerP3IdsListApartInOpenP3 covers correction finding F1:
+// Open lists only the P0–P2 ids. A pass review whose findings are all P3
+// has an empty Open and lists its ids in OpenP3 — the review's probe — and
+// a fail review mixing P1, P2 and P3 keeps the declined P2 open, subtracts
+// the fixed P1 and P3, and never lets the P3 id join Open.
+func TestSoh562LedgerP3IdsListApartInOpenP3(t *testing.T) {
+	state := soh562State(t)
+	pass := "findings: 2 (P0 0, P1 0, P2 0, P3 2) | verdict: pass\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: doc-drift] P3 — the doc drifted\n" +
+		"- [F2] [origin: brief] [class: error-swallowed] P3 — the error is dropped\n"
+	soh562LedgerRound(t, state, "soh562-p3-pass", "reviewer", "20261217T100000", 1, "reviewer", pass)
+
+	got, err := LedgerOf(state, "soh562-p3-pass")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if got.Findings != 2 || got.P0 != 0 || got.P1 != 0 || got.P2 != 0 || got.Verdict != "pass" {
+		t.Fatalf("header = findings %d P0 %d P1 %d P2 %d verdict %q, want findings 2 P0 0 P1 0 P2 0 verdict pass",
+			got.Findings, got.P0, got.P1, got.P2, got.Verdict)
+	}
+	if len(got.Open) != 0 {
+		t.Fatalf("Open = %v, want empty: a pass review with P0–P2 = 0 lists no open P0–P2 id", got.Open)
+	}
+	if want := []int{1, 2}; !reflect.DeepEqual(got.OpenP3, want) {
+		t.Fatalf("OpenP3 = %v, want %v: the P3 ids list apart, not lost", got.OpenP3, want)
+	}
+
+	mixed := "findings: 3 (P0 0, P1 1, P2 1, P3 1) | verdict: fail\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P1 — the bound is absent\n" +
+		"- [F2] [origin: impl] [class: follows-link] P2 — the link is followed\n" +
+		"- [F3] [origin: brief] [class: doc-drift] P3 — the doc drifted\n"
+	soh562LedgerRound(t, state, "soh562-p3-fail", "reviewer", "20261217T100000", 1, "reviewer", mixed)
+	answers := "# fix\n\n## Review responses\n\n- F1: fixed: proof ran\n- F2: declined: out of scope for this baseline\n- F3: fixed\n"
+	soh562LedgerRound(t, state, "soh562-p3-fail", "worker", "20261217T110000", 2, "author", answers)
+
+	got, err = LedgerOf(state, "soh562-p3-fail")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if want := []int{2}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v: the declined P2 stays open, the fixed P1 does not, and the P3 never joins", got.Open, want)
+	}
+	if len(got.OpenP3) != 0 {
+		t.Fatalf("OpenP3 = %v, want empty: the fixed P3 subtracts like any fixed id", got.OpenP3)
+	}
+	if want := []int{2}; !reflect.DeepEqual(got.Declined, want) {
+		t.Fatalf("Declined = %v, want %v", got.Declined, want)
+	}
+	if want := []int{1, 3}; !reflect.DeepEqual(got.Fixed, want) {
+		t.Fatalf("Fixed = %v, want %v", got.Fixed, want)
+	}
+}
+
+// TestSoh562LedgerUnreadablePriorityStaysOpen covers the conservative rule
+// of correction decision 4: a finding line whose priority cannot be read
+// keeps its id in Open — even in a pass review — while the P3 line of the
+// same review lists in OpenP3.
+func TestSoh562LedgerUnreadablePriorityStaysOpen(t *testing.T) {
+	state := soh562State(t)
+	review := "findings: 2 (P0 0, P1 0, P2 0, P3 1) | verdict: pass\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] — the bound is absent\n" +
+		"- [F2] [origin: brief] [class: doc-drift] P3 — the doc drifted\n"
+	soh562LedgerRound(t, state, "soh562-unreadable", "reviewer", "20261217T100000", 1, "reviewer", review)
+
+	got, err := LedgerOf(state, "soh562-unreadable")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if want := []int{1}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v: the unreadable priority stays in Open", got.Open, want)
+	}
+	if want := []int{2}; !reflect.DeepEqual(got.OpenP3, want) {
+		t.Fatalf("OpenP3 = %v, want %v", got.OpenP3, want)
+	}
+
+	// The first valid line decides: a second valid line's priority does not
+	// rescue an unreadable first one.
+	state = soh562State(t)
+	review = "findings: 1 (P0 0, P1 0, P2 0, P3 1) | verdict: pass\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] — no priority token\n" +
+		"- [F1] [origin: impl] [class: doc-drift] P3 — a second valid line\n"
+	soh562LedgerRound(t, state, "soh562-first-line", "reviewer", "20261217T100000", 1, "reviewer", review)
+	got, err = LedgerOf(state, "soh562-first-line")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if want := []int{1}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v: the first valid line decides, its unreadable priority stays in Open", got.Open, want)
+	}
+	if len(got.OpenP3) != 0 {
+		t.Fatalf("OpenP3 = %v, want empty: the second valid line does not rescue the first", got.OpenP3)
+	}
+}
+
+// TestSoh562LedgerPriorityScanSkipsFencesAndRuledOut covers the scan's
+// section bounds (correction decision 4): a finding line inside a fenced
+// code block or the ## Ruled out section does not decide an id's priority
+// even when it comes first — the real line outside both does — the same
+// lines reportscan.FindingMarks scans.
+func TestSoh562LedgerPriorityScanSkipsFencesAndRuledOut(t *testing.T) {
+	state := soh562State(t)
+	review := "findings: 2 (P0 0, P1 1, P2 1, P3 0) | verdict: fail\n\n" +
+		"## Ruled out\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P3 — ruled out, not a finding\n" +
+		"\n## Findings\n\n" +
+		"```\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P3 — fenced, not a finding\n" +
+		"```\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P1 — the bound is absent\n" +
+		"- [F2] [origin: impl] [class: follows-link] P2 — the link is followed\n"
+	soh562LedgerRound(t, state, "soh562-bounds", "reviewer", "20261217T100000", 1, "reviewer", review)
+
+	got, err := LedgerOf(state, "soh562-bounds")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if want := []int{1, 2}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v: the fenced and ruled-out lines do not decide the priority", got.Open, want)
+	}
+	if len(got.OpenP3) != 0 {
+		t.Fatalf("OpenP3 = %v, want empty: the fake P3 lines never count", got.OpenP3)
+	}
+}
+
+// TestSoh562LedgerHeaderlessReviewListsP3Apart covers the headerless
+// variant of correction finding F1: a review report without the header line
+// still lists its marked ids, split by the priority on the lines themselves
+// — the P0–P2 ids in Open, the P3 ids in OpenP3 — with the header numbers
+// zero and empty.
+func TestSoh562LedgerHeaderlessReviewListsP3Apart(t *testing.T) {
+	state := soh562State(t)
+	review := "# review\n\nNo header line here.\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P1 — the bound is absent\n" +
+		"- [F2] [origin: impl] [class: doc-drift] P3 — the doc drifted\n"
+	soh562LedgerRound(t, state, "soh562-headerless", "reviewer", "20261217T100000", 1, "reviewer", review)
+
+	got, err := LedgerOf(state, "soh562-headerless")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if got.Findings != 0 || got.P0 != 0 || got.P1 != 0 || got.P2 != 0 || got.Verdict != "" {
+		t.Fatalf("header numbers = findings %d P0 %d P1 %d P2 %d verdict %q, want zero",
+			got.Findings, got.P0, got.P1, got.P2, got.Verdict)
+	}
+	if want := []int{1}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v", got.Open, want)
+	}
+	if want := []int{2}; !reflect.DeepEqual(got.OpenP3, want) {
+		t.Fatalf("OpenP3 = %v, want %v", got.OpenP3, want)
+	}
+}
+
+// TestSoh562LedgerEarlierAnswersDoNotSubtractLaterReview covers correction
+// finding F2 mutant M3: the answer window opens after the last review, so
+// an author round before the review — an earlier fix round answering an
+// earlier review's F1 — never subtracts the ids of the later review. Round
+// 1 answers F1 fixed; review 2 marks F1 and F2 again with no author after
+// it; Open keeps both.
+func TestSoh562LedgerEarlierAnswersDoNotSubtractLaterReview(t *testing.T) {
+	state := soh562State(t)
+	earlier := "# fix round 1\n\n## Review responses\n\n- F1: fixed: proof ran\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "worker", "20261217T090000", 1, "author", earlier)
+	review := "findings: 2 (P0 0, P1 1, P2 1, P3 0) | verdict: fail\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P1 — the bound is absent\n" +
+		"- [F2] [origin: impl] [class: follows-link] P2 — the link is followed\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "reviewer", "20261217T100000", 2, "reviewer", review)
+
+	got, err := LedgerOf(state, "soh562-ledger")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if got.ReviewRound != 2 {
+		t.Fatalf("ReviewRound = %d, want 2", got.ReviewRound)
+	}
+	if want := []int{1, 2}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v: the earlier round's answers sit before the review and subtract nothing", got.Open, want)
+	}
+	if len(got.Fixed) != 0 || len(got.Declined) != 0 {
+		t.Fatalf("lists answers from before the review: Fixed %v Declined %v", got.Fixed, got.Declined)
+	}
+}
+
+// TestSoh562LedgerOnlyLastReviewCounts covers correction finding F2 mutant
+// M2: the ledger reads the slice's last review round, not the first. Review
+// 1 marks F1, the author answers it fixed, and re-review 2 marks F2 and F3
+// with no answer after it: the ledger carries review 2's round, report and
+// header, and review 1's fixed F1 never appears.
+func TestSoh562LedgerOnlyLastReviewCounts(t *testing.T) {
+	state := soh562State(t)
+	first := "findings: 1 (P0 0, P1 1, P2 0, P3 0) | verdict: fail\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P1 — the bound is absent\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "reviewer", "20261217T090000", 1, "reviewer", first)
+	answers := "# fix\n\n## Review responses\n\n- F1: fixed: proof ran\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "worker", "20261217T100000", 1, "author", answers)
+	last := "findings: 2 (P0 0, P1 0, P2 2, P3 0) | verdict: fail\n\n## Findings\n\n" +
+		"- [F2] [origin: impl] [class: follows-link] P2 — the link is followed\n" +
+		"- [F3] [origin: brief] [class: error-swallowed] P2 — the error is dropped\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "reviewer2", "20261217T110000", 2, "reviewer", last)
+
+	got, err := LedgerOf(state, "soh562-ledger")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	wantReport := filepath.Join(state, "reports", "reviewer2-20261217T110000.md")
+	if got.ReviewRound != 2 || got.ReviewReport != wantReport {
+		t.Fatalf("review identity = round %d report %s, want round 2 report %s", got.ReviewRound, got.ReviewReport, wantReport)
+	}
+	if got.Findings != 2 || got.P1 != 0 || got.P2 != 2 || got.Verdict != "fail" {
+		t.Fatalf("header = findings %d P1 %d P2 %d verdict %q, want findings 2 P1 0 P2 2 verdict fail: the last review's header",
+			got.Findings, got.P1, got.P2, got.Verdict)
+	}
+	if want := []int{2, 3}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v: the last review marks F2 and F3; the earlier fixed F1 is not this review's", got.Open, want)
+	}
+	if len(got.Fixed) != 0 {
+		t.Fatalf("Fixed = %v, want empty: the answer before the last review sits outside its window", got.Fixed)
+	}
+}
+
+// TestSoh562LedgerLastAuthorAfterReviewAnswers covers correction finding F2
+// mutant M4: when two author rounds follow the review, the last one's
+// answers count — the report history rule the ledger's doc states. The
+// first author answers nothing; the second fixes F2: Fixed carries F2 and
+// Open keeps F1.
+func TestSoh562LedgerLastAuthorAfterReviewAnswers(t *testing.T) {
+	state := soh562State(t)
+	review := "findings: 2 (P0 0, P1 1, P2 1, P3 0) | verdict: fail\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P1 — the bound is absent\n" +
+		"- [F2] [origin: impl] [class: follows-link] P2 — the link is followed\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "reviewer", "20261217T090000", 1, "reviewer", review)
+	first := "# fix round 1\n\nThe section is named differently.\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "worker", "20261217T100000", 1, "author", first)
+	last := "# fix round 2\n\n## Review responses\n\n- F2: fixed: proof ran\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "worker", "20261217T110000", 1, "author", last)
+
+	got, err := LedgerOf(state, "soh562-ledger")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if want := []int{2}; !reflect.DeepEqual(got.Fixed, want) {
+		t.Fatalf("Fixed = %v, want %v: the last author round answers F2", got.Fixed, want)
+	}
+	if want := []int{1}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v: F1 stays open, the last author did not answer it", got.Open, want)
+	}
+}
+
+// TestSoh562LedgerHeaderAssertsEveryField covers correction finding F2
+// mutant M1: the header numbers are copied field by field from distinct
+// values — findings 14, P0 2, P1 3, P2 5, P3 4, verdict fail — so a field
+// read from the wrong severity key fails its own assertion. The marked
+// lines need not match the header total: the ledger copies the header.
+func TestSoh562LedgerHeaderAssertsEveryField(t *testing.T) {
+	state := soh562State(t)
+	review := "findings: 14 (P0 2, P1 3, P2 5, P3 4) | verdict: fail\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P1 — the bound is absent\n"
+	soh562LedgerRound(t, state, "soh562-ledger", "reviewer", "20261217T100000", 1, "reviewer", review)
+
+	got, err := LedgerOf(state, "soh562-ledger")
+	if err != nil {
+		t.Fatalf("LedgerOf failed: %v", err)
+	}
+	if got.Findings != 14 {
+		t.Fatalf("Findings = %d, want 14", got.Findings)
+	}
+	if got.P0 != 2 {
+		t.Fatalf("P0 = %d, want 2", got.P0)
+	}
+	if got.P1 != 3 {
+		t.Fatalf("P1 = %d, want 3", got.P1)
+	}
+	if got.P2 != 5 {
+		t.Fatalf("P2 = %d, want 5", got.P2)
+	}
+	if got.Verdict != "fail" {
+		t.Fatalf("Verdict = %q, want fail", got.Verdict)
+	}
+	if want := []int{1}; !reflect.DeepEqual(got.Open, want) {
+		t.Fatalf("Open = %v, want %v: the marked id still lists whatever the header says", got.Open, want)
 	}
 }
