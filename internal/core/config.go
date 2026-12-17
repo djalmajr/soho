@@ -149,6 +149,20 @@ var hooksOffKeys = []string{"worker.hooks_off"}
 // config set and config get accept it.
 var spawnRetryKeys = []string{"spawn_retries"}
 
+// piReadyKeys is the SOH-779 pi readiness deadline key. Like spawnRetryKeys
+// it stays out of ConfigScalarKeys, so `soho config` keeps the frozen
+// listing order; config set and config get accept it.
+var piReadyKeys = []string{"pi_ready_timeout_ms"}
+
+// PiReadyTimeoutDefault and PiReadyTimeoutMax bound pi_ready_timeout_ms
+// (SOH-779): a fresh hc pi spawn proves readiness by waiting at most
+// PiReadyTimeoutDefault milliseconds for the pi footer with the model; 0
+// turns the proof off and PiReadyTimeoutMax is the cap.
+const (
+	PiReadyTimeoutDefault = 30000
+	PiReadyTimeoutMax     = 600000
+)
+
 // SpawnRetriesDefault and SpawnRetriesMax bound spawn_retries (SOH-571): the
 // default retries a spawn whose worker-exit dies before its launch receipt
 // twice; 0 turns the retry off and SpawnRetriesMax is the cap.
@@ -791,6 +805,11 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range piReadyKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	for _, scalar := range testLayersCIKeys {
 		if scalar == key {
 			return true
@@ -821,6 +840,23 @@ func SpawnRetries(ctx *Config, env platform.Env) int {
 	n, err := strconv.Atoi(raw)
 	if err != nil {
 		return SpawnRetriesDefault
+	}
+	return n
+}
+
+// PiReadyTimeoutMS resolves pi_ready_timeout_ms (SOH-779): a value config
+// set would refuse (not a decimal, negative, or above the cap) falls back to
+// the default with a warning, like spawn_retries. 0 turns the readiness
+// proof off.
+func PiReadyTimeoutMS(ctx *Config, env platform.Env) int {
+	raw := Cfg(ctx, "pi_ready_timeout_ms", strconv.Itoa(PiReadyTimeoutDefault), env)
+	if !ConfigValueOk("pi_ready_timeout_ms", raw, env, "") {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: warning: invalid value '%s' for pi_ready_timeout_ms; using the default %d\n", raw, PiReadyTimeoutDefault)
+		return PiReadyTimeoutDefault
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return PiReadyTimeoutDefault
 	}
 	return n
 }
@@ -916,6 +952,16 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		}
 		n, err := strconv.ParseInt(value, 10, 64)
 		return err == nil && n >= 0 && n <= SpawnRetriesMax
+	case key == "pi_ready_timeout_ms":
+		// An integer number of milliseconds from 0 to PiReadyTimeoutMax
+		// (SOH-779): 0 turns the readiness proof off, the maximum is the
+		// cap; the reader keeps the default with a warning on any other
+		// value.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= PiReadyTimeoutMax
 	case key == "test_layers.ci":
 		// The layers proved only in CI (SOH-734): a comma-separated list of
 		// layer names; the empty value means none.
