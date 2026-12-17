@@ -686,6 +686,20 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	if !options.ReadOnly && !options.PathsOnly {
 		result.Warnings = append(result.Warnings, briefOracleWarnings(brief, body, aliases)...)
 	}
+	// SOH-775, SOH-776, SOH-777 and SOH-774: the brief-quality suggestions
+	// (lint_variants.go, lint_readonly_proof.go, lint_runner_proof.go and
+	// lint_gitleaks.go) — warnings only, never a refusal, strict included;
+	// brief_lint=off already returned above, and the same edit-role guard
+	// keeps read-only roles and amendments out. Each of the first three is
+	// silenced by its own line (Variants:, Read-only proof:, Runner proof:)
+	// with the SOH-758 grammar; the gitleaks suggestion is silenced by the
+	// brief mentioning gitleaks or by the tree carrying no gate.
+	if !options.ReadOnly && !options.PathsOnly {
+		result.Warnings = append(result.Warnings, briefVariantsWarnings(brief, body, aliases)...)
+		result.Warnings = append(result.Warnings, briefReadonlyProofWarnings(brief, body, aliases)...)
+		result.Warnings = append(result.Warnings, briefRunnerProofWarnings(brief, body, aliases)...)
+		result.Warnings = append(result.Warnings, briefGitleaksWarnings(brief, body, lintTree)...)
+	}
 	if !options.ReadOnly && !options.PathsOnly {
 		scopeWarnings, scopeMissing := scopeLint(brief, body, aliases, lintTree, env)
 		result.Warnings = append(result.Warnings, scopeWarnings...)
@@ -2064,10 +2078,14 @@ var readOnlyQuotedRE = regexp.MustCompile("`([^`\\r\\n]+)`")
 
 // readOnlyOwnedToken normalizes one Owned token before the Read-only
 // overlap check the way a declared Read-only path is normalized (review
-// F1): strip surrounding backticks, clean the path, drop a trailing slash
-// (the Owned directory marker), and resolve an absolute item inside the
-// lint tree to its tree-relative spelling; an absolute item outside the
-// tree covers nothing inside it.
+// F1): strip surrounding backticks, clean the path, resolve an absolute
+// item inside the lint tree to its tree-relative spelling, and keep a
+// glob item's trailing slash so the scope matcher reads it as a
+// directory (SOH-773 decision 2). An item that resolves to the tree root
+// — an absolute item equal to the tree, with or without a trailing
+// slash, or "." — stays ".", the spelling scopeOwnedCovers reads as the
+// whole tree (SOH-773 decision 1); an absolute item outside the tree
+// covers nothing inside it.
 func readOnlyOwnedToken(raw, lintTree string) string {
 	token := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), "`"))
 	if token == "" {
@@ -2079,9 +2097,20 @@ func readOnlyOwnedToken(raw, lintTree string) string {
 			return ""
 		}
 	}
+	// filepath.Clean would drop a trailing slash, so remember it before
+	// cleaning: only a glob item keeps it, and only as the directory
+	// marker scopeOwnedMatch reads.
+	trailing := strings.HasSuffix(token, "/") || strings.HasSuffix(token, string(filepath.Separator))
 	cleaned := filepath.ToSlash(filepath.Clean(token))
-	if cleaned == "." || cleaned == ".." {
+	if cleaned == ".." {
 		return ""
+	}
+	if cleaned == "." {
+		// The tree root itself covers every path inside it.
+		return "."
+	}
+	if trailing && strings.ContainsAny(cleaned, "*?[]") {
+		return cleaned + "/"
 	}
 	return cleaned
 }

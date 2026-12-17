@@ -94,10 +94,11 @@ func TestPanelTeamRolesJSONKeepsTheLegacyArray(t *testing.T) {
 	if jsonjs.Stringify(legacyRoles) != jsonjs.Stringify(panelRoles) {
 		t.Fatalf("roles array changed:\nlegacy %s\npanel  %s", jsonjs.Stringify(legacyRoles), jsonjs.Stringify(panelRoles))
 	}
-	// The original command keeps its one-key shape: the panel's extra keys
-	// are added on the CLI path, not in the legacy Go projection.
+	// The original command keeps roles first plus the SOH-780 config_overrides
+	// field; the panel's other extra keys are added on the CLI path, not in
+	// the legacy Go projection.
 	legacyObj := panelParseObject(t, legacyOut)
-	if keys := legacyObj.Keys(); strings.Join(keys, ",") != "roles" {
+	if keys := legacyObj.Keys(); strings.Join(keys, ",") != "roles,config_overrides" {
 		t.Fatalf("legacy roles key order changed = %v", keys)
 	}
 }

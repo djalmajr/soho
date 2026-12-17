@@ -405,6 +405,19 @@ func DispatchSidecar(composed string) string {
 	return filepath.Join(filepath.Dir(composed), base+".dispatch.json")
 }
 
+// sidecarEffortEffective is the verified effective effort of the worker the
+// process is dispatching (SOH-784): the dispatch CLI reads the roster column
+// the pi spawn footer check (or model-set) wrote and records it here before
+// it writes any sidecar, in the same process, so WriteSidecar stamps it on
+// every sidecar of that dispatch. An empty value records no field.
+var sidecarEffortEffective string
+
+// SetSidecarEffortEffective records the verified effective effort for the
+// sidecar WriteSidecar writes next. It replaces any earlier record of the
+// process: a dispatch whose roster row carries no verified effort records the
+// empty value, and its sidecars carry no effort_effective.
+func SetSidecarEffortEffective(effort string) { sidecarEffortEffective = effort }
+
 func WriteSidecar(path string, kind, model, effort, submission, arrival, session string) error {
 	pairs := []any{"version", 1, "kind", kind, "model", model, "effort", effort, "submission", submission}
 	if arrival != "" {
@@ -428,6 +441,12 @@ func WriteSidecar(path string, kind, model, effort, submission, arrival, session
 	// in the same process. New field only; the ones above stay as they were.
 	if sidecarVerifyCount > 0 {
 		pairs = append(pairs, "verify_count", sidecarVerifyCount)
+	}
+	// SOH-784 (decision 2): the verified effective effort of the dispatched
+	// worker, recorded only when the roster row carries one. New field only;
+	// the ones above stay as they were.
+	if sidecarEffortEffective != "" {
+		pairs = append(pairs, "effort_effective", sidecarEffortEffective)
 	}
 	content := jsonjs.Stringify(jsonjs.O(pairs...))
 	if content == "" {
