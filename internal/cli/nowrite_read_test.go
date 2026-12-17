@@ -300,7 +300,7 @@ func TestNowriteReadCommandsWriteNothing(t *testing.T) {
 // command runs (nothing is written).
 func TestNowriteRejectsWritingInvocations(t *testing.T) {
 	nr := newNowriteReads(t, true)
-	const messagePrefix = "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: "
+	const messagePrefix = "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: "
 	const messageTail = " — unset SOHO_NOWRITE to write\n"
 	cases := []struct {
 		name     string
@@ -563,9 +563,13 @@ func TestNowriteRefusalNamesEveryAdmittedShape(t *testing.T) {
 		{[]string{"config", "set", "panes", "3", "--dry-run"}, "'config set <key> <value> --dry-run [--json]'"},
 		{[]string{"config", "set", "panes=3", "--dry-run", "--json"}, "'config set <key> <value> --dry-run [--json]'"},
 		{[]string{"inventory", "--json"}, "'inventory --json'"},
-		{[]string{"hook", "reminder"}, "'hook reminder|doctor|inbound [--codex|--pi]'"},
-		{[]string{"hook", "doctor", "--codex"}, "'hook reminder|doctor|inbound [--codex|--pi]'"},
-		{[]string{"hook", "inbound", "--pi"}, "'hook reminder|doctor|inbound [--codex|--pi]'"},
+		{[]string{"hook", "reminder"}, "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback'"},
+		{[]string{"hook", "doctor", "--codex"}, "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback'"},
+		{[]string{"hook", "inbound", "--pi"}, "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback'"},
+		// SOH-669: the feedback nudge shares the hook entry and stays silent
+		// under the gate (cmdHookFeedback); the label text is pinned
+		// byte-for-byte in test copies outside the owned files.
+		{[]string{"hook", "feedback"}, "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback'"},
 		{[]string{"report", "worker"}, "'report <agent>|--file <path> [--json]'"},
 		{[]string{"report", "--file", "r.md", "--json"}, "'report <agent>|--file <path> [--json]'"},
 		{[]string{"job", "status", "--id", "j1"}, "'job status|wait|events|collect --id <id> [flags]'"},
