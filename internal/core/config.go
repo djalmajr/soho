@@ -88,7 +88,7 @@ var ConfigScalarKeys = []string{
 	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "provider_retries",
 	"provider_retry_delay", "provider_capacity_texts", "provider_error_texts",
 	"prompt_check_seconds", "prompt_settle_seconds", "stuck_warn_minutes", "context_warn_percent", "context_fresh_percent", "state_dir",
-	"report_language", "notify", "feedback", "feedback_repo", "feedback_dir", "feedback_to",
+	"report_language", "notify", "feedback", "feedback_repo", "feedback_dir", "feedback_to", "feedback_command",
 	"setup_target", "inbound", "caller_check", "worker_messages", "metrics",
 	"pressure_disk_free_percent", "pressure_disk_free_min_gb", "pressure_swap_percent",
 	"pressure_refuse_disk_free_percent", "pressure_refuse_disk_free_min_gb", "pressure_refuse_swap_percent",
