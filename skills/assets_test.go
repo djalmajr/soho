@@ -977,3 +977,23 @@ func TestRolesKeepTemporariesOutOfSystemTemp(t *testing.T) {
 		}
 	}
 }
+
+// SOH-607: the codex section on another provider keeps its transport split,
+// its model-id rewrite rule and its MCP switch, once each.
+func TestSkillAssetsKeepCodexProviderSection(t *testing.T) {
+	data, err := fs.ReadFile(resources, "references/kinds.md")
+	if err != nil {
+		t.Fatalf("bundle is missing references/kinds.md: %v", err)
+	}
+	for _, needle := range []string{
+		"## Codex workers on another provider",
+		"**On native Core the profile flag carries no provider.**",
+		"**A separate home instead of a profile.**",
+		"as an unanchored pattern and, on a match, replaces it with the highest matching id without a warning",
+		"**A profile for a small context window does not turn the base config's MCP servers off.**",
+	} {
+		if n := strings.Count(string(data), needle); n != 1 {
+			t.Fatalf("references/kinds.md carries %q %d times, want once", needle, n)
+		}
+	}
+}
