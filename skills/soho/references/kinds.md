@@ -325,7 +325,7 @@ For a custom Grok model, choose a level from the model's `reasoning_efforts` lis
 
 Fx opens under `fx-native-v1`. With `mcp=none`, SoHo allocates a fresh `FX_HOME` for each launch and refuses a project MCP file it cannot isolate. When the startup sign-in menu is active, finish provider setup in the worker terminal before dispatching a brief.
 
-Fx runs on native Core only, and a managed fx launch with a model pins `--provider gateway` unless the user names a provider.
+Fx runs on native Core only, and a managed fx launch with a model pins `--provider gateway` unless the user names a provider. A fresh fx spawn whose effective provider is the gateway warns once before launch when the worker's environment carries no `AI_GATEWAY_API_KEY`, naming `--env-from AI_GATEWAY_API_KEY` as the remedy, and warns after launch when the fresh screen owns the sign-in menu; neither warning changes the spawn status or exit code, and no key value is ever printed.
 
 Crush opens under `crush-native-v1`. With `mcp=none`, SoHo creates fresh configuration, data and workspace-data directories. A system or project configuration that can override that isolation causes a refusal before launch. A model pin has the form `provider/model`. The effort pin supports `low`, `medium` and `high` for `openai/...` model selections. Its effect at inference depends on the provider path. If Crush asks whether to initialize the project, finish or skip that dialog in the worker terminal and then dispatch again.
 

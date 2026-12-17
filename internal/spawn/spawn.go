@@ -2155,6 +2155,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// managed; ordinary failures close the terminal before exiting.
 		if kind == "fx" {
 			armFxMcpHome(&o, sd)
+			warnFxGatewayKeyAbsent(&o, ctx, env, agentArgs) // SOH-785 stage b: warn before the launch, never refuse.
 		}
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
@@ -2392,6 +2393,17 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			piLoginScreen = o.piStartScreen
 			startupGate, startupGateEv, blocked = true, ev, true
 			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
+		}
+	}
+	// SOH-785 stage b: an fx worker without a reachable gateway key opens
+	// on its sign-in menu. One bounded read of the fresh screen decides
+	// this gate, and a refusing verdict warns only — the spawn status and
+	// the exit code do not change, no key is ever sent, and the remedy
+	// names the --env-from handoff.
+	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
+		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
+		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
+			Warn(fxSignInScreenWarning(o.name), ctx, env, "spawn")
 		}
 	}
 	contextWindow := ""
