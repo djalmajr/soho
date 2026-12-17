@@ -217,12 +217,27 @@ func reportObservation(sd, agent, report string, ctx *core.Config, svc transport
 		// same bytes past settled_grace (on the stability clock wait armed)
 		// is final while the pane works, not a draft, and is reported done
 		// without writing anything. The read-only inspection path reads the
-		// report's metadata and never its bytes, so it keeps the cap alone.
+		// report's metadata and never its bytes, so it keeps the cap alone —
+		// with the one SOH-768 exception below.
 		if atOK && !readOnly && source == nil {
 			elapsed := platform.Now().Unix() - at
 			if limit, _ := reportWorkingFinalLimit(sd, agent, report, ctx, env, max, elapsed); elapsed > limit {
 				return "done", "", st.State
 			}
+		}
+		// SOH-768: the inspection's working branch adopts wait's GH-565
+		// atomic fast path exactly as wait decides: a report whose task
+		// pointer records the atomic publication contract, whose exact
+		// current report exists and is finished in the atomic sense, is done
+		// while the pane still shows working, so accept's pre-check and
+		// doctor's done view answer as the report wait settles. The read goes
+		// through the same confined reader wait's fast path uses
+		// (atomicReportFinished reads through core.ReadReportText): this is
+		// the one exception to the inspection's never-reads-report-bytes
+		// rule. A non-atomic pointer or a non-hc transport keeps today's
+		// answer, and nothing is written before the decision.
+		if source != nil && atomicAssignedReport(sd, agent, report, env) {
+			return "done", "", st.State
 		}
 		return "working", "report draft: pane working", st.State
 	}
