@@ -453,3 +453,19 @@ func jsonjsRowWithCommand(commands ...string) any {
 	}
 	return jsonjs.O("hooks", list)
 }
+
+// TestSoh669PathWarningNamesFeedbackHook pins the PATH warning of a setup
+// whose PATH has no soho binary (soh669b review F1): it names every generated
+// hook command, the PostToolUse feedback one included.
+func TestSoh669PathWarningNamesFeedbackHook(t *testing.T) {
+	root, env, ctx := codexSetupFixture(t)
+	env["PATH"] = t.TempDir()
+	code, out, stderr := runSetupWrite(nil, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("setup: %d %s %s", code, out, stderr)
+	}
+	const want = "SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor', 'soho hook feedback') can run"
+	if !strings.Contains(stderr, want) {
+		t.Fatalf("setup without soho on PATH lost the warning %q:\n%s", want, stderr)
+	}
+}
