@@ -1,0 +1,309 @@
+package doctor
+
+// SOH-781 stage b tests: the VALIDATION.md worker PATH check. Every test
+// names the card so the acceptance -run selects it, and every test is
+// hermetic: HOME, USERPROFILE, XDG_CONFIG_HOME, TMPDIR and PATH point at the
+// fixture, the state dir lives outside the project root, and the Core PATH
+// probe is a replaced stub — no test reads or writes the real state dir, a
+// real Herdr/Core or a real repository outside t.TempDir().
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+const (
+	// soh781WarnPrefix and soh781WarnSuffix are the exact warning text of
+	// decision 1, around the layer name and the program.
+	soh781WarnPrefix = "warn   doctor: VALIDATION.md layer "
+	soh781WarnSuffix = ", which is not on the worker PATH; add its directory to worker.path_prepend"
+	// soh781UnavailableLine is the exact single line of decision 2.
+	soh781UnavailableLine = "warn   doctor: worker PATH unavailable; VALIDATION.md programs not checked"
+)
+
+// soh781Warn builds the exact expected warning line.
+func soh781Warn(layer, program string) string {
+	return soh781WarnPrefix + "'" + layer + "' runs '" + program + "'" + soh781WarnSuffix + "\n"
+}
+
+// soh781bFixture builds the hermetic env and the project root: HOME,
+// USERPROFILE, XDG_CONFIG_HOME and TMPDIR inside the root, PATH at a bin
+// directory of the root returned as the tool fixture dir.
+func soh781bFixture(t *testing.T) (platform.Env, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	home := filepath.Join(root, "home")
+	xdg := filepath.Join(home, ".config")
+	tmp := filepath.Join(root, "tmp")
+	for _, dir := range []string{bin, home, xdg, tmp} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := platform.Env{
+		"HOME":            home,
+		"USERPROFILE":     home,
+		"XDG_CONFIG_HOME": xdg,
+		"TMPDIR":          tmp,
+		"PATH":            bin,
+	}
+	return env, root, bin
+}
+
+// soh781bWriteValidation writes the project's VALIDATION.md.
+func soh781bWriteValidation(t *testing.T, root, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(root, "VALIDATION.md"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// soh781bTool creates an executable file named name inside dir and returns
+// its path.
+func soh781bTool(t *testing.T, dir, name string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// soh781bRun calls the check directly and returns its output.
+func soh781bRun(t *testing.T, ctx *core.Config, env platform.Env, cwd string) string {
+	t.Helper()
+	var out strings.Builder
+	doctorValidationPath(ctx, env, cwd, &Say{Out: &out})
+	return out.String()
+}
+
+// stubWorkerCorePath replaces the Core PATH probe for one test and counts
+// its calls through *calls when non-nil.
+func stubWorkerCorePath(t *testing.T, path string, ok bool, calls *int) {
+	t.Helper()
+	old := workerCorePathProbe
+	workerCorePathProbe = func(platform.Env) (string, bool) {
+		if calls != nil {
+			*calls++
+		}
+		return path, ok
+	}
+	t.Cleanup(func() { workerCorePathProbe = old })
+}
+
+// soh781bEmptyConfig is the empty config layer set the direct-call tests
+// start from.
+func soh781bEmptyConfig() *core.Config {
+	return &core.Config{Entries: map[string]core.ConfigEntry{}}
+}
+
+// TestSoh781MissingProgramWarnsExactText covers E1: a missing program warns
+// with the exact text; a present program, an assignment prefix, a builtin
+// and a "/"-path that exists stay silent. The legacy transport resolves
+// against the caller's PATH and never probes the Core (decision 2).
+func TestSoh781MissingProgramWarnsExactText(t *testing.T) {
+	env, root, bin := soh781bFixture(t)
+	soh781bTool(t, bin, "soh781-present-tool")
+	pathTool := filepath.ToSlash(soh781bTool(t, root, "soh781-path-tool"))
+	soh781bWriteValidation(t, root, "## Test layers\n"+
+		"- unit: `soh781-missing-tool test`\n"+
+		"- integration: `soh781-present-tool`\n"+
+		"- contract: `SOHO_FIXTURE=1 soh781-present-tool`\n"+
+		"- e2e: `cd "+filepath.ToSlash(root)+"`\n"+
+		"- mutation: `true`\n"+
+		"- design: `"+pathTool+"`\n")
+	calls := 0
+	stubWorkerCorePath(t, "", false, &calls)
+	got := soh781bRun(t, soh781bEmptyConfig(), env, root)
+	if calls != 0 {
+		t.Fatalf("the legacy transport probed the Core %d times, want 0", calls)
+	}
+	want := soh781Warn("unit", "soh781-missing-tool")
+	if got != want {
+		t.Fatalf("lines = %q, want %q", got, want)
+	}
+}
+
+// TestSoh781WrapperTokensAndDedupe covers the first-program-token rules of
+// decision 1 beyond E1: the env/exec/sudo wrappers and their assignment
+// prefixes are skipped, a missing "/"-path warns as written, one warning per
+// missing program keeps the first layer's name, and a command with no
+// program token stays silent.
+func TestSoh781WrapperTokensAndDedupe(t *testing.T) {
+	env, root, _ := soh781bFixture(t)
+	soh781bWriteValidation(t, root, "## Test layers\n"+
+		"- unit: `env SOHO_X=1 soh781-absent-alpha`\n"+
+		"- integration: `exec soh781-absent-alpha`\n"+
+		"- contract: `sudo soh781-absent-beta`\n"+
+		"- e2e: `/nonexistent/soh781-path-tool`\n"+
+		"- mutation: `soh781-absent-alpha`\n"+
+		"- design: `env SOHO_X=1`\n")
+	got := soh781bRun(t, soh781bEmptyConfig(), env, root)
+	want := soh781Warn("unit", "soh781-absent-alpha") +
+		soh781Warn("contract", "soh781-absent-beta") +
+		soh781Warn("e2e", "/nonexistent/soh781-path-tool")
+	if got != want {
+		t.Fatalf("lines = %q, want %q", got, want)
+	}
+}
+
+// TestSoh781PathPrependMakesProgramSilent covers E2: under transport=hc the
+// worker PATH is the probed Core PATH with worker.path_prepend in front; a
+// program found only in a prepend directory is silent, and without the key
+// the same program warns. Both config layers carry the key, ~/ expands
+// against the caller's HOME the way stage a expands it at spawn, and a
+// relative entry is skipped (the spawn refuses it with its own exit-2 line).
+func TestSoh781PathPrependMakesProgramSilent(t *testing.T) {
+	env, root, _ := soh781bFixture(t)
+	soh781bWriteValidation(t, root, "## Test layers\n- unit: `soh781-prepended-tool test`\n- integration: n/a: none\n- contract: n/a: none\n- e2e: n/a: none\n- mutation: n/a: none\n")
+	env["SOHO_TRANSPORT"] = "hc"
+	prepend := filepath.Join(root, "prepend")
+	if err := os.MkdirAll(prepend, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	soh781bTool(t, prepend, "soh781-prepended-tool")
+
+	// Control: no key — the Core PATH carries no such program, the check
+	// warns and the probe ran exactly once.
+	calls := 0
+	stubWorkerCorePath(t, "/usr/bin:/bin", true, &calls)
+	got := soh781bRun(t, soh781bEmptyConfig(), env, root)
+	want := soh781Warn("unit", "soh781-prepended-tool")
+	if got != want {
+		t.Fatalf("control lines = %q, want %q", got, want)
+	}
+	if calls != 1 {
+		t.Fatalf("the hc transport probed the Core %d times, want 1", calls)
+	}
+
+	// The environment layer: SOHO_WORKER_PATH_PREPEND makes it silent.
+	env["SOHO_WORKER_PATH_PREPEND"] = prepend
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("env-layer prepend lines = %q, want none", got)
+	}
+
+	// The config layer: worker.path_prepend makes it silent.
+	delete(env, "SOHO_WORKER_PATH_PREPEND")
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{"worker_path_prepend": {Value: prepend}}}
+	if got := soh781bRun(t, ctx, env, root); got != "" {
+		t.Fatalf("config-layer prepend lines = %q, want none", got)
+	}
+
+	// ~/ expands against the caller's HOME.
+	homePrepend := filepath.Join(env.Get("HOME"), "soh781-home-prepend")
+	if err := os.MkdirAll(homePrepend, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	soh781bTool(t, homePrepend, "soh781-prepended-tool")
+	env["SOHO_WORKER_PATH_PREPEND"] = "~/soh781-home-prepend"
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("home-prepended lines = %q, want none", got)
+	}
+
+	// A relative entry is skipped: the program is missing again.
+	env["SOHO_WORKER_PATH_PREPEND"] = "soh781-relative-prepend"
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != want {
+		t.Fatalf("relative-entry lines = %q, want %q", got, want)
+	}
+}
+
+// TestSoh781UnavailablePathPrintsSingleLine covers E3: when the worker PATH
+// cannot be obtained — the Core probe fails or returns nothing under hc, an
+// empty PATH on the legacy transport — one line prints and no program is
+// checked.
+func TestSoh781UnavailablePathPrintsSingleLine(t *testing.T) {
+	env, root, _ := soh781bFixture(t)
+	soh781bWriteValidation(t, root, "## Test layers\n- unit: `soh781-any-tool test`\n- integration: n/a: none\n- contract: n/a: none\n- e2e: n/a: none\n- mutation: n/a: none\n")
+
+	// hc, the probe fails: one line, no program warning.
+	env["SOHO_TRANSPORT"] = "hc"
+	stubWorkerCorePath(t, "", false, nil)
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != soh781UnavailableLine+"\n" {
+		t.Fatalf("probe-failure lines = %q, want %q", got, soh781UnavailableLine+"\n")
+	}
+
+	// hc, the probe exits 0 with an empty PATH: the same single line.
+	stubWorkerCorePath(t, "", true, nil)
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != soh781UnavailableLine+"\n" {
+		t.Fatalf("empty-Core-PATH lines = %q, want %q", got, soh781UnavailableLine+"\n")
+	}
+
+	// legacy, an empty PATH: the same single line.
+	delete(env, "SOHO_TRANSPORT")
+	env["PATH"] = ""
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != soh781UnavailableLine+"\n" {
+		t.Fatalf("empty-caller-PATH lines = %q, want %q", got, soh781UnavailableLine+"\n")
+	}
+}
+
+// TestSoh781NoValidationPrintsNothing covers E3: no VALIDATION.md, no
+// command layer and a template-only command layer print nothing — even
+// under hc with a failing probe, which proves the file read precedes the
+// worker PATH computation.
+func TestSoh781NoValidationPrintsNothing(t *testing.T) {
+	env, root, _ := soh781bFixture(t)
+	env["SOHO_TRANSPORT"] = "hc"
+	calls := 0
+	stubWorkerCorePath(t, "", false, &calls)
+
+	// No VALIDATION.md at all.
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("absent file lines = %q, want none", got)
+	}
+	// A file without command layers.
+	soh781bWriteValidation(t, root, "## Test layers\n- unit: n/a: none\n- integration: n/a: none\n- contract: n/a: none\n- e2e: n/a: none\n- mutation: n/a: none\n")
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("no-command-layer lines = %q, want none", got)
+	}
+	// A file whose only command layer is still the template placeholder.
+	soh781bWriteValidation(t, root, "## Test layers\n- unit: `<command>`\n- integration: n/a: none\n- contract: n/a: none\n- e2e: n/a: none\n- mutation: n/a: none\n")
+	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != "" {
+		t.Fatalf("placeholder lines = %q, want none", got)
+	}
+	if calls != 0 {
+		t.Fatalf("the check computed the worker PATH %d times without a command layer, want 0", calls)
+	}
+}
+
+// TestSoh781DoctorCheckWiresTheCheck proves the one call site: DoctorCheck
+// on a fixture project prints the check's line exactly once, and a retry
+// prints the same output (the retry rule of the VALIDATION.md check family).
+func TestSoh781DoctorCheckWiresTheCheck(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	soh781bWriteValidation(t, root, "## Test layers\n- unit: `soh781-e2e-absent-tool`\n- integration: n/a: none\n- contract: n/a: none\n- e2e: n/a: none\n- mutation: n/a: none\n")
+	env := platform.Env{
+		"HOME":           home,
+		"USERPROFILE":    home,
+		"SOHO_SKILL_DIR": root,
+		"PATH":           bin,
+		"SOHO_DIR":       t.TempDir(),
+	}
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+	var first, second strings.Builder
+	DoctorCheck(&ctx, env, root, &first)
+	DoctorCheck(&ctx, env, root, &second)
+	want := soh781Warn("unit", "soh781-e2e-absent-tool")
+	if !strings.Contains(first.String(), want) {
+		t.Fatalf("the doctor output lacks the check line:\n%s", first.String())
+	}
+	if n := strings.Count(first.String(), "which is not on the worker PATH"); n != 1 {
+		t.Fatalf("worker PATH lines = %d, want 1", n)
+	}
+	if first.String() != second.String() {
+		t.Fatalf("retry differs:\nfirst:\n%s\nsecond:\n%s", first.String(), second.String())
+	}
+}
