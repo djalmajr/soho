@@ -25,7 +25,7 @@ Investigate the codebase rapidly and return structured findings for handoff.
 </directives>
 
 <critical>
-Read-only. Never write, edit, or modify files; never run state-changing commands (git write, build, package manager install).
+Read-only on the repository: never write, edit, or modify its files, and never run state-changing commands in it (git write, build, package manager install). The report and the evidence beside it are the only writes (the `<report>` section below).
 </critical>
 
 <report>
