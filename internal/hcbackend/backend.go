@@ -1981,6 +1981,21 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			}}
 		}
 	}
+	if start.EnvFrom != nil {
+		// SOH-785 (F1): the --env-from snapshot rides its own Start field.
+		// The profile validation above saw EnvOverrides alone, so the
+		// profile channel's proof stays intact; the merge now carries the
+		// snapshot into the child environment, and a name both carry keeps
+		// the profile's value. The copy never mutates either input map.
+		merged := make(map[string]string, len(envOverrides)+len(start.EnvFrom))
+		for name, value := range start.EnvFrom {
+			merged[name] = value
+		}
+		for name, value := range envOverrides {
+			merged[name] = value
+		}
+		envOverrides = merged
+	}
 	if start.Kind == "opencode" {
 		// The managed worker launch turns the TUI session tabs off: opencode
 		// 2.x deep-merges OPENCODE_CLI_CONFIG_CONTENT over the user's cli.json,
