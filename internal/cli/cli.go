@@ -944,12 +944,17 @@ var nowriteReadShapes = []nowriteReadShape{
 	{label: "'pressure --json'", command: "pressure", match: func(args []string) bool {
 		return len(args) == 2 && args[1] == "--json"
 	}},
-	{label: "'hook reminder|doctor|inbound [--codex|--pi]'", command: "hook", match: func(args []string) bool {
+	{label: "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback'", command: "hook", match: func(args []string) bool {
 		// Advisory and never blocking: an exit 2 from a UserPromptSubmit
 		// hook would block the host assistant's prompt. The --codex/--pi
 		// forms run the same check and reminder or doctor, so they pass the
 		// gate too: a hook never fails or blocks a prompt because of the
-		// read-only refusal.
+		// read-only refusal. The feedback nudge (SOH-669) passes in its
+		// one-argument form only; under this gate it writes nothing and
+		// stays silent (cmdHookFeedback).
+		if len(args) == 2 && args[1] == "feedback" {
+			return true
+		}
 		sub := len(args) >= 2 && (args[1] == "reminder" || args[1] == "doctor" || args[1] == "inbound")
 		if !sub {
 			return false

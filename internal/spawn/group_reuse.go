@@ -259,7 +259,7 @@ func (r laneReuseRequest) reportMismatch(o spawnOptions, res core.RoleSettings, 
 	}
 	msg := fmt.Sprintf("idle worker '%s' not reused: %s%s); release it to free its slot", name, strings.Join(differences, ", "), detail)
 	if full {
-		_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(o.outputObject(obj)))
+		o.jsonWriter.line(o.outputObject(obj))
 		Warn(o.outputText(msg+" or raise lane."+r.lane+".panes"), r.ctx, r.env, "spawn")
 		platform.Die("", 13)
 	}
