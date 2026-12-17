@@ -100,6 +100,14 @@ func TestSoh779DoctorEffortIgnoredWithoutReasoning(t *testing.T) {
 			t.Fatalf("missing %q in %s", want, out)
 		}
 	})
+	t.Run("lane without its own effort falls back to effort.pi", func(t *testing.T) {
+		ctx := tm6DoctorConfig(map[string]string{"lanes": "on", "lane_build_kind": "pi", "lane_build_model": "vendor/m", "effort_pi": "high"}, "project")
+		out := tm6DoctorOutput(t, ctx, env, root)
+		want := "pi model 'vendor/m' referenced by lane.build.model declares no thinking levels in models.json; the requested effort 'high' is ignored"
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %s", want, out)
+		}
+	})
 	t.Run("role reference with the role effort", func(t *testing.T) {
 		ctx := tm6DoctorConfig(map[string]string{"lanes": "on", "lane_build_kind": "pi", "lane_build_roles": "piworker", "role_piworker_model": "vendor/m", "role_piworker_effort": "low"}, "project")
 		out := tm6DoctorOutput(t, ctx, env, root)
@@ -115,6 +123,20 @@ func TestSoh779DoctorEffortIgnoredWithoutReasoning(t *testing.T) {
 			t.Fatalf("non-pi reference checked: %s", out)
 		}
 	})
+}
+
+// TestSoh779DoctorSilentWhenReasoningTrueWithoutMap: a listed model with
+// reasoning: true and no level map declares reasoning — the effort line stays
+// silent even with an effort requested (SOH-779 F2).
+func TestSoh779DoctorSilentWhenReasoningTrueWithoutMap(t *testing.T) {
+	env, root := soh779DoctorFixture(t, `{"providers":{"vendor":{"apiKey":"sk-soh779-DO_NOT_PRINT","models":[{"id":"m","reasoning":true}]}}}`)
+	out := tm6DoctorOutput(t, tm6DoctorConfig(map[string]string{"model_pi_worker": "vendor/m", "effort_pi": "high"}, "project"), env, root)
+	if strings.Contains(out, "declares no thinking levels") {
+		t.Fatalf("reasoning model printed the effort line: %s", out)
+	}
+	if strings.Contains(out, "sk-soh779-DO_NOT_PRINT") {
+		t.Fatalf("apiKey value leaked: %s", out)
+	}
 }
 
 // TestSoh779DoctorUnlistedRoleAndLane: the unlisted line names the family

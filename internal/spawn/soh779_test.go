@@ -115,6 +115,52 @@ func TestSoh779SpawnSilentForBuiltinProvider(t *testing.T) {
 	}
 }
 
+// TestSoh779SpawnSilentForBaseUrlOnlyProvider: a provider that only carries a
+// baseUrl is not an own provider — it has no models array — so a built-in
+// model under it is never checked and the warning stays silent (SOH-779 F1).
+func TestSoh779SpawnSilentForBaseUrlOnlyProvider(t *testing.T) {
+	f := soh779PiFixture(t, `{"providers":{"anthropic":{"baseUrl":"http://proxy"}}}`)
+	code, _, stderr, _ := runCmdSpawn(t, f, []string{"worker", "--kind", "pi", "--model", "anthropic/claude-x", "--effort", "medium", "--fresh"})
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%q", code, stderr)
+	}
+	if strings.Contains(stderr, "models.json") {
+		t.Fatalf("baseUrl-only provider was checked: %q", stderr)
+	}
+}
+
+// TestSoh779SpawnSilentWhenReasoningTrueWithoutMap: the listed model declares
+// reasoning: true and no level map — the effort warning must stay silent
+// (SOH-779 F2).
+func TestSoh779SpawnSilentWhenReasoningTrueWithoutMap(t *testing.T) {
+	f := soh779PiFixture(t, `{"providers":{"vendor":{"apiKey":"sk-soh779-DO_NOT_PRINT","models":[{"id":"m","reasoning":true}]}}}`)
+	code, _, stderr, _ := runCmdSpawn(t, f, []string{"worker", "--kind", "pi", "--model", "vendor/m", "--effort", "medium", "--fresh"})
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%q", code, stderr)
+	}
+	for _, unwanted := range []string{"is not in models.json", "declares no thinking levels"} {
+		if strings.Contains(stderr, unwanted) {
+			t.Fatalf("unexpected warning %q: %q", unwanted, stderr)
+		}
+	}
+}
+
+// TestSoh779SpawnSilentWhenMinimalOnlyMap: the listed model's level map holds
+// only minimal, outside the effort ladder, but it does declare thinking
+// levels — the effort warning stays silent (SOH-779 F2).
+func TestSoh779SpawnSilentWhenMinimalOnlyMap(t *testing.T) {
+	f := soh779PiFixture(t, `{"providers":{"vendor":{"apiKey":"sk-soh779-DO_NOT_PRINT","models":[{"id":"m","thinkingLevelMap":{"minimal":1}}]}}}`)
+	code, _, stderr, _ := runCmdSpawn(t, f, []string{"worker", "--kind", "pi", "--model", "vendor/m", "--effort", "medium", "--fresh"})
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%q", code, stderr)
+	}
+	for _, unwanted := range []string{"is not in models.json", "declares no thinking levels"} {
+		if strings.Contains(stderr, unwanted) {
+			t.Fatalf("unexpected warning %q: %q", unwanted, stderr)
+		}
+	}
+}
+
 // TestSoh779SpawnSilentWithoutModelsJSON: a missing models.json keeps
 // today's behavior and prints nothing new.
 func TestSoh779SpawnSilentWithoutModelsJSON(t *testing.T) {

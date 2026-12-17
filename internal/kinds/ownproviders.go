@@ -251,12 +251,16 @@ func PiOwnModelsWithConfig(ctx *core.Config, env platform.Env) []OwnModel {
 }
 
 // PiModelDeclaration is what models.json declares about one resolved pi
-// model: Known reports whether the model's provider is declared at all, Listed
-// whether the provider lists the model id, and MaxEffort the highest thinking
-// level any listed entry with that id declares ("" when none declares any).
+// model: Known reports whether the model's provider is an own provider —
+// declared with a models array, exactly as the models listing defines it —
+// Listed whether the provider lists the model id, Reasoning whether any
+// listed entry declares reasoning (reasoning: true or a non-empty
+// thinkingLevelMap), and MaxEffort the highest thinking level any listed
+// entry with that id declares ("" when none declares any).
 type PiModelDeclaration struct {
 	Known     bool
 	Listed    bool
+	Reasoning bool
 	MaxEffort string
 }
 
@@ -266,7 +270,10 @@ type PiModelDeclaration struct {
 // and a provider the listing skips (null or non-object, the DJA-655
 // decision 5 case) all report Known=false, keeping today's behavior. A
 // provider models.json does not declare is a built-in one and is also
-// Known=false: it is never checked.
+// Known=false: it is never checked. A provider whose models key is missing
+// or not an array — a baseUrl-only or modelOverrides-only entry declares no
+// model of its own — is not an own provider either: Known=false, never
+// checked.
 func PiOwnModelDeclaration(env platform.Env, model string) PiModelDeclaration {
 	provider, id, found := strings.Cut(model, "/")
 	if !found || provider == "" || id == "" {
@@ -284,15 +291,19 @@ func PiOwnModelDeclaration(env platform.Env, model string) PiModelDeclaration {
 	if declared == nil {
 		return PiModelDeclaration{}
 	}
-	decl := PiModelDeclaration{Known: true}
+	// An own provider is a provider whose models is a present JSON array,
+	// exactly as the models listing defines it: a provider with only
+	// baseUrl or only modelOverrides, no models key, or a non-array models
+	// is not checked at all.
 	raw, ok := declared.Get("models")
 	if !ok {
-		return decl
+		return PiModelDeclaration{}
 	}
 	list, ok := raw.([]any)
 	if !ok {
-		return decl
+		return PiModelDeclaration{}
 	}
+	decl := PiModelDeclaration{Known: true}
 	best := 0
 	for _, entry := range list {
 		m := ownObject(entry)
@@ -300,6 +311,11 @@ func PiOwnModelDeclaration(env platform.Env, model string) PiModelDeclaration {
 			continue
 		}
 		decl.Listed = true
+		if on, ok := m.Get("reasoning"); ok {
+			if flag, ok := on.(bool); ok && flag {
+				decl.Reasoning = true
+			}
+		}
 		rawLevels, ok := m.Get("thinkingLevelMap")
 		if !ok || rawLevels == nil {
 			continue
@@ -307,6 +323,9 @@ func PiOwnModelDeclaration(env platform.Env, model string) PiModelDeclaration {
 		levels := ownObject(rawLevels)
 		if levels == nil {
 			continue
+		}
+		if len(levels.Keys()) > 0 {
+			decl.Reasoning = true
 		}
 		for _, key := range levels.Keys() {
 			value, _ := levels.Get(key)

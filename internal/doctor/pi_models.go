@@ -13,7 +13,7 @@ import (
 
 // SOH-779 stage a: doctor runs the two pi models.json checks spawn warns on
 // — a referenced model its own provider does not list, and a listed model
-// that declares no thinking levels while an effort is asked — for every pi
+// that declares no reasoning while an effort is asked — for every pi
 // model the effective config references: the model.pi.* kind keys, the
 // lane.*.model(s) keys of a lane whose kind is pi, and the role.*.model key
 // of every role that resolves to pi. The checks warn only, never refuse; a
@@ -109,7 +109,7 @@ func doctorPiModelRefs(ctx *core.Config, env platform.Env, cwd string) []piModel
 
 // doctorPiModelsWarnings returns one warning line per distinct pi model
 // condition the config references: the unlisted model and the listed model
-// without thinking levels under a requested effort. The same model reached
+// without reasoning under a requested effort. The same model reached
 // through several keys is named once, by the first key in reference order.
 func doctorPiModelsWarnings(ctx *core.Config, env platform.Env, cwd string) []string {
 	var lines []string
@@ -130,7 +130,7 @@ func doctorPiModelsWarnings(ctx *core.Config, env platform.Env, cwd string) []st
 			add(fmt.Sprintf("pi model '%s' referenced by %s is not in models.json; pi will run it as a custom id and ignore --thinking and the context window", ref.model, ref.key), "unlisted:"+ref.model)
 			continue
 		}
-		if decl.MaxEffort == "" && ref.effort != "" {
+		if !decl.Reasoning && ref.effort != "" {
 			add(fmt.Sprintf("pi model '%s' referenced by %s declares no thinking levels in models.json; the requested effort '%s' is ignored", ref.model, ref.key, ref.effort), "noreasoning:"+ref.model+":"+ref.effort)
 		}
 	}
