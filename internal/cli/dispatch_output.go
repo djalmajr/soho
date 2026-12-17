@@ -44,8 +44,11 @@ func (w dispatchWriter) line(out *jsonjs.Object) {
 }
 
 // conciseDispatchObject keeps only the fields the next action uses: agent,
-// wait_status, report, plus verdict, findings and warnings when present
-// and non-empty. The keys are emitted in that fixed order.
+// wait_status, report, plus verdict, verdict_effective, partial, findings
+// and warnings when present and non-empty. The keys are emitted in that
+// fixed order. verdict_effective and partial stay right after verdict
+// (SOH-769 correction, decision 5): a concise reader must never see a pass
+// where the detailed line's effective verdict is fail.
 func conciseDispatchObject(out *jsonjs.Object) *jsonjs.Object {
 	concise := jsonjs.O()
 	for _, key := range []string{"agent", "wait_status", "report"} {
@@ -53,7 +56,7 @@ func conciseDispatchObject(out *jsonjs.Object) *jsonjs.Object {
 			concise.Set(key, v)
 		}
 	}
-	for _, key := range []string{"verdict", "findings", "warnings"} {
+	for _, key := range []string{"verdict", "verdict_effective", "partial", "findings", "warnings"} {
 		v, ok := out.Get(key)
 		if !ok || dispatchJSONEmpty(v) {
 			continue

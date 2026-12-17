@@ -66,7 +66,7 @@ func TestReferenceParityDuplicateDispatchResult(t *testing.T) {
 		old := platform.Stdout
 		var out bytes.Buffer
 		platform.Stdout = &out
-		code := emitDuplicateDispatchResult("worker", "reviewer", "review", &dispatchDuplicate{report: report, composed: "brief.md", duplicateOf: "original.md"}, last, 0, root)
+		code := emitDuplicateDispatchResult("worker", "reviewer", "review", &dispatchDuplicate{report: report, composed: "brief.md", duplicateOf: "original.md"}, last, 0, root, dispatchWriter{})
 		platform.Stdout = old
 		want := `"reference_parity":{"same":1,"diverges":2,"na":3,"unmarked":4}`
 		if code != 0 || strings.Contains(out.String(), want) != present {

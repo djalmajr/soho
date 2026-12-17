@@ -266,14 +266,12 @@ func dispatchDuplicateResult(agent, role, kind string, dup *dispatchDuplicate, n
 // emitDuplicateDispatchResult mirrors emitDispatchResult for a dispatch that
 // waited on a member it did not send: the wait's own status, fields and exit
 // codes, plus duplicate_of naming the member's composed brief. With no wait
-// status at all it reports duplicate, never a submission (SOH-547). The
-// optional writer tail carries the parsed --format choice (SOH-769); without
-// it the receipt is detailed, the byte-identical default.
-func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicate, last *jsonjs.Object, waitCode int, sd string, writers ...dispatchWriter) int {
-	w := dispatchWriter{}
-	if len(writers) != 0 {
-		w = writers[0]
-	}
+// status at all it reports duplicate, never a submission (SOH-547). The run's
+// dispatchWriter is a required parameter (SOH-769 correction, decision 4):
+// the old optional variadic tail let an emit path compile while falling back
+// to the detailed receipt, which is the pass-through risk the review's
+// mutant M1 exercised; there is no zero-value default here any more.
+func emitDuplicateDispatchResult(agent, role, kind string, dup *dispatchDuplicate, last *jsonjs.Object, waitCode int, sd string, w dispatchWriter) int {
 	status := "duplicate"
 	if last != nil {
 		if v, ok := last.Get("status"); ok {

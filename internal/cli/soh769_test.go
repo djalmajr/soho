@@ -3,8 +3,11 @@ package cli
 // SOH-769: `soho dispatch --format concise|detailed` (default detailed)
 // through one writer object (dispatch_output.go) built at flag parse and
 // handed only to the emit seams. Concise keeps {agent, wait_status, report}
-// plus verdict, findings and warnings when present and non-empty, in that
-// order; the detailed lines below are the byte-identical goldens captured on
+// plus verdict, verdict_effective, partial, findings and warnings when
+// present and non-empty, in that order (the correction round keeps
+// verdict_effective and partial right after verdict, so a concise reader
+// never sees a pass where the detailed line's effective verdict is fail);
+// the detailed lines below are the byte-identical goldens captured on
 // the pre-change baseline (HEAD before the stage-b edits; capture logs
 // soh769b-impl-20261217T145018.md.capture*.log) for every emitter path:
 // sent with --no-wait, waited and done, duplicate, not received, blocked and
@@ -116,8 +119,9 @@ func TestSoh769DetailedIsDefault(t *testing.T) {
 }
 
 // TestSoh769FormatConciseWaitedDone covers the waited-and-done emitter: the
-// concise line keeps the report's verdict and findings and drops severity,
-// verdict_effective and env; the detailed control is the baseline golden.
+// concise line keeps the report's verdict, the effective verdict and
+// findings and drops severity and env; the detailed control is the baseline
+// golden.
 func TestSoh769FormatConciseWaitedDone(t *testing.T) {
 	run := func(t *testing.T, format string) (string, string, string) {
 		t.Helper()
@@ -150,9 +154,9 @@ func TestSoh769FormatConciseWaitedDone(t *testing.T) {
 	}
 
 	root, out, _ := run(t, "concise")
-	want := `{"agent":"worker","wait_status":"done","report":"` + soh769Report + `","verdict":"pass","findings":0}`
+	want := `{"agent":"worker","wait_status":"done","report":"` + soh769Report + `","verdict":"pass","verdict_effective":"pass","findings":0}`
 	soh769RequireLine(t, root, out, want, "concise done")
-	for _, dropped := range []string{"severity", "verdict_effective", "env", "role", "kind", "composed_prompt", "task_report"} {
+	for _, dropped := range []string{"severity", "env", "role", "kind", "composed_prompt", "task_report"} {
 		if strings.Contains(out, dropped) {
 			t.Fatalf("concise done JSON carries %s: %s", dropped, out)
 		}
@@ -360,6 +364,13 @@ func TestSoh769ConciseProjection(t *testing.T) {
 	if got := jsonjs.Stringify(conciseDispatchObject(zero)); got != `{"agent":"w","wait_status":"done","report":"/r.md","verdict":"pass","findings":0}` {
 		t.Fatalf("findings-0 projection=%s, want the field kept", got)
 	}
+	// verdict_effective and partial stay right after verdict when present
+	// and non-empty (SOH-769 correction decision 5): a concise reader never
+	// sees a pass the detailed line's effective verdict contradicts.
+	effective := jsonjs.O("agent", "w", "wait_status", "done", "report", "/r.md", "verdict", "pass", "verdict_effective", "fail", "partial", float64(1), "findings", float64(0))
+	if got := jsonjs.Stringify(conciseDispatchObject(effective)); got != `{"agent":"w","wait_status":"done","report":"/r.md","verdict":"pass","verdict_effective":"fail","partial":1,"findings":0}` {
+		t.Fatalf("effective projection=%s, want verdict_effective and partial kept after verdict", got)
+	}
 	// warnings kept only when present and non-empty.
 	warned := jsonjs.O("agent", "w", "wait_status", "done", "report", "/r.md", "warnings", []any{"one warning"})
 	if got := jsonjs.Stringify(conciseDispatchObject(warned)); got != `{"agent":"w","wait_status":"done","report":"/r.md","warnings":["one warning"]}` {
@@ -371,7 +382,7 @@ func TestSoh769ConciseProjection(t *testing.T) {
 		"empty []any":    []any{},
 		"empty []string": []string{},
 	} {
-		obj := jsonjs.O("agent", "w", "wait_status", "done", "report", "/r.md", "verdict", empty, "findings", empty, "warnings", empty)
+		obj := jsonjs.O("agent", "w", "wait_status", "done", "report", "/r.md", "verdict", empty, "verdict_effective", empty, "partial", empty, "findings", empty, "warnings", empty)
 		if got := jsonjs.Stringify(conciseDispatchObject(obj)); got != `{"agent":"w","wait_status":"done","report":"/r.md"}` {
 			t.Fatalf("empty %s projection=%s, want every empty field omitted", name, got)
 		}
@@ -418,6 +429,391 @@ func TestSoh769CompactPiFailureFormat(t *testing.T) {
 	for _, raw := range []string{"not json", "[1,2]"} {
 		if got := capture(raw, dispatchWriter{format: "concise"}); got != raw+"\n" {
 			t.Fatalf("concise non-object compact failure=%q, want the byte-identical line %q", got, raw)
+		}
+	}
+}
+
+// soh769DoneReport is the held report text the waited emitters' stub writes:
+// a pass verdict with no findings and two env limitations, the shape the
+// done goldens carry.
+const soh769DoneReport = "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\n\n- [env] no ports; host: go test ./...\n- [env] no Windows; host: Windows CI\n"
+
+// soh769StubWaitedDone replaces dispatchWaitFor with a stub that writes the
+// held done report at the last-report pointer's path and then runs the real
+// wait, as TestSoh769FormatConciseWaitedDone does.
+func soh769StubWaitedDone(t *testing.T, report string) {
+	t.Helper()
+	previous := dispatchWaitFor
+	dispatchWaitFor = func(agents []string, sd string, ctx *core.Config, env platform.Env, timeoutMs float64, anyDone bool, cwd string) int {
+		raw, err := os.ReadFile(filepath.Join(sd, "last-report-worker"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{strings.TrimSpace(string(raw))} {
+			if err := os.WriteFile(p, []byte(report), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return previous(agents, sd, ctx, env, timeoutMs, anyDone, cwd)
+	}
+	t.Cleanup(func() { dispatchWaitFor = previous })
+}
+
+// TestSoh769FormatConciseWaitedDuplicate covers the duplicate emitter with
+// the default wait: a duplicate dispatched without --no-wait waits on the
+// task's current report and merges the wait's result (the review's mutant
+// M1 site). The concise line is the wait's status, the report and the
+// verdict fields, and drops duplicate_of, role, kind and the wait's other
+// fields; the detailed control keeps the full merge. The writer now reaches
+// this seam as a required parameter, so the emit path cannot compile with
+// the detailed default the variadic tail allowed.
+func TestSoh769FormatConciseWaitedDuplicate(t *testing.T) {
+	run := func(t *testing.T, format string) (string, string) {
+		t.Helper()
+		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
+		f.env["SOHO_WAIT_POLL_MS"] = "50"
+		soh769HeldFixture(t, f)
+		firstDispatch(t, f)
+		soh769StubWaitedDone(t, soh769DoneReport)
+		code, out, stderr := f.run(t, "worker", f.brief, "--timeout", "15000", "--format", format)
+		if code != 0 {
+			t.Fatalf("format=%q code=%d out=%s stderr=%s", format, code, out, stderr)
+		}
+		return f.root, out
+	}
+
+	root, out := run(t, "concise")
+	want := `{"agent":"worker","wait_status":"done","report":"` + soh769Report + `","verdict":"pass","verdict_effective":"pass","findings":0}`
+	soh769RequireLine(t, root, out, want, "concise waited duplicate")
+	for _, dropped := range []string{"duplicate_of", "role", "kind", "composed_prompt", "task_report", "severity", "env"} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("concise waited duplicate JSON carries %s: %s", dropped, out)
+		}
+	}
+
+	_, detailed := run(t, "detailed")
+	for _, kept := range []string{`"wait_status":"done"`, `"duplicate_of"`, `"role":"implementer"`, `"kind":"codex"`, `"verdict_effective":"pass"`, `"severity"`} {
+		if !strings.Contains(detailed, kept) {
+			t.Fatalf("detailed waited duplicate lacks %s: %s", kept, detailed)
+		}
+	}
+}
+
+// TestSoh769FormatConciseReadOnlyRefusal covers the read-only/edit refusal
+// emitter under --no-wait (the review's mutant M2 site): the concise line
+// is {agent, wait_status, report} — the refusal happens before the report,
+// composed prompt and task pointer exist, so report stays present and empty
+// and the other path fields drop — and the detailed control keeps the
+// machine-readable cause and the remedy text.
+func TestSoh769FormatConciseReadOnlyRefusal(t *testing.T) {
+	run := func(t *testing.T, format string) (int, string, string) {
+		t.Helper()
+		f := roleDispatchFixture(t)
+		writeRoleFixture(t, f.brief, "Type: ui\n# Owned files\n- app.go\n")
+		code, out, stderr := f.run(t, "worker", f.brief, "--no-wait", "--role", "reviewer", "--format", format)
+		return code, out, stderr
+	}
+	code, out, stderr := run(t, "concise")
+	if code != 2 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	if got := dispatchOutputStatus(t, out); got != "error" {
+		t.Fatalf("wait_status=%s, want error (out=%s)", got, out)
+	}
+	want := `{"agent":"worker","wait_status":"error","report":""}`
+	soh769RequireLine(t, t.TempDir(), out, want, "concise read-only refusal")
+	for _, dropped := range []string{"read-only-edit-conflict", "raw", "role", "kind", "composed_prompt", "task_report", "report_exists"} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("concise read-only refusal JSON carries %s: %s", dropped, out)
+		}
+	}
+
+	_, detailed, _ := run(t, "detailed")
+	for _, kept := range []string{`"wait_status":"error"`, `"cause":"read-only-edit-conflict"`, `"role":"reviewer"`, `"raw"`} {
+		if !strings.Contains(detailed, kept) {
+			t.Fatalf("detailed read-only refusal lacks %s: %s", kept, detailed)
+		}
+	}
+}
+
+// TestSoh769FormatConciseLanelessRefusal covers the laneless refusal emitter
+// under --no-wait (the review's mutant M3 site): the concise line is
+// {agent, wait_status, report} with the empty report, and the detailed
+// control keeps the stable cause and the failed role.
+func TestSoh769FormatConciseLanelessRefusal(t *testing.T) {
+	run := func(t *testing.T, format string) (int, string, string) {
+		t.Helper()
+		f := laneConfDispatchFixture(t, "lane.build.roles=implementer\n")
+		code, out, stderr := f.run(t, "worker", f.brief, "--no-wait", "--format", format)
+		return code, out, stderr
+	}
+	code, out, stderr := run(t, "concise")
+	if code != 3 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	if got := dispatchOutputStatus(t, out); got != "error" {
+		t.Fatalf("wait_status=%s, want error (out=%s)", got, out)
+	}
+	want := `{"agent":"worker","wait_status":"error","report":""}`
+	soh769RequireLine(t, t.TempDir(), out, want, "concise laneless refusal")
+	for _, dropped := range []string{"role-without-lane", "raw", "role", "kind", "composed_prompt", "task_report", "report_exists"} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("concise laneless refusal JSON carries %s: %s", dropped, out)
+		}
+	}
+
+	_, detailed, _ := run(t, "detailed")
+	for _, kept := range []string{`"wait_status":"error"`, `"cause":"role-without-lane"`, `"role":"scouter"`, `"raw"`} {
+		if !strings.Contains(detailed, kept) {
+			t.Fatalf("detailed laneless refusal lacks %s: %s", kept, detailed)
+		}
+	}
+}
+
+// TestSoh769FormatConciseAgyStartupRefusal covers both agy startup refusal
+// sites (the review's mutant M4): the initial preflight site, before any
+// task state or brief artifact, and the after-claim site inside
+// refuseAgyLogin. Both end through dispatchStartupRefusal and emit the
+// blocked receipt through the run's writer: the preflight concise line is
+// {agent, wait_status, report} with the empty report — the refusal leaves
+// the composed prompt, report and task report empty — and the after-claim
+// line carries the report path the dispatch had already pointed at; the
+// detailed controls keep the startup cause and evidence.
+func TestSoh769FormatConciseAgyStartupRefusal(t *testing.T) {
+	const login = "Welcome to the Antigravity CLI. You are currently not signed in.\nSelect login method:\n> 1. Google OAuth\n"
+	const ready = "Agy ready\n❯ "
+	readVisible := []string{"agent", "read", "worker", "--source", "visible"}
+	agyRoster := func(t *testing.T, f *dispatchArrivalFixture) {
+		t.Helper()
+		roster := "worker\tw0test:p0a\tagy\timplementer\tgoogle\t0\t\tnow\t\ttask\timplementer\t\t\t\thigh\n"
+		if err := os.WriteFile(filepath.Join(f.state, "ws", "agents.tsv"), []byte(roster), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newAgyFixture := func(t *testing.T, blockAt int) *dispatchArrivalFixture {
+		t.Helper()
+		rules := []fakecli.Rule{}
+		if blockAt > 0 {
+			rules = append(rules, fakecli.Rule{Argv: readVisible, Call: blockAt, Stdout: login})
+		}
+		rules = append(rules, fakecli.Rule{Argv: readVisible, Stdout: login + ready})
+		f := newDispatchArrivalFixture(t, "idle", 1, 1, "", "0", rules...)
+		agyRoster(t, f)
+		f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+		soh769HeldFixture(t, f)
+		return f
+	}
+	args := func(f *dispatchArrivalFixture, format, flag string) []string {
+		base := []string{"worker", f.brief, "--no-wait"}
+		if flag != "" {
+			base = append(base, flag)
+		}
+		return append(base, "--format", format)
+	}
+
+	t.Run("preflight", func(t *testing.T) {
+		f := newAgyFixture(t, 1)
+		code, out, stderr := f.run(t, args(f, "concise", "")...)
+		if code != 7 {
+			t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if got := dispatchOutputStatus(t, out); got != "blocked" {
+			t.Fatalf("wait_status=%s, want blocked (out=%s)", got, out)
+		}
+		want := `{"agent":"worker","wait_status":"blocked","report":""}`
+		soh769RequireLine(t, f.root, out, want, "concise agy preflight refusal")
+		// The preflight refusal writes no brief artifact and sends nothing.
+		entries, err := os.ReadDir(filepath.Join(f.state, "ws", "briefs"))
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("the preflight refusal wrote brief artifacts: %v %v", entries, err)
+		}
+		if got := soh769PromptCalls(t, f); got != 0 {
+			t.Fatalf("the preflight refusal reached the transport: %d prompt calls", got)
+		}
+
+		f2 := newAgyFixture(t, 1)
+		code, detailed, stderr := f2.run(t, args(f2, "detailed", "")...)
+		if code != 7 {
+			t.Fatalf("code=%d out=%s stderr=%s", code, detailed, stderr)
+		}
+		for _, kept := range []string{`"wait_status":"blocked"`, `"cause":"agy-startup-sign-in-required"`, `"startup_evidence":{"state":"idle","reason":"sign-in-required","source":"visible"}`} {
+			if !strings.Contains(detailed, kept) {
+				t.Fatalf("detailed agy preflight refusal lacks %s: %s", kept, detailed)
+			}
+		}
+	})
+
+	t.Run("after claim", func(t *testing.T) {
+		// The preflight read passes; the recheck after the claim sees the
+		// login selector (the TestDispatchAgyLoginAdmission "after claim"
+		// shape: --queue, the second visible read blocking, no prompt).
+		f := newAgyFixture(t, 2)
+		code, out, stderr := f.run(t, args(f, "concise", "--queue")...)
+		if code != 7 {
+			t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if got := dispatchOutputStatus(t, out); got != "blocked" {
+			t.Fatalf("wait_status=%s, want blocked (out=%s)", got, out)
+		}
+		want := `{"agent":"worker","wait_status":"blocked","report":"` + soh769Report + `"}`
+		soh769RequireLine(t, f.root, out, want, "concise agy after-claim refusal")
+		if got := soh769PromptCalls(t, f); got != 0 {
+			t.Fatalf("the after-claim refusal sent the prompt: %d prompt calls", got)
+		}
+
+		f2 := newAgyFixture(t, 2)
+		code, detailed, stderr := f2.run(t, args(f2, "detailed", "--queue")...)
+		if code != 7 {
+			t.Fatalf("code=%d out=%s stderr=%s", code, detailed, stderr)
+		}
+		for _, kept := range []string{`"wait_status":"blocked"`, `"cause":"agy-startup-sign-in-required"`, `"startup_evidence"`} {
+			if !strings.Contains(detailed, kept) {
+				t.Fatalf("detailed agy after-claim refusal lacks %s: %s", kept, detailed)
+			}
+		}
+	})
+}
+
+// TestSoh769FormatConciseProviderStop covers the provider-stop emitter
+// (providerStopResult, the review's mutant M5 site): the send is accepted
+// but the arrival never proves, and the visible screen carries a provider
+// stop the startup detection names — the dispatch exits 14 with the
+// provider-error receipt. The concise line is {agent, wait_status, report}:
+// the lane, model and cause fields drop, and the report is the one the
+// dispatch created. The detailed control keeps them.
+func TestSoh769FormatConciseProviderStop(t *testing.T) {
+	const plan = "Error: Model unavailable on Plus"
+	tc := r11Case{
+		initial:  plan + "\nError: The response stopped arriving.",
+		mode:     "idle",
+		check:    "1",
+		exit:     14,
+		status:   "provider-error",
+		cause:    plan,
+		plusPlan: true,
+	}
+	f := newR11Fixture(t, tc)
+	code, out, stderr := f.run(t, "worker", f.brief, "--timeout", "3000", "--format", "concise")
+	if code != 14 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	if got := dispatchOutputStatus(t, out); got != "provider-error" {
+		t.Fatalf("wait_status=%s, want provider-error (out=%s)", got, out)
+	}
+	if strings.Count(strings.TrimSpace(out), "\n") != 0 {
+		t.Fatalf("the provider stop printed more than one line: %q", out)
+	}
+	value, err := jsonjs.Parse([]byte(strings.TrimSpace(out)))
+	if err != nil {
+		t.Fatalf("dispatch JSON parse: %v (out=%s)", err, out)
+	}
+	obj, ok := value.(*jsonjs.Object)
+	if !ok {
+		t.Fatalf("dispatch JSON has type %T", value)
+	}
+	if keys := obj.Keys(); len(keys) != 3 || keys[0] != "agent" || keys[1] != "wait_status" || keys[2] != "report" {
+		t.Fatalf("concise provider stop keys=%v, want [agent wait_status report]", keys)
+	}
+	if agent, _ := obj.Get("agent"); agent != "worker" {
+		t.Fatalf("agent=%v, want worker", agent)
+	}
+	report, _ := obj.Get("report")
+	reportPath, _ := report.(string)
+	if reportPath == "" {
+		t.Fatalf("the concise provider stop dropped the report: %s", out)
+	}
+	// The report is the one the dispatch created for this worker.
+	lastReport, err := os.ReadFile(filepath.Join(f.state, "ws", "last-report-worker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := reportPath, strings.TrimSpace(string(lastReport)); got != want {
+		t.Fatalf("report=%q, want the last-report pointer's %q", got, want)
+	}
+
+	f2 := newR11Fixture(t, tc)
+	code, detailed, stderr := f2.run(t, "worker", f2.brief, "--timeout", "3000", "--format", "detailed")
+	if code != 14 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, detailed, stderr)
+	}
+	for _, kept := range []string{`"wait_status":"provider-error"`, `"role":"implementer"`, `"kind":"grok"`, `"lane":"build"`, `"model":"grok-4.7-xhigh"`, `"cause"`} {
+		if !strings.Contains(detailed, kept) {
+			t.Fatalf("detailed provider stop lacks %s: %s", kept, detailed)
+		}
+	}
+}
+
+// TestSoh769FormatConciseRetiredKindRefusal covers the retired-kind refusal
+// emitter under --no-wait (the review's mutant M9 site): the concise line is
+// {agent, wait_status, report} with the empty report — the cause, the
+// retired kind and the remedy text drop — the refusal exits 2 before any
+// transport call, and the detailed control keeps the machine-readable cause
+// and the kind.
+func TestSoh769FormatConciseRetiredKindRefusal(t *testing.T) {
+	f := newDispatchKindFixture(t, "gemini", cursorTUIScreen, "0", false)
+	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait", "--format", "concise")
+	if code != 2 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	if got := dispatchOutputStatus(t, out); got != "error" {
+		t.Fatalf("wait_status=%s, want error (out=%s)", got, out)
+	}
+	want := `{"agent":"worker","wait_status":"error","report":""}`
+	soh769RequireLine(t, f.root, out, want, "concise retired-kind refusal")
+	for _, dropped := range []string{"retired-kind", "gemini", "raw", "role", "kind", "composed_prompt", "task_report", "report_exists"} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("concise retired-kind refusal JSON carries %s: %s", dropped, out)
+		}
+	}
+	if calls := dispatchCallsLogged(t, filepath.Join(f.bin, "herdr.calls.jsonl")); len(calls) != 0 {
+		t.Fatalf("the refusal touched the transport: %#v", calls)
+	}
+
+	f2 := newDispatchKindFixture(t, "gemini", cursorTUIScreen, "0", false)
+	code, detailed, stderr := f2.run(t, "worker", f2.brief, "--no-wait", "--format", "detailed")
+	if code != 2 {
+		t.Fatalf("code=%d out=%s stderr=%s", code, detailed, stderr)
+	}
+	for _, kept := range []string{`"wait_status":"error"`, `"cause":"retired-kind"`, `"kind":"gemini"`, `"raw"`} {
+		if !strings.Contains(detailed, kept) {
+			t.Fatalf("detailed retired-kind refusal lacks %s: %s", kept, detailed)
+		}
+	}
+}
+
+// TestSoh769FormatConcisePartialKeepsEffective covers the F2 finding: a
+// report carrying a [partial] item makes the wait's effective verdict fail
+// while the header verdict stays pass. The concise line keeps
+// verdict_effective and partial right after verdict, so a concise reader
+// never sees pass where the detailed line says fail; the detailed control
+// carries the same fields plus the severity and role the projection drops.
+func TestSoh769FormatConcisePartialKeepsEffective(t *testing.T) {
+	run := func(t *testing.T, format string) (string, string) {
+		t.Helper()
+		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
+		f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+		soh769HeldFixture(t, f)
+		soh769StubWaitedDone(t, "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\n\n- [partial] external limit: service unavailable; recorded the evidence and stopped.\n")
+		code, out, stderr := f.run(t, "worker", f.brief, "--timeout", "15000", "--format", format)
+		if code != 0 {
+			t.Fatalf("format=%q code=%d out=%s stderr=%s", format, code, out, stderr)
+		}
+		return f.root, out
+	}
+
+	root, out := run(t, "concise")
+	want := `{"agent":"worker","wait_status":"done","report":"` + soh769Report + `","verdict":"pass","verdict_effective":"fail","partial":1,"findings":0}`
+	soh769RequireLine(t, root, out, want, "concise partial")
+	for _, dropped := range []string{"severity", "env", "role", "kind", "composed_prompt", "task_report"} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("concise partial JSON carries %s: %s", dropped, out)
+		}
+	}
+
+	_, detailed := run(t, "detailed")
+	for _, kept := range []string{`"verdict":"pass"`, `"verdict_effective":"fail"`, `"partial":1`, `"severity"`, `"role":"implementer"`} {
+		if !strings.Contains(detailed, kept) {
+			t.Fatalf("detailed partial line lacks %s: %s", kept, detailed)
 		}
 	}
 }
