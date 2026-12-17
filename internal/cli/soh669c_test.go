@@ -49,6 +49,21 @@ func soh669cNote(t *testing.T, env platform.Env, cwd, configBody, session string
 	return code, out, stderr, parsed.HookSpecificOutput.AdditionalContext
 }
 
+// soh669cCommandNote is the command-channel note for feedback_command
+// "my-feedback send", pinned byte for byte.
+const soh669cCommandNote = "soho feedback (optional): if this slice or run showed something worth improving in soho itself, " +
+	"send up to 3 short generic items (kinds <brief-gap|tool-friction|harness|tip>) with `my-feedback send`. " +
+	"When the run found a soho defect — a soho command misbehaving, wrong output, or a missing guard — " +
+	"describe it as a candidate issue through the same channel, naming the command, what it did and what " +
+	"should have happened. Examples: brief-gap (the brief listed the scope by hand and missed files; " +
+	"a removal brief did not sweep the users of the removed name; an acceptance criterion said " +
+	"'equivalent' without saying what is compared), tool-friction (a false lint or settle warning, " +
+	"a message without the next step, a hook blocking the harness, a mutation copy without git or " +
+	"dependencies), harness (the worker stopped without a report or opened tabs), tip (a process " +
+	"improvement). Write it generically: no project name, path, code, customer, branch or data; " +
+	"the tool refuses items that carry them. Skip this note if there is nothing new; do not " +
+	"interrupt the user's task."
+
 // TestSoh669cNoteCommandChannel proves channel 1: a non-empty
 // feedback_command is the channel the note names, keeping the kinds and
 // examples text in place of the interim send literal, whatever the policy.
@@ -59,18 +74,7 @@ func TestSoh669cNoteCommandChannel(t *testing.T) {
 	if stderr != "" {
 		t.Fatalf("command channel: stderr=%q; want silence", stderr)
 	}
-	want := "soho feedback (optional): if this slice or run showed something worth improving in soho itself, " +
-		"send up to 3 short generic items (kinds <brief-gap|tool-friction|harness|tip>) with `my-feedback send`. " +
-		"When the run found a soho defect — a soho command misbehaving, wrong output, or a missing guard — " +
-		"describe it as a candidate issue through the same channel, naming the command, what it did and what " +
-		"should have happened. Examples: brief-gap (the brief listed the scope by hand and missed files; " +
-		"a removal brief did not sweep the users of the removed name; an acceptance criterion said " +
-		"'equivalent' without saying what is compared), tool-friction (a false lint or settle warning, " +
-		"a message without the next step, a hook blocking the harness, a mutation copy without git or " +
-		"dependencies), harness (the worker stopped without a report or opened tabs), tip (a process " +
-		"improvement). Write it generically: no project name, path, code, customer, branch or data; " +
-		"the tool refuses items that carry them. Skip this note if there is nothing new; do not " +
-		"interrupt the user's task."
+	want := soh669cCommandNote
 	if note != want {
 		t.Fatalf("command channel note:\n got %q\nwant %q", note, want)
 	}
@@ -225,5 +229,53 @@ func TestSoh669cConfigKeyFeedbackCommandAccepted(t *testing.T) {
 	code, out, errOut := runIn(t, []string{"config", "get", "feedback_command"}, env, cwd)
 	if code != 0 || out != "team-feedback send\n" || errOut != "" {
 		t.Fatalf("config get feedback_command: code=%d out=%q errOut=%q; want exit 0 and the value", code, out, errOut)
+	}
+}
+
+// TestSoh669cNoteCommandBeatsLocal pins the precedence of decision 2 (soh669c
+// review F1): with feedback_command set, feedback=local still gets the
+// command note, never the soho feedback send note.
+func TestSoh669cNoteCommandBeatsLocal(t *testing.T) {
+	env, cwd := soh669Fixture(t)
+	_, _, stderr, note := soh669cNote(t, env, cwd, "feedback=local\nfeedback_command=my-feedback send\n", "soh669c-command-local")
+	if stderr != "" {
+		t.Fatalf("command over local: stderr=%q; want silence", stderr)
+	}
+	if note != soh669cCommandNote {
+		t.Fatalf("command over local note:\n got %q\nwant %q", note, soh669cCommandNote)
+	}
+}
+
+// TestSoh669cUnreadableConfigKeepsAskNote pins decision 4 (soh669c review
+// F1): a project config the hook cannot read gives the default ask note,
+// the same note an empty config gives, even when the unreadable file says
+// feedback=off; the hook still exits 0 with nothing on stderr.
+func TestSoh669cUnreadableConfigKeepsAskNote(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode-0 file")
+	}
+	env, cwd := soh669Fixture(t)
+	_, _, _, defaultNote := soh669cNote(t, env, cwd, "", "soh669c-default")
+	if !strings.Contains(defaultNote, "with their yes") {
+		t.Fatalf("default config note is not the ask note: %q", defaultNote)
+	}
+	conf := filepath.Join(cwd, ".agents", "soho.conf")
+	if err := os.WriteFile(conf, []byte("feedback=off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(conf, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(conf, 0o600) })
+	code, out, stderr := soh669Run(t, env, cwd, soh669Event(cwd, "soh669c-unreadable", "soho gc"))
+	if code != 0 || stderr != "" {
+		t.Fatalf("unreadable config: code=%d stderr=%q; want 0 and silence", code, stderr)
+	}
+	var parsed hookFeedbackOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &parsed); err != nil {
+		t.Fatalf("unreadable config: stdout is not one JSON line: %q", out)
+	}
+	if parsed.HookSpecificOutput.AdditionalContext != defaultNote {
+		t.Fatalf("unreadable config note:\n got %q\nwant the default ask note %q", parsed.HookSpecificOutput.AdditionalContext, defaultNote)
 	}
 }
