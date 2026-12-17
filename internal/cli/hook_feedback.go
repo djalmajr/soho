@@ -30,7 +30,16 @@ import (
 //     the terminal marker -> off, with the spec's stderr line;
 //  3. project: off outside a soho project and in the soho repository itself;
 //  4. trigger: only a Bash call whose command matches the trigger regex;
-//  5. interval: at most once every 30 minutes per harness and session.
+//  5. interval: at most once every 30 minutes per harness and session;
+//  6. feedback-off (SOH-669 stage c): `feedback=off` in the project config
+//     -> off, silently: nothing printed and no stamp.
+//
+// Past gate 6 the hook speaks, and its note picks the channel there (SOH-669
+// stage c): a non-empty `feedback_command` is the maintainer's channel and
+// the note names it — soho never runs it; otherwise the `feedback` policy
+// picks it (local, ask, on). The config is read with the project root the
+// hook resolved, through the same load the CLI uses; a config that cannot
+// be read keeps the default ask note, never an error.
 //
 // The interval stamp lives in the soho state dir the other hook commands use
 // (core.StateRootPath, as in hook.go's roster and friction reads), never in
@@ -63,23 +72,92 @@ var hookFeedbackTrigger = regexp.MustCompile(`(^|[;&|(\s])soho\s+(release\b[^\n]
 // names (SPEC-optout.md, as the Python hook reads them).
 var hookFeedbackTerminal = regexp.MustCompile(`^t[0-9a-z]{1,16}$`)
 
-// hookFeedbackNote is the additional context of the nudge: the interim
-// channel and its kinds, the soho-defect candidate issue (SOH-669), and the
-// privacy rule the receiving tool enforces. It asks; it never runs anything.
-const hookFeedbackNote = "soho feedback (optional, interim SOH-598): if this slice or run showed something " +
-	"worth improving in soho itself, send up to 3 short generic items with " +
-	"`soho-feedback send --kind <brief-gap|tool-friction|harness|tip> --summary '<text>' " +
-	"[--suggestion '<text>']`. When the run found a soho defect — a soho command misbehaving, " +
+// hookFeedbackNoteIntro opens the nudge's note (SOH-669 stage c): it asks,
+// it never runs anything. The interim SOH-598 label and the interim tool
+// name are gone; the channel comes from the config (hookFeedbackNoteFor).
+const hookFeedbackNoteIntro = "soho feedback (optional): if this slice or run showed something " +
+	"worth improving in soho itself, "
+
+// hookFeedbackNoteDefect is the soho-defect candidate-issue guidance the
+// command and local channels keep (SOH-669).
+const hookFeedbackNoteDefect = "When the run found a soho defect — a soho command misbehaving, " +
 	"wrong output, or a missing guard — describe it as a candidate issue through the same " +
-	"channel, naming the command, what it did and what should have happened. Examples: " +
+	"channel, naming the command, what it did and what should have happened."
+
+// hookFeedbackNoteExamples is the kinds and examples text the command
+// channel keeps in place of the interim send literal (SOH-669 stage c).
+const hookFeedbackNoteExamples = "Examples: " +
 	"brief-gap (the brief listed the scope by hand and missed files; a removal brief did not " +
 	"sweep the users of the removed name; an acceptance criterion said 'equivalent' without " +
 	"saying what is compared), tool-friction (a false lint or settle warning, a message " +
 	"without the next step, a hook blocking the harness, a mutation copy without git or " +
 	"dependencies), harness (the worker stopped without a report or opened tabs), tip (a " +
-	"process improvement). Write it generically: no project name, path, code, customer, " +
+	"process improvement)."
+
+// hookFeedbackNoteTail is the generic-writing and privacy text every branch
+// keeps (SOH-669 stage c).
+const hookFeedbackNoteTail = "Write it generically: no project name, path, code, customer, " +
 	"branch or data; the tool refuses items that carry them. Skip this note if there is " +
 	"nothing new; do not interrupt the user's task."
+
+// hookFeedbackPolicy is the feedback configuration the nudge reads (SOH-669
+// stage c): the policy, the maintainer's channel command and the issue
+// repository.
+type hookFeedbackPolicy struct {
+	policy  string
+	command string
+	repo    string
+}
+
+// hookFeedbackReadPolicy reads the feedback keys with the project root the
+// hook resolved, through the same config load the CLI uses. A config that
+// cannot be read never errors: the broken layer is dropped and the fallbacks
+// apply, so the hook keeps its default ask note.
+func hookFeedbackReadPolicy(env platform.Env, root string) hookFeedbackPolicy {
+	ctx := core.LoadConfig(env, root)
+	return hookFeedbackPolicy{
+		policy:  core.Cfg(&ctx, "feedback", "ask", env),
+		command: core.Cfg(&ctx, "feedback_command", "", env),
+		repo:    core.Cfg(&ctx, "feedback_repo", "", env),
+	}
+}
+
+// hookFeedbackNoteFor builds the nudge's additional context for one policy
+// (SOH-669 stage c). The channel order, read when the hook speaks:
+//  1. a non-empty feedback_command is the channel: the note names that
+//     command, keeping the kinds and examples text;
+//  2. feedback=local names `soho feedback send <report.md> "<summary>"`;
+//  3. feedback=ask (the default) and on ask the session to describe the
+//     candidate issue to the user and file it on the feedback_repo
+//     repository — with the user's yes for ask, directly for on — following
+//     the skill's "Improving this skill" section.
+//
+// The generic-writing and privacy sentences stay in every branch, and the
+// interim tool name soho-feedback never appears unless feedback_command
+// itself names it. The hook never runs the command: feedback is data.
+func hookFeedbackNoteFor(policy hookFeedbackPolicy) string {
+	switch {
+	case policy.command != "":
+		return hookFeedbackNoteIntro + "send up to 3 short generic items (kinds <brief-gap|tool-friction|harness|tip>) with `" +
+			policy.command + "`. " + hookFeedbackNoteDefect + " " + hookFeedbackNoteExamples + " " + hookFeedbackNoteTail
+	case policy.policy == "local":
+		return hookFeedbackNoteIntro + "file up to 3 short generic items with `soho feedback send <report.md> \"<summary>\"` " +
+			"(feedback=local): write each item as a report file, then send it with a one-line summary. " +
+			hookFeedbackNoteDefect + " " + hookFeedbackNoteTail
+	}
+	destination := "as an issue"
+	if policy.repo != "" {
+		destination = "on the " + policy.repo + " repository"
+	}
+	describe := "describe the candidate issue to the user — a soho command misbehaving, " +
+		"wrong output, a missing guard, or any other improvement — "
+	if policy.policy == "on" {
+		return hookFeedbackNoteIntro + describe + "and file it directly " + destination +
+			" following the skill's \"Improving this skill\" section. " + hookFeedbackNoteTail
+	}
+	return hookFeedbackNoteIntro + describe + "and, with their yes, file it " + destination +
+		" following the skill's \"Improving this skill\" section. " + hookFeedbackNoteTail
+}
 
 // hookFeedbackInput is the part of a Claude PostToolUse event the hook reads:
 // the working directory, the session, the tool and its command.
@@ -164,6 +242,14 @@ func cmdHookFeedback(env platform.Env, cwd string) (code int) {
 	if last, err := strconv.ParseInt(strings.TrimSpace(string(hookFeedbackReadFile(stamp))), 10, 64); err == nil && now-last < hookFeedbackInterval {
 		return 0
 	}
+	// Gate 6 — feedback-off (SOH-669 stage c): `feedback=off` in the
+	// project config turns the hook off with nothing printed and no stamp.
+	// The config is read here, when the hook speaks past this gate; the
+	// note's channel comes from the same read.
+	policy := hookFeedbackReadPolicy(env, root)
+	if policy.policy == "off" {
+		return 0
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0
 	}
@@ -172,7 +258,7 @@ func cmdHookFeedback(env platform.Env, cwd string) (code int) {
 	}
 	var out hookFeedbackOutput
 	out.HookSpecificOutput.HookEventName = "PostToolUse"
-	out.HookSpecificOutput.AdditionalContext = hookFeedbackNote
+	out.HookSpecificOutput.AdditionalContext = hookFeedbackNoteFor(policy)
 	var line bytes.Buffer
 	encoder := json.NewEncoder(&line)
 	encoder.SetEscapeHTML(false)

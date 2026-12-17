@@ -530,8 +530,9 @@ func TestSoh669MalformedStdin(t *testing.T) {
 }
 
 // TestSoh669PassPrintsHookJSON proves the printed contract: one Claude
-// PostToolUse JSON line asking for up to three items through the interim
-// channel, the soho-defect candidate issue included, and the event's command
+// PostToolUse JSON line whose note follows the project config (SOH-669
+// stage c: the default ask note describes the candidate issue to the user
+// and files it on the feedback_repo repository), and the event's command
 // text never echoed back (it is matched, never executed or returned).
 func TestSoh669PassPrintsHookJSON(t *testing.T) {
 	env, cwd := soh669Fixture(t)
@@ -553,10 +554,9 @@ func TestSoh669PassPrintsHookJSON(t *testing.T) {
 	}
 	note := parsed.HookSpecificOutput.AdditionalContext
 	for _, want := range []string{
-		"soho-feedback send --kind <brief-gap|tool-friction|harness|tip>",
-		"up to 3 short generic items",
-		"candidate issue",
-		"soho command misbehaving",
+		"describe the candidate issue to the user",
+		"and, with their yes, file it",
+		"following the skill's \"Improving this skill\" section",
 	} {
 		if !strings.Contains(note, want) {
 			t.Fatalf("note missing %q in %q", want, note)
