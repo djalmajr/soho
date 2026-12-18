@@ -239,8 +239,9 @@ func sliceSizeExceptionWarning(brief string, facts sliceSizeFacts, maxPaths, max
 // it keeps, so its Owned files keep the reviewed slice's scope and its size is
 // accepted with a warning instead of refusing the dispatch.
 func sliceReviewRound(body string) bool {
-	_, found := declaredReviewValue(body)
-	return found
+	// Only an absolute review path is a round (SOH-815 review F1): an empty
+	// or relative Review: value reads as absent, as DeclaredReview reads it.
+	return DeclaredReview(body) != ""
 }
 
 // sliceSizeReviewWarning is the SOH-815 warning of a correction round: the

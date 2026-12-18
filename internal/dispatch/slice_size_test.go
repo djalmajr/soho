@@ -605,6 +605,10 @@ func TestSliceSizeReviewLineMustStandOutsideFencedCode(t *testing.T) {
 		{"fenced", "\n```text\nReview: /reports/round-1.md\n```\n"},
 		{"indented", "\n  Review: /reports/round-1.md\n"},
 		{"none", ""},
+		// SOH-815 review F1: only an absolute review path is a correction
+		// round, as DeclaredReview reads it.
+		{"empty", "\nReview:\n"},
+		{"relative", "\nReview: ../round-1.md\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
