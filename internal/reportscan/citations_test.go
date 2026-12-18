@@ -50,6 +50,72 @@ func TestSoh44CitationForms(t *testing.T) {
 	}
 }
 
+// TestSoh804CommandSpans pins the SOH-804 stage 2 correction: the parser
+// keeps its origin/release/0.8.9 rule (the shared validEvidencePath
+// allows ordinary spaces and rejects only control characters), and the
+// command silence lives in the consumer (CitationWarnings), tested in
+// internal/wait. What still holds at the parser level stays pinned here.
+func TestSoh804CommandSpans(t *testing.T) {
+	t.Run("F1_1_command_span", func(t *testing.T) {
+		// Adapted: with the parser rule restored, the spaced command
+		// forms parse as citations of their last word (the component
+		// split leaves "go test ." a non-"." component), and the
+		// consumer silence — the SOH-804 stage 2 correction — keeps
+		// them warning nothing (TestSoh804SpacedPathsResolveOrCommand-
+		// Silence in internal/wait).
+		text := "- `go test ./x -run Y foo.go:12` and `go test -run Y foo.go:12`.\n"
+		want := []Citation{
+			{Path: "go test ./x -run Y foo.go", Start: 12, End: 12, ReportLine: 1, Raw: "go test ./x -run Y foo.go:12"},
+			{Path: "go test -run Y foo.go", Start: 12, End: 12, ReportLine: 1, Raw: "go test -run Y foo.go:12"},
+		}
+		if got := Citations(text); !reflect.DeepEqual(got, want) {
+			t.Fatalf("Citations() = %#v, want %#v: the parser rule is unchanged and the consumer owns the silence", got, want)
+		}
+	})
+	t.Run("F1_2_plain_paths_stay_citations", func(t *testing.T) {
+		text := "- `internal/wait/wait.go:12` and `a/b.go:3-9` stay citations.\n"
+		want := []Citation{
+			{Path: "internal/wait/wait.go", Start: 12, End: 12, ReportLine: 1, Raw: "internal/wait/wait.go:12"},
+			{Path: "a/b.go", Start: 3, End: 9, ReportLine: 1, Raw: "a/b.go:3-9"},
+		}
+		if got := Citations(text); !reflect.DeepEqual(got, want) {
+			t.Fatalf("Citations() = %#v, want %#v", got, want)
+		}
+	})
+	t.Run("F1_3_tab_in_path", func(t *testing.T) {
+		// A tab is a control character: the shared rule rejects it, so
+		// the tabbed command span never reaches the consumer.
+		text := "- `go\tbuild\tfoo.go:5` is not a citation.\n"
+		if got := Citations(text); len(got) != 0 {
+			t.Fatalf("Citations() = %#v, want none: a tab in the path part is not a citation", got)
+		}
+	})
+	t.Run("F1_4_whitespace_after_colon", func(t *testing.T) {
+		text := "- `a.go: 12` is not a citation: the line number does not parse.\n"
+		if got := Citations(text); len(got) != 0 {
+			t.Fatalf("Citations() = %#v, want none: whitespace after the colon fails the line parse", got)
+		}
+	})
+	t.Run("F1_5_spaced_paths_parse_with_their_spaces", func(t *testing.T) {
+		// The adapted cases: the parser rule allows ordinary spaces
+		// (unchanged), so a real spaced path and the spaced command
+		// forms all parse here with the space kept in the path; the
+		// consumer decides which of them warn (TestSoh804SpacedPaths-
+		// ResolveOrCommandSilence in internal/wait).
+		text := "- `dir with space/file name.go:3`, `go test -run Y foo.go:12`, " +
+			"` a.go:2` and `b.go :3`.\n"
+		want := []Citation{
+			{Path: "dir with space/file name.go", Start: 3, End: 3, ReportLine: 1, Raw: "dir with space/file name.go:3"},
+			{Path: "go test -run Y foo.go", Start: 12, End: 12, ReportLine: 1, Raw: "go test -run Y foo.go:12"},
+			{Path: " a.go", Start: 2, End: 2, ReportLine: 1, Raw: " a.go:2"},
+			{Path: "b.go ", Start: 3, End: 3, ReportLine: 1, Raw: "b.go :3"},
+		}
+		if got := Citations(text); !reflect.DeepEqual(got, want) {
+			t.Fatalf("Citations() = %#v, want %#v", got, want)
+		}
+	})
+}
+
 // TestFix2BlockedByScopeSummaryForms pins the split between the two
 // readers: the summary (BlockedByScope, the old contract) lists only
 // well-formed `<file>:<line> \u2014 <change>` markers, while the loose
