@@ -154,18 +154,20 @@ func liveRunInComparedTree(cwd, tree, goos string) bool {
 const dispatchWorktreesDir = ".worktrees"
 
 // liveRunCanon spells one side the way the PathWithin comparison spells it:
-// symlinks resolved, then the platform's canonical form, so the
-// containment and nested-worktree checks read the same spelling. A path
-// that does not exist makes EvalSymlinks fail on the whole path, so its
-// nearest existing ancestor is resolved and the missing tail rejoined in its
+// symlinks resolved on the path as given — a dot-dot component after a
+// symlink resolves through it, like the baseline — then the platform's
+// canonical form, so the containment and nested-worktree checks read the
+// same spelling. A path that does not exist makes EvalSymlinks fail on the
+// whole path, so it is cleaned, its nearest existing ancestor resolved and
+// the missing tail rejoined in its
 // original order — however many components are missing; the walk stops at
 // the filesystem root and keeps the cleaned form when nothing along the
 // path resolves.
 func liveRunCanon(p, goos string) string {
-	p = filepath.Clean(p)
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		p = resolved
 	} else {
+		p = filepath.Clean(p)
 		var tail []string
 		for {
 			parent := filepath.Dir(p)

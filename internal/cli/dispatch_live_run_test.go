@@ -1002,3 +1002,69 @@ func TestSoh809LiveRunMultipleMissingTail(t *testing.T) {
 		}
 	})
 }
+
+// SOH-809 review round 3 F1: cleaning before symlink resolution rewrites
+// root/link/../sub with link -> actual/sub into root/sub and drops the
+// live-run warning the baseline dispatch.PathWithin gives. liveRunCanon must
+// evaluate the original spelling first and keep the nearest-existing-ancestor
+// walk only for paths EvalSymlinks cannot resolve. The reviewer's probes are
+// .soho/hc-t1dz8/reports/soh809-rev-20261218T160700.probe-sweep-3.log and
+// .soho/hc-t1dz8/reports/soh809-rev-20261218T160700.probe-tree-dotdot.log.
+func TestSoh809LiveRunDotDotSymlink(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	if err := os.MkdirAll(filepath.Join(actual, "sub", "deep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(actual, "sub"), link); err != nil {
+		t.Fatal(err)
+	}
+	roster := []core.RosterRow{{Fields: []string{"worker", "t7", "codex", "implementer"}, Valid: true}}
+	warnings := func(t *testing.T, brief, cwd string) int {
+		t.Helper()
+		fake := &liveRunListTransport{terms: []transport.Terminal{liveRunTerm("t9", "gate-run", "t1", cwd)}}
+		var stderr bytes.Buffer
+		oldStderr, oldFriction := platform.Stderr, frictionLogPath
+		platform.Stderr, frictionLogPath = &stderr, filepath.Join(t.TempDir(), "friction.log")
+		t.Cleanup(func() { platform.Stderr, frictionLogPath = oldStderr, oldFriction })
+
+		warnDispatchLiveRun(transport.Services{Runtime: fake}, brief, roster, root, "t1")
+
+		if fake.lists != 1 {
+			t.Fatalf("List calls=%d want=1", fake.lists)
+		}
+		return strings.Count(stderr.String(), "a run of yours is live in this worktree")
+	}
+
+	t.Run("F1.1_child_dot-dot_through_symlink_warns", func(t *testing.T) {
+		child := root + "/link/../sub"
+		if got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "sub"); got != want {
+			t.Fatalf("got=%q want=%q: child was cleaned before symlink resolution", got, want)
+		}
+		if !liveRunInComparedTree(child, actual, platform.Current()) {
+			t.Fatal("child spelled through symlink and dot-dot judged outside the declared tree")
+		}
+		if got := warnings(t, "# Goal\n\nEdit.\nWorktree: `"+actual+"`\n", child); got != 1 {
+			t.Fatalf("warnings=%d want=1", got)
+		}
+	})
+
+	t.Run("F1.2_tree_dot-dot_through_symlink_compares_resolved", func(t *testing.T) {
+		tree := root + "/link/../sub"
+		child := filepath.Join(actual, "sub", "deep")
+		resolved := filepath.Join(actual, "sub")
+		if got, want := liveRunCanon(tree, platform.Current()), resolved; got != want {
+			t.Fatalf("got=%q want=%q: tree was cleaned before symlink resolution", got, want)
+		}
+		if liveRunInComparedTree(child, tree, platform.Current()) != liveRunInComparedTree(child, resolved, platform.Current()) {
+			t.Fatal("dot-dot tree spelling does not compare like its resolved form")
+		}
+		if !liveRunInComparedTree(child, tree, platform.Current()) {
+			t.Fatal("existing child under the dot-dot tree was excluded")
+		}
+		if got := warnings(t, "# Goal\n\nEdit.\nWorktree: `"+tree+"`\n", child); got != 1 {
+			t.Fatalf("warnings=%d want=1", got)
+		}
+	})
+}
