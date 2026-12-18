@@ -12,6 +12,7 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -415,6 +416,230 @@ func TestSoh810PiRefusedAtExpiredDeadlineIsNotRetried(t *testing.T) {
 	}
 	if rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"}); len(rms) != 0 {
 		t.Fatalf("refused close must not remove: %v", rms)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+}
+
+// soh810IndexEntryPath is the on-disk index entry for an address under the
+// fixture state dir: the pishutdown index directory (the on-disk contract of
+// pishutdown's indexDirName, like release_hc_pi_windows_test.go) keyed by the
+// hex of the exact Core address.
+func soh810IndexEntryPath(sd, address string) string {
+	return filepath.Join(sd, "pishutdown", hex.EncodeToString([]byte(address))+".json")
+}
+
+// TestSoh810PiUnavailableOutcomeIsNotRetried is the F1.1 boundary: an
+// unavailable outcome (no usable identity: absent, malformed, mismatched —
+// internal/pishutdown/channel.go:141-143) is never retried: exactly one
+// request and the outcome's own message with the transient retry hint. The
+// seam counts the attempts because the alternative path (a retry) is the
+// only thing the outcome on disk cannot show.
+func TestSoh810PiUnavailableOutcomeIsNotRetried(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	f.useControlledHcLaunches(t)
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	addManagedPiChannel(t, f, "t7")
+	var attempts int64
+	real := piCloseRequest
+	piCloseRequest = func(ctx context.Context, req *pishutdown.Launch, terminal string) (pishutdown.Outcome, error) {
+		atomic.AddInt64(&attempts, 1)
+		return pishutdown.OutcomeUnavailable, nil
+	}
+	t.Cleanup(func() { piCloseRequest = real })
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 {
+		t.Fatalf("code=%d stderr=%s, want the exit-4 failure", code, errText)
+	}
+	if !strings.Contains(errText, "managed Pi request was unavailable; terminal t7 was left open") {
+		t.Fatalf("stderr=%q lacks the unavailable outcome message", errText)
+	}
+	if !strings.Contains(errText, "retry release --close") {
+		t.Fatalf("an unavailable outcome is transient and keeps the retry hint: %q", errText)
+	}
+	if got := atomic.LoadInt64(&attempts); got != 1 {
+		t.Fatalf("issued %d requests for an unavailable outcome, want none retried (1); a retry-guard mutant that retries unavailable must fail here", got)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster row removed on an unavailable outcome")
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("unavailable close must not kill: %v", kills)
+	}
+	if rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"}); len(rms) != 0 {
+		t.Fatalf("unavailable close must not remove: %v", rms)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+}
+
+// TestSoh810PiUnavailableRequestErrorIsNotRetried is the F1.2 boundary: the
+// request-error form of an unavailable outcome (pishutdown.Request returns
+// OutcomeUnavailable together with an error for a nil launch, an empty
+// terminal, a deadline-free context or a failed request write —
+// internal/pishutdown/channel.go:235-242, 275-277) is reported as the
+// request failure and never retried: exactly one request.
+func TestSoh810PiUnavailableRequestErrorIsNotRetried(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	f.useControlledHcLaunches(t)
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	addManagedPiChannel(t, f, "t7")
+	var attempts int64
+	real := piCloseRequest
+	requestErr := errors.New("pishutdown: context has no deadline")
+	piCloseRequest = func(ctx context.Context, req *pishutdown.Launch, terminal string) (pishutdown.Outcome, error) {
+		atomic.AddInt64(&attempts, 1)
+		return pishutdown.OutcomeUnavailable, requestErr
+	}
+	t.Cleanup(func() { piCloseRequest = real })
+	code, _, errText := f.run(t, "worker", "--close")
+	if code != 4 {
+		t.Fatalf("code=%d stderr=%s, want the exit-4 failure", code, errText)
+	}
+	want := "managed Pi request failed (" + requestErr.Error() + ")"
+	if !strings.Contains(errText, want) {
+		t.Fatalf("stderr=%q lacks %q", errText, want)
+	}
+	if got := atomic.LoadInt64(&attempts); got != 1 {
+		t.Fatalf("issued %d requests for a request error with unavailable, want none retried (1); a mutant that retries it must fail here", got)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster row removed on a request error")
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("request-error close must not kill: %v", kills)
+	}
+	if rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"}); len(rms) != 0 {
+		t.Fatalf("request-error close must not remove: %v", rms)
+	}
+	f.assertHcNeverTouchedHerdr(t)
+}
+
+// TestSoh810PiRetryUsesReloadedLaunch is the F1.3 boundary: after a refusal
+// the retry must address the launch the reload returned, not the original
+// one. The session-rotation fixture cannot tell (Request re-reads
+// identity.json), so the test re-points the index for the same roster row to
+// a second managed channel between the attempts and records the launch each
+// attempt received: the second request must carry the reloaded launch and
+// complete through it. An original-launch mutant addresses the first channel
+// — whose watcher refuses every request — and fails the close.
+func TestSoh810PiRetryUsesReloadedLaunch(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	f.useControlledHcLaunches(t)
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	answerManagedPiRequests(t, launch, []string{"refused"}, false)
+	// The reloaded launch: a second managed channel for the same address,
+	// completing every request of its own.
+	reloaded, err := pishutdown.Prepare(f.sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setManagedPiIdentity(t, reloaded, "t7")
+	answerManagedRequest(t, reloaded)
+	shortManagedBounds(f)
+	type attempt struct {
+		dir      string
+		launchID string
+	}
+	var attempts []attempt
+	var mu sync.Mutex
+	real := piCloseRequest
+	piCloseRequest = func(ctx context.Context, req *pishutdown.Launch, terminal string) (pishutdown.Outcome, error) {
+		mu.Lock()
+		attempts = append(attempts, attempt{dir: req.Dir, launchID: req.LaunchID})
+		mu.Unlock()
+		out, err := real(ctx, req, terminal)
+		if err == nil && out == pishutdown.OutcomeRefused {
+			// The roster row now names the reloaded channel: the reload of
+			// the retry must resolve to it.
+			if recErr := pishutdown.RecordLaunch(f.sd, "t7", reloaded); recErr != nil {
+				t.Errorf("re-point the launch index: %v", recErr)
+			}
+		}
+		return out, err
+	}
+	t.Cleanup(func() { piCloseRequest = real })
+	code, out, errText := f.run(t, "worker", "--close")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%s; a refusal followed by a completed retry on the reloaded launch must close", code, errText)
+	}
+	if !strings.Contains(out, "closed terminal t7\n") {
+		t.Fatalf("stdout=%q, want the closed terminal line", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attempts) != 2 {
+		t.Fatalf("issued %d attempts, want exactly one retry (2)", len(attempts))
+	}
+	if attempts[0].dir != launch.Dir || attempts[0].launchID != launch.LaunchID {
+		t.Fatalf("first attempt used %q (%s), want the original launch %q", attempts[0].dir, attempts[0].launchID, launch.Dir)
+	}
+	if attempts[1].dir != reloaded.Dir || attempts[1].launchID != reloaded.LaunchID {
+		t.Fatalf("retry used %q (%s), want the reloaded launch %q (%s); an original-launch mutant must fail here", attempts[1].dir, attempts[1].launchID, reloaded.Dir, reloaded.LaunchID)
+	}
+	if core.RosterLine(f.sd, "worker") != "" {
+		t.Fatal("roster row kept after the reloaded retry completed")
+	}
+	f.assertHcNeverTouchedHerdr(t)
+}
+
+// TestSoh810PiReloadFailureSkipsRetryWithOriginalLaunch is the F1.4
+// boundary: when the reload fails, the retry is skipped and the first
+// refusal stays the reported outcome — the retry must not fall back to the
+// original launch. The test corrupts the index entry after the refusal so
+// the reload fails, and counts the attempts: exactly one. An original-launch
+// fallback mutant issues a second request to the first channel (whose
+// watcher refuses it) and fails the count.
+func TestSoh810PiReloadFailureSkipsRetryWithOriginalLaunch(t *testing.T) {
+	skipUnlessManagedPiIndexReadable(t)
+	f := newReleaseHcFixture(t, managedReleaseRules())
+	f.useControlledHcLaunches(t)
+	setReleaseHcKind(t, f, "pi")
+	addReleaseHcReport(t, f, false)
+	launch := addManagedPiChannel(t, f, "t7")
+	log := answerManagedPiRequests(t, launch, []string{"refused"}, false)
+	shortManagedBounds(f)
+	var attempts int64
+	real := piCloseRequest
+	piCloseRequest = func(ctx context.Context, req *pishutdown.Launch, terminal string) (pishutdown.Outcome, error) {
+		if atomic.AddInt64(&attempts, 1) == 1 {
+			out, err := real(ctx, req, terminal)
+			// After the refusal the reload must fail: the index entry for
+			// the roster row is unreadable, so the retry is skipped.
+			if writeErr := os.WriteFile(soh810IndexEntryPath(f.sd, "t7"), []byte("{"), 0600); writeErr != nil {
+				t.Errorf("corrupt the launch index: %v", writeErr)
+			}
+			return out, err
+		}
+		return real(ctx, req, terminal)
+	}
+	t.Cleanup(func() { piCloseRequest = real })
+	code, _, errText := f.run(t, "worker", "--close")
+	if err := log.err(); err != nil {
+		t.Fatalf("receipt watcher failed: %v", err)
+	}
+	if code != 4 || !strings.Contains(errText, "refused") {
+		t.Fatalf("code=%d stderr=%s, want the refused failure", code, errText)
+	}
+	if !strings.Contains(errText, "Pi was busy or its session changed") {
+		t.Fatalf("stderr=%q lacks the refusal cause", errText)
+	}
+	if got := atomic.LoadInt64(&attempts); got != 1 {
+		t.Fatalf("issued %d requests after a reload failure, want none retried (1); an original-launch fallback mutant must fail here", got)
+	}
+	if core.RosterLine(f.sd, "worker") == "" {
+		t.Fatal("roster row removed on a reload failure")
+	}
+	if kills := hcCallIndexes(f.hcCalls(t), []string{"kill", "t7"}); len(kills) != 0 {
+		t.Fatalf("reload-failure close must not kill: %v", kills)
+	}
+	if rms := hcCallIndexes(f.hcCalls(t), []string{"rm", "t7"}); len(rms) != 0 {
+		t.Fatalf("reload-failure close must not remove: %v", rms)
 	}
 	f.assertHcNeverTouchedHerdr(t)
 }
