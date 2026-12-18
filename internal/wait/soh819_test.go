@@ -265,6 +265,7 @@ func TestSoh819RealFrameCaptures(t *testing.T) {
 		{"pi scrolled before", filepath.Join("..", "cli", "testdata", "pi-compact-scrolled-before.txt")},
 		{"pi scrolled after", filepath.Join("..", "cli", "testdata", "pi-compact-scrolled-after.txt")},
 		{"peer codex history evidence", filepath.Join("..", "peer", "testdata", "evidence-rc11-codex-history.txt")},
+		{"peer codex rc12 after evidence", filepath.Join("..", "peer", "testdata", "evidence-rc12-pinar-codex-after.txt")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := os.ReadFile(tc.path)
@@ -388,5 +389,21 @@ func TestSoh819IdleAlertCarriesCommandHint(t *testing.T) {
 	}
 	if strings.Contains(out, "/data") || strings.Contains(out, "/backup") {
 		t.Fatalf("arguments leaked in %q", out)
+	}
+}
+
+func TestSoh819LeadingWhitespaceBeforeTheProgram(t *testing.T) {
+	// Third review F1: extra spacing after the row marker still names the
+	// program.
+	for _, frame := range []string{
+		"$   rsync -a /a /b\n",
+		"$ \trsync -a /a /b\n",
+		"⏺ Bash(  rsync -a /a /b)\n",
+		"• Ran   rsync -a /a /b\n",
+		"• Running \t rsync -a /a /b\n",
+	} {
+		if got, want := visibleCommandHint(frame), "; last visible command: rsync (read the terminal for its arguments)"; got != want {
+			t.Fatalf("frame %q: hint = %q, want %q", frame, got, want)
+		}
 	}
 }

@@ -2874,6 +2874,7 @@ func commandRowText(line string) (string, bool) {
 // tokens: a Unicode space rune (U+0085 and friends) inside a token makes the
 // token unprintable, so the row gives no hint.
 func commandProgramName(cmd string) string {
+	cmd = strings.TrimLeft(cmd, " \t\n\r\v\f")
 	token := cmd
 	if i := strings.IndexAny(cmd, " \t\n\r\v\f"); i >= 0 {
 		token = cmd[:i]
