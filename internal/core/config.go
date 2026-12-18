@@ -1380,14 +1380,13 @@ func ProjectConfigRoot(env platform.Env, cwd string) string {
 func ProjectConfigSkillRefusal(env platform.Env, cwd string) (string, string) {
 	dest := ProjectConfigPath(env, cwd)
 	dir := filepath.Dir(dest)
-	// The config-holding checkout root is checked first so the refusal names
-	// the same directory as before SOH-813 (the project root, not .agents).
-	if root := filepath.Dir(dir); root != dir {
-		if skill := StatePathInSkill(env, root); skill != "" {
+	if skill := StatePathInSkill(env, dir); skill != "" {
+		// The decision is the destination directory's; the refusal names the
+		// config-holding checkout root when that root is itself inside the
+		// skill, as before SOH-813 (the project root, not its .agents).
+		if root := filepath.Dir(dir); root != dir && StatePathInSkill(env, root) != "" {
 			return skill, root
 		}
-	}
-	if skill := StatePathInSkill(env, dir); skill != "" {
 		return skill, dir
 	}
 	if target, err := platform.WriteTarget(dest); err == nil && target != dest {
