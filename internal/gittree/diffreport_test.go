@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -624,4 +625,83 @@ func soh654SamePath(a, b string) bool {
 		return strings.EqualFold(a, b)
 	}
 	return a == b
+}
+
+// soh815QuotedRE is the brief grammar's backticked span (the product's
+// diffTokenRE), so the table below feeds OwnedQuotedPaths the same token list
+// every reader builds from the item line.
+var soh815QuotedRE = regexp.MustCompile("`([^`\r\n]+)`")
+
+func soh815QuotedTokens(item string) []string {
+	matches := soh815QuotedRE.FindAllStringSubmatch(item, -1)
+	tokens := make([]string, 0, len(matches))
+	for _, m := range matches {
+		tokens = append(tokens, m[1])
+	}
+	return tokens
+}
+
+// soh815Bulletless drops the Owned list marker of one item line.
+func soh815Bulletless(line string) string {
+	return regexp.MustCompile(`^\s*(?:[-+*]|[0-9]+[.)])\s+`).ReplaceAllString(line, "")
+}
+
+// soh815SamePaths compares two path lists by value: the readers return an
+// empty non-nil slice for an item that names no path, and the table writes nil.
+func soh815SamePaths(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestSoh815LoneBacktickedTokenNeedsNoSpace pins SOH-815 [E1]: the
+// single-token exception of OwnedQuotedPaths keeps a bare root name (Makefile,
+// README) and drops a prose phrase, because a token that holds whitespace is
+// text and not a name. The rule is the shared one, so the same table pins the
+// token reader, the lint warning channel and the scope declaration the audit
+// and the slice-size counter read.
+func TestSoh815LoneBacktickedTokenNeedsNoSpace(t *testing.T) {
+	cases := []struct {
+		name string
+		item string
+		want []string
+	}{
+		{"bare root name keeps counting", "- `Makefile`", []string{"Makefile"}},
+		{"bare README keeps counting", "- `README`", []string{"README"}},
+		{"identifier alone keeps counting", "- `ai.openChat`", []string{"ai.openChat"}},
+		{"prose phrase owns nothing", "- `ask the owner`", nil},
+		{"tab is whitespace", "- `ask\tthe owner`", nil},
+		{"non-breaking space is whitespace", "- `ask\u00a0the owner`", nil},
+		{"pure tab is whitespace", "- `ask\ttheowner`", nil},
+		{"pure non-breaking space is whitespace", "- `ask\u00a0theowner`", nil},
+		{"padding is whitespace", "- ` Makefile `", nil},
+		{"a spaced path stays a path", "- `my file.ts`", []string{"my file.ts"}},
+		{"a real path beside prose", "- `go.mod`, only in `ai.openChat`", []string{"go.mod"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			item := strings.TrimSpace(soh815Bulletless(tc.item))
+			tokens := soh815QuotedTokens(tc.item)
+			if got := gittree.OwnedQuotedPaths(item, tokens, "", nil); !soh815SamePaths(got, tc.want) {
+				t.Errorf("OwnedQuotedPaths(%q) = %q, want %q", item, got, tc.want)
+			}
+			if got := gittree.OwnedItemPathsAnchored(item, tokens, "", nil); !soh815SamePaths(got, tc.want) {
+				t.Errorf("OwnedItemPathsAnchored(%q) = %q, want %q", item, got, tc.want)
+			}
+			declares := len(tc.want) > 0
+			// The lint warning channel: an item that names no path warns.
+			if messages := gittree.OwnedItemLintMessagesAnchored([]string{tc.item}, ""); (len(messages) == 0) != declares {
+				t.Errorf("OwnedItemLintMessagesAnchored(%q) = %q, want %v a warning", tc.item, messages, !declares)
+			}
+			if got := gittree.OwnedSectionDeclaresScopeAnchored([]string{tc.item}, ""); got != declares {
+				t.Errorf("OwnedSectionDeclaresScopeAnchored(%q) = %t, want %t", tc.item, got, declares)
+			}
+		})
+	}
 }

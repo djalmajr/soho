@@ -333,6 +333,10 @@ const (
 // the line and whether the line is content for the scanners. Fence markers
 // and section openers are not content; every other line, including a heading
 // that closes a section, still is, so marker classification is unchanged.
+// scanLine is the line with every HTML comment span masked by behaviorHidden:
+// the text the finding recognizer reads, empty when a comment carries the
+// whole line. hiddenLine keeps the line-level view the other scans use —
+// true for every line a comment was open on when it started.
 type sectionWalker struct {
 	inFence    bool
 	fenceChar  byte
@@ -341,18 +345,24 @@ type sectionWalker struct {
 	inListItem bool
 	section    reportSection
 	hiddenLine bool
+	scanLine   string
 }
 
 func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 	w.hiddenLine = false
+	w.scanLine = ""
 	// The HTML comment state is tracked before fences (SOH-491): a fence
 	// opener inside a comment that later closes hides nothing, so no fence
 	// opens while a comment is open.
 	if w.inComment {
 		w.hiddenLine = true
-		if strings.Contains(raw, "-->") {
-			w.inComment = false
-		}
+		// The comment hides only its own span: what follows its close on
+		// this line is visible again, and the line stays hidden when the
+		// comment runs past it.
+		// One span transition gives both the masked line and the comment
+		// state after it (SOH-816 review round 3 F1): a later "<!--" on the
+		// closing line can open a new comment.
+		w.scanLine, w.inComment = commentSpan(raw, true)
 		return w.section, true
 	}
 	if open := fenceOpen.FindStringSubmatch(raw); !w.inFence && open != nil {
@@ -365,10 +375,8 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 		}
 		return w.section, false
 	}
-	if at := strings.Index(raw, "<!--"); at >= 0 && !strings.Contains(raw[at+4:], "-->") {
-		w.inComment = true
-	}
 	line := strings.TrimRight(raw, "\r")
+	w.scanLine, w.inComment = commentSpan(line, false)
 	if strings.TrimSpace(line) == "" {
 		w.inListItem = false
 		return w.section, true
@@ -405,6 +413,61 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 		w.inListItem = false
 	}
 	return w.section, true
+}
+
+// commentMaskedLine returns line with every HTML comment span replaced by
+// behaviorHidden, following every transition in order: a comment that opens
+// and closes on one line hides only its own delimiters and text, several
+// comments on one line each hide their own span, and a comment that opens
+// without closing hides the rest of the line. inComment reports a comment
+// that was already open when the line started, so the text up to its close
+// is hidden too. A stray "-->" with no open comment is literal text, and so
+// is a "<!--" the fence rules never reach: the walker's own comment rule.
+func commentMaskedLine(line string, inComment bool) string {
+	masked, _ := commentSpan(line, inComment)
+	return masked
+}
+
+// commentSpan is commentMaskedLine plus the comment state at the end of the
+// line: true when a comment is still open. Every hidden span, including the
+// carried prefix up to its close, is replaced by behaviorHidden, so text
+// after a carried close never starts the scanned line (SOH-816 review round
+// 3 F1).
+func commentSpan(line string, inComment bool) (string, bool) {
+	if !inComment && !strings.Contains(line, "<!--") {
+		return line, false
+	}
+	var out strings.Builder
+	out.Grow(len(line))
+	hidden, i := inComment, 0
+	for i < len(line) {
+		if hidden {
+			end := strings.Index(line[i:], "-->")
+			if end < 0 {
+				out.WriteString(strings.Repeat(string(rune(behaviorHidden)), len(line)-i))
+				return out.String(), true
+			}
+			out.WriteString(strings.Repeat(string(rune(behaviorHidden)), end+3))
+			i += end + 3
+			hidden = false
+			continue
+		}
+		open := strings.Index(line[i:], "<!--")
+		if open < 0 {
+			out.WriteString(line[i:])
+			return out.String(), false
+		}
+		open += i
+		out.WriteString(line[i:open])
+		close := strings.Index(line[open+4:], "-->")
+		if close < 0 {
+			out.WriteString(strings.Repeat(string(rune(behaviorHidden)), len(line)-open))
+			return out.String(), true
+		}
+		i = open + 4 + close + 3
+		out.WriteString(strings.Repeat(string(rune(behaviorHidden)), i-open))
+	}
+	return out.String(), false
 }
 
 // OutsideRuledOutFlags reports, for each line of strings.Split(text, "\n"),
@@ -652,7 +715,9 @@ func matchLayerResult(rest string) (result, reason string, ok bool) {
 	return "", "", false
 }
 
-// layerRefusalReason diagnoses only recognizable invalid layer lines.
+// layerRefusalReason diagnoses only recognizable invalid layer lines. An
+// unknown result word names the token the line was read with, so the warning
+// quotes what the report actually wrote; every other refusal keeps its reason.
 func layerRefusalReason(line string) string {
 	if anyItemState.MatchString(lowerASCII(line)) {
 		return "an item state does not belong on a layer line"
@@ -683,9 +748,38 @@ func layerRefusalReason(line string) string {
 				return "no reason after FAIL/NOT RUN/BLOCKED"
 			}
 		}
+		if token := refusalToken(rest); token != "" {
+			return "unknown result word '" + token + "'"
+		}
 		return "unknown result word"
 	}
 	return ""
+}
+
+// refusalToken is the token a refused layer line was read with: the first
+// word of the text after the layer name, split on any Unicode space (the
+// ASCII space and tab included, so NBSP, U+2003, U+0085 and the vertical
+// tab end the token too). The line's own text goes into the warning, so
+// every rune that is not printable — the C0 controls, DEL and the C1 range
+// included — is replaced with '?', and the token is cut to 40 runes; it is
+// empty when there is no token, and the refusal then stays the plain
+// "unknown result word".
+func refusalToken(rest string) string {
+	token := rest
+	if i := strings.IndexFunc(token, unicode.IsSpace); i >= 0 {
+		token = token[:i]
+	}
+	out := make([]rune, 0, len(token))
+	for _, r := range token {
+		if !unicode.IsPrint(r) {
+			r = '?'
+		}
+		out = append(out, r)
+		if len(out) == 40 {
+			break
+		}
+	}
+	return string(out)
 }
 
 // layerReasonOK holds when the reason names something: at least one letter

@@ -22,8 +22,8 @@ func TestLayersPeriodAndRefusalReasons(t *testing.T) {
 	}{
 		{"- gravito/go-vet: PASS.", "", 1},
 		{"- gravito/go-vet: PASS. [done]", "an item state does not belong on a layer line", 0},
-		{"- unit: PASSED", "unknown result word", 0},
-		{"- unit: PASS!", "unknown result word", 0},
+		{"- unit: PASSED", "unknown result word 'PASSED'", 0},
+		{"- unit: PASS!", "unknown result word 'PASS!'", 0},
 		{"- unit: FAIL:", "no reason after FAIL/NOT RUN/BLOCKED", 0},
 		{"- unit: NOT RUN", "no reason after FAIL/NOT RUN/BLOCKED", 0},
 		{"- unit: BLOCKED: ...", "no reason after FAIL/NOT RUN/BLOCKED", 0},
