@@ -729,3 +729,25 @@ func TestHandoffHelp(t *testing.T) {
 		t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 	}
 }
+
+// TestSoh814HandoffWakeAgentsSkipOwnerLine: a wake record written since
+// SOH-814 starts with its owner line, which is metadata, never an agent, so
+// a handoff lists and rearms only the agents.
+func TestSoh814HandoffWakeAgentsSkipOwnerLine(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{"owned": "owner t1\nworker1\nworker2\n", "legacy": "worker1\n"} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := handoffWakeAgents(filepath.Join(dir, "owned")); strings.Join(got, ",") != "worker1,worker2" {
+		t.Fatalf("owned record agents=%q, want worker1,worker2", got)
+	}
+	if got := handoffWakeAgents(filepath.Join(dir, "legacy")); strings.Join(got, ",") != "worker1" {
+		t.Fatalf("legacy record agents=%q, want worker1", got)
+	}
+	if got := handoffWakeAgents(filepath.Join(dir, "missing")); got != nil {
+		t.Fatalf("missing record agents=%q, want nil", got)
+	}
+}

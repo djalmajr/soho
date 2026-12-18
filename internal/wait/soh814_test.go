@@ -4,8 +4,11 @@ package wait
 // another final state (blocked, failed submission, settled without a report)
 // arms it anyway with one stderr warning naming the agent and its state, and
 // the next plain arm carries the still-pending agents of a wake Core no
-// longer reports live, exactly like a live wake's. The fake hc and the fake
-// terminal.run stand in for Core; no real terminal is killed.
+// longer reports live, exactly like a live wake's. Correction round 1 answers
+// the review: a fired record is read for the carry only when its owner line
+// names the caller reading (F1), and the settled warning prints only after a
+// successful arm, naming only the agents the new child watches (F2). The fake
+// hc and the fake terminal.run stand in for Core; no real terminal is killed.
 
 import (
 	"fmt"
@@ -144,7 +147,7 @@ func TestSoh814SettledWarningNamesAgentOnce(t *testing.T) {
 	f := newWakeFixture(t, conn, []string{"a1", "a3"},
 		fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[]}`},
 		notFoundRule(name))
-	writeWakeRecord(t, f, "t8", "a1\n")
+	writeWakeRecord(t, f, "t8", "owner t1\na1\n")
 	soh814WriteWaitFile(t, f, "a1", "blocked", "")
 	code, msg, out, stderr := f.cmd(t, "a1", "a3", "--wake", "--timeout", "600000")
 	if code != 0 || msg != "" {
@@ -162,8 +165,9 @@ func TestSoh814SettledWarningNamesAgentOnce(t *testing.T) {
 	}
 }
 
-// E2: a wake Core no longer reports live has already fired — the next plain
-// arm drops its record without a kill and carries its still-rostered pending
+// E2: a wake Core no longer reports live has already fired — the caller's
+// own fired record (its owner line names t1, the caller) makes the next plain
+// arm drop the record without a kill and carry its still-rostered pending
 // agent exactly like a live wake's: carried names it, replaced stays empty.
 func TestSoh814CarriesFiredWakePendingAgents(t *testing.T) {
 	conn := newWakeRPCConn(wakeRPCRun)
@@ -171,7 +175,7 @@ func TestSoh814CarriesFiredWakePendingAgents(t *testing.T) {
 	f := newWakeFixture(t, conn, []string{"a1", "a2", "a3"},
 		fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[]}`},
 		notFoundRule(name))
-	writeWakeRecord(t, f, "t8", "a1\n")
+	writeWakeRecord(t, f, "t8", "owner t1\na1\n")
 	code, msg, out, stderr := f.cmd(t, "a3", "--wake", "--timeout", "600000")
 	if code != 0 || msg != "" {
 		t.Fatalf("code=%d msg=%q stderr=%q", code, msg, stderr)
@@ -211,7 +215,7 @@ func TestSoh814FiredCarrySkipsGoneAndComplete(t *testing.T) {
 	f := newWakeFixture(t, conn, []string{"a1", "a2", "a3"},
 		fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[]}`},
 		notFoundRule(WakeName([]string{"a3"})))
-	writeWakeRecord(t, f, "t8", "a1\na2\n")
+	writeWakeRecord(t, f, "t8", "owner t1\na1\na2\n")
 	core.RosterRemove(f.sd, "a2")
 	report := writeCurrentReport(t, f, "a1", wakeCarryCompleteBody)
 	code, msg, out, stderr := f.cmd(t, "a3", "--wake", "--timeout", "600000")
@@ -251,7 +255,7 @@ func TestSoh814FiredCarryAfterLiveStops(t *testing.T) {
 	rules = append(rules, hcCloseRules("t9")...)
 	f := newWakeFixture(t, conn, []string{"a1", "a2", "a3"}, rules...)
 	writeWakeRecord(t, f, "t9", "a2\n")
-	writeWakeRecord(t, f, "t8", "a1\n")
+	writeWakeRecord(t, f, "t8", "owner t1\na1\n")
 	code, msg, out, stderr := f.cmd(t, "a3", "--wake", "--timeout", "600000")
 	if code != 0 || msg != "" {
 		t.Fatalf("code=%d msg=%q stderr=%q", code, msg, stderr)
@@ -263,8 +267,8 @@ func TestSoh814FiredCarryAfterLiveStops(t *testing.T) {
 	if got := stringsOf(arm["replaced"]); !reflect.DeepEqual(got, []string{"t9"}) {
 		t.Fatalf("replaced=%v, want [t9] (line %v)", got, arm)
 	}
-	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t9")); err != nil || string(data) != "a3\na2\na1\n" {
-		t.Fatalf("new record=%q err=%v, want a3\\na2\\na1 under the child's address t9", data, err)
+	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t9")); err != nil || string(data) != "owner t1\na3\na2\na1\n" {
+		t.Fatalf("new record=%q err=%v, want owner t1\\na3\\na2\\na1 under the child's address t9", data, err)
 	}
 }
 
@@ -319,7 +323,7 @@ func TestSoh814SettledWarningNamesCarriedAgent(t *testing.T) {
 	f := newWakeFixture(t, conn, []string{"a1", "a3"},
 		fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[]}`},
 		notFoundRule(name))
-	writeWakeRecord(t, f, "t8", "a1\n")
+	writeWakeRecord(t, f, "t8", "owner t1\na1\n")
 	soh814WriteWaitFile(t, f, "a1", "submit-failed", fmt.Sprintf("123 %s -\n", strings.Repeat("b", 64)))
 	code, msg, out, stderr := f.cmd(t, "a3", "--wake", "--timeout", "600000")
 	if code != 0 || msg != "" {
@@ -353,4 +357,246 @@ func TestSoh814AddPathWarnsRequestedAgent(t *testing.T) {
 	if _, ok := wakeJSON(t, out)["carried"]; ok {
 		t.Fatalf("--add line carries: %q", out)
 	}
+}
+
+// Review F1.1: a fired record owned by another caller is not carried and its
+// agents do not appear in `carried`; the record is still dropped exactly when
+// the baseline dropped it, and no terminal is closed for it. The owner match
+// is the exact terminal address: an owner that only prefixes the caller's is
+// another owner too.
+func TestSoh814FiredRecordOfAnotherCallerNotCarried(t *testing.T) {
+	for _, tc := range []struct{ name, owner string }{
+		{"other terminal", "t2"},
+		{"owner prefixes the caller", "t1x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newWakeRPCConn(wakeRPCRun)
+			f := newWakeFixture(t, conn, []string{"a1", "a3"},
+				fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[]}`},
+				notFoundRule(WakeName([]string{"a3"})))
+			writeWakeRecord(t, f, "t8", "owner "+tc.owner+"\na1\n")
+			code, msg, out, _ := f.cmd(t, "a3", "--wake", "--timeout", "600000")
+			if code != 0 || msg != "" {
+				t.Fatalf("code=%d msg=%q out=%q", code, msg, out)
+			}
+			arm := wakeJSON(t, out)
+			if _, ok := arm["carried"]; ok {
+				t.Fatalf("arm line carried %v, want the other caller's agent dropped (line %v)", arm["carried"], arm)
+			}
+			if got := stringsOf(arm["agents"]); !reflect.DeepEqual(got, []string{"a3"}) {
+				t.Fatalf("agents=%v, want [a3] (line %v)", got, arm)
+			}
+			for _, arg := range stringsOf(conn.runs(t)[0]["argv"]) {
+				if arg == "a1" {
+					t.Fatalf("child argv=%v, want a1 not carried", conn.runs(t)[0]["argv"])
+				}
+			}
+			if _, err := os.Stat(filepath.Join(f.sd, "wakes", "t8")); !os.IsNotExist(err) {
+				t.Fatalf("fired record remains: %v", err)
+			}
+			assertNoClose(t, f)
+		})
+	}
+}
+
+// Review F1.2: a fired record without an owner line — written by an older
+// binary — contributes no agents; it is still dropped as the baseline dropped
+// it.
+func TestSoh814FiredRecordWithoutOwnerNotCarried(t *testing.T) {
+	conn := newWakeRPCConn(wakeRPCRun)
+	f := newWakeFixture(t, conn, []string{"a1", "a3"},
+		fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[]}`},
+		notFoundRule(WakeName([]string{"a3"})))
+	writeWakeRecord(t, f, "t8", "a1\n")
+	code, msg, out, _ := f.cmd(t, "a3", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q out=%q", code, msg, out)
+	}
+	arm := wakeJSON(t, out)
+	if _, ok := arm["carried"]; ok {
+		t.Fatalf("arm line carried %v, want an unowned record to contribute none (line %v)", arm["carried"], arm)
+	}
+	if got := stringsOf(arm["agents"]); !reflect.DeepEqual(got, []string{"a3"}) {
+		t.Fatalf("agents=%v, want [a3] (line %v)", got, arm)
+	}
+	if _, err := os.Stat(filepath.Join(f.sd, "wakes", "t8")); !os.IsNotExist(err) {
+		t.Fatalf("fired record remains: %v", err)
+	}
+	assertNoClose(t, f)
+}
+
+// Review F1 boundary: a record whose first line is malformed — `owner ` with
+// no address — contributes no agents on the fired path and is dropped.
+func TestSoh814FiredRecordMalformedOwnerDropped(t *testing.T) {
+	conn := newWakeRPCConn(wakeRPCRun)
+	f := newWakeFixture(t, conn, []string{"a1", "a3"},
+		fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[]}`},
+		notFoundRule(WakeName([]string{"a3"})))
+	writeWakeRecord(t, f, "t8", "owner \na1\n")
+	code, msg, out, _ := f.cmd(t, "a3", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q out=%q", code, msg, out)
+	}
+	arm := wakeJSON(t, out)
+	if _, ok := arm["carried"]; ok {
+		t.Fatalf("arm line carried %v, want a malformed owner line to contribute none (line %v)", arm["carried"], arm)
+	}
+	if _, err := os.Stat(filepath.Join(f.sd, "wakes", "t8")); !os.IsNotExist(err) {
+		t.Fatalf("fired record remains: %v", err)
+	}
+}
+
+// Review F1.4: the caller's own live record is still read and carried with
+// the owner line skipped — in the carry, and in the handoff's StopCallerWakes,
+// which answers the record's agents without a roster filter.
+func TestSoh814LiveRecordOwnerLineSkipped(t *testing.T) {
+	t.Run("carry", func(t *testing.T) {
+		name := WakeName([]string{"a3", "a1"})
+		conn := newWakeRPCConn(wakeRPCRun)
+		rules := []fakecli.Rule{
+			{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[{"address":"t9","name":"wake-a1","state":"live","parent":"t1"}]}`},
+			notFoundRule(name),
+		}
+		rules = append(rules, hcCloseRules("t9")...)
+		f := newWakeFixture(t, conn, []string{"a1", "a3"}, rules...)
+		writeWakeRecord(t, f, "t9", "owner t1\na1\n")
+		code, msg, out, stderr := f.cmd(t, "a3", "--wake", "--timeout", "600000")
+		if code != 0 || msg != "" {
+			t.Fatalf("code=%d msg=%q stderr=%q", code, msg, stderr)
+		}
+		arm := wakeJSON(t, out)
+		if got := stringsOf(arm["carried"]); !reflect.DeepEqual(got, []string{"a1"}) {
+			t.Fatalf("carried=%v, want [a1] (line %v)", got, arm)
+		}
+		if got := stringsOf(arm["agents"]); !reflect.DeepEqual(got, []string{"a3", "a1"}) {
+			t.Fatalf("agents=%v, want [a3 a1] (line %v)", got, arm)
+		}
+		for _, arg := range stringsOf(conn.runs(t)[0]["argv"]) {
+			if arg == "owner" || arg == "t1" {
+				t.Fatalf("child argv=%v, want the owner line not carried", conn.runs(t)[0]["argv"])
+			}
+		}
+	})
+	t.Run("handoff agents", func(t *testing.T) {
+		f := newHcWakeFixture(t, "1", "none")
+		plantWakeRecord(t, f.sd, "t9", "owner t1\nw1\nw2\n")
+		f.installHc(t,
+			fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[{"address":"t9","name":"wake-w1","state":"live","parent":"t1"}]}`},
+			fakecli.Rule{Argv: []string{"kill", "t9", "--json"}},
+			fakecli.Rule{Argv: []string{"rm", "t9", "--json"}},
+		)
+		terminals, agents, err := StopCallerWakes(wakeServices(f.env), "t1", f.sd)
+		if err != nil {
+			t.Fatalf("StopCallerWakes: %v", err)
+		}
+		if !reflect.DeepEqual(terminals, []string{"t9"}) {
+			t.Fatalf("terminals=%v, want [t9]", terminals)
+		}
+		if !reflect.DeepEqual(agents, []string{"w1", "w2"}) {
+			t.Fatalf("agents=%v, want [w1 w2] (the owner line is metadata, not an agent)", agents)
+		}
+	})
+}
+
+// Review F2.1: a failed listing exits 4 before anything is armed, and prints
+// no settled warning — plain and --add alike.
+func TestSoh814NoSettledWarningWhenListingFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		wantMsg string
+	}{
+		{"plain", []string{"w1", "--wake", "--timeout", "600000"}, "could not stop previous wakes"},
+		{"add", []string{"w1", "--wake", "--add"}, "could not check existing wakes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newWakeRPCConn(wakeRPCRun)
+			f := newWakeFixture(t, conn, []string{"w1"},
+				fakecli.Rule{Argv: []string{"ls", "--json"}, Code: 1, Stderr: `{"error":{"kind":"internal","message":"boom"}}`},
+				notFoundRule("wake-w1"))
+			soh814WriteWaitFile(t, f, "w1", "blocked", "")
+			code, msg, out, stderr := f.cmd(t, tc.argv...)
+			if code != 4 || !strings.Contains(msg, tc.wantMsg) {
+				t.Fatalf("code=%d msg=%q out=%q, want exit 4 naming %q", code, msg, out, tc.wantMsg)
+			}
+			if strings.Contains(stderr, "already reached a final state") {
+				t.Fatalf("warning claims an arm after the listing failed; stderr=%q", stderr)
+			}
+			if len(conn.runs(t)) != 0 {
+				t.Fatalf("runs=%v, want no child", conn.runs(t))
+			}
+		})
+	}
+}
+
+// Review F2.2: a failed terminal.run exits 4 and prints no settled warning.
+func TestSoh814NoSettledWarningWhenChildStartFails(t *testing.T) {
+	conn := newWakeRPCConn(`{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no room","data":{"kind":"other"}}}`)
+	f := newWakeFixture(t, conn, []string{"w1"}, notFoundRule("wake-w1"))
+	soh814WriteWaitFile(t, f, "w1", "blocked", "")
+	code, msg, out, stderr := f.cmd(t, "w1", "--wake", "--timeout", "600000")
+	if code != 4 || !strings.Contains(msg, "could not start its child terminal") {
+		t.Fatalf("code=%d msg=%q out=%q, want exit 4 naming the failed start", code, msg, out)
+	}
+	if strings.Contains(stderr, "already reached a final state") {
+		t.Fatalf("warning claims an arm after terminal.run failed; stderr=%q", stderr)
+	}
+}
+
+// Review F2.3: an --add arm whose agent is already covered prints no settled
+// warning; when only some agents are covered, the warning names only the
+// agents the new child actually watches.
+func TestSoh814NoSettledWarningForCoveredAddAgent(t *testing.T) {
+	t.Run("covered only", func(t *testing.T) {
+		conn := newWakeRPCConn(wakeRPCRun)
+		live := `{"terminals":[{"address":"t9","name":"wake-w1","state":"live","parent":"t1"}]}`
+		f := newWakeFixture(t, conn, []string{"w1"},
+			fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: live},
+			notFoundRule("wake-w1"))
+		writeWakeRecord(t, f, "t9", "w1\n")
+		soh814WriteWaitFile(t, f, "w1", "blocked", "")
+		code, msg, out, stderr := f.cmd(t, "w1", "--wake", "--add", "--timeout", "600000")
+		if code != 0 || msg != "" || out != "" {
+			t.Fatalf("code=%d msg=%q out=%q, want the covered answer", code, msg, out)
+		}
+		if !strings.Contains(stderr, "already armed (t9)") {
+			t.Fatalf("stderr=%q, want the already-armed line", stderr)
+		}
+		if strings.Contains(stderr, "already reached a final state") {
+			t.Fatalf("warning claims an arm for a covered agent; stderr=%q", stderr)
+		}
+		if len(conn.runs(t)) != 0 {
+			t.Fatalf("runs=%v, want none", conn.runs(t))
+		}
+	})
+	t.Run("covered and open", func(t *testing.T) {
+		conn := newWakeRPCConn(`{"jsonrpc":"2.0","id":2,"result":{"address":"t10"}}`)
+		live := `{"terminals":[{"address":"t9","name":"wake-w1","state":"live","parent":"t1"}]}`
+		f := newWakeFixture(t, conn, []string{"w1", "w2"},
+			fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: live},
+			notFoundRule("wake-w2"))
+		writeWakeRecord(t, f, "t9", "w1\n")
+		soh814WriteWaitFile(t, f, "w1", "blocked", "")
+		soh814WriteWaitFile(t, f, "w2", "blocked", "")
+		code, msg, out, stderr := f.cmd(t, "w1", "w2", "--wake", "--add", "--timeout", "600000")
+		if code != 0 || msg != "" {
+			t.Fatalf("code=%d msg=%q out=%q", code, msg, out)
+		}
+		if !strings.Contains(stderr, soh814Warning("w2", "blocked")) {
+			t.Fatalf("stderr=%q, want w2's warning (the open agent the child watches)", stderr)
+		}
+		if strings.Contains(stderr, soh814Warning("w1", "blocked")) {
+			t.Fatalf("stderr=%q, want no settled warning for w1 (covered by t9)", stderr)
+		}
+		if !strings.Contains(stderr, "already armed (t9)") {
+			t.Fatalf("stderr=%q, want the already-armed line for the covered agent", stderr)
+		}
+		arm := wakeJSON(t, out)
+		if got := stringsOf(arm["agents"]); !reflect.DeepEqual(got, []string{"w2"}) {
+			t.Fatalf("agents=%v, want [w2] (line %v)", got, arm)
+		}
+		if _, ok := arm["carried"]; ok {
+			t.Fatalf("--add line carries: %v", arm)
+		}
+	})
 }

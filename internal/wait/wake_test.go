@@ -464,9 +464,9 @@ func TestWakeMembershipReconciliation(t *testing.T) {
 			}
 			record := filepath.Join(f.sd, "wakes", "t9")
 			data, err := os.ReadFile(record)
-			wantRecord := "w1\n"
+			wantRecord := "owner t1\nw1\n"
 			if tc.name == "hashed membership" {
-				wantRecord = "w1\nw2\n"
+				wantRecord = "owner t1\nw1\nw2\n"
 			}
 			if err != nil || string(data) != wantRecord {
 				t.Fatalf("record=%q err=%v want %q", data, err, wantRecord)

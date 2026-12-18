@@ -103,15 +103,19 @@ func wakeChildArgs(agents []string, timeoutMs int64, anyDone bool, format string
 // watching (carried, in recorded order), together with the still-rostered
 // pending agents of the wakes Core no longer reports live — already fired,
 // so no terminal is stopped for them and only their records are dropped
-// (SOH-814); --add keeps the older reconciliation, skipping covered agents
-// and answering already-armed when none remain. An agent whose current
-// report is already complete is not armed: it is named already-complete and
-// the caller settles it with a foreground wait; when every agent is excluded
-// nothing is armed and no previous wake is stopped. An agent whose current
-// task already reached another final state — blocked, a failed submission or
-// settled without a report — is armed anyway (SOH-814: warn, never exclude)
-// with one stderr warning naming the agent and its state, so an --any wake
-// that fires at once is expected. A finished child of the caller with the new
+// (SOH-814); a fired record is read for the carry only when its owner line
+// names this caller (SOH-814 review F1); --add keeps the older reconciliation,
+// skipping covered agents and answering already-armed when none remain. An
+// agent whose current report is already complete is not armed: it is named
+// already-complete and the caller settles it with a foreground wait; when
+// every agent is excluded nothing is armed and no previous wake is stopped. An
+// agent whose current task already reached another final state — blocked, a
+// failed submission or settled without a report — is armed anyway (SOH-814:
+// warn, never exclude); the one stderr warning naming the agent and its state
+// prints once the child started and was recorded, and names only the agents
+// the child watches, so a failed listing, a failed start or a covered --add
+// agent print none (SOH-814 review F2). An --any wake that fires at once on
+// such an agent is expected. A finished child of the caller with the new
 // name is removed first, best effort; a live one makes the run answer
 // name_taken, reported as already-armed with nothing started.
 //
@@ -149,6 +153,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	agents = nil
 	workspaceEnv := derivedWorkspaceEnv(ctx, env, cwd)
 	alreadyComplete := make(map[string]bool)
+	settled := make(map[string]string)
 	for _, agent := range requested {
 		if report, complete := alreadyCompleteReport(sd, agent, ctx, workspaceEnv); complete {
 			alreadyComplete[agent] = true
@@ -158,8 +163,10 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 		// SOH-814: another final state already on record does not exclude
 		// the agent — the wake is armed anyway — but the caller hears it
 		// once on stderr, because an --any wake can end at once on it.
+		// Review F2: the warning is kept here and printed only after the
+		// arm succeeded, naming only the agents the new child watches.
 		if state := wakeSettledState(sd, agent, env); state != "" {
-			wakeSettledWarning(agent, state)
+			settled[agent] = state
 		}
 		agents = append(agents, agent)
 	}
@@ -209,12 +216,14 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	agents = remaining
 	// SOH-635: agents the replaced wakes were still watching ride along in
 	// the new wake instead of losing their watcher, and SOH-814 adds the
-	// pending agents of the wakes that already fired (their records were
-	// read before the drop). The roster filter is unwatchedWakeAgents'; a
-	// carried agent with an already complete report is excluded like a
-	// requested one, and the settled-state warning names it like a requested
-	// one. An agent already excluded above is covered by the requested set
-	// here, so it is never carried or named twice.
+	// pending agents of this caller's own wakes that already fired (their
+	// records were read before the drop, and only when the record's owner
+	// line names the caller — review F1). The roster filter is
+	// unwatchedWakeAgents'; a carried agent with an already complete report
+	// is excluded like a requested one, and the settled-state warning names
+	// it like a requested one — printed only after the arm succeeded
+	// (review F2). An agent already excluded above is covered by the
+	// requested set here, so it is never carried or named twice.
 	var carried []string
 	if !add {
 		for _, agent := range unwatchedWakeAgents(append(stopped.agents, stopped.fired...), requested, sd) {
@@ -224,7 +233,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 				continue
 			}
 			if state := wakeSettledState(sd, agent, env); state != "" {
-				wakeSettledWarning(agent, state)
+				settled[agent] = state
 			}
 			carried = append(carried, agent)
 		}
@@ -257,8 +266,16 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 		}
 		core.DieFriction(message, 4, "", "wait")
 	}
-	if err := recordWake(storage, rep.Value, agents); err != nil {
+	if err := recordWake(storage, rep.Value, caller, agents); err != nil {
 		core.DieFriction(fmt.Sprintf("wait: --wake started child '%s' but could not record its agents: %v; check it before arming again", rep.Value, err), 4, "", "wait")
+	}
+	// SOH-814 review F2: the settled-state warnings go out only after the
+	// child started and was recorded, and name only the agents this child
+	// watches — the final set, requested and carried together.
+	for _, agent := range agents {
+		if state, ok := settled[agent]; ok {
+			wakeSettledWarning(agent, state)
+		}
 	}
 	armLine := jsonjs.O("wake", "armed", "agents", stringsAny(agents), "terminal", rep.Value, "name", name, "timeout_ms", ms, "replaced", stringsAny(replaced))
 	if len(carried) > 0 {
@@ -380,11 +397,11 @@ func uncoveredWakeAgents(svc transport.Services, caller string, dir *os.Root, ag
 		if err != nil {
 			return nil, err
 		}
-		for _, agent := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
-			if agent != "" {
-				if _, exists := covered[agent]; !exists {
-					covered[agent] = name
-				}
+		// The owner line is record metadata, not an agent (SOH-814).
+		recordAgents, _ := wakeRecordLines(string(data))
+		for _, agent := range recordAgents {
+			if _, exists := covered[agent]; !exists {
+				covered[agent] = name
 			}
 		}
 	}
@@ -401,11 +418,11 @@ func uncoveredWakeAgents(svc transport.Services, caller string, dir *os.Root, ag
 
 // wakeStops is what a plain --wake stopped on this caller: the addresses
 // for the arming line and the agents those wakes recorded, in record order.
-// fired holds the agents the records Core no longer reports live named —
-// those wakes already fired, so no terminal was stopped for them and their
-// records are only dropped — which the new arm carries exactly like the
-// live ones (SOH-814). The live agents come first, each group in record
-// order.
+// fired holds the agents the records Core no longer reports live named that
+// name this caller as their owner — those wakes already fired, so no terminal
+// was stopped for them and their records are only dropped — which the new arm
+// carries exactly like the live ones (SOH-814). The live agents come first,
+// each group in record order.
 type wakeStops struct {
 	terminals []string
 	agents    []string
@@ -417,12 +434,15 @@ type wakeStops struct {
 // through the transport's Close, never a shell, and no terminal is chosen by
 // name. A recorded wake Core no longer reports live has already fired: its
 // record is read for its agents first (SOH-814 — the new arm carries the
-// still-pending ones like a live wake's) and then dropped; a live wake of
-// another parent, or a live child of the caller that is not recorded here,
-// is left completely alone. Every record read is of a regular file through
-// the confined root (an unreadable one, or any other kind of entry, is
-// dropped as before and contributes none); no worker status is ever probed
-// here.
+// still-pending ones like a live wake's) and then dropped; review F1 gates
+// the read on ownership: only a record whose owner line names this caller
+// contributes agents, a record without the line (an older binary's) or with
+// another owner contributes none, and every such record is still removed,
+// exactly as the baseline removed it. A live wake of another parent, or a
+// live child of the caller that is not recorded here, is left completely
+// alone. Every record read is of a regular file through the confined root (an
+// unreadable one, or any other kind of entry, is dropped as before and
+// contributes none); no worker status is ever probed here.
 func stopPreviousWakes(svc transport.Services, caller string, dir *os.Root) (wakeStops, error) {
 	snapshot, err := liveWakeSnapshot(svc, caller)
 	if err != nil {
@@ -448,12 +468,17 @@ func stopPreviousWakes(svc transport.Services, caller string, dir *os.Root) (wak
 		}
 		if !snapshot.live[name] {
 			// SOH-814: read the fired wake's agents before the record goes, so
-			// the new arm carries its still-pending agents. Only a regular
-			// file is read (the same bound as the live path); a symlink,
-			// directory or unreadable record contributes none and is dropped
-			// exactly as today.
+			// the new arm carries its still-pending agents. Review F1: only a
+			// record whose owner line names this caller contributes; an unowned
+			// or foreign record contributes none and is still dropped, as the
+			// baseline dropped it. Only a regular file is read (the same bound
+			// as the live path); a symlink, directory or unreadable record
+			// contributes none.
 			if info, statErr := dir.Lstat(name); statErr == nil && info.Mode().IsRegular() {
-				stopped.fired = append(stopped.fired, wakeRecordedAgents(dir, name, info)...)
+				agents, owner := wakeRecordedAgentsAndOwner(dir, name, info)
+				if owner != "" && owner == caller {
+					stopped.fired = append(stopped.fired, agents...)
+				}
 			}
 			if err := dir.Remove(name); err != nil {
 				return wakeStops{}, err
@@ -505,7 +530,17 @@ func StopCallerWakes(svc transport.Services, caller, stateDir string) (terminals
 	return stopped.terminals, stopped.agents, err
 }
 
-func recordWake(dir *os.Root, terminal string, agents []string) error {
+// recordWake writes the record of one armed wake under the child's terminal
+// address. Since SOH-814 review F1 the first line is the owner: the arming
+// caller's terminal address, so a fired record is read for the carry only
+// when it belongs to the caller reading it. Agent names never start with
+// `owner ` (roster names match [a-z][a-z0-9_-]{0,31} and hold no space), so
+// the line cannot be confused with an agent. A caller address that is not a
+// valid wake address (no HC_TERMINAL_ID) writes the record without the line:
+// an unowned record contributes no agents on the fired path, exactly like an
+// older binary's record, and the live path proves ownership by the caller's
+// live children, not by the line.
+func recordWake(dir *os.Root, terminal, caller string, agents []string) error {
 	if !validWakeAddress(terminal) {
 		return fmt.Errorf("invalid terminal address %q", terminal)
 	}
@@ -517,11 +552,18 @@ func recordWake(dir *os.Root, terminal string, agents []string) error {
 	if dir == nil {
 		return nil
 	}
+	var record strings.Builder
+	if validWakeAddress(caller) {
+		record.WriteString("owner " + caller + "\n")
+	}
+	for _, agent := range agents {
+		record.WriteString(agent + "\n")
+	}
 	f, err := dir.OpenFile(terminal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	_, writeErr := f.WriteString(strings.Join(agents, "\n") + "\n")
+	_, writeErr := f.WriteString(record.String())
 	closeErr := f.Close()
 	if writeErr != nil {
 		return writeErr
@@ -618,32 +660,71 @@ func wakeRearmCommand(agents []string, timeoutMs int64, anyDone bool) string {
 	return strings.Join(args, " ")
 }
 
-// wakeRecordedAgents reads the agents named in one wake record through the
-// confined root. It is deliberately lenient: an open, stat, identity or read
-// failure means the membership is unknown, contributes no agents and never
-// blocks the replacement of a record already proved to be this caller's.
-func wakeRecordedAgents(dir *os.Root, name string, info os.FileInfo) []string {
-	file, err := dir.Open(name)
-	if err != nil {
-		return nil
+// wakeRecordLines splits one wake record into its agents and its owner. The
+// first line is the owner (SOH-814 review F1): `owner <terminal>`, the arming
+// caller's address. A record without that line was written by an older binary
+// and has no owner; a first line that starts with `owner ` but names no
+// address is malformed and the record contributes no agents at all. Agent
+// names never start with `owner ` (roster names match
+// [a-z][a-z0-9_-]{0,31} and hold no space), so a real agent line is never
+// read as the owner line.
+// WakeRecordAgents returns the agents a wake record names, without its
+// owner line: the parser every reader of a record shares (SOH-814), so a
+// handoff never lists the owner line as an agent.
+func WakeRecordAgents(data string) []string {
+	agents, _ := wakeRecordLines(data)
+	return agents
+}
+
+func wakeRecordLines(data string) (agents []string, owner string) {
+	lines := strings.Split(strings.TrimSuffix(data, "\n"), "\n")
+	if len(lines) > 0 {
+		if rest, found := strings.CutPrefix(lines[0], "owner "); found {
+			if rest == "" {
+				return nil, ""
+			}
+			owner = rest
+			lines = lines[1:]
+		}
 	}
-	opened, statErr := file.Stat()
-	if statErr != nil || !os.SameFile(info, opened) {
-		_ = file.Close()
-		return nil
-	}
-	data, readErr := io.ReadAll(file)
-	_ = file.Close()
-	if readErr != nil {
-		return nil
-	}
-	agents := []string{}
-	for _, agent := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+	for _, agent := range lines {
 		if agent != "" {
 			agents = append(agents, agent)
 		}
 	}
+	return agents, owner
+}
+
+// wakeRecordedAgents reads the agents named in one wake record through the
+// confined root. It is deliberately lenient: an open, stat, identity or read
+// failure means the membership is unknown, contributes no agents and never
+// blocks the replacement of a record already proved to be this caller's. The
+// owner line is record metadata, not an agent, and is skipped: the live
+// path's ownership proof is the caller's live children, not the line.
+func wakeRecordedAgents(dir *os.Root, name string, info os.FileInfo) []string {
+	agents, _ := wakeRecordedAgentsAndOwner(dir, name, info)
 	return agents
+}
+
+// wakeRecordedAgentsAndOwner is the same confined read, also answering the
+// record's owner: the fired path carries the agents only when the owner is
+// the caller reading them (SOH-814 review F1).
+func wakeRecordedAgentsAndOwner(dir *os.Root, name string, info os.FileInfo) ([]string, string) {
+	file, err := dir.Open(name)
+	if err != nil {
+		return nil, ""
+	}
+	opened, statErr := file.Stat()
+	if statErr != nil || !os.SameFile(info, opened) {
+		_ = file.Close()
+		return nil, ""
+	}
+	data, readErr := io.ReadAll(file)
+	_ = file.Close()
+	if readErr != nil {
+		return nil, ""
+	}
+	return wakeRecordLines(string(data))
 }
 
 // wakeSettledState names the final state the agent's current task already

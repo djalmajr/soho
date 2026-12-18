@@ -123,7 +123,7 @@ func TestWakeReplaceNamesOnlyRosterAgents(t *testing.T) {
 			t.Fatalf("--add closed a terminal: %v", argv)
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t9")); err != nil || string(data) != "a3\na1\n" {
+	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t9")); err != nil || string(data) != "owner t1\na3\na1\n" {
 		t.Fatalf("first wake record=%q err=%v, want a3\\na1", data, err)
 	}
 }
@@ -169,7 +169,7 @@ func TestWakeReplaceUnreadableRecordStillReplaces(t *testing.T) {
 		if runs := conn.runs(t); len(runs) != 1 {
 			t.Fatalf("runs=%d, want one", len(runs))
 		}
-		if data, err := os.ReadFile(path); err != nil || string(data) != "a3\n" {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "owner t1\na3\n" {
 			t.Fatalf("new record=%q err=%v, want a3", data, err)
 		}
 	})
