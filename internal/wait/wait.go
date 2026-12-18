@@ -1095,7 +1095,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 					if env.Get("SOHO_TRANSPORT") == "hc" {
 						inspect = "hc read " + agent
 					}
-					sendWarning(fmt.Sprintf("agent '%s' has shown the same screen (apart from counters) for %d min while working; it may be stuck in one tool call. Inspect: %s", agent, mins, inspect) + foregroundProcessHint(text))
+					sendWarning(fmt.Sprintf("agent '%s' has shown the same screen (apart from counters) for %d min while working; it may be stuck in one tool call. Inspect: %s", agent, mins, inspect) + foregroundProcessHint(text) + visibleCommandHint(text))
 					writeWaitFile(sd, agent, "stuck-warned", "")
 				}
 			}
@@ -2797,6 +2797,97 @@ func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd st
 }
 
 var chromiumLogLine = regexp.MustCompile(`^\[\d+:\d+:\d{4}/[\d.]+:(ERROR|WARNING):`)
+
+// commandSecretNameRE and commandSecretFlagRE are the case-insensitive
+// second pass of the hint's redaction (SOH-819 amendment, orchestrator
+// decision c): text.RedactSecrets' keyValueRE is case-sensitive and misses
+// the common env-assignment forms, so any NAME=value whose NAME contains
+// key, token, secret, password, passwd or auth (case-insensitive) loses
+// its value, and so does the value of a --name value / --name=value flag
+// pair whose name carries the same keywords. internal/text stays unchanged.
+var (
+	commandSecretNameRE = regexp.MustCompile(`(?i)[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|auth)[A-Za-z0-9_.-]*=[^ \t]*`)
+	commandSecretFlagRE = regexp.MustCompile(`(?i)(--[A-Za-z0-9-]*(?:key|token|secret|password|passwd|auth)[A-Za-z0-9-]*)( +|=)([^ \t]+)`)
+)
+
+// commandPromptPrefix is the pi/codex/plain-shell prompt line marker; the
+// claude tool-call marker is matched literally as "Bash(".
+const (
+	commandPromptPrefix  = "$ "
+	commandCallPrefix    = "Bash("
+	commandHintMaxRunes  = 120
+	commandHintScanLines = 8
+)
+
+// visibleCommandHint names the newest shell command line visible in a frame
+// the warnings already sampled (SOH-819): a prompt line starting with "$ "
+// (pi, codex, plain shell) or a claude tool call "Bash(<cmd>)" up to the
+// matching ")". It scans the same last 8 lines as foregroundProcessHint,
+// reads nothing new, strips ANSI escapes with the idle sampler's idleANSI
+// and any remaining control characters, redacts secrets through
+// text.RedactSecrets plus the case-insensitive pass above and bounds the
+// command to 120 runes before printing.
+// Screen text is untrusted: nothing is returned before both bounds hold.
+// It returns "" when no line in the bound matches.
+func visibleCommandHint(frame string) string {
+	lines := strings.Split(strings.TrimSpace(idleANSI.ReplaceAllString(frame, "")), "\n")
+	cmd := ""
+	for _, line := range lines[max(0, len(lines)-commandHintScanLines):] {
+		line = strings.TrimSpace(line)
+		switch i := strings.Index(line, commandCallPrefix); {
+		case strings.HasPrefix(line, commandPromptPrefix):
+			cmd = strings.TrimSpace(line[len(commandPromptPrefix):])
+		case i >= 0:
+			rest := line[i+len(commandCallPrefix):]
+			depth := 1
+			for j, r := range rest {
+				switch r {
+				case '(':
+					depth++
+				case ')':
+					depth--
+					if depth == 0 {
+						rest = rest[:j]
+					}
+				}
+				if depth == 0 {
+					break
+				}
+			}
+			if depth != 0 {
+				continue // No matching parenthesis: not a complete call.
+			}
+			cmd = strings.TrimSpace(rest)
+		default:
+			continue
+		}
+		cmd = strings.Map(func(r rune) rune {
+			if r < 0x20 {
+				return -1
+			}
+			return r
+		}, cmd)
+		if cmd == "" {
+			continue
+		}
+		// The newest (lowest) matching line wins: keep scanning.
+	}
+	if cmd == "" {
+		return ""
+	}
+	cmd = text.RedactSecrets(cmd)
+	cmd = commandSecretNameRE.ReplaceAllStringFunc(cmd, func(match string) string {
+		if i := strings.IndexByte(match, '='); i >= 0 {
+			return match[:i] + "=[redacted]"
+		}
+		return match
+	})
+	cmd = commandSecretFlagRE.ReplaceAllString(cmd, "${1}${2}[redacted]")
+	if runes := []rune(cmd); len(runes) > commandHintMaxRunes {
+		cmd = string(runes[:commandHintMaxRunes]) + "…"
+	}
+	return "; last visible command: " + cmd
+}
 
 // foregroundProcessHint looks for recent process output on an already stuck
 // screen. The text is advisory and the screen does not establish ownership.
