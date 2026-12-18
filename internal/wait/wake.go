@@ -517,10 +517,11 @@ func stopPreviousWakes(svc transport.Services, caller string, dir, owners *os.Ro
 			// the baseline dropped it. Only a regular file is read (the same
 			// bound as the live path); a symlink, directory or unreadable
 			// record contributes none.
-			if info, statErr := dir.Lstat(name); statErr == nil && info.Mode().IsRegular() {
-				recordAgents := wakeRecordedAgents(dir, name, info)
-				if wakeOwnerSidecarMatches(owners, name, caller) {
-					stopped.fired = append(stopped.fired, recordAgents...)
+			// The sidecar is checked first, so another caller's record is
+			// never opened (review round 3 F1).
+			if wakeOwnerSidecarMatches(owners, name, caller) {
+				if info, statErr := dir.Lstat(name); statErr == nil && info.Mode().IsRegular() {
+					stopped.fired = append(stopped.fired, wakeRecordedAgents(dir, name, info)...)
 				}
 			}
 			if err := dir.Remove(name); err != nil {
