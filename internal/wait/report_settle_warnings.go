@@ -861,22 +861,27 @@ func stripCitedLineTail(token string) string {
 	return strings.TrimRight(token, ".,;:)")
 }
 
-// SOH-826b: the settle warning of edits that landed in the main checkout
+// SOH-826c: the settle warning of edits that landed in the main checkout
 // instead of the brief's declared worktree. The card's field report: a pi
 // worker whose brief declared `Worktree: <linked worktree>` edited the
 // main checkout; the worktree stayed clean and settle said nothing. Three
 // reviews showed no clock is right for "changed during the task": a moved
 // file keeps its mtime, a parent directory moves for unrelated files and
-// staging changes neither. The check therefore compares the main
-// checkout against a snapshot taken at dispatch (WriteEscapeSnapshot,
-// worktree_escape_snapshot.go): when the settled report of an edit role
-// declares a Worktree: that is a linked worktree of a repository, that
-// worktree shows no change, the snapshot records this same main checkout,
-// and an owned path of the main checkout differs from the snapshot —
-// status, mode, link identity or content, in one listing now and not
-// then, or in one then and not now — wait warns once. A symlink compares
-// by its own Lstat identity and target text, never by the file it points
-// at. Every Git call is bounded
+// staging changes neither. 826b's Git listings kept producing new classes
+// of problems (ignored files, path bytes, overflow, read caps), so this
+// design records and compares only the brief's literal owned paths. The
+// check therefore compares the main checkout against a snapshot taken at
+// dispatch (WriteEscapeSnapshot, worktree_escape_snapshot.go): when the
+// settled report of an edit role declares a Worktree: that is a linked
+// worktree of a repository, that worktree shows no change, the snapshot
+// records this same main checkout, and one of the snapshot's literal
+// owned paths differs from the snapshot — full mode, content, type or
+// link target, appeared or disappeared — wait warns once, naming the
+// changed paths. No Git listing and no `git status` take part in the
+// comparison: each path is read directly from the main checkout through
+// its os.Root with `Lstat` semantics, the same way at dispatch and at
+// settle. A symlink compares by its own Lstat identity and target text,
+// never by the file it points at. Every Git call is bounded
 // (5 s) with the cleaned Git environment gittree.CleanGitEnv already
 // uses, and every failure — an unreadable tree, a Git error, a timeout, a
 // missing, malformed, foreign or overflowed snapshot — abstains silently:
@@ -897,8 +902,9 @@ func worktreeEscapeRole(role string) bool {
 // outside the edit set, a brief without an absolute Worktree:
 // declaration, a missing, malformed or foreign snapshot (one whose report
 // path is not this report, or one recorded at another main checkout), an
-// overflowed snapshot, a declared tree that is the main checkout itself,
-// a worktree that shows any change and a Git failure each abstain.
+// overflowed snapshot, a snapshot without literal owned paths, a declared
+// tree that is the main checkout itself, a worktree that shows any change
+// and a Git failure each abstain.
 func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.Env) []ReportWarning {
 	none := []ReportWarning{}
 	if !worktreeEscapeRole(role) {
@@ -916,11 +922,11 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 		// abstention is the only honest answer.
 		return none
 	}
-	// The scope is the snapshot's own: the validated union dispatch
+	// The scope is the snapshot's own: the literal owned paths dispatch
 	// recorded (the composed brief's, plus the lineage's for an
-	// amendment), so settle compares exactly what the listing covered.
-	patterns := snap.Patterns
-	if len(patterns) == 0 {
+	// amendment), so settle compares exactly what the snapshot holds.
+	paths := snap.Paths
+	if len(paths) == 0 || len(snap.Entries) == 0 {
 		return none
 	}
 	main, ok := escapeMainCheckout(env, tree)
@@ -937,61 +943,25 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 		// A changed worktree did its job; a failed read abstains.
 		return none
 	}
-	paths, ok := worktreeEscapeGitStatusPaths(env, main)
-	if !ok {
-		return none
-	}
-	cached, ok := escapeGitLsFilesPaths(env, main, patterns)
-	if !ok {
-		return none
-	}
 	root, err := os.OpenRoot(main)
 	if err != nil {
 		return none
 	}
 	defer func() { _ = root.Close() }()
-	// The current owned union, the same one the snapshot records: the
-	// status listing's two-letter form first, then the ls-files listing
-	// for the clean paths it adds — first spelling wins, hostile paths
-	// dropped by the same entry validation.
-	current := map[string]string{}
-	for _, listed := range append(paths, cachedStatusEntries(cached)...) {
-		// The raw path bytes, as at dispatch: a NUL-delimited Git listing
-		// field is never trimmed (SOH-826b review F1).
-		name := listed.path
-		if !citationBaseEntryValid(name) || !escapeCovered(name, patterns) {
-			continue
-		}
-		if _, dup := current[name]; !dup {
-			current[name] = listed.status
-		}
-	}
+	// The same read the dispatch took: every literal owned path through
+	// the checkout's os.Root, by its exact bytes and full mode.
 	matched := []string{}
-	for name, status := range current {
-		old, then := snap.Entries[name]
-		switch {
-		case !then:
-			// In the listing now and not then: the change landed during
-			// the task — a file created, staged or committed after it.
-			matched = append(matched, name)
-			continue
-		case old.Status != status:
-			// The same path changed form — staged, renamed, deleted.
-			matched = append(matched, name)
+	for _, name := range paths {
+		old, recorded := snap.Entries[name]
+		if !recorded {
+			// A path the snapshot never recorded compares against
+			// nothing; the writer records every path it lists.
 			continue
 		}
 		mode, content := escapePathState(name, root)
 		if old.Mode != mode || old.Content != content {
-			// The path kept its form but changed mode or content.
-			matched = append(matched, name)
-		}
-	}
-	for name := range snap.Entries {
-		if _, now := current[name]; !now {
-			// In the snapshot and not in the listing now: restored or
-			// committed away during the task. The snapshot recorded it as
-			// owned at dispatch, so the settle brief's patterns never
-			// re-filter it.
+			// Content, mode, type or link target changed, the path
+			// appeared or it disappeared.
 			matched = append(matched, name)
 		}
 	}

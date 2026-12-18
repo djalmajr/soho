@@ -1,9 +1,11 @@
 package wait
 
-// SOH-826b: the settle warning compares the main checkout against the
-// dispatch-time escape snapshot, not against a clock. The fixtures are
-// real temporary Git repositories: a main checkout with one commit and a
-// linked worktree of it, so the repository identity resolves through
+// SOH-826c: the settle warning compares the main checkout against the
+// dispatch-time escape snapshot of the brief's literal owned paths —
+// items that name one file, no glob character and no trailing `/` — and
+// against no clock and no Git listing. The fixtures are real temporary
+// Git repositories: a main checkout with one commit and a linked
+// worktree of it, so the repository identity resolves through
 // `git rev-parse --git-common-dir` exactly as production does — never a
 // path guess. The dispatch stands in for `soho dispatch`'s snapshot
 // write: WriteEscapeSnapshot over the composed brief the settle path
@@ -217,12 +219,13 @@ func TestSoh826WorktreeCleanMainOwnedChangedWarns(t *testing.T) {
 	}
 }
 
-// TestSoh826SnapshotRecordsStatusAndHash proves E1's record: the snapshot
+// TestSoh826SnapshotRecordsLiteralPaths proves E1's record: the snapshot
 // holds this dispatch's report path, the main checkout as Git resolved
-// it, and for every owned path — the dirty and untracked ones and the
-// clean ones the status listing never mentions — the two-letter status
-// (`  ` when clean), the file mode and the content SHA-256.
-func TestSoh826SnapshotRecordsStatusAndHash(t *testing.T) {
+// it, the literal owned paths in brief order, and for each — the dirty,
+// the untracked and the clean ones alike — the full mode and the content
+// marker. The listing-based status field is gone, and a path that does
+// not exist yet is recorded as `absent`, never dropped.
+func TestSoh826SnapshotRecordsLiteralPaths(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/a.go", "src/b.go", "src/new.go")
 	f.touchMain(t, "src/a.go", time.Now())
@@ -231,8 +234,8 @@ func TestSoh826SnapshotRecordsStatusAndHash(t *testing.T) {
 	}
 	f.dispatch(t)
 	snap := f.snapshot(t)
-	if snap.Version != 2 || snap.Report != f.report {
-		t.Fatalf("snapshot=%#v, want version 2 for report %s", snap, f.report)
+	if snap.Version != 3 || snap.Report != f.report {
+		t.Fatalf("snapshot=%#v, want version 3 for report %s", snap, f.report)
 	}
 	resolvedMain, err := filepath.EvalSymlinks(f.main)
 	if err != nil {
@@ -244,31 +247,37 @@ func TestSoh826SnapshotRecordsStatusAndHash(t *testing.T) {
 	if snap.Overflow {
 		t.Fatal("small snapshot must not overflow")
 	}
+	if len(snap.Paths) != 3 || snap.Paths[0] != "src/a.go" || snap.Paths[2] != "src/new.go" {
+		t.Fatalf("paths=%v, want the three literal owned paths in brief order", snap.Paths)
+	}
 	sum := sha256.Sum256([]byte("package src\n// edited\n"))
-	if entry := snap.Entries["src/a.go"]; entry.Status != " M" || entry.Mode != "0600" || entry.Content != hex.EncodeToString(sum[:]) {
-		t.Fatalf("src/a.go entry=%#v, want status ' M', mode '0600' and the content SHA-256", entry)
+	if entry := snap.Entries["src/a.go"]; entry.Mode != "600" || entry.Content != hex.EncodeToString(sum[:]) {
+		t.Fatalf("src/a.go entry=%#v, want mode '600' and the content SHA-256", entry)
 	}
-	if entry := snap.Entries["src/new.go"]; entry.Status != "??" || entry.Mode != "0600" || entry.Content == "" {
-		t.Fatalf("src/new.go entry=%#v, want status '??', mode '0600' and a content marker", entry)
+	if entry := snap.Entries["src/new.go"]; entry.Mode != "600" || entry.Content == "" {
+		t.Fatalf("src/new.go entry=%#v, want mode '600' and a content marker", entry)
 	}
-	// E1's clean baseline: the untouched owned file is recorded with the
-	// clean status, its mode and its content hash.
+	// The clean baseline: the untouched owned file carries its mode and
+	// its content hash.
 	cleanSum := sha256.Sum256([]byte("package src\n"))
-	if entry := snap.Entries["src/b.go"]; entry.Status != "  " || entry.Mode != "0600" || entry.Content != hex.EncodeToString(cleanSum[:]) {
-		t.Fatalf("src/b.go entry=%#v, want status '  ', mode '0600' and the content SHA-256", entry)
+	if entry := snap.Entries["src/b.go"]; entry.Mode != "600" || entry.Content != hex.EncodeToString(cleanSum[:]) {
+		t.Fatalf("src/b.go entry=%#v, want mode '600' and the content SHA-256", entry)
 	}
 	if _, listed := snap.Entries["src/other.go"]; listed {
-		t.Fatal("a clean, non-owned path must not be recorded")
+		t.Fatal("a non-owned path must not be recorded")
 	}
 }
 
-// TestSoh826UntrackedOwnedChangedWarns: an untracked owned path that
-// appears after the dispatch counts (E2: listed now and not then).
+// TestSoh826UntrackedOwnedChangedWarns: a literal owned path recorded
+// `absent` at dispatch that appears during the task counts (E2: appeared).
 func TestSoh826UntrackedOwnedChangedWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/new.go")
 	now := time.Now()
 	f.dispatch(t)
+	if entry := f.snapshot(t).Entries["src/new.go"]; entry.Content != "absent" {
+		t.Fatalf("snapshot entry=%#v, want the absent marker for the not-yet-existing path", entry)
+	}
 	f.touchMain(t, "src/new.go", now)
 	got := f.settle(t, "implementer")
 	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/new.go)") {
@@ -296,7 +305,7 @@ func TestSoh826WorktreeDirtyNoWarning(t *testing.T) {
 
 // TestSoh826OwnedDirtBeforeDispatchNoWarning is F3.1: the owned dirt was
 // present before the dispatch and stayed untouched — the snapshot
-// recorded it and settle finds the same status and content, so nothing
+// recorded it and settle reads the same mode and content, so nothing
 // warns.
 func TestSoh826OwnedDirtBeforeDispatchNoWarning(t *testing.T) {
 	f := soh826Repo(t)
@@ -378,31 +387,73 @@ func TestSoh826BoundaryMoreThanThreePaths(t *testing.T) {
 	}
 }
 
-// TestSoh826BoundaryOverflowAbstains covers the 1000-path bound: over it
-// the snapshot records the overflow flag and settle abstains, even though
-// owned paths changed after the dispatch.
-func TestSoh826BoundaryOverflowAbstains(t *testing.T) {
-	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/")
-	now := time.Now()
-	for i := 0; i <= escapeSnapshotMaxPaths; i++ {
-		p := filepath.Join(f.main, "src", fmt.Sprintf("bulk-%04d.go", i))
-		if err := os.WriteFile(p, []byte("package src\n"), 0o600); err != nil {
-			t.Fatal(err)
+// TestSoh826BoundaryLiteralCount covers the [boundary] marker of the
+// literal-item bound: zero literal items write no snapshot at all (a
+// glob-only or a directory-only brief), exactly escapeSnapshotMaxPaths
+// items are recorded, and one over turns the snapshot into an overflow
+// record settle abstains on.
+func TestSoh826BoundaryLiteralCount(t *testing.T) {
+	t.Run("no literal item writes no snapshot", func(t *testing.T) {
+		for name, owned := range map[string][]string{
+			"glob only": {"src/*.go", "src/**/*.go"},
+			"directory": {"src/"},
+			"hostile":   {"../evil", "/etc/passwd"},
+			"empty":     {},
+		} {
+			f := soh826Repo(t)
+			f.brief(t, f.wt, owned...)
+			WriteEscapeSnapshot(f.sd, f.agent, "implementer", f.report, f.env)
+			if _, err := os.Stat(EscapeSnapshotPath(f.sd, f.agent)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s: a brief without a literal owned item must write no snapshot: %v", name, err)
+			}
 		}
-	}
-	f.dispatch(t)
-	snap := f.snapshot(t)
-	if !snap.Overflow {
-		t.Fatalf("snapshot must record the overflow flag: entries=%d overflow=%v", len(snap.Entries), snap.Overflow)
-	}
-	if len(snap.Entries) != escapeSnapshotMaxPaths {
-		t.Fatalf("entries=%d, want the %d bound", len(snap.Entries), escapeSnapshotMaxPaths)
-	}
-	f.touchMain(t, "src/a.go", now)
-	if got := f.settle(t, "implementer"); len(got) != 0 {
-		t.Fatalf("warnings=%#v, want an overflowed snapshot to abstain", got)
-	}
+	})
+	t.Run("exactly the cap is recorded", func(t *testing.T) {
+		f := soh826Repo(t)
+		owned := make([]string, 0, escapeSnapshotMaxPaths)
+		for i := 0; i < escapeSnapshotMaxPaths; i++ {
+			rel := fmt.Sprintf("src/bulk-%04d.go", i)
+			owned = append(owned, rel)
+			p := filepath.Join(f.main, "src", fmt.Sprintf("bulk-%04d.go", i))
+			if err := os.WriteFile(p, []byte("package src\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.brief(t, f.wt, owned...)
+		f.dispatch(t)
+		snap := f.snapshot(t)
+		if snap.Overflow {
+			t.Fatal("exactly the cap must not overflow")
+		}
+		if len(snap.Entries) != escapeSnapshotMaxPaths || len(snap.Paths) != escapeSnapshotMaxPaths {
+			t.Fatalf("entries=%d paths=%d, want the %d bound", len(snap.Entries), len(snap.Paths), escapeSnapshotMaxPaths)
+		}
+	})
+	t.Run("one over the cap overflows and abstains", func(t *testing.T) {
+		f := soh826Repo(t)
+		owned := make([]string, 0, escapeSnapshotMaxPaths+1)
+		for i := 0; i <= escapeSnapshotMaxPaths; i++ {
+			rel := fmt.Sprintf("src/bulk-%04d.go", i)
+			owned = append(owned, rel)
+			p := filepath.Join(f.main, "src", fmt.Sprintf("bulk-%04d.go", i))
+			if err := os.WriteFile(p, []byte("package src\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.brief(t, f.wt, owned...)
+		f.dispatch(t)
+		snap := f.snapshot(t)
+		if !snap.Overflow {
+			t.Fatalf("snapshot must record the overflow flag: entries=%d overflow=%v", len(snap.Entries), snap.Overflow)
+		}
+		if len(snap.Entries) != 0 || len(snap.Paths) != 0 {
+			t.Fatalf("overflow record must carry no entries and no paths: entries=%d paths=%d", len(snap.Entries), len(snap.Paths))
+		}
+		f.touchMain(t, "src/a.go", time.Now())
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want an overflowed snapshot to abstain", got)
+		}
+	})
 }
 
 // TestSoh826BoundaryOversizeFileIsSizeOnly covers the 32 MiB bound: a
@@ -441,7 +492,7 @@ func TestSoh826BoundaryOversizeFileIsSizeOnly(t *testing.T) {
 // TestSoh826Abstains: every silent path — no Worktree: declaration, a
 // missing snapshot, a malformed snapshot, a foreign snapshot (another
 // dispatch's report path), a worktree that is no repository, a worktree
-// that does not exist, and a hostile owned pattern that escapes the tree.
+// that does not exist, and a hostile owned item that escapes the tree.
 func TestSoh826Abstains(t *testing.T) {
 	now := time.Now()
 	t.Run("no worktree line", func(t *testing.T) {
@@ -520,13 +571,17 @@ func TestSoh826Abstains(t *testing.T) {
 			t.Fatalf("warnings=%#v, want none for a missing worktree", got)
 		}
 	})
-	t.Run("hostile owned pattern", func(t *testing.T) {
+	t.Run("hostile owned item", func(t *testing.T) {
 		f := soh826Repo(t)
 		f.brief(t, f.wt, "../evil", "/etc/passwd", "src/a.go")
 		f.dispatch(t)
+		snap := f.snapshot(t)
+		// The hostile items are refused by the validation and never reach
+		// a read; only the literal owned path is recorded.
+		if len(snap.Paths) != 1 || snap.Paths[0] != "src/a.go" {
+			t.Fatalf("paths=%v, want only the clean literal owned path", snap.Paths)
+		}
 		f.touchMain(t, "src/a.go", now)
-		// The hostile patterns are dropped; the owned file still warns on
-		// its own, and no escaped pattern ever reaches a read.
 		got := f.settle(t, "implementer")
 		if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/a.go)") {
 			t.Fatalf("warnings=%#v, want only src/a.go to count", got)
@@ -534,18 +589,350 @@ func TestSoh826Abstains(t *testing.T) {
 	})
 }
 
-// TestSoh826DirectoryOwnedPattern covers an Owned files entry given as a
-// directory prefix: an untracked file beneath it in the main checkout
-// counts (the entry keeps its trailing-slash spelling too).
-func TestSoh826DirectoryOwnedPattern(t *testing.T) {
+// TestSoh826GlobAndDirectoryItemsNotRecorded is the E1 boundary of the
+// new design: a glob item and a directory item are not recorded. A
+// glob-only or directory-only brief writes no snapshot; beside a literal
+// item they stay out of the record, and a change under the glob's reach
+// warns nothing while the literal item's own change does.
+func TestSoh826GlobAndDirectoryItemsNotRecorded(t *testing.T) {
 	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/")
+	f.brief(t, f.wt, "src/*.go", "src/", "src/b.go")
 	now := time.Now()
 	f.dispatch(t)
-	f.touchMain(t, "src/new.go", now)
+	snap := f.snapshot(t)
+	if len(snap.Paths) != 1 || snap.Paths[0] != "src/b.go" {
+		t.Fatalf("paths=%v, want only the literal item src/b.go", snap.Paths)
+	}
+	for _, p := range snap.Paths {
+		if strings.ContainsAny(p, "*?[") || strings.HasSuffix(p, "/") {
+			t.Fatalf("recorded path %q carries a glob character or a trailing slash", p)
+		}
+	}
+	if _, ok := snap.Entries["src/a.go"]; ok {
+		t.Fatal("a file under the glob's reach must not be recorded")
+	}
+	// The glob-matched file changes: nothing recorded it, so nothing warns.
+	f.touchMain(t, "src/a.go", now)
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want silence for a change under a glob item", got)
+	}
+	// The literal item changes: it warns.
+	f.touchMain(t, "src/b.go", now)
 	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/new.go)") {
-		t.Fatalf("warnings=%#v, want the directory pattern to cover src/new.go", got)
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/b.go)") {
+		t.Fatalf("warnings=%#v, want one naming the literal owned src/b.go", got)
+	}
+}
+
+// TestSoh826SpecialModeBitChangeWarns is E2's identity bound: the
+// comparison carries the full FileMode, so a change of a special bit
+// alone — the permission digits untouched — warns where a comparison of
+// `Perm()` alone would see the same mode. The sticky-bit variant changes
+// a directory item's special bit and runs on every platform; the setuid
+// variant needs a platform whose chmod keeps the bit on a regular file
+// (macOS drops it) and skips there.
+func TestSoh826SpecialModeBitChangeWarns(t *testing.T) {
+	t.Run("sticky bit on a directory item", func(t *testing.T) {
+		f := soh826Repo(t)
+		// A directory item spelled without its trailing slash is a
+		// literal owned path and records its own mode.
+		f.brief(t, f.wt, "src")
+		f.dispatch(t)
+		if entry := f.snapshot(t).Entries["src"]; entry.Mode == "" {
+			t.Fatalf("snapshot entry=%#v, want the directory's recorded mode", entry)
+		}
+		// Control before the change: the untouched item stays quiet.
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want none before the mode change", got)
+		}
+		p := filepath.Join(f.main, "src")
+		// The system chmod: this host's Go os.Chmod drops the sticky bit
+		// silently, the shell tool sets it.
+		if out, err := exec.Command("chmod", "+t", p).CombinedOutput(); err != nil {
+			t.Skipf("chmod +t is unavailable: %v: %s", err, out)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSticky == 0 {
+			t.Skipf("the platform dropped the sticky bit: mode=%v", info.Mode())
+		}
+		// The permission digits are untouched (0700 before and after):
+		// only the special bit differs, and only the full mode catches it.
+		got := f.settle(t, "implementer")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "(src)") {
+			t.Fatalf("warnings=%#v, want one naming the sticky-changed src", got)
+		}
+	})
+	t.Run("setuid bit on a regular file", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/c.go", "src/d.go")
+		f.dispatch(t)
+		if entry := f.snapshot(t).Entries["src/c.go"]; entry.Mode != "600" {
+			t.Fatalf("snapshot entry=%#v, want mode '600' at dispatch", entry)
+		}
+		// Control before the change: the untouched owned files stay quiet.
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want none before the mode change", got)
+		}
+		p := filepath.Join(f.main, "src", "c.go")
+		// The system chmod: this host's Go os.Chmod drops the setuid bit
+		// silently, the shell tool sets it.
+		if out, err := exec.Command("chmod", "4600", p).CombinedOutput(); err != nil {
+			t.Skipf("chmod 4600 is unavailable: %v: %s", err, out)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSetuid == 0 {
+			t.Skipf("the platform dropped the setuid bit: mode=%v", info.Mode())
+		}
+		// The permission digits are untouched (0600 before and after): only
+		// the special bit differs, and only the full mode catches it.
+		got := f.settle(t, "implementer")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "(src/c.go)") {
+			t.Fatalf("warnings=%#v, want one naming the setuid-changed src/c.go", got)
+		}
+	})
+}
+
+// TestSoh826SymlinkRetargetedWarns is class variant F2.2: a symlink
+// retargeted to another file with the same content keeps mode and the
+// followed content, so only the recorded link target text tells the two
+// apart — and it warns.
+func TestSoh826SymlinkRetargetedWarns(t *testing.T) {
+	f := soh826Repo(t)
+	p := filepath.Join(f.main, "src", "b.go")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a.go", p); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "make b a symlink to a")
+	f.brief(t, f.wt, "src/b.go")
+	f.dispatch(t)
+	if entry := f.snapshot(t).Entries["src/b.go"]; entry.Content != "link:a.go" {
+		t.Fatalf("snapshot entry=%#v, want the link target text a.go", entry)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("c.go", p); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "retarget the symlink to same-content c")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/b.go)") {
+		t.Fatalf("warnings=%#v, want one for the retargeted symlink", got)
+	}
+}
+
+// TestSoh826SymlinkReplacedByRegularFileWarns is class variant F2.1: a
+// clean owned symlink is recorded by its own Lstat identity — mode and
+// `link:` target text, never the followed file — and a regular file
+// carrying the target's content replaces it: the identity change warns
+// even though the content hash would be the same.
+func TestSoh826SymlinkReplacedByRegularFileWarns(t *testing.T) {
+	f := soh826Repo(t)
+	p := filepath.Join(f.main, "src", "c.go")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a.go", p); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "replace c with a symlink to a")
+	f.brief(t, f.wt, "src/c.go")
+	f.dispatch(t)
+	if entry := f.snapshot(t).Entries["src/c.go"]; entry.Content != "link:a.go" {
+		t.Fatalf("snapshot entry=%#v, want the link target text, not the followed file", entry)
+	}
+	// The escape: a regular file with the target's exact content.
+	target, err := os.ReadFile(filepath.Join(f.main, "src", "a.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "replace the symlink with a same-content regular file")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/c.go)") {
+		t.Fatalf("warnings=%#v, want one for the symlink-to-regular replacement", got)
+	}
+}
+
+// TestSoh826SymlinkOutsideCheckoutRecordsTargetOnly is class variant
+// F2.3: a symlink pointing outside the main checkout is recorded by its
+// target text and never read through — the snapshot holds the `link:`
+// marker, and editing the outside file the link points at changes
+// nothing the snapshot or settle ever read, so settle stays quiet.
+func TestSoh826SymlinkOutsideCheckoutRecordsTargetOnly(t *testing.T) {
+	f := soh826Repo(t)
+	outside := filepath.Join(f.sd, "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(f.main, "src", "d.go")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, p); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "link d to a file outside the checkout")
+	f.brief(t, f.wt, "src/d.go")
+	f.dispatch(t)
+	if entry := f.snapshot(t).Entries["src/d.go"]; entry.Content != "link:"+outside {
+		t.Fatalf("snapshot entry=%#v, want the raw link target text %q, never the outside file's content", entry, outside)
+	}
+	// The hostile probe: the outside file changes; nothing inside the
+	// checkout did, so settle must stay quiet.
+	if err := os.WriteFile(outside, []byte("outside content edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want silence: the link's target changed outside the checkout, the link itself did not", got)
+	}
+}
+
+// TestSoh826TrailingSpaceOwnedPathEditWarns is the checklist's
+// edge-whitespace path: the owned item “ `src/space.go ` “ keeps its
+// exact bytes (the backticked token counts exactly as written), the
+// snapshot records the real name with the real content hash, and the
+// committed edit during the task warns under that name — a trimmed name
+// would warn nothing.
+func TestSoh826TrailingSpaceOwnedPathEditWarns(t *testing.T) {
+	f := soh826Repo(t)
+	const rel = "src/space.go "
+	if err := os.WriteFile(filepath.Join(f.main, filepath.FromSlash(rel)), []byte("package src\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "add trailing space file")
+	f.brief(t, f.wt, "`"+rel+"`")
+	f.dispatch(t)
+	sum := sha256.Sum256([]byte("package src\n"))
+	if entry := f.snapshot(t).Entries[rel]; entry.Mode != "600" || entry.Content != hex.EncodeToString(sum[:]) {
+		t.Fatalf("snapshot entry=%#v, want the raw path %q with mode 0600 and the content SHA-256", entry, rel)
+	}
+	if _, trimmed := f.snapshot(t).Entries["src/space.go"]; trimmed {
+		t.Fatal("the trimmed spelling must not be recorded")
+	}
+	f.touchMain(t, rel, time.Now())
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "edit trailing space file")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "("+rel+")") {
+		t.Fatalf("warnings=%#v, want one naming %q", got, rel)
+	}
+}
+
+// TestSoh826LeadingSpaceOwnedPathEditWarns: the same at a leading space,
+// at the checkout root, where the trimmed name would collide with nothing
+// and warn nothing.
+func TestSoh826LeadingSpaceOwnedPathEditWarns(t *testing.T) {
+	f := soh826Repo(t)
+	const rel = " space.go"
+	if err := os.WriteFile(filepath.Join(f.main, rel), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "add root leading space file")
+	f.brief(t, f.wt, "`"+rel+"`")
+	f.dispatch(t)
+	if entry := f.snapshot(t).Entries[rel]; entry.Content == "absent" || entry.Content == "" {
+		t.Fatalf("snapshot entry=%#v, want the raw path %q recorded with real content", entry, rel)
+	}
+	f.touchMain(t, rel, time.Now())
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "edit root leading space file")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "("+rel+")") {
+		t.Fatalf("warnings=%#v, want one naming %q", got, rel)
+	}
+}
+
+// TestSoh826SnapshotPathSymlinkNotFollowed is the [hostile] marker of
+// the write: a symlink planted at the snapshot path is replaced by the
+// rename, never written through — the link target keeps its bytes and
+// the snapshot stands as a regular file with this dispatch's record.
+func TestSoh826SnapshotPathSymlinkNotFollowed(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	target := filepath.Join(t.TempDir(), "planted.txt")
+	if err := os.WriteFile(target, []byte("planted content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapPath := EscapeSnapshotPath(f.sd, f.agent)
+	if err := os.Symlink(target, snapPath); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	WriteEscapeSnapshot(f.sd, f.agent, "implementer", f.report, f.env)
+	info, err := os.Lstat(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("the snapshot path is still a symlink: %v", info.Mode())
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("the snapshot path is not a regular file: %v", info.Mode())
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "planted content\n" {
+		t.Fatalf("the planted target was written through: %q", raw)
+	}
+	if snap := f.snapshot(t); snap.Version != 3 || len(snap.Entries) != 1 {
+		t.Fatalf("snapshot=%#v, want the regular v3 record", snap)
+	}
+	// No temporary file is left beside the snapshot.
+	entries, err := os.ReadDir(f.sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".escape-snapshot-") {
+			t.Fatalf("temporary snapshot file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestSoh826IgnoredOwnedFileEditWarns: an owned file the checkout's
+// ignore rules hide is still a literal owned path, so it is recorded and
+// an edit of it in the main checkout warns — no Git listing decides what
+// is recorded any more.
+func TestSoh826IgnoredOwnedFileEditWarns(t *testing.T) {
+	f := soh826Repo(t)
+	if err := os.WriteFile(filepath.Join(f.main, ".gitignore"), []byte("src/gen.go\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.main, "src", "gen.go"), []byte("package src\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.brief(t, f.wt, "src/gen.go")
+	f.dispatch(t)
+	if _, ok := f.snapshot(t).Entries["src/gen.go"]; !ok {
+		t.Fatalf("snapshot entries=%v, want the ignored owned src/gen.go", f.snapshot(t).Entries)
+	}
+	f.touchMain(t, "src/gen.go", time.Now())
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || got[0].Kind != WarningWorktreeEscape || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/gen.go)") {
+		t.Fatalf("warnings=%#v, want one escape warning naming src/gen.go", got)
 	}
 }
 
@@ -641,11 +1028,10 @@ func TestSoh826SettleDirtyWorktreeSilent(t *testing.T) {
 }
 
 // TestSoh826RenameBeforeDispatchContentEditAfterWarns is class variant
-// F1.1: the owned rename happened before the dispatch (the snapshot holds
-// both sides at `R `), the owned content was edited after it and the edit
-// re-staged, so the status is `R ` again — only the content hash differs,
-// and settle warns on the destination. That makes F1.1 the mutation's
-// discriminating case for the hash: a status-only snapshot sees no change.
+// F1.1: the owned rename happened before the dispatch (the source is
+// recorded absent, the destination with its content), the owned content
+// was edited after it, and settle warns on the destination — only the
+// content hash differs.
 func TestSoh826RenameBeforeDispatchContentEditAfterWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/a.go", "src/renamed.go")
@@ -653,10 +1039,6 @@ func TestSoh826RenameBeforeDispatchContentEditAfterWarns(t *testing.T) {
 	f.dispatch(t)
 	now := time.Now()
 	f.touchMain(t, "src/renamed.go", now.Add(-2*time.Hour))
-	f.git(t, "add", "src/renamed.go")
-	if status := f.git(t, "status", "--porcelain"); !strings.HasPrefix(status, "R ") {
-		t.Fatalf("fixture status=%q, want the staged rename form 'R '", status)
-	}
 	got := f.settle(t, "implementer")
 	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/renamed.go)") {
 		t.Fatalf("warnings=%#v, want one naming the edited destination src/renamed.go", got)
@@ -665,9 +1047,8 @@ func TestSoh826RenameBeforeDispatchContentEditAfterWarns(t *testing.T) {
 
 // TestSoh826RenameBeforeDispatchUnrelatedAfterNoWarning is class variant
 // F1.2: the owned rename happened before the dispatch and an unrelated
-// non-owned file was added after it in the same directory — under the
-// directory clock that moved the parent, but no owned path changed, so
-// settle stays quiet.
+// non-owned file was added after it in the same directory — no recorded
+// path changed, so settle stays quiet.
 func TestSoh826RenameBeforeDispatchUnrelatedAfterNoWarning(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/a.go", "src/renamed.go")
@@ -683,8 +1064,8 @@ func TestSoh826RenameBeforeDispatchUnrelatedAfterNoWarning(t *testing.T) {
 // TestSoh826RenameAfterDispatchPreservedMtimeWarns is class variant
 // F1.3: the owned `git mv` happened after the dispatch and the moved
 // file's mtime was set before the dispatch with os.Chtimes — the clock
-// that once hid this rename is gone; the paths are simply listed now and
-// were not then.
+// that once hid this rename is gone; the recorded source path is simply
+// absent now.
 func TestSoh826RenameAfterDispatchPreservedMtimeWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/a.go")
@@ -692,113 +1073,15 @@ func TestSoh826RenameAfterDispatchPreservedMtimeWarns(t *testing.T) {
 	f.dispatch(t)
 	f.git(t, "mv", "src/a.go", "src/renamed.go")
 	f.pinMtime(t, "src/renamed.go", now.Add(-2*time.Hour))
-	f.pinDirMtime(t, "src", now.Add(-2*time.Hour))
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/a.go)") {
+	if got := f.settle(t, "implementer"); len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/a.go)") {
 		t.Fatalf("warnings=%#v, want one naming the post-dispatch rename source src/a.go", got)
 	}
 }
 
-// TestSoh826UntrackedOwnedRenamedAfterDispatchWarns is class variant
-// F2.1: an untracked owned file was in the snapshot (`??`), renamed after
-// the dispatch — listed now and not then, and listed then and not now.
-func TestSoh826UntrackedOwnedRenamedAfterDispatchWarns(t *testing.T) {
-	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/new.go", "src/new2.go")
-	if err := os.WriteFile(filepath.Join(f.main, "src", "new.go"), []byte("package src\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.dispatch(t)
-	if entry := f.snapshot(t).Entries["src/new.go"]; entry.Status != "??" {
-		t.Fatalf("snapshot entry=%#v, want the untracked status", entry)
-	}
-	if err := os.Rename(filepath.Join(f.main, "src", "new.go"), filepath.Join(f.main, "src", "new2.go")); err != nil {
-		t.Fatal(err)
-	}
-	got := f.settle(t, "implementer")
-	if len(got) != 1 {
-		t.Fatalf("warnings=%d, want 1: %#v", len(got), got)
-	}
-	if !strings.Contains(got[0].Message, "changed 2 owned file(s) during the task (src/new.go, src/new2.go)") {
-		t.Fatalf("message misses both rename sides:\n%s", got[0].Message)
-	}
-}
-
-// TestSoh826UntrackedOwnedStagedAfterDispatchWarns is class variant
-// F2.2: an untracked owned file was created before the dispatch and
-// `git add`ed after it — the same content under a different status, which
-// the snapshot comparison catches where no clock could.
-func TestSoh826UntrackedOwnedStagedAfterDispatchWarns(t *testing.T) {
-	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/new.go")
-	if err := os.WriteFile(filepath.Join(f.main, "src", "new.go"), []byte("package src\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.dispatch(t)
-	f.git(t, "add", "src/new.go")
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/new.go)") {
-		t.Fatalf("warnings=%#v, want one naming the staged src/new.go", got)
-	}
-}
-
-// TestSoh826StagedChangeAfterDispatchWarns is the E4 staged-vs-unstaged
-// sweep: an owned file was unstaged-dirty at dispatch (` M` in the
-// snapshot) and staged after it (`M ` now) — the content is the same but
-// the status changed form.
-func TestSoh826StagedChangeAfterDispatchWarns(t *testing.T) {
-	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/a.go")
-	f.touchMain(t, "src/a.go", time.Now())
-	f.dispatch(t)
-	if entry := f.snapshot(t).Entries["src/a.go"]; entry.Status != " M" {
-		t.Fatalf("snapshot entry=%#v, want the unstaged form", entry)
-	}
-	f.git(t, "add", "src/a.go")
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
-		t.Fatalf("warnings=%#v, want one naming the restaged src/a.go", got)
-	}
-}
-
-// TestSoh826DeletedOwnedFileAfterDispatchWarns is the E4 sweep's deleted
-// form: a tracked owned file deleted after the dispatch is listed now
-// (` D`) and was not then — the snapshot comparison catches what the
-// mtime clock abstained on.
-func TestSoh826DeletedOwnedFileAfterDispatchWarns(t *testing.T) {
-	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/a.go")
-	f.dispatch(t)
-	if err := os.Remove(filepath.Join(f.main, "src", "a.go")); err != nil {
-		t.Fatal(err)
-	}
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
-		t.Fatalf("warnings=%#v, want one naming the deleted src/a.go", got)
-	}
-}
-
-// TestSoh826DeletedOwnedFileBeforeDispatchNoWarning is the deleted form's
-// control: the dirt was present at dispatch (recorded as absent), stayed
-// untouched, and settle stays quiet.
-func TestSoh826DeletedOwnedFileBeforeDispatchNoWarning(t *testing.T) {
-	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/a.go")
-	if err := os.Remove(filepath.Join(f.main, "src", "a.go")); err != nil {
-		t.Fatal(err)
-	}
-	f.dispatch(t)
-	if entry := f.snapshot(t).Entries["src/a.go"]; entry.Content != "absent" {
-		t.Fatalf("snapshot entry=%#v, want the absent marker", entry)
-	}
-	if got := f.settle(t, "implementer"); len(got) != 0 {
-		t.Fatalf("warnings=%#v, want none for an untouched pre-dispatch deletion", got)
-	}
-}
-
-// TestSoh826RenameOwnedSideWarns is the E4 sweep's rename form over a
-// post-dispatch `git mv`: both sides are listed now and were not then, so
-// the owned sides warn and the neither-owned case stays quiet.
+// TestSoh826RenameOwnedSideWarns: a post-dispatch rename touches both
+// sides — the recorded source is absent now and a recorded destination
+// that did not exist at dispatch appeared. The owned sides warn and the
+// neither-owned case stays quiet.
 func TestSoh826RenameOwnedSideWarns(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -846,11 +1129,11 @@ func TestSoh826RenameBeforeDispatchNoWarning(t *testing.T) {
 	}
 }
 
-// TestSoh826AMFormContentEditWarns is the E4 sweep's AM form over real
-// git: a staged new file modified again after the dispatch is `AM` in the
-// snapshot, and the post-dispatch edit changes its content under the same
-// status.
-func TestSoh826AMFormContentEditWarns(t *testing.T) {
+// TestSoh826StagedNewFileContentEditWarns: a staged new file modified
+// again after the dispatch changes its content under the same recorded
+// state — the content hash catches it (the old design's `AM` status form
+// no longer plays any role).
+func TestSoh826StagedNewFileContentEditWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/new.go")
 	if err := os.WriteFile(filepath.Join(f.main, "src", "new.go"), []byte("package src\n// staged\n"), 0o600); err != nil {
@@ -861,9 +1144,6 @@ func TestSoh826AMFormContentEditWarns(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.dispatch(t)
-	if entry := f.snapshot(t).Entries["src/new.go"]; entry.Status != "AM" {
-		t.Fatalf("snapshot entry=%#v, want the AM form", entry)
-	}
 	f.touchMain(t, "src/new.go", time.Now())
 	got := f.settle(t, "implementer")
 	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/new.go)") {
@@ -871,111 +1151,44 @@ func TestSoh826AMFormContentEditWarns(t *testing.T) {
 	}
 }
 
-// TestSoh826CopyFormParses is the E4 sweep's copy form: plain `git
-// status` porcelain never emits `C` (copy detection is a diff option, not
-// a status one), so the form is exercised through the pure parser with the
-// exact `-z` shape Git emits — the snapshot records both sides with the
-// entry's status, like a rename.
-func TestSoh826CopyFormParses(t *testing.T) {
+// TestSoh826DeletedOwnedFileAfterDispatchWarns: a tracked owned file
+// deleted after the dispatch is recorded with content and absent now —
+// the disappeared form of E2.
+func TestSoh826DeletedOwnedFileAfterDispatchWarns(t *testing.T) {
 	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/a.go", "src/copy.go")
+	f.brief(t, f.wt, "src/a.go")
 	f.dispatch(t)
-	out := "C  src/copy.go\x00src/a.go\x00"
-	entries := parseEscapeStatusOutput(out)
-	byPath := map[string]string{}
-	for _, e := range entries {
-		byPath[e.path] = e.status
+	if err := os.Remove(filepath.Join(f.main, "src", "a.go")); err != nil {
+		t.Fatal(err)
 	}
-	if byPath["src/copy.go"] != "C " || byPath["src/a.go"] != "C " || len(entries) != 2 {
-		t.Fatalf("copy entries=%#v, want both sides with status 'C '", entries)
-	}
-	// The same comparison a real C listing would drive: the copied path is
-	// listed now and was not then.
-	f.touchMain(t, "src/copy.go", time.Now())
 	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/copy.go)") {
-		t.Fatalf("warnings=%#v, want one naming the copied src/copy.go", got)
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
+		t.Fatalf("warnings=%#v, want one naming the deleted src/a.go", got)
 	}
 }
 
-// TestSoh826StatusFormSweep pins the E4 forms through the pure parser,
-// in the exact `-z` shapes real git emits: a rename, copy, RM (staged
-// rename, worktree-modified) and AM (staged add, worktree-modified) carry
-// their second path as the bare field after the destination's; the M,
-// D, ??, UU and T forms are single paths.
-func TestSoh826StatusFormSweep(t *testing.T) {
-	out := " M src/a.go\x00M  src/b.go\x00AM src/c.go\x00RM src/d.go\x00src/d-old.go\x00 D src/e.go\x00A  src/f.go\x00?? src/g.go\x00UU src/h.go\x00T  src/i.go\x00R  src/j.go\x00src/j-old.go\x00C  src/l.go\x00src/l-old.go\x00"
-	want := map[string]string{
-		"src/a.go": " M", "src/b.go": "M ", "src/c.go": "AM", "src/d.go": "RM",
-		"src/d-old.go": "RM", "src/e.go": " D", "src/f.go": "A ", "src/g.go": "??",
-		"src/h.go": "UU", "src/i.go": "T ", "src/j.go": "R ", "src/j-old.go": "R ",
-		"src/l.go": "C ", "src/l-old.go": "C ",
-	}
-	seen := map[string]string{}
-	for _, e := range parseEscapeStatusOutput(out) {
-		if _, dup := seen[e.path]; dup {
-			t.Fatalf("path %s listed twice in %#v", e.path, e)
-		}
-		seen[e.path] = e.status
-	}
-	for path, status := range want {
-		if seen[path] != status {
-			t.Fatalf("%s: status=%q, want %q (all: %#v)", path, seen[path], status, seen)
-		}
-	}
-}
-
-// TestSoh826UntrackedDirectoryOwnedFileWarns: the owned file sits in a
-// wholly untracked directory, which `git status --untracked-files=normal`
-// collapses to `newdir/`. The file existed before the dispatch and was
-// edited after it: `--untracked-files=all` lets the exact owned path
-// match, its content hash differs, and settle warns on the file.
-func TestSoh826UntrackedDirectoryOwnedFileWarns(t *testing.T) {
+// TestSoh826DeletedOwnedFileBeforeDispatchNoWarning is the deleted form's
+// control: the dirt was present at dispatch (recorded as absent), stayed
+// untouched, and settle stays quiet.
+func TestSoh826DeletedOwnedFileBeforeDispatchNoWarning(t *testing.T) {
 	f := soh826Repo(t)
-	f.brief(t, f.wt, "newdir/a.go")
-	dir := filepath.Join(f.main, "newdir")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	file := filepath.Join(dir, "a.go")
-	if err := os.WriteFile(file, []byte("package newdir\n"), 0o600); err != nil {
+	f.brief(t, f.wt, "src/a.go")
+	if err := os.Remove(filepath.Join(f.main, "src", "a.go")); err != nil {
 		t.Fatal(err)
 	}
 	f.dispatch(t)
-	f.touchMain(t, "newdir/a.go", time.Now().Add(time.Second))
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(newdir/a.go)") {
-		t.Fatalf("warnings=%#v, want one naming newdir/a.go", got)
+	if entry := f.snapshot(t).Entries["src/a.go"]; entry.Content != "absent" {
+		t.Fatalf("snapshot entry=%#v, want the absent marker", entry)
 	}
-}
-
-// TestSoh826UntrackedDirectoryPatternWarns: the owned pattern is the
-// directory `newdir/` and the wholly untracked directory holds the edited
-// file. The directory entry alone must not match: the file is matched by
-// its own path and its own content.
-func TestSoh826UntrackedDirectoryPatternWarns(t *testing.T) {
-	f := soh826Repo(t)
-	f.brief(t, f.wt, "newdir/")
-	dir := filepath.Join(f.main, "newdir")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	file := filepath.Join(dir, "a.go")
-	if err := os.WriteFile(file, []byte("package newdir\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.dispatch(t)
-	f.touchMain(t, "newdir/a.go", time.Now().Add(time.Second))
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(newdir/a.go)") {
-		t.Fatalf("warnings=%#v, want one naming newdir/a.go", got)
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none for an untouched pre-dispatch deletion", got)
 	}
 }
 
 // TestSoh826RenameSourceDirRemovedWarns: the post-dispatch rename moved a
 // file out of `sub/` and that directory is gone. The owned source is
-// listed now and was not then; the missing parent no longer plays any
-// role — the listing, not a directory clock, decides.
+// absent now and was recorded with content; the missing parent plays no
+// role — the path's own state decides.
 func TestSoh826RenameSourceDirRemovedWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "sub/x.go")
@@ -989,7 +1202,6 @@ func TestSoh826RenameSourceDirRemovedWarns(t *testing.T) {
 	f.git(t, "commit", "-qm", "add sub/x.go")
 	f.dispatch(t)
 	f.git(t, "mv", "sub/x.go", "src/x.go")
-	f.pinMtime(t, "src/x.go", time.Now().Add(-2*time.Hour))
 	if err := os.Remove(filepath.Join(f.main, "sub")); err != nil {
 		t.Fatal(err)
 	}
@@ -1003,8 +1215,8 @@ func TestSoh826RenameSourceDirRemovedWarns(t *testing.T) {
 }
 
 // TestSoh826RenameAtCheckoutRootWarns covers a post-dispatch rename whose
-// two paths sit at the checkout root: both sides are listed now and were
-// not then, and the owned source warns.
+// owned source sits at the checkout root: it is absent now and was
+// recorded with content.
 func TestSoh826RenameAtCheckoutRootWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "top.go")
@@ -1021,9 +1233,9 @@ func TestSoh826RenameAtCheckoutRootWarns(t *testing.T) {
 	}
 }
 
-// TestSoh826TypeChangeOwnedFileWarns is the E4 sweep's type-change form:
-// replacing the owned regular file with a symlink gives `T src/b.go`, a
-// single path listed now and not then.
+// TestSoh826TypeChangeOwnedFileWarns: replacing the owned regular file
+// with a symlink changes the recorded type and content — the mode alone
+// would not tell the two apart, the content marker does.
 func TestSoh826TypeChangeOwnedFileWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/b.go")
@@ -1041,43 +1253,9 @@ func TestSoh826TypeChangeOwnedFileWarns(t *testing.T) {
 	}
 }
 
-// TestSoh826UnmergedOwnedFileWarns is the E4 sweep's unmerged form: a
-// conflicted merge in the main checkout after the dispatch lists
-// `UU src/a.go`, a single path listed now and not then.
-func TestSoh826UnmergedOwnedFileWarns(t *testing.T) {
-	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/a.go")
-	branch := f.git(t, "rev-parse", "--abbrev-ref", "HEAD")
-	f.touchMain(t, "src/a.go", time.Now())
-	f.git(t, "add", "src/a.go")
-	f.git(t, "commit", "-qm", "main change")
-	f.git(t, "checkout", "-b", "side", "HEAD~1")
-	if err := os.WriteFile(filepath.Join(f.main, "src", "a.go"), []byte("package src\n// side\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.git(t, "add", "src/a.go")
-	f.git(t, "commit", "-qm", "side change")
-	f.git(t, "checkout", branch)
-	f.dispatch(t)
-	cmd := exec.Command("git", "-C", f.main, "merge", "side")
-	cmd.Env = f.env.Clone().List()
-	if out, err := cmd.CombinedOutput(); err == nil {
-		t.Fatalf("merge unexpectedly succeeded: %s", out)
-	}
-	status := f.git(t, "status", "--porcelain", "-z")
-	if !strings.Contains(status, "UU src/a.go") {
-		t.Fatalf("status=%q, want an unmerged src/a.go", status)
-	}
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
-		t.Fatalf("warnings=%#v, want one naming src/a.go", got)
-	}
-}
-
-// TestSoh826ModeChangeOwnedFileWarns is the E4 sweep's mode-change form:
-// `chmod +x` after the dispatch shows as ` M` with the same content — a
-// path listed now and not then — which the mtime clock abstained on and
-// the snapshot comparison catches.
+// TestSoh826ModeChangeOwnedFileWarns: `chmod +x` after the dispatch keeps
+// the content and changes the mode — which the mtime clock abstained on
+// and the snapshot comparison catches.
 func TestSoh826ModeChangeOwnedFileWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/c.go")
@@ -1085,10 +1263,6 @@ func TestSoh826ModeChangeOwnedFileWarns(t *testing.T) {
 	p := filepath.Join(f.main, "src", "c.go")
 	if err := os.Chmod(p, 0o700); err != nil {
 		t.Skipf("chmod is unavailable: %v", err)
-	}
-	status := f.git(t, "status", "--porcelain")
-	if !strings.Contains(status, "src/c.go") {
-		t.Skipf("git does not report the mode change: %q", status)
 	}
 	got := f.settle(t, "implementer")
 	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/c.go)") {
@@ -1113,18 +1287,16 @@ func TestSoh826WriteSnapshotGitFailureNoSnapshot(t *testing.T) {
 
 // TestSoh826F11CleanOwnedFileEditCommitWarns is class variant F1.1: a
 // clean owned file edited and committed in the main checkout during the
-// task warns — the snapshot's clean baseline (status `  `, mode, content
-// hash) is what catches it; a status-only listing saw nothing after the
-// commit cleaned the path. The control is the same commit over dirt
-// recorded at dispatch.
+// task warns — the snapshot's content hash is what catches it; a status
+// listing saw nothing after the commit cleaned the path. The control is
+// the commit of dirt recorded at dispatch: committing changes no path's
+// own state, so the literal-path design stays quiet — recorded here so
+// the design's blind spot stays visible.
 func TestSoh826F11CleanOwnedFileEditCommitWarns(t *testing.T) {
 	t.Run("clean at dispatch then edited and committed", func(t *testing.T) {
 		f := soh826Repo(t)
 		f.brief(t, f.wt, "src/a.go")
 		f.dispatch(t)
-		if entry := f.snapshot(t).Entries["src/a.go"]; entry.Status != "  " {
-			t.Fatalf("snapshot entry=%#v, want the clean baseline", entry)
-		}
 		f.touchMain(t, "src/a.go", time.Now())
 		f.git(t, "add", "src/a.go")
 		f.git(t, "commit", "-qm", "main checkout edit")
@@ -1133,33 +1305,28 @@ func TestSoh826F11CleanOwnedFileEditCommitWarns(t *testing.T) {
 			t.Fatalf("warnings=%#v, want one for the committed post-dispatch edit", got)
 		}
 	})
-	t.Run("dirty at dispatch then committed control", func(t *testing.T) {
+	t.Run("dirty at dispatch then committed stays quiet", func(t *testing.T) {
 		f := soh826Repo(t)
 		f.brief(t, f.wt, "src/a.go")
 		f.touchMain(t, "src/a.go", time.Now())
 		f.dispatch(t)
 		f.git(t, "add", "src/a.go")
 		f.git(t, "commit", "-qm", "main checkout edit")
-		got := f.settle(t, "implementer")
-		if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
-			t.Fatalf("warnings=%#v, want one for the post-dispatch commit of recorded dirt", got)
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want none: committing recorded dirt changes no path's own state", got)
 		}
 	})
 }
 
 // TestSoh826F12CommittedVariantsWarn is class variant F1.2: a clean owned
 // file renamed, deleted or mode-changed during the task warns. The mode
-// variants are the mode field's discriminating cases: the dirty one keeps
-// the same status and content before and after the chmod, so only the
-// recorded mode catches it.
+// variants are the mode field's discriminating cases: the content is the
+// same before and after the chmod, so only the recorded mode catches it.
 func TestSoh826F12CommittedVariantsWarn(t *testing.T) {
 	t.Run("rename committed", func(t *testing.T) {
 		f := soh826Repo(t)
 		f.brief(t, f.wt, "src/a.go")
 		f.dispatch(t)
-		if entry := f.snapshot(t).Entries["src/a.go"]; entry.Status != "  " {
-			t.Fatalf("snapshot entry=%#v, want the clean baseline", entry)
-		}
 		f.git(t, "mv", "src/a.go", "src/renamed.go")
 		f.git(t, "commit", "-qm", "main checkout rename")
 		got := f.settle(t, "implementer")
@@ -1181,15 +1348,15 @@ func TestSoh826F12CommittedVariantsWarn(t *testing.T) {
 			t.Fatalf("warnings=%#v, want one for the committed post-dispatch deletion", got)
 		}
 	})
-	t.Run("mode change on recorded dirt keeps status and content", func(t *testing.T) {
+	t.Run("mode change on recorded dirt", func(t *testing.T) {
 		f := soh826Repo(t)
 		f.brief(t, f.wt, "src/c.go")
 		f.touchMain(t, "src/c.go", time.Now())
 		f.dispatch(t)
 		p := filepath.Join(f.main, "src", "c.go")
 		before := f.snapshot(t).Entries["src/c.go"]
-		if before.Status != " M" || before.Mode == "0700" {
-			t.Fatalf("snapshot entry=%#v, want the dirty form at mode 0600", before)
+		if before.Mode != "600" {
+			t.Fatalf("snapshot entry=%#v, want mode 0600 at dispatch", before)
 		}
 		if err := os.Chmod(p, 0o700); err != nil {
 			t.Skipf("chmod is unavailable: %v", err)
@@ -1216,14 +1383,13 @@ func TestSoh826F12CommittedVariantsWarn(t *testing.T) {
 
 // TestSoh826F13NewOwnedFileCreateCommitWarns is class variant F1.3: a new
 // owned file created during the task and committed warns — the snapshot
-// never carried it (it did not exist at dispatch), and the settle listing
-// still carries it once it is tracked.
+// recorded the path `absent` at dispatch, and it exists with content now.
 func TestSoh826F13NewOwnedFileCreateCommitWarns(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/new.go")
 	f.dispatch(t)
-	if _, listed := f.snapshot(t).Entries["src/new.go"]; listed {
-		t.Fatal("a not-yet-existing owned file must not be recorded")
+	if entry := f.snapshot(t).Entries["src/new.go"]; entry.Content != "absent" {
+		t.Fatalf("snapshot entry=%#v, want the not-yet-existing path recorded absent", entry)
 	}
 	if err := os.WriteFile(filepath.Join(f.main, "src", "new.go"), []byte("package src\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1267,209 +1433,19 @@ func TestSoh826F41ForeignMainAbstains(t *testing.T) {
 	}
 }
 
-// SOH-826b review round 2: the class variants of findings F1 (raw Git
-// path bytes) and F2 (symlink identity). The fixtures are real Git
-// repositories like the ones above; the edge-whitespace paths and the
-// symlinks go through the same `git add`/`commit` a worker's escape
-// would, and settle must warn on the real path's real change.
-
-// TestSoh826R2F11TrailingSpaceOwnedCommittedEditWarns is class variant
-// F1.1: an owned path with a trailing space is snapshotted under its raw
-// bytes (the NUL-delimited ls-files field is never trimmed), so the
-// committed edit during the task is compared under the real name and
-// warns. The control is the snapshot entry itself: keyed by the raw path
-// with the real content hash, not the trimmed name with `absent`.
-func TestSoh826R2F11TrailingSpaceOwnedCommittedEditWarns(t *testing.T) {
-	f := soh826Repo(t)
-	const rel = "src/space.go "
-	if err := os.WriteFile(filepath.Join(f.main, filepath.FromSlash(rel)), []byte("package src\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "add trailing space file")
-	f.brief(t, f.wt, "src")
-	f.dispatch(t)
-	sum := sha256.Sum256([]byte("package src\n"))
-	if entry := f.snapshot(t).Entries[rel]; entry.Status != "  " || entry.Mode != "0600" || entry.Content != hex.EncodeToString(sum[:]) {
-		t.Fatalf("snapshot entry=%#v, want the raw path %q with the clean status, mode 0600 and the content SHA-256", entry, rel)
-	}
-	f.touchMain(t, rel, time.Now())
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "edit trailing space file")
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "("+rel+")") {
-		t.Fatalf("warnings=%#v, want one naming %q", got, rel)
-	}
-}
-
-// TestSoh826R2F12LeadingSpaceOwnedCommittedEditWarns is class variant
-// F1.2: the same at a leading space, at the checkout root, where the
-// trimmed name would collide with nothing and warn nothing.
-func TestSoh826R2F12LeadingSpaceOwnedCommittedEditWarns(t *testing.T) {
-	f := soh826Repo(t)
-	const rel = " space.go"
-	if err := os.WriteFile(filepath.Join(f.main, rel), []byte("package main\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "add root leading space file")
-	f.brief(t, f.wt, "*")
-	f.dispatch(t)
-	if entry := f.snapshot(t).Entries[rel]; entry.Content == "absent" || entry.Content == "" {
-		t.Fatalf("snapshot entry=%#v, want the raw path %q recorded with real content", entry, rel)
-	}
-	f.touchMain(t, rel, time.Now())
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "edit root leading space file")
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "("+rel+")") {
-		t.Fatalf("warnings=%#v, want one naming %q", got, rel)
-	}
-}
-
-// TestSoh826R2F21SymlinkReplacedByRegularFileWarns is class variant F2.1:
-// a clean owned symlink is recorded by its own Lstat identity — mode and
-// `link:` target text, never the followed file — and a regular file
-// carrying the target's content replaced by commit warns on the identity
-// change even though the content hash would be the same.
-func TestSoh826R2F21SymlinkReplacedByRegularFileWarns(t *testing.T) {
-	f := soh826Repo(t)
-	p := filepath.Join(f.main, "src", "c.go")
-	if err := os.Remove(p); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("a.go", p); err != nil {
-		t.Skipf("symlinks are unavailable: %v", err)
-	}
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "replace c with a symlink to a")
-	f.brief(t, f.wt, "src/c.go")
-	f.dispatch(t)
-	if entry := f.snapshot(t).Entries["src/c.go"]; entry.Status != "  " || entry.Content != "link:a.go" {
-		t.Fatalf("snapshot entry=%#v, want the clean status and the link target text, not the followed file", entry)
-	}
-	// The escape: a regular file with the target's exact content.
-	target, err := os.ReadFile(filepath.Join(f.main, "src", "a.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(p); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, target, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "replace the symlink with a same-content regular file")
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/c.go)") {
-		t.Fatalf("warnings=%#v, want one for the symlink-to-regular replacement", got)
-	}
-}
-
-// TestSoh826R2F22SymlinkRetargetedWarns is class variant F2.2: a symlink
-// retargeted to another file with the same content keeps status, mode and
-// the followed content, so only the recorded link target text tells the
-// two apart — and it warns.
-func TestSoh826R2F22SymlinkRetargetedWarns(t *testing.T) {
-	f := soh826Repo(t)
-	p := filepath.Join(f.main, "src", "b.go")
-	if err := os.Remove(p); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("a.go", p); err != nil {
-		t.Skipf("symlinks are unavailable: %v", err)
-	}
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "make b a symlink to a")
-	f.brief(t, f.wt, "src/b.go")
-	f.dispatch(t)
-	if entry := f.snapshot(t).Entries["src/b.go"]; entry.Content != "link:a.go" {
-		t.Fatalf("snapshot entry=%#v, want the link target text a.go", entry)
-	}
-	if err := os.Remove(p); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("c.go", p); err != nil {
-		t.Fatal(err)
-	}
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "retarget the symlink to same-content c")
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/b.go)") {
-		t.Fatalf("warnings=%#v, want one for the retargeted symlink", got)
-	}
-}
-
-// TestSoh826R2F23SymlinkOutsideCheckoutRecordsTargetOnly is class variant
-// F2.3: a symlink pointing outside the main checkout is recorded by its
-// target text and never read through — the snapshot holds the `link:`
-// marker, and editing the outside file the link points at changes
-// nothing the snapshot or settle ever read, so settle stays quiet.
-func TestSoh826R2F23SymlinkOutsideCheckoutRecordsTargetOnly(t *testing.T) {
-	f := soh826Repo(t)
-	outside := filepath.Join(f.sd, "outside.txt")
-	if err := os.WriteFile(outside, []byte("outside content\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	p := filepath.Join(f.main, "src", "d.go")
-	if err := os.Remove(p); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, p); err != nil {
-		t.Skipf("symlinks are unavailable: %v", err)
-	}
-	f.git(t, "add", "--all")
-	f.git(t, "commit", "-qm", "link d to a file outside the checkout")
-	f.brief(t, f.wt, "src/d.go")
-	f.dispatch(t)
-	if entry := f.snapshot(t).Entries["src/d.go"]; entry.Content != "link:"+outside {
-		t.Fatalf("snapshot entry=%#v, want the raw link target text %q, never the outside file's content", entry, outside)
-	}
-	// The hostile probe: the outside file changes; nothing inside the
-	// checkout did, so settle must stay quiet.
-	if err := os.WriteFile(outside, []byte("outside content edited\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.settle(t, "implementer"); len(got) != 0 {
-		t.Fatalf("warnings=%#v, want silence: the link's target changed outside the checkout, the link itself did not", got)
-	}
-}
-
-// TestSoh826PointIgnoredOwnedFileEditWarns is the point fix of review
-// round 3 F2(a): an owned file the checkout's ignore rules hide is still
-// recorded, so an edit of it in the main checkout warns.
-func TestSoh826PointIgnoredOwnedFileEditWarns(t *testing.T) {
-	f := soh826Repo(t)
-	if err := os.WriteFile(filepath.Join(f.main, ".gitignore"), []byte("src/gen.go\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(f.main, "src", "gen.go"), []byte("package src\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.brief(t, f.wt, "src/gen.go")
-	f.dispatch(t)
-	if _, ok := f.snapshot(t).Entries["src/gen.go"]; !ok {
-		t.Fatalf("snapshot entries=%v, want the ignored owned src/gen.go", f.snapshot(t).Entries)
-	}
-	f.touchMain(t, "src/gen.go", time.Now())
-	got := f.settle(t, "implementer")
-	if len(got) != 1 || got[0].Kind != WarningWorktreeEscape || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/gen.go)") {
-		t.Fatalf("warnings=%#v, want one escape warning naming src/gen.go", got)
-	}
-}
-
 // TestSoh826PointSnapshotOverOneMiBReads is the point fix of review round
 // 3 F6: a valid snapshot over the old 1 MiB read cap is read, not
 // abstained on.
 func TestSoh826PointSnapshotOverOneMiBReads(t *testing.T) {
 	f := soh826Repo(t)
+	paths := make([]string, 0, escapeSnapshotMaxPaths)
 	entries := map[string]escapeSnapshotEntry{}
 	for i := 0; i < escapeSnapshotMaxPaths; i++ {
 		name := fmt.Sprintf("src/%04d-%s.go", i, strings.Repeat("x", 1200))
-		entries[name] = escapeSnapshotEntry{Status: escapeCleanStatus, Mode: "0644", Content: strings.Repeat("a", 64)}
+		paths = append(paths, name)
+		entries[name] = escapeSnapshotEntry{Mode: "644", Content: strings.Repeat("a", 64)}
 	}
-	data, err := json.Marshal(escapeSnapshot{Version: 2, Report: f.report, Main: f.main, Patterns: []string{"src/"}, Entries: entries})
+	data, err := json.Marshal(escapeSnapshot{Version: 3, Report: f.report, Main: f.main, Paths: paths, Entries: entries})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1480,7 +1456,7 @@ func TestSoh826PointSnapshotOverOneMiBReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap, ok := readEscapeSnapshot(f.sd, f.agent, f.report)
-	if !ok || len(snap.Entries) != escapeSnapshotMaxPaths {
+	if !ok || len(snapshotEntriesOrNil(snap)) != escapeSnapshotMaxPaths {
 		t.Fatalf("read ok=%v entries=%d, want ok with %d entries", ok, len(snapshotEntriesOrNil(snap)), escapeSnapshotMaxPaths)
 	}
 }

@@ -1,11 +1,12 @@
 package cli
 
-// SOH-826b: the dispatch side of the escape snapshot. `soho dispatch`
+// SOH-826c: the dispatch side of the escape snapshot. `soho dispatch`
 // writes `<state>/escape-snapshot-<agent>.json` right after the
-// last-report marker when the composed brief declares a linked worktree,
-// and `soho release` removes it next to the marker. The fixtures are real
-// temporary Git repositories, hermetic like the wait package's: a fixture
-// HOME, GIT_CONFIG_NOSYSTEM and the host git on the harness PATH.
+// last-report marker when the composed brief declares a linked worktree
+// and a literal owned path, and `soho release` removes it next to the
+// marker. The fixtures are real temporary Git repositories, hermetic like
+// the wait package's: a fixture HOME, GIT_CONFIG_NOSYSTEM and the host git
+// on the harness PATH.
 
 import (
 	"crypto/sha256"
@@ -70,11 +71,11 @@ func soh826bRepo(t *testing.T) (main, wt, home string) {
 // TestSoh826DispatchWritesEscapeSnapshot is E1 over the real dispatch:
 // the brief declares a linked worktree, the dispatch succeeds, and the
 // snapshot stands next to the last-report marker holding this dispatch's
-// report path, the main checkout and the owned path's status and content
-// hash.
+// report path, the main checkout and the literal owned path's mode and
+// content hash.
 func TestSoh826DispatchWritesEscapeSnapshot(t *testing.T) {
 	main, wt, _ := soh826bRepo(t)
-	briefText := "# Brief — SOH-826b\n\nType: backend\n\nWorktree: " + wt + "\n\n# Owned files\n- src/a.go\n\n# Forbidden\nNo commit/push.\n\n# Report\nWrite a report.\n"
+	briefText := "# Brief — SOH-826c\n\nType: backend\n\nWorktree: " + wt + "\n\n# Owned files\n- src/a.go\n\n# Forbidden\nNo commit/push.\n\n# Report\nWrite a report.\n"
 	h := newTM3bHarness(t, briefText)
 	// The dispatch's own git reads need the real git beside the fake CLI.
 	h.env["PATH"] = h.env["PATH"] + string(filepath.ListSeparator) + testutil.HostPath()
@@ -92,12 +93,12 @@ func TestSoh826DispatchWritesEscapeSnapshot(t *testing.T) {
 		t.Fatalf("no escape snapshot next to the marker: %v", err)
 	}
 	var snap struct {
-		Version  int    `json:"version"`
-		Report   string `json:"report"`
-		Main     string `json:"main"`
-		Overflow bool   `json:"overflow"`
+		Version  int      `json:"version"`
+		Report   string   `json:"report"`
+		Main     string   `json:"main"`
+		Paths    []string `json:"paths"`
+		Overflow bool     `json:"overflow"`
 		Entries  map[string]struct {
-			Status  string `json:"status"`
 			Mode    string `json:"mode"`
 			Content string `json:"content"`
 		} `json:"entries"`
@@ -105,11 +106,14 @@ func TestSoh826DispatchWritesEscapeSnapshot(t *testing.T) {
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		t.Fatalf("snapshot %q: %v", raw, err)
 	}
-	if snap.Version != 2 || snap.Report != report {
-		t.Fatalf("snapshot=%#v, want version 2 for report %s", snap, report)
+	if snap.Version != 3 || snap.Report != report {
+		t.Fatalf("snapshot=%#v, want version 3 for report %s", snap, report)
 	}
 	if snap.Overflow {
 		t.Fatal("small snapshot must not overflow")
+	}
+	if len(snap.Paths) != 1 || snap.Paths[0] != "src/a.go" {
+		t.Fatalf("paths=%v, want the one literal owned path", snap.Paths)
 	}
 	resolvedMain, err := filepath.EvalSymlinks(main)
 	if err != nil {
@@ -122,8 +126,8 @@ func TestSoh826DispatchWritesEscapeSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatalf("snapshot misses the owned dirty path: %s", raw)
 	}
-	if entry.Status != " M" || entry.Mode != "0600" {
-		t.Fatalf("entry status=%q mode=%q, want the unstaged modification form at mode 0600", entry.Status, entry.Mode)
+	if entry.Mode != "600" {
+		t.Fatalf("entry mode=%q, want '600'", entry.Mode)
 	}
 	sum := sha256.Sum256([]byte("package src\n// dirty\n"))
 	if entry.Content != hex.EncodeToString(sum[:]) {
@@ -192,7 +196,8 @@ func soh826bSnapshot(t *testing.T, sd, agent string) map[string]any {
 // TestSoh826F21AmendmentKeepsOwnedScope is class variant F2.1: an
 // amendment after a dispatch with Owned files keeps the original's owned
 // scope — the composed amendment carries it, the dispatch snapshot records
-// it, and an owned main-checkout edit after the amendment warns at settle.
+// it as a literal owned path, and an owned main-checkout edit after the
+// amendment warns at settle.
 func TestSoh826F21AmendmentKeepsOwnedScope(t *testing.T) {
 	main, wt, _ := soh826bRepo(t)
 	brief := "# Brief — one\nType: backend\nWorktree: " + wt + "\n# Goal\none\n# Expected result\none\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite a report.\n"
