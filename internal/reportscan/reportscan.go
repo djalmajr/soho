@@ -652,7 +652,9 @@ func matchLayerResult(rest string) (result, reason string, ok bool) {
 	return "", "", false
 }
 
-// layerRefusalReason diagnoses only recognizable invalid layer lines.
+// layerRefusalReason diagnoses only recognizable invalid layer lines. An
+// unknown result word names the token the line was read with, so the warning
+// quotes what the report actually wrote; every other refusal keeps its reason.
 func layerRefusalReason(line string) string {
 	if anyItemState.MatchString(lowerASCII(line)) {
 		return "an item state does not belong on a layer line"
@@ -683,9 +685,35 @@ func layerRefusalReason(line string) string {
 				return "no reason after FAIL/NOT RUN/BLOCKED"
 			}
 		}
+		if token := refusalToken(rest); token != "" {
+			return "unknown result word '" + token + "'"
+		}
 		return "unknown result word"
 	}
 	return ""
+}
+
+// refusalToken is the token a refused layer line was read with: the first
+// whitespace-separated word of the text after the layer name. The line's own
+// text goes into the warning, so the token is cut to 40 runes and its control
+// characters are replaced; it is empty when there is no token, and the refusal
+// then stays the plain "unknown result word".
+func refusalToken(rest string) string {
+	token := rest
+	if i := strings.IndexAny(token, " \t"); i >= 0 {
+		token = token[:i]
+	}
+	out := make([]rune, 0, len(token))
+	for _, r := range token {
+		if r < 0x20 || r == 0x7f {
+			r = '?'
+		}
+		out = append(out, r)
+		if len(out) == 40 {
+			break
+		}
+	}
+	return string(out)
 }
 
 // layerReasonOK holds when the reason names something: at least one letter

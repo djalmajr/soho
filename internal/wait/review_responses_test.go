@@ -604,3 +604,45 @@ func TestWarnReviewResponsesPathWithLineBreak(t *testing.T) {
 		t.Fatalf("warned %d times, want once: %q", got, out.String())
 	}
 }
+
+// SOH-816 E1: a review whose findings are bare F<n> headings numbers them,
+// so answering them leaves nothing unnumbered; a bare F<n> outside a heading
+// is not a number and still warns.
+func TestWaitReviewResponsesBareHeadingFindings(t *testing.T) {
+	t.Run("wait: bare F<n> headings are numbered and answer without a warning", func(t *testing.T) {
+		dir := t.TempDir()
+		reviewPath := filepath.Join(dir, "review.md")
+		review := "findings: 2 (p0 0, p1 0, p2 0, p3 2) | verdict: fail\n\n## Findings\n### F1 — crash on nil [origin: impl] [class: parser]\n### F2 — leak [origin: brief] [class: parser]\n"
+		writeReviewFile(t, reviewPath, review)
+		f := newMetricsFixture(t, "off", metricsImplementerRoster, responsesReport("- F1: fixed\n- F2: fixed: reran the gate\n"), reviewBrief(reviewPath), "")
+		out, errText, rc := f.run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+		}
+		want := `"review_responses":{"fixed":[1,2],"declined":[],"missing":[],"unknown":[],"unmarked":0,"unnumbered":0}`
+		if !strings.Contains(out, want) {
+			t.Fatalf("review_responses missing or wrong: %q", out)
+		}
+		if hasReviewWarning(errText) {
+			t.Fatalf("bare headings left findings unnumbered: %q", errText)
+		}
+	})
+	t.Run("wait: a bare F outside a heading stays unnumbered and warns", func(t *testing.T) {
+		dir := t.TempDir()
+		reviewPath := filepath.Join(dir, "review.md")
+		review := "findings: 1 (p0 0, p1 0, p2 0, p3 1) | verdict: fail\n\n## Findings\n- F1 — crash on nil [origin: impl] [class: parser]\n"
+		writeReviewFile(t, reviewPath, review)
+		f := newMetricsFixture(t, "off", metricsImplementerRoster, responsesReport(""), reviewBrief(reviewPath), "")
+		out, errText, rc := f.run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+		}
+		want := `"review_responses":{"fixed":[],"declined":[],"missing":[],"unknown":[],"unmarked":0,"unnumbered":1}`
+		if !strings.Contains(out, want) {
+			t.Fatalf("unnumbered not in the done line: %q", out)
+		}
+		if !strings.Contains(errText, "review named by the brief of 'worker' has 1 finding(s) without a number, so their responses cannot be checked") {
+			t.Fatalf("missing the unnumbered warning: %q", errText)
+		}
+	})
+}

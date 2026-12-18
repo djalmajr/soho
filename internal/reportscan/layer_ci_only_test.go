@@ -36,7 +36,7 @@ func TestLayerCIOnly(t *testing.T) {
 	})
 	t.Run("exact case: a lower-case ci-only is an unknown result", func(t *testing.T) {
 		got := TestLayers("## Test layers\n- e2e: ci-only: nightly\n")
-		if got.CIOnly != 0 || got.Unmarked != 1 || got.FirstUnmarkedReason != "unknown result word" {
+		if got.CIOnly != 0 || got.Unmarked != 1 || got.FirstUnmarkedReason != "unknown result word 'ci-only:'" {
 			t.Fatalf("TestLayers=%+v, want one unmarked (unknown result word)", got)
 		}
 	})

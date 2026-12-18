@@ -81,3 +81,80 @@ func TestFindingMarks(t *testing.T) {
 		})
 	}
 }
+
+// SOH-816 E1: a bare F<n> counts when it is the first token of an ATX
+// heading (levels 1-6, up to three spaces of indentation) and the line
+// carries valid origin and class marks. The bracketed form keeps working,
+// the bracketed number decides when the line carries one, the number still
+// counts once per report, and a class variant F<n>.<m> or a bare F<n>
+// outside a heading never counts.
+func TestFindingMarksBareHeadingNumber(t *testing.T) {
+	header := func(findings int) *ReviewHeaderResult {
+		return &ReviewHeaderResult{Findings: float64(findings), Severity: map[string]float64{"P0": 0, "P1": 0, "P2": 0, "P3": 0}, Verdict: "pass"}
+	}
+	heading := func(level int, id, origin, class string) string {
+		return strings.Repeat("#", level) + " " + id + " — a finding [origin: " + origin + "] [class: " + class + "]\n"
+	}
+	tests := []struct {
+		name     string
+		text     string
+		findings int
+		brief    int
+		impl     int
+		unknown  int
+		unmarked int
+		numbers  []int
+		classes  map[string]int
+	}{
+		// the accepted form: an H3 heading whose first token is F<n>.
+		{"an H3 bare heading counts", heading(3, "F1", "impl", "parser"), 1, 0, 1, 0, 0, []int{1}, map[string]int{"parser": 1}},
+		{"an H1 bare heading counts", heading(1, "F1", "brief", "parser"), 1, 1, 0, 0, 0, []int{1}, map[string]int{"parser": 1}},
+		{"a level 2-6 bare heading counts", heading(2, "F1", "impl", "a") + heading(4, "F2", "impl", "b") + heading(5, "F3", "impl", "c") + heading(6, "F4", "impl", "d"), 4, 0, 4, 0, 0, []int{1, 2, 3, 4}, map[string]int{"a": 1, "b": 1, "c": 1, "d": 1}},
+		{"three leading spaces are still a heading", "   " + heading(3, "F1", "impl", "parser"), 1, 0, 1, 0, 0, []int{1}, map[string]int{"parser": 1}},
+		{"a heading and a detail line are one finding", heading(3, "F1", "impl", "parser") + "- [F1] [origin: brief] [class: doc-drift] the detail\n", 1, 0, 1, 0, 0, []int{1}, map[string]int{"parser": 1}},
+		// the two headings of the E1 acceptance case: numbers 1 and 2,
+		// nothing unmarked against findings: 2.
+		{"two bare headings answer a findings: 2 header", heading(3, "F1", "impl", "parser") + heading(3, "F2", "brief", "parser"), 2, 1, 1, 0, 0, []int{1, 2}, map[string]int{"parser": 2}},
+		{"one bare heading leaves the rest unmarked", heading(3, "F1", "impl", "parser"), 2, 0, 1, 0, 1, []int{1}, map[string]int{"parser": 1}},
+		// precedence: a bracketed number on the line decides.
+		{"a bracketed number decides over the heading token", "### F9 — fixed [F1] [origin: impl] [class: parser]\n", 1, 0, 1, 0, 0, []int{1}, map[string]int{"parser": 1}},
+		// the rejections: not a heading, not a token of its own, not the form.
+		{"four leading spaces are code, not a heading", "    " + heading(3, "F1", "impl", "parser"), 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"seven hashes are not a heading", strings.Repeat("#", 7) + " F1 [origin: impl] [class: parser]\n", 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"no space after the hashes is not a heading", "#F1 [origin: impl] [class: parser]\n", 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"a class variant never counts", heading(3, "F1.2", "impl", "parser"), 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"a number and a letter is another token", heading(3, "F1x", "impl", "parser"), 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"a lowercase f1 never counts", heading(3, "f1", "impl", "parser"), 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"F0 never counts", heading(3, "F0", "impl", "parser"), 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"a bare F outside a heading never counts", "- F1 — a finding [origin: impl] [class: parser]\nThe fix for F2 [origin: brief] [class: parser] landed\n", 2, 0, 0, 0, 2, []int{}, map[string]int{}},
+		{"a bare heading without an origin never counts", "### F1 — a finding [class: parser]\n", 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"a bare heading without a class never counts", "### F1 — a finding [origin: impl]\n", 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"a bare heading with an invalid class never counts", "### F1 — a finding [origin: impl] [class: Bad Slug]\n", 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"a fenced bare heading never counts", "```\n" + heading(3, "F1", "impl", "parser") + "```\n", 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+		{"a bare heading in the Ruled out section never counts", "## Ruled out\n" + heading(3, "F1", "impl", "parser"), 1, 0, 0, 0, 1, []int{}, map[string]int{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := FindingMarks(tt.text, header(tt.findings))
+			if got.Brief != tt.brief || got.Impl != tt.impl || got.Unknown != tt.unknown || got.Unmarked != tt.unmarked {
+				t.Fatalf("counts = {brief:%d impl:%d unknown:%d unmarked:%d}, want {brief:%d impl:%d unknown:%d unmarked:%d}", got.Brief, got.Impl, got.Unknown, got.Unmarked, tt.brief, tt.impl, tt.unknown, tt.unmarked)
+			}
+			if len(got.Numbers) != len(tt.numbers) {
+				t.Fatalf("Numbers = %v, want %v", got.Numbers, tt.numbers)
+			}
+			for i, n := range tt.numbers {
+				if got.Numbers[i] != n {
+					t.Fatalf("Numbers = %v, want %v", got.Numbers, tt.numbers)
+				}
+			}
+			if len(got.Classes) != len(tt.classes) {
+				t.Fatalf("classes = %v, want %v", got.Classes, tt.classes)
+			}
+			for slug, want := range tt.classes {
+				if got.Classes[slug] != want {
+					t.Fatalf("class %q = %d, want %d (classes %v)", slug, got.Classes[slug], want, got.Classes)
+				}
+			}
+		})
+	}
+}
