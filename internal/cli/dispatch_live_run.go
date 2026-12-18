@@ -136,11 +136,14 @@ func warnDispatchLiveRun(svc transport.Services, briefBody string, rows []core.R
 // liveRunInComparedTree reports whether cwd sits inside tree and not inside
 // a nested worktree of it, spelled <tree>/.worktrees/<name>. The tree itself
 // and <tree>/.worktrees with no worktree name behind it are still inside it.
+// Both sides carry one canonical spelling — liveRunCanon — through the
+// containment check and the nested check alike, so a child that does not
+// exist yet still compares against the tree's resolved form.
 func liveRunInComparedTree(cwd, tree, goos string) bool {
-	if !dispatch.PathWithin(cwd, tree, goos) {
+	child, parent := liveRunCanon(cwd, goos), liveRunCanon(tree, goos)
+	if !dispatch.PathWithin(child, parent, goos) {
 		return false
 	}
-	child, parent := liveRunCanon(cwd, goos), liveRunCanon(tree, goos)
 	nested := parent + "/" + dispatchWorktreesDir + "/"
 	if !strings.HasPrefix(child, nested) {
 		return true
@@ -152,10 +155,29 @@ const dispatchWorktreesDir = ".worktrees"
 
 // liveRunCanon spells one side the way the PathWithin comparison spells it:
 // symlinks resolved, then the platform's canonical form, so the
-// nested-worktree check reads the same spelling the containment check used.
+// containment and nested-worktree checks read the same spelling. A path
+// that does not exist makes EvalSymlinks fail on the whole path, so its
+// nearest existing ancestor is resolved and the missing tail rejoined;
+// the walk stops at the filesystem root and keeps the cleaned form when
+// nothing along the path resolves.
 func liveRunCanon(p, goos string) string {
+	p = filepath.Clean(p)
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		p = resolved
+	} else {
+		var tail []string
+		for {
+			parent := filepath.Dir(p)
+			if parent == p {
+				break // the filesystem root: nothing exists above it
+			}
+			if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+				p = filepath.Join(append([]string{resolved}, append(tail, filepath.Base(p))...)...)
+				break
+			}
+			tail = append([]string{filepath.Base(p)}, tail...)
+			p = parent
+		}
 	}
 	return platform.CanonPath(p, goos)
 }

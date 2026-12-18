@@ -889,3 +889,59 @@ func TestSoh809LiveRunComparedTree(t *testing.T) {
 		})
 	}
 }
+
+// SOH-809 review F1: a declared tree reached through a symlink and a child
+// cwd that no longer exists, spelled through that symlink, must still warn —
+// the child's nearest existing ancestor resolves through the symlink even
+// when the child itself cannot. The reviewer's probe is the first case.
+func TestSoh809LiveRunSymlinkedTreeMissingChild(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	for _, dir := range []string{filepath.Join(actual, "sub"), filepath.Join(actual, ".worktrees", "w2"), filepath.Join(root, "other")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(actual, link); err != nil {
+		t.Fatal(err)
+	}
+	roster := []core.RosterRow{{Fields: []string{"worker", "t7", "codex", "implementer"}, Valid: true}}
+	declaredBrief := "# Goal\n\nEdit.\nWorktree: `" + link + "`\n"
+
+	for _, tc := range []struct {
+		name, cwd string
+		want      int
+	}{
+		// The reviewer's case: missing child spelled through the symlink.
+		{name: "F1 missing child through the symlink warns", cwd: filepath.Join(link, "missing"), want: 1},
+		// F1.1: an existing child inside the symlinked tree still warns.
+		{name: "F1.1 existing child inside the symlinked tree warns", cwd: filepath.Join(link, "sub"), want: 1},
+		// F1.2: a missing child outside the declared tree does not warn.
+		{name: "F1.2 missing child outside the tree does not warn", cwd: filepath.Join(root, "other", "missing"), want: 0},
+		// F1.3: a missing child inside <tree>/.worktrees/<other>, spelled
+		// through the symlink, is another tree and does not warn.
+		{name: "F1.3 missing child in nested worktree through symlink does not warn", cwd: filepath.Join(link, ".worktrees", "w2", "missing"), want: 0},
+		// Hostile: a listing cwd carrying .. is cleaned before the walk.
+		{name: "hostile dot-dot child cleans before the walk", cwd: root + "/link/../link/missing", want: 1},
+		// Hostile: a relative listing cwd stays data and matches nothing.
+		{name: "hostile relative child does not warn", cwd: filepath.Join("relative", "missing"), want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &liveRunListTransport{terms: []transport.Terminal{liveRunTerm("t9", "gate-run", "t1", tc.cwd)}}
+			var stderr bytes.Buffer
+			oldStderr, oldFriction := platform.Stderr, frictionLogPath
+			platform.Stderr, frictionLogPath = &stderr, filepath.Join(t.TempDir(), "friction.log")
+			t.Cleanup(func() { platform.Stderr, frictionLogPath = oldStderr, oldFriction })
+
+			warnDispatchLiveRun(transport.Services{Runtime: fake}, declaredBrief, roster, root, "t1")
+
+			if got := strings.Count(stderr.String(), "a run of yours is live in this worktree"); got != tc.want {
+				t.Fatalf("warnings=%d want=%d stderr=%q", got, tc.want, stderr.String())
+			}
+			if fake.lists != 1 {
+				t.Fatalf("List calls=%d want=1", fake.lists)
+			}
+		})
+	}
+}
