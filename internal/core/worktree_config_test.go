@@ -231,4 +231,208 @@ func TestA13LinkedWorktreeProjectConfig(t *testing.T) {
 			t.Fatalf("config set target = %q, want the soho path %q", got, mainConf)
 		}
 	})
+	// F1.1: both files present — reads and writes stay on the main file.
+	t.Run("both files present: set and unset from the worktree use the main checkout's file", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		write(t, mainConf, "max_workers=7\nlane.review.kind=claude\n")
+		write(t, wtConf, "max_workers=5\n")
+		ctx := LoadConfig(env, wt)
+		out, _ := capture(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if !strings.Contains(out, "set max_workers=9 in "+mainConf) {
+			t.Fatalf("config set out=%q, want the main checkout's file %s", out, mainConf)
+		}
+		data, err := os.ReadFile(mainConf)
+		if err != nil || !strings.Contains(string(data), "max_workers=9") || !strings.Contains(string(data), "lane.review.kind=claude") {
+			t.Fatalf("main checkout file = %q err=%v, want the kept keys with max_workers=9", data, err)
+		}
+		wtData, err := os.ReadFile(wtConf)
+		if err != nil || strings.Contains(string(wtData), "max_workers=9") {
+			t.Fatalf("worktree file = %q err=%v, want the ignored copy untouched", wtData, err)
+		}
+		out, _ = capture(t, func() {
+			CmdConfigUnset([]string{"--project", "lane.review.kind"}, env, wt)
+		})
+		if !strings.Contains(out, "unset lane.review.kind in "+mainConf) {
+			t.Fatalf("config unset out=%q, want the main checkout's file %s", out, mainConf)
+		}
+		data, err = os.ReadFile(mainConf)
+		if err != nil || strings.Contains(string(data), "lane.review.kind") {
+			t.Fatalf("main checkout file = %q err=%v, want the key removed there", data, err)
+		}
+	})
+	// F1.2: main missing, worktree present — reads and writes use the
+	// worktree's own file; unset removes the key there.
+	t.Run("no main file: set and unset from the worktree use the worktree's own file", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		write(t, wtConf, "max_workers=5\nlane.review.kind=claude\n")
+		ctx := LoadConfig(env, wt)
+		out, _ := capture(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if !strings.Contains(out, "set max_workers=9 in "+wtConf) {
+			t.Fatalf("config set out=%q, want the worktree's file %s", out, wtConf)
+		}
+		data, err := os.ReadFile(wtConf)
+		if err != nil || !strings.Contains(string(data), "max_workers=9") {
+			t.Fatalf("worktree file = %q err=%v, want max_workers=9", data, err)
+		}
+		if _, err := os.Lstat(mainConf); !os.IsNotExist(err) {
+			t.Fatalf("config set created the main checkout's file: %v", err)
+		}
+		refreshed := LoadConfig(env, wt)
+		if got := Cfg(&refreshed, "max_workers", "", env); got != "9" {
+			t.Fatalf("after config set from the worktree, max_workers = %q, want 9", got)
+		}
+		out, _ = capture(t, func() {
+			CmdConfigUnset([]string{"--project", "max_workers"}, env, wt)
+		})
+		if !strings.Contains(out, "unset max_workers in "+wtConf) {
+			t.Fatalf("config unset out=%q, want the worktree's file %s", out, wtConf)
+		}
+		data, err = os.ReadFile(wtConf)
+		if err != nil || strings.Contains(string(data), "max_workers") {
+			t.Fatalf("worktree file = %q err=%v, want max_workers removed there", data, err)
+		}
+		if !strings.Contains(string(data), "lane.review.kind=claude") {
+			t.Fatalf("worktree file = %q, want the other keys kept", data)
+		}
+		if _, err := os.Lstat(mainConf); !os.IsNotExist(err) {
+			t.Fatalf("config unset created the main checkout's file: %v", err)
+		}
+		refreshed = LoadConfig(env, wt)
+		if got := Cfg(&refreshed, "max_workers", "", env); got != "3" {
+			t.Fatalf("after config unset from the worktree, max_workers = %q, want the default 3", got)
+		}
+	})
+	// F1.3: neither file present — set creates the main checkout's file.
+	t.Run("no file in either root: set from the worktree creates the main checkout's file", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		ctx := LoadConfig(env, wt)
+		out, _ := capture(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if !strings.Contains(out, "set max_workers=9 in "+mainConf) {
+			t.Fatalf("config set out=%q, want the main checkout's file %s", out, mainConf)
+		}
+		data, err := os.ReadFile(mainConf)
+		if err != nil || !strings.Contains(string(data), "max_workers=9") {
+			t.Fatalf("main checkout file = %q err=%v, want max_workers=9", data, err)
+		}
+		if _, err := os.Lstat(wtConf); !os.IsNotExist(err) {
+			t.Fatalf("config set created a file in the worktree: %v", err)
+		}
+		refreshed := LoadConfig(env, wt)
+		if got := Cfg(&refreshed, "max_workers", "", env); got != "9" {
+			t.Fatalf("after config set from the worktree, max_workers = %q, want 9", got)
+		}
+	})
+	// F1.4 write side: the main path present but not regular — the write
+	// fails on the main path and never reaches the worktree's file.
+	t.Run("main path present but a directory: set from the worktree fails without writing the worktree file", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		write(t, wtConf, "max_workers=5\n")
+		if err := os.MkdirAll(mainConf, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ctx := LoadConfig(env, wt)
+		_, exit := captureDie(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if exit == nil {
+			t.Fatal("config set succeeded over the unusable main path")
+		}
+		if exit.Code != 4 {
+			t.Fatalf("config set exit code = %d (%v), want 4", exit.Code, exit)
+		}
+		data, err := os.ReadFile(wtConf)
+		if err != nil || strings.Contains(string(data), "max_workers=9") {
+			t.Fatalf("worktree file = %q err=%v, want the untouched copy", data, err)
+		}
+	})
+	// F3.1: the main checkout is the skill directory — the refusal sees the
+	// resolved destination's directory, not the worktree root.
+	t.Run("main checkout is the skill directory: set and unset from the linked worktree are refused", func(t *testing.T) {
+		env, repo, wt, mainConf := linkedWorktreeRepo(t)
+		env["SOHO_SKILL_DIR"] = repo
+		write(t, mainConf, "max_workers=7\n")
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		ctx := LoadConfig(env, wt)
+		_, exit := captureDie(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if exit == nil || exit.Code != 2 {
+			t.Fatalf("config set exit = %v, want the skill refusal (exit 2)", exit)
+		}
+		if !strings.Contains(exit.Error(), "inside the soho skill") || !strings.Contains(exit.Error(), repo) {
+			t.Fatalf("config set refusal = %q, want the skill refusal naming %s", exit, repo)
+		}
+		data, err := os.ReadFile(mainConf)
+		if err != nil || !strings.Contains(string(data), "max_workers=7") {
+			t.Fatalf("main checkout file = %q err=%v, want the refused write left untouched", data, err)
+		}
+		if _, err := os.Lstat(wtConf); !os.IsNotExist(err) {
+			t.Fatalf("the refused set created the worktree's file: %v", err)
+		}
+		_, exit = captureDie(t, func() {
+			CmdConfigUnset([]string{"--project", "max_workers"}, env, wt)
+		})
+		if exit == nil || exit.Code != 2 {
+			t.Fatalf("config unset exit = %v, want the skill refusal (exit 2)", exit)
+		}
+		if !strings.Contains(exit.Error(), "inside the soho skill") {
+			t.Fatalf("config unset refusal = %q, want the skill refusal", exit)
+		}
+		data, err = os.ReadFile(mainConf)
+		if err != nil || !strings.Contains(string(data), "max_workers=7") {
+			t.Fatalf("main checkout file = %q err=%v, want the refused unset left untouched", data, err)
+		}
+	})
+}
+
+// captureDie runs fn under capture and returns stdout plus the exit error fn
+// died with (platform.Die panics with *platform.ExitError), or nil when fn
+// returned normally.
+func captureDie(t *testing.T, fn func()) (string, *platform.ExitError) {
+	t.Helper()
+	var exit *platform.ExitError
+	out, _ := capture(t, func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			e, ok := r.(*platform.ExitError)
+			if !ok {
+				panic(r)
+			}
+			exit = e
+		}()
+		fn()
+	})
+	return out, exit
+}
+
+// TestA13ConfigListingNamesResolvedProjectFile is the E2 guard: the listing's
+// project-file line names the one resolved project path (ProjectConfigPath)
+// when the readable file is empty, not the worktree root's path.
+func TestA13ConfigListingNamesResolvedProjectFile(t *testing.T) {
+	env, _, wt, mainConf := linkedWorktreeRepo(t)
+	wtConf := filepath.Join(wt, ".agents", "soho.conf")
+	write(t, wtConf, "max_workers=5\n")
+	if err := os.MkdirAll(mainConf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := LoadConfig(env, wt)
+	out, _ := capture(t, func() {
+		CmdConfig(&ctx, env, wt)
+	})
+	if !strings.Contains(out, "project file: "+mainConf) {
+		t.Fatalf("listing out=%q, want the project file line naming the resolved main path %s", out, mainConf)
+	}
 }

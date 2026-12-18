@@ -280,39 +280,23 @@ func LoadConfigFor(env platform.Env, cwd string, sel UserSelection) Config {
 }
 
 func projectConfigProblem(env platform.Env, cwd string) *ConfigLayer {
-	root := platform.ProjectRoot(env, cwd)
-	stateRoot := platform.StateProjectRoot(env, cwd)
-	// A linked worktree reads the main checkout's config (the preference
-	// ProjectConfigFileUsed applies), so in a worktree the main checkout's
-	// file is the one a problem report must name.
-	roots := []string{root}
-	if stateRoot != root {
-		roots = []string{stateRoot, root}
+	// The problem report names the one resolved project path
+	// (ProjectConfigPath), the same file the layer reads and writes.
+	file := ProjectConfigPath(env, cwd)
+	info, err := os.Lstat(file)
+	if os.IsNotExist(err) {
+		return nil
 	}
-	seen := map[string]bool{}
-	for _, root := range roots {
-		if seen[root] {
-			continue
-		}
-		seen[root] = true
-		for _, file := range []string{filepath.Join(root, ".agents", "soho.conf")} {
-			info, err := os.Lstat(file)
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err == nil && info.Mode()&os.ModeSymlink != 0 {
-				info, err = os.Stat(file)
-			}
-			if err == nil && info.Mode().IsRegular() {
-				return nil
-			}
-			if err == nil {
-				err = fmt.Errorf("configuration path is not a regular file")
-			}
-			return &ConfigLayer{Source: "project", File: file, ReadError: err, Entries: map[string]ConfigEntry{}}
-		}
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(file)
 	}
-	return nil
+	if err == nil && info.Mode().IsRegular() {
+		return nil
+	}
+	if err == nil {
+		err = fmt.Errorf("configuration path is not a regular file")
+	}
+	return &ConfigLayer{Source: "project", File: file, ReadError: err, Entries: map[string]ConfigEntry{}}
 }
 
 func loadConfigFile(file, label string, ctx *Config) {
@@ -1335,6 +1319,41 @@ func kindEntries(ctx *Config, env platform.Env, prefix string) map[string]Config
 	return out
 }
 
+// ProjectConfigPath is the one project-config path for cwd: the file both
+// readers and writers use. Outside a linked worktree it is the checkout's own
+// .agents/soho.conf. Inside one, the main checkout's file wins whenever its
+// path is present — an entry of any kind, so an unusable entry is reported as
+// a problem (projectConfigProblem) instead of being bypassed — else the
+// worktree's own copy when it exists, else the main checkout's path, where a
+// new file is created. ProjectConfigFileUsed, localProjectConfigFile,
+// projectConfigProblem and ConfigFileFor("project") all derive from it, so a
+// write from a worktree lands where reads look.
+func ProjectConfigPath(env platform.Env, cwd string) string {
+	root := platform.ProjectRoot(env, cwd)
+	self := filepath.Join(root, ".agents", "soho.conf")
+	stateRoot := platform.StateProjectRoot(env, cwd)
+	if stateRoot == root {
+		return self
+	}
+	main := filepath.Join(stateRoot, ".agents", "soho.conf")
+	if pathExists(main) {
+		return main
+	}
+	if pathExists(self) {
+		return self
+	}
+	return main
+}
+
+// pathExists reports whether p is present as an entry of any kind: a regular
+// file, a directory, a symlink (even a dangling one) or another special file.
+// A lookup that failed for another reason (EACCES, ENOTDIR) counts as present
+// too, so the caller reports the path instead of falling past it.
+func pathExists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil || !os.IsNotExist(err)
+}
+
 // ProjectConfigFileUsed returns the file the project layer reads for cwd.
 // Inside a linked worktree the main checkout's .agents/soho.conf is the
 // project layer — the state dir (roster, reports) lives under the main
@@ -1343,32 +1362,20 @@ func kindEntries(ctx *Config, env platform.Env, prefix string) map[string]Config
 // checkout's is ignored with one warning per process on stderr (O44). The
 // worktree's own copy is only the fallback when the main checkout has no
 // file. Outside a linked worktree the checkout's own file is the layer.
-// "" means no project config exists, so the layer contributes nothing.
+// "" means no readable project config exists, so the layer contributes
+// nothing; the resolved path itself is ProjectConfigPath.
 func ProjectConfigFileUsed(env platform.Env, cwd string) string {
+	file := ProjectConfigPath(env, cwd)
+	if !isFile(file) {
+		return ""
+	}
 	root := platform.ProjectRoot(env, cwd)
-	self := filepath.Join(root, ".agents", "soho.conf")
-	stateRoot := platform.StateProjectRoot(env, cwd)
-	if stateRoot == root {
-		if isFile(self) {
-			return self
-		}
-		return ""
+	if self := filepath.Join(root, ".agents", "soho.conf"); file != self {
+		// A linked worktree reading the main checkout's file: the worktree's
+		// own differing copy is ignored with one warning per process (O44).
+		warnIgnoredWorktreeProjectConfig(file, self)
 	}
-	main := filepath.Join(stateRoot, ".agents", "soho.conf")
-	if _, err := os.Lstat(main); err == nil || !os.IsNotExist(err) {
-		// The main checkout's path is present: an unreadable or non-regular
-		// entry is reported by projectConfigProblem, never a silent fallback
-		// to the worktree's copy.
-		if isFile(main) {
-			warnIgnoredWorktreeProjectConfig(main, self)
-			return main
-		}
-		return ""
-	}
-	if isFile(self) {
-		return self
-	}
-	return ""
+	return file
 }
 
 // worktreeConfigWarned remembers the (main, worktree) pairs already warned
@@ -1408,21 +1415,16 @@ func warnIgnoredWorktreeProjectConfig(main, self string) {
 	_, _ = fmt.Fprintf(platform.Stderr, "soho: project config: using %s; this worktree's %s differs and is ignored\n", main, self)
 }
 
-// ConfigFileFor is the write target of config set and unset: outside a
-// linked worktree the checkout's own .agents/soho.conf; inside one, the main
-// checkout's file — the file the project layer reads
-// (ProjectConfigFileUsed) — so a write from a worktree lands where reads
-// look, creating it there when missing.
+// ConfigFileFor is the write target of config set and unset: the one
+// resolved project path (ProjectConfigPath) — the file the project layer
+// reads — so a write from a worktree lands where reads look: the main
+// checkout's file when its path is present, the worktree's own copy when the
+// main checkout has none, else the main checkout's path, creating it there.
 func ConfigFileFor(where string, env platform.Env, cwd string) string {
 	if where == "user" {
 		return platform.UserConfigPath(platform.Current(), env)
 	}
-	root := platform.ProjectRoot(env, cwd)
-	stateRoot := platform.StateProjectRoot(env, cwd)
-	if stateRoot != root {
-		return filepath.Join(stateRoot, ".agents", "soho.conf")
-	}
-	return filepath.Join(root, ".agents", "soho.conf")
+	return ProjectConfigPath(env, cwd)
 }
 
 func StateRootPath(ctx *Config, env platform.Env, cwd string) string {
@@ -1781,7 +1783,10 @@ func CmdConfig(ctx *Config, env platform.Env, cwd string) {
 	lines = append(lines, "user file:    "+userFile)
 	projectFile := ProjectConfigFileUsed(env, cwd)
 	if projectFile == "" {
-		projectFile = filepath.Join(platform.ProjectRoot(env, cwd), ".agents", "soho.conf")
+		// The listing names the one resolved project path even when no
+		// readable file exists, so a broken or absent main path is named
+		// instead of the worktree's copy.
+		projectFile = ProjectConfigPath(env, cwd)
 	}
 	lines = append(lines, "project file: "+projectFile)
 	sessionFile := SessionConfPath(ctx, env, cwd)
@@ -2118,12 +2123,15 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 	}
 	plan.Key, plan.Value = key, value
 	plan.Dest = ConfigFileFor(plan.Where, env, cwd)
-	// The project file lands under the project root; refuse it inside the
-	// skill before MkdirAll/rewrite. The user file stays valid from inside.
+	// The project file lands where the project layer reads it
+	// (ProjectConfigPath); refuse it inside the skill before MkdirAll/rewrite.
+	// The check sees the resolved destination's directory, not the worktree's
+	// root, so a write redirected to a skill checkout is refused. The user
+	// file stays valid from inside.
 	if plan.Where == "project" {
-		root := platform.ProjectRoot(env, cwd)
-		if skill := StatePathInSkill(env, root); skill != "" {
-			return fail(StateInSkillMessage("config set", root, skill))
+		dir := filepath.Dir(plan.Dest)
+		if skill := StatePathInSkill(env, dir); skill != "" {
+			return fail(StateInSkillMessage("config set", dir, skill))
 		}
 	}
 	return plan, ""
@@ -2354,16 +2362,17 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 	if !ConfigKeyOk(key) {
 		platform.Die("config unset: unknown key '"+key+"'", 2)
 	}
+	file := ConfigFileFor(where, env, cwd)
 	// The project destination carries the same guard as config set, before
-	// any project file is touched (F7); the user file stays valid from inside
-	// the skill.
+	// any project file is touched (F7): the check sees the resolved
+	// destination's directory (ProjectConfigPath), not the worktree's root;
+	// the user file stays valid from inside the skill.
 	if where == "project" {
-		root := platform.ProjectRoot(env, cwd)
-		if skill := StatePathInSkill(env, root); skill != "" {
-			platform.Die(StateInSkillMessage("config unset", root, skill), 2)
+		dir := filepath.Dir(file)
+		if skill := StatePathInSkill(env, dir); skill != "" {
+			platform.Die(StateInSkillMessage("config unset", dir, skill), 2)
 		}
 	}
-	file := ConfigFileFor(where, env, cwd)
 	// A genuinely missing file is a no-op; any other read failure is an I/O
 	// error, never a false "not set" (F8).
 	if _, err := os.Stat(file); err != nil {
@@ -2453,31 +2462,17 @@ func LoadLocalConfigReadOnly(env platform.Env, cwd string) (Config, error) {
 }
 
 // localProjectConfigFile names the project layer with the preference
-// ProjectConfigFileUsed applies: inside a linked worktree the main
-// checkout's .agents/soho.conf when its path is present, else the
-// worktree's own copy; outside a worktree the checkout's own file. Only a
-// candidate that does not exist lets the search move on: an entry of any
-// kind, or a lookup that failed for another reason (an unsearchable .agents,
-// EACCES), is returned so that the layer reads it or reports it as
-// unreadable, instead of the state directory being taken silently from
-// another root's configuration.
+// ProjectConfigPath applies: inside a linked worktree the main checkout's
+// .agents/soho.conf when its path is present, else the worktree's own copy;
+// outside a worktree the checkout's own file. An entry of any kind, or a
+// lookup that failed for another reason (an unsearchable .agents, EACCES), is
+// returned so that the layer reads it or reports it as unreadable, instead of
+// the state directory being taken silently from another root's configuration.
+// "" means no candidate exists.
 func localProjectConfigFile(env platform.Env, cwd string) string {
-	root := platform.ProjectRoot(env, cwd)
-	stateRoot := platform.StateProjectRoot(env, cwd)
-	roots := []string{root}
-	if stateRoot != root {
-		roots = []string{stateRoot, root}
-	}
-	seen := map[string]bool{}
-	for _, root := range roots {
-		if root == "" || seen[root] {
-			continue
-		}
-		seen[root] = true
-		file := filepath.Join(root, ".agents", "soho.conf")
-		if _, err := os.Lstat(file); err == nil || !os.IsNotExist(err) {
-			return file
-		}
+	file := ProjectConfigPath(env, cwd)
+	if pathExists(file) {
+		return file
 	}
 	return ""
 }
