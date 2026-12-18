@@ -158,3 +158,84 @@ func TestFindingMarksBareHeadingNumber(t *testing.T) {
 		})
 	}
 }
+
+// SOH-816 correction round 1, F2: the bare-heading number follows the ATX
+// and token boundaries exactly — a tab after the hashes is a valid heading
+// separator, the bare F<n> must be a token of its own (F1!, F1.foo, F1é and
+// F1/F2 do not count), and a heading inside an HTML comment or a fenced
+// block never counts (the shared section walker skips both).
+func TestFindingMarksHeadingBoundary(t *testing.T) {
+	header := func(findings int) *ReviewHeaderResult {
+		return &ReviewHeaderResult{Findings: float64(findings), Severity: map[string]float64{"P0": 0, "P1": 0, "P2": 0, "P3": 0}, Verdict: "fail"}
+	}
+	heading := func(id, origin, class string) string {
+		return "### " + id + " — a finding [origin: " + origin + "] [class: " + class + "]\n"
+	}
+	tests := []struct {
+		name     string
+		text     string
+		findings int
+		numbers  []int
+	}{
+		// F2.1: a tab after the hashes is the ATX separator.
+		{"a tab after the hashes counts", "###\tF1 — a finding [origin: impl] [class: parser]\n", 1, []int{1}},
+		{"spaces then a tab after the hashes count", "  ### \tF1 — a finding [origin: impl] [class: parser]\n", 1, []int{1}},
+		// F2.2: the bare F<n> is a token of its own — punctuation, a
+		// letter, an accent or a slash after it is another token.
+		{"F1! is not the finding ID", heading("F1!", "impl", "parser"), 1, []int{}},
+		{"F1.foo is not the finding ID", heading("F1.foo", "impl", "parser"), 1, []int{}},
+		{"F1é is not the finding ID", heading("F1é", "impl", "parser"), 1, []int{}},
+		{"F1/F2 is not the finding ID", heading("F1/F2", "impl", "parser"), 1, []int{}},
+		{"F1_ is not the finding ID", heading("F1_", "impl", "parser"), 1, []int{}},
+		// F2.3: the scanner\'s skips — a multi-line HTML comment hides its
+		// lines and a fenced block is not content.
+		{"a heading inside an HTML comment never counts", "<!--\n" + heading("F1", "impl", "parser") + "-->\n", 1, []int{}},
+		{"a bracketed mark inside an HTML comment never counts", "<!--\n- [F1] [origin: impl] [class: parser] x\n-->\n", 1, []int{}},
+		{"a one-line HTML comment still counts", "<!-- [F1] [origin: impl] [class: parser] -->\n", 1, []int{1}},
+		{"a fenced heading never counts", "```\n" + heading("F1", "impl", "parser") + "```\n", 1, []int{}},
+		{"a heading and a real line are one finding", heading("F1", "impl", "parser") + "<!--\n" + heading("F1", "brief", "parser") + "-->\n", 1, []int{1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := FindingMarks(tt.text, header(tt.findings))
+			if len(got.Numbers) != len(tt.numbers) {
+				t.Fatalf("Numbers = %v, want %v", got.Numbers, tt.numbers)
+			}
+			for i, n := range tt.numbers {
+				if got.Numbers[i] != n {
+					t.Fatalf("Numbers = %v, want %v", got.Numbers, tt.numbers)
+				}
+			}
+			wantUnmarked := tt.findings - len(tt.numbers)
+			if got.Unmarked != wantUnmarked {
+				t.Fatalf("Unmarked = %d, want %d", got.Unmarked, wantUnmarked)
+			}
+		})
+	}
+}
+
+// SOH-816 correction round 1, E1: FindingLines is the one finding
+// recognizer — the lines FindingMarks counts, in report order, each number
+// once from its first valid line, with the raw line text the consumers
+// (the rounds ledger priority read) need.
+func TestFindingLinesSharedRecognizer(t *testing.T) {
+	text := "## Findings\n### F1 — bare [origin: impl] [class: parser] P3\n- [F2] [origin: brief] [class: doc-drift] P1 — bracketed\n### F1x — not [origin: impl] [class: parser]\n- [F1] [origin: unknown] [class: parser] duplicate\n"
+	got := FindingLines(text)
+	if len(got) != 2 {
+		t.Fatalf("FindingLines = %+v, want the two valid lines", got)
+	}
+	if got[0].Number != 1 || !strings.HasPrefix(got[0].Line, "### F1 ") {
+		t.Fatalf("first line = %+v, want F1 from the bare heading", got[0])
+	}
+	if got[1].Number != 2 || !strings.HasPrefix(got[1].Line, "- [F2] ") {
+		t.Fatalf("second line = %+v, want F2 from the bracketed line", got[1])
+	}
+	// The same lines FindingMarks counts, and the empty report is empty.
+	marks := FindingMarks(text, nil)
+	if len(marks.Numbers) != len(got) {
+		t.Fatalf("FindingMarks numbers %v != FindingLines %d lines", marks.Numbers, len(got))
+	}
+	if lines := FindingLines(""); len(lines) != 0 {
+		t.Fatalf("FindingLines of the empty text = %v, want empty", lines)
+	}
+}

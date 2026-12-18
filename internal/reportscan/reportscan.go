@@ -694,18 +694,21 @@ func layerRefusalReason(line string) string {
 }
 
 // refusalToken is the token a refused layer line was read with: the first
-// whitespace-separated word of the text after the layer name. The line's own
-// text goes into the warning, so the token is cut to 40 runes and its control
-// characters are replaced; it is empty when there is no token, and the refusal
-// then stays the plain "unknown result word".
+// word of the text after the layer name, split on any Unicode space (the
+// ASCII space and tab included, so NBSP, U+2003, U+0085 and the vertical
+// tab end the token too). The line's own text goes into the warning, so
+// every rune that is not printable — the C0 controls, DEL and the C1 range
+// included — is replaced with '?', and the token is cut to 40 runes; it is
+// empty when there is no token, and the refusal then stays the plain
+// "unknown result word".
 func refusalToken(rest string) string {
 	token := rest
-	if i := strings.IndexAny(token, " \t"); i >= 0 {
+	if i := strings.IndexFunc(token, unicode.IsSpace); i >= 0 {
 		token = token[:i]
 	}
 	out := make([]rune, 0, len(token))
 	for _, r := range token {
-		if r < 0x20 || r == 0x7f {
+		if !unicode.IsPrint(r) {
 			r = '?'
 		}
 		out = append(out, r)

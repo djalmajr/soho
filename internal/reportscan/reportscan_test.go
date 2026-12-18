@@ -480,3 +480,29 @@ func TestLayerRefusalTokenIsBounded(t *testing.T) {
 		t.Fatalf("reason = %q, want %q", control.FirstUnmarkedReason, want)
 	}
 }
+
+// SOH-816 correction round 1, F3: the token a refused layer line was read
+// with splits on any Unicode space — U+0085, NBSP, U+2003 and the vertical
+// tab end it — every rune that is not printable, the C1 range included, is
+// replaced with '?', and the 40-rune bound counts runes, not bytes.
+func TestLayerRefusalTokenUnicodeBoundary(t *testing.T) {
+	for _, tc := range []struct{ name, rest, want string }{
+		{"NEL ends the token", "pass\u0085word", "pass"},
+		{"NBSP ends the token", "pass\u00a0word", "pass"},
+		{"em space ends the token", "pass\u2003word", "pass"},
+		{"vertical tab ends the token", "pass\vword", "pass"},
+		{"a C1 control inside the token prints ?", "pass\u009bword", "pass?word"},
+		{"a C1 control alone prints ?", "\u0080", "?"},
+	} {
+		got := TestLayers("## Test layers\n- unit: " + tc.rest + "\n")
+		if want := "unknown result word '" + tc.want + "'"; got.FirstUnmarkedReason != want {
+			t.Errorf("%s: reason = %q, want %q", tc.name, got.FirstUnmarkedReason, want)
+		}
+	}
+	// the 40-rune bound counts runes: 60 two-byte runes cut to 40 runes.
+	long := strings.Repeat("\u00e9", 60)
+	got := TestLayers("## Test layers\n- unit: " + long + "\n")
+	if want := "unknown result word '" + strings.Repeat("\u00e9", 40) + "'"; got.FirstUnmarkedReason != want {
+		t.Fatalf("reason = %q, want %q", got.FirstUnmarkedReason, want)
+	}
+}
