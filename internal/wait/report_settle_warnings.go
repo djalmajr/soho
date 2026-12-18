@@ -915,8 +915,12 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 // or when Git fails; otherwise it counts the main checkout's modified or
 // untracked paths that an owned pattern covers and whose mtime (read
 // through an os.Root opened at the main checkout, so hostile brief paths
-// cannot redirect a read) is strictly after dispatched. More than three
-// matching paths name the first three sorted and the full count.
+// cannot redirect a read) is strictly after dispatched. Untracked paths
+// are listed one file at a time (`--untracked-files=all`), so an owned
+// file inside a wholly untracked directory matches by its own path and
+// mtime, and both paths of a rename or copy count — the source, which no
+// longer exists, with its destination's mtime. More than three matching
+// paths name the first three sorted and the full count.
 func WorktreeEscapeWarnings(agent, worktree string, owned []string, dispatched time.Time, env platform.Env) []ReportWarning {
 	none := []ReportWarning{}
 	if worktree == "" || dispatched.IsZero() {
@@ -963,7 +967,7 @@ func WorktreeEscapeWarnings(agent, worktree string, owned []string, dispatched t
 	matched := []string{}
 	seen := map[string]bool{}
 	for _, listed := range paths {
-		name := strings.TrimSuffix(listed, "/")
+		name := strings.TrimSuffix(listed.path, "/")
 		if seen[name] || !citationBaseEntryValid(name) {
 			continue
 		}
@@ -977,7 +981,7 @@ func WorktreeEscapeWarnings(agent, worktree string, owned []string, dispatched t
 		if !covered {
 			continue
 		}
-		info, err := root.Lstat(filepath.FromSlash(name))
+		info, err := root.Lstat(filepath.FromSlash(listed.statPath))
 		if err != nil || !info.ModTime().After(dispatched) {
 			// A deleted path has no mtime, and a change older than the
 			// dispatch predates the task: neither counts.
@@ -1030,27 +1034,44 @@ func worktreeEscapeGitDirty(env platform.Env, tree string) (dirty, ok bool) {
 	return strings.Trim(out, "\x00") != "", true
 }
 
+// worktreeEscapeStatusPath is one changed path of the settle check: path
+// is matched against the owned patterns, and statPath names the path
+// whose mtime decides whether the change postdates the dispatch. Both
+// are the same path except for a rename or copy source, which no longer
+// exists and borrows its destination's mtime.
+type worktreeEscapeStatusPath struct {
+	path     string
+	statPath string
+}
+
 // worktreeEscapeGitStatusPaths lists the tree's changed paths from
-// `git status --porcelain -z --untracked-files=normal`: one NUL-separated
-// `XY <path>` entry per change, and a rename or copy entry carries its
-// source path as the field after the new one (consumed here, so only the
-// new path is listed). ok is false when Git fails or times out.
-func worktreeEscapeGitStatusPaths(env platform.Env, tree string) ([]string, bool) {
-	out, ok := worktreeEscapeGit(env, tree, "status", "--porcelain", "-z", "--untracked-files=normal")
+// `git status --porcelain -z --untracked-files=all`: one NUL-separated
+// `XY <path>` entry per change, so a wholly untracked directory is
+// listed as each of its files instead of one collapsed directory entry.
+// A rename or copy entry carries its source path as the bare field after
+// the destination's, and both paths are listed; unmerged, type-change and
+// deleted entries are single paths like any other. ok is false when Git
+// fails or times out.
+func worktreeEscapeGitStatusPaths(env platform.Env, tree string) ([]worktreeEscapeStatusPath, bool) {
+	out, ok := worktreeEscapeGit(env, tree, "status", "--porcelain", "-z", "--untracked-files=all")
 	if !ok {
 		return nil, false
 	}
 	fields := strings.Split(out, "\x00")
-	paths := []string{}
+	paths := []worktreeEscapeStatusPath{}
 	for i := 0; i < len(fields); i++ {
 		entry := fields[i]
 		if len(entry) < 4 {
 			continue
 		}
+		destination := entry[3:]
 		if strings.ContainsAny(entry[:2], "RC") && i+1 < len(fields) {
 			i++
+			if source := fields[i]; source != "" {
+				paths = append(paths, worktreeEscapeStatusPath{path: source, statPath: destination})
+			}
 		}
-		paths = append(paths, entry[3:])
+		paths = append(paths, worktreeEscapeStatusPath{path: destination, statPath: destination})
 	}
 	return paths, true
 }

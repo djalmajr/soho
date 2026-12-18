@@ -428,3 +428,205 @@ func TestSoh826SettleDirtyWorktreeSilent(t *testing.T) {
 		t.Fatalf("a dirty worktree must stay silent: stderr=%q", errText)
 	}
 }
+
+// soh826Git runs one git command in the fixture's main checkout with the
+// fixture's hermetic environment plus a commit identity, and returns its
+// trimmed output; a failed command fails the test.
+func (f soh826Fixture) git(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", f.main}, args...)...)
+	env := f.env.Clone()
+	env["GIT_AUTHOR_NAME"] = "t"
+	env["GIT_AUTHOR_EMAIL"] = "t@example.invalid"
+	env["GIT_COMMITTER_NAME"] = "t"
+	env["GIT_COMMITTER_EMAIL"] = "t@example.invalid"
+	cmd.Env = env.List()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestSoh826UntrackedDirectoryOwnedFileWarns is correction F1.1: the
+// owned file sits in a wholly untracked directory, which
+// `git status --untracked-files=normal` collapses to `newdir/`. The file
+// existed before the dispatch and was edited after it: the directory
+// mtime stays before the dispatch while the file's is after, so only
+// enumerating untracked files one by one (--untracked-files=all) lets
+// the exact owned path match and warn on the file's own mtime.
+func TestSoh826UntrackedDirectoryOwnedFileWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "newdir/a.go")
+	dir := filepath.Join(f.main, "newdir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(file, []byte("package newdir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	dispatch := time.Now()
+	f.dispatchTime(t, dispatch)
+	before, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !before.ModTime().Before(dispatch) {
+		t.Fatalf("directory mtime %s is not before dispatch %s", before.ModTime(), dispatch)
+	}
+	f.touchMain(t, "newdir/a.go", dispatch.Add(time.Second))
+	after, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("directory mtime changed: before=%s after=%s", before.ModTime(), after.ModTime())
+	}
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(newdir/a.go)") {
+		t.Fatalf("warnings=%#v, want one naming newdir/a.go", got)
+	}
+}
+
+// TestSoh826UntrackedDirectoryPatternWarns is correction F1.2: the owned
+// pattern is the directory `newdir/` and the wholly untracked directory
+// holds the edited file. The directory entry alone must not match: the
+// file is matched by its own path and its own post-dispatch mtime.
+func TestSoh826UntrackedDirectoryPatternWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "newdir/")
+	dir := filepath.Join(f.main, "newdir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(file, []byte("package newdir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	dispatch := time.Now()
+	f.dispatchTime(t, dispatch)
+	f.touchMain(t, "newdir/a.go", dispatch.Add(time.Second))
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(newdir/a.go)") {
+		t.Fatalf("warnings=%#v, want one naming newdir/a.go", got)
+	}
+}
+
+// TestSoh826RenameOwnedSideWarns is correction F2: `git mv` in the main
+// checkout stages `R  dest\0src\0`, and both paths count. The source no
+// longer exists, so the owned source counts with the destination's
+// mtime; the neither-owned case is the control.
+func TestSoh826RenameOwnedSideWarns(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		owned []string
+		want  string
+	}{
+		{name: "owned source", owned: []string{"src/a.go"}, want: "changed 1 owned file(s) during the task (src/a.go)"},
+		{name: "owned destination", owned: []string{"src/renamed.go"}, want: "changed 1 owned file(s) during the task (src/renamed.go)"},
+		{name: "both owned", owned: []string{"src/a.go", "src/renamed.go"}, want: "changed 2 owned file(s) during the task (src/a.go, src/renamed.go)"},
+		{name: "neither owned", owned: []string{"src/other.go"}, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := soh826Repo(t)
+			f.brief(t, f.wt, tc.owned...)
+			now := time.Now()
+			f.dispatchTime(t, now.Add(-time.Hour))
+			f.git(t, "mv", "src/a.go", "src/renamed.go")
+			destination := filepath.Join(f.main, "src", "renamed.go")
+			if err := os.Chtimes(destination, now, now); err != nil {
+				t.Fatal(err)
+			}
+			got := f.settle(t, "implementer")
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("warnings=%#v, want none", got)
+				}
+				return
+			}
+			if len(got) != 1 || !strings.Contains(got[0].Message, tc.want) {
+				t.Fatalf("warnings=%#v, want one containing %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSoh826DeletedOwnedFileAbstains is the E3 sweep's deleted form: a
+// deleted owned path has no mtime, so the check cannot tell whether the
+// deletion postdates the dispatch and abstains (the brief accepts the
+// abstention); the pre-dispatch deletion control stays silent either way.
+func TestSoh826DeletedOwnedFileAbstains(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	if err := os.Remove(filepath.Join(f.main, "src", "a.go")); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none: a deletion carries no mtime", got)
+	}
+}
+
+// TestSoh826TypeChangeOwnedFileWarns is the E3 sweep's type-change form:
+// replacing the owned regular file with a symlink gives `T src/b.go`, a
+// single path like any other change; Lstat reads the symlink's own
+// mtime without following it.
+func TestSoh826TypeChangeOwnedFileWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/b.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	p := filepath.Join(f.main, "src", "b.go")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a.go", p); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	if err := os.Chtimes(p, now, now); err != nil {
+		t.Fatal(err)
+	}
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/b.go)") {
+		t.Fatalf("warnings=%#v, want one naming src/b.go", got)
+	}
+}
+
+// TestSoh826UnmergedOwnedFileWarns is the E3 sweep's unmerged form: a
+// conflicted merge in the main checkout lists `UU src/a.go`, a single
+// path whose mtime is the merge's — after the dispatch — so the owned
+// path counts like any other change.
+func TestSoh826UnmergedOwnedFileWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	branch := f.git(t, "rev-parse", "--abbrev-ref", "HEAD")
+	f.touchMain(t, "src/a.go", time.Now())
+	f.git(t, "add", "src/a.go")
+	f.git(t, "commit", "-qm", "main change")
+	f.git(t, "checkout", "-b", "side", "HEAD~1")
+	if err := os.WriteFile(filepath.Join(f.main, "src", "a.go"), []byte("package src\n// side\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "src/a.go")
+	f.git(t, "commit", "-qm", "side change")
+	f.git(t, "checkout", branch)
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	cmd := exec.Command("git", "-C", f.main, "merge", "side")
+	cmd.Env = f.env.Clone().List()
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("merge unexpectedly succeeded: %s", out)
+	}
+	status := f.git(t, "status", "--porcelain", "-z")
+	if !strings.Contains(status, "UU src/a.go") {
+		t.Fatalf("status=%q, want an unmerged src/a.go", status)
+	}
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
+		t.Fatalf("warnings=%#v, want one naming src/a.go", got)
+	}
+}
