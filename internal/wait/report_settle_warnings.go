@@ -918,9 +918,11 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 // cannot redirect a read) is strictly after dispatched. Untracked paths
 // are listed one file at a time (`--untracked-files=all`), so an owned
 // file inside a wholly untracked directory matches by its own path and
-// mtime, and both paths of a rename or copy count — the source, which no
-// longer exists, with its destination's mtime. More than three matching
-// paths name the first three sorted and the full count.
+// mtime, and both paths of a rename or copy count with the clock of that
+// operation — the newest mtime of the two parent directories, which the
+// removed and added entries update, since the moved file keeps the mtime it
+// had before. More than three matching paths name the first three sorted
+// and the full count.
 func WorktreeEscapeWarnings(agent, worktree string, owned []string, dispatched time.Time, env platform.Env) []ReportWarning {
 	none := []ReportWarning{}
 	if worktree == "" || dispatched.IsZero() {
@@ -981,8 +983,7 @@ func WorktreeEscapeWarnings(agent, worktree string, owned []string, dispatched t
 		if !covered {
 			continue
 		}
-		info, err := root.Lstat(filepath.FromSlash(listed.statPath))
-		if err != nil || !info.ModTime().After(dispatched) {
+		if !worktreeEscapeChangedAfter(listed, dispatched, root) {
 			// A deleted path has no mtime, and a change older than the
 			// dispatch predates the task: neither counts.
 			continue
@@ -1035,13 +1036,47 @@ func worktreeEscapeGitDirty(env platform.Env, tree string) (dirty, ok bool) {
 }
 
 // worktreeEscapeStatusPath is one changed path of the settle check: path
-// is matched against the owned patterns, and statPath names the path
-// whose mtime decides whether the change postdates the dispatch. Both
-// are the same path except for a rename or copy source, which no longer
-// exists and borrows its destination's mtime.
+// is matched against the owned patterns, and the change is dated by
+// statPath's mtime — except for a rename or copy entry, whose dirs name the
+// two parent directories that date the operation instead, the moved file
+// keeping the mtime it had before. Both are read through the checkout's
+// os.Root, so a hostile path cannot redirect a read outside it.
 type worktreeEscapeStatusPath struct {
 	path     string
 	statPath string
+	dirs     []string
+}
+
+// worktreeEscapeDirClock is that rename or copy clock (correction F1): the
+// newest mtime of dirs, a parent that no longer exists being skipped. A
+// rename removes an entry in one directory and adds it in the other, and
+// both updates move those directories' mtimes, while the moved file keeps
+// its own. With no listed parent left to read there is no clock, and the
+// entry abstains like a deleted path.
+func worktreeEscapeDirClock(dirs []string, root *os.Root) (newest time.Time, ok bool) {
+	for _, dir := range dirs {
+		info, err := root.Stat(filepath.FromSlash(dir))
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if !ok || info.ModTime().After(newest) {
+			newest, ok = info.ModTime(), true
+		}
+	}
+	return newest, ok
+}
+
+// worktreeEscapeChangedAfter reports whether the entry's change postdates
+// dispatched, strictly, as the file-mtime rule does: a rename or copy entry
+// by its directory clock, every other entry by its own mtime, which a
+// deleted path never has.
+func worktreeEscapeChangedAfter(entry worktreeEscapeStatusPath, dispatched time.Time, root *os.Root) bool {
+	if len(entry.dirs) > 0 {
+		newest, ok := worktreeEscapeDirClock(entry.dirs, root)
+		return ok && newest.After(dispatched)
+	}
+	info, err := root.Lstat(filepath.FromSlash(entry.statPath))
+	return err == nil && info.ModTime().After(dispatched)
 }
 
 // worktreeEscapeGitStatusPaths lists the tree's changed paths from
@@ -1049,9 +1084,9 @@ type worktreeEscapeStatusPath struct {
 // `XY <path>` entry per change, so a wholly untracked directory is
 // listed as each of its files instead of one collapsed directory entry.
 // A rename or copy entry carries its source path as the bare field after
-// the destination's, and both paths are listed; unmerged, type-change and
-// deleted entries are single paths like any other. ok is false when Git
-// fails or times out.
+// the destination's, and both paths are listed with the entry's directory
+// clock; unmerged, type-change and deleted entries are single paths like
+// any other. ok is false when Git fails or times out.
 func worktreeEscapeGitStatusPaths(env platform.Env, tree string) ([]worktreeEscapeStatusPath, bool) {
 	out, ok := worktreeEscapeGit(env, tree, "status", "--porcelain", "-z", "--untracked-files=all")
 	if !ok {
@@ -1065,13 +1100,42 @@ func worktreeEscapeGitStatusPaths(env platform.Env, tree string) ([]worktreeEsca
 			continue
 		}
 		destination := entry[3:]
+		source := ""
+		// Only a rename or copy entry carries a directory clock: every other
+		// form is dated by its own mtime.
+		var dirs []string
 		if strings.ContainsAny(entry[:2], "RC") && i+1 < len(fields) {
 			i++
-			if source := fields[i]; source != "" {
-				paths = append(paths, worktreeEscapeStatusPath{path: source, statPath: destination})
+			source = fields[i]
+			if source != "" {
+				dirs = worktreeEscapeRenameDirs(source, destination)
 			}
 		}
-		paths = append(paths, worktreeEscapeStatusPath{path: destination, statPath: destination})
+		if source != "" {
+			paths = append(paths, worktreeEscapeStatusPath{path: source, statPath: destination, dirs: dirs})
+		}
+		paths = append(paths, worktreeEscapeStatusPath{path: destination, statPath: destination, dirs: dirs})
 	}
 	return paths, true
+}
+
+// worktreeEscapeRenameDirs returns the distinct parent directories of a
+// rename or copy's two paths, in source-then-destination order: the ones
+// the operation removed and added an entry in, and so the ones whose mtimes
+// date it. A path with no directory component stands for the checkout root,
+// and a parent shared by both paths is listed once.
+func worktreeEscapeRenameDirs(source, destination string) []string {
+	dirs := []string{}
+	seen := map[string]bool{}
+	for _, entry := range []string{source, destination} {
+		dir := path.Dir(strings.TrimSuffix(entry, "/"))
+		if dir == "" {
+			dir = "."
+		}
+		if !seen[dir] {
+			seen[dir] = true
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
 }

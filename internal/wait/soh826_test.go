@@ -12,7 +12,9 @@ package wait
 import (
 	"bytes"
 
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -628,5 +630,178 @@ func TestSoh826UnmergedOwnedFileWarns(t *testing.T) {
 	got := f.settle(t, "implementer")
 	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
 		t.Fatalf("warnings=%#v, want one naming src/a.go", got)
+	}
+}
+
+// pinMtime sets one main-checkout file's mtime (and atime) to when: the
+// clock a `git mv` leaves the moved file with, untouched by the move.
+func (f soh826Fixture) pinMtime(t *testing.T, rel string, when time.Time) {
+	t.Helper()
+	if err := os.Chtimes(filepath.Join(f.main, filepath.FromSlash(rel)), when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pinDirMtime sets a main-checkout directory's mtime (and atime) to when.
+func (f soh826Fixture) pinDirMtime(t *testing.T, rel string, when time.Time) {
+	t.Helper()
+	if err := os.Chtimes(filepath.Join(f.main, filepath.FromSlash(rel)), when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSoh826RenameSourceAfterDispatchWarnsWithPreservedMtime is
+// correction F1.1: an owned rename source moved by `git mv` after the
+// dispatch. Git keeps the moved file's own mtime, so the destination's is
+// pinned two hours before the dispatch here: the clock that decides is the
+// parent directory the rename removed and added its entry in.
+func TestSoh826RenameSourceAfterDispatchWarnsWithPreservedMtime(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.git(t, "mv", "src/a.go", "src/renamed.go")
+	f.pinMtime(t, "src/renamed.go", now.Add(-2*time.Hour))
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/a.go)") {
+		t.Fatalf("warnings=%#v, want one naming the owned source src/a.go", got)
+	}
+}
+
+// TestSoh826RenameDestinationAfterDispatchWarnsWithPreservedMtime is
+// correction F1.2: the same preserved-mtime rename with the owned pattern
+// on the destination instead of the source.
+func TestSoh826RenameDestinationAfterDispatchWarnsWithPreservedMtime(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/renamed.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.git(t, "mv", "src/a.go", "src/renamed.go")
+	f.pinMtime(t, "src/renamed.go", now.Add(-2*time.Hour))
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/renamed.go)") {
+		t.Fatalf("warnings=%#v, want one naming the owned destination src/renamed.go", got)
+	}
+}
+
+// TestSoh826RenameBeforeDispatchNoWarning is correction F1.3: the rename
+// happened before the dispatch, so both parent directories are older than
+// the dispatch marker and the moved file's own mtime is older too — the
+// directory clock must not turn a pre-dispatch rename into a warning.
+func TestSoh826RenameBeforeDispatchNoWarning(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go", "src/renamed.go")
+	f.git(t, "mv", "src/a.go", "src/renamed.go")
+	time.Sleep(20 * time.Millisecond)
+	now := time.Now()
+	f.dispatchTime(t, now)
+	f.pinDirMtime(t, "src", now.Add(-time.Hour))
+	f.pinMtime(t, "src/renamed.go", now.Add(-2*time.Hour))
+	info, err := os.Stat(filepath.Join(f.main, "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Before(now) {
+		t.Fatalf("the fixture is wrong: directory mtime %s is not before the dispatch %s", info.ModTime(), now)
+	}
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none for a pre-dispatch rename", got)
+	}
+}
+
+// TestSoh826RenameSourceDirRemovedDestinationDecides is correction F1.4:
+// the rename moved a file out of `sub/`, and that directory is gone, so the
+// missing parent is skipped and the destination's parent decides the clock.
+// The owned path is the source, which no longer exists.
+func TestSoh826RenameSourceDirRemovedDestinationDecides(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "sub/x.go")
+	if err := os.MkdirAll(filepath.Join(f.main, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.main, "sub", "x.go"), []byte("package sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "sub/x.go")
+	f.git(t, "commit", "-qm", "add sub/x.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.git(t, "mv", "sub/x.go", "src/x.go")
+	f.pinMtime(t, "src/x.go", now.Add(-2*time.Hour))
+	if err := os.Remove(filepath.Join(f.main, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(f.main, "sub")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the source parent is still there: %v", err)
+	}
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (sub/x.go)") {
+		t.Fatalf("warnings=%#v, want the destination parent to decide for sub/x.go", got)
+	}
+}
+
+// TestSoh826RenameAtCheckoutRootWarns covers a rename whose two paths sit
+// at the checkout root: their parent is ".", read through the checkout's
+// os.Root, and the moved file's preserved mtime must not decide.
+func TestSoh826RenameAtCheckoutRootWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "top.go")
+	if err := os.WriteFile(filepath.Join(f.main, "top.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "top.go")
+	f.git(t, "commit", "-qm", "add top.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.git(t, "mv", "top.go", "top2.go")
+	f.pinMtime(t, "top2.go", now.Add(-2*time.Hour))
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (top.go)") {
+		t.Fatalf("warnings=%#v, want the checkout root to date the rename of top.go", got)
+	}
+}
+
+// TestSoh826RenameDirsParentPair pins the directory clock's parents: the
+// two in source-then-destination order, a shared parent listed once, and a
+// root-level path standing for the checkout root.
+func TestSoh826RenameDirsParentPair(t *testing.T) {
+	for _, tc := range []struct {
+		source, destination string
+		want                []string
+	}{
+		{source: "src/a.go", destination: "src/b.go", want: []string{"src"}},
+		{source: "sub/x.go", destination: "src/x.go", want: []string{"sub", "src"}},
+		{source: "a.go", destination: "b.go", want: []string{"."}},
+		{source: "a.go", destination: "src/b.go", want: []string{".", "src"}},
+	} {
+		got := worktreeEscapeRenameDirs(tc.source, tc.destination)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Fatalf("%s -> %s: dirs=%#v, want %#v", tc.source, tc.destination, got, tc.want)
+		}
+	}
+}
+
+// TestSoh826ModeChangeOwnedFileAbstains is the E3 sweep's mode-change form:
+// `chmod +x` moves neither the file's mtime nor its parent directory's, so
+// no clock says the mode change postdates the dispatch and the check
+// abstains. It is recorded next to the deletion abstention; a clock that
+// carries it is not in what `git status` reports.
+func TestSoh826ModeChangeOwnedFileAbstains(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/c.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	p := filepath.Join(f.main, "src", "c.go")
+	if err := os.Chmod(p, 0o700); err != nil {
+		t.Skipf("chmod is unavailable: %v", err)
+	}
+	f.pinMtime(t, "src/c.go", now.Add(-2*time.Hour))
+	f.pinDirMtime(t, "src", now.Add(-2*time.Hour))
+	status := f.git(t, "status", "--porcelain")
+	if !strings.Contains(status, "src/c.go") {
+		t.Skipf("git does not report the mode change: %q", status)
+	}
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none: neither the file nor its directory carries the mode change", got)
 	}
 }
