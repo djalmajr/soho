@@ -91,19 +91,27 @@ func wakeChildArgs(agents []string, timeoutMs int64, anyDone bool, format string
 // validated like a foreground wait. It arms one child terminal of the caller
 // that runs the non-settling wait (`--observe`) and exits when the agents
 // settle, so the exit note Core types into the caller's terminal wakes an
-// orchestrator whose turn has ended. It never probes the worker. Core's
-// answer to the run is the only thing it waits for.
+// orchestrator whose turn has ended. It never probes the worker for the
+// carry; the settled-state warning reads only the wait markers, and a state
+// read with the settled-at marker, never a screen. Core's answer to the run
+// is the only thing it waits for.
 //
 // The child ends with the caller's program (no one else could receive its
 // note) and notifies the caller on exit. A plain --wake first stops this
 // caller's previous recorded wakes (kill then rm through the transport) and
 // arms the requested agents plus the still-rostered agents those wakes were
-// watching (carried, in recorded order); --add keeps the older
-// reconciliation, skipping covered agents and answering already-armed when
-// none remain. An agent whose current report is already complete is not
-// armed: it is named already-complete and the caller settles it with a
-// foreground wait; when every agent is excluded nothing is armed and no
-// previous wake is stopped. A finished child of the caller with the new
+// watching (carried, in recorded order), together with the still-rostered
+// pending agents of the wakes Core no longer reports live — already fired,
+// so no terminal is stopped for them and only their records are dropped
+// (SOH-814); --add keeps the older reconciliation, skipping covered agents
+// and answering already-armed when none remain. An agent whose current
+// report is already complete is not armed: it is named already-complete and
+// the caller settles it with a foreground wait; when every agent is excluded
+// nothing is armed and no previous wake is stopped. An agent whose current
+// task already reached another final state — blocked, a failed submission or
+// settled without a report — is armed anyway (SOH-814: warn, never exclude)
+// with one stderr warning naming the agent and its state, so an --any wake
+// that fires at once is expected. A finished child of the caller with the new
 // name is removed first, best effort; a live one makes the run answer
 // name_taken, reported as already-armed with nothing started.
 //
@@ -146,6 +154,12 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 			alreadyComplete[agent] = true
 			w.line(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
 			continue
+		}
+		// SOH-814: another final state already on record does not exclude
+		// the agent — the wake is armed anyway — but the caller hears it
+		// once on stderr, because an --any wake can end at once on it.
+		if state := wakeSettledState(sd, agent, env); state != "" {
+			wakeSettledWarning(agent, state)
 		}
 		agents = append(agents, agent)
 	}
@@ -194,18 +208,23 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	}
 	agents = remaining
 	// SOH-635: agents the replaced wakes were still watching ride along in
-	// the new wake instead of losing their watcher. The roster filter is
-	// unwatchedWakeAgents'; a carried agent with an already complete report
-	// is excluded like a requested one. An agent already excluded above is
-	// covered by the requested set here, so it is never carried or named
-	// twice.
+	// the new wake instead of losing their watcher, and SOH-814 adds the
+	// pending agents of the wakes that already fired (their records were
+	// read before the drop). The roster filter is unwatchedWakeAgents'; a
+	// carried agent with an already complete report is excluded like a
+	// requested one, and the settled-state warning names it like a requested
+	// one. An agent already excluded above is covered by the requested set
+	// here, so it is never carried or named twice.
 	var carried []string
 	if !add {
-		for _, agent := range unwatchedWakeAgents(stopped.agents, requested, sd) {
+		for _, agent := range unwatchedWakeAgents(append(stopped.agents, stopped.fired...), requested, sd) {
 			if report, complete := alreadyCompleteReport(sd, agent, ctx, workspaceEnv); complete {
 				alreadyComplete[agent] = true
 				w.line(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
 				continue
+			}
+			if state := wakeSettledState(sd, agent, env); state != "" {
+				wakeSettledWarning(agent, state)
 			}
 			carried = append(carried, agent)
 		}
@@ -382,19 +401,28 @@ func uncoveredWakeAgents(svc transport.Services, caller string, dir *os.Root, ag
 
 // wakeStops is what a plain --wake stopped on this caller: the addresses
 // for the arming line and the agents those wakes recorded, in record order.
+// fired holds the agents the records Core no longer reports live named —
+// those wakes already fired, so no terminal was stopped for them and their
+// records are only dropped — which the new arm carries exactly like the
+// live ones (SOH-814). The live agents come first, each group in record
+// order.
 type wakeStops struct {
 	terminals []string
 	agents    []string
+	fired     []string
 }
 
 // stopPreviousWakes closes every wake recorded in this state dir that Core
 // still reports live and parented by the caller. The kill and the remove go
 // through the transport's Close, never a shell, and no terminal is chosen by
-// name. A recorded wake Core no longer reports live has only its stale
-// record dropped; a live wake of another parent, or a live child of the
-// caller that is not recorded here, is left completely alone. Each stopped
-// wake's record is read for its agents (an unreadable one contributes none);
-// no worker status is ever probed here.
+// name. A recorded wake Core no longer reports live has already fired: its
+// record is read for its agents first (SOH-814 — the new arm carries the
+// still-pending ones like a live wake's) and then dropped; a live wake of
+// another parent, or a live child of the caller that is not recorded here,
+// is left completely alone. Every record read is of a regular file through
+// the confined root (an unreadable one, or any other kind of entry, is
+// dropped as before and contributes none); no worker status is ever probed
+// here.
 func stopPreviousWakes(svc transport.Services, caller string, dir *os.Root) (wakeStops, error) {
 	snapshot, err := liveWakeSnapshot(svc, caller)
 	if err != nil {
@@ -419,6 +447,14 @@ func stopPreviousWakes(svc transport.Services, caller string, dir *os.Root) (wak
 			return wakeStops{}, fmt.Errorf("invalid wake record %q", name)
 		}
 		if !snapshot.live[name] {
+			// SOH-814: read the fired wake's agents before the record goes, so
+			// the new arm carries its still-pending agents. Only a regular
+			// file is read (the same bound as the live path); a symlink,
+			// directory or unreadable record contributes none and is dropped
+			// exactly as today.
+			if info, statErr := dir.Lstat(name); statErr == nil && info.Mode().IsRegular() {
+				stopped.fired = append(stopped.fired, wakeRecordedAgents(dir, name, info)...)
+			}
 			if err := dir.Remove(name); err != nil {
 				return wakeStops{}, err
 			}
@@ -608,6 +644,36 @@ func wakeRecordedAgents(dir *os.Root, name string, info os.FileInfo) []string {
 		}
 	}
 	return agents
+}
+
+// wakeSettledState names the final state the agent's current task already
+// reached before a wake arms it, or "" when no final state is on record:
+// the blocked marker wait leaves behind, a failed submission (the marker
+// submitFailureState reads — a well-formed not-received marker and its
+// malformed "unknown" twin are both a failed submission here), or the
+// settled-no-report case SettledWithoutReport answers from its settled-at
+// marker. The order is the one above. Only the settled-at case can read a
+// terminal state, and only when that marker is on disk; the other two checks
+// read the state dir alone.
+func wakeSettledState(sd, agent string, env platform.Env) string {
+	if _, ok := readWaitFile(sd, agent, "blocked"); ok {
+		return "blocked"
+	}
+	if submitFailureState(sd, agent, nil) != "" {
+		return "submit-failed"
+	}
+	if SettledWithoutReport(sd, agent, env) {
+		return "settled-no-report"
+	}
+	return ""
+}
+
+// wakeSettledWarning is the one stderr line SOH-814 prints for an armed
+// agent whose current task already reached another final state: the agent is
+// armed anyway (warn, never exclude), and the line says why an --any wake
+// can end at once on it.
+func wakeSettledWarning(agent, state string) {
+	fmt.Fprintf(platform.Stderr, "soho: wait: agent '%s' already reached a final state (%s); arming it anyway, and an --any wake can end at once on it\n", agent, state)
 }
 
 // alreadyCompleteReport names the agent's current task report when that
