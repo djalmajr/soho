@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -1234,21 +1233,14 @@ func releaseLeftoverRowPath(row string, integrated map[string]bool) string {
 
 // releaseOpenTask reports whether the worker still has an open task
 // (SOH-434): a task-report pointer whose current report is set is the
-// canonical signal, and since SOH-810 F2 it settles only when that report
-// file exists under the state dir and carries the completion marker wait
-// uses — dispatch publishes a new current before it replaces the previous
-// title, so the previous task's "✓" must never close the newly published
-// task. Retirement clears current, which stays closed. Without a valid
-// pointer, a task-<agent> title file that wait has not marked done (no
-// trailing check) counts, mirroring MarkTaskDone's settled marker.
+// canonical signal (retirement clears it); without a valid pointer, a
+// task-<agent> title file that wait has not marked done (no trailing
+// check) counts, mirroring MarkTaskDone's settled marker.
 func releaseOpenTask(sd, agent string) bool {
 	if pointer := taskreport.ReadTaskReportPointer(sd, agent); pointer != nil {
 		current, _ := pointer.Get("current")
 		open, _ := current.(string)
-		if open == "" {
-			return false
-		}
-		return !taskReportSettled(sd, agent, open)
+		return open != ""
 	}
 	raw, err := os.ReadFile(filepath.Join(sd, "task-"+agent))
 	if err != nil {
@@ -1256,90 +1248,6 @@ func releaseOpenTask(sd, agent string) bool {
 	}
 	text := strings.TrimSpace(string(raw))
 	return text != "" && !strings.HasSuffix(text, "✓")
-}
-
-// taskReportSettled reports whether the pointer's current report is a settled
-// report of this task (SOH-810 F2): the path stays under the state dir, the
-// file reads through the point-of-use report path rules (core.ReadReportText,
-// the confined read wait applies to the same pointer field), and the bytes
-// carry the completion marker. Anything else — a path outside the state dir,
-// an unreadable file, an incomplete report — is not settled, so the
-// open-task warning stays and release never crashes on the pointer's path.
-func taskReportSettled(sd, agent, report string) bool {
-	if !reportInsideStateDir(sd, report) {
-		return false
-	}
-	text, err := core.ReadReportText(sd, agent, report)
-	if err != nil {
-		return false
-	}
-	return reportCarriesCompletionMarker(text)
-}
-
-// reportInsideStateDir reports whether a pointer path stays under the state
-// dir or its canonical form, with the same relative-path check the state
-// footprint applies (internal/core/footprint.go:152).
-func reportInsideStateDir(sd, report string) bool {
-	roots := []string{filepath.Clean(sd)}
-	if canon, err := filepath.EvalSymlinks(sd); err == nil {
-		roots = append(roots, filepath.Clean(canon))
-	}
-	for _, root := range roots {
-		rel, err := filepath.Rel(root, filepath.Clean(report))
-		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return true
-		}
-	}
-	return false
-}
-
-// reportCompleteMarker is the completion marker wait's report settlement
-// reads (internal/wait/report_complete.go:157, reportCompleteMarker): the
-// atomic publish step appends it as the report's final line. The constant is
-// unexported there and internal/wait is outside this slice's Owned files, so
-// release.go keeps this copy of the marker and the final-line check instead
-// of importing a helper (SOH-810 F2).
-const reportCompleteMarker = "<!-- soho:report-complete -->"
-
-var (
-	reportMarkerFenceOpen  = regexp.MustCompile(`^ {0,3}(\x60{3,}|~{3,})`)
-	reportMarkerFenceClose = regexp.MustCompile(`^ {0,3}(\x60{3,}|~{3,})[ \t\r]*$`)
-)
-
-// reportCarriesCompletionMarker mirrors wait's check of the same marker
-// (internal/wait/report_complete.go:168, reportCarriesCompletionMarker): the
-// marker must be the report's final nonblank line and sit outside every code
-// fence. Trailing blank lines, a trailing carriage return and trailing spaces
-// on the marker line are tolerated; leading whitespace is not, and any
-// nonblank line after the marker — including a fence opener that leaves the
-// file unclosed — makes the marker not final.
-func reportCarriesCompletionMarker(text string) bool {
-	var fence, last string
-	lastOutside := true
-	for _, line := range strings.Split(text, "\n") {
-		line := strings.TrimRight(line, "\r")
-		blank := strings.TrimSpace(line) == ""
-		if fence != "" {
-			if close := reportMarkerFenceClose.FindStringSubmatch(line); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
-				fence = ""
-			}
-			if !blank {
-				last, lastOutside = line, false
-			}
-			continue
-		}
-		if open := reportMarkerFenceOpen.FindStringSubmatch(line); open != nil {
-			fence = open[1]
-			if !blank {
-				last, lastOutside = line, false
-			}
-			continue
-		}
-		if !blank {
-			last, lastOutside = line, true
-		}
-	}
-	return lastOutside && strings.TrimRight(last, " \t") == reportCompleteMarker
 }
 
 // releaseDirectoryCohortSuffix is the SOH-630 tail of the ambiguous
