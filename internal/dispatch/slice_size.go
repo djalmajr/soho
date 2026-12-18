@@ -269,7 +269,9 @@ func SliceSizeRefusal(brief, body, tree string, ctx *core.Config, env platform.E
 	if facts.Exception.Declared && facts.Exception.Reason != "" {
 		return ""
 	}
-	if sliceReviewRound(body) {
+	// A malformed exception (no reason) stays refused even in a correction
+	// round (SOH-815 review round 2 F1): the empty-reason rule comes first.
+	if !facts.Exception.Declared && sliceReviewRound(body) {
 		return ""
 	}
 	message := sliceSizeRefusal(brief, facts, maxPaths, maxDirs)

@@ -659,3 +659,28 @@ func TestSliceSizeReviewRoundKeepsTheDeclaredException(t *testing.T) {
 		t.Fatalf("the record must keep the declared reason: %+v", sidecarSliceRecord)
 	}
 }
+
+// TestSliceSizeReviewRoundKeepsAMalformedExceptionRefused is SOH-815 review
+// round 2 F1: a correction round does not rescue a 'Slice size: large' line
+// without a reason; the empty-reason refusal comes first in both paths.
+func TestSliceSizeReviewRoundKeepsAMalformedExceptionRefused(t *testing.T) {
+	review := "Review: " + filepath.Join(string(filepath.Separator), "reports", "round-1.md") + "\n"
+	for _, exception := range []string{"Slice size: large —\n", "Slice size: large —   \n", "Slice size: large\n"} {
+		t.Run(strings.TrimSpace(exception), func(t *testing.T) {
+			root := t.TempDir()
+			brief := writeSliceSizeReviewBrief(t, root, sliceSizePaths(12), "\n"+review+exception)
+			body, err := os.ReadFile(brief)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+			env := sliceSizeTestEnv(root, "warn")
+			if got := SliceSizeRefusal(brief, string(body), root, ctx, env); got == "" {
+				t.Errorf("%q with a Review: line must still be refused", exception)
+			}
+			if code, msg, _ := runSliceSizeLint(brief, ctx, env, BriefLintOptions{}); code != 2 {
+				t.Fatalf("%q with a Review: line: lint code=%d msg=%s, want 2", exception, code, msg)
+			}
+		})
+	}
+}

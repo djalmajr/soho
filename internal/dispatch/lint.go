@@ -790,10 +790,12 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			case sliceFacts.Exception.Declared && sliceFacts.Exception.Reason != "":
 				sidecarSliceRecord.Reason = sliceFacts.Exception.Reason
 				result.Warnings = append(result.Warnings, sliceSizeExceptionWarning(brief, *sliceFacts, maxPaths, maxDirs))
+			case sliceFacts.Exception.Declared:
+				// An exception without a reason is refused even in a
+				// correction round (SOH-815 review round 2 F1).
+				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs)+sliceSizeReasonRequired, 2)
 			case sliceReviewRound(body):
 				result.Warnings = append(result.Warnings, sliceSizeReviewWarning(brief, *sliceFacts, maxPaths, maxDirs))
-			case sliceFacts.Exception.Declared:
-				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs)+sliceSizeReasonRequired, 2)
 			default:
 				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs), 2)
 			}
