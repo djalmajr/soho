@@ -2798,121 +2798,96 @@ func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd st
 
 var chromiumLogLine = regexp.MustCompile(`^\[\d+:\d+:\d{4}/[\d.]+:(ERROR|WARNING):`)
 
-// commandAssignmentToken matches a leading NAME=value assignment the program
-// lookup skips (SOH-819 stage 1). The hint never prints an argument, so a
-// secret-bearing token is dropped instead of redacted.
-var commandAssignmentToken = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+// commandProgramRE is the only shape of a program token the hint prints
+// (SOH-819 stage 1, round 2): a whitelisted token of at most 128 characters.
+// The class carries no "=" and no shell metacharacter, so an assignment such
+// as NAME=value, a control rune and a quoted or escaped token all fail it.
+// Screen text is untrusted: only the base name of a token that matches whole
+// ever reaches the warning.
+var commandProgramRE = regexp.MustCompile(`^[A-Za-z0-9._+/-]{1,128}$`)
 
-// commandProgramRE is the only shape of program name the hint prints: a
-// whitelisted token of at most 64 characters. Anything else (a control rune,
-// a path with spaces, a shell metacharacter) yields no hint, so untrusted
-// screen text never reaches the warning beyond this token.
-var commandProgramRE = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
-
-// commandWrappers are the command prefixes the program lookup steps over to
-// reach the program actually run. "nice -n N" consumes its level argument.
-var commandWrappers = map[string]bool{
-	"sudo": true, "env": true, "nice": true, "time": true, "command": true, "exec": true,
-}
-
-// commandPromptPrefix is the pi/codex/plain-shell prompt line marker,
-// commandRanPrefix the codex "• Ran <cmd>" row and commandCallPrefix the
-// claude tool-call marker, matched literally as "Bash(".
+// The recognised command-row markers (SOH-819 stage 1, round 2), matched
+// literally as the trimmed line's prefix: commandPromptPrefix is the
+// pi/codex/plain-shell prompt line, commandRanPrefix and commandRunningPrefix
+// the codex rows, commandStarCallPrefix and commandCallPrefix the claude
+// tool-call row with and without its bullet. There is no parsing behind a
+// row: the program is the first whitespace-separated token of the row's
+// command text, never an argument, an assignment value or a wrapper operand.
 const (
-	commandPromptPrefix  = "$ "
-	commandRanPrefix     = "\u2022 Ran "
-	commandCallPrefix    = "Bash("
-	commandHintScanLines = 8
+	commandPromptPrefix   = "$ "
+	commandRanPrefix      = "\u2022 Ran "
+	commandRunningPrefix  = "\u2022 Running "
+	commandStarCallPrefix = "\u23fa Bash("
+	commandCallPrefix     = "Bash("
 )
 
-// visibleCommandHint names the program of the newest command row visible in a
-// frame the warnings already sampled (SOH-819): a prompt line starting with
-// "$ " (pi, codex, plain shell), a codex row starting with "• Ran " or a
-// claude tool call "Bash(<cmd>)". It scans the same last 8 lines as
-// foregroundProcessHint and reads nothing new. From the row's command text it
-// skips leading NAME=value assignments, option tokens and the wrappers sudo,
-// env, nice (with its -n N), time, command and exec, then prints only the
-// base name of the next token, and only when it matches commandProgramRE.
-// Arguments are never printed, so there is nothing to redact.
-// Screen text is untrusted: the whitelisted program token is all that is
-// returned. It returns "" when no line in the bound matches or when the
-// newest matching row has no printable program token.
+// visibleCommandHint names the program of the newest command row in the
+// frame the warnings already sampled (SOH-819): it scans the whole frame
+// bottom-up, takes the newest row only and reads nothing new. Only the
+// program is printed, never the arguments, so there is nothing to redact.
+// Screen text is untrusted: the whitelisted token's base name is all that is
+// returned. It returns "" when no row matches, and also when the newest row
+// has no printable program token — an older row is never a fallback.
 func visibleCommandHint(frame string) string {
 	lines := strings.Split(strings.TrimSpace(idleANSI.ReplaceAllString(frame, "")), "\n")
-	for _, line := range lines[max(0, len(lines)-commandHintScanLines):] {
-		cmd, ok := commandRowText(strings.TrimSpace(line))
+	for i := len(lines) - 1; i >= 0; i-- {
+		cmd, ok := commandRowText(strings.TrimSpace(lines[i]))
 		if !ok {
 			continue
 		}
-		program := commandProgramName(cmd)
-		if program == "" {
-			return ""
+		if program := commandProgramName(cmd); program != "" {
+			return "; last visible command: " + program + " (read the terminal for its arguments)"
 		}
-		return "; last visible command: " + program + " (read the terminal for its arguments)"
+		return ""
 	}
 	return ""
 }
 
 // commandRowText returns the command text of one recognised command row and
-// whether the line is such a row. A claude call keeps its text only when the
-// line carries a closing parenthesis, so an incomplete newer call does not
-// replace the last complete command; the parenthesis is never used as a
-// delimiter, so a quoted ")" inside the call is kept.
+// whether the trimmed line is such a row. The line must start with one of the
+// markers, so output text that merely contains "Bash(" is not a row. A claude
+// call keeps its text only when the line carries the closing parenthesis, so
+// an incomplete newer call does not replace the last complete command; the
+// parenthesis is stripped, never parsed.
 func commandRowText(line string) (string, bool) {
-	switch {
-	case strings.HasPrefix(line, commandPromptPrefix):
-		return line[len(commandPromptPrefix):], true
-	case strings.HasPrefix(line, commandRanPrefix):
-		return line[len(commandRanPrefix):], true
+	prefixes := [...]string{commandPromptPrefix, commandRanPrefix, commandRunningPrefix, commandStarCallPrefix, commandCallPrefix}
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		cmd := line[len(prefix):]
+		if strings.HasSuffix(prefix, "(") {
+			if !strings.HasSuffix(cmd, ")") {
+				return "", false
+			}
+			cmd = cmd[:len(cmd)-1]
+		}
+		return cmd, true
 	}
-	i := strings.Index(line, commandCallPrefix)
-	if i < 0 {
-		return "", false
-	}
-	rest := line[i+len(commandCallPrefix):]
-	closing := strings.LastIndex(rest, ")")
-	if closing < 0 {
-		return "", false
-	}
-	return rest[:closing], true
+	return "", false
 }
 
-// commandProgramName returns the base name of the first token that is neither
-// an assignment, an option nor a wrapper prefix, or "" when the row has none
-// or the token is not a printable program name. Only ASCII whitespace
-// separates tokens: a Unicode space rune (U+0085 and friends) inside a token
-// makes the token unprintable, so the row gives no hint.
+// commandProgramName returns the base name of the row's first token, or ""
+// when the row has no token or the token is not a whitelisted program name.
+// The whole token is validated before its base name is taken, so a control
+// rune in a path directory is rejected too. Only ASCII whitespace separates
+// tokens: a Unicode space rune (U+0085 and friends) inside a token makes the
+// token unprintable, so the row gives no hint.
 func commandProgramName(cmd string) string {
-	fields := strings.FieldsFunc(cmd, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f'
-	})
-	for i := 0; i < len(fields); i++ {
-		token := fields[i]
-		if commandAssignmentToken.MatchString(token) {
-			// A quoted value can span tokens: skip until its quotes close.
-			quotes := strings.Count(token, "\"") + strings.Count(token, "'")
-			for quotes%2 == 1 && i+1 < len(fields) {
-				i++
-				quotes += strings.Count(fields[i], "\"") + strings.Count(fields[i], "'")
-			}
-			continue
-		}
-		if commandWrappers[token] {
-			if token == "nice" && i+2 < len(fields) && fields[i+1] == "-n" {
-				i += 2
-			}
-			continue
-		}
-		if strings.HasPrefix(token, "-") {
-			continue
-		}
-		base := filepath.Base(token)
-		if !commandProgramRE.MatchString(base) {
-			return ""
-		}
-		return base
+	token := cmd
+	if i := strings.IndexAny(cmd, " \t\n\r\v\f"); i >= 0 {
+		token = cmd[:i]
 	}
-	return ""
+	if !commandProgramRE.MatchString(token) {
+		return ""
+	}
+	if i := strings.LastIndex(token, "/"); i >= 0 {
+		token = token[i+1:]
+	}
+	if token == "" {
+		return ""
+	}
+	return token
 }
 
 // foregroundProcessHint looks for recent process output on an already stuck
