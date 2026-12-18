@@ -1095,7 +1095,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 					if env.Get("SOHO_TRANSPORT") == "hc" {
 						inspect = "hc read " + agent
 					}
-					sendWarning(fmt.Sprintf("agent '%s' has shown the same screen (apart from counters) for %d min while working; it may be stuck in one tool call. Inspect: %s", agent, mins, inspect) + foregroundProcessHint(text))
+					sendWarning(fmt.Sprintf("agent '%s' has shown the same screen (apart from counters) for %d min while working; it may be stuck in one tool call. Inspect: %s", agent, mins, inspect) + foregroundProcessHint(text) + visibleCommandHint(text))
 					writeWaitFile(sd, agent, "stuck-warned", "")
 				}
 			}
@@ -2797,6 +2797,99 @@ func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd st
 }
 
 var chromiumLogLine = regexp.MustCompile(`^\[\d+:\d+:\d{4}/[\d.]+:(ERROR|WARNING):`)
+
+// commandProgramRE is the only shape of a program token the hint prints
+// (SOH-819 stage 1, round 2): a whitelisted token of at most 128 characters.
+// The class carries no "=" and no shell metacharacter, so an assignment such
+// as NAME=value, a control rune and a quoted or escaped token all fail it.
+// Screen text is untrusted: only the base name of a token that matches whole
+// ever reaches the warning.
+var commandProgramRE = regexp.MustCompile(`^[A-Za-z0-9._+/-]{1,128}$`)
+
+// The recognised command-row markers (SOH-819 stage 1, round 2), matched
+// literally as the trimmed line's prefix: commandPromptPrefix is the
+// pi/codex/plain-shell prompt line, commandRanPrefix and commandRunningPrefix
+// the codex rows, commandStarCallPrefix and commandCallPrefix the claude
+// tool-call row with and without its bullet. There is no parsing behind a
+// row: the program is the first whitespace-separated token of the row's
+// command text, never an argument, an assignment value or a wrapper operand.
+const (
+	commandPromptPrefix   = "$ "
+	commandRanPrefix      = "\u2022 Ran "
+	commandRunningPrefix  = "\u2022 Running "
+	commandStarCallPrefix = "\u23fa Bash("
+	commandCallPrefix     = "Bash("
+)
+
+// visibleCommandHint names the program of the newest command row in the
+// frame the warnings already sampled (SOH-819): it scans the whole frame
+// bottom-up, takes the newest row only and reads nothing new. Only the
+// program is printed, never the arguments, so there is nothing to redact.
+// Screen text is untrusted: the whitelisted token's base name is all that is
+// returned. It returns "" when no row matches, and also when the newest row
+// has no printable program token — an older row is never a fallback.
+func visibleCommandHint(frame string) string {
+	lines := strings.Split(strings.TrimSpace(idleANSI.ReplaceAllString(frame, "")), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		cmd, ok := commandRowText(strings.TrimSpace(lines[i]))
+		if !ok {
+			continue
+		}
+		if program := commandProgramName(cmd); program != "" {
+			return "; last visible command: " + program + " (read the terminal for its arguments)"
+		}
+		return ""
+	}
+	return ""
+}
+
+// commandRowText returns the command text of one recognised command row and
+// whether the trimmed line is such a row. The line must start with one of the
+// markers, so output text that merely contains "Bash(" is not a row. A claude
+// call keeps its text only when the line carries the closing parenthesis, so
+// an incomplete newer call does not replace the last complete command; the
+// parenthesis is stripped, never parsed.
+func commandRowText(line string) (string, bool) {
+	prefixes := [...]string{commandPromptPrefix, commandRanPrefix, commandRunningPrefix, commandStarCallPrefix, commandCallPrefix}
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		cmd := line[len(prefix):]
+		if strings.HasSuffix(prefix, "(") {
+			if !strings.HasSuffix(cmd, ")") {
+				return "", false
+			}
+			cmd = cmd[:len(cmd)-1]
+		}
+		return cmd, true
+	}
+	return "", false
+}
+
+// commandProgramName returns the base name of the row's first token, or ""
+// when the row has no token or the token is not a whitelisted program name.
+// The whole token is validated before its base name is taken, so a control
+// rune in a path directory is rejected too. Only ASCII whitespace separates
+// tokens: a Unicode space rune (U+0085 and friends) inside a token makes the
+// token unprintable, so the row gives no hint.
+func commandProgramName(cmd string) string {
+	cmd = strings.TrimLeft(cmd, " \t\n\r\v\f")
+	token := cmd
+	if i := strings.IndexAny(cmd, " \t\n\r\v\f"); i >= 0 {
+		token = cmd[:i]
+	}
+	if !commandProgramRE.MatchString(token) {
+		return ""
+	}
+	if i := strings.LastIndex(token, "/"); i >= 0 {
+		token = token[i+1:]
+	}
+	if token == "" {
+		return ""
+	}
+	return token
+}
 
 // foregroundProcessHint looks for recent process output on an already stuck
 // screen. The text is advisory and the screen does not establish ownership.
