@@ -873,8 +873,10 @@ func stripCitedLineTail(token string) string {
 // declares a Worktree: that is a linked worktree of a repository, that
 // worktree shows no change, the snapshot records this same main checkout,
 // and an owned path of the main checkout differs from the snapshot —
-// status, mode, content, in one listing now and not then, or in one then
-// and not now — wait warns once. Every Git call is bounded
+// status, mode, link identity or content, in one listing now and not
+// then, or in one then and not now — wait warns once. A symlink compares
+// by its own Lstat identity and target text, never by the file it points
+// at. Every Git call is bounded
 // (5 s) with the cleaned Git environment gittree.CleanGitEnv already
 // uses, and every failure — an unreadable tree, a Git error, a timeout, a
 // missing, malformed, foreign or overflowed snapshot — abstains silently:
@@ -954,7 +956,9 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 	// dropped by the same entry validation.
 	current := map[string]string{}
 	for _, listed := range append(paths, cachedStatusEntries(cached)...) {
-		name := strings.TrimSuffix(listed.path, "/")
+		// The raw path bytes, as at dispatch: a NUL-delimited Git listing
+		// field is never trimmed (SOH-826b review F1).
+		name := listed.path
 		if !citationBaseEntryValid(name) || !escapeCovered(name, patterns) {
 			continue
 		}

@@ -12,11 +12,16 @@ package wait
 // — clean paths included — together with every path
 // `git status --porcelain=v1 -z --untracked-files=all` lists (deletions
 // and both rename or copy sides). Each entry carries its two-letter
-// status (`  ` when clean), its file mode and the SHA-256 of the
-// content read through an os.Root at the main checkout, all read the
-// same way at settle. Settle warns when an owned path's status, mode or
-// content differs from the snapshot, or when an owned path is in one
-// listing and not the other.
+// status (`  ` when clean), its own file mode under `Lstat` semantics and
+// the content marker — the SHA-256 of the content read through an os.Root
+// at the main checkout for a regular file, the `link:` marker plus the
+// link target text for a symlink (never the followed file), `absent` when
+// the path has no stat-able entry, or `size:<n>` over the 32 MiB bound —
+// all read the same way at settle. Every NUL-delimited Git path is kept
+// byte for byte, so an edge-whitespace name is snapshotted and compared
+// under its real name. Settle warns when an owned path's status, mode,
+// link identity or content differs from the snapshot, or when an owned
+// path is in one listing and not the other.
 //
 // Every Git call stays bounded (5 s) with the cleaned Git environment
 // gittree.CleanGitEnv already uses, and every failure abstains silently:
@@ -52,10 +57,11 @@ const (
 
 // escapeSnapshotEntry is one recorded main-checkout path: the two-letter
 // `git status` form (`  ` when the path is clean), the file mode in four
-// octal permission digits, and the content marker — the SHA-256 hex of
-// the file's content, `absent` when the path has no readable regular
-// file (a deletion, a rename source), or `size:<n>` for a file over the
-// 32 MiB bound. Mode and content are both `absent` together.
+// octal permission digits under `Lstat` semantics, and the content
+// marker — the SHA-256 hex of a regular file's content, `link:` plus the
+// target text of a symlink (bounded like content), `absent` when the
+// path has no readable entry (a deletion, a rename source, a directory),
+// or `size:<n>` for content or link target over the 32 MiB bound.
 type escapeSnapshotEntry struct {
 	Status  string `json:"status"`
 	Mode    string `json:"mode"`
@@ -253,7 +259,9 @@ func escapeSnapshotEntries(env platform.Env, main string, patterns []string) (ma
 	ordered := []string{}
 	seen := map[string]bool{}
 	for _, entry := range append(listed, cachedStatusEntries(cached)...) {
-		name := strings.TrimSuffix(entry.path, "/")
+		// The raw path bytes: a NUL-delimited Git listing field is never
+		// trimmed, so an edge-whitespace name keeps its real spelling.
+		name := entry.path
 		if seen[name] {
 			continue
 		}
@@ -304,7 +312,10 @@ func cachedStatusEntries(paths []string) []escapeStatusEntry {
 // the clean baseline the status listing cannot give. The patterns go to
 // Git after `--` as pathspecs — escapeOwnedPatterns already dropped
 // every pattern that is not a clean tree-relative path, so a hostile one
-// (`..`, an absolute path) never reaches the call. No patterns, no call
+// (`..`, an absolute path) never reaches the call. Each NUL-delimited
+// field is kept byte for byte — no trimming of any kind — so a path with
+// leading or trailing spaces or other unusual bytes is recorded under its
+// real name (SOH-826b review F1). No patterns, no call
 // and no listing: the snapshot then records nothing, like before. ok is
 // false when Git fails or times out.
 func escapeGitLsFilesPaths(env platform.Env, main string, patterns []string) ([]string, bool) {
@@ -318,40 +329,60 @@ func escapeGitLsFilesPaths(env platform.Env, main string, patterns []string) ([]
 	}
 	paths := []string{}
 	for _, field := range strings.Split(out, "\x00") {
-		if name := strings.TrimSuffix(strings.TrimSpace(field), "/"); name != "" {
-			paths = append(paths, name)
+		if field != "" {
+			paths = append(paths, field)
 		}
 	}
 	return paths, true
 }
 
-// escapePathState reads one main-checkout path through the checkout's
-// os.Root — a hostile path from either listing cannot redirect a read
-// outside it — and returns its mode and content marker: `absent` for
-// both when there is no readable regular file (a deletion, a rename
-// source, a dangling link), the four octal permission digits of the
-// file otherwise, `size:<n>` for a content over the 32 MiB bound and
-// the SHA-256 hex of the content within it.
+// escapePathState reads one main-checkout path's own state through the
+// checkout's os.Root — `Lstat` semantics: a hostile path from either
+// listing cannot redirect a read outside it, and a symlink is recorded
+// as the link itself, never as the file it points at (SOH-826b review
+// F2). It returns the mode and the content marker: the four octal
+// permission digits of the path's own mode, and for a regular file
+// within the 32 MiB bound the SHA-256 hex of its content, `size:<n>`
+// over that bound, for a symlink the `link:` prefix plus its target text
+// (bounded like content, `size:<n>` over the bound — the text comes from
+// Readlink, which never follows the link out of the root), and `absent`
+// for the content of a deletion, a rename source or any other non-regular
+// non-symlink entry.
 func escapePathState(name string, root *os.Root) (string, string) {
-	f, err := root.Open(filepath.FromSlash(name))
+	slash := filepath.FromSlash(name)
+	info, err := root.Lstat(slash)
 	if err != nil {
 		return "absent", "absent"
 	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return "absent", "absent"
+	mode := info.Mode()
+	perm := fmt.Sprintf("%04o", mode.Perm())
+	if mode&os.ModeSymlink != 0 {
+		target, err := root.Readlink(slash)
+		if err != nil {
+			return "absent", "absent"
+		}
+		if len(target) > escapeSnapshotMaxBytes {
+			return perm, fmt.Sprintf("size:%d", len(target))
+		}
+		return perm, "link:" + target
 	}
-	mode := fmt.Sprintf("%04o", info.Mode().Perm())
+	if !mode.IsRegular() {
+		return perm, "absent"
+	}
+	f, err := root.Open(slash)
+	if err != nil {
+		return perm, "absent"
+	}
+	defer func() { _ = f.Close() }()
 	if info.Size() > escapeSnapshotMaxBytes {
-		return mode, fmt.Sprintf("size:%d", info.Size())
+		return perm, fmt.Sprintf("size:%d", info.Size())
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return mode, "absent"
+		return perm, "absent"
 	}
 	sum := sha256.Sum256(data)
-	return mode, hex.EncodeToString(sum[:])
+	return perm, hex.EncodeToString(sum[:])
 }
 
 // worktreeEscapeGitStatusPaths lists the tree's changed paths from

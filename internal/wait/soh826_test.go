@@ -1266,3 +1266,172 @@ func TestSoh826F41ForeignMainAbstains(t *testing.T) {
 		t.Fatalf("foreign-main snapshot produced warnings=%#v, want abstention", got)
 	}
 }
+
+// SOH-826b review round 2: the class variants of findings F1 (raw Git
+// path bytes) and F2 (symlink identity). The fixtures are real Git
+// repositories like the ones above; the edge-whitespace paths and the
+// symlinks go through the same `git add`/`commit` a worker's escape
+// would, and settle must warn on the real path's real change.
+
+// TestSoh826R2F11TrailingSpaceOwnedCommittedEditWarns is class variant
+// F1.1: an owned path with a trailing space is snapshotted under its raw
+// bytes (the NUL-delimited ls-files field is never trimmed), so the
+// committed edit during the task is compared under the real name and
+// warns. The control is the snapshot entry itself: keyed by the raw path
+// with the real content hash, not the trimmed name with `absent`.
+func TestSoh826R2F11TrailingSpaceOwnedCommittedEditWarns(t *testing.T) {
+	f := soh826Repo(t)
+	const rel = "src/space.go "
+	if err := os.WriteFile(filepath.Join(f.main, filepath.FromSlash(rel)), []byte("package src\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "add trailing space file")
+	f.brief(t, f.wt, "src")
+	f.dispatch(t)
+	sum := sha256.Sum256([]byte("package src\n"))
+	if entry := f.snapshot(t).Entries[rel]; entry.Status != "  " || entry.Mode != "0600" || entry.Content != hex.EncodeToString(sum[:]) {
+		t.Fatalf("snapshot entry=%#v, want the raw path %q with the clean status, mode 0600 and the content SHA-256", entry, rel)
+	}
+	f.touchMain(t, rel, time.Now())
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "edit trailing space file")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "("+rel+")") {
+		t.Fatalf("warnings=%#v, want one naming %q", got, rel)
+	}
+}
+
+// TestSoh826R2F12LeadingSpaceOwnedCommittedEditWarns is class variant
+// F1.2: the same at a leading space, at the checkout root, where the
+// trimmed name would collide with nothing and warn nothing.
+func TestSoh826R2F12LeadingSpaceOwnedCommittedEditWarns(t *testing.T) {
+	f := soh826Repo(t)
+	const rel = " space.go"
+	if err := os.WriteFile(filepath.Join(f.main, rel), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "add root leading space file")
+	f.brief(t, f.wt, "*")
+	f.dispatch(t)
+	if entry := f.snapshot(t).Entries[rel]; entry.Content == "absent" || entry.Content == "" {
+		t.Fatalf("snapshot entry=%#v, want the raw path %q recorded with real content", entry, rel)
+	}
+	f.touchMain(t, rel, time.Now())
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "edit root leading space file")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "("+rel+")") {
+		t.Fatalf("warnings=%#v, want one naming %q", got, rel)
+	}
+}
+
+// TestSoh826R2F21SymlinkReplacedByRegularFileWarns is class variant F2.1:
+// a clean owned symlink is recorded by its own Lstat identity — mode and
+// `link:` target text, never the followed file — and a regular file
+// carrying the target's content replaced by commit warns on the identity
+// change even though the content hash would be the same.
+func TestSoh826R2F21SymlinkReplacedByRegularFileWarns(t *testing.T) {
+	f := soh826Repo(t)
+	p := filepath.Join(f.main, "src", "c.go")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a.go", p); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "replace c with a symlink to a")
+	f.brief(t, f.wt, "src/c.go")
+	f.dispatch(t)
+	if entry := f.snapshot(t).Entries["src/c.go"]; entry.Status != "  " || entry.Content != "link:a.go" {
+		t.Fatalf("snapshot entry=%#v, want the clean status and the link target text, not the followed file", entry)
+	}
+	// The escape: a regular file with the target's exact content.
+	target, err := os.ReadFile(filepath.Join(f.main, "src", "a.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "replace the symlink with a same-content regular file")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/c.go)") {
+		t.Fatalf("warnings=%#v, want one for the symlink-to-regular replacement", got)
+	}
+}
+
+// TestSoh826R2F22SymlinkRetargetedWarns is class variant F2.2: a symlink
+// retargeted to another file with the same content keeps status, mode and
+// the followed content, so only the recorded link target text tells the
+// two apart — and it warns.
+func TestSoh826R2F22SymlinkRetargetedWarns(t *testing.T) {
+	f := soh826Repo(t)
+	p := filepath.Join(f.main, "src", "b.go")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a.go", p); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "make b a symlink to a")
+	f.brief(t, f.wt, "src/b.go")
+	f.dispatch(t)
+	if entry := f.snapshot(t).Entries["src/b.go"]; entry.Content != "link:a.go" {
+		t.Fatalf("snapshot entry=%#v, want the link target text a.go", entry)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("c.go", p); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "retarget the symlink to same-content c")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/b.go)") {
+		t.Fatalf("warnings=%#v, want one for the retargeted symlink", got)
+	}
+}
+
+// TestSoh826R2F23SymlinkOutsideCheckoutRecordsTargetOnly is class variant
+// F2.3: a symlink pointing outside the main checkout is recorded by its
+// target text and never read through — the snapshot holds the `link:`
+// marker, and editing the outside file the link points at changes
+// nothing the snapshot or settle ever read, so settle stays quiet.
+func TestSoh826R2F23SymlinkOutsideCheckoutRecordsTargetOnly(t *testing.T) {
+	f := soh826Repo(t)
+	outside := filepath.Join(f.sd, "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(f.main, "src", "d.go")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, p); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	f.git(t, "add", "--all")
+	f.git(t, "commit", "-qm", "link d to a file outside the checkout")
+	f.brief(t, f.wt, "src/d.go")
+	f.dispatch(t)
+	if entry := f.snapshot(t).Entries["src/d.go"]; entry.Content != "link:"+outside {
+		t.Fatalf("snapshot entry=%#v, want the raw link target text %q, never the outside file's content", entry, outside)
+	}
+	// The hostile probe: the outside file changes; nothing inside the
+	// checkout did, so settle must stay quiet.
+	if err := os.WriteFile(outside, []byte("outside content edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want silence: the link's target changed outside the checkout, the link itself did not", got)
+	}
+}
