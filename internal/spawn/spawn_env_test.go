@@ -19,7 +19,12 @@ import (
 func TestSpawnEnvSnapshotBeforeStarter(t *testing.T) {
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "pi")
 	env["SELECTED_CANARY"] = "FAKE admitted value"
-	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+	// SOH-779: the fresh hc pi proves readiness through the pi footer on
+	// its own screen; the fixture answers the start read with it.
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
+	)
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +118,12 @@ func TestSpawnEnvRPC(t *testing.T) {
 				}
 			}
 			beforeEnv, beforeArgs := env.Clone(), append([]string(nil), args...)
-			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker})
+			// SOH-779: the fresh hc pi proves readiness through the pi footer
+			// on its own screen; the fixture answers the start read with it.
+			rules := append(hcFixtureRules(),
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
+			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
@@ -228,7 +238,14 @@ func TestSpawnEnvRefusalsBeforeEffects(t *testing.T) {
 					before := envFixtureState(t, state)
 					conn := newFakeSpawnRPCConn()
 					exit, out, stderr, calls := spawnHcExitWithConn(t, bin, args, ctx, env, cwd, conn)
-					if exit == nil || exit.Code != 2 || exit.Msg != spawnEnvRefusal || exit.Friction {
+					// SOH-785: the unadmitted kinds refuse with the fixed
+					// message naming the kind; every other refusal keeps the
+					// value-free fixed message.
+					wantRefusal := spawnEnvRefusal
+					if mode == "opencode" || mode == "codex" {
+						wantRefusal = spawnEnvKindRefusal(mode)
+					}
+					if exit == nil || exit.Code != 2 || exit.Msg != wantRefusal || exit.Friction {
 						t.Fatalf("incorrect value-free refusal: %+v", exit)
 					}
 					if out.Len() != 0 || stderr.Len() != 0 || len(calls) != 0 || conn.getConnectCount() != 0 {

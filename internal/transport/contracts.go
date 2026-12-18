@@ -296,6 +296,14 @@ type Start struct {
 	// unchanged. Never the caller's whole environment.
 	EnvOverrides map[string]string
 
+	// EnvFrom is the explicit executor snapshot that `spawn --env-from`
+	// hands over for a kind that carries it on a channel of its own (fx):
+	// the hc backend validates the launch profile against EnvOverrides
+	// alone, then merges this snapshot into the child environment, and a
+	// name both carry keeps the EnvOverrides value. Nil or empty adds
+	// nothing. The legacy Herdr backend ignores it.
+	EnvFrom map[string]string
+
 	// LoginShell is the absolute path of the user's login shell that the
 	// hc backend starts the worker through ("" for off, the worker started
 	// directly). With it set the backend runs
@@ -319,6 +327,20 @@ type Start struct {
 	// final exec, after any login shell profile. Empty keeps the normal
 	// launch. The legacy Herdr backend ignores it.
 	EnvDrop []string
+
+	// PathPrepend holds the directories worker.path_prepend resolved to,
+	// in order; each is an existing absolute directory the caller validated
+	// before any terminal exists (SOH-781). The native Core backend
+	// prepends them to the child's own PATH at exec by wrapping the
+	// program — after the EnvDrop and HooksOff wraps and before the login
+	// shell, so with login_shell=on the prepend applies after the profile
+	// loads — as `/bin/sh -c 'PATH=<dirs>:$PATH; export PATH; exec "$0"
+	// "$@"'`; the directories travel quoted into the command string, so no
+	// name is parsed, expanded or split by the shell. Empty keeps the
+	// normal launch. The legacy Herdr backend ignores it; the caller warns
+	// there and on Windows that the key is not applied. The argv in Args
+	// stays the agent's own, unwrapped.
+	PathPrepend []string
 
 	// HooksOff is the resolved worker.hooks_off value ("checklist",
 	// "feedback" or "all"); empty means nothing changes. The native Core

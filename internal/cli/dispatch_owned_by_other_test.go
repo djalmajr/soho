@@ -68,7 +68,7 @@ func TestDuplicateDispatchForwardsOwnedByOther(t *testing.T) { // E5, history em
 	root := t.TempDir()
 	dup := &dispatchDuplicate{composed: filepath.Join(root, "brief.md"), report: filepath.Join(root, "report.md"), taskReport: filepath.Join(root, "task.md"), duplicateOf: "prior-brief"}
 	out, code := captureEmitterStdout(t, func() int {
-		return emitDuplicateDispatchResult("worker", "implementer", "codex", dup, ownedByOtherFixtureLast(), 0, root)
+		return emitDuplicateDispatchResult("worker", "implementer", "codex", dup, ownedByOtherFixtureLast(), 0, root, dispatchWriter{})
 	})
 	if code != 0 {
 		t.Fatalf("exit=%d out=%s", code, out)

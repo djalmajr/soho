@@ -831,8 +831,8 @@ func transportModeFor(ctx *core.Config, env, decisionEnv platform.Env, cwd strin
 // diagnostics and configuration commands (doctor, config, explain,
 // capabilities), the usage and version invocations, the advisory hook, and
 // the commands that never touch the transport (kinds, models, model, roles,
-// role, lint, install, update, env — env reports the herdr version through a
-// one-shot external binary call, never the transport). Every other command
+// role, lint, install, update, env, stats — env reports the herdr version
+// through a one-shot external binary call, stats reads only state files).
 // is refused at the entry with the guard's line.
 // setup skips TUI plugin migration; mutation-copy uses the guarded copier.
 func hcCommandAllowed(command string) bool {
@@ -863,7 +863,7 @@ func hcCommandAllowed(command string) bool {
 		// create and register resources under the project root and read and
 		// write soho's own state; they never touch the worker transport.
 		return true
-	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup":
+	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup", "stats":
 		// validate never touches the worker transport: it reads the project's
 		// VALIDATION.md and runs its declared test layers through sh, like env
 		// runs the herdr binary version probe, never the transport.
@@ -944,12 +944,17 @@ var nowriteReadShapes = []nowriteReadShape{
 	{label: "'pressure --json'", command: "pressure", match: func(args []string) bool {
 		return len(args) == 2 && args[1] == "--json"
 	}},
-	{label: "'hook reminder|doctor|inbound [--codex|--pi]'", command: "hook", match: func(args []string) bool {
+	{label: "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback'", command: "hook", match: func(args []string) bool {
 		// Advisory and never blocking: an exit 2 from a UserPromptSubmit
 		// hook would block the host assistant's prompt. The --codex/--pi
 		// forms run the same check and reminder or doctor, so they pass the
 		// gate too: a hook never fails or blocks a prompt because of the
-		// read-only refusal.
+		// read-only refusal. The feedback nudge (SOH-669) passes in its
+		// one-argument form only; under this gate it writes nothing and
+		// stays silent (cmdHookFeedback).
+		if len(args) == 2 && args[1] == "feedback" {
+			return true
+		}
 		sub := len(args) >= 2 && (args[1] == "reminder" || args[1] == "doctor" || args[1] == "inbound")
 		if !sub {
 			return false

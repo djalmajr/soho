@@ -1981,6 +1981,21 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			}}
 		}
 	}
+	if start.EnvFrom != nil {
+		// SOH-785 (F1): the --env-from snapshot rides its own Start field.
+		// The profile validation above saw EnvOverrides alone, so the
+		// profile channel's proof stays intact; the merge now carries the
+		// snapshot into the child environment, and a name both carry keeps
+		// the profile's value. The copy never mutates either input map.
+		merged := make(map[string]string, len(envOverrides)+len(start.EnvFrom))
+		for name, value := range start.EnvFrom {
+			merged[name] = value
+		}
+		for name, value := range envOverrides {
+			merged[name] = value
+		}
+		envOverrides = merged
+	}
 	if start.Kind == "opencode" {
 		// The managed worker launch turns the TUI session tabs off: opencode
 		// 2.x deep-merges OPENCODE_CLI_CONFIG_CONTENT over the user's cli.json,
@@ -2173,6 +2188,16 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			fmt.Fprintf(platform.Stderr, "soho: warning: worker.hooks_off=%s cannot be applied to this %s launch; SOHO_HOOKS_OFF is not set for '%s'\n", start.HooksOff, start.Kind, start.Name)
 		}
 	}
+	// SOH-781: worker.path_prepend wraps the program here — after the
+	// hooks filter and inside the login shell below, so with
+	// login_shell=on the prepend applies after the profile loads — by
+	// prepending the directories the caller resolved to the child's own
+	// PATH at exec. The caller validated the entries and warns on Windows
+	// and on the legacy transport that the key is not applied, so a start
+	// reaching this point applies them.
+	if len(start.PathPrepend) > 0 {
+		program, args = pathPrependLaunch(start.PathPrepend, program, args)
+	}
 	if start.LoginShell != "" {
 		program, args = loginShellLaunch(start.LoginShell, program, args)
 	}
@@ -2233,6 +2258,36 @@ func loginShellLaunch(shell, program string, args []string) (string, []string) {
 	wrapped = append(wrapped, "-l", "-c", `exec "$0" "$@"`, program)
 	wrapped = append(wrapped, args...)
 	return shell, wrapped
+}
+
+// pathPrependLaunch wraps the agent launch so the child's own PATH gains
+// the directories before the agent execs (SOH-781): /bin/sh prepends them
+// to $PATH, exports it, and then execs the program with its arguments.
+// Each directory is single-quoted into the command string — a literal
+// single quote inside becomes the quote-escape sequence — so a name with
+// spaces, quotes or shell metacharacters survives verbatim, and nothing is
+// parsed, expanded or split by the shell.
+func pathPrependLaunch(dirs []string, program string, args []string) (string, []string) {
+	var script strings.Builder
+	script.WriteString("PATH=")
+	for i, dir := range dirs {
+		if i > 0 {
+			script.WriteByte(':')
+		}
+		script.WriteString(shellSingleQuote(dir))
+	}
+	script.WriteString(`:$PATH; export PATH; exec "$0" "$@"`)
+	wrapped := make([]string, 0, 4+len(args))
+	wrapped = append(wrapped, "-c", script.String(), program)
+	wrapped = append(wrapped, args...)
+	return "/bin/sh", wrapped
+}
+
+// shellSingleQuote quotes value for a POSIX shell command string: single
+// quotes, with every literal single quote inside replaced by the
+// quote-escape sequence, so the value reaches the shell exactly once.
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 // loginShellNotAbsolute is the backend's one check of the login shell: the

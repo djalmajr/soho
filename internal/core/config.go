@@ -88,7 +88,7 @@ var ConfigScalarKeys = []string{
 	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "provider_retries",
 	"provider_retry_delay", "provider_capacity_texts", "provider_error_texts",
 	"prompt_check_seconds", "prompt_settle_seconds", "stuck_warn_minutes", "context_warn_percent", "context_fresh_percent", "state_dir",
-	"report_language", "notify", "feedback", "feedback_repo", "feedback_dir", "feedback_to",
+	"report_language", "notify", "feedback", "feedback_repo", "feedback_dir", "feedback_to", "feedback_command",
 	"setup_target", "inbound", "caller_check", "worker_messages", "metrics",
 	"pressure_disk_free_percent", "pressure_disk_free_min_gb", "pressure_swap_percent",
 	"pressure_refuse_disk_free_percent", "pressure_refuse_disk_free_min_gb", "pressure_refuse_swap_percent",
@@ -144,10 +144,31 @@ var loopKeys = []string{"loop_detect_minutes"}
 // per-role value through dottedKeyRE.
 var hooksOffKeys = []string{"worker.hooks_off"}
 
+// pathPrependKeys is the SOH-781 worker.path_prepend key: a colon-separated
+// list of absolute directories the native Core backend prepends to the
+// worker's PATH at exec. Like hooksOffKeys it stays out of ConfigScalarKeys,
+// so `soho config` keeps the frozen listing order; config set and config get
+// accept it.
+var pathPrependKeys = []string{"worker.path_prepend"}
+
 // spawnRetryKeys is the SOH-571 spawn retry key. Like loopKeys it stays out
 // of ConfigScalarKeys, so `soho config` keeps the frozen listing order;
 // config set and config get accept it.
 var spawnRetryKeys = []string{"spawn_retries"}
+
+// piReadyKeys is the SOH-779 pi readiness deadline key. Like spawnRetryKeys
+// it stays out of ConfigScalarKeys, so `soho config` keeps the frozen
+// listing order; config set and config get accept it.
+var piReadyKeys = []string{"pi_ready_timeout_ms"}
+
+// PiReadyTimeoutDefault and PiReadyTimeoutMax bound pi_ready_timeout_ms
+// (SOH-779): a fresh hc pi spawn proves readiness by waiting at most
+// PiReadyTimeoutDefault milliseconds for the pi footer with the model; 0
+// turns the proof off and PiReadyTimeoutMax is the cap.
+const (
+	PiReadyTimeoutDefault = 30000
+	PiReadyTimeoutMax     = 600000
+)
 
 // SpawnRetriesDefault and SpawnRetriesMax bound spawn_retries (SOH-571): the
 // default retries a spawn whose worker-exit dies before its launch receipt
@@ -723,9 +744,9 @@ func CfgSource(ctx *Config, key string, env platform.Env) string {
 }
 
 func ConfigKeyOk(key string) bool {
-	// Keep the frozen config listing order while accepting the copy policy
-	// and the passive update check.
-	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" {
+	// Keep the frozen config listing order while accepting the copy policy,
+	// the passive update check and the SOH-780 quiet switch.
+	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" || key == "config_override_warnings" {
 		return true
 	}
 	// setup.block selects the instruction-block variant (G1): known to the
@@ -786,7 +807,17 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range pathPrependKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	for _, scalar := range spawnRetryKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range piReadyKeys {
 		if scalar == key {
 			return true
 		}
@@ -821,6 +852,23 @@ func SpawnRetries(ctx *Config, env platform.Env) int {
 	n, err := strconv.Atoi(raw)
 	if err != nil {
 		return SpawnRetriesDefault
+	}
+	return n
+}
+
+// PiReadyTimeoutMS resolves pi_ready_timeout_ms (SOH-779): a value config
+// set would refuse (not a decimal, negative, or above the cap) falls back to
+// the default with a warning, like spawn_retries. 0 turns the readiness
+// proof off.
+func PiReadyTimeoutMS(ctx *Config, env platform.Env) int {
+	raw := Cfg(ctx, "pi_ready_timeout_ms", strconv.Itoa(PiReadyTimeoutDefault), env)
+	if !ConfigValueOk("pi_ready_timeout_ms", raw, env, "") {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: warning: invalid value '%s' for pi_ready_timeout_ms; using the default %d\n", raw, PiReadyTimeoutDefault)
+		return PiReadyTimeoutDefault
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return PiReadyTimeoutDefault
 	}
 	return n
 }
@@ -916,6 +964,16 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		}
 		n, err := strconv.ParseInt(value, 10, 64)
 		return err == nil && n >= 0 && n <= SpawnRetriesMax
+	case key == "pi_ready_timeout_ms":
+		// An integer number of milliseconds from 0 to PiReadyTimeoutMax
+		// (SOH-779): 0 turns the readiness proof off, the maximum is the
+		// cap; the reader keeps the default with a warning on any other
+		// value.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= PiReadyTimeoutMax
 	case key == "test_layers.ci":
 		// The layers proved only in CI (SOH-734): a comma-separated list of
 		// layer names; the empty value means none.
@@ -945,7 +1003,7 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return ConfigDirValueOk(value)
 	case key == "max_workers" || key == "provider_retries" || key == "provider_retry_delay" || key == "prompt_check_seconds" || key == "prompt_settle_seconds" || key == "stuck_warn_minutes" || key == "pressure_disk_free_percent" || key == "pressure_swap_percent" || key == "pressure_refuse_disk_free_percent" || key == "pressure_refuse_swap_percent" || key == "footprint_warn_gb":
 		return decimalRE.MatchString(value)
-	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell":
+	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings":
 		return value == "on" || value == "off"
 	case key == "setup_target":
 		return value == "canonical" || value == "local"

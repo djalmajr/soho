@@ -1426,7 +1426,7 @@ func TestUpdateAllIsRefusedUnderNowritePinsTheFullMessage(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("code=%d, want 2", code)
 	}
-	want := "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: update (1 extra argument not allowed) — unset SOHO_NOWRITE to write\n"
+	want := "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: update (1 extra argument not allowed) — unset SOHO_NOWRITE to write\n"
 	if errOut != want {
 		t.Fatalf("stderr mismatch:\n got: %q\nwant: %q", errOut, want)
 	}
@@ -2079,6 +2079,18 @@ func fix523bSettings(event, command string) string {
 	return jsonjs.StringifyIndent(jsonjs.O("hooks", hooks), 2) + "\n"
 }
 
+// fix523bSettingsWithFeedback renders a settings file carrying the given
+// event plus the PostToolUse feedback hook (SOH-669): the shared side of a
+// current canonical split carries the events the local file does not
+// manage, the feedback hook among them.
+func fix523bSettingsWithFeedback(event, command string) string {
+	hook := jsonjs.O("type", "command", "command", command)
+	row := jsonjs.O("hooks", []any{hook})
+	feedback := jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())})
+	hooks := jsonjs.O(event, []any{row}, "PostToolUse", []any{feedback})
+	return jsonjs.StringifyIndent(jsonjs.O("hooks", hooks), 2) + "\n"
+}
+
 // TestUpdatePlanCountsMissingSelectedHookFiles proves the plan row counts
 // every missing selected settings or Codex hooks file as differs (the
 // refresh creates it), names the missing files, and the apply then really
@@ -2171,6 +2183,9 @@ func TestUpdatePlanCountsMissingSelectedHookFiles(t *testing.T) {
 // the shared file untouched, so the row is unchanged — both for a local
 // reminder with a shared doctor and for the reverse — and the apply keeps
 // the shared file byte-identical while it reports the writer's own note.
+// The shared side of the split fixture carries the PostToolUse feedback
+// hook (SOH-669): it is an event the local file does not manage, so a
+// current split keeps it shared.
 func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name, localEvent, localCommand, sharedEvent, sharedCommand string
@@ -2183,7 +2198,7 @@ func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 			gitBin := fix523bGitInit(t, root)
 			fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
 			fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target=canonical\n")
-			shared := fix523bSettings(tc.sharedEvent, tc.sharedCommand)
+			shared := fix523bSettingsWithFeedback(tc.sharedEvent, tc.sharedCommand)
 			fix523bWriteFile(t, root, ".claude/settings.json", shared)
 			fix523bWriteFile(t, root, ".claude/settings.local.json", fix523bSettings(tc.localEvent, tc.localCommand))
 			fix523bWriteFile(t, root, ".codex/hooks.json", *setuptext.CodexHooksResult(nil))

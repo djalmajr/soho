@@ -25,7 +25,7 @@ func TestDispatchDuplicateHistoryLoopingForwardsNext(t *testing.T) {
 		platform.Stdout, platform.Stderr = &out, &stderr
 		frictionLogPath = filepath.Join(root, "friction.log")
 		t.Cleanup(func() { platform.Stdout, platform.Stderr, frictionLogPath = oldOut, oldErr, oldFriction })
-		code := emitDuplicateDispatchResult("worker", "implementer", "backend", dup, last, 0, root)
+		code := emitDuplicateDispatchResult("worker", "implementer", "backend", dup, last, 0, root, dispatchWriter{})
 		return code, out.String()
 	}
 

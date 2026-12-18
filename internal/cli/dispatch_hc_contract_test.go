@@ -1137,10 +1137,14 @@ func TestHcDispatchDocumentationRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "prompt_check_seconds=0 turns off the exit-10 preflight and the arrival observation") || !strings.Contains(string(data), "the hc delivery guard still refuses a busy worker of another kind") {
+	commands, err := os.ReadFile(filepath.Join(root, "skills/soho/references/commands.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(commands), "prompt_check_seconds=0 turns off the exit-10 preflight and the arrival observation") || !strings.Contains(string(commands), "the hc delivery guard still refuses a busy worker of another kind") {
 		t.Error("skill must distinguish the preflight from the hc delivery guard")
 	}
-	if strings.Count(string(data), rule) != 2 || !strings.Contains(string(data), "on the legacy transport, pass --queue") {
+	if strings.Count(string(data), rule)+strings.Count(string(commands), rule) != 2 || !strings.Contains(string(commands), "on the legacy transport, pass --queue") {
 		t.Error("skill must state the rule in both locations and qualify the legacy example")
 	}
 }

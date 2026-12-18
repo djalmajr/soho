@@ -34,9 +34,16 @@ var hookStdin io.Reader = os.Stdin
 // the reminder stays silent on prompts that are only hc notes or legacy
 // peer-tag lines; a prompt with no readable text keeps the reminder.
 func cmdHook(args []string, env platform.Env, cwd string) int {
+	// SOH-669 stage a: the feedback nudge is a PostToolUse hook. It reads the
+	// event from stdin instead of the peer prompt path (hookInbound), so it
+	// routes around that check, and it takes no --codex/--pi flag in this
+	// stage: the Claude hook is the only one registered yet.
+	if len(args) == 1 && args[0] == "feedback" {
+		return cmdHookFeedback(env, cwd)
+	}
 	codex := len(args) == 2 && (args[1] == "--codex" || args[1] == "--pi")
 	if (len(args) != 1 && !codex) || (args[0] != "reminder" && args[0] != "doctor" && args[0] != "inbound") {
-		platform.Die("usage: hook reminder|doctor|inbound [--codex|--pi]", 2)
+		platform.Die("usage: hook reminder|doctor|inbound|feedback [--codex|--pi]", 2)
 	}
 	if args[0] != "doctor" {
 		blocked, prompt := hookInbound(env, cwd, codex)

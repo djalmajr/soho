@@ -77,7 +77,7 @@ func TestDuplicateDispatchForwardsCommittedDuringTask(t *testing.T) {
 	saved := platform.Stdout
 	platform.Stdout = &out
 	t.Cleanup(func() { platform.Stdout = saved })
-	code := emitDuplicateDispatchResult("worker", "implementer", "codex", dup, last, 0, root)
+	code := emitDuplicateDispatchResult("worker", "implementer", "codex", dup, last, 0, root, dispatchWriter{})
 	v, err := jsonjs.Parse(out.Bytes())
 	if err != nil {
 		t.Fatal(err)

@@ -24,6 +24,17 @@ func validationFixture(t *testing.T, root string, env platform.Env) string {
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// The worker PATH check (SOH-781 stage b) resolves the programs the
+	// fixtures' VALIDATION.md layers reference against the legacy caller
+	// PATH — the fixture pins it to this bin dir — so each referenced
+	// program exists here as an executable stub and the check stays silent
+	// (correction round decision 4). The stubs live inside bin, so the
+	// root's own entries never change.
+	for _, name := range []string{"go", "playwright", "soho", "bun"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	env["PATH"] = bin
 	env["SOHO_DIR"] = t.TempDir()
 	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}

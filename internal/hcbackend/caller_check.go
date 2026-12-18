@@ -59,6 +59,14 @@ const (
 	CallerReasonReusedPID      = "tree reaches the caller terminal's pid with a different start time"
 )
 
+// CallerReasonRestoredTerminal is the Reason of the SOH-795 acceptance:
+// a Core restart restores a keep=true terminal with its old created_ms
+// while the terminal's process is born now, so the creation window misses
+// by construction. The caller is verified instead of refused when the
+// terminal's process is a child of the running Core and started after it
+// (callerRestoredTerminal); the reason names that proof.
+const CallerReasonRestoredTerminal = "restored terminal: its process is a child of the running Core and started after it"
+
 func callerStartMatches(startMS, createdMS int64) bool {
 	return startMS >= createdMS-callerStartSkewMS && startMS <= createdMS+callerStartWindowMS
 }
@@ -196,6 +204,20 @@ func (b *backend) checkCaller(ctx context.Context, call transport.Call) transpor
 		return b.callerUnknownNotified(declared, "the caller terminal process start time is unreadable")
 	}
 	if !callerStartMatches(startMS, createdMS) {
+		// SOH-795: the window misses, but a Core restart restores a
+		// keep=true terminal with its old created_ms while its process is
+		// born now. When the terminal's process hangs directly off the
+		// running Core and started at or after that Core, the ancestry is
+		// legitimate: verify with the restored reason. Every failure of
+		// that proof keeps today's reused-pid mismatch.
+		if b.callerRestoredTerminal(ctx, call, chain, pid, startMS) {
+			return transport.CallerCheck{
+				State:    string(herdr.CallerVerified),
+				Pane:     declared,
+				ShellPID: pid,
+				Reason:   CallerReasonRestoredTerminal,
+			}
+		}
 		return transport.CallerCheck{
 			State:    string(herdr.CallerMismatch),
 			Pane:     declared,
@@ -396,6 +418,83 @@ func (b *backend) callerOtherTerminals(ctx context.Context, call transport.Call,
 		others = append(others, f.other)
 	}
 	return others
+}
+
+// serverStatusHolder is one holder entry of an `hc server status --json`
+// answer: the pid it runs under and whether it is the running Core.
+type serverStatusHolder struct {
+	PID     int64 `json:"pid"`
+	Current bool  `json:"current"`
+}
+
+// serverStatusCurrentHolderPID reads the pid of the holder the server
+// status names as the running Core: the holder with current: true and a
+// positive pid, from the top-level holder object first, then from the
+// holders array. A parse failure, a missing current holder or a pid that
+// is not a positive integer is not the Core (the caller keeps its
+// mismatch).
+func serverStatusCurrentHolderPID(stdout string) (int64, bool) {
+	var status struct {
+		Holder  *serverStatusHolder  `json:"holder"`
+		Holders []serverStatusHolder `json:"holders"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &status); err != nil {
+		return 0, false
+	}
+	if status.Holder != nil && status.Holder.Current && status.Holder.PID > 0 {
+		return status.Holder.PID, true
+	}
+	for _, holder := range status.Holders {
+		if holder.Current && holder.PID > 0 {
+			return holder.PID, true
+		}
+	}
+	return 0, false
+}
+
+// callerRestoredTerminal reports the SOH-795 case on the reused-pid path:
+// the declared terminal's pid is in the chain (checked before this call)
+// and its start misses created_ms, but the terminal's process is a child
+// of the running Core. All three conditions hold together, or the proof
+// fails and the caller keeps today's CallerReasonReusedPID mismatch:
+//
+//  1. `hc server status --json` names a holder with current: true and a
+//     pid — the running Core.
+//  2. That pid is the element right after the terminal's pid in the chain
+//     already read (the terminal process's parent).
+//  3. The terminal process start time is at or after the Core process
+//     start time, both read with callerStartOf.
+//
+// A pid reused by an unrelated process is never a direct child of the
+// running Core started after it, so the proof stays narrow.
+func (b *backend) callerRestoredTerminal(ctx context.Context, call transport.Call, chain []int, pid int, terminalStartMS int64) bool {
+	// Condition 2 first, over the chain already read: the terminal's
+	// parent is the element right after its pid.
+	parent := 0
+	for i, ancestor := range chain {
+		if ancestor == pid && i+1 < len(chain) {
+			parent = chain[i+1]
+			break
+		}
+	}
+	if parent <= 0 {
+		return false
+	}
+	// Condition 1: the running Core from the server status.
+	out, err := b.run(ctx, call, "server", "status")
+	if err != nil {
+		return false
+	}
+	corePID, ok := serverStatusCurrentHolderPID(out)
+	if !ok || corePID != int64(parent) {
+		return false
+	}
+	// Condition 3: the terminal process started at or after the Core.
+	coreStartMS, ok := b.callerStartOf(int(corePID))
+	if !ok {
+		return false
+	}
+	return terminalStartMS >= coreStartMS
 }
 
 func (b *backend) callerStartOf(pid int) (int64, bool) {

@@ -886,18 +886,21 @@ func TestMutationRunsCarryPerRunTimeout(t *testing.T) {
 }
 
 // The count and required paths guard the embedded package boundary, including
-// the OMP policies and both native lifecycle extensions added after the move.
+// the OMP policies, both native lifecycle extensions added after the move, and
+// the two references SOH-765 stage b moved the SKILL.md bodies into.
 func TestEmbeddedTreeBeforePackageMove(t *testing.T) {
 	files, _, err := bundledFiles()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 43 {
-		t.Fatalf("embedded file count = %d, want 43", len(files))
+	if len(files) != 45 {
+		t.Fatalf("embedded file count = %d, want 45", len(files))
 	}
 	found := map[string]bool{
 		"SKILL.md":                               false,
 		"roles/implementer.md":                   false,
+		"references/commands.md":                 false,
+		"references/configuration.md":            false,
 		"templates/omp-managed-v2.yml":           false,
 		"templates/omp-managed-v3.yml":           false,
 		"templates/omp-managed-read-only-v1.yml": false,
@@ -974,6 +977,66 @@ func TestRolesKeepTemporariesOutOfSystemTemp(t *testing.T) {
 	for _, name := range []string{"implementer.md", "critical-implementer.md", "reviewer.md", "security-reviewer.md", "tester.md", "validator.md", "inspector.md", "scouter.md", "designer.md", "tasker.md"} {
 		if body := roleBody(t, name); !strings.Contains(body, rule) {
 			t.Errorf("%s: no temporaries rule", name)
+		}
+	}
+}
+
+// SOH-607: the codex section on another provider keeps its transport split,
+// its model-id rewrite rule and its MCP switch, once each.
+func TestSkillAssetsKeepCodexProviderSection(t *testing.T) {
+	data, err := fs.ReadFile(resources, "references/kinds.md")
+	if err != nil {
+		t.Fatalf("bundle is missing references/kinds.md: %v", err)
+	}
+	for _, needle := range []string{
+		"## Codex workers on another provider",
+		"**On native Core the profile flag carries no provider.**",
+		"**A separate home instead of a profile.**",
+		"as an unanchored pattern and, on a match, replaces it with the highest matching id without a warning",
+		"**A profile for a small context window does not turn the base config's MCP servers off.**",
+		"`--mcp none` (or `role.<role>.mcp=none`",
+		"without spaces in a configuration line",
+		"such as `gpt-5` or the bare `mini`",
+	} {
+		if n := strings.Count(string(data), needle); n != 1 {
+			t.Fatalf("references/kinds.md carries %q %d times, want once", needle, n)
+		}
+	}
+	if !strings.Contains(string(data), "`passing it through unchanged`") {
+		t.Fatalf("references/kinds.md no longer names the pass-through warning of an unmatched codex model id")
+	}
+}
+
+// SOH-774, SOH-777 and SOH-782 (lot D of 0.8.8): the secrets gate, the runner
+// proof and the model test rounds rules must stay in every role and template
+// that carries them, once each.
+func TestSkillAssetsKeepLotDRules(t *testing.T) {
+	const (
+		gitleaks = "When the project has a gitleaks gate"
+		runner   = "lists in the report, under `## Runner proof`"
+		rounds   = "A test slice against an engine, e2e or a model"
+	)
+	cases := []struct {
+		path    string
+		present []string
+	}{
+		{"roles/implementer.md", []string{gitleaks, runner, rounds}},
+		{"roles/critical-implementer.md", []string{gitleaks, runner, rounds}},
+		{"roles/tasker.md", []string{gitleaks}},
+		{"roles/tester.md", []string{gitleaks, rounds}},
+		{"roles/reviewer.md", []string{"**CI-job slices.**", "**Engine, e2e or model test slices.**"}},
+		{"SKILL.md", []string{"For a slice that touches CI, open the PR as a draft before the review", "becomes a card only after a point check confirms the path in the app"}},
+		{"templates/brief.md", []string{"## Runner proof (only when the slice creates or edits a CI job)", "## Model test rounds (only when the slice tests against an engine, e2e or a model)"}},
+	}
+	for _, tc := range cases {
+		data, err := fs.ReadFile(resources, tc.path)
+		if err != nil {
+			t.Fatalf("bundle is missing %s: %v", tc.path, err)
+		}
+		for _, needle := range tc.present {
+			if n := strings.Count(string(data), needle); n != 1 {
+				t.Fatalf("%s carries %q %d times, want once", tc.path, needle, n)
+			}
 		}
 	}
 }

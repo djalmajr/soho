@@ -148,6 +148,10 @@ func cmdModelSet(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 		core.DieFriction(fmt.Sprintf("model-set: '%s' shows thinking '%s', not '%s', for %s; roster unchanged", args.agent, shownEffort, args.effort, want), 1, frictionLogPath, "model-set")
 	}
 	core.RosterSetModel(sd, args.agent, args.model, shownEffort)
+	// SOH-784: the verified thinking level also refreshes the effective-
+	// effort column where the row carries it; a row older than the column
+	// keeps its width and reads as empty.
+	core.RosterUpdateEffortEffective(sd, args.agent, shownEffort)
 	_, _ = fmt.Fprintln(platform.Stdout, jsonjs.Stringify(jsonjs.O(
 		"agent", args.agent, "model", args.model, "effort", shownEffort, "verified", true,
 	)))

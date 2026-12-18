@@ -49,6 +49,14 @@ func TestSetupTextCases(t *testing.T) {
 		}
 		nativeHookShape(t, "SessionStart", SetupHookDoctor(), "doctor")
 	})
+	t.Run("setupHookFeedback: exact portable PATH command, no trailing newline", func(t *testing.T) {
+		// SOH-669: the PostToolUse feedback hook is the same shape of native
+		// PATH command as the reminder and the doctor.
+		if SetupHookFeedback() != "soho hook feedback" || strings.Contains(SetupHookFeedback(), "\n") {
+			t.Fatalf("feedback hook literal changed: %q", SetupHookFeedback())
+		}
+		nativeHookShape(t, "PostToolUse", SetupHookFeedback(), "feedback")
+	})
 	t.Run("previous herdr-soho shell hooks are the exact pre-native commands, kept inert", func(t *testing.T) {
 		// Pinned in the test, not derived from the implementation: if the
 		// recognized previous commands drift from the exact pre-native text,
