@@ -157,9 +157,10 @@ const dispatchWorktreesDir = ".worktrees"
 // symlinks resolved, then the platform's canonical form, so the
 // containment and nested-worktree checks read the same spelling. A path
 // that does not exist makes EvalSymlinks fail on the whole path, so its
-// nearest existing ancestor is resolved and the missing tail rejoined;
-// the walk stops at the filesystem root and keeps the cleaned form when
-// nothing along the path resolves.
+// nearest existing ancestor is resolved and the missing tail rejoined in its
+// original order — however many components are missing; the walk stops at
+// the filesystem root and keeps the cleaned form when nothing along the
+// path resolves.
 func liveRunCanon(p, goos string) string {
 	p = filepath.Clean(p)
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
@@ -172,7 +173,10 @@ func liveRunCanon(p, goos string) string {
 				break // the filesystem root: nothing exists above it
 			}
 			if resolved, err := filepath.EvalSymlinks(parent); err == nil {
-				p = filepath.Join(append([]string{resolved}, append(tail, filepath.Base(p))...)...)
+				// tail holds the walked-up components in their original
+				// order, so the current p's base joins between the resolved
+				// ancestor and the tail.
+				p = filepath.Join(append([]string{resolved, filepath.Base(p)}, tail...)...)
 				break
 			}
 			tail = append([]string{filepath.Base(p)}, tail...)

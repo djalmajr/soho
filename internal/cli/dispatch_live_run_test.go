@@ -945,3 +945,60 @@ func TestSoh809LiveRunSymlinkedTreeMissingChild(t *testing.T) {
 		})
 	}
 }
+
+// SOH-809 review round 2 F1: the nearest-existing-ancestor walk must rejoin
+// a missing tail in its original order for any number of missing components,
+// and a missing directory before .worktrees must keep the nested-worktree
+// decision. The reviewer's probe is
+// .soho/hc-t1dz8/reports/soh809-rev-20261218T155359.probe.multi_missing.go;
+// both of its cases are encoded here with the review's expected results.
+func TestSoh809LiveRunMultipleMissingTail(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	if err := os.MkdirAll(filepath.Join(actual, ".worktrees"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(actual, link); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("F1.2_two_missing_components_keep_order", func(t *testing.T) {
+		child := filepath.Join(link, "a", "b")
+		got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "a", "b")
+		if got != want {
+			t.Errorf("got=%q want=%q: canonical missing tail was reordered", got, want)
+		}
+	})
+
+	t.Run("F1.2_three_missing_components_keep_order", func(t *testing.T) {
+		child := filepath.Join(link, "x", "y", "z")
+		got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "x", "y", "z")
+		if got != want {
+			t.Errorf("got=%q want=%q: canonical missing tail was reordered", got, want)
+		}
+	})
+
+	t.Run("F1.3_missing_directory_before_worktrees_still_warns", func(t *testing.T) {
+		child := filepath.Join(link, "foo", ".worktrees", "missing")
+		if got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "foo", ".worktrees", "missing"); got != want {
+			t.Fatalf("got=%q want=%q: canonical child was reordered", got, want)
+		}
+		if !liveRunInComparedTree(child, link, platform.Current()) {
+			t.Fatalf("child %q through %q judged outside or nested in the declared tree", child, link)
+		}
+		roster := []core.RosterRow{{Fields: []string{"worker", "t7", "codex", "implementer"}, Valid: true}}
+		fake := &liveRunListTransport{terms: []transport.Terminal{liveRunTerm("t9", "gate-run", "t1", child)}}
+		var stderr bytes.Buffer
+		oldStderr, oldFriction := platform.Stderr, frictionLogPath
+		platform.Stderr, frictionLogPath = &stderr, filepath.Join(t.TempDir(), "friction.log")
+		t.Cleanup(func() { platform.Stderr, frictionLogPath = oldStderr, oldFriction })
+		brief := "# Goal\n\nWorktree: `" + link + "`\n"
+
+		warnDispatchLiveRun(transport.Services{Runtime: fake}, brief, roster, root, "t1")
+
+		if got := strings.Count(stderr.String(), "a run of yours is live in this worktree"); got != 1 {
+			t.Errorf("warnings=%d want=1 stderr=%q", got, stderr.String())
+		}
+	})
+}
