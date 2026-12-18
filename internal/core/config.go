@@ -1354,6 +1354,43 @@ func pathExists(p string) bool {
 	return err == nil || !os.IsNotExist(err)
 }
 
+// ProjectConfigRoot is the checkout root that holds the resolved project
+// config file (ProjectConfigPath): the main checkout in a linked worktree
+// when the main file is the resolved one, else the checkout's own root.
+// Consumers that decide on the project config — the implicit-local setup
+// probe and the migration's ignore rule — ask here which root to look at.
+// ProjectConfigPath is <root>/.agents/soho.conf, so the root sits two
+// directory levels above the file.
+func ProjectConfigRoot(env platform.Env, cwd string) string {
+	return filepath.Dir(filepath.Dir(ProjectConfigPath(env, cwd)))
+}
+
+// ProjectConfigSkillRefusal is the skill guard every project-config write
+// shares — config set, config unset, setup, doctor --fix: it returns the
+// installed skill directory when the project config's write destination is
+// the skill or lives inside it, and "" otherwise. The check sees the
+// destination the writer acts on, not only the lexical path: the lexical
+// directory first, then the file's symlinks followed (platform.WriteTarget,
+// the same resolution the atomic writer makes), so a config symlink into the
+// skill is refused before any write. A destination that does not exist yet
+// compares through its nearest existing ancestor, so a symlinked .agents
+// directory is caught before the file exists. The second result names the
+// path that triggered the refusal (the resolved destination when the file
+// itself is a link); on success it is the resolved destination.
+func ProjectConfigSkillRefusal(env platform.Env, cwd string) (string, string) {
+	dest := ProjectConfigPath(env, cwd)
+	dir := filepath.Dir(dest)
+	if skill := StatePathInSkill(env, dir); skill != "" {
+		return skill, dir
+	}
+	if target, err := platform.WriteTarget(dest); err == nil && target != dest {
+		if skill := StatePathInSkill(env, target); skill != "" {
+			return skill, target
+		}
+	}
+	return "", dest
+}
+
 // ProjectConfigFileUsed returns the file the project layer reads for cwd.
 // Inside a linked worktree the main checkout's .agents/soho.conf is the
 // project layer — the state dir (roster, reports) lives under the main
@@ -2125,13 +2162,13 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 	plan.Dest = ConfigFileFor(plan.Where, env, cwd)
 	// The project file lands where the project layer reads it
 	// (ProjectConfigPath); refuse it inside the skill before MkdirAll/rewrite.
-	// The check sees the resolved destination's directory, not the worktree's
-	// root, so a write redirected to a skill checkout is refused. The user
-	// file stays valid from inside.
+	// The guard sees the destination the writer resolves to — the lexical
+	// directory plus the file's symlinks followed — so a config symlink into
+	// the skill is refused even though its lexical path is outside (the F1
+	// class). The user file stays valid from inside.
 	if plan.Where == "project" {
-		dir := filepath.Dir(plan.Dest)
-		if skill := StatePathInSkill(env, dir); skill != "" {
-			return fail(StateInSkillMessage("config set", dir, skill))
+		if skill, path := ProjectConfigSkillRefusal(env, cwd); skill != "" {
+			return fail(StateInSkillMessage("config set", path, skill))
 		}
 	}
 	return plan, ""
@@ -2364,13 +2401,13 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 	}
 	file := ConfigFileFor(where, env, cwd)
 	// The project destination carries the same guard as config set, before
-	// any project file is touched (F7): the check sees the resolved
-	// destination's directory (ProjectConfigPath), not the worktree's root;
-	// the user file stays valid from inside the skill.
+	// any project file is touched (F7): the guard sees the destination the
+	// writer resolves to — the lexical directory plus the file's symlinks
+	// followed — so a config symlink into the skill is refused here too; the
+	// user file stays valid from inside the skill.
 	if where == "project" {
-		dir := filepath.Dir(file)
-		if skill := StatePathInSkill(env, dir); skill != "" {
-			platform.Die(StateInSkillMessage("config unset", dir, skill), 2)
+		if skill, path := ProjectConfigSkillRefusal(env, cwd); skill != "" {
+			platform.Die(StateInSkillMessage("config unset", path, skill), 2)
 		}
 	}
 	// A genuinely missing file is a no-op; any other read failure is an I/O

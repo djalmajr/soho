@@ -418,6 +418,144 @@ func captureDie(t *testing.T, fn func()) (string, *platform.ExitError) {
 	return out, exit
 }
 
+// symlinkOrSkip creates the link target -> link and skips the test when the
+// platform refuses it (Windows needs the symlink privilege unless developer
+// mode is on): the variant then stays unproven there instead of failing the
+// suite.
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink %s -> %s not supported here: %v", link, target, err)
+	}
+}
+
+// TestA13SymlinkSkillRefusal is the review's F1 class
+// (soh813-rev-20261218T160741): the skill guard must check the destination
+// the writer resolves to — the config file's symlinks followed, the same
+// target CmdConfigSet/CmdConfigUnset write — not only the lexical path, so a
+// config symlink into the skill is refused before any write (E1).
+func TestA13SymlinkSkillRefusal(t *testing.T) {
+	// F1.1: the main config is a symlink into the skill and the worktree
+	// keeps a copy; the resolved destination is the skill file.
+	t.Run("F1.1 main config symlink into the skill: set and unset from the worktree are refused", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		skill := filepath.Join(t.TempDir(), "skill")
+		if err := os.MkdirAll(skill, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		skillConf := filepath.Join(skill, "soho.conf")
+		write(t, skillConf, "lane.review.kind=claude\n")
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		write(t, wtConf, "max_workers=5\n")
+		symlinkOrSkip(t, skillConf, mainConf)
+		env["SOHO_SKILL_DIR"] = skill
+		ctx := LoadConfig(env, wt)
+		_, exit := captureDie(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if exit == nil || exit.Code != 2 {
+			t.Fatalf("config set exit = %v, want the skill refusal (exit 2)", exit)
+		}
+		if !strings.Contains(exit.Error(), "inside the soho skill") {
+			t.Fatalf("config set refusal = %q, want the skill refusal", exit)
+		}
+		data, err := os.ReadFile(skillConf)
+		if err != nil || string(data) != "lane.review.kind=claude\n" {
+			t.Fatalf("skill file = %q err=%v, want the refused write untouched", data, err)
+		}
+		wtData, err := os.ReadFile(wtConf)
+		if err != nil || strings.Contains(string(wtData), "max_workers=9") {
+			t.Fatalf("worktree file = %q err=%v, want the untouched copy", wtData, err)
+		}
+		_, exit = captureDie(t, func() {
+			CmdConfigUnset([]string{"--project", "lane.review.kind"}, env, wt)
+		})
+		if exit == nil || exit.Code != 2 {
+			t.Fatalf("config unset exit = %v, want the skill refusal (exit 2)", exit)
+		}
+		data, err = os.ReadFile(skillConf)
+		if err != nil || string(data) != "lane.review.kind=claude\n" {
+			t.Fatalf("skill file = %q err=%v, want the refused unset untouched", data, err)
+		}
+	})
+	// F1.1b: no main file and the worktree's own config is a symlink into
+	// the skill — the fallback destination itself is the attack.
+	t.Run("F1.1b worktree config symlink into the skill: set from the worktree is refused", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		skill := filepath.Join(t.TempDir(), "skill")
+		if err := os.MkdirAll(skill, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		skillConf := filepath.Join(skill, "soho.conf")
+		write(t, skillConf, "lane.review.kind=claude\n")
+		symlinkOrSkip(t, skillConf, filepath.Join(wt, ".agents", "soho.conf"))
+		env["SOHO_SKILL_DIR"] = skill
+		ctx := LoadConfig(env, wt)
+		_, exit := captureDie(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if exit == nil || exit.Code != 2 {
+			t.Fatalf("config set exit = %v, want the skill refusal (exit 2)", exit)
+		}
+		data, err := os.ReadFile(skillConf)
+		if err != nil || string(data) != "lane.review.kind=claude\n" {
+			t.Fatalf("skill file = %q err=%v, want the refused write untouched", data, err)
+		}
+		if _, err := os.Lstat(mainConf); !os.IsNotExist(err) {
+			t.Fatalf("the refused set created the main checkout's file: %v", err)
+		}
+	})
+	// F1.1c: the main config is a dangling symlink whose final target is in
+	// the skill; the refusal must fire before the writer creates anything.
+	t.Run("F1.1c dangling main symlink into the skill: set is refused and creates nothing there", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		skill := filepath.Join(t.TempDir(), "skill")
+		if err := os.MkdirAll(skill, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dangling := filepath.Join(skill, "soho.conf")
+		symlinkOrSkip(t, dangling, mainConf)
+		env["SOHO_SKILL_DIR"] = skill
+		ctx := LoadConfig(env, wt)
+		_, exit := captureDie(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if exit == nil || exit.Code != 2 {
+			t.Fatalf("config set exit = %v, want the skill refusal (exit 2)", exit)
+		}
+		if _, err := os.Lstat(dangling); !os.IsNotExist(err) {
+			t.Fatalf("the refused set created the skill's target file: %v", err)
+		}
+		if entries, err := os.ReadDir(skill); err == nil && len(entries) != 0 {
+			t.Fatalf("skill dir holds %d entries after the refusal, want none", len(entries))
+		}
+	})
+	// F1.2: the main config does not exist and .agents is a symlink into the
+	// skill — the destination resolves through its nearest existing ancestor.
+	t.Run("F1.2 main config missing, .agents symlinked into the skill: set is refused", func(t *testing.T) {
+		env, repo, _, _ := linkedWorktreeRepo(t)
+		skill := filepath.Join(t.TempDir(), "skill")
+		if err := os.MkdirAll(skill, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symlinkOrSkip(t, skill, filepath.Join(repo, ".agents"))
+		env["SOHO_SKILL_DIR"] = skill
+		ctx := LoadConfig(env, repo)
+		_, exit := captureDie(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, repo)
+		})
+		if exit == nil || exit.Code != 2 {
+			t.Fatalf("config set exit = %v, want the skill refusal (exit 2)", exit)
+		}
+		if entries, err := os.ReadDir(skill); err == nil && len(entries) != 0 {
+			t.Fatalf("skill dir holds %d entries after the refusal, want none", len(entries))
+		}
+	})
+}
+
 // TestA13ConfigListingNamesResolvedProjectFile is the E2 guard: the listing's
 // project-file line names the one resolved project path (ProjectConfigPath)
 // when the readable file is empty, not the worktree root's path.
