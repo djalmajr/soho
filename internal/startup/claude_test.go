@@ -343,3 +343,30 @@ func assertBlocked(t *testing.T, got Evaluation, reason string) {
 		t.Fatalf("Evaluate = %+v, want blocked %s", got, reason)
 	}
 }
+
+// TestClaudeFirstRunBoxTailStaysReady pins class variant F3.2 (SOH-811b
+// correction round 1) for both claude captures: a box-only line below the
+// hint — the frame's rule characters, "────" or "+" — means the frame
+// moved on. The reviewed blockLines dropped box-only lines everywhere, so
+// a rule below the dialog still blocked; box-only lines are dropped above
+// the hint only. Trailing blank lines stay invisible (the read's tail), as
+// TestClaudeFirstRunCaptureBlocks pins.
+func TestClaudeFirstRunBoxTailStaysReady(t *testing.T) {
+	for _, dialog := range []struct{ name, fixture string }{
+		{"api key", readSOH811Fixture(t, "claude-first-run-api-key.txt")},
+		{"theme", readSOH811Fixture(t, "claude-first-run-theme.txt")},
+	} {
+		for _, tail := range []string{"────────────────────────────────────────", "+", "╌╌╌╌╌╌╌╌", "││"} {
+			t.Run(dialog.name+" box tail "+tail, func(t *testing.T) {
+				if got := EvaluateClaudeFirstRun(dialog.fixture+tail+"\n", true); got.Refuses() {
+					t.Fatalf("EvaluateClaudeFirstRun(%s+box tail) = %+v, want observed (box-only tail is not the dialog)", dialog.name, got)
+				}
+			})
+		}
+		t.Run(dialog.name+" box tail with blank lines stays ready", func(t *testing.T) {
+			if got := EvaluateClaudeFirstRun(dialog.fixture+"────────\n\n\n", true); got.Refuses() {
+				t.Fatalf("EvaluateClaudeFirstRun(%s+box tail+blanks) = %+v, want observed", dialog.name, got)
+			}
+		})
+	}
+}

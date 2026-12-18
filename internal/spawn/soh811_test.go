@@ -270,6 +270,11 @@ func TestSoh811LegacyClaudeApiKeyBlocked(t *testing.T) {
 	if strings.Contains(out, "sk-ant-dummy-soh811") || strings.Contains(stderr, "sk-ant-dummy-soh811") {
 		t.Fatalf("the screen's key value reached the output: %s", out)
 	}
+	// Correction F2/E1: the blocked path prints no screen text at all —
+	// not even the fixed dialog title or the old redaction marker.
+	if strings.Contains(out, "Detected a custom API key") || strings.Contains(out, "[redacted]") {
+		t.Fatalf("screen text reached the output: %s", out)
+	}
 	// SOH-811b F4.1: a fresh legacy pane never types, so the blocked
 	// message keeps the "no input was sent" claim.
 	if !strings.Contains(stderr, "no input was sent") || strings.Contains(stderr, "clear-line") {
@@ -678,4 +683,83 @@ func TestSoh811HcClaudeScreenRaceDecidesOnSecondRead(t *testing.T) {
 			assertSoh811TerminalKeptOpen(t, calls)
 		})
 	}
+}
+
+// TestSoh811BlockedPrintsNoScreenText pins class variant F2.1 and the
+// correction's no-screen contract (E1) on the hc gate: the SOH-811 blocked
+// paths print no screen text at all. The API-key dialog wrapped after the
+// colon and inside the variable name still blocks (the matchers are
+// whitespace-free), and no byte of the key value — nor any other screen
+// content — reaches stdout or stderr: the warning carries only the fixed
+// text, the reason, the next step and the cwd. The reviewed redaction
+// replaced only the line holding the whole variable name, so a wrapped
+// echo leaked the key; printing nothing removes the leak class.
+func TestSoh811BlockedPrintsNoScreenText(t *testing.T) {
+	const key = "sk-ant-dummy-soh811"
+	const echo = "ANTHROPIC_API_KEY: sk-ant-..." + key
+	for _, tc := range []struct{ name, screen string }{
+		{"key wrapped after the colon", strings.Replace(soh811ClaudeAPIKeyScreen, echo, "ANTHROPIC_API_KEY:\nsk-ant-..."+key, 1)},
+		{"key wrapped inside the variable name", strings.Replace(soh811ClaudeAPIKeyScreen, echo, "ANTHROPIC_API_\nKEY: sk-ant-..."+key, 1)},
+		{"key wrapped inside the value", strings.Replace(soh811ClaudeAPIKeyScreen, echo, "ANTHROPIC_API_KEY: sk-ant-...\n"+key, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "claude")
+			body, _ := json.Marshal(map[string]string{"text": tc.screen})
+			conn := newFakeSpawnRPCConn()
+			seedWorkerExitReceipt(t, conn)
+			rules := append(hcFixtureRules(),
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "claude", "idle")},
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(body)},
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "40", "--json"}, Stdout: string(body)},
+			)
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, conn, nil)
+			code := 0
+			if exit != nil {
+				code = exit.Code
+			}
+			if code != 7 {
+				t.Fatalf("exit=%d want=7 stderr=%s out=%s", code, stderr, out)
+			}
+			if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) || !spawnJSONHasField(t, out.String(), `"reason": "sign-in-required"`) {
+				t.Fatalf("missing blocked receipt: %s", out)
+			}
+			for _, text := range []string{key, "Detected a custom API key", "[redacted]"} {
+				if strings.Contains(out.String(), text) || strings.Contains(stderr.String(), text) {
+					t.Fatalf("screen text %q reached the output: stdout=%s stderr=%s", text, out.String(), stderr.String())
+				}
+			}
+			assertSoh811TerminalKeptOpen(t, calls)
+		})
+	}
+	t.Run("agy trust screen is never printed", func(t *testing.T) {
+		cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "agy")
+		body, _ := json.Marshal(map[string]string{"text": soh811AgyTrustScreen})
+		conn := newFakeSpawnRPCConn()
+		seedWorkerExitReceipt(t, conn)
+		rules := append(hcFixtureRules(),
+			fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "agy", "idle")},
+			fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(body)},
+			fakecli.Rule{Argv: []string{"read", "t7", "--lines", "40", "--json"}, Stdout: string(body)},
+		)
+		if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+			t.Fatal(err)
+		}
+		exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, conn, nil)
+		code := 0
+		if exit != nil {
+			code = exit.Code
+		}
+		if code != 7 {
+			t.Fatalf("exit=%d want=7 stderr=%s out=%s", code, stderr, out)
+		}
+		for _, text := range []string{"Accessing workspace", "Yes, I trust this folder", "/work/project\n"} {
+			if strings.Contains(out.String(), text) || strings.Contains(stderr.String(), text) {
+				t.Fatalf("screen text %q reached the output: stdout=%s stderr=%s", text, out.String(), stderr.String())
+			}
+		}
+		assertSoh811TerminalKeptOpen(t, calls)
+	})
 }

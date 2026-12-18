@@ -2721,12 +2721,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			screen = agyLoginScreen
 		} else if piLoginScreen != "" {
 			screen = piLoginScreen
-		} else if claudeFirstRunScreen != "" {
-			// SOH-811: never echo the API-key value the screen shows; the
-			// key echo line becomes a fixed marker, the rest prints as read.
-			screen = redactClaudeKeyLines(claudeFirstRunScreen)
-		} else if agyTrustScreen != "" {
-			screen = agyTrustScreen
+		} else if claudeFirstRunScreen != "" || agyTrustScreen != "" {
+			// SOH-811 (correction F2): the blocked path prints no screen
+			// text at all — the warning above carries the fixed text, the
+			// dialog's reason, the next step and the cwd, and the screen
+			// may hold the API key's echo, so nothing of it is printed.
+			screen = ""
 		} else if env.Get("SOHO_TRANSPORT") == "hc" {
 			reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible", Lines: lines}, transport.Call{})
 			if reply.Err != nil || !reply.Valid {
@@ -2775,21 +2775,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 
 func clampSpawnEffort(effort, kind, maxEffort string) string {
 	return kinds.ClampTo(kinds.ClampTo(effort, kinds.KindEffortCeiling(kind)), maxEffort)
-}
-
-// redactClaudeKeyLines replaces the claude first-run screen's key echo line
-// (SOH-811: the "ANTHROPIC_API_KEY:" / "ANTHROPIC_AUTH_TOKEN:" line carries
-// the key value shown on screen) with a fixed marker. Nothing else on the
-// frame is touched; the warning line never carries screen content either.
-func redactClaudeKeyLines(screen string) string {
-	lines := strings.Split(screen, "\n")
-	for i, line := range lines {
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "anthropic_api_key") || strings.Contains(lower, "anthropic_auth_token") {
-			lines[i] = "  ANTHROPIC_API_KEY: [redacted]"
-		}
-	}
-	return strings.Join(lines, "\n")
 }
 
 // warnLaneOrphans notices the idle orphans — the panes this project released

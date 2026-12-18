@@ -264,3 +264,69 @@ func TestAgyTrustWrapSweep(t *testing.T) {
 		}
 	})
 }
+
+// TestAgyTrustShortTailStaysReady pins class variant F3.1 (SOH-811b
+// correction round 1): a short trailing word after the real capture is
+// ready output, not the status row's effort. The reviewed matcher bounded
+// the effort to eight runes and joined every tail line, so "ok", "hi" and
+// "x" became the effort and blocked; the effort field is now one of the
+// fixed levels agy offers (internal/kinds), whatever the tail says.
+func TestAgyTrustShortTailStaysReady(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	withoutStatus := dropLastContentLine(fixture)
+	for _, tc := range []struct{ name, screen string }{
+		{"status row then ok", fixture + "ok\n"},
+		{"status row then hi", fixture + "hi\n"},
+		{"status row then x", fixture + "x\n"},
+		{"no status row then ok", withoutStatus + "ok\n"},
+		{"no status row then hi", withoutStatus + "hi\n"},
+		{"no status row then x", withoutStatus + "x\n"},
+		{"unknown effort turbo", strings.Replace(fixture, "auto · Gemini Hydrogen · medium", "auto · Gemini Hydrogen · turbo", 1)},
+		{"unknown effort minimal", strings.Replace(fixture, "auto · Gemini Hydrogen · medium", "auto · Gemini Hydrogen · minimal", 1)},
+		{"effort above agy's ceiling xhigh", strings.Replace(fixture, "auto · Gemini Hydrogen · medium", "auto · Gemini Hydrogen · xhigh", 1)},
+		{"status row, blank, then ok", fixture + "\nok\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EvaluateAgyTrust(tc.screen, true); got.Refuses() {
+				t.Fatalf("EvaluateAgyTrust(%q) = %+v, want observed (ready output owns the tail)", tc.screen, got)
+			}
+		})
+	}
+}
+
+// TestAgyTrustBoxTailStaysReady pins class variant F3.2 (SOH-811b
+// correction round 1): a box-only line below the hint — the frame's rule
+// characters, "────" or "+" — is not the status row and means the frame
+// moved on. Box-only lines are dropped above the hint only; below it they
+// are output like any other text.
+func TestAgyTrustBoxTailStaysReady(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	for _, tail := range []string{"────────────────────────────────────────", "+", "╌╌╌╌╌╌╌╌", "││", "+----+"} {
+		t.Run("box tail "+tail, func(t *testing.T) {
+			if got := EvaluateAgyTrust(fixture+tail+"\n", true); got.Refuses() {
+				t.Fatalf("EvaluateAgyTrust(fixture+%q) = %+v, want observed (box-only tail is not the status row)", tail, got)
+			}
+		})
+	}
+}
+
+// TestAgyTrustStatusWrapBoundary pins the [boundary] marker of the
+// correction (F3.3): the status row's wrap joins at most two lines, and
+// only when the joined text matches "auto · <model> · <effort>" exactly —
+// a two-line wrap still blocks, a three-line wrap is ready.
+func TestAgyTrustStatusWrapBoundary(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	const status = "auto · Gemini Hydrogen · medium"
+	t.Run("two-line wrap blocks", func(t *testing.T) {
+		for _, pt := range []int{5, 16, 19, 24} {
+			assertBlocked(t, EvaluateAgyTrust(strings.Replace(fixture, status, wrapAt(status, pt), 1), true), ReasonWorkspaceTrust)
+		}
+	})
+	t.Run("three-line wrap stays ready", func(t *testing.T) {
+		// Insert the later boundary first so the earlier offset stays valid.
+		three := wrapAt(wrapAt(status, 19), 5)
+		if got := EvaluateAgyTrust(strings.Replace(fixture, status, three, 1), true); got.Refuses() {
+			t.Fatalf("EvaluateAgyTrust(three-line status wrap) = %+v, want observed (at most two lines join)", got)
+		}
+	})
+}
