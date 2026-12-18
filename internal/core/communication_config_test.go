@@ -386,7 +386,7 @@ func TestWorkerMessagesConfigUnreadableUserAndSession(t *testing.T) {
 	}
 }
 
-func TestWorkerMessagesBrokenPreferredWorktreeConfig(t *testing.T) {
+func TestWorkerMessagesBrokenPreferredMainConfig(t *testing.T) {
 	env, main := policyFixture(t)
 	linked := filepath.Join(filepath.Dir(main), "linked")
 	git := func(args ...string) {
@@ -401,23 +401,25 @@ func TestWorkerMessagesBrokenPreferredWorktreeConfig(t *testing.T) {
 	git("init", "-q")
 	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
 	git("worktree", "add", "--detach", "-q", linked)
-	writePolicy(t, projectConfig(main), "worker_messages=policy\nworker_messages.rules.review.from=role:implementer\nworker_messages.rules.review.to=role:reviewer\nworker_messages.rules.review.types=review.ready\nworker_messages.rules.review.scope=assignment\n")
-	file := projectConfig(linked)
+	// The main checkout holds the preferred layer and is broken: a symlink
+	// whose target is gone. The worktree's own copy is healthy but ignored.
+	file := projectConfig(main)
 	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(linked, "missing.conf"), file); err != nil {
+	if err := os.Symlink(filepath.Join(main, "missing.conf"), file); err != nil {
 		if runtime.GOOS == "windows" {
 			t.Skipf("symlink privilege required for this case: %v", err)
 		}
 		t.Fatal(err)
 	}
+	writePolicy(t, projectConfig(linked), "worker_messages=policy\nworker_messages.rules.review.from=role:implementer\nworker_messages.rules.review.to=role:reviewer\nworker_messages.rules.review.types=review.ready\nworker_messages.rules.review.scope=assignment\n")
 	ctx := core.LoadConfig(env, linked)
-	if got := core.Cfg(&ctx, "worker_messages", "", env); got != "policy" {
-		t.Fatalf("traditional main fallback changed: %q", got)
+	if got := core.Cfg(&ctx, "worker_messages", "", env); got == "policy" {
+		t.Fatalf("the ignored worktree copy was read silently: %q", got)
 	}
 	if _, err := communication.Load(&ctx, env); err == nil || !strings.Contains(err.Error(), file) {
-		t.Fatalf("broken preferred worktree config inherited permissions: %v", err)
+		t.Fatalf("broken preferred main config inherited permissions: %v", err)
 	}
 }
 

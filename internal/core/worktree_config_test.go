@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,24 +80,120 @@ func TestA13LinkedWorktreeProjectConfig(t *testing.T) {
 			t.Fatalf("main checkout max_workers = %q (%s)", got, CfgSource(&mainCtx, "max_workers", env))
 		}
 	})
-	t.Run("file in both: the worktree's file wins in the worktree, the main file in the main checkout", func(t *testing.T) {
+	t.Run("file in both: the main checkout's file is the project layer in the worktree", func(t *testing.T) {
 		env, repo, wt, mainConf := linkedWorktreeRepo(t)
 		wtConf := filepath.Join(wt, ".agents", "soho.conf")
 		write(t, mainConf, "max_workers=7\n")
 		write(t, wtConf, "max_workers=5\n")
-		if got := ProjectConfigFileUsed(env, wt); got != wtConf {
-			t.Fatalf("project file used from the worktree = %q, want %q", got, wtConf)
+		var used string
+		_, errOut := capture(t, func() {
+			used = ProjectConfigFileUsed(env, wt)
+			_ = LoadConfig(env, wt)
+		})
+		if used != mainConf {
+			t.Fatalf("project file used from the worktree = %q, want %q", used, mainConf)
 		}
-		if got := ConfigFileFor("project", env, wt); got != wtConf {
-			t.Fatalf("config set target from the worktree = %q, want %q", got, wtConf)
+		want := fmt.Sprintf("soho: project config: using %s; this worktree's %s differs and is ignored\n", mainConf, wtConf)
+		if errOut != want {
+			t.Fatalf("stderr = %q, want exactly the one warning %q", errOut, want)
+		}
+		wtCtx := LoadConfig(env, wt)
+		if got := Cfg(&wtCtx, "max_workers", "", env); got != "7" || CfgSource(&wtCtx, "max_workers", env) != "project" {
+			t.Fatalf("worktree max_workers = %q (%s), want 7 (project)", got, CfgSource(&wtCtx, "max_workers", env))
+		}
+		repoCtx := LoadConfig(env, repo)
+		if got := Cfg(&repoCtx, "max_workers", "", env); got != "7" {
+			t.Fatalf("main checkout max_workers = %q, want 7", got)
+		}
+		// The write target follows the read preference: config set --project
+		// names the main checkout's file even when the worktree has a copy.
+		if got := ConfigFileFor("project", env, wt); got != mainConf {
+			t.Fatalf("config set target from the worktree = %q, want %q", got, mainConf)
+		}
+	})
+	t.Run("config set --project from the worktree writes the main checkout's file", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		write(t, mainConf, "max_workers=7\n")
+		write(t, wtConf, "max_workers=5\n")
+		ctx := LoadConfig(env, wt)
+		out, _ := capture(t, func() {
+			CmdConfigSet([]string{"--project", "max_workers", "9"}, &ctx, env, wt)
+		})
+		if !strings.Contains(out, "set max_workers=9 in "+mainConf) {
+			t.Fatalf("config set out=%q, want the main checkout's file %s", out, mainConf)
+		}
+		data, err := os.ReadFile(mainConf)
+		if err != nil || !strings.Contains(string(data), "max_workers=9") {
+			t.Fatalf("main checkout file = %q err=%v, want max_workers=9", data, err)
+		}
+		wtData, err := os.ReadFile(wtConf)
+		if err != nil || strings.Contains(string(wtData), "max_workers=9") {
+			t.Fatalf("worktree file = %q err=%v, want the ignored copy untouched", wtData, err)
+		}
+		refreshed := LoadConfig(env, wt)
+		if got := Cfg(&refreshed, "max_workers", "", env); got != "9" {
+			t.Fatalf("after config set from the worktree, max_workers = %q, want 9", got)
+		}
+	})
+	t.Run("identical copies in both roots: the main file is used and nothing is warned", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		write(t, mainConf, "max_workers=5\n")
+		write(t, wtConf, "max_workers=5\n")
+		_, errOut := capture(t, func() {
+			if got := ProjectConfigFileUsed(env, wt); got != mainConf {
+				t.Fatalf("project file used from the worktree = %q, want %q", got, mainConf)
+			}
+			_ = LoadConfig(env, wt)
+		})
+		if strings.Contains(errOut, "differs and is ignored") {
+			t.Fatalf("identical copies warned: %q", errOut)
 		}
 		wtCtx := LoadConfig(env, wt)
 		if got := Cfg(&wtCtx, "max_workers", "", env); got != "5" {
 			t.Fatalf("worktree max_workers = %q, want 5", got)
 		}
-		repoCtx := LoadConfig(env, repo)
-		if got := Cfg(&repoCtx, "max_workers", "", env); got != "7" {
-			t.Fatalf("main checkout max_workers = %q, want 7", got)
+	})
+	t.Run("main checkout without a config: the worktree's own copy is the fallback", func(t *testing.T) {
+		env, _, wt, _ := linkedWorktreeRepo(t)
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		write(t, wtConf, "max_workers=5\n")
+		_, errOut := capture(t, func() {
+			if got := ProjectConfigFileUsed(env, wt); got != wtConf {
+				t.Fatalf("project file used = %q, want the worktree's %q", got, wtConf)
+			}
+		})
+		if errOut != "" {
+			t.Fatalf("unexpected stderr: %q", errOut)
+		}
+		wtCtx := LoadConfig(env, wt)
+		if got := Cfg(&wtCtx, "max_workers", "", env); got != "5" || CfgSource(&wtCtx, "max_workers", env) != "project" {
+			t.Fatalf("max_workers = %q (%s), want 5 (project)", got, CfgSource(&wtCtx, "max_workers", env))
+		}
+	})
+	t.Run("main checkout's path present but not a regular file: no silent fallback, the problem names it", func(t *testing.T) {
+		env, _, wt, mainConf := linkedWorktreeRepo(t)
+		wtConf := filepath.Join(wt, ".agents", "soho.conf")
+		write(t, wtConf, "max_workers=5\n")
+		if err := os.MkdirAll(mainConf, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got := ProjectConfigFileUsed(env, wt); got != "" {
+			t.Fatalf("project file used = %q, want none (the main path is present but unusable)", got)
+		}
+		ctx := LoadConfig(env, wt)
+		var problem *ConfigLayer
+		for i := range ctx.Layers {
+			if ctx.Layers[i].Source == "project" && ctx.Layers[i].ReadError != nil {
+				problem = &ctx.Layers[i]
+			}
+		}
+		if problem == nil || problem.File != mainConf {
+			t.Fatalf("layers = %+v, want a project problem naming %s", ctx.Layers, mainConf)
+		}
+		if got := Cfg(&ctx, "max_workers", "", env); got != "3" || CfgSource(&ctx, "max_workers", env) == "project" {
+			t.Fatalf("max_workers = %q (%s), want the default 3: the worktree copy is not a silent fallback", got, CfgSource(&ctx, "max_workers", env))
 		}
 	})
 	t.Run("linked worktree without any config: the write target is the main checkout's file", func(t *testing.T) {
