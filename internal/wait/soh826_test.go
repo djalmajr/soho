@@ -1435,3 +1435,75 @@ func TestSoh826R2F23SymlinkOutsideCheckoutRecordsTargetOnly(t *testing.T) {
 		t.Fatalf("warnings=%#v, want silence: the link's target changed outside the checkout, the link itself did not", got)
 	}
 }
+
+// TestSoh826PointIgnoredOwnedFileEditWarns is the point fix of review
+// round 3 F2(a): an owned file the checkout's ignore rules hide is still
+// recorded, so an edit of it in the main checkout warns.
+func TestSoh826PointIgnoredOwnedFileEditWarns(t *testing.T) {
+	f := soh826Repo(t)
+	if err := os.WriteFile(filepath.Join(f.main, ".gitignore"), []byte("src/gen.go\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.main, "src", "gen.go"), []byte("package src\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.brief(t, f.wt, "src/gen.go")
+	f.dispatch(t)
+	if _, ok := f.snapshot(t).Entries["src/gen.go"]; !ok {
+		t.Fatalf("snapshot entries=%v, want the ignored owned src/gen.go", f.snapshot(t).Entries)
+	}
+	f.touchMain(t, "src/gen.go", time.Now())
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || got[0].Kind != WarningWorktreeEscape || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/gen.go)") {
+		t.Fatalf("warnings=%#v, want one escape warning naming src/gen.go", got)
+	}
+}
+
+// TestSoh826PointSnapshotOverOneMiBReads is the point fix of review round
+// 3 F6: a valid snapshot over the old 1 MiB read cap is read, not
+// abstained on.
+func TestSoh826PointSnapshotOverOneMiBReads(t *testing.T) {
+	f := soh826Repo(t)
+	entries := map[string]escapeSnapshotEntry{}
+	for i := 0; i < escapeSnapshotMaxPaths; i++ {
+		name := fmt.Sprintf("src/%04d-%s.go", i, strings.Repeat("x", 1200))
+		entries[name] = escapeSnapshotEntry{Status: escapeCleanStatus, Mode: "0644", Content: strings.Repeat("a", 64)}
+	}
+	data, err := json.Marshal(escapeSnapshot{Version: 2, Report: f.report, Main: f.main, Patterns: []string{"src/"}, Entries: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) <= 1<<20 {
+		t.Fatalf("fixture snapshot is %d bytes, want over 1 MiB", len(data))
+	}
+	if err := os.WriteFile(EscapeSnapshotPath(f.sd, f.agent), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, ok := readEscapeSnapshot(f.sd, f.agent, f.report)
+	if !ok || len(snap.Entries) != escapeSnapshotMaxPaths {
+		t.Fatalf("read ok=%v entries=%d, want ok with %d entries", ok, len(snapshotEntriesOrNil(snap)), escapeSnapshotMaxPaths)
+	}
+}
+
+// TestSoh826PointSnapshotOverReadCapWritesOverflow proves the writer side
+// of F6: a snapshot whose encoding would exceed the read cap is written
+// as an overflow record, never as a file the settle read refuses.
+func TestSoh826PointSnapshotOverReadCapWritesOverflow(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go", "src/b.go")
+	saved := escapeSnapshotReadCap
+	escapeSnapshotReadCap = 64
+	defer func() { escapeSnapshotReadCap = saved }()
+	f.dispatch(t)
+	snap := f.snapshot(t)
+	if !snap.Overflow || len(snap.Entries) != 0 {
+		t.Fatalf("snapshot overflow=%v entries=%d, want an overflow record with no entries", snap.Overflow, len(snap.Entries))
+	}
+}
+
+func snapshotEntriesOrNil(snap *escapeSnapshot) map[string]escapeSnapshotEntry {
+	if snap == nil {
+		return nil
+	}
+	return snap.Entries
+}

@@ -48,12 +48,17 @@ import (
 // recorded (over that the snapshot carries the overflow flag and settle
 // abstains), and a file over escapeSnapshotMaxBytes is recorded as its
 // size instead of its content hash. The read cap bounds the snapshot
-// file itself at settle; a larger one is malformed and abstains.
+// file itself at settle; a larger one is malformed and abstains. The
+// writer never writes a snapshot over the cap: one whose encoding would
+// exceed it is written as an overflow record instead, so a valid
+// snapshot always fits the read (SOH-826b review round 3 F6).
 const (
 	escapeSnapshotMaxPaths = 1000
 	escapeSnapshotMaxBytes = 32 << 20
-	escapeSnapshotReadCap  = 1 << 20
 )
+
+// escapeSnapshotReadCap is a variable only so a test can lower it.
+var escapeSnapshotReadCap int64 = 16 << 20
 
 // escapeSnapshotEntry is one recorded main-checkout path: the two-letter
 // `git status` form (`  ` when the path is clean), the file mode in four
@@ -136,6 +141,12 @@ func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env, extra
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return
+	}
+	if int64(len(data)) > escapeSnapshotReadCap {
+		snap.Overflow, snap.Entries = true, map[string]escapeSnapshotEntry{}
+		if data, err = json.Marshal(snap); err != nil {
+			return
+		}
 	}
 	if err := os.WriteFile(EscapeSnapshotPath(sd, agent), data, 0o600); err != nil {
 		return
@@ -327,9 +338,19 @@ func escapeGitLsFilesPaths(env platform.Env, main string, patterns []string) ([]
 	if !ok {
 		return nil, false
 	}
+	// An ignored owned file is still owned (SOH-826b review round 3 F2):
+	// a second listing adds the ignored untracked files the patterns
+	// match. --directory keeps a wholly ignored directory as one
+	// "dir/" entry, which is dropped, so an ignored dependency tree is
+	// never walked.
+	ignoredArgs := append([]string{"ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--"}, patterns...)
+	ignored, ok := worktreeEscapeGit(env, main, ignoredArgs...)
+	if !ok {
+		return nil, false
+	}
 	paths := []string{}
-	for _, field := range strings.Split(out, "\x00") {
-		if field != "" {
+	for _, field := range strings.Split(out+"\x00"+ignored, "\x00") {
+		if field != "" && !strings.HasSuffix(field, "/") {
 			paths = append(paths, field)
 		}
 	}
