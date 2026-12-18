@@ -371,3 +371,49 @@ func TestSoh826F31FailedDispatchRestoresPreviousSnapshot(t *testing.T) {
 		t.Fatalf("warnings=%#v, want the previous task's escape warning after its snapshot was restored", got)
 	}
 }
+
+// TestSoh826cR1RestoreDoesNotFollowSymlink is class variant F4.1 of the
+// SOH-826c review round 1: the refused-send restore writes through the
+// same no-follow writer as the dispatch, so a symlink swapped in at the
+// snapshot path is replaced — never written through. The link target
+// keeps its bytes (different from the restored record, so the write
+// through is observable), and the snapshot path stands as a regular file
+// with the previous task's bytes. The entry point is the restore itself,
+// as the review's probe ran it: the production swap window is between
+// the dispatch's own write and the refused send.
+func TestSoh826cR1RestoreDoesNotFollowSymlink(t *testing.T) {
+	sd := t.TempDir()
+	target := filepath.Join(t.TempDir(), "planted.txt")
+	if err := os.WriteFile(target, []byte("planted content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := wait.EscapeSnapshotPath(sd, "worker")
+	if err := os.Symlink(target, snapshot); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	last := filepath.Join(sd, "last-report-worker")
+	if err := restoreTaskDispatch(sd, "worker", last, nil, nil, []byte("restored snapshot\n")); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "planted content\n" {
+		t.Fatalf("restore wrote through the snapshot symlink: target=%q", raw)
+	}
+	info, err := os.Lstat(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("snapshot path is still a symlink after the restore: %v", info.Mode())
+	}
+	restored, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(restored) != "restored snapshot\n" {
+		t.Fatalf("snapshot=%q, want the previous task's bytes", restored)
+	}
+}

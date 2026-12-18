@@ -10,7 +10,8 @@ package wait
 // `[`) and no trailing `/` — are read directly from the main checkout
 // through `os.Root` with `Lstat` semantics, and nothing else is recorded.
 // Glob and directory items are not recorded; a brief with no literal item
-// writes no snapshot and settle abstains, like a missing one. Each entry
+// writes no snapshot and removes any previous one, so settle abstains
+// instead of reading a stale record. Each entry
 // carries the path's full `FileMode` bits (so special bits count), and
 // the content marker — the SHA-256 of the content read through the
 // checkout's root for a regular file, `link:` plus the link target text
@@ -31,10 +32,16 @@ package wait
 // escapeSnapshotMaxPaths literal items the snapshot is an overflow record
 // and settle abstains; the writer never writes a file over the read cap
 // (one whose encoding would exceed it is written as an overflow record
-// instead), and the write does not follow a symlink planted at the
-// snapshot path (a temporary file, renamed over the destination). The
-// snapshot is one file per agent, replaced by each dispatch and removed
-// by release; a stale snapshot never matches another report path.
+// instead, and an overflow record that would still exceed the cap is not
+// written at all — any previous snapshot is removed), and the write does
+// not follow a symlink planted at the snapshot path (a temporary file,
+// renamed over the destination). Every dispatch of an edit role replaces
+// the agent's snapshot: a dispatch that records no literal path, fails
+// its Git or root reads, or cannot fit the read cap removes the previous
+// snapshot (never following a symlink at its path), so settle abstains
+// instead of reading a stale one. The snapshot is one file per agent,
+// replaced by each dispatch and removed by release; a stale snapshot
+// never matches another report path.
 
 import (
 	"crypto/sha256"
@@ -48,6 +55,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -108,12 +116,16 @@ func EscapeSnapshotPath(sd, agent string) string {
 // validated union of the composed brief's and the extra bodies' (for an
 // amendment, the lineage's composed briefs, whose owned scope the
 // composed amendment itself does not carry; SOH-826b F2). It writes
-// nothing — and never fails the dispatch — for a read-only role, a brief
-// without an absolute Worktree: declaration, a declared tree that is the
-// main checkout itself, a brief whose owned items are all globs or
-// directories (no literal path to record), a Git failure or a write
-// failure. At most escapeSnapshotMaxPaths literal paths are recorded;
-// over that the snapshot carries the overflow flag and settle abstains.
+// nothing — and never fails the dispatch — for a read-only role. Every
+// dispatch of an edit role replaces the agent's snapshot (SOH-826c
+// review F2): a brief without an absolute Worktree: declaration, a
+// declared tree that is the main checkout itself, a brief whose owned
+// items are all globs or directories (no literal path to record), a Git
+// failure, a root-open failure or a snapshot that cannot fit the read
+// cap removes any previous snapshot, so settle abstains instead of
+// reading a stale one. At most escapeSnapshotMaxPaths literal paths are
+// recorded; over that the snapshot carries the overflow flag and settle
+// abstains.
 func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env, extraBodies ...string) {
 	if !worktreeEscapeRole(role) {
 		return
@@ -121,6 +133,7 @@ func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env, extra
 	body := composedBriefBody(sd, report)
 	tree, state := verifyDeclaredWorktree(body)
 	if state != verifyWorktreePath {
+		removeEscapeSnapshot(sd, agent)
 		return
 	}
 	paths := escapeOwnedLiteralPaths(body)
@@ -129,12 +142,14 @@ func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env, extra
 	}
 	paths = dedupeLiteralPaths(paths)
 	if len(paths) == 0 {
-		// No literal owned item: no snapshot, and settle abstains like on
-		// a missing one.
+		// No literal owned item: no snapshot, and the previous one goes
+		// with it — settle abstains like on a missing one.
+		removeEscapeSnapshot(sd, agent)
 		return
 	}
 	main, ok := escapeMainCheckout(env, tree)
 	if !ok {
+		removeEscapeSnapshot(sd, agent)
 		return
 	}
 	snap := escapeSnapshot{Version: 3, Report: report, Main: main}
@@ -145,31 +160,52 @@ func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env, extra
 		snap.Paths = paths
 		entries, ok := escapeLiteralEntries(main, paths)
 		if !ok {
+			removeEscapeSnapshot(sd, agent)
 			return
 		}
 		snap.Entries = entries
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {
+		removeEscapeSnapshot(sd, agent)
 		return
 	}
 	if int64(len(data)) > escapeSnapshotReadCap {
 		// The writer never writes a file over the read cap: the overflow
-		// record carries no paths and no entries, so it always fits.
+		// record carries no paths and no entries, so it fits whenever the
+		// record itself does. An overflow record that would still exceed
+		// the cap is not written at all, and the previous snapshot goes
+		// with it (SOH-826c review F3).
 		snap.Overflow, snap.Paths, snap.Entries = true, nil, map[string]escapeSnapshotEntry{}
 		if data, err = json.Marshal(snap); err != nil {
+			removeEscapeSnapshot(sd, agent)
+			return
+		}
+		if int64(len(data)) > escapeSnapshotReadCap {
+			removeEscapeSnapshot(sd, agent)
 			return
 		}
 	}
-	writeSnapshotFile(sd, agent, data)
+	WriteSnapshotFile(sd, agent, data)
 }
 
-// writeSnapshotFile writes the snapshot bytes without following a
+// removeEscapeSnapshot removes the agent's snapshot without following a
+// symlink at its path — os.Remove deletes the link itself, never its
+// target — so a dispatch that writes no snapshot leaves nothing stale
+// behind (SOH-826c review F2). Every failure stays silent, like the rest
+// of the snapshot write.
+func removeEscapeSnapshot(sd, agent string) {
+	_ = os.Remove(EscapeSnapshotPath(sd, agent))
+}
+
+// WriteSnapshotFile writes the snapshot bytes without following a
 // symlink planted at the snapshot path (SOH-826c [hostile]): the data
 // goes to a temporary file in the state dir and is renamed over the
-// destination — rename replaces the link itself, never its target. Every
-// failure stays silent, like the rest of the snapshot write.
-func writeSnapshotFile(sd, agent string, data []byte) {
+// destination — rename replaces the link itself, never its target. The
+// dispatch write and the refused-send restore both go through it, so a
+// restore can never overwrite a symlink's target either. Every failure
+// stays silent, like the rest of the snapshot write.
+func WriteSnapshotFile(sd, agent string, data []byte) {
 	tmp, err := os.CreateTemp(sd, ".escape-snapshot-"+agent+"-*.tmp")
 	if err != nil {
 		return
@@ -237,13 +273,19 @@ func escapeMainCheckout(env platform.Env, tree string) (string, bool) {
 // escapeOwnedLiteralPaths returns one brief body's literal owned paths:
 // the `Owned files` items that name a single file path — no glob
 // character (`*`, `?`, `[`) and no trailing `/`, which marks a directory
-// item — in brief order. The section scan is the one OwnedFilesFromBrief
-// uses (the same heading, fence and item rules); the difference is the
-// item's bytes: a backticked token counts exactly as written — the
-// skill's item rule — so an edge-whitespace path keeps its real spelling,
-// while an unquoted item keeps its first field. Only what cannot be a
-// repository-relative path is refused: empty, absolute, a `..` component
-// or NUL. A hostile item therefore never reaches a read, and a valid one
+// item — in brief order. The items are read with the same reader the
+// brief lint and the slice-size counter use
+// (gittree.OwnedItemLintTokensAnchored over the anchored token rule, the
+// backticked spans of gittree.OwnedQuotedPaths and the plain-token
+// fallback of gittree.OwnedItemPaths), so a path the lint masks cannot
+// slip into the snapshot and a backticked token counts exactly as
+// written — including a comma inside the quotes (SOH-826c review F1).
+// The reader's root argument is "" here: the shape rule alone decides,
+// the snapshot records the brief's spelling, never a live-tree guess.
+// What the shared reader returns that cannot be a literal — a glob
+// character or a trailing `/` — is refused, and so is what cannot be a
+// repository-relative path at all: empty, absolute, a `..` component or
+// NUL. A hostile item therefore never reaches a read, and a valid one
 // keeps its exact bytes (SOH-826c [identity], [hostile]).
 func escapeOwnedLiteralPaths(body string) []string {
 	out := []string{}
@@ -277,10 +319,12 @@ func escapeOwnedLiteralPaths(body string) []string {
 			// pattern; its lines still belong to the section.
 			continue
 		}
-		entry := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trim, "- "), "* "))
-		entry = strings.TrimSpace(strings.TrimPrefix(entry, "+ "))
-		for _, part := range strings.Split(entry, ",") {
-			if p, ok := escapeLiteralItem(part); ok {
+		tokens, skip := gittree.OwnedItemLintTokensAnchored(trim, "")
+		if skip {
+			continue
+		}
+		for _, token := range tokens {
+			if p, ok := escapeLiteralToken(token); ok {
 				out = append(out, p)
 			}
 		}
@@ -288,31 +332,18 @@ func escapeOwnedLiteralPaths(body string) []string {
 	return out
 }
 
-// escapeLiteralItem reads one Owned files item part as a literal path:
-// a backtick-quoted token keeps its exact bytes, any other part keeps
-// its first field like OwnedFilesFromBrief, and only a part that names
-// one file path survives — no glob character, no trailing slash, and the
-// repository-relative validation of escapeLiteralPathValid.
-func escapeLiteralItem(part string) (string, bool) {
-	part = strings.TrimSpace(part)
-	if strings.HasPrefix(part, "`") {
-		if end := strings.Index(part[1:], "`"); end >= 0 {
-			part = part[1 : 1+end]
-		}
-	} else {
-		fields := strings.Fields(part)
-		if len(fields) == 0 {
-			return "", false
-		}
-		part = strings.Trim(fields[0], "` ,")
-	}
-	if part == "" || strings.HasSuffix(part, "/") || strings.ContainsAny(part, "*?[") {
+// escapeLiteralToken keeps one token of the shared item reader when it
+// names a single file path: no glob character, no trailing slash, and
+// the repository-relative validation of escapeLiteralPathValid. The
+// token keeps its exact bytes — the shared reader returns it as written.
+func escapeLiteralToken(token string) (string, bool) {
+	if token == "" || strings.HasSuffix(token, "/") || strings.ContainsAny(token, "*?[") {
 		return "", false
 	}
-	if !escapeLiteralPathValid(part) {
+	if !escapeLiteralPathValid(token) {
 		return "", false
 	}
-	return part, true
+	return token, true
 }
 
 // escapeLiteralPathValid refuses only what cannot be a

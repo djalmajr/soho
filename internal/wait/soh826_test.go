@@ -635,8 +635,10 @@ func TestSoh826SpecialModeBitChangeWarns(t *testing.T) {
 	t.Run("sticky bit on a directory item", func(t *testing.T) {
 		f := soh826Repo(t)
 		// A directory item spelled without its trailing slash is a
-		// literal owned path and records its own mode.
-		f.brief(t, f.wt, "src")
+		// literal owned path and records its own mode. The shared item
+		// reader keeps a lone backticked name even without a path shape
+		// (the lint's bare-name rule), so the item is quoted.
+		f.brief(t, f.wt, "`src`")
 		f.dispatch(t)
 		if entry := f.snapshot(t).Entries["src"]; entry.Mode == "" {
 			t.Fatalf("snapshot entry=%#v, want the directory's recorded mode", entry)
@@ -1463,13 +1465,36 @@ func TestSoh826PointSnapshotOverOneMiBReads(t *testing.T) {
 
 // TestSoh826PointSnapshotOverReadCapWritesOverflow proves the writer side
 // of F6: a snapshot whose encoding would exceed the read cap is written
-// as an overflow record, never as a file the settle read refuses.
+// as an overflow record, never as a file the settle read refuses. The cap
+// sits just above the overflow record's own encoding, so the full record
+// exceeds it and the checked fallback fits (SOH-826c review F3: an
+// overflow record that would still exceed the cap writes nothing —
+// TestSoh826cR1FallbackOverCapWritesNothing).
 func TestSoh826PointSnapshotOverReadCapWritesOverflow(t *testing.T) {
 	f := soh826Repo(t)
 	f.brief(t, f.wt, "src/a.go", "src/b.go")
+	// The real record first, so the cap is measured against the snapshot's
+	// own resolved Main and Report spellings, exactly as the writer
+	// re-marshals them for the fallback.
+	f.dispatch(t)
+	var recorded escapeSnapshot
+	raw, err := os.ReadFile(EscapeSnapshotPath(f.sd, f.agent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	overflow, err := json.Marshal(escapeSnapshot{Version: 3, Report: recorded.Report, Main: recorded.Main, Overflow: true, Entries: map[string]escapeSnapshotEntry{}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	saved := escapeSnapshotReadCap
-	escapeSnapshotReadCap = 64
+	escapeSnapshotReadCap = int64(len(overflow)) + 1
 	defer func() { escapeSnapshotReadCap = saved }()
+	if err := os.Remove(EscapeSnapshotPath(f.sd, f.agent)); err != nil {
+		t.Fatal(err)
+	}
 	f.dispatch(t)
 	snap := f.snapshot(t)
 	if !snap.Overflow || len(snap.Entries) != 0 {
@@ -1482,4 +1507,104 @@ func snapshotEntriesOrNil(snap *escapeSnapshot) map[string]escapeSnapshotEntry {
 		return nil
 	}
 	return snap.Entries
+}
+
+// SOH-826c review round 1: the class variants F1–F4 of the correction
+// brief. The fixtures are the same real temporary repositories; the test
+// names carry the round so the earlier rounds' F1.1–F4.1 variants (a
+// different review) keep their own names.
+
+// TestSoh826cR1CommaPathRecordedAndEditWarns is class variant F1.1: a
+// backticked owned path with a comma inside the quotes is recorded
+// exactly as written — the shared item reader never splits an item on
+// commas — and an edit of that exact file in the main checkout warns.
+func TestSoh826cR1CommaPathRecordedAndEditWarns(t *testing.T) {
+	f := soh826Repo(t)
+	const rel = "src/a,b.go"
+	if err := os.WriteFile(filepath.Join(f.main, filepath.FromSlash(rel)), []byte("package src\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.brief(t, f.wt, "`"+rel+"`")
+	f.dispatch(t)
+	snap := f.snapshot(t)
+	if len(snap.Paths) != 1 || snap.Paths[0] != rel {
+		t.Fatalf("paths=%v, want the single literal %q recorded whole", snap.Paths, rel)
+	}
+	if entry, ok := snap.Entries[rel]; !ok || entry.Content == "" {
+		t.Fatalf("entries=%v, want the comma path recorded with real content", snap.Entries)
+	}
+	f.touchMain(t, rel, time.Now())
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "("+rel+")") {
+		t.Fatalf("warnings=%#v, want one naming %q", got, rel)
+	}
+}
+
+// TestSoh826cR1TwoPathsOneItemRecorded is class variant F1.2: one owned
+// item carrying two backticked paths records both, in item order, as the
+// lint reads them — and an edit of either warns.
+func TestSoh826cR1TwoPathsOneItemRecorded(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "`src/a.go` and `src/b.go`")
+	f.dispatch(t)
+	snap := f.snapshot(t)
+	if len(snap.Paths) != 2 || snap.Paths[0] != "src/a.go" || snap.Paths[1] != "src/b.go" {
+		t.Fatalf("paths=%v, want both backticked paths of the one item in order", snap.Paths)
+	}
+	f.touchMain(t, "src/b.go", time.Now())
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/b.go)") {
+		t.Fatalf("warnings=%#v, want one naming the edited src/b.go", got)
+	}
+}
+
+// TestSoh826cR1GlobOnlyDispatchRemovesSnapshot is class variant F2.1: a
+// second dispatch whose only owned item is a glob replaces the agent's
+// snapshot with nothing — the first dispatch's record is removed, not
+// left behind — and settle abstains on the removed snapshot.
+func TestSoh826cR1GlobOnlyDispatchRemovesSnapshot(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	f.dispatch(t)
+	f.brief(t, f.wt, "src/*.go")
+	WriteEscapeSnapshot(f.sd, f.agent, "implementer", f.report, f.env)
+	if _, err := os.Stat(EscapeSnapshotPath(f.sd, f.agent)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a glob-only dispatch left the previous snapshot behind: %v", err)
+	}
+	f.touchMain(t, "src/a.go", time.Now())
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want silence after the snapshot was removed", got)
+	}
+}
+
+// TestSoh826cR1GitFailureDispatchRemovesSnapshot is class variant F2.2:
+// a dispatch whose Git resolution fails (the declared worktree is gone)
+// removes the previous snapshot instead of leaving it stale.
+func TestSoh826cR1GitFailureDispatchRemovesSnapshot(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	f.dispatch(t)
+	if err := os.RemoveAll(f.wt); err != nil {
+		t.Fatal(err)
+	}
+	WriteEscapeSnapshot(f.sd, f.agent, "implementer", f.report, f.env)
+	if _, err := os.Stat(EscapeSnapshotPath(f.sd, f.agent)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a Git-failure dispatch left the previous snapshot behind: %v", err)
+	}
+}
+
+// TestSoh826cR1FallbackOverCapWritesNothing is class variant F3.1: when
+// even the overflow fallback exceeds the read cap, no snapshot is
+// written and the previous one is removed.
+func TestSoh826cR1FallbackOverCapWritesNothing(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	f.dispatch(t)
+	saved := escapeSnapshotReadCap
+	escapeSnapshotReadCap = 8 // not even the overflow record fits
+	defer func() { escapeSnapshotReadCap = saved }()
+	WriteEscapeSnapshot(f.sd, f.agent, "implementer", f.report, f.env)
+	if _, err := os.Stat(EscapeSnapshotPath(f.sd, f.agent)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("an overflow record over the cap must not be written, and the previous snapshot must go: %v", err)
+	}
 }

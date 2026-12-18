@@ -3214,12 +3214,15 @@ func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *js
 	}
 	// SOH-826b (F3): the escape snapshot goes back with them — the previous
 	// task's bytes, or removed when this dispatch found none and wrote a
-	// new one, so the previous task keeps its own escape detection.
+	// new one, so the previous task keeps its own escape detection. The
+	// write goes through the same no-follow writer as the dispatch (SOH-826c
+	// review F4): a symlink swapped in after the dispatch write is replaced,
+	// never written through.
 	snapshot := waitpkg.EscapeSnapshotPath(sd, agent)
 	if len(priorSnap) == 0 {
 		_ = os.Remove(snapshot)
 	} else {
-		_ = os.WriteFile(snapshot, priorSnap, 0o600)
+		waitpkg.WriteSnapshotFile(sd, agent, priorSnap)
 	}
 	if len(priorLast) == 0 {
 		_ = os.Remove(lastPath)
