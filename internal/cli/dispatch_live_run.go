@@ -7,6 +7,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -75,11 +76,14 @@ func dispatchLiveRunPreflight(agent, briefFile string, cfg *core.Config, env pla
 }
 
 // warnDispatchLiveRun lists native terminals once and warns per live child
-// of this caller working in the target worker's roster cwd or the
-// brief's first declared Worktree. Identity comes from Core's parent field,
-// never from a terminal name; roster terminals and the caller's wake
-// observers are not runs of the caller's own that an edit could invalidate.
-// A failed, invalid or timed-out listing produces no warning.
+// of this caller working in the tree an edit brief changes. The tree is the
+// brief's declared Worktree when it declares one; otherwise it is the target
+// worker's roster cwd. A child inside a nested worktree of that tree
+// (<tree>/.worktrees/<other>) is working in another tree and does not warn.
+// Identity comes from Core's parent field, never from a terminal name;
+// roster terminals and the caller's wake observers are not runs of the
+// caller's own that an edit could invalidate. A failed, invalid or timed-out
+// listing produces no warning.
 func warnDispatchLiveRun(svc transport.Services, briefBody string, rows []core.RosterRow, workerCwd, caller string) {
 	roster := make(map[string]bool)
 	for _, row := range rows {
@@ -88,12 +92,11 @@ func warnDispatchLiveRun(svc transport.Services, briefBody string, rows []core.R
 			roster[fields[1]] = true
 		}
 	}
-	trees := make([]string, 0, 2)
-	if workerCwd != "" {
-		trees = append(trees, workerCwd)
-	}
+	trees := make([]string, 0, 1)
 	if declared := dispatch.DeclaredWorktree(briefBody); declared != "" {
 		trees = append(trees, declared)
+	} else if workerCwd != "" {
+		trees = append(trees, workerCwd)
 	}
 	if len(trees) == 0 {
 		return
@@ -118,7 +121,7 @@ func warnDispatchLiveRun(svc transport.Services, briefBody string, rows []core.R
 		}
 		inTree := false
 		for _, tree := range trees {
-			if dispatch.PathWithin(cwd, tree, platform.Current()) {
+			if liveRunInComparedTree(cwd, tree, platform.Current()) {
 				inTree = true
 				break
 			}
@@ -128,6 +131,33 @@ func warnDispatchLiveRun(svc transport.Services, briefBody string, rows []core.R
 		}
 		core.Warn(fmt.Sprintf("dispatch: a run of yours is live in this worktree (%s, %s); edits now change what it tests — wait for its exit note, or run long checks in a worktree pinned to the commit under test", dispatchLiveRunPrintable(terminal.Name), dispatchLiveRunPrintable(terminal.Target.ID)), frictionLogPath, "dispatch")
 	}
+}
+
+// liveRunInComparedTree reports whether cwd sits inside tree and not inside
+// a nested worktree of it, spelled <tree>/.worktrees/<name>. The tree itself
+// and <tree>/.worktrees with no worktree name behind it are still inside it.
+func liveRunInComparedTree(cwd, tree, goos string) bool {
+	if !dispatch.PathWithin(cwd, tree, goos) {
+		return false
+	}
+	child, parent := liveRunCanon(cwd, goos), liveRunCanon(tree, goos)
+	nested := parent + "/" + dispatchWorktreesDir + "/"
+	if !strings.HasPrefix(child, nested) {
+		return true
+	}
+	return len(child) <= len(nested)
+}
+
+const dispatchWorktreesDir = ".worktrees"
+
+// liveRunCanon spells one side the way the PathWithin comparison spells it:
+// symlinks resolved, then the platform's canonical form, so the
+// nested-worktree check reads the same spelling the containment check used.
+func liveRunCanon(p, goos string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	return platform.CanonPath(p, goos)
 }
 
 // Tests can script advisory and delivery launches on the same clock.

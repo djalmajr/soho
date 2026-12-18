@@ -835,3 +835,57 @@ func TestDispatchLiveRunReviewDisplayName(t *testing.T) {
 		})
 	}
 }
+
+// SOH-809: the compared tree is the brief's declared Worktree when it
+// declares one and the roster cwd otherwise, and a child inside a nested
+// worktree of that tree is not a run of the tree under edit.
+func TestSoh809LiveRunComparedTree(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, ".worktrees", "a")
+	b := filepath.Join(root, ".worktrees", "b")
+	for _, dir := range []string{filepath.Join(a, "sub"), b, filepath.Join(root, "other")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roster := []core.RosterRow{{Fields: []string{"worker", "t7", "codex", "implementer"}, Valid: true}}
+	child := func(cwd string) transport.Terminal { return liveRunTerm("t9", "gate-run", "t1", cwd) }
+	declaredBrief := "# Goal\n\nEdit.\nWorktree: `" + a + "` (branch example)\n"
+	relativeBrief := "# Goal\n\nEdit.\nWorktree: `" + filepath.Join(".worktrees", "a") + "`\n"
+
+	for _, tc := range []struct {
+		name, brief string
+		cwd         string
+		want        int
+	}{
+		{name: "declared tree replaces roster root: child at root", brief: declaredBrief, cwd: root, want: 0},
+		{name: "declared tree replaces roster root: sibling worktree", brief: declaredBrief, cwd: b, want: 0},
+		{name: "declared tree: child at the tree itself", brief: declaredBrief, cwd: a, want: 1},
+		{name: "declared tree: child under the tree", brief: declaredBrief, cwd: filepath.Join(a, "sub"), want: 1},
+		{name: "roster root: child at root", brief: "", cwd: root, want: 1},
+		{name: "roster root: nested worktree excluded", brief: "", cwd: b, want: 0},
+		{name: "roster root: .worktrees without a name", brief: "", cwd: filepath.Join(root, ".worktrees"), want: 1},
+		{name: "roster root: child in a sibling directory", brief: "", cwd: filepath.Join(root, "other"), want: 1},
+		{name: "relative declared value does not widen the match", brief: relativeBrief, cwd: filepath.Join(root, "other"), want: 1},
+		{name: "relative declared value keeps nested exclusion", brief: relativeBrief, cwd: b, want: 0},
+		{name: "dot-dot declared value compares the cleaned tree", brief: "# Goal\n\nEdit.\nWorktree: `" + filepath.Join(root, "other", "..", "other") + "`\n", cwd: filepath.Join(root, "other"), want: 1},
+		{name: "dot-dot declared value does not match the root", brief: "# Goal\n\nEdit.\nWorktree: `" + filepath.Join(root, "other", "..", "other") + "`\n", cwd: root, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &liveRunListTransport{terms: []transport.Terminal{child(tc.cwd)}}
+			var stderr bytes.Buffer
+			oldStderr, oldFriction := platform.Stderr, frictionLogPath
+			platform.Stderr, frictionLogPath = &stderr, filepath.Join(t.TempDir(), "friction.log")
+			t.Cleanup(func() { platform.Stderr, frictionLogPath = oldStderr, oldFriction })
+
+			warnDispatchLiveRun(transport.Services{Runtime: fake}, tc.brief, roster, root, "t1")
+
+			if got := strings.Count(stderr.String(), "a run of yours is live in this worktree"); got != tc.want {
+				t.Fatalf("warnings=%d want=%d stderr=%q", got, tc.want, stderr.String())
+			}
+			if fake.lists != 1 {
+				t.Fatalf("List calls=%d want=1", fake.lists)
+			}
+		})
+	}
+}
