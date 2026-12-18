@@ -1,21 +1,31 @@
 package startup
 
 import (
+	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/djalmajr/soho/internal/text"
 )
 
-// frameLines normalizes a visible screen read into the comparison lines
-// EvaluatePiLogin uses: lowercase, whitespace-collapsed, box-drawing-only
-// and empty lines dropped and the selector's "→ " cursor prefix trimmed.
-// Shared by the SOH-811 first-run detectors.
-func frameLines(screen string) []string {
+// blockBorderRunes are the box-drawing and rule characters a frame may draw
+// with; a line made only of them carries no dialog text and is dropped
+// before the block matchers run (the theme capture's "╌" preview rules
+// included, so their width cannot matter).
+const blockBorderRunes = "─┌┐└┘╭╮╯╰│┃║━═┬┴├┤┼╌┄┅┈┉+"
+
+// blockLines normalizes a visible screen read for the SOH-811b whole-block
+// matchers: lowercased, every Unicode whitespace rune removed, and empty or
+// box-only lines dropped. A terminal wrap only inserts or removes
+// whitespace (SOH-811b E1), so the whitespace-free text of a dialog is the
+// same at any width and at any wrap point, and the matchers compare that
+// text — never individual lines — from the dialog's anchor to the end of
+// the frame.
+func blockLines(screen string) []string {
 	lines := make([]string, 0, 16)
 	for _, raw := range strings.Split(screen, "\n") {
-		line := strings.Join(strings.Fields(text.ASCIILower(raw)), " ")
-		line = strings.TrimPrefix(line, "→ ")
-		if line == "" || strings.Trim(line, " ─┌┐└┘╭╮╯╰│┃║━═┬┴├┤┼+") == "" {
+		line := stripWhitespace(text.ASCIILower(raw))
+		if line == "" || strings.Trim(line, blockBorderRunes) == "" {
 			continue
 		}
 		lines = append(lines, line)
@@ -23,161 +33,84 @@ func frameLines(screen string) []string {
 	return lines
 }
 
-// The first-run footers the SOH-811 detectors match, in frameLines'
-// normalized form (lowercase, single spaces). A narrow terminal wraps a
-// footer's hint over two lines (SOH-811 round 2, F1), so the detectors
-// match the full hint against the frame tail, wrapped or not.
-const (
-	claudeAPIKeyHint = "enter to confirm · esc to cancel"
-	claudeThemeHint  = "↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting"
+// stripWhitespace removes every Unicode whitespace rune from value.
+func stripWhitespace(value string) string {
+	var b strings.Builder
+	b.Grow(len(value))
+	for _, r := range value {
+		if !unicode.IsSpace(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// blockRegion returns the frame's whitespace-stripped text from the last
+// occurrence of anchor to the end of the frame — the stretch the
+// whole-block matchers parse — or "" when the frame carries no anchor. The
+// last occurrence is what keeps a dialog quoted in scrolled history or in
+// command output from deciding: the region starting there must still parse
+// completely as the dialog.
+func blockRegion(lines []string, anchor string) string {
+	joined := strings.Join(lines, "")
+	start := strings.LastIndex(joined, anchor)
+	if start < 0 {
+		return ""
+	}
+	return joined[start:]
+}
+
+// The SOH-811b first-run dialog blocks, written from the real captures in
+// internal/startup/testdata in blockLines' form: lowercased, every
+// whitespace rune removed. A block is its anchor (question or title), the
+// dialog's own lines in order and its key hint; an option line may differ
+// only in the selection marker (the character class below) and in the
+// option label text the capture shows as variable — the API key's echo
+// value, never matched. The pattern must match the whole region from the
+// anchor to the end of the frame: any other text in that stretch, a second
+// hint included, means the frame is not that dialog (SOH-811b E1).
+var (
+	// claudeAPIKeyAnchor is the API-key question's title line; the block
+	// runs from it through the confirm/cancel hint.
+	claudeAPIKeyAnchor = "detectedacustomapikeyinyourenvironment"
+	claudeAPIKeyBlock  = regexp.MustCompile(`^detectedacustomapikeyinyourenvironment(?:(?:anthropic_api_key|anthropic_auth_token).*?)?doyouwanttousethisapikey\?[❯✔>]*yes[❯✔>]*no\(recommended\)entertoconfirm·esctocancel$`)
+	// claudeThemeAnchor is the theme picker's title line; the block runs
+	// from it through the seven style options, the preview diff and the
+	// navigate/continue hint.
+	claudeThemeAnchor = "choosethetextstylethatlooksbestwithyourterminal"
+	claudeThemeBlock  = regexp.MustCompile(`^choosethetextstylethatlooksbestwithyourterminaltochangethislater,run/theme[❯✔>]*auto\(matchterminal\)[❯✔>]*darkmode[❯✔>]*lightmode[❯✔>]*darkmode\(colorblind-friendly\)[❯✔>]*lightmode\(colorblind-friendly\)[❯✔>]*darkmode\(ansicolorsonly\)[❯✔>]*lightmode\(ansicolorsonly\)1functiongreet\(\)\{2-console\.log\("hello,world!"\);2\+console\.log\("hello,claude!"\);3\}↑/↓tonavigate·entertocontinue·ctrl\+ttodisablehighlighting$`)
 )
-
-// hintOwnsTail reports where the bottom of the frame carries the full
-// hint: the last non-empty line equals or ends with the hint, or the last
-// two non-empty lines — each trimmed, joined with one space — equal or
-// end with it (SOH-811 F1: a narrow terminal wraps the hint, and only
-// these two lines ever join). It returns the index of the hint's first
-// line, or -1 when any other content owns the bottom.
-func hintOwnsTail(lines []string, hint string) int {
-	n := len(lines)
-	if n == 0 {
-		return -1
-	}
-	if tailCarriesHint(lines[n-1], hint) {
-		return n - 1
-	}
-	if n >= 2 && tailCarriesHint(strings.Join([]string{strings.TrimSpace(lines[n-2]), strings.TrimSpace(lines[n-1])}, " "), hint) {
-		return n - 2
-	}
-	return -1
-}
-
-// tailCarriesHint reports whether text is the full hint or ends with it.
-func tailCarriesHint(text, hint string) bool {
-	return text == hint || strings.HasSuffix(text, hint)
-}
-
-// optionLine strips a list cursor from a normalized option line so the
-// choices compare by their text: "❯ ✔ auto (match terminal)" and
-// "> yes, i trust this folder" reduce to the option itself.
-func optionLine(line string) string {
-	line = strings.TrimSpace(line)
-	for _, marker := range []string{"❯ ", "✔ ", "> "} {
-		line = strings.TrimPrefix(line, marker)
-	}
-	return strings.Join(strings.Fields(line), " ")
-}
 
 // EvaluateClaudeFirstRun classifies a visible read of a fresh claude
 // screen. It refuses only the two first-run screens claude 2.1.352 asks
-// before the composer, each when its dialog owns the bottom of the frame:
-// the dialog's own key hint owns the frame bottom (SOH-811 F1 — the hint
-// may wrap over the last two lines; a ready composer or output after it
-// means the frame has moved on and the spawn stays ready). The API-key
-// question ("Detected
-// a custom API key in your environment … Do you want to use this API key?"
-// with the Yes / No (recommended) options and the "enter to confirm · esc
-// to cancel" footer) refuses with sign-in-required, and the onboarding
-// theme screen ("Let's get started. … Choose the text style …" with its
-// style options and the "enter to continue" footer) refuses with
-// first-use-wizard. The echoed key line is part of the block but its value
-// is never matched, and a failed read never refuses.
+// before the composer, each when its whole dialog block owns the bottom of
+// the frame (SOH-811b E1, design B): the whitespace-stripped text from the
+// last occurrence of the block's anchor to the end of the frame must parse
+// completely as the block — anchor, the dialog's own lines in order, the
+// key hint last — so a terminal wrap anywhere (it only inserts or removes
+// whitespace) leaves the match intact, while a composer, output or a second
+// hint after the dialog means the frame has moved on and the spawn stays
+// ready. The API-key question ("Detected a custom API key in your
+// environment … Do you want to use this API key?" with the Yes / No
+// (recommended) options and the "enter to confirm · esc to cancel" footer)
+// refuses with sign-in-required, and the onboarding theme screen ("Choose
+// the text style …" with its seven style options, the preview diff and the
+// "enter to continue" footer) refuses with first-use-wizard. The echoed key
+// line is part of the block but its value is never matched, and a failed
+// read never refuses.
 func EvaluateClaudeFirstRun(screen string, screenOK bool) Evaluation {
 	observed := Evaluation{Verdict: VerdictObserved, Reason: ReasonVisibleOutput, Source: SourceVisible}
 	if !screenOK {
 		return observed
 	}
-	lines := frameLines(screen)
-	// The theme screen decides first: it carries no question anchors the
-	// API-key block could claim, and the two never share a frame.
-	if claudeThemeOwnsTail(lines) {
+	lines := blockLines(screen)
+	// The theme screen decides first: the two blocks never share a frame,
+	// and the order only keeps the verdicts deterministic.
+	if claudeThemeBlock.MatchString(blockRegion(lines, claudeThemeAnchor)) {
 		return Evaluation{Verdict: VerdictBlocked, Reason: ReasonFirstUseWizard, Source: SourceVisible}
 	}
-	if claudeAPIKeyOwnsTail(lines) {
+	if claudeAPIKeyBlock.MatchString(blockRegion(lines, claudeAPIKeyAnchor)) {
 		return Evaluation{Verdict: VerdictBlocked, Reason: ReasonSignInRequired, Source: SourceVisible}
 	}
 	return observed
-}
-
-// claudeAPIKeyOwnsTail reports whether the last API-key question block in
-// the frame owns the bottom of it: the title, the question, both options
-// and the confirm/cancel footer, with the footer's hint owning the frame
-// bottom — as its last line or wrapped over the last two (SOH-811 F1). A
-// composer or output after the hint means the frame moved on. The
-// "ANTHROPIC_API_KEY:" / "ANTHROPIC_AUTH_TOKEN:" echo line is tolerated
-// inside the block (its value varies with the key and is never matched);
-// any other line inside the block leaves the verdict to the caller.
-func claudeAPIKeyOwnsTail(lines []string) bool {
-	title := -1
-	for i, line := range lines {
-		if strings.Contains(line, "detected a custom api key in your environment") {
-			title = i
-		}
-	}
-	if title < 0 {
-		return false
-	}
-	hintAt := hintOwnsTail(lines, claudeAPIKeyHint)
-	if hintAt <= title {
-		return false
-	}
-	question, yes, no := false, false, false
-	for i := title + 1; i < hintAt; i++ {
-		line := lines[i]
-		switch {
-		case strings.HasPrefix(line, "anthropic_api_key"), strings.HasPrefix(line, "anthropic_auth_token"):
-			// The detected key's echo: part of the block, value never read.
-		case strings.Contains(line, "do you want to use this api key?"):
-			question = true
-		case optionLine(line) == "yes":
-			yes = true
-		case optionLine(line) == "no (recommended)":
-			no = true
-		default:
-			return false
-		}
-	}
-	return question && yes && no
-}
-
-// claudeThemeOwnsTail reports whether the last onboarding theme screen in
-// the frame owns the bottom of it: "Let's get started." above the
-// style-choice title, at least one known style option and the "enter to
-// continue" footer owning the frame bottom — as its last line or wrapped
-// over the last two (SOH-811 F1). The frame between the title and the
-// footer is decorative (the preview diff), so only the anchors and the
-// hint-owns-the-bottom rule decide.
-func claudeThemeOwnsTail(lines []string) bool {
-	started := false
-	for _, line := range lines {
-		if strings.Contains(line, "let's get started.") {
-			started = true
-		}
-	}
-	if !started {
-		return false
-	}
-	title := -1
-	for i, line := range lines {
-		if strings.Contains(line, "choose the text style that looks best with your terminal") {
-			title = i
-		}
-	}
-	if title < 0 {
-		return false
-	}
-	hintAt := hintOwnsTail(lines, claudeThemeHint)
-	if hintAt <= title {
-		return false
-	}
-	option := false
-	for i := title + 1; i < hintAt; i++ {
-		switch optionLine(lines[i]) {
-		case "auto (match terminal)", "dark mode", "light mode",
-			"dark mode (colorblind-friendly)", "light mode (colorblind-friendly)",
-			"dark mode (ansi colors only)", "light mode (ansi colors only)":
-			option = true
-		}
-	}
-	return option
 }

@@ -2,22 +2,24 @@ package startup
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 // TestEvaluateAgyTrust pins SOH-811 E2: agy's folder-trust screen ("Do
 // you trust the contents of this project?") refuses with workspace-trust
-// when it owns the tail of the visible frame. The screen is kind-scoped:
-// the line matches agy's "contents of this project" question, not claude's
-// "files in this folder" trust dialog, and a failed read never refuses.
+// when its whole block owns the bottom of the visible frame. The screen is
+// kind-scoped: the anchor matches agy's "contents of this project"
+// question, not claude's "files in this folder" trust dialog, and a failed
+// read never refuses.
 func TestEvaluateAgyTrust(t *testing.T) {
 	fixture, err := os.ReadFile("testdata/agy-folder-trust.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The trust block in scrolled history above a live agy composer: the
-	// tail bound belongs to the composer.
+	// bottom of the frame belongs to the composer.
 	scrollback := string(fixture) +
 		"❯ describe a task\n" +
 		"one more line\n" +
@@ -65,11 +67,11 @@ func dropLastContentLine(screen string) string {
 	return screen
 }
 
-// TestAgyTrustCaptureBlocks pins class variant F1.1 for agy: the real
-// capture blocks while the dialog owns the bottom of the frame — its
-// "↑/↓ Navigate · enter Confirm" hint is the last non-empty line, or is
-// followed only by agy's status row ("auto · <model> · <effort>", the
-// capture's last line). Trailing blank lines are ignored.
+// TestAgyTrustCaptureBlocks pins class variant R.1: the real capture
+// blocks as captured while the dialog owns the bottom of the frame — its
+// "↑/↓ Navigate · enter Confirm" hint is the last line, or is followed
+// only by agy's status row ("auto · <model> · <effort>", the capture's
+// last line, optional). Trailing blank lines are ignored.
 func TestAgyTrustCaptureBlocks(t *testing.T) {
 	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
 	withoutStatus := dropLastContentLine(fixture)
@@ -87,9 +89,9 @@ func TestAgyTrustCaptureBlocks(t *testing.T) {
 	}
 }
 
-// TestAgyTrustComposerAfterCaptureStaysReady pins class variant F1.2 for
-// agy: the capture followed by agy's ready input row means the frame has
-// moved on — not blocked.
+// TestAgyTrustComposerAfterCaptureStaysReady pins the ready-frame guard:
+// the capture followed by agy's ready input row means the frame has moved
+// on — not blocked.
 func TestAgyTrustComposerAfterCaptureStaysReady(t *testing.T) {
 	screen := readSOH811Fixture(t, "agy-folder-trust.txt") + "❯ describe a task\n"
 	if got := EvaluateAgyTrust(screen, true); got.Refuses() {
@@ -97,8 +99,8 @@ func TestAgyTrustComposerAfterCaptureStaysReady(t *testing.T) {
 	}
 }
 
-// TestAgyTrustOutputAfterCaptureStaysReady pins class variant F1.3 for
-// agy: the capture followed by one line of command output — not blocked.
+// TestAgyTrustOutputAfterCaptureStaysReady pins the output guard: the
+// capture followed by one line of command output — not blocked.
 func TestAgyTrustOutputAfterCaptureStaysReady(t *testing.T) {
 	screen := readSOH811Fixture(t, "agy-folder-trust.txt") + "edited src/main.go (42 lines)\n"
 	if got := EvaluateAgyTrust(screen, true); got.Refuses() {
@@ -106,9 +108,9 @@ func TestAgyTrustOutputAfterCaptureStaysReady(t *testing.T) {
 	}
 }
 
-// TestAgyTrustWithoutNoExitStaysReady pins class variant F3.1: the agy
-// trust screen requires BOTH options — "Yes, I trust this folder" and
-// "No, exit". A capture missing "No, exit" is not the complete trust
+// TestAgyTrustWithoutNoExitStaysReady pins the complete-block invariant:
+// the agy trust screen requires BOTH options — "Yes, I trust this folder"
+// and "No, exit". A capture missing "No, exit" is not the complete trust
 // dialog and never blocks.
 func TestAgyTrustWithoutNoExitStaysReady(t *testing.T) {
 	lines := strings.Split(readSOH811Fixture(t, "agy-folder-trust.txt"), "\n")
@@ -126,18 +128,20 @@ func TestAgyTrustWithoutNoExitStaysReady(t *testing.T) {
 	}
 }
 
-// TestAgyTrustWrappedHintBlocks pins class variant F1.3 of the round-2
-// correction (E1): a narrow terminal wraps the navigate/confirm hint over
-// two lines. Joined with one space the last two non-empty lines carry the
-// full hint, so the dialog owns the frame bottom and the spawn refuses —
-// with agy's status row below the hint as well as without it.
+// TestAgyTrustWrappedHintBlocks pins class variant F1.1 and the round-2
+// wrap cases: a narrow terminal wraps the navigate/confirm hint over two
+// lines, possibly mid-word ("Conf"/"irm"). Whitespace only ever changes by
+// the wrap, so every two-line wrap of the hint still refuses — with agy's
+// status row below the hint as well as without it.
 func TestAgyTrustWrappedHintBlocks(t *testing.T) {
 	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
 	withoutStatus := dropLastContentLine(fixture)
+	const hint = "↑/↓ Navigate · enter Confirm"
 	for _, tc := range []struct{ name, screen string }{
-		{"hint wrapped after enter, status row below", strings.Replace(fixture, "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · enter\nConfirm", 1)},
-		{"hint wrapped after the separator, status row below", strings.Replace(fixture, "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate ·\nenter Confirm", 1)},
-		{"hint wrapped after enter, no status row", strings.Replace(withoutStatus, "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · enter\nConfirm", 1)},
+		{"hint wrapped after enter, status row below", replaceOnce(fixture, hint, "↑/↓ Navigate · enter\nConfirm")},
+		{"hint wrapped after the separator, status row below", replaceOnce(fixture, hint, "↑/↓ Navigate ·\nenter Confirm")},
+		{"hint wrapped mid-word, status row below", replaceOnce(fixture, hint, "↑/↓ Navigate · enter Conf\nirm")},
+		{"hint wrapped after enter, no status row", replaceOnce(withoutStatus, hint, "↑/↓ Navigate · enter\nConfirm")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := EvaluateAgyTrust(tc.screen, true)
@@ -148,22 +152,115 @@ func TestAgyTrustWrappedHintBlocks(t *testing.T) {
 	}
 }
 
-// TestAgyTrustTripleWrappedHintStaysReady pins the two-line join boundary
-// of the wrapped-hint rule: a hint split over three lines never joins, so
-// it does not own the frame bottom and the spawn stays ready.
-func TestAgyTrustTripleWrappedHintStaysReady(t *testing.T) {
-	screen := strings.Replace(readSOH811Fixture(t, "agy-folder-trust.txt"), "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate ·\nenter\nConfirm", 1)
-	if got := EvaluateAgyTrust(screen, true); got.Refuses() {
-		t.Fatalf("three-line wrapped hint was refused: %+v", got)
+// TestAgyTrustTripleWrappedHintBlocks pins class variant F1.2: a hint
+// split over three lines is still the same whitespace-free text, so the
+// dialog still refuses.
+func TestAgyTrustTripleWrappedHintBlocks(t *testing.T) {
+	screen := replaceOnce(readSOH811Fixture(t, "agy-folder-trust.txt"), "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate ·\nenter\nConfirm")
+	if got := EvaluateAgyTrust(screen, true); !got.Refuses() || got.Reason != ReasonWorkspaceTrust {
+		t.Fatalf("EvaluateAgyTrust(%q) = %+v, want blocked workspace-trust", screen, got)
 	}
 }
 
-// TestAgyTrustWrappedCaptureWithComposerStaysReady pins class variant
-// F1.4 for the wrapped capture: agy's ready input row after a wrapped
+// TestAgyTrustAnchorWrapsBlock pins class variant F2.1: the wrapped agy
+// question (the anchor) and the wrapped status row are the same
+// whitespace-free text, so the block still parses.
+func TestAgyTrustAnchorWrapsBlock(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	for _, tc := range []struct{ name, screen string }{
+		{"question split", replaceOnce(fixture, "Do you trust the contents of this project?", "Do you trust the contents of this\nproject?")},
+		{"status row split", replaceOnce(fixture, "auto · Gemini Hydrogen · medium", "auto · Gemini Hydrogen ·\nmedium")},
+		{"status row split mid-field", replaceOnce(fixture, "auto · Gemini Hydrogen · medium", "auto · Gemini Hydroge\nn · medium")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateAgyTrust(tc.screen, true)
+			if !got.Refuses() || got.Reason != ReasonWorkspaceTrust {
+				t.Fatalf("EvaluateAgyTrust(%q) = %+v, want blocked workspace-trust", tc.screen, got)
+			}
+		})
+	}
+}
+
+// TestAgyTrustWrappedCaptureWithComposerStaysReady pins the ready-frame
+// guard for the wrapped capture: agy's ready input row after a wrapped
 // trust dialog means the frame has moved on — not blocked.
 func TestAgyTrustWrappedCaptureWithComposerStaysReady(t *testing.T) {
-	screen := strings.Replace(readSOH811Fixture(t, "agy-folder-trust.txt"), "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · enter\nConfirm", 1) + "❯ describe a task\n"
+	screen := replaceOnce(readSOH811Fixture(t, "agy-folder-trust.txt"), "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · enter\nConfirm") + "❯ describe a task\n"
 	if got := EvaluateAgyTrust(screen, true); got.Refuses() {
 		t.Fatalf("EvaluateAgyTrust(%q) = %+v, want observed (input row owns the frame)", screen, got)
 	}
+}
+
+// TestAgyTrustWrapSweep is the SOH-811b E4 sweep for the agy dialog:
+// every wrap point of the hint, of the anchor (the question) and of the
+// status row (every character boundary) still blocks, and the frame that
+// is not the dialog — text between the last dialog line and the hint,
+// output quoting the hint, the whole block followed by any other line —
+// stays ready.
+func TestAgyTrustWrapSweep(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	const hint = "↑/↓ Navigate · enter Confirm"
+	const anchor = "Do you trust the contents of this project?"
+	const status = "auto · Gemini Hydrogen · medium"
+	for _, pt := range runeSplitPoints(hint) {
+		t.Run("hint wrap at "+strconv.Itoa(pt), func(t *testing.T) {
+			assertBlocked(t, EvaluateAgyTrust(replaceOnce(fixture, hint, wrapAt(hint, pt)), true), ReasonWorkspaceTrust)
+		})
+	}
+	for _, pt := range runeSplitPoints(anchor) {
+		t.Run("anchor wrap at "+strconv.Itoa(pt), func(t *testing.T) {
+			assertBlocked(t, EvaluateAgyTrust(replaceOnce(fixture, anchor, wrapAt(anchor, pt)), true), ReasonWorkspaceTrust)
+		})
+	}
+	for _, pt := range runeSplitPoints(status) {
+		t.Run("status row wrap at "+strconv.Itoa(pt), func(t *testing.T) {
+			assertBlocked(t, EvaluateAgyTrust(replaceOnce(fixture, status, wrapAt(status, pt)), true), ReasonWorkspaceTrust)
+		})
+	}
+	// A wrap into three lines: split the hint at two interior rune
+	// boundaries, near the one-third and two-thirds points.
+	ps := runeSplitPoints(hint)
+	third, twoThirds := ps[len(ps)/3], ps[2*len(ps)/3]
+	t.Run("hint wrapped over three lines", func(t *testing.T) {
+		// Insert the later boundary first so the earlier offset stays
+		// valid (the newline shifts every byte after it).
+		assertBlocked(t, EvaluateAgyTrust(replaceOnce(fixture, hint, wrapAt(wrapAt(hint, twoThirds), third)), true), ReasonWorkspaceTrust)
+	})
+	// Text between the last dialog line ("No, exit") and the hint is not
+	// the dialog: the block must parse completely, ending with the hint.
+	t.Run("text before the hint is not the dialog", func(t *testing.T) {
+		var out []string
+		inserted := false
+		for _, line := range strings.Split(fixture, "\n") {
+			if !inserted && strings.Contains(line, hint) {
+				out = append(out, "  edited src/main.go (42 lines)")
+				inserted = true
+			}
+			out = append(out, line)
+		}
+		if !inserted {
+			t.Fatalf("fixture did not contain the hint line")
+		}
+		if got := EvaluateAgyTrust(strings.Join(out, "\n"), true); got.Refuses() {
+			t.Fatalf("EvaluateAgyTrust = %+v, want observed", got)
+		}
+	})
+	// Output quoting the hint, and the whole block followed by any other
+	// line, stay ready (F3.1, F3.2).
+	t.Run("hint quoted in output", func(t *testing.T) {
+		if got := EvaluateAgyTrust(fixture+"output: "+hint+"\n", true); got.Refuses() {
+			t.Fatalf("EvaluateAgyTrust = %+v, want observed", got)
+		}
+	})
+	t.Run("hint quoted in wrapped output", func(t *testing.T) {
+		screen := fixture + "output: ↑/↓ Navigate · enter\nConfirm\n"
+		if got := EvaluateAgyTrust(screen, true); got.Refuses() {
+			t.Fatalf("EvaluateAgyTrust = %+v, want observed", got)
+		}
+	})
+	t.Run("block followed by another line", func(t *testing.T) {
+		if got := EvaluateAgyTrust(fixture+"done\n", true); got.Refuses() {
+			t.Fatalf("EvaluateAgyTrust = %+v, want observed", got)
+		}
+	})
 }

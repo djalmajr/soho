@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
@@ -37,6 +38,11 @@ const soh811ClaudeAPIKeyScreen = `Welcome to Claude Code v2.1.352
   enter to confirm · esc to cancel
 `
 
+// soh811ClaudeThemeScreen is the real capture shape (scout E1, screen 1):
+// the welcome banner, the onboarding theme dialog with all seven style
+// options, the preview diff and the navigate/continue hint owning the
+// frame tail. The whole block must parse — the strict matcher of
+// SOH-811b E1 writes every block from the capture.
 const soh811ClaudeThemeScreen = `Welcome to Claude Code v2.1.352
 
  Let's get started.
@@ -47,8 +53,18 @@ const soh811ClaudeThemeScreen = `Welcome to Claude Code v2.1.352
  ❯ ✔ Auto (match terminal)
      Dark mode
      Light mode
+     Dark mode (colorblind-friendly)
+     Light mode (colorblind-friendly)
+     Dark mode (ANSI colors only)
+     Light mode (ANSI colors only)
 
- ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, World!");
+  2 +  console.log("Hello, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 
  ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
 `
 
@@ -128,6 +144,11 @@ func TestSoh811HcClaudeFirstRun(t *testing.T) {
 			if !strings.Contains(stderr.String(), "the worker's terminal is left open for you") {
 				t.Fatalf("next step does not tell the operator the terminal is left open: %s", stderr)
 			}
+			// SOH-811b F4.1: the hc path never types, so the blocked
+			// message keeps the "no input was sent" claim.
+			if !strings.Contains(stderr.String(), "no input was sent") {
+				t.Fatalf("hc block lost the no-input claim: %s", stderr)
+			}
 			if tc.wantKeyAbsent && (strings.Contains(out.String(), "sk-ant-dummy-soh811") || strings.Contains(stderr.String(), "sk-ant-dummy-soh811")) {
 				t.Fatalf("the screen's key value reached the output: %s", out.String())
 			}
@@ -203,6 +224,11 @@ func TestSoh811HcAgyTrustBlocked(t *testing.T) {
 	if !strings.Contains(stderr.String(), "the worker's terminal is left open for you") {
 		t.Fatalf("next step does not tell the operator the terminal is left open: %s", stderr)
 	}
+	// SOH-811b F4.1: the hc path never types, so the blocked message
+	// keeps the "no input was sent" claim.
+	if !strings.Contains(stderr.String(), "no input was sent") {
+		t.Fatalf("hc block lost the no-input claim: %s", stderr)
+	}
 	for _, call := range calls {
 		switch call.Argv[0] {
 		case "send", "keys":
@@ -243,6 +269,11 @@ func TestSoh811LegacyClaudeApiKeyBlocked(t *testing.T) {
 	}
 	if strings.Contains(out, "sk-ant-dummy-soh811") || strings.Contains(stderr, "sk-ant-dummy-soh811") {
 		t.Fatalf("the screen's key value reached the output: %s", out)
+	}
+	// SOH-811b F4.1: a fresh legacy pane never types, so the blocked
+	// message keeps the "no input was sent" claim.
+	if !strings.Contains(stderr, "no input was sent") || strings.Contains(stderr, "clear-line") {
+		t.Fatalf("fresh legacy pane lost the no-input claim: %s", stderr)
 	}
 	if got := sendKeysCalls(calls); len(got) != 0 {
 		t.Fatalf("sent input: %#v", got)
@@ -428,6 +459,221 @@ func TestSoh811HcWrappedHintsBlock(t *testing.T) {
 			}
 			if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
 				t.Fatalf("missing blocked status: %s", out)
+			}
+			assertSoh811TerminalKeptOpen(t, calls)
+		})
+	}
+}
+
+// TestSoh811LegacyGivenPaneClearLineMessage pins class variant F4.1 on the
+// legacy side: the given-pane path sends the legacy \x15 clear-line before
+// the start (SOH-811 F4), so the blocked message must say that a clear-line
+// character (Ctrl-U) was sent before the assistant started and nothing was
+// typed into the dialog — and must not claim "no input was sent". The fake
+// records the send, which the test asserts too.
+func TestSoh811LegacyGivenPaneClearLineMessage(t *testing.T) {
+	rules := []fakecli.Rule{
+		{Argv: grokScreenRead("worker"), Stdout: soh811ClaudeAPIKeyScreen},
+		{Argv: []string{"pane", "send-text"}, ArgvPrefix: true},
+	}
+	rules = append(rules, freshSpawnRules()...)
+	f := newSpawnFixture(t, rules)
+	configureSpawnFixture(t, &f)
+	if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: claude\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, f.bin, "claude", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.env["TMPDIR"] = f.root
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR", "PATH"} {
+		t.Setenv(key, f.env[key])
+	}
+	code, out, stderr, calls := runCmdSpawn(t, f, []string{"worker", "--pane", "p-given"})
+	if code != 7 {
+		t.Fatalf("exit=%d want=7 stdout=%q stderr=%q", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "a clear-line character (Ctrl-U) was sent before the assistant started and nothing was typed into the dialog") {
+		t.Fatalf("blocked message does not name the clear-line: %s", stderr)
+	}
+	if strings.Contains(stderr, "no input was sent") {
+		t.Fatalf("blocked message still claims no input was sent: %s", stderr)
+	}
+	sent := false
+	for _, call := range calls {
+		if len(call.Argv) >= 4 && call.Argv[0] == "pane" && call.Argv[1] == "send-text" && call.Argv[2] == "p-given" && strings.Contains(call.Argv[3], "\x15") {
+			sent = true
+		}
+	}
+	if !sent {
+		t.Fatalf("the fixture did not record the clear-line send: %+v", calls)
+	}
+}
+
+// TestSoh811LegacyBusyRetryClearLineMessage pins the busy-retry side of
+// class variant F4.1: the retry re-sends the \x15 clear-line before the
+// start, so the blocked message names the clear-line instead of claiming
+// "no input was sent".
+func TestSoh811LegacyBusyRetryClearLineMessage(t *testing.T) {
+	rules := []fakecli.Rule{
+		{Argv: grokScreenRead("worker"), Stdout: soh811ClaudeAPIKeyScreen},
+		{Argv: []string{"pane", "send-text"}, ArgvPrefix: true},
+		{Argv: []string{"agent", "start"}, ArgvPrefix: true, Call: 1, Stderr: `{"error":{"code":"agent_pane_busy","message":"busy"}}`, Code: 1},
+		{Argv: []string{"agent", "start"}, ArgvPrefix: true, Call: 2, Stdout: `{"result":{"started":true}}`},
+	}
+	rules = append(rules, freshSpawnRules()...)
+	f := newSpawnFixture(t, rules)
+	configureSpawnFixture(t, &f)
+	if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: claude\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, f.bin, "claude", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.env["TMPDIR"] = f.root
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR", "PATH"} {
+		t.Setenv(key, f.env[key])
+	}
+	code, out, stderr, calls := runCmdSpawn(t, f, []string{"worker"})
+	if code != 7 {
+		t.Fatalf("exit=%d want=7 stdout=%q stderr=%q", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "a clear-line character (Ctrl-U) was sent before the assistant started and nothing was typed into the dialog") {
+		t.Fatalf("blocked message does not name the clear-line: %s", stderr)
+	}
+	if strings.Contains(stderr, "no input was sent") {
+		t.Fatalf("blocked message still claims no input was sent: %s", stderr)
+	}
+	sent := false
+	for _, call := range calls {
+		if len(call.Argv) >= 4 && call.Argv[0] == "pane" && call.Argv[1] == "send-text" && strings.Contains(call.Argv[3], "\x15") {
+			sent = true
+		}
+	}
+	if !sent {
+		t.Fatalf("the retry did not record the clear-line send: %+v", calls)
+	}
+}
+
+// soh811ScreenRaceRules wires the fake hc reads for the F5.1 interleavings:
+// the first `read t7 --lines 0` call answers `first`, every later one
+// answers `second` (the gate's re-read is the second call; the fallback
+// keeps any extra call on the latest screen).
+func soh811ScreenRaceRules(kind, first, second string) []fakecli.Rule {
+	read := []string{"read", "t7", "--lines", "0", "--json"}
+	return append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", kind, "idle")},
+		fakecli.Rule{Argv: read, Call: 1, Stdout: first},
+		fakecli.Rule{Argv: read, Call: 2, Stdout: second},
+		fakecli.Rule{Argv: read, Stdout: second},
+	)
+}
+
+// TestSoh811AgyScreenRaceDecidesOnSecondRead pins class variant F5.1: the
+// hc agy gate takes a second read about firstRunReadWindow after the
+// start-window read and decides on the second. First read empty, second the
+// trust dialog → blocked; first the dialog, second a composer → ready. The
+// delayed case also proves the gate waited the window.
+func TestSoh811AgyScreenRaceDecidesOnSecondRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		wantCode            int
+		secondFails         bool
+	}{
+		{"delayed trust", "", soh811AgyTrustScreen, 7, false},
+		{"dismissed trust", soh811AgyTrustScreen, "❯ describe a task\n", 0, false},
+		// The first read is the fallback only when the second read fails.
+		{"second read fails falls back to the first", soh811AgyTrustScreen, "", 7, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "agy")
+			first, _ := json.Marshal(map[string]string{"text": tc.first})
+			second, _ := json.Marshal(map[string]string{"text": tc.second})
+			conn := newFakeSpawnRPCConn()
+			seedWorkerExitReceipt(t, conn)
+			rules := soh811ScreenRaceRules("agy", string(first), string(second))
+			if tc.secondFails {
+				// The gate's re-read (call 2) fails; the start-window read
+				// decides.
+				rules = append(rules[:len(rules)-2], fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Call: 2, Code: 1})
+			}
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, conn, nil)
+			elapsed := time.Since(start)
+			code := 0
+			if exit != nil {
+				code = exit.Code
+			}
+			if code != tc.wantCode {
+				t.Fatalf("exit=%d want=%d stderr=%s out=%s", code, tc.wantCode, stderr, out)
+			}
+			if tc.wantCode == 7 {
+				if elapsed < firstRunReadWindow-100*time.Millisecond {
+					t.Fatalf("gate decided without waiting the re-read window: %v", elapsed)
+				}
+				if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
+					t.Fatalf("missing blocked status: %s", out)
+				}
+				if !spawnJSONHasField(t, out.String(), `"reason": "workspace-trust"`) {
+					t.Fatalf("missing workspace-trust reason: %s", out)
+				}
+			} else if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+				t.Fatalf("not ready: %s", out)
+			}
+			assertSoh811TerminalKeptOpen(t, calls)
+		})
+	}
+}
+
+// TestSoh811HcClaudeScreenRaceDecidesOnSecondRead pins E2 for the hc claude
+// gate: both reads belong to the gate, the second decides — an empty first
+// read followed by the API-key dialog blocks, a dialog first followed by a
+// composer stays ready.
+func TestSoh811HcClaudeScreenRaceDecidesOnSecondRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		wantCode            int
+		secondFails         bool
+	}{
+		{"delayed dialog", "", soh811ClaudeAPIKeyScreen, 7, false},
+		{"dismissed dialog", soh811ClaudeAPIKeyScreen, soh811ClaudeComposerScreen, 0, false},
+		// The first read is the fallback only when the second read fails.
+		{"second read fails falls back to the first", soh811ClaudeAPIKeyScreen, "", 7, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "claude")
+			first, _ := json.Marshal(map[string]string{"text": tc.first})
+			second, _ := json.Marshal(map[string]string{"text": tc.second})
+			conn := newFakeSpawnRPCConn()
+			seedWorkerExitReceipt(t, conn)
+			rules := soh811ScreenRaceRules("claude", string(first), string(second))
+			if tc.secondFails {
+				// The gate's re-read (call 2) fails; the first read decides.
+				rules = append(rules[:len(rules)-2], fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Call: 2, Code: 1})
+			}
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, conn, nil)
+			code := 0
+			if exit != nil {
+				code = exit.Code
+			}
+			if code != tc.wantCode {
+				t.Fatalf("exit=%d want=%d stderr=%s out=%s", code, tc.wantCode, stderr, out)
+			}
+			if tc.wantCode == 7 {
+				if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
+					t.Fatalf("missing blocked status: %s", out)
+				}
+				if !spawnJSONHasField(t, out.String(), `"reason": "sign-in-required"`) {
+					t.Fatalf("missing sign-in-required reason: %s", out)
+				}
+			} else if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+				t.Fatalf("not ready: %s", out)
 			}
 			assertSoh811TerminalKeptOpen(t, calls)
 		})
