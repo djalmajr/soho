@@ -459,7 +459,12 @@ func RefreshTargetFor(env platform.Env, cwd string) RefreshTarget {
 	root := platform.ProjectRoot(env, cwd)
 	cache := &setupTracking{}
 	ctx, _ := core.LoadLocalConfigReadOnly(env, cwd)
-	implicitLocal := implicitLocalSetup(root, nil, &ctx, env, cache)
+	// The implicit-local probe asks the root that holds the project config
+	// file (ProjectConfigRoot): in a linked worktree that is the main
+	// checkout, whose tracked .agents/soho.conf decides the setup mode. The
+	// refresh's own instruction target stays this checkout's root: the block
+	// it writes belongs to the checkout being refreshed.
+	implicitLocal := implicitLocalSetup(core.ProjectConfigRoot(env, cwd), nil, &ctx, env, cache)
 	modeLocal := implicitLocal || resolveSetupMode(false, "", &ctx, env, "setup")
 	var dest string
 	if modeLocal {
@@ -555,7 +560,10 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	}
 	implicitLocal := false
 	if !wantProbe && !containsSetupArg(args, "--detect") {
-		implicitLocal = implicitLocalSetup(platform.ProjectRoot(env, cwd), args, ctx, env, cache)
+		// The implicit-local probe asks the root that holds the project config
+		// file (ProjectConfigRoot): in a linked worktree that is the main
+		// checkout, whose tracked .agents/soho.conf decides the setup mode.
+		implicitLocal = implicitLocalSetup(core.ProjectConfigRoot(env, cwd), args, ctx, env, cache)
 		// This refusal must precede migrations, presets and hook writes.
 		refuseImplicitCanonicalSetup(args, ctx, env, cwd, implicitLocal)
 	}
@@ -635,9 +643,14 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	}
 	root := platform.ProjectRoot(env, cwd)
 	// The block, hooks, excludes and preset all land under the project root;
-	// refuse them inside the skill before anything is written.
+	// refuse them inside the skill before anything is written. The project
+	// config write carries the same refusal against its resolved destination
+	// (a config symlink into the skill), before anything is written either.
 	if skill := core.StatePathInSkill(env, root); skill != "" {
 		platform.DieFriction(core.StateInSkillMessage("setup", root, skill), 2)
+	}
+	if skill, path := core.ProjectConfigSkillRefusal(env, cwd); skill != "" {
+		platform.DieFriction(core.StateInSkillMessage("setup", path, skill), 2)
 	}
 	// The argument-only checks come first: --local with --target, --panes,
 	// --lane and --role. Nothing on disk may change before they can refuse.

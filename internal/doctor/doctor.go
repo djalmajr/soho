@@ -216,8 +216,10 @@ func CmdInit(ctx *core.Config, env platform.Env, cwd string) {
 }
 
 func ProjectIsFirstRun(ctx *core.Config, env platform.Env, cwd string) bool {
-	root := platform.ProjectRoot(env, cwd)
-	file := filepath.Join(root, ".agents", "soho.conf")
+	// The first-run answer reads the one resolved project config file
+	// (ProjectConfigPath): in a linked worktree the main checkout's file,
+	// the same file the project layer loads.
+	file := core.ProjectConfigPath(env, cwd)
 	if raw, e := platform.ReadTextFile(file); e == nil {
 		for _, line := range strings.Split(raw, "\n") {
 			line = inlineComment.ReplaceAllString(line, "")
@@ -290,6 +292,12 @@ func doctorFix(where, panes string, ctx *core.Config, env platform.Env, cwd stri
 		root := platform.ProjectRoot(env, cwd)
 		if skill := core.StatePathInSkill(env, root); skill != "" {
 			platform.DieFriction(core.StateInSkillMessage("doctor --fix", root, skill), 2)
+		}
+		// The project config write carries the same refusal against its
+		// resolved destination (a config symlink into the skill), before any
+		// file or herdr call.
+		if skill, path := core.ProjectConfigSkillRefusal(env, cwd); skill != "" {
+			platform.DieFriction(core.StateInSkillMessage("doctor --fix", path, skill), 2)
 		}
 	}
 	dest := core.ConfigFileFor(where, env, cwd)
