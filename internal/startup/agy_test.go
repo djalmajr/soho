@@ -322,6 +322,21 @@ func TestAgyTrustStatusWrapBoundary(t *testing.T) {
 			assertBlocked(t, EvaluateAgyTrust(strings.Replace(fixture, status, wrapAt(status, pt), 1), true), ReasonWorkspaceTrust)
 		}
 	})
+	t.Run("wrap inside the right-aligned indentation blocks", func(t *testing.T) {
+		// SOH-811b review round 2 F1: the capture right-aligns the row; a
+		// narrow terminal can wrap inside that indentation, leaving a
+		// whitespace-only fragment above the row.
+		for _, pad := range []string{" ", "   ", "\t "} {
+			assertBlocked(t, EvaluateAgyTrust(strings.Replace(fixture, status, pad+"\n"+status, 1), true), ReasonWorkspaceTrust)
+		}
+	})
+	t.Run("whitespace fragment plus a wrapped row stays ready", func(t *testing.T) {
+		// The two-line bound counts raw lines: an indentation fragment and a
+		// row wrapped in two make three.
+		if got := EvaluateAgyTrust(strings.Replace(fixture, status, "   \n"+wrapAt(status, 19), 1), true); got.Refuses() {
+			t.Fatalf("EvaluateAgyTrust(indent fragment + two-line row) = %+v, want observed", got)
+		}
+	})
 	t.Run("three-line wrap stays ready", func(t *testing.T) {
 		// Insert the later boundary first so the earlier offset stays valid.
 		three := wrapAt(wrapAt(status, 19), 5)

@@ -98,8 +98,9 @@ func EvaluateAgyTrust(screen string, screenOK bool) Evaluation {
 // them as --effort), so the row shows low, medium or high. A narrow
 // terminal wraps the row over at most two lines (SOH-811b correction
 // F3.3, [boundary]): the wrap only changes whitespace, so the two
-// fragments rejoin into the same shape; three or more lines, a blank line,
-// a box-only line or any other content below the hint stays rejected.
+// fragments rejoin into the same shape; three or more raw lines, a box-only line or any other content below
+// the hint stays rejected; a whitespace-only fragment within the two lines
+// is the wrapped indentation of the right-aligned row.
 var agyStatusTailShape = regexp.MustCompile(`^auto·[^·❯>]+·(low|medium|high)$`)
 
 func agyStatusTail(tail []string) bool {
@@ -108,11 +109,10 @@ func agyStatusTail(tail []string) bool {
 	}
 	var b strings.Builder
 	for _, line := range tail {
-		line = stripWhitespace(text.ASCIILower(line))
-		if line == "" {
-			return false
-		}
-		b.WriteString(line)
+		// A whitespace-only fragment is a wrap inside the row's right-aligned
+		// indentation (SOH-811b review round 2 F1); the raw-line bound above
+		// still counts it.
+		b.WriteString(stripWhitespace(text.ASCIILower(line)))
 	}
 	return agyStatusTailShape.MatchString(b.String())
 }
