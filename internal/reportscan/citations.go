@@ -23,14 +23,10 @@ type Citation struct {
 // Citations parses every backticked file:line claim of a report, in report
 // order. A span is a citation when its path is a tree-relative file path
 // (the same rule as an explicit evidence reference: no leading slash, no
-// "..", "." or ".git" component, no backslash or colon), the path carries
-// no whitespace (a space or a tab anywhere in the path part, leading or
-// trailing included, marks the span a command rather than a citation of
-// its last word: a backticked `go test ./x -run Y foo.go:12` is not a
-// citation of foo.go), and the part after the final colon is a bare
-// positive decimal or a positive decimal range with end >= start. Absolute
-// paths and parent-relative paths are outside the worktree and are
-// ignored, never read. Spans inside fenced
+// "..", "." or ".git" component, no backslash or colon) and the part
+// after the final colon is a bare positive decimal or a positive decimal
+// range with end >= start. Absolute paths and parent-relative paths are
+// outside the worktree and are ignored, never read. Spans inside fenced
 // code or HTML comments (including a comment that opens and closes on
 // the citation's own line) are ignored, and so are the explicit
 // Test/Mutation reference entries, which the evidence audit already
@@ -163,21 +159,13 @@ func backtickSpans(line string) []string {
 
 // parseCitation parses one backtick span as `path:line` or
 // `path:start-end`. Anything else — a bare word, a URL, a host:port, a
-// command whose path part carries whitespace (SOH-804), a range spelled
-// backwards — is not a citation.
+// range spelled backwards — is not a citation.
 func parseCitation(span string) (Citation, bool) {
 	colon := strings.LastIndexByte(span, ':')
 	if colon <= 0 || colon == len(span)-1 {
 		return Citation{}, false
 	}
 	path, spec := span[:colon], span[colon+1:]
-	// SOH-804 stage 2: a path part carrying whitespace is a backticked
-	// command, not a citation of its last word. The check lives here, not
-	// in the shared validEvidencePath, which the explicit evidence
-	// references keep unchanged.
-	if strings.ContainsAny(path, " \t") {
-		return Citation{}, false
-	}
 	if !validEvidencePath(path) {
 		return Citation{}, false
 	}

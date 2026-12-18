@@ -431,3 +431,45 @@ func TestSoh804ListingAttemptedOncePerCallOnSuccess(t *testing.T) {
 		t.Fatalf("git ls-files calls = %d, want 1: the listing is cached for the call", len(calls))
 	}
 }
+
+// TestSoh804SpacedPathsResolveOrCommandSilence: SOH-804 stage 2
+// correction F1 — the whitespace rule lives in the consumer, not the
+// parser: a real tracked file whose path carries a space keeps every
+// check (an existing line is silent, a line past the end warns), while a
+// backticked command whose path part carries whitespace stays silent once
+// every resolution (root lookup, bases, tracked suffix) has failed. The
+// [boundary] marker: leading and trailing spaces and tabs count as
+// whitespace too.
+func TestSoh804SpacedPathsResolveOrCommandSilence(t *testing.T) {
+	t.Run("F1_1_real_spaced_file_in_range", func(t *testing.T) {
+		root := soh804Repo(t, map[string]string{"dir with space/file name.go": "one\ntwo\nthree\n"})
+		text := "# Report\n\n- real `dir with space/file name.go:2`.\n"
+		if got := CitationWarnings("worker", text, root); len(got) != 0 {
+			t.Fatalf("warnings = %v, want none: a real tracked file with spaces keeps its in-range citation", got)
+		}
+	})
+	t.Run("F1_2_real_spaced_file_past_end", func(t *testing.T) {
+		root := soh804Repo(t, map[string]string{"dir with space/file name.go": "one\ntwo\nthree\n"})
+		text := "# Report\n\n- past `dir with space/file name.go:9`.\n"
+		got := CitationWarnings("worker", text, root)
+		if len(got) != 1 || !strings.Contains(got[0].Message, "past the end of 'dir with space/file name.go' (3 lines)") {
+			t.Fatalf("warnings = %v, want one past-the-end warning for the real spaced file", got)
+		}
+	})
+	t.Run("F1_3_command_span_stays_silent", func(t *testing.T) {
+		root := soh804Repo(t, map[string]string{"internal/wait/loop.go": soh783Lines(5)})
+		text := "# Report\n\n" +
+			"- command `go test ./x -run Y foo.go:12` and `go test -run Y foo.go:12` and edges ` a.go:2`, `b.go :3` and `go\tbuild\tfoo.go:5`.\n"
+		if got := CitationWarnings("worker", text, root); len(got) != 0 {
+			t.Fatalf("warnings = %v, want none: a command span is not a citation of its last word", got)
+		}
+	})
+	t.Run("F1_4_plain_missing_path_keeps_warning", func(t *testing.T) {
+		root := soh804Repo(t, map[string]string{"internal/wait/loop.go": soh783Lines(5)})
+		text := "# Report\n\n- missing `nope/missing.go:1`.\n"
+		got := CitationWarnings("worker", text, root)
+		if len(got) != 1 || !strings.Contains(got[0].Message, "but that is not a file in the worktree") {
+			t.Fatalf("warnings = %v, want today's not-a-file warning for a plain missing path", got)
+		}
+	})
+}
