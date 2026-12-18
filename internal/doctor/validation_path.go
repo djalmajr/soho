@@ -166,7 +166,7 @@ func workerValidationEnv(ctx *core.Config, env platform.Env) (platform.Env, bool
 // memo cannot be shared with the three setup checks because the call site
 // lives outside this file, so the decision is recomputed here.
 func validationPathLocalSetup(ctx *core.Config, env platform.Env, cwd string) bool {
-	root := platform.ProjectRoot(env, cwd)
+	root := core.ProjectConfigRoot(env, cwd)
 	return core.Cfg(ctx, "setup_target", "canonical", env) == "local" || setupcmd.ImplicitLocalSetupInEffect(root, ctx, env)
 }
 
