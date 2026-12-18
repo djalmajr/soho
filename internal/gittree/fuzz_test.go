@@ -174,6 +174,12 @@ func checkOwnedSectionLines(t *testing.T, lines []string) {
 		if oracle[i] && kept[i] != "" {
 			t.Errorf("fenced line %d leaked into the section output: %q", i+1, kept[i])
 		}
+		// Both directions (SOH-824 review round 2 F1): a line the oracle
+		// reads as outside any fence must not be masked, so a mask that
+		// hides too much fails as surely as one that hides too little.
+		if mask[i] != oracle[i] {
+			t.Errorf("line %d: fence mask=%t, independent oracle=%t: %q", i+1, mask[i], oracle[i], lines[i])
+		}
 	}
 }
 
