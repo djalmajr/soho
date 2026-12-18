@@ -332,6 +332,13 @@ func TestFindingMarksCommentSpanBoundary(t *testing.T) {
 		// heading of the line.
 		{"a comment before a bare heading is not a heading", "<!-- note --> " + heading, 1, []int{}},
 		{"two comments before a bare heading are not a heading", "<!-- a --> <!-- b --> " + heading, 1, []int{}},
+		// SOH-816 review round 3 F1: a carried comment that closes before a
+		// bare heading still masks its prefix, and a second comment that
+		// opens on a closing line stays open.
+		{"a carried close before a bare heading is not a heading", "<!--\n--> " + heading, 1, []int{}},
+		{"a carried close with no space before a bare heading is not a heading", "<!--\n-->" + heading, 1, []int{}},
+		{"a second unclosed comment after a closed one hides the next line", "<!-- a --> <!-- b\n" + heading + "-->\n", 1, []int{}},
+		{"a second unclosed comment after a carried close hides the next line", "<!--\n--> <!-- b\n" + heading + "-->\n", 1, []int{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

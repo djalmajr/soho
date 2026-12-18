@@ -359,10 +359,10 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 		// The comment hides only its own span: what follows its close on
 		// this line is visible again, and the line stays hidden when the
 		// comment runs past it.
-		w.scanLine = commentMaskedLine(raw, true)
-		if strings.Contains(raw, "-->") {
-			w.inComment = false
-		}
+		// One span transition gives both the masked line and the comment
+		// state after it (SOH-816 review round 3 F1): a later "<!--" on the
+		// closing line can open a new comment.
+		w.scanLine, w.inComment = commentSpan(raw, true)
 		return w.section, true
 	}
 	if open := fenceOpen.FindStringSubmatch(raw); !w.inFence && open != nil {
@@ -375,11 +375,8 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 		}
 		return w.section, false
 	}
-	if at := strings.Index(raw, "<!--"); at >= 0 && !strings.Contains(raw[at+4:], "-->") {
-		w.inComment = true
-	}
 	line := strings.TrimRight(raw, "\r")
-	w.scanLine = commentMaskedLine(line, false)
+	w.scanLine, w.inComment = commentSpan(line, false)
 	if strings.TrimSpace(line) == "" {
 		w.inListItem = false
 		return w.section, true
@@ -427,8 +424,18 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 // is hidden too. A stray "-->" with no open comment is literal text, and so
 // is a "<!--" the fence rules never reach: the walker's own comment rule.
 func commentMaskedLine(line string, inComment bool) string {
+	masked, _ := commentSpan(line, inComment)
+	return masked
+}
+
+// commentSpan is commentMaskedLine plus the comment state at the end of the
+// line: true when a comment is still open. Every hidden span, including the
+// carried prefix up to its close, is replaced by behaviorHidden, so text
+// after a carried close never starts the scanned line (SOH-816 review round
+// 3 F1).
+func commentSpan(line string, inComment bool) (string, bool) {
 	if !inComment && !strings.Contains(line, "<!--") {
-		return line
+		return line, false
 	}
 	var out strings.Builder
 	out.Grow(len(line))
@@ -438,8 +445,9 @@ func commentMaskedLine(line string, inComment bool) string {
 			end := strings.Index(line[i:], "-->")
 			if end < 0 {
 				out.WriteString(strings.Repeat(string(rune(behaviorHidden)), len(line)-i))
-				return out.String()
+				return out.String(), true
 			}
+			out.WriteString(strings.Repeat(string(rune(behaviorHidden)), end+3))
 			i += end + 3
 			hidden = false
 			continue
@@ -447,19 +455,19 @@ func commentMaskedLine(line string, inComment bool) string {
 		open := strings.Index(line[i:], "<!--")
 		if open < 0 {
 			out.WriteString(line[i:])
-			return out.String()
+			return out.String(), false
 		}
 		open += i
 		out.WriteString(line[i:open])
 		close := strings.Index(line[open+4:], "-->")
 		if close < 0 {
 			out.WriteString(strings.Repeat(string(rune(behaviorHidden)), len(line)-open))
-			return out.String()
+			return out.String(), true
 		}
 		i = open + 4 + close + 3
 		out.WriteString(strings.Repeat(string(rune(behaviorHidden)), i-open))
 	}
-	return out.String()
+	return out.String(), false
 }
 
 // OutsideRuledOutFlags reports, for each line of strings.Split(text, "\n"),
