@@ -643,3 +643,20 @@ func TestFreshLaunchCannotAdoptOtherLaunchIdentity(t *testing.T) {
 		t.Fatalf("outcome=%v err=%v, want unavailable for fresh launch", outcome, err)
 	}
 }
+
+// SOH-810 point fix (third review F2): a refused receipt read with an
+// already-expired context stays a refusal, never a deadline, so release
+// reports Pi's refusal and does not retry.
+func TestRefusedReceiptAtExpiredContextIsRefused(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
+	l := newLaunch(t)
+	id := testIdentity(l)
+	reqID := "refused-at-expiry"
+	writeRecordFile(t, filepath.Join(l.Dir, receiptFileName), testReceipt(id, reqID, stateRefused))
+
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if got := awaitReceipt(expired, l.Dir, id, reqID); got != OutcomeRefused {
+		t.Fatalf("outcome = %v, want refused for a refused receipt read after expiry", got)
+	}
+}
