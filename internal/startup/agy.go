@@ -96,15 +96,21 @@ func EvaluateAgyTrust(screen string, screenOK bool) Evaluation {
 // pins them in internal/kinds (EffortRank low/medium/high/xhigh/max, and
 // agy's ceiling KindEffortCeiling("agy") is "high", KindEffortArgs passes
 // them as --effort), so the row shows low, medium or high. A narrow
-// terminal wraps the row over at most two lines (SOH-811b correction
-// F3.3, [boundary]): the wrap only changes whitespace, so the two
-// fragments rejoin into the same shape; three or more raw lines, a box-only line or any other content below
+// terminal wraps the row over several lines: the wrap only changes
+// whitespace, so the fragments rejoin into the same shape; three or more raw lines, a box-only line or any other content below
 // the hint stays rejected; a whitespace-only fragment within the two lines
 // is the wrapped indentation of the right-aligned row.
 var agyStatusTailShape = regexp.MustCompile(`^auto·[^·❯>]+·(low|medium|high)$`)
 
+// agyStatusTailMaxLines bounds the raw lines read below the hint: the
+// 31-rune row wrapped at a ten-column terminal, plus indentation fragments.
+const agyStatusTailMaxLines = 8
+
 func agyStatusTail(tail []string) bool {
-	if len(tail) > 2 {
+	// A wrapped row joins whatever the terminal width makes of it (SOH-811b
+	// review round 3 F1); the exact shape below still rejects any other
+	// trailing output. The bound only keeps a tall tail from being read.
+	if len(tail) > agyStatusTailMaxLines {
 		return false
 	}
 	var b strings.Builder

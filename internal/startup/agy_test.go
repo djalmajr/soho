@@ -330,18 +330,21 @@ func TestAgyTrustStatusWrapBoundary(t *testing.T) {
 			assertBlocked(t, EvaluateAgyTrust(strings.Replace(fixture, status, pad+"\n"+status, 1), true), ReasonWorkspaceTrust)
 		}
 	})
-	t.Run("whitespace fragment plus a wrapped row stays ready", func(t *testing.T) {
-		// The two-line bound counts raw lines: an indentation fragment and a
-		// row wrapped in two make three.
-		if got := EvaluateAgyTrust(strings.Replace(fixture, status, "   \n"+wrapAt(status, 19), 1), true); got.Refuses() {
-			t.Fatalf("EvaluateAgyTrust(indent fragment + two-line row) = %+v, want observed", got)
+	t.Run("whitespace fragment plus a wrapped row blocks", func(t *testing.T) {
+		// SOH-811b review round 3 F1: an indentation fragment and a row
+		// wrapped in two are still the status row.
+		assertBlocked(t, EvaluateAgyTrust(strings.Replace(fixture, status, "   \n"+wrapAt(status, 19), 1), true), ReasonWorkspaceTrust)
+	})
+	t.Run("output among the wrapped fragments stays ready", func(t *testing.T) {
+		for _, tail := range []string{wrapAt(status, 19) + "\nok", "ok\n" + wrapAt(status, 19), wrapAt(status, 19) + "\n────"} {
+			if got := EvaluateAgyTrust(strings.Replace(fixture, status, tail, 1), true); got.Refuses() {
+				t.Fatalf("EvaluateAgyTrust(%q) = %+v, want observed", tail, got)
+			}
 		}
 	})
-	t.Run("three-line wrap stays ready", func(t *testing.T) {
+	t.Run("three-line wrap blocks", func(t *testing.T) {
 		// Insert the later boundary first so the earlier offset stays valid.
 		three := wrapAt(wrapAt(status, 19), 5)
-		if got := EvaluateAgyTrust(strings.Replace(fixture, status, three, 1), true); got.Refuses() {
-			t.Fatalf("EvaluateAgyTrust(three-line status wrap) = %+v, want observed (at most two lines join)", got)
-		}
+		assertBlocked(t, EvaluateAgyTrust(strings.Replace(fixture, status, three, 1), true), ReasonWorkspaceTrust)
 	})
 }
