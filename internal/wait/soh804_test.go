@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // soh804Repo writes the fixture files and turns root into a Git repository
@@ -311,5 +312,122 @@ func TestSoh804AmbiguityPerCitationInOneCall(t *testing.T) {
 		if !strings.Contains(w.Message, "which matches several files in the worktree (one/shared.go, two/shared.go)") {
 			t.Fatalf("warning %q lacks the candidates", w.Message)
 		}
+	}
+}
+
+// TestSoh804SkippedShapesCheckRealRootFiles: SOH-804 correction F1 — the
+// skip rules apply only after the direct root lookup failed to resolve a
+// regular file. A real tracked file under node_modules/ or under a
+// literal `…/` or `.../` component that resolves at the root keeps its
+// span check (a line past its end warns), while the same shapes that do
+// not resolve at the root stay silent as today — the [boundary] marker:
+// an ellipsis prefix never resolves as written (the ellipsis is only a
+// character when no such directory exists), and the skip still applies
+// to it.
+func TestSoh804SkippedShapesCheckRealRootFiles(t *testing.T) {
+	t.Run("node_modules", func(t *testing.T) {
+		root := soh804Repo(t, map[string]string{"node_modules/owned.go": "one\ntwo\n"})
+		got := CitationWarnings("worker", "# Report\n\n- real `node_modules/owned.go:3`.\n", root)
+		if len(got) != 1 || !strings.Contains(got[0].Message, "past the end of 'node_modules/owned.go' (2 lines)") {
+			t.Fatalf("warnings = %v, want one past-end warning for the real tracked file", got)
+		}
+	})
+	t.Run("unicode_ellipsis", func(t *testing.T) {
+		root := soh804Repo(t, map[string]string{"…/owned.go": "one\ntwo\n"})
+		got := CitationWarnings("worker", "# Report\n\n- real `…/owned.go:3`.\n", root)
+		if len(got) != 1 || !strings.Contains(got[0].Message, "past the end of '…/owned.go' (2 lines)") {
+			t.Fatalf("warnings = %v, want one past-end warning for the real tracked file", got)
+		}
+	})
+	t.Run("three_dots", func(t *testing.T) {
+		root := soh804Repo(t, map[string]string{".../owned.go": "one\ntwo\n"})
+		got := CitationWarnings("worker", "# Report\n\n- real `.../owned.go:3`.\n", root)
+		if len(got) != 1 || !strings.Contains(got[0].Message, "past the end of '.../owned.go' (2 lines)") {
+			t.Fatalf("warnings = %v, want one past-end warning for the real tracked file", got)
+		}
+	})
+	t.Run("unresolved stays silent", func(t *testing.T) {
+		root := soh804Repo(t, map[string]string{"internal/wait/loop.go": soh783Lines(5)})
+		text := "# Report\n\n" +
+			"- deps `node_modules/ghost/index.ts:9` and elided `…/x.go:12`, `.../y.go:3`.\n"
+		if got := CitationWarnings("worker", text, root); len(got) != 0 {
+			t.Fatalf("warnings = %v, want none: the skip shapes resolve to no file at the root and stay silent", got)
+		}
+	})
+}
+
+// TestSoh804FailedListingAttemptedOncePerCall: SOH-804 correction F2 — a
+// failed `git ls-files` is cached for the rest of the call: two
+// unresolved citations in a non-Git root earn today's two warnings from
+// exactly one listing attempt. gittree.TrackedFiles has no seam and the
+// package is outside this slice's Owned files, so the count is the
+// observable effect: a fakecli fake `git` (failing every call, as a
+// non-Git root fails the real one) on the test's PATH, whose call log
+// records each attempt. The fixture points HOME, USERPROFILE,
+// XDG_CONFIG_HOME and TMPDIR at private dirs, like the package's other
+// fake-CLI tests.
+func TestSoh804FailedListingAttemptedOncePerCall(t *testing.T) {
+	bin := t.TempDir()
+	home := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR"} {
+		t.Setenv(key, home)
+	}
+	if _, err := fakecli.Install(t, bin, "git", []fakecli.Rule{{AnyArgs: true, Code: 128}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SOHO_FAKECLI_CONFIG", bin)
+	t.Setenv("PATH", bin)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("one\ntwo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	text := "# Report\n\n- first `gone.go:1`, second `lost.go:2`.\n"
+	got := CitationWarnings("worker", text, root)
+	if len(got) != 2 {
+		t.Fatalf("warnings = %v, want 2 (both citations keep the fallback warning)", got)
+	}
+	calls, err := fakecli.ReadCalls(filepath.Join(bin, "git.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("git ls-files calls = %d, want 1: a failed listing is cached for the call", len(calls))
+	}
+	if argv := strings.Join(calls[0].Argv, " "); !strings.Contains(argv, "ls-files") {
+		t.Fatalf("the single call argv = %q, want the ls-files listing", argv)
+	}
+}
+
+// TestSoh804ListingAttemptedOncePerCallOnSuccess: the [lifetime] marker's
+// other half — one listing attempt per call on success too: three
+// citations that all need the tracked index (two suffix-resolved, one
+// unmatched) still list the tree exactly once, through the same fakecli
+// fake `git` counting mechanism as the failure test.
+func TestSoh804ListingAttemptedOncePerCallOnSuccess(t *testing.T) {
+	bin := t.TempDir()
+	home := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR"} {
+		t.Setenv(key, home)
+	}
+	rules := []fakecli.Rule{{AnyArgs: true, StdoutBytes: []byte("pkg/a.go\x00pkg/b.go\x00")}}
+	if _, err := fakecli.Install(t, bin, "git", rules); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SOHO_FAKECLI_CONFIG", bin)
+	t.Setenv("PATH", bin)
+	root := t.TempDir()
+	soh804Write(t, root, "pkg/a.go", "one\n")
+	soh804Write(t, root, "pkg/b.go", "one\ntwo\n")
+	text := "# Report\n\n- first `a.go:1`, second `b.go:2`, ghost `ghost.go:1`.\n"
+	got := CitationWarnings("worker", text, root)
+	if len(got) != 1 || !strings.Contains(got[0].Message, "`ghost.go:1`") {
+		t.Fatalf("warnings = %v, want exactly the unmatched ghost citation", got)
+	}
+	calls, err := fakecli.ReadCalls(filepath.Join(bin, "git.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("git ls-files calls = %d, want 1: the listing is cached for the call", len(calls))
 	}
 }

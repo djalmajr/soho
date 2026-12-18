@@ -191,9 +191,15 @@ func procWarningName(name string) string {
 // citation path or ends with `/` + it) resolves the citation and keeps
 // the span check against the resolved file, two or more matches earn
 // one ambiguity warning naming up to 3 candidates, and zero keep the
-// warning. Citations under a `node_modules` component or elided with a
-// leading `…/` or `.../` are skipped entirely. A failing `git ls-files`
-// behaves as today: the warning stands, never a crash. Citations
+// warning. A citation that is not a regular file at the worktree root is
+// then skipped entirely when it sits under a `node_modules` component or
+// is elided with a leading `…/` or `.../` (SOH-804 correction F1: the
+// skip applies only after the direct root lookup has failed, so a real
+// tracked file under those shapes keeps every check it had). A failing
+// `git ls-files` behaves as today: the warning stands, never a crash,
+// and the failed listing is cached for the rest of the call
+// (correction F2: at most one listing attempt per call, success or
+// failure). Citations
 // inside fenced code and paths outside the worktree never reach the
 // check, and every read stays inside root (an os.Root handle plus the
 // parser's tree-relative path rule and the bases' own validation), so
@@ -213,11 +219,16 @@ func CitationWarnings(agent, text, root string, bases ...string) []ReportWarning
 	tracked := citationTrackedIndex{root: root}
 	out := []ReportWarning{}
 	for _, cit := range citations {
-		if citationSkipped(cit.Path) {
-			continue
-		}
 		lines, regular, ok := citationFileLines(handle, cit.Path)
 		if !ok || !regular {
+			// SOH-804 correction F1: the skip rules (dependency
+			// trees, elided prefixes) apply only after the direct
+			// root lookup has failed to resolve a regular file —
+			// a real file under node_modules/ or under a literal
+			// `…/` or `.../` component keeps its checks above.
+			if citationSkipped(cit.Path) {
+				continue
+			}
 			// An extensionless token that resolves to no file and
 			// carries no dot or slash (localhost:8080, host:22) is
 			// not a citation claim; one that does resolve was
@@ -445,18 +456,23 @@ func citationResolvesInBase(root *os.Root, name string, bases []string) (string,
 // tracked files (SOH-804): the first suffix lookup lists the tree with
 // gittree.TrackedFiles (`git ls-files`, argv only, a timeout and the
 // cleaned Git environment), and every later lookup of the same call
-// reuses it. When git cannot list the tree the index stays empty and
-// listed is false, so resolution abstains and the caller keeps today's
-// warning.
+// reuses it. The attempt is cached whether it succeeded or failed
+// (SOH-804 correction F2): when git cannot list the tree the index stays
+// empty and listed is false, so resolution abstains, the caller keeps
+// today's warning, and a later unresolved citation of the same call does
+// not call git again.
 type citationTrackedIndex struct {
-	root   string
-	files  []string
-	listed bool
+	root      string
+	files     []string
+	listed    bool
+	attempted bool
 }
 
-// load lists the tracked files at most once per call.
+// load lists the tracked files at most once per call, success or failure
+// alike (SOH-804 correction F2).
 func (idx *citationTrackedIndex) load() ([]string, bool) {
-	if !idx.listed {
+	if !idx.attempted {
+		idx.attempted = true
 		idx.files, idx.listed = gittree.TrackedFiles(platform.EnvFromOS(), idx.root)
 		if !idx.listed {
 			idx.files = nil
@@ -494,7 +510,12 @@ func citationCandidatePreview(matches []string) string {
 // citationSkipped reports whether SOH-804 skips the citation entirely:
 // an empty path, a path under a `node_modules` component (dependency
 // code is not the report's claim), or a path elided with a leading
-// ellipsis (`…/x.go`, `.../x.go`), which never names a tree path.
+// ellipsis (`…/x.go`, `.../x.go`), which never names a tree path. The
+// caller applies it only after the direct root lookup has failed to
+// resolve a regular file (SOH-804 correction F1), so a real file under
+// these shapes is still checked; an elided prefix that does name a real
+// file at the root (the ellipsis is only a character in a directory
+// name) is checked too, and one that resolves to nothing stays silent.
 func citationSkipped(path string) bool {
 	if path == "" {
 		return true
