@@ -3,6 +3,7 @@ package startup
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/text"
 )
@@ -97,28 +98,30 @@ func EvaluateAgyTrust(screen string, screenOK bool) Evaluation {
 // agy's ceiling KindEffortCeiling("agy") is "high", KindEffortArgs passes
 // them as --effort), so the row shows low, medium or high. A narrow
 // terminal wraps the row over several lines: the wrap only changes
-// whitespace, so the fragments rejoin into the same shape; three or more raw lines, a box-only line or any other content below
-// the hint stays rejected; a whitespace-only fragment within the two lines
-// is the wrapped indentation of the right-aligned row.
+// whitespace, so the fragments rejoin into the same shape; a box-only line or any
+// other content below the hint stays rejected; whitespace-only fragments are the wrapped
+// indentation of the right-aligned row.
 var agyStatusTailShape = regexp.MustCompile(`^auto·[^·❯>]+·(low|medium|high)$`)
 
-// agyStatusTailMaxLines bounds the raw lines read below the hint: the
-// 31-rune row wrapped at a ten-column terminal, plus indentation fragments.
-const agyStatusTailMaxLines = 8
+// agyStatusTailMaxRunes bounds the joined status text, not the raw lines: a
+// narrow terminal wraps the right-aligned row (indentation included) over
+// any number of lines, and the frame read already bounds how many there are
+// (SOH-811c). The row itself is about 31 runes; a model name stays far below
+// the bound.
+const agyStatusTailMaxRunes = 256
 
 func agyStatusTail(tail []string) bool {
-	// A wrapped row joins whatever the terminal width makes of it (SOH-811b
-	// review round 3 F1); the exact shape below still rejects any other
-	// trailing output. The bound only keeps a tall tail from being read.
-	if len(tail) > agyStatusTailMaxLines {
-		return false
-	}
+	// A wrapped row joins whatever the terminal width makes of it; the exact
+	// shape below still rejects any other trailing output.
 	var b strings.Builder
 	for _, line := range tail {
 		// A whitespace-only fragment is a wrap inside the row's right-aligned
-		// indentation (SOH-811b review round 2 F1); the raw-line bound above
-		// still counts it.
+		// indentation (SOH-811b review round 2 F1).
 		b.WriteString(stripWhitespace(text.ASCIILower(line)))
 	}
-	return agyStatusTailShape.MatchString(b.String())
+	joined := b.String()
+	if utf8.RuneCountInString(joined) > agyStatusTailMaxRunes {
+		return false
+	}
+	return agyStatusTailShape.MatchString(joined)
 }

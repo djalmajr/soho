@@ -348,3 +348,43 @@ func TestAgyTrustStatusWrapBoundary(t *testing.T) {
 		assertBlocked(t, EvaluateAgyTrust(strings.Replace(fixture, status, three, 1), true), ReasonWorkspaceTrust)
 	})
 }
+
+// TestAgyTrustStatusWrapAnyWidth is SOH-811c: the right-aligned status row,
+// indentation included, wrapped at any terminal width still blocks, while a
+// word among the fragments stays ready. The bound is on the joined text, not
+// on the raw lines.
+func TestAgyTrustStatusWrapAnyWidth(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	const status = "auto · Gemini Hydrogen · medium"
+	var row string
+	for _, line := range strings.Split(fixture, "\n") {
+		if strings.Contains(line, status) {
+			row = line
+		}
+	}
+	if row == "" {
+		t.Fatal("the capture has no status row")
+	}
+	wrapCols := func(line string, cols int) string {
+		runes := []rune(line)
+		var parts []string
+		for len(runes) > cols {
+			parts = append(parts, string(runes[:cols]))
+			runes = runes[cols:]
+		}
+		parts = append(parts, string(runes))
+		return strings.Join(parts, "\n")
+	}
+	for _, cols := range []int{4, 10, 20, 33} {
+		wrapped := wrapCols(row, cols)
+		assertBlocked(t, EvaluateAgyTrust(strings.Replace(fixture, row, wrapped, 1), true), ReasonWorkspaceTrust)
+		withWord := wrapped + "\nok"
+		if got := EvaluateAgyTrust(strings.Replace(fixture, row, withWord, 1), true); got.Refuses() {
+			t.Fatalf("cols %d + trailing word: %+v, want observed", cols, got)
+		}
+	}
+	long := "auto · " + strings.Repeat("G", agyStatusTailMaxRunes) + " · medium"
+	if got := EvaluateAgyTrust(strings.Replace(fixture, status, long, 1), true); got.Refuses() {
+		t.Fatalf("a status text over the rune bound must not block: %+v", got)
+	}
+}
