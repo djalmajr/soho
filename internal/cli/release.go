@@ -67,6 +67,16 @@ func piCloseBounds(env platform.Env) (deadline, poll time.Duration) {
 	return deadline, poll
 }
 
+// piCloseRequest issues one managed Pi shutdown request. The variable is the
+// test-only seam SOH-810 F1 adds: a deadline outcome leaves no second request
+// file to count — pishutdown.Request returns OutcomeDeadline before writing
+// one when its context is already expired (internal/pishutdown/channel.go:
+// 244-245, 258-259) — so release_soh810_test.go wraps the variable to observe
+// how many attempts the close really issues. Production always goes through
+// pishutdown.Request, and every test that replaces the seam restores it via
+// t.Cleanup.
+var piCloseRequest = pishutdown.Request
+
 // tryManagedPiClose is the Core-local graceful close. It reports handled=false
 // when the exact terminal is a genuine legacy or non-managed worker. A handled attempt
 // never kills, signals or types: every failure keeps the roster, index and
@@ -139,11 +149,33 @@ func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc trans
 		return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
 	}
 
-	outcome, requestErr := pishutdown.Request(ctx, launch, pane)
+	outcome, requestErr := piCloseRequest(ctx, launch, pane)
 	if requestErr != nil {
 		return true, false, fmt.Errorf("managed Pi request failed (%v)", requestErr)
 	}
+	if outcome == pishutdown.OutcomeRefused && ctx.Err() == nil {
+		// SOH-810: a refusal — Pi busy or its session rotated — gets exactly
+		// one more attempt inside the same deadline budget, re-reading the
+		// launch identity the first attempt used so a rotated session is
+		// addressed. An already-expired budget does not retry — including a
+		// refusal read at or after expiry, the awaitReceipt refused branch
+		// (internal/pishutdown/channel.go:312-313) has no context check of
+		// its own — and a deadline outcome has spent the budget, so it is
+		// never retried; permanent identity and terminal-state errors never
+		// reach this point. The retry reuses piCloseRequest (pishutdown.
+		// Request in production), which removes its own request file on
+		// every outcome, so the first attempt leaves no request behind.
+		if retryLaunch, retryErr := piCloseReloadLaunch(sd, pane, recoveredLaunch); retryErr == nil {
+			outcome, requestErr = piCloseRequest(ctx, retryLaunch, pane)
+			if requestErr != nil {
+				return true, false, fmt.Errorf("managed Pi request failed (%v)", requestErr)
+			}
+		}
+	}
 	if outcome != pishutdown.OutcomeCompleted {
+		if outcome == pishutdown.OutcomeRefused {
+			return true, false, fmt.Errorf("managed Pi request was %s; terminal %s was left open: Pi was busy or its session changed; run 'soho release %s --close' again once it is idle, or pass --force to close the terminal without Pi's acknowledgement", outcome, pane, agent)
+		}
 		return true, false, fmt.Errorf("managed Pi request was %s; terminal %s was left open", outcome, pane)
 	}
 
@@ -173,6 +205,18 @@ func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc trans
 		}
 	}
 	return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
+}
+
+// piCloseReloadLaunch re-reads the launch identity for the SOH-810 retry the
+// same way the first attempt resolved it: the index lookup for an indexed
+// launch, or the verified recovery for one recovered from the Core record.
+// Both are bounded reads. A failed reload skips the retry: the first
+// refusal stays the reported outcome.
+func piCloseReloadLaunch(sd, pane string, recovered *pishutdown.Launch) (*pishutdown.Launch, error) {
+	if recovered != nil {
+		return pishutdown.RecoverLaunch(sd, recovered.LaunchID)
+	}
+	return pishutdown.LookupLaunch(sd, pane)
 }
 
 func removeManagedRecord(sd, pane string, ctx context.Context, target transport.Target, call transport.Call, mc transport.ManagedCore, recovered *pishutdown.Launch) (bool, bool, error) {

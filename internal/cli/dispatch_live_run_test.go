@@ -835,3 +835,236 @@ func TestDispatchLiveRunReviewDisplayName(t *testing.T) {
 		})
 	}
 }
+
+// SOH-809: the compared tree is the brief's declared Worktree when it
+// declares one and the roster cwd otherwise, and a child inside a nested
+// worktree of that tree is not a run of the tree under edit.
+func TestSoh809LiveRunComparedTree(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, ".worktrees", "a")
+	b := filepath.Join(root, ".worktrees", "b")
+	for _, dir := range []string{filepath.Join(a, "sub"), b, filepath.Join(root, "other")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roster := []core.RosterRow{{Fields: []string{"worker", "t7", "codex", "implementer"}, Valid: true}}
+	child := func(cwd string) transport.Terminal { return liveRunTerm("t9", "gate-run", "t1", cwd) }
+	declaredBrief := "# Goal\n\nEdit.\nWorktree: `" + a + "` (branch example)\n"
+	relativeBrief := "# Goal\n\nEdit.\nWorktree: `" + filepath.Join(".worktrees", "a") + "`\n"
+
+	for _, tc := range []struct {
+		name, brief string
+		cwd         string
+		want        int
+	}{
+		{name: "declared tree replaces roster root: child at root", brief: declaredBrief, cwd: root, want: 0},
+		{name: "declared tree replaces roster root: sibling worktree", brief: declaredBrief, cwd: b, want: 0},
+		{name: "declared tree: child at the tree itself", brief: declaredBrief, cwd: a, want: 1},
+		{name: "declared tree: child under the tree", brief: declaredBrief, cwd: filepath.Join(a, "sub"), want: 1},
+		{name: "roster root: child at root", brief: "", cwd: root, want: 1},
+		{name: "roster root: nested worktree excluded", brief: "", cwd: b, want: 0},
+		{name: "roster root: .worktrees without a name", brief: "", cwd: filepath.Join(root, ".worktrees"), want: 1},
+		{name: "roster root: child in a sibling directory", brief: "", cwd: filepath.Join(root, "other"), want: 1},
+		{name: "relative declared value does not widen the match", brief: relativeBrief, cwd: filepath.Join(root, "other"), want: 1},
+		{name: "relative declared value keeps nested exclusion", brief: relativeBrief, cwd: b, want: 0},
+		{name: "dot-dot declared value compares the cleaned tree", brief: "# Goal\n\nEdit.\nWorktree: `" + filepath.Join(root, "other", "..", "other") + "`\n", cwd: filepath.Join(root, "other"), want: 1},
+		{name: "dot-dot declared value does not match the root", brief: "# Goal\n\nEdit.\nWorktree: `" + filepath.Join(root, "other", "..", "other") + "`\n", cwd: root, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &liveRunListTransport{terms: []transport.Terminal{child(tc.cwd)}}
+			var stderr bytes.Buffer
+			oldStderr, oldFriction := platform.Stderr, frictionLogPath
+			platform.Stderr, frictionLogPath = &stderr, filepath.Join(t.TempDir(), "friction.log")
+			t.Cleanup(func() { platform.Stderr, frictionLogPath = oldStderr, oldFriction })
+
+			warnDispatchLiveRun(transport.Services{Runtime: fake}, tc.brief, roster, root, "t1")
+
+			if got := strings.Count(stderr.String(), "a run of yours is live in this worktree"); got != tc.want {
+				t.Fatalf("warnings=%d want=%d stderr=%q", got, tc.want, stderr.String())
+			}
+			if fake.lists != 1 {
+				t.Fatalf("List calls=%d want=1", fake.lists)
+			}
+		})
+	}
+}
+
+// SOH-809 review F1: a declared tree reached through a symlink and a child
+// cwd that no longer exists, spelled through that symlink, must still warn —
+// the child's nearest existing ancestor resolves through the symlink even
+// when the child itself cannot. The reviewer's probe is the first case.
+func TestSoh809LiveRunSymlinkedTreeMissingChild(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	for _, dir := range []string{filepath.Join(actual, "sub"), filepath.Join(actual, ".worktrees", "w2"), filepath.Join(root, "other")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(actual, link); err != nil {
+		t.Fatal(err)
+	}
+	roster := []core.RosterRow{{Fields: []string{"worker", "t7", "codex", "implementer"}, Valid: true}}
+	declaredBrief := "# Goal\n\nEdit.\nWorktree: `" + link + "`\n"
+
+	for _, tc := range []struct {
+		name, cwd string
+		want      int
+	}{
+		// The reviewer's case: missing child spelled through the symlink.
+		{name: "F1 missing child through the symlink warns", cwd: filepath.Join(link, "missing"), want: 1},
+		// F1.1: an existing child inside the symlinked tree still warns.
+		{name: "F1.1 existing child inside the symlinked tree warns", cwd: filepath.Join(link, "sub"), want: 1},
+		// F1.2: a missing child outside the declared tree does not warn.
+		{name: "F1.2 missing child outside the tree does not warn", cwd: filepath.Join(root, "other", "missing"), want: 0},
+		// F1.3: a missing child inside <tree>/.worktrees/<other>, spelled
+		// through the symlink, is another tree and does not warn.
+		{name: "F1.3 missing child in nested worktree through symlink does not warn", cwd: filepath.Join(link, ".worktrees", "w2", "missing"), want: 0},
+		// Hostile: a listing cwd carrying .. is cleaned before the walk.
+		{name: "hostile dot-dot child cleans before the walk", cwd: root + "/link/../link/missing", want: 1},
+		// Hostile: a relative listing cwd stays data and matches nothing.
+		{name: "hostile relative child does not warn", cwd: filepath.Join("relative", "missing"), want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &liveRunListTransport{terms: []transport.Terminal{liveRunTerm("t9", "gate-run", "t1", tc.cwd)}}
+			var stderr bytes.Buffer
+			oldStderr, oldFriction := platform.Stderr, frictionLogPath
+			platform.Stderr, frictionLogPath = &stderr, filepath.Join(t.TempDir(), "friction.log")
+			t.Cleanup(func() { platform.Stderr, frictionLogPath = oldStderr, oldFriction })
+
+			warnDispatchLiveRun(transport.Services{Runtime: fake}, declaredBrief, roster, root, "t1")
+
+			if got := strings.Count(stderr.String(), "a run of yours is live in this worktree"); got != tc.want {
+				t.Fatalf("warnings=%d want=%d stderr=%q", got, tc.want, stderr.String())
+			}
+			if fake.lists != 1 {
+				t.Fatalf("List calls=%d want=1", fake.lists)
+			}
+		})
+	}
+}
+
+// SOH-809 review round 2 F1: the nearest-existing-ancestor walk must rejoin
+// a missing tail in its original order for any number of missing components,
+// and a missing directory before .worktrees must keep the nested-worktree
+// decision. The reviewer's probe is
+// .soho/hc-t1dz8/reports/soh809-rev-20261218T155359.probe.multi_missing.go;
+// both of its cases are encoded here with the review's expected results.
+func TestSoh809LiveRunMultipleMissingTail(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	if err := os.MkdirAll(filepath.Join(actual, ".worktrees"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(actual, link); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("F1.2_two_missing_components_keep_order", func(t *testing.T) {
+		child := filepath.Join(link, "a", "b")
+		got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "a", "b")
+		if got != want {
+			t.Errorf("got=%q want=%q: canonical missing tail was reordered", got, want)
+		}
+	})
+
+	t.Run("F1.2_three_missing_components_keep_order", func(t *testing.T) {
+		child := filepath.Join(link, "x", "y", "z")
+		got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "x", "y", "z")
+		if got != want {
+			t.Errorf("got=%q want=%q: canonical missing tail was reordered", got, want)
+		}
+	})
+
+	t.Run("F1.3_missing_directory_before_worktrees_still_warns", func(t *testing.T) {
+		child := filepath.Join(link, "foo", ".worktrees", "missing")
+		if got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "foo", ".worktrees", "missing"); got != want {
+			t.Fatalf("got=%q want=%q: canonical child was reordered", got, want)
+		}
+		if !liveRunInComparedTree(child, link, platform.Current()) {
+			t.Fatalf("child %q through %q judged outside or nested in the declared tree", child, link)
+		}
+		roster := []core.RosterRow{{Fields: []string{"worker", "t7", "codex", "implementer"}, Valid: true}}
+		fake := &liveRunListTransport{terms: []transport.Terminal{liveRunTerm("t9", "gate-run", "t1", child)}}
+		var stderr bytes.Buffer
+		oldStderr, oldFriction := platform.Stderr, frictionLogPath
+		platform.Stderr, frictionLogPath = &stderr, filepath.Join(t.TempDir(), "friction.log")
+		t.Cleanup(func() { platform.Stderr, frictionLogPath = oldStderr, oldFriction })
+		brief := "# Goal\n\nWorktree: `" + link + "`\n"
+
+		warnDispatchLiveRun(transport.Services{Runtime: fake}, brief, roster, root, "t1")
+
+		if got := strings.Count(stderr.String(), "a run of yours is live in this worktree"); got != 1 {
+			t.Errorf("warnings=%d want=1 stderr=%q", got, stderr.String())
+		}
+	})
+}
+
+// SOH-809 review round 3 F1: cleaning before symlink resolution rewrites
+// root/link/../sub with link -> actual/sub into root/sub and drops the
+// live-run warning the baseline dispatch.PathWithin gives. liveRunCanon must
+// evaluate the original spelling first and keep the nearest-existing-ancestor
+// walk only for paths EvalSymlinks cannot resolve. The reviewer's probes are
+// .soho/hc-t1dz8/reports/soh809-rev-20261218T160700.probe-sweep-3.log and
+// .soho/hc-t1dz8/reports/soh809-rev-20261218T160700.probe-tree-dotdot.log.
+func TestSoh809LiveRunDotDotSymlink(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	if err := os.MkdirAll(filepath.Join(actual, "sub", "deep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(actual, "sub"), link); err != nil {
+		t.Fatal(err)
+	}
+	roster := []core.RosterRow{{Fields: []string{"worker", "t7", "codex", "implementer"}, Valid: true}}
+	warnings := func(t *testing.T, brief, cwd string) int {
+		t.Helper()
+		fake := &liveRunListTransport{terms: []transport.Terminal{liveRunTerm("t9", "gate-run", "t1", cwd)}}
+		var stderr bytes.Buffer
+		oldStderr, oldFriction := platform.Stderr, frictionLogPath
+		platform.Stderr, frictionLogPath = &stderr, filepath.Join(t.TempDir(), "friction.log")
+		t.Cleanup(func() { platform.Stderr, frictionLogPath = oldStderr, oldFriction })
+
+		warnDispatchLiveRun(transport.Services{Runtime: fake}, brief, roster, root, "t1")
+
+		if fake.lists != 1 {
+			t.Fatalf("List calls=%d want=1", fake.lists)
+		}
+		return strings.Count(stderr.String(), "a run of yours is live in this worktree")
+	}
+
+	t.Run("F1.1_child_dot-dot_through_symlink_warns", func(t *testing.T) {
+		child := root + "/link/../sub"
+		if got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "sub"); got != want {
+			t.Fatalf("got=%q want=%q: child was cleaned before symlink resolution", got, want)
+		}
+		if !liveRunInComparedTree(child, actual, platform.Current()) {
+			t.Fatal("child spelled through symlink and dot-dot judged outside the declared tree")
+		}
+		if got := warnings(t, "# Goal\n\nEdit.\nWorktree: `"+actual+"`\n", child); got != 1 {
+			t.Fatalf("warnings=%d want=1", got)
+		}
+	})
+
+	t.Run("F1.2_tree_dot-dot_through_symlink_compares_resolved", func(t *testing.T) {
+		tree := root + "/link/../sub"
+		child := filepath.Join(actual, "sub", "deep")
+		resolved := filepath.Join(actual, "sub")
+		if got, want := liveRunCanon(tree, platform.Current()), resolved; got != want {
+			t.Fatalf("got=%q want=%q: tree was cleaned before symlink resolution", got, want)
+		}
+		if liveRunInComparedTree(child, tree, platform.Current()) != liveRunInComparedTree(child, resolved, platform.Current()) {
+			t.Fatal("dot-dot tree spelling does not compare like its resolved form")
+		}
+		if !liveRunInComparedTree(child, tree, platform.Current()) {
+			t.Fatal("existing child under the dot-dot tree was excluded")
+		}
+		if got := warnings(t, "# Goal\n\nEdit.\nWorktree: `"+tree+"`\n", child); got != 1 {
+			t.Fatalf("warnings=%d want=1", got)
+		}
+	})
+}

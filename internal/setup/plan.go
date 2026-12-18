@@ -243,7 +243,10 @@ func writePair(raw, key, value string) string {
 // CmdPlan simulates config/session writes in memory and emits the instruction/hook diffs; it never mutates the checkout.
 func CmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	cache := &setupTracking{}
-	implicitLocal := implicitLocalSetup(platform.ProjectRoot(env, cwd), args, ctx, env, cache)
+	// The implicit-local probe asks the root that holds the project config
+	// file (ProjectConfigRoot): in a linked worktree that is the main
+	// checkout, whose tracked .agents/soho.conf decides the setup mode.
+	implicitLocal := implicitLocalSetup(core.ProjectConfigRoot(env, cwd), args, ctx, env, cache)
 	cmdPlan(args, ctx, env, cwd, cache, implicitLocal)
 }
 
@@ -260,7 +263,12 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	projectFile := core.ConfigFileFor("project", env, cwd)
 	userFile := core.ConfigFileFor("user", env, cwd)
 	var migratedProjectSrc, migratedUserSrc string
-	if core.StatePathInSkill(env, platform.ProjectRoot(env, cwd)) == "" {
+	// Inside the skill the previews never run: they would call herdr, and
+	// the plan's own writes keep the refusal that follows. The gate sees the
+	// checkout root and the resolved project-config destination (a config
+	// symlink into the skill), the same two targets the write guards check.
+	planSkill, _ := core.ProjectConfigSkillRefusal(env, cwd)
+	if core.StatePathInSkill(env, platform.ProjectRoot(env, cwd)) == "" && planSkill == "" {
 		steps := migrateNameSteps(ctx, env, cwd, true)
 		for _, line := range linesOf(steps) {
 			_, _ = fmt.Fprintln(platform.Stdout, line)

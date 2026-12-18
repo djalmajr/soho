@@ -19,7 +19,11 @@ type doctorSetupMemo struct {
 }
 
 func (m *doctorSetupMemo) local(ctx *core.Config, env platform.Env, cwd string) bool {
-	root := platform.ProjectRoot(env, cwd)
+	// The implicit-local probe belongs to the checkout that holds the
+	// resolved project config (core.ProjectConfigRoot), the same root the
+	// setup path uses: in a linked worktree the main checkout's tracked
+	// files decide, not the worktree's local instruction block.
+	root := core.ProjectConfigRoot(env, cwd)
 	if value, ok := m.byRoot[root]; ok {
 		return value
 	}
