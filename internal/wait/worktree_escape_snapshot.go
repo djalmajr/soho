@@ -6,13 +6,17 @@ package wait
 // a parent directory moves for unrelated files, and staging changes
 // neither. This file replaces the clock with a snapshot taken at
 // dispatch (`soho dispatch` writes it right after the last-report
-// marker) and compared at settle: for every main-checkout path that
-// `git status --porcelain=v1 -z --untracked-files=all` lists (both sides
-// of a rename or copy) and an owned pattern covers, the snapshot records
-// the two-letter status and the SHA-256 of the content read through an
-// os.Root at the main checkout. Settle warns when an owned path's status
-// or content differs from the snapshot, or when an owned path is listed
-// now and was not then, or was listed then and not now.
+// marker) and compared at settle. The record is the full owned union:
+// every main-checkout path the owned patterns cover through
+// `git ls-files -z --cached --others --exclude-standard -- <patterns>`
+// — clean paths included — together with every path
+// `git status --porcelain=v1 -z --untracked-files=all` lists (deletions
+// and both rename or copy sides). Each entry carries its two-letter
+// status (`  ` when clean), its file mode and the SHA-256 of the
+// content read through an os.Root at the main checkout, all read the
+// same way at settle. Settle warns when an owned path's status, mode or
+// content differs from the snapshot, or when an owned path is in one
+// listing and not the other.
 //
 // Every Git call stays bounded (5 s) with the cleaned Git environment
 // gittree.CleanGitEnv already uses, and every failure abstains silently:
@@ -47,23 +51,29 @@ const (
 )
 
 // escapeSnapshotEntry is one recorded main-checkout path: the two-letter
-// `git status` form and the content marker — the SHA-256 hex of the
-// file's content, `absent` when the path has no readable regular file
-// (a deletion, a rename source), or `size:<n>` for a file over the
-// 32 MiB bound.
+// `git status` form (`  ` when the path is clean), the file mode in four
+// octal permission digits, and the content marker — the SHA-256 hex of
+// the file's content, `absent` when the path has no readable regular
+// file (a deletion, a rename source), or `size:<n>` for a file over the
+// 32 MiB bound. Mode and content are both `absent` together.
 type escapeSnapshotEntry struct {
 	Status  string `json:"status"`
+	Mode    string `json:"mode"`
 	Content string `json:"content"`
 }
 
 // escapeSnapshot is the dispatch-time record: the report path of this
 // dispatch (settle reads it only when it equals the settling report),
-// the main checkout the listing was taken at, the overflow flag and the
-// owned covered entries keyed by their tree-relative path.
+// the main checkout the listing was taken at (settle abstains when it
+// resolves another one), the owned patterns the listing was filtered
+// with — the validated union of the composed brief's and, for an
+// amendment, the lineage's (settle compares the same scope), the overflow
+// flag and the owned covered entries keyed by their tree-relative path.
 type escapeSnapshot struct {
 	Version  int                            `json:"version"`
 	Report   string                         `json:"report"`
 	Main     string                         `json:"main"`
+	Patterns []string                       `json:"patterns,omitempty"`
 	Overflow bool                           `json:"overflow,omitempty"`
 	Entries  map[string]escapeSnapshotEntry `json:"entries"`
 }
@@ -84,13 +94,17 @@ func EscapeSnapshotPath(sd, agent string) string {
 
 // WriteEscapeSnapshot writes the dispatch-time snapshot for an edit role
 // whose composed brief declares an absolute Worktree: that is a linked
-// worktree of a repository. It writes nothing — and never fails the
-// dispatch — for a read-only role, a brief without an absolute
+// worktree of a repository. The owned patterns are the validated union of
+// the composed brief's and the extra bodies' — for an amendment, the
+// lineage's composed briefs, whose owned scope the composed amendment
+// itself does not carry (SOH-826b F2). It writes nothing — and never
+// fails the dispatch — for a read-only role, a brief without an absolute
 // Worktree: declaration, a declared tree that is the main checkout
-// itself, a Git failure or a write failure. At most
-// escapeSnapshotMaxPaths matched paths are recorded; over that the
-// snapshot carries the overflow flag and settle abstains.
-func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env) {
+// itself, a Git failure or a write failure. Every main-checkout path the
+// union covers is recorded, clean ones included; at most
+// escapeSnapshotMaxPaths of them, and over that the snapshot carries the
+// overflow flag and settle abstains.
+func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env, extraBodies ...string) {
 	if !worktreeEscapeRole(role) {
 		return
 	}
@@ -100,6 +114,10 @@ func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env) {
 		return
 	}
 	patterns := escapeOwnedPatterns(body)
+	for _, extra := range extraBodies {
+		patterns = append(patterns, escapeOwnedPatterns(extra)...)
+	}
+	patterns = dedupeEscapePatterns(patterns)
 	main, ok := escapeMainCheckout(env, tree)
 	if !ok {
 		return
@@ -108,7 +126,7 @@ func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env) {
 	if !ok {
 		return
 	}
-	snap := escapeSnapshot{Version: 1, Report: report, Main: main, Overflow: overflow, Entries: entries}
+	snap := escapeSnapshot{Version: 2, Report: report, Main: main, Patterns: patterns, Overflow: overflow, Entries: entries}
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return
@@ -120,9 +138,10 @@ func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env) {
 
 // readEscapeSnapshot reads the snapshot of agent bounded and as a regular
 // file only (core.ReadScratchReportLimited), and reports ok only for a
-// well-formed version-1 snapshot whose report path equals the settling
+// well-formed version-2 snapshot whose report path equals the settling
 // report: a snapshot of another dispatch never matches, so a stale one
-// abstains like a missing one.
+// abstains like a missing one, and a version-1 record (no mode) never
+// compares against a settle that reads modes.
 func readEscapeSnapshot(sd, agent, report string) (*escapeSnapshot, bool) {
 	raw, err := core.ReadScratchReportLimited(EscapeSnapshotPath(sd, agent), escapeSnapshotReadCap)
 	if err != nil {
@@ -132,7 +151,7 @@ func readEscapeSnapshot(sd, agent, report string) (*escapeSnapshot, bool) {
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return nil, false
 	}
-	if snap.Version != 1 || snap.Report != report {
+	if snap.Version != 2 || snap.Report != report {
 		return nil, false
 	}
 	if snap.Entries == nil {
@@ -179,6 +198,20 @@ func escapeOwnedPatterns(body string) []string {
 	return out
 }
 
+// dedupeEscapePatterns keeps the first spelling of every pattern, so a
+// union of several briefs records each owned path pattern once.
+func dedupeEscapePatterns(patterns []string) []string {
+	out := make([]string, 0, len(patterns))
+	seen := map[string]bool{}
+	for _, pattern := range patterns {
+		if !seen[pattern] {
+			seen[pattern] = true
+			out = append(out, pattern)
+		}
+	}
+	return out
+}
+
 // escapeCovered reports whether one tree-relative path is covered by any
 // owned pattern.
 func escapeCovered(name string, patterns []string) bool {
@@ -191,14 +224,19 @@ func escapeCovered(name string, patterns []string) bool {
 }
 
 // escapeSnapshotEntries builds the snapshot's entries from the main
-// checkout's listing: every listed path an owned pattern covers, with
-// its two-letter status and its content marker. Both sides of a rename
-// or copy are recorded with the entry's status. Over
-// escapeSnapshotMaxPaths matched paths the entries stop growing and
+// checkout's two listings: the `git status` form of every changed owned
+// path (both sides of a rename or copy carry the entry's status) and the
+// full cached-plus-untracked listing of the owned patterns, which adds
+// the clean paths the status listing never mentions. Over
+// escapeSnapshotMaxPaths covered paths the entries stop growing and
 // overflow is true, and settle abstains on the flag. ok is false when
 // Git fails or times out: no listing, no snapshot.
 func escapeSnapshotEntries(env platform.Env, main string, patterns []string) (map[string]escapeSnapshotEntry, bool, bool) {
-	paths, ok := worktreeEscapeGitStatusPaths(env, main)
+	listed, ok := worktreeEscapeGitStatusPaths(env, main)
+	if !ok {
+		return nil, false, false
+	}
+	cached, ok := escapeGitLsFilesPaths(env, main, patterns)
 	if !ok {
 		return nil, false, false
 	}
@@ -207,49 +245,113 @@ func escapeSnapshotEntries(env platform.Env, main string, patterns []string) (ma
 		return nil, false, false
 	}
 	defer func() { _ = root.Close() }()
-	entries := map[string]escapeSnapshotEntry{}
-	overflow := false
+	// The status listing first — its two-letter form is the specific one —
+	// then the ls-files listing for the clean paths it adds; the first
+	// spelling of a path wins, hostile paths drop by the same entry
+	// validation the settle comparison uses.
+	status := map[string]string{}
+	ordered := []string{}
 	seen := map[string]bool{}
-	for _, listed := range paths {
-		name := strings.TrimSuffix(listed.path, "/")
-		if seen[name] || !citationBaseEntryValid(name) || !escapeCovered(name, patterns) {
+	for _, entry := range append(listed, cachedStatusEntries(cached)...) {
+		name := strings.TrimSuffix(entry.path, "/")
+		if seen[name] {
 			continue
 		}
 		seen[name] = true
+		ordered = append(ordered, name)
+		if _, dup := status[name]; !dup && citationBaseEntryValid(name) {
+			status[name] = entry.status
+		}
+	}
+	entries := map[string]escapeSnapshotEntry{}
+	overflow := false
+	for _, name := range ordered {
+		if !citationBaseEntryValid(name) || !escapeCovered(name, patterns) {
+			continue
+		}
 		if len(entries) >= escapeSnapshotMaxPaths {
 			overflow = true
 			continue
 		}
-		entries[name] = escapeSnapshotEntry{Status: listed.status, Content: escapeContentHash(name, root)}
+		state, listed := status[name]
+		if !listed {
+			state = escapeCleanStatus
+		}
+		mode, content := escapePathState(name, root)
+		entries[name] = escapeSnapshotEntry{Status: state, Mode: mode, Content: content}
 	}
 	return entries, overflow, true
 }
 
-// escapeContentHash reads one main-checkout path through the checkout's
-// os.Root — a hostile path from the Git listing cannot redirect a read
-// outside it — and returns its content marker: `absent` when there is no
-// readable regular file (a deletion, a rename source, a dangling link),
-// `size:<n>` for a file over the 32 MiB bound, and the SHA-256 hex of
-// the content otherwise.
-func escapeContentHash(name string, root *os.Root) string {
+// escapeCleanStatus is the two-letter form of a path neither staged nor
+// changed: clean in the snapshot, clean at settle.
+const escapeCleanStatus = "  "
+
+// cachedStatusEntries gives the ls-files listing the clean status form:
+// the same escapeStatusEntry shape the git status listing yields, so one
+// ordered pass covers both listings.
+func cachedStatusEntries(paths []string) []escapeStatusEntry {
+	out := make([]escapeStatusEntry, 0, len(paths))
+	for _, path := range paths {
+		out = append(out, escapeStatusEntry{path: path, status: escapeCleanStatus})
+	}
+	return out
+}
+
+// escapeGitLsFilesPaths lists every cached and untracked (not ignored)
+// main-checkout path under the owned patterns through
+// `git ls-files -z --cached --others --exclude-standard -- <patterns>`:
+// the clean baseline the status listing cannot give. The patterns go to
+// Git after `--` as pathspecs — escapeOwnedPatterns already dropped
+// every pattern that is not a clean tree-relative path, so a hostile one
+// (`..`, an absolute path) never reaches the call. No patterns, no call
+// and no listing: the snapshot then records nothing, like before. ok is
+// false when Git fails or times out.
+func escapeGitLsFilesPaths(env platform.Env, main string, patterns []string) ([]string, bool) {
+	if len(patterns) == 0 {
+		return nil, true
+	}
+	args := append([]string{"ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"}, patterns...)
+	out, ok := worktreeEscapeGit(env, main, args...)
+	if !ok {
+		return nil, false
+	}
+	paths := []string{}
+	for _, field := range strings.Split(out, "\x00") {
+		if name := strings.TrimSuffix(strings.TrimSpace(field), "/"); name != "" {
+			paths = append(paths, name)
+		}
+	}
+	return paths, true
+}
+
+// escapePathState reads one main-checkout path through the checkout's
+// os.Root — a hostile path from either listing cannot redirect a read
+// outside it — and returns its mode and content marker: `absent` for
+// both when there is no readable regular file (a deletion, a rename
+// source, a dangling link), the four octal permission digits of the
+// file otherwise, `size:<n>` for a content over the 32 MiB bound and
+// the SHA-256 hex of the content within it.
+func escapePathState(name string, root *os.Root) (string, string) {
 	f, err := root.Open(filepath.FromSlash(name))
 	if err != nil {
-		return "absent"
+		return "absent", "absent"
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return "absent"
+		return "absent", "absent"
 	}
+	mode := fmt.Sprintf("%04o", info.Mode().Perm())
 	if info.Size() > escapeSnapshotMaxBytes {
-		return fmt.Sprintf("size:%d", info.Size())
+		return mode, fmt.Sprintf("size:%d", info.Size())
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return "absent"
+		return mode, "absent"
 	}
 	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return mode, hex.EncodeToString(sum[:])
 }
 
 // worktreeEscapeGitStatusPaths lists the tree's changed paths from

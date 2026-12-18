@@ -300,8 +300,12 @@ func sweepRuleFor(briefRaw string) string {
 // ComposeAmendment composes the amendment prompt text. When the amendment
 // declares no Worktree: line of its own, the original brief's line is kept,
 // outside any fenced block, so the amended task (a review included) stays
-// tied to the declared worktree; the amendment's own line wins. Callers
-// that record composition facts use ComposeAmend.
+// tied to the declared worktree; the amendment's own line wins. The owned
+// scope is NOT carried here: the composed brief's Owned section is what
+// the scope lineage, the overlap check and the lint read, so the
+// amendment keeps its own section alone (SOH-826b F2 unions the scope in
+// the escape snapshot instead). Callers that record composition facts use
+// ComposeAmend.
 func ComposeAmendment(raw, report, original, role string, ctx *core.Config, env platform.Env, kind, args, approvals string, shared bool, agents ...string) string {
 	return composeAmendment(raw, report, original, role, ctx, env, kind, args, approvals, shared, agents...).Prompt
 }

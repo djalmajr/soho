@@ -871,9 +871,10 @@ func stripCitedLineTail(token string) string {
 // checkout against a snapshot taken at dispatch (WriteEscapeSnapshot,
 // worktree_escape_snapshot.go): when the settled report of an edit role
 // declares a Worktree: that is a linked worktree of a repository, that
-// worktree shows no change, and an owned path of the main checkout
-// differs from the snapshot — status, content, listed now and not then,
-// or listed then and not now — wait warns once. Every Git call is bounded
+// worktree shows no change, the snapshot records this same main checkout,
+// and an owned path of the main checkout differs from the snapshot —
+// status, mode, content, in one listing now and not then, or in one then
+// and not now — wait warns once. Every Git call is bounded
 // (5 s) with the cleaned Git environment gittree.CleanGitEnv already
 // uses, and every failure — an unreadable tree, a Git error, a timeout, a
 // missing, malformed, foreign or overflowed snapshot — abstains silently:
@@ -893,9 +894,9 @@ func worktreeEscapeRole(role string) bool {
 // last-report marker. It builds the WorktreeEscape warning; a role
 // outside the edit set, a brief without an absolute Worktree:
 // declaration, a missing, malformed or foreign snapshot (one whose report
-// path is not this report), an overflowed snapshot, a declared tree that
-// is the main checkout itself, a worktree that shows any change and a
-// Git failure each abstain.
+// path is not this report, or one recorded at another main checkout), an
+// overflowed snapshot, a declared tree that is the main checkout itself,
+// a worktree that shows any change and a Git failure each abstain.
 func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.Env) []ReportWarning {
 	none := []ReportWarning{}
 	if !worktreeEscapeRole(role) {
@@ -913,12 +914,21 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 		// abstention is the only honest answer.
 		return none
 	}
-	patterns := escapeOwnedPatterns(body)
+	// The scope is the snapshot's own: the validated union dispatch
+	// recorded (the composed brief's, plus the lineage's for an
+	// amendment), so settle compares exactly what the listing covered.
+	patterns := snap.Patterns
 	if len(patterns) == 0 {
 		return none
 	}
 	main, ok := escapeMainCheckout(env, tree)
 	if !ok {
+		return none
+	}
+	if !sameEscapeTree(snap.Main, main) {
+		// The snapshot records the main checkout it was taken at; one of
+		// another repository never compares against this settle, however
+		// the report path collides.
 		return none
 	}
 	if dirty, ok := worktreeEscapeGitDirty(env, tree); !ok || dirty {
@@ -929,16 +939,21 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 	if !ok {
 		return none
 	}
+	cached, ok := escapeGitLsFilesPaths(env, main, patterns)
+	if !ok {
+		return none
+	}
 	root, err := os.OpenRoot(main)
 	if err != nil {
 		return none
 	}
 	defer func() { _ = root.Close() }()
-	// The current owned listing: path to two-letter status, first spelling
-	// wins, hostile paths dropped by the same entry validation the
-	// snapshot's own listing uses.
+	// The current owned union, the same one the snapshot records: the
+	// status listing's two-letter form first, then the ls-files listing
+	// for the clean paths it adds — first spelling wins, hostile paths
+	// dropped by the same entry validation.
 	current := map[string]string{}
-	for _, listed := range paths {
+	for _, listed := range append(paths, cachedStatusEntries(cached)...) {
 		name := strings.TrimSuffix(listed.path, "/")
 		if !citationBaseEntryValid(name) || !escapeCovered(name, patterns) {
 			continue
@@ -952,21 +967,27 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 		old, then := snap.Entries[name]
 		switch {
 		case !then:
-			// Listed now and not then: the change landed during the task.
+			// In the listing now and not then: the change landed during
+			// the task — a file created, staged or committed after it.
+			matched = append(matched, name)
+			continue
 		case old.Status != status:
 			// The same path changed form — staged, renamed, deleted.
-		case old.Content != escapeContentHash(name, root):
-			// The content changed under the same status.
-		default:
+			matched = append(matched, name)
 			continue
 		}
-		matched = append(matched, name)
+		mode, content := escapePathState(name, root)
+		if old.Mode != mode || old.Content != content {
+			// The path kept its form but changed mode or content.
+			matched = append(matched, name)
+		}
 	}
 	for name := range snap.Entries {
 		if _, now := current[name]; !now {
-			// Listed then and not now: restored or committed away during
-			// the task. The snapshot recorded it as owned at dispatch, so
-			// the settle brief's patterns never re-filter it.
+			// In the snapshot and not in the listing now: restored or
+			// committed away during the task. The snapshot recorded it as
+			// owned at dispatch, so the settle brief's patterns never
+			// re-filter it.
 			matched = append(matched, name)
 		}
 	}

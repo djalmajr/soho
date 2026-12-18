@@ -219,19 +219,20 @@ func TestSoh826WorktreeCleanMainOwnedChangedWarns(t *testing.T) {
 
 // TestSoh826SnapshotRecordsStatusAndHash proves E1's record: the snapshot
 // holds this dispatch's report path, the main checkout as Git resolved
-// it, and for every listed owned path the two-letter status and the
-// SHA-256 of the content read at the main checkout.
+// it, and for every owned path — the dirty and untracked ones and the
+// clean ones the status listing never mentions — the two-letter status
+// (`  ` when clean), the file mode and the content SHA-256.
 func TestSoh826SnapshotRecordsStatusAndHash(t *testing.T) {
 	f := soh826Repo(t)
-	f.brief(t, f.wt, "src/a.go", "src/new.go")
+	f.brief(t, f.wt, "src/a.go", "src/b.go", "src/new.go")
 	f.touchMain(t, "src/a.go", time.Now())
 	if err := os.WriteFile(filepath.Join(f.main, "src", "new.go"), []byte("package src\n// new\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f.dispatch(t)
 	snap := f.snapshot(t)
-	if snap.Version != 1 || snap.Report != f.report {
-		t.Fatalf("snapshot=%#v, want version 1 for report %s", snap, f.report)
+	if snap.Version != 2 || snap.Report != f.report {
+		t.Fatalf("snapshot=%#v, want version 2 for report %s", snap, f.report)
 	}
 	resolvedMain, err := filepath.EvalSymlinks(f.main)
 	if err != nil {
@@ -244,11 +245,17 @@ func TestSoh826SnapshotRecordsStatusAndHash(t *testing.T) {
 		t.Fatal("small snapshot must not overflow")
 	}
 	sum := sha256.Sum256([]byte("package src\n// edited\n"))
-	if entry := snap.Entries["src/a.go"]; entry.Status != " M" || entry.Content != hex.EncodeToString(sum[:]) {
-		t.Fatalf("src/a.go entry=%#v, want status ' M' and the content SHA-256", entry)
+	if entry := snap.Entries["src/a.go"]; entry.Status != " M" || entry.Mode != "0600" || entry.Content != hex.EncodeToString(sum[:]) {
+		t.Fatalf("src/a.go entry=%#v, want status ' M', mode '0600' and the content SHA-256", entry)
 	}
-	if entry := snap.Entries["src/new.go"]; entry.Status != "??" || entry.Content == "" {
-		t.Fatalf("src/new.go entry=%#v, want status '??' and a content marker", entry)
+	if entry := snap.Entries["src/new.go"]; entry.Status != "??" || entry.Mode != "0600" || entry.Content == "" {
+		t.Fatalf("src/new.go entry=%#v, want status '??', mode '0600' and a content marker", entry)
+	}
+	// E1's clean baseline: the untouched owned file is recorded with the
+	// clean status, its mode and its content hash.
+	cleanSum := sha256.Sum256([]byte("package src\n"))
+	if entry := snap.Entries["src/b.go"]; entry.Status != "  " || entry.Mode != "0600" || entry.Content != hex.EncodeToString(cleanSum[:]) {
+		t.Fatalf("src/b.go entry=%#v, want status '  ', mode '0600' and the content SHA-256", entry)
 	}
 	if _, listed := snap.Entries["src/other.go"]; listed {
 		t.Fatal("a clean, non-owned path must not be recorded")
@@ -1101,5 +1108,161 @@ func TestSoh826WriteSnapshotGitFailureNoSnapshot(t *testing.T) {
 	WriteEscapeSnapshot(f.sd, f.agent, "implementer", f.report, f.env)
 	if _, err := os.Stat(EscapeSnapshotPath(f.sd, f.agent)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a Git failure must write no snapshot: %v", err)
+	}
+}
+
+// TestSoh826F11CleanOwnedFileEditCommitWarns is class variant F1.1: a
+// clean owned file edited and committed in the main checkout during the
+// task warns — the snapshot's clean baseline (status `  `, mode, content
+// hash) is what catches it; a status-only listing saw nothing after the
+// commit cleaned the path. The control is the same commit over dirt
+// recorded at dispatch.
+func TestSoh826F11CleanOwnedFileEditCommitWarns(t *testing.T) {
+	t.Run("clean at dispatch then edited and committed", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/a.go")
+		f.dispatch(t)
+		if entry := f.snapshot(t).Entries["src/a.go"]; entry.Status != "  " {
+			t.Fatalf("snapshot entry=%#v, want the clean baseline", entry)
+		}
+		f.touchMain(t, "src/a.go", time.Now())
+		f.git(t, "add", "src/a.go")
+		f.git(t, "commit", "-qm", "main checkout edit")
+		got := f.settle(t, "implementer")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/a.go)") {
+			t.Fatalf("warnings=%#v, want one for the committed post-dispatch edit", got)
+		}
+	})
+	t.Run("dirty at dispatch then committed control", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/a.go")
+		f.touchMain(t, "src/a.go", time.Now())
+		f.dispatch(t)
+		f.git(t, "add", "src/a.go")
+		f.git(t, "commit", "-qm", "main checkout edit")
+		got := f.settle(t, "implementer")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
+			t.Fatalf("warnings=%#v, want one for the post-dispatch commit of recorded dirt", got)
+		}
+	})
+}
+
+// TestSoh826F12CommittedVariantsWarn is class variant F1.2: a clean owned
+// file renamed, deleted or mode-changed during the task warns. The mode
+// variants are the mode field's discriminating cases: the dirty one keeps
+// the same status and content before and after the chmod, so only the
+// recorded mode catches it.
+func TestSoh826F12CommittedVariantsWarn(t *testing.T) {
+	t.Run("rename committed", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/a.go")
+		f.dispatch(t)
+		if entry := f.snapshot(t).Entries["src/a.go"]; entry.Status != "  " {
+			t.Fatalf("snapshot entry=%#v, want the clean baseline", entry)
+		}
+		f.git(t, "mv", "src/a.go", "src/renamed.go")
+		f.git(t, "commit", "-qm", "main checkout rename")
+		got := f.settle(t, "implementer")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
+			t.Fatalf("warnings=%#v, want one for the committed post-dispatch rename", got)
+		}
+	})
+	t.Run("deletion committed", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/a.go")
+		f.dispatch(t)
+		if err := os.Remove(filepath.Join(f.main, "src", "a.go")); err != nil {
+			t.Fatal(err)
+		}
+		f.git(t, "add", "-u", "src/a.go")
+		f.git(t, "commit", "-qm", "main checkout deletion")
+		got := f.settle(t, "implementer")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
+			t.Fatalf("warnings=%#v, want one for the committed post-dispatch deletion", got)
+		}
+	})
+	t.Run("mode change on recorded dirt keeps status and content", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/c.go")
+		f.touchMain(t, "src/c.go", time.Now())
+		f.dispatch(t)
+		p := filepath.Join(f.main, "src", "c.go")
+		before := f.snapshot(t).Entries["src/c.go"]
+		if before.Status != " M" || before.Mode == "0700" {
+			t.Fatalf("snapshot entry=%#v, want the dirty form at mode 0600", before)
+		}
+		if err := os.Chmod(p, 0o700); err != nil {
+			t.Skipf("chmod is unavailable: %v", err)
+		}
+		after := f.settle(t, "implementer")
+		if len(after) != 1 || !strings.Contains(after[0].Message, "(src/c.go)") {
+			t.Fatalf("warnings=%#v, want one for the mode-only edit of recorded dirt", after)
+		}
+	})
+	t.Run("mode change of a clean owned file", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/c.go")
+		f.dispatch(t)
+		p := filepath.Join(f.main, "src", "c.go")
+		if err := os.Chmod(p, 0o700); err != nil {
+			t.Skipf("chmod is unavailable: %v", err)
+		}
+		got := f.settle(t, "implementer")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "(src/c.go)") {
+			t.Fatalf("warnings=%#v, want one for the post-dispatch mode change", got)
+		}
+	})
+}
+
+// TestSoh826F13NewOwnedFileCreateCommitWarns is class variant F1.3: a new
+// owned file created during the task and committed warns — the snapshot
+// never carried it (it did not exist at dispatch), and the settle listing
+// still carries it once it is tracked.
+func TestSoh826F13NewOwnedFileCreateCommitWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/new.go")
+	f.dispatch(t)
+	if _, listed := f.snapshot(t).Entries["src/new.go"]; listed {
+		t.Fatal("a not-yet-existing owned file must not be recorded")
+	}
+	if err := os.WriteFile(filepath.Join(f.main, "src", "new.go"), []byte("package src\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(t, "add", "src/new.go")
+	f.git(t, "commit", "-qm", "main checkout new file")
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/new.go)") {
+		t.Fatalf("warnings=%#v, want one for the committed post-dispatch creation", got)
+	}
+}
+
+// TestSoh826F41ForeignMainAbstains is class variant F4.1: a snapshot
+// recorded at another main checkout never compares against this settle,
+// however the report path, the state dir and the agent collide. The
+// foreign checkout's owned file differs from the recorded dirt, so only
+// the main comparison keeps the settle quiet; the same snapshot warns
+// against the checkout it was recorded at (the control).
+func TestSoh826F41ForeignMainAbstains(t *testing.T) {
+	first := soh826Repo(t)
+	second := soh826Repo(t)
+	second.sd = first.sd
+	second.report = first.report
+	second.agent = first.agent
+	// Dirt present at dispatch: the snapshot records this content, which
+	// the foreign checkout's untouched file does not have.
+	first.touchMain(t, "src/a.go", time.Now())
+	first.brief(t, first.wt, "src/a.go")
+	first.dispatch(t)
+	// The control's own escape: a post-dispatch edit with content the
+	// snapshot never recorded.
+	if err := os.WriteFile(filepath.Join(first.main, "src", "a.go"), []byte("package src\n// post-dispatch edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := first.settle(t, "implementer"); len(got) != 1 {
+		t.Fatalf("control warnings=%#v, want one at the recorded main checkout", got)
+	}
+	second.brief(t, second.wt, "src/a.go")
+	if got := second.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("foreign-main snapshot produced warnings=%#v, want abstention", got)
 	}
 }
