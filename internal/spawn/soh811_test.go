@@ -7,14 +7,16 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // SOH-811: the first-run screens of claude and agy block the spawn the way
 // the pi login selector does (SOH-685): blocked_at_startup, exit 7, one
-// fixed next-step line, no input ever sent. These tests wire the detectors
-// at the spawn gates; the anchor behavior itself is pinned in
-// internal/startup (claude_test.go, agy_test.go).
+// fixed next-step line, no input ever sent and the worker's terminal left
+// open for the operator. These tests wire the detectors at the spawn
+// gates; the anchor behavior itself is pinned in internal/startup
+// (claude_test.go, agy_test.go).
 
 // soh811ClaudeAPIKeyScreen is the real capture shape (scout E1, screen 2):
 // the welcome banner, the two rules and the API-key question block owning
@@ -123,6 +125,9 @@ func TestSoh811HcClaudeFirstRun(t *testing.T) {
 			if !strings.Contains(stderr.String(), tc.want) {
 				t.Fatalf("missing next-step line %q: %s", tc.want, stderr)
 			}
+			if !strings.Contains(stderr.String(), "the worker's terminal is left open for you") {
+				t.Fatalf("next step does not tell the operator the terminal is left open: %s", stderr)
+			}
 			if tc.wantKeyAbsent && (strings.Contains(out.String(), "sk-ant-dummy-soh811") || strings.Contains(stderr.String(), "sk-ant-dummy-soh811")) {
 				t.Fatalf("the screen's key value reached the output: %s", out.String())
 			}
@@ -195,6 +200,9 @@ func TestSoh811HcAgyTrustBlocked(t *testing.T) {
 	if !strings.Contains(stderr.String(), want) {
 		t.Fatalf("missing next-step line %q: %s", want, stderr)
 	}
+	if !strings.Contains(stderr.String(), "the worker's terminal is left open for you") {
+		t.Fatalf("next step does not tell the operator the terminal is left open: %s", stderr)
+	}
 	for _, call := range calls {
 		switch call.Argv[0] {
 		case "send", "keys":
@@ -230,6 +238,9 @@ func TestSoh811LegacyClaudeApiKeyBlocked(t *testing.T) {
 	if !strings.Contains(stderr, "claude is asking whether to use ANTHROPIC_API_KEY from the environment") {
 		t.Fatalf("missing next-step line: %s", stderr)
 	}
+	if !strings.Contains(stderr, "the worker's terminal is left open for you") {
+		t.Fatalf("next step does not tell the operator the terminal is left open: %s", stderr)
+	}
 	if strings.Contains(out, "sk-ant-dummy-soh811") || strings.Contains(stderr, "sk-ant-dummy-soh811") {
 		t.Fatalf("the screen's key value reached the output: %s", out)
 	}
@@ -240,6 +251,9 @@ func TestSoh811LegacyClaudeApiKeyBlocked(t *testing.T) {
 
 // soh811CloseRules are the fake hc close rules: Runtime.Close runs
 // `hc kill` then `hc rm` on the terminal address (internal/hcbackend).
+// The blocked path never closes, so the keep-open tests install these
+// rules and assert the calls never happen — a restored close shows up as
+// recorded calls instead of a fake missing its rule.
 func soh811CloseRules(address string) []fakecli.Rule {
 	return []fakecli.Rule{
 		{Argv: []string{"kill", address, "--json"}, Stdout: `{"address":"` + address + `","state":"finished"}`},
@@ -247,39 +261,25 @@ func soh811CloseRules(address string) []fakecli.Rule {
 	}
 }
 
-// assertSoh811ClosedWorker pins the F2 closure contract on the observed
-// fake hc calls: exactly one `hc kill` and one `hc rm` on the terminal
-// this spawn started, and no input ever sent to the refused screen.
-func assertSoh811ClosedWorker(t *testing.T, calls []fakecli.Call, address string) {
+// assertSoh811TerminalKeptOpen pins the F2 contract on the observed fake
+// calls: no input sent, no kill and no rm — the blocked path leaves the
+// worker's terminal open for the operator, exactly like the pi login gate
+// (SOH-685) and never closes a terminal it did not start.
+func assertSoh811TerminalKeptOpen(t *testing.T, calls []fakecli.Call) {
 	t.Helper()
-	kills, rms := 0, 0
 	for _, call := range calls {
 		switch call.Argv[0] {
-		case "send", "keys":
-			t.Fatalf("unexpected call (the first-run screen must never be answered): %v", call.Argv)
-		case "kill":
-			kills++
-			if len(call.Argv) < 2 || call.Argv[1] != address {
-				t.Fatalf("kill targeted %v, want the spawned terminal %s", call.Argv, address)
-			}
-		case "rm":
-			rms++
-			if len(call.Argv) < 2 || call.Argv[1] != address {
-				t.Fatalf("rm targeted %v, want the spawned terminal %s", call.Argv, address)
-			}
+		case "send", "keys", "kill", "rm":
+			t.Fatalf("unexpected call (the terminal stays open and the screen is never answered): %v", call.Argv)
 		}
-	}
-	if kills != 1 || rms != 1 {
-		t.Fatalf("worker not closed exactly once: kills=%d rms=%d calls=%+v", kills, rms, calls)
 	}
 }
 
-// TestSoh811HcClaudeBlockedClosesWorker pins class variant F2.1: the hc
-// claude API-key block closes the worker it refuses — the transport close
-// of the terminal this spawn started (hc kill then hc rm), once, before
-// the exit-7 — the closure the pi key refusal performs at its start
-// window.
-func TestSoh811HcClaudeBlockedClosesWorker(t *testing.T) {
+// TestSoh811HcClaudeBlockedKeepsTerminalOpen pins class variant F2.1: the
+// hc claude API-key block exits 7 with the blocked receipt and leaves the
+// worker's terminal open — no hc kill, no hc rm — and the next-step line
+// tells the operator the terminal is left open for them.
+func TestSoh811HcClaudeBlockedKeepsTerminalOpen(t *testing.T) {
 	cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "claude")
 	body, _ := json.Marshal(map[string]string{"text": soh811ClaudeAPIKeyScreen})
 	conn := newFakeSpawnRPCConn()
@@ -304,13 +304,16 @@ func TestSoh811HcClaudeBlockedClosesWorker(t *testing.T) {
 	if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
 		t.Fatalf("missing blocked status: %s", out)
 	}
-	assertSoh811ClosedWorker(t, calls, "t7")
+	if !strings.Contains(stderr.String(), "the worker's terminal is left open for you") {
+		t.Fatalf("next step does not tell the operator the terminal is left open: %s", stderr)
+	}
+	assertSoh811TerminalKeptOpen(t, calls)
 }
 
-// TestSoh811HcAgyTrustBlockedClosesWorker pins class variant F2.2: the hc
-// agy folder-trust block closes the spawned terminal the same way, once,
-// before the exit-7.
-func TestSoh811HcAgyTrustBlockedClosesWorker(t *testing.T) {
+// TestSoh811HcAgyTrustBlockedKeepsTerminalOpen pins the same contract for
+// the hc agy folder-trust block: exit 7, terminal kept open, next step
+// names the left-open terminal.
+func TestSoh811HcAgyTrustBlockedKeepsTerminalOpen(t *testing.T) {
 	cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "agy")
 	body, _ := json.Marshal(map[string]string{"text": soh811AgyTrustScreen})
 	conn := newFakeSpawnRPCConn()
@@ -335,5 +338,98 @@ func TestSoh811HcAgyTrustBlockedClosesWorker(t *testing.T) {
 	if !spawnJSONHasField(t, out.String(), `"reason": "workspace-trust"`) {
 		t.Fatalf("missing workspace-trust reason: %s", out)
 	}
-	assertSoh811ClosedWorker(t, calls, "t7")
+	if !strings.Contains(stderr.String(), "the worker's terminal is left open for you") {
+		t.Fatalf("next step does not tell the operator the terminal is left open: %s", stderr)
+	}
+	assertSoh811TerminalKeptOpen(t, calls)
+}
+
+// TestSoh811LegacyHerdAdoptedRootNotClosed pins class variant F2.2: the
+// legacy herd placement that adopts an existing empty tab root — the
+// adoption sets created without running beforeCreate — blocks on the
+// first-run screen but never issues `pane close`: neither the adopted root
+// nor any other terminal is closed. The automatic placement and the
+// explicit --tab-label herd both reproduce the review's adoption path.
+func TestSoh811LegacyHerdAdoptedRootNotClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"automatic herd placement", []string{"worker"}},
+		{"explicit tab label herd", []string{"worker", "--tab-label", "herd"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := []fakecli.Rule{{Argv: grokScreenRead("worker"), Stdout: soh811ClaudeAPIKeyScreen}}
+			rules = append(rules, freshSpawnRules()...)
+			f := newSpawnFixture(t, rules)
+			configureSpawnFixture(t, &f)
+			if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: claude\n---\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fakecli.Install(t, f.bin, "claude", nil); err != nil {
+				t.Fatal(err)
+			}
+			f.env["TMPDIR"] = f.root
+			for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR", "PATH"} {
+				t.Setenv(key, f.env[key])
+			}
+			f.env["SOHO_LAYOUT"] = "tab"
+			sd := core.StateDir(f.ctx, f.env, f.cwd)
+			if err := os.WriteFile(filepath.Join(sd, "herd-tab"), []byte("t-herd\therd	auto\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, stderr, calls := runCmdSpawn(t, f, tc.args)
+			if code != 7 {
+				t.Fatalf("exit=%d want=7 stdout=%q stderr=%q calls=%+v", code, out, stderr, calls)
+			}
+			if !spawnJSONHasField(t, out, `"pane_id": "p-root"`) || !spawnJSONHasField(t, out, `"status": "blocked_at_startup"`) {
+				t.Fatalf("test did not reach the adopted-root blocked path: %s", out)
+			}
+			for _, call := range calls {
+				if len(call.Argv) >= 2 && call.Argv[0] == "pane" && call.Argv[1] == "close" {
+					t.Fatalf("adopted root was closed: %v; calls=%+v", call.Argv, calls)
+				}
+			}
+		})
+	}
+}
+
+// TestSoh811HcWrappedHintsBlock pins E1 end to end on hc: the reviewer's
+// three narrow-terminal captures — the claude API-key hint, the claude
+// theme hint and the agy navigate/confirm hint, each wrapped over two
+// lines — block with the same receipt as their unwrapped screens, and the
+// terminal stays open.
+func TestSoh811HcWrappedHintsBlock(t *testing.T) {
+	for _, tc := range []struct{ name, kind, screen string }{
+		{"claude api key hint wrapped", "claude", strings.Replace(soh811ClaudeAPIKeyScreen, "enter to confirm · esc to cancel", "enter to confirm · esc to\ncancel", 1)},
+		{"claude theme hint wrapped", "claude", strings.Replace(soh811ClaudeThemeScreen, "↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting", "↑/↓ to navigate · enter to\ncontinue · ctrl+t to disable highlighting", 1)},
+		{"agy hint wrapped", "agy", strings.Replace(soh811AgyTrustScreen, "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · enter\nConfirm", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", tc.kind)
+			body, _ := json.Marshal(map[string]string{"text": tc.screen})
+			conn := newFakeSpawnRPCConn()
+			seedWorkerExitReceipt(t, conn)
+			rules := append(hcFixtureRules(),
+				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", tc.kind, "idle")},
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(body)},
+				fakecli.Rule{Argv: []string{"read", "t7", "--lines", "40", "--json"}, Stdout: string(body)},
+			)
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, conn, nil)
+			code := 0
+			if exit != nil {
+				code = exit.Code
+			}
+			if code != 7 {
+				t.Fatalf("exit=%d want=7 stderr=%s out=%s", code, stderr, out)
+			}
+			if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
+				t.Fatalf("missing blocked status: %s", out)
+			}
+			assertSoh811TerminalKeptOpen(t, calls)
+		})
+	}
 }

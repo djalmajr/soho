@@ -1015,15 +1015,15 @@ func warnStartupBlocked(name, kind, state, terminal, cwd string, ev startup.Eval
 		return
 	}
 	if kind == "claude" && ev.Reason == startup.ReasonSignInRequired {
-		Warn(fmt.Sprintf("agent '%s' (claude) startup is blocked: claude is asking whether to use ANTHROPIC_API_KEY from the environment; unset ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) for this worker, or answer the question once in a manual claude session; no input was sent", name), ctx, env, "spawn")
+		Warn(fmt.Sprintf("agent '%s' (claude) startup is blocked: claude is asking whether to use ANTHROPIC_API_KEY from the environment; unset ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) for this worker, or answer the question once in a manual claude session; no input was sent; the worker's terminal is left open for you", name), ctx, env, "spawn")
 		return
 	}
 	if kind == "claude" && ev.Reason == startup.ReasonFirstUseWizard {
-		Warn(fmt.Sprintf("agent '%s' (claude) startup is blocked: claude has not finished its first-run setup for this config dir; run claude once in a terminal with the same config dir, then spawn again; no input was sent", name), ctx, env, "spawn")
+		Warn(fmt.Sprintf("agent '%s' (claude) startup is blocked: claude has not finished its first-run setup for this config dir; run claude once in a terminal with the same config dir, then spawn again; no input was sent; the worker's terminal is left open for you", name), ctx, env, "spawn")
 		return
 	}
 	if kind == "agy" && ev.Reason == startup.ReasonWorkspaceTrust {
-		Warn(fmt.Sprintf("agent '%s' (agy) startup is blocked: agy is asking to trust %s; open agy once in that folder and accept, then spawn again; no input was sent", name, cwd), ctx, env, "spawn")
+		Warn(fmt.Sprintf("agent '%s' (agy) startup is blocked: agy is asking to trust %s; open agy once in that folder and accept, then spawn again; no input was sent; the worker's terminal is left open for you", name, cwd), ctx, env, "spawn")
 		return
 	}
 	if ev.Reason == startup.ReasonSignInRequired {
@@ -2466,12 +2466,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// SOH-811: a fresh claude can report ready while its first-run API-key
 	// question or onboarding theme screen owns its frame, and a fresh hc agy
 	// while its folder-trust screen is up. Both refuse through the same
-	// blocked path as the selectors above. The gate order: the hc claude
-	// folder-trust dialog already refused inside the start window, and the
-	// legacy Agy sign-in selector above keeps its earlier gate; these two
-	// run after them, before the pi readiness proof below. The hc claude
-	// read is one bounded visible read (the fx gate's pattern); the legacy
-	// claude gate decides on the start window's screen and spends no read.
+	// blocked path as the selectors above — the worker's terminal stays
+	// open for the operator. The gate order: the hc claude folder-trust
+	// dialog already refused inside the start window, and the legacy Agy
+	// sign-in selector above keeps its earlier gate; these two run after
+	// them, before the pi readiness proof below. The hc claude read is one
+	// bounded visible read (the fx gate's pattern); the legacy claude gate
+	// decides on the start window's screen and spends no read.
 	claudeFirstRunScreen := ""
 	if kind == "claude" && !blocked {
 		screen, screenOK := lastScreen, strings.TrimSpace(lastScreen) != ""
@@ -2712,19 +2713,6 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		if showAgyBanner {
 			Warn(fmt.Sprintf("agy '%s' is showing a promotional banner (esc to dismiss); dismiss it with 'hc keys %s esc', then dispatch", o.name, o.pane), ctx, env, "spawn")
-		}
-		// SOH-811 F2: the first-run gates close the worker they block —
-		// the transport close of the terminal this spawn started (hc kill
-		// then hc rm under hc; the pane close under the legacy transport),
-		// the same Runtime.Close the pi key refusal performs at its start
-		// window — exactly once, before the exit. A given --pane
-		// (created=false) is never closed, and no other gate's result
-		// changes here.
-		if (claudeFirstRunScreen != "" || agyTrustScreen != "") && created && o.pane != "" {
-			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.pane}, transport.Call{})
-			if closed.Err != nil || !closed.Value {
-				Warn(fmt.Sprintf("spawn: could not close terminal %s of '%s' after its first-run screen refused the start; the worker stays open; inspect it before spawning again", o.pane, o.name), ctx, env, "spawn")
-			}
 		}
 		_, _ = fmt.Fprint(platform.Stdout, screen)
 		platform.Die("", 7)

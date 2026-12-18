@@ -139,3 +139,59 @@ func TestClaudeFirstRunOutputAfterCaptureStaysReady(t *testing.T) {
 		})
 	}
 }
+
+// TestClaudeFirstRunWrappedHintBlocks pins class variants F1.1 and F1.2
+// of the round-2 correction (E1): a narrow terminal wraps the footer's
+// key hint over two lines. The hint owns the frame bottom when the last
+// non-empty line, or the last two non-empty lines joined with one space,
+// equals or ends with the full hint — so a wrapped hint still refuses.
+// The reviewer's probe variants (wrapped after "esc to" and after
+// "enter to") are the first two cases; the separator wrap is another
+// point of the same class.
+func TestClaudeFirstRunWrappedHintBlocks(t *testing.T) {
+	apiKey := readSOH811Fixture(t, "claude-first-run-api-key.txt")
+	theme := readSOH811Fixture(t, "claude-first-run-theme.txt")
+	for _, tc := range []struct {
+		name, screen string
+		reason       string
+	}{
+		{"api key hint wrapped after esc to", strings.Replace(apiKey, "enter to confirm · esc to cancel", "enter to confirm · esc to\ncancel", 1), ReasonSignInRequired},
+		{"api key hint wrapped after the separator", strings.Replace(apiKey, "enter to confirm · esc to cancel", "enter to confirm ·\nesc to cancel", 1), ReasonSignInRequired},
+		{"theme hint wrapped after enter to", strings.Replace(theme, "↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting", "↑/↓ to navigate · enter to\ncontinue · ctrl+t to disable highlighting", 1), ReasonFirstUseWizard},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateClaudeFirstRun(tc.screen, true)
+			if !got.Refuses() || got.Reason != tc.reason {
+				t.Fatalf("EvaluateClaudeFirstRun(%q) = %+v, want blocked %s", tc.screen, got, tc.reason)
+			}
+		})
+	}
+}
+
+// TestClaudeFirstRunTripleWrappedHintStaysReady pins the join boundary of
+// the wrapped-hint rule: only the last two non-empty lines ever join, so
+// a hint split over three lines does not own the frame bottom and the
+// spawn stays ready.
+func TestClaudeFirstRunTripleWrappedHintStaysReady(t *testing.T) {
+	apiKey := strings.Replace(readSOH811Fixture(t, "claude-first-run-api-key.txt"), "enter to confirm · esc to cancel", "enter to confirm · esc\nto\ncancel", 1)
+	if got := EvaluateClaudeFirstRun(apiKey, true); got.Refuses() {
+		t.Fatalf("three-line wrapped hint was refused: %+v", got)
+	}
+}
+
+// TestClaudeFirstRunWrappedCaptureWithComposerStaysReady pins class
+// variant F1.4 for the wrapped captures: a ready composer after a wrapped
+// first-run dialog means the frame has moved on — the spawn stays ready.
+func TestClaudeFirstRunWrappedCaptureWithComposerStaysReady(t *testing.T) {
+	const composer = "❯ Try \"add a feature\" or describe a task\n"
+	for _, tc := range []struct{ name, screen string }{
+		{"wrapped api key capture above composer", strings.Replace(readSOH811Fixture(t, "claude-first-run-api-key.txt"), "enter to confirm · esc to cancel", "enter to confirm · esc to\ncancel", 1) + composer},
+		{"wrapped theme capture above composer", strings.Replace(readSOH811Fixture(t, "claude-first-run-theme.txt"), "↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting", "↑/↓ to navigate · enter to\ncontinue · ctrl+t to disable highlighting", 1) + composer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EvaluateClaudeFirstRun(tc.screen, true); got.Refuses() {
+				t.Fatalf("EvaluateClaudeFirstRun(%q) = %+v, want observed (composer owns the frame)", tc.screen, got)
+			}
+		})
+	}
+}

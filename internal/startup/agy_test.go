@@ -125,3 +125,45 @@ func TestAgyTrustWithoutNoExitStaysReady(t *testing.T) {
 		t.Fatalf("EvaluateAgyTrust(screen without 'No, exit') = %+v, want observed", got)
 	}
 }
+
+// TestAgyTrustWrappedHintBlocks pins class variant F1.3 of the round-2
+// correction (E1): a narrow terminal wraps the navigate/confirm hint over
+// two lines. Joined with one space the last two non-empty lines carry the
+// full hint, so the dialog owns the frame bottom and the spawn refuses —
+// with agy's status row below the hint as well as without it.
+func TestAgyTrustWrappedHintBlocks(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	withoutStatus := dropLastContentLine(fixture)
+	for _, tc := range []struct{ name, screen string }{
+		{"hint wrapped after enter, status row below", strings.Replace(fixture, "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · enter\nConfirm", 1)},
+		{"hint wrapped after the separator, status row below", strings.Replace(fixture, "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate ·\nenter Confirm", 1)},
+		{"hint wrapped after enter, no status row", strings.Replace(withoutStatus, "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · enter\nConfirm", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateAgyTrust(tc.screen, true)
+			if !got.Refuses() || got.Reason != ReasonWorkspaceTrust {
+				t.Fatalf("EvaluateAgyTrust(%q) = %+v, want blocked workspace-trust", tc.screen, got)
+			}
+		})
+	}
+}
+
+// TestAgyTrustTripleWrappedHintStaysReady pins the two-line join boundary
+// of the wrapped-hint rule: a hint split over three lines never joins, so
+// it does not own the frame bottom and the spawn stays ready.
+func TestAgyTrustTripleWrappedHintStaysReady(t *testing.T) {
+	screen := strings.Replace(readSOH811Fixture(t, "agy-folder-trust.txt"), "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate ·\nenter\nConfirm", 1)
+	if got := EvaluateAgyTrust(screen, true); got.Refuses() {
+		t.Fatalf("three-line wrapped hint was refused: %+v", got)
+	}
+}
+
+// TestAgyTrustWrappedCaptureWithComposerStaysReady pins class variant
+// F1.4 for the wrapped capture: agy's ready input row after a wrapped
+// trust dialog means the frame has moved on — not blocked.
+func TestAgyTrustWrappedCaptureWithComposerStaysReady(t *testing.T) {
+	screen := strings.Replace(readSOH811Fixture(t, "agy-folder-trust.txt"), "↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · enter\nConfirm", 1) + "❯ describe a task\n"
+	if got := EvaluateAgyTrust(screen, true); got.Refuses() {
+		t.Fatalf("EvaluateAgyTrust(%q) = %+v, want observed (input row owns the frame)", screen, got)
+	}
+}
