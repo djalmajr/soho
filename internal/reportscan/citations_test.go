@@ -50,6 +50,46 @@ func TestSoh44CitationForms(t *testing.T) {
 	}
 }
 
+// TestSoh804CommandSpans pins the SOH-804 stage 2 decision: a backticked
+// span whose path part carries whitespace (a space or a tab, inside or at
+// either edge) is a command, not a citation of its last word, while every
+// other citation rule is unchanged.
+func TestSoh804CommandSpans(t *testing.T) {
+	t.Run("F1_1_command_span", func(t *testing.T) {
+		// `go test ./x -run Y foo.go:12` never parsed (its "." component
+		// fails the shared path rule); `go test -run Y foo.go:12` is a
+		// citation before the decision and must not be one after, and the
+		// edge whitespace forms count as whitespace in the path too.
+		text := "- `go test ./x -run Y foo.go:12` and `go test -run Y foo.go:12` " +
+			"and ` a.go:2` and `b.go :3` are not citations.\n"
+		if got := Citations(text); len(got) != 0 {
+			t.Fatalf("Citations() = %#v, want none: a command span is not a citation", got)
+		}
+	})
+	t.Run("F1_2_plain_paths_stay_citations", func(t *testing.T) {
+		text := "- `internal/wait/wait.go:12` and `a/b.go:3-9` stay citations.\n"
+		want := []Citation{
+			{Path: "internal/wait/wait.go", Start: 12, End: 12, ReportLine: 1, Raw: "internal/wait/wait.go:12"},
+			{Path: "a/b.go", Start: 3, End: 9, ReportLine: 1, Raw: "a/b.go:3-9"},
+		}
+		if got := Citations(text); !reflect.DeepEqual(got, want) {
+			t.Fatalf("Citations() = %#v, want %#v", got, want)
+		}
+	})
+	t.Run("F1_3_tab_in_path", func(t *testing.T) {
+		text := "- `go\tbuild\tfoo.go:5` is not a citation.\n"
+		if got := Citations(text); len(got) != 0 {
+			t.Fatalf("Citations() = %#v, want none: a tab in the path part is not a citation", got)
+		}
+	})
+	t.Run("F1_4_whitespace_after_colon", func(t *testing.T) {
+		text := "- `a.go: 12` is not a citation: the line number does not parse.\n"
+		if got := Citations(text); len(got) != 0 {
+			t.Fatalf("Citations() = %#v, want none: whitespace after the colon fails the line parse", got)
+		}
+	})
+}
+
 // TestFix2BlockedByScopeSummaryForms pins the split between the two
 // readers: the summary (BlockedByScope, the old contract) lists only
 // well-formed `<file>:<line> \u2014 <change>` markers, while the loose
