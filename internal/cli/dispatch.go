@@ -1282,6 +1282,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if err := writeReportPointer(lastPath, report+"\n"); err != nil {
 		panic(err)
 	}
+	// SOH-826b: the dispatch-time escape snapshot for the settle
+	// worktree-escape warning, right after the marker; it never fails the
+	// dispatch (WriteEscapeSnapshot abstains silently on any failure).
+	waitpkg.WriteEscapeSnapshot(sd, agent, role, report, env)
 	clearDispatchWait := func() {
 		for _, name := range dispatchWaitFiles {
 			_ = os.Remove(filepath.Join(sd, "wait", agent+"."+name))

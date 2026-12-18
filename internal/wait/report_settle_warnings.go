@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -862,18 +861,23 @@ func stripCitedLineTail(token string) string {
 	return strings.TrimRight(token, ".,;:)")
 }
 
-// SOH-826 (E1): the settle warning of edits that landed in the main
-// checkout instead of the brief's declared worktree. The card's field
-// report: a pi worker whose brief declared `Worktree: <linked worktree>`
-// edited the main checkout; the worktree stayed clean and settle said
-// nothing. When the settled report of an edit role declares a Worktree:
-// that is a linked worktree of a repository, that worktree shows no
-// change, and the main checkout of the same repository shows an owned
-// file modified or untracked with an mtime after the dispatch time, wait
-// warns once. Every Git call is bounded (5 s) with the cleaned Git
-// environment gittree.CleanGitEnv already uses, and every failure — an
-// unreadable tree, a Git error, a timeout, a missing dispatch marker —
-// abstains silently: the warning stands on positive evidence only.
+// SOH-826b: the settle warning of edits that landed in the main checkout
+// instead of the brief's declared worktree. The card's field report: a pi
+// worker whose brief declared `Worktree: <linked worktree>` edited the
+// main checkout; the worktree stayed clean and settle said nothing. Three
+// reviews showed no clock is right for "changed during the task": a moved
+// file keeps its mtime, a parent directory moves for unrelated files and
+// staging changes neither. The check therefore compares the main
+// checkout against a snapshot taken at dispatch (WriteEscapeSnapshot,
+// worktree_escape_snapshot.go): when the settled report of an edit role
+// declares a Worktree: that is a linked worktree of a repository, that
+// worktree shows no change, and an owned path of the main checkout
+// differs from the snapshot — status, content, listed now and not then,
+// or listed then and not now — wait warns once. Every Git call is bounded
+// (5 s) with the cleaned Git environment gittree.CleanGitEnv already
+// uses, and every failure — an unreadable tree, a Git error, a timeout, a
+// missing, malformed, foreign or overflowed snapshot — abstains silently:
+// the warning stands on positive evidence only.
 
 // worktreeEscapeRole gates the warning to the edit roles of the card:
 // implementer, critical-implementer, tasker, designer, tester and the
@@ -883,77 +887,41 @@ func worktreeEscapeRole(role string) bool {
 	return role != "" && strings.Contains(" "+core.EditRoles+" documenter ", " "+role+" ")
 }
 
-// SettledWorktreeEscapeWarnings reads the settled task at settlement:
-// the composed brief's declared Worktree: and Owned files, and the
-// dispatch time — the mtime of the last-report marker the dispatch
-// writes, the same clock reportDurationS (metrics.go) and the renamed
-// report lookup (report_lookup.go) already read. It builds
-// WorktreeEscapeWarnings; a role outside the edit set, a brief without an
-// absolute Worktree: declaration and a missing marker each abstain.
+// SettledWorktreeEscapeWarnings reads the settled task at settlement: the
+// composed brief's declared Worktree: and Owned files, and the
+// dispatch-time escape snapshot `soho dispatch` wrote next to the
+// last-report marker. It builds the WorktreeEscape warning; a role
+// outside the edit set, a brief without an absolute Worktree:
+// declaration, a missing, malformed or foreign snapshot (one whose report
+// path is not this report), an overflowed snapshot, a declared tree that
+// is the main checkout itself, a worktree that shows any change and a
+// Git failure each abstain.
 func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.Env) []ReportWarning {
+	none := []ReportWarning{}
 	if !worktreeEscapeRole(role) {
-		return []ReportWarning{}
+		return none
 	}
 	body := composedBriefBody(sd, report)
 	tree, state := verifyDeclaredWorktree(body)
 	if state != verifyWorktreePath {
-		return []ReportWarning{}
-	}
-	info, err := os.Stat(core.LastReportPath(sd, agent))
-	if err != nil {
-		return []ReportWarning{}
-	}
-	return WorktreeEscapeWarnings(agent, tree, OwnedFilesFromBrief(body), info.ModTime(), env)
-}
-
-// WorktreeEscapeWarnings builds the one warning (or none) of the
-// settled-worktree check: worktree is the declared linked worktree, owned
-// the brief's Owned files patterns, dispatched the dispatch time. It
-// resolves the repository identity through `git rev-parse
-// --git-common-dir` (never path guessing), abstains when the declared
-// tree is the main checkout itself, when the worktree shows any change,
-// or when Git fails; otherwise it counts the main checkout's modified or
-// untracked paths that an owned pattern covers and whose mtime (read
-// through an os.Root opened at the main checkout, so hostile brief paths
-// cannot redirect a read) is strictly after dispatched. Untracked paths
-// are listed one file at a time (`--untracked-files=all`), so an owned
-// file inside a wholly untracked directory matches by its own path and
-// mtime, and both paths of a rename or copy count with the clock of that
-// operation — the newest mtime of the two parent directories, which the
-// removed and added entries update, since the moved file keeps the mtime it
-// had before. More than three matching paths name the first three sorted
-// and the full count.
-func WorktreeEscapeWarnings(agent, worktree string, owned []string, dispatched time.Time, env platform.Env) []ReportWarning {
-	none := []ReportWarning{}
-	if worktree == "" || dispatched.IsZero() {
 		return none
 	}
-	patterns := []string{}
-	for _, pattern := range owned {
-		// A directory entry may carry its trailing slash; the matching rule
-		// treats it as the prefix, and the validation reads the cleaned form.
-		pattern = strings.TrimSuffix(pattern, "/")
-		if citationBaseEntryValid(pattern) {
-			patterns = append(patterns, pattern)
-		}
+	snap, ok := readEscapeSnapshot(sd, agent, report)
+	if !ok || snap.Overflow {
+		// No snapshot for this dispatch, a malformed one, one of another
+		// dispatch, or one past the path bound: the clock is gone, so an
+		// abstention is the only honest answer.
+		return none
 	}
+	patterns := escapeOwnedPatterns(body)
 	if len(patterns) == 0 {
 		return none
 	}
-	common, ok := worktreeEscapeGit(env, worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	main, ok := escapeMainCheckout(env, tree)
 	if !ok {
 		return none
 	}
-	common = strings.TrimSpace(common)
-	if !filepath.IsAbs(common) || filepath.Base(common) != ".git" {
-		return none
-	}
-	main := filepath.Dir(common)
-	if sameEscapeTree(worktree, main) {
-		// The declared tree is the main checkout itself: nothing escaped.
-		return none
-	}
-	if dirty, ok := worktreeEscapeGitDirty(env, worktree); !ok || dirty {
+	if dirty, ok := worktreeEscapeGitDirty(env, tree); !ok || dirty {
 		// A changed worktree did its job; a failed read abstains.
 		return none
 	}
@@ -966,30 +934,41 @@ func WorktreeEscapeWarnings(agent, worktree string, owned []string, dispatched t
 		return none
 	}
 	defer func() { _ = root.Close() }()
-	matched := []string{}
-	seen := map[string]bool{}
+	// The current owned listing: path to two-letter status, first spelling
+	// wins, hostile paths dropped by the same entry validation the
+	// snapshot's own listing uses.
+	current := map[string]string{}
 	for _, listed := range paths {
 		name := strings.TrimSuffix(listed.path, "/")
-		if seen[name] || !citationBaseEntryValid(name) {
+		if !citationBaseEntryValid(name) || !escapeCovered(name, patterns) {
 			continue
 		}
-		covered := false
-		for _, pattern := range patterns {
-			if MatchOwnedFile(name, pattern) {
-				covered = true
-				break
-			}
+		if _, dup := current[name]; !dup {
+			current[name] = listed.status
 		}
-		if !covered {
+	}
+	matched := []string{}
+	for name, status := range current {
+		old, then := snap.Entries[name]
+		switch {
+		case !then:
+			// Listed now and not then: the change landed during the task.
+		case old.Status != status:
+			// The same path changed form — staged, renamed, deleted.
+		case old.Content != escapeContentHash(name, root):
+			// The content changed under the same status.
+		default:
 			continue
 		}
-		if !worktreeEscapeChangedAfter(listed, dispatched, root) {
-			// A deleted path has no mtime, and a change older than the
-			// dispatch predates the task: neither counts.
-			continue
-		}
-		seen[name] = true
 		matched = append(matched, name)
+	}
+	for name := range snap.Entries {
+		if _, now := current[name]; !now {
+			// Listed then and not now: restored or committed away during
+			// the task. The snapshot recorded it as owned at dispatch, so
+			// the settle brief's patterns never re-filter it.
+			matched = append(matched, name)
+		}
 	}
 	if len(matched) == 0 {
 		return none
@@ -999,7 +978,7 @@ func WorktreeEscapeWarnings(agent, worktree string, owned []string, dispatched t
 	if len(preview) > 3 {
 		preview = preview[:3]
 	}
-	return []ReportWarning{{WarningWorktreeEscape, fmt.Sprintf("report of '%s' declares Worktree %s, which has no changes, but the main checkout %s changed %d owned file(s) during the task (%s); the edits may have landed outside the worktree", agent, worktree, main, len(matched), strings.Join(preview, ", "))}}
+	return []ReportWarning{{WarningWorktreeEscape, fmt.Sprintf("report of '%s' declares Worktree %s, which has no changes, but the main checkout %s changed %d owned file(s) during the task (%s); the edits may have landed outside the worktree", agent, tree, main, len(matched), strings.Join(preview, ", "))}}
 }
 
 // sameEscapeTree reports whether two spellings name the same directory:
@@ -1033,109 +1012,4 @@ func worktreeEscapeGitDirty(env platform.Env, tree string) (dirty, ok bool) {
 		return false, false
 	}
 	return strings.Trim(out, "\x00") != "", true
-}
-
-// worktreeEscapeStatusPath is one changed path of the settle check: path
-// is matched against the owned patterns, and the change is dated by
-// statPath's mtime — except for a rename or copy entry, whose dirs name the
-// two parent directories that date the operation instead, the moved file
-// keeping the mtime it had before. Both are read through the checkout's
-// os.Root, so a hostile path cannot redirect a read outside it.
-type worktreeEscapeStatusPath struct {
-	path     string
-	statPath string
-	dirs     []string
-}
-
-// worktreeEscapeDirClock is that rename or copy clock (correction F1): the
-// newest mtime of dirs, a parent that no longer exists being skipped. A
-// rename removes an entry in one directory and adds it in the other, and
-// both updates move those directories' mtimes, while the moved file keeps
-// its own. With no listed parent left to read there is no clock, and the
-// entry abstains like a deleted path.
-func worktreeEscapeDirClock(dirs []string, root *os.Root) (newest time.Time, ok bool) {
-	for _, dir := range dirs {
-		info, err := root.Stat(filepath.FromSlash(dir))
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		if !ok || info.ModTime().After(newest) {
-			newest, ok = info.ModTime(), true
-		}
-	}
-	return newest, ok
-}
-
-// worktreeEscapeChangedAfter reports whether the entry's change postdates
-// dispatched, strictly, as the file-mtime rule does: a rename or copy entry
-// by its directory clock, every other entry by its own mtime, which a
-// deleted path never has.
-func worktreeEscapeChangedAfter(entry worktreeEscapeStatusPath, dispatched time.Time, root *os.Root) bool {
-	if len(entry.dirs) > 0 {
-		newest, ok := worktreeEscapeDirClock(entry.dirs, root)
-		return ok && newest.After(dispatched)
-	}
-	info, err := root.Lstat(filepath.FromSlash(entry.statPath))
-	return err == nil && info.ModTime().After(dispatched)
-}
-
-// worktreeEscapeGitStatusPaths lists the tree's changed paths from
-// `git status --porcelain -z --untracked-files=all`: one NUL-separated
-// `XY <path>` entry per change, so a wholly untracked directory is
-// listed as each of its files instead of one collapsed directory entry.
-// A rename or copy entry carries its source path as the bare field after
-// the destination's, and both paths are listed with the entry's directory
-// clock; unmerged, type-change and deleted entries are single paths like
-// any other. ok is false when Git fails or times out.
-func worktreeEscapeGitStatusPaths(env platform.Env, tree string) ([]worktreeEscapeStatusPath, bool) {
-	out, ok := worktreeEscapeGit(env, tree, "status", "--porcelain", "-z", "--untracked-files=all")
-	if !ok {
-		return nil, false
-	}
-	fields := strings.Split(out, "\x00")
-	paths := []worktreeEscapeStatusPath{}
-	for i := 0; i < len(fields); i++ {
-		entry := fields[i]
-		if len(entry) < 4 {
-			continue
-		}
-		destination := entry[3:]
-		source := ""
-		// Only a rename or copy entry carries a directory clock: every other
-		// form is dated by its own mtime.
-		var dirs []string
-		if strings.ContainsAny(entry[:2], "RC") && i+1 < len(fields) {
-			i++
-			source = fields[i]
-			if source != "" {
-				dirs = worktreeEscapeRenameDirs(source, destination)
-			}
-		}
-		if source != "" {
-			paths = append(paths, worktreeEscapeStatusPath{path: source, statPath: destination, dirs: dirs})
-		}
-		paths = append(paths, worktreeEscapeStatusPath{path: destination, statPath: destination, dirs: dirs})
-	}
-	return paths, true
-}
-
-// worktreeEscapeRenameDirs returns the distinct parent directories of a
-// rename or copy's two paths, in source-then-destination order: the ones
-// the operation removed and added an entry in, and so the ones whose mtimes
-// date it. A path with no directory component stands for the checkout root,
-// and a parent shared by both paths is listed once.
-func worktreeEscapeRenameDirs(source, destination string) []string {
-	dirs := []string{}
-	seen := map[string]bool{}
-	for _, entry := range []string{source, destination} {
-		dir := path.Dir(strings.TrimSuffix(entry, "/"))
-		if dir == "" {
-			dir = "."
-		}
-		if !seen[dir] {
-			seen[dir] = true
-			dirs = append(dirs, dir)
-		}
-	}
-	return dirs
 }
