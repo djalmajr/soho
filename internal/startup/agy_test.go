@@ -51,3 +51,77 @@ func TestEvaluateAgyTrust(t *testing.T) {
 		})
 	}
 }
+
+// dropLastContentLine removes the last non-empty line of a screen and
+// keeps the rest byte for byte; it builds the "no status row" variant of
+// the agy capture.
+func dropLastContentLine(screen string) string {
+	lines := strings.Split(screen, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			return strings.Join(lines[:i], "\n")
+		}
+	}
+	return screen
+}
+
+// TestAgyTrustCaptureBlocks pins class variant F1.1 for agy: the real
+// capture blocks while the dialog owns the bottom of the frame — its
+// "↑/↓ Navigate · enter Confirm" hint is the last non-empty line, or is
+// followed only by agy's status row ("auto · <model> · <effort>", the
+// capture's last line). Trailing blank lines are ignored.
+func TestAgyTrustCaptureBlocks(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	withoutStatus := dropLastContentLine(fixture)
+	for _, tc := range []struct{ name, screen string }{
+		{"trust capture with status row", fixture},
+		{"trust capture without status row", withoutStatus},
+		{"trust capture with trailing blank lines", fixture + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateAgyTrust(tc.screen, true)
+			if !got.Refuses() || got.Reason != ReasonWorkspaceTrust {
+				t.Fatalf("EvaluateAgyTrust(%q) = %+v, want blocked workspace-trust", tc.screen, got)
+			}
+		})
+	}
+}
+
+// TestAgyTrustComposerAfterCaptureStaysReady pins class variant F1.2 for
+// agy: the capture followed by agy's ready input row means the frame has
+// moved on — not blocked.
+func TestAgyTrustComposerAfterCaptureStaysReady(t *testing.T) {
+	screen := readSOH811Fixture(t, "agy-folder-trust.txt") + "❯ describe a task\n"
+	if got := EvaluateAgyTrust(screen, true); got.Refuses() {
+		t.Fatalf("EvaluateAgyTrust(%q) = %+v, want observed (input row owns the frame)", screen, got)
+	}
+}
+
+// TestAgyTrustOutputAfterCaptureStaysReady pins class variant F1.3 for
+// agy: the capture followed by one line of command output — not blocked.
+func TestAgyTrustOutputAfterCaptureStaysReady(t *testing.T) {
+	screen := readSOH811Fixture(t, "agy-folder-trust.txt") + "edited src/main.go (42 lines)\n"
+	if got := EvaluateAgyTrust(screen, true); got.Refuses() {
+		t.Fatalf("EvaluateAgyTrust(%q) = %+v, want observed (output owns the frame)", screen, got)
+	}
+}
+
+// TestAgyTrustWithoutNoExitStaysReady pins class variant F3.1: the agy
+// trust screen requires BOTH options — "Yes, I trust this folder" and
+// "No, exit". A capture missing "No, exit" is not the complete trust
+// dialog and never blocks.
+func TestAgyTrustWithoutNoExitStaysReady(t *testing.T) {
+	lines := strings.Split(readSOH811Fixture(t, "agy-folder-trust.txt"), "\n")
+	var without strings.Builder
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "No, exit" {
+			continue
+		}
+		without.WriteString(line)
+		without.WriteString("\n")
+	}
+	got := EvaluateAgyTrust(without.String(), true)
+	if got.Refuses() {
+		t.Fatalf("EvaluateAgyTrust(screen without 'No, exit') = %+v, want observed", got)
+	}
+}

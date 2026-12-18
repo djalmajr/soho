@@ -36,16 +36,17 @@ func optionLine(line string) string {
 
 // EvaluateClaudeFirstRun classifies a visible read of a fresh claude
 // screen. It refuses only the two first-run screens claude 2.1.352 asks
-// before the composer, each when its block owns the tail of the visible
-// frame, with the same tail bound EvaluatePiLogin uses: the API-key
-// question ("Detected a custom API key in your environment … Do you want
-// to use this API key?" with the Yes / No (recommended) options and the
-// "enter to confirm · esc to cancel" footer) refuses with
-// sign-in-required, and the onboarding theme screen ("Let's get started. …
-// Choose the text style …" with its style options and the "enter to
-// continue" footer) refuses with first-use-wizard. The echoed key line is
-// part of the block but its value is never matched, and a failed read
-// never refuses.
+// before the composer, each when its dialog owns the bottom of the frame:
+// the dialog's own key-hint line is the last non-empty line of the frame
+// (SOH-811 F1 — a ready composer or output after the hint means the frame
+// has moved on and the spawn stays ready). The API-key question ("Detected
+// a custom API key in your environment … Do you want to use this API key?"
+// with the Yes / No (recommended) options and the "enter to confirm · esc
+// to cancel" footer) refuses with sign-in-required, and the onboarding
+// theme screen ("Let's get started. … Choose the text style …" with its
+// style options and the "enter to continue" footer) refuses with
+// first-use-wizard. The echoed key line is part of the block but its value
+// is never matched, and a failed read never refuses.
 func EvaluateClaudeFirstRun(screen string, screenOK bool) Evaluation {
 	observed := Evaluation{Verdict: VerdictObserved, Reason: ReasonVisibleOutput, Source: SourceVisible}
 	if !screenOK {
@@ -64,12 +65,13 @@ func EvaluateClaudeFirstRun(screen string, screenOK bool) Evaluation {
 }
 
 // claudeAPIKeyOwnsTail reports whether the last API-key question block in
-// the frame owns its tail: the title, the question, both options and the
-// confirm/cancel footer, with at most three non-empty lines after the
-// footer. The "ANTHROPIC_API_KEY:" / "ANTHROPIC_AUTH_TOKEN:" echo line is
-// tolerated inside the block (its value varies with the key and is never
-// matched); any other line inside the block, or more frame content after
-// it than the bound, leaves the verdict to the caller.
+// the frame owns the bottom of it: the title, the question, both options
+// and the confirm/cancel footer, with the footer's hint line as the last
+// non-empty line of the frame (SOH-811 F1). The "ANTHROPIC_API_KEY:" /
+// "ANTHROPIC_AUTH_TOKEN:" echo line is tolerated inside the block (its
+// value varies with the key and is never matched); any other line inside
+// the block, or any frame content after the hint, leaves the verdict to
+// the caller.
 func claudeAPIKeyOwnsTail(lines []string) bool {
 	title := -1
 	for i, line := range lines {
@@ -93,9 +95,10 @@ func claudeAPIKeyOwnsTail(lines []string) bool {
 		case optionLine(line) == "no (recommended)":
 			no = true
 		case strings.Contains(line, "enter to confirm") && strings.Contains(line, "esc to cancel"):
-			// Bound: the footer must own the frame tail, with at most the
-			// three trailing lines EvaluatePiLogin allows after its block.
-			return len(lines)-1-i <= 3 && question && yes && no
+			// SOH-811 F1: the dialog owns the frame bottom when its own
+			// key-hint line is the last non-empty line of the frame;
+			// a composer or output after it means the frame moved on.
+			return i == len(lines)-1 && question && yes && no
 		default:
 			return false
 		}
@@ -104,11 +107,11 @@ func claudeAPIKeyOwnsTail(lines []string) bool {
 }
 
 // claudeThemeOwnsTail reports whether the last onboarding theme screen in
-// the frame owns its tail: "Let's get started." above the style-choice
-// title, at least one known style option and the "enter to continue"
-// footer, with at most three non-empty lines after the footer. The frame
-// between the title and the footer is decorative (the preview diff), so
-// only the anchors and the tail bound decide.
+// the frame owns the bottom of it: "Let's get started." above the
+// style-choice title, at least one known style option and the "enter to
+// continue" footer as the last non-empty line of the frame (SOH-811 F1).
+// The frame between the title and the footer is decorative (the preview
+// diff), so only the anchors and the hint-owns-the-bottom rule decide.
 func claudeThemeOwnsTail(lines []string) bool {
 	started := false
 	for _, line := range lines {
@@ -138,10 +141,10 @@ func claudeThemeOwnsTail(lines []string) bool {
 			option = true
 		}
 		if strings.Contains(line, "enter to continue") {
-			// Bound: as in EvaluatePiLogin, at most three non-empty lines
-			// may follow the block before the frame belongs to the
-			// composer under a previous screen's scrollback.
-			return len(lines)-1-i <= 3 && option
+			// SOH-811 F1: as in the API-key block, the hint owns the frame
+			// bottom only as the last non-empty line; a composer or
+			// output after it means the frame moved on.
+			return i == len(lines)-1 && option
 		}
 	}
 	return false

@@ -68,3 +68,74 @@ func TestEvaluateClaudeFirstRun(t *testing.T) {
 		})
 	}
 }
+
+// readSOH811Fixture reads one of the two real first-run captures of
+// internal/startup/testdata (byte-identical to the real screens, per the
+// SOH-811 review's fixture-parity check).
+func readSOH811Fixture(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile("testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// TestClaudeFirstRunCaptureBlocks pins class variant F1.1: each real
+// capture blocks while the dialog owns the bottom of the frame — its own
+// key-hint line is the last non-empty line of the frame. Trailing blank
+// lines are ignored when finding that line.
+func TestClaudeFirstRunCaptureBlocks(t *testing.T) {
+	apiKey := readSOH811Fixture(t, "claude-first-run-api-key.txt")
+	theme := readSOH811Fixture(t, "claude-first-run-theme.txt")
+	for _, tc := range []struct {
+		name, screen string
+		reason       string
+	}{
+		{"api key capture", apiKey, ReasonSignInRequired},
+		{"api key capture with trailing blank lines", apiKey + "\n\n\n", ReasonSignInRequired},
+		{"theme capture", theme, ReasonFirstUseWizard},
+		{"theme capture with trailing blank lines", theme + "\n\n\n", ReasonFirstUseWizard},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateClaudeFirstRun(tc.screen, true)
+			if !got.Refuses() || got.Reason != tc.reason {
+				t.Fatalf("EvaluateClaudeFirstRun(%q) = %+v, want blocked %s", tc.screen, got, tc.reason)
+			}
+		})
+	}
+}
+
+// TestClaudeFirstRunComposerAfterCaptureStaysReady pins class variant
+// F1.2: a ready composer after a first-run capture means the frame has
+// moved on — the dialog no longer owns the bottom — so the spawn stays
+// ready. This is the false positive the three-line tail count produced.
+func TestClaudeFirstRunComposerAfterCaptureStaysReady(t *testing.T) {
+	const composer = "❯ Try \"add a feature\" or describe a task\n\n? for shortcuts · ← for agents\n"
+	for _, tc := range []struct{ name, screen string }{
+		{"api key capture above composer", readSOH811Fixture(t, "claude-first-run-api-key.txt") + composer},
+		{"theme capture above composer", readSOH811Fixture(t, "claude-first-run-theme.txt") + composer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EvaluateClaudeFirstRun(tc.screen, true); got.Refuses() {
+				t.Fatalf("EvaluateClaudeFirstRun(%q) = %+v, want observed (composer owns the frame)", tc.screen, got)
+			}
+		})
+	}
+}
+
+// TestClaudeFirstRunOutputAfterCaptureStaysReady pins class variant F1.3:
+// one line of command output after a first-run capture also means the
+// frame has moved on — not blocked.
+func TestClaudeFirstRunOutputAfterCaptureStaysReady(t *testing.T) {
+	for _, tc := range []struct{ name, screen string }{
+		{"api key capture above output", readSOH811Fixture(t, "claude-first-run-api-key.txt") + "compiled 42 packages in 1.2s\n"},
+		{"theme capture above output", readSOH811Fixture(t, "claude-first-run-theme.txt") + "✻ Brewed for 3s\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EvaluateClaudeFirstRun(tc.screen, true); got.Refuses() {
+				t.Fatalf("EvaluateClaudeFirstRun(%q) = %+v, want observed (output owns the frame)", tc.screen, got)
+			}
+		})
+	}
+}

@@ -237,3 +237,103 @@ func TestSoh811LegacyClaudeApiKeyBlocked(t *testing.T) {
 		t.Fatalf("sent input: %#v", got)
 	}
 }
+
+// soh811CloseRules are the fake hc close rules: Runtime.Close runs
+// `hc kill` then `hc rm` on the terminal address (internal/hcbackend).
+func soh811CloseRules(address string) []fakecli.Rule {
+	return []fakecli.Rule{
+		{Argv: []string{"kill", address, "--json"}, Stdout: `{"address":"` + address + `","state":"finished"}`},
+		{Argv: []string{"rm", address, "--json"}, Stdout: `{"address":"` + address + `"}`},
+	}
+}
+
+// assertSoh811ClosedWorker pins the F2 closure contract on the observed
+// fake hc calls: exactly one `hc kill` and one `hc rm` on the terminal
+// this spawn started, and no input ever sent to the refused screen.
+func assertSoh811ClosedWorker(t *testing.T, calls []fakecli.Call, address string) {
+	t.Helper()
+	kills, rms := 0, 0
+	for _, call := range calls {
+		switch call.Argv[0] {
+		case "send", "keys":
+			t.Fatalf("unexpected call (the first-run screen must never be answered): %v", call.Argv)
+		case "kill":
+			kills++
+			if len(call.Argv) < 2 || call.Argv[1] != address {
+				t.Fatalf("kill targeted %v, want the spawned terminal %s", call.Argv, address)
+			}
+		case "rm":
+			rms++
+			if len(call.Argv) < 2 || call.Argv[1] != address {
+				t.Fatalf("rm targeted %v, want the spawned terminal %s", call.Argv, address)
+			}
+		}
+	}
+	if kills != 1 || rms != 1 {
+		t.Fatalf("worker not closed exactly once: kills=%d rms=%d calls=%+v", kills, rms, calls)
+	}
+}
+
+// TestSoh811HcClaudeBlockedClosesWorker pins class variant F2.1: the hc
+// claude API-key block closes the worker it refuses — the transport close
+// of the terminal this spawn started (hc kill then hc rm), once, before
+// the exit-7 — the closure the pi key refusal performs at its start
+// window.
+func TestSoh811HcClaudeBlockedClosesWorker(t *testing.T) {
+	cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "claude")
+	body, _ := json.Marshal(map[string]string{"text": soh811ClaudeAPIKeyScreen})
+	conn := newFakeSpawnRPCConn()
+	seedWorkerExitReceipt(t, conn)
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "claude", "idle")},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(body)},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "40", "--json"}, Stdout: string(body)},
+	)
+	rules = append(rules, soh811CloseRules("t7")...)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, conn, nil)
+	code := 0
+	if exit != nil {
+		code = exit.Code
+	}
+	if code != 7 {
+		t.Fatalf("exit=%d want=7 stderr=%s out=%s", code, stderr, out)
+	}
+	if !spawnJSONHasField(t, out.String(), `"status": "blocked_at_startup"`) {
+		t.Fatalf("missing blocked status: %s", out)
+	}
+	assertSoh811ClosedWorker(t, calls, "t7")
+}
+
+// TestSoh811HcAgyTrustBlockedClosesWorker pins class variant F2.2: the hc
+// agy folder-trust block closes the spawned terminal the same way, once,
+// before the exit-7.
+func TestSoh811HcAgyTrustBlockedClosesWorker(t *testing.T) {
+	cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "agy")
+	body, _ := json.Marshal(map[string]string{"text": soh811AgyTrustScreen})
+	conn := newFakeSpawnRPCConn()
+	seedWorkerExitReceipt(t, conn)
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "agy", "idle")},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(body)},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "40", "--json"}, Stdout: string(body)},
+	)
+	rules = append(rules, soh811CloseRules("t7")...)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "60000"}, cfg, env, cwd, conn, nil)
+	code := 0
+	if exit != nil {
+		code = exit.Code
+	}
+	if code != 7 {
+		t.Fatalf("exit=%d want=7 stderr=%s out=%s", code, stderr, out)
+	}
+	if !spawnJSONHasField(t, out.String(), `"reason": "workspace-trust"`) {
+		t.Fatalf("missing workspace-trust reason: %s", out)
+	}
+	assertSoh811ClosedWorker(t, calls, "t7")
+}

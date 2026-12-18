@@ -2713,6 +2713,19 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		if showAgyBanner {
 			Warn(fmt.Sprintf("agy '%s' is showing a promotional banner (esc to dismiss); dismiss it with 'hc keys %s esc', then dispatch", o.name, o.pane), ctx, env, "spawn")
 		}
+		// SOH-811 F2: the first-run gates close the worker they block —
+		// the transport close of the terminal this spawn started (hc kill
+		// then hc rm under hc; the pane close under the legacy transport),
+		// the same Runtime.Close the pi key refusal performs at its start
+		// window — exactly once, before the exit. A given --pane
+		// (created=false) is never closed, and no other gate's result
+		// changes here.
+		if (claudeFirstRunScreen != "" || agyTrustScreen != "") && created && o.pane != "" {
+			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.pane}, transport.Call{})
+			if closed.Err != nil || !closed.Value {
+				Warn(fmt.Sprintf("spawn: could not close terminal %s of '%s' after its first-run screen refused the start; the worker stays open; inspect it before spawning again", o.pane, o.name), ctx, env, "spawn")
+			}
+		}
 		_, _ = fmt.Fprint(platform.Stdout, screen)
 		platform.Die("", 7)
 	}
