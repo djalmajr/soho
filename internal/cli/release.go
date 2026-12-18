@@ -143,7 +143,26 @@ func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc trans
 	if requestErr != nil {
 		return true, false, fmt.Errorf("managed Pi request failed (%v)", requestErr)
 	}
+	if outcome == pishutdown.OutcomeRefused && ctx.Err() == nil {
+		// SOH-810: a refusal — Pi busy or its session rotated — gets exactly
+		// one more attempt inside the same deadline budget, re-reading the
+		// launch identity the first attempt used so a rotated session is
+		// addressed. An already-expired budget does not retry, and a deadline
+		// outcome has spent the budget, so it is never retried; permanent
+		// identity and terminal-state errors never reach this point. The
+		// retry reuses pishutdown.Request, which removes its own request file
+		// on every outcome, so the first attempt leaves no request behind.
+		if retryLaunch, retryErr := piCloseReloadLaunch(sd, pane, recoveredLaunch); retryErr == nil {
+			outcome, requestErr = pishutdown.Request(ctx, retryLaunch, pane)
+			if requestErr != nil {
+				return true, false, fmt.Errorf("managed Pi request failed (%v)", requestErr)
+			}
+		}
+	}
 	if outcome != pishutdown.OutcomeCompleted {
+		if outcome == pishutdown.OutcomeRefused {
+			return true, false, fmt.Errorf("managed Pi request was %s; terminal %s was left open: Pi was busy or its session changed; run 'soho release %s --close' again once it is idle, or pass --force to close the terminal without Pi's acknowledgement", outcome, pane, agent)
+		}
 		return true, false, fmt.Errorf("managed Pi request was %s; terminal %s was left open", outcome, pane)
 	}
 
@@ -173,6 +192,18 @@ func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc trans
 		}
 	}
 	return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
+}
+
+// piCloseReloadLaunch re-reads the launch identity for the SOH-810 retry the
+// same way the first attempt resolved it: the index lookup for an indexed
+// launch, or the verified recovery for one recovered from the Core record.
+// Both are bounded reads. A failed reload skips the retry: the first
+// refusal stays the reported outcome.
+func piCloseReloadLaunch(sd, pane string, recovered *pishutdown.Launch) (*pishutdown.Launch, error) {
+	if recovered != nil {
+		return pishutdown.RecoverLaunch(sd, recovered.LaunchID)
+	}
+	return pishutdown.LookupLaunch(sd, pane)
 }
 
 func removeManagedRecord(sd, pane string, ctx context.Context, target transport.Target, call transport.Call, mc transport.ManagedCore, recovered *pishutdown.Launch) (bool, bool, error) {
@@ -1188,11 +1219,16 @@ func releaseLeftoverRowPath(row string, integrated map[string]bool) string {
 }
 
 // releaseOpenTask reports whether the worker still has an open task
-// (SOH-434): a task-report pointer whose current report is set is the
+// (SOH-434): a task-<agent> title file that wait has marked settled with
+// "✓" closes the task even while the report pointer still carries its
+// report (SOH-810); otherwise a pointer whose current report is set is the
 // canonical signal (retirement clears it); without a valid pointer, a
 // task-<agent> title file that wait has not marked done (no trailing
 // check) counts, mirroring MarkTaskDone's settled marker.
 func releaseOpenTask(sd, agent string) bool {
+	if taskTitleSettled(sd, agent) {
+		return false
+	}
 	if pointer := taskreport.ReadTaskReportPointer(sd, agent); pointer != nil {
 		current, _ := pointer.Get("current")
 		open, _ := current.(string)
@@ -1204,6 +1240,17 @@ func releaseOpenTask(sd, agent string) bool {
 	}
 	text := strings.TrimSpace(string(raw))
 	return text != "" && !strings.HasSuffix(text, "✓")
+}
+
+// taskTitleSettled reports whether the task-<agent> title file exists and
+// carries the "✓" that wait's MarkTaskDone appends when the report settles
+// (internal/core/tasks.go).
+func taskTitleSettled(sd, agent string) bool {
+	raw, err := os.ReadFile(filepath.Join(sd, "task-"+agent))
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.TrimSpace(string(raw)), "✓")
 }
 
 // releaseDirectoryCohortSuffix is the SOH-630 tail of the ambiguous
