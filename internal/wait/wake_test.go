@@ -464,9 +464,9 @@ func TestWakeMembershipReconciliation(t *testing.T) {
 			}
 			record := filepath.Join(f.sd, "wakes", "t9")
 			data, err := os.ReadFile(record)
-			wantRecord := "owner t1\nw1\n"
+			wantRecord := "w1\n"
 			if tc.name == "hashed membership" {
-				wantRecord = "owner t1\nw1\nw2\n"
+				wantRecord = "w1\nw2\n"
 			}
 			if err != nil || string(data) != wantRecord {
 				t.Fatalf("record=%q err=%v want %q", data, err, wantRecord)
@@ -791,7 +791,12 @@ func TestWakeOtherCallerPreservesLiveRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	remaining, err := uncoveredWakeAgents(wakeServices(f.env), "t2", root, []string{"w1"})
+	owners, err := openWakeOwnerStorage(f.sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owners.Close()
+	remaining, err := uncoveredWakeAgents(wakeServices(f.env), "t2", root, owners, []string{"w1"})
 	if err != nil || !reflect.DeepEqual(remaining, []string{"w1"}) {
 		t.Fatalf("other caller: %v %v", remaining, err)
 	}

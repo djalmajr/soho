@@ -59,7 +59,7 @@ func TestWakeReplacesOnlyTheRecordedWakeOfThisCaller(t *testing.T) {
 		t.Fatalf("first: code=%d msg=%q stderr=%q", code, msg, stderr)
 	}
 	oldRecord := filepath.Join(f.sd, "wakes", "t9")
-	if data, err := os.ReadFile(oldRecord); err != nil || string(data) != "owner t1\nw1\n" {
+	if data, err := os.ReadFile(oldRecord); err != nil || string(data) != "w1\n" {
 		t.Fatalf("first record=%q err=%v", data, err)
 	}
 	callsBefore := len(f.hcArgvs(t))
@@ -79,7 +79,7 @@ func TestWakeReplacesOnlyTheRecordedWakeOfThisCaller(t *testing.T) {
 	if got := stringsOf(arm["carried"]); !reflect.DeepEqual(got, []string{"w1"}) {
 		t.Fatalf("carried=%v, want [w1] (the replaced wake's pending agent rides along)", got)
 	}
-	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t10")); err != nil || string(data) != "owner t1\nw2\nw1\n" {
+	if data, err := os.ReadFile(filepath.Join(f.sd, "wakes", "t10")); err != nil || string(data) != "w2\nw1\n" {
 		t.Fatalf("new record=%q err=%v, want w2\\nw1", data, err)
 	}
 	runs := conn.runs(t)

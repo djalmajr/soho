@@ -537,10 +537,11 @@ func handoffWakeAgents(path string) []string {
 	if err != nil {
 		return nil
 	}
-	// The owner line (SOH-814) is record metadata, not an agent.
-	agents := waitpkg.WakeRecordAgents(string(data))
-	if agents == nil {
-		agents = []string{}
+	agents := []string{}
+	for _, agent := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if agent != "" {
+			agents = append(agents, agent)
+		}
 	}
 	return agents
 }
