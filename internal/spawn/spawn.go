@@ -1003,13 +1003,27 @@ func fieldAt(values []string, i int) string {
 
 // warnStartupBlocked prints the reason the start was refused and leaves the
 // pane open for the operator. The retired kinds never reach a start, so the
-// only refusing verdicts here come from the Agy and pi sign-in selectors.
-func warnStartupBlocked(name, kind, state, terminal string, ev startup.Evaluation, ctx *core.Config, env platform.Env) {
+// refusing verdicts here come from the Agy and pi sign-in selectors and the
+// SOH-811 claude first-run and agy folder-trust screens; cwd names the
+// worker's directory in the trust screen's fixed next step.
+func warnStartupBlocked(name, kind, state, terminal, cwd string, ev startup.Evaluation, ctx *core.Config, env platform.Env) {
 	if kind == "pi" && ev.Reason == startup.ReasonSignInRequired {
 		if terminal == "" {
 			terminal = "<terminal>"
 		}
 		Warn(fmt.Sprintf("agent '%s' (pi) startup is blocked: pi is asking how to sign in (authentication selector); no input was sent; press Escape in the worker terminal (hc keys %s esc) to dismiss it, or sign in yourself, then dispatch again", name, terminal), ctx, env, "spawn")
+		return
+	}
+	if kind == "claude" && ev.Reason == startup.ReasonSignInRequired {
+		Warn(fmt.Sprintf("agent '%s' (claude) startup is blocked: claude is asking whether to use ANTHROPIC_API_KEY from the environment; unset ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) for this worker, or answer the question once in a manual claude session; no input was sent", name), ctx, env, "spawn")
+		return
+	}
+	if kind == "claude" && ev.Reason == startup.ReasonFirstUseWizard {
+		Warn(fmt.Sprintf("agent '%s' (claude) startup is blocked: claude has not finished its first-run setup for this config dir; run claude once in a terminal with the same config dir, then spawn again; no input was sent", name), ctx, env, "spawn")
+		return
+	}
+	if kind == "agy" && ev.Reason == startup.ReasonWorkspaceTrust {
+		Warn(fmt.Sprintf("agent '%s' (agy) startup is blocked: agy is asking to trust %s; open agy once in that folder and accept, then spawn again; no input was sent", name, cwd), ctx, env, "spawn")
 		return
 	}
 	if ev.Reason == startup.ReasonSignInRequired {
@@ -1080,7 +1094,7 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 	}
 	out.Set("startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
 	w.line(out)
-	warnStartupBlocked(name, kind, state, "", ev, ctx, env)
+	warnStartupBlocked(name, kind, state, "", cwd, ev, ctx, env)
 	_, _ = fmt.Fprint(platform.Stdout, screen)
 	platform.Die("", 7)
 }
@@ -1195,6 +1209,12 @@ type spawnOptions struct {
 	piStartScreen      string
 	piStartScreenOK    bool
 	piStartScreenTried bool
+	// agyStartScreen is hc's post-ready screen read of a fresh agy terminal,
+	// the same bounded start-window read the pi gate uses (piStartScreen);
+	// SOH-811's folder-trust gate decides on it.
+	agyStartScreen      string
+	agyStartScreenOK    bool
+	agyStartScreenTried bool
 	// SOH-548: the effective-model check of a fresh opencode worker.
 	// modelCheckRan gates the spawn JSON keys; modelVerified is false when
 	// neither the database nor the footer could be read.
@@ -2425,7 +2445,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			}
 			agyLoginScreen = reply.Value
 			startupGate, startupGateEv, blocked = true, ev, true
-			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
+			warnStartupBlocked(o.name, kind, lastState, o.pane, cwd, ev, ctx, env)
 		}
 	}
 	// SOH-685: a fresh hc pi can report ready while pi's authentication
@@ -2440,7 +2460,40 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		if ev := startup.EvaluatePiLogin(o.piStartScreen, o.piStartScreenOK); ev.Refuses() {
 			piLoginScreen = o.piStartScreen
 			startupGate, startupGateEv, blocked = true, ev, true
-			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
+			warnStartupBlocked(o.name, kind, lastState, o.pane, cwd, ev, ctx, env)
+		}
+	}
+	// SOH-811: a fresh claude can report ready while its first-run API-key
+	// question or onboarding theme screen owns its frame, and a fresh hc agy
+	// while its folder-trust screen is up. Both refuse through the same
+	// blocked path as the selectors above. The gate order: the hc claude
+	// folder-trust dialog already refused inside the start window, and the
+	// legacy Agy sign-in selector above keeps its earlier gate; these two
+	// run after them, before the pi readiness proof below. The hc claude
+	// read is one bounded visible read (the fx gate's pattern); the legacy
+	// claude gate decides on the start window's screen and spends no read.
+	claudeFirstRunScreen := ""
+	if kind == "claude" && !blocked {
+		screen, screenOK := lastScreen, strings.TrimSpace(lastScreen) != ""
+		if env.Get("SOHO_TRANSPORT") == "hc" {
+			reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
+			screen, screenOK = reply.Value, reply.Err == nil && reply.Valid
+		}
+		if ev := startup.EvaluateClaudeFirstRun(screen, screenOK); ev.Refuses() {
+			claudeFirstRunScreen = screen
+			startupGate, startupGateEv, blocked = true, ev, true
+			warnStartupBlocked(o.name, kind, lastState, o.pane, cwd, ev, ctx, env)
+		}
+	}
+	// SOH-811: hc has no agy start-screen read today; the read added at the
+	// start (agyStartScreen, the same window read the pi gate uses) decides
+	// this gate. The legacy Agy selector above never runs on hc.
+	agyTrustScreen := ""
+	if kind == "agy" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked && o.agyStartScreenTried {
+		if ev := startup.EvaluateAgyTrust(o.agyStartScreen, o.agyStartScreenOK); ev.Refuses() {
+			agyTrustScreen = o.agyStartScreen
+			startupGate, startupGateEv, blocked = true, ev, true
+			warnStartupBlocked(o.name, kind, lastState, o.pane, cwd, ev, ctx, env)
 		}
 	}
 	// SOH-779: after the login gate, a fresh hc pi proves its readiness
@@ -2613,6 +2666,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			screen = agyLoginScreen
 		} else if piLoginScreen != "" {
 			screen = piLoginScreen
+		} else if claudeFirstRunScreen != "" {
+			// SOH-811: never echo the API-key value the screen shows; the
+			// key echo line becomes a fixed marker, the rest prints as read.
+			screen = redactClaudeKeyLines(claudeFirstRunScreen)
+		} else if agyTrustScreen != "" {
+			screen = agyTrustScreen
 		} else if env.Get("SOHO_TRANSPORT") == "hc" {
 			reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible", Lines: lines}, transport.Call{})
 			if reply.Err != nil || !reply.Valid {
@@ -2661,6 +2720,21 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 
 func clampSpawnEffort(effort, kind, maxEffort string) string {
 	return kinds.ClampTo(kinds.ClampTo(effort, kinds.KindEffortCeiling(kind)), maxEffort)
+}
+
+// redactClaudeKeyLines replaces the claude first-run screen's key echo line
+// (SOH-811: the "ANTHROPIC_API_KEY:" / "ANTHROPIC_AUTH_TOKEN:" line carries
+// the key value shown on screen) with a fixed marker. Nothing else on the
+// frame is touched; the warning line never carries screen content either.
+func redactClaudeKeyLines(screen string) string {
+	lines := strings.Split(screen, "\n")
+	for i, line := range lines {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "anthropic_api_key") || strings.Contains(lower, "anthropic_auth_token") {
+			lines[i] = "  ANTHROPIC_API_KEY: [redacted]"
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // warnLaneOrphans notices the idle orphans — the panes this project released
@@ -3146,6 +3220,17 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 					warnHcStartup(o, env, piKeyStartupRefusal(o))
 					_, _ = fmt.Fprint(platform.Stdout, o.outputText(screen.Value))
 					platform.Die("", 7)
+				}
+			}
+			if kind == "agy" {
+				// SOH-811: hc has no agy start-screen read today; the folder-trust
+				// gate needs one. The same bounded start-window read the pi gate
+				// spends above, once per fresh agy start; an unreadable screen
+				// never refuses.
+				reply := svc.Runtime.Read(context.Background(), transport.Target{ID: rep.Value}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
+				o.agyStartScreenTried = true
+				if reply.Err == nil {
+					o.agyStartScreen, o.agyStartScreenOK = reply.Value, true
 				}
 			}
 			if kind == "opencode" && o.model != "" {

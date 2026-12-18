@@ -1,0 +1,148 @@
+package startup
+
+import (
+	"strings"
+
+	"github.com/djalmajr/soho/internal/text"
+)
+
+// frameLines normalizes a visible screen read into the comparison lines
+// EvaluatePiLogin uses: lowercase, whitespace-collapsed, box-drawing-only
+// and empty lines dropped and the selector's "→ " cursor prefix trimmed.
+// Shared by the SOH-811 first-run detectors.
+func frameLines(screen string) []string {
+	lines := make([]string, 0, 16)
+	for _, raw := range strings.Split(screen, "\n") {
+		line := strings.Join(strings.Fields(text.ASCIILower(raw)), " ")
+		line = strings.TrimPrefix(line, "→ ")
+		if line == "" || strings.Trim(line, " ─┌┐└┘╭╮╯╰│┃║━═┬┴├┤┼+") == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// optionLine strips a list cursor from a normalized option line so the
+// choices compare by their text: "❯ ✔ auto (match terminal)" and
+// "> yes, i trust this folder" reduce to the option itself.
+func optionLine(line string) string {
+	line = strings.TrimSpace(line)
+	for _, marker := range []string{"❯ ", "✔ ", "> "} {
+		line = strings.TrimPrefix(line, marker)
+	}
+	return strings.Join(strings.Fields(line), " ")
+}
+
+// EvaluateClaudeFirstRun classifies a visible read of a fresh claude
+// screen. It refuses only the two first-run screens claude 2.1.352 asks
+// before the composer, each when its block owns the tail of the visible
+// frame, with the same tail bound EvaluatePiLogin uses: the API-key
+// question ("Detected a custom API key in your environment … Do you want
+// to use this API key?" with the Yes / No (recommended) options and the
+// "enter to confirm · esc to cancel" footer) refuses with
+// sign-in-required, and the onboarding theme screen ("Let's get started. …
+// Choose the text style …" with its style options and the "enter to
+// continue" footer) refuses with first-use-wizard. The echoed key line is
+// part of the block but its value is never matched, and a failed read
+// never refuses.
+func EvaluateClaudeFirstRun(screen string, screenOK bool) Evaluation {
+	observed := Evaluation{Verdict: VerdictObserved, Reason: ReasonVisibleOutput, Source: SourceVisible}
+	if !screenOK {
+		return observed
+	}
+	lines := frameLines(screen)
+	// The theme screen decides first: it carries no question anchors the
+	// API-key block could claim, and the two never share a frame.
+	if claudeThemeOwnsTail(lines) {
+		return Evaluation{Verdict: VerdictBlocked, Reason: ReasonFirstUseWizard, Source: SourceVisible}
+	}
+	if claudeAPIKeyOwnsTail(lines) {
+		return Evaluation{Verdict: VerdictBlocked, Reason: ReasonSignInRequired, Source: SourceVisible}
+	}
+	return observed
+}
+
+// claudeAPIKeyOwnsTail reports whether the last API-key question block in
+// the frame owns its tail: the title, the question, both options and the
+// confirm/cancel footer, with at most three non-empty lines after the
+// footer. The "ANTHROPIC_API_KEY:" / "ANTHROPIC_AUTH_TOKEN:" echo line is
+// tolerated inside the block (its value varies with the key and is never
+// matched); any other line inside the block, or more frame content after
+// it than the bound, leaves the verdict to the caller.
+func claudeAPIKeyOwnsTail(lines []string) bool {
+	title := -1
+	for i, line := range lines {
+		if strings.Contains(line, "detected a custom api key in your environment") {
+			title = i
+		}
+	}
+	if title < 0 {
+		return false
+	}
+	question, yes, no := false, false, false
+	for i := title + 1; i < len(lines); i++ {
+		line := lines[i]
+		switch {
+		case strings.HasPrefix(line, "anthropic_api_key"), strings.HasPrefix(line, "anthropic_auth_token"):
+			// The detected key's echo: part of the block, value never read.
+		case strings.Contains(line, "do you want to use this api key?"):
+			question = true
+		case optionLine(line) == "yes":
+			yes = true
+		case optionLine(line) == "no (recommended)":
+			no = true
+		case strings.Contains(line, "enter to confirm") && strings.Contains(line, "esc to cancel"):
+			// Bound: the footer must own the frame tail, with at most the
+			// three trailing lines EvaluatePiLogin allows after its block.
+			return len(lines)-1-i <= 3 && question && yes && no
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// claudeThemeOwnsTail reports whether the last onboarding theme screen in
+// the frame owns its tail: "Let's get started." above the style-choice
+// title, at least one known style option and the "enter to continue"
+// footer, with at most three non-empty lines after the footer. The frame
+// between the title and the footer is decorative (the preview diff), so
+// only the anchors and the tail bound decide.
+func claudeThemeOwnsTail(lines []string) bool {
+	started := false
+	for _, line := range lines {
+		if strings.Contains(line, "let's get started.") {
+			started = true
+		}
+	}
+	if !started {
+		return false
+	}
+	title := -1
+	for i, line := range lines {
+		if strings.Contains(line, "choose the text style that looks best with your terminal") {
+			title = i
+		}
+	}
+	if title < 0 {
+		return false
+	}
+	option := false
+	for i := title + 1; i < len(lines); i++ {
+		line := lines[i]
+		switch optionLine(line) {
+		case "auto (match terminal)", "dark mode", "light mode",
+			"dark mode (colorblind-friendly)", "light mode (colorblind-friendly)",
+			"dark mode (ansi colors only)", "light mode (ansi colors only)":
+			option = true
+		}
+		if strings.Contains(line, "enter to continue") {
+			// Bound: as in EvaluatePiLogin, at most three non-empty lines
+			// may follow the block before the frame belongs to the
+			// composer under a previous screen's scrollback.
+			return len(lines)-1-i <= 3 && option
+		}
+	}
+	return false
+}
