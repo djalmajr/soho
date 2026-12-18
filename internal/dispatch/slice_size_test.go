@@ -475,3 +475,183 @@ func TestSliceSizeItemsWithoutPathCount(t *testing.T) {
 	}
 	_ = result
 }
+
+// writeSliceSizeReviewBrief writes the oversized brief with the given brief
+// lines right after the title, where a brief carries its Review: line.
+func writeSliceSizeReviewBrief(t *testing.T, dir string, paths []string, lines string) string {
+	t.Helper()
+	var section strings.Builder
+	for _, p := range paths {
+		section.WriteString("- `" + p + "`\n")
+	}
+	body := "# Brief\n" + lines + "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n" +
+		section.String() + "\n# Forbidden\nNo commit or push.\n# Report\nDone.\n"
+	brief := filepath.Join(dir, "brief.md")
+	if err := os.WriteFile(brief, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return brief
+}
+
+// sliceSizeReviewWarnings counts the slice size warnings of one lint result.
+func sliceSizeReviewWarnings(result BriefLintResult) []string {
+	var out []string
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "slice size") {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// TestSliceSizeLoneProseTokenCountsNoPath is SOH-815 [E1] on the counter: the
+// shared rule drops a prose phrase, so the 8-path brief beside
+// '- `ask the owner`' still passes and records 8 paths, while the same 8 paths
+// beside '- `Makefile`' are refused at 9 — the bare root name keeps counting.
+// It is the discriminating case for the mutant that counts spaced tokens again
+// and for the one that drops the lone-token exception altogether.
+func TestSliceSizeLoneProseTokenCountsNoPath(t *testing.T) {
+	t.Run("prose phrase adds no path", func(t *testing.T) {
+		root := t.TempDir()
+		brief := writeSliceSizeBrief(t, root, append(sliceSizePaths(8), "ask the owner"), "")
+		code, msg, _ := runSliceSizeLint(brief, &core.Config{Entries: map[string]core.ConfigEntry{}}, sliceSizeTestEnv(root, "warn"), BriefLintOptions{})
+		if code != 0 {
+			t.Fatalf("a prose phrase must add no path: code=%d msg=%s", code, msg)
+		}
+		if sidecarSliceRecord == nil || sidecarSliceRecord.Paths != 8 || sidecarSliceRecord.Dirs != 2 {
+			t.Fatalf("the section must count the 8 real paths: %+v", sidecarSliceRecord)
+		}
+	})
+	t.Run("bare root name still counts", func(t *testing.T) {
+		root := t.TempDir()
+		brief := writeSliceSizeBrief(t, root, append(sliceSizePaths(8), "Makefile"), "")
+		code, msg, _ := runSliceSizeLint(brief, &core.Config{Entries: map[string]core.ConfigEntry{}}, sliceSizeTestEnv(root, "warn"), BriefLintOptions{})
+		if code != 2 {
+			t.Fatalf("a bare root name must still count: code=%d msg=%s", code, msg)
+		}
+		if !strings.Contains(msg, "9 paths in 3 directories") {
+			t.Errorf("the refusal must carry the counted Makefile: %s", msg)
+		}
+	})
+}
+
+// TestSliceSizeReviewRoundIsNotRefused is SOH-815 [E2]: a brief that carries a
+// Review: line outside fenced code is a correction round, so its oversized
+// Owned files are accepted in every brief_lint mode with one warning carrying
+// the numbers and the reason, and the reopen preflight (SliceSizeRefusal)
+// refuses nothing. It is the discriminating case for the mutant that ignores
+// the Review: line.
+func TestSliceSizeReviewRoundIsNotRefused(t *testing.T) {
+	review := "Review: " + filepath.Join(string(filepath.Separator), "reports", "round-1.md") + "\n"
+	for _, mode := range []string{"warn", "strict", "off"} {
+		t.Run("mode "+mode, func(t *testing.T) {
+			root := t.TempDir()
+			brief := writeSliceSizeReviewBrief(t, root, sliceSizePaths(12), review)
+			body, err := os.ReadFile(brief)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+			env := sliceSizeTestEnv(root, mode)
+			if got := SliceSizeRefusal(brief, string(body), root, ctx, env); got != "" {
+				t.Errorf("a correction round must not be refused: %s", got)
+			}
+			code, msg, result := runSliceSizeLint(brief, ctx, env, BriefLintOptions{})
+			if code != 0 {
+				t.Fatalf("a correction round must pass: code=%d msg=%s", code, msg)
+			}
+			if mode == "off" {
+				if got := sliceSizeReviewWarnings(result); len(got) != 0 {
+					t.Errorf("brief_lint=off warns nothing: %q", got)
+				}
+				return
+			}
+			warnings := sliceSizeReviewWarnings(result)
+			if len(warnings) != 1 {
+				t.Fatalf("want exactly one slice size warning, got %q", warnings)
+			}
+			for _, want := range []string{"12 paths in 3 directories", "limits 8 paths and 3 directories", "Review:"} {
+				if !strings.Contains(warnings[0], want) {
+					t.Errorf("the warning lacks %q: %s", want, warnings[0])
+				}
+			}
+			for _, w := range result.UnseenPaths {
+				if strings.Contains(w, "slice size") {
+					t.Errorf("the correction warning must never join the strict refusals: %s", w)
+				}
+			}
+			sidecar := filepath.Join(root, "worker.dispatch.json")
+			if err := WriteSidecar(sidecar, "codex", "m1", "high", "accepted", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			obj := sliceSizeSidecarObject(t, sidecar)
+			if got := fmt.Sprint(mustSidecarField(t, obj, "owned_paths")); got != "12" {
+				t.Errorf("owned_paths=%s, want 12", got)
+			}
+			if _, present := obj.Get("slice_size_reason"); present {
+				t.Error("a correction round declares no exception, so no reason is recorded")
+			}
+		})
+	}
+}
+
+// TestSliceSizeReviewLineMustStandOutsideFencedCode is the [hostile] marker of
+// SOH-815 [E2]: a Review: line inside a fenced block is not a correction
+// round, so the brief is refused as before, and the brief with no Review: line
+// is the control. It is the discriminating case for the mutant that accepts a
+// fenced Review: line.
+func TestSliceSizeReviewLineMustStandOutsideFencedCode(t *testing.T) {
+	cases := []struct{ name, lines string }{
+		{"fenced", "\n```text\nReview: /reports/round-1.md\n```\n"},
+		{"indented", "\n  Review: /reports/round-1.md\n"},
+		{"none", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			brief := writeSliceSizeReviewBrief(t, root, sliceSizePaths(12), tc.lines)
+			body, err := os.ReadFile(brief)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+			env := sliceSizeTestEnv(root, "warn")
+			if got := SliceSizeRefusal(brief, string(body), root, ctx, env); got == "" {
+				t.Errorf("a %s Review: line must not exempt the brief", tc.name)
+			}
+			code, msg, result := runSliceSizeLint(brief, ctx, env, BriefLintOptions{})
+			if code != 2 {
+				t.Fatalf("%s: 12 paths must still be refused: code=%d msg=%s", tc.name, code, msg)
+			}
+			if !strings.Contains(msg, "12 paths in 3 directories") || !strings.Contains(msg, "split the slice into stages") {
+				t.Errorf("%s: the refusal must carry the numbers and the ways out: %s", tc.name, msg)
+			}
+			if strings.Contains(msg, "Review:") {
+				t.Errorf("%s: the refusal must not claim a correction round: %s", tc.name, msg)
+			}
+			if got := sliceSizeReviewWarnings(result); len(got) != 0 {
+				t.Errorf("%s: no slice size warning may pass with the refusal: %q", tc.name, got)
+			}
+		})
+	}
+}
+
+// TestSliceSizeReviewRoundKeepsTheDeclaredException is the precedence row of
+// SOH-815 [E2]: a correction round that also declares 'Slice size: large —
+// <reason>' keeps today's exception warning and the recorded reason, so the
+// Review: line adds no second warning.
+func TestSliceSizeReviewRoundKeepsTheDeclaredException(t *testing.T) {
+	root := t.TempDir()
+	review := "Review: /reports/round-1.md\n"
+	brief := writeSliceSizeReviewBrief(t, root, sliceSizePaths(12), review+"Slice size: large — merge da linha revisada\n")
+	code, msg, result := runSliceSizeLint(brief, &core.Config{Entries: map[string]core.ConfigEntry{}}, sliceSizeTestEnv(root, "warn"), BriefLintOptions{})
+	if code != 0 {
+		t.Fatalf("the declared exception must pass: code=%d msg=%s", code, msg)
+	}
+	if got := sliceSizeReviewWarnings(result); len(got) != 1 || !strings.Contains(got[0], "slice size exception declared") {
+		t.Fatalf("want only the exception warning, got %q", got)
+	}
+	if sidecarSliceRecord == nil || sidecarSliceRecord.Reason != "merge da linha revisada" {
+		t.Fatalf("the record must keep the declared reason: %+v", sidecarSliceRecord)
+	}
+}

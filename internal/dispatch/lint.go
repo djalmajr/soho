@@ -780,7 +780,9 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// SOH-415 refusal this one does not ride brief_lint=strict. The exception
 	// line (decision 4) lets the brief through with a one-line warning
 	// carrying the numbers; a declared exception without a reason is refused
-	// with the same message plus the reason mention.
+	// with the same message plus the reason mention. SOH-815: a correction
+	// round — a Review: line outside fenced code — keeps the reviewed slice's
+	// scope, so its size is accepted with the numbers instead of refusing.
 	if sliceFacts != nil {
 		maxPaths, maxDirs := sliceSizeLimits(ctx, env)
 		if sliceFacts.Paths > maxPaths || sliceFacts.Dirs > maxDirs {
@@ -788,6 +790,8 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			case sliceFacts.Exception.Declared && sliceFacts.Exception.Reason != "":
 				sidecarSliceRecord.Reason = sliceFacts.Exception.Reason
 				result.Warnings = append(result.Warnings, sliceSizeExceptionWarning(brief, *sliceFacts, maxPaths, maxDirs))
+			case sliceReviewRound(body):
+				result.Warnings = append(result.Warnings, sliceSizeReviewWarning(brief, *sliceFacts, maxPaths, maxDirs))
 			case sliceFacts.Exception.Declared:
 				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs)+sliceSizeReasonRequired, 2)
 			default:

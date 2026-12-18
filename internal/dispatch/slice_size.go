@@ -232,11 +232,29 @@ func sliceSizeExceptionWarning(brief string, facts sliceSizeFacts, maxPaths, max
 	return fmt.Sprintf("brief %s: slice size exception declared: %d paths in %d directories (limits %d paths and %d directories)", brief, facts.Paths, facts.Dirs, maxPaths, maxDirs)
 }
 
+// sliceReviewRound reports whether the brief is a correction round: it carries
+// a Review: line outside fenced code, read by the reader the dispatch already
+// uses for the review path (declaredReviewValue), so an indented or fenced
+// line is no round. SOH-815: a correction round answers a review of the slice
+// it keeps, so its Owned files keep the reviewed slice's scope and its size is
+// accepted with a warning instead of refusing the dispatch.
+func sliceReviewRound(body string) bool {
+	_, found := declaredReviewValue(body)
+	return found
+}
+
+// sliceSizeReviewWarning is the SOH-815 warning of a correction round: the
+// brief passes with the numbers and the reason the exemption stands on.
+func sliceSizeReviewWarning(brief string, facts sliceSizeFacts, maxPaths, maxDirs int) string {
+	return fmt.Sprintf("brief %s: slice size accepted for a correction round: %d paths in %d directories (limits %d paths and %d directories); the brief carries a Review: line, so the reviewed slice keeps its scope", brief, facts.Paths, facts.Dirs, maxPaths, maxDirs)
+}
+
 // SliceSizeRefusal reports the refusal the lint gives an edit brief body over
 // the slice size limits, or "" when it passes: brief_lint=off, within the
-// limits, or a valid exception. reopen calls it before it closes a worker, so
-// a redispatch the lint would refuse never leaves the replacement without its
-// brief. It records nothing in the dispatch sidecar.
+// limits, a valid exception, or a correction round carrying a Review: line
+// (SOH-815). reopen calls it before it closes a worker, so a redispatch the
+// lint would refuse never leaves the replacement without its brief. It records
+// nothing in the dispatch sidecar.
 func SliceSizeRefusal(brief, body, tree string, ctx *core.Config, env platform.Env) string {
 	if core.Cfg(ctx, "brief_lint", "warn", env) == "off" {
 		return ""
@@ -248,6 +266,9 @@ func SliceSizeRefusal(brief, body, tree string, ctx *core.Config, env platform.E
 		return ""
 	}
 	if facts.Exception.Declared && facts.Exception.Reason != "" {
+		return ""
+	}
+	if sliceReviewRound(body) {
 		return ""
 	}
 	message := sliceSizeRefusal(brief, facts, maxPaths, maxDirs)
