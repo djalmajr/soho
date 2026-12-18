@@ -576,3 +576,29 @@ func TestSoh816LedgerPriorityReadsSharedNumbers(t *testing.T) {
 		t.Fatalf("priorities = %v, want the two valid lines only", got)
 	}
 }
+
+// SOH-816 correction round 2, F1 and F2: the ledger reads the priority of
+// the lines the shared recognizer counts, so a bare heading whose number an
+// NBSP ends carries its priority, and the priority of a line whose comment
+// span hides a P token is the first one the visible text carries.
+func TestSoh816UnicodeAndCommentSpanPriorities(t *testing.T) {
+	got := ledgerFindingPriorities("### F1\u00a0— the doc drifted [origin: impl] [class: doc-drift] P3\n")
+	if p, ok := got[1]; !ok || p != 3 {
+		t.Fatalf("F1 priority = (%d, %v), want (3, true): the NBSP ends the token", got[1], ok)
+	}
+	got = ledgerFindingPriorities("- [F1] [origin: impl] [class: parser] x <!-- P2 --> P3\n")
+	if p, ok := got[1]; !ok || p != 3 {
+		t.Fatalf("F1 priority = (%d, %v), want (3, true): the P2 inside the comment span is hidden", got[1], ok)
+	}
+	got = ledgerFindingPriorities("<!--\nP2\n--> - [F1] [origin: impl] [class: parser] x P3\n")
+	if p, ok := got[1]; !ok || p != 3 {
+		t.Fatalf("F1 priority = (%d, %v), want (3, true) from the line after the comment closes", got[1], ok)
+	}
+	if len(got) != 1 {
+		t.Fatalf("priorities = %v, want the one counted line", got)
+	}
+	// The comment's own marks stay hidden for the ledger too.
+	if got := ledgerFindingPriorities("- [F1] [origin: impl] [class: parser] <!-- [F2] [origin: brief] [class: x] P1 -->\n"); len(got) != 1 {
+		t.Fatalf("priorities = %v, want the one visible line only", got)
+	}
+}

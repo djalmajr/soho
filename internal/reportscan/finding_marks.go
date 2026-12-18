@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // FindingMarksResult is the origin and class breakdown of the findings of a
@@ -19,7 +21,8 @@ type FindingMarksResult struct {
 }
 
 // FindingLine is one counted finding line of a review report: the finding
-// number and the raw line its number and marks were read from.
+// number and the line its number and marks were read from, with the HTML
+// comment spans of that line masked out.
 type FindingLine struct {
 	Number int
 	Line   string
@@ -32,13 +35,14 @@ var (
 	classSlugRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
 	// headingFindingRE matches the bare finding number of an ATX heading:
 	// up to three spaces of indentation (four is code), one to six #, then
-	// a space or a tab, then F<n> as the first token of the title. The
-	// number is a token of its own: it must be followed by whitespace (any
-	// Unicode space, the end of the line included) or nothing, so F1x is
-	// another token, F1.2 a class variant and F1!, F1.foo, F1é and F1/F2
-	// are not the finding ID F1. RE2 has no lookahead, so the tail is the
-	// whole rest of the match.
-	headingFindingRE = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+F([0-9]+)(?:\s.*)?$`)
+	// a space or a tab, then F<n> as the first token of the title, and the
+	// rest of the line. The number is a token of its own: what follows it
+	// must be a Unicode space (tokenBoundary, the end of the line included)
+	// or nothing, so F1x is another token, F1.2 a class variant and F1!,
+	// F1.foo, F1é, F1\u200b and F1/F2 are not the finding ID F1. RE2 has no
+	// lookahead and its \s is ASCII-only, so the boundary is checked in Go
+	// on the captured rest.
+	headingFindingRE = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+F([0-9]+)(.*)$`)
 )
 
 // FindingMarks scans the report outside fenced code blocks, HTML comments
@@ -93,7 +97,9 @@ func FindingMarks(text string, header *ReviewHeaderResult) FindingMarksResult {
 // Ruled out section, a line counts only when its number and its three
 // marks are valid (countedFindingLine). Consumers that read the finding
 // lines themselves (the rounds ledger's priority read) use this instead of
-// a second regex, so every consumer recognizes the same findings.
+// a second regex, so every consumer recognizes the same findings. A comment
+// hides only its own span: the visible text before and after it on the same
+// line is read, and a line whose whole text a comment carries is skipped.
 func FindingLines(text string) []FindingLine {
 	out := []FindingLine{}
 	if text == "" {
@@ -103,17 +109,18 @@ func FindingLines(text string) []FindingLine {
 	seen := map[int]bool{}
 	for _, raw := range strings.Split(text, "\n") {
 		section, content := walker.advance(raw)
-		// The walker skips fenced code lines (content false) and tracks the
-		// lines an HTML comment hides; both stay out of the scan.
-		if !content || section == sectionRuledOut || walker.hiddenLine {
+		// The walker skips fenced code lines (content false) and the Ruled
+		// out section; scanLine is the line with every comment span masked,
+		// empty when a comment carries its whole text.
+		if !content || section == sectionRuledOut || walker.scanLine == "" {
 			continue
 		}
-		n, ok := countedFindingLine(raw)
+		n, ok := countedFindingLine(walker.scanLine)
 		if !ok || seen[n] {
 			continue
 		}
 		seen[n] = true
-		out = append(out, FindingLine{Number: n, Line: raw})
+		out = append(out, FindingLine{Number: n, Line: walker.scanLine})
 	}
 	return out
 }
@@ -146,8 +153,8 @@ func countedFindingLine(line string) (int, bool) {
 // findingLineNumber reads the finding number of the line: the bracketed
 // [F<n>] when the line carries one, and otherwise the bare F<n> of an ATX
 // heading. A number outside 1 and upward, a token that runs on (F1x, F1!,
-// F1.foo, F1é, F1/F2) and a class variant (F1.2) are not a finding number,
-// and false then.
+// F1.foo, F1é, F1\u200b, F1/F2) and a class variant (F1.2) are not a finding
+// number, and false then.
 func findingLineNumber(line string) (int, bool) {
 	if id := findingIDRE.FindStringSubmatch(line); id != nil {
 		n, err := strconv.Atoi(id[1])
@@ -157,7 +164,7 @@ func findingLineNumber(line string) (int, bool) {
 		return n, true
 	}
 	m := headingFindingRE.FindStringSubmatch(line)
-	if m == nil {
+	if m == nil || !tokenBoundary(m[2]) {
 		return 0, false
 	}
 	n, err := strconv.Atoi(m[1])
@@ -165,4 +172,18 @@ func findingLineNumber(line string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// tokenBoundary reports whether the text that follows a bare F<n> starts a
+// new token: the end of the line, or a rune unicode.IsSpace accepts — the
+// ASCII space, the vertical tab, the NEL, the NBSP and the Unicode spaces
+// (U+2003 and the rest) alike. A letter, a digit, punctuation, a mark and
+// the zero-width space are not spaces, so F1!, F1.foo, F1é, F1\u200b and
+// F1/F2 stay one token and never read as the finding ID F1.
+func tokenBoundary(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	return unicode.IsSpace(r)
 }

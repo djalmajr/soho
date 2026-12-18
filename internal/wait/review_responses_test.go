@@ -709,3 +709,57 @@ func TestWaitReviewResponsesHeadingBoundaryFindings(t *testing.T) {
 		}
 	})
 }
+
+// SOH-816 correction round 2, F1 and F2: wait reads the review's finding
+// numbers through the shared recognizer, so a bare heading whose number a
+// Unicode space ends is numbered and publishes no unnumbered warning, a mark
+// on the line a comment closes is numbered, and a heading a comment precedes
+// stays unnumbered and warns.
+func TestWaitReviewResponsesUnicodeAndCommentSpanFindings(t *testing.T) {
+	unnumberedWarning := "review named by the brief of 'worker' has 1 finding(s) without a number, so their responses cannot be checked"
+	numbered := func(t *testing.T, review, answer string) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		reviewPath := filepath.Join(dir, "review.md")
+		writeReviewFile(t, reviewPath, review)
+		f := newMetricsFixture(t, "off", metricsImplementerRoster, responsesReport(answer), reviewBrief(reviewPath), "")
+		out, errText, rc := f.run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+		}
+		return out, errText
+	}
+	t.Run("wait: an NBSP after the bare heading number is numbered", func(t *testing.T) {
+		review := "findings: 1 (p0 0, p1 0, p2 0, p3 1) | verdict: fail\n\n## Findings\n### F1\u00a0— crash on nil [origin: impl] [class: parser]\n"
+		out, errText := numbered(t, review, "- F1: fixed: reran the gate\n")
+		want := `"review_responses":{"fixed":[1],"declined":[],"missing":[],"unknown":[],"unmarked":0,"unnumbered":0}`
+		if !strings.Contains(out, want) {
+			t.Fatalf("NBSP heading not numbered: %q", out)
+		}
+		if hasReviewWarning(errText) {
+			t.Fatalf("NBSP heading left a warning: %q", errText)
+		}
+	})
+	t.Run("wait: a mark on the line a comment closes is numbered", func(t *testing.T) {
+		review := "findings: 1 (p0 0, p1 0, p2 0, p3 1) | verdict: fail\n\n## Findings\n<!--\nnote\n--> - [F1] [origin: impl] [class: parser] crash on nil\n"
+		out, errText := numbered(t, review, "- F1: fixed: reran the gate\n")
+		want := `"review_responses":{"fixed":[1],"declined":[],"missing":[],"unknown":[],"unmarked":0,"unnumbered":0}`
+		if !strings.Contains(out, want) {
+			t.Fatalf("mark after the comment close not numbered: %q", out)
+		}
+		if hasReviewWarning(errText) {
+			t.Fatalf("mark after the comment close left a warning: %q", errText)
+		}
+	})
+	t.Run("wait: a heading a comment precedes stays unnumbered and warns", func(t *testing.T) {
+		review := "findings: 1 (p0 0, p1 0, p2 0, p3 1) | verdict: fail\n\n## Findings\n<!-- note --> ### F1 — crash on nil [origin: impl] [class: parser]\n"
+		out, errText := numbered(t, review, "")
+		want := `"review_responses":{"fixed":[],"declined":[],"missing":[],"unknown":[],"unmarked":0,"unnumbered":1}`
+		if !strings.Contains(out, want) {
+			t.Fatalf("comment-preceded heading numbered: %q", out)
+		}
+		if !strings.Contains(errText, unnumberedWarning) {
+			t.Fatalf("missing the unnumbered warning: %q", errText)
+		}
+	})
+}

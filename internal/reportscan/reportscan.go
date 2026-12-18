@@ -333,6 +333,10 @@ const (
 // the line and whether the line is content for the scanners. Fence markers
 // and section openers are not content; every other line, including a heading
 // that closes a section, still is, so marker classification is unchanged.
+// scanLine is the line with every HTML comment span masked by behaviorHidden:
+// the text the finding recognizer reads, empty when a comment carries the
+// whole line. hiddenLine keeps the line-level view the other scans use —
+// true for every line a comment was open on when it started.
 type sectionWalker struct {
 	inFence    bool
 	fenceChar  byte
@@ -341,15 +345,21 @@ type sectionWalker struct {
 	inListItem bool
 	section    reportSection
 	hiddenLine bool
+	scanLine   string
 }
 
 func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 	w.hiddenLine = false
+	w.scanLine = ""
 	// The HTML comment state is tracked before fences (SOH-491): a fence
 	// opener inside a comment that later closes hides nothing, so no fence
 	// opens while a comment is open.
 	if w.inComment {
 		w.hiddenLine = true
+		// The comment hides only its own span: what follows its close on
+		// this line is visible again, and the line stays hidden when the
+		// comment runs past it.
+		w.scanLine = commentMaskedLine(raw, true)
 		if strings.Contains(raw, "-->") {
 			w.inComment = false
 		}
@@ -369,6 +379,7 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 		w.inComment = true
 	}
 	line := strings.TrimRight(raw, "\r")
+	w.scanLine = commentMaskedLine(line, false)
 	if strings.TrimSpace(line) == "" {
 		w.inListItem = false
 		return w.section, true
@@ -405,6 +416,50 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 		w.inListItem = false
 	}
 	return w.section, true
+}
+
+// commentMaskedLine returns line with every HTML comment span replaced by
+// behaviorHidden, following every transition in order: a comment that opens
+// and closes on one line hides only its own delimiters and text, several
+// comments on one line each hide their own span, and a comment that opens
+// without closing hides the rest of the line. inComment reports a comment
+// that was already open when the line started, so the text up to its close
+// is hidden too. A stray "-->" with no open comment is literal text, and so
+// is a "<!--" the fence rules never reach: the walker's own comment rule.
+func commentMaskedLine(line string, inComment bool) string {
+	if !inComment && !strings.Contains(line, "<!--") {
+		return line
+	}
+	var out strings.Builder
+	out.Grow(len(line))
+	hidden, i := inComment, 0
+	for i < len(line) {
+		if hidden {
+			end := strings.Index(line[i:], "-->")
+			if end < 0 {
+				out.WriteString(strings.Repeat(string(rune(behaviorHidden)), len(line)-i))
+				return out.String()
+			}
+			i += end + 3
+			hidden = false
+			continue
+		}
+		open := strings.Index(line[i:], "<!--")
+		if open < 0 {
+			out.WriteString(line[i:])
+			return out.String()
+		}
+		open += i
+		out.WriteString(line[i:open])
+		close := strings.Index(line[open+4:], "-->")
+		if close < 0 {
+			out.WriteString(strings.Repeat(string(rune(behaviorHidden)), len(line)-open))
+			return out.String()
+		}
+		i = open + 4 + close + 3
+		out.WriteString(strings.Repeat(string(rune(behaviorHidden)), i-open))
+	}
+	return out.String()
 }
 
 // OutsideRuledOutFlags reports, for each line of strings.Split(text, "\n"),

@@ -191,7 +191,9 @@ func TestFindingMarksHeadingBoundary(t *testing.T) {
 		// lines and a fenced block is not content.
 		{"a heading inside an HTML comment never counts", "<!--\n" + heading("F1", "impl", "parser") + "-->\n", 1, []int{}},
 		{"a bracketed mark inside an HTML comment never counts", "<!--\n- [F1] [origin: impl] [class: parser] x\n-->\n", 1, []int{}},
-		{"a one-line HTML comment still counts", "<!-- [F1] [origin: impl] [class: parser] -->\n", 1, []int{1}},
+		// round 2, F2: the comment's own text is hidden, so a mark that only
+		// a one-line comment carries no longer counts.
+		{"a one-line HTML comment hides its marks", "<!-- [F1] [origin: impl] [class: parser] -->\n", 1, []int{}},
 		{"a fenced heading never counts", "```\n" + heading("F1", "impl", "parser") + "```\n", 1, []int{}},
 		{"a heading and a real line are one finding", heading("F1", "impl", "parser") + "<!--\n" + heading("F1", "brief", "parser") + "-->\n", 1, []int{1}},
 	}
@@ -237,5 +239,114 @@ func TestFindingLinesSharedRecognizer(t *testing.T) {
 	}
 	if lines := FindingLines(""); len(lines) != 0 {
 		t.Fatalf("FindingLines of the empty text = %v, want empty", lines)
+	}
+}
+
+// SOH-816 correction round 2, F1: the bare heading number is a token of its
+// own against every Unicode space — the ASCII space, the NBSP, the em space,
+// the NEL and the vertical tab end it — while punctuation, letters, marks and
+// the zero-width space keep it one token.
+func TestFindingMarksUnicodeHeadingBoundary(t *testing.T) {
+	header := func(findings int) *ReviewHeaderResult {
+		return &ReviewHeaderResult{Findings: float64(findings), Severity: map[string]float64{"P0": 0, "P1": 0, "P2": 0, "P3": 0}, Verdict: "fail"}
+	}
+	heading := func(token, origin, class string) string {
+		return "### " + token + " — a finding [origin: " + origin + "] [class: " + class + "]\n"
+	}
+	tests := []struct {
+		name     string
+		text     string
+		findings int
+		numbers  []int
+	}{
+		// F1.1: the four Unicode spaces the review named count, with the
+		// ASCII space and the tab after the hashes as controls.
+		{"an NBSP after F1 counts", heading("F1\u00a0", "impl", "parser"), 1, []int{1}},
+		{"an em space after F1 counts", heading("F1\u2003", "impl", "parser"), 1, []int{1}},
+		{"a NEL after F1 counts", heading("F1\u0085", "impl", "parser"), 1, []int{1}},
+		{"a vertical tab after F1 counts", heading("F1\v", "impl", "parser"), 1, []int{1}},
+		{"an ASCII space after F1 counts", heading("F1 ", "impl", "parser"), 1, []int{1}},
+		{"a tab after the hashes counts", "###\tF1 — a finding [origin: impl] [class: parser]\n", 1, []int{1}},
+		// the boundary still rejects everything that is not a space.
+		{"F1! is not the finding ID", heading("F1!", "impl", "parser"), 1, []int{}},
+		{"F1.foo is not the finding ID", heading("F1.foo", "impl", "parser"), 1, []int{}},
+		{"F1é is not the finding ID", heading("F1é", "impl", "parser"), 1, []int{}},
+		{"F1/F2 is not the finding ID", heading("F1/F2", "impl", "parser"), 1, []int{}},
+		{"F1x is not the finding ID", heading("F1x", "impl", "parser"), 1, []int{}},
+		{"a zero-width space after F1 is not the finding ID", heading("F1\u200b", "impl", "parser"), 1, []int{}},
+		{"a soft hyphen after F1 is not the finding ID", heading("F1\u00ad", "impl", "parser"), 1, []int{}},
+		// the shared recognizer reads the same numbers (checked after the
+		// table below), so the ledger and wait see them too.
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := FindingMarks(tt.text, header(tt.findings))
+			if len(got.Numbers) != len(tt.numbers) {
+				t.Fatalf("Numbers = %v, want %v", got.Numbers, tt.numbers)
+			}
+			for i, n := range tt.numbers {
+				if got.Numbers[i] != n {
+					t.Fatalf("Numbers = %v, want %v", got.Numbers, tt.numbers)
+				}
+			}
+			if want := tt.findings - len(tt.numbers); got.Unmarked != want {
+				t.Fatalf("Unmarked = %d, want %d", got.Unmarked, want)
+			}
+		})
+	}
+	if lines := FindingLines(heading("F1\u00a0", "impl", "parser")); len(lines) != 1 || lines[0].Number != 1 {
+		t.Fatalf("FindingLines = %+v, want the one F1 line of the NBSP heading", lines)
+	}
+}
+
+// SOH-816 correction round 2, F2: the comment skip hides only the text
+// inside <!-- … --> — the visible text before and after a comment on one
+// line is still read, a line wholly inside a multi-line comment stays
+// hidden, and a comment span before a bare heading keeps it from being the
+// line's heading.
+func TestFindingMarksCommentSpanBoundary(t *testing.T) {
+	header := func(findings int) *ReviewHeaderResult {
+		return &ReviewHeaderResult{Findings: float64(findings), Severity: map[string]float64{"P0": 0, "P1": 0, "P2": 0, "P3": 0}, Verdict: "fail"}
+	}
+	heading := "### F1 — a finding [origin: impl] [class: parser]\n"
+	bracketed := "- [F1] [origin: impl] [class: parser] a finding line\n"
+	tests := []struct {
+		name     string
+		text     string
+		findings int
+		numbers  []int
+	}{
+		// F2.1: the visible text around a comment is read.
+		{"a bracketed mark before a same-line comment counts", strings.TrimSuffix(bracketed, "\n") + " <!-- note -->\n", 1, []int{1}},
+		{"a heading with a trailing comment counts", "### F1 — a finding [origin: impl] [class: parser] <!-- note -->\n", 1, []int{1}},
+		{"a mark after a comment that closes counts", "<!--\nnote\n--> " + bracketed, 1, []int{1}},
+		{"a mark after a comment that opens and closes counts", "<!-- note --> " + bracketed, 1, []int{1}},
+		{"two comments on one line hide only their spans", "<!-- a --> <!-- b --> " + bracketed, 1, []int{1}},
+		// F2.2: the comment text itself stays hidden.
+		{"a line wholly inside a multi-line comment stays hidden", "<!--\n" + heading + "-->\n", 1, []int{}},
+		{"a bracketed line wholly inside a comment stays hidden", "<!--\n" + bracketed + "-->\n", 1, []int{}},
+		{"a one-line comment hides its own marks", "<!-- " + strings.TrimSuffix(bracketed, "\n") + " -->\n", 1, []int{}},
+		{"marks inside a comment span never count", "- x <!-- [F1] [origin: impl] [class: parser] --> [F2] [origin: brief] [class: doc-drift]\n", 2, []int{2}},
+		{"an unterminated comment hides the rest of its line", "### F1 — a finding <!-- note\n[origin: impl] [class: parser]\n", 1, []int{}},
+		// a comment before the hashes keeps the bare number from being the
+		// heading of the line.
+		{"a comment before a bare heading is not a heading", "<!-- note --> " + heading, 1, []int{}},
+		{"two comments before a bare heading are not a heading", "<!-- a --> <!-- b --> " + heading, 1, []int{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := FindingMarks(tt.text, header(tt.findings))
+			if len(got.Numbers) != len(tt.numbers) {
+				t.Fatalf("Numbers = %v, want %v", got.Numbers, tt.numbers)
+			}
+			for i, n := range tt.numbers {
+				if got.Numbers[i] != n {
+					t.Fatalf("Numbers = %v, want %v", got.Numbers, tt.numbers)
+				}
+			}
+			if want := tt.findings - len(tt.numbers); got.Unmarked != want {
+				t.Fatalf("Unmarked = %d, want %d", got.Unmarked, want)
+			}
+		})
 	}
 }
