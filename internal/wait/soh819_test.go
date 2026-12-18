@@ -1,20 +1,28 @@
 package wait
 
-// SOH-819 (feedback O18): the stalled-screen and idle alerts name the last
-// command line visible in the frame they already sampled. The helper is a
-// pure function over the frame string; these tests pin the forms, the
-// redaction, the 120-rune bound, the newest-match rule and the two warning
-// sites that append the hint.
+// SOH-819 stage 1 (feedback O18, review correction): the stalled-screen and
+// idle alerts name the program of the newest command row visible in the frame
+// they already sampled, never its arguments, so no secret can be printed.
+// The helper is a pure function over the frame string; these tests pin the
+// three row forms, the wrapper/assignment skip, the program whitelist, the
+// 8-line bound and the two warning sites that append the hint.
 
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
 )
+
+const soh819HintSuffix = " (read the terminal for its arguments)"
+
+func soh819Hint(program string) string {
+	return "; last visible command: " + program + soh819HintSuffix
+}
 
 func writeStuckMarker(t *testing.T, f *queuedProbeFixture, screen string) {
 	t.Helper()
@@ -27,42 +35,47 @@ func writeStuckMarker(t *testing.T, f *queuedProbeFixture, screen string) {
 }
 
 func TestSoh819VisibleCommandHintVariants(t *testing.T) {
+	// E1: the three recognised row forms, the newest-match rule and ANSI
+	// stripping. Only the program is printed, never the arguments.
 	for _, tc := range []struct {
 		name  string
 		frame string
 		want  string
 	}{
-		{ // F1.1: pi/plain shell prompt line.
-			name:  "pi frame names the rsync line",
+		{
+			name:  "prompt line names the program",
 			frame: "copying data\n\n$ rsync -a \"$SRC/\" /\nWaiting for output\n",
-			want:  `; last visible command: rsync -a "$SRC/" /`,
+			want:  soh819Hint("rsync"),
 		},
-		{ // F1.2: claude tool call line.
-			name:  "claude Bash call names the command",
+		{
+			name:  "claude Bash call names the program",
 			frame: "⏺ Bash(rsync -a /a /b)\n⎿  Output\n",
-			want:  "; last visible command: rsync -a /a /b",
+			want:  soh819Hint("rsync"),
 		},
-		{ // F1.3: a key assignment in the form text.RedactSecrets covers is redacted.
-			// The brief's uppercase literal API_KEY=abc123 is NOT redacted by
-			// keyValueRE (internal/text/text.go:14, no (?i)); see report.
-			name:  "api key value redacted",
-			frame: "$ export api_key=abc123\n",
-			want:  "; last visible command: export api_key=[redacted]",
+		{
+			name:  "codex Ran row names the program",
+			frame: "thinking\n• Ran git status --short\n  └ (no output)\n",
+			want:  soh819Hint("git"),
 		},
-		{ // F1.3: a bearer token value is redacted before printing.
-			name:  "bearer value redacted",
-			frame: "$ curl -H \"Authorization: Bearer xyz\" https://example.test\n",
-			want:  "; last visible command: curl -H \"Authorization: Bearer [redacted]\" https://example.test",
+		{
+			name:  "newest command row wins",
+			frame: "$ echo first\nnoise\n$ echo second\n",
+			want:  soh819Hint("echo"),
 		},
-		{ // Hostile screen text: ANSI escapes never reach the warning.
+		{
 			name:  "ansi escapes stripped",
 			frame: "\x1b[32m⏺ Bash(ls -la)\x1b[0m\n",
-			want:  "; last visible command: ls -la",
+			want:  soh819Hint("ls"),
 		},
-		{ // F1.6: the newest (lowest) command line wins.
-			name:  "newest command wins",
-			frame: "$ echo first\nnoise\n$ echo second\n",
-			want:  "; last visible command: echo second",
+		{
+			name:  "leading assignment and wrappers are skipped",
+			frame: "$ env API_KEY=abc123 ./deploy --flag\n",
+			want:  soh819Hint("deploy"),
+		},
+		{
+			name:  "absolute program path prints its base name",
+			frame: "$ /usr/bin/rsync -a /a /b\n",
+			want:  soh819Hint("rsync"),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,52 +86,98 @@ func TestSoh819VisibleCommandHintVariants(t *testing.T) {
 	}
 }
 
-func TestSoh819CaseInsensitiveRedaction(t *testing.T) {
-	// Amendment (option c): a second, case-insensitive pass inside
-	// visibleCommandHint covers the common env-assignment forms text.RedactSecrets
-	// misses (keyValueRE is case-sensitive) and the --token/--password flag pair.
-	for _, tc := range []struct {
-		name, frame, want string
-	}{
+func TestSoh819ClassF11ArgumentsAreNeverPrinted(t *testing.T) {
+	// F1.1 (was: credential leak through the printed arguments). The whole
+	// row's text stays out of the hint: only the whitelisted program token.
+	frame := "$ API_KEY=\"abc def\" curl -H \"Authorization: Basic x\" https://u:p@h\n"
+	got := visibleCommandHint(frame)
+	if want := soh819Hint("curl"); got != want {
+		t.Fatalf("hint = %q, want %q", got, want)
+	}
+	for _, leaked := range []string{"abc", "def", "Basic", "Authorization", "u:p", "API_KEY"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("hint %q leaks %q", got, leaked)
+		}
+	}
+}
+
+func TestSoh819ClassF21RealCodexCaptureNamesGit(t *testing.T) {
+	// F2.1: the repository's real Codex capture. The window is the eight
+	// lines starting at the "• Ran git status --short" row, so that row is
+	// the newest command row inside the helper's bound.
+	raw, err := os.ReadFile(filepath.Join("..", "cli", "testdata", "codex-0.164-compacted-windowless.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), commandRanPrefix) && strings.Contains(line, "git status") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatal("capture has no '• Ran git status' row")
+	}
+	end := min(len(lines), start+commandHintScanLines)
+	frame := strings.Join(lines[start:end], "\n")
+	if got, want := visibleCommandHint(frame), soh819Hint("git"); got != want {
+		t.Fatalf("hint = %q, want %q", got, want)
+	}
+}
+
+func TestSoh819ClassF31QuotedParenthesisKeepsProgram(t *testing.T) {
+	// F3.1 (was: the depth counter cut the call at a quoted ")").
+	frame := "⏺ Bash(echo \"foo)\")\n"
+	if got, want := visibleCommandHint(frame), soh819Hint("echo"); got != want {
+		t.Fatalf("hint = %q, want %q", got, want)
+	}
+	nested := "⏺ Bash(echo \"$(date)\")\n"
+	if got, want := visibleCommandHint(nested), soh819Hint("echo"); got != want {
+		t.Fatalf("nested hint = %q, want %q", got, want)
+	}
+}
+
+func TestSoh819ClassF41ControlRuneProgramGivesNoHint(t *testing.T) {
+	// F4.1 (was: DEL and C1 runes reached the warning). A program token
+	// carrying a control rune is not a printable program name, so no hint.
+	for _, tc := range []struct{ name, frame string }{
+		{"del in the program token", "$ rs\x7fn -a /a /b\n"},
+		{"next line rune in the program token", "$ rs\u0085ync -a /a /b\n"},
+		{"del in a bash call", "⏺ Bash(te\x7fst /a)\n"},
+		{"del in a codex row", "• Ran gi\x7ft status\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := visibleCommandHint(tc.frame); got != "" {
+				t.Fatalf("hint = %q, want empty", got)
+			}
+		})
+	}
+}
+
+func TestSoh819ClassF12WrappersAndAssignmentsAreSkipped(t *testing.T) {
+	// F1.2: sudo -E nice -n 19 rsync ... names rsync.
+	for _, tc := range []struct{ name, frame, want string }{
 		{
-			name:  "uppercase API_KEY",
-			frame: "$ run API_KEY=abc123 ./deploy\n",
-			want:  "; last visible command: run API_KEY=[redacted] ./deploy",
+			name:  "sudo env nice with level",
+			frame: "$ sudo -E nice -n 19 rsync -a \"$SRC/\" /\n",
+			want:  soh819Hint("rsync"),
 		},
 		{
-			name:  "prefixed provider key",
-			frame: "$ export ANTHROPIC_API_KEY=sk-x\n",
-			want:  "; last visible command: export ANTHROPIC_API_KEY=[redacted]",
+			name:  "time with an option",
+			frame: "$ time -p make build\n",
+			want:  soh819Hint("make"),
 		},
 		{
-			name:  "github token",
-			frame: "$ env GITHUB_TOKEN=ghp_x make\n",
-			want:  "; last visible command: env GITHUB_TOKEN=[redacted] make",
+			name:  "command and exec",
+			frame: "$ exec command go test ./internal/wait\n",
+			want:  soh819Hint("go"),
 		},
 		{
-			name:  "mixed-case password",
-			frame: "$ ./db --user root Db_Password=x\n",
-			want:  "; last visible command: ./db --user root Db_Password=[redacted]",
-		},
-		{
-			name:  "token flag pair",
-			frame: "$ fetch --token abc https://example.test\n",
-			want:  "; last visible command: fetch --token [redacted] https://example.test",
-		},
-		{
-			name:  "uppercase password flag pair",
-			frame: "$ fetch --PASSWORD abc https://example.test\n",
-			want:  "; last visible command: fetch --PASSWORD [redacted] https://example.test",
-		},
-		{
-			name:  "PATH is not a secret name",
-			frame: "$ make PATH=/usr/bin build\n",
-			want:  "; last visible command: make PATH=/usr/bin build",
-		},
-		{
-			name:  "plain command untouched",
-			frame: "$ rsync -a \"$SRC/\" /\n",
-			want:  `; last visible command: rsync -a "$SRC/" /`,
+			name:  "nice without a level",
+			frame: "$ nice rsync -a /a /b\n",
+			want:  soh819Hint("rsync"),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,19 +188,39 @@ func TestSoh819CaseInsensitiveRedaction(t *testing.T) {
 	}
 }
 
-func TestSoh819VisibleCommandHintCutsTo120Runes(t *testing.T) {
-	// F1.4: a 400-rune command is cut to 120 runes plus the ellipsis.
-	cmd := strings.Repeat("a", 400)
-	got := visibleCommandHint("$ " + cmd + "\n")
-	want := "; last visible command: " + strings.Repeat("a", 120) + "…"
-	if got != want {
-		t.Fatalf("hint = %q (len %d runes), want %q", got, len([]rune(got)), want)
+func TestSoh819ClassF13NoCommandRowLeavesTheWarningUnchanged(t *testing.T) {
+	// F1.3: no command row in the last 8 lines gives no hint, and the
+	// warning text stays byte-identical to the base wording.
+	screen := "Running the task\nwaiting for output\nstill going\n"
+	if got := visibleCommandHint(screen); got != "" {
+		t.Fatalf("hint = %q, want empty", got)
+	}
+	fixed := time.Unix(2_000_000_000, 0)
+	oldNow := platform.Now
+	platform.Now = func() time.Time { return fixed }
+	t.Cleanup(func() { platform.Now = oldNow })
+	f := newQueuedProbeFixture(t, "working", "5", screen, nil)
+	f.env["SOHO_STUCK_WARN_MINUTES"] = "1"
+	writeStuckMarker(t, f, screen)
+	var stderr strings.Builder
+	oldErr := platform.Stderr
+	platform.Stderr = &stderr
+	t.Cleanup(func() { platform.Stderr = oldErr })
+	if got := f.probe(""); got != "working" {
+		t.Fatalf("probe state = %q", got)
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "agent 'worker' has shown the same screen (apart from counters) for 1 min while working") {
+		t.Fatalf("base warning missing: %q", out)
+	}
+	if strings.Contains(out, "last visible command") {
+		t.Fatalf("unexpected hint in %q", out)
 	}
 }
 
 func TestSoh819VisibleCommandHintNoMatch(t *testing.T) {
-	// F1.5: no command line in the last 8 lines, an empty frame and a
-	// command beyond the 8-line bound all give no hint.
+	// E1 bound: no row in the last 8 lines, an empty frame, a row beyond the
+	// bound, a dollar without a space, and an incomplete claude call.
 	for _, tc := range []struct {
 		name  string
 		frame string
@@ -151,6 +230,8 @@ func TestSoh819VisibleCommandHintNoMatch(t *testing.T) {
 		{"command beyond the last 8 lines", "$ rm -rf /\n" + strings.Repeat("filler\n", 8)},
 		{"dollar without space is not a prompt", "$rsync -a /a /b\n"},
 		{"Bash without a closing paren", "⏺ Bash(rsync -a /a /b\n"},
+		{"empty Bash call", "⏺ Bash()\n"},
+		{"program token over 64 characters", "$ " + strings.Repeat("a", 65) + " -a\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := visibleCommandHint(tc.frame); got != "" {
@@ -162,16 +243,16 @@ func TestSoh819VisibleCommandHintNoMatch(t *testing.T) {
 
 func TestSoh819StuckWarningCarriesCommandHint(t *testing.T) {
 	// E2 on the stuck-screen site: the warning keeps its byte-identical
-	// base text and appends the visible command hint.
+	// base text and appends the visible program hint.
 	for _, tc := range []struct {
 		name   string
 		screen string
 		want   string
 	}{
 		{
-			name:   "pi frame",
+			name:   "prompt frame",
 			screen: "copying data\n\n$ rsync -a /data /backup\n",
-			want:   "; last visible command: rsync -a /data /backup",
+			want:   soh819Hint("rsync"),
 		},
 		{
 			name:   "no command line leaves the warning unchanged",
@@ -210,23 +291,27 @@ func TestSoh819StuckWarningCarriesCommandHint(t *testing.T) {
 
 func TestSoh819IdleAlertCarriesCommandHint(t *testing.T) {
 	// E2 on the idle-alert site: the alert keeps its byte-identical base
-	// text (herdr wording) and appends the visible command hint.
+	// text (herdr wording) and appends the visible program hint.
 	a := &idleAlert{}
 	now := time.Unix(1700000000, 0)
 	if !a.sampleDue("task", "working", now, 20) {
 		t.Fatal("first sample missing")
 	}
-	a.observe("copying data\n$ rsync -a /data /backup\n", "worker", now, 20, "claude")
+	screen := "copying data\n• Ran rsync -a /data /backup\n"
+	a.observe(screen, "worker", now, 20, "claude")
 	var stderr bytes.Buffer
 	oldErr, oldFriction := platform.Stderr, frictionLogFile
 	platform.Stderr, frictionLogFile = &stderr, ""
 	t.Cleanup(func() { platform.Stderr, frictionLogFile = oldErr, oldFriction })
-	a.observe("copying data\n$ rsync -a /data /backup\n", "worker", now.Add(20*time.Minute), 20, "claude")
+	a.observe(screen, "worker", now.Add(20*time.Minute), 20, "claude")
 	out := stderr.String()
 	if !strings.Contains(out, "'worker' has been working for 20 min with no new output") {
 		t.Fatalf("base alert missing: %q", out)
 	}
-	if !strings.Contains(out, "; last visible command: rsync -a /data /backup") {
+	if !strings.Contains(out, soh819Hint("rsync")) {
 		t.Fatalf("missing command hint in %q", out)
+	}
+	if strings.Contains(out, "/data") || strings.Contains(out, "/backup") {
+		t.Fatalf("arguments leaked in %q", out)
 	}
 }
