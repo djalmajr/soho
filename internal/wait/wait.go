@@ -1822,6 +1822,13 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				for _, warning := range BlockedOwnedWarnings(agent, text, OwnedFilesFromBrief(composedBriefBody(sd, report))) {
 					sendWarning(warning.Message)
 				}
+				// SOH-826: an edit-role report whose declared worktree
+				// stayed clean while the main checkout changed an owned
+				// file during the task: the edits may have landed outside
+				// the worktree. Warnings only, once per settle.
+				for _, warning := range SettledWorktreeEscapeWarnings(agent, role, sd, report, env) {
+					sendWarning(warning.Message)
+				}
 				// SOH-430: evidence cited inside the worker's own registered
 				// mutation copy does not survive release; warn once per report.
 				for _, warning := range SettledCopyEvidenceWarnings(agent, text, sd) {

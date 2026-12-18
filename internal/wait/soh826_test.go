@@ -1,0 +1,430 @@
+package wait
+
+// SOH-826 (E1): the settle warning of edits that landed in the main
+// checkout instead of the brief's declared worktree. The fixtures are real
+// temporary Git repositories: a main checkout with one commit and a linked
+// worktree of it, so the repository identity resolves through
+// `git rev-parse --git-common-dir` exactly as production does — never a
+// path guess. The dispatch time is the last-report marker's mtime, the
+// clock reportDurationS (metrics.go) and the renamed-report lookup
+// (report_lookup.go) already read.
+
+import (
+	"bytes"
+
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
+)
+
+type soh826Fixture struct {
+	main   string // the main checkout of the temporary repository
+	wt     string // a linked worktree of it
+	sd     string // the state dir (briefs and the last-report marker)
+	agent  string
+	report string
+	env    platform.Env
+}
+
+// soh826Repo builds the fixture: main at src/ with files a-e plus other,
+// one commit, a detached linked worktree, and a state dir with the brief
+// path composedBriefBody reads (sd/briefs/task.md).
+func soh826Repo(t *testing.T) soh826Fixture {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	main := t.TempDir()
+	home := t.TempDir()
+	git := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = []string{
+			"PATH=" + testutil.HostPath(), "HOME=" + home, "USERPROFILE=" + home, "XDG_CONFIG_HOME=" + home,
+			"GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid",
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	for _, rel := range []string{"src/a.go", "src/b.go", "src/c.go", "src/d.go", "src/e.go", "src/other.go"} {
+		p := filepath.Join(main, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("package src\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(main, "init", "-q")
+	git(main, "add", "--all")
+	git(main, "commit", "-qm", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(main, "worktree", "add", "-q", "--detach", wt)
+	sd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sd, "briefs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{
+		"PATH": testutil.HostPath(), "HOME": home, "USERPROFILE": home,
+		"XDG_CONFIG_HOME": home, "GIT_CONFIG_NOSYSTEM": "1",
+	}
+	return soh826Fixture{
+		main: main, wt: wt, sd: sd, agent: "worker",
+		report: filepath.Join(sd, "reports", "task.md"),
+		env:    env,
+	}
+}
+
+// brief writes the composed brief the settle path reads: the Worktree:
+// declaration and the Owned files section, as `soho dispatch` leaves it.
+func (f soh826Fixture) brief(t *testing.T, worktree string, owned ...string) {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString("# Brief — SOH-826\n\nType: backend\n")
+	if worktree != "" {
+		b.WriteString("Worktree: " + worktree + "\n")
+	}
+	b.WriteString("\n## Owned files\n")
+	for _, pattern := range owned {
+		b.WriteString("- " + pattern + "\n")
+	}
+	b.WriteString("\n## Forbidden\n- Nothing.\n")
+	p := filepath.Join(f.sd, "briefs", "task.md")
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dispatchTime pins the last-report marker — the dispatch clock — at when.
+func (f soh826Fixture) dispatchTime(t *testing.T, when time.Time) {
+	t.Helper()
+	p := core.LastReportPath(f.sd, f.agent)
+	if err := os.WriteFile(p, []byte(f.report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// touchMain rewrites one main-checkout file and pins its mtime, standing
+// in for the worker's edit landing there.
+func (f soh826Fixture) touchMain(t *testing.T, rel string, when time.Time) {
+	t.Helper()
+	p := filepath.Join(f.main, filepath.FromSlash(rel))
+	if err := os.WriteFile(p, []byte("package src\n// edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f soh826Fixture) settle(t *testing.T, role string) []ReportWarning {
+	t.Helper()
+	return SettledWorktreeEscapeWarnings(f.agent, role, f.sd, f.report, f.env)
+}
+
+// TestSoh826WorktreeCleanMainOwnedChangedWarns is F1.1: the worktree is
+// clean, the main checkout changed an owned file after the dispatch, and
+// settle warns once with the exact text — the count and the path.
+func TestSoh826WorktreeCleanMainOwnedChangedWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go", "src/b.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.touchMain(t, "src/a.go", now)
+	got := f.settle(t, "implementer")
+	if len(got) != 1 {
+		t.Fatalf("warnings=%d, want 1: %#v", len(got), got)
+	}
+	// The warning names the main checkout as Git resolved it (the common
+	// dir's parent), which on macOS is the symlink-resolved spelling.
+	resolvedMain, err := filepath.EvalSymlinks(f.main)
+	if err != nil {
+		resolvedMain = f.main
+	}
+	want := fmt.Sprintf("report of '%s' declares Worktree %s, which has no changes, but the main checkout %s changed 1 owned file(s) during the task (src/a.go); the edits may have landed outside the worktree", f.agent, f.wt, resolvedMain)
+	if got[0].Kind != WarningWorktreeEscape || got[0].Message != want {
+		t.Fatalf("warning=%#v\nwant message:\n%s", got[0], want)
+	}
+}
+
+// TestSoh826UntrackedOwnedChangedWarns: an untracked owned path in the
+// main checkout counts as a change (E1: "modified or untracked").
+func TestSoh826UntrackedOwnedChangedWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/new.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.touchMain(t, "src/new.go", now)
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/new.go)") {
+		t.Fatalf("warnings=%#v, want one naming src/new.go", got)
+	}
+}
+
+// TestSoh826WorktreeDirtyNoWarning is F1.2: the worktree has a change, so
+// the edits did not escape — no warning, even with the main checkout also
+// changed after the dispatch.
+func TestSoh826WorktreeDirtyNoWarning(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.touchMain(t, "src/a.go", now)
+	p := filepath.Join(f.wt, "src", "a.go")
+	if err := os.WriteFile(p, []byte("package src\n// worktree edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none for a dirty worktree", got)
+	}
+}
+
+// TestSoh826OwnedChangedBeforeDispatchNoWarning is F1.3: the owned file
+// changed before the dispatch (its mtime is older), so the change predates
+// the task — no warning.
+func TestSoh826OwnedChangedBeforeDispatchNoWarning(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	now := time.Now()
+	f.dispatchTime(t, now)
+	f.touchMain(t, "src/a.go", now.Add(-2*time.Hour))
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none for a pre-dispatch change", got)
+	}
+}
+
+// TestSoh826NonOwnedChangedNoWarning is F1.4: the main checkout changed
+// only a file the brief does not own — no warning.
+func TestSoh826NonOwnedChangedNoWarning(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go", "src/b.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.touchMain(t, "src/other.go", now)
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none for a non-owned change", got)
+	}
+}
+
+// TestSoh826MainCheckoutDeclaredNoWarning is F1.5: the declared Worktree
+// is the main checkout itself — nothing escaped it.
+func TestSoh826MainCheckoutDeclaredNoWarning(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.main, "src/a.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.touchMain(t, "src/a.go", now)
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none when the main checkout is the declared tree", got)
+	}
+}
+
+// TestSoh826ReadOnlyRoleNoWarning is F1.6: a read-only role (reviewer)
+// never warns, even under the full F1.1 condition.
+func TestSoh826ReadOnlyRoleNoWarning(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.touchMain(t, "src/a.go", now)
+	for _, role := range []string{"reviewer", "security-reviewer", "scouter", "planner"} {
+		if got := f.settle(t, role); len(got) != 0 {
+			t.Fatalf("role %s: warnings=%#v, want none", role, got)
+		}
+	}
+}
+
+// TestSoh826BoundaryMoreThanThreePaths covers the [boundary] marker: more
+// than three owned files changed after the dispatch — the count is the
+// full one and the preview names the first three sorted.
+func TestSoh826BoundaryMoreThanThreePaths(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go", "src/b.go", "src/c.go", "src/d.go", "src/e.go")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	// Written out of order: the warning must still sort.
+	for _, rel := range []string{"src/e.go", "src/b.go", "src/c.go", "src/a.go", "src/d.go"} {
+		f.touchMain(t, rel, now)
+	}
+	got := f.settle(t, "implementer")
+	if len(got) != 1 {
+		t.Fatalf("warnings=%d, want 1", len(got))
+	}
+	if !strings.Contains(got[0].Message, "changed 5 owned file(s) during the task (src/a.go, src/b.go, src/c.go)") {
+		t.Fatalf("message misses the count and the sorted first three:\n%s", got[0].Message)
+	}
+}
+
+// TestSoh826Abstains: every silent path — no Worktree: declaration, a
+// missing dispatch marker, a worktree that is no repository, a worktree
+// that does not exist, and a hostile owned pattern that escapes the tree.
+func TestSoh826Abstains(t *testing.T) {
+	now := time.Now()
+	t.Run("no worktree line", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, "", "src/a.go")
+		f.dispatchTime(t, now.Add(-time.Hour))
+		f.touchMain(t, "src/a.go", now)
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want none without a Worktree: line", got)
+		}
+	})
+	t.Run("no dispatch marker", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/a.go")
+		f.touchMain(t, "src/a.go", now)
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want none without a recorded dispatch time", got)
+		}
+	})
+	t.Run("worktree not a repository", func(t *testing.T) {
+		f := soh826Repo(t)
+		plain := t.TempDir()
+		f.brief(t, plain, "src/a.go")
+		f.dispatchTime(t, now.Add(-time.Hour))
+		f.touchMain(t, "src/a.go", now)
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want none for a non-repository tree", got)
+		}
+	})
+	t.Run("worktree gone", func(t *testing.T) {
+		f := soh826Repo(t)
+		gone := filepath.Join(f.wt, "removed")
+		f.brief(t, gone, "src/a.go")
+		f.dispatchTime(t, now.Add(-time.Hour))
+		f.touchMain(t, "src/a.go", now)
+		if err := os.RemoveAll(f.wt); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want none for a missing worktree", got)
+		}
+	})
+	t.Run("hostile owned pattern", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "../evil", "/etc/passwd", "src/a.go")
+		f.dispatchTime(t, now.Add(-time.Hour))
+		f.touchMain(t, "src/a.go", now)
+		// The hostile patterns are dropped; the owned file still warns on
+		// its own, and no escaped pattern ever reaches a read.
+		got := f.settle(t, "implementer")
+		if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/a.go)") {
+			t.Fatalf("warnings=%#v, want only src/a.go to count", got)
+		}
+	})
+}
+
+// TestSoh826DirectoryOwnedPattern covers an Owned files entry given as a
+// directory prefix: an untracked file beneath it in the main checkout
+// counts (the entry keeps its trailing-slash spelling too).
+func TestSoh826DirectoryOwnedPattern(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/")
+	now := time.Now()
+	f.dispatchTime(t, now.Add(-time.Hour))
+	f.touchMain(t, "src/new.go", now)
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "changed 1 owned file(s) during the task (src/new.go)") {
+		t.Fatalf("warnings=%#v, want the directory pattern to cover src/new.go", got)
+	}
+}
+
+// soh826Settle drives the real settle path — the same entry the
+// slice-time tests use (WaitFor over the queued probe fixture, stdout and
+// stderr captured) — with the linked-worktree git fixture, a brief
+// declaring it, and the dispatch marker pinned an hour before the owned
+// file's change in the main checkout. worktreeDirty stands in for F1.2:
+// the worktree itself carries a change.
+func soh826Settle(t *testing.T, worktreeDirty bool) (stderr, out string, code int) {
+	t.Helper()
+	g := soh826Repo(t)
+	p := newQueuedProbeFixture(t, "idle", "5", "done screen\n", nil)
+	p.env["HERDR_WORKSPACE_ID"] = "ws"
+	// The settle check runs read-only Git: the probe's PATH holds only the
+	// fake CLI, so the real git joins it after the fake bin, with a fixture
+	// HOME (the check's own environment stays hermetic).
+	gitHome := t.TempDir()
+	p.env["PATH"] = p.env["PATH"] + string(filepath.ListSeparator) + testutil.HostPath()
+	p.env["HOME"], p.env["USERPROFILE"], p.env["XDG_CONFIG_HOME"] = gitHome, gitHome, gitHome
+	p.env["GIT_CONFIG_NOSYSTEM"] = "1"
+	brief := "# Brief — SOH-826\n\nType: backend\nWorktree: " + g.wt + "\n\n## Owned files\n\n- src/a.go\n\n## Forbidden\n- Nothing.\n"
+	if err := os.MkdirAll(filepath.Join(p.sd, "briefs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p.sd, "briefs", "worker.md"), []byte(brief), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(p.sd, "reports", "worker.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(report, []byte("# Report\n\n- [done] the slice\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	marker := core.LastReportPath(p.sd, "worker")
+	if err := os.WriteFile(marker, []byte(report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(marker, now.Add(-time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	g.touchMain(t, "src/a.go", now)
+	if worktreeDirty {
+		p2 := filepath.Join(g.wt, "src", "a.go")
+		if err := os.WriteFile(p2, []byte("package src\n// worktree edit\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	friction := filepath.Join(t.TempDir(), "friction.log")
+	oldFriction := frictionLogFile
+	SetFrictionLogFile(friction)
+	var stdout, stderrBuf bytes.Buffer
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	platform.Stdout, platform.Stderr = &stdout, &stderrBuf
+	code = WaitFor([]string{"worker"}, p.sd, p.ctx, p.env, 5000, false, "")
+	platform.Stdout, platform.Stderr = oldOut, oldErr
+	SetFrictionLogFile(oldFriction)
+	return stderrBuf.String(), stdout.String(), code
+}
+
+// TestSoh826SettleWarnsOnce is F1.1 over the real settle path: the
+// declared worktree stayed clean, the main checkout changed the owned file
+// after the dispatch, and wait prints the warning exactly once.
+func TestSoh826SettleWarnsOnce(t *testing.T) {
+	errText, out, code := soh826Settle(t, false)
+	if code != 0 || !strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+	if n := strings.Count(errText, "declares Worktree"); n != 1 {
+		t.Fatalf("want the worktree-escape warning exactly once, got %d: stderr=%q", n, errText)
+	}
+	if !strings.Contains(errText, "which has no changes") || !strings.Contains(errText, "changed 1 owned file(s) during the task (src/a.go)") {
+		t.Fatalf("stderr lacks the warning's claim: %q", errText)
+	}
+}
+
+// TestSoh826SettleDirtyWorktreeSilent is F1.2 over the real settle path:
+// the worktree carries the change, so settle stays quiet about it.
+func TestSoh826SettleDirtyWorktreeSilent(t *testing.T) {
+	errText, out, code := soh826Settle(t, true)
+	if code != 0 || !strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+	if strings.Contains(errText, "declares Worktree") {
+		t.Fatalf("a dirty worktree must stay silent: stderr=%q", errText)
+	}
+}

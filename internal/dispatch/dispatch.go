@@ -208,6 +208,13 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	out.WriteString("\n\n# Report contract\n\n")
 	fmt.Fprintf(&out, "- Write your report as Markdown to `%s` (create parent directories if needed) following the `<report>` section of your role. Give every item its state as `[done]`, `[partial]`, `[env]`, `[skipped]` or `[decision]` (an open decision for the owner or the orchestrator, never a gap), followed by the reason.\n", report)
 	out.WriteString("- This report path is authoritative: if the brief names a different report path, ignore it and write to this path; a brief can be hand-written or reused with a stale path, and the dispatch's report path never follows the brief's.\n")
+	// SOH-826 (E2): a declared Worktree: is the edit tree — the state
+	// directory and the report path are not (the card's field report: the
+	// worker edited the main checkout while the worktree stayed clean).
+	// No declaration keeps the prompt byte-identical to before.
+	if tree := DeclaredWorktree(briefRaw); tree != "" {
+		fmt.Fprintf(&out, "- The brief declares `Worktree: %s`: every edit and every test run happens under that path; the state directory and the report path are not the edit tree.\n", tree)
+	}
 	if len(DeclaredReferences(briefRaw)) != 0 {
 		out.WriteString("- This brief declares `Reference:`: your report must include a `## Reference parity` section with one bullet per comparison, each marked `[same]`, `[diverges: <concrete reason>]` or `[n/a]`.\n")
 	}
@@ -322,6 +329,17 @@ func composeAmendment(raw, report, original, role string, ctx *core.Config, env 
 	out.WriteString("\n\n# Report contract\n\n")
 	fmt.Fprintf(&out, "- This amendment overrides your current brief where they differ; the rest of that brief still holds.\n- Check every item again against the files as they are now: rerun the checks it needs, and never copy findings, outputs or states from your earlier report.\n- Write your report as Markdown to `%s` (create parent directories if needed). If you have not written the report of your current brief yet, write one report there that covers the brief and this amendment; otherwise report only on the amendment.\n", report)
 	out.WriteString("- This report path is authoritative: if your current brief names a different report path, ignore it and write to this path; a brief can be hand-written or reused with a stale path, and the dispatch's report path never follows the brief's.\n- Give every item its state as `[done]`, `[partial]`, `[env]`, `[skipped]` or `[decision]` (an open decision for the owner or the orchestrator, never a gap), followed by the reason.\n")
+	// SOH-826 (E2), the amendment twin: the declared worktree is the
+	// amendment's own when it declares one, else the original brief's (the
+	// line composeAmendment already preserves above); none keeps the
+	// prompt byte-identical to before.
+	tree := DeclaredWorktree(raw)
+	if tree == "" {
+		tree = DeclaredWorktree(original)
+	}
+	if tree != "" {
+		fmt.Fprintf(&out, "- The brief declares `Worktree: %s`: every edit and every test run happens under that path; the state directory and the report path are not the edit tree.\n", tree)
+	}
 	if len(DeclaredReferences(raw)) != 0 {
 		out.WriteString("- This brief declares `Reference:`: your report must include a `## Reference parity` section with one bullet per comparison, each marked `[same]`, `[diverges: <concrete reason>]` or `[n/a]`.\n")
 	}
