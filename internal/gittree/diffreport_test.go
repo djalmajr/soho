@@ -678,6 +678,8 @@ func TestSoh815LoneBacktickedTokenNeedsNoSpace(t *testing.T) {
 		{"prose phrase owns nothing", "- `ask the owner`", nil},
 		{"tab is whitespace", "- `ask\tthe owner`", nil},
 		{"non-breaking space is whitespace", "- `ask\u00a0the owner`", nil},
+		{"pure tab is whitespace", "- `ask\ttheowner`", nil},
+		{"pure non-breaking space is whitespace", "- `ask\u00a0theowner`", nil},
 		{"padding is whitespace", "- ` Makefile `", nil},
 		{"a spaced path stays a path", "- `my file.ts`", []string{"my file.ts"}},
 		{"a real path beside prose", "- `go.mod`, only in `ai.openChat`", []string{"go.mod"}},
