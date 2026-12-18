@@ -182,7 +182,18 @@ func procWarningName(name string) string {
 // for its directory and every directory above it up to the root, so a
 // subpackage-relative claim (`tests/foo.ts:12` from a report inside
 // packages/ui-races) does not warn when a base resolves it. The
-// warning stands only when no base resolves the citation. Citations
+// warning stands only when no base resolves the citation. SOH-804:
+// a citation that no base resolves is then matched against the
+// worktree's tracked files — one `git ls-files` per call
+// (gittree.TrackedFiles: argv only, a timeout and the cleaned Git
+// environment, never one per citation, and no argument derived from
+// the report): a unique suffix match (the tracked path equals the
+// citation path or ends with `/` + it) resolves the citation and keeps
+// the span check against the resolved file, two or more matches earn
+// one ambiguity warning naming up to 3 candidates, and zero keep the
+// warning. Citations under a `node_modules` component or elided with a
+// leading `…/` or `.../` are skipped entirely. A failing `git ls-files`
+// behaves as today: the warning stands, never a crash. Citations
 // inside fenced code and paths outside the worktree never reach the
 // check, and every read stays inside root (an os.Root handle plus the
 // parser's tree-relative path rule and the bases' own validation), so
@@ -199,8 +210,12 @@ func CitationWarnings(agent, text, root string, bases ...string) []ReportWarning
 	}
 	defer func() { _ = handle.Close() }()
 	resolvers := citationResolutionBases(text, bases)
+	tracked := citationTrackedIndex{root: root}
 	out := []ReportWarning{}
 	for _, cit := range citations {
+		if citationSkipped(cit.Path) {
+			continue
+		}
 		lines, regular, ok := citationFileLines(handle, cit.Path)
 		if !ok || !regular {
 			// An extensionless token that resolves to no file and
@@ -221,6 +236,29 @@ func CitationWarnings(agent, text, root string, bases ...string) []ReportWarning
 					out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but line %d is past the end of '%s' (%d lines)", agent, cit.Raw, cit.End, resolved, baseLines)})
 				}
 				continue
+			}
+			// SOH-804: a bare base name or a subdirectory-relative
+			// claim that no base resolves is matched against the
+			// tracked files by unique suffix; the tracked listing is
+			// read once per call and abstains when git fails.
+			if files, listed := tracked.load(); listed {
+				switch matches := citationSuffixMatches(files, cit.Path); {
+				case len(matches) > 1:
+					out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, which matches several files in the worktree (%s)", agent, cit.Raw, citationCandidatePreview(matches))})
+					continue
+				case len(matches) == 1:
+					resolved := matches[0]
+					sLines, sRegular, sOK := citationFileLines(handle, resolved)
+					switch {
+					case !sOK || !sRegular:
+						// Listed but gone or unreadable at read time:
+						// today's warning, never a crash.
+						out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but that is not a file in the worktree", agent, cit.Raw)})
+					case cit.End > sLines:
+						out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but line %d is past the end of '%s' (%d lines)", agent, cit.Raw, cit.End, resolved, sLines)})
+					}
+					continue
+				}
 			}
 			out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but that is not a file in the worktree", agent, cit.Raw)})
 			continue
@@ -401,6 +439,75 @@ func citationResolvesInBase(root *os.Root, name string, bases []string) (string,
 		}
 	}
 	return "", false
+}
+
+// citationTrackedIndex is the once-per-call lazy index of the worktree's
+// tracked files (SOH-804): the first suffix lookup lists the tree with
+// gittree.TrackedFiles (`git ls-files`, argv only, a timeout and the
+// cleaned Git environment), and every later lookup of the same call
+// reuses it. When git cannot list the tree the index stays empty and
+// listed is false, so resolution abstains and the caller keeps today's
+// warning.
+type citationTrackedIndex struct {
+	root   string
+	files  []string
+	listed bool
+}
+
+// load lists the tracked files at most once per call.
+func (idx *citationTrackedIndex) load() ([]string, bool) {
+	if !idx.listed {
+		idx.files, idx.listed = gittree.TrackedFiles(platform.EnvFromOS(), idx.root)
+		if !idx.listed {
+			idx.files = nil
+		}
+	}
+	return idx.files, idx.listed
+}
+
+// citationSuffixMatches returns the tracked paths that equal name or end
+// with "/" + name, in `git ls-files` order (the SOH-804 settled rule).
+// The "/" boundary keeps a citation from matching a longer file name
+// that merely ends with it (ller_check.go stays outside caller_check.go),
+// and the comparison is byte-exact, so a case difference or an elided
+// variant never matches.
+func citationSuffixMatches(files []string, name string) []string {
+	suffix := "/" + name
+	out := []string{}
+	for _, file := range files {
+		if file == name || strings.HasSuffix(file, suffix) {
+			out = append(out, file)
+		}
+	}
+	return out
+}
+
+// citationCandidatePreview names at most three matches, in `git ls-files`
+// order, for the ambiguity warning.
+func citationCandidatePreview(matches []string) string {
+	if len(matches) > 3 {
+		matches = matches[:3]
+	}
+	return strings.Join(matches, ", ")
+}
+
+// citationSkipped reports whether SOH-804 skips the citation entirely:
+// an empty path, a path under a `node_modules` component (dependency
+// code is not the report's claim), or a path elided with a leading
+// ellipsis (`…/x.go`, `.../x.go`), which never names a tree path.
+func citationSkipped(path string) bool {
+	if path == "" {
+		return true
+	}
+	if strings.HasPrefix(path, "…/") || strings.HasPrefix(path, ".../") {
+		return true
+	}
+	for _, component := range strings.Split(path, "/") {
+		if component == "node_modules" {
+			return true
+		}
+	}
+	return false
 }
 
 // citationFileLines counts the lines of one tree-relative file through
