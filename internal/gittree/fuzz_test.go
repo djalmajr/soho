@@ -5,8 +5,8 @@ package gittree
 // audit and the scope reader extract them with diffTokenRE, diffreport.go),
 // so the targets extract the tokens the same way and call the readers with
 // an empty root and no recorded roots: the shape rule only, hermetic — no
-// filesystem read on any input. Real Owned items from the release-0.8.9
-// briefs seed the corpus.
+// filesystem read on any input. Generic Owned items seed the corpus — no
+// project-private identifier.
 //
 // The fence rule of E1 lives one level up for these readers: an item reader
 // never sees a section, and the section readers mask fenced lines before
@@ -39,9 +39,9 @@ func quotedTokens(item string) []string {
 
 func fuzzSeedsOwned() []string {
 	return []string{
-		// Real items from .tmp/release-089/briefs (repo-relative paths).
+		// Generic Owned items (repo-relative placeholder paths).
 		"internal/wait/report_settle_warnings.go",
-		"internal/wait/soh804_test.go (new)",
+		"internal/wait/example_test.go (new)",
 		// The anchored-rule forms: a backticked path, a note that must not
 		// widen scope, an inherit directive and an empty declaration.
 		"`src/a.go` (see `x`)",
@@ -114,8 +114,118 @@ func FuzzOwnedItemPathsAnchored(f *testing.F) {
 	})
 }
 
-// FuzzOwnedSectionLines holds the E1 fence rule at the section level: every
-// line the reader's own fence mask marks never appears in its output.
+// fenceMaskOracle is the independent fence oracle of the section rule: a
+// minimal CommonMark fence scanner that shares no code with the reader's
+// diffFenceMask, so a broken detector cannot mask itself. A backtick or
+// tilde run of three or more (up to three leading spaces; four indent the
+// line as code, never as a fence) opens a block; a closing run is the same
+// character, at least the opening length, and nothing but spaces or tabs
+// after it. The oracle marks every line of a block, fences included.
+func fenceMaskOracle(lines []string) []bool {
+	mask := make([]bool, len(lines))
+	char := byte(0)
+	length := 0
+	for i, line := range lines {
+		indent := 0
+		for indent < len(line) && line[indent] == ' ' && indent < 4 {
+			indent++
+		}
+		rest := line[indent:]
+		if indent < 4 && len(rest) >= 3 && (rest[0] == '`' || rest[0] == '~') {
+			n := 0
+			for n < len(rest) && rest[n] == rest[0] {
+				n++
+			}
+			if n >= 3 {
+				mask[i] = true
+				switch {
+				case char == 0:
+					char, length = rest[0], n
+				case rest[0] == char && n >= length && strings.TrimSpace(rest[n:]) == "":
+					char, length = 0, 0
+				}
+				continue
+			}
+		}
+		mask[i] = char != 0
+	}
+	return mask
+}
+
+// checkOwnedSectionLines holds the section rule for one input: the reader
+// is deterministic, keeps one output line per input line (a truncated
+// output fails the length check), and no line the independent oracle marks
+// fenced appears in the output.
+func checkOwnedSectionLines(t *testing.T, lines []string) {
+	t.Helper()
+	kept, mask := OwnedSectionLines(lines)
+	keptAgain, maskAgain := OwnedSectionLines(lines)
+	if !reflect.DeepEqual(kept, keptAgain) || !reflect.DeepEqual(mask, maskAgain) {
+		t.Fatalf("OwnedSectionLines is not deterministic")
+	}
+	if len(kept) != len(lines) {
+		t.Fatalf("output holds %d lines for %d input lines", len(kept), len(lines))
+	}
+	if len(mask) != len(lines) {
+		t.Fatalf("mask holds %d entries for %d input lines", len(mask), len(lines))
+	}
+	oracle := fenceMaskOracle(lines)
+	for i := range lines {
+		if oracle[i] && kept[i] != "" {
+			t.Errorf("fenced line %d leaked into the section output: %q", i+1, kept[i])
+		}
+	}
+}
+
+// TestOwnedSectionLinesFenceOracle checks the oracle rule on fixed fixtures:
+// every fixture line the oracle marks fenced stays empty in the output — a
+// fence detector that found no fences would leak these lines — and the
+// near-fence forms (a short run, an info string, a longer closer, an
+// indented fence) mark exactly the lines the grammar says.
+func TestOwnedSectionLinesFenceOracle(t *testing.T) {
+	for _, lines := range [][]string{
+		{"- `a.go`", "```", "- `b.go`", "```"},
+		{"~~~", "- `c.go`", "~~~", "- `d.go`"},
+		{"```", "- `e.go`", "````", "```"},
+		{"```js", "- `f.go`", "```"},
+		{"   ```", "- `g.go`", "   ```"},
+		{"```", "- `h.go`", "``", "- `i.go`", "```"},
+		{"~~~", "- `j.go`", "```", "- `k.go`", "~~~"},
+		{"- `l.go`"},
+	} {
+		checkOwnedSectionLines(t, lines)
+	}
+	// Four spaces indent the line as code, never as a fence — the first
+	// fuzz counterexample of this oracle: the reader keeps every line and
+	// the oracle marks none of them.
+	indented := []string{"    ```", "- `m.go`", "    ```"}
+	checkOwnedSectionLines(t, indented)
+	kept, _ := OwnedSectionLines(indented)
+	for i := range indented {
+		if kept[i] != indented[i] {
+			t.Errorf("line %d = %q, want the indented fence line kept as-is", i+1, kept[i])
+		}
+	}
+}
+
+// TestOwnedSectionLinesKeepsEveryLine checks the position rule on fixed
+// fixtures, including the boundary shapes: an empty input, a heading-only
+// section and a fence-only section keep one output line per input line.
+func TestOwnedSectionLinesKeepsEveryLine(t *testing.T) {
+	for _, data := range []string{
+		"",
+		"## Owned files\n",
+		"```\n- `a.go`\n```\n",
+		"- `a.go`\n- `b.go`\n",
+		"- Owned: src/ui/app.go\n- Orchestrator files: none\n",
+	} {
+		checkOwnedSectionLines(t, strings.Split(data, "\n"))
+	}
+}
+
+// FuzzOwnedSectionLines holds the E1 fence rule at the section level through
+// the independent oracle: no line the oracle marks fenced appears in the
+// output, and the output keeps one line per input line.
 func FuzzOwnedSectionLines(f *testing.F) {
 	for _, seed := range []string{
 		"## Owned files\n- internal/wait/report_settle_warnings.go\n- `skills/soho/`\n",
@@ -129,19 +239,6 @@ func FuzzOwnedSectionLines(f *testing.F) {
 		if len(data) > fuzzInputMaxBytes {
 			t.Skipf("input of %d bytes over the 64 KiB fuzz bound", len(data))
 		}
-		lines := strings.Split(data, "\n")
-		kept, mask := OwnedSectionLines(lines)
-		keptAgain, maskAgain := OwnedSectionLines(lines)
-		if !reflect.DeepEqual(kept, keptAgain) || !reflect.DeepEqual(mask, maskAgain) {
-			t.Fatalf("OwnedSectionLines is not deterministic")
-		}
-		if len(kept) != len(mask) {
-			t.Fatalf("output length %d differs from the %d input lines", len(kept), len(mask))
-		}
-		for i := range mask {
-			if mask[i] && kept[i] != "" {
-				t.Errorf("fenced line %d leaked into the section output: %q", i+1, kept[i])
-			}
-		}
+		checkOwnedSectionLines(t, strings.Split(data, "\n"))
 	})
 }

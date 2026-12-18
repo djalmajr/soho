@@ -44,17 +44,17 @@ func wrapFenced(fence, data string) string {
 
 func fuzzSeedsBrief() []string {
 	return []string{
-		// Real declaration lines from .tmp/release-089/briefs, machine
-		// paths rewritten to /repo/... — none of these held one.
-		"Worktree: /repo/.worktrees/soh804\n",
-		"Review: /repo/.soho/hc-t1dz8/reports/soh804-rev-20261218T153714.md\n",
+		// Generic declaration lines — placeholder paths under /repo/... and
+		// placeholder names, no project-private identifier.
+		"Worktree: /repo/.worktrees/example\n",
+		"Review: /repo/.soho/run-1/reports/worker-rev-20260101T000000.md\n",
 		"Baseline: origin/release/0.8.9\n",
 		"Reference: /repo/upstream@abc1234def:defs.go\n",
 		"Scope query: git grep -l installer\nScope query: git ls-files '*.go'\n",
 		// The fenced and quoted forms.
-		"```\nWorktree: /repo/.worktrees/soh804\n```\n",
-		"Worktree: `/repo/.worktrees/soh804` rest of the line\n",
-		// An Owned files section, real items.
+		"```\nWorktree: /repo/.worktrees/example\n```\n",
+		"Worktree: `/repo/.worktrees/example` rest of the line\n",
+		// An Owned files section, generic items.
 		"## Owned files\n- internal/wait/report_settle_warnings.go\n- `skills/soho/`\n",
 		"Slice size: large — stage one proof\n",
 	}
@@ -248,34 +248,74 @@ func FuzzScopeQueryDeclarations(f *testing.F) {
 }
 
 // TestRapidSliceSizeFacts is the SOH-824 E2 property for the slice size
-// counter: for a generated Owned files section whose items each name exactly
-// one path, the counted paths equal the item count (so they never exceed
-// it), the counted directories are the distinct ones the paths span, and
-// adding a fenced copy of the section changes nothing.
+// counter: for a generated Owned files section, the counted paths equal the
+// path tokens the items contribute — zero, one and several tokens per item,
+// duplicates across items included — so the count never exceeds the
+// section's total backticked or bare path tokens; the counted directories
+// are the distinct ones the paths span; and fenced copies of the section
+// (the items re-fenced inside the section, and the whole section fenced
+// after it) change nothing.
 func TestRapidSliceSizeFacts(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		count := rapid.IntRange(1, 12).Draw(rt, "items")
-		items := make([]string, 0, count)
-		dirs := make(map[string]bool)
-		for i := 0; i < count; i++ {
+		count := rapid.IntRange(0, 12).Draw(rt, "items")
+		// A small pool so duplicate tokens across items occur.
+		poolSize := rapid.IntRange(1, 4).Draw(rt, "pool")
+		pool := make([]string, poolSize)
+		for i := range pool {
 			segments := rapid.IntRange(1, 3).Draw(rt, "segments")
 			parts := make([]string, segments)
 			for j := range parts {
 				parts[j] = rapid.StringMatching("[a-z][a-z0-9]{0,6}").Draw(rt, "segment")
 			}
-			p := strings.Join(parts, "/") + ".go"
-			items = append(items, "- `"+p+"`")
-			dirs[filepath.Dir(p)] = true
+			pool[i] = strings.Join(parts, "/") + ".go"
+		}
+		items := make([]string, 0, count)
+		tokens := 0 // path tokens the items contribute, one per contribution
+		dirs := make(map[string]bool)
+		for i := 0; i < count; i++ {
+			switch rapid.IntRange(0, 2).Draw(rt, "itemShape") {
+			case 0:
+				// A prose item contributes no path.
+				items = append(items, "- see the design doc")
+			case 1:
+				p := pool[rapid.IntRange(0, poolSize-1).Draw(rt, "token")]
+				items = append(items, "- `"+p+"`")
+				tokens++
+				dirs[filepath.Dir(p)] = true
+			default:
+				// Several path tokens in one item, drawn with repetition
+				// from the pool: duplicates within and across items.
+				shape := rapid.IntRange(2, 3).Draw(rt, "tokenCount")
+				line := "- "
+				for j := 0; j < shape; j++ {
+					if j > 0 {
+						line += " and "
+					}
+					p := pool[rapid.IntRange(0, poolSize-1).Draw(rt, "token")]
+					line += "`" + p + "`"
+					tokens++
+					dirs[filepath.Dir(p)] = true
+				}
+				items = append(items, line)
+			}
 		}
 		section := "## Owned files\n" + strings.Join(items, "\n") + "\n"
 		body := "# Brief\n\n" + section
 		withException := rapid.IntRange(0, 1).Draw(rt, "exception") == 1
 		if withException {
-			body += "\nSlice size: large — stage proof\n"
+			body += "\nSlice size: large \u2014 stage proof\n"
 		}
 		facts := briefSliceSizeFacts(body, nil, "")
-		if facts.Paths != count {
-			t.Fatalf("Paths = %d for %d single-path items", facts.Paths, count)
+		// The bound: the count never exceeds the section's path tokens —
+		// every generated path token is backticked and counted once per
+		// contribution, and the prose item names none.
+		if facts.Paths > tokens {
+			t.Fatalf("Paths = %d over the %d path tokens the items contribute", facts.Paths, tokens)
+		}
+		// The exact count: each contribution counts, duplicates across
+		// items included (sliceOwnedPaths appends per line without dedup).
+		if facts.Paths != tokens {
+			t.Fatalf("Paths = %d for %d contributed path tokens over %d items", facts.Paths, tokens, count)
 		}
 		if facts.Dirs != len(dirs) {
 			t.Errorf("Dirs = %d, want the %d distinct directories", facts.Dirs, len(dirs))
@@ -283,17 +323,54 @@ func TestRapidSliceSizeFacts(t *testing.T) {
 		if facts.Exception.Declared != withException || (withException && facts.Exception.Reason != "stage proof") {
 			t.Errorf("Exception = %+v, declared %v with reason %q", facts.Exception, withException, "stage proof")
 		}
-		// Adding a fenced copy of the items inside the section changes
-		// nothing: the fenced lines never reach the counter. (A fenced copy
-		// as a second section proves less — the section scan stops at the
-		// next heading before it — so the copy stands inside the section.)
+		// The items re-fenced inside the section change nothing: the fenced
+		// lines never reach the counter.
 		fencedSection := "## Owned files\n" + strings.Join(items, "\n") + "\n```\n" + strings.Join(items, "\n") + "\n```\n"
 		fencedBody := "# Brief\n\n" + fencedSection
 		if withException {
-			fencedBody += "\nSlice size: large — stage proof\n"
+			fencedBody += "\nSlice size: large \u2014 stage proof\n"
 		}
 		if again := briefSliceSizeFacts(fencedBody, nil, ""); again != facts {
-			t.Errorf("fenced copy changed the facts: %+v vs %+v", again, facts)
+			t.Errorf("inside-section fenced copy changed the facts: %+v vs %+v", again, facts)
+		}
+		// A fenced copy of the whole section — heading and items inside a
+		// fence after the real section, exception line inside the fence —
+		// changes nothing either: the fenced heading never starts a section
+		// and the fenced lines never reach the counter.
+		wholeCopy := body + "\n```\n" + section + "Slice size: large \u2014 fenced copy\n```\n"
+		if again := briefSliceSizeFacts(wholeCopy, nil, ""); again != facts {
+			t.Errorf("whole-section fenced copy changed the facts: %+v vs %+v", again, facts)
 		}
 	})
+}
+
+// TestRapidSliceSizeFactsFenceCopies pins the fence-invariance cases on
+// fixed fixtures: a whole-section fenced copy with an exception line inside
+// the fence declares nothing, the inside-section case keeps holding, and
+// the boundary sections — empty and fence-only — count zero.
+func TestRapidSliceSizeFactsFenceCopies(t *testing.T) {
+	items := []string{"- `a.go`", "- `a.go` and `b/c.go`", "- see the design doc"}
+	section := "## Owned files\n" + strings.Join(items, "\n") + "\n"
+	body := "# Brief\n\n" + section
+	facts := briefSliceSizeFacts(body, nil, "")
+	if facts.Paths != 3 || facts.Dirs != 2 {
+		t.Fatalf("plain section: Paths = %d, Dirs = %d; want 3 and 2", facts.Paths, facts.Dirs)
+	}
+	if facts.Exception.Declared {
+		t.Errorf("plain section declared an exception: %+v", facts.Exception)
+	}
+	wholeCopy := "# Brief\n\n" + section + "\n```\n" + section + "Slice size: large \u2014 fenced copy\n```\n"
+	if again := briefSliceSizeFacts(wholeCopy, nil, ""); again != facts {
+		t.Errorf("whole-section fenced copy changed the facts: %+v vs %+v", again, facts)
+	}
+	inside := "# Brief\n\n## Owned files\n" + strings.Join(items, "\n") + "\n```\n" + strings.Join(items, "\n") + "\n```\n"
+	if again := briefSliceSizeFacts(inside, nil, ""); again != facts {
+		t.Errorf("inside-section fenced copy changed the facts: %+v vs %+v", again, facts)
+	}
+	if got := briefSliceSizeFacts("# Brief\n\n## Owned files\n", nil, ""); got.Paths != 0 || got.Dirs != 0 {
+		t.Errorf("empty section: %+v", got)
+	}
+	if got := briefSliceSizeFacts("# Brief\n\n## Owned files\n```\n- `a.go`\n```\n", nil, ""); got.Paths != 0 || got.Dirs != 0 {
+		t.Errorf("fence-only section: %+v", got)
+	}
 }

@@ -39,15 +39,15 @@ func wrapFenced(fence, data string) string {
 	return fence + "\n" + data + "\n" + fence + "\n"
 }
 
-// FuzzParse feeds arbitrary bodies to Parse. Real brief lines from the
-// release-0.8.9 briefs seed the corpus (machine paths rewritten to
-// /repo/... — none of these held one), plus the fenced block and the
-// malformed forms the parser names.
+// FuzzParse feeds arbitrary bodies to Parse. Generic lines in the shape of
+// the release briefs' Verify: lines seed the corpus — test names and paths
+// are placeholders, no project-private identifier — plus the fenced block
+// and the malformed forms the parser names.
 func FuzzParse(f *testing.F) {
 	for _, seed := range []string{
-		// Real lines from .tmp/release-089/briefs (paths are repo-relative).
-		"Verify: go test ./internal/wait -run TestSoh804 -count=1 → ok\nVerify: go vet ./internal/wait → ok\n",
-		"Verify: go test ./internal/wait -run TestSoh783 -count=1 → ok",
+		// Generic Verify lines (placeholder test names, repo-relative paths).
+		"Verify: go test ./internal/wait -run TestExample -count=1 → ok\nVerify: go vet ./internal/wait → ok\n",
+		"Verify: go test ./internal/wait -run TestWorker -count=1 → ok",
 		// A fenced block holding a Verify: line yields nothing.
 		"```bash\nVerify: go test ./... → ok\n```\n",
 		// The malformed forms: no separator, empty command, bad exit number.
@@ -56,7 +56,7 @@ func FuzzParse(f *testing.F) {
 		"Verify: go test ./... → exit 300\n",
 		// The ASCII separator and the exit form.
 		"Verify: go vet ./internal/wait -> exit 0\n",
-		"Verify: go test ./internal/wait -run TestSoh44 -count=1 → exit 3\n",
+		"Verify: go test ./internal/wait -run TestLast -count=1 → exit 3\n",
 	} {
 		f.Add(seed)
 	}
@@ -100,7 +100,7 @@ func FuzzParse(f *testing.F) {
 func FuzzIsUnfilteredSuite(f *testing.F) {
 	for _, seed := range []string{
 		"go test ./...",
-		"go test ./... -run TestSoh804",
+		"go test ./... -run TestExample",
 		"go -C internal/wait test ./...",
 		"go -C=internal/wait test ./...",
 		"go test",
