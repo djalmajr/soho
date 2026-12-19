@@ -51,6 +51,74 @@ func standingRulesFor(role, cooperative string) string {
 
 const sharedTreeNote = "- Another worker edits this same tree now: run the global checks the brief asks for, but report failures in files you do not own as outside your slice (name the files), not as [partial] items of yours.\n"
 
+// SOH-835 stage 1: the test-strength rules of the composed prompt. The owner
+// enforces test strength through the CLI itself, not through whoever writes
+// the brief, so the four lines ride every brief of the roles that write or run
+// the slice's tests, and the `test_strength` config key (read like
+// worker_context) removes them: the default `on` keeps them and any other
+// value counts as `on`.
+const (
+	testStrengthProduction = "- Every new test goes through the production path; it does not copy a guard, constant or formula from the code under test, and its oracle never derives from that code.\n"
+	testStrengthObligation = "- The oracle asserts the obligation in both directions: what must happen and what must not. For each new or changed behavior, a suppression mutation (\"it never happens\") is killed by a named test; the report lists each one under `## Obligation mutants` as `- <behavior>: <mutation> → killed by `<test>` (<log>)`.\n"
+	testStrengthSweep      = "- Only when the brief has a `Review:` line outside fenced code: sweep the class of each finding `F<n>` in the neighboring code and list what was covered under `## Sweep`.\n"
+	testStrengthE2E        = "- Only when the brief declares an `e2e` test layer (`Test layers:`) or `Type: ui`: scoped locators; wait for a visible state, never a fixed sleep; a deadline longer than the debounce.\n"
+)
+
+// testStrengthRoles are the resolved role strings the prompt gives the
+// test-strength rules: the three roles that write or run the slice's tests.
+// Like jobOrchestratorRole the match is on the resolved role string only —
+// never the agent name, a role file's display name or text of the brief — so
+// no other role's prompt changes byte for byte.
+var testStrengthRoles = []string{"implementer", "critical-implementer", "tester"}
+
+// isTestStrengthRole reports whether the resolved role is one of the three.
+func isTestStrengthRole(role string) bool {
+	for _, want := range testStrengthRoles {
+		if role == want {
+			return true
+		}
+	}
+	return false
+}
+
+// testStrengthRulesFor returns the SOH-835 stage 1 test-strength lines of one
+// composed prompt: the production-path and obligation rules for the three
+// roles, the sweep rule only when the brief carries a `Review:` line outside
+// fenced code (declaredReviewValue's own reading, so an indented or fenced
+// copy never counts) and the browser rule only when the brief declares an
+// `e2e` test layer or `Type: ui`. Every other role, and `test_strength=off`,
+// gets the empty string and keeps the prompt byte for byte as it was.
+func testStrengthRulesFor(role, briefRaw string, ctx *core.Config, env platform.Env) string {
+	if !isTestStrengthRole(role) || core.Cfg(ctx, "test_strength", "on", env) == "off" {
+		return ""
+	}
+	var out strings.Builder
+	out.WriteString(testStrengthProduction)
+	out.WriteString(testStrengthObligation)
+	if _, found := declaredReviewValue(briefRaw); found {
+		out.WriteString(testStrengthSweep)
+	}
+	if testStrengthNeedsBrowser(briefRaw) {
+		out.WriteString(testStrengthE2E)
+	}
+	return out.String()
+}
+
+// testStrengthNeedsBrowser reports whether the brief asks for browser-level
+// work: one of its declared test layers is e2e — the names are the brief's
+// own, compared without case — or its first `Type:` line outside fenced code
+// is ui. Both read through the parsers the rest of dispatch uses
+// (wait.DeclaredTestLayers, BriefType), so a line inside a fenced example
+// never counts.
+func testStrengthNeedsBrowser(briefRaw string) bool {
+	for _, layer := range wait.DeclaredTestLayers(briefRaw) {
+		if strings.EqualFold(strings.TrimSpace(layer), "e2e") {
+			return true
+		}
+	}
+	return BriefType(briefRaw) == "ui"
+}
+
 const mcpNoneNote = "- The orchestrator asked for you to run without MCP servers (mcp: none): project instructions to query MCP services (memory, trackers) do not apply to this task, and an MCP tool you cannot reach is not a gap to report.\n"
 
 const copySetupHint = "- This project declares copy.setup: create mutation copies with soho mutation-copy --print-path --prepare.\n"
@@ -195,9 +263,12 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	// SOH-602: the fixed soho paths block and, SOH-568, the per-kind native
 	// checklist line sit after the role text and before the brief, so the
 	// brief's own Forbidden or missing Checklist never reads as denying
-	// them. With neither (a kind without a native list and a role that
-	// neither edits nor reviews) the prompt is byte-identical to before.
-	preBrief := sohoPathsBlock(role, report, ctx, env) + checklistLineFor(kind, briefRaw, ctx, env)
+	// them. SOH-835 stage 1 adds the test-strength rules of the three
+	// test-writing roles to the same block, after them and still before the
+	// brief. With none of the three (a read-only role and a kind without a
+	// native list, or test_strength=off) the prompt is byte-identical to
+	// before.
+	preBrief := sohoPathsBlock(role, report, ctx, env) + checklistLineFor(kind, briefRaw, ctx, env) + testStrengthRulesFor(role, briefRaw, ctx, env)
 	out.WriteString("\n\n")
 	if preBrief != "" {
 		out.WriteString(preBrief)
