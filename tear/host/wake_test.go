@@ -562,8 +562,8 @@ func TestHostServesBothTests(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests, ok := reply.Result.(map[string]any)["tests"].([]any)
-	if !ok || len(tests) != 2 {
-		t.Fatalf("describe result = %v, want two tests", reply.Result)
+	if !ok || len(tests) != 3 {
+		t.Fatalf("describe result = %v, want three tests", reply.Result)
 	}
 	ids := []string{}
 	bugs := map[string]string{}
@@ -574,11 +574,11 @@ func TestHostServesBothTests(t *testing.T) {
 			bugs[m["id"].(string)] = bug
 		}
 	}
-	if !slicesEqualUnordered(ids, []string{testID, wakeTestID}) {
+	if !slicesEqualUnordered(ids, []string{testID, wakeTestID, settleTestID}) {
 		t.Fatalf("describe ids = %v", ids)
 	}
-	if bugs[testID] != bugName || bugs[wakeTestID] != wakeBugName {
-		t.Fatalf("describe bugs = %v, want %s and %s", bugs, bugName, wakeBugName)
+	if bugs[testID] != bugName || bugs[wakeTestID] != wakeBugName || bugs[settleTestID] != settleBugName {
+		t.Fatalf("describe bugs = %v, want %s, %s and %s", bugs, bugName, wakeBugName, settleBugName)
 	}
 }
 

@@ -98,17 +98,19 @@ type trial struct {
 	homeDir  string   // HOME: <trial>/home
 	tmpHome  string   // TMPDIR: <trial>/tmp
 	projDir  string   // the worker cwd: <trial>/proj
-	kind     string   // "roster" or "wake": the test open selected
+	kind     string   // "roster", "wake" or "settle": the test open selected
 	bug      string   // "" or the test's planted bug, from open
 	live     []string // names the roster must hold now (spawn order)
 	released []string // names released with --close, in order
 	// preAction is the roster as it stood before the current step's act:
 	// what the stale-roster bug reports instead of the live roster.
-	preAction []string
-	lastLook  []string    // the observe's last answer, bug included
-	wake      *wakeModel  // the wake model's record (wake trials only)
-	wakeLook  *wakeSnap   // the wake observe's last answer, bug included
-	procs     []*liveProc // every process this trial started, by identity
+	preAction  []string
+	lastLook   []string     // the observe's last answer, bug included
+	wake       *wakeModel   // the wake model's record (wake trials only)
+	wakeLook   *wakeSnap    // the wake observe's last answer, bug included
+	settle     *settleModel // the settle model's record (settle trials only)
+	settleLook *settleSnap  // the settle observe's last answer, bug included
+	procs      []*liveProc  // every process this trial started, by identity
 }
 
 // liveProc is one process the host started, held by identity — the exec.Cmd
@@ -240,6 +242,13 @@ func (h *host) handle(req Request) (*Reply, error) {
 					"bug":         wakeBugName,
 					"hosts":       []string{nodeName},
 				},
+				map[string]any{
+					"id":          settleTestID,
+					"description": "soho dispatch, wait, accept and release over a worker's task: settle, stale settlement, the accepted record and the SOH-434 force warning",
+					"maxSteps":    settleMaxSteps,
+					"bug":         settleBugName,
+					"hosts":       []string{nodeName},
+				},
 			},
 		}), nil
 	case "open":
@@ -251,11 +260,14 @@ func (h *host) handle(req Request) (*Reply, error) {
 		if kind == "" {
 			kind = testID
 		}
-		if kind != testID && kind != wakeTestID {
+		if kind != testID && kind != wakeTestID && kind != settleTestID {
 			return newReply(req.ID, nil).failDefect("open names a test this host does not serve: " + kind), nil
 		}
 		if kind == wakeTestID && bug != "" && bug != wakeBugName {
 			return newReply(req.ID, nil).failDefect("the wake test plants " + wakeBugName + ", not " + bug), nil
+		}
+		if kind == settleTestID && bug != "" && bug != settleBugName {
+			return newReply(req.ID, nil).failDefect("the settle test plants " + settleBugName + ", not " + bug), nil
 		}
 		h.trialN++
 		// An exclusive random-suffix directory (os.MkdirTemp) keeps every
@@ -288,16 +300,26 @@ func (h *host) handle(req Request) (*Reply, error) {
 		if kind == wakeTestID {
 			h.trial.wake = newWakeModel()
 		}
+		if kind == settleTestID {
+			h.trial.settle = newSettleModel()
+			if err := os.MkdirAll(filepath.Join(h.trial.dir, "briefs"), 0o700); err != nil {
+				return newReply(req.ID, nil).failDefect(err.Error()), nil
+			}
+		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	case "choices":
 		if h.trial == nil {
 			return newReply(req.ID, nil).failDefect("choices before open"), nil
 		}
 		choices := []any{}
-		if h.trial.kind == wakeTestID {
+		switch h.trial.kind {
+		case wakeTestID:
 			choices = h.trial.wakeChoices()
 			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "wakes": h.trial.wake.wakes})
-		} else {
+		case settleTestID:
+			choices = h.trial.settleChoices()
+			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "tasks": h.trial.settle.tasks})
+		default:
 			for _, n := range names {
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
 				choices = append(choices, map[string]any{"weight": 2, "action": map[string]any{"op": "release", "name": n}})
@@ -345,6 +367,16 @@ func (h *host) act(req Request) (*Reply, error) {
 			return newReply(req.ID, nil).failDefect("action names a worker outside the pool: " + action.Name), nil
 		}
 		return t.wakeAct(req.ID, action)
+	}
+	if t.kind == settleTestID {
+		var action settleAction
+		if err := json.Unmarshal(req.Raw["action"], &action); err != nil {
+			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
+		}
+		if !slices.Contains(settleNames, action.Name) {
+			return newReply(req.ID, nil).failDefect("action names a worker outside the pool: " + action.Name), nil
+		}
+		return t.settleAct(req.ID, action)
 	}
 	var action struct {
 		Op   string `json:"op"`
@@ -440,6 +472,14 @@ func (h *host) settle(req Request) (*Reply, error) {
 		t.wakeLook = look
 		return newReply(req.ID, []string{nodeName}).okResult(look), nil
 	}
+	if t.kind == settleTestID {
+		look, err := t.settleObserve()
+		if err != nil {
+			return newReply(req.ID, nil).failDefect(err.Error()), nil
+		}
+		t.settleLook = look
+		return newReply(req.ID, []string{nodeName}).okResult(look), nil
+	}
 	look, err := t.observe()
 	if err != nil {
 		return newReply(req.ID, nil).failDefect(err.Error()), nil
@@ -478,6 +518,26 @@ func (h *host) check(req Request) (*Reply, error) {
 			Live:      t.live,
 			Core:      readCoreRecords(t.coreDir),
 			CoreDir:   t.coreDir,
+		})
+		if name != "" {
+			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
+		}
+		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
+	}
+	if t.kind == settleTestID {
+		if t.settleLook == nil {
+			return newReply(req.ID, nil).failDefect("check before settle"), nil
+		}
+		sess, err := t.sessDir()
+		if err != nil {
+			return newReply(req.ID, nil).failDefect(err.Error()), nil
+		}
+		name, message, expected, observed := checkSettle(settleFacts{
+			Snap:    t.settleLook,
+			Tasks:   t.settle.tasks,
+			Events:  t.settle.events,
+			Live:    t.live,
+			SessDir: sess,
 		})
 		if name != "" {
 			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
@@ -635,40 +695,48 @@ func (t *trial) observe() ([]string, error) {
 // bounded context, holds it by identity until reaped, and returns its output
 // and exit code.
 func (t *trial) soho(args []string) (string, int, error) {
-	return t.sohoAs(args)
+	stdout, _, code, err := t.sohoStreams(args)
+	return stdout, code, err
 }
 
-// sohoAs is soho with extra environment assignments for one run (the other
-// caller's terminal identity, for an arm that is not this trial's own).
-func (t *trial) sohoAs(args []string, overrides ...string) (string, int, error) {
+// sohoStreams is soho with both streams returned separately: the settle model
+// counts the SOH-434 warning on a release's stderr, which soho folds away.
+func (t *trial) sohoStreams(args []string, overrides ...string) (stdout, stderr string, code int, err error) {
 	h := trialHostOf(t)
 	ctx, cancel := context.WithTimeout(context.Background(), sohoTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, h.sohoBin, args...)
 	cmd.Dir = t.projDir
 	cmd.Env = t.envWith(overrides...)
-	stdout := &strings.Builder{}
-	stderr := &strings.Builder{}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	out := &strings.Builder{}
+	errBuilder := &strings.Builder{}
+	cmd.Stdout = out
+	cmd.Stderr = errBuilder
 	proc := &liveProc{cmd: cmd}
 	t.procs = append(t.procs, proc)
 	if err := cmd.Start(); err != nil {
-		return "", -1, fmt.Errorf("start soho %v: %w", args, err)
+		return "", "", -1, fmt.Errorf("start soho %v: %w", args, err)
 	}
 	waitErr := cmd.Wait()
 	proc.done = true
-	code := 0
+	code = 0
 	if cmd.ProcessState != nil {
 		code = cmd.ProcessState.ExitCode()
 	}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(waitErr, &exitErr) {
-			return stdout.String(), code, fmt.Errorf("run soho %v: %w", args, waitErr)
+			return out.String(), errBuilder.String(), code, fmt.Errorf("run soho %v: %w", args, waitErr)
 		}
 	}
-	return stdout.String(), code, nil
+	return out.String(), errBuilder.String(), code, nil
+}
+
+// sohoAs is soho with extra environment assignments for one run (the other
+// caller's terminal identity, for an arm that is not this trial's own).
+func (t *trial) sohoAs(args []string, overrides ...string) (string, int, error) {
+	stdout, _, code, err := t.sohoStreams(args, overrides...)
+	return stdout, code, err
 }
 
 // env is the soho child's environment: the host's own environment with every
