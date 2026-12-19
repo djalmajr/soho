@@ -482,6 +482,13 @@ func (t *trial) systemSpawn(id int, a systemAction) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
+	// A spawn the model expects to succeed that failed is a plain
+	// assertion (review F1.6): a failed spawn adds no roster row, and the
+	// roster-diff record would simply hold nothing — vacuously green. The
+	// lane-full refusal (exit 10 with the busy status line) is expected.
+	if assertName := actSpawnVerdict(code, out); assertName != "" {
+		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("spawn", a.Name, code, out), 0, code), nil
+	}
 	after, err := rosterIn(c.stateDir)
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
@@ -521,6 +528,14 @@ func (t *trial) systemRelease(id int, a systemAction) (*Reply, error) {
 	out, code, err := t.sohoAs(args, systemOverrides(c)...)
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
+	}
+	// A release the model expects to succeed that failed is a plain
+	// assertion (review F1.7); the product's working refusal of the
+	// closing form (exit 3, internal/cli/release.go:359-364) is the one
+	// expected nonzero: the name stays live and the guard's other-worker
+	// set unchanged, which owned-close-only checks.
+	if assertName := actReleaseVerdict(a.Close, code); assertName != "" {
+		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", a.Name, code, out), 0, code), nil
 	}
 	if code == 0 && a.Close {
 		// The closed worker is gone: every wake watching it ends on the gone

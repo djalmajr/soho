@@ -27,7 +27,12 @@
 //     the finished record and its note at once, and rm by removal — the
 //     supervisor wait never applies (no identity holds the name). Without the
 //     knob the spawn keeps the stateless stage-1 answer the roster, wake and
-//     settle models were built against. A run that ends with the caller and
+//     settle models were built against. The reopen trial sets the same knob
+//     plus FAKEHC_FAIL_REOPEN_SPAWN on its reopen invocations alone: the fake
+//     core then refuses the worker spawn (an RPC error before any record
+//     changes — the SOH-857 boundary's failure injection) and counts every
+//     registration per name under spawns/<name> (the replacement's identity:
+//     name and a new terminal). A run that ends with the caller and
 //     notifies it (the wake child's wire shape: outlive_parent false,
 //     no_notify false, SOHO_STATE_DIR in the env) really starts: the fake
 //     records the terminal and a detached supervisor of its own starts the
@@ -91,9 +96,10 @@
 // the trial directory): terminals/<name>.json records — replaced atomically,
 // the supervisor rewriting them while readers run — terminals/<name>.out
 // captured child output, terminals/<name>.exit the supervisor's exit code,
-// notes/<name>.note the exit-note stand-in and launches/<name>.json the
-// supervisor's launch request. With no FAKECORE_DIR the fake is exactly the
-// stage-1 stateless one.
+// notes/<name>.note the exit-note stand-in, launches/<name>.json the
+// supervisor's launch request and, under the registration knob,
+// spawns/<name> the per-name terminal registration count. With no
+// FAKECORE_DIR the fake is exactly the stage-1 stateless one.
 package main
 
 import (
@@ -767,6 +773,15 @@ func terminalRun(id json.Number, params map[string]any) string {
 		// supervisor or capture file ever stands behind the record. Without
 		// the knob, or with no core directory, the spawn keeps the stage-1
 		// stateless answer.
+		// The reopen trial's failure injection (FAKEHC_FAIL_REOPEN_SPAWN,
+		// set on the reopen invocation alone): the replacement's worker
+		// spawn is refused before any record changes, so cmdReopen's
+		// spawn half fails after its release half completed — the SOH-857
+		// boundary the model holds. The knob never touches a wake-shaped
+		// run.
+		if os.Getenv("FAKEHC_FAIL_REOPEN_SPAWN") != "" {
+			return rpcError(-32000, "fakehc refuses the worker spawn (FAKEHC_FAIL_REOPEN_SPAWN)", "fakehc-spawn-failed")
+		}
 		if coreDir() == "" || os.Getenv("FAKEHC_REGISTER_SPAWNS") == "" {
 			return address()
 		}
@@ -788,6 +803,11 @@ func terminalRun(id json.Number, params map[string]any) string {
 			Parent: p.Caller, Labels: p.Labels, Argv: p.Argv, Cwd: p.Cwd,
 			Turn: 1, Fictional: true,
 		})
+		// The registration count per name (spawns/<name>): the terminal the
+		// core allocated for the name, counted up per registration — the
+		// reopen model reads it to match the replacement by name and a new
+		// terminal (a re-registration is the replacement's own).
+		bumpSpawnCount(dir, name)
 		return address()
 	}
 	if p.NoNotify || p.Env["SOHO_STATE_DIR"] == "" {
@@ -954,6 +974,25 @@ func nextTurn(addr string) int {
 		_ = os.WriteFile(path, []byte(strconv.Itoa(turn)+"\n"), 0o600)
 	}
 	return turn
+}
+
+// bumpSpawnCount counts one name's terminal registrations up under the core
+// directory (spawns/<name>): every registered worker spawn is the core
+// allocating a terminal for the name, so a re-registration after the first
+// (a reopen replacement) reads as a second allocation. The write is best
+// effort: a counter that cannot persist is not a launch failure.
+func bumpSpawnCount(dir, name string) {
+	path := filepath.Join(dir, "spawns", name)
+	count := 1
+	if data, err := os.ReadFile(path); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && n > 0 {
+			count = n + 1
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "spawns"), 0o700); err != nil {
+		return
+	}
+	_ = os.WriteFile(path, []byte(strconv.Itoa(count)+"\n"), 0o600)
 }
 
 // schema answers `hc schema --json`, the serving-enum probe of the guarded

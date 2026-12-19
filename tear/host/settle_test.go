@@ -490,7 +490,8 @@ func TestNoStaleSettlementMarkerFacts(t *testing.T) {
 // The handler wiring.
 
 // TestHostDescribesSettleTest holds the describe listing through the handler:
-// the four tests with their own planted bugs. This is the mutation kill for
+// the five tests with their own planted bugs (the reopen test declares none;
+// SOH-823 stage 5b). This is the mutation kill for
 // removing the planted bug's declaration.
 func TestHostDescribesSettleTest(t *testing.T) {
 	h := &host{}
@@ -499,8 +500,8 @@ func TestHostDescribesSettleTest(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests, ok := reply.Result.(map[string]any)["tests"].([]any)
-	if !ok || len(tests) != 4 {
-		t.Fatalf("describe result = %v, want four tests", reply.Result)
+	if !ok || len(tests) != 5 {
+		t.Fatalf("describe result = %v, want five tests", reply.Result)
 	}
 	found := false
 	for _, item := range tests {
@@ -1110,5 +1111,58 @@ func TestSettleE2ERepeatedAcceptChecksEachOwnRecord(t *testing.T) {
 	settleObserveOn(t, h, id)
 	if failure := settleCheckOn(t, h, id+1); failure != "" {
 		t.Fatalf("the check failed over two accepted generations: %s", failure)
+	}
+}
+
+// TestSettleReleaseFailureContract holds F1.5: a settle release that exits
+// nonzero is a plain named assertion through the real handler path, with the
+// one exception the product owns — the `release --close` of a still working
+// worker with no report on disk is refused with exit 3 (internal/cli/
+// release.go:359-364), an expected reply: the name stays live and the task
+// as it was, which the roster and settlement invariants check. A plain
+// release never hits that refusal, so its nonzero is always unexpected. The
+// suppression mutant (accept any code again) turns the unexpected cases OK
+// and this test fails.
+func TestSettleReleaseFailureContract(t *testing.T) {
+	for _, tc := range []struct {
+		close   bool
+		code    int
+		ok      bool
+		refused bool
+	}{{true, 3, true, true}, {false, 3, false, false}, {true, 4, false, false}, {false, 0, true, false}} {
+		h := fakeSohoHost(t, tc.code)
+		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{
+			"test": json.RawMessage(`"settle"`),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		// The session state dir the release's open-task capture reads.
+		if err := os.MkdirAll(filepath.Join(h.trial.stateDir, "sess"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(h.trial.stateDir, "sess", "agents.tsv"), []byte("soh823-s0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h.trial.live = []string{"soh823-s0"}
+		action, _ := json.Marshal(map[string]any{"op": "release", "name": "soh823-s0", "close": tc.close})
+		reply, _ := h.handle(Request{ID: 2, Op: "act", Raw: map[string]json.RawMessage{
+			"node":   json.RawMessage(`"soho"`),
+			"action": action,
+		}})
+		if tc.ok {
+			if !reply.OK {
+				t.Fatalf("release close=%v exit %d = %+v, want OK", tc.close, tc.code, reply.Error)
+			}
+			if tc.refused {
+				if !slices.Contains(h.trial.live, "soh823-s0") {
+					t.Fatal("the expected working refusal released the name")
+				}
+			} else if slices.Contains(h.trial.live, "soh823-s0") || len(h.trial.released) != 1 {
+				t.Fatalf("exit 0 release left live=%v released=%v", h.trial.live, h.trial.released)
+			}
+		} else if reply.OK || reply.Error == nil || reply.Error.Failure == nil || reply.Error.Failure.Name != "act-release-failed" {
+			t.Fatalf("release close=%v exit %d = %+v, want the act-release-failed assertion", tc.close, tc.code, reply)
+		}
+		h.closeTrial()
 	}
 }
