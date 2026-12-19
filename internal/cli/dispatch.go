@@ -860,7 +860,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 
 	// An amendment keeps the original brief's scope (PathsOnly) and is never
 	// measured for slice size, so its lint is chosen before the common one
-	// runs: the common lint would refuse an amendment whose Owned files carry
+	// runs: the common lint would warn on an amendment whose Owned files carry
 	// the original brief's paths (SOH-585 review F1).
 	var findings dispatch.BriefLintResult
 	var amendmentBody string
@@ -4890,7 +4890,11 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 // spawn --cwd flag, else the caller cwd (spawn's own default) -- in
 // place of the roster row dispatch reads after spawning. A strict
 // refusal dies with dispatch's exit 2 before any spawn; warnings print
-// and the run goes on. A role with no role file skips the lint so the
+// and the run goes on. The slice size is measured silently (SOH-846
+// review F1): the final dispatch lint is the sole emitter of its advisory
+// and of the warn-mode malformed fault, so the pre-spawn lint prints
+// nothing for either and keeps only the strict refusal of a malformed
+// exception line before the spawn. A role with no role file skips the lint so the
 // spawn keeps refusing it with its own code, as dispatch checks the
 // role before linting. A --reuse spawn may land on a worker with a
 // previous task, so its inherited-Owned warning is left to dispatch's
@@ -4920,7 +4924,7 @@ func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string,
 	if workerCwd == "" {
 		workerCwd = cwd
 	}
-	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: reuse}
+	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: reuse, SliceSizeSilent: true}
 	findings := dispatch.BriefLintFindings(brief, ctx, env, options)
 	if findings.Mode == "off" {
 		return
@@ -4930,6 +4934,18 @@ func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string,
 			core.DieFriction(w, 2, frictionLogPath, "dispatch")
 		}
 		core.Warn(w, frictionLogPath, "dispatch")
+	}
+	// SOH-846 review F1: the silent lint keeps the one pre-spawn slice-size
+	// behaviour — a malformed exception line refuses under strict before any
+	// spawn, with the message the combined MissingMessage carried before —
+	// and prints nothing in warn mode: the dispatch lint after the spawn is
+	// the sole emitter of the fault there.
+	if findings.Mode == "strict" && findings.SliceSizeFault != "" {
+		message := findings.SliceSizeFault
+		if findings.MissingMessage != "" {
+			message = findings.MissingMessage + "; " + findings.SliceSizeFault
+		}
+		core.DieFriction(message+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 	}
 	if findings.MissingMessage != "" {
 		if findings.Mode == "strict" {
