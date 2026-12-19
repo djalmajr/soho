@@ -50,7 +50,7 @@ func resolveSpawnLaunchProfile(o spawnOptions, cwd, kind, model, effort string, 
 }
 
 func configuredSpawnRequest(o spawnOptions, kind string, args []string) transport.Start {
-	return transport.Start{Name: o.name, PaneID: o.pane, Kind: kind, Timeout: o.timeout, Args: args, LaunchProfile: o.launchProfile.Name, EnvOverrides: o.launchProfile.EnvOverrides, HooksOff: o.hooksOff}
+	return transport.Start{Name: o.name, PaneID: o.pane, Kind: kind, Timeout: o.timeout, Args: args, LaunchProfile: o.launchProfile.Name, EnvOverrides: o.launchProfile.EnvOverrides, WorkerEnv: o.workerEnv, HooksOff: o.hooksOff}
 }
 
 func configuredSpawnCall(o spawnOptions) transport.Call {

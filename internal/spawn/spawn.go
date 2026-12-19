@@ -180,6 +180,10 @@ func piManagedLaunch(ctx *core.Config, env platform.Env, kind, stateDir, cwd str
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return nil
 	}
+	// SOH-860 round 2 (F1): the capability probe observes the exact pi the
+	// worker runs with the worker's effective environment — the caller's,
+	// then the family, the snapshot and the profile, the final start's
+	// order — which the caller hands over already built.
 	if !piSupportsExplicitExtension(env, cwd) {
 		return nil
 	}
@@ -1219,6 +1223,12 @@ type spawnOptions struct {
 	// worker's PATH at exec; nil when the key is absent or not applied (the
 	// legacy transport and Windows warn instead).
 	pathPrepend []string
+	// workerEnv is the resolved worker.env.<NAME> family (SOH-860): the
+	// environment entries the native Core backend merges into the worker's
+	// environment at exec, below the --env-from snapshot and the launch
+	// profile's overrides; nil when the family is absent or not applied (the
+	// legacy transport warns instead).
+	workerEnv map[string]string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1624,6 +1634,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// warning, reuse or terminal; the legacy transport and Windows warn once
 	// that the key is not applied.
 	o.pathPrepend = resolvePathPrepend(ctx, env, warn)
+	// SOH-860: worker.env.<NAME> entries reach the native worker's own
+	// environment at exec, without --env-from or --fresh. Resolved and
+	// validated here, before any warning, reuse or terminal; {repo_root}
+	// expands to the git top-level of the worker's cwd and refuses the spawn
+	// outside a repository; the legacy transport warns once that the family
+	// is not applied.
+	o.workerEnv = resolveWorkerEnv(ctx, env, o.cwd, warn)
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -2229,7 +2246,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// The query also gets the absolute worker executable this spawn
 		// resolved, so the Core's own PATH cannot divert it to a different
 		// harness than the one the worker runs.
-		outcome := grokWorkerCatalog(svc, o.pane, created, o.cwd, sd, env, o.loginShell, o.envDrop, o.workerExe)
+		outcome := grokWorkerCatalogWithEnv(svc, o.pane, created, o.cwd, sd, env, o.loginShell, o.envDrop, o.workerExe, effectivePreSpawnEnv(env, &o))
 		if message := kinds.GrokEffortCatalogWarning(o.model, o.effort, outcome); message != "" {
 			warn(message, ctx, env, "spawn")
 		}
@@ -3051,7 +3068,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// private state dir, and is attached only to this launch's actual argv.
 	// The persisted roster native args and the user's saved argv never see
 	// the generated -e path.
-	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
+	managed := piManagedLaunch(ctx, effectivePreSpawnEnv(env, o), kind, o.registryDir, o.cwd)
 	caller := svc.Runtime.Caller()
 	// The jailed opt-in stages only the worker's own report directory here,
 	// after every gate has refused what cannot launch and before the
@@ -3141,7 +3158,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, WorkerEnv: o.workerEnv, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
 		}
@@ -4191,10 +4208,13 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		// so every listing of this spawn (initial, neutral and the override
 		// check, plus codexProjectAbove) runs with that same home. The clone
 		// keeps the caller's environment untouched; without a config dir the
-		// env passes through byte-identical.
-		mcpEnv := env
+		// env passes through byte-identical. SOH-860 round 2 (F1): the
+		// listing runs in the worker's effective environment — caller, then
+		// the family, the --env-from snapshot and the profile, the final
+		// start's order — and this explicit flag channel stays above them.
+		mcpEnv := effectivePreSpawnEnv(env, &o)
 		if o.configDir != "" {
-			mcpEnv = env.Clone()
+			mcpEnv = mcpEnv.Clone()
 			mcpEnv["CODEX_HOME"] = o.configDir
 		}
 		mcpArgs, ok, reason, stayOn, projectOnly, missing := codexMcpTranslate(mcpEnv, o.cwd, keep)
@@ -4226,7 +4246,10 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		keyNames := strings.Join(names, ",")
 		switch kind {
 		case "pi":
-			present, reason := mcpPiListNames(env, o.cwd)
+			// SOH-860 round 2 (F1): the listing runs in the worker's
+			// effective environment — caller, family, snapshot, profile, the
+			// final start's order.
+			present, reason := mcpPiListNames(effectivePreSpawnEnv(env, &o), o.cwd)
 			if reason != "" {
 				warn(fmt.Sprintf("spawn: pi could not list its MCP servers (%s); '%s' keeps the user's MCP servers", reason, o.name), ctx, env, "spawn")
 			} else if !mcpNamePresent(core.McpNames(o.mcp), present) {

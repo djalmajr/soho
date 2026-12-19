@@ -152,6 +152,23 @@ var hooksOffKeys = []string{"worker.hooks_off"}
 // accept it.
 var pathPrependKeys = []string{"worker.path_prepend"}
 
+// workerEnvKeyRE is the SOH-860 worker.env.<NAME> key family: environment
+// entries a native Core worker gets in its own environment at exec, without
+// --env-from or --fresh. Like pathPrependKeys the family stays out of
+// ConfigScalarKeys, so `soho config` keeps the frozen listing order; config
+// set and config get accept the dotted spelling. NAME is the portable
+// environment identifier grammar, case kept (NormalizeKey keeps case and
+// turns "." into "_"); WorkerEnvNameRefusal carries the reserved-name rule.
+var workerEnvKeyRE = regexp.MustCompile(`^worker\.env\.[A-Z_][A-Z0-9_]*$`)
+
+// workerEnvNameRE is the NAME grammar of worker.env.<NAME>: an uppercase
+// environment identifier. A name failing it is not a member of the family.
+var workerEnvNameRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+
+// workerEnvReservedSuffixes are the credential suffixes the family refuses:
+// a name ending in one of them never travels through worker.env.
+var workerEnvReservedSuffixes = []string{"_KEY", "_TOKEN", "_SECRET", "_PASSWORD"}
+
 // spawnRetryKeys is the SOH-571 spawn retry key. Like loopKeys it stays out
 // of ConfigScalarKeys, so `soho config` keeps the frozen listing order;
 // config set and config get accept it.
@@ -481,6 +498,53 @@ func WorkerHooksOff(ctx *Config, role string, env platform.Env) string {
 		return value
 	}
 	return ""
+}
+
+// WorkerEnvNameFromKey extracts the NAME of a worker.env.<NAME> key from
+// either spelling — the dotted form config set validates and the user
+// writes, and the normalized stored form readers hold (NormalizeKey turns
+// "." into "_") — and reports whether the key is in the family. It returns
+// ("", false) for any other key.
+func WorkerEnvNameFromKey(key string) (string, bool) {
+	if name, ok := strings.CutPrefix(key, "worker.env."); ok {
+		return name, true
+	}
+	if name, ok := strings.CutPrefix(key, "worker_env_"); ok {
+		return name, true
+	}
+	return "", false
+}
+
+// WorkerEnvNameRefusal returns the fixed one-line reason NAME is not a
+// worker.env.<NAME> key — the message names the key and never a value — or
+// "" when the name is valid. The reason covers both the NAME grammar and
+// the reserved names: the identity and routing names, the soho and herdr
+// namespaces, and the credential suffixes. Credentials never travel through
+// this key, which follows the --env-from help rule. config set and the
+// spawn resolver print the same reason behind their own prefix.
+func WorkerEnvNameRefusal(name string) string {
+	if !workerEnvNameRE.MatchString(name) {
+		return "worker.env." + name + " is not a valid key: NAME must match ^[A-Z_][A-Z0-9_]*$"
+	}
+	switch name {
+	case "PATH", "HOME", "SHELL", "USER", "TMPDIR":
+		return "worker.env." + name + " is a reserved name"
+	}
+	if strings.HasPrefix(name, "SOHO_") || strings.HasPrefix(name, "HC_") || strings.HasPrefix(name, "HERDR_") {
+		return "worker.env." + name + " is a reserved name"
+	}
+	for _, suffix := range workerEnvReservedSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return "worker.env." + name + " is a reserved name"
+		}
+	}
+	return ""
+}
+
+// WorkerEnvNameOk reports whether NAME is valid as a worker.env.<NAME>
+// key: the grammar and the reserved-name rule of WorkerEnvNameRefusal.
+func WorkerEnvNameOk(name string) bool {
+	return WorkerEnvNameRefusal(name) == ""
 }
 
 // TransportValueOk reports whether a transport value is one of the two the
@@ -831,6 +895,18 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	// worker.env.<NAME> (SOH-860) joins the family the config entries
+	// accept without joining the frozen listing order: the dotted spelling
+	// config set and config get receive, NAME matching the portable
+	// environment identifier grammar. The gate itself refuses a reserved
+	// name (SOH-860 F3), so every consumer of ConfigKeyOk — config get,
+	// session set, team validation, setup plan — refuses it before any
+	// value reaches a diagnostic; config set additionally speaks with the
+	// family's own fixed message (parseConfigSet).
+	if workerEnvKeyRE.MatchString(key) {
+		name, _ := WorkerEnvNameFromKey(key)
+		return WorkerEnvNameOk(name)
+	}
 	return dottedKeyRE.MatchString(key)
 }
 
@@ -1092,6 +1168,12 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		n, err := strconv.ParseInt(value, 10, 64)
 		return err == nil && n >= 0 && n <= 1440
 	default:
+		// Both worker.env spellings: config set validates the dotted key
+		// the user typed, and a caller holding the loader's normalized
+		// stored key must meet the same name gate (SOH-860).
+		if name, ok := WorkerEnvNameFromKey(key); ok {
+			return WorkerEnvNameOk(name)
+		}
 		return true
 	}
 }
@@ -2152,6 +2234,15 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 			return fail("usage: config set <key> <value> | <key>=<value> [--project|--user] (default --project; for this session only: soho session set)")
 		}
 		return fail("config set: empty value")
+	}
+	// SOH-860: the worker.env family's own rule speaks with its fixed
+	// message, ahead of the key gate, so a malformed NAME and a reserved
+	// name are told apart from an unknown key and from an invalid value;
+	// the refusal names the key, never a value.
+	if name, ok := WorkerEnvNameFromKey(key); ok {
+		if refusal := WorkerEnvNameRefusal(name); refusal != "" {
+			return fail("config set: " + refusal)
+		}
 	}
 	if !ConfigKeyOk(key) {
 		return fail("config set: unknown key '" + key + "'")
