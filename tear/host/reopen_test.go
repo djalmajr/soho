@@ -134,14 +134,57 @@ func TestReopenActSpawnFailureIsPlainAssertion(t *testing.T) {
 	}
 }
 
-// TestReopenActReleaseFailureIsPlainAssertion holds F1.2: the same
-// contract for the release act (the review found its unchecked path too).
+// TestReopenActReleaseFailureIsPlainAssertion holds the release act's
+// contract through the handler path the reopen trial runs (the review's
+// follow-up): the trial releases a freshly spawned worker, and the product's
+// working refusal of the closing form — a still working worker with no
+// report on disk (exit 3, internal/cli/release.go:358-364) — is the
+// expected reply the model keeps, recorded as the act's evidence. Every
+// other nonzero (exit 4 and its kind) is the plain assertion
+// act-release-failed, never an OK reply, and records nothing; a successful
+// release (exit 0) records the act too. The suppression mutant (fail exit 3
+// again) turns the refusal reply into the assertion and this test fails;
+// the widening mutant (accept any nonzero) turns the exit-4 reply OK and
+// this test fails.
 func TestReopenActReleaseFailureIsPlainAssertion(t *testing.T) {
-	if got := reopenActVerdict("release", true, 1, false); got != "act-release-failed" {
-		t.Fatalf("verdict(release, exit 1) = %q, want act-release-failed", got)
-	}
-	if got := reopenActVerdict("release", true, 0, false); got != "" {
-		t.Fatalf("verdict(release, exit 0) = %q, want OK", got)
+	for _, tc := range []struct {
+		code   int
+		assert string // the named assertion the reply must carry ("" = OK)
+		record bool   // whether the act's evidence records the run
+	}{
+		{3, "", true},
+		{4, "act-release-failed", false},
+		{25, "act-release-failed", false},
+		{0, "", true},
+	} {
+		h := fakeSohoHost(t, tc.code)
+		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{
+			"test": json.RawMessage(`"reopen"`),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		action, _ := json.Marshal(map[string]any{"op": "release", "name": "soh823-r0"})
+		reply, _ := h.handle(Request{ID: 2, Op: "act", Raw: map[string]json.RawMessage{
+			"node":   json.RawMessage(`"soho"`),
+			"action": action,
+		}})
+		switch {
+		case tc.assert != "":
+			if reply.OK || reply.Error == nil || reply.Error.Failure == nil || reply.Error.Failure.Name != tc.assert {
+				t.Fatalf("reopen release exit %d = %+v, want the %q assertion", tc.code, reply, tc.assert)
+			}
+		case !reply.OK:
+			t.Fatalf("reopen release exit %d = %+v, want the expected reply to stay OK", tc.code, reply)
+		}
+		events := h.trial.reopen.events
+		if tc.record {
+			if len(events) != 1 || events[0].Op != "release" || events[0].Exit != tc.code {
+				t.Fatalf("reopen release exit %d recorded %+v, want one release event carrying the exit", tc.code, events)
+			}
+		} else if len(events) != 0 {
+			t.Fatalf("reopen release exit %d recorded %+v, want nothing recorded", tc.code, events)
+		}
+		h.closeTrial()
 	}
 }
 

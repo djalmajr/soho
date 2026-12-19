@@ -86,6 +86,11 @@ type systemFiredWake struct {
 	Name   string
 	Owner  string
 	Agents []string
+	// Gen stamps the wake generation the record belongs to — the act number
+	// of its arm (wakeArmed): a re-arm of the same wake name is a new
+	// generation whose agents replace the old record's, never inherit them
+	// (SOH-855).
+	Gen int
 }
 
 // systemGuardEvent is one mutating act (arm or release) with the other
@@ -327,22 +332,29 @@ func (m *systemModel) liveNames() []string {
 // recordFired moves every wake whose core record is no longer live (fired or
 // gone) into the fired history, once per wake: the reconciliation drops fired
 // records from the wake list, and the carry and the planted bug read them
-// after.
+// after. The entry is keyed by the wake's generation as well as its name and
+// owner (SOH-855): a re-arm of the same name is a new generation, and its
+// fired record replaces the old one instead of keeping the old agents — the
+// product's re-arm dropped the old session record with them.
 func (m *systemModel) recordFired(coreDir string, wakes []wakeRec) {
 	for _, w := range wakes {
 		rec, ok := coreRecordOf(coreDir, w.Name)
 		if ok && rec.State == "live" {
 			continue
 		}
-		known := false
-		for _, f := range m.fired {
+		gen := m.wakeArmed[retiredKey(w.Owner, w.Name)]
+		known := -1
+		for i, f := range m.fired {
 			if f.Name == w.Name && f.Owner == w.Owner {
-				known = true
+				known = i
 				break
 			}
 		}
-		if !known {
-			m.fired = append(m.fired, systemFiredWake{Name: w.Name, Owner: w.Owner, Agents: slices.Clone(w.Agents)})
+		switch {
+		case known < 0:
+			m.fired = append(m.fired, systemFiredWake{Name: w.Name, Owner: w.Owner, Agents: slices.Clone(w.Agents), Gen: gen})
+		case m.fired[known].Gen != gen:
+			m.fired[known] = systemFiredWake{Name: w.Name, Owner: w.Owner, Agents: slices.Clone(w.Agents), Gen: gen}
 		}
 	}
 }
@@ -653,9 +665,33 @@ func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
 	}
 	if kind == "armed" && !a.Add && firedCarryReached(carried, t.system.fired, a.owner()) {
 		t.system.firedCarries++
+		// The carry is answered (SOH-855): the fired records' obligation ends
+		// with the arm that carried them, so the model consumes the matching
+		// entries — a later arm carrying the same agent again rides the live
+		// wake's own carry, never another fired carry. The other caller's
+		// entries stay: its session's product path reads them, and this arm
+		// never touched them.
+		t.system.fired = consumeFiredCarry(t.system.fired, carried, a.owner())
 		t.logTrialEvent("fired-carry", map[string]any{"owner": a.owner(), "carried": carried, "expect": expectCarried})
 	}
 	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
+}
+
+// consumeFiredCarry removes the owner's fired wakes the carry answered:
+// every entry of the owner holding at least one agent of the carried list.
+// An entry no carried agent names stands — its pending carry is still owed.
+func consumeFiredCarry(fired []systemFiredWake, carried []string, owner string) []systemFiredWake {
+	return slices.DeleteFunc(fired, func(f systemFiredWake) bool {
+		if f.Owner != owner {
+			return false
+		}
+		for _, agent := range carried {
+			if slices.Contains(f.Agents, agent) {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // systemWakeRecordDropped reports whether the reconciliation after one

@@ -146,7 +146,15 @@ func (t *trial) reopenAct(id int, a reopenAction) (*Reply, error) {
 		if err != nil {
 			return newReply(id, nil).failDefect(err.Error()), nil
 		}
-		if assertName := reopenActVerdict("release", true, code, false); assertName != "" {
+		// The release act answers by the same rule the roster, settle and
+		// system trials use (the review's follow-up): the product refuses a
+		// still working worker with no report on disk — the closing form of a
+		// freshly spawned worker — with exit 3 (internal/cli/release.go:358-
+		// 364), the expected reply the model keeps, and every other nonzero
+		// is the plain assertion. The roster trial's missing-state answer
+		// (exit 4 before any session state exists, main.go actRelease) cannot
+		// occur here: a release rides a spawn, so the session state stands.
+		if assertName := actReleaseVerdict(true, code); assertName != "" {
 			return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", a.Name, code, out), 0, code), nil
 		}
 		t.addReopenEvent(t.reopenEvent(a, code))
@@ -196,13 +204,16 @@ func (t *trial) reopenAct(id int, a reopenAction) (*Reply, error) {
 }
 
 // reopenActVerdict is the plain-assertion contract of the reopen trial's
-// acts (review F1): an act the model expects to succeed that exits nonzero
-// is a named assertion failure, never an OK reply — with every spawn
-// failing, the trial fails instead of passing vacuously. Two nonzero exits
-// stay OK replies because the model expects them: the product's own refusal
-// of an unrostered reopen (exit 3, the E3.2 boundary) and the rostered
-// reopen whose replacement spawn failed — the SOH-857 known-bug boundary,
-// which the check raises as the known bug and tear masks.
+// spawn and reopen acts (review F1): an act the model expects to succeed
+// that exits nonzero is a named assertion failure, never an OK reply — with
+// every spawn failing, the trial fails instead of passing vacuously. Two
+// nonzero exits stay OK replies because the model expects them: the
+// product's own refusal of an unrostered reopen (exit 3, the E3.2 boundary)
+// and the rostered reopen whose replacement spawn failed — the SOH-857
+// known-bug boundary, which the check raises as the known bug and tear
+// masks. The release act no longer routes here: it answers by
+// actReleaseVerdict, whose expected refusal of the closing form (exit 3,
+// the working worker with no report) the trial reaches for real.
 func reopenActVerdict(op string, rostered bool, code int, replacementFailed bool) string {
 	if code == 0 {
 		return ""

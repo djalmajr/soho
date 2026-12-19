@@ -76,12 +76,32 @@ const (
 	// release exit the models expect, so it stays an expected reply the
 	// invariants check (the name stays live, the task as it was).
 	releaseWorkingRefusalExit = 3
+	// releaseStateMissingExit is the exit the product gives a release while
+	// no session state directory exists yet: the worker lifecycle lock cannot
+	// open its lock file under the missing session directory
+	// (internal/cli/release.go:295-298 -> core.LockWorkerLifecycle,
+	// internal/core/worker_lifecycle.go:131 -> syscall.Open ENOENT,
+	// internal/core/worker_lifecycle_unix.go:12), before any roster read. The
+	// product never initializes state for an unknown name, so a release that
+	// runs before the session's first spawn — the roster trial's fresh state,
+	// where the model releases a name nobody spawned — dies here with exit 4.
+	// That is the product's genuine answer for the input, the same under a
+	// real core; once a spawn has created the session directory the same
+	// release reaches the not-in-roster refusal (exit 3,
+	// internal/cli/release.go:306-312), which stays the expected answer then.
+	releaseStateMissingExit = 4
 	// laneFullRefusalExit is the exit a spawn into a full lane dies with
 	// (internal/spawn/spawn.go busyLane: platform.Die("", 10) after its
 	// {"status":"busy",…} line): the one nonzero spawn exit the models
 	// expect, so it stays an expected reply (the name is rostered by
 	// nothing).
 	laneFullRefusalExit = 10
+	// closeExitWait bounds how long close's fallback waits for a signalled
+	// process to leave the process table (SOH-853): a signalled process
+	// dies at once, so the wait only covers the reap — an exiting process
+	// lingers as an unreaped zombie, which runs no program. The bound keeps
+	// close bounded; it never withholds a signal.
+	closeExitWait = 5 * time.Second
 )
 
 // names is the worker-name pool the choices offer: a handful of distinct
@@ -515,6 +535,28 @@ func (t *trial) actRelease(id int, name string) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
+	// A release the model expects to succeed that failed is a plain
+	// assertion (SOH-858): the closing form always runs here, so the
+	// product's own working refusal (exit 3, internal/cli/release.go:359-364)
+	// is the one expected nonzero for a name it may roster — the name stays
+	// live, the task as it was. Every other nonzero — refused or unavailable
+	// (exit 25 and its kind) — is unexpected and fails the trial, never
+	// passes it vacuously. The one input the product answers differently is
+	// a name this trial never spawned while no session state directory
+	// exists: the lifecycle lock refuses before any roster read (exit 4,
+	// internal/cli/release.go:295-298), so exactly 4 is the expected answer
+	// there and the roster refusal — unreachable before the lock — is not.
+	missingState := !t.spawnedEver(name) && !sessionStateExists(t.stateDir)
+	assertName := actReleaseVerdict(true, code)
+	if missingState {
+		assertName = ""
+		if code != releaseStateMissingExit {
+			assertName = "act-release-failed"
+		}
+	}
+	if assertName != "" {
+		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", name, code, out), 0, code), nil
+	}
 	if code == 0 {
 		t.released = append(t.released, name)
 		t.live = slices.DeleteFunc(t.live, func(n string) bool { return n == name })
@@ -527,6 +569,33 @@ func (t *trial) actRelease(id int, name string) (*Reply, error) {
 		}
 	}
 	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
+}
+
+// spawnedEver reports whether this trial ever rostered the name: live now,
+// or released earlier (a release leaves it out of live but the session state
+// it spawned into stands).
+func (t *trial) spawnedEver(name string) bool {
+	return slices.Contains(t.live, name) || slices.Contains(t.released, name)
+}
+
+// sessionStateExists reports whether a session state directory stands under
+// the trial's state root. The product opens the worker lifecycle lock inside
+// <state root>/<session> (internal/core/worker_lifecycle.go:131), so a
+// release dies before its roster check while no session directory exists —
+// and the product never creates one for an unknown name. One trial serves
+// one session for its root (the system trial's second caller has its own),
+// so any session directory is this caller's.
+func sessionStateExists(stateDir string) bool {
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 // actResult keeps the command's outcome small enough to stay far under the
@@ -706,9 +775,13 @@ func sortedKeys(m map[string]int) []string {
 
 // closeTrial stops every process this trial started that it still holds
 // unreaped — by identity, the held exec.Cmd — and ends every wake child the
-// fake core still reports live (the record's own pid, never a reaped one),
+// fake core still reports live (the record's own pid, never a reaped one)
+// and every finished record's exiting supervisor (by its verified identity),
 // then forgets the trial: the next open builds a fresh one. A process already
 // reaped is never signalled: its PID may belong to another process by now.
+// On the fallback path (no fake hc, or its kill failing) close signals and
+// then waits, bounded, for the signalled processes to leave: nothing of the
+// trial outlives close.
 func (h *host) closeTrial() {
 	t := h.trial
 	if t == nil {
@@ -727,17 +800,31 @@ func (h *host) closeTrial() {
 			continue
 		}
 		// The record's pid is the wake child once its supervisor has named
-		// it; the supervisor's own pid rides in its sidecar. A finished
-		// record's pids are never signalled.
-		if rec.State != "live" {
-			continue
-		}
+		// it; the supervisor's own pid rides in its sidecar.
 		pid := rec.Pid
 		supPid := 0
 		if data, err := os.ReadFile(filepath.Join(t.coreDir, "terminals", rec.Name+".sup")); err == nil {
 			if sup, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
 				supPid = sup
 			}
+		}
+		if rec.State != "live" {
+			// A finished record's child is gone, but its supervisor may still
+			// be exiting (SOH-853): signal it only by verified identity — the
+			// lock it holds for its whole life, which a reused pid cannot
+			// answer for — and wait, bounded, for it to leave. On Windows no
+			// such identity exists (the sidecar pid does not survive PID
+			// reuse, review F1), so supervisorLockHeld fails closed there and
+			// the finished record's supervisor is never signalled until SOH-848
+			// binds it to the process generation. A record with no verified
+			// supervisor (no lock: written without one, a cleaned core) is
+			// never signalled either: its sidecar pid may belong to another
+			// process now.
+			if supPid > 0 && supervisorLockHeld(t.coreDir, rec.Name) {
+				signalRecordedPid(supPid)
+				waitPidsGone([]int{supPid}, closeExitWait)
+			}
+			continue
 		}
 		// A trial whose last action armed a wake can close while the child's
 		// exec is still in flight (the record still holds no pid): wait,
@@ -753,15 +840,46 @@ func (h *host) closeTrial() {
 			}
 		}
 		for _, target := range []int{pid, supPid} {
-			if target <= 0 {
-				continue
-			}
-			if proc, err := os.FindProcess(target); err == nil {
-				_ = killProcess(proc)
-			}
+			signalRecordedPid(target)
 		}
+		// The signals are only a start: a live record's child and supervisor
+		// must be gone when close returns, so wait, bounded, for the
+		// signalled processes to leave the process table.
+		waitPidsGone([]int{pid, supPid}, closeExitWait)
 	}
 	h.trial = nil
+}
+
+// signalRecordedPid signals one pid of the trial through the kill seam; a
+// pid the platform cannot resolve is not signalled.
+func signalRecordedPid(pid int) {
+	if pid <= 0 {
+		return
+	}
+	if proc, err := os.FindProcess(pid); err == nil {
+		_ = killProcess(proc)
+	}
+}
+
+// waitPidsGone blocks, bounded, until every pid named has left the process
+// table or the budget passes: a signalled process dies at once and lingers
+// only as an unreaped zombie, which runs no program. The bound keeps close
+// bounded on a host that will not reap; it never skips the wait itself.
+func waitPidsGone(pids []int, budget time.Duration) {
+	deadline := time.Now().Add(budget)
+	for {
+		live := false
+		for _, pid := range pids {
+			if pid > 0 && pidRuns(pid) {
+				live = true
+				break
+			}
+		}
+		if !live || !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // fakeKill runs the fake hc's `kill <name> --json` against the trial's core,
@@ -967,13 +1085,15 @@ func actSpawnVerdict(code int, out string) string {
 }
 
 // actReleaseVerdict is the release act's contract (review F1, sites F1.5
-// and F1.7): a release the model expects to succeed that exits nonzero is a
-// named assertion failure, with the one exception the product owns — a
-// `release --close` of a still working worker with no report on disk is
-// refused with exit 3 (internal/cli/release.go:359-364), an expected reply
-// the invariants check (the name stays live, the task as it was). A plain
-// release never hits that refusal (the product refuses only the closing
-// form), so a nonzero plain release is always unexpected.
+// and F1.7; the reopen trial's release routes here too, its workers being
+// freshly spawned so the session state always stands): a release the model
+// expects to succeed that exits nonzero is a named assertion failure, with
+// the one exception the product owns — a `release --close` of a still
+// working worker with no report on disk is refused with exit 3
+// (internal/cli/release.go:358-364), an expected reply the invariants check
+// (the name stays live, the task as it was). A plain release never hits
+// that refusal (the product refuses only the closing form), so a nonzero
+// plain release is always unexpected.
 func actReleaseVerdict(closeForm bool, code int) string {
 	if code == 0 {
 		return ""
