@@ -1,0 +1,12 @@
+{
+  "name": "tear",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:tear": "tear test roster --host \"bash -c 'cd .. && exec go run ./tear/host'\" --runs 20"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.4.0",
+    "bun": "^1.5.0"
+  }
+}

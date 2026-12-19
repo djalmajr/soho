@@ -1743,12 +1743,15 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 
 // scopeQueryFields builds the git argv of one Scope query line — the fields
 // after git, the way the rest of the package calls it: the command's own
-// fields with -l and -z added to a git grep, so it answers with paths only
-// and every path byte survives — a path with a control character cannot
+// fields, split by briefscope.SplitQuery so a quoted pattern stays one field
+// (SOH-821), with -l and -z added to a git grep, so it answers with paths
+// only and every path byte survives — a path with a control character cannot
 // fabricate a phantom one. A git ls-files query already answers with paths;
-// it keeps -z for the same byte-exact reading.
+// it keeps -z for the same byte-exact reading. The commands reaching here
+// come from briefscope.Parse, which refuses an unterminated quote, so the
+// splitter's reason is empty on every call.
 func scopeQueryFields(command string) []string {
-	fields := strings.Fields(command)
+	fields, _ := briefscope.SplitQuery(command)
 	if len(fields) >= 2 && fields[0] == "git" && fields[1] == "grep" {
 		return append([]string{"grep", "-l", "-z"}, fields[2:]...)
 	}
