@@ -101,6 +101,17 @@ jobs:
         run: |
           set -euo pipefail
           go test ./internal/archtest -run TestTearBoundary -count=1
+      # Tear gives the host 10 s to answer describe. On a cold runner the
+      # first `go run ./tear/host` compiles the host and its imports past
+      # that bound (exit 3, "host timed out"), and the host's open builds
+      # soho and the fake hc. Build all three once so every later run
+      # finds them in the build cache.
+      - name: Warm the Go build cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/warm"
+          go build -o "$RUNNER_TEMP/warm/" ./tear/host ./tear/host/fakehc ./cmd/soho
       - name: Install Tear (project-local)
         shell: bash
         working-directory: tear
