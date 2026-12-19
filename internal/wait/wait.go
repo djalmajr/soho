@@ -1699,6 +1699,9 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				role := TaskRole(sd, agent)
 				checkTestLayers(sd, agent, report, text, line, role)
 				checkFindingMarks(sd, agent, report, text, header, line)
+				// SOH-835 stage 2: the test-strength sections of the settled
+				// report of the three roles, warnings only, once per report.
+				checkTestStrength(sd, agent, report, text, role, ctx, env)
 				checkReviewResponses(sd, agent, report, text, line, role, env, cwd)
 				pointer := taskreport.ReadTaskReportPointer(sd, agent)
 				if pointer != nil {
