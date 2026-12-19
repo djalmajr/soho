@@ -45,42 +45,27 @@ func PromptSitsInInput(screen string) bool {
 	return false
 }
 
-// QueuedMarker is wait's reading of a wait/<agent>.queued marker, shared
-// with the dispatch queue-pending guard (SOH-847) so no second grammar
-// grows beside it: Accepted is false when the marker sits outside wait's
-// grammar — not a single line, a non-numeric epoch, or fewer than two
-// fields — and its readers must warn and proceed instead of treating the
-// record as pending. Seq is wait's staleness seq ("" when absent: a dash
-// seq or a lone field), and Path is the pending brief path exactly as wait
-// resolves it: the recorded third field byte for byte, or the legacy
-// last-report fallback for the two-field marker. A held record or an
-// unresolvable fallback yields no path.
-type QueuedMarker struct {
-	Accepted bool
-	Seq      string
-	Path     string
-}
-
-// ParseQueuedMarker reads a queued marker through wait's own parser — the
-// shape test, MarkerSeq and QueuedPromptPath — so every reader decides
-// acceptance, staleness and the pending path the way wait does.
-func ParseQueuedMarker(marker, sd, agent string) QueuedMarker {
-	text := strings.TrimSpace(marker)
-	read := QueuedMarker{}
-	if text == "" || strings.ContainsAny(text, "\n\r") {
-		return read
+// QueuedMarkerPending is wait's single pending decision for an existing
+// wait/<agent>.queued marker, shared with the dispatch queue-pending guard
+// (SOH-847) so no second grammar decides beside it: wait clears the record
+// only when the worker is busy and its seq changed — the queued prompt was
+// consumed into a new turn — or blocked, where the record is terminal.
+// The marker text never decides acceptance: every shape — the current
+// three-field record, the legacy two-field record, a dash or absent seq, an
+// empty, whitespace-only, CRLF-only, overflowing-epoch, multiline or
+// non-numeric-epoch marker, a lone field — stays pending on an unchanged
+// seq, so readers share this decision and resolve the pending path with
+// QueuedPromptPath: the recorded third field byte for byte, or the legacy
+// last-report fallback; a held record or an unresolvable fallback yields no
+// path.
+func QueuedMarkerPending(marker, state string, currentSeq any) bool {
+	if state == "blocked" {
+		return false
 	}
-	fields := strings.Fields(text)
-	if len(fields) < 2 || !uintPattern.MatchString(fields[0]) {
-		return read
+	if state == "working" {
+		return !MarkerSeqChanged(marker, currentSeq)
 	}
-	if _, err := strconv.ParseInt(fields[0], 10, 64); err != nil {
-		return read
-	}
-	read.Accepted = true
-	read.Seq = MarkerSeq(marker)
-	read.Path = QueuedPromptPath(marker, sd, agent)
-	return read
+	return true
 }
 
 func MarkerSeq(marker string) string {

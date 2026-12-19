@@ -1199,13 +1199,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// runs before ANY send even with prompt_check_seconds=0: with the arrival
 	// check disabled it takes its own pre-send state read, and only when a
 	// queued marker exists, so the ported 0-dispatch still probes nothing
-	// when nothing is pending. The pending test is wait's own staleness test
-	// on that pre-send state read plus dispatch's busy predicate (the state
-	// read says working, or the pi screen shows its compaction border): the
-	// worker is busy and the marker's seq has not changed, so the prompt was
-	// not consumed into a new turn. A stale marker never blocks, and neither
-	// does an unreadable or malformed one (one warning, then the dispatch
-	// proceeds as today); an amendment is not a queue.
+	// when nothing is pending. The pending test is wait's own decision
+	// (waitpkg.QueuedMarkerPending) on that pre-send state read plus
+	// dispatch's busy predicate (the state read says working, or the pi
+	// screen shows its compaction border): the worker is busy and wait keeps
+	// the marker pending, so the prompt was not consumed into a new turn.
+	// Only a marker wait itself treats as not pending (its seq changed) and
+	// an unreadable one warn once and proceed; an amendment is not a queue.
 	if queue && !amend {
 		guardSeq, guardBusy := before.Seq, checkOn && (before.State == "working" || piCompacting())
 		if !checkOn {
@@ -3229,16 +3229,17 @@ func writeReportPointer(path, value string) error { return platform.AtomicWrite(
 func writeQueuedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
 
 // pendingQueuedDispatch is the SOH-847 guard of a second --queue while the
-// agent's earlier queued prompt is still pending. It reads the marker through
-// wait's own parser (waitpkg.ParseQueuedMarker: the same shape grammar, the
-// legacy two-field last-report fallback and the byte-exact pending path wait
-// resolves), returns the refusal when the marker is pending — wait's own
-// staleness test (waitpkg.MarkerSeqChanged) says its seq has not changed
-// against the dispatch's pre-send state seq, so the worker has not taken the
-// prompt into a new turn — and a warning when the marker cannot be read or
-// sits outside wait's grammar, in which case the caller proceeds: garbage
-// never refuses. A marker whose seq changed (the prompt was consumed) or no
-// marker at all refuses nothing.
+// agent's earlier queued prompt is still pending. Its pending decision is
+// wait's own (waitpkg.QueuedMarkerPending on the busy worker state and the
+// dispatch's pre-send state seq), so no second marker grammar decides here:
+// every shape wait keeps pending refuses — an empty, blank, CRLF-only,
+// overflowing-epoch, multiline, non-numeric-epoch or lone-field record
+// included — and the only marker wait treats as not pending, a consumed one
+// whose seq changed, warns and proceeds. The refusal names the brief wait
+// resolves (waitpkg.QueuedPromptPath: the recorded path byte for byte or the
+// legacy last-report fallback) when there is one, and refuses without a path
+// otherwise. An unreadable marker warns and proceeds: a read failure never
+// refuses.
 func pendingQueuedDispatch(sd, agent, currentSeq string) (refusal, warning string) {
 	path := queuedMarkerPath(sd, agent)
 	data, err := os.ReadFile(path)
@@ -3248,19 +3249,13 @@ func pendingQueuedDispatch(sd, agent, currentSeq string) (refusal, warning strin
 		}
 		return "", fmt.Sprintf("dispatch: queued marker %s is unreadable (%s); proceeding as if no prompt were pending", path, sanitizeDispatchCause(err.Error()))
 	}
-	marker := waitpkg.ParseQueuedMarker(string(data), sd, agent)
-	if !marker.Accepted {
-		return "", fmt.Sprintf("dispatch: queued marker %s is malformed; proceeding as if no prompt were pending", path)
+	if !waitpkg.QueuedMarkerPending(string(data), "working", currentSeq) {
+		return "", fmt.Sprintf("dispatch: queued marker %s is no longer pending (its seq changed); proceeding as if no prompt were pending", path)
 	}
-	if waitpkg.MarkerSeqChanged(string(data), currentSeq) {
-		return "", ""
+	if markerPath := waitpkg.QueuedPromptPath(string(data), sd, agent); markerPath != "" {
+		return fmt.Sprintf("dispatch: '%s' already has a queued prompt pending (%s); nothing was sent. Wait for it to take the prompt (soho wait %s) before queueing the next brief", agent, markerPath, agent), ""
 	}
-	if marker.Path == "" {
-		// The legacy fallback resolved no brief, or the record holds the
-		// review-guard hold value: the refusal stands, without a path.
-		return fmt.Sprintf("dispatch: '%s' already has a queued prompt pending; nothing was sent. Wait for it to take the prompt (soho wait %s) before queueing the next brief", agent, agent), ""
-	}
-	return fmt.Sprintf("dispatch: '%s' already has a queued prompt pending (%s); nothing was sent. Wait for it to take the prompt (soho wait %s) before queueing the next brief", agent, marker.Path, agent), ""
+	return fmt.Sprintf("dispatch: '%s' already has a queued prompt pending; nothing was sent. Wait for it to take the prompt (soho wait %s) before queueing the next brief", agent, agent), ""
 }
 
 // queuedMarkerPath is the single wait/<agent>.queued marker path shared by

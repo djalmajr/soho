@@ -5,16 +5,17 @@ package cli
 // before any write or send: the pending queued marker, task-<agent> and the
 // send log stay untouched, and the refusal names the pending brief and says
 // to wait for the worker (`soho wait <agent>`) before queueing the next
-// brief. The guard runs before ANY send, even with prompt_check_seconds=0.
-// Every marker shape wait accepts keeps its pending meaning: the current
-// three-field record and the legacy two-field record (whose brief comes from
-// wait's last-report fallback), with the recorded path quoted byte for
-// byte. A stale marker (seq changed, worker idle) never blocks and the
-// dispatch proceeds as today; an unreadable or malformed marker (multiline,
-// non-numeric epoch, one field, empty) warns once and proceeds; a pi on its
-// compaction border is busy like a working state; an amendment is not a
-// queue. Every case runs the production dispatch command against the fake
-// hc / fake herdr fixtures — no real worker, no copied guard logic.
+// brief. The guard's pending decision is wait's own
+// (waitpkg.QueuedMarkerPending): every marker shape wait keeps pending
+// refuses — empty, whitespace-only, CRLF-only, overflowing epoch,
+// multiline, non-numeric epoch, one field, the current three-field record
+// and the legacy two-field record (whose brief comes from wait's
+// last-report fallback), with the recorded path quoted byte for byte. Only
+// a marker wait itself treats as not pending (its seq changed) and an
+// unreadable marker warn once and proceed; an idle worker is not busy; a pi
+// on its compaction border is busy like a working state; an amendment is
+// not a queue. Every case runs the production dispatch command against the
+// fake hc / fake herdr fixtures — no real worker, no copied guard logic.
 
 import (
 	"bytes"
@@ -22,11 +23,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
 // hcQueueBusySends answers one guarded send with the busy refusal and the
@@ -291,6 +294,14 @@ func TestDispatchQueuePendingStaleMarkerProceeds(t *testing.T) {
 		if strings.Contains(stderr, "already has a queued prompt pending") {
 			t.Fatalf("the stale marker refused: %s", stderr)
 		}
+		// Round 2: the only marker wait itself treats as not pending is the
+		// consumed one, and the guard warns once before proceeding with it.
+		if n := strings.Count(stderr, "queued marker"); n != 1 {
+			t.Errorf("stderr=%q; want exactly one warning naming the marker", stderr)
+		}
+		if !strings.Contains(stderr, "soho: warning:") || !strings.Contains(stderr, "no longer pending") {
+			t.Errorf("stderr=%q; want one warning that the marker is no longer pending", stderr)
+		}
 		markerAfter, err := os.ReadFile(marker)
 		if err != nil {
 			t.Fatalf("the queued marker is gone: %v", err)
@@ -459,112 +470,169 @@ func TestDispatchQueuePendingAmendProceeds(t *testing.T) {
 	})
 }
 
-// Risk marker [boundary]: an unreadable or malformed queued marker warns
-// once and proceeds — the dispatch never refuses on garbage. The malformed
-// class is wait's own grammar boundaries: multiline, non-numeric epoch, one
-// field, empty (SOH-847 review F2).
-func TestDispatchQueuePendingMalformedMarkerProceeds(t *testing.T) {
-	run := func(t *testing.T, marker string) (int, string, string) {
-		t.Helper()
-		f := newQueuePendingHcFixture(t, "pi",
-			append([]fakecli.Rule{hcWorkerGetRule(7, "working")}, hcQueueBusySends...)...)
-		if err := os.WriteFile(queuePendingMarker(f), []byte(marker), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return f.run(t, "worker", f.brief, "--queue", "--no-wait")
+// Risk marker [boundary]: an unreadable queued marker warns once and
+// proceeds — the dispatch never refuses on a read failure. The marker
+// shapes that used to warn as malformed here (empty, multiline,
+// non-numeric epoch, one field) are records wait keeps pending on an
+// unchanged seq: round 2 refuses them through wait's own decision
+// (TestDispatchQueuePendingWaitPendingShapesRefuse and the E1
+// differential TestDispatchQueuePendingDecisionMatchesWait).
+func TestDispatchQueuePendingUnreadableMarkerProceeds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not enforce the 0o000 mode bit the unreadable marker needs")
 	}
-	assertWarned := func(t *testing.T, stderr, cause string) {
-		t.Helper()
-		if n := strings.Count(stderr, "queued marker"); n != 1 {
-			t.Errorf("stderr=%q; want exactly one warning naming the marker", stderr)
-		}
-		if !strings.Contains(stderr, "soho: warning:") || !strings.Contains(stderr, cause) {
-			t.Errorf("stderr=%q; want one warning that the marker is %s", stderr, cause)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a 0o000-mode marker anyway")
+	}
+	f := newQueuePendingHcFixture(t, "pi",
+		append([]fakecli.Rule{hcWorkerGetRule(7, "working")}, hcQueueBusySends...)...)
+	marker := queuePendingMarker(f)
+	if err := os.WriteFile(marker, []byte("1790640000 7 /somewhere/worker-stamp.md\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(marker, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(marker); err == nil {
+		t.Skip("this environment reads a 0o000-mode marker anyway")
+	}
+	code, out, stderr := f.run(t, "worker", f.brief, "--queue", "--no-wait")
+	if code != 0 {
+		t.Fatalf("an unreadable marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	if status := dispatchOutputStatus(t, out); status != "queued" {
+		t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
+	}
+	if n := strings.Count(stderr, "queued marker"); n != 1 {
+		t.Errorf("stderr=%q; want exactly one warning naming the marker", stderr)
+	}
+	if !strings.Contains(stderr, "soho: warning:") || !strings.Contains(stderr, "unreadable") {
+		t.Errorf("stderr=%q; want one warning that the marker is unreadable", stderr)
+	}
+}
+
+// E2 (round 2 F1, class wait-pending-marker-rejected): the shapes wait
+// keeps pending — empty, whitespace-only, CRLF-only and an overflowing
+// epoch — refuse the second --queue with exit 10 on a busy worker with an
+// unchanged seq: the refusal names the brief wait resolves (the
+// last-report fallback for the blank shapes, the recorded field for the
+// overflowing epoch), sends nothing, and writes and deletes nothing.
+func TestDispatchQueuePendingWaitPendingShapesRefuse(t *testing.T) {
+	for _, shape := range []struct{ id, name, marker, wantPath string }{
+		{"F1.1", "empty_marker", "", ""},
+		{"F1.2", "whitespace_only_marker", " \t  \n", ""},
+		{"F1.3", "crlf_only_marker", "\r\n", ""},
+		{"F1.4", "overflowing_epoch_marker", "99999999999999999999999 7 /tmp/pending.md\n", "/tmp/pending.md"},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			f := newQueuePendingHcFixture(t, "pi",
+				append([]fakecli.Rule{hcWorkerGetRule(7, "working")}, hcQueueBusySends...)...)
+			marker := queuePendingMarker(f)
+			if err := os.WriteFile(marker, []byte(shape.marker), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// The blank shapes carry no path field: wait's last-report
+			// fallback resolves the pending brief (the fixture's pointer
+			// names reports/previous.md).
+			fallback := filepath.Join(f.sd, "briefs", "previous.md")
+			if err := os.WriteFile(fallback, []byte("brief"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := shape.wantPath
+			if want == "" {
+				want = fallback
+			}
+			snapBefore := snapshotTree(t, f.sd)
+
+			code, out, stderr := f.run(t, "worker", secondBrief(t, f.root), "--queue", "--no-wait")
+			if code != 10 {
+				t.Fatalf("a wait-pending %s marker must refuse: code=%d out=%s stderr=%s", shape.id, code, out, stderr)
+			}
+			if out != "" {
+				t.Fatalf("stdout must be empty on the refusal, got %q", out)
+			}
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr=%q; want it to name the pending brief %s", stderr, want)
+			}
+			if !strings.Contains(stderr, "soho wait worker") {
+				t.Errorf("stderr=%q; want it to say to wait for the worker (soho wait worker) before queueing the next brief", stderr)
+			}
+			markerAfter, err := os.ReadFile(marker)
+			if err != nil || !bytes.Equal(markerAfter, []byte(shape.marker)) {
+				t.Errorf("the refusal changed the queued marker: %q (was %q, err=%v)", markerAfter, shape.marker, err)
+			}
+			if sends := len(hcSends(f.hcCalls(t))); sends != 0 {
+				t.Errorf("the refusal made %d hc sends; want none", sends)
+			}
+			assertTreeUnchangedExceptFriction(t, snapBefore, f.sd)
+			f.assertHcNeverTouchedHerdr(t)
+		})
+	}
+}
+
+// E1 (round 2, class sweep): the differential table — for every marker
+// shape and both busy-worker states (unchanged seq, seq changed by one),
+// the production guard's decision (refuse with 10 vs proceed and queue)
+// equals wait's decision, computed by calling wait's own decision function
+// on the same marker text, the busy state and the same seq. The guard adds
+// no shape test of its own: re-add one and a cell diverges — a shape wait
+// keeps pending refuses whatever the worker's seq says when the marker
+// carries none.
+func TestDispatchQueuePendingDecisionMatchesWait(t *testing.T) {
+	shapes := []struct{ id, name, marker string }{
+		{"F1.1", "empty_marker", ""},
+		{"F1.2", "whitespace_only_marker", " \t  \n"},
+		{"F1.3", "crlf_only_marker", "\r\n"},
+		{"F1.4", "overflowing_epoch_marker", "99999999999999999999999 7 /tmp/pending.md\n"},
+		{"F1.5", "legacy_two_field_marker", "1790640000 7\n"},
+		{"F1.6", "current_three_field_marker", "1790640000 7 /tmp/brief  with  spaces.md\n"},
+		{"F1.7", "multiline_marker", "1790640000 7 /tmp/pending.md\njunk\n"},
+		{"F1.8", "nonnumeric_epoch_marker", "17abc 7 /tmp/pending.md\n"},
+		{"F1.9", "one_field_marker", "garbage\n"},
+	}
+	states := []struct {
+		name string
+		turn int
+	}{
+		{"busy_unchanged_seq", 7},
+		{"busy_changed_seq", 8},
+	}
+	for _, shape := range shapes {
+		for _, st := range states {
+			t.Run(shape.id+"/"+shape.name+"/"+st.name, func(t *testing.T) {
+				f := newQueuePendingHcFixture(t, "pi",
+					append([]fakecli.Rule{hcWorkerGetRule(st.turn, "working")}, hcQueueBusySends...)...)
+				if err := os.WriteFile(queuePendingMarker(f), []byte(shape.marker), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(f.sd, "briefs", "previous.md"), []byte("brief"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				code, out, stderr := f.run(t, "worker", secondBrief(t, f.root), "--queue", "--no-wait")
+				wantPending := waitpkg.QueuedMarkerPending(shape.marker, "working", strconv.Itoa(st.turn))
+				if wantPending {
+					if code != 10 {
+						t.Fatalf("wait keeps the marker pending, so the guard must refuse: code=%d out=%s stderr=%s", code, out, stderr)
+					}
+					if !strings.Contains(stderr, "already has a queued prompt pending") {
+						t.Errorf("stderr=%q; want the queue-pending refusal", stderr)
+					}
+				} else {
+					if code != 0 {
+						t.Fatalf("wait treats the marker as not pending, so the guard must proceed: code=%d out=%s stderr=%s", code, out, stderr)
+					}
+					if status := dispatchOutputStatus(t, out); status != "queued" {
+						t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
+					}
+					if strings.Contains(stderr, "already has a queued prompt pending") {
+						t.Errorf("stderr=%q; want the consumed marker to proceed", stderr)
+					}
+				}
+				t.Logf("%s %s: wait_pending=%t guard_refused=%t", shape.id, st.name, wantPending, code == 10)
+			})
 		}
 	}
-
-	t.Run("malformed_content", func(t *testing.T) {
-		code, out, stderr := run(t, "garbage\n")
-		if code != 0 {
-			t.Fatalf("a malformed marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
-		}
-		if status := dispatchOutputStatus(t, out); status != "queued" {
-			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
-		}
-		assertWarned(t, stderr, "malformed")
-	})
-
-	t.Run("multiline_marker", func(t *testing.T) {
-		// F2.1: outside wait's single-line grammar; the seq matches the state
-		// read, so a guard that collapsed the fields would refuse (review F2).
-		code, out, stderr := run(t, "1790640000 7 /tmp/pending.md\njunk\n")
-		if code != 0 {
-			t.Fatalf("a multiline marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
-		}
-		if status := dispatchOutputStatus(t, out); status != "queued" {
-			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
-		}
-		assertWarned(t, stderr, "malformed")
-	})
-
-	t.Run("nonnumeric_epoch", func(t *testing.T) {
-		// F2.2: wait's epoch grammar rejects a non-numeric epoch; the seq
-		// matches, so accepting the shape would refuse (review F2 sweep).
-		code, out, stderr := run(t, "17abc 7 /tmp/pending.md\n")
-		if code != 0 {
-			t.Fatalf("a non-numeric-epoch marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
-		}
-		if status := dispatchOutputStatus(t, out); status != "queued" {
-			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
-		}
-		assertWarned(t, stderr, "malformed")
-	})
-
-	t.Run("empty_marker", func(t *testing.T) {
-		// [boundary] an empty marker file carries no record at all.
-		code, out, stderr := run(t, "")
-		if code != 0 {
-			t.Fatalf("an empty marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
-		}
-		if status := dispatchOutputStatus(t, out); status != "queued" {
-			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
-		}
-		assertWarned(t, stderr, "malformed")
-	})
-
-	t.Run("unreadable_file", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Windows does not enforce the 0o000 mode bit the unreadable marker needs")
-		}
-		if os.Geteuid() == 0 {
-			t.Skip("root reads a 0o000-mode marker anyway")
-		}
-		f := newQueuePendingHcFixture(t, "pi",
-			append([]fakecli.Rule{hcWorkerGetRule(7, "working")}, hcQueueBusySends...)...)
-		marker := queuePendingMarker(f)
-		if err := os.WriteFile(marker, []byte("1790640000 7 /somewhere/worker-stamp.md\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(marker, 0o000); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.ReadFile(marker); err == nil {
-			t.Skip("this environment reads a 0o000-mode marker anyway")
-		}
-		code, out, stderr := f.run(t, "worker", f.brief, "--queue", "--no-wait")
-		if code != 0 {
-			t.Fatalf("an unreadable marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
-		}
-		if status := dispatchOutputStatus(t, out); status != "queued" {
-			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
-		}
-		if n := strings.Count(stderr, "queued marker"); n != 1 {
-			t.Errorf("stderr=%q; want exactly one warning naming the marker", stderr)
-		}
-		if !strings.Contains(stderr, "soho: warning:") || !strings.Contains(stderr, "unreadable") {
-			t.Errorf("stderr=%q; want one warning that the marker is unreadable", stderr)
-		}
-	})
 }
 
 // E1/F1.1: the legacy two-field marker (herdr-era `<epoch> <seq>`, no path
