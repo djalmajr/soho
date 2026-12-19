@@ -15,9 +15,20 @@
 //   - connect --json: the JSON-RPC duplex channel. `hello` answers generation
 //     1; `terminal.run` answers with the requested terminal name as the
 //     address. A worker spawn (outlive_parent true — the zero value of the
-//     spawn request) keeps the stage-1 fictional record: the name is the
-//     address and no terminal is started. A run that ends with the caller
-//     and notifies it (the wake child's wire shape: outlive_parent false,
+//     spawn request) keeps the stage-1 fiction — no terminal is started — and
+//     with FAKEHC_REGISTER_SPAWNS set (the system trial's knob) its name is
+//     registered in the core as a fictional live record (the one no program,
+//     supervisor or lock stands behind): the core allocates terminal names
+//     machine-wide, so a second caller spawning the taken name meets the same
+//     name_taken error a live wake child does, and soho's spawn moves to the
+//     next free suffix (the cross-session rename the product's name
+//     allocation performs). A fictional record answers get with the
+//     fictional worker shape (its status state derived as below), kill with
+//     the finished record and its note at once, and rm by removal — the
+//     supervisor wait never applies (no identity holds the name). Without the
+//     knob the spawn keeps the stateless stage-1 answer the roster, wake and
+//     settle models were built against. A run that ends with the caller and
+//     notifies it (the wake child's wire shape: outlive_parent false,
 //     no_notify false, SOHO_STATE_DIR in the env) really starts: the fake
 //     records the terminal and a detached supervisor of its own starts the
 //     requested program, captures its output and, when it ends, writes the
@@ -26,11 +37,16 @@
 //     terminal, so the note is a file under the core directory). A name the
 //     fake core still reports live answers hc's name_taken error (data.kind
 //     "name_taken"), which the client maps to its conflict failure.
-//   - get <addr> --json: the recorded terminal when the fake core holds one
-//     (a started wake child, live or finished), and otherwise the stage-1
-//     fictional record: one live, reported terminal with the soho.session
-//     label and a legacy `pi` argv (the record that resolves soho's session,
-//     decides startup readiness and passes release's Pi-launch verification).
+//   - get <addr> --json: the recorded terminal when the fake core holds one —
+//     a started wake child (live or finished), or a fictional worker while it
+//     lives (the fictional record shape below); a killed fictional worker
+//     reads as its finished record, never as live, the way the real hc answers
+//     an ended terminal, and a name the core registered and removed answers
+//     the real hc's not-found (the client maps it to gone). With no record at
+//     all, the stage-1 fictional record: one live, reported terminal with the
+//     soho.session label and a legacy `pi` argv (the record that resolves
+//     soho's session, decides startup readiness and passes release's
+//     Pi-launch verification).
 //     Its status state follows the dispatched task: "working" while the state
 //     dir's task-report pointer names a current report that is not on disk
 //     yet, "idle" otherwise.
@@ -47,9 +63,10 @@
 //     program may still run, as the real hc does. rm <addr> --json: the
 //     record removed, exit 0, and only once its supervisor finished and its
 //     process exited (the record marked finished, the note down, the
-//     supervisor's hold on its identity released); a target with no record
-//     answers exit 3 (no record left), which is how Close reports a removed
-//     terminal.
+//     supervisor's hold on its identity released); a fictional (registered)
+//     record leaves its tombstone, so a later get answers the real hc's
+//     not-found for the removed name; a target with no record answers exit 3
+//     (no record left), which is how Close reports a removed terminal.
 //   - supervise <coreDir> <name>: internal — started by the fake itself
 //     (never by soho) to run one wake-shaped terminal.run program to its
 //     end and keep its record, output and exit note. It holds the terminal's
@@ -241,19 +258,21 @@ func notFound(argv []string) {
 // when the run has none (the stage-1 stateless fake).
 func coreDir() string { return os.Getenv("FAKECORE_DIR") }
 
-// record is one terminal the fake core started (a wake child); the worker
-// spawn stays fictional and holds no record.
+// record is one terminal the fake core holds: a started wake child, or a
+// worker spawn's fictional registration (Fictional — the name is allocated,
+// but no program, supervisor or lock ever stands behind it).
 type record struct {
-	Address string            `json:"address"`
-	Name    string            `json:"name"`
-	State   string            `json:"state"`
-	Status  map[string]string `json:"status"`
-	Parent  string            `json:"parent"`
-	Labels  map[string]string `json:"labels"`
-	Argv    []string          `json:"argv"`
-	Cwd     string            `json:"cwd"`
-	Pid     int               `json:"pid"`
-	Turn    int               `json:"turn"`
+	Address   string            `json:"address"`
+	Name      string            `json:"name"`
+	State     string            `json:"state"`
+	Status    map[string]string `json:"status"`
+	Parent    string            `json:"parent"`
+	Labels    map[string]string `json:"labels"`
+	Argv      []string          `json:"argv"`
+	Cwd       string            `json:"cwd"`
+	Pid       int               `json:"pid"`
+	Turn      int               `json:"turn"`
+	Fictional bool              `json:"fictional,omitempty"`
 }
 
 func recordPath(dir, name string) string  { return filepath.Join(dir, "terminals", name+".json") }
@@ -274,6 +293,38 @@ func supervisorPath(dir, name string) string { return filepath.Join(dir, "termin
 // record and the sidecar never leave out from under a live supervisor.
 func supervisorLockPath(dir, name string) string {
 	return filepath.Join(dir, "terminals", name+".sup.lock")
+}
+
+// tombstonePath is the marker a removed fictional record leaves: the name
+// was registered in this core and is gone, so get answers the real hc's
+// not-found for it instead of the stage-1 live fallback.
+func tombstonePath(dir, name string) string {
+	return filepath.Join(dir, "terminals", name+".tomb")
+}
+
+// tombstoneExists reports whether one name's tombstone stands.
+func tombstoneExists(dir, name string) bool {
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(tombstonePath(dir, name))
+	return err == nil
+}
+
+// writeTombstone leaves the removed record's marker, and clearTombstone
+// lifts it: a name re-registered (a spawn suffix frees, a wake re-arm) is a
+// live terminal again, never a removed one.
+func writeTombstone(dir, name string) {
+	_ = os.MkdirAll(filepath.Join(dir, "terminals"), 0o700)
+	data, _ := json.Marshal(map[string]any{"name": name, "removed": true})
+	_ = os.WriteFile(tombstonePath(dir, name), data, 0o600)
+}
+
+func clearTombstone(dir, name string) {
+	if dir == "" {
+		return
+	}
+	_ = os.Remove(tombstonePath(dir, name))
 }
 
 // sidecarPid reads the supervisor pid the sidecar names, or 0 when there is
@@ -468,19 +519,36 @@ func plannedTarget(args []string) bool {
 }
 
 // get answers `hc get <addr> --json`: the recorded terminal when the fake
-// core holds one, and otherwise the stage-1 fictional live worker record;
+// core holds one — a live fictional worker in the fictional shape with its
+// derived status state, and every finished record (fictional or wake) as the
+// record reads, the way the real hc answers an ended terminal (a killed
+// worker reads finished, never live) — a removed registered name with the
+// real hc's not-found (the client maps it to gone, internal/hcbackend
+// backend.go Get), and otherwise the stage-1 fictional live worker record;
 // every other get argv is unplanned.
 func get(args []string) int {
 	if !plannedTarget(args) {
 		unexpected(append([]string{"get"}, args...))
 	}
 	if rec, ok := readRecord(coreDir(), args[0]); ok {
+		if rec.Fictional && rec.State == "live" {
+			// The fictional worker shape, with the status state derived from
+			// the dispatched task exactly as the stateless fallback derives it.
+			fmt.Println(string(getRecord(args[0], fictionalState(args[0]))))
+			return 0
+		}
 		data, err := json.Marshal(rec)
 		if err != nil {
 			unexpected(append([]string{"get"}, args...))
 		}
 		fmt.Println(string(data))
 		return 0
+	}
+	if tombstoneExists(coreDir(), args[0]) {
+		// A name this core registered and then removed answers the real hc's
+		// not-found for a removed terminal — the client observes gone, never
+		// a worker still live.
+		notFound(append([]string{"get"}, args...))
 	}
 	fmt.Println(string(liveRecord(args[0])))
 	return 0
@@ -542,7 +610,14 @@ func kill(args []string) int {
 	// before it exits, so kill waits for its exit whatever the state.
 	if rec, ok := readRecord(dir, args[0]); ok {
 		if rec.State == "live" {
-			signalRecordedChild(dir, args[0], rec.Pid)
+			if rec.Fictional {
+				// No program stands behind a fictional record: its end markers
+				// go down at once, and the supervisor wait (nothing holds the
+				// name's identity) answers immediately after.
+				finishFictional(dir, rec)
+			} else {
+				signalRecordedChild(dir, args[0], rec.Pid)
+			}
 		}
 		if !waitSupervisorFinished(dir, args[0]) {
 			fmt.Fprintf(os.Stderr, "fakehc: kill %s: the supervisor did not finish the program within %s\n", args[0], supervisorFinishWait)
@@ -568,14 +643,23 @@ func remove(args []string) int {
 	if _, err := os.Stat(recordPath(dir, args[0])); err != nil {
 		notFound(append([]string{"rm"}, args...))
 	}
-	if _, ok := readRecord(dir, args[0]); ok {
-		if !waitSupervisorFinished(dir, args[0]) {
+	rec, hasRec := readRecord(dir, args[0])
+	if hasRec {
+		// A fictional record holds no supervisor identity: its removal never
+		// waits (nothing can still run behind the name).
+		if !rec.Fictional && !waitSupervisorFinished(dir, args[0]) {
 			fmt.Fprintf(os.Stderr, "fakehc: rm %s: the supervisor did not finish the program within %s\n", args[0], supervisorFinishWait)
 			return 1
 		}
 	}
 	if err := os.Remove(recordPath(dir, args[0])); err != nil {
 		unexpected(append([]string{"rm"}, args...))
+	}
+	if hasRec && rec.Fictional {
+		// The registered name leaves its tombstone: a later get answers the
+		// real hc's not-found for a removed terminal instead of the stage-1
+		// live fallback (a name this core never registered keeps the fallback).
+		writeTombstone(dir, args[0])
 	}
 	_ = os.Remove(launchPath(dir, args[0]))
 	_ = os.Remove(supervisorPath(dir, args[0]))
@@ -585,7 +669,7 @@ func remove(args []string) int {
 }
 
 // connect serves the JSON-RPC duplex channel `hc connect --json` opens: hello
-// (generation 1) and terminal.run (the worker spawn "starts" at its name
+// (generation 1) and terminal.run (the worker spawn registers its name
 // fictionally; the wake child's run really starts under a supervisor); every
 // other connect argv is unplanned.
 func connect(args []string) int {
@@ -641,10 +725,11 @@ type runParams struct {
 
 // terminalRun answers one terminal.run request. The worker spawn (the
 // outlive_parent-true zero value of the spawn request) keeps the stage-1
-// fictional answer. A run that ends with the caller and notifies it — the
-// wake child's wire shape — really starts under a detached supervisor and
-// records the terminal; a name the core still reports live answers hc's
-// name_taken error.
+// fiction — no terminal is started — and registers the name as a fictional
+// live record, so the core allocates names the way the real one does: a
+// second run of a taken name answers hc's name_taken error. A run that ends
+// with the caller and notifies it — the wake child's wire shape — really
+// starts under a detached supervisor and records the terminal.
 func terminalRun(id json.Number, params map[string]any) string {
 	var p runParams
 	if raw, err := json.Marshal(params); err == nil {
@@ -674,7 +759,38 @@ func terminalRun(id json.Number, params map[string]any) string {
 		})
 		return string(res)
 	}
-	if p.OutliveParent || p.NoNotify || p.Env["SOHO_STATE_DIR"] == "" {
+	if p.OutliveParent {
+		// The spawn shape: with FAKEHC_REGISTER_SPAWNS (the system trial's
+		// knob — the stage where the core allocates worker names across two
+		// callers) the name is registered: a taken live name answers
+		// name_taken, the conflict soho's suffix rename reads, and no program,
+		// supervisor or capture file ever stands behind the record. Without
+		// the knob, or with no core directory, the spawn keeps the stage-1
+		// stateless answer.
+		if coreDir() == "" || os.Getenv("FAKEHC_REGISTER_SPAWNS") == "" {
+			return address()
+		}
+		dir := coreDir()
+		if rec, ok := readRecord(dir, name); ok && rec.State == "live" {
+			return rpcError(-32000, "terminal name '"+name+"' is taken by a live terminal", "name_taken")
+		}
+		if len(p.Argv) == 0 || p.Argv[0] == "" {
+			return rpcError(-32602, "terminal.run carries no program", "fakehc-invalid-run")
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "terminals"), 0o700); err != nil {
+			return rpcError(-32603, "fakehc cannot create its core directory: "+err.Error(), "fakehc-launch")
+		}
+		// A re-registered name is a live terminal again, never a removed one.
+		clearTombstone(dir, name)
+		writeRecord(dir, record{
+			Address: name, Name: name, State: "live",
+			Status: map[string]string{"state": fictionalState(name)},
+			Parent: p.Caller, Labels: p.Labels, Argv: p.Argv, Cwd: p.Cwd,
+			Turn: 1, Fictional: true,
+		})
+		return address()
+	}
+	if p.NoNotify || p.Env["SOHO_STATE_DIR"] == "" {
 		return address()
 	}
 	dir := coreDir()
@@ -732,6 +848,7 @@ func terminalRun(id json.Number, params map[string]any) string {
 	// The record goes down before the supervisor starts: the supervisor's
 	// pid update always lands after it, never racing an overwrite, and the
 	// record's pid stays 0 until the supervisor names the child it started.
+	clearTombstone(dir, name)
 	writeRecord(dir, rec)
 	if err := cmd.Start(); err != nil {
 		return rpcError(-32603, "fakehc cannot start its supervisor: "+err.Error(), "fakehc-launch")
@@ -741,6 +858,20 @@ func terminalRun(id json.Number, params map[string]any) string {
 	// can outlive the trial through a stale pid.
 	_ = os.WriteFile(supervisorPath(dir, name), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 	return address()
+}
+
+// finishFictional ends one fictional record's markers at once: the finished
+// record and its exit note (the kill answer's evidence), with no program,
+// supervisor or lock behind them.
+func finishFictional(dir string, rec record) {
+	rec.State = "finished"
+	rec.Status = map[string]string{"state": "finished"}
+	writeRecord(dir, rec)
+	noteData, _ := json.Marshal(map[string]any{"terminal": rec.Name, "caller": rec.Parent, "exit": 0})
+	_ = os.MkdirAll(filepath.Join(dir, "notes"), 0o700)
+	_ = os.WriteFile(notePath(dir, rec.Name), noteData, 0o600)
+	exitData, _ := json.Marshal(map[string]any{"code": 0})
+	_ = os.WriteFile(exitPath(dir, rec.Name), exitData, 0o600)
 }
 
 // sendGuardValues are the --if possible values the fake's help and schema

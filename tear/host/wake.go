@@ -132,11 +132,14 @@ func (m *wakeModel) watchOf(agent string) []wakeRec {
 // The fake core's records, as the host reads them.
 
 // coreRecord is one terminal record of the fake core (terminals/<name>.json).
+// Fictional marks a worker spawn's registration: the name is allocated in the
+// core, but no terminal, program or supervisor stands behind it.
 type coreRecord struct {
-	Name   string
-	State  string
-	Parent string
-	Pid    int
+	Name      string
+	State     string
+	Parent    string
+	Pid       int
+	Fictional bool
 }
 
 func readCoreRecords(dir string) []coreRecord {
@@ -154,15 +157,16 @@ func readCoreRecords(dir string) []coreRecord {
 			continue
 		}
 		var rec struct {
-			Name   string `json:"name"`
-			State  string `json:"state"`
-			Parent string `json:"parent"`
-			Pid    int    `json:"pid"`
+			Name      string `json:"name"`
+			State     string `json:"state"`
+			Parent    string `json:"parent"`
+			Pid       int    `json:"pid"`
+			Fictional bool   `json:"fictional"`
 		}
 		if err := json.Unmarshal(data, &rec); err != nil || rec.Name == "" {
 			continue
 		}
-		out = append(out, coreRecord{Name: rec.Name, State: rec.State, Parent: rec.Parent, Pid: rec.Pid})
+		out = append(out, coreRecord{Name: rec.Name, State: rec.State, Parent: rec.Parent, Pid: rec.Pid, Fictional: rec.Fictional})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -591,7 +595,11 @@ func (t *trial) waitWakeChildrenEnd() {
 	for {
 		pending := false
 		for _, w := range t.wake.wakes {
-			if !wakeShouldExit(w, t.wake.pointered) {
+			view := map[string]bool{}
+			for _, agent := range w.Agents {
+				view[agent] = t.pointeredFor(w.Owner, agent)
+			}
+			if !wakeShouldExit(w, view) {
 				continue
 			}
 			rec, ok := coreRecordOf(t.coreDir, w.Name)
@@ -604,6 +612,16 @@ func (t *trial) waitWakeChildrenEnd() {
 		}
 		time.Sleep(wakeChildPoll)
 	}
+}
+
+// pointeredFor resolves one wake owner's pointer for one agent: the system
+// model keys its pointers by caller (the two session state dirs); the wake
+// model's single session holds the flat map.
+func (t *trial) pointeredFor(owner, agent string) bool {
+	if t.system != nil {
+		return t.system.pointeredOf(owner, agent)
+	}
+	return t.wake.pointered[agent]
 }
 
 // wakeSettle runs the foreground `soho wait <name>` that settles the agent
@@ -847,6 +865,11 @@ type wakeFacts struct {
 	Live      []string
 	Core      []coreRecord
 	CoreDir   string
+	// PointerOf and ReportedOf resolve the report facts per wake owner where
+	// the model keys them by caller (the system model's two session state
+	// dirs); nil falls back to the flat maps — the wake model's one session.
+	PointerOf  func(owner, agent string) bool
+	ReportedOf func(owner, agent string) bool
 }
 
 // checkWake runs the wake invariants over the facts and reports the first
@@ -901,14 +924,16 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 	}
 	// one-live-wake-per-agent: at most one live wake child of one caller
 	// watches any agent, and every live child of a caller has its record
-	// (no orphan child).
+	// (no orphan child). A worker spawn's fictional registration is no wake
+	// child: the name is allocated, nothing runs, and the wake checks pass
+	// it by.
 	recordAgents := map[string][]string{}
 	for _, rec := range f.Snap.Wakes {
 		recordAgents[rec.Name] = rec.Agents
 	}
 	liveByOwnerAgent := map[string][]string{}
 	for _, rec := range f.Core {
-		if rec.State != "live" {
+		if rec.State != "live" || rec.Fictional {
 			continue
 		}
 		agents, ok := recordAgents[rec.Name]
@@ -969,13 +994,22 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 	// child-ends-when-settled: a wake whose watched agents are settled right
 	// now holds a finished record, and a finished child always ended on a
 	// report some watched agent carried (the monotonic set: a release after
-	// the end does not un-end it).
+	// the end does not un-end it). The report facts resolve per wake owner
+	// where the model keys them by caller.
 	for _, w := range f.Wakes {
 		rec, ok := coreRecordOf(f.CoreDir, w.Name)
 		if !ok {
 			return "child-ends-when-settled", "the wake " + w.Name + " holds no terminal record in the fake core", "a record", nil
 		}
-		if wakeShouldExit(w, f.Pointered) && rec.State != "finished" {
+		view := map[string]bool{}
+		for _, agent := range w.Agents {
+			if f.PointerOf != nil {
+				view[agent] = f.PointerOf(w.Owner, agent)
+			} else {
+				view[agent] = f.Pointered[agent]
+			}
+		}
+		if wakeShouldExit(w, view) && rec.State != "finished" {
 			return "child-ends-when-settled", fmt.Sprintf("the wake %s watches settled agents but its child is still %s", w.Name, rec.State), "finished", rec.State
 		}
 		if rec.State == "finished" {
@@ -984,7 +1018,11 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 			}
 			settledAny := false
 			for _, agent := range w.Agents {
-				if f.Reported[agent] {
+				reported := f.Reported[agent]
+				if f.ReportedOf != nil {
+					reported = f.ReportedOf(w.Owner, agent)
+				}
+				if reported {
 					settledAny = true
 				}
 			}

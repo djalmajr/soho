@@ -490,7 +490,7 @@ func TestNoStaleSettlementMarkerFacts(t *testing.T) {
 // The handler wiring.
 
 // TestHostDescribesSettleTest holds the describe listing through the handler:
-// the three tests with their own planted bugs. This is the mutation kill for
+// the four tests with their own planted bugs. This is the mutation kill for
 // removing the planted bug's declaration.
 func TestHostDescribesSettleTest(t *testing.T) {
 	h := &host{}
@@ -499,8 +499,8 @@ func TestHostDescribesSettleTest(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests, ok := reply.Result.(map[string]any)["tests"].([]any)
-	if !ok || len(tests) != 3 {
-		t.Fatalf("describe result = %v, want three tests", reply.Result)
+	if !ok || len(tests) != 4 {
+		t.Fatalf("describe result = %v, want four tests", reply.Result)
 	}
 	found := false
 	for _, item := range tests {
