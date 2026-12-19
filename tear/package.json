@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:tear": "tear test roster --host \"bash -c 'cd .. && exec go run ./tear/host'\" --runs 20"
+    "test:tear": "tear test roster --host \"bash -c 'cd .. && exec go run ./tear/host'\" --runs 20",
+    "test:wake": "tear test wake --host \"bash -c 'cd .. && exec go run ./tear/host'\" --runs 30"
   },
   "devDependencies": {
     "@anomaly/tear": "^0.4.0",

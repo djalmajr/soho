@@ -1,0 +1,958 @@
+// The wake model test (SOH-823 stage 2): `soho wait <agents>... --wake` on
+// the native Core, modelled through the real soho binary against the fake hc.
+//
+// One wake trial arms wake children, re-arms them (`replaced` stops only the
+// caller's own recorded live wakes; `carried` re-watches the agents they
+// still watched that remain in the roster), adds to a wake (`--add` skips
+// covered agents), meets `already-armed` when a live child of the name is
+// another caller's, `already-complete` when the requested report is already
+// complete, and watches the wake child end once every watched agent settled
+// (or, with `--any`, once one did). The semantics live in internal/wait
+// (cmdWake, stopPreviousWakes, uncoveredWakeAgents, unwatchedWakeAgents);
+// this file models their observable outcomes and never copies their guards.
+//
+// The planted bug "drop-carry": the observe (settle) loses one carried agent
+// from the wake records it reports, so the carried/carry invariants fail and
+// Tear finds, shrinks and replays it.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// wakeTestID is the wake model test's identity in tear's report.
+	wakeTestID = "wake"
+	// wakeBugName is the wake test's planted bug: the observe loses one
+	// carried agent from the wake records it reports.
+	wakeBugName = "drop-carry"
+	// wakeMaxSteps bounds one wake trial.
+	wakeMaxSteps = 16
+	// wakeArmTimeoutMs is the --timeout the armed wake child runs with: far
+	// beyond any trial, so a child ends only when its agents settle (the
+	// model kills the rest at close) and the child-state invariants stay
+	// deterministic.
+	wakeArmTimeoutMs = 300000
+	// wakeSettleTimeoutMs bounds the foreground settle wait: tear gives the
+	// host 10 s to answer an act, and a reported agent settles within two
+	// polls, so the wait stays under that bound and a stuck settle fails fast.
+	wakeSettleTimeoutMs = 8000
+	// wakeOtherCaller is the second orchestrator's terminal identity: wakes
+	// it arms are another caller's and are never replaced by this trial's.
+	wakeOtherCaller = "tear-host-terminal-2"
+	// wakeChildExitWait bounds the report action's wait for the wake children
+	// its settlement should end (the same 10 s answer budget, with margin);
+	// the poll below is the fake core's record.
+	wakeChildExitWait = 8 * time.Second
+	wakeChildPoll     = 150 * time.Millisecond
+)
+
+// wakeRec is one wake the model armed: the terminal name, the agents it
+// watches in arm order, whose caller owns it, whether it was armed --any, and
+// the agents carried into it at arm time.
+type wakeRec struct {
+	Name    string
+	Agents  []string
+	Owner   string
+	Any     bool
+	Carried []string
+}
+
+// armEvent is one arming run the model recorded: what it asked for, what the
+// command answered, and the expectations computed from the model state
+// before the run — the replaced terminals and the carried agents the real
+// cmdWake must name.
+type armEvent struct {
+	Owner     string
+	Requested []string
+	Kind      string // armed | already-armed | not-armed | covered | already-complete
+	Name      string
+	Agents    []string
+	Replaced  []string
+	Carried   []string
+	// ExpectReplaced/ExpectCarried are computed before the run from the
+	// model's own wakes and roster: the check holds the answer to these.
+	ExpectReplaced []string
+	ExpectCarried  []string
+	// ReportedAtArm is the model's report-pointer set when the run started —
+	// the set soho's already-complete check reads: an agent already complete
+	// then is never armed, whatever the run answered.
+	ReportedAtArm map[string]bool
+}
+
+// settleEvent is one foreground settle the model ran: the agent and whether
+// the wait printed its done line.
+type settleEvent struct {
+	Name string
+	Done bool
+}
+
+// wakeModel is the wake trial's own record: the wakes armed so far, the
+// arming runs with their pre-arm expectations, the settled agents and the
+// foreground settles.
+type wakeModel struct {
+	wakes   []wakeRec
+	events  []armEvent
+	settles []settleEvent
+	// reported names the agents whose report the model wrote at least once:
+	// monotonic, because a wake child that ended on a complete report stays
+	// ended even when a later release drops the pointer.
+	reported map[string]bool
+	// pointered names the agents whose report pointer exists right now: the
+	// set soho's already-complete check reads, and the one the settle and
+	// arm choices judge by.
+	pointered map[string]bool
+}
+
+func newWakeModel() *wakeModel {
+	return &wakeModel{reported: map[string]bool{}, pointered: map[string]bool{}, wakes: []wakeRec{}, events: []armEvent{}, settles: []settleEvent{}}
+}
+
+// watchOf names the wake records watching one agent, in model order.
+func (m *wakeModel) watchOf(agent string) []wakeRec {
+	out := []wakeRec{}
+	for _, w := range m.wakes {
+		if slices.Contains(w.Agents, agent) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fake core's records, as the host reads them.
+
+// coreRecord is one terminal record of the fake core (terminals/<name>.json).
+type coreRecord struct {
+	Name   string
+	State  string
+	Parent string
+	Pid    int
+}
+
+func readCoreRecords(dir string) []coreRecord {
+	entries, err := os.ReadDir(filepath.Join(dir, "terminals"))
+	if err != nil {
+		return nil
+	}
+	out := []coreRecord{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "terminals", entry.Name()))
+		if err != nil {
+			continue
+		}
+		var rec struct {
+			Name   string `json:"name"`
+			State  string `json:"state"`
+			Parent string `json:"parent"`
+			Pid    int    `json:"pid"`
+		}
+		if err := json.Unmarshal(data, &rec); err != nil || rec.Name == "" {
+			continue
+		}
+		out = append(out, coreRecord{Name: rec.Name, State: rec.State, Parent: rec.Parent, Pid: rec.Pid})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// coreRecordOf reads one terminal record by name.
+func coreRecordOf(dir, name string) (coreRecord, bool) {
+	for _, rec := range readCoreRecords(dir) {
+		if rec.Name == name {
+			return rec, true
+		}
+	}
+	return coreRecord{}, false
+}
+
+// noteExists reports whether the fake core wrote the exit note of one
+// terminal (the stand-in for the core's exit note to the caller).
+func noteExists(dir, name string) bool {
+	_, err := os.Stat(filepath.Join(dir, "notes", name+".note"))
+	return err == nil
+}
+
+// ---------------------------------------------------------------------------------------------
+// The observe (settle) snapshot.
+
+// wakeSnapRec is one wake record of the snapshot: the recorded agents and
+// the owner the sidecar proves.
+type wakeSnapRec struct {
+	Name    string   `json:"name"`
+	Agents  []string `json:"agents"`
+	Owner   string   `json:"owner"`
+	Carried []string `json:"carried"`
+}
+
+// wakeSnap is the wake trial's observe: the roster rows and the wake records
+// of the state dir. No wall-clock field rides along, so --twice stays
+// deterministic.
+type wakeSnap struct {
+	Roster []string      `json:"roster"`
+	Wakes  []wakeSnapRec `json:"wakes"`
+}
+
+// sessDir is the session state directory soho itself resolves: the one under
+// the state root holding agents.tsv, the wakes/ records, the wake-owners
+// sidecars and the last-report pointers. Before the first spawn there is no
+// session yet and the empty string comes back.
+func (t *trial) sessDir() (string, error) {
+	entries, err := os.ReadDir(t.stateDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	session := ""
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		candidate := filepath.Join(t.stateDir, e.Name(), "agents.tsv")
+		if _, err := os.Stat(candidate); err == nil {
+			if session != "" {
+				return "", fmt.Errorf("state dir holds two session dirs (%s and %s)", session, e.Name())
+			}
+			session = e.Name()
+		}
+	}
+	if session == "" {
+		return "", nil
+	}
+	return filepath.Join(t.stateDir, session), nil
+}
+
+// wakeObserve reads the roster and the wake records the session state dir
+// holds: one record per file under wakes/, its agents one per line, its
+// owner the wake-owners sidecar (the record itself stays in the baseline
+// format and names no owner).
+func (t *trial) wakeObserve() (*wakeSnap, error) {
+	roster, err := t.observe()
+	if err != nil {
+		return nil, err
+	}
+	sess, err := t.sessDir()
+	if err != nil {
+		return nil, err
+	}
+	snap := &wakeSnap{Roster: roster, Wakes: []wakeSnapRec{}}
+	if sess != "" {
+		entries, err := os.ReadDir(filepath.Join(sess, "wakes"))
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(sess, "wakes", entry.Name()))
+			if err != nil {
+				return nil, err
+			}
+			agents := []string{}
+			for _, line := range strings.Split(string(data), "\n") {
+				if line = strings.TrimRight(line, "\r"); line != "" {
+					agents = append(agents, line)
+				}
+			}
+			owner := ""
+			if side, err := os.ReadFile(filepath.Join(sess, "wake-owners", entry.Name())); err == nil {
+				owner = strings.TrimRight(string(side), "\n")
+			}
+			snap.Wakes = append(snap.Wakes, wakeSnapRec{Name: entry.Name(), Agents: agents, Owner: owner})
+		}
+	}
+	sort.Slice(snap.Wakes, func(i, j int) bool { return snap.Wakes[i].Name < snap.Wakes[j].Name })
+	// The carried agents ride from the model's arm records (the record file
+	// itself keeps the baseline bytes and names no carry).
+	byName := map[string]wakeRec{}
+	for _, w := range t.wake.wakes {
+		byName[w.Name] = w
+	}
+	for i := range snap.Wakes {
+		if w, ok := byName[snap.Wakes[i].Name]; ok {
+			snap.Wakes[i].Carried = w.Carried
+		}
+	}
+	if t.bug == wakeBugName {
+		applyDropCarry(snap, t.wake)
+	}
+	return snap, nil
+}
+
+// applyDropCarry plants the bug: the snapshot loses one carried agent. The
+// drop is the last carried agent of the wake with the most agents among the
+// wakes that carried one (the name breaks ties), so a replay of the same
+// trial loses exactly the same agent; a wake that carried nothing and no
+// carried wake at all lose nothing.
+func applyDropCarry(snap *wakeSnap, m *wakeModel) {
+	carriedOf := map[string][]string{}
+	for _, w := range m.wakes {
+		if len(w.Carried) > 0 {
+			carriedOf[w.Name] = w.Carried
+		}
+	}
+	best := -1
+	bestName := ""
+	for _, rec := range snap.Wakes {
+		carried, ok := carriedOf[rec.Name]
+		if !ok {
+			continue
+		}
+		last := carried[len(carried)-1]
+		if !slices.Contains(rec.Agents, last) {
+			continue
+		}
+		if len(rec.Agents) > best {
+			best, bestName = len(rec.Agents), rec.Name
+		}
+	}
+	if bestName == "" {
+		return
+	}
+	for i, rec := range snap.Wakes {
+		if rec.Name != bestName {
+			continue
+		}
+		carried := carriedOf[bestName]
+		drop := carried[len(carried)-1]
+		snap.Wakes[i].Agents = slices.DeleteFunc(slices.Clone(rec.Agents), func(a string) bool { return a == drop })
+		return
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// The actions.
+
+// wakeAction is one wake action tear selected: the op plus what it names.
+type wakeAction struct {
+	Op    string   `json:"op"`
+	Name  string   `json:"name"`
+	Names []string `json:"names"`
+	Any   bool     `json:"any"`
+	Add   bool     `json:"add"`
+	Other bool     `json:"other"`
+}
+
+// wakeOwner is the caller identity an action arms as.
+func (a wakeAction) owner() string {
+	if a.Other {
+		return wakeOtherCaller
+	}
+	return callerTerminal
+}
+
+// wakeAct performs one wake action against the real soho.
+func (t *trial) wakeAct(id int, a wakeAction) (*Reply, error) {
+	switch a.Op {
+	case "spawn":
+		return t.actSpawn(id, a.Name)
+	case "release":
+		return t.actRelease(id, a.Name)
+	case "arm":
+		return t.wakeArm(id, a)
+	case "report":
+		return t.wakeReport(id, a.Name)
+	case "settle":
+		return t.wakeSettle(id, a.Name)
+	default:
+		return newReply(id, nil).failDefect("unknown wake action op: " + a.Op), nil
+	}
+}
+
+// wakeArm runs `soho wait <names>... --wake` (with --any/--add as asked) and
+// records what it answered. The expectations the check holds — the replaced
+// terminals and the carried agents — are computed from the model's own state
+// before the run.
+func (t *trial) wakeArm(id int, a wakeAction) (*Reply, error) {
+	m := t.wake
+	if len(a.Names) == 0 {
+		return newReply(id, nil).failDefect("arm action names no agent"), nil
+	}
+	for _, n := range a.Names {
+		if !slices.Contains(names, n) {
+			return newReply(id, nil).failDefect("arm action names a worker outside the pool: " + n), nil
+		}
+	}
+	owner := a.owner()
+	ownerWakes := []wakeRec{}
+	for _, w := range m.wakes {
+		if w.Owner == owner {
+			ownerWakes = append(ownerWakes, w)
+		}
+	}
+	expectReplaced := []string{}
+	watched := []string{}
+	seen := map[string]bool{}
+	for _, w := range ownerWakes {
+		if rec, ok := coreRecordOf(t.coreDir, w.Name); ok && rec.State == "live" {
+			expectReplaced = append(expectReplaced, w.Name)
+		}
+		for _, agent := range w.Agents {
+			if !seen[agent] {
+				seen[agent] = true
+				watched = append(watched, agent)
+			}
+		}
+	}
+	rosterBefore := slices.Clone(t.live)
+	sort.Strings(rosterBefore)
+	requested := map[string]bool{}
+	for _, n := range a.Names {
+		requested[n] = true
+	}
+	expectCarried := expectedCarriedAgents(watched, a.Names, rosterBefore, m.pointered)
+	args := append([]string{"wait"}, a.Names...)
+	args = append(args, "--wake")
+	if a.Any {
+		args = append(args, "--any")
+	}
+	if a.Add {
+		args = append(args, "--add")
+	}
+	args = append(args, "--timeout", fmt.Sprintf("%d", wakeArmTimeoutMs))
+	overrides := []string{}
+	if owner != callerTerminal {
+		overrides = append(overrides, "HC_TERMINAL_ID="+owner)
+	}
+	out, code, err := t.sohoAs(args, overrides...)
+	if err != nil {
+		return newReply(id, nil).failDefect(err.Error()), nil
+	}
+	if code != 0 {
+		return newReply(id, nil).failDefect(fmt.Sprintf("soho wait %v exited %d: %s", args, code, first4KiB(out))), nil
+	}
+	kind, name, agents, replaced, carried := parseArmOut(out)
+	if kind == "" {
+		// A fully covered --add answers on stderr and prints no line; a
+		// plain arm always prints one, so an empty stdout without --add is a
+		// defect, never a silent stand-in.
+		if !a.Add {
+			return newReply(id, nil).failDefect("the wake arming printed no readable line: " + first4KiB(out)), nil
+		}
+		kind = "covered"
+	}
+	event := armEvent{
+		Owner: owner, Requested: slices.Clone(a.Names), Kind: kind, Name: name,
+		Agents: agents, Replaced: replaced, Carried: carried,
+		ExpectReplaced: expectReplaced, ExpectCarried: expectCarried,
+		ReportedAtArm: maps.Clone(m.pointered),
+	}
+	m.events = append(m.events, event)
+	// An arm that touched the records reconciles the model with what the
+	// state dir actually holds: armed and already-armed stop the caller's
+	// previous wakes, and every path past the listing — already-armed and a
+	// covered --add included — drops the fired records of any caller.
+	if kind == "armed" || kind == "already-armed" || kind == "covered" {
+		// Reconcile the model with what the arming did to the records: the
+		// replaced wakes were stopped (record and child gone), and every
+		// fired wake — this caller's or another's — had its record dropped
+		// (only the carry is owner-gated). Another caller's still-live wake
+		// is left completely alone.
+		m.wakes = slices.DeleteFunc(m.wakes, func(w wakeRec) bool {
+			if slices.Contains(replaced, w.Name) {
+				return true
+			}
+			rec, ok := coreRecordOf(t.coreDir, w.Name)
+			if !ok || rec.State != "live" {
+				return true
+			}
+			// A covered --add stops nothing: the caller's live wakes stay.
+			// An arm that ran the reconciliation stopped all of them.
+			return kind != "covered" && w.Owner == owner
+		})
+		if kind == "armed" {
+			m.wakes = append(m.wakes, wakeRec{Name: name, Agents: agents, Owner: owner, Any: a.Any, Carried: carried})
+		}
+	}
+	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
+}
+
+// parseArmOut reads the JSON lines a wake arming printed: the armed line
+// (agents, name, replaced, carried), the already-armed and not-armed events
+// and the already-complete agent lines. The first match by priority wins.
+func parseArmOut(out string) (kind, name string, agents, replaced, carried []string) {
+	kindRank := map[string]int{"armed": 3, "already-armed": 2, "not-armed": 1, "": 0}
+	best := ""
+	sawAgentLine := false
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			continue
+		}
+		wake, _ := m["wake"].(string)
+		switch {
+		case wake == "armed":
+			if kindRank["armed"] > kindRank[best] {
+				best = "armed"
+				name, _ = m["name"].(string)
+				agents = stringList(m["agents"])
+				replaced = stringList(m["replaced"])
+				carried = stringList(m["carried"])
+			}
+		case wake == "already-armed", wake == "not-armed":
+			if kindRank[wake] > kindRank[best] {
+				best = wake
+				name, _ = m["name"].(string)
+				agents = stringList(m["agents"])
+			}
+		}
+		if status, _ := m["status"].(string); status == "already-complete" {
+			sawAgentLine = true
+		}
+	}
+	if best == "" && sawAgentLine {
+		best = "already-complete"
+	}
+	return best, name, agents, replaced, carried
+}
+
+func stringList(v any) []string {
+	values, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	for _, item := range values {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// wakeReport writes one worker's report the way a worker does — the report
+// file under the state dir's reports tree and the last-report pointer — and
+// then waits, bounded, for the wake children its settlement should end.
+func (t *trial) wakeReport(id int, name string) (*Reply, error) {
+	if !t.wake.pointered[name] {
+		sess, err := t.sessDir()
+		if err != nil {
+			return newReply(id, nil).failDefect(err.Error()), nil
+		}
+		if sess == "" {
+			return newReply(id, nil).failDefect("report before any spawn: the session state dir does not exist yet"), nil
+		}
+		repDir := filepath.Join(sess, "reports", name)
+		if err := os.MkdirAll(repDir, 0o700); err != nil {
+			return newReply(id, nil).failDefect(err.Error()), nil
+		}
+		report := filepath.Join(repDir, "report.md")
+		body := "# " + name + " report\n\n## Files changed\n\n- fixture report of the SOH-823 wake model trial.\n\n<!-- soho:report-complete -->\n"
+		if err := os.WriteFile(report, []byte(body), 0o600); err != nil {
+			return newReply(id, nil).failDefect(err.Error()), nil
+		}
+		if err := os.WriteFile(filepath.Join(sess, "last-report-"+name), []byte(report+"\n"), 0o600); err != nil {
+			return newReply(id, nil).failDefect(err.Error()), nil
+		}
+		t.wake.reported[name] = true
+		t.wake.pointered[name] = true
+	}
+	t.waitWakeChildrenEnd()
+	return newReply(id, []string{nodeName}).okResult(map[string]any{"reported": name}), nil
+}
+
+// wakeShouldExit reports whether one wake's child should have ended by now:
+// every watched agent's pointer is in place, or — the --any arm — one of
+// them. The set handed in is the model's current pointers: a released agent
+// has none, however its report ended earlier.
+func wakeShouldExit(w wakeRec, reported map[string]bool) bool {
+	if len(w.Agents) == 0 {
+		return false
+	}
+	answered := 0
+	for _, agent := range w.Agents {
+		if reported[agent] {
+			answered++
+		}
+	}
+	if w.Any {
+		return answered > 0
+	}
+	return answered == len(w.Agents)
+}
+
+// waitWakeChildrenEnd blocks, bounded, until every wake whose agents settled
+// holds a finished record in the fake core; the check then reads the same
+// records, so a child that never ends fails the child invariant instead of
+// leaving the snapshot to chance.
+func (t *trial) waitWakeChildrenEnd() {
+	deadline := time.Now().Add(wakeChildExitWait)
+	for {
+		pending := false
+		for _, w := range t.wake.wakes {
+			if !wakeShouldExit(w, t.wake.pointered) {
+				continue
+			}
+			rec, ok := coreRecordOf(t.coreDir, w.Name)
+			if !ok || rec.State != "finished" {
+				pending = true
+			}
+		}
+		if !pending || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(wakeChildPoll)
+	}
+}
+
+// wakeSettle runs the foreground `soho wait <name>` that settles the agent
+// and records whether it printed its done line.
+func (t *trial) wakeSettle(id int, name string) (*Reply, error) {
+	args := []string{"wait", name, "--timeout", fmt.Sprintf("%d", wakeSettleTimeoutMs)}
+	out, code, err := t.soho(args)
+	if err != nil {
+		return newReply(id, nil).failDefect(err.Error()), nil
+	}
+	if code != 0 {
+		return newReply(id, nil).failDefect(fmt.Sprintf("soho wait %s exited %d: %s", name, code, first4KiB(out))), nil
+	}
+	done := false
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			continue
+		}
+		if agent, _ := m["agent"].(string); agent == name {
+			if status, _ := m["status"].(string); status == "done" {
+				done = true
+			}
+		}
+	}
+	t.wake.settles = append(t.wake.settles, settleEvent{Name: name, Done: done})
+	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
+}
+
+// ---------------------------------------------------------------------------------------------
+// The choices.
+
+// wakeChoices offers the state-aware action set: spawn what is not up, arm
+// and report what is, re-arm (the carry path), add to a watched agent, settle
+// and release what reported, and arm under the other caller. The order is
+// the name pool's, so the same quiet state always offers the same choices.
+func (t *trial) wakeChoices() []any {
+	m := t.wake
+	choices := []any{}
+	live := map[string]bool{}
+	for _, n := range t.live {
+		live[n] = true
+	}
+	watchedBy := map[string][]string{}
+	for _, w := range m.wakes {
+		for _, agent := range w.Agents {
+			watchedBy[agent] = append(watchedBy[agent], w.Owner)
+		}
+	}
+	addChoice := func(weight int, n string) {
+		choices = append(choices, map[string]any{"weight": weight, "action": map[string]any{"op": "arm", "names": []string{n}, "add": true}})
+	}
+	for _, n := range names {
+		if !live[n] {
+			choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
+			continue
+		}
+		if m.pointered[n] {
+			choices = append(choices, map[string]any{"weight": 2, "action": map[string]any{"op": "settle", "name": n}})
+			// Arming an agent whose report is complete answers
+			// already-complete and arms nothing (F1.5).
+			choices = append(choices, map[string]any{"weight": 1, "action": map[string]any{"op": "arm", "names": []string{n}, "any": true}})
+		} else {
+			if len(watchedBy[n]) == 0 {
+				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "arm", "names": []string{n}, "any": true}})
+				// The re-arm: a plain wake over the caller's live wakes,
+				// which it replaces and carries (F1.3).
+				if len(m.wakes) > 0 {
+					choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "arm", "names": []string{n}}})
+				}
+				choices = append(choices, map[string]any{"weight": 1, "action": map[string]any{"op": "arm", "names": []string{n}, "other": true}})
+			}
+			choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "report", "name": n}})
+		}
+		for _, owner := range watchedBy[n] {
+			if owner == callerTerminal {
+				addChoice(2, n)
+				break
+			}
+		}
+		choices = append(choices, map[string]any{"weight": 1, "action": map[string]any{"op": "release", "name": n}})
+	}
+	// A pair arm: the two first unreported, unwatched names of the pool —
+	// the wake whose name hashes over both agents.
+	unwatched := []string{}
+	for _, n := range names {
+		if live[n] && !m.pointered[n] && len(watchedBy[n]) == 0 {
+			unwatched = append(unwatched, n)
+		}
+		if len(unwatched) == 2 {
+			break
+		}
+	}
+	if len(unwatched) == 2 {
+		choices = append(choices, map[string]any{"weight": 2, "action": map[string]any{"op": "arm", "names": []string{unwatched[0], unwatched[1]}}})
+	}
+	return choices
+}
+
+// expectedCarriedAgents is the carry the model holds an arm to: the watched
+// agents of the caller's previous wakes, minus the requested ones, minus the
+// agents whose report pointer is already in place (soho excludes them
+// already-complete), minus the ones the roster no longer holds (soho's carry
+// filter accepts a name while the roster line exists). Record order is kept.
+func expectedCarriedAgents(watched, requested, roster []string, pointered map[string]bool) []string {
+	requestedSet := map[string]bool{}
+	for _, agent := range requested {
+		requestedSet[agent] = true
+	}
+	out := []string{}
+	for _, agent := range watched {
+		if requestedSet[agent] || pointered[agent] || !slices.Contains(roster, agent) {
+			continue
+		}
+		out = append(out, agent)
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The check.
+
+// wakeFacts is everything the wake check reads: the snapshot the observe
+// reported (bug included), the model's own record, and the fake core's truth
+// about the children.
+type wakeFacts struct {
+	Snap      *wakeSnap
+	Wakes     []wakeRec
+	Events    []armEvent
+	Settles   []settleEvent
+	Reported  map[string]bool
+	Pointered map[string]bool
+	Live      []string
+	Core      []coreRecord
+	CoreDir   string
+}
+
+// checkWake runs the wake invariants over the facts and reports the first
+// broken one: name, message, expected and observed (nil when all hold). The
+// obligations go both directions — a wake that must be there is, and one
+// that must not is not.
+func checkWake(f wakeFacts) (name, message string, expected, observed any) {
+	want := slices.Clone(f.Live)
+	sort.Strings(want)
+	got := slices.Clone(f.Snap.Roster)
+	sort.Strings(got)
+	if n, msg, exp, obs := rosterFailure(want, got); n != "" {
+		return n, msg, exp, obs
+	}
+	// wake-records-match: the observe's wake records are exactly the wakes
+	// the model armed, with the agents each watches (both directions).
+	expectedWakes := []wakeSnapRec{}
+	for _, w := range f.Wakes {
+		expectedWakes = append(expectedWakes, wakeSnapRec{Name: w.Name, Agents: slices.Clone(w.Agents), Owner: w.Owner, Carried: slices.Clone(w.Carried)})
+	}
+	sort.Slice(expectedWakes, func(i, j int) bool { return expectedWakes[i].Name < expectedWakes[j].Name })
+	observedWakes := slices.Clone(f.Snap.Wakes)
+	expectedByName := map[string]wakeSnapRec{}
+	for _, rec := range expectedWakes {
+		expectedByName[rec.Name] = rec
+	}
+	observedByName := map[string]wakeSnapRec{}
+	for _, rec := range observedWakes {
+		observedByName[rec.Name] = rec
+	}
+	problems := []string{}
+	for name, w := range expectedByName {
+		rec, ok := observedByName[name]
+		if !ok {
+			problems = append(problems, name+" missing from the observe")
+			continue
+		}
+		if !slices.Equal(w.Agents, rec.Agents) {
+			problems = append(problems, fmt.Sprintf("%s watches %v in the model but the observe reports %v", name, w.Agents, rec.Agents))
+		}
+		if rec.Owner != w.Owner {
+			problems = append(problems, fmt.Sprintf("%s owner %q, observe reports %q", name, w.Owner, rec.Owner))
+		}
+	}
+	for name := range observedByName {
+		if _, ok := expectedByName[name]; !ok {
+			problems = append(problems, name+" observed but never armed by the model")
+		}
+	}
+	if len(problems) > 0 {
+		return "wake-records-match", strings.Join(problems, "; "), expectedWakes, observedWakes
+	}
+	// one-live-wake-per-agent: at most one live wake child of one caller
+	// watches any agent, and every live child of a caller has its record
+	// (no orphan child).
+	recordAgents := map[string][]string{}
+	for _, rec := range f.Snap.Wakes {
+		recordAgents[rec.Name] = rec.Agents
+	}
+	liveByOwnerAgent := map[string][]string{}
+	for _, rec := range f.Core {
+		if rec.State != "live" {
+			continue
+		}
+		agents, ok := recordAgents[rec.Name]
+		if !ok {
+			return "no-orphan-wake-child", "the fake core holds a live wake child with no wake record: " + rec.Name, f.Core, rec
+		}
+		for _, agent := range agents {
+			key := rec.Parent + " " + agent
+			liveByOwnerAgent[key] = append(liveByOwnerAgent[key], rec.Name)
+		}
+	}
+	for key, wakes := range liveByOwnerAgent {
+		if len(wakes) > 1 {
+			return "one-live-wake-per-agent", fmt.Sprintf("more than one live wake child watches %s: %s", key, strings.Join(wakes, ", ")), 1, len(wakes)
+		}
+	}
+	// replaced-accurate and carried-accurate: every arming the model ran
+	// named exactly the wakes and agents the model held before it.
+	for _, ev := range f.Events {
+		if ev.Kind != "armed" {
+			continue
+		}
+		if !slicesEqualUnordered(ev.Replaced, ev.ExpectReplaced) {
+			return "replaced-accurate", fmt.Sprintf("the arm for %v replaced %v, want exactly %v", ev.Requested, ev.Replaced, ev.ExpectReplaced), ev.ExpectReplaced, ev.Replaced
+		}
+		if !slicesEqualUnordered(ev.Carried, ev.ExpectCarried) {
+			return "carried-accurate", fmt.Sprintf("the arm for %v carried %v, want exactly %v", ev.Requested, ev.Carried, ev.ExpectCarried), ev.ExpectCarried, ev.Carried
+		}
+	}
+	// no-arm-when-complete: an agent whose report was already complete when
+	// an arming ran is never armed by it — not requested, not carried — and
+	// an all-complete request arms nothing at all. A wake armed before its
+	// agent reported keeps watching it (that is the normal flow; the child
+	// ends once the report lands).
+	for _, ev := range f.Events {
+		if ev.Kind != "armed" {
+			continue
+		}
+		for _, agent := range ev.Agents {
+			if ev.ReportedAtArm[agent] {
+				return "no-arm-when-complete", fmt.Sprintf("the arm for %v armed %s, whose report was already complete", ev.Requested, agent), nil, ev
+			}
+		}
+		allComplete := len(ev.Requested) > 0
+		for _, agent := range ev.Requested {
+			if !ev.ReportedAtArm[agent] {
+				allComplete = false
+			}
+		}
+		if allComplete {
+			return "no-arm-when-complete", fmt.Sprintf("the arm for %v armed a wake although every requested report was already complete", ev.Requested), "not-armed", ev.Kind
+		}
+	}
+	// child-ends-when-settled: a wake whose watched agents are settled right
+	// now holds a finished record, and a finished child always ended on a
+	// report some watched agent carried (the monotonic set: a release after
+	// the end does not un-end it).
+	for _, w := range f.Wakes {
+		rec, ok := coreRecordOf(f.CoreDir, w.Name)
+		if !ok {
+			return "child-ends-when-settled", "the wake " + w.Name + " holds no terminal record in the fake core", "a record", nil
+		}
+		if wakeShouldExit(w, f.Pointered) && rec.State != "finished" {
+			return "child-ends-when-settled", fmt.Sprintf("the wake %s watches settled agents but its child is still %s", w.Name, rec.State), "finished", rec.State
+		}
+		if rec.State == "finished" {
+			if !noteExists(f.CoreDir, w.Name) {
+				return "child-ends-when-settled", "the finished wake " + w.Name + " left no exit note", "a note", nil
+			}
+			settledAny := false
+			for _, agent := range w.Agents {
+				if f.Reported[agent] {
+					settledAny = true
+				}
+			}
+			if !settledAny {
+				return "child-ends-when-settled", fmt.Sprintf("the wake %s ended although no watched agent ever carried a complete report", w.Name), "a settled agent", w.Agents
+			}
+		}
+	}
+	// settle-completes: every foreground settle the model ran printed its
+	// done line.
+	for _, ev := range f.Settles {
+		if !ev.Done {
+			return "settle-completes", "the foreground wait for " + ev.Name + " printed no done line", "done", ev
+		}
+	}
+	return "", "", nil, nil
+}
+
+func slicesEqualUnordered(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := map[string]int{}
+	for _, v := range a {
+		seen[v]++
+	}
+	for _, v := range b {
+		seen[v]--
+		if seen[v] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// rosterFailure holds the roster invariants both directions: every live name
+// present, every released or never-spawned name absent, no name twice.
+func rosterFailure(want, got []string) (name, message string, expected, observed any) {
+	counts := map[string]int{}
+	for _, n := range got {
+		counts[n]++
+	}
+	dupes := []string{}
+	for _, n := range sortedKeys(counts) {
+		if counts[n] > 1 {
+			dupes = append(dupes, n+" x"+strconv.Itoa(counts[n]))
+		}
+	}
+	if len(dupes) > 0 {
+		return "no-duplicates", "the roster holds a name more than once: " + strings.Join(dupes, ", "), "one row per name", got
+	}
+	missing := []string{}
+	for _, n := range want {
+		if counts[n] == 0 {
+			missing = append(missing, n)
+		}
+	}
+	if len(missing) > 0 {
+		return "spawned-present", "the roster is missing a live worker: " + strings.Join(missing, ", "), want, got
+	}
+	extra := []string{}
+	for _, n := range got {
+		if !slices.Contains(want, n) {
+			extra = append(extra, n)
+		}
+	}
+	if len(extra) > 0 {
+		return "released-absent", "the roster still holds a released or never-spawned worker: " + strings.Join(extra, ", "), want, got
+	}
+	return "", "", nil, nil
+}

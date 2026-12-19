@@ -49,19 +49,23 @@ import (
 )
 
 const (
-	// testID is the model test's identity in tear's report and tokens.
+	// testID is the roster model test's identity in tear's report and tokens.
 	testID = "roster"
 	// nodeName is the single node this host serves.
 	nodeName = "soho"
-	// bugName is the planted bug's name: tear passes it in open under
+	// bugName is the roster test's planted bug: tear passes it in open under
 	// --plant-bug (or --bug-name), and the observe then reports the roster
 	// as it stood before the step's action.
 	bugName = "stale-roster"
-	// maxSteps bounds one trial.
+	// maxSteps bounds one roster trial.
 	maxSteps = 12
 	// sohoTimeout bounds one soho invocation; spawn's readiness proof alone
 	// waits up to 30 s, release's Pi close polls within its own deadline.
 	sohoTimeout = 120 * time.Second
+	// callerTerminal is the trial orchestrator's terminal identity: the
+	// HC_TERMINAL_ID every soho run of the trial arms wakes as, unless an
+	// action arms as the other caller instead.
+	callerTerminal = "tear-host-terminal"
 )
 
 // names is the worker-name pool the choices offer: a handful of distinct
@@ -86,16 +90,20 @@ type trial struct {
 	n        int
 	dir      string   // <tmp>/state-<random>: everything this trial may write
 	stateDir string   // SOHO_STATE_DIR: <trial>/state
+	coreDir  string   // FAKECORE_DIR: <trial>/fakecore, the fake core's records
 	homeDir  string   // HOME: <trial>/home
 	tmpHome  string   // TMPDIR: <trial>/tmp
 	projDir  string   // the worker cwd: <trial>/proj
-	bug      string   // "" or bugName, from open
+	kind     string   // "roster" or "wake": the test open selected
+	bug      string   // "" or the test's planted bug, from open
 	live     []string // names the roster must hold now (spawn order)
 	released []string // names released with --close, in order
 	// preAction is the roster as it stood before the current step's act:
 	// what the stale-roster bug reports instead of the live roster.
 	preAction []string
 	lastLook  []string    // the observe's last answer, bug included
+	wake      *wakeModel  // the wake model's record (wake trials only)
+	wakeLook  *wakeSnap   // the wake observe's last answer, bug included
 	procs     []*liveProc // every process this trial started, by identity
 }
 
@@ -213,19 +221,38 @@ func (h *host) handle(req Request) (*Reply, error) {
 	switch req.Op {
 	case "describe":
 		return newReply(req.ID, nil).okResult(map[string]any{
-			"tests": []any{map[string]any{
-				"id":          testID,
-				"description": "soho roster: spawn and release --close keep one row per live worker",
-				"maxSteps":    maxSteps,
-				"bug":         bugName,
-				"hosts":       []string{nodeName},
-			}},
+			"tests": []any{
+				map[string]any{
+					"id":          testID,
+					"description": "soho roster: spawn and release --close keep one row per live worker",
+					"maxSteps":    maxSteps,
+					"bug":         bugName,
+					"hosts":       []string{nodeName},
+				},
+				map[string]any{
+					"id":          wakeTestID,
+					"description": "soho wait --wake: arm, re-arm (replaced, carried), --add, already-complete and the wake child's end",
+					"maxSteps":    wakeMaxSteps,
+					"bug":         wakeBugName,
+					"hosts":       []string{nodeName},
+				},
+			},
 		}), nil
 	case "open":
 		if h.trial != nil {
 			return newReply(req.ID, nil).failDefect("open while a trial is open"), nil
 		}
 		bug, _ := req.strOrNull("bug")
+		kind, _ := req.str("test")
+		if kind == "" {
+			kind = testID
+		}
+		if kind != testID && kind != wakeTestID {
+			return newReply(req.ID, nil).failDefect("open names a test this host does not serve: " + kind), nil
+		}
+		if kind == wakeTestID && bug != "" && bug != wakeBugName {
+			return newReply(req.ID, nil).failDefect("the wake test plants " + wakeBugName + ", not " + bug), nil
+		}
 		h.trialN++
 		// An exclusive random-suffix directory (os.MkdirTemp) keeps every
 		// trial's state fresh: a directory a former process left behind is
@@ -238,19 +265,24 @@ func (h *host) handle(req Request) (*Reply, error) {
 			n:         h.trialN,
 			dir:       dir,
 			stateDir:  filepath.Join(dir, "state"),
+			coreDir:   filepath.Join(dir, "fakecore"),
 			homeDir:   filepath.Join(dir, "home"),
 			tmpHome:   filepath.Join(dir, "tmp"),
 			projDir:   filepath.Join(dir, "proj"),
+			kind:      kind,
 			bug:       bug,
 			live:      []string{},
 			released:  []string{},
 			preAction: []string{},
 			lastLook:  []string{},
 		}
-		for _, d := range []string{h.trial.stateDir, h.trial.homeDir, h.trial.tmpHome, h.trial.projDir} {
+		for _, d := range []string{h.trial.stateDir, h.trial.coreDir, h.trial.homeDir, h.trial.tmpHome, h.trial.projDir} {
 			if err := os.MkdirAll(d, 0o700); err != nil {
 				return newReply(req.ID, nil).failDefect(err.Error()), nil
 			}
+		}
+		if kind == wakeTestID {
+			h.trial.wake = newWakeModel()
 		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	case "choices":
@@ -258,9 +290,13 @@ func (h *host) handle(req Request) (*Reply, error) {
 			return newReply(req.ID, nil).failDefect("choices before open"), nil
 		}
 		choices := []any{}
-		for _, n := range names {
-			choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
-			choices = append(choices, map[string]any{"weight": 2, "action": map[string]any{"op": "release", "name": n}})
+		if h.trial.kind == wakeTestID {
+			choices = h.trial.wakeChoices()
+		} else {
+			for _, n := range names {
+				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
+				choices = append(choices, map[string]any{"weight": 2, "action": map[string]any{"op": "release", "name": n}})
+			}
 		}
 		return newReply(req.ID, []string{nodeName}).okResult(map[string]any{"choices": choices}), nil
 	case "act":
@@ -295,6 +331,16 @@ func (h *host) act(req Request) (*Reply, error) {
 	if t == nil {
 		return newReply(req.ID, nil).failDefect("act before open"), nil
 	}
+	if t.kind == wakeTestID {
+		var action wakeAction
+		if err := json.Unmarshal(req.Raw["action"], &action); err != nil {
+			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
+		}
+		if (action.Op == "spawn" || action.Op == "release") && !slices.Contains(names, action.Name) {
+			return newReply(req.ID, nil).failDefect("action names a worker outside the pool: " + action.Name), nil
+		}
+		return t.wakeAct(req.ID, action)
+	}
 	var action struct {
 		Op   string `json:"op"`
 		Name string `json:"name"`
@@ -305,56 +351,89 @@ func (h *host) act(req Request) (*Reply, error) {
 	if !slices.Contains(names, action.Name) {
 		return newReply(req.ID, nil).failDefect("action names a worker outside the pool: " + action.Name), nil
 	}
-	look, err := t.observe()
-	if err != nil {
-		return newReply(req.ID, nil).failDefect(err.Error()), nil
-	}
-	t.preAction = look
 	switch action.Op {
 	case "spawn":
-		out, code, err := t.soho([]string{"spawn", "implementer", "--kind", "pi", "--name", action.Name})
-		if err != nil {
-			return newReply(req.ID, nil).failDefect(err.Error()), nil
-		}
-		if code == 0 {
-			if !slices.Contains(t.live, action.Name) {
-				t.live = append(t.live, action.Name)
-			}
-		}
-		return newReply(req.ID, []string{nodeName}).okResult(actResult(code, out)), nil
+		return t.actSpawn(req.ID, action.Name)
 	case "release":
-		out, code, err := t.soho([]string{"release", action.Name, "--close"})
-		if err != nil {
-			return newReply(req.ID, nil).failDefect(err.Error()), nil
-		}
-		if code == 0 {
-			t.released = append(t.released, action.Name)
-			t.live = slices.DeleteFunc(t.live, func(n string) bool { return n == action.Name })
-		}
-		return newReply(req.ID, []string{nodeName}).okResult(actResult(code, out)), nil
+		return t.actRelease(req.ID, action.Name)
 	default:
 		return newReply(req.ID, nil).failDefect("unknown action op: " + action.Op), nil
 	}
 }
 
+// actSpawn spawns one worker of the pool and records the roster.
+func (t *trial) actSpawn(id int, name string) (*Reply, error) {
+	look, err := t.observe()
+	if err != nil {
+		return newReply(id, nil).failDefect(err.Error()), nil
+	}
+	t.preAction = look
+	out, code, err := t.soho([]string{"spawn", "implementer", "--kind", "pi", "--name", name})
+	if err != nil {
+		return newReply(id, nil).failDefect(err.Error()), nil
+	}
+	if code == 0 {
+		if !slices.Contains(t.live, name) {
+			t.live = append(t.live, name)
+		}
+	}
+	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
+}
+
+// actRelease closes one worker and records the release.
+func (t *trial) actRelease(id int, name string) (*Reply, error) {
+	look, err := t.observe()
+	if err != nil {
+		return newReply(id, nil).failDefect(err.Error()), nil
+	}
+	t.preAction = look
+	out, code, err := t.soho([]string{"release", name, "--close"})
+	if err != nil {
+		return newReply(id, nil).failDefect(err.Error()), nil
+	}
+	if code == 0 {
+		t.released = append(t.released, name)
+		t.live = slices.DeleteFunc(t.live, func(n string) bool { return n == name })
+		// The release dropped the agent's report pointer: a later spawn of
+		// the same name starts without a report, never with a stale one. The
+		// monotonic "wrote a report" record stays: a wake child that already
+		// ended on the complete report stays ended.
+		if t.wake != nil {
+			delete(t.wake.pointered, name)
+		}
+	}
+	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
+}
+
 // actResult keeps the command's outcome small enough to stay far under the
 // line cap: the exit code plus the first 4 KiB of each stream.
 func actResult(code int, out string) map[string]any {
-	cap := func(s string) string {
-		if len(s) > 4096 {
-			return s[:4096] + "…"
-		}
-		return s
+	return map[string]any{"exit": code, "stdout": first4KiB(out)}
+}
+
+// first4KiB caps one stream at the reply's size budget.
+func first4KiB(s string) string {
+	if len(s) > 4096 {
+		return s[:4096] + "…"
 	}
-	return map[string]any{"exit": code, "stdout": cap(out)}
+	return s
 }
 
 // settle is tear's observe: the roster snapshot at rest. Under the planted
 // bug it reports the roster as it stood before the step's action instead.
+// The wake trial observes the roster and the wake records together.
 func (h *host) settle(req Request) (*Reply, error) {
 	t := h.trial
 	if t == nil {
 		return newReply(req.ID, nil).failDefect("settle before open"), nil
+	}
+	if t.kind == wakeTestID {
+		look, err := t.wakeObserve()
+		if err != nil {
+			return newReply(req.ID, nil).failDefect(err.Error()), nil
+		}
+		t.wakeLook = look
+		return newReply(req.ID, []string{nodeName}).okResult(look), nil
 	}
 	look, err := t.observe()
 	if err != nil {
@@ -370,60 +449,43 @@ func (h *host) settle(req Request) (*Reply, error) {
 	}), nil
 }
 
-// check runs the roster invariants against the snapshot the observe reported
-// (lastLook, bug included): the obligations go both directions — every live
-// name is present, every released or never-spawned name is absent, and no
-// name appears twice.
+// check runs the trial's invariants against the snapshot the observe reported
+// (lastLook / wakeLook, bug included). The roster obligations go both
+// directions — every live name is present, every released or never-spawned
+// name is absent, and no name appears twice; the wake obligations live in
+// checkWake.
 func (h *host) check(req Request) (*Reply, error) {
 	t := h.trial
 	if t == nil {
 		return newReply(req.ID, nil).failDefect("check before open"), nil
+	}
+	if t.kind == wakeTestID {
+		if t.wakeLook == nil {
+			return newReply(req.ID, nil).failDefect("check before settle"), nil
+		}
+		name, message, expected, observed := checkWake(wakeFacts{
+			Snap:      t.wakeLook,
+			Wakes:     t.wake.wakes,
+			Events:    t.wake.events,
+			Settles:   t.wake.settles,
+			Reported:  t.wake.reported,
+			Pointered: t.wake.pointered,
+			Live:      t.live,
+			Core:      readCoreRecords(t.coreDir),
+			CoreDir:   t.coreDir,
+		})
+		if name != "" {
+			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
+		}
+		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	}
 	observed := t.lastLook
 	want := slices.Clone(t.live)
 	sort.Strings(want)
 	got := slices.Clone(observed)
 	sort.Strings(got)
-
-	counts := map[string]int{}
-	for _, n := range got {
-		counts[n]++
-	}
-	dupes := []string{}
-	for _, n := range sortedKeys(counts) {
-		if counts[n] > 1 {
-			dupes = append(dupes, n+" x"+strconv.Itoa(counts[n]))
-		}
-	}
-	if len(dupes) > 0 {
-		return newReply(req.ID, []string{nodeName}).failAssert(
-			"no-duplicates",
-			"the roster holds a name more than once: "+strings.Join(dupes, ", "),
-			"one row per name", got), nil
-	}
-	missing := []string{}
-	for _, n := range want {
-		if counts[n] == 0 {
-			missing = append(missing, n)
-		}
-	}
-	if len(missing) > 0 {
-		return newReply(req.ID, []string{nodeName}).failAssert(
-			"spawned-present",
-			"the roster is missing a live worker: "+strings.Join(missing, ", "),
-			want, got), nil
-	}
-	extra := []string{}
-	for _, n := range got {
-		if !slices.Contains(t.live, n) {
-			extra = append(extra, n)
-		}
-	}
-	if len(extra) > 0 {
-		return newReply(req.ID, []string{nodeName}).failAssert(
-			"released-absent",
-			"the roster still holds a released or never-spawned worker: "+strings.Join(extra, ", "),
-			want, got), nil
+	if name, message, expected, observedAny := rosterFailure(want, got); name != "" {
+		return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observedAny), nil
 	}
 	return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 }
@@ -438,9 +500,10 @@ func sortedKeys(m map[string]int) []string {
 }
 
 // closeTrial stops every process this trial started that it still holds
-// unreaped — by identity, the held exec.Cmd — and forgets the trial: the
-// next open builds a fresh one. A process already reaped is never signalled:
-// its PID may belong to another process by now.
+// unreaped — by identity, the held exec.Cmd — and ends every wake child the
+// fake core still reports live (the record's own pid, never a reaped one),
+// then forgets the trial: the next open builds a fresh one. A process already
+// reaped is never signalled: its PID may belong to another process by now.
 func (h *host) closeTrial() {
 	t := h.trial
 	if t == nil {
@@ -448,6 +511,42 @@ func (h *host) closeTrial() {
 	}
 	for _, p := range t.procs {
 		p.stop()
+	}
+	for _, rec := range readCoreRecords(t.coreDir) {
+		// The record's pid is the wake child once its supervisor has named
+		// it; the supervisor's own pid rides in its sidecar. A finished
+		// record's pids are never signalled.
+		if rec.State != "live" {
+			continue
+		}
+		pid := rec.Pid
+		supPid := 0
+		if data, err := os.ReadFile(filepath.Join(t.coreDir, "terminals", rec.Name+".sup")); err == nil {
+			if sup, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+				supPid = sup
+			}
+		}
+		// A trial whose last action armed a wake can close while the child's
+		// exec is still in flight (the record still holds no pid): wait,
+		// bounded, for the supervisor to name the child, so close kills the
+		// program and never only its supervisor — which would orphan it.
+		if pid <= 0 && supPid > 0 {
+			deadline := time.Now().Add(3 * time.Second)
+			for pid <= 0 && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+				if r, ok := coreRecordOf(t.coreDir, rec.Name); ok {
+					pid = r.Pid
+				}
+			}
+		}
+		for _, target := range []int{pid, supPid} {
+			if target <= 0 {
+				continue
+			}
+			if proc, err := os.FindProcess(target); err == nil {
+				_ = killProcess(proc)
+			}
+		}
 	}
 	h.trial = nil
 }
@@ -501,12 +600,18 @@ func (t *trial) observe() ([]string, error) {
 // bounded context, holds it by identity until reaped, and returns its output
 // and exit code.
 func (t *trial) soho(args []string) (string, int, error) {
+	return t.sohoAs(args)
+}
+
+// sohoAs is soho with extra environment assignments for one run (the other
+// caller's terminal identity, for an arm that is not this trial's own).
+func (t *trial) sohoAs(args []string, overrides ...string) (string, int, error) {
 	h := trialHostOf(t)
 	ctx, cancel := context.WithTimeout(context.Background(), sohoTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, h.sohoBin, args...)
 	cmd.Dir = t.projDir
-	cmd.Env = t.env()
+	cmd.Env = t.envWith(overrides...)
 	stdout := &strings.Builder{}
 	stderr := &strings.Builder{}
 	cmd.Stdout = stdout
@@ -558,9 +663,30 @@ func (t *trial) env() []string {
 	set("TMPDIR=" + t.tmpHome)
 	set("SOHO_TRANSPORT=hc")
 	set("SOHO_STATE_DIR=" + t.stateDir)
-	set("HC_TERMINAL_ID=tear-host-terminal")
+	set("HC_TERMINAL_ID=" + callerTerminal)
 	set("FAKEHC_LOG=" + filepath.Join(t.dir, "fakehc.log"))
+	set("FAKECORE_DIR=" + t.coreDir)
+	// The wait loop polls fast enough that a settled agent ends its wake
+	// child within the report action's bounded wait, and slow enough that a
+	// trial's polls stay bounded.
+	set("SOHO_WAIT_POLL_MS=500")
 	return out
+}
+
+// envWith is env with one or more assignments replacing what the trial
+// environment already holds (the other caller's terminal identity, never a
+// duplicate key beside the trial's own).
+func (t *trial) envWith(overrides ...string) []string {
+	base := t.env()
+	for _, kv := range overrides {
+		name, _, _ := strings.Cut(kv, "=")
+		base = slices.DeleteFunc(base, func(existing string) bool {
+			en, _, _ := strings.Cut(existing, "=")
+			return en == name
+		})
+		base = append(base, kv)
+	}
+	return base
 }
 
 // trialHostOf recovers the host from a trial: main starts the single host

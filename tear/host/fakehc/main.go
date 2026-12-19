@@ -1,12 +1,12 @@
-// Command fakehc is the fake `hc` (herdr-core CLI) the tear roster host puts
+// Command fakehc is the fake `hc` (herdr-core CLI) the tear host puts
 // first on PATH so `soho` runs with SOHO_TRANSPORT=hc without a real core.
 //
-// It answers only the argv the stage-1 roster actions (spawn, release --close,
-// roster observation) actually send, and fails loudly on anything else: a
-// non-zero exit whose stderr names the exact argv, so an unplanned call —
-// including an unknown flag on a planned command — shows up as a failure
-// instead of a silent stand-in. Every launch is logged as one JSON line in
-// $FAKEHC_LOG (the host points it under the trial directory).
+// It answers only the argv the roster and wake model tests actually send,
+// and fails loudly on anything else: a non-zero exit whose stderr names the
+// exact argv, so an unplanned call — including an unknown flag on a planned
+// command — shows up as a failure instead of a silent stand-in. Every launch
+// is logged as one JSON line in $FAKEHC_LOG (the host points it under the
+// trial directory).
 //
 // The planned argvs, each exactly as the soho client emits it (every launch
 // goes through internal/hc's placeJSON, so the client's --json sits in the
@@ -14,19 +14,48 @@
 //
 //   - connect --json: the JSON-RPC duplex channel. `hello` answers generation
 //     1; `terminal.run` answers with the requested terminal name as the
-//     address (the fake core "starts" the worker and keeps it live).
-//   - get <addr> --json: one live, reported, idle terminal record carrying the
-//     soho.session label — the record that resolves soho's session
-//     (sessionFromGet) and decides startup readiness (readinessReply).
-//   - read <addr> --lines N --json: one read record with empty screen text.
-//   - ls --label soho.session=<id> --json: an empty terminals list, so no
-//     terminal of another run leaks into a roster query; ls --json (the
-//     machine-wide listing soho's Scope.All path sends) answers the same.
-//   - kill <addr> --json: the finished record, exit 0; rm <addr> --json:
-//     exit 3 (no record left), which is how Close reports a removed terminal.
+//     address. A worker spawn (outlive_parent true — the zero value of the
+//     spawn request) keeps the stage-1 fictional record: the name is the
+//     address and no terminal is started. A run that ends with the caller
+//     and notifies it (the wake child's wire shape: outlive_parent false,
+//     no_notify false, SOHO_STATE_DIR in the env) really starts: the fake
+//     records the terminal and a detached supervisor of its own starts the
+//     requested program, captures its output and, when it ends, writes the
+//     exit note and marks the record finished — the stand-in for the real
+//     core's child tracking and exit note (the fake cannot type into a
+//     terminal, so the note is a file under the core directory). A name the
+//     fake core still reports live answers hc's name_taken error (data.kind
+//     "name_taken"), which the client maps to its conflict failure.
+//   - get <addr> --json: the recorded terminal when the fake core holds one
+//     (a started wake child, live or finished), and otherwise the stage-1
+//     fictional record: one live, reported, idle terminal with the
+//     soho.session label and a legacy `pi` argv (the record that resolves
+//     soho's session, decides startup readiness and passes release's
+//     Pi-launch verification).
+//   - read <addr> --lines N --json: one read record with the fake worker's
+//     screen (the pi ready footer); N is a canonical decimal.
+//   - ls --label soho.session=<id> --json: the recorded terminals carrying
+//     that label; ls --json (the machine-wide listing) answers every
+//     recorded terminal. With no FAKECORE_DIR both answer the empty list,
+//     as the stage-1 roster fake did.
+//   - kill <addr> --json: the finished record, exit 0; a live recorded
+//     terminal's program is signalled (the supervisor then ends the record).
+//     rm <addr> --json: the record removed, exit 0; a target with no record
+//     answers exit 3 (no record left), which is how Close reports a removed
+//     terminal.
+//   - supervise <coreDir> <name>: internal — started by the fake itself
+//     (never by soho) to run one wake-shaped terminal.run program to its
+//     end and keep its record, output and exit note.
 //
 // Anything else exits 65 with {"error":{"kind":"fakehc-unexpected",...}} on
 // stderr, the shape the soho client decodes (internal/hc Error).
+//
+// The persistent core state lives in $FAKECORE_DIR (the host points it under
+// the trial directory): terminals/<name>.json records, terminals/<name>.out
+// captured child output, terminals/<name>.exit the supervisor's exit code,
+// notes/<name>.note the exit-note stand-in and launches/<name>.json the
+// supervisor's launch request. With no FAKECORE_DIR the fake is exactly the
+// stage-1 stateless one.
 package main
 
 import (
@@ -34,8 +63,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const sessionLabel = "soho.session"
@@ -66,9 +100,11 @@ func main() {
 		// Only the planned single-target argv gets that answer; anything else
 		// on rm is an unplanned call.
 		if plannedTarget(argv[1:]) {
-			notFound(argv)
+			os.Exit(remove(argv[1:]))
 		}
 		unexpected(argv)
+	case "supervise":
+		os.Exit(supervise(argv[1:]))
 	default:
 		unexpected(argv)
 	}
@@ -164,6 +200,88 @@ func notFound(argv []string) {
 	os.Exit(3)
 }
 
+// ---------------------------------------------------------------------------------------------
+// The persistent fake core ($FAKECORE_DIR).
+
+// coreDir is the directory the fake core keeps its terminal records in, or ""
+// when the run has none (the stage-1 stateless fake).
+func coreDir() string { return os.Getenv("FAKECORE_DIR") }
+
+// record is one terminal the fake core started (a wake child); the worker
+// spawn stays fictional and holds no record.
+type record struct {
+	Address string            `json:"address"`
+	Name    string            `json:"name"`
+	State   string            `json:"state"`
+	Status  map[string]string `json:"status"`
+	Parent  string            `json:"parent"`
+	Labels  map[string]string `json:"labels"`
+	Argv    []string          `json:"argv"`
+	Cwd     string            `json:"cwd"`
+	Pid     int               `json:"pid"`
+	Turn    int               `json:"turn"`
+}
+
+func recordPath(dir, name string) string  { return filepath.Join(dir, "terminals", name+".json") }
+func outputPaths(dir, name string) string { return filepath.Join(dir, "terminals", name+".out") }
+func exitPath(dir, name string) string    { return filepath.Join(dir, "terminals", name+".exit") }
+func notePath(dir, name string) string    { return filepath.Join(dir, "notes", name+".note") }
+func launchPath(dir, name string) string  { return filepath.Join(dir, "launches", name+".json") }
+
+// supervisorPath is the sidecar holding the pid of the supervisor running
+// one wake child: the record's pid can race with the supervisor's own pid
+// update, and a closer that kills only the record can orphan the child, so
+// the closer kills both, by the pids the fake wrote for them.
+func supervisorPath(dir, name string) string { return filepath.Join(dir, "terminals", name+".sup") }
+
+func readRecord(dir, name string) (record, bool) {
+	if dir == "" {
+		return record{}, false
+	}
+	data, err := os.ReadFile(recordPath(dir, name))
+	if err != nil {
+		return record{}, false
+	}
+	var rec record
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return record{}, false
+	}
+	return rec, true
+}
+
+func writeRecord(dir string, rec record) {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Join(dir, "terminals"), 0o700)
+	_ = os.WriteFile(recordPath(dir, rec.Name), data, 0o600)
+}
+
+// records lists every recorded terminal, sorted by name.
+func records(dir string) []record {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "terminals"))
+	if err != nil {
+		return nil
+	}
+	out := []record{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		rec, ok := readRecord(dir, strings.TrimSuffix(entry.Name(), ".json"))
+		if !ok {
+			continue
+		}
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
 // liveRecord is the get record of a started worker: live, reported and idle,
 // the shape readinessReply admits, labelled with the soho session, and
 // carrying a genuine legacy pi argv (no managed -e asset): release --close
@@ -192,11 +310,20 @@ func plannedTarget(args []string) bool {
 	return len(args) == 2 && target(args[0]) && args[1] == "--json"
 }
 
-// get answers `hc get <addr> --json` with one live terminal record; every
-// other get argv is unplanned.
+// get answers `hc get <addr> --json`: the recorded terminal when the fake
+// core holds one, and otherwise the stage-1 fictional live worker record;
+// every other get argv is unplanned.
 func get(args []string) int {
 	if !plannedTarget(args) {
 		unexpected(append([]string{"get"}, args...))
+	}
+	if rec, ok := readRecord(coreDir(), args[0]); ok {
+		data, err := json.Marshal(rec)
+		if err != nil {
+			unexpected(append([]string{"get"}, args...))
+		}
+		fmt.Println(string(data))
+		return 0
 	}
 	fmt.Println(string(liveRecord(args[0])))
 	return 0
@@ -214,40 +341,74 @@ func read(args []string) int {
 	return 0
 }
 
-// list answers the roster query `hc ls --label soho.session=<id> --json` and
-// the machine-wide `hc ls --json` with no terminals: the fake core keeps no
-// cross-run state, so a roster query sees an empty session; every other ls
-// argv is unplanned.
+// list answers the roster query `hc ls --label soho.session=<id> --json`
+// (the recorded terminals carrying that label) and the machine-wide
+// `hc ls --json` (every recorded terminal); with no core directory both
+// answer the empty list, as the stage-1 fake did. Every other ls argv is
+// unplanned.
 func list(args []string) int {
+	label := ""
 	switch {
 	case len(args) == 3 && args[0] == "--label" && args[2] == "--json" && sessionLabelValue(args[1]):
+		label = strings.TrimPrefix(args[1], sessionLabel+"=")
 	case len(args) == 1 && args[0] == "--json":
 	default:
 		unexpected(append([]string{"ls"}, args...))
 	}
-	fmt.Println(`{"terminals":[]}`)
+	terms := []any{}
+	for _, rec := range records(coreDir()) {
+		if label != "" && rec.Labels[sessionLabel] != label {
+			continue
+		}
+		terms = append(terms, rec)
+	}
+	out, err := json.Marshal(map[string]any{"terminals": terms})
+	if err != nil {
+		unexpected(append([]string{"ls"}, args...))
+	}
+	fmt.Println(string(out))
 	return 0
 }
 
-// kill answers `hc kill <addr> --json` with the finished record, exit 0; every
-// other kill argv is unplanned.
+// kill answers `hc kill <addr> --json` with the finished record, exit 0; a
+// live recorded terminal's program is signalled (its supervisor then ends
+// the record and writes the exit note). Every other kill argv is unplanned.
 func kill(args []string) int {
 	if !plannedTarget(args) {
 		unexpected(append([]string{"kill"}, args...))
 	}
-	rec, err := json.Marshal(map[string]any{
-		"address": args[0],
-		"state":   "finished",
-	})
-	if err != nil {
-		unexpected(append([]string{"kill"}, args...))
+	if rec, ok := readRecord(coreDir(), args[0]); ok && rec.State == "live" && rec.Pid > 0 {
+		if proc, err := os.FindProcess(rec.Pid); err == nil {
+			_ = proc.Signal(syscall.SIGKILL)
+		}
 	}
-	fmt.Println(string(rec))
+	fmt.Println(fmt.Sprintf("{\"address\":%q,\"state\":\"finished\"}", args[0]))
+	return 0
+}
+
+// remove answers `hc rm <addr> --json`: the record removed with exit 0, and
+// exit 3 (not found) when the fake core holds no such terminal — the answer
+// Close reads as "already gone", exactly as the stage-1 fake answered it.
+func remove(args []string) int {
+	dir := coreDir()
+	if dir == "" {
+		notFound(append([]string{"rm"}, args...))
+	}
+	if _, err := os.Stat(recordPath(dir, args[0])); err != nil {
+		notFound(append([]string{"rm"}, args...))
+	}
+	if err := os.Remove(recordPath(dir, args[0])); err != nil {
+		unexpected(append([]string{"rm"}, args...))
+	}
+	_ = os.Remove(launchPath(dir, args[0]))
+	_ = os.Remove(supervisorPath(dir, args[0]))
+	fmt.Println(fmt.Sprintf("{\"address\":%q,\"state\":\"finished\",\"removed\":true}", args[0]))
 	return 0
 }
 
 // connect serves the JSON-RPC duplex channel `hc connect --json` opens: hello
-// (generation 1) and terminal.run (the worker "starts" at its name); every
+// (generation 1) and terminal.run (the worker spawn "starts" at its name
+// fictionally; the wake child's run really starts under a supervisor); every
 // other connect argv is unplanned.
 func connect(args []string) int {
 	if len(args) != 1 || args[0] != "--json" {
@@ -276,22 +437,225 @@ func connect(args []string) int {
 		case "hello":
 			reply = `{"jsonrpc":"2.0","id":` + req.ID.String() + `,"result":{"generation":1}}`
 		case "terminal.run":
-			name, _ := req.Params["name"].(string)
-			if name == "" {
-				name = "fake-terminal"
-			}
-			res, _ := json.Marshal(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.Number(req.ID.String()),
-				"result":  map[string]any{"address": name},
-			})
-			reply = string(res)
+			reply = terminalRun(req.ID, req.Params)
 		default:
 			fmt.Fprintf(os.Stderr, "fakehc: unexpected terminal.run-channel method %q\n", req.Method)
 			reply = `{"jsonrpc":"2.0","id":` + req.ID.String() + `,"error":{"code":-32601,"message":"fakehc does not answer ` + req.Method + `"}}`
 		}
 		fmt.Fprintln(out, reply)
 		out.Flush()
+	}
+	return 0
+}
+
+// runParams is the subset of the terminal.run params the fake reads; the
+// client sends exactly these names (internal/hc runParams).
+type runParams struct {
+	Argv          []string          `json:"argv"`
+	Caller        string            `json:"caller"`
+	Cwd           string            `json:"cwd"`
+	Env           map[string]string `json:"env"`
+	Labels        map[string]string `json:"labels"`
+	Name          string            `json:"name"`
+	NoNotify      bool              `json:"no_notify"`
+	OutliveParent bool              `json:"outlive_parent"`
+}
+
+// terminalRun answers one terminal.run request. The worker spawn (the
+// outlive_parent-true zero value of the spawn request) keeps the stage-1
+// fictional answer. A run that ends with the caller and notifies it — the
+// wake child's wire shape — really starts under a detached supervisor and
+// records the terminal; a name the core still reports live answers hc's
+// name_taken error.
+func terminalRun(id json.Number, params map[string]any) string {
+	var p runParams
+	if raw, err := json.Marshal(params); err == nil {
+		_ = json.Unmarshal(raw, &p)
+	}
+	name := p.Name
+	if name == "" {
+		name = "fake-terminal"
+	}
+	address := func() string {
+		res, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.Number(id.String()),
+			"result":  map[string]any{"address": name},
+		})
+		return string(res)
+	}
+	rpcError := func(code int, message, kind string) string {
+		res, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.Number(id.String()),
+			"error": map[string]any{
+				"code":    code,
+				"message": message,
+				"data":    map[string]any{"kind": kind},
+			},
+		})
+		return string(res)
+	}
+	if p.OutliveParent || p.NoNotify || p.Env["SOHO_STATE_DIR"] == "" {
+		return address()
+	}
+	dir := coreDir()
+	if dir == "" {
+		return rpcError(-32603, "fakehc has no FAKECORE_DIR; a wake-shaped terminal.run needs one", "fakehc-no-core-dir")
+	}
+	if rec, ok := readRecord(dir, name); ok && rec.State == "live" {
+		return rpcError(-32000, "terminal name '"+name+"' is taken by a live terminal", "name_taken")
+	}
+	if len(p.Argv) == 0 || p.Argv[0] == "" {
+		return rpcError(-32602, "terminal.run carries no program", "fakehc-invalid-run")
+	}
+	launch := map[string]any{
+		"name": name, "argv": p.Argv, "cwd": p.Cwd, "env": p.Env,
+		"caller": p.Caller, "labels": p.Labels,
+	}
+	data, err := json.Marshal(launch)
+	if err != nil {
+		return rpcError(-32603, "fakehc cannot encode the launch request: "+err.Error(), "fakehc-launch")
+	}
+	for _, d := range []string{"terminals", "notes", "launches"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			return rpcError(-32603, "fakehc cannot create its core directory: "+err.Error(), "fakehc-launch")
+		}
+	}
+	if err := os.WriteFile(launchPath(dir, name), data, 0o600); err != nil {
+		return rpcError(-32603, "fakehc cannot write the launch request: "+err.Error(), "fakehc-launch")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return rpcError(-32603, "fakehc cannot resolve its own executable: "+err.Error(), "fakehc-launch")
+	}
+	cmd := exec.Command(self, "supervise", dir, name)
+	// Detached into its own session where the platform has one: the connect
+	// process is reaped about a second after the run answers, and the
+	// supervisor must outlive it (Windows keeps the parent link; a child
+	// there survives its parent's exit all the same).
+	if attr := detachedAttr(); attr != nil {
+		cmd.SysProcAttr = attr
+	}
+	if log := coreDir(); log != "" {
+		f, err := os.OpenFile(filepath.Join(log, "supervise.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err == nil {
+			cmd.Stdout = f
+			cmd.Stderr = f
+			defer f.Close()
+		}
+	}
+	rec := record{
+		Address: name, Name: name, State: "live",
+		Status: map[string]string{"state": "working"},
+		Parent: p.Caller, Labels: p.Labels, Argv: p.Argv, Cwd: p.Cwd,
+		Turn: 1,
+	}
+	// The record goes down before the supervisor starts: the supervisor's
+	// pid update always lands after it, never racing an overwrite, and the
+	// record's pid stays 0 until the supervisor names the child it started.
+	writeRecord(dir, rec)
+	if err := cmd.Start(); err != nil {
+		return rpcError(-32603, "fakehc cannot start its supervisor: "+err.Error(), "fakehc-launch")
+	}
+	// The supervisor's own pid rides in its sidecar: a closer kills the
+	// child by the record and the supervisor by the sidecar, so neither
+	// can outlive the trial through a stale pid.
+	_ = os.WriteFile(supervisorPath(dir, name), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	return address()
+}
+
+// detachedAttr returns the process-attribute that starts a command in its
+// own session (Unix), or nil where the platform has no such field: the
+// field is set through reflection so one source builds on every platform.
+func detachedAttr() *syscall.SysProcAttr {
+	attr := &syscall.SysProcAttr{}
+	field := reflect.ValueOf(attr).Elem().FieldByName("Setsid")
+	if !field.IsValid() || !field.CanSet() {
+		return nil
+	}
+	field.SetBool(true)
+	return attr
+}
+
+// supervise runs one wake-shaped terminal.run program to its end: it starts
+// the launch request's program as its own child, captures the output, and
+// when the program ends writes the exit code and the note first and only
+// then marks the record finished, so a finished record always has its
+// evidence. The record's pid becomes the child's own once it has started.
+func supervise(args []string) int {
+	if len(args) != 2 || !target(args[1]) {
+		unexpected(append([]string{"supervise"}, args...))
+	}
+	dir, name := args[0], args[1]
+	data, err := os.ReadFile(launchPath(dir, name))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fakehc supervise: no launch request for %q: %v\n", name, err)
+		return 1
+	}
+	var launch struct {
+		Name   string            `json:"name"`
+		Argv   []string          `json:"argv"`
+		Cwd    string            `json:"cwd"`
+		Env    map[string]string `json:"env"`
+		Caller string            `json:"caller"`
+	}
+	if err := json.Unmarshal(data, &launch); err != nil || len(launch.Argv) == 0 {
+		fmt.Fprintf(os.Stderr, "fakehc supervise: unusable launch request for %q\n", name)
+		return 1
+	}
+	env := os.Environ()
+	for key, value := range launch.Env {
+		env = append(env, key+"="+value)
+	}
+	// The child runs in a terminal of its own: its identity is the terminal
+	// name, never the caller's (the real core gives every terminal its own).
+	env = append(env, "HC_TERMINAL_ID="+name)
+	cmd := exec.Command(launch.Argv[0], launch.Argv[1:]...)
+	cmd.Dir = launch.Cwd
+	cmd.Env = env
+	out, err := os.Create(outputPaths(dir, name))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fakehc supervise: cannot capture %q output: %v\n", name, err)
+		return 1
+	}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	code := -1
+	if started := cmd.Start(); started != nil {
+		fmt.Fprintf(os.Stderr, "fakehc supervise: cannot start %q: %v\n", name, started)
+		_ = out.Close()
+		exitData, _ := json.Marshal(map[string]any{"code": code})
+		_ = os.WriteFile(exitPath(dir, name), exitData, 0o600)
+		noteData, _ := json.Marshal(map[string]any{"terminal": name, "caller": launch.Caller, "exit": code})
+		_ = os.WriteFile(notePath(dir, name), noteData, 0o600)
+		return 1
+	}
+	// The record's pid becomes the child's own as soon as it has started: a
+	// closer that reads the record kills the program, never only this
+	// supervisor.
+	if rec, ok := readRecord(dir, name); ok && cmd.Process != nil {
+		rec.Pid = cmd.Process.Pid
+		writeRecord(dir, rec)
+	}
+	waitErr := cmd.Wait()
+	_ = out.Close()
+	if cmd.ProcessState != nil {
+		code = cmd.ProcessState.ExitCode()
+	}
+	if waitErr != nil {
+		fmt.Fprintf(os.Stderr, "fakehc supervise: %q did not run cleanly: %v\n", name, waitErr)
+	}
+	// The exit code and the note go down before the record turns finished, so
+	// a consumer that sees the finished record always finds its evidence.
+	exitData, _ := json.Marshal(map[string]any{"code": code})
+	_ = os.WriteFile(exitPath(dir, name), exitData, 0o600)
+	noteData, _ := json.Marshal(map[string]any{"terminal": name, "caller": launch.Caller, "exit": code})
+	_ = os.WriteFile(notePath(dir, name), noteData, 0o600)
+	if rec, ok := readRecord(dir, name); ok && rec.State == "live" {
+		rec.State = "finished"
+		rec.Status = map[string]string{"state": "finished"}
+		writeRecord(dir, rec)
 	}
 	return 0
 }
