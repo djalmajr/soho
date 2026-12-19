@@ -115,6 +115,8 @@ type trial struct {
 	wakeLook   *wakeSnap    // the wake observe's last answer, bug included
 	settle     *settleModel // the settle model's record (settle trials only)
 	settleLook *settleSnap  // the settle observe's last answer, bug included
+	reopen     *reopenModel // the reopen model's record (reopen trials only)
+	reopenLook []string     // the reopen observe's last roster snapshot
 	procs      []*liveProc  // every process this trial started, by identity
 }
 
@@ -261,6 +263,12 @@ func (h *host) handle(req Request) (*Reply, error) {
 					"bug":         systemBugName,
 					"hosts":       []string{nodeName},
 				},
+				map[string]any{
+					"id":          reopenTestID,
+					"description": "soho reopen over the real binary: NoReopenGap held as the declared known bug SOH-857 while a failed replacement leaves the name rostered by neither row",
+					"maxSteps":    reopenMaxSteps,
+					"hosts":       []string{nodeName},
+				},
 			},
 		}), nil
 	case "open":
@@ -272,8 +280,11 @@ func (h *host) handle(req Request) (*Reply, error) {
 		if kind == "" {
 			kind = testID
 		}
-		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID {
+		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID && kind != reopenTestID {
 			return newReply(req.ID, nil).failDefect("open names a test this host does not serve: " + kind), nil
+		}
+		if kind == reopenTestID && bug != "" {
+			return newReply(req.ID, nil).failDefect("the reopen test plants no bug (NoReopenGap is the declared known bug " + reopenKnownIssue + "), not " + bug), nil
 		}
 		if kind == wakeTestID && bug != "" && bug != wakeBugName {
 			return newReply(req.ID, nil).failDefect("the wake test plants " + wakeBugName + ", not " + bug), nil
@@ -335,6 +346,9 @@ func (h *host) handle(req Request) (*Reply, error) {
 				return newReply(req.ID, nil).failDefect(err.Error()), nil
 			}
 		}
+		if kind == reopenTestID {
+			h.trial.reopen = newReopenModel()
+		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	case "choices":
 		if h.trial == nil {
@@ -351,6 +365,9 @@ func (h *host) handle(req Request) (*Reply, error) {
 		case systemTestID:
 			choices = h.trial.systemChoices()
 			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "wakes": h.trial.wake.wakes, "live": h.trial.system.liveNames()})
+		case reopenTestID:
+			choices = h.trial.reopen.choices(h.trial.live)
+			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "live": h.trial.live})
 		default:
 			for _, n := range names {
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
@@ -416,6 +433,16 @@ func (h *host) act(req Request) (*Reply, error) {
 			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
 		}
 		return t.systemAct(req.ID, action)
+	}
+	if t.kind == reopenTestID {
+		var action reopenAction
+		if err := json.Unmarshal(req.Raw["action"], &action); err != nil {
+			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
+		}
+		if !slices.Contains(reopenNames, action.Name) {
+			return newReply(req.ID, nil).failDefect("action names a worker outside the pool: " + action.Name), nil
+		}
+		return t.reopenAct(req.ID, action)
 	}
 	var action struct {
 		Op   string `json:"op"`
@@ -527,6 +554,14 @@ func (h *host) settle(req Request) (*Reply, error) {
 		t.systemLook = look
 		return newReply(req.ID, []string{nodeName}).okResult(look), nil
 	}
+	if t.kind == reopenTestID {
+		look, err := t.reopenObserve()
+		if err != nil {
+			return newReply(req.ID, nil).failDefect(err.Error()), nil
+		}
+		t.reopenLook = stringList(look["names"])
+		return newReply(req.ID, []string{nodeName}).okResult(look), nil
+	}
 	look, err := t.observe()
 	if err != nil {
 		return newReply(req.ID, nil).failDefect(err.Error()), nil
@@ -613,6 +648,18 @@ func (h *host) check(req Request) (*Reply, error) {
 		})
 		if name != "" {
 			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
+		}
+		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
+	}
+	if t.kind == reopenTestID {
+		name, message, expected, observedAny, known, issue := checkReopen(reopenFacts{
+			Events: t.reopen.events,
+		})
+		if name != "" {
+			if known {
+				return newReply(req.ID, []string{nodeName}).failKnownBug(name, message, issue, expected, observedAny), nil
+			}
+			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observedAny), nil
 		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	}
@@ -858,10 +905,10 @@ func (t *trial) env() []string {
 	// child within the report action's bounded wait, and slow enough that a
 	// trial's polls stay bounded.
 	set("SOHO_WAIT_POLL_MS=500")
-	if t.kind == systemTestID {
-		// The system trial is where the core allocates worker names across
-		// the two callers: the spawn shape registers its name there (the
-		// stages 1–3 models keep the stateless spawn fiction).
+	if t.kind == systemTestID || t.kind == reopenTestID {
+		// The reopen trial is where the replacement is matched by name and a
+		// new terminal: the spawn shape registers its name in the core (the
+		// system trial's knob), counted per registration.
 		set("FAKEHC_REGISTER_SPAWNS=1")
 	}
 	return out

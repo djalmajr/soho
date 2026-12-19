@@ -649,8 +649,8 @@ func TestHostServesBothTests(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests, ok := reply.Result.(map[string]any)["tests"].([]any)
-	if !ok || len(tests) != 4 {
-		t.Fatalf("describe result = %v, want four tests", reply.Result)
+	if !ok || len(tests) != 5 {
+		t.Fatalf("describe result = %v, want five tests", reply.Result)
 	}
 	ids := []string{}
 	bugs := map[string]string{}
@@ -661,11 +661,16 @@ func TestHostServesBothTests(t *testing.T) {
 			bugs[m["id"].(string)] = bug
 		}
 	}
-	if !slicesEqualUnordered(ids, []string{testID, wakeTestID, settleTestID, systemTestID}) {
+	if !slicesEqualUnordered(ids, []string{testID, wakeTestID, settleTestID, systemTestID, reopenTestID}) {
 		t.Fatalf("describe ids = %v", ids)
 	}
 	if bugs[testID] != bugName || bugs[wakeTestID] != wakeBugName || bugs[settleTestID] != settleBugName || bugs[systemTestID] != systemBugName {
 		t.Fatalf("describe bugs = %v, want %s, %s, %s and %s", bugs, bugName, wakeBugName, settleBugName, systemBugName)
+	}
+	// The reopen test plants no bug: NoReopenGap is the declared known bug
+	// SOH-857, not a planted one (SOH-823 stage 5b).
+	if _, ok := bugs[reopenTestID]; ok {
+		t.Fatalf("describe bugs = %v, want the reopen test to declare none", bugs)
 	}
 }
 

@@ -159,6 +159,14 @@ type Failure struct {
 	Message  string `json:"message"`
 	Expected any    `json:"expected,omitempty"`
 	Observed any    `json:"observed,omitempty"`
+	// KnownBug marks the failure as a declared known bug (the reference's
+	// knownBug wire field): tear masks it per --masks (skip by default)
+	// instead of failing the run, and reports it as a known bug under
+	// --masks run.
+	KnownBug bool `json:"knownBug,omitempty"`
+	// Issue names the ticket tracking a known bug (the reference's issue
+	// field), carried next to knownBug.
+	Issue string `json:"issue,omitempty"`
 }
 
 // newReply starts a reply for a request: the fields every reply carries.
