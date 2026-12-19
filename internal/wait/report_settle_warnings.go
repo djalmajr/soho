@@ -203,7 +203,13 @@ func procWarningName(name string) string {
 // (correction F2: at most one listing attempt per call, success or
 // failure). Citations
 // inside fenced code and paths outside the worktree never reach the
-// check, and every read stays inside root (an os.Root handle plus the
+// check. SOH-804 stage 2 correction F1: a citation whose path carries
+// whitespace (a space or a tab) is a backticked command, not a citation
+// of its last word, but the silence lives in this consumer only once
+// every resolution failed, right where the "not a file in the worktree"
+// warning would stand: a real file whose path carries a space keeps
+// every check above, and the parser's shared path rule stays unchanged.
+// And every read stays inside root (an os.Root handle plus the
 // parser's tree-relative path rule and the bases' own validation), so
 // hostile report text cannot read outside it. An unreadable root
 // abstains silently, like the evidence audit's not-checked.
@@ -272,6 +278,15 @@ func CitationWarnings(agent, text, root string, bases ...string) []ReportWarning
 					}
 					continue
 				}
+			}
+			// SOH-804 stage 2 correction F1: a path carrying
+			// whitespace is a backticked command, not a citation of
+			// its last word — silent only now, once the root lookup,
+			// the bases and the tracked suffix all failed; a real
+			// file with spaces in its path resolved above and kept
+			// every check.
+			if strings.ContainsAny(cit.Path, " \t") {
+				continue
 			}
 			out = append(out, ReportWarning{WarningCitation, fmt.Sprintf("report of '%s' cites `%s`, but that is not a file in the worktree", agent, cit.Raw)})
 			continue
