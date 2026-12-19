@@ -101,6 +101,11 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		}
 		ctx := core.LoadConfig(env, cwd)
 		value = core.Cfg(&ctx, key, fallback, env)
+	case key == "test_strength":
+		// test_strength is an on-by-default switch: the dispatch rules stay
+		// enabled until it is turned off, exactly the fallback the prompt
+		// composition reads (testStrengthRulesFor in internal/dispatch).
+		value = core.Cfg(configCtx, key, "on", env)
 	case configGetScalarKey(key):
 		value = core.ConfigScalarValue(configCtx, key, env, cwd)
 	default:

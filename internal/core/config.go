@@ -738,8 +738,9 @@ func CfgSource(ctx *Config, key string, env platform.Env) string {
 
 func ConfigKeyOk(key string) bool {
 	// Keep the frozen config listing order while accepting the copy policy,
-	// the passive update check and the SOH-780 quiet switch.
-	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" || key == "config_override_warnings" {
+	// the passive update check, the SOH-780 quiet switch, the SOH-835
+	// test-strength switch and the SOH-837 review-reach switch.
+	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" || key == "config_override_warnings" || key == "test_strength" || key == "review_reach" {
 		return true
 	}
 	// setup.block selects the instruction-block variant (G1): known to the

@@ -23,6 +23,7 @@ import (
 	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/text"
+	"github.com/djalmajr/soho/internal/wait"
 )
 
 var briefSectionHeadings = map[string][]string{
@@ -693,12 +694,15 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// keeps read-only roles and amendments out. Each of the first three is
 	// silenced by its own line (Variants:, Read-only proof:, Runner proof:)
 	// with the SOH-758 grammar; the gitleaks suggestion is silenced by the
-	// brief mentioning gitleaks or by the tree carrying no gate.
+	// brief mentioning gitleaks or by the tree carrying no gate. SOH-835
+	// stage 1 adds the Test layers: suggestion of the three test-writing
+	// roles to the same block, silenced by its own line.
 	if !options.ReadOnly && !options.PathsOnly {
 		result.Warnings = append(result.Warnings, briefVariantsWarnings(brief, body, aliases)...)
 		result.Warnings = append(result.Warnings, briefReadonlyProofWarnings(brief, body, aliases)...)
 		result.Warnings = append(result.Warnings, briefRunnerProofWarnings(brief, body, aliases)...)
 		result.Warnings = append(result.Warnings, briefGitleaksWarnings(brief, body, lintTree)...)
+		result.Warnings = append(result.Warnings, briefTestLayersWarnings(brief, body, options.Role)...)
 	}
 	if !options.ReadOnly && !options.PathsOnly {
 		scopeWarnings, scopeMissing := scopeLint(brief, body, aliases, lintTree, env)
@@ -1707,12 +1711,15 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 
 // scopeQueryFields builds the git argv of one Scope query line — the fields
 // after git, the way the rest of the package calls it: the command's own
-// fields with -l and -z added to a git grep, so it answers with paths only
-// and every path byte survives — a path with a control character cannot
+// fields, split by briefscope.SplitQuery so a quoted pattern stays one field
+// (SOH-821), with -l and -z added to a git grep, so it answers with paths
+// only and every path byte survives — a path with a control character cannot
 // fabricate a phantom one. A git ls-files query already answers with paths;
-// it keeps -z for the same byte-exact reading.
+// it keeps -z for the same byte-exact reading. The commands reaching here
+// come from briefscope.Parse, which refuses an unterminated quote, so the
+// splitter's reason is empty on every call.
 func scopeQueryFields(command string) []string {
-	fields := strings.Fields(command)
+	fields, _ := briefscope.SplitQuery(command)
 	if len(fields) >= 2 && fields[0] == "git" && fields[1] == "grep" {
 		return append([]string{"grep", "-l", "-z"}, fields[2:]...)
 	}
@@ -2222,4 +2229,22 @@ func maskSweepInlineCode(line string) string {
 		i = j
 	}
 	return string(out)
+}
+
+// briefTestLayersWarnings is the SOH-835 stage 1 brief-quality suggestion: a
+// warning that never refuses (not under brief_lint=strict either;
+// brief_lint=off returns before this runs), for a brief dispatched to one of
+// the three roles that write or run the slice's tests — the resolved role
+// string only, the same match the prompt's test-strength rules use, never the
+// agent name or the brief's text — and that carries no `Test layers:` line
+// outside fenced code naming at least one layer. The line is what tells the
+// worker which layers apply, what the prompt's browser rule keys on and what
+// the settled report checks its layer lines against, so a brief without it
+// leaves all three to guess. An empty list asks alike: the line has to name
+// the layers.
+func briefTestLayersWarnings(brief, body, role string) []string {
+	if !isTestStrengthRole(role) || len(wait.DeclaredTestLayers(body)) != 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("brief %s has no Test layers: line; name the layers that apply (unit, mutation, e2e, …)", brief)}
 }
