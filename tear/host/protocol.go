@@ -19,7 +19,11 @@
 // decisions (each log with its required 'forced') and nodes; a failed request
 // line is answered the way the protocol says — a failed reply of kind
 // "protocol" carrying the request's id when it has one; an 'assert' error
-// carries a failure with a name; an unknown op fails.
+// carries a failure with a name; an unknown op fails. A decode failure
+// without an id (invalid JSON, a non-object frame, a missing or invalid id)
+// is fatal the way the reference's serveSystemOn is: no frame is written and
+// serving stops; a JSON null where the reference expects an array, object or
+// map is a protocol refusal, never a nil container.
 package main
 
 import (
@@ -255,6 +259,13 @@ func jsonNumber(raw json.RawMessage) (float64, bool) {
 	return f, true
 }
 
+// isJSONNull reports whether raw holds the JSON null literal: where the
+// reference expects an array, object or map, null is a refusal, never a nil
+// container (Go's json.Unmarshal would read null into a nil slice or map).
+func isJSONNull(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "null"
+}
+
 // jsonString reports whether raw holds a JSON string and returns it.
 func jsonString(raw json.RawMessage) (string, bool) {
 	s := strings.TrimSpace(string(raw))
@@ -402,6 +413,9 @@ func decodeStrings(o map[string]json.RawMessage, where decodeWhere, field string
 	if err != nil {
 		return nil, where.fail("%s", err)
 	}
+	if isJSONNull(v) {
+		return nil, where.fail("'%s' must be an array of strings", field)
+	}
 	var raws []json.RawMessage
 	if err := json.Unmarshal(v, &raws); err != nil {
 		return nil, where.fail("'%s' must be an array of strings", field)
@@ -422,6 +436,9 @@ func decodeStringMap(o map[string]json.RawMessage, where decodeWhere, field stri
 	v, err := decodeHas(o, field)
 	if err != nil {
 		return nil, where.fail("%s", err)
+	}
+	if isJSONNull(v) {
+		return nil, where.fail("'%s' must be an object", field)
 	}
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(v, &m); err != nil {
@@ -444,6 +461,9 @@ func decodeObject(o map[string]json.RawMessage, where decodeWhere, field string)
 	if err != nil {
 		return nil, where.fail("%s", err)
 	}
+	if isJSONNull(v) {
+		return nil, where.fail("'%s' must be an object", field)
+	}
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(v, &m); err != nil {
 		return nil, where.fail("'%s' must be an object", field)
@@ -457,6 +477,9 @@ func decodeArray(o map[string]json.RawMessage, where decodeWhere, field string) 
 	if err != nil {
 		return nil, where.fail("%s", err)
 	}
+	if isJSONNull(v) {
+		return nil, where.fail("'%s' must be an array", field)
+	}
 	var raws []json.RawMessage
 	if err := json.Unmarshal(v, &raws); err != nil {
 		return nil, where.fail("'%s' must be an array", field)
@@ -464,38 +487,47 @@ func decodeArray(o map[string]json.RawMessage, where decodeWhere, field string) 
 	return raws, nil
 }
 
-// decodeHeaders reads a headers field: a string map or an array of two or
-// more strings (the reference's headers).
+// headerValue reads one header value the way the reference's isHeaderValue
+// does: a string, or an array of two or more strings. It returns the value's
+// text (the raw array when it is one); the host validates headers, it never
+// replays them.
+func headerValue(raw json.RawMessage) (string, bool) {
+	if s, ok := jsonString(raw); ok {
+		return s, true
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err != nil || len(arr) < 2 {
+		return "", false
+	}
+	for _, item := range arr {
+		if _, ok := jsonString(item); !ok {
+			return "", false
+		}
+	}
+	return strings.TrimSpace(string(raw)), true
+}
+
+// decodeHeaders reads a headers field (the reference's headers): an object
+// whose values are strings or arrays of two or more strings. A null, an
+// array or a scalar is refused — the reference's obj check admits no other
+// shape.
 func decodeHeaders(o map[string]json.RawMessage, where decodeWhere, field string) (map[string]string, error) {
 	v, err := decodeHas(o, field)
 	if err != nil {
 		return nil, where.fail("%s", err)
 	}
-	trimmed := strings.TrimSpace(string(v))
-	if trimmed != "" && trimmed[0] == '[' {
-		var arr []json.RawMessage
-		if err := json.Unmarshal(v, &arr); err != nil || len(arr) < 2 {
-			return nil, where.fail("field '%s' must be a string or an array of two or more strings", field)
-		}
-		out := map[string]string{}
-		for i, raw := range arr {
-			s, ok := jsonString(raw)
-			if !ok {
-				return nil, where.fail("field '%s' must be a string or an array of two or more strings", field)
-			}
-			out[strconv.Itoa(i)] = s
-		}
-		return out, nil
+	if isJSONNull(v) {
+		return nil, where.fail("'%s' must be an object", field)
 	}
 	var m map[string]json.RawMessage
-	if err := json.Unmarshal(v, &m); err != nil {
-		return nil, where.fail("field '%s' must be a string or an array of two or more strings", field)
+	if err := json.Unmarshal(v, &m); err != nil || m == nil {
+		return nil, where.fail("'%s' must be an object", field)
 	}
 	out := map[string]string{}
 	for k, raw := range m {
-		s, ok := jsonString(raw)
+		s, ok := headerValue(raw)
 		if !ok {
-			return nil, where.fail("field '%s' must be a string or an array of two or more strings", field)
+			return nil, where.fail("'%s.%s' must be a string or an array of two or more strings", field, k)
 		}
 		out[k] = s
 	}
@@ -713,8 +745,8 @@ func decodeCalls(o map[string]json.RawMessage, where decodeWhere) error {
 		at := fmt.Sprintf("calls[%d]", i)
 		callWhere := decodeWhere(string(where) + " (" + at + ")")
 		var c map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &c); err != nil {
-			return callWhere.fail("'calls' entry must be an object")
+		if err := json.Unmarshal(raw, &c); err != nil || c == nil {
+			return callWhere.fail("'calls[%d]' must be an object", i)
 		}
 		if err := decodeKeys(c, callWhere, "id", "service", "method", "path", "headers", "body", "started"); err != nil {
 			return err
@@ -732,8 +764,15 @@ func decodeCalls(o map[string]json.RawMessage, where decodeWhere) error {
 				return err
 			}
 		}
-		if _, err := decodeHeaders(c, callWhere, "headers"); err != nil {
+		headers, err := decodeHeaders(c, callWhere, "headers")
+		if err != nil {
 			return err
+		}
+		// The reference's readOpenCall refuses an empty header name.
+		for name := range headers {
+			if name == "" {
+				return callWhere.fail("an open call's header name must not be empty")
+			}
 		}
 		if _, err := decodeHas(c, "body"); err != nil {
 			return callWhere.fail("%s", err)
@@ -848,36 +887,57 @@ func decodeSchedules(o map[string]json.RawMessage, where decodeWhere) error {
 	return nil
 }
 
+// fatalFrameError is a decode failure the reference leaves without an id —
+// invalid JSON, a non-object frame, a missing or invalid id: the reference's
+// serveSystemOn rethrows exactly those (ProtocolError.id === undefined), so
+// no frame is written and serving stops. Every other decode failure carries
+// the request's id and is answered with a protocol reply.
+type fatalFrameError struct{ error }
+
+func (f fatalFrameError) Error() string { return f.error.Error() }
+
+func (f fatalFrameError) Unwrap() error { return f.error }
+
+// isFatalFrame reports whether a parseRequest failure is one the reference
+// rethrows instead of answering.
+func isFatalFrame(err error) bool {
+	var f fatalFrameError
+	return errors.As(err, &f)
+}
+
 // parseRequest decodes one request line strictly, mirroring the reference's
 // decodeSystemRequest: a JSON object frame with no trailing content, a
 // safe-integer id, version 4, and the exact field set of the op — unknown
-// fields, a missing id, trailing JSON and numeric clocks are errors.
+// fields, a missing id, trailing JSON and numeric clocks are errors. The
+// failures without an id (invalid JSON, a non-object frame, a missing or
+// invalid id) come back as fatalFrameError.
 func parseRequest(line string) (Request, error) {
 	var r Request
 	var probe any
 	if err := json.Unmarshal([]byte(line), &probe); err != nil {
-		return r, fmt.Errorf("invalid JSON: %w", err)
+		return r, fatalFrameError{fmt.Errorf("invalid JSON: %w", err)}
 	}
 	if _, ok := probe.(map[string]any); !ok {
-		return r, errors.New("frame must be a JSON object")
+		return r, fatalFrameError{errors.New("frame must be a JSON object")}
 	}
 	// Re-read with raw members; the probe only proved the frame is an object.
 	var raws map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(line), &raws); err != nil {
-		return r, fmt.Errorf("invalid JSON: %w", err)
+		return r, fatalFrameError{fmt.Errorf("invalid JSON: %w", err)}
 	}
 	r.Raw = raws
 
-	// readId: a safe integer >= 0, as a JSON number.
+	// readId: a safe integer >= 0, as a JSON number. The reference's readId
+	// failure carries no id: it is fatal, not answerable.
 	idRaw, hasID := raws["id"]
 	id := 0
 	if !hasID {
-		return r, errors.New("missing or invalid id")
+		return r, fatalFrameError{errors.New("missing or invalid id")}
 	}
 	if f, ok := jsonNumber(idRaw); ok && f == math.Trunc(f) && f >= 0 && f <= maxSafeIntegerFloat {
 		id = int(f)
 	} else {
-		return r, errors.New("missing or invalid id")
+		return r, fatalFrameError{errors.New("missing or invalid id")}
 	}
 	r.ID = id
 
@@ -1255,10 +1315,13 @@ func openChannel() (io.Reader, io.Writer, error) {
 
 // serve is the read-reassemble-decode-write loop: one request frame in, one
 // reply line out, until tear hangs up or a reply fails to encode. A request
-// line that fails strict decoding is answered the way the protocol says: a
-// failed reply of kind "protocol" carrying the request's id when the line
-// gave one. Chunk lines reassemble up to the protocol's limits; a frame
-// truncated at EOF is an error.
+// line that fails strict decoding with an id is answered the way the
+// protocol says — a failed reply of kind "protocol" carrying that id — and
+// serving continues; a decode failure without an id (invalid JSON, a
+// non-object frame, a missing or invalid id) is fatal exactly as the
+// reference's serveSystemOn is: no frame is written, serving stops, and the
+// error comes back to the caller. Chunk lines reassemble up to the
+// protocol's limits; a frame truncated at EOF is an error.
 func serve(in io.Reader, out io.Writer, handle func(Request) (*Reply, error)) error {
 	scanner := bufio.NewScanner(in)
 	// The scanner buffer carries slack past the line cap: a frame exactly at
@@ -1281,6 +1344,11 @@ func serve(in io.Reader, out io.Writer, handle func(Request) (*Reply, error)) er
 		}
 		req, perr := parseRequest(frame)
 		if perr != nil {
+			if isFatalFrame(perr) {
+				// The reference rethrows an id-less decode
+				// failure: no frame, serving stops.
+				return perr
+			}
 			reply := newReply(req.ID, nil).failProtocol(perr.Error())
 			if err := writeReply(writer, reply); err != nil {
 				return err

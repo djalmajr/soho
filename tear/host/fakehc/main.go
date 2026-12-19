@@ -79,10 +79,18 @@ func target(a string) bool {
 	return a != "" && !strings.HasPrefix(a, "-")
 }
 
-// decimal reports whether s is a decimal number the way strconv.Itoa writes
-// one (the --lines value soho sends).
+// decimal reports whether s is a canonical decimal number the way
+// strconv.Itoa writes one (the --lines value soho sends): digits only, no
+// sign, and no leading zero except "0" itself. "05" and "000" are not
+// counts a supported caller emits, so they are unplanned argvs.
 func decimal(s string) bool {
 	if s == "" {
+		return false
+	}
+	if s == "0" {
+		return true
+	}
+	if s[0] == '0' {
 		return false
 	}
 	for _, c := range s {

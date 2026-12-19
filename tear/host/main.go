@@ -139,8 +139,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "tear-host:", err)
 		os.Exit(3)
 	}
-	if err := serve(in, out, h.handle); err != nil {
-		fmt.Fprintln(os.Stderr, "tear-host:", err)
+	serveErr := serve(in, out, h.handle)
+	// The reference's serveSystemOn closes the trial in its finally on every
+	// exit path; mirror it, so an abrupt stop (an id-less decode failure,
+	// tear hanging up) cannot leave held processes behind.
+	h.closeTrial()
+	if serveErr != nil {
+		fmt.Fprintln(os.Stderr, "tear-host:", serveErr)
 		os.Exit(3)
 	}
 }
