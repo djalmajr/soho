@@ -193,12 +193,30 @@ func preflightSpawnJail(o *spawnOptions, kind string, profile kinds.LaunchProfil
 			overrides[name] = value
 		}
 	}
+	// SOH-860 (F1): the worker.env family is the base layer of the child
+	// environment, and the jail admission binds that same merged view — a
+	// worker.env entry the final launch refuses (a name that pre-empts the
+	// session directory, a dropped forwarded name) must refuse in this
+	// preflight too, before reopen releases the old worker and before any
+	// reports/<name> staging. The family also rides the Start, the same
+	// value the final start carries.
+	if len(o.workerEnv) > 0 {
+		merged := make(map[string]string, len(o.workerEnv)+len(overrides))
+		for name, value := range o.workerEnv {
+			merged[name] = value
+		}
+		for name, value := range overrides {
+			merged[name] = value
+		}
+		overrides = merged
+	}
 	start := transport.Start{
 		Kind:         kind,
 		Cwd:          o.cwd,
 		RegistryDir:  stateDir,
 		EnvDrop:      append([]string(nil), o.envDrop...),
 		EnvOverrides: overrides,
+		WorkerEnv:    o.workerEnv,
 		Agent:        o.name,
 		// The plain supervisor is the only admitted shape for this kind, so
 		// the placeholder root stands in for the session the launch will

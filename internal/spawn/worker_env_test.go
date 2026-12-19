@@ -11,7 +11,10 @@ package spawn
 // applies the family: the simulated platform carries it without a warning.
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -333,4 +336,444 @@ func TestWorkerEnvAppliesOnWindows(t *testing.T) {
 	if envMap["OPPI_OUTPUT_DIR"] != "/fixture/value" {
 		t.Fatalf("Windows child env lost the entry: %v", envMap)
 	}
+}
+
+// --- correction round 1 (SOH-860 review): E1-E5 named tests ---
+
+// TestWorkerEnvJailPreflightRefusesBeforeStaging is E1 (F1): the jail
+// preflight builds its Start with the same resolved family the final start
+// carries, so a worker.env entry the jail admission refuses (a name that
+// pre-empts the session directory) refuses in the preflight — exit 2 with
+// the fixed value-free message — before any reports/<name> staging and
+// before a reopen could release the old worker.
+func TestWorkerEnvJailPreflightRefusesBeforeStaging(t *testing.T) {
+	// Mutations: dropping WorkerEnv (or its merge into the preflight's
+	// EnvOverrides view) admits the preflight, stages the report directory
+	// and refuses only at the final launch.
+	f := newJailSpawnFixture(t, "claude")
+	f.hc(t)
+	other := filepath.Join(filepath.Dir(f.cwd), "other-session")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.ctx.Entries["worker_env_CLAUDE_CONFIG_DIR"] = core.ConfigEntry{Value: other, Source: "project"}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(t, conn)
+	exit, _, stderr, calls := spawnHcExitWithConn(t, f.bin, []string{"worker", "--fresh", "--name", "w1", "--ai-jail", f.session}, f.ctx, f.env, f.cwd, conn)
+	if exit == nil {
+		t.Fatalf("spawn unexpectedly succeeded; stderr=%s", stderr.String())
+	}
+	assertRefusedBeforeTerminal(t, exit, "spawn: worker jail launch is invalid", conn, calls, stderr.String())
+	if strings.Contains(stderr.String(), other) {
+		t.Fatalf("the refusal printed the value: %s", stderr.String())
+	}
+	if _, err := os.Lstat(filepath.Join(f.sd, "reports", "w1")); !os.IsNotExist(err) {
+		t.Fatalf("report directory was staged before the jail admission refused: %v", err)
+	}
+}
+
+// TestWorkerEnvRefusesRawFileNames is E2 (F2): the loader normalizes keys
+// before the family validates, so the resolver validates the raw spelling
+// the loader preserved (ConfigEntry.Original): FOO-BAR, FOO.BAR, FOO@BAR
+// and the empty worker.env. are refused with exit 2 naming the key as
+// written — never silently renamed — at the resolver, the spawn and the
+// environment layer alike.
+func TestWorkerEnvRefusesRawFileNames(t *testing.T) {
+	// Mutations: validating the normalized stored key instead of the raw
+	// Original applies the reshaped name (FOO_BAR) instead of refusing.
+	for _, raw := range []string{"worker.env.FOO-BAR=/from-file", "worker.env.FOO.BAR=/from-file", "worker.env.FOO@BAR=/from-file", "worker.env.= /from-file"} {
+		t.Run(raw, func(t *testing.T) {
+			ctx := &core.Config{Entries: make(map[string]core.ConfigEntry)}
+			for _, pair := range core.ConfigTextPairs([]byte(raw + "\n")) {
+				ctx.Entries[pair.Key] = core.ConfigEntry{Value: pair.Value, Source: "project", Original: pair.Original}
+			}
+			var refusal string
+			func() {
+				defer func() {
+					if value := recover(); value != nil {
+						refusal = value.(*platform.ExitError).Msg
+					}
+				}()
+				resolveWorkerEnv(ctx, platform.Env{"SOHO_TRANSPORT": "hc"}, "", func(string, *core.Config, platform.Env, string) {})
+			}()
+			name, _, _ := strings.Cut(raw, "=")
+			want := "spawn: " + name + " is not a valid key: NAME must match ^[A-Z_][A-Z0-9_]*$"
+			if refusal != want {
+				t.Fatalf("refusal=%q, want %q", refusal, want)
+			}
+		})
+	}
+	// The spawn path: the loader's stored shape (normalized key, raw
+	// Original) refuses before any terminal.
+	cwd, bin, env, ctx := workerEnvFixture(t, "/fake-repo-root")
+	ctx.Entries["worker_env_FOO_BAR"] = core.ConfigEntry{Value: "/from-file", Source: "project", Original: "worker.env.FOO-BAR"}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	exit, _, stderr, calls := spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+	assertRefusedBeforeTerminal(t, exit, "spawn: worker.env.FOO-BAR is not a valid key: NAME must match ^[A-Z_][A-Z0-9_]*$", conn, calls, stderr.String())
+}
+
+// TestWorkerEnvRefusesInvalidEnvLayerNames is E2's environment side (F2):
+// SOHO_WORKER_ENV_<NAME> with an invalid NAME is refused exactly like the
+// file — one fixed exit-2 message naming the key, never ignored.
+func TestWorkerEnvRefusesInvalidEnvLayerNames(t *testing.T) {
+	for _, name := range []string{"SOHO_WORKER_ENV_FOO-BAR", "SOHO_WORKER_ENV_", "SOHO_WORKER_ENV_PATH"} {
+		t.Run(name, func(t *testing.T) {
+			cwd, bin, env, ctx := workerEnvFixture(t, "/fake-repo-root")
+			env[name] = "/from-env"
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+			if exit == nil {
+				t.Fatalf("spawn unexpectedly succeeded; stderr=%s", stderr.String())
+			}
+			if exit.Code != 2 || !strings.HasPrefix(exit.Msg, "spawn: worker.env.") {
+				t.Fatalf("exit=(%d, %q), want the exit-2 family refusal (stderr %q)", exit.Code, exit.Msg, stderr.String())
+			}
+		})
+	}
+}
+
+// TestWorkerEnvEmptyValuesAreNoAssignment: an empty value — from the file
+// or the environment layer — is no assignment, like every other config key;
+// a family that carries only empty values resolves to nil.
+func TestWorkerEnvEmptyValuesAreNoAssignment(t *testing.T) {
+	// Mutations: assigning the empty value carries an empty entry to the
+	// worker instead of leaving it absent.
+	envCase := &core.Config{Entries: make(map[string]core.ConfigEntry)}
+	got := resolveWorkerEnv(envCase, platform.Env{"SOHO_TRANSPORT": "hc", "SOHO_WORKER_ENV_EMPTY": ""}, "", func(string, *core.Config, platform.Env, string) {})
+	if got != nil {
+		t.Fatalf("empty environment value produced an assignment: %v", got)
+	}
+	ctx := &core.Config{Entries: make(map[string]core.ConfigEntry)}
+	for _, pair := range core.ConfigTextPairs([]byte("worker.env.EMPTY=\nworker.env.FULL=/value\n")) {
+		ctx.Entries[pair.Key] = core.ConfigEntry{Value: pair.Value, Source: "project", Original: pair.Original}
+	}
+	got = resolveWorkerEnv(ctx, platform.Env{"SOHO_TRANSPORT": "hc"}, "", func(string, *core.Config, platform.Env, string) {})
+	if len(got) != 1 || got["FULL"] != "/value" {
+		t.Fatalf("resolved=%v, want only the non-empty entry", got)
+	}
+}
+
+// reviewProbeInitRepo is the fixture's git init: the system git, a restricted
+// environment (PATH and HOME only), no inherited Git redirect.
+func workerEnvProbeInitRepo(t *testing.T, dir string) {
+	t.Helper()
+	cmd := exec.Command("git", "init", "-q", dir)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init %s: %v: %s", dir, err, out)
+	}
+}
+
+func workerEnvProbeSamePath(a, b string) bool {
+	aa, err := filepath.EvalSymlinks(a)
+	if err != nil {
+		aa = a
+	}
+	bb, err := filepath.EvalSymlinks(b)
+	if err != nil {
+		bb = b
+	}
+	return aa == bb
+}
+
+// TestWorkerEnvRepoRootIgnoresRedirectedGitEnv is E4 (F4): the {repo_root}
+// probe runs Git with the repository-local environment removed, so a caller
+// holding GIT_DIR, GIT_WORK_TREE or any other redirect variable (a Git hook,
+// a subshell) cannot move the probe into the caller's repository.
+func TestWorkerEnvRepoRootIgnoresRedirectedGitEnv(t *testing.T) {
+	// Mutations: passing the caller's environment unchanged lets each
+	// redirect variable answer for the caller's repository.
+	root := t.TempDir()
+	worker := filepath.Join(root, "worker")
+	other := filepath.Join(root, "other")
+	workerEnvProbeInitRepo(t, worker)
+	workerEnvProbeInitRepo(t, other)
+	clean := platform.Env{"PATH": os.Getenv("PATH"), "HOME": os.Getenv("HOME")}
+	if got := workerRepoRoot(clean, worker); !workerEnvProbeSamePath(got, worker) {
+		t.Fatalf("clean control root = %q, want worker cwd root %q", got, worker)
+	}
+	for _, name := range append(append([]string{}, gitLocalEnvVarsProbe()...), gitDiscoveryEnvVarsProbe()...) {
+		t.Run(name, func(t *testing.T) {
+			redirected := clean.Clone()
+			switch name {
+			case "GIT_DIR":
+				redirected[name] = filepath.Join(other, ".git")
+			case "GIT_WORK_TREE":
+				redirected[name] = other
+			default:
+				redirected[name] = other
+			}
+			if got := workerRepoRoot(redirected, worker); !workerEnvProbeSamePath(got, worker) {
+				t.Fatalf("%s redirected the worker cwd root: got %q, want %q", name, got, worker)
+			}
+		})
+	}
+}
+
+// gitLocalEnvVarsProbe/gitDiscoveryEnvVarsProbe name the cleaned variables
+// through the production lists so the sweep stays one mutation away from the
+// code it guards.
+func gitLocalEnvVarsProbe() []string     { return append([]string{}, gitLocalEnvVars...) }
+func gitDiscoveryEnvVarsProbe() []string { return append([]string{}, gitDiscoveryEnvVars...) }
+
+// TestWorkerEnvSpawnResolvesWorkerRepositoryUnderRedirectedGitEnv is E4's
+// spawn side: with the caller's GIT_DIR/GIT_WORK_TREE aimed at another
+// repository, a fresh native spawn still expands {repo_root} to the git
+// top-level of the worker's own cwd.
+func TestWorkerEnvSpawnResolvesWorkerRepositoryUnderRedirectedGitEnv(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "implementer", "pi")
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: soh779ScreenJSON(t, "ready\nmodel • unavailable\n")},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(filepath.Dir(cwd), "other")
+	workerEnvProbeInitRepo(t, cwd)
+	workerEnvProbeInitRepo(t, other)
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env["PATH"] = env["PATH"] + string(filepath.ListSeparator) + filepath.Dir(gitBin)
+	env["GIT_DIR"] = filepath.Join(other, ".git")
+	env["GIT_WORK_TREE"] = other
+	ctx.Entries["worker_env_OPPI_OUTPUT_DIR"] = core.ConfigEntry{Value: "{repo_root}/.tmp/oppi-output", Source: "project"}
+	cwdRoot, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, _ := captureSpawn(t, bin, env, ctx, cwd, []string{"implementer"})
+	if got := start.WorkerEnv["OPPI_OUTPUT_DIR"]; !workerEnvProbeSamePath(got, filepath.Join(cwdRoot, ".tmp", "oppi-output")) {
+		t.Fatalf("OPPI_OUTPUT_DIR=%q, want the worker repository root, not the redirected %q", got, other)
+	}
+}
+
+// TestWorkerEnvOpenCodeCatalogSeesTheFamily is E5 (F5): the pre-spawn
+// OpenCode catalog reader runs in the worker's effective environment — the
+// resolved family over the caller's — so OPENCODE_CONFIG_DIR the worker
+// receives decides which catalog the listing check reads.
+func TestWorkerEnvOpenCodeCatalogSeesTheFamily(t *testing.T) {
+	// Mutations: deriving the catalog env from the caller alone sees the
+	// caller's config dir and judges the worker's model against it.
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"PATH": bin, "HOME": root, "SOHO_TRANSPORT": "hc", "SOHO_FAKECLI_CONFIG": bin}
+	ctx := &core.Config{Entries: make(map[string]core.ConfigEntry)}
+	o := spawnOptions{model: "p/m", name: "w", workerEnv: map[string]string{"OPENCODE_CONFIG_DIR": "/worker-config"}}
+	if _, err := fakecli.InstallWithOptions(t, bin, "opencode", []fakecli.Rule{{Argv: []string{"models"}, Stdout: "p/m\n"}}, fakecli.InstallOptions{CaptureEnv: []string{"OPENCODE_CONFIG_DIR"}}); err != nil {
+		t.Fatal(err)
+	}
+	guardOpenCodeListedModel(&o, ctx, env, "opencode")
+	calls, err := fakecli.ReadCalls(filepath.Join(bin, "opencode.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("opencode calls=%d, want one", len(calls))
+	}
+	if got := calls[0].Env["OPENCODE_CONFIG_DIR"]; got != "/worker-config" {
+		t.Fatalf("pre-spawn catalog OPENCODE_CONFIG_DIR=%q, want worker.env value /worker-config", got)
+	}
+}
+
+// TestWorkerEnvGrokCatalogSeesTheFamily is E5's Grok side: the catalog probe
+// the real spawn issues through the hc backend carries the family in the
+// exec request's environment, so GROK_HOME the worker receives decides the
+// menu the effort warning is judged against.
+func TestWorkerEnvGrokCatalogSeesTheFamily(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "implementer", "grok")
+	env["SOHO_MODELS_TIMEOUT"] = "3"
+	ctx.Entries["worker_env_GROK_HOME"] = core.ConfigEntry{Value: "/worker-profile", Source: "project"}
+	reply := grokReply(t, [][2]any{{"custom/x", []string{"high"}}})
+	body, err := json.Marshal(map[string]any{
+		"code":   0,
+		"stdout": base64.StdEncoding.EncodeToString([]byte(reply + "\n")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "implementer", "grok", "idle")},
+		fakecli.Rule{Argv: []string{"exec"}, ArgvPrefix: true, Stdout: string(body) + "\n"},
+	)
+	if _, err := fakecli.InstallWithOptions(t, bin, "hc", rules, fakecli.InstallOptions{CaptureEnv: []string{"GROK_HOME"}}); err != nil {
+		t.Fatal(err)
+	}
+	callerGrokListing(t, bin, "grok-4.6", "custom/x")
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	seedWorkerExitReceipt(t, conn)
+	_, _, calls := spawnHcWithConn(t, bin, []string{"implementer", "--model", "custom/x", "--effort", "xhigh"}, ctx, env, cwd, conn)
+	for _, call := range calls {
+		if len(call.Argv) > 0 && call.Argv[0] == "exec" {
+			if got := call.Env["GROK_HOME"]; got != "/worker-profile" {
+				t.Fatalf("catalog probe environment GROK_HOME=%q, want worker.env value /worker-profile", got)
+			}
+			return
+		}
+	}
+	t.Fatal("no catalog exec call")
+}
+
+// TestWorkerEnvPiModelsSeesTheFamily is E5's pi-models side: the models.json
+// declaration reads the worker's effective environment, so a
+// PI_CODING_AGENT_DIR the worker receives decides which catalog the warning
+// is judged against — the caller's profile no longer warns.
+func TestWorkerEnvPiModelsSeesTheFamily(t *testing.T) {
+	root := t.TempDir()
+	caller := filepath.Join(root, "caller")
+	worker := filepath.Join(root, "worker")
+	for _, dir := range []string{caller, worker} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(caller, "models.json"), []byte(`{"providers":{"p":{"models":[]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(worker, "models.json"), []byte(`{"providers":{"p":{"models":[{"id":"m","reasoning":true}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"SOHO_DIR": root, "SOHO_NOWRITE": "1", "PI_CODING_AGENT_DIR": caller, "HERDR_WORKSPACE_ID": "ws", "HERDR_ENV": "1"}
+	ctx := &core.Config{Entries: make(map[string]core.ConfigEntry)}
+	o := spawnOptions{model: "p/m", workerEnv: map[string]string{"PI_CODING_AGENT_DIR": worker}}
+	warnings := 0
+	warnPiModelsJSON(&o, ctx, env, root, false, func(string, *core.Config, platform.Env, string) { warnings++ })
+	if warnings != 0 {
+		t.Fatalf("pre-spawn Pi models warning used caller profile instead of worker.env profile: warnings=%d", warnings)
+	}
+}
+
+// TestWorkerEnvPiKeySeesTheFamily is E5's pi-key side: a key the family
+// configures counts in the worker's effective environment whatever the Core
+// probe says about the inherited environment.
+func TestWorkerEnvPiKeySeesTheFamily(t *testing.T) {
+	old := piKeyProbeCore
+	t.Cleanup(func() { piKeyProbeCore = old })
+	piKeyProbeCore = func(platform.Env, string) bool { return false }
+	o := spawnOptions{workerEnv: map[string]string{"CUSTOM_AUTH": "configured"}}
+	if !piKeyVariablePresent(&o, platform.Env{"SOHO_TRANSPORT": "hc"}, "CUSTOM_AUTH") {
+		t.Fatal("worker.env CUSTOM_AUTH was not counted in the worker's effective environment")
+	}
+}
+
+// TestWorkerEnvOverlayPrecedence pins the shared reader helper: the family
+// overlays the caller's environment (a name both carry keeps the family's
+// value, the caller's map is never mutated), and an absent family returns
+// the caller's environment byte for byte.
+func TestWorkerEnvOverlayPrecedence(t *testing.T) {
+	base := platform.Env{"SHARED": "caller", "CALLER_ONLY": "caller"}
+	overlay := workerEnvOverlay(base, map[string]string{"SHARED": "family", "FAMILY_ONLY": "family"})
+	if overlay["SHARED"] != "family" || overlay["FAMILY_ONLY"] != "family" || overlay["CALLER_ONLY"] != "caller" {
+		t.Fatalf("overlay=%v, want the family over the caller's", overlay)
+	}
+	if base["SHARED"] != "caller" || len(base) != 2 {
+		t.Fatalf("the caller's environment was mutated: %v", base)
+	}
+	if got := workerEnvOverlay(base, nil); len(got) != 2 || got["SHARED"] != "caller" {
+		t.Fatalf("absent family changed the environment: %v", got)
+	}
+}
+
+// workerEnvToolFixture is the hc fixture with the worker's own executable
+// installed with rules and environment capture: the pre-spawn readers that
+// run the worker's tool are observed with the environment they ran in.
+func workerEnvToolFixture(t *testing.T, role, kind string, rules []fakecli.Rule) (cwd, bin string, env platform.Env, ctx *core.Config) {
+	t.Helper()
+	t.Setenv("SOHO_WORKEREXIT_TEST_PREFIX", "wx-test-")
+	root := t.TempDir()
+	cwd = filepath.Join(root, "repo")
+	state := filepath.Join(root, "state")
+	roles := filepath.Join(root, "roles")
+	bin = filepath.Join(root, "bin")
+	for _, dir := range []string{cwd, state, roles, bin, filepath.Join(root, "skill", "roles")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(roles, role+".md"), []byte("---\nkind: "+kind+"\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.InstallWithOptions(t, bin, kind, rules, fakecli.InstallOptions{CaptureEnv: []string{"CANARY_HOME"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, bin, "herdr", nil); err != nil {
+		t.Fatal(err)
+	}
+	// The spawn reaches the readers only past the Core caller read and the
+	// fresh worker's readiness answers.
+	hcRules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: "ready\n"},
+	)
+	if _, err := fakecli.Install(t, bin, "hc", hcRules); err != nil {
+		t.Fatal(err)
+	}
+	env = platform.Env{
+		"PATH": bin, "HOME": root, "TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin,
+		"SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles,
+		"SOHO_DIR": state, "SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1",
+		"SOHO_LANES": "off", "SOHO_NOWRITE": "0", "SOHO_WAIT_POLL_MS": "1",
+		"SOHO_WORKEREXIT_TEST_PREFIX": "wx-test-",
+	}
+	ctx = &core.Config{Entries: map[string]core.ConfigEntry{}}
+	return cwd, bin, env, ctx
+}
+
+// toolCallEnv returns the captured environment of the first call whose argv
+// starts with the given program words, from the fake's call log.
+func toolCallEnv(t *testing.T, bin, name string, head ...string) map[string]string {
+	t.Helper()
+	calls, err := fakecli.ReadCalls(filepath.Join(bin, name+".calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range calls {
+		if len(call.Argv) >= len(head) && strings.Join(call.Argv[:len(head)], " ") == strings.Join(head, " ") {
+			return call.Env
+		}
+	}
+	t.Fatalf("no %s call %q in the log", name, strings.Join(head, " "))
+	return nil
+}
+
+// TestWorkerEnvPreSpawnMcpAndPiProbesSeeTheFamily is the F5 sweep's three
+// further readers that run the worker's tool before the spawn: the codex MCP
+// listing, the pi MCP listing and the pi extension capability probe each run
+// in the worker's effective environment — the family over the caller's.
+func TestWorkerEnvPreSpawnMcpAndPiProbesSeeTheFamily(t *testing.T) {
+	t.Run("codex mcp list", func(t *testing.T) {
+		cwd, bin, env, ctx := workerEnvToolFixture(t, "implementer", "codex", []fakecli.Rule{
+			{Argv: []string{"mcp", "list", "--json"}, Stdout: `[]`},
+		})
+		ctx.Entries["worker_env_CANARY_HOME"] = core.ConfigEntry{Value: "/worker-home", Source: "project"}
+		spawnHcExitWithConn(t, bin, []string{"implementer", "--mcp", "none"}, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
+		if got := toolCallEnv(t, bin, "codex", "mcp", "list", "--json")["CANARY_HOME"]; got != "/worker-home" {
+			t.Fatalf("codex listing CANARY_HOME=%q, want worker.env value /worker-home", got)
+		}
+	})
+	t.Run("pi mcp list", func(t *testing.T) {
+		cwd, bin, env, ctx := workerEnvToolFixture(t, "implementer", "pi", []fakecli.Rule{
+			{Argv: []string{"mcp", "list", "--json"}, Stdout: `{"servers":[{"name":"s1"}]}`},
+		})
+		ctx.Entries["worker_env_CANARY_HOME"] = core.ConfigEntry{Value: "/worker-home", Source: "project"}
+		spawnHcExitWithConn(t, bin, []string{"implementer", "--mcp", "s1"}, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
+		if got := toolCallEnv(t, bin, "pi", "mcp", "list", "--json")["CANARY_HOME"]; got != "/worker-home" {
+			t.Fatalf("pi listing CANARY_HOME=%q, want worker.env value /worker-home", got)
+		}
+	})
+	t.Run("pi extension capability probe", func(t *testing.T) {
+		cwd, bin, env, ctx := workerEnvToolFixture(t, "implementer", "pi", []fakecli.Rule{
+			{Argv: []string{"--help"}, Stdout: "Usage: pi [options]\n  -e, --extensions <path>\n"},
+		})
+		ctx.Entries["worker_env_CANARY_HOME"] = core.ConfigEntry{Value: "/worker-home", Source: "project"}
+		spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
+		if got := toolCallEnv(t, bin, "pi", "--help")["CANARY_HOME"]; got != "/worker-home" {
+			t.Fatalf("pi --help probe CANARY_HOME=%q, want worker.env value /worker-home", got)
+		}
+	})
 }

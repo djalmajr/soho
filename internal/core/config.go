@@ -898,10 +898,14 @@ func ConfigKeyOk(key string) bool {
 	// worker.env.<NAME> (SOH-860) joins the family the config entries
 	// accept without joining the frozen listing order: the dotted spelling
 	// config set and config get receive, NAME matching the portable
-	// environment identifier grammar. The reserved names pass the key gate
-	// and are refused by their own fixed message (parseConfigSet).
+	// environment identifier grammar. The gate itself refuses a reserved
+	// name (SOH-860 F3), so every consumer of ConfigKeyOk — config get,
+	// session set, team validation, setup plan — refuses it before any
+	// value reaches a diagnostic; config set additionally speaks with the
+	// family's own fixed message (parseConfigSet).
 	if workerEnvKeyRE.MatchString(key) {
-		return true
+		name, _ := WorkerEnvNameFromKey(key)
+		return WorkerEnvNameOk(name)
 	}
 	return dottedKeyRE.MatchString(key)
 }

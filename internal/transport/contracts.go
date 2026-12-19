@@ -1133,6 +1133,14 @@ type WorkerExecRequest struct {
 	// within the call's timeout and returns its bytes; a backend that reports
 	// the outcome itself ignores it.
 	Receipt string
+	// Env, when non-empty, holds environment entries the backend merges
+	// over the worker-context environment the program runs in (SOH-860
+	// F5): the resolved worker.env family a pre-spawn reader must see at
+	// the same precedence the final start gives it — the base layer over
+	// the inherited environment. Empty adds nothing; a backend whose run
+	// has no environment channel of its own ignores it. Values never
+	// reach a diagnostic.
+	Env map[string]string
 	// Timeout bounds the run, including a backend's wait for a Receipt.
 	Timeout time.Duration
 }

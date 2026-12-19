@@ -129,6 +129,13 @@ func piKeyVariablePresent(o *spawnOptions, env platform.Env, variable string) bo
 	if value := o.launchProfile.EnvOverrides[variable]; value != "" {
 		return true
 	}
+	// SOH-860 (F5): the worker.env family is part of the worker's effective
+	// environment — the base layer under the snapshot and the profile — so
+	// a key the family configures is present whatever the Core probe below
+	// says about the inherited environment.
+	if value := o.workerEnv[variable]; value != "" {
+		return true
+	}
 	if o.loginShell != "" {
 		return true
 	}

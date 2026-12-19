@@ -68,6 +68,16 @@ import (
 // query searches the worker context's PATH as before: a harness it cannot
 // resolve leaves the outcome inconclusive.
 func grokWorkerCatalog(svc transport.Services, paneID string, owned bool, cwd, sd string, env platform.Env, loginShell string, envDrop []string, workerExe string) kinds.GrokCatalogOutcome {
+	return grokWorkerCatalogWithEnv(svc, paneID, owned, cwd, sd, env, loginShell, envDrop, workerExe, nil)
+}
+
+// grokWorkerCatalogWithEnv is the family-aware form (SOH-860 F5): workerEnv
+// are the resolved worker.env.<NAME> entries the final start gives the
+// worker, and the probe's exec request carries them so the catalog query
+// runs in the environment the worker itself will run in. The plain
+// grokWorkerCatalog delegates with no family: an absent family leaves the
+// query byte for byte as before.
+func grokWorkerCatalogWithEnv(svc transport.Services, paneID string, owned bool, cwd, sd string, env platform.Env, loginShell string, envDrop []string, workerExe string, workerEnv map[string]string) kinds.GrokCatalogOutcome {
 	if cwd == "" || sd == "" || !owned {
 		return kinds.GrokCatalogOutcome{}
 	}
@@ -123,6 +133,7 @@ func grokWorkerCatalog(svc transport.Services, paneID string, owned bool, cwd, s
 		Cwd:     cwd,
 		Argv:    argv,
 		Receipt: receipt,
+		Env:     workerEnv,
 		Timeout: grokCatalogCallTimeout(timeoutMs),
 	}, transport.Call{Timeout: grokCatalogCallTimeout(timeoutMs)})
 	return grokCatalogOutcome(rep)

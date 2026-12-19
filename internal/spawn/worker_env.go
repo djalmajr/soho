@@ -35,22 +35,66 @@ const (
 	workerEnvLegacyWarn = "spawn: worker.env is not applied on the legacy transport"
 )
 
+// gitLocalEnvVars are the repository-local Git environment variables Git
+// itself lists in `git rev-parse --local-env-vars` (read from git 2.56.1 on
+// this host; the list is hard-coded so the probe never asks a possibly
+// redirected Git for it). gitDiscoveryEnvVars adds the two discovery guards
+// the redirect class also carries: a ceiling directory or a discovery opt-out
+// in the caller's environment would move or stop the top-level probe away
+// from the worker's cwd (SOH-860 F4).
+var (
+	gitLocalEnvVars = []string{
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_CONFIG",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_COUNT",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_IMPLICIT_WORK_TREE",
+		"GIT_GRAFT_FILE",
+		"GIT_INDEX_FILE",
+		"GIT_NO_REPLACE_OBJECTS",
+		"GIT_REPLACE_REF_BASE",
+		"GIT_PREFIX",
+		"GIT_SHALLOW_FILE",
+		"GIT_COMMON_DIR",
+	}
+	gitDiscoveryEnvVars = []string{
+		"GIT_CEILING_DIRECTORIES",
+		"GIT_DISCOVERY_ACROSS_FILESYSTEM",
+	}
+)
+
+// workerEnvEntry is one resolved family member: key is the loader's stored
+// (normalized) key core.Cfg reads the value through, name is the NAME the
+// raw key carried — the file's own spelling when the loader preserved it
+// (ConfigEntry.Original), else the normalized suffix. The raw NAME is what
+// validation and the refusal message name: a file key NormalizeKey would
+// silently reshape (worker.env.FOO-BAR) is refused as written, never applied
+// under the reshaped name (SOH-860 F2).
+type workerEnvEntry struct {
+	key, name string
+}
+
 // resolveWorkerEnv resolves the worker.env.<NAME> family for this spawn and
 // returns the entries the backend must merge into the worker's environment,
-// or nil when the family is absent or not applied. A reserved or malformed
-// name, and a {repo_root} value whose worker cwd sits outside a repository,
-// end the spawn with exit 2 and a fixed message naming the key — never a
-// value — before any terminal exists. On the legacy transport the family
+// or nil when the family is absent, not applied, or carries no value. A
+// reserved or malformed name — in the file's raw spelling or the environment
+// layer's — and a {repo_root} value whose worker cwd sits outside a
+// repository end the spawn with exit 2 and a fixed message naming the key,
+// never a value, before any terminal exists. An empty value is no
+// assignment, like every other config key. On the legacy transport the family
 // cannot be applied: the spawn warns once that it is not applied and starts
 // normally. warn is the spawn's warning closure (silent on admission-only
 // runs).
 func resolveWorkerEnv(ctx *core.Config, env platform.Env, cwd string, warn func(string, *core.Config, platform.Env, string)) map[string]string {
-	names := workerEnvNames(ctx, env)
-	if len(names) == 0 {
+	entries := workerEnvEntries(ctx, env)
+	if len(entries) == 0 {
 		return nil
 	}
-	for _, name := range names {
-		if refusal := core.WorkerEnvNameRefusal(name); refusal != "" {
+	for _, entry := range entries {
+		if refusal := core.WorkerEnvNameRefusal(entry.name); refusal != "" {
 			core.DieFriction("spawn: "+refusal, 2, "", "spawn")
 		}
 	}
@@ -58,62 +102,105 @@ func resolveWorkerEnv(ctx *core.Config, env platform.Env, cwd string, warn func(
 		warn(workerEnvLegacyWarn, ctx, env, "spawn")
 		return nil
 	}
-	values := make(map[string]string, len(names))
+	values := make(map[string]string, len(entries))
 	repoRoot, repoRootChecked := "", false
-	for _, name := range names {
-		value := core.Cfg(ctx, workerEnvStoredPrefix+name, "", env)
+	for _, entry := range entries {
+		value := core.Cfg(ctx, entry.key, "", env)
+		if value == "" {
+			continue
+		}
 		if strings.Contains(value, workerEnvPlaceholder) {
 			if !repoRootChecked {
 				repoRoot, repoRootChecked = workerRepoRoot(env, cwd), true
 			}
 			if repoRoot == "" {
-				core.DieFriction("spawn: worker.env."+name+" uses {repo_root} but '"+cwd+"' is not inside a git repository", 2, "", "spawn")
+				core.DieFriction("spawn: worker.env."+entry.name+" uses {repo_root} but '"+cwd+"' is not inside a git repository", 2, "", "spawn")
 			}
 			value = strings.ReplaceAll(value, workerEnvPlaceholder, repoRoot)
 		}
-		values[name] = value
+		values[entry.name] = value
+	}
+	if len(values) == 0 {
+		return nil
 	}
 	return values
 }
 
-// workerEnvNames collects the family's NAMEs from the loaded configuration
-// entries and the environment layer, sorted so a refusal names the same key
-// on every run. An entry stored under the normalized prefix and an
-// environment variable spelled SOHO_WORKER_ENV_<NAME> are one name; the
-// value precedence stays core.Cfg's (the environment layer wins).
-func workerEnvNames(ctx *core.Config, env platform.Env) []string {
+// workerEnvEntries collects the family's members from the loaded
+// configuration entries and the environment layer, deduplicated by NAME and
+// sorted so a refusal names the same key on every run. A file entry keeps
+// the raw NAME the loader preserved in ConfigEntry.Original — the stored key
+// is already normalized and would hide a malformed spelling; an entry built
+// without an Original (a test fixture, a session value written after the
+// gate) validates its normalized suffix. The environment layer enumerates
+// like every other key: SOHO_WORKER_ENV_<NAME>, and for a name both carry
+// the environment value wins exactly as core.Cfg decides.
+func workerEnvEntries(ctx *core.Config, env platform.Env) []workerEnvEntry {
 	seen := make(map[string]bool)
-	var names []string
-	add := func(name string) {
-		if name != "" && !seen[name] {
+	var entries []workerEnvEntry
+	add := func(key, name string) {
+		if !seen[name] {
 			seen[name] = true
-			names = append(names, name)
+			entries = append(entries, workerEnvEntry{key: key, name: name})
 		}
 	}
 	if ctx != nil {
-		for key := range ctx.Entries {
-			if name, ok := strings.CutPrefix(key, workerEnvStoredPrefix); ok {
-				add(name)
+		for key, entry := range ctx.Entries {
+			stored, ok := strings.CutPrefix(key, workerEnvStoredPrefix)
+			if !ok {
+				continue
 			}
+			name := stored
+			if raw, ok := strings.CutPrefix(entry.Original, "worker.env."); ok {
+				name = raw
+			}
+			add(key, name)
 		}
 	}
 	for name := range env {
 		if rest, ok := strings.CutPrefix(name, "SOHO_WORKER_ENV_"); ok {
-			add(rest)
+			add(workerEnvStoredPrefix+rest, rest)
 		}
 	}
-	sort.Strings(names)
-	return names
+	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+	return entries
 }
 
 // workerRepoRoot returns the git top-level of the worker's cwd — the
 // repository root of the worktree the worker opens in — or "" when cwd is
-// outside a repository or git cannot answer. The resolver refuses a
-// {repo_root} value on the empty answer, before any terminal exists.
+// outside a repository or git cannot answer. Git runs with the caller's
+// environment cleaned of every repository-local variable it can be
+// redirected by (gitLocalEnvVars, gitDiscoveryEnvVars): a caller holding
+// GIT_DIR or GIT_WORK_TREE — a Git hook, a spawned subshell — must not move
+// the probe into the caller's repository (SOH-860 F4). The resolver refuses
+// a {repo_root} value on the empty answer, before any terminal exists.
 func workerRepoRoot(env platform.Env, cwd string) string {
-	result := platform.RunCli("git", []string{"-C", cwd, "rev-parse", "--show-toplevel"}, platform.RunOptions{Env: env, Cwd: cwd, TimeoutMs: 5000})
+	clean := env.Clone()
+	for _, key := range gitLocalEnvVars {
+		delete(clean, key)
+	}
+	for _, key := range gitDiscoveryEnvVars {
+		delete(clean, key)
+	}
+	result := platform.RunCli("git", []string{"-C", cwd, "rev-parse", "--show-toplevel"}, platform.RunOptions{Env: clean, Cwd: cwd, TimeoutMs: 5000})
 	if result.NotFound || result.Error != "" || result.TimedOut || result.Status == nil || *result.Status != 0 {
 		return ""
 	}
 	return strings.TrimSpace(result.Stdout)
+}
+
+// workerEnvOverlay returns env with the resolved worker.env family applied
+// over it: the family is the child environment's base layer over the
+// inherited environment, so a pre-spawn reader that runs the worker's tool
+// or reads its configuration sees the same entries the worker will receive
+// (SOH-860 F5). With no entries it returns env untouched, byte for byte.
+func workerEnvOverlay(env platform.Env, workerEnv map[string]string) platform.Env {
+	if len(workerEnv) == 0 {
+		return env
+	}
+	out := env.Clone()
+	for name, value := range workerEnv {
+		out[name] = value
+	}
+	return out
 }

@@ -197,3 +197,51 @@ func TestWorkerEnvValueGrammarHoldsTheGenericBan(t *testing.T) {
 		t.Fatalf("empty value message = %q", msg)
 	}
 }
+
+// --- correction round 1 (SOH-860 review): F3 named tests ---
+
+// TestWorkerEnvKeyGateRefusesReservedNames is F3's gate: ConfigKeyOk itself
+// refuses the family's reserved names, so every consumer of the gate —
+// config get, session set, team validation, setup plan — refuses them
+// before any value reaches a diagnostic; a malformed NAME never passes the
+// gate either.
+func TestWorkerEnvKeyGateRefusesReservedNames(t *testing.T) {
+	// Mutations: admitting the reserved name at the gate lets each consumer
+	// print the value in its own diagnostics.
+	for _, name := range []string{"PATH", "HOME", "SHELL", "USER", "TMPDIR", "SOHO_TRANSPORT", "HC_TERMINAL_ID", "HERDR_ENV", "OPENAI_API_KEY", "GITHUB_TOKEN", "DEPLOY_SECRET", "DB_PASSWORD"} {
+		if ConfigKeyOk("worker.env." + name) {
+			t.Fatalf("ConfigKeyOk admitted the reserved name worker.env.%s", name)
+		}
+	}
+	for _, key := range []string{"worker.env.foo", "worker.env.9X", "worker.env.", "worker.env"} {
+		if ConfigKeyOk(key) {
+			t.Fatalf("ConfigKeyOk admitted the malformed key %q", key)
+		}
+	}
+	for _, key := range []string{"worker.env.OPPI_OUTPUT_DIR", "worker.env.A", "worker.env._X9"} {
+		if !ConfigKeyOk(key) {
+			t.Fatalf("ConfigKeyOk refused the valid key %q", key)
+		}
+	}
+}
+
+// TestWorkerEnvSessionSetRefusesReservedName is F3's session-set side: the
+// session command refuses the reserved name with exit 2, the message names
+// the key and the rule, and never prints the supplied value.
+func TestWorkerEnvSessionSetRefusesReservedName(t *testing.T) {
+	env, repo := fixture(t)
+	ctx := LoadConfig(env, repo)
+	const secret = "FAKE-review-secret"
+	code, msg := panelExit(t, func() {
+		CmdSessionSet([]string{"worker.env.PATH", secret}, &ctx, env, repo)
+	})
+	if code != 2 {
+		t.Fatalf("session set exit = %d, want 2; message=%q", code, msg)
+	}
+	if strings.Contains(msg, secret) {
+		t.Fatalf("session set printed the supplied value: %q", msg)
+	}
+	if !strings.Contains(msg, "reserved name") {
+		t.Fatalf("session set refusal = %q, want the reserved-name rule", msg)
+	}
+}

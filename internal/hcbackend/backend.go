@@ -1696,13 +1696,25 @@ func (b *backend) ExecWorker(ctx context.Context, req transport.WorkerExecReques
 	}
 	args = append(args, "--")
 	args = append(args, req.Argv...)
+	// SOH-860 (F5): the request's environment entries (the resolved
+	// worker.env family a pre-spawn reader carries) merge over the core
+	// environment the program runs in — the base layer the final start
+	// gives the family. Empty adds nothing and the launch env is used
+	// byte for byte; the copy never mutates the client's environment.
+	runEnv := b.client.Env
+	if len(req.Env) > 0 {
+		runEnv = b.client.Env.Clone()
+		for name, value := range req.Env {
+			runEnv[name] = value
+		}
+	}
 	runCtx := ctx
 	if timeout+hcExecCallMargin > 0 {
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithTimeout(ctx, timeout+hcExecCallMargin)
 		defer cancel()
 	}
-	res := b.client.Launch(runCtx, b.client.Env, args...)
+	res := b.client.Launch(runCtx, runEnv, args...)
 	if res.NotFound {
 		return unavailable(hc.ErrNotInstalled)
 	}
