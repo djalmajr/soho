@@ -69,7 +69,8 @@ func waitPiReadyFooter(read func() string, timeoutMS int, now func() time.Time, 
 // already read decides without a new read (the SOH-685 convention). The
 // deadline passes without the footer: the worker this spawn just opened is
 // closed through the same close family as the other startup refusals, its
-// roster row is retired and the spawn exits 7; no model call is made.
+// roster row and its jail read-only sidecar are retired and the spawn
+// exits 7; no model call is made.
 func proofPiReadyStartup(svc transport.Services, o *spawnOptions, sd string, ctx *core.Config, env platform.Env) {
 	timeoutMS := core.PiReadyTimeoutMS(ctx, env)
 	if timeoutMS <= 0 {
@@ -87,7 +88,9 @@ func proofPiReadyStartup(svc transport.Services, o *spawnOptions, sd string, ctx
 	// Close the worker this spawn just opened. A failed close leaves the
 	// terminal named for inspection; a confirmed close retires the managed
 	// channel index so no record points at the dead terminal. Either way
-	// the roster row goes and the spawn exits 7 with the fixed message.
+	// the roster row and the jail read-only sidecar go — the same pair the
+	// SOH-623c fail-closed path retires — and the spawn exits 7 with the
+	// fixed message.
 	closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.pane}, transport.Call{})
 	if closed.Err != nil || !closed.Value {
 		warnHcStartup(o, env, fmt.Sprintf("spawn: could not close hc terminal %s after the readiness proof refused the start; it may still hold the name '%s'", o.pane, o.name))
@@ -95,5 +98,6 @@ func proofPiReadyStartup(svc transport.Services, o *spawnOptions, sd string, ctx
 		_ = pishutdown.DiscardLaunch(o.registryDir, o.pane)
 	}
 	core.RosterRemove(sd, o.name)
+	RemoveJailReadOnlySidecar(sd, o.name)
 	core.DieFriction(fmt.Sprintf("spawn: pi worker '%s' showed no ready footer within %d ms; the model or provider may not be answering; check models.json and the provider", o.name, timeoutMS), 7, "", "")
 }

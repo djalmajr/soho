@@ -13,6 +13,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 // SOH-779 stage b: the pi spawn readiness deadline. hc readiness reports a
@@ -303,6 +304,63 @@ func TestSoh779RefusesWhenNoFooter(t *testing.T) {
 		t.Fatalf("close calls=%v, want one kill then one rm", calls)
 	}
 	soh779AssertNoRosterRow(t, state)
+	// SOH-800: the deadline path retires the jail read-only sidecar beside
+	// the roster row, like the SOH-623c fail-closed path. The CLI cannot
+	// combine --ai-jail with a pi launch (the jail preflight refuses it
+	// before any terminal), so the proof runs here directly, through the
+	// same call spawn.go makes: the writer stages the sidecar, the refusal
+	// drops it, and the spawn still dies exit 7 with the fixed message. A
+	// worker with no sidecar exits 7 exactly as before (the run above).
+	t.Run("jail read-only sidecar removed with the roster row", func(t *testing.T) {
+		root := t.TempDir()
+		sd := filepath.Join(root, "sX")
+		if err := os.MkdirAll(sd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gate := filepath.Join(root, "gate.sh")
+		if err := os.WriteFile(gate, []byte("fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		o := &spawnOptions{
+			name:         "worker",
+			pane:         "t7",
+			cwd:          root,
+			registryDir:  root,
+			aiJail:       "wx-jail",
+			jailReadOnly: []string{gate},
+		}
+		if err := writeJailReadOnlySidecar(o, sd); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(JailReadOnlySidecarPath(sd, "worker")); err != nil {
+			t.Fatalf("sidecar not staged: %v", err)
+		}
+		ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+		env := platform.Env{"SOHO_PI_READY_TIMEOUT_MS": "200"}
+		var exit *platform.ExitError
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					e, ok := r.(*platform.ExitError)
+					if !ok {
+						panic(r)
+					}
+					exit = e
+				}
+			}()
+			proofPiReadyStartup(transport.Services{Runtime: &fakeUncertainTransport{}}, o, sd, ctx, env)
+		}()
+		if exit == nil || exit.Code != 7 {
+			t.Fatalf("exit=%+v, want the deadline refusal exit 7", exit)
+		}
+		if want := fmt.Sprintf(soh779Refusal, 200); exit.Msg != want {
+			t.Fatalf("message=%q, want exactly %q", exit.Msg, want)
+		}
+		soh623SidecarAbsent(t, sd, "worker")
+		if _, err := os.Lstat(filepath.Join(sd, "jail-readonly")); err != nil {
+			t.Fatalf("sidecar directory absent: the writer never ran, so the missing sidecar proves nothing: %v", err)
+		}
+	})
 }
 
 // TestSoh779PassesWhenFooterAppears is SOH-779 E2 (first clause): a fake pi
