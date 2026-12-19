@@ -15,8 +15,13 @@ package wait
 // carries the path's full `FileMode` bits (so special bits count), and
 // the content marker — the SHA-256 of the content read through the
 // checkout's root for a regular file, `link:` plus the link target text
-// for a symlink (never the followed file), `absent` when there is no
-// entry, or `size:<n>` over the 32 MiB bound. Paths keep their exact
+// for a symlink (never the followed file), `absent` when Lstat reports
+// the path does not exist, `unreadable:size=<n>:mtime=<ns>` when the
+// entry exists but its content could not be read (the size and
+// modification time Lstat still gives, so an edit of it still changes
+// the record — SOH-826c review round 2 F1), or the bare `unreadable`
+// when even Lstat failed for another reason and settle does not compare
+// the path, or `size:<n>` over the 32 MiB bound. Paths keep their exact
 // bytes; the validation refuses only what cannot be a repository-relative
 // path: empty, absolute, a `..` component, NUL. Settle compares the same
 // literal paths the same way and warns when the declared worktree is
@@ -37,9 +42,11 @@ package wait
 // not follow a symlink planted at the snapshot path (a temporary file,
 // renamed over the destination). Every dispatch of an edit role replaces
 // the agent's snapshot: a dispatch that records no literal path, fails
-// its Git or root reads, or cannot fit the read cap removes the previous
-// snapshot (never following a symlink at its path), so settle abstains
-// instead of reading a stale one. The snapshot is one file per agent,
+// its Git or root reads, cannot fit the read cap, or whose replacement
+// write fails at any step — the temporary create, the write, the close
+// or the rename — removes the previous snapshot (never following a
+// symlink at its path), so settle abstains instead of reading a stale
+// one (SOH-826c review round 2 F2). The snapshot is one file per agent,
 // replaced by each dispatch and removed by release; a stale snapshot
 // never matches another report path.
 
@@ -47,8 +54,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -72,6 +81,14 @@ const (
 	escapeSnapshotMaxBytes = 32 << 20
 )
 
+// escapeContentUnreadable is the content marker of an entry dispatch
+// could not read (SOH-826c review round 2 F1): bare when even Lstat
+// failed for a reason other than non-existence — settle does not
+// compare that path, so no warning ever stands on it — and with the
+// `:size=`/`:mtime=` fields below when Lstat still gave the entry, so an
+// edit of the unreadable file still changes the record.
+const escapeContentUnreadable = "unreadable"
+
 // escapeSnapshotReadCap is a variable only so a test can lower it.
 var escapeSnapshotReadCap int64 = 16 << 20
 
@@ -80,9 +97,12 @@ var escapeSnapshotReadCap int64 = 16 << 20
 // sticky bits count, and the type bits separate a symlink from the file
 // it may replace), and the content marker — the SHA-256 hex of a regular
 // file's content, `link:` plus the target text of a symlink (bounded like
-// content), `absent` when the path has no readable entry (a deletion, a
-// path that did not exist at dispatch), or `size:<n>` for content or link
-// target over the 32 MiB bound.
+// content), `absent` when Lstat reports the path does not exist (a
+// deletion, a path that did not exist at dispatch),
+// `unreadable:size=<n>:mtime=<ns>` when the entry exists but its content
+// could not be read, or the bare `unreadable` when even Lstat failed
+// (settle does not compare that path), or `size:<n>` over the 32 MiB
+// bound.
 type escapeSnapshotEntry struct {
 	Mode    string `json:"mode"`
 	Content string `json:"content"`
@@ -123,7 +143,9 @@ func EscapeSnapshotPath(sd, agent string) string {
 // items are all globs or directories (no literal path to record), a Git
 // failure, a root-open failure or a snapshot that cannot fit the read
 // cap removes any previous snapshot, so settle abstains instead of
-// reading a stale one. At most escapeSnapshotMaxPaths literal paths are
+// reading a stale one — and a replacement write that fails at any step
+// removes the previous snapshot too (SOH-826c review round 2 F2). At
+// most escapeSnapshotMaxPaths literal paths are
 // recorded; over that the snapshot carries the overflow flag and settle
 // abstains.
 func WriteEscapeSnapshot(sd, agent, role, report string, env platform.Env, extraBodies ...string) {
@@ -201,27 +223,36 @@ func removeEscapeSnapshot(sd, agent string) {
 // WriteSnapshotFile writes the snapshot bytes without following a
 // symlink planted at the snapshot path (SOH-826c [hostile]): the data
 // goes to a temporary file in the state dir and is renamed over the
-// destination — rename replaces the link itself, never its target. The
-// dispatch write and the refused-send restore both go through it, so a
-// restore can never overwrite a symlink's target either. Every failure
-// stays silent, like the rest of the snapshot write.
+// destination — rename replaces the link itself, never its target. When
+// a step of the replacement fails — the temporary create, the write, the
+// close or the rename — the previous snapshot is removed (no-follow), so
+// settle abstains instead of reading a stale one (SOH-826c review round
+// 2 F2). The removal is best effort: a state dir that forbids the write
+// forbids the removal too, and nothing can be written or removed there.
+// The dispatch write and the refused-send restore both go through it, so
+// a restore can never overwrite a symlink's target either and the same
+// rule covers both.
 func WriteSnapshotFile(sd, agent string, data []byte) {
 	tmp, err := os.CreateTemp(sd, ".escape-snapshot-"+agent+"-*.tmp")
 	if err != nil {
+		removeEscapeSnapshot(sd, agent)
 		return
 	}
 	name := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(name)
+		removeEscapeSnapshot(sd, agent)
 		return
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(name)
+		removeEscapeSnapshot(sd, agent)
 		return
 	}
 	if err := os.Rename(name, EscapeSnapshotPath(sd, agent)); err != nil {
 		_ = os.Remove(name)
+		removeEscapeSnapshot(sd, agent)
 	}
 }
 
@@ -402,18 +433,30 @@ func escapeLiteralEntries(main string, paths []string) (map[string]escapeSnapsho
 // `size:<n>` over that bound, for a symlink the `link:` prefix plus its
 // target text (bounded like content, `size:<n>` over the bound — the
 // text comes from Readlink, which never follows the link out of the
-// root), and `absent` for the content of any entry that is not there.
+// root), and `absent` only when Lstat reports the path does not exist.
+// A read failure is never `absent` (SOH-826c review round 2 F1): an
+// entry that exists but cannot be read carries `unreadable` plus what
+// Lstat still gives — `unreadable:size=<n>:mtime=<ns>` from the Lstat
+// info, never from following a link — so an edit of the unreadable file
+// still changes the record; when even Lstat fails for another reason the
+// marker is the bare `unreadable` and settle lists the path as not
+// compared.
 func escapePathState(name string, root *os.Root) (string, string) {
 	slash := filepath.FromSlash(name)
 	info, err := root.Lstat(slash)
 	if err != nil {
-		return "absent", "absent"
+		if errors.Is(err, fs.ErrNotExist) {
+			return "absent", "absent"
+		}
+		// Not existence: Lstat gives nothing to record, and the path
+		// stays not compared at settle.
+		return escapeContentUnreadable, escapeContentUnreadable
 	}
 	mode := strconv.FormatUint(uint64(info.Mode()), 8)
 	if info.Mode()&os.ModeSymlink != 0 {
 		target, err := root.Readlink(slash)
 		if err != nil {
-			return "absent", "absent"
+			return mode, escapeUnreadableMarker(info)
 		}
 		if len(target) > escapeSnapshotMaxBytes {
 			return mode, fmt.Sprintf("size:%d", len(target))
@@ -425,7 +468,9 @@ func escapePathState(name string, root *os.Root) (string, string) {
 	}
 	f, err := root.Open(slash)
 	if err != nil {
-		return mode, "absent"
+		// A write-only owned file: the mode counts, and the size and
+		// mtime keep an edit visible.
+		return mode, escapeUnreadableMarker(info)
 	}
 	defer func() { _ = f.Close() }()
 	if info.Size() > escapeSnapshotMaxBytes {
@@ -433,8 +478,17 @@ func escapePathState(name string, root *os.Root) (string, string) {
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return mode, "absent"
+		return mode, escapeUnreadableMarker(info)
 	}
 	sum := sha256.Sum256(data)
 	return mode, hex.EncodeToString(sum[:])
+}
+
+// escapeUnreadableMarker is the content marker of an entry whose content
+// could not be read but whose own state Lstat still gave: its size and
+// modification time in nanoseconds, so an edit of the unreadable file
+// still changes the record (SOH-826c review round 2 F1). Both fields
+// come from the Lstat info, never from following a link.
+func escapeUnreadableMarker(info fs.FileInfo) string {
+	return fmt.Sprintf("%s:size=%d:mtime=%d", escapeContentUnreadable, info.Size(), info.ModTime().UnixNano())
 }

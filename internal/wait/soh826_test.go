@@ -1608,3 +1608,177 @@ func TestSoh826cR1FallbackOverCapWritesNothing(t *testing.T) {
 		t.Fatalf("an overflow record over the cap must not be written, and the previous snapshot must go: %v", err)
 	}
 }
+
+// SOH-826c review round 2: the class variants of the correction brief —
+// a read failure is never `absent` (F1), and a failed replacement write
+// never leaves the previous snapshot behind (F2).
+
+// TestSoh826cR2WriteOnlyOwnedFileEditWarns is class variant F1.1: a
+// write-only owned file is recorded with its mode and the size and
+// modification time Lstat gives — never `absent` — and an edit of it
+// during the task changes that record and warns. The control is the
+// untouched file: the stable record stays quiet.
+func TestSoh826cR2WriteOnlyOwnedFileEditWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/a.go")
+	p := filepath.Join(f.main, "src", "a.go")
+	if err := os.Chmod(p, 0o200); err != nil {
+		t.Skipf("chmod 0200 is unavailable: %v", err)
+	}
+	f.dispatch(t)
+	entry := f.snapshot(t).Entries["src/a.go"]
+	cleanSum := sha256.Sum256([]byte("package src\n"))
+	if entry.Content == hex.EncodeToString(cleanSum[:]) {
+		// A root run reads the write-only file after all; the variant
+		// only exists where the read fails.
+		t.Skipf("this host reads the write-only file (root?): entry=%#v", entry)
+	}
+	info, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.Mode != "200" || entry.Content != fmt.Sprintf("unreadable:size=%d:mtime=%d", info.Size(), info.ModTime().UnixNano()) {
+		t.Fatalf("snapshot entry=%#v, want mode '200' and the Lstat size/mtime marker", entry)
+	}
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none for the untouched write-only file", got)
+	}
+	// The escape: the owner still writes the file (0200 grants write),
+	// and the recorded size and mtime change — the edit warns.
+	f.touchMain(t, "src/a.go", time.Now())
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/a.go)") {
+		t.Fatalf("warnings=%#v, want one naming the edited write-only src/a.go", got)
+	}
+}
+
+// TestSoh826cR2MissingFileStillAbsentAndCreationWarns is class variant
+// F1.2: a path Lstat reports as not existing stays the `absent` record —
+// the unreadable markers never replace it — and its creation during the
+// task warns.
+func TestSoh826cR2MissingFileStillAbsentAndCreationWarns(t *testing.T) {
+	f := soh826Repo(t)
+	f.brief(t, f.wt, "src/new.go")
+	f.dispatch(t)
+	entry := f.snapshot(t).Entries["src/new.go"]
+	if entry.Mode != "absent" || entry.Content != "absent" {
+		t.Fatalf("snapshot entry=%#v, want the absent marker for the missing path", entry)
+	}
+	f.touchMain(t, "src/new.go", time.Now())
+	got := f.settle(t, "implementer")
+	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/new.go)") {
+		t.Fatalf("warnings=%#v, want one naming the created src/new.go", got)
+	}
+}
+
+// TestSoh826cR2UnlstatablePathNotComparedNoWarning is class variant
+// F1.3: a path whose Lstat fails for a reason other than non-existence
+// (an unsearchable parent directory) records the bare `unreadable`
+// marker and is listed as not compared at settle — an edit behind it
+// earns no warning, never a false one.
+func TestSoh826cR2UnlstatablePathNotComparedNoWarning(t *testing.T) {
+	f := soh826Repo(t)
+	locked := filepath.Join(f.main, "locked")
+	if err := os.MkdirAll(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(locked, "a.go"), []byte("package src\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	f.brief(t, f.wt, "locked/a.go")
+	f.dispatch(t)
+	entry := f.snapshot(t).Entries["locked/a.go"]
+	lockedSum := sha256.Sum256([]byte("package src\n"))
+	if entry.Content == hex.EncodeToString(lockedSum[:]) {
+		// A root run reads through the locked directory after all.
+		t.Skipf("this host reads through the locked directory (root?): entry=%#v", entry)
+	}
+	if entry.Content != escapeContentUnreadable || entry.Mode != escapeContentUnreadable {
+		t.Fatalf("snapshot entry=%#v, want the bare unreadable marker for the unlstatable path", entry)
+	}
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want none for an unreadable path", got)
+	}
+	// The lock opens and the file is edited: the path was recorded
+	// unreadable, so settle does not compare it — no warning.
+	if err := os.Chmod(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.touchMain(t, "locked/a.go", time.Now())
+	if got := f.settle(t, "implementer"); len(got) != 0 {
+		t.Fatalf("warnings=%#v, want an unreadable-recorded path to stay not compared", got)
+	}
+}
+
+// TestSoh826cR2FailedReplacementRemovesPrevious is class variant F2.1:
+// a replacement write that fails at its rename step (an empty directory
+// stands where the snapshot belongs) removes what stood at the snapshot
+// path instead of leaving it behind — settle abstains, and no temporary
+// file is littered in the state dir.
+func TestSoh826cR2FailedReplacementRemovesPrevious(t *testing.T) {
+	t.Run("a failed rename removes the snapshot path", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/a.go", "src/b.go")
+		snapPath := EscapeSnapshotPath(f.sd, f.agent)
+		if err := os.Mkdir(snapPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		WriteEscapeSnapshot(f.sd, f.agent, "implementer", f.report, f.env)
+		if _, err := os.Lstat(snapPath); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("a failed replacement left something at the snapshot path: %v", err)
+		}
+		entries, err := os.ReadDir(f.sd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".escape-snapshot-") {
+				t.Fatalf("temporary snapshot file left behind: %s", e.Name())
+			}
+		}
+		f.touchMain(t, "src/a.go", time.Now())
+		if got := f.settle(t, "implementer"); len(got) != 0 {
+			t.Fatalf("warnings=%#v, want abstention after the failed replacement", got)
+		}
+	})
+	t.Run("a state dir that forbids the removal stays silent", func(t *testing.T) {
+		f := soh826Repo(t)
+		f.brief(t, f.wt, "src/a.go")
+		f.dispatch(t)
+		f.brief(t, f.wt, "src/a.go", "src/b.go")
+		if err := os.Chmod(f.sd, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(f.sd, 0o700) })
+		// The state dir forbids the temporary create, the write and the
+		// removal alike: the dispatch stays silent and leaves no
+		// temporary litter. The previous bytes can only survive, because
+		// the OS forbids their removal — nothing could be written there
+		// either — and their report path is this dispatch's, never a
+		// later one's.
+		WriteEscapeSnapshot(f.sd, f.agent, "implementer", f.report, f.env)
+		entries, err := os.ReadDir(f.sd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".escape-snapshot-") {
+				t.Fatalf("temporary snapshot file left behind: %s", e.Name())
+			}
+		}
+		// Once the dir is writable again, the next dispatch replaces the
+		// record with the full one.
+		if err := os.Chmod(f.sd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f.dispatch(t)
+		snap := f.snapshot(t)
+		if snap.Report != f.report || len(snap.Entries) != 2 {
+			t.Fatalf("snapshot=%#v, want the next dispatch to replace the record", snap)
+		}
+	})
+}

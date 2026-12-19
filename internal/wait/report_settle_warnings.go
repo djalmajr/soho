@@ -881,7 +881,12 @@ func stripCitedLineTail(token string) string {
 // comparison: each path is read directly from the main checkout through
 // its os.Root with `Lstat` semantics, the same way at dispatch and at
 // settle. A symlink compares by its own Lstat identity and target text,
-// never by the file it points at. Every Git call is bounded
+// never by the file it points at. An entry dispatch recorded with the
+// bare `unreadable` marker — even Lstat failed for it — is not compared
+// at settle (no warning for it, never a false one — SOH-826c review
+// round 2 F1); an `unreadable:size=<n>:mtime=<ns>` entry compares by the
+// size and modification time Lstat gave, so an edit of an unreadable
+// file still warns. Every Git call is bounded
 // (5 s) with the cleaned Git environment gittree.CleanGitEnv already
 // uses, and every failure — an unreadable tree, a Git error, a timeout, a
 // missing, malformed, foreign or overflowed snapshot — abstains silently:
@@ -956,6 +961,12 @@ func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.
 		if !recorded {
 			// A path the snapshot never recorded compares against
 			// nothing; the writer records every path it lists.
+			continue
+		}
+		if old.Content == escapeContentUnreadable {
+			// SOH-826c review round 2 F1: dispatch could not read this
+			// path at all — it is listed as not compared, so no
+			// warning stands on it, false or missing.
 			continue
 		}
 		mode, content := escapePathState(name, root)

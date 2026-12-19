@@ -417,3 +417,33 @@ func TestSoh826cR1RestoreDoesNotFollowSymlink(t *testing.T) {
 		t.Fatalf("snapshot=%q, want the previous task's bytes", restored)
 	}
 }
+
+// TestSoh826cR2FailedRestoreWriteLeavesNoStaleSnapshot is class variant
+// F2.2 of the SOH-826c review round 2: the refused-send restore shares
+// the writer and its rule — when the restore write fails (an empty
+// directory stands where the snapshot belongs, so the rename fails),
+// what stood at the snapshot path is removed instead of left stale, and
+// no temporary file is littered in the state dir.
+func TestSoh826cR2FailedRestoreWriteLeavesNoStaleSnapshot(t *testing.T) {
+	sd := t.TempDir()
+	snapshot := wait.EscapeSnapshotPath(sd, "worker")
+	if err := os.Mkdir(snapshot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	last := filepath.Join(sd, "last-report-worker")
+	if err := restoreTaskDispatch(sd, "worker", last, nil, nil, []byte("stale snapshot\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(snapshot); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a failed restore write left something at the snapshot path: %v", err)
+	}
+	entries, err := os.ReadDir(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".escape-snapshot-") {
+			t.Fatalf("temporary snapshot file left behind: %s", e.Name())
+		}
+	}
+}
