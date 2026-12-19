@@ -141,8 +141,10 @@ func TestSoh562ReleaseCloseWarnsAuthorWithOpenFindings(t *testing.T) {
 	addReleaseReport(t, f.state, "worker", false)
 	addReleaseReport(t, f.state, "reviewer", false)
 	r := f.run(t, "worker", "--close")
-	want := "soho: release: 'worker' holds slice 'soh562e-x' with open P0–P2 findings (F1, F2, F3) from " + reviewReport + "; keeping it lets the correction round reuse its context\n"
-	if r.code != 0 || strings.Count(r.stderr, "holds slice") != 1 || !strings.Contains(r.stderr, want) ||
+	// The warning names the last review by the ledger's slash-form report
+	// path; both sides fold with filepath.ToSlash (SOH-806).
+	want := "soho: release: 'worker' holds slice 'soh562e-x' with open P0–P2 findings (F1, F2, F3) from " + filepath.ToSlash(reviewReport) + "; keeping it lets the correction round reuse its context\n"
+	if r.code != 0 || strings.Count(r.stderr, "holds slice") != 1 || !strings.Contains(filepath.ToSlash(r.stderr), want) ||
 		!strings.Contains(r.stdout, "released worker") || core.RosterLine(f.state, "worker") != "" ||
 		len(callsTo(r.calls, "pane", "close", "p-worker")) != 1 {
 		t.Fatalf("release status=%d stdout=%q stderr=%q calls=%#v roster=%q", r.code, r.stdout, r.stderr, r.calls, core.RosterLine(f.state, "worker"))
@@ -160,8 +162,10 @@ func TestSoh562ReleaseCloseWarnsReviewerWithOpenFindings(t *testing.T) {
 	addReleaseReport(t, f.state, "worker", false)
 	addReleaseReport(t, f.state, "reviewer", false)
 	r := f.run(t, "reviewer", "--close")
-	want := "soho: release: 'reviewer' holds slice 'soh562e-x' with open P0–P2 findings (F1, F2, F3) from " + reviewReport + "; keeping it lets the correction round reuse its context\n"
-	if r.code != 0 || strings.Count(r.stderr, "holds slice") != 1 || !strings.Contains(r.stderr, want) ||
+	// The warning names the last review by the ledger's slash-form report
+	// path; both sides fold with filepath.ToSlash (SOH-806).
+	want := "soho: release: 'reviewer' holds slice 'soh562e-x' with open P0–P2 findings (F1, F2, F3) from " + filepath.ToSlash(reviewReport) + "; keeping it lets the correction round reuse its context\n"
+	if r.code != 0 || strings.Count(r.stderr, "holds slice") != 1 || !strings.Contains(filepath.ToSlash(r.stderr), want) ||
 		!strings.Contains(r.stdout, "released reviewer") || core.RosterLine(f.state, "reviewer") != "" ||
 		len(callsTo(r.calls, "pane", "close", "p-reviewer")) != 1 {
 		t.Fatalf("release status=%d stdout=%q stderr=%q calls=%#v roster=%q", r.code, r.stdout, r.stderr, r.calls, core.RosterLine(f.state, "reviewer"))
