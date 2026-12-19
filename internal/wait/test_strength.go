@@ -18,7 +18,8 @@ package wait
 // class-variant-evidence check adds entries to the existing review_responses
 // field, not a count field). The report text is worker output: the scan is
 // one bounded walk per section with fixed regexes, and the warning names at
-// most three behaviors, each bounded and control-free.
+// most three behaviors, each bounded with every control and separator rune
+// escaped.
 
 import (
 	"fmt"
@@ -101,12 +102,15 @@ func checkTestStrength(sd, agent, report, text, role string, ctx *core.Config, e
 func TestStrengthWarnings(agent, reportText, briefBody string) []ReportWarning {
 	out := []ReportWarning{}
 	section, found := testStrengthSection(reportText, "obligation mutants")
-	items, notKilled := testStrengthObligationItems(section)
+	items, notKilled, behaviors := testStrengthObligationItems(section)
 	switch {
 	case !found || items == 0:
 		out = append(out, ReportWarning{WarningTestStrengthMutants, fmt.Sprintf("report of '%s' has no killed obligation mutant under '## Obligation mutants': list each behavior's suppression mutant and the test that killed it", agent)})
-	case len(notKilled) > 0:
-		out = append(out, ReportWarning{WarningTestStrengthNotKilled, fmt.Sprintf("report of '%s' has %d obligation mutant(s) not killed under '## Obligation mutants' (%s): each behavior's suppression mutant must be killed by a named test", agent, len(notKilled), testStrengthBehaviorPreview(notKilled))})
+	case notKilled > 0:
+		// The count is items, not unique behavior names: two surviving items
+		// for one behavior are two mutants, while the preview may list each
+		// behavior once.
+		out = append(out, ReportWarning{WarningTestStrengthNotKilled, fmt.Sprintf("report of '%s' has %d obligation mutant(s) not killed under '## Obligation mutants' (%s): each behavior's suppression mutant must be killed by a named test", agent, notKilled, testStrengthBehaviorPreview(behaviors))})
 	}
 	if briefHasReviewLine(briefBody) {
 		sweep, sweepFound := testStrengthSection(reportText, "sweep")
@@ -219,25 +223,39 @@ func testStrengthSection(reportText, title string) ([]string, bool) {
 	return out, found
 }
 
-// testStrengthTitle normalizes an ATX heading title the way the files-
-// changed reader normalizes it (marks stripped, lowercased), so the section
-// match is spelling-robust but exact: "Obligation mutants" matches, "Obligation
-// mutants notes" does not.
+// testStrengthHeadingCloseRE matches the CommonMark closing sequence of an
+// ATX heading — one or more spaces or tabs and then one or more hashes at
+// the end of the title: "## Sweep ###" closes to "Sweep", while "##
+// Sweep###" carries its hashes as heading text and never matches.
+var testStrengthHeadingCloseRE = regexp.MustCompile(`[ \t]+#+$`)
+
+// testStrengthTitle normalizes an ATX heading title (marks stripped,
+// lowercased) after removing the trailing spaces and the spaced closing
+// "#" sequence CommonMark allows, so the section match is spelling-robust
+// but exact: "Obligation mutants" matches, "Obligation mutants notes" and
+// "Obligation mutants###" do not.
 func testStrengthTitle(title string) string {
-	return text.StripMarksNFD(text.JSLower(strings.TrimRight(strings.TrimSpace(title), "# \t")))
+	title = strings.TrimRight(title, " \t")
+	title = testStrengthHeadingCloseRE.ReplaceAllString(title, "")
+	title = strings.TrimRight(title, " \t")
+	return text.StripMarksNFD(text.JSLower(title))
 }
 
 // testStrengthObligationItems reads the section's item lines: the count of
 // the items of the item shape (an optional list marker, a behavior, a colon,
-// a mutation and the → arrow with a result) and the behaviors of the items
-// whose result is not killed — a result other than killed, or killed without
-// the documented tail. Lines without the item shape are not items; they are
-// what an empty or wrong-form-only section consists of.
-func testStrengthObligationItems(section []string) (items int, notKilled []string) {
-	notKilled = []string{}
+// a mutation and the → arrow with a result), the count of the items whose
+// result is not killed — an empty mutation, a result other than killed, or
+// killed without the documented tail — and the behaviors of those items,
+// each named once, in report order. Lines without the item shape are not
+// items; they are what an empty or wrong-form-only section consists of.
+func testStrengthObligationItems(section []string) (items, notKilled int, behaviors []string) {
+	behaviors = []string{}
 	seen := map[string]bool{}
 	for _, line := range section {
 		rest := strings.TrimSpace(reviewReachListPrefixRE.ReplaceAllString(line, ""))
+		// A trailing HTML comment masks to a run of NULs (reviewReachMask):
+		// the runs are the comment, not the item, and never change the parse.
+		rest = strings.TrimRight(rest, "\x00")
 		if rest == "" {
 			continue
 		}
@@ -254,17 +272,29 @@ func testStrengthObligationItems(section []string) (items int, notKilled []strin
 			continue
 		}
 		items++
+		// The mutation text between the colon and the arrow: an item with no
+		// mutation proves nothing, so its result never counts as killed.
+		mutation := strings.TrimSpace(remainder[:arrow])
 		after := strings.TrimSpace(remainder[arrow+len("→"):])
 		word, tail, _ := strings.Cut(after, " ")
-		if strings.EqualFold(word, "killed") && testStrengthKilledTailRE.MatchString(strings.TrimSpace(tail)) {
+		if mutation != "" && strings.EqualFold(word, "killed") && testStrengthKilledTailRE.MatchString(testStrengthTailText(tail)) {
 			continue
 		}
+		notKilled++
 		if !seen[behavior] {
 			seen[behavior] = true
-			notKilled = append(notKilled, behavior)
+			behaviors = append(behaviors, behavior)
 		}
 	}
-	return items, notKilled
+	return items, notKilled, behaviors
+}
+
+// testStrengthTailText cleans the tail for the killed-tail match: trailing
+// comment NULs and the stray backticks the stage 1 prompt's own outer-
+// backtick example leaves after the log parenthesis are artifacts of the
+// writing, never of the proof.
+func testStrengthTailText(tail string) string {
+	return strings.TrimRight(strings.TrimSpace(tail), " `\x00\t")
 }
 
 // testStrengthBehaviorBound is the excerpt bound one named behavior keeps:
@@ -273,7 +303,7 @@ func testStrengthObligationItems(section []string) (items int, notKilled []strin
 const testStrengthBehaviorBound = 120
 
 // testStrengthBehaviorPreview is the warning form of the behavior list: at
-// most three behaviors in report order, each control-free and bounded, with
+// most three distinct behaviors in report order, each escaped and bounded, with
 // an ellipsis when more were withheld.
 func testStrengthBehaviorPreview(behaviors []string) string {
 	shown := behaviors
@@ -292,15 +322,19 @@ func testStrengthBehaviorPreview(behaviors []string) string {
 }
 
 // testStrengthBehaviorBoundText makes one behavior printable and bounded:
-// control characters become spaces, runs of spaces collapse and the text is
-// cut at testStrengthBehaviorBound runes with an ellipsis.
+// every control and separator rune becomes its \u escape (hostile report
+// text cannot inject a line break, a separator or a direction flip into the
+// warning), runs of spaces collapse and the escaped text is cut at
+// testStrengthBehaviorBound runes with an ellipsis.
 func testStrengthBehaviorBoundText(behavior string) string {
 	var b strings.Builder
 	b.Grow(len(behavior))
 	lastSpace := false
 	for _, r := range behavior {
-		if r < 0x20 || r == 0x7f {
-			r = ' '
+		if testStrengthEscapes(r) {
+			fmt.Fprintf(&b, `\u%04x`, r)
+			lastSpace = false
+			continue
 		}
 		if r == ' ' {
 			if lastSpace {
@@ -318,6 +352,26 @@ func testStrengthBehaviorBoundText(behavior string) string {
 		out = string(runes[:testStrengthBehaviorBound]) + "…"
 	}
 	return out
+}
+
+// testStrengthEscapes reports whether a behavior rune must not reach the
+// warning raw: the C0 controls and DEL, the C1 controls (U+0085 included),
+// the line and paragraph separators U+2028 and U+2029, and the bidi controls
+// (U+061C, U+200E, U+200F, U+202A–U+202E and U+2066–U+2069).
+func testStrengthEscapes(r rune) bool {
+	switch {
+	case r < 0x20 || r == 0x7f:
+		return true
+	case r >= 0x80 && r <= 0x9f:
+		return true
+	case r == 0x061c || r == 0x200e || r == 0x200f || r == 0x2028 || r == 0x2029:
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	}
+	return false
 }
 
 // briefHasReviewLine reports whether the composed brief body carries a

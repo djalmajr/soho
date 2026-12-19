@@ -455,3 +455,260 @@ func TestStrengthMarkerOncePerReport(t *testing.T) {
 		}
 	})
 }
+
+// TestStrengthPromptItemForms covers F1.1–F1.4 and the CRLF boundary of the
+// review's prompt-item-form class: every item form the stage 1 prompt line
+// (internal/dispatch's testStrengthObligation, internal/dispatch/dispatch.go)
+// lets a worker write parses as killed when it says `killed by` a test, so
+// none gives a false warning. Every case runs the production wait path.
+func TestStrengthPromptItemForms(t *testing.T) {
+	// promptExample is the prompt's own item example verbatim, outer
+	// backticks included.
+	const promptExample = "`- <behavior>: <mutation> → killed by `<test>` (<log>)`"
+	silent := func(t *testing.T, f *metricsFixture) {
+		t.Helper()
+		out, errText, rc := f.run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d err=%q", rc, errText)
+		}
+		if !strings.Contains(out, `"status":"done"`) {
+			t.Fatalf("the settled result changed: %q", out)
+		}
+		if soh835bHasAnyTestStrengthWarning(errText) {
+			t.Fatalf("a prompt item form warned: %q", errText)
+		}
+	}
+	t.Run("F1.1: the prompt example verbatim warns nothing", func(t *testing.T) {
+		silent(t, soh835bFixture(t, soh835bReport(promptExample, ""), metricsBriefBackend))
+	})
+	t.Run("F1.2: a filled item wrapped in outer backticks warns nothing", func(t *testing.T) {
+		silent(t, soh835bFixture(t, soh835bReport("`"+soh835bKilled+"`", ""), metricsBriefBackend))
+	})
+	t.Run("F1.3: a trailing HTML comment with a space warns nothing", func(t *testing.T) {
+		silent(t, soh835bFixture(t, soh835bReport(soh835bKilled+" <!-- note -->", ""), metricsBriefBackend))
+	})
+	t.Run("F1.4: a trailing comment without a space warns nothing", func(t *testing.T) {
+		silent(t, soh835bFixture(t, soh835bReport(soh835bKilled+"<!-- note -->", ""), metricsBriefBackend))
+	})
+	t.Run("F1.3: the prompt example with a trailing comment warns nothing", func(t *testing.T) {
+		silent(t, soh835bFixture(t, soh835bReport(promptExample+" <!-- note -->", ""), metricsBriefBackend))
+	})
+	t.Run("boundary: CRLF lines with a trailing comment warn nothing", func(t *testing.T) {
+		body := "# Report\r\n\r\n## Obligation mutants\r\n\r\n" + soh835bKilled + " <!-- note -->\r\n\r\n## Items\r\n\r\n| item | state |\r\n| --- | --- |\r\n| slice | [done] |\r\n"
+		silent(t, soh835bFixture(t, body, metricsBriefBackend))
+	})
+}
+
+// TestStrengthPromptItemFormSweep is the prompt-item-form class sweep: for
+// every item shape the stage 1 prompt text allows a worker to write, the
+// parse result is listed in the report's ## Sweep table, and no form gives a
+// false warning. Every case runs the production wait path.
+func TestStrengthPromptItemFormSweep(t *testing.T) {
+	const promptItem = "- <behavior>: <mutation> → killed by `<test>` (<log>)"
+	cases := []struct {
+		name string
+		item string
+		body string
+		crlf bool
+	}{
+		{name: "verbatim prompt example with outer backticks", item: "`" + promptItem + "`"},
+		{name: "prompt example without the outer backticks", item: promptItem},
+		{name: "prompt example with a spaced trailing comment", item: "`" + promptItem + "` <!-- note -->"},
+		{name: "prompt example with an unspaced trailing comment", item: "`" + promptItem + "`<!-- note -->"},
+		{name: "filled item in the documented form", item: soh835bKilled},
+		{name: "filled item with trailing spaces", item: soh835bKilled + "   "},
+		{name: "filled item wrapped in outer backticks", item: "`" + soh835bKilled + "`"},
+		{name: "filled item with a trailing comment", item: soh835bKilled + " <!-- note -->"},
+		{name: "filled item on CRLF with a trailing comment", body: "# Report\r\n\r\n## Obligation mutants\r\n\r\n" + soh835bKilled + " <!-- note -->\r\n\r\n## Items\r\n\r\n| item | state |\r\n| --- | --- |\r\n| slice | [done] |\r\n", crlf: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := soh835bReport(tc.item, "")
+			if tc.body != "" {
+				report = tc.body
+			}
+			f := soh835bFixture(t, report, metricsBriefBackend)
+			out, errText, rc := f.run(t)
+			if rc != 0 || !strings.Contains(out, `"status":"done"`) {
+				t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+			}
+			if soh835bHasAnyTestStrengthWarning(errText) {
+				t.Fatalf("the shape %q gave a false warning: %q", tc.name, errText)
+			}
+		})
+	}
+}
+
+// TestStrengthEmptyMutationNotKilled covers F2.1 and the spaces-only
+// boundary of the empty-mutation class: an item whose mutation text between
+// the colon and the → is empty proves nothing, so it counts as not killed.
+func TestStrengthEmptyMutationNotKilled(t *testing.T) {
+	warns := func(t *testing.T, item string) {
+		t.Helper()
+		f := soh835bFixture(t, soh835bReport(item, ""), metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d err=%q", rc, errText)
+		}
+		if !strings.Contains(errText, "1 obligation mutant(s) not killed") || !strings.Contains(errText, "behavior") {
+			t.Fatalf("the empty mutation did not warn: %q", errText)
+		}
+		if strings.Contains(errText, soh835bMissingNeedle) {
+			t.Fatalf("the section has an item, so the missing warning must not fire: %q", errText)
+		}
+	}
+	t.Run("F2.1: an empty mutation is not killed", func(t *testing.T) {
+		warns(t, "- behavior: → killed by `TestProbe` (.tmp/probe.log)")
+	})
+	t.Run("boundary: a spaces-only mutation is empty", func(t *testing.T) {
+		warns(t, "- behavior:   \t → killed by `TestProbe` (.tmp/probe.log)")
+	})
+	t.Run("control: an empty mutation without a tail also warns", func(t *testing.T) {
+		warns(t, "- behavior: → killed")
+	})
+}
+
+// TestStrengthNotKilledCountsItems covers F3.1 of the duplicate-count class:
+// the not-killed count counts items, not unique behavior names, while the
+// preview may list each behavior once.
+func TestStrengthNotKilledCountsItems(t *testing.T) {
+	t.Run("F3.1: two surviving items for one behavior count 2", func(t *testing.T) {
+		mutants := "- shared behavior: first mutation → survived\n- shared behavior: second mutation → survived"
+		f := soh835bFixture(t, soh835bReport(mutants, ""), metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 || !strings.Contains(errText, "2 obligation mutant(s) not killed") {
+			t.Fatalf("rc=%d err=%q", rc, errText)
+		}
+		if got := strings.Count(errText, "shared behavior"); got != 1 {
+			t.Fatalf("the preview does not name the behavior once: %d in %q", got, errText)
+		}
+	})
+	t.Run("a killed and a surviving item for one behavior count 1", func(t *testing.T) {
+		mutants := "- shared behavior: first mutation → killed by `TestProbe` (.tmp/probe.log)\n- shared behavior: second mutation → survived"
+		f := soh835bFixture(t, soh835bReport(mutants, ""), metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 || !strings.Contains(errText, "1 obligation mutant(s) not killed") {
+			t.Fatalf("rc=%d err=%q", rc, errText)
+		}
+	})
+	t.Run("control: two surviving behaviors count 2 and both are named", func(t *testing.T) {
+		mutants := "- behavior one: first mutation → survived\n- behavior two: second mutation → survived"
+		f := soh835bFixture(t, soh835bReport(mutants, ""), metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 || !strings.Contains(errText, "2 obligation mutant(s) not killed") {
+			t.Fatalf("rc=%d err=%q", rc, errText)
+		}
+		if !strings.Contains(errText, "behavior one") || !strings.Contains(errText, "behavior two") {
+			t.Fatalf("the behaviors are not named: %q", errText)
+		}
+	})
+}
+
+// TestStrengthBehaviorEscapes covers F4.1–F4.3 of the control-injection
+// class: U+2028, U+0085 and a bidi control in a behavior name are escaped in
+// the production warning, never emitted raw.
+func TestStrengthBehaviorEscapes(t *testing.T) {
+	escaped := func(t *testing.T, name, needle, raw string) {
+		t.Helper()
+		f := soh835bFixture(t, soh835bReport("- "+name+": mutation → survived", ""), metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d err=%q", rc, errText)
+		}
+		if !strings.Contains(errText, "1 obligation mutant(s) not killed") {
+			t.Fatalf("the surviving item did not warn: %q", errText)
+		}
+		if !strings.Contains(errText, needle) {
+			t.Fatalf("the control is not escaped as %q: %q", needle, errText)
+		}
+		if strings.Contains(errText, raw) {
+			t.Fatalf("the control reached stderr raw: %q", errText)
+		}
+	}
+	t.Run("F4.1: U+2028 is escaped", func(t *testing.T) {
+		escaped(t, "bad\u2028behavior", `\u2028`, "\u2028")
+	})
+	t.Run("F4.2: U+0085 is escaped", func(t *testing.T) {
+		escaped(t, "bad\u0085behavior", `\u0085`, "\u0085")
+	})
+	t.Run("F4.3: a bidi control is escaped", func(t *testing.T) {
+		escaped(t, "bad\u202ebehavior", `\u202e`, "\u202e")
+	})
+}
+
+// TestStrengthBehaviorBoundTextEscapes is the table test of the behavior
+// preview escape: every control and separator class becomes its \u escape,
+// spaces still collapse and ordinary text stays verbatim. The oracle is the
+// settled class list of the review (C0, DEL, C1 including U+0085, U+2028,
+// U+2029, the bidi controls), not the implementation.
+func TestStrengthBehaviorBoundTextEscapes(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"a\x00b", `a\u0000b`},
+		{"a\tb", `a\u0009b`},
+		{"a\x1fb", `a\u001fb`},
+		{"a\x7fb", `a\u007fb`},
+		{"a\u0085b", `a\u0085b`},
+		{"a\u009fb", `a\u009fb`},
+		{"a\u2028b", `a\u2028b`},
+		{"a\u2029b", `a\u2029b`},
+		{"a\u202eb", `a\u202eb`},
+		{"a\u2066b", `a\u2066b`},
+		{"a\u061cb", `a\u061cb`},
+		{"a\u200eb", `a\u200eb`},
+		{"a  b", "a b"},
+		{"ação", "ação"},
+	}
+	for _, tc := range cases {
+		if got := testStrengthBehaviorBoundText(tc.in); got != tc.want {
+			t.Errorf("testStrengthBehaviorBoundText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestStrengthHeadingClosingHashes covers F5.1 and F5.2 of the
+// heading-normalization class: only the CommonMark spaced closing "#"
+// sequence is stripped, so "## Obligation mutants###" is not the documented
+// section and "## Obligation mutants ##" is.
+func TestStrengthHeadingClosingHashes(t *testing.T) {
+	t.Run("F5.1: adjacent closing hashes are heading text", func(t *testing.T) {
+		f := soh835bFixture(t, "# Report\n\n## Obligation mutants###\n\n"+soh835bKilled+"\n\n## Items\n\n| item | state |\n| --- | --- |\n| slice | [done] |\n", metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 || !strings.Contains(errText, soh835bMissingNeedle) {
+			t.Fatalf("a malformed heading silenced the check: rc=%d err=%q", rc, errText)
+		}
+	})
+	t.Run("F5.2: a spaced closing sequence closes the heading", func(t *testing.T) {
+		f := soh835bFixture(t, "# Report\n\n## Obligation mutants ##\n\n"+soh835bKilled+"\n\n## Items\n\n| item | state |\n| --- | --- |\n| slice | [done] |\n", metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 || soh835bHasAnyTestStrengthWarning(errText) {
+			t.Fatalf("the spaced closing sequence did not match: rc=%d err=%q", rc, errText)
+		}
+	})
+	t.Run("F5.2: a spaced triple closing sequence closes the heading", func(t *testing.T) {
+		f := soh835bFixture(t, "# Report\n\n## Obligation mutants   ###\n\n"+soh835bKilled+"\n\n## Items\n\n| item | state |\n| --- | --- |\n| slice | [done] |\n", metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 || soh835bHasAnyTestStrengthWarning(errText) {
+			t.Fatalf("the spaced triple closing sequence did not match: rc=%d err=%q", rc, errText)
+		}
+	})
+	t.Run("control: the lowercase heading still matches", func(t *testing.T) {
+		f := soh835bFixture(t, "# Report\n\n## obligation mutants\n\n"+soh835bKilled+"\n\n## Items\n\n| item | state |\n| --- | --- |\n| slice | [done] |\n", metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 || soh835bHasAnyTestStrengthWarning(errText) {
+			t.Fatalf("the lowercase heading did not match: rc=%d err=%q", rc, errText)
+		}
+	})
+	t.Run("the same rule holds for the Sweep heading", func(t *testing.T) {
+		brief, _ := soh835bReviewFixture(t)
+		f := soh835bFixture(t, "# Report\n\n## Obligation mutants\n\n"+soh835bKilled+"\n\n## Sweep ###\n\n- covered\n", brief)
+		_, errText, rc := f.run(t)
+		if rc != 0 || strings.Contains(errText, soh835bSweepNeedle) {
+			t.Fatalf("the spaced closing Sweep heading warned: rc=%d err=%q", rc, errText)
+		}
+		f = soh835bFixture(t, "# Report\n\n## Obligation mutants\n\n"+soh835bKilled+"\n\n## Sweep###\n\n- covered\n", brief)
+		_, errText, rc = f.run(t)
+		if rc != 0 || !strings.Contains(errText, soh835bSweepNeedle) {
+			t.Fatalf("the adjacent-hash Sweep heading silenced the warning: rc=%d err=%q", rc, errText)
+		}
+	})
+}
