@@ -52,7 +52,7 @@ canon() {
   cur=$(cd -P "$pre" 2>/dev/null && pwd -P) || return 1
   joined="$cur$rest"
   while [ -L "$joined" ] && [ "$hops" -lt 32 ]; do
-    target=$(readlink "$joined") || return 1
+    target=$(/usr/bin/readlink "$joined") || return 1
     case "$target" in
       /*) joined=$target ;;
       *) joined="$(dirname "$joined")/$target" ;;
@@ -78,7 +78,7 @@ under() {
 refuse_escape() {
   local p=$1 what=$2 resolved
   if [ -L "$p" ]; then
-    refuse "$what is a symlink: $p -> $(readlink "$p")"
+    refuse "$what is a symlink: $p -> $(/usr/bin/readlink "$p")"
   fi
   [ -e "$p" ] || return 0
   resolved=$(canon "$p") || refuse "$what cannot be resolved: $p"
@@ -115,8 +115,8 @@ refuse_escape "$app_dir" "the app directory"
 refuse_escape "$home_dir" "the home directory"
 
 if [ -L "$link" ]; then
-  if [ "$(readlink "$link")" != "$home_dir" ]; then
-    refuse "$link links to $(readlink "$link"), not $home_dir"
+  if [ "$(/usr/bin/readlink "$link")" != "$home_dir" ]; then
+    refuse "$link links to $(/usr/bin/readlink "$link"), not $home_dir"
   fi
   resolved=$(cd "$link" 2>/dev/null && pwd -P) || refuse "$link does not resolve"
   under "$resolved" "$expected_sandbox" || refuse "$link resolves to $resolved, outside $expected_sandbox"
@@ -157,7 +157,7 @@ refuse_escape "$macos_dir/Herdr.real" "the real binary"
 # It is written to a temporary file in the same directory and renamed, so the
 # executable path is never a partially written file and never a link.
 if [ ! -f "$macos_dir/Herdr" ] || ! head -1 "$macos_dir/Herdr" | grep -qx '#!/bin/bash'; then
-  shim=$(mktemp "$macos_dir/.Herdr.shim.XXXXXX")
+  shim=$(/usr/bin/mktemp "$macos_dir/.Herdr.shim.XXXXXX")
   cat > "$shim" <<'SHIM'
 #!/bin/bash
 # Test copy only: drop the engine's -ApplePersistenceIgnoreState pair and

@@ -14,6 +14,8 @@ LSOF=/usr/sbin/lsof
 ID=/usr/bin/id
 DSCL=/usr/bin/dscl
 SHASUM=/usr/bin/shasum
+MKTEMP=/usr/bin/mktemp
+READLINK=/usr/bin/readlink
 
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$(cd "$here/.." && pwd -P)
@@ -61,7 +63,7 @@ canon() {
   cur=$(cd -P "$pre" 2>/dev/null && pwd -P) || return 1
   joined="$cur$rest"
   while [ -L "$joined" ] && [ "$hops" -lt 32 ]; do
-    target=$(readlink "$joined") || return 1
+    target=$("$READLINK" "$joined") || return 1
     case "$target" in
       /*) joined=$target ;;
       *) joined="$(dirname "$joined")/$target" ;;
@@ -131,7 +133,7 @@ core_name() {
 # missing lsof is a failure, never a proof.
 lsof_paths() {
   local file=$1 pid=$2 child="" waited=0 status=0
-  lsof -p "$pid" -Fn > "$file" 2>/dev/null &
+  "$LSOF" -p "$pid" -Fn > "$file" 2>/dev/null &
   child=$!
   while kill -0 "$child" 2>/dev/null; do
     if [ "$waited" -ge "$proof_deadline" ]; then
@@ -261,7 +263,7 @@ stop_copy_core() {
       ;;
   esac
 
-  file=$(mktemp "$tmp_canon/lsof.XXXXXX") || {
+  file=$("$MKTEMP" "$tmp_canon/lsof.XXXXXX") || {
     echo "post: refused - the proof file cannot be created under $tmp_canon" >&2
     return 1
   }
@@ -348,6 +350,64 @@ stop_copy_core() {
     waited=$((waited + 1))
   done
   echo "post: stopped core $candidate"
+  stopped_pid=$candidate
+  return 0
+}
+
+# After the cleanup, one more bounded look: a core of this run that started
+# after the final pass (review round 3, F7) is never signalled, only reported,
+# and it fails the run. The pids from before the suite and the one just stopped
+# are not this run's leftovers.
+# Whether a pid holds a file under this run's canonical home: 0 yes, 1 no,
+# 2 when its files cannot be read.
+holds_home() {
+  local pid=$1 file line path resolved found=1
+  file=$("$MKTEMP" "$tmp_canon/lsof.XXXXXX") || return 2
+  if ! lsof_paths "$file" "$pid" 2>/dev/null; then
+    rm -f "$file"
+    return 2
+  fi
+  while IFS= read -r line; do
+    case "$line" in n/*) path=${line#n} ;; *) continue ;; esac
+    resolved=$(canon "$path") || continue
+    if under "$resolved" "$home_canon"; then found=0; break; fi
+  done < "$file"
+  rm -f "$file"
+  return $found
+}
+
+recheck_deadline=5
+recheck_no_new_core() {
+  local before=" $cores_before " now pid state round=0 status
+  while [ "$round" -le "$recheck_deadline" ]; do
+    now=$(core_pids)
+    status=$?
+    if [ "$status" -gt 1 ]; then
+      echo "post: failed - pgrep failed on the final recheck (status $status)" >&2
+      return 1
+    fi
+    for pid in $now; do
+      case "$before" in *" $pid "*) continue ;; esac
+      [ "$pid" = "$stopped_pid" ] && continue
+      state=$(pid_state "$pid")
+      [ "$state" = gone ] && continue
+      # Every hc command line of any agent on the host is a herdr-core process
+      # too: only one that holds state under this run's home is a leftover.
+      holds_home "$pid"
+      case $? in
+        1) continue ;;
+        2)
+          [ "$(pid_state "$pid")" = gone ] && continue
+          echo "post: failed - the files of herdr-core $pid cannot be read on the final recheck" >&2
+          return 1
+          ;;
+      esac
+      echo "post: failed - herdr-core $pid of this run started after the cleanup and is still running; nothing stopped" >&2
+      return 1
+    done
+    sleep 1
+    round=$((round + 1))
+  done
   return 0
 }
 
@@ -357,8 +417,8 @@ check_link() {
     echo "post: refused - $link is not a symlink to $home_dir" >&2
     return 1
   fi
-  if [ "$(readlink "$link")" != "$home_dir" ]; then
-    echo "post: refused - $link links to $(readlink "$link"), not $home_dir" >&2
+  if [ "$("$READLINK" "$link")" != "$home_dir" ]; then
+    echo "post: refused - $link links to $("$READLINK" "$link"), not $home_dir" >&2
     return 1
   fi
   resolved=$(canon "$link") || {
@@ -372,7 +432,7 @@ check_link() {
   return 0
 }
 
-for tool in "$PGREP" "$PS" "$LSOF" "$ID" "$DSCL" "$SHASUM"; do
+for tool in "$PGREP" "$PS" "$LSOF" "$ID" "$DSCL" "$SHASUM" "$MKTEMP" "$READLINK"; do
   [ -x "$tool" ] || refuse_run "$tool is missing"
 done
 
@@ -424,11 +484,12 @@ fi
 # The cleanup also runs when the run is interrupted, and a leaked core is a
 # failure of its own: it turns a green run red, and never hides a red one.
 cleaned=0
+stopped_pid=""
 on_exit() {
   local code=$?
   if [ "$cleaned" = 1 ]; then exit "$code"; fi
   cleaned=1
-  if ! stop_copy_core; then
+  if ! stop_copy_core || ! recheck_no_new_core; then
     if [ "$code" -eq 0 ]; then exit 1; fi
   fi
   exit "$code"
