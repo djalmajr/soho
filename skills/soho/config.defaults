@@ -186,9 +186,11 @@ brief_lint_placeholders=
 # brief_max_owned_dirs distinct directories; over either limit dispatch
 # warns once naming the counts, the limits and the domain rule and still
 # dispatches (any brief_lint value but off), unless the brief has one
-# 'Slice size: large — <reason>' line outside fenced code, which silences
-# the warning and records its reason; a declared exception with no reason
-# is a malformed line (warn warns, strict refuses). Positive integers.
+# 'Slice size: large — <reason>' line outside fenced code, which records
+# its reason and gives a shorter warning without the domain rule; a
+# correction brief with a Review: line warns with its own line. A declared
+# exception with no reason is a malformed line (warn warns, strict
+# refuses). Positive integers.
 brief_max_owned=8
 brief_max_owned_dirs=3
 
