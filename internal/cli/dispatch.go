@@ -4925,12 +4925,20 @@ func splitRunArgs(argv []string) ([]string, []string, bool) {
 			dispatchArgs = append(dispatchArgs, a, argv[i+1])
 			i++
 		case "--format":
-			// SOH-797: a dispatch flag — forwarded verbatim and validated
-			// there, once before any effect (newDispatchWriter); a missing
-			// value exits 2 here, before the spawn, like the other value
-			// flags.
-			if i+1 >= len(argv) {
+			// SOH-797: a dispatch flag — forwarded once the value passes
+			// the two refusals below; dispatch validates it again there
+			// (newDispatchWriter), once before any dispatch effect. A
+			// missing value exits 2 here, before the spawn, like the
+			// other value flags. A following token that starts with "-"
+			// (including "--") is a missing value, and the value is
+			// checked here with dispatch's own message, so a missing or
+			// invalid value dies before the spawn leaves a worker behind
+			// (correction round 1, F1).
+			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "-") {
 				core.DieFriction("run: --format expects a value", 2, frictionLogPath, "run")
+			}
+			if argv[i+1] != "concise" && argv[i+1] != "detailed" {
+				core.DieFriction("dispatch: --format must be concise or detailed", 2, frictionLogPath, "dispatch")
 			}
 			dispatchArgs = append(dispatchArgs, a, argv[i+1])
 			i++
