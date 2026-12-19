@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/djalmajr/soho/internal/testutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -905,7 +906,7 @@ func runFakehc(t *testing.T, bin, logPath string, stdin string, argv ...string) 
 	t.Helper()
 	cmd := exec.Command(bin, argv...)
 	cmd.Dir = t.TempDir()
-	cmd.Env = append(os.Environ(), "FAKEHC_LOG="+logPath)
+	cmd.Env = append(testutil.CleanEnv(t), "FAKEHC_LOG="+logPath)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -1333,8 +1334,9 @@ func TestReferenceDecoderInterop(t *testing.T) {
 	if err := os.WriteFile(script, []byte(interopScript), 0o600); err != nil {
 		t.Fatalf("write interop script: %v", err)
 	}
-	env := make([]string, 0, len(os.Environ()))
-	for _, kv := range os.Environ() {
+	clean := testutil.CleanEnv(t)
+	env := make([]string, 0, len(clean))
+	for _, kv := range clean {
 		name, _, _ := strings.Cut(kv, "=")
 		if name == "TEAR_CHANNEL_FDS" || name == "TEAR_CHANNEL_ADDR" {
 			continue
