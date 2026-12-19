@@ -165,12 +165,40 @@ func TestFakehcWakeChildLifecycle(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout, `"state":"finished"`) {
 		t.Fatalf("kill exited %d stdout %q", code, stdout)
 	}
+	// F1.1: get on the killed fictional worker answers the finished record —
+	// the real hc answers an ended terminal as ended, never as live (SOH-823
+	// stage 4 correction, F1).
+	code, stdout, _ = runFakehcCore(t, bin, log, core, "", "get", "soh823-w9", "--json")
+	if code != 0 || !strings.Contains(stdout, `"state":"finished"`) {
+		t.Fatalf("get after kill exited %d stdout %q, want the finished record", code, stdout)
+	}
+	if strings.Contains(stdout, `"state":"live"`) {
+		t.Fatalf("get after kill = %q, want finished, never live", stdout)
+	}
+	// F1.3: ls after kill still lists the record, finished.
+	_, stdout, _ = runFakehcCore(t, bin, log, core, "", "ls", "--json")
+	if !strings.Contains(stdout, "soh823-w9") || !strings.Contains(stdout, `"state":"finished"`) {
+		t.Fatalf("ls after kill = %q, want the finished record listed", stdout)
+	}
 	code, _, _ = runFakehcCore(t, bin, log, core, "", "rm", "soh823-w9", "--json")
 	if code != 0 {
 		t.Fatalf("rm exited %d, want 0 with the record present", code)
 	}
 	if _, ok := coreRecordOf(core, "soh823-w9"); ok {
 		t.Fatal("the fictional record survived rm")
+	}
+	// F1.2: the removed registered name answers the real hc's not-found —
+	// the client observes gone, never a worker still live (internal/hcbackend
+	// backend.go Get: notFound maps to State "gone").
+	code, _, _ = runFakehcCore(t, bin, log, core, "", "get", "soh823-w9", "--json")
+	if code != 3 {
+		t.Fatalf("get after rm exited %d, want 3 (not-found)", code)
+	}
+	// A name this core never registered keeps the stage-1 fallback even under
+	// the knob: the tombstone belongs to the removed registration alone.
+	code, stdout, _ = runFakehcCore(t, bin, log, core, "", "get", "soh823-unregistered", "--json")
+	if code != 0 || !strings.Contains(stdout, `"argv":["pi"`) || !strings.Contains(stdout, `"state":"live"`) {
+		t.Fatalf("get of an unregistered name = %d %q, want the stage-1 fallback", code, stdout)
 	}
 	// kill ends the child: the answer is the finished record, and the
 	// supervisor leaves the finished record and its exit note behind.
@@ -250,6 +278,20 @@ func TestFakehcWakeShapeNeedsCoreDir(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "fakehc-no-core-dir") {
 		t.Fatalf("answer = %q, want the no-core-dir error", stdout)
+	}
+}
+
+// TestFakehcUnregisteredGetFallback holds the stage-1 stateless answer with
+// the knob off (F1.4): a name the core holds no record for answers the
+// fictional live worker record — the shape the roster, wake and settle models
+// were built against — untouched by the registered-name corrections.
+func TestFakehcUnregisteredGetFallback(t *testing.T) {
+	bin := buildFakehc(t)
+	log := filepath.Join(t.TempDir(), "fakehc.log")
+	core := t.TempDir()
+	code, stdout, _ := runFakehcCore(t, bin, log, core, "", "get", "soh823-w9", "--json")
+	if code != 0 || !strings.Contains(stdout, `"argv":["pi"`) || !strings.Contains(stdout, `"state":"live"`) || !strings.Contains(stdout, `"reported":true`) {
+		t.Fatalf("get with no record = %d %q, want the stage-1 fictional live worker record", code, stdout)
 	}
 }
 

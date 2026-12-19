@@ -56,6 +56,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -96,6 +97,7 @@ type systemGuardEvent struct {
 	Owner              string
 	Name               string
 	Close              bool
+	Exit               int
 	OtherWorkersBefore []string
 	OtherWorkersAfter  []string
 	OtherWakesBefore   []string
@@ -118,10 +120,24 @@ type systemSettleEvent struct {
 // released w3, B spawned w3) is two agents — a wake child reads its own
 // owner's session, so its end follows the owner's pointers alone.
 type systemModel struct {
-	callers      [2]*systemCaller
-	wake         *wakeModel
-	guards       []systemGuardEvent
-	settles      []systemSettleEvent
+	callers [2]*systemCaller
+	wake    *wakeModel
+	guards  []systemGuardEvent
+	settles []systemSettleEvent
+	// retiredWakes holds the retired wakes aside: their records still stand
+	// in the session's wakes/ until the owner's next arm, and the product's
+	// carry reads them — the expectation must include their pending agents
+	// exactly like the product does, while checkWake's child list (the live
+	// wakes) no longer holds them.
+	retiredWakes []wakeRec
+	// retired keys "owner\x00wake name": the wakes whose child ended on a
+	// verified gone release (the worker's terminal closed, the record
+	// finished with its note). The record stays in the session's wakes/
+	// until the owner's next arm, and both the model and the observe drop
+	// it from there on. The key carries the owner: the same wake name in
+	// two sessions is two wakes, and a re-arm of the name lifts the key —
+	// the new generation is never dropped.
+	retired      map[string]bool
 	fired        []systemFiredWake
 	firedCarries int
 	pointered    map[string]map[string]bool
@@ -137,6 +153,7 @@ func newSystemModel(wake *wakeModel, stateDirA, stateDirB string) *systemModel {
 		wake:      wake,
 		pointered: map[string]map[string]bool{},
 		reported:  map[string]map[string]bool{},
+		retired:   map[string]bool{},
 	}
 }
 
@@ -150,6 +167,53 @@ func (m *systemModel) pointeredOf(owner, agent string) bool {
 // report (monotonic: a release after the end does not un-end it).
 func (m *systemModel) reportedOf(owner, agent string) bool {
 	return m.reported[owner][agent]
+}
+
+// goneRelease reports whether the model released one of the wake's watched
+// agents with --close (exit 0) as the wake's owner: the worker's terminal is
+// gone, so the wake child's wait observes it gone and ends — a legitimate
+// end, the real product's answer when a released worker had a watcher.
+func (m *systemModel) goneRelease(w wakeRec) bool {
+	for _, g := range m.guards {
+		if g.Op != "release" || !g.Close || g.Exit != 0 || g.Owner != w.Owner {
+			continue
+		}
+		if slices.Contains(w.Agents, g.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// retiredKey is the retired map's key: the wake's owner and name.
+func retiredKey(owner, name string) string { return owner + "\x00" + name }
+
+// retireGone retires the wakes whose child ended on a verified gone release:
+// the fake core holds the finished record with its exit note. The record
+// stays in the session's wakes/ until the owner's next arm; the model and the
+// observe both drop it, so the check holds the gone end and nothing else — a
+// finished child with no verified gone release stays in the list, and
+// checkWake's child-ends-when-settled fails on it. A child that has not
+// ended yet stays too (the pointer is gone by then, so "live" holds).
+func (t *trial) retireGone() {
+	m := t.system
+	if m == nil {
+		return
+	}
+	kept := []wakeRec{}
+	for _, w := range m.wake.wakes {
+		if m.retired[retiredKey(w.Owner, w.Name)] {
+			continue
+		}
+		rec, ok := coreRecordOf(t.coreDir, w.Name)
+		if !ok || rec.State != "finished" || !noteExists(t.coreDir, w.Name) || !m.goneRelease(w) {
+			kept = append(kept, w)
+			continue
+		}
+		m.retired[retiredKey(w.Owner, w.Name)] = true
+		m.retiredWakes = append(m.retiredWakes, w)
+	}
+	m.wake.wakes = kept
 }
 
 // pointerView is one caller's pointers as the flat map a wake expectation
@@ -181,10 +245,19 @@ func (m *systemModel) other(terminal string) *systemCaller {
 	return m.callers[0]
 }
 
-// ownerWakes names the wakes one caller owns, in model order.
+// ownerWakes names the wakes one caller owns, in model order: the wakes in
+// the model plus the caller's retired gone-end wakes — their records still
+// stand in the session's wakes/ until the owner's next arm, and the
+// product's carry reads them, so the expectation they feed carries their
+// pending agents exactly like the product does.
 func (m *systemModel) ownerWakes(owner string) []wakeRec {
 	out := []wakeRec{}
 	for _, w := range m.wake.wakes {
+		if w.Owner == owner {
+			out = append(out, w)
+		}
+	}
+	for _, w := range m.retiredWakes {
 		if w.Owner == owner {
 			out = append(out, w)
 		}
@@ -343,6 +416,7 @@ func (a systemAction) owner() string {
 func (t *trial) systemAct(id int, a systemAction) (*Reply, error) {
 	t.logTrialEvent("act", map[string]any{"action": a, "wakes": t.wake.wakes, "live": t.system.liveNames()})
 	t.system.recordFired(t.coreDir, t.wake.wakes)
+	t.retireGone()
 	switch a.Op {
 	case "spawn":
 		return t.systemSpawn(id, a)
@@ -429,7 +503,15 @@ func (t *trial) systemRelease(id int, a systemAction) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
+	if code == 0 && a.Close {
+		// The closed worker is gone: every wake watching it ends on the gone
+		// observation. Wait, bounded, for the ends — the trial's next act must
+		// not race a child turning finished mid-window (the guards read both
+		// sides around the act).
+		t.waitGoneEnds(a.Name)
+	}
 	guard.OtherWorkersAfter, guard.OtherWakesAfter = t.otherLiveSet(a.owner())
+	guard.Exit = code
 	t.system.guards = append(t.system.guards, guard)
 	if code == 0 {
 		c.released = append(c.released, a.Name)
@@ -500,6 +582,7 @@ func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
 	}
 	t.wake.events = append(t.wake.events, event)
 	guard.OtherWorkersAfter, guard.OtherWakesAfter = t.otherLiveSet(a.owner())
+	guard.Exit = code
 	t.system.guards = append(t.system.guards, guard)
 	// The reconciliation this caller's arm runs over the model: a plain arm
 	// stops the caller's previous wakes and drops the caller's own fired
@@ -514,7 +597,20 @@ func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
 		})
 		if kind == "armed" {
 			t.wake.wakes = append(t.wake.wakes, wakeRec{Name: name, Agents: agents, Owner: a.owner(), Any: a.Any, Carried: carried})
+			// The name is a new generation: a gone-end retirement of the old
+			// wake never drops this record (the observe filters by the key),
+			// and the old wake's carry obligation ends with its replaced
+			// record — the new one is in the model.
+			delete(t.system.retired, retiredKey(a.owner(), name))
 		}
+		// Every path past the listing drops the caller's fired records: the
+		// retired gone-end wakes stand in the session's wakes/ as fired
+		// records, and this arm read and dropped them — the carry they fed was
+		// expected above, from the records still on disk (roster and
+		// already-complete filters included), exactly as the product read them.
+		t.system.retiredWakes = slices.DeleteFunc(t.system.retiredWakes, func(w wakeRec) bool {
+			return w.Owner == a.owner()
+		})
 	}
 	if kind == "armed" && !a.Add && firedCarryReached(carried, t.system.fired, a.owner()) {
 		t.system.firedCarries++
@@ -584,6 +680,29 @@ func (t *trial) otherLiveSet(owner string) (workers, wakes []string) {
 	sort.Strings(workers)
 	sort.Strings(wakes)
 	return workers, wakes
+}
+
+// waitGoneEnds blocks, bounded, until every wake watching one agent holds a
+// finished record in the fake core: the gone end is the child's wait
+// observing the removed worker, and the record turns finished a poll later.
+func (t *trial) waitGoneEnds(agent string) {
+	deadline := time.Now().Add(wakeChildExitWait)
+	for {
+		pending := false
+		for _, w := range t.wake.wakes {
+			if !slices.Contains(w.Agents, agent) {
+				continue
+			}
+			rec, ok := coreRecordOf(t.coreDir, w.Name)
+			if !ok || rec.State != "finished" {
+				pending = true
+			}
+		}
+		if !pending || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(wakeChildPoll)
+	}
 }
 
 // systemReport writes one worker's report the way its owner caller's worker
@@ -801,6 +920,7 @@ func (t *trial) systemChoices() []any {
 // wake-owners sidecar) over the one fake core. No wall-clock field rides
 // along, so --twice stays deterministic.
 func (t *trial) systemObserve() (*wakeSnap, error) {
+	t.retireGone()
 	rosterA, err := rosterIn(t.stateDir)
 	if err != nil {
 		return nil, err
@@ -824,6 +944,14 @@ func (t *trial) systemObserve() (*wakeSnap, error) {
 		}
 		for _, entry := range entries {
 			if entry.IsDir() {
+				continue
+			}
+			if t.system.retired[retiredKey(c.terminal, entry.Name())] {
+				// The gone-ended wake the model retired: the record stands in
+				// the session until the owner's next arm, and the observe
+				// drops it with the model's own list (wake-records-match
+				// holds both sides). The key carries the session: another
+				// caller's same-named wake is not this retirement's.
 				continue
 			}
 			data, err := os.ReadFile(filepath.Join(sess, "wakes", entry.Name()))

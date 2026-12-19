@@ -359,6 +359,139 @@ func TestSystemCarriedObserve(t *testing.T) {
 	assertSystemFails(t, b, "carried-observe")
 }
 
+// TestSystemRetireGoneWakes holds the gone-end retirement: a wake whose
+// child ended on a verified gone release (the model released a watched agent
+// --close with exit 0, the record finished with its note) leaves the model,
+// and the observe drops the record with it; a finished child with no verified
+// gone release — no release, a plain release, a refused close, another
+// caller's release, a live child — stays, and checkWake's
+// child-ends-when-settled still fails on it.
+func TestSystemRetireGoneWakes(t *testing.T) {
+	tr, m := systemTrial(t)
+	writeCoreRec(t, tr.coreDir, "wake-w0", "finished")
+	noteDir := filepath.Join(tr.coreDir, "notes")
+	if err := os.MkdirAll(noteDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noteDir, "wake-w0.note"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.wake.wakes = []wakeRec{{Name: "wake-w0", Agents: []string{"w0"}, Owner: callerTerminal}}
+	// No release: the end has no reason the model knows — stays.
+	tr.retireGone()
+	if len(m.wake.wakes) != 1 || m.retired[retiredKey(callerTerminal, "wake-w0")] {
+		t.Fatal("a finished child with no release was retired")
+	}
+	// A plain release (no --close): stays — the worker terminal is not gone.
+	m.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w0", Close: false, Exit: 0}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 1 {
+		t.Fatal("a plain release retired the gone end")
+	}
+	// A refused close: stays.
+	m.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w0", Close: true, Exit: 3}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 1 {
+		t.Fatal("a refused close retired the gone end")
+	}
+	// Another caller's release: stays — the wake's owner released nothing.
+	m.guards = []systemGuardEvent{{Op: "release", Owner: wakeOtherCaller, Name: "w0", Close: true, Exit: 0}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 1 {
+		t.Fatal("another caller's release retired the gone end")
+	}
+	// A release of a name the wake does not watch: stays.
+	m.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w9", Close: true, Exit: 0}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 1 {
+		t.Fatal("an unwatched agent's release retired the gone end")
+	}
+	// The owner's successful --close over a watched agent: retired, once.
+	m.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w0", Close: true, Exit: 0}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 0 || !m.retired[retiredKey(callerTerminal, "wake-w0")] {
+		t.Fatalf("the verified gone end was not retired: wakes=%v retired=%v", m.wake.wakes, m.retired)
+	}
+	// The retired wake's record still stands in the session until the owner's
+	// next arm, and the product's carry reads it: the caller's wake list for
+	// the expectations keeps it.
+	if len(m.ownerWakes(callerTerminal)) != 1 || m.ownerWakes(callerTerminal)[0].Name != "wake-w0" {
+		t.Fatalf("ownerWakes lost the retired wake's carry obligation: %v", m.ownerWakes(callerTerminal))
+	}
+	tr.retireGone()
+	if len(m.retired) != 1 {
+		t.Fatal("the retirement did not hold once")
+	}
+	// A live child: stays — the pointer is gone by then, so "live" holds.
+	writeCoreRec(t, tr.coreDir, "wake-w1", "live")
+	m.wake.wakes = append(m.wake.wakes, wakeRec{Name: "wake-w1", Agents: []string{"w1"}, Owner: callerTerminal})
+	tr.retireGone()
+	if len(m.wake.wakes) != 1 || m.retired[retiredKey(callerTerminal, "wake-w1")] {
+		t.Fatal("a live child was retired")
+	}
+	// The observe drops the retired record with the model's own list: the
+	// record stands in the session's wakes/ until the owner's next arm.
+	sess := filepath.Join(tr.stateDir, "tear-fake-session")
+	if err := os.MkdirAll(filepath.Join(sess, "wakes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sess, "agents.tsv"), []byte("w0\trow\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sess, "wakes", "wake-w0"), []byte("w0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tr.systemObserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range snap.Wakes {
+		if rec.Name == "wake-w0" {
+			t.Fatal("the observe reported the retired gone-end record")
+		}
+	}
+	// The key carries the owner: the other session's same-named wake is not
+	// this retirement's — its record stands in the observe.
+	sessB := filepath.Join(m.callers[1].stateDir, "tear-fake-session")
+	if err := os.MkdirAll(filepath.Join(sessB, "wakes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sessB, "wake-owners"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessB, "agents.tsv"), []byte("w0-2\trow\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessB, "wakes", "wake-w0"), []byte("w0-2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessB, "wake-owners", "wake-w0"), []byte(wakeOtherCaller+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.wake.wakes = append(m.wake.wakes, wakeRec{Name: "wake-w0", Agents: []string{"w0-2"}, Owner: wakeOtherCaller})
+	snap, err = tr.systemObserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, rec := range snap.Wakes {
+		if rec.Name == "wake-w0" && rec.Owner == wakeOtherCaller {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the other session's same-named wake was dropped by the retirement")
+	}
+	// The retired name is a new generation once re-armed: a live child under
+	// the key is never re-retired while it lives.
+	writeCoreRec(t, tr.coreDir, "wake-new", "live")
+	m.wake.wakes = append(m.wake.wakes, wakeRec{Name: "wake-new", Agents: []string{"w0"}, Owner: callerTerminal})
+	tr.retireGone()
+	if len(m.wake.wakes) != 3 || m.retired[retiredKey(callerTerminal, "wake-new")] {
+		t.Fatal("a live re-armed child was retired")
+	}
+}
+
 // TestSystemWakeRecordDroppedKeepsOtherFired holds the system arm's
 // reconciliation scope: the acting caller's own fired record drops (its
 // session's product path read and dropped it), another caller's fired record
