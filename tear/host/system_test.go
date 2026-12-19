@@ -1161,3 +1161,86 @@ func boolKey(b bool) string {
 	}
 	return "0"
 }
+
+// TestSystemSpawnFailureIsPlainAssertion holds F1.6: a system spawn that
+// exits nonzero is a plain named assertion through the real handler path —
+// a failed spawn adds no roster row and the roster-diff record would simply
+// hold nothing, vacuously green. Exit 0 stays OK.
+func TestSystemSpawnFailureIsPlainAssertion(t *testing.T) {
+	busy := "{\"status\":\"busy\",\"lane\":\"build\",\"name\":\"soh823-w0\"}\n"
+	for _, tc := range []struct {
+		code    int
+		out     string
+		want    string
+		refused bool
+	}{{1, "fake-soho-refusing\n", "act-spawn-failed", false}, {10, busy, "", true}, {0, "fake-soho-refusing\n", "", false}} {
+		h := fakeSohoHostOut(t, tc.code, tc.out)
+		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{
+			"test": json.RawMessage(`"system"`),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		action, _ := json.Marshal(map[string]any{"op": "spawn", "name": "soh823-w0"})
+		reply, _ := h.handle(Request{ID: 2, Op: "act", Raw: map[string]json.RawMessage{
+			"node":   json.RawMessage(`"soho"`),
+			"action": action,
+		}})
+		switch {
+		case tc.want != "":
+			if reply.OK || reply.Error == nil || reply.Error.Failure == nil || reply.Error.Failure.Name != tc.want {
+				t.Fatalf("spawn exit %d = %+v, want the %q assertion", tc.code, reply, tc.want)
+			}
+		case tc.refused:
+			if !reply.OK {
+				t.Fatalf("lane-full spawn = %+v, want the expected OK reply", reply.Error)
+			}
+		default:
+			if !reply.OK {
+				t.Fatalf("exit 0 spawn = %+v, want OK", reply.Error)
+			}
+		}
+		h.closeTrial()
+	}
+}
+
+// TestSystemReleaseFailureContract holds F1.7: a system release that exits
+// nonzero is a plain named assertion, with the product's working refusal of
+// the closing form (exit 3, internal/cli/release.go:359-364) the one expected
+// reply: the name stays live and the guard's other-worker set unchanged,
+// which owned-close-only checks.
+func TestSystemReleaseFailureContract(t *testing.T) {
+	for _, tc := range []struct {
+		close   bool
+		code    int
+		ok      bool
+		refused bool
+	}{{true, 3, true, true}, {false, 4, false, false}, {true, 0, true, false}} {
+		h := fakeSohoHost(t, tc.code)
+		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{
+			"test": json.RawMessage(`"system"`),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		h.trial.system.callers[0].live = []string{"soh823-w0"}
+		action, _ := json.Marshal(map[string]any{"op": "release", "name": "soh823-w0", "close": tc.close})
+		reply, _ := h.handle(Request{ID: 2, Op: "act", Raw: map[string]json.RawMessage{
+			"node":   json.RawMessage(`"soho"`),
+			"action": action,
+		}})
+		caller := h.trial.system.callers[0]
+		if tc.ok {
+			if !reply.OK {
+				t.Fatalf("release close=%v exit %d = %+v, want OK", tc.close, tc.code, reply.Error)
+			}
+			if tc.refused && !slices.Contains(caller.live, "soh823-w0") {
+				t.Fatal("the expected working refusal released the name")
+			}
+			if !tc.refused && slices.Contains(caller.live, "soh823-w0") {
+				t.Fatalf("exit 0 release left the name live: %v", caller.live)
+			}
+		} else if reply.OK || reply.Error == nil || reply.Error.Failure == nil || reply.Error.Failure.Name != "act-release-failed" {
+			t.Fatalf("release close=%v exit %d = %+v, want the act-release-failed assertion", tc.close, tc.code, reply)
+		}
+		h.closeTrial()
+	}
+}

@@ -43,7 +43,7 @@ func TestReopenGapIsTheKnownBug(t *testing.T) {
 // always the known bug" dies here.
 func TestReopenGapWithReplacementSucceedingFailsPlainly(t *testing.T) {
 	name, _, _, _, known, _ := checkReopen(reopenFacts{Events: []reopenEvent{
-		{Name: "soh823-r0", Op: "reopen", Exit: 0, RosterAfter: []string{}, SpawnsAfter: 1, CoreLive: true},
+		{Name: "soh823-r0", Op: "reopen", Exit: 0, RosterAfter: []string{}, SpawnsAfter: 1},
 	}})
 	if name != "no-reopen-gap" || known {
 		t.Fatalf("checkReopen = (%q, known=%v), want (no-reopen-gap, false)", name, known)
@@ -118,6 +118,62 @@ func TestReopenNoLiveBehindFailedReplacement(t *testing.T) {
 	}})
 	if name != "reopen-no-live-behind" {
 		t.Fatalf("checkReopen = %q, want reopen-no-live-behind", name)
+	}
+}
+
+// TestReopenActSpawnFailureIsPlainAssertion holds F1.1: a spawn act the
+// model expects to succeed that exits nonzero is a named plain assertion,
+// never an OK reply — with every spawn failing the trial fails instead of
+// passing vacuously. The control keeps exit 0 OK.
+func TestReopenActSpawnFailureIsPlainAssertion(t *testing.T) {
+	if got := reopenActVerdict("spawn", true, 1, false); got != "act-spawn-failed" {
+		t.Fatalf("verdict(spawn, exit 1) = %q, want act-spawn-failed", got)
+	}
+	if got := reopenActVerdict("spawn", true, 0, false); got != "" {
+		t.Fatalf("verdict(spawn, exit 0) = %q, want OK", got)
+	}
+}
+
+// TestReopenActReleaseFailureIsPlainAssertion holds F1.2: the same
+// contract for the release act (the review found its unchecked path too).
+func TestReopenActReleaseFailureIsPlainAssertion(t *testing.T) {
+	if got := reopenActVerdict("release", true, 1, false); got != "act-release-failed" {
+		t.Fatalf("verdict(release, exit 1) = %q, want act-release-failed", got)
+	}
+	if got := reopenActVerdict("release", true, 0, false); got != "" {
+		t.Fatalf("verdict(release, exit 0) = %q, want OK", got)
+	}
+}
+
+// TestReopenActVerdictExpectedNonzeroStaysOK holds the two nonzero exits
+// the model expects (the F1.3 boundary of the contract): the product's
+// refusal of an unrostered reopen (exit 3) and the rostered reopen whose
+// replacement spawn failed (the SOH-857 known-bug boundary, raised by the
+// check). A rostered reopen that failed outside both — the release half
+// itself failing — is a plain assertion.
+func TestReopenActVerdictExpectedNonzeroStaysOK(t *testing.T) {
+	if got := reopenActVerdict("reopen", false, reopenRefusedExit, false); got != "" {
+		t.Fatalf("the refused reopen answered %q, want OK", got)
+	}
+	if got := reopenActVerdict("reopen", true, 1, true); got != "" {
+		t.Fatalf("the known-bug reopen answered %q, want OK (the check raises it)", got)
+	}
+	if got := reopenActVerdict("reopen", true, 1, false); got != "act-reopen-failed" {
+		t.Fatalf("the unexpected reopen failure answered %q, want act-reopen-failed", got)
+	}
+}
+
+// TestReopenGapWithLiveTerminalIsPlainLifetimeFailure holds F3/E3: the
+// review's lifetime probe — the empty roster after a failed replacement
+// with a live terminal in the fake core — is the plain
+// reopen-no-live-behind failure, checked before the known-bug return so a
+// live terminal behind the gap is never masked.
+func TestReopenGapWithLiveTerminalIsPlainLifetimeFailure(t *testing.T) {
+	name, _, _, _, known, _ := checkReopen(reopenFacts{Events: []reopenEvent{
+		{Name: "soh823-r0", Op: "reopen", Exit: 1, ReplacementFailed: true, RosterAfter: []string{}, SpawnsAfter: 1, CoreLive: true},
+	}})
+	if name != "reopen-no-live-behind" || known {
+		t.Fatalf("checkReopen = (%q, known=%v), want (reopen-no-live-behind, false)", name, known)
 	}
 }
 
@@ -280,6 +336,81 @@ func TestReopenCheckAnswersTheKnownBugWire(t *testing.T) {
 		t.Fatalf("failure wire = %s, want knownBug and issue", body)
 	}
 	h.closeTrial()
+}
+
+// TestTrialEnvDropsInheritedFakehcKnobs holds F2/E2: every FAKEHC_*/
+// FAKECORE_ key the host inherited is scrubbed from the trial environment —
+// the fake core's knobs are the trial's own. Each subtest is one class
+// variant of the finding (F2.1 the reopen-only failure knob, F2.2 the
+// registration knob, F2.3 the other fake keys): with all of them in the
+// host's environment, a wake trial inherits none and a reopen trial inherits
+// none while keeping the registration knob the trial itself sets.
+func TestTrialEnvDropsInheritedFakehcKnobs(t *testing.T) {
+	value := func(env []string, key string) (string, bool) {
+		prefix := key + "="
+		for _, kv := range env {
+			if strings.HasPrefix(kv, prefix) {
+				return strings.TrimPrefix(kv, prefix), true
+			}
+		}
+		return "", false
+	}
+	// The inherited values tell an inherited knob from the trial's own: the
+	// registration knob is inherited as "0" and the trial sets "1", so a
+	// leak is a wrong value, never a missing key.
+	t.Setenv("FAKEHC_FAIL_REOPEN_SPAWN", "1")
+	t.Setenv("FAKEHC_REGISTER_SPAWNS", "0")
+	t.Setenv("FAKEHC_EXIT_DELAY_MS", "9")
+	t.Setenv("FAKEHC_LOG", "/inherited/fakehc.log")
+	t.Setenv("FAKECORE_DIR", "/inherited/core")
+	h := &host{tmp: t.TempDir()}
+	previous := theHost
+	theHost = h
+	defer func() { theHost = previous }()
+	openEnv := func(kind string) []string {
+		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{
+			"test": json.RawMessage(`"` + kind + `"`),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		env := h.trial.env()
+		return env
+	}
+	t.Run("fail_reopen_spawn_knob_is_never_inherited", func(t *testing.T) {
+		for _, kind := range []string{wakeTestID, reopenTestID} {
+			env := openEnv(kind)
+			if v, ok := value(env, "FAKEHC_FAIL_REOPEN_SPAWN"); ok {
+				t.Fatalf("the %s trial inherited the reopen-only knob: %s", kind, v)
+			}
+			h.closeTrial()
+		}
+	})
+	t.Run("register_spawns_knob_is_the_trial_s_own", func(t *testing.T) {
+		for _, kind := range []string{wakeTestID, reopenTestID} {
+			env := openEnv(kind)
+			v, ok := value(env, "FAKEHC_REGISTER_SPAWNS")
+			wantOwn := kind == reopenTestID
+			if ok != wantOwn || (wantOwn && v != "1") {
+				t.Fatalf("the %s trial's FAKEHC_REGISTER_SPAWNS = %q (ok %v), want ok %v with the trial's own value 1, never the inherited 0", kind, v, ok, wantOwn)
+			}
+			h.closeTrial()
+		}
+	})
+	t.Run("other_fakehc_keys_are_never_inherited", func(t *testing.T) {
+		for _, kind := range []string{wakeTestID, reopenTestID} {
+			env := openEnv(kind)
+			if v, ok := value(env, "FAKEHC_EXIT_DELAY_MS"); ok {
+				t.Fatalf("the %s trial inherited FAKEHC_EXIT_DELAY_MS: %s", kind, v)
+			}
+			if v, ok := value(env, "FAKECORE_DIR"); !ok || v != h.trial.coreDir {
+				t.Fatalf("the %s trial's FAKECORE_DIR = %q (ok %v), want the trial's own %q", kind, v, ok, h.trial.coreDir)
+			}
+			if v, ok := value(env, "FAKEHC_LOG"); !ok || v != h.trial.dir+"/fakehc.log" {
+				t.Fatalf("the %s trial's FAKEHC_LOG = %q (ok %v), want the trial's own", kind, v, ok)
+			}
+			h.closeTrial()
+		}
+	})
 }
 
 // TestReopenActRejectsNamesOutsidePool holds the pool boundary through the

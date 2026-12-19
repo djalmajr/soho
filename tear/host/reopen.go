@@ -136,12 +136,18 @@ func (t *trial) reopenAct(id int, a reopenAction) (*Reply, error) {
 		if err != nil {
 			return newReply(id, nil).failDefect(err.Error()), nil
 		}
+		if assertName := reopenActVerdict("spawn", true, code, false); assertName != "" {
+			return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("spawn", a.Name, code, out), 0, code), nil
+		}
 		t.addReopenEvent(t.reopenEvent(a, code))
 		return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
 	case "release":
 		out, _, code, err := t.sohoStreams([]string{"release", a.Name, "--close"})
 		if err != nil {
 			return newReply(id, nil).failDefect(err.Error()), nil
+		}
+		if assertName := reopenActVerdict("release", true, code, false); assertName != "" {
+			return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", a.Name, code, out), 0, code), nil
 		}
 		t.addReopenEvent(t.reopenEvent(a, code))
 		return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
@@ -176,11 +182,48 @@ func (t *trial) reopenAct(id int, a reopenAction) (*Reply, error) {
 			// the SOH-857 boundary, recorded as the event's evidence.
 			ev.ReplacementFailed = true
 		}
+		if assertName := reopenActVerdict("reopen", rostered, code, ev.ReplacementFailed); assertName != "" {
+			// A rostered reopen that failed outside the declared known-bug
+			// boundary (the release half itself failed, or an unexpected
+			// refusal): a plain assertion, never an OK reply.
+			return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("reopen", a.Name, code, out+errs), 0, code), nil
+		}
 		t.addReopenEvent(ev)
 		return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
 	default:
 		return newReply(id, nil).failDefect("unknown action op: " + a.Op), nil
 	}
+}
+
+// reopenActVerdict is the plain-assertion contract of the reopen trial's
+// acts (review F1): an act the model expects to succeed that exits nonzero
+// is a named assertion failure, never an OK reply — with every spawn
+// failing, the trial fails instead of passing vacuously. Two nonzero exits
+// stay OK replies because the model expects them: the product's own refusal
+// of an unrostered reopen (exit 3, the E3.2 boundary) and the rostered
+// reopen whose replacement spawn failed — the SOH-857 known-bug boundary,
+// which the check raises as the known bug and tear masks.
+func reopenActVerdict(op string, rostered bool, code int, replacementFailed bool) string {
+	if code == 0 {
+		return ""
+	}
+	switch op {
+	case "reopen":
+		if !rostered || replacementFailed {
+			return ""
+		}
+		return "act-reopen-failed"
+	case "spawn":
+		return "act-spawn-failed"
+	default:
+		return "act-release-failed"
+	}
+}
+
+// actFailureMessage names the command, the worker, the exit and the output
+// of a failed act — the assertion's identity evidence.
+func actFailureMessage(op, name string, code int, out string) string {
+	return fmt.Sprintf("soho %s %s exited %d: %s", op, name, code, first4KiB(out))
 }
 
 // reopenEvent builds one action's evidence: the exit, the roster right
@@ -253,7 +296,9 @@ type reopenFacts struct {
 //     succeeded spawns a new terminal under the name — the fake core's
 //     registration count rose and its record is live again.
 //   - reopen-no-live-behind (the lifetime): a failed replacement leaves no
-//     live fake terminal behind the name.
+//     live fake terminal behind the name — checked before the known-bug
+//     return and independently of it, so a live terminal behind the gap is
+//     a plain failure even when the known bug also applies (review F3).
 func checkReopen(f reopenFacts) (name, message string, expected, observed any, knownBug bool, issue string) {
 	for _, ev := range f.Events {
 		if ev.Op != "reopen" {
@@ -270,12 +315,29 @@ func checkReopen(f reopenFacts) (name, message string, expected, observed any, k
 		}
 		rostered := slices.Contains(ev.RosterAfter, ev.Name)
 		if !rostered {
+			if ev.CoreLive {
+				// A live terminal behind the lost name is the lifetime
+				// violation on its own — checked before the known-bug
+				// return, so a live terminal behind the gap is never
+				// masked (review F3).
+				return "reopen-no-live-behind", fmt.Sprintf("the reopened '%s' left a live fake terminal behind a lost name", ev.Name), "no live terminal", ev.CoreLive, false, ""
+			}
 			if ev.ReplacementFailed {
 				// The SOH-857 boundary: the release half completed, the
 				// replacement failed, and neither row holds the name.
 				return reopenKnownBug, fmt.Sprintf("reopen of '%s' with a failed replacement left the name rostered by neither row (SOH-857)", ev.Name), "rostered (old row kept or replacement row present)", ev.RosterAfter, true, reopenKnownIssue
 			}
 			return "no-reopen-gap", fmt.Sprintf("reopen of '%s' lost the name with the replacement succeeding", ev.Name), "rostered (replacement row present)", ev.RosterAfter, false, ""
+		}
+		if ev.ReplacementFailed {
+			// The name stayed rostered (the fixed product keeps the row
+			// across the window): NoReopenGap holds. A live terminal
+			// behind a failed replacement is still the lifetime
+			// violation, checked independently of the known bug.
+			if ev.CoreLive {
+				return "reopen-no-live-behind", fmt.Sprintf("the failed replacement of '%s' left a live fake terminal behind", ev.Name), "no live terminal", ev.CoreLive, false, ""
+			}
+			continue
 		}
 		if !ev.ReplacementFailed && ev.Exit == 0 {
 			// The replacement succeeded: the name is rostered by the new
@@ -286,9 +348,6 @@ func checkReopen(f reopenFacts) (name, message string, expected, observed any, k
 			if !ev.CoreLive {
 				return "reopen-replacement", fmt.Sprintf("the reopened '%s' holds no live terminal in the fake core", ev.Name), "live", ev.CoreLive, false, ""
 			}
-		}
-		if ev.ReplacementFailed && ev.CoreLive {
-			return "reopen-no-live-behind", fmt.Sprintf("the failed replacement of '%s' left a live fake terminal behind", ev.Name), "no live terminal", ev.CoreLive, false, ""
 		}
 	}
 	return "", "", nil, nil, false, ""

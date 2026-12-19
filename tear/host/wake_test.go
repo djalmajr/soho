@@ -1446,3 +1446,75 @@ func TestCloseWaitsForWakeSupervisors(t *testing.T) {
 		}
 	})
 }
+
+// fakeSohoHost is a host whose soho binary is a script exiting code: the
+// acts run through the real handler path (open → act → sohoStreams) with a
+// failing dependency, so a test proves the site's wiring, never a copied
+// decision.
+func fakeSohoHost(t *testing.T, code int) *host {
+	t.Helper()
+	return fakeSohoHostOut(t, code, "fake-soho-refusing\n")
+}
+
+// fakeSohoHostOut is fakeSohoHost with the script's stdout: the lane-full
+// refusal's {"status":"busy",…} line is the product's expected spawn answer
+// (internal/spawn/spawn.go busyLane), so a test can feed it.
+func fakeSohoHostOut(t *testing.T, code int, out string) *host {
+	t.Helper()
+	h := &host{tmp: t.TempDir()}
+	script := filepath.Join(h.tmp, "failing-soho")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho "+strconv.Quote(out)+"\nexit "+itoa(code)+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.sohoBin = script
+	previous := theHost
+	theHost = h
+	t.Cleanup(func() { theHost = previous })
+	return h
+}
+
+// TestRosterSpawnFailureIsPlainAssertion holds F1.4: a roster spawn (the
+// handler path the roster and settle trials share) that exits nonzero is a
+// plain named assertion, never an OK reply — a failed spawn leaves no roster
+// row and the roster invariants do not require it, so accepting the code
+// would pass the trial vacuously. Exit 0 stays OK and rosters the name. The
+// suppression mutant (accept any code again) turns the failing case's reply
+// OK and this test fails.
+func TestRosterSpawnFailureIsPlainAssertion(t *testing.T) {
+	busy := "{\"status\":\"busy\",\"lane\":\"build\",\"name\":\"soh823-w0\"}\n"
+	for _, tc := range []struct {
+		code    int
+		out     string
+		want    string
+		refused bool
+	}{{4, "fake-soho-refusing\n", "act-spawn-failed", false}, {25, "fake-soho-refusing\n", "act-spawn-failed", false}, {10, busy, "", true}, {0, "fake-soho-refusing\n", "", false}} {
+		h := fakeSohoHostOut(t, tc.code, tc.out)
+		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{
+			"test": json.RawMessage(`"roster"`),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		action, _ := json.Marshal(map[string]any{"op": "spawn", "name": "soh823-w0"})
+		reply, _ := h.handle(Request{ID: 2, Op: "act", Raw: map[string]json.RawMessage{
+			"node":   json.RawMessage(`"soho"`),
+			"action": action,
+		}})
+		switch {
+		case tc.want != "":
+			if reply.OK || reply.Error == nil || reply.Error.Failure == nil || reply.Error.Failure.Name != tc.want {
+				t.Fatalf("spawn exit %d = %+v, want the %q assertion", tc.code, reply, tc.want)
+			}
+		case tc.refused:
+			// The product's lane-full refusal: an expected OK reply, and
+			// nothing rostered by it.
+			if !reply.OK || slices.Contains(h.trial.live, "soh823-w0") {
+				t.Fatalf("lane-full spawn = %+v live=%v, want OK and nothing rostered", reply, h.trial.live)
+			}
+		default:
+			if !reply.OK || !slices.Contains(h.trial.live, "soh823-w0") {
+				t.Fatalf("exit 0 spawn = %+v live=%v, want OK and the name rostered", reply, h.trial.live)
+			}
+		}
+		h.closeTrial()
+	}
+}

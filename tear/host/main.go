@@ -70,6 +70,18 @@ const (
 	// HC_TERMINAL_ID every soho run of the trial arms wakes as, unless an
 	// action arms as the other caller instead.
 	callerTerminal = "tear-host-terminal"
+	// releaseWorkingRefusalExit is the exit the product gives a
+	// `release --close` of a still working worker with no report on disk
+	// (internal/cli/release.go:359-364, DieFriction code 3): the one nonzero
+	// release exit the models expect, so it stays an expected reply the
+	// invariants check (the name stays live, the task as it was).
+	releaseWorkingRefusalExit = 3
+	// laneFullRefusalExit is the exit a spawn into a full lane dies with
+	// (internal/spawn/spawn.go busyLane: platform.Die("", 10) after its
+	// {"status":"busy",…} line): the one nonzero spawn exit the models
+	// expect, so it stays an expected reply (the name is rostered by
+	// nothing).
+	laneFullRefusalExit = 10
 )
 
 // names is the worker-name pool the choices offer: a handful of distinct
@@ -475,10 +487,19 @@ func (t *trial) actSpawn(id int, name string) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
-	if code == 0 {
-		if !slices.Contains(t.live, name) {
-			t.live = append(t.live, name)
-		}
+	// A spawn the model expects to succeed that failed is a plain
+	// assertion, never an OK reply (review F1): the roster invariants do
+	// not require a name whose spawn failed, so accepting the code would
+	// pass the trial vacuously. The lane-full refusal (exit 10 with the
+	// busy status line) is the product's own expected answer.
+	if assertName := actSpawnVerdict(code, out); assertName != "" {
+		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("spawn", name, code, out), 0, code), nil
+	}
+	// Only a successful spawn rosters the name: the product's expected
+	// refusals (the lane-full answer) leave it rostered by nothing, which
+	// the roster invariants check.
+	if code == 0 && !slices.Contains(t.live, name) {
+		t.live = append(t.live, name)
 	}
 	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
 }
@@ -756,7 +777,7 @@ func (h *host) fakeKill(t *trial, name string) bool {
 	env := []string{}
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
-		if testenv.IsSessionVar(key) || key == "FAKEHC_LOG" || key == "FAKECORE_DIR" {
+		if testenv.IsSessionVar(key) || isFakehcVar(key) {
 			continue
 		}
 		env = append(env, kv)
@@ -867,21 +888,27 @@ func (t *trial) sohoAs(args []string, overrides ...string) (string, int, error) 
 
 // env is the soho child's environment: the host's own environment with every
 // session-family variable scrubbed — testenv.IsSessionVar, the CleanEnv
-// family list (SOHO_*, HC_*, HERDR_* and the agent families) — and the
-// user-path roots replaced, so no override the host inherited reaches the
-// child: SOHO_BIN above all, the launcher override that would otherwise point
-// the wake child at another binary instead of the one built from this tree,
-// and every other SOHO_*/HERDR_*/HC_* setting a live session exports. What
-// the child gets beyond that is exactly what the trial sets below: the fake
-// binaries first on PATH, the state, home and temp directories under the
-// trial, the hc transport, and no path back to the user's configuration or
-// the repository's .soho/.
+// family list (SOHO_*, HC_*, HERDR_* and the agent families) — and every
+// FAKEHC_*/FAKECORE_ keys the host inherited (review F2: the fake core's
+// knobs are the trial's own — FAKEHC_LOG, FAKECORE_DIR and
+// FAKEHC_REGISTER_SPAWNS are set below, FAKEHC_FAIL_REOPEN_SPAWN rides only
+// the reopen invocation's override — so an inherited FAKEHC_FAIL_REOPEN_SPAWN
+// or FAKEHC_REGISTER_SPAWNS can never leak into another test's trial), plus
+// the user-path roots
+// replaced, so no override the host inherited reaches the child: SOHO_BIN
+// above all, the launcher override that would otherwise point the wake child
+// at another binary instead of the one built from this tree, and every other
+// SOHO_*/HERDR_*/HC_* setting a live session exports. What the child gets
+// beyond that is exactly what the trial sets below: the fake binaries first
+// on PATH, the state, home and temp directories under the trial, the hc
+// transport, and no path back to the user's configuration or the
+// repository's .soho/.
 func (t *trial) env() []string {
 	env := os.Environ()
 	out := make([]string, 0, len(env)+12)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
-		if testenv.IsSessionVar(name) || strings.EqualFold(name, "TMPDIR") ||
+		if testenv.IsSessionVar(name) || isFakehcVar(name) || strings.EqualFold(name, "TMPDIR") ||
 			strings.EqualFold(name, "XDG_CONFIG_HOME") || strings.EqualFold(name, "XDG_CACHE_HOME") ||
 			strings.EqualFold(name, "XDG_STATE_HOME") || strings.EqualFold(name, "XDG_DATA_HOME") {
 			continue
@@ -912,6 +939,59 @@ func (t *trial) env() []string {
 		set("FAKEHC_REGISTER_SPAWNS=1")
 	}
 	return out
+}
+
+// actSpawnVerdict is the spawn act's plain-assertion contract (review F1,
+// sites F1.4 and F1.6): a spawn the model expects to succeed that exits
+// nonzero is a named assertion failure, never an OK reply — a failed spawn
+// leaves no roster row, and the roster invariants do not require a name whose
+// spawn failed, so accepting the code would pass the trial vacuously. The
+// one nonzero the product legitimately returns is the lane-full refusal:
+// a spawn into a full build lane dies with exit 10 and a
+// {"status":"busy","lane":…,"name":…} line (internal/spawn/spawn.go
+// busyLane: the JSON line then platform.Die("", 10); the decision comes from
+// internal/core/lanes.go). The trials reach it for real — the lane capacity
+// is the panes preset's (default 4 → three builder slots, internal/core/
+// lanes.go PresetLaneCapacity) and a four-name pool fills it — so it stays an
+// expected reply: the name is rostered by nothing and the invariants hold.
+// The resource pressure refusal (exit 25, DJA-392) has no such status line
+// and on a test host means an unhealthy environment: failing is right there.
+func actSpawnVerdict(code int, out string) string {
+	if code == 0 {
+		return ""
+	}
+	if code == laneFullRefusalExit && strings.Contains(out, `"status":"busy"`) {
+		return ""
+	}
+	return "act-spawn-failed"
+}
+
+// actReleaseVerdict is the release act's contract (review F1, sites F1.5
+// and F1.7): a release the model expects to succeed that exits nonzero is a
+// named assertion failure, with the one exception the product owns — a
+// `release --close` of a still working worker with no report on disk is
+// refused with exit 3 (internal/cli/release.go:359-364), an expected reply
+// the invariants check (the name stays live, the task as it was). A plain
+// release never hits that refusal (the product refuses only the closing
+// form), so a nonzero plain release is always unexpected.
+func actReleaseVerdict(closeForm bool, code int) string {
+	if code == 0 {
+		return ""
+	}
+	if closeForm && code == releaseWorkingRefusalExit {
+		return ""
+	}
+	return "act-release-failed"
+}
+
+// isFakehcVar reports whether name is one of the fake core's knobs —
+// FAKEHC_* (FAKEHC_LOG, FAKEHC_REGISTER_SPAWNS, FAKEHC_FAIL_REOPEN_SPAWN,
+// FAKEHC_EXIT_DELAY_MS) or FAKECORE_DIR: the trial sets each of its own
+// (main.go env, the reopen invocation's override), so an inherited key is
+// never passed to the child (review F2).
+func isFakehcVar(name string) bool {
+	return (len(name) >= 7 && strings.EqualFold(name[:7], "FAKEHC_")) ||
+		(len(name) >= 9 && strings.EqualFold(name[:9], "FAKECORE_"))
 }
 
 // envWith is env with one or more assignments replacing what the trial
