@@ -922,15 +922,15 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 	queuedText, queuedExists := readWaitFile(sd, agent, "queued")
 	queuedPending, queuedTerminal := false, false
 	if queuedExists {
-		if st.State == "working" {
-			if MarkerSeqChanged(queuedText, st.Seq) {
-				_ = os.Remove(queuedFile)
-				_ = os.Remove(retryFile)
-				queuedExists = false
-			}
-		} else if st.State == "blocked" {
+		// SOH-847: the pending decision is wait's shared QueuedMarkerPending.
+		switch {
+		case st.State == "blocked":
 			queuedTerminal = true
-		} else {
+		case !QueuedMarkerPending(queuedText, st.State, st.Seq):
+			_ = os.Remove(queuedFile)
+			_ = os.Remove(retryFile)
+			queuedExists = false
+		case st.State != "working":
 			queuedPending = true
 		}
 	}
