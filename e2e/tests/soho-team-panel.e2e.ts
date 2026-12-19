@@ -58,6 +58,13 @@ async function waitFor(label: string, until: () => boolean, deadlineMs = 30_000)
 }
 
 test('opens the soho-team panel in the copy and the app reports it', async ({ app, desktop }) => {
+  // The target comes from SOHO_E2E_TARGET (e2e/e2e.config.ts): this test runs
+  // on the plain target and skips before opening anything on the agent one.
+  test.skip(
+    process.env.SOHO_E2E_TARGET === 'agent',
+    'SOHO_E2E_TARGET is "agent"; this test runs on the herdr target',
+  );
+
   await app.open();
 
   const windows = await desktop.windows();

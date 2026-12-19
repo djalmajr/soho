@@ -5,10 +5,12 @@ native macOS engine.
 
 ## What it proves
 
-Two behaviors today: the app opens its own window and that window is readable
-through the macOS accessibility tree (`tests/herdr-launch.e2e.ts`), and the
+Three behaviors today: the app opens its own window and that window is readable
+through the macOS accessibility tree (`tests/herdr-launch.e2e.ts`), the
 `soho-team` mod opens in the copy as an overlay the app's own status lists
-(`tests/soho-team-panel.e2e.ts`).
+(`tests/soho-team-panel.e2e.ts`), and the agent opens a plain terminal in the
+copy through the window's own drawn controls, proved by the copy's core
+(`tests/soho-team-agent.e2e.ts`).
 
 ## Platform and where it runs
 
@@ -75,6 +77,63 @@ opens.
   soho-team` runs the same command the palette runs, and the read-only status is
   what sees it.
 
+## The agent step and its key
+
+`tests/soho-team-agent.e2e.ts` is the agent step: it opens the copy and the
+panel, then `agent.act` drives the window, which draws its controls and lists
+none of them in the accessibility tree, so the act reads screenshots and taps
+by point.
+
+Point taps need physical input, which exists only in agent mode
+(`e2e/e2e.config.ts:68-72`, `:121-129`): the desktop engine answers taps at
+a point only with physical input, so plain mode keeps the app in the
+background. The target is chosen at config load by one environment variable,
+`SOHO_E2E_TARGET`: unset or `plain` yields only `herdr`, `agent` yields only
+`herdr-agent`, and anything else fails at load; the npm script sets the
+variable for the agent run, and each test skips with one line, before opening
+the app, when the variable names another mode. Both modes point at the same
+copy.
+
+The config also guards `HOME` itself (`e2e/e2e.config.ts:18-60`): it must be
+`/tmp/soho-e2e-<first 8 hex of sha256 of the checkout>`, the same rule as
+`e2e/scripts/run.sh:36`; it must be a symbolic link to this checkout's
+`.tmp/e2e/home`, checked with `lstat` and not only with `realpath`; that home
+must be a real directory; and its realpath must stay inside the checkout. A
+plain `npx e2e run` therefore cannot aim the suite at the person's Herdr
+state, nor at a fake home that is a link to it.
+
+The model is Qwen4 on ai-eveo, an OpenAI-compatible endpoint: base
+`https://lb-vllm-node-01.centralit.com.br/v1`, id `qwen4-35b-a3b`, which takes
+text and image input (`e2e/e2e.config.ts:88-92`, `:131-133`, through
+`@ai-sdk/openai-compatible`). ai-01 serves the same id as an alias of another
+model, so the config never points at it.
+
+The key comes only from `AI_EVEO_API_KEY` in the environment of the run
+(`e2e/e2e.config.ts:91`). Nothing in the repository holds it, and the launched
+app never receives it: the engine gives the app only a minimal environment.
+The same declaration under `secrets` (`e2e/e2e.config.ts:130`) registers it for
+the engine's redaction: a key a custom provider reads is not redacted in
+artifacts unless it is registered or named under `secrets`
+(`e2e/node_modules/e2e/docs/reference/security.mdx:290-294`).
+
+The act's obligation is proved away from the window: the new core terminal
+appears in `env -i HOME=<fake link> PATH=/usr/bin:/bin <account hc> ls --json`
+with a shell as its program, and the test closes it with `hc kill` and
+`hc rm` in that same emptied environment.
+
+The replay cache lands in `.e2e/cache/`, which `.gitignore` keeps ignored, and
+is not committed: on a desktop target whose accessibility tree is the single
+window node Herdr draws — no panel or terminal control listed, and the window
+name unchanged when a terminal opens — the engine records nothing from
+`agent.act`. The recording delta compares the semantic nodes that appeared or
+vanished and whether the route moved, and stages nothing when both are empty
+(`e2e/node_modules/@e2e-dev/core/dist/agent/step-cache.js:536-549`, the
+`no-change` return); the single-node tree is measured in
+`soh825-impl-20261219T164421.f5-delta2.log` (`F5 title before: Herdr`,
+`F5 title after: Herdr`), so the delta is always empty on this app. A tree
+that lists more controls, or whose route moves, records and replays as usual;
+`--strict-cache` and `REPLAY_STALE` keep their meaning there.
+
 ## Running it
 
 The e2e CLI needs Node.js 22.22.3 or newer on 22, or 24.8.0 or newer; it refuses older versions before any test runs.
@@ -82,9 +141,16 @@ The e2e CLI needs Node.js 22.22.3 or newer on 22, or 24.8.0 or newer; it refuses
 ```bash
 cd e2e
 npm install
-npm run test:e2e -- tests/herdr-launch.e2e.ts --retries 0
-npm run test:e2e -- tests/soho-team-panel.e2e.ts --retries 0
+npm run test:e2e
+npm run test:e2e:agent -- --retries 0
 ```
+
+The first command runs the stage 1b/2 tests on the `herdr` target; the second
+runs the agent test on the `herdr-agent` target, which needs
+`AI_EVEO_API_KEY` exported in the run shell. With the variable unset the agent
+test skips itself before opening anything, with one line naming the variable,
+and the stage 1b/2 runs pass either way. A run with a valid export and an
+invalid key fails at the step with `MODEL_PROVIDER_FAILED`.
 
 `npm run test:e2e:prepare` builds the copy on its own; `npm run test:e2e`
 prepares and runs. Results land in `.e2e/`, which is git-ignored.

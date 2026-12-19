@@ -6,6 +6,13 @@ import { test } from '@e2e-dev/desktop';
 // test must run with `HOME` pointed at an isolated directory: `npm run test:e2e`
 // does that. No agent step, no soho state.
 test('opens the Herdr window and reads it through accessibility', async ({ app, desktop }) => {
+  // The target comes from SOHO_E2E_TARGET (e2e/e2e.config.ts): this test runs
+  // on the plain target and skips before opening anything on the agent one.
+  test.skip(
+    process.env.SOHO_E2E_TARGET === 'agent',
+    'SOHO_E2E_TARGET is "agent"; this test runs on the herdr target',
+  );
+
   await app.open();
 
   expect(desktop.platform).toBe('macos');
