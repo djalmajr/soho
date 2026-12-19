@@ -406,6 +406,36 @@ item5_keeps_a_state_that_already_has_the_key() {
   fi
 }
 
+item4_missing_under_a_dangling_link() {
+  new_case item4-dangling
+  mkdir -p "$CASE/sandbox/home"
+  ln -s "$CASE/outside/missing" "$CASE/sandbox/home/.config"
+  case_run item4-dangling "$PREPARE" "
+    sandbox_canon='$CASE/sandbox'
+    refuse_escape '$CASE/sandbox/home/.config/herdr-app' 'the mod configuration directory'
+  "
+  check_eq "item 4: a missing path under a dangling link is refused" 2 "$LAST_RC"
+  check_has "item 4: and it names the dangling link" "$LAST_OUT" "dangling symlink"
+  check_eq "item 4: and the link target is not created" 0 "$([ -e "$CASE/outside/missing" ] && echo 1 || echo 0)"
+}
+
+# ----------------------------------------------------- library guard (F1 rev)
+# SOHO_E2E_SCRIPTS_LIB=1 serves only a caller that sources the scripts; a run
+# that executes them with the variable set refuses instead of passing as a no-op.
+
+lib_guard_refuses_execution() {
+  local script rc out
+  for script in "$PREPARE" "$RUN"; do
+    rc=0
+    out=$(SOHO_E2E_SCRIPTS_LIB=1 /bin/bash "$script" 2>&1) || rc=$?
+    check_eq "library guard: executing $(basename "$script") with the variable set fails" 2 "$rc"
+    case "$out" in
+      *"is for sourcing"*) report 0 "library guard: $(basename "$script") says why" ;;
+      *) report 1 "library guard: $(basename "$script") says why (got: $out)" ;;
+    esac
+  done
+}
+
 for each in \
   item1_tmp_is_a_file \
   item1_home_is_a_link \
@@ -416,6 +446,8 @@ for each in \
   item3_contents_is_a_link \
   item3_well_formed_copy_is_left_alone \
   item4_missing_under_a_planted_link \
+  item4_missing_under_a_dangling_link \
+  lib_guard_refuses_execution \
   item4_missing_inside_the_sandbox_is_accepted \
   item4_temporary_file_is_checked_before_the_write \
   item5_does_not_parse \

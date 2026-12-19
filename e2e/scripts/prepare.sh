@@ -100,9 +100,14 @@ refuse_escape() {
     resolved=$(canon "$p") || refuse "$what cannot be resolved: $p"
   else
     anchor=$p
-    while [ ! -e "$anchor" ] && [ "$anchor" != / ]; do
+    while [ ! -e "$anchor" ] && [ ! -L "$anchor" ] && [ "$anchor" != / ]; do
       anchor=$(dirname "$anchor")
     done
+    # A dangling link in the middle points at a place that does not exist
+    # yet; a mkdir -p through it would create that place, so it is refused.
+    if [ -L "$anchor" ] && [ ! -e "$anchor" ]; then
+      refuse "$what has a dangling symlink ancestor: $anchor -> $(/usr/bin/readlink "$anchor")"
+    fi
     resolved=$(canon "$anchor") || refuse "$what cannot be resolved: $anchor"
   fi
   under "$resolved" "$sandbox_canon" || refuse "$what resolves to $resolved, outside $sandbox"
@@ -264,9 +269,15 @@ PY
 # the copy is run. Executed, this variable makes the script stop instead of
 # building a copy.
 if [ "${SOHO_E2E_SCRIPTS_LIB:-0}" = 1 ]; then
-  # shellcheck disable=SC2317  # the exit is the fallback for a caller that runs
-  # it instead of sourcing it, where return has nowhere to go.
-  return 0 2>/dev/null || exit 0
+  # Library mode exists only for a caller that sources the script. Executed
+  # with the variable set (leaked into the environment of npm run test:e2e,
+  # say), the script would otherwise end with success without doing its work,
+  # so it refuses instead.
+  if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    echo "prepare.sh: SOHO_E2E_SCRIPTS_LIB=1 is for sourcing by scripts.test.sh; unset it to run" >&2
+    exit 2
+  fi
+  return 0
 fi
 
 for tool in "$SHASUM" "$PLISTUTIL" "$DITTO" "$CODESIGN" "$PYTHON3"; do

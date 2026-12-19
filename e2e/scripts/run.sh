@@ -197,9 +197,15 @@ check_link() {
 # person's is run and no core is stopped. Executed, this variable makes the
 # script stop instead of running the suite.
 if [ "${SOHO_E2E_SCRIPTS_LIB:-0}" = 1 ]; then
-  # shellcheck disable=SC2317  # the exit is the fallback for a caller that runs
-  # it instead of sourcing it, where return has nowhere to go.
-  return 0 2>/dev/null || exit 0
+  # Library mode exists only for a caller that sources the script. Executed
+  # with the variable set (leaked into the environment of npm run test:e2e,
+  # say), the script would otherwise end with success without doing its work,
+  # so it refuses instead.
+  if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    echo "run.sh: SOHO_E2E_SCRIPTS_LIB=1 is for sourcing by scripts.test.sh; unset it to run" >&2
+    exit 2
+  fi
+  return 0
 fi
 
 # The owner's identity comes from the directory service alone, and a run with no
