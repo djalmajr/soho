@@ -41,9 +41,55 @@ const (
 // soh769Report is the held-stamp report path the goldens name.
 const soh769Report = "$ROOT/state/ws/reports/worker-20260929T000000.md"
 
+// soh769Normalize folds one dispatch JSON line into the comparison form
+// the goldens carry (SOH-806): the line is parsed as JSON — the product
+// JSON-escapes the fixture root's backslashes on Windows — every string is
+// read as its decoded value, path separators are folded with
+// filepath.ToSlash, and the root's slash form is replaced by the goldens'
+// $ROOT. The same golden then compares on every platform, against parsed
+// fields rather than raw slash bytes.
 func soh769Normalize(t *testing.T, root, out string) string {
 	t.Helper()
-	return strings.ReplaceAll(strings.TrimSpace(out), root, "$ROOT")
+	trimmed := strings.TrimSpace(out)
+	value, err := jsonjs.Parse([]byte(trimmed))
+	if err != nil {
+		t.Fatalf("dispatch line %q does not parse as JSON: %v", trimmed, err)
+	}
+	rooted := filepath.ToSlash(root)
+	if !strings.HasSuffix(rooted, "/") {
+		rooted += "/"
+	}
+	return jsonjs.Stringify(soh769Canonical(t, value, rooted))
+}
+
+// soh769Canonical returns value with every string under it folded to its
+// filepath.ToSlash form and the rootPrefix replaced by "$ROOT/"; objects
+// keep their key order and the other JSON scalars pass through unchanged.
+func soh769Canonical(t *testing.T, value any, rootPrefix string) any {
+	t.Helper()
+	switch v := value.(type) {
+	case string:
+		s := filepath.ToSlash(v)
+		if rest, ok := strings.CutPrefix(s, rootPrefix); ok {
+			return "$ROOT/" + rest
+		}
+		return s
+	case *jsonjs.Object:
+		obj := jsonjs.O()
+		for _, key := range v.Keys() {
+			item, _ := v.Get(key)
+			obj.Set(key, soh769Canonical(t, item, rootPrefix))
+		}
+		return obj
+	case []any:
+		list := make([]any, len(v))
+		for i, item := range v {
+			list[i] = soh769Canonical(t, item, rootPrefix)
+		}
+		return list
+	default:
+		return value
+	}
 }
 
 // soh769RequireLine fails unless the normalized stdout is exactly want.
