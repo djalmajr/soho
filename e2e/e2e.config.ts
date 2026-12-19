@@ -1,9 +1,10 @@
 import type { E2EConfig } from 'e2e';
 import { desktop } from '@e2e-dev/desktop';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { accessSync, constants, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Owner safety: the copy keeps its state under HOME, so a run whose HOME is
@@ -77,8 +78,8 @@ if (targetMode !== 'plain' && targetMode !== 'agent') {
 // model id, which must accept image input because the act reads screenshots)
 // and E2E_AGENT_API_KEY (the key). The provider is named `agent`. Nothing
 // here is hard-coded: with any of the three unset the config still loads and
-// declares no model, so the plain suite runs without them and the agent test
-// skips itself before opening anything.
+// `agents.default` carries the placeholder declared below, so the plain suite
+// runs without them and the agent test skips itself before opening anything.
 //
 // The key comes only from the environment of the run, never from the
 // repository and never into the launched app, which gets a minimal
@@ -107,6 +108,66 @@ const unsetProvider = createOpenAICompatible({
   baseURL: 'http://127.0.0.1:9/v1',
   apiKey: 'E2E_AGENT_API_KEY-unset',
 });
+
+// The window the suite asks: herdr-app picks it by the socket under its app
+// home, and while the copy starts a not-yet-answering socket once made it
+// answer from another running window (stage-5 incident I1). Every call is
+// pinned to the copy's socket through HERDR_APP_HOME and refused unless that
+// socket exists and the single pid behind it runs the copy's executable: the
+// copy runs as Herdr.real (prepare.sh repairs the identity), the person's app
+// runs as Herdr. The refusal proof and the mutation logs are beside the
+// stage-6 report.
+const COPY_EXECUTABLE = 'Herdr.real';
+
+function suiteBinary(name: string): string {
+  for (const dir of (process.env.PATH ?? '').split(':')) {
+    const candidate = join(dir, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  throw new Error(`${name} is not on the PATH of the suite`);
+}
+
+export function herdrAppPinned(args: string[]): string {
+  const home = process.env.HOME ?? '';
+  const appHome = join(home, '.config/herdr-app');
+  const socket = join(appHome, 'herdr-app.sock');
+  let kind = 'absent';
+  try {
+    kind = lstatSync(socket).isSocket() ? 'socket' : 'not a socket';
+  } catch {
+    // absent stays the refusal
+  }
+  if (kind !== 'socket') {
+    throw new Error(`copy window refused: ${socket} is ${kind}; no other window will be asked`);
+  }
+  let owners: string[] = [];
+  try {
+    owners = execFileSync('/usr/sbin/lsof', ['-t', socket], { encoding: 'utf8' })
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+  } catch {
+    // no process holds the socket; the refusal below says so
+  }
+  if (owners.length !== 1) {
+    throw new Error(`copy window refused: ${owners.length} processes hold ${socket}`);
+  }
+  const comm = execFileSync('/bin/ps', ['-p', owners[0], '-o', 'comm='], { encoding: 'utf8' }).trim();
+  const executable = comm.slice(comm.lastIndexOf('/') + 1);
+  if (executable !== COPY_EXECUTABLE) {
+    throw new Error(`copy window refused: ${socket} is held by ${executable}, not ${COPY_EXECUTABLE}`);
+  }
+  return execFileSync(suiteBinary('herdr-app'), args, {
+    env: { HOME: home, HERDR_APP_HOME: appHome, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+}
 
 // Desktop engine: macOS accessibility tree only, so a Linux or Windows run
 // stops with UNSUPPORTED_CAPABILITY before any test starts.

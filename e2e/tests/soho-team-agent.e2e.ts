@@ -1,6 +1,7 @@
 import { expect } from 'e2e';
 import { test } from '@e2e-dev/desktop';
 import { execFileSync } from 'node:child_process';
+import { herdrAppPinned } from '../e2e.config';
 import { accessSync, constants } from 'node:fs';
 import { join } from 'node:path';
 
@@ -30,18 +31,14 @@ const onPath = (name: string): string => {
   throw new Error(`${name} is not on the PATH of the suite`);
 };
 
-const HERDR_APP = onPath('herdr-app');
 const HC = onPath('hc');
 
-// The brief's containment for every call against the copy: an emptied
-// environment with the fake home, so neither binary can reach the person's
-// window, configuration or core.
-const herdr = (args: string[]): string =>
-  execFileSync(HERDR_APP, args, {
-    env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
-    encoding: 'utf8',
-    timeout: 10_000,
-  });
+// The brief's containment for every call against the copy: the herdr-app calls
+// go through `herdrAppPinned` in the config, which pins them to the copy's socket
+// and refuses anything else (stage-5 incident I1: herdr-app once answered
+// from another running window while the copy was starting); the hc calls keep
+// the emptied environment with the fake home, so neither binary can reach the
+// person's window, configuration or core.
 
 const hc = (args: string[]): string =>
   execFileSync(HC, args, {
@@ -52,7 +49,7 @@ const hc = (args: string[]): string =>
 
 type Status = { overlays: string[]; errors: string[] };
 
-const status = (): Status => JSON.parse(herdr(['status'])) as Status;
+const status = (): Status => JSON.parse(herdrAppPinned(['status'])) as Status;
 
 type Terminal = { address: string; agent: string | null; state: string };
 type ListResult = { hidden_finished: number; terminals: Terminal[] };
@@ -114,7 +111,7 @@ test('the agent opens a plain terminal in the copy from the window controls', as
   expect(status().overlays).not.toContain('frame-welcome');
 
   // Stage 2's way: the same command the palette and the key bindings run.
-  const opened = JSON.parse(herdr(['do', 'mod.open', '--name', 'soho-team'])) as { ok: boolean };
+  const opened = JSON.parse(herdrAppPinned(['do', 'mod.open', '--name', 'soho-team'])) as { ok: boolean };
   expect(opened.ok).toBe(true);
   await waitFor('the status to list the panel', () => status().overlays.includes('soho-team'));
 
