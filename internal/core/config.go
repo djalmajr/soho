@@ -2286,7 +2286,9 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 		// SOH-860 F3: the family's refusals carry no value in any form,
 		// so an invalid value under a worker.env key names the key only.
 		if _, family := WorkerEnvNameFromKey(key); family {
-			return fail("config set: invalid value for " + key)
+			refused, message := fail("config set: invalid value for " + key)
+			refused.Value = ""
+			return refused, message
 		}
 		return fail("config set: invalid value '" + value + "' for " + key)
 	}

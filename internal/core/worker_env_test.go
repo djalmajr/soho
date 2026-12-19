@@ -354,6 +354,24 @@ func TestWorkerEnvConfigSetRefusalPrintsNoValueForAnInvalidValue(t *testing.T) {
 			t.Fatalf("the refusal carried the value: stdout %q stderr %q", out, errOut)
 		}
 	}
+	// The JSON forms: the refused plan's JSON object carries no value either
+	// (SOH-860 stage b round 2, F1).
+	for _, value := range []string{"FAKE#json-secret", "FAKE\tjson-secret", "FAKE\njson-secret"} {
+		for _, flags := range [][]string{{"--json"}, {"--dry-run", "--json"}} {
+			env, repo := fixture(t)
+			ctx := LoadConfig(env, repo)
+			out, errOut := capture(t, func() {
+				if code, _ := panelExit(t, func() {
+					CmdConfigSet(append([]string{"worker.env.TOOL_OUTPUT_DIR", value}, flags...), &ctx, env, repo)
+				}); code != 2 {
+					t.Fatalf("set %v exit = %d, want 2", flags, code)
+				}
+			})
+			if strings.Contains(out+errOut, "json-secret") || (out != "" && !strings.Contains(out, `"value":""`)) {
+				t.Fatalf("set %v printed the value: stdout %q stderr %q", flags, out, errOut)
+			}
+		}
+	}
 	// The control: a key outside the family keeps the message it always had.
 	env, repo := fixture(t)
 	ctx := LoadConfig(env, repo)
