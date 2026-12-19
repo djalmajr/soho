@@ -5,11 +5,16 @@ package cli
 // before any write or send: the pending queued marker, task-<agent> and the
 // send log stay untouched, and the refusal names the pending brief and says
 // to wait for the worker (`soho wait <agent>`) before queueing the next
-// brief. A stale marker (seq changed, worker idle) never blocks and the
-// dispatch proceeds as today; an unreadable or malformed marker warns once
-// and proceeds; an amendment is not a queue. Every case runs the production
-// dispatch command against the fake hc / fake herdr fixtures — no real
-// worker, no copied guard logic.
+// brief. The guard runs before ANY send, even with prompt_check_seconds=0.
+// Every marker shape wait accepts keeps its pending meaning: the current
+// three-field record and the legacy two-field record (whose brief comes from
+// wait's last-report fallback), with the recorded path quoted byte for
+// byte. A stale marker (seq changed, worker idle) never blocks and the
+// dispatch proceeds as today; an unreadable or malformed marker (multiline,
+// non-numeric epoch, one field, empty) warns once and proceeds; a pi on its
+// compaction border is busy like a working state; an amendment is not a
+// queue. Every case runs the production dispatch command against the fake
+// hc / fake herdr fixtures — no real worker, no copied guard logic.
 
 import (
 	"bytes"
@@ -242,7 +247,8 @@ func TestDispatchQueuePendingLegacyRefusesBeforeTyping(t *testing.T) {
 // E2/F1.4/F1.5: a stale marker never blocks. The worker consumed the queued
 // prompt into a new turn (the marker's seq no longer matches the state
 // read), or the worker went idle: the second --queue proceeds and takes the
-// records as today.
+// records as today. (The F1.2 three-field control of the guard is
+// TestDispatchQueuePendingRefusesSecondQueue above.)
 func TestDispatchQueuePendingStaleMarkerProceeds(t *testing.T) {
 	t.Run("seq_changed", func(t *testing.T) {
 		// The first dispatch's pre-send read (the first `get worker` call) answers
@@ -454,7 +460,9 @@ func TestDispatchQueuePendingAmendProceeds(t *testing.T) {
 }
 
 // Risk marker [boundary]: an unreadable or malformed queued marker warns
-// once and proceeds — the dispatch never refuses on garbage.
+// once and proceeds — the dispatch never refuses on garbage. The malformed
+// class is wait's own grammar boundaries: multiline, non-numeric epoch, one
+// field, empty (SOH-847 review F2).
 func TestDispatchQueuePendingMalformedMarkerProceeds(t *testing.T) {
 	run := func(t *testing.T, marker string) (int, string, string) {
 		t.Helper()
@@ -465,6 +473,15 @@ func TestDispatchQueuePendingMalformedMarkerProceeds(t *testing.T) {
 		}
 		return f.run(t, "worker", f.brief, "--queue", "--no-wait")
 	}
+	assertWarned := func(t *testing.T, stderr, cause string) {
+		t.Helper()
+		if n := strings.Count(stderr, "queued marker"); n != 1 {
+			t.Errorf("stderr=%q; want exactly one warning naming the marker", stderr)
+		}
+		if !strings.Contains(stderr, "soho: warning:") || !strings.Contains(stderr, cause) {
+			t.Errorf("stderr=%q; want one warning that the marker is %s", stderr, cause)
+		}
+	}
 
 	t.Run("malformed_content", func(t *testing.T) {
 		code, out, stderr := run(t, "garbage\n")
@@ -474,12 +491,45 @@ func TestDispatchQueuePendingMalformedMarkerProceeds(t *testing.T) {
 		if status := dispatchOutputStatus(t, out); status != "queued" {
 			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
 		}
-		if n := strings.Count(stderr, "queued marker"); n != 1 {
-			t.Errorf("stderr=%q; want exactly one warning naming the marker", stderr)
+		assertWarned(t, stderr, "malformed")
+	})
+
+	t.Run("multiline_marker", func(t *testing.T) {
+		// F2.1: outside wait's single-line grammar; the seq matches the state
+		// read, so a guard that collapsed the fields would refuse (review F2).
+		code, out, stderr := run(t, "1790640000 7 /tmp/pending.md\njunk\n")
+		if code != 0 {
+			t.Fatalf("a multiline marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
 		}
-		if !strings.Contains(stderr, "soho: warning:") || !strings.Contains(stderr, "malformed") {
-			t.Errorf("stderr=%q; want one warning that the marker is malformed", stderr)
+		if status := dispatchOutputStatus(t, out); status != "queued" {
+			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
 		}
+		assertWarned(t, stderr, "malformed")
+	})
+
+	t.Run("nonnumeric_epoch", func(t *testing.T) {
+		// F2.2: wait's epoch grammar rejects a non-numeric epoch; the seq
+		// matches, so accepting the shape would refuse (review F2 sweep).
+		code, out, stderr := run(t, "17abc 7 /tmp/pending.md\n")
+		if code != 0 {
+			t.Fatalf("a non-numeric-epoch marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if status := dispatchOutputStatus(t, out); status != "queued" {
+			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
+		}
+		assertWarned(t, stderr, "malformed")
+	})
+
+	t.Run("empty_marker", func(t *testing.T) {
+		// [boundary] an empty marker file carries no record at all.
+		code, out, stderr := run(t, "")
+		if code != 0 {
+			t.Fatalf("an empty marker must not refuse: code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if status := dispatchOutputStatus(t, out); status != "queued" {
+			t.Fatalf("wait_status=%s out=%s; want the dispatch to proceed and queue as today", status, out)
+		}
+		assertWarned(t, stderr, "malformed")
 	})
 
 	t.Run("unreadable_file", func(t *testing.T) {
@@ -513,6 +563,268 @@ func TestDispatchQueuePendingMalformedMarkerProceeds(t *testing.T) {
 		}
 		if !strings.Contains(stderr, "soho: warning:") || !strings.Contains(stderr, "unreadable") {
 			t.Errorf("stderr=%q; want one warning that the marker is unreadable", stderr)
+		}
+	})
+}
+
+// E1/F1.1: the legacy two-field marker (herdr-era `<epoch> <seq>`, no path
+// field) is a pending record wait still honors: the second --queue refuses
+// with exit 10, names the brief wait's last-report fallback resolves, sends
+// nothing, and leaves the marker and the whole state dir byte-identical.
+// The F1.2 three-field control is TestDispatchQueuePendingRefusesSecondQueue.
+func TestDispatchQueuePendingLegacyTwoFieldMarkerRefuses(t *testing.T) {
+	f := newQueuePendingHcFixture(t, "pi",
+		append([]fakecli.Rule{hcWorkerGetRule(7, "working")}, hcQueueBusySends...)...)
+	marker := queuePendingMarker(f)
+	// The fixture's last-report-worker points at reports/previous.md, so
+	// wait's fallback resolves the briefs/previous.md state brief.
+	fallback := filepath.Join(f.sd, "briefs", "previous.md")
+	if err := os.WriteFile(fallback, []byte("brief"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("1790640000 7\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapBefore := snapshotTree(t, f.sd)
+
+	code, out, stderr := f.run(t, "worker", secondBrief(t, f.root), "--queue", "--no-wait")
+	if code != 10 {
+		t.Fatalf("the legacy two-field pending marker must refuse: code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	if out != "" {
+		t.Fatalf("stdout must be empty on the refusal, got %q", out)
+	}
+	if !strings.Contains(stderr, fallback) {
+		t.Errorf("stderr=%q; want it to name the fallback-resolved pending brief %s", stderr, fallback)
+	}
+	if !strings.Contains(stderr, "soho wait worker") {
+		t.Errorf("stderr=%q; want it to say to wait for the worker (soho wait worker) before queueing the next brief", stderr)
+	}
+	markerAfter, err := os.ReadFile(marker)
+	if err != nil || string(markerAfter) != "1790640000 7\n" {
+		t.Errorf("the refusal changed the queued marker: %q (err=%v)", markerAfter, err)
+	}
+	if sends := len(hcSends(f.hcCalls(t))); sends != 0 {
+		t.Errorf("the refusal made %d hc sends; want none", sends)
+	}
+	assertTreeUnchangedExceptFriction(t, snapBefore, f.sd)
+	f.assertHcNeverTouchedHerdr(t)
+}
+
+// E3/F3.1: the refusal names the pending brief path exactly as recorded —
+// repeated spaces survive byte-identical, never collapsed by a field rebuild.
+func TestDispatchQueuePendingRefusalPreservesMarkerPath(t *testing.T) {
+	f := newQueuePendingHcFixture(t, "pi",
+		append([]fakecli.Rule{hcWorkerGetRule(7, "working")}, hcQueueBusySends...)...)
+	marker := queuePendingMarker(f)
+	recorded := "/tmp/brief  with  spaces.md"
+	if err := os.WriteFile(marker, []byte("1790640000 7 "+recorded+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, stderr := f.run(t, "worker", secondBrief(t, f.root), "--queue", "--no-wait")
+	if code != 10 {
+		t.Fatalf("the pending marker must refuse: code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	if !strings.Contains(stderr, recorded) {
+		t.Errorf("stderr=%q; want the recorded path %q byte-identical", stderr, recorded)
+	}
+	if strings.Contains(stderr, "/tmp/brief with spaces.md") {
+		t.Errorf("stderr=%q; the refusal collapsed the repeated spaces", stderr)
+	}
+	markerAfter, err := os.ReadFile(marker)
+	if err != nil || string(markerAfter) != "1790640000 7 "+recorded+"\n" {
+		t.Errorf("the refusal changed the queued marker: %q (err=%v)", markerAfter, err)
+	}
+}
+
+// E4/F4.1: a legacy pi whose state reads idle while its input border shows
+// the auto-compaction label is busy (the dispatch's own piCompacting()
+// predicate); with a pending marker the second --queue refuses before any
+// typing. F4.2 is the control: a pi the state read calls working refuses
+// through the unchanged working branch.
+func TestDispatchQueuePendingPiCompactingRefuses(t *testing.T) {
+	assertRefusal := func(t *testing.T, f *busyDispatchFixture, code int, out, stderr string) {
+		t.Helper()
+		if code != 10 || out != "" {
+			t.Fatalf("code=%d out=%q stderr=%q; want the refusal (exit 10, empty stdout)", code, out, stderr)
+		}
+		if !strings.Contains(stderr, "soho wait worker") {
+			t.Fatalf("stderr=%q; want it to say to wait for the worker before queueing the next brief", stderr)
+		}
+		for _, c := range f.calls(t) {
+			if len(c.Argv) >= 2 && c.Argv[0] == "agent" && (c.Argv[1] == "prompt" || c.Argv[1] == "send-keys") {
+				t.Fatalf("the refusal typed into the worker: %v", c.Argv)
+			}
+		}
+		markerAfter, err := os.ReadFile(filepath.Join(f.stateDir, "wait", "worker.queued"))
+		if err != nil || !strings.Contains(string(markerAfter), "worker-20261003T152648.md") {
+			t.Errorf("the refusal changed the queued marker: %q (err=%v)", markerAfter, err)
+		}
+	}
+
+	t.Run("compacting_border", func(t *testing.T) {
+		f := newBusyDispatchFixture(t)
+		f.openPointer(t)
+		makePiWorker(t, f)
+		f.install(t, []fakecli.Rule{
+			{Argv: []string{"agent", "list"}, ArgvPrefix: true, Stdout: `{"result":{"agents":[]}}`},
+			{Argv: []string{"agent", "get", "worker"}, Call: 1, Stdout: busyStateJSON("idle", 1)},
+			{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: "idle screen\n"},
+			{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped"}, ArgvPrefix: true, Stdout: piCompactingDispatchScreen},
+			{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"sent":true}}`},
+		})
+		marker := filepath.Join(f.stateDir, "wait", "worker.queued")
+		if err := os.WriteFile(marker, []byte("1790640000 1 "+f.composedPath()+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snapBefore := snapshotTree(t, f.stateDir)
+		code, out, stderr := f.run(t, "worker", secondBrief(t, f.root), "--queue", "--no-wait")
+		assertRefusal(t, f, code, out, stderr)
+		markerAfter, _ := os.ReadFile(marker)
+		if string(markerAfter) != "1790640000 1 "+f.composedPath()+"\n" {
+			t.Errorf("the refusal changed the queued marker: %q", markerAfter)
+		}
+		assertTreeUnchangedExceptFriction(t, snapBefore, f.stateDir)
+	})
+
+	t.Run("working_control", func(t *testing.T) {
+		f := newBusyDispatchFixture(t)
+		f.openPointer(t)
+		makePiWorker(t, f)
+		f.install(t, []fakecli.Rule{
+			{Argv: []string{"agent", "list"}, ArgvPrefix: true, Stdout: `{"result":{"agents":[]}}`},
+			{Argv: []string{"agent", "get", "worker"}, Call: 1, Stdout: busyStateJSON("working", 1)},
+			{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: "idle screen\n"},
+			{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped"}, ArgvPrefix: true, Stdout: "idle screen\n"},
+			{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"sent":true}}`},
+		})
+		marker := filepath.Join(f.stateDir, "wait", "worker.queued")
+		if err := os.WriteFile(marker, []byte("1790640000 1 "+f.composedPath()+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, out, stderr := f.run(t, "worker", secondBrief(t, f.root), "--queue", "--no-wait")
+		assertRefusal(t, f, code, out, stderr)
+	})
+}
+
+// E5/F5: with prompt_check_seconds=0 the guard still runs before any send.
+// F5.1: the first dispatch leaves a marker whose seq is `-` (the check-
+// disabled dispatch reads no state) on a busy worker; the second --queue
+// refuses from the guard's own pre-send read. F5.2: the same configuration
+// with an idle worker proceeds and takes the records as today.
+func TestDispatchQueuePendingCheckDisabled(t *testing.T) {
+	t.Run("busy_worker_refuses", func(t *testing.T) {
+		f := newQueuePendingHcFixture(t, "pi",
+			append([]fakecli.Rule{hcWorkerGetRule(7, "working")}, hcQueueBusySends...)...)
+		f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+		marker := queuePendingMarker(f)
+
+		code, out, stderr := f.run(t, "worker", f.brief, "--queue", "--no-wait")
+		if code != 0 {
+			t.Fatalf("first --queue: code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if status := dispatchOutputStatus(t, out); status != "queued" {
+			t.Fatalf("wait_status=%s out=%s", status, out)
+		}
+		markerBefore, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatalf("the first --queue left no queued marker: %v", err)
+		}
+		if seq := strings.Fields(string(markerBefore))[1]; seq != "-" {
+			t.Fatalf("marker seq=%s; want - (the check-disabled dispatch reads no state)", seq)
+		}
+		taskBefore, err := os.ReadFile(queuePendingTaskFile(f))
+		if err != nil {
+			t.Fatalf("the first --queue left no task file: %v", err)
+		}
+		sendsBefore := len(hcSends(f.hcCalls(t)))
+		snapBefore := snapshotTree(t, f.sd)
+
+		code, out, stderr = f.run(t, "worker", secondBrief(t, f.root), "--queue", "--no-wait")
+		if code != 10 {
+			t.Fatalf("the second --queue must refuse with the check disabled: code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if out != "" {
+			t.Fatalf("stdout must be empty on the refusal, got %q", out)
+		}
+		if brief := pendingBriefFromMarker(t, markerBefore); !strings.Contains(stderr, brief) {
+			t.Errorf("stderr=%q; want it to name the pending brief %s", stderr, brief)
+		}
+		if !strings.Contains(stderr, "soho wait worker") {
+			t.Errorf("stderr=%q; want it to say to wait for the worker (soho wait worker) before queueing the next brief", stderr)
+		}
+		markerAfter, err := os.ReadFile(marker)
+		if err != nil || !bytes.Equal(markerAfter, markerBefore) {
+			t.Errorf("the refusal changed the queued marker: %q (was %q), err=%v", markerAfter, markerBefore, err)
+		}
+		taskAfter, err := os.ReadFile(queuePendingTaskFile(f))
+		if err != nil || !bytes.Equal(taskAfter, taskBefore) {
+			t.Errorf("the refusal changed the task file: %q (was %q), err=%v", taskAfter, taskBefore, err)
+		}
+		if sends := len(hcSends(f.hcCalls(t))); sends != sendsBefore {
+			t.Errorf("the second dispatch made %d hc sends; want the %d of the first dispatch (nothing sent)", sends, sendsBefore)
+		}
+		assertTreeUnchangedExceptFriction(t, snapBefore, f.sd)
+		f.assertHcNeverTouchedHerdr(t)
+	})
+
+	t.Run("idle_worker_proceeds", func(t *testing.T) {
+		// The pending marker in the check-disabled shape (seq `-`, what the
+		// first dispatch leaves): the guard's own pre-send read sees an idle
+		// worker, so the dispatch proceeds — the prompt submits and the
+		// marker is cleared as today. (fakecli counts calls per identical
+		// argv, prompt text included, so the second dispatch's send is its
+		// own first call; one dispatch keeps the send rules unambiguous.)
+		f := newQueuePendingHcFixture(t, "pi",
+			[]fakecli.Rule{
+				hcWorkerGetRule(7, "idle"),
+				{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":8,"started":true}`},
+			}...)
+		f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+		marker := queuePendingMarker(f)
+		if err := os.WriteFile(marker, []byte("1790640000 - /tmp/pending.md\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		code, out, stderr := f.run(t, "worker", f.brief, "--queue", "--no-wait")
+		if code != 0 {
+			t.Fatalf("an idle worker with the check disabled must not block: code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if strings.Contains(stderr, "already has a queued prompt pending") {
+			t.Fatalf("the idle check-disabled dispatch refused: %s", stderr)
+		}
+		if status := dispatchOutputStatus(t, out); status != "submitted" {
+			t.Errorf("the idle worker took the prompt: wait_status=%s out=%s", status, out)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Errorf("the marker survived the dispatch (err=%v); want it cleared as today", err)
+		}
+	})
+
+	t.Run("no_marker_probes_nothing", func(t *testing.T) {
+		// The ported 0-dispatch probes nothing: with the check disabled and
+		// no queued marker, the guard must not take a pre-send state read
+		// (the legacy herdr fixture shows it as an `agent get worker` call).
+		f := newBusyDispatchFixture(t)
+		f.openPointer(t)
+		f.env["SOHO_PROMPT_CHECK_SECONDS"] = "0"
+		f.install(t, []fakecli.Rule{
+			{Argv: []string{"agent", "list"}, ArgvPrefix: true, Stdout: `{"result":{"agents":[]}}`},
+			{Argv: []string{"agent", "get", "worker"}, Stdout: busyStateJSON("idle", 1)},
+			{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: "idle screen\n"},
+			{Argv: []string{"agent", "read", "worker", "--source", "recent-unwrapped"}, ArgvPrefix: true, Stdout: "idle screen\n"},
+			{Argv: []string{"agent", "prompt", "worker"}, ArgvPrefix: true, Stdout: `{"result":{"sent":true}}`},
+		})
+		code, out, stderr := f.run(t, "worker", f.brief, "--queue", "--no-wait")
+		if code != 0 {
+			t.Fatalf("a check-disabled queue with no pending marker must proceed: code=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if status := dispatchOutputStatus(t, out); status != "submitted" {
+			t.Errorf("wait_status=%s out=%s; want the idle worker to take the prompt", status, out)
+		}
+		if n := countArgvPrefix(f.calls(t), []string{"agent", "get", "worker"}); n != 0 {
+			t.Errorf("the guard made %d state read(s) with no pending marker; want the ported 0-dispatch to probe nothing", n)
 		}
 	})
 }

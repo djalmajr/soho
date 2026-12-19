@@ -89,6 +89,60 @@ func TestArrivalMarkers(t *testing.T) {
 	})
 }
 
+func TestParseQueuedMarker(t *testing.T) {
+	// SOH-847: the dispatch queue-pending guard reads the marker through
+	// wait's parser, so the acceptance grammar, the staleness seq and the
+	// pending path below are wait's own contract, asserted on literals.
+	sd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sd, "briefs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "last-report-worker"), []byte("/tmp/reports/task.md\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("three field keeps the recorded path byte for byte", func(t *testing.T) {
+		got := ParseQueuedMarker("123 7 /tmp/brief  with  spaces.md\n", sd, "worker")
+		if !got.Accepted || got.Seq != "7" || got.Path != "/tmp/brief  with  spaces.md" {
+			t.Fatalf("reading=%+v; want accepted, seq 7, the path byte-identical (repeated spaces kept)", got)
+		}
+	})
+	t.Run("legacy two field falls back to last-report", func(t *testing.T) {
+		got := ParseQueuedMarker("123 7", sd, "worker")
+		want := filepath.Join(sd, "briefs", "task.md")
+		if !got.Accepted || got.Seq != "7" || got.Path != want {
+			t.Fatalf("reading=%+v; want accepted, seq 7, path %q (wait's last-report fallback)", got, want)
+		}
+	})
+	t.Run("dash seq is accepted and stays absent", func(t *testing.T) {
+		got := ParseQueuedMarker("123 - /tmp/p.md\n", sd, "worker")
+		if !got.Accepted || got.Seq != "" || got.Path != "/tmp/p.md" {
+			t.Fatalf("reading=%+v; want accepted, absent seq, the recorded path", got)
+		}
+	})
+	t.Run("held record is accepted without a path", func(t *testing.T) {
+		got := ParseQueuedMarker("123 7 "+PromptHoldMarker+"\n", sd, "worker")
+		if !got.Accepted || got.Seq != "7" || got.Path != "" {
+			t.Fatalf("reading=%+v; want accepted, seq 7, no path (the hold value is not a path)", got)
+		}
+	})
+	for name, marker := range map[string]string{
+		"one field":         "garbage\n",
+		"empty":             "",
+		"nonnumeric epoch":  "17abc 7 /tmp/pending.md\n",
+		"multiline":         "123 7 /tmp/pending.md\njunk\n",
+		"multiline fields":  "123\n7 /tmp/pending.md\n",
+		"negative epoch":    "-123 7 /tmp/pending.md\n",
+		"overflowing epoch": "99999999999999999999999 7 /tmp/pending.md\n",
+	} {
+		t.Run("malformed: "+name, func(t *testing.T) {
+			if got := ParseQueuedMarker(marker, sd, "worker"); got.Accepted {
+				t.Fatalf("reading=%+v; want the marker outside wait's grammar to be rejected", got)
+			}
+		})
+	}
+}
+
 func TestProbeQueuedPromptSafety(t *testing.T) {
 	t.Run("foreign prompt echo becomes not-received without an Enter", func(t *testing.T) { // JS: "wait: queued prompt with a moved seq and outside the input box ends not-received and persists the result"
 		got, marker, calls := runQueuedProbe(t, "Read the file /tmp/old previous prompt.md\n", "123 - /tmp/own current prompt.md\n", true)
