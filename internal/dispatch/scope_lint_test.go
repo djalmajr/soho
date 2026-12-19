@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -1050,5 +1051,82 @@ func TestTemplateDoesNotAskForSweep(t *testing.T) {
 	}
 	if briefAsksForSweep(string(data)) {
 		t.Fatal("the bundled brief template asks for a sweep; quote the word in its comments")
+	}
+}
+
+// scopeAssertQuotedPatternIsOneArg is the SOH-821 case in both directions
+// for one quoted Scope query (the brief's E1): the pattern reaches git grep
+// as the one argument, so the lint finds the file holding the exact phrase
+// and not the file holding only one of its words. Strict mode carries both
+// halves: clean when the phrase file is Owned, and a fault naming the phrase
+// file alone when only the word file is.
+func scopeAssertQuotedPatternIsOneArg(t *testing.T, query string) {
+	t.Helper()
+	repo, env := scopeFixtureRepo(t, map[string]string{
+		"internal/phrase.txt": "the pattern with space stands here\n",
+		"internal/word.txt":   "pattern alone stands here\n",
+	})
+	env["SOHO_BRIEF_LINT"] = "strict"
+	file, _ := scopeFixtureBrief(t, repo, []string{"internal/phrase.txt"}, []string{query})
+	got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	if got.MissingMessage != "" {
+		t.Errorf("MissingMessage = %q, want empty: the quoted pattern is one argument and finds only internal/phrase.txt", got.MissingMessage)
+	}
+	file, line := scopeFixtureBrief(t, repo, []string{"internal/word.txt"}, []string{query})
+	got = BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	want := fmt.Sprintf("Scope query line %d finds 1 path(s) outside Owned files: internal/phrase.txt", line)
+	if !strings.Contains(got.MissingMessage, want) {
+		t.Errorf("MissingMessage = %q, want it to contain %q", got.MissingMessage, want)
+	}
+	if strings.Contains(got.MissingMessage, "word.txt") {
+		t.Errorf("MissingMessage = %q, want no fault for internal/word.txt: the pattern is one argument, not two", got.MissingMessage)
+	}
+}
+
+// TestScopeLintQuotedPatternIsOneArg is E1 and F1.1: a double-quoted pattern
+// with a space stands as one git argument.
+func TestScopeLintQuotedPatternIsOneArg(t *testing.T) {
+	scopeAssertQuotedPatternIsOneArg(t, `Scope query: git grep -n -e "pattern with space" -- internal/`)
+}
+
+// TestScopeLintSingleQuotedPatternIsOneArg is F1.2: a single-quoted pattern
+// with a space stands as one git argument, its content literal.
+func TestScopeLintSingleQuotedPatternIsOneArg(t *testing.T) {
+	scopeAssertQuotedPatternIsOneArg(t, `Scope query: git grep -n -e 'pattern with space' -- internal/`)
+}
+
+// TestScopeLintUnterminatedQuoteMalformed is E2 and F1.4: an unterminated
+// quote is a malformed Scope query — the fault names the line and the
+// reason, warn warns and strict refuses through the same fault list.
+func TestScopeLintUnterminatedQuoteMalformed(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"a.txt": "pattern stands\n"})
+	file, line := scopeFixtureBrief(t, repo, []string{"a.txt"}, []string{`Scope query: git grep -e "pattern with space`})
+	want := fmt.Sprintf("malformed Scope query line %d: unterminated quote", line)
+	for _, mode := range []string{"warn", "strict"} {
+		env["SOHO_BRIEF_LINT"] = mode
+		got := BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+		if !strings.Contains(got.MissingMessage, want) {
+			t.Errorf("%s: MissingMessage = %q, want it to contain %q", mode, got.MissingMessage, want)
+		}
+	}
+}
+
+// TestScopeQueryFieldsUnquotedByteIdentical is F1.5 and E3: the argv of an
+// unquoted query is byte-identical to the baseline — the strings.Fields
+// split with -l and -z prepended to a git grep — so the splitter changes
+// nothing for the queries that carry no quote.
+func TestScopeQueryFieldsUnquotedByteIdentical(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    []string
+	}{
+		{command: "git grep -n installer -- internal/", want: []string{"grep", "-l", "-z", "-n", "installer", "--", "internal/"}},
+		{command: "git grep   installer   internal/", want: []string{"grep", "-l", "-z", "installer", "internal/"}},
+		{command: "git ls-files -c", want: []string{"ls-files", "-z", "-c"}},
+	} {
+		got := scopeQueryFields(tc.command)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("scopeQueryFields(%q) = %q, want %q", tc.command, got, tc.want)
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // The Sweep: values (decision 1): report is the default and only reports a
@@ -124,9 +125,12 @@ func parseScopeQuery(line int, value string, scope *Scope) {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "empty query"})
 		return
 	}
-	fields := strings.Fields(command)
-	isGrep := len(fields) >= 2 && fields[0] == "git" && fields[1] == "grep"
-	isLsFiles := len(fields) >= 2 && fields[0] == "git" && fields[1] == "ls-files"
+	// The baseline order of the diagnostics stays: the command word, then
+	// the raw shell-syntax scan, and only then the quote-aware split
+	// (SOH-821 review F2), so a quoted `;` is still named as shell syntax.
+	head := strings.Fields(command)
+	isGrep := len(head) >= 2 && head[0] == "git" && head[1] == "grep"
+	isLsFiles := len(head) >= 2 && head[0] == "git" && head[1] == "ls-files"
 	if !isGrep && !isLsFiles {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "query must start with git grep or git ls-files"})
 		return
@@ -135,11 +139,77 @@ func parseScopeQuery(line int, value string, scope *Scope) {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "shell syntax is not allowed (" + token + ")"})
 		return
 	}
+	fields, reason := SplitQuery(command)
+	if reason != "" {
+		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, reason})
+		return
+	}
 	if reason := scopeQueryArgumentsValid(fields[2:], isGrep); reason != "" {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, reason})
 		return
 	}
 	scope.Queries = append(scope.Queries, ScopeQuery{Line: line, Command: command})
+}
+
+// SplitQuery splits one Scope query command into the fields the lint hands
+// to git (SOH-821): outside quotes whitespace separates fields, single
+// quotes keep their content literally, double quotes keep their content with
+// \" and \\ the only escapes, and a quote joins the text around it into the
+// one field (`-e"a b"` is the one field `-ea b`); an empty pair of quotes is
+// one empty field. The splitter never runs a shell and interprets nothing
+// else — $, backticks and globs stay content. An unterminated quote returns
+// no fields and the reason "unterminated quote".
+func SplitQuery(command string) (fields []string, reason string) {
+	var cur strings.Builder
+	started := false
+	quote := byte(0)
+	for i := 0; i < len(command); {
+		c := command[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(command) && (command[i+1] == '"' || command[i+1] == '\\') {
+				cur.WriteByte(command[i+1])
+				i += 2
+				continue
+			}
+			if c == quote {
+				quote = 0
+				i++
+				continue
+			}
+			cur.WriteByte(c)
+			i++
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			started = true
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(command[i:])
+		if unicode.IsSpace(r) {
+			// Any Unicode space separates, as strings.Fields does (SOH-821
+			// review F1): a no-break space between a pattern and a pathspec
+			// still yields two fields.
+			if started {
+				fields = append(fields, cur.String())
+				cur.Reset()
+				started = false
+			}
+			i += size
+			continue
+		}
+		cur.WriteString(command[i : i+size])
+		started = true
+		i += size
+	}
+	if quote != 0 {
+		return nil, "unterminated quote"
+	}
+	if started {
+		fields = append(fields, cur.String())
+	}
+	return fields, ""
 }
 
 // The option whitelist of review F1/F2: a Scope query carries only these
