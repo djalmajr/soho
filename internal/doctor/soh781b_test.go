@@ -311,6 +311,14 @@ func TestSoh781SplitPathPrepend(t *testing.T) {
 		}
 		return string(filepath.Separator) + "soh781" + string(filepath.Separator) + name
 	}
+	// colonFree is absolute with no colon on every host — a UNC path on
+	// Windows — so the ':' separator case never splits a drive letter.
+	colonFree := func(name string) string {
+		if runtime.GOOS == "windows" {
+			return `\\soh781\share\` + name
+		}
+		return abs(name)
+	}
 	tests := []struct {
 		name  string
 		sep   rune
@@ -320,7 +328,7 @@ func TestSoh781SplitPathPrepend(t *testing.T) {
 		// F1.1: ';' splits the value into two entries.
 		{"F1.1_semicolon_split_two_entries", ';', abs("a") + ";" + abs("b"), []string{abs("a"), abs("b")}},
 		// ':' splits too when it is the separator, on every host.
-		{"F1.1_colon_split_two_entries", ':', abs("a") + ":" + abs("b"), []string{abs("a"), abs("b")}},
+		{"F1.1_colon_split_two_entries", ':', colonFree("a") + ":" + colonFree("b"), []string{colonFree("a"), colonFree("b")}},
 		// F1.2: with ';' the separator ':' does not split — the whole value
 		// stays one entry (a Windows drive letter survives it).
 		{"F1.2_colon_not_split_on_semicolon", ';', abs("a") + ":" + abs("b"), []string{abs("a") + ":" + abs("b")}},
