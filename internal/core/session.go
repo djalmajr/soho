@@ -158,6 +158,10 @@ func CmdSessionSet(argv []string, ctx *Config, env platform.Env, cwd string) {
 		if retired := RetiredKindRefusal(key, value); retired != "" {
 			platform.Die("session set: "+retired, 2)
 		}
+		// SOH-860 F3: a worker.env refusal names the key only, never the value.
+		if _, family := WorkerEnvNameFromKey(key); family {
+			platform.Die("session set: invalid value for "+key, 2)
+		}
 		platform.Die("session set: invalid value '"+value+"' for "+key, 2)
 	}
 	if tuiSelector {
