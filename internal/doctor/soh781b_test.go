@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -293,6 +294,51 @@ func TestSoh781PathPrependSplitsOnListSeparator(t *testing.T) {
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{"worker_path_prepend": {Value: value}}}
 	if got := soh781bRun(t, ctx, env, root); got != "" {
 		t.Fatalf("two-entry prepend lines = %q, want none", got)
+	}
+}
+
+// TestSoh781SplitPathPrepend covers the SOH-805 correction F1: the list
+// split takes its separator as a parameter, and both ';' and ':' are pinned
+// on every host, so a colon-only split mutant dies on darwin and linux too.
+// The fixtures are absolute on the running host — drive-letter paths on
+// Windows — so the expected entries never depend on the platform, and the
+// Windows drive-letter case is the F1.2 fixture there.
+func TestSoh781SplitPathPrepend(t *testing.T) {
+	root := t.TempDir()
+	abs := func(name string) string {
+		if runtime.GOOS == "windows" {
+			return `C:\soh781\` + name
+		}
+		return string(filepath.Separator) + "soh781" + string(filepath.Separator) + name
+	}
+	tests := []struct {
+		name  string
+		sep   rune
+		value string
+		want  []string
+	}{
+		// F1.1: ';' splits the value into two entries.
+		{"F1.1_semicolon_split_two_entries", ';', abs("a") + ";" + abs("b"), []string{abs("a"), abs("b")}},
+		// ':' splits too when it is the separator, on every host.
+		{"F1.1_colon_split_two_entries", ':', abs("a") + ":" + abs("b"), []string{abs("a"), abs("b")}},
+		// F1.2: with ';' the separator ':' does not split — the whole value
+		// stays one entry (a Windows drive letter survives it).
+		{"F1.2_colon_not_split_on_semicolon", ';', abs("a") + ":" + abs("b"), []string{abs("a") + ":" + abs("b")}},
+		// F1.3: empty entries are dropped, a trailing separator included.
+		{"F1.3_empty_entries_dropped", ';', abs("a") + ";;" + abs("b") + ";", []string{abs("a"), abs("b")}},
+		{"F1.3_empty_value_no_entries", ';', "", []string{}},
+		// Boundary: a relative entry is skipped, the absolute one kept.
+		{"boundary_relative_entry_skipped", ';', "soh781-rel;" + abs("b"), []string{abs("b")}},
+		// Boundary: ~/ expands against the caller home.
+		{"boundary_tilde_expands_against_home", ';', "~/soh781-tools;" + abs("b"), []string{filepath.Join(root, "soh781-tools"), abs("b")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := splitPathPrepend(tt.value, tt.sep, root)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("splitPathPrepend(%q, %q) = %q, want %q", tt.value, tt.sep, got, tt.want)
+			}
+		})
 	}
 }
 

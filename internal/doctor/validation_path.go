@@ -188,28 +188,36 @@ func envPathValue(env platform.Env) string {
 	return env.Get("Path")
 }
 
-// validationPathPrependDirs resolves worker.path_prepend for this check: the
-// directories split on the platform list separator (SOH-805: a ":"-only
-// split breaks a Windows ";"-separated value, leaving a "C:\bin"-style entry
-// non-absolute and silently skipped) with a leading ~/ expanded against the
-// caller's HOME, keeping the absolute ones — the entries stage a accepts at
-// spawn. An empty or relative entry carries nothing to search and is
-// skipped; the spawn refuses an invalid entry with its own exit-2 line, so
-// this check never repeats that refusal.
+// validationPathPrependDirs resolves worker.path_prepend for this check:
+// the directories splitPathPrepend splits on the platform list separator
+// (SOH-805: a fixed-separator split breaks the other platform's value — a
+// ":"-only split leaves a Windows ";"-separated "C:\bin"-style entry
+// non-absolute and silently skipped), keeping the entries stage a accepts
+// at spawn.
 func validationPathPrependDirs(ctx *core.Config, env platform.Env) []string {
 	raw := core.Cfg(ctx, validationPathPrependKey, "", env)
 	if raw == "" {
 		return nil
 	}
-	separator := string(filepath.ListSeparator)
-	dirs := make([]string, 0, len(strings.Split(raw, separator)))
-	for _, entry := range strings.Split(raw, separator) {
+	return splitPathPrepend(raw, rune(filepath.ListSeparator), env.Get("HOME"))
+}
+
+// splitPathPrepend splits a worker.path_prepend value on sep — the platform
+// list separator at the production call site — with a leading ~/ expanded
+// against home, keeping the absolute ones. An empty or relative entry
+// carries nothing to search and is skipped; the spawn refuses an invalid
+// entry with its own exit-2 line, so this check never repeats that refusal.
+// The separator is a parameter, never read inside, so a test can pin both
+// ';' and ':' on every host.
+func splitPathPrepend(value string, sep rune, home string) []string {
+	dirs := make([]string, 0, len(strings.Split(value, string(sep))))
+	for _, entry := range strings.Split(value, string(sep)) {
 		if entry == "" {
 			continue
 		}
 		dir := entry
 		if rest, ok := strings.CutPrefix(dir, "~/"); ok {
-			dir = filepath.Join(env.Get("HOME"), rest)
+			dir = filepath.Join(home, rest)
 		}
 		if filepath.IsAbs(dir) {
 			dirs = append(dirs, dir)
