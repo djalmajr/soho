@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/rounds"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -454,5 +455,108 @@ func TestSoh562SpawnAdvisoryReadsSidecarsOnce(t *testing.T) {
 		if reads[path] != 1 {
 			t.Fatalf("sidecar %s read %d times, want exactly once", path, reads[path])
 		}
+	}
+}
+
+// SOH-803 (E2): every dispatch sidecar of the state dir is read exactly once
+// per spawn even when several slices have a rostered idle holder with open
+// P0–P2 findings — the holder's ledger comes from the rounds the single pass
+// already read (rounds.LedgerFrom), so no holder costs a second walk of the
+// state dir, and the ledger reads only its slice's two reports. The count
+// covers both read seams: the advisory's own sidecar reader and the rounds
+// package's confined read, which the round list and the ledger read through.
+// Calling rounds.LedgerOf per holder instead reads every sidecar once per
+// holder and fails this count.
+func TestSoh562SpawnAdvisoryReadsSidecarsOnceWithIdleHolders(t *testing.T) {
+	const slices = 3
+	f := newSpawnFixture(t, append([]fakecli.Rule{
+		idleHerdrRule("holder-a"), idleHerdrRule("holder-b"), idleHerdrRule("holder-c"),
+	}, freshSpawnRules()...))
+	configureSpawnFixture(t, &f)
+	sd := soh562dStateDir(t, f)
+	var rows []string
+	for _, letter := range []string{"a", "b", "c"} {
+		key := "soh803-scale-" + letter
+		worker := "holder-" + letter
+		soh562dRound(t, sd, key, worker, "20261217T090000", 1, "author", "# fix round 1\n\n- [done] delivered\n")
+		soh562dRound(t, sd, key, "rev-"+letter, "20261217T100000", 2, "reviewer", soh562dOpenReview)
+		// An answer round after the review by the same holder, answering an
+		// id the review does not carry: the ledger still owes F1, the last
+		// author round is still this holder, and it reads this report too.
+		soh562dRound(t, sd, key, worker, "20261217T110000", 2, "author",
+			"# fix round 2\n\n## Review responses\n\n- F2: fixed: ran the proof\n")
+		rows = append(rows, soh562dRow(worker, "implementer", "/tmp/elsewhere", "grok-4.7", "high"))
+	}
+	f.roster(t, rows...)
+
+	// The fixture's own files: every sidecar of both directories and every
+	// report they point at.
+	sidecars := map[string]bool{}
+	reports := map[string]bool{}
+	for _, dir := range []string{"briefs", "reports"} {
+		entries, err := os.ReadDir(filepath.Join(sd, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			path := filepath.Join(sd, dir, entry.Name())
+			switch {
+			case strings.HasSuffix(entry.Name(), ".dispatch.json"):
+				sidecars[path] = true
+			case strings.HasSuffix(entry.Name(), ".md"):
+				reports[path] = true
+			}
+		}
+	}
+	if len(sidecars) != slices*3 {
+		t.Fatalf("the fixture recorded %d sidecars, want %d", len(sidecars), slices*3)
+	}
+
+	reads := map[string]int{}
+	count := func(path string) ([]byte, error) {
+		data, err := core.ReadScratchReport(path)
+		reads[path]++
+		return data, err
+	}
+	oldAdvisory, oldRounds := roundAdvisoryReadSidecar, rounds.ReadScratchReport
+	roundAdvisoryReadSidecar, rounds.ReadScratchReport = count, count
+	t.Cleanup(func() {
+		roundAdvisoryReadSidecar, rounds.ReadScratchReport = oldAdvisory, oldRounds
+	})
+
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"implementer"})
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	soh562dAssertFresh(t, stdout, calls)
+	for _, letter := range []string{"a", "b", "c"} {
+		want := soh562dAdvisoryLine("holder-"+letter, "soh803-scale-"+letter, 1)
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr=%q misses the advisory line %q", stderr, want)
+		}
+	}
+	reportReads := 0
+	for path, n := range reads {
+		if n != 1 {
+			t.Fatalf("%s read %d times, want exactly once", path, n)
+		}
+		if sidecars[path] {
+			continue
+		}
+		if !reports[path] {
+			t.Fatalf("the advisory read a file outside the fixture: %s", path)
+		}
+		reportReads++
+	}
+	if len(reads) < len(sidecars) {
+		t.Fatalf("the advisory read %d files, want at least the %d sidecars: %v", len(reads), len(sidecars), reads)
+	}
+	for path := range sidecars {
+		if reads[path] != 1 {
+			t.Fatalf("sidecar %s read %d times, want exactly once", path, reads[path])
+		}
+	}
+	if reportReads > slices*2 {
+		t.Fatalf("the ledgers read %d reports, want at most two per slice (%d)", reportReads, slices*2)
 	}
 }
