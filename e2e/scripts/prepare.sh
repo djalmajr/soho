@@ -12,6 +12,7 @@ SHASUM=/usr/bin/shasum
 PLISTUTIL=/usr/bin/plutil
 DITTO=/usr/bin/ditto
 CODESIGN=/usr/bin/codesign
+PYTHON3=/usr/bin/python3
 
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$(cd "$here/.." && pwd -P)
@@ -19,6 +20,12 @@ source_app=/Applications/Herdr.app
 sandbox="$root/.tmp/e2e"
 home_dir="$sandbox/home"
 app_dir="$sandbox/app"
+# The mod the suite drives, installed the way its own README says: the whole
+# folder under <fake home>/.config/herdr-app/mods/soho-team/.
+mod_src="$root/plugin/herdr-app/soho-team"
+config_dir="$home_dir/.config/herdr-app"
+mods_dir="$config_dir/mods"
+mod_dest="$mods_dir/soho-team"
 copy="$app_dir/HerdrE2E.app"
 macos_dir="$copy/Contents/MacOS"
 # The app serves its control socket at <home>/.config/herdr-app/herdr-app.sock
@@ -88,7 +95,7 @@ refuse_escape() {
   under "$resolved" "$sandbox_canon" || refuse "$what resolves to $resolved, outside $sandbox"
 }
 
-for tool in "$SHASUM" "$PLISTUTIL" "$DITTO" "$CODESIGN"; do
+for tool in "$SHASUM" "$PLISTUTIL" "$DITTO" "$CODESIGN" "$PYTHON3"; do
   [ -x "$tool" ] || refuse "$tool is missing"
 done
 
@@ -157,6 +164,75 @@ fi
 
 refuse_escape "$copy/Contents" "the bundle's Contents"
 refuse_escape "$macos_dir" "the bundle's MacOS directory"
+
+# One line per file, "<sha256>  <path relative to the folder>", sorted, so two
+# folders can be compared for identity. A symlink anywhere in the tree is
+# refused: ditto would copy it as a link and Herdr would read through it.
+mod_manifest() {
+  local base=$1 rel line
+  if [ -L "$base" ]; then
+    refuse "$base is a symlink: $(/usr/bin/readlink "$base")"
+  fi
+  [ -d "$base" ] || refuse "$base is missing"
+  line=$(find "$base" -type l -print -quit)
+  [ -z "$line" ] || refuse "$base holds a symlink: $line"
+  (
+    cd "$base" || exit 1
+    find . -type f -print | sed 's|^\./||' | LC_ALL=C sort |
+      while IFS= read -r rel; do
+        "$SHASUM" -a 256 "$rel" || exit 1
+      done
+  ) || refuse "$base cannot be manifest-ed"
+}
+
+refuse_escape "$config_dir" "the mod configuration directory"
+refuse_escape "$mods_dir" "the mods directory"
+
+[ -d "$mod_src" ] || refuse "the mod source is missing: $mod_src"
+for f in main.js model.js ui.js views.js mod.json icon.svg README.md; do
+  [ -f "$mod_src/$f" ] || refuse "the mod source lacks $f: $mod_src/$f"
+done
+
+src_manifest=$(mod_manifest "$mod_src")
+if [ -d "$mod_dest" ] && [ "$(mod_manifest "$mod_dest")" = "$src_manifest" ]; then
+  echo "prepare: mod soho-team is already installed at $mod_dest"
+else
+  refuse_escape "$mod_dest" "the installed mod"
+  mkdir -p "$mods_dir"
+  rm -rf "$mod_dest"
+  "$DITTO" "$mod_src" "$mod_dest"
+  count=$(printf '%s\n' "$src_manifest" | /usr/bin/wc -l | /usr/bin/tr -d ' ')
+  echo "prepare: installed mod soho-team ($count files) at $mod_dest"
+fi
+
+# The first-run "Welcome to Herdr" sheet opens by itself while the shared
+# state carries no frame.welcomed, the key the sheet records when it is
+# finished or skipped (frame/welcome/main.js, done()). Pre-seed that key with
+# the value the sheet's own skip path writes, so every launch of the copy
+# starts past the sheet; a home that already carries the key keeps it.
+shared_json="$config_dir/shared.json"
+mkdir -p "$config_dir"
+if [ -f "$shared_json" ] && "$PYTHON3" -c 'import json, sys; sys.exit(0 if "frame.welcomed" in json.load(open(sys.argv[1])) else 1)' "$shared_json" 2>/dev/null; then
+  echo "prepare: frame.welcomed is already set in $shared_json"
+else
+  "$PYTHON3" - "$shared_json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+try:
+    with open(path) as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        data = {}
+except (OSError, ValueError):
+    data = {}
+data.setdefault('frame.welcomed', 'skipped')
+tmp = path + '.prepare-tmp'
+with open(tmp, 'w') as fh:
+    json.dump(data, fh)
+os.replace(tmp, path)
+PY
+  echo "prepare: seeded frame.welcomed=skipped in $shared_json"
+fi
 
 # The engine puts -ApplePersistenceIgnoreState YES first in every launch and
 # Herdr exits on an unknown argument, so the copy's executable is a shim that
