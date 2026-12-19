@@ -8,7 +8,9 @@
     "test:e2e": "scripts/prepare.sh && scripts/run.sh"
   },
   "devDependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.109",
     "@e2e-dev/desktop": "0.1.1",
+    "ai": "^7.1.15",
     "e2e": "0.26.1"
   }
 }

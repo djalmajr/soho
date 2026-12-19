@@ -5,10 +5,12 @@ native macOS engine.
 
 ## What it proves
 
-Two behaviors today: the app opens its own window and that window is readable
-through the macOS accessibility tree (`tests/herdr-launch.e2e.ts`), and the
+Three behaviors today: the app opens its own window and that window is readable
+through the macOS accessibility tree (`tests/herdr-launch.e2e.ts`), the
 `soho-team` mod opens in the copy as an overlay the app's own status lists
-(`tests/soho-team-panel.e2e.ts`).
+(`tests/soho-team-panel.e2e.ts`), and the agent opens a plain terminal in the
+copy through the window's own drawn controls, proved by the copy's core
+(`tests/soho-team-agent.e2e.ts`).
 
 ## Platform and where it runs
 
@@ -75,6 +77,39 @@ opens.
   soho-team` runs the same command the palette runs, and the read-only status is
   what sees it.
 
+## The agent step and its key
+
+`tests/soho-team-agent.e2e.ts` is the agent step: it opens the copy and the
+panel, then `agent.act` drives the window, which draws its controls and lists
+none of them in the accessibility tree, so the act reads screenshots and taps
+by point.
+
+Point taps need `desktop({ physicalInput: true })` (`e2e/e2e.config.ts:37`):
+the desktop engine answers taps at a point only with physical input, which
+brings the copy to the front and moves the real pointer while a test runs.
+
+The model is Qwen4 on ai-eveo, an OpenAI-compatible endpoint: base
+`https://lb-vllm-node-01.centralit.com.br/v1`, id `qwen4-35b-a3b`, which takes
+text and image input (`e2e/e2e.config.ts:10-14`, `:41-43`, through
+`@ai-sdk/openai-compatible`). ai-01 serves the same id as an alias of another
+model, so the config never points at it.
+
+The key comes only from `AI_EVEO_API_KEY` in the environment of the run
+(`e2e/e2e.config.ts:13`). Nothing in the repository holds it, and the launched
+app never receives it: the engine gives the app only a minimal environment.
+
+The act's obligation is proved away from the window: the new core terminal
+appears in `env -i HOME=<fake link> PATH=/usr/bin:/bin <account hc> ls --json`
+with a shell as its program, and the test closes it with `hc kill` and
+`hc rm` in that same emptied environment.
+
+The replay cache lands in `.e2e/cache/`, which `.gitignore` keeps ignored: a
+recording holds no prompt, transcript, screenshot or secret value, and nothing
+is committed until a live run has produced one and its diff has been read. A
+recorded step replays with zero model calls; `--strict-cache` fails a stale
+recording instead of calling the model, and never writes or deletes cache
+files.
+
 ## Running it
 
 The e2e CLI needs Node.js 22.22.3 or newer on 22, or 24.8.0 or newer; it refuses older versions before any test runs.
@@ -84,7 +119,13 @@ cd e2e
 npm install
 npm run test:e2e -- tests/herdr-launch.e2e.ts --retries 0
 npm run test:e2e -- tests/soho-team-panel.e2e.ts --retries 0
+npm run test:e2e -- tests/soho-team-agent.e2e.ts --retries 0
 ```
+
+The agent test calls the model, so its run shell must export `AI_EVEO_API_KEY`
+before `npm run test:e2e`; a run without a valid key fails at the step with
+`MODEL_PROVIDER_FAILED` and touches nothing else. To replay a recorded step
+with no model call, run the same command with `--strict-cache`.
 
 `npm run test:e2e:prepare` builds the copy on its own; `npm run test:e2e`
 prepares and runs. Results land in `.e2e/`, which is git-ignored.
