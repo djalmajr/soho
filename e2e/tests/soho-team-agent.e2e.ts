@@ -1,4 +1,5 @@
 import { expect } from 'e2e';
+import type { Screen } from 'e2e';
 import { test } from '@e2e-dev/desktop';
 import { execFileSync } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
@@ -32,6 +33,34 @@ const onPath = (name: string): string => {
 
 const HERDR_APP = onPath('herdr-app');
 const HC = onPath('hc');
+
+// A plain `npx e2e run` selects every configured target for every test
+// (e2e/node_modules/e2e/dist/collect/select.js:201-225), and nothing in a test
+// names the target it runs on, so the test asks the engine itself: a hover
+// exists only with physical input (e2e/node_modules/e2e/docs/reference/
+// desktop.mdx:219-220) and moves the pointer without clicking, harmless on
+// either target. `true` means the running target has physical input.
+const hasPhysicalInput = async (screen: Screen): Promise<boolean> => {
+  try {
+    await screen.getByRole('window').hover();
+    return true;
+  } catch (e) {
+    // The hover verb exists only with physical input
+    // (e2e/node_modules/e2e/docs/reference/desktop.mdx:219-220): the plain
+    // target refuses the verb itself before anything moves
+    // (UNSUPPORTED_CAPABILITY,
+    // e2e/node_modules/@e2e-dev/core/dist/locator/engine.js:133), the
+    // physical one declares it and then refuses it on the window node (the
+    // engine error reaches the test as ACTION_FAILED, from
+    // e2e/node_modules/@e2e-dev/desktop/dist/surface.js:882-883), so the
+    // probe moves the pointer on neither target. Any other failure is
+    // rethrown: a broken probe must not hide behind a skip.
+    const code = (e as { code?: string }).code;
+    if (code === 'ACTION_FAILED') return true;
+    if (code === 'UNSUPPORTED_CAPABILITY') return false;
+    throw e;
+  }
+};
 
 // The brief's containment for every call against the copy: an emptied
 // environment with the fake home, so neither binary can reach the person's
@@ -86,6 +115,7 @@ test('the agent opens a plain terminal in the copy from the window controls', as
   app,
   desktop,
   agent,
+  screen,
 }) => {
   // The skip lands before anything opens: without the key the run says why in
   // one line instead of launching the copy and failing at the provider.
@@ -95,6 +125,14 @@ test('the agent opens a plain terminal in the copy from the window controls', as
   );
 
   await app.open();
+
+  // This test belongs to the target with physical input: without it the
+  // act's point taps do not exist (desktop.mdx:220), so a plain run that also
+  // selects the plain target skips here instead of failing at the first tap.
+  test.skip(
+    !(await hasPhysicalInput(screen)),
+    'this run is on the herdr target; this test runs on herdr-agent, with physical input',
+  );
 
   const windows = await desktop.windows();
   expect(windows.length).toBeGreaterThan(0);

@@ -1,6 +1,26 @@
 import type { E2EConfig } from 'e2e';
 import { desktop } from '@e2e-dev/desktop';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { realpathSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Owner safety: the copy keeps its state under HOME, so a run whose HOME is
+// not this checkout's fake-home link (scripts/run.sh sets it) would reach the
+// person's own Herdr state. Refuse before any target starts.
+const fakeHome = resolve(dirname(fileURLToPath(import.meta.url)), '../.tmp/e2e/home');
+const runHome = process.env.HOME ?? '';
+let homeOk = /^\/tmp\/soho-e2e-[0-9a-f]{8}$/.test(runHome);
+try {
+  homeOk = homeOk && realpathSync(runHome) === realpathSync(fakeHome);
+} catch {
+  homeOk = false;
+}
+if (!homeOk) {
+  throw new Error(
+    `e2e: HOME (${runHome || 'unset'}) is not this checkout's fake-home link; run the suite through scripts/run.sh (npm run test:e2e or test:e2e:agent)`,
+  );
+}
 
 // The agent model for `agent.act`: Qwen4 on ai-eveo, an OpenAI-compatible
 // endpoint (settled 19/12). The key comes only from AI_EVEO_API_KEY in the
@@ -43,7 +63,12 @@ const eveo = createOpenAICompatible({
 // agent test is selected for that target alone through the npm script's
 // `--target herdr-agent` (e2e/node_modules/e2e/docs/reference/cli.mdx:780,
 // "--target <ids>").
+//
+// workers: 1 is the documented bound for two desktop targets, because two of
+// them running at once would share the pointer and keyboard
+// (e2e/node_modules/e2e/docs/reference/desktop.mdx:452-453).
 export default {
+  workers: 1,
   targets: [
     {
       name: 'herdr',

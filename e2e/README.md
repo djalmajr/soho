@@ -112,16 +112,17 @@ with a shell as its program, and the test closes it with `hc kill` and
 `hc rm` in that same emptied environment.
 
 The replay cache lands in `.e2e/cache/`, which `.gitignore` keeps ignored, and
-is not committed: on a desktop target the engine records nothing from
+is not committed: on a desktop target whose accessibility tree is the single
+window node Herdr draws — no panel or terminal control listed, and the window
+name unchanged when a terminal opens — the engine records nothing from
 `agent.act`. The recording delta compares the semantic nodes that appeared or
 vanished and whether the route moved, and stages nothing when both are empty
 (`e2e/node_modules/@e2e-dev/core/dist/agent/step-cache.js:536-549`, the
-`no-change` return); the desktop accessibility tree is one window node whose
-title does not change when a terminal opens (measured in
-`soh825-impl-20261219T164421.f5-delta.log`), so the delta is always empty
-here. `--strict-cache` therefore has nothing to replay on desktop and runs the
-step live; the zero-call replay and `REPLAY_STALE` paths apply to engines
-whose tree changes, not to this one.
+`no-change` return); the single-node tree is measured in
+`soh825-impl-20261219T164421.f5-delta2.log` (`F5 title before: Herdr`,
+`F5 title after: Herdr`), so the delta is always empty on this app. A tree
+that lists more controls, or whose route moves, records and replays as usual;
+`--strict-cache` and `REPLAY_STALE` keep their meaning there.
 
 ## Running it
 
