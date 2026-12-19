@@ -5,6 +5,9 @@
 # is only read and copied, never launched, stopped or written.
 set -euo pipefail
 
+# Everything this script runs resolves from the system directories only.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
 SHASUM=/usr/bin/shasum
 PLISTUTIL=/usr/bin/plutil
 DITTO=/usr/bin/ditto
