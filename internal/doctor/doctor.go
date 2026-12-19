@@ -701,6 +701,9 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// SOH-780: one warning per project-layer key of the settled families
 	// that hides a user value, next to the lanes check it extends.
 	doctorConfigOverrides(ctx, env, cwd, s)
+	// SOH-860 stage b: one warning per worker.env key of the project and
+	// user files the family refuses or mis-spells (worker_env.go).
+	doctorWorkerEnv(ctx, env, s)
 	doctorProjectRoles(env, cwd, s)
 	doctorOrphans(ctx, svc, env, cwd, s)
 	doctorNativeOrphanChildren(ctx, svc, env, cwd, s)
