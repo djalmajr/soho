@@ -109,6 +109,19 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 			t.Fatalf("an inline label silenced the check: %q", errText)
 		}
 	})
+	t.Run("the label at the start of the finding's line does not cover it, bare and as a list item", func(t *testing.T) {
+		soh837IsolateHome(t)
+		body := "Normal path: [F1] [origin: brief] [class: doc-drift] P2 — a wrong result the user sees\n" +
+			"- Normal path: [F2] [origin: impl] [class: missing-bound] P2 — a process left alive\n"
+		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
+		_, errText, rc := f.run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d", rc)
+		}
+		if !strings.Contains(errText, "has 2 P2 finding(s) without a 'Normal path:' line (F1, F2)") {
+			t.Fatalf("the label on the finding's own line covered it: %q", errText)
+		}
+	})
 	t.Run("P0, P1 and P3 never need the line", func(t *testing.T) {
 		soh837IsolateHome(t)
 		header := "findings: 3 (P0 1, P1 1, P2 0, P3 1) | verdict: fail"
@@ -323,8 +336,27 @@ func TestSoh837ReviewReachOffKey(t *testing.T) {
 			t.Fatalf("the config entry silenced the check over the override: %q", errText)
 		}
 	})
-	t.Run("a report without a recorded root reads no config entry", func(t *testing.T) {
+	t.Run("no sidecar root reads the config from the wait working directory", func(t *testing.T) {
 		soh837IsolateHome(t)
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".agents", "soho.conf"), []byte("review_reach=off\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(root)
+		_, errText, rc := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "").run(t)
+		if rc != 0 {
+			t.Fatalf("rc=%d", rc)
+		}
+		if strings.Contains(errText, soh837WarnNeedle) {
+			t.Fatalf("review_reach=off in the wait's working directory did not silence the check: %q", errText)
+		}
+	})
+	t.Run("no sidecar root and no config entry keeps the advisory on", func(t *testing.T) {
+		soh837IsolateHome(t)
+		t.Chdir(t.TempDir())
 		_, errText, rc := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "").run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)

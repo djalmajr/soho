@@ -10,8 +10,9 @@ package wait
 // finding's text runs from its line up to the next counted finding line,
 // the next level-2 heading or the end of the report. A `Normal path:` line
 // inside fenced code, an HTML comment or the ## Ruled out section does not
-// count. The check never changes the wait's status, exit code or counts,
-// and review_reach=off silences it.
+// count, and the finding's own line never counts, whatever its prefix: only
+// a later line inside the span covers. The check never changes the wait's
+// status, exit code or counts, and review_reach=off silences it.
 
 import (
 	"fmt"
@@ -90,18 +91,16 @@ func reviewReachWarning(agent string, numbers []int) string {
 // with the precedence the other wait keys use (core.Cfg: the
 // SOHO_REVIEW_REACH environment variable first, then the configuration
 // layers); checkFindingMarks carries no config context, so the layers load
-// from the worker's recorded root the way the test-layers CI read does
-// (ciTestLayersForReport), and a report without a recorded root reads no
-// config entry.
+// from the worker's recorded root, and a report without an absolute
+// recorded root reads the wait's own working directory — the root the other
+// wait config keys use when there is no sidecar, which core.LoadConfig
+// resolves from the empty root — and only then falls back to on.
 func reviewReachSilenced(sd, report string) bool {
 	env := platform.EnvFromOS()
 	if value := env.Get("SOHO_REVIEW_REACH"); value != "" {
 		return value == "off"
 	}
 	root := gittree.GitTree(sd, report)
-	if root == "" {
-		return false
-	}
 	ctx := core.LoadConfig(env, root)
 	if entry, ok := ctx.Entries["review_reach"]; ok {
 		return entry.Value == "off"
@@ -158,11 +157,10 @@ func reviewReachP2WithoutNormalPath(text string) []int {
 		}
 		if next < len(fls) && masked == fls[next].Line {
 			// The counted finding's own line: its text starts here, and the
-			// label may sit on the line itself.
+			// label never counts from this line, whatever its prefix (the
+			// settled rule): only a later line inside the span covers, so a
+			// line that begins with the label still warns.
 			open, next = next, next+1
-			if reviewReachNormalPath(masked) {
-				covered[open] = true
-			}
 			continue
 		}
 		if reviewReachHeading2RE.MatchString(masked) {
