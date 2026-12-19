@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -54,6 +56,10 @@ func soh781bFixture(t *testing.T) (platform.Env, string, string) {
 		"XDG_CONFIG_HOME": xdg,
 		"TMPDIR":          tmp,
 		"PATH":            bin,
+		// SOH-805: the fixture PATHEXT the Windows stub programs carry an
+		// extension from; inert on other platforms, where the lookup never
+		// reads it.
+		"PATHEXT": soh781bFixturePathExt,
 	}
 	return env, root, bin
 }
@@ -66,11 +72,30 @@ func soh781bWriteValidation(t *testing.T, root, content string) {
 	}
 }
 
-// soh781bTool creates an executable file named name inside dir and returns
-// its path.
+// soh781bFixturePathExt is the PATHEXT the doctor fixtures carry (SOH-805):
+// the Windows win32 lookup tries the PATHEXT extensions and discards the
+// extensionless candidate, so a stub program looked up by its bare name only
+// resolves when it carries one of these extensions.
+const soh781bFixturePathExt = ".EXE"
+
+// soh781bStubName returns the file name of a stub program the check finds on
+// the worker PATH (SOH-805): on Windows the stub carries the fixture PATHEXT
+// extension (go.exe); on other platforms the name is unchanged and the tests
+// keep their current assertions. A name that already carries an extension
+// keeps it — those stubs are referenced by their literal path and never
+// looked up.
+func soh781bStubName(name string) string {
+	if runtime.GOOS != "windows" || filepath.Ext(name) != "" {
+		return name
+	}
+	return name + strings.ToLower(soh781bFixturePathExt)
+}
+
+// soh781bTool creates an executable file named name inside dir — carrying the
+// fixture program extension on Windows (SOH-805) — and returns its path.
 func soh781bTool(t *testing.T, dir, name string) string {
 	t.Helper()
-	p := filepath.Join(dir, name)
+	p := filepath.Join(dir, soh781bStubName(name))
 	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -230,6 +255,98 @@ func TestSoh781PathPrependMakesProgramSilent(t *testing.T) {
 	env["SOHO_WORKER_PATH_PREPEND"] = "soh781-relative-prepend"
 	if got := soh781bRun(t, soh781bEmptyConfig(), env, root); got != want {
 		t.Fatalf("relative-entry lines = %q, want %q", got, want)
+	}
+}
+
+// TestSoh781PathPrependSplitsOnListSeparator covers SOH-805:
+// worker.path_prepend splits on the platform list separator, not on ":" only
+// — a ":"-only split breaks a Windows ";"-separated value, leaving a
+// "C:\bin"-style entry non-absolute and silently skipped. The two-entry
+// value is built with filepath.ListSeparator and the program sits in the
+// second entry, which only the separator-aware split reaches; under a
+// ":"-only split on Windows both entries drop and the program warns again.
+func TestSoh781PathPrependSplitsOnListSeparator(t *testing.T) {
+	env, root, _ := soh781bFixture(t)
+	soh781bWriteValidation(t, root, "## Test layers\n- unit: `soh781-second-tool test`\n- integration: n/a: none\n- contract: n/a: none\n- e2e: n/a: none\n- mutation: n/a: none\n")
+	env["SOHO_TRANSPORT"] = "hc"
+	first := filepath.Join(root, "soh781-first-prepend")
+	second := filepath.Join(root, "soh781-second-prepend")
+	for _, dir := range []string{first, second} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	soh781bTool(t, first, "soh781-first-tool")
+	soh781bTool(t, second, "soh781-second-tool")
+	stubWorkerCorePath(t, "/usr/bin:/bin", true, nil)
+
+	// Control: without the key the Core PATH carries no such program and the
+	// check warns.
+	got := soh781bRun(t, soh781bEmptyConfig(), env, root)
+	want := soh781Warn("unit", "soh781-second-tool")
+	if got != want {
+		t.Fatalf("control lines = %q, want %q", got, want)
+	}
+
+	// The two-entry value: the split reaches the second entry, where the
+	// program sits, and the check stays silent.
+	value := first + string(filepath.ListSeparator) + second
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{"worker_path_prepend": {Value: value}}}
+	if got := soh781bRun(t, ctx, env, root); got != "" {
+		t.Fatalf("two-entry prepend lines = %q, want none", got)
+	}
+}
+
+// TestSoh781SplitPathPrepend covers the SOH-805 correction F1: the list
+// split takes its separator as a parameter, and both ';' and ':' are pinned
+// on every host, so a colon-only split mutant dies on darwin and linux too.
+// The fixtures are absolute on the running host — drive-letter paths on
+// Windows — so the expected entries never depend on the platform, and the
+// Windows drive-letter case is the F1.2 fixture there.
+func TestSoh781SplitPathPrepend(t *testing.T) {
+	root := t.TempDir()
+	abs := func(name string) string {
+		if runtime.GOOS == "windows" {
+			return `C:\soh781\` + name
+		}
+		return string(filepath.Separator) + "soh781" + string(filepath.Separator) + name
+	}
+	// colonFree is absolute with no colon on every host — a UNC path on
+	// Windows — so the ':' separator case never splits a drive letter.
+	colonFree := func(name string) string {
+		if runtime.GOOS == "windows" {
+			return `\\soh781\share\` + name
+		}
+		return abs(name)
+	}
+	tests := []struct {
+		name  string
+		sep   rune
+		value string
+		want  []string
+	}{
+		// F1.1: ';' splits the value into two entries.
+		{"F1.1_semicolon_split_two_entries", ';', abs("a") + ";" + abs("b"), []string{abs("a"), abs("b")}},
+		// ':' splits too when it is the separator, on every host.
+		{"F1.1_colon_split_two_entries", ':', colonFree("a") + ":" + colonFree("b"), []string{colonFree("a"), colonFree("b")}},
+		// F1.2: with ';' the separator ':' does not split — the whole value
+		// stays one entry (a Windows drive letter survives it).
+		{"F1.2_colon_not_split_on_semicolon", ';', abs("a") + ":" + abs("b"), []string{abs("a") + ":" + abs("b")}},
+		// F1.3: empty entries are dropped, a trailing separator included.
+		{"F1.3_empty_entries_dropped", ';', abs("a") + ";;" + abs("b") + ";", []string{abs("a"), abs("b")}},
+		{"F1.3_empty_value_no_entries", ';', "", []string{}},
+		// Boundary: a relative entry is skipped, the absolute one kept.
+		{"boundary_relative_entry_skipped", ';', "soh781-rel;" + abs("b"), []string{abs("b")}},
+		// Boundary: ~/ expands against the caller home.
+		{"boundary_tilde_expands_against_home", ';', "~/soh781-tools;" + abs("b"), []string{filepath.Join(root, "soh781-tools"), abs("b")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := splitPathPrepend(tt.value, tt.sep, root)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("splitPathPrepend(%q, %q) = %q, want %q", tt.value, tt.sep, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -399,15 +516,19 @@ func TestSoh781RelativeProgramResolvesAgainstProjectRoot(t *testing.T) {
 	}
 }
 
-// TestSoh781ShellExpandedTokensStaySilent covers the review F1 variants:
-// a token the shell would expand — one starting with "$" or "~" — is never
-// checked and draws no warning, because the literal token proves nothing
-// about the expansion. Neither file exists as a literal path: a check that
-// stat'd the literal token would warn for both variants.
+// TestSoh781ShellExpandedTokensStaySilent covers the review F1 variants and
+// SOH-798: a token the shell would expand — one starting with "$" or "~" —
+// is never looked up, with or without a "/", and draws no warning, because
+// the literal token proves nothing about the expansion. No file exists for
+// any of these tokens: a check that stat'd or looked up the literal token
+// would warn for every variant — the bare ones under a lookup that stayed
+// nested in the "/" branch (SOH-798's mutant).
 func TestSoh781ShellExpandedTokensStaySilent(t *testing.T) {
 	for _, tc := range []struct{ name, command string }{
 		{"tilde token", "~/bin/soh781-home-tool x"},
 		{"dollar home token", "$HOME/bin/soh781-home-tool x"},
+		{"bare dollar token", "$GO test ./..."},
+		{"bare tilde token", "~ x"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, root, _ := soh781bFixture(t)

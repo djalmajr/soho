@@ -502,6 +502,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	releaseProcs(sd, agent, keepProcs, env)
 	spawn.RemoveJailReadOnlySidecar(sd, agent)
 	_ = os.Remove(core.LastReportPath(sd, agent))
+	// SOH-826b: the dispatch-time escape snapshot lives next to the marker
+	// and dies with it.
+	_ = os.Remove(waitpkg.EscapeSnapshotPath(sd, agent))
 	_ = os.Remove(filepath.Join(sd, "task-"+agent))
 	waitDir := filepath.Join(sd, "wait")
 	if entries, err := os.ReadDir(waitDir); err == nil {
@@ -624,6 +627,10 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 		core.DieFriction(fmt.Sprintf("agent '%s' is not in the roster and is %s; pass --force to close its pane", name, state), 10, frictionLogPath, "release")
 	}
 	sd := core.StateDirPath(ctx, env, cwd)
+	// SOH-802: the same --close open-findings warning the roster path
+	// prints before it closes the terminal; warn-only here too, it never
+	// refuses and never changes the exit code.
+	releaseOpenFindingsWarning(sd, name)
 	kind := ""
 	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
 		if row.Name == name && row.Pane == orphan.Pane {
