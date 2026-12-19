@@ -158,6 +158,43 @@ func TestSoh835TestStrengthSwitch(t *testing.T) {
 	}
 }
 
+// TestSoh835OffRemovesConditionalRules is F2: `test_strength=off` removes all
+// four rules — the two conditional rules included — and under `on` each
+// conditional brief carries its own rule back (sweep only with a `Review:`
+// line, browser only with an e2e layer).
+func TestSoh835OffRemovesConditionalRules(t *testing.T) {
+	roleFile := soh835Role(t, "implementer")
+	cases := []struct {
+		name               string
+		brief              string
+		wantSweep, wantE2E bool
+	}{
+		{"review brief", "# Goal\nrun\n\nType: backend\n\nTest layers: unit\nReview: /report.md\n", true, false},
+		{"e2e brief", "# Goal\nrun\n\nType: backend\n\nTest layers: unit, e2e\n", false, true},
+	}
+	for _, tc := range cases {
+		t.Run("off/"+tc.name, func(t *testing.T) {
+			prompt := ComposePrompt(roleFile, "implementer", "worker", tc.brief, "/report.md", soh835Ctx(map[string]string{"test_strength": "off"}), composeEnv(t), "codex", "", "", false)
+			for _, rule := range []string{soh835Production, soh835Obligation, soh835Sweep, soh835E2E} {
+				if got := soh835Count(t, prompt, rule); got != 0 {
+					t.Fatalf("under off the %s rule count=%d, want 0: %q", rule, got, prompt)
+				}
+			}
+		})
+		t.Run("on/"+tc.name, func(t *testing.T) {
+			prompt := ComposePrompt(roleFile, "implementer", "worker", tc.brief, "/report.md", soh835Ctx(nil), composeEnv(t), "codex", "", "", false)
+			for _, rule := range []struct {
+				line string
+				want int
+			}{{soh835Production, 1}, {soh835Obligation, 1}, {soh835Sweep, boolCount(tc.wantSweep)}, {soh835E2E, boolCount(tc.wantE2E)}} {
+				if got := soh835Count(t, prompt, rule.line); got != rule.want {
+					t.Fatalf("under on the rule count=%d want %d: %q", got, rule.want, prompt)
+				}
+			}
+		})
+	}
+}
+
 // TestSoh835LintAsksForTestLayers is E3: the warning, on the three roles only,
 // never a refusal, and silent under brief_lint=off.
 func TestSoh835LintAsksForTestLayers(t *testing.T) {
