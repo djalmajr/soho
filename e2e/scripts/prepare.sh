@@ -1,46 +1,78 @@
 #!/usr/bin/env bash
 # Builds the app the desktop suite drives, and the short home it runs under.
-# Every path this script writes, removes or executes is resolved and required to
-# stay inside .tmp/e2e/: /Applications/Herdr.app is only read and copied, never
-# launched, stopped or written.
+# Every path this script writes, removes or executes is resolved to its
+# canonical form and required to stay inside .tmp/e2e/: /Applications/Herdr.app
+# is only read and copied, never launched, stopped or written.
 set -euo pipefail
 
-here=$(cd "$(dirname "$0")/.." && pwd)
-root=$(cd "$here/.." && pwd)
+SHASUM=/usr/bin/shasum
+PLISTUTIL=/usr/bin/plutil
+DITTO=/usr/bin/ditto
+CODESIGN=/usr/bin/codesign
+
+here=$(cd "$(dirname "$0")/.." && pwd -P)
+root=$(cd "$here/.." && pwd -P)
 source_app=/Applications/Herdr.app
 sandbox="$root/.tmp/e2e"
-copy="$sandbox/app/HerdrE2E.app"
 home_dir="$sandbox/home"
+app_dir="$sandbox/app"
+copy="$app_dir/HerdrE2E.app"
 macos_dir="$copy/Contents/MacOS"
 # The app serves its control socket at <home>/.config/herdr-app/herdr-app.sock
 # and macOS refuses a socket path over 103 bytes, so the home is a short /tmp
 # path: one link per checkout, named after the repository root, so two checkouts
 # on one host never share it. run.sh derives the same path; keep the line equal.
-link=/tmp/soho-e2e-$(printf '%s' "$root" | shasum -a 256 | cut -c1-8)
+link=/tmp/soho-e2e-$(printf '%s' "$root" | "$SHASUM" -a 256 | cut -c1-8)
 
 refuse() {
   echo "prepare: $*" >&2
   exit 2
 }
 
-# Resolves the leading components of $1 that exist, so a path written through
-# the /tmp link and the same path written through the real directory compare
-# equal. A path whose components do not exist yet is printed as it is.
-canon_path() {
-  local p=$1 pre
-  pre=$p
-  while [ -n "$pre" ] && [ ! -d "$pre" ]; do
-    pre=$(dirname "$pre")
-  done
-  if [ -z "$pre" ]; then
-    printf '%s\n' "$p"
+# Resolves a path completely: every component, the final one included, so a
+# symlink at the end of it cannot hide where a write or an exec lands. It uses
+# /bin/realpath when the system has it and otherwise walks the components with
+# cd -P and readlink, bounded at 32 links. A path that does not exist yet is
+# resolved as far as its deepest existing ancestor.
+canon() {
+  local p=$1 out pre rest cur joined target hops=0
+  if [ -x /bin/realpath ] && out=$(/bin/realpath "$p" 2>/dev/null); then
+    printf '%s\n' "$out"
     return 0
   fi
-  printf '%s%s\n' "$(cd "$pre" && pwd -P)" "${p#"$pre"}"
+  # The deepest existing ancestor, resolved physically, then the rest of the
+  # path with its final link followed, bounded at 32 links.
+  pre=$p
+  rest=""
+  while [ -n "$pre" ] && [ ! -d "$pre" ]; do
+    rest="/$(basename "$pre")$rest"
+    pre=$(dirname "$pre")
+  done
+  [ -n "$pre" ] || return 1
+  cur=$(cd -P "$pre" 2>/dev/null && pwd -P) || return 1
+  joined="$cur$rest"
+  while [ -L "$joined" ] && [ "$hops" -lt 32 ]; do
+    target=$(readlink "$joined") || return 1
+    case "$target" in
+      /*) joined=$target ;;
+      *) joined="$(dirname "$joined")/$target" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  printf '%s\n' "$joined"
 }
 
-# Refuses a path that is a symlink or that resolves outside the sandbox. A
-# symlink here would turn one of this script's writes, its rm -rf or its exec
+# True when $1 is $2 or a path inside it, with the separator part of the match
+# so that a sibling named <dir>-other is not inside <dir>.
+under() {
+  case "$1/" in
+    "$2"/*|"$2/") return 0 ;;
+  esac
+  return 1
+}
+
+# Refuses a path that is a symlink or that does not resolve inside the sandbox.
+# A symlink here would turn one of this script's writes, its rm -rf or its exec
 # into a write through, a delete of or a jump to somebody else's app or
 # configuration, so the run stops before that can happen.
 refuse_escape() {
@@ -49,39 +81,45 @@ refuse_escape() {
     refuse "$what is a symlink: $p -> $(readlink "$p")"
   fi
   [ -e "$p" ] || return 0
-  resolved=$(canon_path "$p")
-  case "$resolved/" in
-    "$sandbox_real"/*) return 0 ;;
-  esac
-  refuse "$what resolves to $resolved, outside $sandbox"
+  resolved=$(canon "$p") || refuse "$what cannot be resolved: $p"
+  under "$resolved" "$sandbox_canon" || refuse "$what resolves to $resolved, outside $sandbox"
 }
 
-# The sandbox is reached without any symlink: one here would move every write,
-# every rm and every exec of this script out of the repository.
-for p in "$root/.tmp" "$sandbox"; do
-  if [ -L "$p" ]; then
-    refuse "$p is a symlink: $p -> $(readlink "$p")"
+for tool in "$SHASUM" "$PLISTUTIL" "$DITTO" "$CODESIGN"; do
+  [ -x "$tool" ] || refuse "$tool is missing"
+done
+
+root_canon=$(canon "$root") || refuse "the repository root cannot be resolved: $root"
+expected_sandbox="$root_canon/.tmp/e2e"
+# Before anything is created: a link anywhere on the way out would move every
+# write of this script outside the repository.
+for p in "$root/.tmp" "$sandbox" "$app_dir" "$home_dir"; do
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    resolved=$(canon "$p") || refuse "$p cannot be resolved"
+    # .tmp holds the sandbox, so it is bounded by the repository, the rest by
+    # the sandbox itself.
+    if [ "$p" = "$root/.tmp" ]; then
+      under "$resolved" "$root_canon/.tmp" || refuse "$p resolves to $resolved, outside $root_canon/.tmp"
+    else
+      under "$resolved" "$expected_sandbox" || refuse "$p resolves to $resolved, outside $expected_sandbox"
+    fi
   fi
 done
 
 mkdir -p "$sandbox"
-sandbox_real=$(cd "$sandbox" && pwd -P)
-if [ "$(cd "$sandbox" && pwd)" != "$sandbox_real" ]; then
-  refuse "$sandbox resolves to $sandbox_real"
-fi
+sandbox_canon=$(canon "$sandbox") || refuse "the sandbox cannot be resolved: $sandbox"
+[ "$sandbox_canon" = "$expected_sandbox" ] || refuse "$sandbox resolves to $sandbox_canon, not $expected_sandbox"
 
 mkdir -p "$home_dir"
-refuse_escape "$sandbox/app" "the app directory"
+refuse_escape "$app_dir" "the app directory"
 refuse_escape "$home_dir" "the home directory"
 
 if [ -L "$link" ]; then
   if [ "$(readlink "$link")" != "$home_dir" ]; then
     refuse "$link links to $(readlink "$link"), not $home_dir"
   fi
-  case "$(cd "$link" && pwd -P)/" in
-    "$sandbox_real"/*) : ;;
-    *) refuse "$link resolves to $(cd "$link" && pwd -P), outside $sandbox" ;;
-  esac
+  resolved=$(cd "$link" 2>/dev/null && pwd -P) || refuse "$link does not resolve"
+  under "$resolved" "$expected_sandbox" || refuse "$link resolves to $resolved, outside $expected_sandbox"
 elif [ -e "$link" ]; then
   refuse "$link exists and is not our link to $home_dir"
 else
@@ -91,13 +129,13 @@ fi
 # A copy with its own bundle id: LaunchServices hands a dev.herdr.app launch to
 # whatever copy is already running, and a person's instance usually is.
 refuse_escape "$copy" "the app copy"
-version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$source_app/Contents/Info.plist")
-built=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$copy/Contents/Info.plist" 2>/dev/null || true)
+version=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$source_app/Contents/Info.plist")
+built=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$copy/Contents/Info.plist" 2>/dev/null || true)
 if [ ! -d "$copy" ] || [ "$version" != "$built" ]; then
   rm -rf "$copy"
-  ditto "$source_app" "$copy"
-  /usr/bin/plutil -replace CFBundleIdentifier -string dev.herdr.app.e2e "$copy/Contents/Info.plist"
-  /usr/bin/plutil -replace CFBundleName -string HerdrE2E "$copy/Contents/Info.plist"
+  "$DITTO" "$source_app" "$copy"
+  "$PLISTUTIL" -replace CFBundleIdentifier -string dev.herdr.app.e2e "$copy/Contents/Info.plist"
+  "$PLISTUTIL" -replace CFBundleName -string HerdrE2E "$copy/Contents/Info.plist"
 fi
 
 refuse_escape "$copy/Contents" "the bundle's Contents"
@@ -139,4 +177,4 @@ SHIM
 fi
 chmod +x "$macos_dir/Herdr"
 
-codesign --force --deep --sign - "$copy"
+"$CODESIGN" --force --deep --sign - "$copy"
