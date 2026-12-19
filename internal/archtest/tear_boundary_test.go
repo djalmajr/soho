@@ -114,6 +114,38 @@ func decodeGoList(t *testing.T, data []byte) []goListPackage {
 }
 
 // underDir reports whether dir is parent itself or a descendant of it.
+// isTearImport reports whether the import path is the module's tear
+// package itself or one under it: both the root `<module>/tear` and its
+// descendants are test-only, while a sibling such as `<module>/tearx` is not.
+func isTearImport(modulePath, imp string) bool {
+	root := modulePath + "/tear"
+	return imp == root || strings.HasPrefix(imp, root+"/")
+}
+
+// TestIsTearImport pins the boundary predicate both gates use: the root
+// tear package and its descendants are tear, a sibling with the same
+// prefix and other module paths are not.
+func TestIsTearImport(t *testing.T) {
+	const mod = "example.com/m"
+	cases := []struct {
+		imp  string
+		want bool
+	}{
+		{"example.com/m/tear", true},
+		{"example.com/m/tear/host", true},
+		{"example.com/m/tear/host/fakehc", true},
+		{"example.com/m/tearx", false},
+		{"example.com/m/internal/tear", false},
+		{"example.com/m", false},
+		{"other.com/m/tear", false},
+	}
+	for _, c := range cases {
+		if got := isTearImport(mod, c.imp); got != c.want {
+			t.Errorf("isTearImport(%q, %q) = %v, want %v", mod, c.imp, got, c.want)
+		}
+	}
+}
+
 func underDir(dir, parent string) bool {
 	rel, err := filepath.Rel(parent, dir)
 	if err != nil {
@@ -146,7 +178,6 @@ func TestTearBoundary(t *testing.T) {
 	if goModPath == "" || goModPath != modulePath {
 		t.Fatalf("go.mod module %q and go list -m %q disagree or are empty", goModPath, modulePath)
 	}
-	tearPrefix := modulePath + "/tear/"
 	tearDir := filepath.Join(root, "tear")
 
 	// The two scans, once each: the product closure and the whole module.
@@ -160,7 +191,7 @@ func TestTearBoundary(t *testing.T) {
 		return p.Dir != "" && underDir(p.Dir, root)
 	}
 	isTear := func(p goListPackage) bool {
-		return strings.HasPrefix(p.ImportPath, tearPrefix) || (p.Dir != "" && underDir(p.Dir, tearDir))
+		return isTearImport(modulePath, p.ImportPath) || (p.Dir != "" && underDir(p.Dir, tearDir))
 	}
 
 	t.Run("strict_go_list_exits_zero", func(t *testing.T) {
@@ -286,7 +317,7 @@ func TestTearBoundary(t *testing.T) {
 			}
 			scanned++
 			for _, imp := range p.Imports {
-				if strings.HasPrefix(imp, tearPrefix) {
+				if isTearImport(modulePath, imp) {
 					violations = append(violations, fmt.Sprintf("%s imports %s", p.ImportPath, imp))
 				}
 			}
