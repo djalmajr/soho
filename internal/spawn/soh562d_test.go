@@ -35,6 +35,12 @@ const (
 	// stays silent — a P3 alone never points at a holder.
 	soh562dP3Review = "findings: 1 (P0 0, P1 0, P2 0, P3 1) | verdict: pass\n\n## Findings\n\n" +
 		"- [F1] [origin: impl] [class: doc-drift] P3 — the doc drifted\n"
+	// soh562dTwoFindingsReview is a fail review with two open P1 findings:
+	// the ledger's Open carries F1 and F2, so a fixture can answer one and
+	// keep the other and assert the exact advised set.
+	soh562dTwoFindingsReview = "findings: 2 (P0 0, P1 2, P2 0, P3 0) | verdict: fail\n\n## Findings\n\n" +
+		"- [F1] [origin: impl] [class: missing-bound] P1 — the bound is absent\n" +
+		"- [F2] [origin: impl] [class: wrong-order] P1 — the order is wrong\n"
 )
 
 // soh562dStateDir returns the spawn fixture's state dir with the briefs and
@@ -559,4 +565,123 @@ func TestSoh562SpawnAdvisoryReadsSidecarsOnceWithIdleHolders(t *testing.T) {
 	if reportReads > slices*2 {
 		t.Fatalf("the ledgers read %d reports, want at most two per slice (%d)", reportReads, slices*2)
 	}
+}
+
+// F1.1 (review correction): a post-review author report that answers one of
+// the review's findings fixed removes that finding from the advice — the
+// line names the remaining open finding exactly and never the answered one.
+// The author-round skip mutant in roundAdvisoryLedgerRounds leaves the
+// answered finding in the ledger, so the line still carries it and this test
+// fails. Each dispatch sidecar is still read exactly once.
+func TestSoh562SpawnAdvisoryLeavesAnsweredFindingOutOfAdvice(t *testing.T) {
+	f := newSpawnFixture(t, append([]fakecli.Rule{idleHerdrRule("holder-one")}, freshSpawnRules()...))
+	configureSpawnFixture(t, &f)
+	sd := soh562dStateDir(t, f)
+	soh562dRound(t, sd, soh562dSliceKey, "holder-one", "20261217T090000", 1, "author", "# fix round 1\n\n- [done] delivered\n")
+	soh562dRound(t, sd, soh562dSliceKey, "rev-one", "20261217T100000", 2, "reviewer", soh562dTwoFindingsReview)
+	// The answer round after the review fixes F1 only: the ledger subtracts
+	// F1 from Open, so the advice names F2 alone.
+	soh562dRound(t, sd, soh562dSliceKey, "holder-one", "20261217T110000", 3, "author",
+		"# fix round 2\n\n## Review responses\n\n- F1: fixed: ran the proof\n")
+	f.roster(t, soh562dRow("holder-one", "implementer", "/tmp/elsewhere", "grok-4.7", "high"))
+
+	sidecars := map[string]bool{}
+	for _, dir := range []string{"briefs", "reports"} {
+		entries, err := os.ReadDir(filepath.Join(sd, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".dispatch.json") {
+				sidecars[filepath.Join(sd, dir, entry.Name())] = true
+			}
+		}
+	}
+	reads := map[string]int{}
+	old := roundAdvisoryReadSidecar
+	roundAdvisoryReadSidecar = func(path string) ([]byte, error) {
+		data, err := core.ReadScratchReport(path)
+		reads[path]++
+		return data, err
+	}
+	t.Cleanup(func() { roundAdvisoryReadSidecar = old })
+
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"implementer"})
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	want := soh562dAdvisoryLine("holder-one", soh562dSliceKey, 2)
+	if !strings.Contains(stderr, want) {
+		t.Fatalf("stderr=%q missing the exact advised line %q", stderr, want)
+	}
+	if strings.Contains(stderr, "F1") {
+		t.Fatalf("the answered finding is still advised: stderr=%q", stderr)
+	}
+	if len(reads) != len(sidecars) {
+		t.Fatalf("the advisory read %d files, want exactly the %d sidecars: %v", len(reads), len(sidecars), reads)
+	}
+	for path, n := range reads {
+		if n != 1 {
+			t.Fatalf("sidecar %s read %d times, want exactly once", path, n)
+		}
+		if !sidecars[path] {
+			t.Fatalf("the advisory read a file outside the fixture: %s", path)
+		}
+	}
+	for path := range sidecars {
+		if reads[path] != 1 {
+			t.Fatalf("sidecar %s read %d times, want exactly once", path, reads[path])
+		}
+	}
+	soh562dAssertFresh(t, stdout, calls)
+}
+
+// F1.2 (review correction, boundary marker): an author report that answers
+// every finding of the review fixed leaves the slice with no open findings:
+// the spawn prints no advice for that holder at all. The author-round skip
+// mutant in roundAdvisoryLedgerRounds keeps the finding open, prints a line
+// and fails this test.
+func TestSoh562SpawnAdvisorySilentWhenAuthorAnswersEveryFinding(t *testing.T) {
+	f := newSpawnFixture(t, append([]fakecli.Rule{idleHerdrRule("holder-one")}, freshSpawnRules()...))
+	configureSpawnFixture(t, &f)
+	sd := soh562dStateDir(t, f)
+	soh562dRound(t, sd, soh562dSliceKey, "holder-one", "20261217T090000", 1, "author", "# fix round 1\n\n- [done] delivered\n")
+	soh562dRound(t, sd, soh562dSliceKey, "rev-one", "20261217T100000", 2, "reviewer", soh562dOpenReview)
+	// The answer round after the review fixes the review's only finding: the
+	// ledger's Open is empty and the advisory stays silent.
+	soh562dRound(t, sd, soh562dSliceKey, "holder-one", "20261217T110000", 3, "author",
+		"# fix round 2\n\n## Review responses\n\n- F1: fixed: ran the proof\n")
+	f.roster(t, soh562dRow("holder-one", "implementer", "/tmp/elsewhere", "grok-4.7", "high"))
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"implementer"})
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if strings.Contains(stderr, "holds slice") {
+		t.Fatalf("a fully answered slice still printed advice: stderr=%q", stderr)
+	}
+	soh562dAssertFresh(t, stdout, calls)
+}
+
+// F1.3 (review correction): an author report written before the review is
+// not an answer — the ledger subtracts only what an author round after the
+// review fixes, so the advice still names the holder with the open finding.
+func TestSoh562SpawnAdvisoryIgnoresAuthorReportBeforeReview(t *testing.T) {
+	f := newSpawnFixture(t, append([]fakecli.Rule{idleHerdrRule("holder-one")}, freshSpawnRules()...))
+	configureSpawnFixture(t, &f)
+	sd := soh562dStateDir(t, f)
+	// The author round precedes the review and claims F1 fixed: it is not an
+	// answer to this review, so F1 stays open and the line still names it.
+	soh562dRound(t, sd, soh562dSliceKey, "holder-one", "20261217T090000", 1, "author",
+		"# fix round 1\n\n## Review responses\n\n- F1: fixed: ran the proof\n")
+	soh562dRound(t, sd, soh562dSliceKey, "rev-one", "20261217T100000", 2, "reviewer", soh562dOpenReview)
+	f.roster(t, soh562dRow("holder-one", "implementer", "/tmp/elsewhere", "grok-4.7", "high"))
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"implementer"})
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	want := soh562dAdvisoryLine("holder-one", soh562dSliceKey, 1)
+	if !strings.Contains(stderr, want) {
+		t.Fatalf("stderr=%q missing the advisory line %q: a pre-review answer leaked", stderr, want)
+	}
+	soh562dAssertFresh(t, stdout, calls)
 }
