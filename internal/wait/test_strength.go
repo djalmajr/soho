@@ -1,0 +1,345 @@
+package wait
+
+// Test-strength coverage of settled reports (SOH-835 stage 2).
+//
+// checkTestStrength warns, once per report and per warning kind, when a
+// settled implementer, critical-implementer or tester report answers its
+// brief's test-strength rules without the evidence they promise: no killed
+// obligation mutant under ## Obligation mutants, an obligation mutant whose
+// result is not killed, or a correction brief (a Review: line outside fenced
+// code) answered without a ## Sweep section. The role is the resolved role
+// string, exactly as stage 1's prompt match reads it, and test_strength=off
+// (SOHO_TEST_STRENGTH=off included) silences every warning. A report blocked
+// by scope or whose Files changed is only None earns no warning, the same
+// skip the verify check applies. The checks are warnings only: the status,
+// the verdict, the exit code and the settled line's fields never change, and
+// no count field joins the line — review_reach, the only precedent that is a
+// standalone warning-only settle check with its own marker, adds none (the
+// class-variant-evidence check adds entries to the existing review_responses
+// field, not a count field). The report text is worker output: the scan is
+// one bounded walk per section with fixed regexes, and the warning names at
+// most three behaviors, each bounded and control-free.
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/text"
+)
+
+// Warning kinds of the three test-strength settle warnings (SOH-835 stage
+// 2). All three are warnings only: none carries a status or an exit change.
+// The keys are distinct from every other settle warning kind, and the
+// marker file below is distinct from every other settle marker, so no
+// warning of another kind ever silences one and none silences another.
+const (
+	WarningTestStrengthMutants   = "test-strength-mutants"
+	WarningTestStrengthNotKilled = "test-strength-not-killed"
+	WarningTestStrengthSweep     = "test-strength-sweep"
+)
+
+// testStrengthRoles are the resolved role strings stage 1 gives the
+// test-strength prompt rules (internal/dispatch's testStrengthRoles): the
+// three roles that write or run the slice's tests. Like stage 1 the match is
+// on the resolved role string only — never the agent name, a role file's
+// display name or text of the brief.
+var testStrengthRoles = []string{"implementer", "critical-implementer", "tester"}
+
+// isTestStrengthRole reports whether the resolved role is one of the three.
+func isTestStrengthRole(role string) bool {
+	for _, want := range testStrengthRoles {
+		if role == want {
+			return true
+		}
+	}
+	return false
+}
+
+// checkTestStrength is the done case's test-strength coverage, called from
+// the done case beside the other settle checks: with the resolved role of
+// one of the three roles and test_strength not off, the report's
+// ## Obligation mutants section and — when the composed brief names a
+// Review: line outside fenced code — its ## Sweep section are checked and
+// the warnings go out at most once per report and per kind, through the
+// test-strength-warned wait file. An unreadable report, another role,
+// test_strength=off and a report the verify check skips (blocked by scope,
+// Files changed only None) change nothing. It never changes the status, the
+// exit code, the verdict or any line field.
+func checkTestStrength(sd, agent, report, text, role string, ctx *core.Config, env platform.Env) {
+	if text == "" || !isTestStrengthRole(role) {
+		return
+	}
+	if core.Cfg(ctx, "test_strength", "on", env) == "off" {
+		return
+	}
+	// The verify skip, the same rule: a report blocked by scope or whose
+	// Files changed is only None changed nothing, so it owes no evidence.
+	if verifyReportSkipReason(text) != "" {
+		return
+	}
+	warnings := TestStrengthWarnings(agent, text, composedBriefBody(sd, report))
+	warnTestStrength(sd, agent, report, warnings)
+}
+
+// TestStrengthWarnings builds the warnings of one settled report: at most
+// one obligation-mutant warning and at most one sweep warning. The mutants
+// warning is the missing-section warning when the section is absent or
+// carries no item of the item shape (an empty section, wrong-form lines
+// only), and the not-killed warning naming the count and the behaviors when
+// the section has items whose result is not killed — a result other than
+// killed, or killed without the documented `by `<test>` (<log>)` tail,
+// which proves nothing. The sweep warning stands when the brief names a
+// Review: line outside fenced code and the report has no ## Sweep section
+// or an empty one.
+func TestStrengthWarnings(agent, reportText, briefBody string) []ReportWarning {
+	out := []ReportWarning{}
+	section, found := testStrengthSection(reportText, "obligation mutants")
+	items, notKilled := testStrengthObligationItems(section)
+	switch {
+	case !found || items == 0:
+		out = append(out, ReportWarning{WarningTestStrengthMutants, fmt.Sprintf("report of '%s' has no killed obligation mutant under '## Obligation mutants': list each behavior's suppression mutant and the test that killed it", agent)})
+	case len(notKilled) > 0:
+		out = append(out, ReportWarning{WarningTestStrengthNotKilled, fmt.Sprintf("report of '%s' has %d obligation mutant(s) not killed under '## Obligation mutants' (%s): each behavior's suppression mutant must be killed by a named test", agent, len(notKilled), testStrengthBehaviorPreview(notKilled))})
+	}
+	if briefHasReviewLine(briefBody) {
+		sweep, sweepFound := testStrengthSection(reportText, "sweep")
+		if !sweepFound || len(sweep) == 0 {
+			out = append(out, ReportWarning{WarningTestStrengthSweep, fmt.Sprintf("report of '%s' answers a correction brief without '## Sweep'", agent)})
+		}
+	}
+	return out
+}
+
+// warnTestStrength sends each kind of warning at most once per report,
+// through the test-strength-warned wait file: the report path, quoted so a
+// line break cannot split it, on the first line and the kinds already sent
+// below it, exactly as the review-responses marker does. A marker that
+// cannot persist only lets the warning repeat on the next poll, never
+// aborting the settlement.
+func warnTestStrength(sd, agent, report string, warnings []ReportWarning) {
+	if len(warnings) == 0 {
+		return
+	}
+	sent := []string{}
+	prev, _ := readWaitFile(sd, agent, "test-strength-warned")
+	key := strconv.Quote(report)
+	if lines := strings.Split(prev, "\n"); lines[0] == key {
+		sent = lines[1:]
+	}
+	fresh := false
+	for _, warning := range warnings {
+		if slices.Contains(sent, warning.Kind) {
+			continue
+		}
+		sendWarning(warning.Message)
+		sent = append(sent, warning.Kind)
+		fresh = true
+	}
+	if !fresh {
+		return
+	}
+	// The warning already went out; a marker that cannot persist only lets
+	// it repeat on the next poll, never aborting the settlement.
+	_ = os.WriteFile(filepath.Join(sd, "wait", agent+".test-strength-warned"), []byte(key+"\n"+strings.Join(sent, "\n")+"\n"), 0o666)
+}
+
+// testStrengthHeadingRE matches an ATX heading of one to six levels (up to
+// three spaces of indentation, then the hashes, then either the end of the
+// line or a space or tab and the title): the section opener the walker
+// reads, and any heading closes or restructures a section.
+var testStrengthHeadingRE = regexp.MustCompile(`^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$`)
+
+// testStrengthKilledTailRE matches the documented tail of a killed item:
+// `by `<test>` (<log>)` — the killing test in backticks and the log path
+// in parentheses, the form the stage 1 prompt documents. An item whose
+// result is killed but whose tail is missing or malformed proves nothing.
+var testStrengthKilledTailRE = regexp.MustCompile("^by[ \t]+`[^`]+`[ \t]*\\([^)]+\\)$")
+
+// testStrengthSection returns the content lines of the level-2 ATX section
+// whose normalized title equals title, in report order, and whether the
+// section was found. The walk is the shared one the review-reach scan uses
+// (fence lines skipped, HTML comment spans masked with reviewReachMask, a
+// fence opener inside a comment opening none), so a heading, an item or a
+// blank line hidden in fenced code or a comment never counts. The section
+// closes on the next heading of level 2 or less; a deeper heading inside is
+// structure and its lines still belong to the section, as the files-changed
+// reader decides. Blank lines and heading lines never count as content.
+func testStrengthSection(reportText, title string) ([]string, bool) {
+	out := []string{}
+	found := false
+	inSection := false
+	fence := ""
+	inComment := false
+	for _, raw := range strings.Split(reportText, "\n") {
+		var masked string
+		if inComment {
+			masked, inComment = reviewReachMask(raw, true)
+		} else {
+			if fence == "" {
+				if opened := metricsFenceOpen.FindStringSubmatch(raw); opened != nil {
+					fence = opened[1]
+					continue
+				}
+			} else {
+				if closed := metricsFenceClose.FindStringSubmatch(raw); closed != nil && closed[1][0] == fence[0] && len(closed[1]) >= len(fence) {
+					fence = ""
+				}
+				continue
+			}
+			masked, inComment = reviewReachMask(strings.TrimRight(raw, "\r"), false)
+		}
+		// A blank line and a comment-only line (the shared mask leaves its
+		// NUL runs) carry no content.
+		if strings.TrimSpace(strings.Trim(masked, "\x00")) == "" {
+			continue
+		}
+		m := testStrengthHeadingRE.FindStringSubmatch(masked)
+		if m != nil {
+			level := len(m[1])
+			if inSection && level <= 2 {
+				inSection = false
+				continue
+			}
+			if level == 2 && testStrengthTitle(m[2]) == title {
+				inSection, found = true, true
+			}
+			continue
+		}
+		if inSection {
+			out = append(out, masked)
+		}
+	}
+	return out, found
+}
+
+// testStrengthTitle normalizes an ATX heading title the way the files-
+// changed reader normalizes it (marks stripped, lowercased), so the section
+// match is spelling-robust but exact: "Obligation mutants" matches, "Obligation
+// mutants notes" does not.
+func testStrengthTitle(title string) string {
+	return text.StripMarksNFD(text.JSLower(strings.TrimRight(strings.TrimSpace(title), "# \t")))
+}
+
+// testStrengthObligationItems reads the section's item lines: the count of
+// the items of the item shape (an optional list marker, a behavior, a colon,
+// a mutation and the → arrow with a result) and the behaviors of the items
+// whose result is not killed — a result other than killed, or killed without
+// the documented tail. Lines without the item shape are not items; they are
+// what an empty or wrong-form-only section consists of.
+func testStrengthObligationItems(section []string) (items int, notKilled []string) {
+	notKilled = []string{}
+	seen := map[string]bool{}
+	for _, line := range section {
+		rest := strings.TrimSpace(reviewReachListPrefixRE.ReplaceAllString(line, ""))
+		if rest == "" {
+			continue
+		}
+		behavior, remainder, ok := strings.Cut(rest, ":")
+		if !ok {
+			continue
+		}
+		behavior = strings.TrimSpace(behavior)
+		if behavior == "" {
+			continue
+		}
+		arrow := strings.Index(remainder, "→")
+		if arrow < 0 {
+			continue
+		}
+		items++
+		after := strings.TrimSpace(remainder[arrow+len("→"):])
+		word, tail, _ := strings.Cut(after, " ")
+		if strings.EqualFold(word, "killed") && testStrengthKilledTailRE.MatchString(strings.TrimSpace(tail)) {
+			continue
+		}
+		if !seen[behavior] {
+			seen[behavior] = true
+			notKilled = append(notKilled, behavior)
+		}
+	}
+	return items, notKilled
+}
+
+// testStrengthBehaviorBound is the excerpt bound one named behavior keeps:
+// at most 120 runes, the 120th becoming an ellipsis, the bound the
+// unmarked-layer example keeps.
+const testStrengthBehaviorBound = 120
+
+// testStrengthBehaviorPreview is the warning form of the behavior list: at
+// most three behaviors in report order, each control-free and bounded, with
+// an ellipsis when more were withheld.
+func testStrengthBehaviorPreview(behaviors []string) string {
+	shown := behaviors
+	if len(shown) > 3 {
+		shown = shown[:3]
+	}
+	parts := make([]string, len(shown))
+	for i, behavior := range shown {
+		parts[i] = testStrengthBehaviorBoundText(behavior)
+	}
+	out := strings.Join(parts, ", ")
+	if len(behaviors) > 3 {
+		out += ", …"
+	}
+	return out
+}
+
+// testStrengthBehaviorBoundText makes one behavior printable and bounded:
+// control characters become spaces, runs of spaces collapse and the text is
+// cut at testStrengthBehaviorBound runes with an ellipsis.
+func testStrengthBehaviorBoundText(behavior string) string {
+	var b strings.Builder
+	b.Grow(len(behavior))
+	lastSpace := false
+	for _, r := range behavior {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		if r == ' ' {
+			if lastSpace {
+				continue
+			}
+			lastSpace = true
+		} else {
+			lastSpace = false
+		}
+		b.WriteRune(r)
+	}
+	out := strings.Trim(b.String(), " ")
+	runes := []rune(out)
+	if len(runes) > testStrengthBehaviorBound {
+		out = string(runes[:testStrengthBehaviorBound]) + "…"
+	}
+	return out
+}
+
+// briefHasReviewLine reports whether the composed brief body carries a
+// Review: line at column 0 outside fenced code — the condition stage 1's
+// sweep rule and this check read, with the same fence walk as the review
+// reading: the value's shape never matters, its presence does.
+func briefHasReviewLine(body string) bool {
+	fence := ""
+	for _, raw := range strings.Split(body, "\n") {
+		if fence != "" {
+			if closed := metricsFenceClose.FindStringSubmatch(raw); closed != nil && closed[1][0] == fence[0] && len(closed[1]) >= len(fence) {
+				fence = ""
+			}
+			continue
+		}
+		if opened := metricsFenceOpen.FindStringSubmatch(raw); opened != nil {
+			fence = opened[1]
+			continue
+		}
+		if strings.HasPrefix(raw, "Review:") {
+			return true
+		}
+	}
+	return false
+}
