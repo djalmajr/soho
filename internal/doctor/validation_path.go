@@ -188,25 +188,36 @@ func envPathValue(env platform.Env) string {
 	return env.Get("Path")
 }
 
-// validationPathPrependDirs resolves worker.path_prepend for this check: the
-// colon-separated directories with a leading ~/ expanded against the
-// caller's HOME, keeping the absolute ones — the entries stage a accepts at
-// spawn. An empty or relative entry carries nothing to search and is
-// skipped; the spawn refuses an invalid entry with its own exit-2 line, so
-// this check never repeats that refusal.
+// validationPathPrependDirs resolves worker.path_prepend for this check:
+// the directories splitPathPrepend splits on the platform list separator
+// (SOH-805: a fixed-separator split breaks the other platform's value — a
+// ":"-only split leaves a Windows ";"-separated "C:\bin"-style entry
+// non-absolute and silently skipped), keeping the entries stage a accepts
+// at spawn.
 func validationPathPrependDirs(ctx *core.Config, env platform.Env) []string {
 	raw := core.Cfg(ctx, validationPathPrependKey, "", env)
 	if raw == "" {
 		return nil
 	}
-	dirs := make([]string, 0, len(strings.Split(raw, ":")))
-	for _, entry := range strings.Split(raw, ":") {
+	return splitPathPrepend(raw, rune(filepath.ListSeparator), env.Get("HOME"))
+}
+
+// splitPathPrepend splits a worker.path_prepend value on sep — the platform
+// list separator at the production call site — with a leading ~/ expanded
+// against home, keeping the absolute ones. An empty or relative entry
+// carries nothing to search and is skipped; the spawn refuses an invalid
+// entry with its own exit-2 line, so this check never repeats that refusal.
+// The separator is a parameter, never read inside, so a test can pin both
+// ';' and ':' on every host.
+func splitPathPrepend(value string, sep rune, home string) []string {
+	dirs := make([]string, 0, len(strings.Split(value, string(sep))))
+	for _, entry := range strings.Split(value, string(sep)) {
 		if entry == "" {
 			continue
 		}
 		dir := entry
 		if rest, ok := strings.CutPrefix(dir, "~/"); ok {
-			dir = filepath.Join(env.Get("HOME"), rest)
+			dir = filepath.Join(home, rest)
 		}
 		if filepath.IsAbs(dir) {
 			dirs = append(dirs, dir)
@@ -259,19 +270,20 @@ func isValidationPathAssignment(token string) bool {
 }
 
 // validationPathProgramFound reports whether the program token resolves on
-// the worker PATH: a token with a "/" is the path the caller wrote — one the
-// shell would expand, starting with "$" or "~", is never checked and stands
-// because the literal token proves nothing about the expansion (review F1),
-// an absolute one stands when a file does at it, and a relative one stands
-// when a file does at it under the project root the VALIDATION.md was read
-// from, never under the process cwd (review F1); every other token goes
-// through the same lookup the doctor's kind check uses
-// (platform.FindExecutable), on the worker environment.
+// the worker PATH: a token starting with "$" or "~" is one the shell would
+// expand and is never looked up, with or without a "/" (SOH-798), because
+// the literal token proves nothing about the expansion (review F1); a token
+// with a "/" is the path the caller wrote — an absolute one stands when a
+// file does at it, and a relative one stands when a file does at it under
+// the project root the VALIDATION.md was read from, never under the process
+// cwd (review F1); every other token goes through the same lookup the
+// doctor's kind check uses (platform.FindExecutable), on the worker
+// environment.
 func validationPathProgramFound(token string, workerEnv platform.Env, root string) bool {
+	if strings.HasPrefix(token, "$") || strings.HasPrefix(token, "~") {
+		return true
+	}
 	if strings.Contains(token, "/") {
-		if strings.HasPrefix(token, "$") || strings.HasPrefix(token, "~") {
-			return true
-		}
 		if !filepath.IsAbs(token) {
 			token = filepath.Join(root, token)
 		}

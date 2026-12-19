@@ -627,6 +627,10 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 		core.DieFriction(fmt.Sprintf("agent '%s' is not in the roster and is %s; pass --force to close its pane", name, state), 10, frictionLogPath, "release")
 	}
 	sd := core.StateDirPath(ctx, env, cwd)
+	// SOH-802: the same --close open-findings warning the roster path
+	// prints before it closes the terminal; warn-only here too, it never
+	// refuses and never changes the exit code.
+	releaseOpenFindingsWarning(sd, name)
 	kind := ""
 	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
 		if row.Name == name && row.Pane == orphan.Pane {
