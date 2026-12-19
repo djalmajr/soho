@@ -93,11 +93,15 @@ type systemFiredWake struct {
 // children (the fake core's records parented to it). OwnedCloseOnly holds
 // both sets unchanged by the act.
 type systemGuardEvent struct {
-	Op                 string // arm | release
-	Owner              string
-	Name               string
-	Close              bool
-	Exit               int
+	Op    string // arm | release
+	Owner string
+	Name  string
+	Close bool
+	Exit  int
+	// At is the act number the guard was read in (the model's act count):
+	// a close justifies retiring a wake only after the wake's own arm —
+	// an earlier generation's close never reaches a re-armed wake.
+	At                 int
 	OtherWorkersBefore []string
 	OtherWorkersAfter  []string
 	OtherWakesBefore   []string
@@ -130,6 +134,12 @@ type systemModel struct {
 	// exactly like the product does, while checkWake's child list (the live
 	// wakes) no longer holds them.
 	retiredWakes []wakeRec
+	// actN counts the trial's acts; wakeArmed stamps the act number of each
+	// wake name's current generation (every successful arm), so a close guard
+	// belongs to exactly the generation it followed — the stale-generation
+	// rule of round 2's fix.
+	actN      int
+	wakeArmed map[string]int
 	// retired keys "owner\x00wake name": the wakes whose child ended on a
 	// verified gone release (the worker's terminal closed, the record
 	// finished with its note). The record stays in the session's wakes/
@@ -154,6 +164,7 @@ func newSystemModel(wake *wakeModel, stateDirA, stateDirB string) *systemModel {
 		pointered: map[string]map[string]bool{},
 		reported:  map[string]map[string]bool{},
 		retired:   map[string]bool{},
+		wakeArmed: map[string]int{},
 	}
 }
 
@@ -169,13 +180,20 @@ func (m *systemModel) reportedOf(owner, agent string) bool {
 	return m.reported[owner][agent]
 }
 
-// goneRelease reports whether the model released one of the wake's watched
-// agents with --close (exit 0) as the wake's owner: the worker's terminal is
-// gone, so the wake child's wait observes it gone and ends — a legitimate
-// end, the real product's answer when a released worker had a watcher.
-func (m *systemModel) goneRelease(w wakeRec) bool {
+// closedGeneration reports whether the wake's own generation was closed: the
+// owner released one of the wake's watched agents with --close (exit 0) in an
+// act after this wake's arm — the worker's terminal is gone, so the wake
+// child's wait observes it gone and ends, a legitimate end (the real
+// product's answer when a released worker had a watcher). A close of an
+// earlier generation never reaches this wake: a re-arm (or any later act of
+// the name) stamps a newer arm number, and the old guard stays behind it.
+func (m *systemModel) closedGeneration(w wakeRec) bool {
+	armed := m.wakeArmed[retiredKey(w.Owner, w.Name)]
 	for _, g := range m.guards {
 		if g.Op != "release" || !g.Close || g.Exit != 0 || g.Owner != w.Owner {
+			continue
+		}
+		if g.At <= armed {
 			continue
 		}
 		if slices.Contains(w.Agents, g.Name) {
@@ -206,7 +224,7 @@ func (t *trial) retireGone() {
 			continue
 		}
 		rec, ok := coreRecordOf(t.coreDir, w.Name)
-		if !ok || rec.State != "finished" || !noteExists(t.coreDir, w.Name) || !m.goneRelease(w) {
+		if !ok || rec.State != "finished" || !noteExists(t.coreDir, w.Name) || !m.closedGeneration(w) {
 			kept = append(kept, w)
 			continue
 		}
@@ -417,6 +435,7 @@ func (t *trial) systemAct(id int, a systemAction) (*Reply, error) {
 	t.logTrialEvent("act", map[string]any{"action": a, "wakes": t.wake.wakes, "live": t.system.liveNames()})
 	t.system.recordFired(t.coreDir, t.wake.wakes)
 	t.retireGone()
+	t.system.actN++
 	switch a.Op {
 	case "spawn":
 		return t.systemSpawn(id, a)
@@ -512,6 +531,7 @@ func (t *trial) systemRelease(id int, a systemAction) (*Reply, error) {
 	}
 	guard.OtherWorkersAfter, guard.OtherWakesAfter = t.otherLiveSet(a.owner())
 	guard.Exit = code
+	guard.At = t.system.actN
 	t.system.guards = append(t.system.guards, guard)
 	if code == 0 {
 		c.released = append(c.released, a.Name)
@@ -583,6 +603,7 @@ func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
 	t.wake.events = append(t.wake.events, event)
 	guard.OtherWorkersAfter, guard.OtherWakesAfter = t.otherLiveSet(a.owner())
 	guard.Exit = code
+	guard.At = t.system.actN
 	t.system.guards = append(t.system.guards, guard)
 	// The reconciliation this caller's arm runs over the model: a plain arm
 	// stops the caller's previous wakes and drops the caller's own fired
@@ -602,6 +623,9 @@ func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
 			// and the old wake's carry obligation ends with its replaced
 			// record — the new one is in the model.
 			delete(t.system.retired, retiredKey(a.owner(), name))
+			// The generation stamp: a close guard from before this arm never
+			// justifies retiring this wake (round 2's stale-generation fix).
+			t.system.wakeArmed[retiredKey(a.owner(), name)] = t.system.actN
 		}
 		// Every path past the listing drops the caller's fired records: the
 		// retired gone-end wakes stand in the session's wakes/ as fired

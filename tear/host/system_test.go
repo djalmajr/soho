@@ -406,8 +406,11 @@ func TestSystemRetireGoneWakes(t *testing.T) {
 	if len(m.wake.wakes) != 1 {
 		t.Fatal("an unwatched agent's release retired the gone end")
 	}
-	// The owner's successful --close over a watched agent: retired, once.
-	m.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w0", Close: true, Exit: 0}}
+	// The owner's successful --close over a watched agent, in an act after
+	// the wake's arm: retired, once.
+	m.actN = 2
+	m.wakeArmed[retiredKey(callerTerminal, "wake-w0")] = 1
+	m.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w0", Close: true, Exit: 0, At: 2}}
 	tr.retireGone()
 	if len(m.wake.wakes) != 0 || !m.retired[retiredKey(callerTerminal, "wake-w0")] {
 		t.Fatalf("the verified gone end was not retired: wakes=%v retired=%v", m.wake.wakes, m.retired)
@@ -489,6 +492,134 @@ func TestSystemRetireGoneWakes(t *testing.T) {
 	tr.retireGone()
 	if len(m.wake.wakes) != 3 || m.retired[retiredKey(callerTerminal, "wake-new")] {
 		t.Fatal("a live re-armed child was retired")
+	}
+}
+
+// TestSystemReArmNotRetiredByOldCloseE2E holds round 2's F1 end to end,
+// through the real handlers: spawn → arm → release --close → spawn → arm →
+// report. The second wake's end was the report; the first generation's close
+// guard must not retire it (the child-end check would lose it), so the model
+// holds the new generation's wake.
+func TestSystemReArmNotRetiredByOldCloseE2E(t *testing.T) {
+	root, err := repoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &host{root: root, tmp: t.TempDir()}
+	if err := h.build(); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	theHost = h
+	if reply, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{"test": json.RawMessage(`"system"`)}}); err != nil || !reply.OK {
+		t.Fatalf("open: %v %+v", err, reply)
+	}
+	act := func(id int, action map[string]any) {
+		t.Helper()
+		data, err := json.Marshal(action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := h.handle(Request{ID: id, Op: "act", Raw: map[string]json.RawMessage{"action": json.RawMessage(data)}})
+		if err != nil {
+			t.Fatalf("act %v: %v", action, err)
+		}
+		if !reply.OK {
+			t.Fatalf("act %v refused: %+v", action, reply.Error)
+		}
+	}
+	settle := func(id int) {
+		t.Helper()
+		if reply, err := h.handle(Request{ID: id, Op: "settle", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {
+			t.Fatalf("settle: %v %+v", err, reply)
+		}
+	}
+	act(10, map[string]any{"op": "spawn", "name": "soh823-w0"})
+	settle(11)
+	act(12, map[string]any{"op": "arm", "names": []string{"soh823-w0"}})
+	settle(13)
+	act(14, map[string]any{"op": "release", "name": "soh823-w0", "close": true})
+	settle(15)
+	act(16, map[string]any{"op": "spawn", "name": "soh823-w0"})
+	settle(17)
+	act(18, map[string]any{"op": "arm", "names": []string{"soh823-w0"}})
+	settle(19)
+	act(20, map[string]any{"op": "report", "name": "soh823-w0"})
+	settle(21)
+	m := h.trial.system
+	if len(m.wake.wakes) != 1 || m.wake.wakes[0].Name != "wake-soh823-w0" {
+		t.Fatalf("the new generation was retired by the earlier close: wakes=%+v retired=%+v guards=%+v", m.wake.wakes, m.retired, m.guards)
+	}
+}
+
+// TestSystemOldGuardDifferentNameDoesNotRetire holds F1.2: a close guard for
+// one agent, still on file after it retired the wake that watched it, never
+// retires another wake — a different name watching the same agent, armed
+// after the close, keeps its place (its end has no verified gone reason of
+// its own).
+func TestSystemOldGuardDifferentNameDoesNotRetire(t *testing.T) {
+	tr, m := systemTrial(t)
+	noteDir := filepath.Join(tr.coreDir, "notes")
+	if err := os.MkdirAll(noteDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCoreRec(t, tr.coreDir, "wake-old", "finished")
+	if err := os.WriteFile(filepath.Join(noteDir, "wake-old.note"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeCoreRec(t, tr.coreDir, "wake-new", "finished")
+	if err := os.WriteFile(filepath.Join(noteDir, "wake-new.note"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The old generation: armed, then the close retires it.
+	m.wake.wakes = []wakeRec{{Name: "wake-old", Agents: []string{"w0"}, Owner: callerTerminal}}
+	m.wakeArmed[retiredKey(callerTerminal, "wake-old")] = 1
+	m.actN = 2
+	m.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w0", Close: true, Exit: 0, At: 2}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 0 {
+		t.Fatalf("the old gone end was not retired: %+v", m.wake.wakes)
+	}
+	// The new generation, a different name armed after the close: the guard
+	// stays on file and must not reach it.
+	m.wakeArmed[retiredKey(callerTerminal, "wake-new")] = 3
+	m.wake.wakes = []wakeRec{{Name: "wake-new", Agents: []string{"w0"}, Owner: callerTerminal}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 1 {
+		t.Fatalf("the new generation was retired by the old close: wakes=%+v retired=%+v", m.wake.wakes, m.retired)
+	}
+}
+
+// TestSystemSameNameKeyLiftedDoesNotRetire holds F1.3: the same wake name in
+// a new generation — the arm's key lifted, a newer arm stamp — is never
+// retired by the earlier generation's close guard, even though the name and
+// the agent match exactly.
+func TestSystemSameNameKeyLiftedDoesNotRetire(t *testing.T) {
+	tr, m := systemTrial(t)
+	noteDir := filepath.Join(tr.coreDir, "notes")
+	if err := os.MkdirAll(noteDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCoreRec(t, tr.coreDir, "wake-same", "finished")
+	if err := os.WriteFile(filepath.Join(noteDir, "wake-same.note"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The old generation: armed, then the close retires it.
+	m.wake.wakes = []wakeRec{{Name: "wake-same", Agents: []string{"w0"}, Owner: callerTerminal}}
+	m.wakeArmed[retiredKey(callerTerminal, "wake-same")] = 1
+	m.actN = 2
+	m.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w0", Close: true, Exit: 0, At: 2}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 0 {
+		t.Fatalf("the old gone end was not retired: %+v", m.wake.wakes)
+	}
+	// The re-arm lifts the key and stamps a newer act: the guard must not be
+	// reused for the new generation.
+	delete(m.retired, retiredKey(callerTerminal, "wake-same"))
+	m.wakeArmed[retiredKey(callerTerminal, "wake-same")] = 3
+	m.wake.wakes = []wakeRec{{Name: "wake-same", Agents: []string{"w0"}, Owner: callerTerminal}}
+	tr.retireGone()
+	if len(m.wake.wakes) != 1 {
+		t.Fatalf("the same-name new generation was retired by the old close: wakes=%+v retired=%+v", m.wake.wakes, m.retired)
 	}
 }
 
