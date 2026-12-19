@@ -1,0 +1,14 @@
+{
+  "name": "soho-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:e2e:prepare": "scripts/prepare.sh",
+    "test:e2e": "scripts/prepare.sh && scripts/run.sh"
+  },
+  "devDependencies": {
+    "@e2e-dev/desktop": "0.1.1",
+    "e2e": "0.26.1"
+  }
+}
