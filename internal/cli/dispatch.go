@@ -860,7 +860,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 
 	// An amendment keeps the original brief's scope (PathsOnly) and is never
 	// measured for slice size, so its lint is chosen before the common one
-	// runs: the common lint would refuse an amendment whose Owned files carry
+	// runs: the common lint would warn on an amendment whose Owned files carry
 	// the original brief's paths (SOH-585 review F1).
 	var findings dispatch.BriefLintResult
 	var amendmentBody string

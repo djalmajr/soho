@@ -15,20 +15,17 @@ import (
 	"github.com/djalmajr/soho/internal/taskreport"
 )
 
-// SOH-703: a dispatch refused before publication (the slice-size lint's
-// exit 2) records a refusal in `<sd>/refused/<agent>.json`. Correction F1:
+// SOH-703: a dispatch refused before publication (a strict lint
+// refusal, exit 2) records a refusal in `<sd>/refused/<agent>.json`. Correction F1:
 // no extra stderr line — stderr and the exit code stay byte-identical to
 // the baseline refusal. A late exit-2 refusal after the pointer was
 // published and then restored (F2) records against the restored pointer.
 
-func oversizeBriefBody() string {
-	var owned strings.Builder
-	for i := 0; i < 9; i++ {
-		owned.WriteString("- `internal/a/")
-		owned.WriteString(string(rune('1' + i)))
-		owned.WriteString(".go`\n")
-	}
-	return "# Goal\n\nDo it.\n# Expected result\n\nDone.\n# Owned files\n\n" + owned.String() + "\n# Forbidden\n\nNo commit or push.\n# Report\n\nDone.\n"
+// refusedBriefBody is an edit brief without a Forbidden section: under
+// brief_lint=strict the lint refuses it with exit 2 before publication. It
+// was the slice-size refusal until SOH-846 made the size limits advisory.
+func refusedBriefBody() string {
+	return "# Goal\n\nDo it.\n# Expected result\n\nDone.\n# Owned files\n\n- `internal/a/1.go`\n\n# Report\n\nDone. No commit or push.\n"
 }
 
 func refusedRecordPath(f *busyDispatchFixture) string {
@@ -37,9 +34,9 @@ func refusedRecordPath(f *busyDispatchFixture) string {
 
 func TestDispatchRefusedOversizeBriefRecords(t *testing.T) {
 	f := newBusyDispatchFixture(t)
-	f.env["SOHO_BRIEF_LINT"] = "warn"
-	brief := filepath.Join(f.root, "oversize.md")
-	if err := os.WriteFile(brief, []byte(oversizeBriefBody()), 0o600); err != nil {
+	f.env["SOHO_BRIEF_LINT"] = "strict"
+	brief := filepath.Join(f.root, "refused.md")
+	if err := os.WriteFile(brief, []byte(refusedBriefBody()), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f.install(t, f.queuedRules())
@@ -47,8 +44,8 @@ func TestDispatchRefusedOversizeBriefRecords(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("code=%d out=%q err=%q, want exit 2", code, out, errText)
 	}
-	if !strings.Contains(errText, "over the slice size limits") {
-		t.Fatalf("stderr=%q, want the original slice-size refusal", errText)
+	if !strings.Contains(errText, "is missing sections") {
+		t.Fatalf("stderr=%q, want the original strict-lint refusal", errText)
 	}
 	if strings.Contains(errText, "dispatch refused; nothing was sent") {
 		t.Fatalf("stderr=%q, want no extra line (F1: byte-identical to the baseline refusal)", errText)
@@ -64,8 +61,8 @@ func TestDispatchRefusedOversizeBriefRecords(t *testing.T) {
 	if record["brief"] != brief {
 		t.Fatalf("record brief=%v, want %q", record["brief"], brief)
 	}
-	if !strings.Contains(record["message"].(string), "over the slice size limits") {
-		t.Fatalf("record message=%v, want the slice-size refusal", record["message"])
+	if !strings.Contains(record["message"].(string), "is missing sections") {
+		t.Fatalf("record message=%v, want the strict-lint refusal", record["message"])
 	}
 	if record["prior_current"] != "" {
 		t.Fatalf("record prior_current=%v, want empty (no pointer yet)", record["prior_current"])
@@ -89,9 +86,9 @@ func TestDispatchRefusedOversizeBriefRecords(t *testing.T) {
 
 func TestDispatchRefusedAcceptedDispatchClearsRecord(t *testing.T) {
 	f := newBusyDispatchFixture(t)
-	f.env["SOHO_BRIEF_LINT"] = "warn"
-	brief := filepath.Join(f.root, "oversize.md")
-	if err := os.WriteFile(brief, []byte(oversizeBriefBody()), 0o600); err != nil {
+	f.env["SOHO_BRIEF_LINT"] = "strict"
+	brief := filepath.Join(f.root, "refused.md")
+	if err := os.WriteFile(brief, []byte(refusedBriefBody()), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f.install(t, f.queuedRules())
