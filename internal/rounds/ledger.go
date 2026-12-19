@@ -28,7 +28,6 @@ import (
 	"regexp"
 	"strconv"
 
-	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
 )
@@ -78,10 +77,25 @@ type Ledger struct {
 // reportscan, reading each finding's priority from its own report line so
 // Open carries the P0–P2 ids and OpenP3 the P3 ones. A slice without a
 // review round has an empty ledger and no error; a round that records no
-// report path and any read failure are error values, never a panic.
+// report path and any read failure are error values, never a panic. It is
+// LedgerFrom over the rounds List reads (SOH-803): a caller that already
+// read the rounds — the spawn advisory's single pass — calls LedgerFrom and
+// pays no second walk of the state dir.
 func LedgerOf(stateDir, sliceKey string) (Ledger, error) {
+	return LedgerFrom(List(stateDir, sliceKey), sliceKey)
+}
+
+// LedgerFrom builds the same ledger as LedgerOf from rounds the caller
+// already read, in the order List returns them: the last review round's
+// report and the last author round's report after it are the only files read
+// here, so a caller holding the rounds — the spawn advisory, which indexes
+// every sidecar of the state dir once — costs one read per round's two
+// reports instead of a fresh walk per slice (SOH-803). The rounds keep their
+// recorded order and the same fields List fills, so the result is identical
+// to LedgerOf's for the same slice; an empty or key-less round list gives an
+// empty ledger and no error.
+func LedgerFrom(rs []Round, sliceKey string) (Ledger, error) {
 	out := Ledger{SliceKey: sliceKey, Open: []int{}, OpenP3: []int{}, Declined: []int{}, Fixed: []int{}}
-	rs := List(stateDir, sliceKey)
 	reviewed := -1
 	for i, rec := range rs {
 		if rec.RoleKind == "reviewer" {
@@ -172,11 +186,13 @@ func ledgerFindingPriorities(text string) map[int]int {
 // readLedgerReport reads one round's report through the confined scratch
 // read the sidecars use, decoded the way wait decodes a review: a round
 // that records no report path and any read failure are errors (decision 3).
+// The read goes through the package's seam so a read-count proof can count
+// it without changing what production reads.
 func readLedgerReport(rec Round, sliceKey string) (string, error) {
 	if rec.Report == "" {
 		return "", fmt.Errorf("round %d of slice %q records no report path", rec.Round, sliceKey)
 	}
-	data, err := core.ReadScratchReport(rec.Report)
+	data, err := ReadScratchReport(rec.Report)
 	if err != nil {
 		return "", fmt.Errorf("the report of round %d of slice %q cannot be read: %w", rec.Round, sliceKey, err)
 	}
