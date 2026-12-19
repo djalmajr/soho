@@ -950,3 +950,220 @@ func TestWorkerEnvPreSpawnMcpAndPiProbesSeeTheFamily(t *testing.T) {
 		}
 	})
 }
+
+// --- correction round 2 (SOH-860 review round 1): F1/F2 named tests ---
+
+// workerEnvWrongPrefixRefusal is the family's fixed reason for a key the
+// loader folds into the family without its own spelling (SOH-867).
+const workerEnvWrongPrefixRefusal = " is not a worker.env key; the family is spelled worker.env.<NAME>"
+
+// TestWorkerEnvRefusesWrongPrefixKeysOnHC is F2's native Core side
+// (card SOH-867): a config-file key that NormalizeKey folds into the family
+// without the dotted prefix — a wrong separator, the loader's own stored
+// spelling — ends the spawn with exit 2 and that fixed reason before any
+// terminal exists, instead of being applied under the reshaped name.
+func TestWorkerEnvRefusesWrongPrefixKeysOnHC(t *testing.T) {
+	// Mutations: dropping core.WorkerEnvKeyRefusal applies the entry under
+	// the normalized NAME and opens a terminal.
+	for _, raw := range []string{"worker-env.FOO", "worker_env_FOO", "worker  .env.FOO", "worker-env.PATH"} {
+		t.Run(raw, func(t *testing.T) {
+			ctx := &core.Config{Entries: make(map[string]core.ConfigEntry)}
+			for _, pair := range core.ConfigTextPairs([]byte(raw + "=/fixture/value\n")) {
+				ctx.Entries[pair.Key] = core.ConfigEntry{Value: pair.Value, Source: "project", Original: pair.Original}
+			}
+			cwd, bin, env, _ := workerEnvFixture(t, "/fake-repo-root")
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			exit, _, stderr, calls := spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+			assertRefusedBeforeTerminal(t, exit, "spawn: "+raw+workerEnvWrongPrefixRefusal, conn, calls, stderr.String())
+			if strings.Contains(stderr.String(), "/fixture/value") {
+				t.Fatalf("the refusal printed the value: %s", stderr.String())
+			}
+		})
+	}
+}
+
+// TestWorkerEnvRefusesWrongPrefixKeysOnLegacy is F2's legacy side: the same
+// refusal on the transport that never applies the family — the resolver
+// judges the key before the transport branch, so a legacy spawn exits 2 with
+// the same message and starts no agent.
+func TestWorkerEnvRefusesWrongPrefixKeysOnLegacy(t *testing.T) {
+	// Mutations: moving the spelling check below the transport branch lets
+	// the legacy spawn warn "not applied" and start the agent.
+	root := t.TempDir()
+	cwd, state := filepath.Join(root, "repo"), filepath.Join(root, "state")
+	roles, bin := filepath.Join(root, "roles"), filepath.Join(root, "bin")
+	for _, dir := range []string{cwd, state, roles, bin, filepath.Join(root, "skill", "roles")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(roles, "worker.md"), []byte("---\nkind: grok\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules := []fakecli.Rule{
+		{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[]}}`},
+		{Argv: []string{"agent", "start"}, ArgvPrefix: true, Stdout: `{"result":{"started":true}}`},
+		{Argv: []string{"pane", "list"}, ArgvPrefix: true, Stdout: `{"result":{"panes":[]}}`},
+		{Argv: []string{"pane", "layout"}, ArgvPrefix: true, Stdout: `{"result":{"layout":{"area":{"width":1000,"height":700},"panes":[{"pane_id":"p1","rect":{"x":0,"y":0,"width":1000,"height":700}}]}}`},
+		{Argv: []string{"pane", "split"}, ArgvPrefix: true, Stdout: `{"result":{"pane":{"pane_id":"p2"}}}`},
+	}
+	if _, err := fakecli.Install(t, bin, "herdr", rules); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, bin, "grok", nil); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{
+		"PATH": bin, "HOME": root, "TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin,
+		"SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles,
+		"SOHO_DIR": state, "HERDR_WORKSPACE_ID": "ws", "HERDR_ENV": "1",
+		"HERDR_PANE_ID": "p1", "SOHO_LANES": "off", "SOHO_LAYOUT": "split",
+		"SOHO_REGRID": "off", "SOHO_WAIT_POLL_MS": "1", "SOHO_REUSE_WORKERS": "off",
+	}
+	ctx := &core.Config{Entries: make(map[string]core.ConfigEntry)}
+	for _, pair := range core.ConfigTextPairs([]byte("worker-env.FOO=/fixture/value\n")) {
+		ctx.Entries[pair.Key] = core.ConfigEntry{Value: pair.Value, Source: "project", Original: pair.Original}
+	}
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var stderr strings.Builder
+	platform.Stdout, platform.Stderr = &strings.Builder{}, &stderr
+	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
+	var exit *platform.ExitError
+	func() {
+		defer func() {
+			if value := recover(); value != nil {
+				exit, _ = value.(*platform.ExitError)
+			}
+		}()
+		CmdSpawn([]string{"worker"}, ctx, env, cwd)
+	}()
+	if exit == nil {
+		t.Fatalf("the legacy spawn did not refuse; stderr %q", stderr.String())
+	}
+	if exit.Code != 2 || exit.Msg != "spawn: worker-env.FOO"+workerEnvWrongPrefixRefusal {
+		t.Fatalf("exit=(%d, %q), want the exit-2 family refusal (stderr %q)", exit.Code, exit.Msg, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "worker.env is not applied on the legacy transport") {
+		t.Fatalf("the legacy warn ran before the refusal: %q", stderr.String())
+	}
+	calls, err := fakecli.ReadCalls(filepath.Join(bin, "herdr.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range calls {
+		if len(call.Argv) >= 2 && call.Argv[0] == "agent" && call.Argv[1] == "start" {
+			t.Fatalf("the legacy spawn started an agent: %v", call.Argv)
+		}
+	}
+}
+
+// TestWorkerEnvAppliesTheDottedSpellingIsUnchanged is the control for F2:
+// the family's own spelling still resolves and reaches the worker, so the
+// new rule refuses only the keys that are not the family's.
+func TestWorkerEnvAppliesTheDottedSpellingIsUnchanged(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "fake-repo")
+	cwd, bin, env, ctx := workerEnvFixture(t, root)
+	ctx.Entries["worker_env_TOOL_OUTPUT_DIR"] = core.ConfigEntry{Value: "{repo_root}/.tmp/tool-output", Source: "project", Original: "worker.env.TOOL_OUTPUT_DIR"}
+	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+	spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envMap, _ := params["env"].(map[string]any)
+	if envMap["TOOL_OUTPUT_DIR"] != root+"/.tmp/tool-output" {
+		t.Fatalf("dotted-spelling entry lost or unexpanded: %v", envMap)
+	}
+}
+
+// TestWorkerEnvCredentialRuleIsTheSuffixRule is F4's named test: the
+// credential rule of core.WorkerEnvNameRefusal is the underscore-suffixed
+// suffix, so a name merely *about* a credential (PASSWORD, TOKEN, SECRET,
+// KEY, a provider's own access-key name) is applied, while the suffixed
+// names are refused. The documentation states exactly this.
+func TestWorkerEnvCredentialRuleIsTheSuffixRule(t *testing.T) {
+	// Mutations: matching the bare words instead of the suffixed names
+	// refuses the applied ones (or widens the family's promise).
+	for _, name := range []string{"PASSWORD", "TOKEN", "SECRET", "KEY", "AWS_ACCESS_KEY_ID"} {
+		t.Run("applies/"+name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "fake-repo")
+			cwd, bin, env, ctx := workerEnvFixture(t, root)
+			ctx.Entries["worker_env_"+name] = core.ConfigEntry{Value: "/fixture/value", Source: "project", Original: "worker.env." + name}
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+			_, params := parseTerminalRunReq(t, conn.getWritten())
+			envMap, _ := params["env"].(map[string]any)
+			if envMap[name] != "/fixture/value" {
+				t.Fatalf("worker.env.%s did not reach the worker: %v", name, envMap)
+			}
+		})
+	}
+	for _, name := range []string{"DB_PASSWORD", "GITHUB_TOKEN", "OPENAI_API_KEY", "MY_SECRET", "AWS_SECRET_ACCESS_KEY"} {
+		t.Run("refuses/"+name, func(t *testing.T) {
+			cwd, bin, env, ctx := workerEnvFixture(t, "/fake-repo-root")
+			ctx.Entries["worker_env_"+name] = core.ConfigEntry{Value: "/fixture/value", Source: "project", Original: "worker.env." + name}
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			exit, _, stderr, calls := spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+			assertRefusedBeforeTerminal(t, exit, "spawn: worker.env."+name+" is a reserved name", conn, calls, stderr.String())
+		})
+	}
+}
+
+// TestWorkerEnvRefusalFollowsEarlierSpawnWarnings is F5's named test: the
+// resolver is not the first thing a spawn does. On the legacy transport a
+// worker.path_prepend warning is printed before the family's refusal, so the
+// feature map must not claim the resolution precedes every warning.
+func TestWorkerEnvRefusalFollowsEarlierSpawnWarnings(t *testing.T) {
+	// Mutations: resolving the family before worker.path_prepend removes
+	// the warning from a refused spawn.
+	root := t.TempDir()
+	cwd, state := filepath.Join(root, "repo"), filepath.Join(root, "state")
+	roles, bin := filepath.Join(root, "roles"), filepath.Join(root, "bin")
+	for _, dir := range []string{cwd, state, roles, bin, filepath.Join(root, "skill", "roles")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(roles, "worker.md"), []byte("---\nkind: grok\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules := []fakecli.Rule{
+		{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[]}}`},
+		{Argv: []string{"agent", "start"}, ArgvPrefix: true, Stdout: `{"result":{"started":true}}`},
+		{Argv: []string{"pane", "list"}, ArgvPrefix: true, Stdout: `{"result":{"panes":[]}}`},
+		{Argv: []string{"pane", "layout"}, ArgvPrefix: true, Stdout: `{"result":{"layout":{"area":{"width":1000,"height":700},"panes":[{"pane_id":"p1","rect":{"x":0,"y":0,"width":1000,"height":700}}]}}`},
+		{Argv: []string{"pane", "split"}, ArgvPrefix: true, Stdout: `{"result":{"pane":{"pane_id":"p2"}}}`},
+	}
+	if _, err := fakecli.Install(t, bin, "herdr", rules); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, bin, "grok", nil); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{
+		"PATH": bin, "HOME": root, "TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin,
+		"SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles,
+		"SOHO_DIR": state, "HERDR_WORKSPACE_ID": "ws", "HERDR_ENV": "1",
+		"HERDR_PANE_ID": "p1", "SOHO_LANES": "off", "SOHO_LAYOUT": "split",
+		"SOHO_REGRID": "off", "SOHO_WAIT_POLL_MS": "1", "SOHO_REUSE_WORKERS": "off",
+	}
+	ctx := &core.Config{Entries: make(map[string]core.ConfigEntry), Order: []string{"worker_path_prepend", "worker_env_FOO"}}
+	ctx.Entries["worker_path_prepend"] = core.ConfigEntry{Value: bin, Source: "project", Original: "worker.path_prepend"}
+	ctx.Entries["worker_env_FOO"] = core.ConfigEntry{Value: "/fixture/value", Source: "project", Original: "worker-env.FOO"}
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var stderr strings.Builder
+	platform.Stdout, platform.Stderr = &strings.Builder{}, &stderr
+	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
+	var exit *platform.ExitError
+	func() {
+		defer func() {
+			if value := recover(); value != nil {
+				exit, _ = value.(*platform.ExitError)
+			}
+		}()
+		CmdSpawn([]string{"worker"}, ctx, env, cwd)
+	}()
+	if exit == nil || exit.Code != 2 || !strings.HasPrefix(exit.Msg, "spawn: worker-env.FOO") {
+		t.Fatalf("the spawn did not refuse the family key (exit %#v); stderr %q", exit, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "worker.path_prepend is not applied on the legacy transport") {
+		t.Fatalf("the earlier warning is missing, so the ordering claim is unproven: %q", stderr.String())
+	}
+}

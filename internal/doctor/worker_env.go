@@ -8,83 +8,80 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-// doctorWorkerEnv warns about the worker.env.<NAME> keys of the project and
-// user configuration files that a spawn refuses (SOH-860 stage b). The
-// spawn reads the family through the loader (internal/spawn/worker_env.go
-// resolveWorkerEnv), so this check reads the same loaded layers: the
-// defaults and session layers are not configuration files the user edits
-// for the family and stay out. One line per bad key of one file, naming the
-// file and the key and never the value: a name the spawn refuses (reserved,
-// malformed or empty, with the family's own fixed reason from
-// core.WorkerEnvNameRefusal — the one rule, never a second copy of it), and
-// a key whose spelling is not the family's but whose normalized key lands in
-// it anyway (SOH-867: `worker-env.FOO` normalizes to `worker_env_FOO`, the
-// stored prefix the loader reads, so `config get` calls the key unknown
-// while the worker still receives it).
+// doctorWorkerEnv warns about the worker.env keys the spawn would refuse
+// (SOH-860 stage b, correction round 1). It follows the resolver exactly:
+// the spawn reads the family from the merged configuration
+// (internal/spawn/worker_env.go workerEnvEntries over core.Config.Entries),
+// so this check walks the same merged entries in the loader's order — one
+// warning per normalized key, naming the file and the raw key of the
+// occurrence that wins (the highest layer, then the last line of that file).
+// A bad key a higher layer shadows is not a refusal and draws no line: the
+// spawn resolves the winning value and never sees it. The reason is the
+// family's own — core.WorkerEnvNameRefusal for the NAME and
+// core.WorkerEnvKeyRefusal for a key whose spelling is not the family's
+// (SOH-867) — the one rule, never a second copy of it — behind the outcome
+// both refusals have: exit 2 on every transport. The line never carries a
+// value. The environment layer (SOHO_WORKER_ENV_<NAME>) has no file to name
+// and stays out.
 func doctorWorkerEnv(ctx *core.Config, env platform.Env, s *Say) {
 	if ctx == nil {
 		return
 	}
-	for _, source := range []string{"project", "user"} {
-		layer := configLayerBySource(ctx, source)
-		if layer == nil {
+	for _, key := range ctx.Order {
+		entry, inFamily := ctx.Entries[key]
+		if !inFamily {
 			continue
 		}
-		file := layer.File
-		if source == "user" {
-			// Home-relative, like the override warning: the line names the
-			// file without printing the machine's home.
-			file = displayUserConfigFile(file, env)
+		if _, ok := core.WorkerEnvNameFromKey(key); !ok {
+			continue
 		}
-		warned := make(map[string]bool, len(layer.OriginalKeys))
-		for _, raw := range layer.OriginalKeys {
-			if warned[raw] {
-				continue
-			}
-			problem, bad := workerEnvKeyProblem(raw)
-			if !bad {
-				continue
-			}
-			warned[raw] = true
-			s.Warning(fmt.Sprintf("config: %s: %s", file, problem))
+		problem := workerEnvKeyProblem(entry.Original, key)
+		if problem == "" {
+			continue
+		}
+		s.Warning(fmt.Sprintf("config: %s: %s; the spawn refuses the key with exit 2",
+			displayWorkerEnvFile(layerFileForSource(ctx, entry.Source), entry.Source, env), problem))
+	}
+}
+
+// workerEnvKeyProblem returns the one-line reason the spawn refuses this
+// family member, or "" when it resolves it: the family's spelling first
+// (SOH-867), then the NAME rule, in the resolver's own order. The NAME is
+// the raw key's own under the dotted prefix — the resolver reads
+// ConfigEntry.Original and refuses a reshaped spelling as written — and the
+// normalized suffix otherwise.
+func workerEnvKeyProblem(raw, stored string) string {
+	if refusal := core.WorkerEnvKeyRefusal(raw); refusal != "" {
+		return refusal
+	}
+	name := stored
+	if suffix, ok := strings.CutPrefix(raw, "worker.env."); ok {
+		name = suffix
+	}
+	return core.WorkerEnvNameRefusal(name)
+}
+
+// layerFileForSource returns the configuration file a layer source reads, ""
+// when no layer carries it.
+func layerFileForSource(ctx *core.Config, source string) string {
+	for i := range ctx.Layers {
+		if ctx.Layers[i].Source == source {
+			return ctx.Layers[i].File
 		}
 	}
+	return ""
 }
 
-// workerEnvKeyProblem returns the one-line reason a raw config-file key is a
-// bad worker.env key, and whether it is one. A key outside the family — the
-// loader stores it under a name that carries no family prefix — is not one.
-func workerEnvKeyProblem(raw string) (string, bool) {
-	stored := core.NormalizeKey(raw)
-	if _, inFamily := core.WorkerEnvNameFromKey(stored); !inFamily {
-		return "", false
+// displayWorkerEnvFile shows the winning configuration file the way the
+// doctor names the others: the user file home-relative, so no machine home
+// reaches the output, and the project, session and defaults files as the
+// loader resolved them.
+func displayWorkerEnvFile(file, source string, env platform.Env) string {
+	if source == "user" {
+		return displayUserConfigFile(file, env)
 	}
-	if !workerEnvSpelling(raw) {
-		return raw + " is not a worker.env key (the family is spelled worker.env.<NAME>); key normalization still lands it in the worker environment", true
+	if file == "" {
+		return source + " configuration"
 	}
-	if refusal := core.WorkerEnvNameRefusal(workerEnvRawName(raw, stored)); refusal != "" {
-		return refusal + "; a spawn reading this file exits 2", true
-	}
-	return "", false
-}
-
-// workerEnvSpelling reports whether raw carries one of the two spellings the
-// configuration accepts for the family: the dotted one a user writes and
-// `config set` prints, and the loader's stored one. Any other raw spelling
-// that NormalizeKey folds into the family prefix is a wrong prefix, not a
-// member (SOH-867).
-func workerEnvSpelling(raw string) bool {
-	return strings.HasPrefix(raw, "worker.env.") || strings.HasPrefix(raw, "worker_env_")
-}
-
-// workerEnvRawName returns the NAME the spawn validates for a raw file key:
-// the file's own spelling under the dotted prefix — the loader keeps it in
-// ConfigEntry.Original and the spawn refuses it as written — and the
-// normalized suffix for the stored spelling.
-func workerEnvRawName(raw, stored string) string {
-	if name, ok := strings.CutPrefix(raw, "worker.env."); ok {
-		return name
-	}
-	name, _ := core.WorkerEnvNameFromKey(stored)
-	return name
+	return file
 }
