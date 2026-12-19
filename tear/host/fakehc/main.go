@@ -28,10 +28,12 @@
 //     "name_taken"), which the client maps to its conflict failure.
 //   - get <addr> --json: the recorded terminal when the fake core holds one
 //     (a started wake child, live or finished), and otherwise the stage-1
-//     fictional record: one live, reported, idle terminal with the
-//     soho.session label and a legacy `pi` argv (the record that resolves
-//     soho's session, decides startup readiness and passes release's
-//     Pi-launch verification).
+//     fictional record: one live, reported terminal with the soho.session
+//     label and a legacy `pi` argv (the record that resolves soho's session,
+//     decides startup readiness and passes release's Pi-launch verification).
+//     Its status state follows the dispatched task: "working" while the state
+//     dir's task-report pointer names a current report that is not on disk
+//     yet, "idle" otherwise.
 //   - read <addr> --lines N --json: one read record with the fake worker's
 //     screen (the pi ready footer); N is a canonical decimal.
 //   - ls --label soho.session=<id> --json: the recorded terminals carrying
@@ -53,6 +55,17 @@
 //     end and keep its record, output and exit note. It holds the terminal's
 //     lock file for its whole life, so kill and rm answer only once it is
 //     truly gone.
+//   - send --help: the local parser probe the guarded send runs first
+//     (internal/hc send_condition.go): the help whose --if line names the
+//     possible values idle and ready.
+//   - schema --json: the serving enum probe — the OpenRPC document whose
+//     terminal.send if param resolves to the same enum (the client proves a
+//     guard only when both sides carry it).
+//   - send --if <guard> --json -- <addr> <text> (and the unguarded
+//     `send --json -- <addr> <text>` the done fallback uses): the prompt
+//     delivery — the answer is the SendResult record {"turn":N,"started":true}
+//     with N the address's persisted turn, counted up per send under the
+//     core directory, so dispatch's arrival proof sees the turn rise.
 //
 // Anything else exits 65 with {"error":{"kind":"fakehc-unexpected",...}} on
 // stderr, the shape the soho client decodes (internal/hc Error).
@@ -73,6 +86,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -121,6 +135,10 @@ func main() {
 		unexpected(argv)
 	case "supervise":
 		os.Exit(supervise(argv[1:]))
+	case "send":
+		os.Exit(send(argv[1:]))
+	case "schema":
+		os.Exit(schema(argv[1:]))
 	default:
 		unexpected(argv)
 	}
@@ -392,11 +410,16 @@ func records(dir string) []record {
 // tryManagedPiClose): a legacy vector takes the ordinary close, a record
 // without one is a permanent refusal.
 func liveRecord(addr string) []byte {
+	return getRecord(addr, fictionalState(addr))
+}
+
+// getRecord renders one fictional worker record with the given status state.
+func getRecord(addr, state string) []byte {
 	rec, err := json.Marshal(map[string]any{
 		"address":  addr,
 		"state":    "live",
 		"reported": true,
-		"status":   map[string]string{"state": "idle"},
+		"status":   map[string]string{"state": state},
 		"labels":   map[string]string{sessionLabel: session},
 		"argv":     []string{"pi", "--thinking", "xhigh", "--no-mcp"},
 	})
@@ -404,6 +427,37 @@ func liveRecord(addr string) []byte {
 		panic(err)
 	}
 	return rec
+}
+
+// fictionalState is the status state one fictional (never really started)
+// worker shows: "working" while its dispatched task is open — the state dir
+// soho writes a task-report pointer whose current report is not on disk yet
+// (SOHO_STATE_DIR, the session directory this fake labels terminals with) —
+// and "idle" otherwise (no task, a delivered report, or no state to read).
+// The derivation reads the real state soho writes and nothing else: a
+// retired pointer (current "") or a missing pointer is idle, and a current
+// report file that exists and is not empty is a delivered task.
+func fictionalState(addr string) string {
+	sd := os.Getenv("SOHO_STATE_DIR")
+	if sd == "" {
+		return "idle"
+	}
+	sess := filepath.Join(sd, session)
+	pointer := filepath.Join(sess, "task-report-"+addr+".json")
+	data, err := os.ReadFile(pointer)
+	if err != nil {
+		return "idle"
+	}
+	var rec struct {
+		Current string `json:"current"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil || rec.Current == "" {
+		return "idle"
+	}
+	if info, err := os.Stat(rec.Current); err == nil && !info.IsDir() && info.Size() > 0 {
+		return "idle"
+	}
+	return "working"
 }
 
 // plannedTarget reports whether args is exactly one target address plus the
@@ -687,6 +741,98 @@ func terminalRun(id json.Number, params map[string]any) string {
 	// can outlive the trial through a stale pid.
 	_ = os.WriteFile(supervisorPath(dir, name), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 	return address()
+}
+
+// sendGuardValues are the --if possible values the fake's help and schema
+// both carry, so the client's chooseGuard proves "ready" (its first choice)
+// and falls back to "idle".
+var sendGuardValues = []string{"idle", "ready"}
+
+// sendHelp is the `hc send --help` answer: the usage the real client prints,
+// with the --if line carrying the fake's possible values (the parser probe
+// reads exactly that line — internal/hc send_condition.go sendIfHelpValues).
+const sendHelp = "Paste text into a terminal and press Enter (waits for a person's unfinished draft)\n" +
+	"\n" +
+	"Usage: hc send [OPTIONS] <TERMINAL> <TEXT>\n" +
+	"\n" +
+	"Arguments:\n" +
+	"  <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`\n" +
+	"  <TEXT>      Pasted, then submitted with Enter\n" +
+	"\n" +
+	"Options:\n" +
+	"      --force              Type even if the program is blocked (it may answer its dialog)\n" +
+	"      --json               JSON output even in a terminal\n" +
+	"      --if <STATUS>        Only type if the status is exactly this [possible values: idle, ready]\n" +
+	"      --wait               Then wait for the turn this send started\n" +
+	"      --timeout <TIMEOUT>  With wait: seconds before it checks in (default: config, else 180)\n" +
+	"  -h, --help               Print help\n"
+
+// schemaDoc is the `hc schema --json` answer: one complete OpenRPC document
+// whose terminal.send if param resolves (through the components ref) to the
+// fake's serving enum — the document the client's schemaIfEnum reads.
+func schemaDoc() string {
+	enum, _ := json.Marshal(sendGuardValues)
+	return `{"openrpc":"1.3.2","info":{"title":"herdr-core","version":"0.1.20"},"components":{"schemas":{"SendResult":{"type":"object"},"IdleOrWorking":{"enum":` + string(enum) + `,"type":"string"}}},"methods":[{"name":"terminal.send","paramStructure":"by-name","params":[{"name":"caller","required":false,"schema":{"type":["string","null"]}},{"name":"force","required":false,"schema":{"default":false,"type":"boolean"}},{"name":"if","required":false,"schema":{"anyOf":[{"$ref":"#/components/schemas/IdleOrWorking"},{"type":"null"}]}},{"name":"terminal","required":true,"schema":{"type":"string"}},{"name":"text","required":true,"schema":{"type":"string"}},{"name":"timeout","required":false,"schema":{"format":"double","type":["number","null"]}},{"name":"wait","required":false,"schema":{"default":false,"type":"boolean"}}],"result":{"name":"result","schema":{"$ref":"#/components/schemas/SendResult"}}}]}`
+}
+
+// send answers the dispatch delivery argvs: `send --help` (the parser probe),
+// the guarded `send --if <guard> --json -- <addr> <text>` and the unguarded
+// `send --json -- <addr> <text>` (the done fallback and the queue shape).
+// A delivery counts the address's turn up under the core directory and
+// answers the SendResult record with started true, the immediate-arrival
+// proof dispatch reads (internal/cli hcSendResult). Every other send argv —
+// an unknown guard word, a missing --, a flag-shaped address — is unplanned.
+func send(args []string) int {
+	if len(args) == 1 && args[0] == "--help" {
+		fmt.Print(sendHelp)
+		return 0
+	}
+	switch {
+	case len(args) == 6 && args[0] == "--if" && slices.Contains(sendGuardValues, args[1]) && args[2] == "--json" && args[3] == "--" && target(args[4]):
+	case len(args) == 4 && args[0] == "--json" && args[1] == "--" && target(args[2]):
+	default:
+		unexpected(append([]string{"send"}, args...))
+	}
+	addr := args[len(args)-2]
+	turn := nextTurn(addr)
+	out, err := json.Marshal(map[string]any{"turn": turn, "started": true})
+	if err != nil {
+		unexpected(append([]string{"send"}, args...))
+	}
+	fmt.Println(string(out))
+	return 0
+}
+
+// nextTurn reads, increments and persists one address's turn counter under
+// the core directory (turns/<addr>); without a core directory the counter
+// cannot persist, so every send answers turn 1.
+func nextTurn(addr string) int {
+	dir := coreDir()
+	if dir == "" {
+		return 1
+	}
+	path := filepath.Join(dir, "turns", addr)
+	turn := 0
+	if data, err := os.ReadFile(path); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && n > 0 {
+			turn = n
+		}
+	}
+	turn++
+	if err := os.MkdirAll(filepath.Join(dir, "turns"), 0o700); err == nil {
+		_ = os.WriteFile(path, []byte(strconv.Itoa(turn)+"\n"), 0o600)
+	}
+	return turn
+}
+
+// schema answers `hc schema --json`, the serving-enum probe of the guarded
+// send; every other schema argv is unplanned.
+func schema(args []string) int {
+	if len(args) != 1 || args[0] != "--json" {
+		unexpected(append([]string{"schema"}, args...))
+	}
+	fmt.Println(schemaDoc())
+	return 0
 }
 
 // supervise runs one wake-shaped terminal.run program to its end: it holds
