@@ -27,8 +27,9 @@
 //     so a spawn's row is missing from the snapshot the check reads.
 //
 // Every process the host starts (soho, the builds) is run to completion with
-// a bounded context and its PID recorded in the trial directory; close stops
-// any that somehow survived. The fake `hc` and fake `pi` are started by soho
+// a bounded context and held by identity (its exec.Cmd) until reaped; close
+// signals only the ones it still holds unreaped, never a reaped PID another
+// process may own now. The fake `hc` and fake `pi` are started by soho
 // itself, not by this host, and die with it.
 package main
 
@@ -77,15 +78,13 @@ type host struct {
 	piBin   string // the fake pi assistant
 	trial   *trial
 	trialN  int
-	// sohoPIDs records every soho PID this host started, for close.
-	sohoPIDs []int
 }
 
 // trial is one open..close span: a fresh state directory and the model's own
 // record of what the actions did.
 type trial struct {
 	n        int
-	dir      string   // <tmp>/state-<n>: everything this trial may write
+	dir      string   // <tmp>/state-<random>: everything this trial may write
 	stateDir string   // SOHO_STATE_DIR: <trial>/state
 	homeDir  string   // HOME: <trial>/home
 	tmpHome  string   // TMPDIR: <trial>/tmp
@@ -96,8 +95,31 @@ type trial struct {
 	// preAction is the roster as it stood before the current step's act:
 	// what the stale-roster bug reports instead of the live roster.
 	preAction []string
-	lastLook  []string // the observe's last answer, bug included
-	sohoPIDs  []int
+	lastLook  []string    // the observe's last answer, bug included
+	procs     []*liveProc // every process this trial started, by identity
+}
+
+// liveProc is one process the host started, held by identity — the exec.Cmd
+// itself, never a bare PID: once Wait has reaped it (done), its PID may
+// belong to another process, so close must not signal it.
+type liveProc struct {
+	cmd  *exec.Cmd
+	done bool // Wait returned: the process is reaped
+}
+
+// killProcess sends the kill a close's stop sends; it is the one seam a test
+// replaces to observe the signal without a second process.
+var killProcess = func(p *os.Process) error { return p.Signal(os.Kill) }
+
+// stop signals the held process only while the host still holds it
+// unreaped: a reaped process (done) is never signalled, and a process whose
+// identity was discarded is not either.
+func (p *liveProc) stop() {
+	if p.done || p.cmd == nil || p.cmd.Process == nil {
+		return
+	}
+	p.done = true
+	_ = killProcess(p.cmd.Process)
 }
 
 func main() {
@@ -200,11 +222,11 @@ func (h *host) handle(req Request) (*Reply, error) {
 		}
 		bug, _ := req.strOrNull("bug")
 		h.trialN++
-		// A pid-and-counter name keeps every trial's directory fresh even
-		// when a former process left one behind: no trial ever reads a
-		// roster another trial wrote.
-		dir := filepath.Join(h.tmp, "state-"+strconv.Itoa(os.Getpid())+"-"+strconv.Itoa(h.trialN))
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		// An exclusive random-suffix directory (os.MkdirTemp) keeps every
+		// trial's state fresh: a directory a former process left behind is
+		// never reused, so no trial ever reads another trial's roster.
+		dir, err := os.MkdirTemp(h.tmp, "state-")
+		if err != nil {
 			return newReply(req.ID, nil).failDefect(err.Error()), nil
 		}
 		h.trial = &trial{
@@ -410,17 +432,17 @@ func sortedKeys(m map[string]int) []string {
 	return out
 }
 
-// closeTrial stops every process this trial started that is somehow still
-// running and forgets the trial: the next open builds a fresh one.
+// closeTrial stops every process this trial started that it still holds
+// unreaped — by identity, the held exec.Cmd — and forgets the trial: the
+// next open builds a fresh one. A process already reaped is never signalled:
+// its PID may belong to another process by now.
 func (h *host) closeTrial() {
 	t := h.trial
 	if t == nil {
 		return
 	}
-	for _, pid := range t.sohoPIDs {
-		if p, err := os.FindProcess(pid); err == nil {
-			_ = p.Signal(os.Kill) // only PIDs this host started, and only now
-		}
+	for _, p := range t.procs {
+		p.stop()
 	}
 	h.trial = nil
 }
@@ -471,7 +493,8 @@ func (t *trial) observe() ([]string, error) {
 }
 
 // soho runs the real binary with the trial's hermetic environment and a
-// bounded context, records its PID, and returns its output and exit code.
+// bounded context, holds it by identity until reaped, and returns its output
+// and exit code.
 func (t *trial) soho(args []string) (string, int, error) {
 	h := trialHostOf(t)
 	ctx, cancel := context.WithTimeout(context.Background(), sohoTimeout)
@@ -483,11 +506,13 @@ func (t *trial) soho(args []string) (string, int, error) {
 	stderr := &strings.Builder{}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	proc := &liveProc{cmd: cmd}
+	t.procs = append(t.procs, proc)
 	if err := cmd.Start(); err != nil {
 		return "", -1, fmt.Errorf("start soho %v: %w", args, err)
 	}
-	t.sohoPIDs = append(t.sohoPIDs, cmd.Process.Pid)
 	waitErr := cmd.Wait()
+	proc.done = true
 	code := 0
 	if cmd.ProcessState != nil {
 		code = cmd.ProcessState.ExitCode()

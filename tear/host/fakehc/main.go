@@ -3,24 +3,27 @@
 //
 // It answers only the argv the stage-1 roster actions (spawn, release --close,
 // roster observation) actually send, and fails loudly on anything else: a
-// non-zero exit whose stderr names the exact argv, so an unplanned call shows
-// up as a failure instead of a silent stand-in. Every launch is logged as one
-// JSON line in $FAKEHC_LOG (the host points it under the trial directory).
+// non-zero exit whose stderr names the exact argv, so an unplanned call —
+// including an unknown flag on a planned command — shows up as a failure
+// instead of a silent stand-in. Every launch is logged as one JSON line in
+// $FAKEHC_LOG (the host points it under the trial directory).
 //
-// The surfaces it answers, mirroring the soho client (internal/hc and
-// internal/hcbackend):
+// The planned argvs, each exactly as the soho client emits it (every launch
+// goes through internal/hc's placeJSON, so the client's --json sits in the
+// options region of each):
 //
 //   - connect --json: the JSON-RPC duplex channel. `hello` answers generation
 //     1; `terminal.run` answers with the requested terminal name as the
 //     address (the fake core "starts" the worker and keeps it live).
-//   - get <addr>: one live, reported, idle terminal record carrying the
+//   - get <addr> --json: one live, reported, idle terminal record carrying the
 //     soho.session label — the record that resolves soho's session
 //     (sessionFromGet) and decides startup readiness (readinessReply).
-//   - read <addr> --lines N: one read record with empty screen text.
-//   - ls --label soho.session=<id>: an empty terminals list, so no terminal
-//     of another run leaks into a roster query.
-//   - kill <addr>: the finished record, exit 0; rm <addr>: exit 3 (no record
-//     left), which is how Close reports a removed terminal.
+//   - read <addr> --lines N --json: one read record with empty screen text.
+//   - ls --label soho.session=<id> --json: an empty terminals list, so no
+//     terminal of another run leaks into a roster query; ls --json (the
+//     machine-wide listing soho's Scope.All path sends) answers the same.
+//   - kill <addr> --json: the finished record, exit 0; rm <addr> --json:
+//     exit 3 (no record left), which is how Close reports a removed terminal.
 //
 // Anything else exits 65 with {"error":{"kind":"fakehc-unexpected",...}} on
 // stderr, the shape the soho client decodes (internal/hc Error).
@@ -43,26 +46,58 @@ const session = "tear-fake-session"
 func main() {
 	argv := os.Args[1:]
 	logLaunch(argv)
-	if len(argv) >= 1 && argv[0] == "connect" {
-		os.Exit(connect(os.Args[1:]))
+	if len(argv) == 0 {
+		unexpected(argv)
 	}
-	if len(argv) >= 1 && argv[0] == "get" {
+	switch argv[0] {
+	case "connect":
+		os.Exit(connect(argv[1:]))
+	case "get":
 		os.Exit(get(argv[1:]))
-	}
-	if len(argv) >= 1 && argv[0] == "read" {
+	case "read":
 		os.Exit(read(argv[1:]))
-	}
-	if len(argv) >= 1 && argv[0] == "ls" {
+	case "ls":
 		os.Exit(list(argv[1:]))
-	}
-	if len(argv) >= 1 && argv[0] == "kill" {
+	case "kill":
 		os.Exit(kill(argv[1:]))
-	}
-	if len(argv) >= 1 && argv[0] == "rm" {
+	case "rm":
 		// Exit 3 is "not found": Close reads it as the record already gone.
-		notFound(argv)
+		// Only the planned single-target argv gets that answer; anything else
+		// on rm is an unplanned call.
+		if plannedTarget(argv[1:]) {
+			notFound(argv)
+		}
+		unexpected(argv)
+	default:
+		unexpected(argv)
 	}
-	unexpected(argv)
+}
+
+// target reports whether a is a usable terminal address: non-empty and not a
+// flag, so `get --json`, `get ""` and friends are never answered.
+func target(a string) bool {
+	return a != "" && !strings.HasPrefix(a, "-")
+}
+
+// decimal reports whether s is a decimal number the way strconv.Itoa writes
+// one (the --lines value soho sends).
+func decimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// sessionLabelValue reports whether v is a soho.session=<id> label value with
+// a non-empty id.
+func sessionLabelValue(v string) bool {
+	prefix := sessionLabel + "="
+	return strings.HasPrefix(v, prefix) && len(v) > len(prefix)
 }
 
 // logLaunch appends one JSON line per launch to $FAKEHC_LOG. A log that cannot
@@ -138,41 +173,54 @@ func liveRecord(addr string) []byte {
 	return rec
 }
 
-// get answers `hc get <addr>` with one live terminal record.
+// plannedTarget reports whether args is exactly one target address plus the
+// client's --json: the argv placeJSON produces for a single-target call
+// (get, kill, rm).
+func plannedTarget(args []string) bool {
+	return len(args) == 2 && target(args[0]) && args[1] == "--json"
+}
+
+// get answers `hc get <addr> --json` with one live terminal record; every
+// other get argv is unplanned.
 func get(args []string) int {
-	if len(args) == 0 || args[0] == "--json" {
+	if !plannedTarget(args) {
 		unexpected(append([]string{"get"}, args...))
 	}
 	fmt.Println(string(liveRecord(args[0])))
 	return 0
 }
 
-// read answers `hc read <addr> --lines N` with the fake worker's screen: the
-// pi ready footer (a bullet line naming the model), the screen SOH-779's
-// readiness proof (internal/spawn/pi_ready.go) waits for.
+// read answers `hc read <addr> --lines N --json` with the fake worker's
+// screen: the pi ready footer (a bullet line naming the model), the screen
+// SOH-779's readiness proof (internal/spawn/pi_ready.go) waits for; every
+// other read argv is unplanned.
 func read(args []string) int {
-	if len(args) == 0 || args[0] == "--json" {
+	if len(args) != 4 || !target(args[0]) || args[1] != "--lines" || !decimal(args[2]) || args[3] != "--json" {
 		unexpected(append([]string{"read"}, args...))
 	}
 	fmt.Printf("{\"text\":\"fake pi worker\\nfake-model-tear \u2022 high\"}\n")
 	return 0
 }
 
-// list answers `hc ls --label soho.session=<id>` with no terminals: the fake
-// core keeps no cross-run state, so a roster query sees an empty session.
+// list answers the roster query `hc ls --label soho.session=<id> --json` and
+// the machine-wide `hc ls --json` with no terminals: the fake core keeps no
+// cross-run state, so a roster query sees an empty session; every other ls
+// argv is unplanned.
 func list(args []string) int {
-	for i, a := range args {
-		if a == "--label" && i+1 < len(args) && !strings.HasPrefix(args[i+1], sessionLabel+"=") {
-			unexpected(append([]string{"ls"}, args...))
-		}
+	switch {
+	case len(args) == 3 && args[0] == "--label" && args[2] == "--json" && sessionLabelValue(args[1]):
+	case len(args) == 1 && args[0] == "--json":
+	default:
+		unexpected(append([]string{"ls"}, args...))
 	}
 	fmt.Println(`{"terminals":[]}`)
 	return 0
 }
 
-// kill answers `hc kill <addr>` with the finished record, exit 0.
+// kill answers `hc kill <addr> --json` with the finished record, exit 0; every
+// other kill argv is unplanned.
 func kill(args []string) int {
-	if len(args) == 0 || args[0] == "--json" {
+	if !plannedTarget(args) {
 		unexpected(append([]string{"kill"}, args...))
 	}
 	rec, err := json.Marshal(map[string]any{
@@ -186,13 +234,12 @@ func kill(args []string) int {
 	return 0
 }
 
-// connect serves the JSON-RPC duplex channel `hc connect --json` opens:
-// hello (generation 1) and terminal.run (the worker "starts" at its name).
+// connect serves the JSON-RPC duplex channel `hc connect --json` opens: hello
+// (generation 1) and terminal.run (the worker "starts" at its name); every
+// other connect argv is unplanned.
 func connect(args []string) int {
-	for _, a := range args[1:] {
-		if a != "--json" {
-			unexpected(append([]string{"connect"}, args[1:]...))
-		}
+	if len(args) != 1 || args[0] != "--json" {
+		unexpected(append([]string{"connect"}, args...))
 	}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 0, 64*1024), 1024*1024)
