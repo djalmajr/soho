@@ -142,24 +142,32 @@ func TestCloseUnverifiedSupervisorNotSignalled(t *testing.T) {
 
 // TestRosterReleaseFailureIsPlainAssertion holds SOH-858: a roster release —
 // the handler path the roster trial runs, always in the closing form — that
-// exits nonzero is a plain named assertion, never an OK reply: a name nobody
-// spawned released, refused or unavailable (exit 4), passes the trial
-// vacuously today and must fail it. The product's own working refusal of
-// the closing form (exit 3) stays the expected reply — the name stays live,
-// nothing recorded — and a successful release (exit 0) records it. The
-// suppression mutant (accept any nonzero again) turns the exit-4 reply OK
-// and this test fails; the over-strict mutant (refuse exit 3 too) fails the
-// refusal case.
+// exits nonzero is a plain named assertion, never an OK reply, with the one
+// input the product genuinely answers differently: a name this trial never
+// spawned while no session state directory stands dies in the worker
+// lifecycle lock before any roster read (exit 4, internal/cli/release.go:
+// 295-298), so exactly 4 is the expected answer there — the not-in-roster
+// refusal is unreachable before the lock, and no other code (the vacuous 0
+// included) passes. Once a spawn has created the session directory the same
+// never-spawned release reaches the product's not-in-roster refusal (exit 3,
+// internal/cli/release.go:306-312), and the working refusal of the closing
+// form (exit 3) stays expected for a rostered name, whose successful release
+// (exit 0) records it. The suppression mutant (accept any nonzero again)
+// turns the failing replies OK and this test fails; the over-strict mutants
+// (refuse the exit the product gives in either state) fail the expected
+// cases; the state-blind mutant (expect 4 with or without the session state)
+// fails the in-state refusal cases.
 func TestRosterReleaseFailureIsPlainAssertion(t *testing.T) {
+	// Fresh trial: no spawn ever ran and no session state directory stands —
+	// the CI shape where the release is the trial's first act.
 	for _, tc := range []struct {
 		code   int
 		assert string // the named assertion the reply must carry ("" = OK)
-		record bool   // whether the release is recorded
 	}{
-		{4, "act-release-failed", false},
-		{25, "act-release-failed", false},
-		{3, "", false},
-		{0, "", true},
+		{4, ""},
+		{3, "act-release-failed"},
+		{25, "act-release-failed"},
+		{0, "act-release-failed"},
 	} {
 		h := fakeSohoHost(t, tc.code)
 		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{
@@ -172,36 +180,122 @@ func TestRosterReleaseFailureIsPlainAssertion(t *testing.T) {
 			"node":   json.RawMessage(`"soho"`),
 			"action": action,
 		}})
+		if tc.assert != "" {
+			if reply.OK || reply.Error == nil || reply.Error.Failure == nil || reply.Error.Failure.Name != tc.assert {
+				t.Fatalf("fresh-trial release exit %d = %+v, want the %q assertion", tc.code, reply, tc.assert)
+			}
+		} else if !reply.OK {
+			t.Fatalf("fresh-trial release exit %d = %+v, want the product's answer to stay OK", tc.code, reply)
+		}
+		if slices.Contains(h.trial.released, "soh823-w0") {
+			t.Fatalf("fresh-trial release exit %d recorded the release, want nothing recorded", tc.code)
+		}
+		// The settle and the check hold over the roster the act left: the
+		// never-spawned name was never rostered, live or released.
+		if reply, _ := h.handle(Request{ID: 3, Op: "settle", Raw: map[string]json.RawMessage{"node": json.RawMessage(`"soho"`)}}); !reply.OK {
+			t.Fatalf("settle after fresh-trial release exit %d: %+v", tc.code, reply)
+		}
+		if reply, _ := h.handle(Request{ID: 4, Op: "check", Raw: map[string]json.RawMessage{}}); !reply.OK {
+			t.Fatalf("check after fresh-trial release exit %d: %+v", tc.code, reply)
+		}
+		h.closeTrial()
+	}
+	// Session state in place: one successful spawn — the fake creates the
+	// session directory the product's spawn writes — stands before each act.
+	for _, tc := range []struct {
+		name   string
+		code   int
+		assert string // the named assertion the reply must carry ("" = OK)
+		record bool   // whether the release is recorded
+	}{
+		{"soh823-w0", 0, "", true},  // the rostered name releases for real
+		{"soh823-w0", 3, "", false}, // the working refusal: OK, name stays live
+		{"soh823-w3", 3, "", false}, // never spawned, state stands: not-in-roster
+		{"soh823-w3", 4, "act-release-failed", false},
+		{"soh823-w3", 25, "act-release-failed", false},
+	} {
+		h := fakeSohoHostSpawnFirst(t, tc.code)
+		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{
+			"test": json.RawMessage(`"roster"`),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		spawn, _ := json.Marshal(map[string]any{"op": "spawn", "name": "soh823-w0"})
+		if reply, _ := h.handle(Request{ID: 2, Op: "act", Raw: map[string]json.RawMessage{
+			"node":   json.RawMessage(`"soho"`),
+			"action": spawn,
+		}}); !reply.OK || !slices.Contains(h.trial.live, "soh823-w0") {
+			t.Fatalf("spawn before the %q release = %+v live=%v, want OK and the name rostered", tc.name, reply, h.trial.live)
+		}
+		action, _ := json.Marshal(map[string]any{"op": "release", "name": tc.name})
+		reply, _ := h.handle(Request{ID: 3, Op: "act", Raw: map[string]json.RawMessage{
+			"node":   json.RawMessage(`"soho"`),
+			"action": action,
+		}})
 		switch {
 		case tc.assert != "":
 			if reply.OK || reply.Error == nil || reply.Error.Failure == nil || reply.Error.Failure.Name != tc.assert {
-				t.Fatalf("release exit %d = %+v, want the %q assertion", tc.code, reply, tc.assert)
+				t.Fatalf("in-state release %s exit %d = %+v, want the %q assertion", tc.name, tc.code, reply, tc.assert)
 			}
-			if slices.Contains(h.trial.released, "soh823-w0") {
-				t.Fatalf("release exit %d recorded the release, want nothing recorded", tc.code)
+			if slices.Contains(h.trial.released, tc.name) {
+				t.Fatalf("in-state release %s exit %d recorded the release, want nothing recorded", tc.name, tc.code)
 			}
 		case tc.record:
-			if !reply.OK || !slices.Contains(h.trial.released, "soh823-w0") {
-				t.Fatalf("exit 0 release = %+v released %v, want OK and the name recorded", reply, h.trial.released)
+			if !reply.OK || !slices.Contains(h.trial.released, tc.name) {
+				t.Fatalf("exit 0 release %s = %+v released %v, want OK and the name recorded", tc.name, reply, h.trial.released)
 			}
 		default:
 			// The product's expected refusal: an OK reply over the state
 			// the act left unchanged.
 			if !reply.OK {
-				t.Fatalf("release exit %d = %+v, want the expected refusal to stay OK", tc.code, reply)
+				t.Fatalf("in-state release %s exit %d = %+v, want the expected refusal to stay OK", tc.name, tc.code, reply)
 			}
-			if slices.Contains(h.trial.released, "soh823-w0") {
+			if slices.Contains(h.trial.released, tc.name) {
 				t.Fatalf("the refusal recorded the release: %v", h.trial.released)
 			}
 		}
-		// The settle and the check hold over the roster the act left: the
-		// never-spawned name was never rostered, live or released.
-		if reply, _ := h.handle(Request{ID: 3, Op: "settle", Raw: map[string]json.RawMessage{"node": json.RawMessage(`"soho"`)}}); !reply.OK {
-			t.Fatalf("settle after release exit %d: %+v", tc.code, reply)
+		// The settle and the check hold over the roster the act left.
+		if reply, _ := h.handle(Request{ID: 4, Op: "settle", Raw: map[string]json.RawMessage{"node": json.RawMessage(`"soho"`)}}); !reply.OK {
+			t.Fatalf("settle after in-state release %s exit %d: %+v", tc.name, tc.code, reply)
 		}
-		if reply, _ := h.handle(Request{ID: 4, Op: "check", Raw: map[string]json.RawMessage{}}); !reply.OK {
-			t.Fatalf("check after release exit %d: %+v", tc.code, reply)
+		if reply, _ := h.handle(Request{ID: 5, Op: "check", Raw: map[string]json.RawMessage{}}); !reply.OK {
+			t.Fatalf("check after in-state release %s exit %d: %+v", tc.name, tc.code, reply)
 		}
 		h.closeTrial()
 	}
+}
+
+// fakeSohoHostSpawnFirst is fakeSohoHost for the spawn-then-release shape:
+// the script admits the spawn (exit 0) and writes the two side effects the
+// product's spawn leaves and the trial's check reads — the session state
+// directory under SOHO_STATE_DIR and the name's roster row — then answers a
+// successful release (exit 0) by dropping the name's row, as the product
+// does, and every other invocation with code. The act runs through the real
+// handler path (open → spawn act → release act) with a failing dependency.
+func fakeSohoHostSpawnFirst(t *testing.T, code int) *host {
+	t.Helper()
+	h := &host{tmp: t.TempDir()}
+	script := filepath.Join(h.tmp, "spawn-then-soho")
+	body := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"spawn\" ]; then\n" +
+		"  mkdir -p \"$SOHO_STATE_DIR/fake-session\"\n" +
+		"  printf '%s\\n' \"$6\" >> \"$SOHO_STATE_DIR/fake-session/agents.tsv\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"release\" ] && [ \"" + itoa(code) + "\" = \"0\" ]; then\n" +
+		"  f=\"$SOHO_STATE_DIR/fake-session/agents.tsv\"\n" +
+		"  if [ -f \"$f\" ]; then\n" +
+		"    grep -vx \"$2\" \"$f\" > \"$f.tmp\" || true\n" +
+		"    mv \"$f.tmp\" \"$f\"\n" +
+		"  fi\n" +
+		"fi\n" +
+		"exit " + itoa(code) + "\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.sohoBin = script
+	previous := theHost
+	theHost = h
+	t.Cleanup(func() { theHost = previous })
+	return h
 }

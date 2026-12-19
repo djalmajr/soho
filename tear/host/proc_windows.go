@@ -3,20 +3,22 @@
 package main
 
 // The Windows half of the Tear host's own process platform (SOH-853). SOH-848
-// tracks the Tear host on Windows; until it lands the supervisor's identity
-// here is its sidecar pid against the kernel's exit code for that process —
-// the same proof the fake core's Windows half uses (fakehc/proc_windows.go).
-// A pid the kernel has reused answers STILL_ACTIVE only while the other
-// process lives, so the identity fails closed: a reused pid never reads as
-// gone, and never reads as held by nothing either. The tests' half stays in
-// proc_windows_test.go, which keeps its own names for the same kernel calls.
+// tracks the Tear host on Windows. Review F1 (pid-reuse-identity): a pid the
+// kernel has reused answers STILL_ACTIVE while the other process lives, so
+// the sidecar pid against the kernel's exit code — the proof this file used
+// to offer, the fake core's Windows rule — cannot survive PID reuse and
+// proves nothing about which process generation stands behind a name. Until
+// the identity is bound to the process generation (a retained handle, or
+// GetProcessTimes compared with a creation time recorded when the trial
+// started the supervisor), a finished record's supervisor is never signalled
+// on Windows: supervisorLockHeld fails closed and closeTrial skips it, the
+// baseline behavior. pidRuns stays for the bounded wait on the live record's
+// pids: waiting on a reused pid signals nothing and stays within the budget.
+// The tests' half stays in proc_windows_test.go, which keeps its own names
+// for the same kernel calls.
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 )
 
@@ -50,18 +52,11 @@ func pidRuns(pid int) bool {
 }
 
 // supervisorLockHeld reports whether one terminal's supervisor still stands
-// behind its name: on Windows there is no lock to probe, so the identity is
-// the sidecar pid the supervisor wrote for itself, running per the kernel's
-// exit code for it (the fake core's Windows rule). A record with no sidecar
-// pid (written without a supervisor, a cleaned core) holds no identity.
+// behind its name under a verified identity. On Windows there is no lock to
+// probe and the sidecar pid does not survive PID reuse (review F1), so no
+// identity is verifiable here: the answer fails closed — false — and
+// closeTrial never signals (nor waits for) a finished record's supervisor on
+// this platform until SOH-848 binds the identity to the process generation.
 func supervisorLockHeld(dir, name string) bool {
-	data, err := os.ReadFile(filepath.Join(dir, "terminals", name+".sup"))
-	if err != nil {
-		return false
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 {
-		return false
-	}
-	return pidRuns(pid)
+	return false
 }
