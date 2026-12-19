@@ -906,7 +906,9 @@ func runFakehc(t *testing.T, bin, logPath string, stdin string, argv ...string) 
 	t.Helper()
 	cmd := exec.Command(bin, argv...)
 	cmd.Dir = t.TempDir()
-	cmd.Env = append(testutil.CleanEnv(t), "FAKEHC_LOG="+logPath)
+	// The shared scrubbed child environment (review F1, round 2): an
+	// inherited FAKEHC_*/FAKECORE_ key never reaches the fake.
+	cmd.Env = fakehcChildEnv(t, "FAKEHC_LOG="+logPath)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -1338,7 +1340,7 @@ func TestReferenceDecoderInterop(t *testing.T) {
 	env := make([]string, 0, len(clean))
 	for _, kv := range clean {
 		name, _, _ := strings.Cut(kv, "=")
-		if name == "TEAR_CHANNEL_FDS" || name == "TEAR_CHANNEL_ADDR" {
+		if name == "TEAR_CHANNEL_FDS" || name == "TEAR_CHANNEL_ADDR" || isFakehcVar(name) {
 			continue
 		}
 		env = append(env, kv)

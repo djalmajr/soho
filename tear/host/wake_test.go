@@ -49,14 +49,35 @@ func runFakehcCore(t *testing.T, bin, logPath, coreDir, stdin string, argv ...st
 // fakehcExtraEnv carries the environment one test adds to every fakehc
 // launch (the spawn-registration knob, the system trial's): the test sets it
 // and clears it in its cleanup, so the fake's child environment stays built
-// through testutil.CleanEnv plus what this test names.
+// through fakehcChildEnv plus what this test names.
 var fakehcExtraEnv []string
+
+// fakehcChildEnv is the environment every direct fakehc launch in this
+// package's tests gets (review F1, round 2): testutil.CleanEnv plus the
+// launch's own fake-core paths and the test's deliberate knobs — and never
+// an inherited FAKEHC_*/FAKECORE_ key, so a knob in the runner's environment
+// cannot leak into a child that was not given it. The scrub is the trial
+// environment's own predicate (isFakehcVar in main.go), reused here; a knob
+// a test sets on purpose arrives through the `own` assignments or
+// fakehcExtraEnv, appended after the scrub.
+func fakehcChildEnv(t *testing.T, own ...string) []string {
+	t.Helper()
+	env := []string{}
+	for _, kv := range testutil.CleanEnv(t) {
+		name, _, _ := strings.Cut(kv, "=")
+		if isFakehcVar(name) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, own...)
+}
 
 func fakehcCmd(t *testing.T, bin, logPath, coreDir string, argv ...string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(bin, argv...)
 	cmd.Dir = t.TempDir()
-	cmd.Env = append(append(testutil.CleanEnv(t), "FAKEHC_LOG="+logPath, "FAKECORE_DIR="+coreDir), fakehcExtraEnv...)
+	cmd.Env = append(fakehcChildEnv(t, "FAKEHC_LOG="+logPath, "FAKECORE_DIR="+coreDir), fakehcExtraEnv...)
 	return cmd
 }
 
@@ -1517,4 +1538,63 @@ func TestRosterSpawnFailureIsPlainAssertion(t *testing.T) {
 		}
 		h.closeTrial()
 	}
+}
+
+// TestFakehcLaunchEnvDropsInheritedKnobs is E2 (review F1, round 2): with
+// the fake core's knobs in the runner's environment, neither direct launch
+// helper passes them to the child — the worker spawn is not refused and
+// nothing registers under the inherited core dir — while a knob the test
+// sets on purpose through fakehcExtraEnv still reaches the child (the
+// boundary). One subtest per helper: the mutant that drops the scrub at
+// either helper fails its subtest (fakehcCmd leaks the refusal knob;
+// runFakehc leaks the registration knob into the inherited dir).
+func TestFakehcLaunchEnvDropsInheritedKnobs(t *testing.T) {
+	inherited := t.TempDir()
+	t.Setenv("FAKEHC_FAIL_REOPEN_SPAWN", "1")
+	t.Setenv("FAKEHC_REGISTER_SPAWNS", "1")
+	t.Setenv("FAKEHC_EXIT_DELAY_MS", "9")
+	t.Setenv("FAKECORE_DIR", inherited)
+	t.Setenv("FAKEHC_LOG", filepath.Join(t.TempDir(), "inherited.log"))
+	bin := buildFakehc(t)
+	params, err := json.Marshal(map[string]any{
+		"argv": []string{"/bin/sh", "-c", "echo worker"}, "caller": "t-caller", "cwd": t.TempDir(),
+		"env": map[string]string{"SOHO_TRANSPORT": "hc"}, "labels": map[string]string{"soho.session": "tear-fake-session"},
+		"name": "soh823-r9", "no_notify": true, "outlive_parent": true, "wait": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin := connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", string(params))
+	registered := func(dir string) bool {
+		_, ok := coreRecordOf(dir, "soh823-r9")
+		return ok
+	}
+	t.Run("fakehcCmd", func(t *testing.T) {
+		core := t.TempDir()
+		_, stdout, _ := runFakehcCore(t, bin, filepath.Join(t.TempDir(), "fakehc.log"), core, stdin, "connect", "--json")
+		if strings.Contains(stdout, "fakehc-spawn-failed") || !strings.Contains(stdout, `"address":"soh823-r9"`) {
+			t.Fatalf("spawn answer = %q, want the address and no refusal (the inherited fail knob must not reach the child)", stdout)
+		}
+		if registered(core) || registered(inherited) {
+			t.Fatal("the inherited registration knob reached the child")
+		}
+	})
+	t.Run("runFakehc", func(t *testing.T) {
+		_, stdout, _ := runFakehc(t, bin, filepath.Join(t.TempDir(), "fakehc.log"), stdin, "connect", "--json")
+		if strings.Contains(stdout, "fakehc-spawn-failed") || !strings.Contains(stdout, `"address":"soh823-r9"`) {
+			t.Fatalf("spawn answer = %q, want the address and no refusal", stdout)
+		}
+		if registered(inherited) {
+			t.Fatal("the inherited core dir took a record: the knob reached the child")
+		}
+	})
+	t.Run("deliberate_knob_still_reaches_the_child", func(t *testing.T) {
+		fakehcExtraEnv = []string{"FAKEHC_REGISTER_SPAWNS=1"}
+		t.Cleanup(func() { fakehcExtraEnv = nil })
+		core := t.TempDir()
+		_, stdout, _ := runFakehcCore(t, bin, filepath.Join(t.TempDir(), "fakehc.log"), core, stdin, "connect", "--json")
+		if !strings.Contains(stdout, `"address":"soh823-r9"`) || !registered(core) {
+			t.Fatalf("the deliberate knob did not take effect: stdout %q record %v", stdout, registered(core))
+		}
+	})
 }
