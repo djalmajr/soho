@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -251,6 +252,12 @@ func TestSoh669cNoteCommandBeatsLocal(t *testing.T) {
 // the same note an empty config gives, even when the unreadable file says
 // feedback=off; the hook still exits 0 with nothing on stderr.
 func TestSoh669cUnreadableConfigKeepsAskNote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// chmod 0 does not block reads on Windows (SOH-806): the fixture
+		// cannot make the project config unreadable there, and the card
+		// allows the skip.
+		t.Skip("chmod 0 does not make the config unreadable on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root reads a mode-0 file")
 	}
