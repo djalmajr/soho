@@ -459,11 +459,24 @@ func TestWorkerEnvEmptyValuesAreNoAssignment(t *testing.T) {
 // environment (PATH and HOME only), no inherited Git redirect.
 func workerEnvProbeInitRepo(t *testing.T, dir string) {
 	t.Helper()
+	env := workerEnvProbeGitEnv(t)
 	cmd := exec.Command("git", "init", "-q", dir)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
+	cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + env["HOME"]}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init %s: %v: %s", dir, err, out)
 	}
+}
+
+// workerEnvProbeGitEnv is a restricted environment for the fixture's git: the
+// directory of the git on PATH and a temporary HOME, without reading the
+// caller's environment (the archtest test environment boundary).
+func workerEnvProbeGitEnv(t *testing.T) platform.Env {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git missing: real repository fixture unavailable")
+	}
+	return platform.Env{"PATH": filepath.Dir(git), "HOME": t.TempDir()}
 }
 
 func workerEnvProbeSamePath(a, b string) bool {
@@ -490,7 +503,7 @@ func TestWorkerEnvRepoRootIgnoresRedirectedGitEnv(t *testing.T) {
 	other := filepath.Join(root, "other")
 	workerEnvProbeInitRepo(t, worker)
 	workerEnvProbeInitRepo(t, other)
-	clean := platform.Env{"PATH": os.Getenv("PATH"), "HOME": os.Getenv("HOME")}
+	clean := workerEnvProbeGitEnv(t)
 	if got := workerRepoRoot(clean, worker); !workerEnvProbeSamePath(got, worker) {
 		t.Fatalf("clean control root = %q, want worker cwd root %q", got, worker)
 	}
