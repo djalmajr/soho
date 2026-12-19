@@ -194,16 +194,19 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		if briefBody == "" {
 			core.DieFriction(fmt.Sprintf("reopen: '%s' has no brief to redispatch", agent), 2, frictionLogPath, "reopen")
 		}
-		// SOH-585 review F2: the slice size refusal runs before the release
-		// half closes the worker, so a brief the lint now refuses leaves the
-		// worker, its roster row and its task exactly as they were.
+		// SOH-846 (review F1): the advisory and the warn-mode malformed fault are
+		// emitted by the redispatch's dispatch lint alone — the preflight prints
+		// nothing — and keeps only the one behaviour it exists for: a malformed
+		// exception line refuses under strict before the release half, closing
+		// nothing.
 		if core.RoleIsEdit(role, env, cwd) {
-			tree := dispatch.LintTree(briefBody, "", wdir)
-			if refusal := dispatch.SliceSizeRefusal(briefPath, briefBody, tree, ctx, env); refusal != "" {
-				core.DieFriction("reopen: "+refusal+"; nothing was closed", 2, frictionLogPath, "reopen")
+			if advisory, malformed := dispatch.SliceSizeAdvisory(briefPath, briefBody, dispatch.LintTree(briefBody, "", wdir), ctx, env); malformed {
+				if core.Cfg(ctx, "brief_lint", "warn", env) == "strict" {
+					core.DieFriction("reopen: "+advisory+"; nothing was closed", 2, frictionLogPath, "reopen")
+				}
 			}
 			// SOH-534: the strict class-variant refusal runs beside the slice
-			// size one, also before the release half: a correction the strict
+			// size fault above, also before the release half: a correction the strict
 			// lint would refuse keeps the old pane, the roster row and the task
 			// pointer, and opens no replacement. warn and off stay silent here;
 			// ordinary dispatch keeps their warning path.

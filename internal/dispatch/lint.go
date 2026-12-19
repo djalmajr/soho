@@ -92,6 +92,14 @@ type BriefLintOptions struct {
 	// the target's entries; the lint then measures and checks that text
 	// instead of the file, so the slice size counts the expanded entries.
 	ExpandedBody string
+	// SliceSizeSilent is set by `soho run`'s pre-spawn lint (SOH-846
+	// review F1): the slice size is still measured and the exception
+	// reason still recorded, but no slice-size diagnostic is emitted —
+	// the final dispatch lint is the sole emitter of the advisory and of
+	// the warn-mode malformed fault. A malformed exception stays visible
+	// to the caller through SliceSizeFault, so the caller can still
+	// refuse before spawning under brief_lint=strict.
+	SliceSizeSilent bool
 }
 
 // BriefLintResult is the diagnostic payload shared by lint and dispatch.
@@ -106,6 +114,13 @@ type BriefLintResult struct {
 	// MissingOwnedFiles is true when the section check itself found no
 	// Owned files section (never derived from the message text).
 	MissingOwnedFiles bool
+	// SliceSizeFault is the SOH-846 malformed-exception fault for a
+	// silent lint (SliceSizeSilent): the fault rides this field instead
+	// of MissingMessage, so the silent caller refuses before spawning
+	// under brief_lint=strict without printing anything — the final
+	// dispatch lint keeps carrying the fault on MissingMessage (warn
+	// warns, strict refuses) and is the sole emitter of it.
+	SliceSizeFault string
 }
 
 // ParseBriefLintAliases parses Section=Heading1|Heading2 values. Malformed
@@ -779,29 +794,46 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		result.Warnings = append(result.Warnings, message)
 		result.UnseenPaths = append(result.UnseenPaths, message)
 	}
-	// SOH-585 (decision 3): over either limit the brief is refused with exit
-	// 2 and nothing is sent, in brief_lint=warn and strict alike — unlike the
-	// SOH-415 refusal this one does not ride brief_lint=strict. The exception
-	// line (decision 4) lets the brief through with a one-line warning
-	// carrying the numbers; a declared exception without a reason is refused
-	// with the same message plus the reason mention. SOH-815: a correction
-	// round — a Review: line outside fenced code — keeps the reviewed slice's
-	// scope, so its size is accepted with the numbers instead of refusing.
+	// SOH-846: over either limit the brief is never refused — the limits are
+	// advisory in warn and strict alike. One warning names the counts, the
+	// limits and the domain guidance: slice by domain, keep one subject in one
+	// slice, split only across domains (front and back, code and docs, infra).
+	// The exception line silences it and records its reason; a declared
+	// exception without a reason is malformed — fault channel, warn warns,
+	// strict refuses — and comes before the SOH-815 correction round.
 	if sliceFacts != nil {
 		maxPaths, maxDirs := sliceSizeLimits(ctx, env)
 		if sliceFacts.Paths > maxPaths || sliceFacts.Dirs > maxDirs {
+			// SOH-846 review F1: a silent lint (the `soho run` pre-spawn
+			// half) prints no slice-size diagnostic at all — the final
+			// dispatch lint is the sole emitter — and a malformed
+			// exception stays visible to the caller through
+			// SliceSizeFault alone, so the caller's strict refusal
+			// before the spawn keeps its signal without a warn-mode
+			// line the dispatch lint would print twice.
 			switch {
 			case sliceFacts.Exception.Declared && sliceFacts.Exception.Reason != "":
 				sidecarSliceRecord.Reason = sliceFacts.Exception.Reason
-				result.Warnings = append(result.Warnings, sliceSizeExceptionWarning(brief, *sliceFacts, maxPaths, maxDirs))
+				if !options.SliceSizeSilent {
+					result.Warnings = append(result.Warnings, sliceSizeExceptionWarning(brief, *sliceFacts, maxPaths, maxDirs))
+				}
 			case sliceFacts.Exception.Declared:
-				// An exception without a reason is refused even in a
-				// correction round (SOH-815 review round 2 F1).
-				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs)+sliceSizeReasonRequired, 2)
+				if options.SliceSizeSilent {
+					result.SliceSizeFault = sliceSizeReasonRequiredFault(brief, *sliceFacts)
+				} else {
+					if result.MissingMessage != "" {
+						result.MissingMessage += "; "
+					}
+					result.MissingMessage += sliceSizeReasonRequiredFault(brief, *sliceFacts)
+				}
 			case sliceReviewRound(body):
-				result.Warnings = append(result.Warnings, sliceSizeReviewWarning(brief, *sliceFacts, maxPaths, maxDirs))
+				if !options.SliceSizeSilent {
+					result.Warnings = append(result.Warnings, sliceSizeReviewWarning(brief, *sliceFacts, maxPaths, maxDirs))
+				}
 			default:
-				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs), 2)
+				if !options.SliceSizeSilent {
+					result.Warnings = append(result.Warnings, sliceSizeAdvisory(brief, *sliceFacts, maxPaths, maxDirs))
+				}
 			}
 		}
 	}
