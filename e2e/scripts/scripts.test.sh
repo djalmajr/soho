@@ -429,6 +429,9 @@ lib_guard_refuses_execution() {
     rc=0
     out=$(SOHO_E2E_SCRIPTS_LIB=1 /bin/bash "$script" 2>&1) || rc=$?
     check_eq "library guard: executing $(basename "$script") with the variable set fails" 2 "$rc"
+    rc=0
+    SOHO_E2E_SCRIPTS_LIB=1 /bin/bash -c '. "$1"' "$script" "$script" >/dev/null 2>&1 || rc=$?
+    check_eq "library guard: sourcing $(basename "$script") with \$0 set to its own path still returns 0" 0 "$rc"
     case "$out" in
       *"is for sourcing"*) report 0 "library guard: $(basename "$script") says why" ;;
       *) report 1 "library guard: $(basename "$script") says why (got: $out)" ;;

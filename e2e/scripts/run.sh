@@ -201,7 +201,9 @@ if [ "${SOHO_E2E_SCRIPTS_LIB:-0}" = 1 ]; then
   # with the variable set (leaked into the environment of npm run test:e2e,
   # say), the script would otherwise end with success without doing its work,
   # so it refuses instead.
-  if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  # "return" works only in a sourced file, whatever $0 holds; in a subshell it
+  # probes that without leaving the file.
+  if ! (return 0 2>/dev/null); then
     echo "run.sh: SOHO_E2E_SCRIPTS_LIB=1 is for sourcing by scripts.test.sh; unset it to run" >&2
     exit 2
   fi
