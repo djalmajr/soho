@@ -544,7 +544,7 @@ func armWakeSignals(agents []string, timeoutMs int64, anyDone bool, w waitWriter
 		case <-done:
 		case sig := <-ch:
 			signal.Stop(ch)
-			w.event(jsonjs.O("wake", "interrupted", "signal", wakeSignalName(sig), "agents", stringsAny(agents), "rearm", wakeRearmCommand(agents, timeoutMs, anyDone)))
+			w.event(jsonjs.O("wake", "interrupted", "signal", wakeSignalName(sig), "agents", stringsAny(agents), "rearm", wakeRearmCommand(agents, timeoutMs, anyDone, w.format)))
 			code := 128
 			if number, ok := sig.(syscall.Signal); ok {
 				code += int(number)
@@ -571,14 +571,20 @@ func wakeSignalName(sig os.Signal) string {
 }
 
 // wakeRearmCommand is the form an orchestrator copies back: the same wake
-// flags the child was started with, including --any only when it was asked.
-func wakeRearmCommand(agents []string, timeoutMs int64, anyDone bool) string {
+// flags the child was started with, including --any only when it was asked
+// and --format only when the caller was given one (SOH-799), so the rearm
+// prints in the same format the interrupted watch used; an unnamed format
+// adds nothing, matching wakeChildArgs.
+func wakeRearmCommand(agents []string, timeoutMs int64, anyDone bool, format string) string {
 	args := append([]string{"soho", "wait"}, agents...)
 	args = append(args, "--wake")
 	if anyDone {
 		args = append(args, "--any")
 	}
 	args = append(args, "--timeout", strconv.FormatInt(timeoutMs, 10))
+	if format != "" {
+		args = append(args, "--format", format)
+	}
 	return strings.Join(args, " ")
 }
 
