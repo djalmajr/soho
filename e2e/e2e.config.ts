@@ -72,23 +72,40 @@ if (targetMode !== 'plain' && targetMode !== 'agent') {
   );
 }
 
-// The agent model for `agent.act`: Qwen4 on ai-eveo, an OpenAI-compatible
-// endpoint (settled 19/12). The key comes only from AI_EVEO_API_KEY in the
-// environment of the run, never from the repository and never into the
-// launched app, which gets a minimal environment without it. ai-01 serves the
-// same id as an alias of another model, so it is never used here.
+// The agent model for `agent.act` comes from three variables of the run:
+// E2E_AGENT_BASE_URL (an OpenAI-compatible base URL), E2E_AGENT_MODEL (the
+// model id, which must accept image input because the act reads screenshots)
+// and E2E_AGENT_API_KEY (the key). The provider is named `agent`. Nothing
+// here is hard-coded: with any of the three unset the config still loads and
+// declares no model, so the plain suite runs without them and the agent test
+// skips itself before opening anything.
 //
-// The same value under `secrets` registers it for the engine's redaction: a
-// key a custom provider reads is not redacted in artifacts unless it is
-// registered or named under `secrets` (e2e/node_modules/e2e/docs/reference/
-// security.mdx:290-294). The entry exists only while the variable is set:
-// an entry that resolves to undefined is INVALID_CONFIG (the resolver wants a
-// non-empty string or a provider), and with no key there is nothing to
-// redact.
-const eveo = createOpenAICompatible({
-  name: 'ai-eveo',
-  baseURL: 'https://lb-vllm-node-01.centralit.com.br/v1',
-  apiKey: process.env.AI_EVEO_API_KEY,
+// The key comes only from the environment of the run, never from the
+// repository and never into the launched app, which gets a minimal
+// environment without it. The same value under `secrets` registers it for
+// the engine's redaction: a key a custom provider reads is not redacted in
+// artifacts unless it is registered or named under `secrets`
+// (e2e/node_modules/e2e/docs/reference/security.mdx:290-294). The entry
+// exists only while the variable is set: an entry that resolves to undefined
+// is INVALID_CONFIG (the resolver wants a non-empty string or a provider),
+// and with no key there is nothing to redact.
+const agentProvider =
+  process.env.E2E_AGENT_BASE_URL && process.env.E2E_AGENT_MODEL && process.env.E2E_AGENT_API_KEY
+    ? createOpenAICompatible({
+        name: 'agent',
+        baseURL: process.env.E2E_AGENT_BASE_URL,
+        apiKey: process.env.E2E_AGENT_API_KEY,
+      })
+    : null;
+// The engine requires a model on `agents.default` for every collected test
+// that takes the `agent` fixture, even one that skips before its first step
+// (MODEL_UNAVAILABLE at load). With the three variables missing the config
+// declares a placeholder on the discard port that no step can call, so the
+// plain suite still collects the agent test and the test's own skip line runs.
+const unsetProvider = createOpenAICompatible({
+  name: 'agent-unset',
+  baseURL: 'http://127.0.0.1:9/v1',
+  apiKey: 'E2E_AGENT_API_KEY-unset',
 });
 
 // Desktop engine: macOS accessibility tree only, so a Linux or Windows run
@@ -127,8 +144,12 @@ const herdrAgentTarget = {
 export default {
   workers: 1,
   targets: targetMode === 'agent' ? [herdrAgentTarget] : [herdrTarget],
-  secrets: process.env.AI_EVEO_API_KEY ? { aiEveoApiKey: process.env.AI_EVEO_API_KEY } : {},
+  secrets: process.env.E2E_AGENT_API_KEY ? { agentApiKey: process.env.E2E_AGENT_API_KEY } : {},
   agents: {
-    default: { model: eveo.chatModel('qwen4-35b-a3b') },
+    default: {
+      model: (agentProvider ?? unsetProvider).chatModel(
+        process.env.E2E_AGENT_MODEL ?? 'E2E_AGENT_MODEL-unset',
+      ),
+    },
   },
 } satisfies E2EConfig;

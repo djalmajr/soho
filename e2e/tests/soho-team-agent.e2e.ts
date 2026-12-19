@@ -94,9 +94,12 @@ test('the agent opens a plain terminal in the copy from the window controls', as
     process.env.SOHO_E2E_TARGET !== 'agent',
     'SOHO_E2E_TARGET is not "agent"; this test runs on the herdr-agent target',
   );
+  const missingAgentVars = ['E2E_AGENT_BASE_URL', 'E2E_AGENT_MODEL', 'E2E_AGENT_API_KEY'].filter(
+    (name) => !process.env[name],
+  );
   test.skip(
-    !process.env.AI_EVEO_API_KEY,
-    'AI_EVEO_API_KEY is not set; the agent step needs the model key',
+    missingAgentVars.length > 0,
+    `${missingAgentVars.join(', ')} not set; the agent step needs all three`,
   );
 
   await app.open();
