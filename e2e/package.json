@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test:e2e:prepare": "scripts/prepare.sh",
-    "test:e2e": "scripts/prepare.sh && scripts/run.sh tests/herdr-launch.e2e.ts tests/soho-team-panel.e2e.ts \"$@\"",
+    "test:e2e": "scripts/prepare.sh && scripts/run.sh tests/herdr-launch.e2e.ts tests/soho-team-panel.e2e.ts tests/soho-team-agent.e2e.ts \"$@\"",
     "test:e2e:agent": "scripts/prepare.sh && SOHO_E2E_TARGET=agent scripts/run.sh tests/soho-team-agent.e2e.ts \"$@\""
   },
   "devDependencies": {
