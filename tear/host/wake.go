@@ -358,6 +358,10 @@ func (a wakeAction) owner() string {
 
 // wakeAct performs one wake action against the real soho.
 func (t *trial) wakeAct(id int, a wakeAction) (*Reply, error) {
+	// The trial's evidence of what tear chose, with the model's wake records
+	// at that moment: the report counts the choices from it (the choices
+	// handler records what was offered the same way).
+	t.logTrialEvent("act", map[string]any{"action": a, "wakes": t.wake.wakes})
 	switch a.Op {
 	case "spawn":
 		return t.actSpawn(id, a.Name)
@@ -395,27 +399,9 @@ func (t *trial) wakeArm(id int, a wakeAction) (*Reply, error) {
 			ownerWakes = append(ownerWakes, w)
 		}
 	}
-	expectReplaced := []string{}
-	watched := []string{}
-	seen := map[string]bool{}
-	for _, w := range ownerWakes {
-		if rec, ok := coreRecordOf(t.coreDir, w.Name); ok && rec.State == "live" {
-			expectReplaced = append(expectReplaced, w.Name)
-		}
-		for _, agent := range w.Agents {
-			if !seen[agent] {
-				seen[agent] = true
-				watched = append(watched, agent)
-			}
-		}
-	}
 	rosterBefore := slices.Clone(t.live)
 	sort.Strings(rosterBefore)
-	requested := map[string]bool{}
-	for _, n := range a.Names {
-		requested[n] = true
-	}
-	expectCarried := expectedCarriedAgents(watched, a.Names, rosterBefore, m.pointered)
+	expectReplaced, expectCarried := t.wakeArmExpectations(a, ownerWakes, rosterBefore, m.pointered, t.wakesDirOrder())
 	args := append([]string{"wait"}, a.Names...)
 	args = append(args, "--wake")
 	if a.Any {
@@ -454,32 +440,38 @@ func (t *trial) wakeArm(id int, a wakeAction) (*Reply, error) {
 	}
 	m.events = append(m.events, event)
 	// An arm that touched the records reconciles the model with what the
-	// state dir actually holds: armed and already-armed stop the caller's
-	// previous wakes, and every path past the listing — already-armed and a
-	// covered --add included — drops the fired records of any caller.
+	// state dir actually holds: a plain arm stops the caller's previous
+	// wakes, an --add stops nothing, and every path past the listing —
+	// already-armed and a covered --add included — drops the fired records
+	// of any caller.
 	if kind == "armed" || kind == "already-armed" || kind == "covered" {
-		// Reconcile the model with what the arming did to the records: the
-		// replaced wakes were stopped (record and child gone), and every
-		// fired wake — this caller's or another's — had its record dropped
-		// (only the carry is owner-gated). Another caller's still-live wake
-		// is left completely alone.
 		m.wakes = slices.DeleteFunc(m.wakes, func(w wakeRec) bool {
-			if slices.Contains(replaced, w.Name) {
-				return true
-			}
-			rec, ok := coreRecordOf(t.coreDir, w.Name)
-			if !ok || rec.State != "live" {
-				return true
-			}
-			// A covered --add stops nothing: the caller's live wakes stay.
-			// An arm that ran the reconciliation stopped all of them.
-			return kind != "covered" && w.Owner == owner
+			return t.wakeRecordDropped(w, a, kind, replaced, owner)
 		})
 		if kind == "armed" {
 			m.wakes = append(m.wakes, wakeRec{Name: name, Agents: agents, Owner: owner, Any: a.Any, Carried: carried})
 		}
 	}
 	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil
+}
+
+// wakeRecordDropped reports whether the reconciliation after one arm drops
+// the model's wake w: the arm replaced it (its record and child gone), the
+// fake core no longer reports its record live (fired or gone — the product
+// drops those records on every arm past the listing, this caller's or
+// another's), or it is this caller's and the arm ran the reconciliation
+// (a plain arm stops all of the caller's live wakes). An --add — covered or
+// armed, already-armed included — stops nothing, so the caller's live wakes
+// stay; another caller's still-live wake never drops here.
+func (t *trial) wakeRecordDropped(w wakeRec, a wakeAction, kind string, replaced []string, owner string) bool {
+	if slices.Contains(replaced, w.Name) {
+		return true
+	}
+	rec, ok := coreRecordOf(t.coreDir, w.Name)
+	if !ok || rec.State != "live" {
+		return true
+	}
+	return !a.Add && kind != "covered" && w.Owner == owner
 }
 
 // parseArmOut reads the JSON lines a wake arming printed: the armed line
@@ -650,8 +642,13 @@ func (t *trial) wakeSettle(id int, name string) (*Reply, error) {
 
 // wakeChoices offers the state-aware action set: spawn what is not up, arm
 // and report what is, re-arm (the carry path), add to a watched agent, settle
-// and release what reported, and arm under the other caller. The order is
-// the name pool's, so the same quiet state always offers the same choices.
+// and release what reported, and arm under the other caller. Two watch states
+// the reconciliation must answer get their arms too: an unwatched agent takes
+// --add (the product arms it without stopping or carrying anything), and an
+// agent only the other caller watches takes a plain arm (the product leaves
+// the other wake alone and answers already-armed when the wake name is
+// taken by it). The order is the name pool's, so the same quiet state always
+// offers the same choices.
 func (t *trial) wakeChoices() []any {
 	m := t.wake
 	choices := []any{}
@@ -673,13 +670,15 @@ func (t *trial) wakeChoices() []any {
 			choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
 			continue
 		}
+		callerWatches := slices.Contains(watchedBy[n], callerTerminal)
 		if m.pointered[n] {
 			choices = append(choices, map[string]any{"weight": 2, "action": map[string]any{"op": "settle", "name": n}})
 			// Arming an agent whose report is complete answers
 			// already-complete and arms nothing (F1.5).
 			choices = append(choices, map[string]any{"weight": 1, "action": map[string]any{"op": "arm", "names": []string{n}, "any": true}})
 		} else {
-			if len(watchedBy[n]) == 0 {
+			switch {
+			case len(watchedBy[n]) == 0:
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "arm", "names": []string{n}, "any": true}})
 				// The re-arm: a plain wake over the caller's live wakes,
 				// which it replaces and carries (F1.3).
@@ -687,14 +686,19 @@ func (t *trial) wakeChoices() []any {
 					choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "arm", "names": []string{n}}})
 				}
 				choices = append(choices, map[string]any{"weight": 1, "action": map[string]any{"op": "arm", "names": []string{n}, "other": true}})
+			case !callerWatches:
+				// The arm of an agent only the other caller watches (F3.2):
+				// the product stops nothing of the other caller's and the run
+				// answers already-armed when the wake name is taken by it.
+				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "arm", "names": []string{n}}})
 			}
 			choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "report", "name": n}})
 		}
-		for _, owner := range watchedBy[n] {
-			if owner == callerTerminal {
-				addChoice(2, n)
-				break
-			}
+		// --add: over an agent this caller watches (the covered path) and
+		// over an unwatched, unreported one — the product arms the latter
+		// without stopping or carrying anything (F3.1).
+		if callerWatches || (!m.pointered[n] && len(watchedBy[n]) == 0) {
+			addChoice(2, n)
 		}
 		choices = append(choices, map[string]any{"weight": 1, "action": map[string]any{"op": "release", "name": n}})
 	}
@@ -733,6 +737,98 @@ func expectedCarriedAgents(watched, requested, roster []string, pointered map[st
 		out = append(out, agent)
 	}
 	return out
+}
+
+// wakesDirOrder names the wake records under the session's wakes/ directory
+// in directory order — the unsorted order os.File.ReadDir reports, the same
+// order stopPreviousWakes reads (never a name sort). It returns nil with no
+// session yet or an unreadable directory; the expectation then keeps the
+// model's arm order.
+func (t *trial) wakesDirOrder() []string {
+	sess, err := t.sessDir()
+	if err != nil || sess == "" {
+		return nil
+	}
+	f, err := os.Open(filepath.Join(sess, "wakes"))
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil
+	}
+	out := []string{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// wakeArmExpectations computes, before the run, the two answers the check
+// holds an arming to: the caller's live wakes a plain arm replaces, and the
+// agents it carries. The product reads the wake records in the wakes/
+// directory order (stopPreviousWakes' single pass), stops the caller's live
+// wakes first and carries the still-pending agents of the caller's fired
+// records after them (SOH-814), each group in that order — so the expectation
+// orders the owner's wakes the same way: live records first, fired or gone
+// records after, each group in the directory order handed in, wakes the
+// directory does not name keeping the model's arm order at the end of their
+// group. --add keeps the older reconciliation: it stops nothing and carries
+// nothing, so both expectations are empty whatever the caller holds.
+func (t *trial) wakeArmExpectations(a wakeAction, ownerWakes []wakeRec, rosterBefore []string, pointered map[string]bool, dirOrder []string) (replaced, carried []string) {
+	if a.Add {
+		return []string{}, []string{}
+	}
+	pos := make(map[string]int, len(dirOrder))
+	for i, name := range dirOrder {
+		pos[name] = i
+	}
+	live := []wakeRec{}
+	fired := []wakeRec{}
+	for _, w := range ownerWakes {
+		if rec, ok := coreRecordOf(t.coreDir, w.Name); ok && rec.State == "live" {
+			live = append(live, w)
+		} else {
+			fired = append(fired, w)
+		}
+	}
+	byRecord := func(group []wakeRec) {
+		sort.SliceStable(group, func(i, j int) bool {
+			pi, oki := pos[group[i].Name]
+			pj, okj := pos[group[j].Name]
+			if !oki {
+				return false
+			}
+			if !okj {
+				return true
+			}
+			return pi < pj
+		})
+	}
+	byRecord(live)
+	byRecord(fired)
+	replaced = []string{}
+	watched := []string{}
+	seen := map[string]bool{}
+	for _, group := range [][]wakeRec{live, fired} {
+		for _, w := range group {
+			if rec, ok := coreRecordOf(t.coreDir, w.Name); ok && rec.State == "live" {
+				replaced = append(replaced, w.Name)
+			}
+			for _, agent := range w.Agents {
+				if !seen[agent] {
+					seen[agent] = true
+					watched = append(watched, agent)
+				}
+			}
+		}
+	}
+	carried = expectedCarriedAgents(watched, a.Names, rosterBefore, pointered)
+	return replaced, carried
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -838,7 +934,11 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 		if !slicesEqualUnordered(ev.Replaced, ev.ExpectReplaced) {
 			return "replaced-accurate", fmt.Sprintf("the arm for %v replaced %v, want exactly %v", ev.Requested, ev.Replaced, ev.ExpectReplaced), ev.ExpectReplaced, ev.Replaced
 		}
-		if !slicesEqualUnordered(ev.Carried, ev.ExpectCarried) {
+		// The product records carried agents in record order (the wakes it
+		// stopped, live stops first and fired records after, each group in
+		// the records' order), so the comparison keeps that order: a carry
+		// answering the same agents reversed fails (F4).
+		if !slices.Equal(ev.Carried, ev.ExpectCarried) {
 			return "carried-accurate", fmt.Sprintf("the arm for %v carried %v, want exactly %v", ev.Requested, ev.Carried, ev.ExpectCarried), ev.ExpectCarried, ev.Carried
 		}
 	}

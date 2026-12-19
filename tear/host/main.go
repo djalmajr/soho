@@ -9,7 +9,9 @@
 // `pi` assistant, then drives `soho spawn` and `soho release --close` against
 // a per-trial state directory under the repository's .tmp/soh823/, with
 // SOHO_TRANSPORT=hc, the fake binaries first on PATH and HOME, XDG_* and
-// TMPDIR under the trial directory. Nothing touches .soho/ or the user's
+// TMPDIR under the trial directory, and the host's session-family overrides
+// (SOHO_*, HC_*, HERDR_* and the agent families — SOHO_BIN above all) scrubbed
+// from the child's environment. Nothing touches .soho/ or the user's
 // configuration.
 //
 // The model (describe/choices/check live here because tear runs a host
@@ -46,6 +48,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
 const (
@@ -292,6 +296,7 @@ func (h *host) handle(req Request) (*Reply, error) {
 		choices := []any{}
 		if h.trial.kind == wakeTestID {
 			choices = h.trial.wakeChoices()
+			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "wakes": h.trial.wake.wakes})
 		} else {
 			for _, n := range names {
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
@@ -636,19 +641,25 @@ func (t *trial) sohoAs(args []string, overrides ...string) (string, int, error) 
 	return stdout.String(), code, nil
 }
 
-// env is the soho child's environment: the fake binaries first on PATH, the
-// state, home and temp directories under the trial, the hc transport, and no
-// path back to the user's configuration or the repository's .soho/.
+// env is the soho child's environment: the host's own environment with every
+// session-family variable scrubbed — testenv.IsSessionVar, the CleanEnv
+// family list (SOHO_*, HC_*, HERDR_* and the agent families) — and the
+// user-path roots replaced, so no override the host inherited reaches the
+// child: SOHO_BIN above all, the launcher override that would otherwise point
+// the wake child at another binary instead of the one built from this tree,
+// and every other SOHO_*/HERDR_*/HC_* setting a live session exports. What
+// the child gets beyond that is exactly what the trial sets below: the fake
+// binaries first on PATH, the state, home and temp directories under the
+// trial, the hc transport, and no path back to the user's configuration or
+// the repository's .soho/.
 func (t *trial) env() []string {
 	env := os.Environ()
-	drop := map[string]bool{
-		"SOHO_DIR": true, "HERDR_SOHO_DIR": true, "HERDR_SOHO_STATE_DIR": true,
-		"SOHO_NOWRITE": true, "SOHO_AGENT": true, "SOHO_REGISTRY_DIR": true,
-	}
 	out := make([]string, 0, len(env)+12)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
-		if drop[name] {
+		if testenv.IsSessionVar(name) || strings.EqualFold(name, "TMPDIR") ||
+			strings.EqualFold(name, "XDG_CONFIG_HOME") || strings.EqualFold(name, "XDG_CACHE_HOME") ||
+			strings.EqualFold(name, "XDG_STATE_HOME") || strings.EqualFold(name, "XDG_DATA_HOME") {
 			continue
 		}
 		out = append(out, kv)
@@ -687,6 +698,24 @@ func (t *trial) envWith(overrides ...string) []string {
 		base = append(base, kv)
 	}
 	return base
+}
+
+// logTrialEvent appends one line to the trial's actions.jsonl — the trial's
+// own evidence of what tear chose (act) and what the choices offered, each
+// with the model state they were made from. Trial state only, under the trial
+// directory: the wire (replies, snapshot, check) is untouched, so a replay's
+// exchanges stay identical.
+func (t *trial) logTrialEvent(event string, v any) {
+	data, err := json.Marshal(map[string]any{"event": event, "v": v})
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(t.dir, "actions.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(data, '\n'))
 }
 
 // trialHostOf recovers the host from a trial: main starts the single host

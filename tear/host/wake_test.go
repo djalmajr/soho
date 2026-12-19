@@ -1,10 +1,12 @@
 package main
 
-// The wake model's own tests (SOH-823 stage 2): the fake core's wake-shaped
-// terminal.run through the real built fakehc binary, the model's invariants
-// through checkWake (the function the check handler calls), the planted
-// bug's drop, the arm-line parse and the handler wiring of the second test.
-// Every child environment here is built through testutil.CleanEnv (the
+// The wake model's own tests (SOH-823 stage 2, correction round 1): the fake
+// core's wake-shaped terminal.run through the real built fakehc binary, the
+// model's invariants through checkWake (the function the check handler
+// calls), the planted bug's drop, the arm-line parse, the handler wiring of
+// the second test, the trial's scrubbed environment, the kill/rm supervisor
+// wait and the arm expectations (the F1–F4 corrections). Every child
+// environment here is built through testutil.CleanEnv (the
 // internal/archtest environment boundary).
 
 import (
@@ -13,8 +15,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -660,5 +664,478 @@ func TestExpectedCarriedAgents(t *testing.T) {
 	got = expectedCarriedAgents([]string{"w1", "w2"}, []string{"w1"}, []string{"w1", "w2"}, pointered)
 	if !slicesEqualUnordered(got, []string{"w2"}) {
 		t.Fatalf("carried = %v, want exactly [w2]", got)
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// The F1–F4 corrections (stage 2, correction round 1).
+
+// TestTrialEnvScrubbedOfSessionOverrides holds F1 through the production
+// path — trial.env, what sohoAs hands every soho run of the trial: the host's
+// session-family overrides never reach the child. SOHO_BIN above all (F1.1,
+// the launcher override that would point the wake child at another binary
+// than the one built from this tree), another SOHO_* setting (F1.2) and the
+// HC_TERMINAL_ID / HERDR_* the host inherited (F1.3); the child gets exactly
+// the trial's own settings, and its terminal identity once.
+func TestTrialEnvScrubbedOfSessionOverrides(t *testing.T) {
+	root := t.TempDir()
+	previous := theHost
+	theHost = &host{root: root, tmp: filepath.Join(root, ".tmp", "soh823")}
+	defer func() { theHost = previous }()
+	if err := os.MkdirAll(filepath.Join(theHost.tmp, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(theHost.tmp, "state-fixture")
+	trial := &trial{
+		n: 1, dir: dir,
+		stateDir: filepath.Join(dir, "state"), coreDir: filepath.Join(dir, "fakecore"),
+		homeDir: filepath.Join(dir, "home"), tmpHome: filepath.Join(dir, "tmp"),
+		projDir: filepath.Join(dir, "proj"), kind: wakeTestID,
+	}
+	// Contaminate the host environment with the overrides a live soho session
+	// exports; t.Setenv restores them after the test.
+	t.Setenv("SOHO_BIN", "/usr/bin/true")
+	t.Setenv("SOHO_SKILL_DIR", filepath.Join(root, "skill"))
+	t.Setenv("SOHO_REGISTRY_DIR", filepath.Join(root, "registry"))
+	t.Setenv("HERDR_SOHO_DIR", filepath.Join(root, "herdr-state"))
+	t.Setenv("HERDR_WORKSPACE_ID", "w-real")
+	t.Setenv("HC_TERMINAL_ID", "terminal-from-host")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "s-real")
+	env := trial.env()
+	// No session-family variable survives; the trial's own soho keys are the
+	// only session family the child holds.
+	allowedSession := map[string]bool{
+		"SOHO_TRANSPORT": true, "SOHO_STATE_DIR": true, "SOHO_WAIT_POLL_MS": true, "HC_TERMINAL_ID": true,
+	}
+	terminals := 0
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if name == "HC_TERMINAL_ID" {
+			terminals++
+		}
+		if testutil.IsSessionVar(name) && !allowedSession[name] {
+			t.Fatalf("the trial env holds the session override %s", name)
+		}
+	}
+	// F1.3: the host's terminal identity is replaced, never joined.
+	if terminals != 1 {
+		t.Fatalf("the trial env holds %d HC_TERMINAL_ID entries, want 1", terminals)
+	}
+	// The explicit settings are exactly the trial's.
+	want := map[string]string{
+		"HOME": trial.homeDir, "TMPDIR": trial.tmpHome, "FAKECORE_DIR": trial.coreDir,
+		"SOHO_TRANSPORT": "hc", "SOHO_STATE_DIR": trial.stateDir, "HC_TERMINAL_ID": callerTerminal,
+	}
+	for name, value := range want {
+		found := ""
+		for _, kv := range env {
+			if key, val, _ := strings.Cut(kv, "="); key == name {
+				found = val
+			}
+		}
+		if found != value {
+			t.Fatalf("the trial env holds %s=%q, want %q", name, found, value)
+		}
+	}
+	// The XDG roots live under the trial directory, and the fake binaries
+	// lead PATH (the last PATH entry wins: os/exec deduplicates keeping the
+	// latest, the inherited one rides along first).
+	for _, name := range []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
+		for _, kv := range env {
+			if key, val, _ := strings.Cut(kv, "="); key == name && !strings.HasPrefix(val, dir+string(os.PathSeparator)) {
+				t.Fatalf("the trial env holds %s=%q, want it under %s", name, val, dir)
+			}
+		}
+	}
+	path := ""
+	for _, kv := range env {
+		if key, val, _ := strings.Cut(kv, "="); key == "PATH" {
+			path = val
+		}
+	}
+	if !strings.HasPrefix(path, filepath.Join(theHost.tmp, "bin")+string(os.PathListSeparator)) {
+		t.Fatalf("the last PATH does not lead with the trial bin dir: %q", path)
+	}
+}
+
+// TestFakehcKillWaitsForSupervisor holds F2.1: kill answers only once the
+// supervisor finished — the record marked finished and the exit note written
+// — so Close's rm never runs while the program may still live. The child is
+// a long sleeper: without the wait, kill answers while the record is still
+// live and the supervisor still running.
+func TestFakehcKillWaitsForSupervisor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here")
+	}
+	bin := buildFakehc(t)
+	log := filepath.Join(t.TempDir(), "fakehc.log")
+	core := t.TempDir()
+	argv := []string{"/bin/sh", "-c", "echo child-ran; sleep 30"}
+	stdin := connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", wakeRunParamsRaw(t, "wake-w0", argv))
+	code, _, _ := runFakehcCore(t, bin, log, core, stdin, "connect", "--json")
+	if code != 0 {
+		t.Fatalf("connect exited %d", code)
+	}
+	waitFor(t, "the child's output", func() bool {
+		data, err := os.ReadFile(filepath.Join(core, "terminals", "wake-w0.out"))
+		return err == nil && strings.Contains(string(data), "child-ran")
+	})
+	code, stdout, _ := runFakehcCore(t, bin, log, core, "", "kill", "wake-w0", "--json")
+	if code != 0 || !strings.Contains(stdout, `"state":"finished"`) {
+		t.Fatalf("kill exited %d stdout %q", code, stdout)
+	}
+	// When kill answers, the record is already finished and the note down —
+	// no wait of the caller's can precede the supervisor's end.
+	rec, ok := coreRecordOf(core, "wake-w0")
+	if !ok || rec.State != "finished" {
+		t.Fatalf("kill answered while the record is %+v (ok=%v): the supervisor had not finished", rec, ok)
+	}
+	if _, err := os.Stat(filepath.Join(core, "notes", "wake-w0.note")); err != nil {
+		t.Fatalf("kill answered with no exit note: %v", err)
+	}
+	// The supervisor process itself is gone once the record is finished.
+	supData, err := os.ReadFile(filepath.Join(core, "terminals", "wake-w0.sup"))
+	if err != nil {
+		t.Fatalf("no supervisor sidecar: %v", err)
+	}
+	supPid, err := strconv.Atoi(strings.TrimSpace(string(supData)))
+	if err != nil || supPid <= 0 {
+		t.Fatalf("supervisor sidecar = %q", supData)
+	}
+	waitFor(t, "the supervisor to exit", func() bool {
+		return syscall.Kill(supPid, 0) != nil
+	})
+}
+
+// TestFakehcRmWaitsForSupervisor holds F2.2: rm alone on a live record
+// removes it only once the supervisor finished — the child ends on its own
+// and the exit evidence is down when rm answers. Without the wait, rm
+// removes the record while the supervisor still runs and the note is not
+// yet written.
+func TestFakehcRmWaitsForSupervisor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here")
+	}
+	bin := buildFakehc(t)
+	log := filepath.Join(t.TempDir(), "fakehc.log")
+	core := t.TempDir()
+	argv := []string{"/bin/sh", "-c", "echo child-ran; sleep 3"}
+	stdin := connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", wakeRunParamsRaw(t, "wake-w0", argv))
+	code, _, _ := runFakehcCore(t, bin, log, core, stdin, "connect", "--json")
+	if code != 0 {
+		t.Fatalf("connect exited %d", code)
+	}
+	waitFor(t, "the child's output", func() bool {
+		data, err := os.ReadFile(filepath.Join(core, "terminals", "wake-w0.out"))
+		return err == nil && strings.Contains(string(data), "child-ran")
+	})
+	// rm while the child still lives (it sleeps three seconds): it must
+	// block until the supervisor finished, then remove the record — the
+	// exit note and code stay as the evidence the record carried.
+	code, _, _ = runFakehcCore(t, bin, log, core, "", "rm", "wake-w0", "--json")
+	if code != 0 {
+		t.Fatalf("rm exited %d, want 0", code)
+	}
+	if _, ok := coreRecordOf(core, "wake-w0"); ok {
+		t.Fatal("the record survived rm")
+	}
+	if _, err := os.Stat(filepath.Join(core, "notes", "wake-w0.note")); err != nil {
+		t.Fatalf("rm removed the record before the supervisor finished: no exit note (%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(core, "terminals", "wake-w0.exit")); err != nil {
+		t.Fatalf("rm removed the record before the supervisor finished: no exit code (%v)", err)
+	}
+}
+
+// TestWakeChoicesOfferAddForUnwatchedAndCrossCallerArm holds F3.1 and F3.2
+// through the production path — the choices handler over the model state: an
+// unwatched, unreported agent takes --add (the product arms it without
+// stopping or carrying anything), an agent only the other caller watches
+// takes a plain arm (the product leaves the other wake alone and answers
+// already-armed when the wake name is taken by it), and the --add over the
+// caller's own watched agent stays.
+func TestWakeChoicesOfferAddForUnwatchedAndCrossCallerArm(t *testing.T) {
+	h := &host{tmp: t.TempDir()}
+	reply, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{"test": json.RawMessage(`"wake"`)}})
+	if err != nil || !reply.OK {
+		t.Fatalf("wake open: %v %+v", err, reply)
+	}
+	tr := h.trial
+	tr.live = []string{names[0], names[1], names[2]}
+	tr.wake.wakes = []wakeRec{
+		{Name: "wake-" + names[0], Agents: []string{names[0]}, Owner: callerTerminal},
+		{Name: "wake-" + names[1], Agents: []string{names[1]}, Owner: wakeOtherCaller},
+	}
+	reply, err = h.handle(Request{ID: 2, Op: "choices", Raw: map[string]json.RawMessage{}})
+	if err != nil || !reply.OK {
+		t.Fatalf("choices: %v %+v", err, reply)
+	}
+	choices, _ := reply.Result.(map[string]any)["choices"].([]any)
+	keys := []string{}
+	for _, item := range choices {
+		m := item.(map[string]any)
+		keys = append(keys, choiceKey(m["action"].(map[string]any)))
+	}
+	// F3.1: --add over the unwatched, unreported agent.
+	if !slices.Contains(keys, "arm|"+names[2]+"|add") {
+		t.Fatalf("no --add choice for the unwatched %s: %v", names[2], keys)
+	}
+	// F3.2: a plain arm of the agent only the other caller watches — and no
+	// --add for it (the product's coverage is the caller's own wakes only,
+	// and the brief offers the arm here).
+	if !slices.Contains(keys, "arm|"+names[1]) {
+		t.Fatalf("no arm choice for the other-caller-watched %s: %v", names[1], keys)
+	}
+	if slices.Contains(keys, "arm|"+names[1]+"|add") {
+		t.Fatalf("an --add choice for the other-caller-watched %s: %v", names[1], keys)
+	}
+	// The --add over the caller's own watched agent stays.
+	if !slices.Contains(keys, "arm|"+names[0]+"|add") {
+		t.Fatalf("no --add choice for the watched %s: %v", names[0], keys)
+	}
+	// The unspawned name only spawns.
+	for _, key := range keys {
+		if strings.Contains(key, names[3]) && !strings.HasPrefix(key, "spawn|") {
+			t.Fatalf("the unspawned %s offered %q", names[3], key)
+		}
+	}
+}
+
+// choiceKey renders one choice action for the choice assertions above.
+func choiceKey(action map[string]any) string {
+	key, _ := action["op"].(string)
+	key += "|" + strings.Join(actionNames(action["names"]), ",")
+	if name, ok := action["name"].(string); ok {
+		key += "|" + name
+	}
+	if any, _ := action["any"].(bool); any {
+		key += "|any"
+	}
+	if add, _ := action["add"].(bool); add {
+		key += "|add"
+	}
+	if other, _ := action["other"].(bool); other {
+		key += "|other"
+	}
+	return key
+}
+
+// actionNames reads one action's names whether they arrived as the model
+// built them ([]string) or through the wire codec ([]any).
+func actionNames(v any) []string {
+	switch values := v.(type) {
+	case []string:
+		return values
+	case []any:
+		return stringList(values)
+	}
+	return nil
+}
+
+// TestWakeArmExpectations holds the model's pre-arm expectations through the
+// function wakeArm runs: a plain arm expects the caller's live wakes replaced
+// and the agents carried in record order — the directory order, live stops
+// first and the caller's fired records after (SOH-814) — and --add expects
+// nothing at all: the product's --add stops nothing and carries nothing
+// (F3.3), whatever the caller holds.
+func TestWakeArmExpectations(t *testing.T) {
+	dir := t.TempDir()
+	coreDir := filepath.Join(dir, "core")
+	if err := os.MkdirAll(filepath.Join(coreDir, "terminals"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCore := func(name, state string) {
+		t.Helper()
+		data, _ := json.Marshal(map[string]any{"name": name, "state": state, "pid": 4242})
+		if err := os.WriteFile(filepath.Join(coreDir, "terminals", name+".json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCore("wake-a", "live")
+	writeCore("wake-b", "live")
+	tr := &trial{coreDir: coreDir}
+	plain := wakeAction{Op: "arm", Names: []string{"w2"}}
+	roster := []string{"w0", "w1", "w2"}
+	// Arm order wake-b then wake-a; the directory order wake-a, wake-b: the
+	// record order is the directory's, not the arm's.
+	ownerWakes := []wakeRec{
+		{Name: "wake-b", Agents: []string{"w1"}, Owner: callerTerminal},
+		{Name: "wake-a", Agents: []string{"w0"}, Owner: callerTerminal},
+	}
+	replaced, carried := tr.wakeArmExpectations(plain, ownerWakes, roster, map[string]bool{}, []string{"wake-a", "wake-b"})
+	if !slices.Equal(replaced, []string{"wake-a", "wake-b"}) {
+		t.Fatalf("replaced = %v, want the record order [wake-a wake-b]", replaced)
+	}
+	if !slices.Equal(carried, []string{"w0", "w1"}) {
+		t.Fatalf("carried = %v, want the record order [w0 w1]", carried)
+	}
+	// F3.3: --add over the same state expects no replaced wake and no carry.
+	add := wakeAction{Op: "arm", Names: []string{"w2"}, Add: true}
+	replaced, carried = tr.wakeArmExpectations(add, ownerWakes, roster, map[string]bool{}, []string{"wake-a", "wake-b"})
+	if len(replaced) != 0 || len(carried) != 0 {
+		t.Fatalf("--add expected replaced %v carried %v, want both empty", replaced, carried)
+	}
+	// The directory order beats the name order too: both wakes live, the
+	// directory wake-b first, the arm order wake-a first.
+	replaced, carried = tr.wakeArmExpectations(plain, ownerWakes, roster, map[string]bool{}, []string{"wake-b", "wake-a"})
+	if !slices.Equal(replaced, []string{"wake-b", "wake-a"}) {
+		t.Fatalf("replaced = %v, want the directory order [wake-b wake-a]", replaced)
+	}
+	if !slices.Equal(carried, []string{"w1", "w0"}) {
+		t.Fatalf("carried = %v, want the directory order [w1 w0]", carried)
+	}
+	// A wake the directory does not name keeps the arm order at the end of
+	// its group.
+	replaced, carried = tr.wakeArmExpectations(plain, ownerWakes, roster, map[string]bool{}, []string{"wake-a"})
+	if !slices.Equal(replaced, []string{"wake-a", "wake-b"}) {
+		t.Fatalf("replaced = %v, want the named wake first [wake-a wake-b]", replaced)
+	}
+	// Live stops first, the caller's fired record after, whatever the arm
+	// order: wake-b finished (fired), wake-a live, the arm order wake-b
+	// first — the carry still names the live group's agent first.
+	writeCore("wake-b", "finished")
+	firedFirst := []wakeRec{
+		{Name: "wake-b", Agents: []string{"w1"}, Owner: callerTerminal},
+		{Name: "wake-a", Agents: []string{"w0"}, Owner: callerTerminal},
+	}
+	replaced, carried = tr.wakeArmExpectations(plain, firedFirst, roster, map[string]bool{}, []string{"wake-b", "wake-a"})
+	if !slices.Equal(replaced, []string{"wake-a"}) {
+		t.Fatalf("replaced = %v, want only the live wake-a (the fired record is dropped, not replaced)", replaced)
+	}
+	if !slices.Equal(carried, []string{"w0", "w1"}) {
+		t.Fatalf("carried = %v, want the live group first [w0 w1], not the arm order", carried)
+	}
+	// The requested and already-complete agents never carry, in any order.
+	replaced, carried = tr.wakeArmExpectations(plain, firedFirst, []string{"w0", "w1"}, map[string]bool{"w1": true}, []string{"wake-b", "wake-a"})
+	if !slices.Equal(carried, []string{"w0"}) {
+		t.Fatalf("carried = %v, want only the unrequested, unreported [w0]", carried)
+	}
+}
+
+// TestWakesDirOrder holds the directory-order reader the expectation uses:
+// it names the wake records in the order os.File.ReadDir reports — the
+// order stopPreviousWakes reads, never a name sort — skipping
+// subdirectories, and returns nil with no session yet.
+func TestWakesDirOrder(t *testing.T) {
+	dir := t.TempDir()
+	tr := &trial{stateDir: dir}
+	if got := tr.wakesDirOrder(); got != nil {
+		t.Fatalf("wakesDirOrder with no session = %v, want nil", got)
+	}
+	sess := filepath.Join(dir, "s1")
+	if err := os.MkdirAll(filepath.Join(sess, "wakes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sess, "agents.tsv"), []byte("w0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"wake-b", "wake-a", "wake-c"} {
+		if err := os.WriteFile(filepath.Join(sess, "wakes", n), []byte(n+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(sess, "wakes", "wake-dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The same order a direct read of the directory reports.
+	f, err := os.Open(filepath.Join(sess, "wakes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{}
+	for _, e := range entries {
+		if !e.IsDir() {
+			want = append(want, e.Name())
+		}
+	}
+	got := tr.wakesDirOrder()
+	if !slices.Equal(got, want) {
+		t.Fatalf("wakesDirOrder = %v, want the directory order %v", got, want)
+	}
+	if slices.Contains(got, "wake-dir") {
+		t.Fatalf("wakesDirOrder holds a subdirectory: %v", got)
+	}
+}
+
+// TestWakeInvariantCarriedOrder holds F4: the product records carried agents
+// in record order, so a carry answering the same agents reversed fails
+// carried-accurate, while the record order itself holds.
+func TestWakeInvariantCarriedOrder(t *testing.T) {
+	// The two carried agents reversed: refused.
+	b := newWakeFacts(t)
+	b.facts.Events = []armEvent{{Kind: "armed", Requested: []string{"w2"}, Carried: []string{"w1", "w0"}, ExpectCarried: []string{"w0", "w1"}}}
+	assertWakeFails(t, b, "carried-accurate")
+	// The record order itself: held.
+	b = newWakeFacts(t)
+	b.facts.Events = []armEvent{{Kind: "armed", Requested: []string{"w2"}, Carried: []string{"w0", "w1"}, ExpectCarried: []string{"w0", "w1"}}}
+	assertWakePasses(t, b)
+}
+
+// TestWakeRecordDroppedAddKeepsCallerWakes holds the reconciliation the
+// --add arm must not run: an --add — covered, armed or already-armed — stops
+// nothing, so the caller's other live wakes stay in the model (the tear run
+// that first offered --add over an unwatched agent caught the model dropping
+// its earlier wake); a plain arm that ran the reconciliation drops them, a
+// fired or replaced record drops for any caller, and another caller's live
+// wake never drops here.
+func TestWakeRecordDroppedAddKeepsCallerWakes(t *testing.T) {
+	dir := t.TempDir()
+	coreDir := filepath.Join(dir, "core")
+	if err := os.MkdirAll(filepath.Join(coreDir, "terminals"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCore := func(name, state string) {
+		t.Helper()
+		data, _ := json.Marshal(map[string]any{"name": name, "state": state, "pid": 4242})
+		if err := os.WriteFile(filepath.Join(coreDir, "terminals", name+".json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCore("wake-mine", "live")
+	writeCore("wake-other", "live")
+	writeCore("wake-fired", "finished")
+	tr := &trial{coreDir: coreDir}
+	mine := wakeRec{Name: "wake-mine", Agents: []string{"w0"}, Owner: callerTerminal}
+	other := wakeRec{Name: "wake-other", Agents: []string{"w1"}, Owner: wakeOtherCaller}
+	fired := wakeRec{Name: "wake-fired", Agents: []string{"w2"}, Owner: callerTerminal}
+	add := wakeAction{Op: "arm", Names: []string{"w3"}, Add: true}
+	plain := wakeAction{Op: "arm", Names: []string{"w3"}}
+	// An --add that armed keeps the caller's other live wakes.
+	if tr.wakeRecordDropped(mine, add, "armed", nil, callerTerminal) {
+		t.Fatal("the --add arm dropped the caller's live wake; it stops nothing")
+	}
+	// An --add that answered covered or already-armed keeps them too.
+	if tr.wakeRecordDropped(mine, add, "covered", nil, callerTerminal) {
+		t.Fatal("a covered --add dropped the caller's live wake")
+	}
+	if tr.wakeRecordDropped(mine, add, "already-armed", nil, callerTerminal) {
+		t.Fatal("an already-armed --add dropped the caller's live wake")
+	}
+	// The plain arm that ran the reconciliation drops them.
+	if !tr.wakeRecordDropped(mine, plain, "armed", nil, callerTerminal) {
+		t.Fatal("the plain arm kept the caller's live wake it stopped")
+	}
+	if !tr.wakeRecordDropped(mine, plain, "already-armed", []string{"wake-mine"}, callerTerminal) {
+		t.Fatal("the replaced wake stayed in the model")
+	}
+	// A fired record drops for any caller; another caller's live wake never.
+	if !tr.wakeRecordDropped(fired, add, "armed", nil, callerTerminal) {
+		t.Fatal("the fired record of the caller stayed in the model")
+	}
+	if tr.wakeRecordDropped(other, plain, "armed", nil, callerTerminal) {
+		t.Fatal("the reconciliation dropped another caller's live wake")
+	}
+	if tr.wakeRecordDropped(other, add, "armed", nil, wakeOtherCaller) {
+		t.Fatal("the --add dropped another caller's live wake")
+	}
+	// A record the fake core no longer holds drops.
+	gone := wakeRec{Name: "wake-gone", Agents: []string{"w4"}, Owner: callerTerminal}
+	if !tr.wakeRecordDropped(gone, add, "armed", nil, callerTerminal) {
+		t.Fatal("the wake with no record stayed in the model")
 	}
 }
