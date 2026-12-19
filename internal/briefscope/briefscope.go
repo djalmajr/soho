@@ -125,19 +125,23 @@ func parseScopeQuery(line int, value string, scope *Scope) {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "empty query"})
 		return
 	}
-	fields, reason := SplitQuery(command)
-	if reason != "" {
-		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, reason})
-		return
-	}
-	isGrep := len(fields) >= 2 && fields[0] == "git" && fields[1] == "grep"
-	isLsFiles := len(fields) >= 2 && fields[0] == "git" && fields[1] == "ls-files"
+	// The baseline order of the diagnostics stays: the command word, then
+	// the raw shell-syntax scan, and only then the quote-aware split
+	// (SOH-821 review F2), so a quoted `;` is still named as shell syntax.
+	head := strings.Fields(command)
+	isGrep := len(head) >= 2 && head[0] == "git" && head[1] == "grep"
+	isLsFiles := len(head) >= 2 && head[0] == "git" && head[1] == "ls-files"
 	if !isGrep && !isLsFiles {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "query must start with git grep or git ls-files"})
 		return
 	}
 	if token := scopeShellSyntax(command); token != "" {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "shell syntax is not allowed (" + token + ")"})
+		return
+	}
+	fields, reason := SplitQuery(command)
+	if reason != "" {
+		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, reason})
 		return
 	}
 	if reason := scopeQueryArgumentsValid(fields[2:], isGrep); reason != "" {
@@ -182,16 +186,19 @@ func SplitQuery(command string) (fields []string, reason string) {
 			i++
 			continue
 		}
-		if c < utf8.RuneSelf && unicode.IsSpace(rune(c)) {
+		r, size := utf8.DecodeRuneInString(command[i:])
+		if unicode.IsSpace(r) {
+			// Any Unicode space separates, as strings.Fields does (SOH-821
+			// review F1): a no-break space between a pattern and a pathspec
+			// still yields two fields.
 			if started {
 				fields = append(fields, cur.String())
 				cur.Reset()
 				started = false
 			}
-			i++
+			i += size
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(command[i:])
 		cur.WriteString(command[i : i+size])
 		started = true
 		i += size

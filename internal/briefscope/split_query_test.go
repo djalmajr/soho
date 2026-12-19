@@ -89,6 +89,11 @@ func TestSplitQueryUnquotedMatchesFields(t *testing.T) {
 		"\tgit\tgrep\tfoo\t",
 		"git grep  ",
 		"",
+		// Review F1: Unicode spaces separate as in strings.Fields.
+		"git grep foo\u00a0internal/",
+		"git grep foo\u2003internal/",
+		"git grep foo\u3000internal/",
+		"git grep foo\u0085internal/",
 	} {
 		want := strings.Fields(command)
 		got, reason := SplitQuery(command)
@@ -199,5 +204,21 @@ func TestParseScopeQueryShellSyntaxInsideQuotesStillRefused(t *testing.T) {
 	}
 	if len(scope.Malformed) != 1 || scope.Malformed[0].Reason != "shell syntax is not allowed (;)" {
 		t.Errorf("Parse malformed = %#v, want the shell-syntax refusal", scope.Malformed)
+	}
+}
+
+func TestParseScopeQueryShellSyntaxBeforeUnterminatedQuote(t *testing.T) {
+	// Review F2: the raw shell-syntax scan runs before the split, so an
+	// unterminated quote holding ; is named as shell syntax, as before.
+	for _, tc := range []struct{ query, token string }{
+		{`git grep -e "abc;`, ";"},
+		{`git grep -e 'abc;`, ";"},
+		{`git grep -e "abc && x`, "&&"},
+	} {
+		scope := Parse("Scope query: " + tc.query)
+		want := "shell syntax is not allowed (" + tc.token + ")"
+		if len(scope.Queries) != 0 || len(scope.Malformed) != 1 || scope.Malformed[0].Reason != want {
+			t.Errorf("Parse(%q) queries=%#v malformed=%#v, want one finding %q", tc.query, scope.Queries, scope.Malformed, want)
+		}
 	}
 }
