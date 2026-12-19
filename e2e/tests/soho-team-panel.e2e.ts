@@ -1,44 +1,21 @@
 import { expect } from 'e2e';
 import { test } from '@e2e-dev/desktop';
-import { execFileSync } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
-import { join } from 'node:path';
+import { herdrAppPinned } from '../e2e.config';
 
 // The soho-team mod opens as an overlay of the window, not as a terminal, and
 // the window's accessibility tree carries no control for it (the engine reads
 // one node, the window): the channel that sees the open panel is the app's own
 // read-only status, which lists the overlays it shows. run.sh runs the engine
 // with HOME on the per-checkout link to the fake home, so process.env.HOME is
-// that home, and `herdr-app` - the account's own binary, on the suite PATH
-// next to the hc run.sh puts there - talks to the copy's window and nothing
-// else. The emptied environment of every call is the containment run.sh's own
-// cleanup uses; the command itself is resolved from the suite's PATH first,
-// because the child's stripped PATH is what a spawn resolves against.
-const onPath = (name: string): string => {
-  for (const dir of (process.env.PATH ?? '').split(':')) {
-    const candidate = join(dir, name);
-    try {
-      accessSync(candidate, constants.X_OK);
-      return candidate;
-    } catch {
-      // keep looking
-    }
-  }
-  throw new Error(`${name} is not on the PATH of the suite`);
-};
-
-const HERDR_APP = onPath('herdr-app');
-
-const herdr = (args: string[]): string =>
-  execFileSync(HERDR_APP, args, {
-    env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
-    encoding: 'utf8',
-    timeout: 10_000,
-  });
+// that home. Every herdr-app call goes through `herdrAppPinned` in the config, which
+// pins the call to the copy's socket (HERDR_APP_HOME on that home) and refuses
+// it unless the socket exists and the pid behind it runs the copy's
+// executable: herdr-app once answered from another running window while the
+// copy was still starting (stage-5 incident I1), so no call may fall back.
 
 type Status = { overlays: string[]; errors: string[] };
 
-const status = (): Status => JSON.parse(herdr(['status'])) as Status;
+const status = (): Status => JSON.parse(herdrAppPinned(['status'])) as Status;
 
 // Waits for a state the app reports, never for a fixed time: the deadline is
 // longer than the window needs to answer, and the loop ends on the state. A
@@ -83,7 +60,7 @@ test('opens the soho-team panel in the copy and the app reports it', async ({ ap
 
   // The same command the palette and the key bindings run: mod.open toggles
   // the mod as the overlay its mod.json describes.
-  const opened = JSON.parse(herdr(['do', 'mod.open', '--name', 'soho-team'])) as { ok: boolean };
+  const opened = JSON.parse(herdrAppPinned(['do', 'mod.open', '--name', 'soho-team'])) as { ok: boolean };
   expect(opened.ok).toBe(true);
 
   await waitFor('the status to list the panel', () => status().overlays.includes('soho-team'));

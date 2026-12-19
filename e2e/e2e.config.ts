@@ -1,9 +1,10 @@
 import type { E2EConfig } from 'e2e';
 import { desktop } from '@e2e-dev/desktop';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { accessSync, constants, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Owner safety: the copy keeps its state under HOME, so a run whose HOME is
@@ -72,24 +73,151 @@ if (targetMode !== 'plain' && targetMode !== 'agent') {
   );
 }
 
-// The agent model for `agent.act`: Qwen4 on ai-eveo, an OpenAI-compatible
-// endpoint (settled 19/12). The key comes only from AI_EVEO_API_KEY in the
-// environment of the run, never from the repository and never into the
-// launched app, which gets a minimal environment without it. ai-01 serves the
-// same id as an alias of another model, so it is never used here.
+// The agent model for `agent.act` comes from three variables of the run:
+// E2E_AGENT_BASE_URL (an OpenAI-compatible base URL), E2E_AGENT_MODEL (the
+// model id, which must accept image input because the act reads screenshots)
+// and E2E_AGENT_API_KEY (the key). The provider is named `agent`. Nothing
+// here is hard-coded: with any of the three unset the config still loads and
+// `agents.default` carries the placeholder declared below, so the plain suite
+// runs without them and the agent test skips itself before opening anything.
 //
-// The same value under `secrets` registers it for the engine's redaction: a
-// key a custom provider reads is not redacted in artifacts unless it is
-// registered or named under `secrets` (e2e/node_modules/e2e/docs/reference/
-// security.mdx:290-294). The entry exists only while the variable is set:
-// an entry that resolves to undefined is INVALID_CONFIG (the resolver wants a
-// non-empty string or a provider), and with no key there is nothing to
-// redact.
-const eveo = createOpenAICompatible({
-  name: 'ai-eveo',
-  baseURL: 'https://lb-vllm-node-01.centralit.com.br/v1',
-  apiKey: process.env.AI_EVEO_API_KEY,
+// The key comes only from the environment of the run, never from the
+// repository and never into the launched app, which gets a minimal
+// environment without it. The same value under `secrets` registers it for
+// the engine's redaction: a key a custom provider reads is not redacted in
+// artifacts unless it is registered or named under `secrets`
+// (e2e/node_modules/e2e/docs/reference/security.mdx:290-294). The entry
+// exists only while the variable is set: an entry that resolves to undefined
+// is INVALID_CONFIG (the resolver wants a non-empty string or a provider),
+// and with no key there is nothing to redact.
+const agentProvider =
+  process.env.E2E_AGENT_BASE_URL && process.env.E2E_AGENT_MODEL && process.env.E2E_AGENT_API_KEY
+    ? createOpenAICompatible({
+        name: 'agent',
+        baseURL: process.env.E2E_AGENT_BASE_URL,
+        apiKey: process.env.E2E_AGENT_API_KEY,
+      })
+    : null;
+// The engine requires a model on `agents.default` for every collected test
+// that takes the `agent` fixture, even one that skips before its first step
+// (MODEL_UNAVAILABLE at load). With the three variables missing the config
+// declares a placeholder on the discard port that no step can call, so the
+// plain suite still collects the agent test and the test's own skip line runs.
+const unsetProvider = createOpenAICompatible({
+  name: 'agent-unset',
+  baseURL: 'http://127.0.0.1:9/v1',
+  apiKey: 'E2E_AGENT_API_KEY-unset',
 });
+
+// The window the suite asks: herdr-app picks it by the socket under its app
+// home, and while the copy starts a not-yet-answering socket once made it
+// answer from another running window (stage-5 incident I1). Every call is
+// pinned to the copy's socket through HERDR_APP_HOME and refused unless that
+// socket exists and the single pid behind it runs this checkout's copy
+// executable, compared by its full path (lsof's txt vnode): a same-named
+// executable at another path would pass a name-only check. The helpers run
+// with a minimal environment, so no credential of the run shell reaches them.
+// The holder is re-checked after the call, so the answer is bound to the
+// checked window: status and ls carry no pid, app home or bundle id (observed
+// keys: zoom, font_size, ui_font_size, space, tab, focused_pane, layout,
+// agent, floats, overlays, errors and spaces, recent), so the holder path is
+// the only identity the answer can be bound by.
+const COPY_EXECUTABLE = join(repo, '.tmp/e2e/app/HerdrE2E.app/Contents/MacOS/Herdr.real');
+const HELPER_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+
+function suiteBinary(name: string): string {
+  for (const dir of (process.env.PATH ?? '').split(':')) {
+    const candidate = join(dir, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  throw new Error(`${name} is not on the PATH of the suite`);
+}
+
+// The single process holding the socket and the full path of its executable,
+// or a refusal: the socket must exist as a socket, exactly one pid may hold
+// it, and that pid's txt vnode must be this checkout's copy executable. The
+// path comes from lsof, absolute even when the process was launched through a
+// relative one (ps -o comm= is not).
+function copyWindowHolder(socket: string): string {
+  let kind = 'absent';
+  try {
+    kind = lstatSync(socket).isSocket() ? 'socket' : 'not a socket';
+  } catch {
+    // absent stays the refusal
+  }
+  if (kind !== 'socket') {
+    throw new Error(`copy window refused: ${socket} is ${kind}; no other window will be asked`);
+  }
+  let owners: string[] = [];
+  try {
+    owners = execFileSync('/usr/sbin/lsof', ['-t', socket], { env: { PATH: HELPER_PATH }, encoding: 'utf8' })
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+  } catch {
+    // no process holds the socket; the refusal below says so
+  }
+  if (owners.length !== 1) {
+    throw new Error(`copy window refused: ${owners.length} processes hold ${socket}`);
+  }
+  let txt = false;
+  let executable = '';
+  try {
+    for (const line of execFileSync('/usr/sbin/lsof', ['-p', owners[0], '-F', 'n'], {
+      env: { PATH: HELPER_PATH },
+      encoding: 'utf8',
+    }).split('\n')) {
+      if (line.startsWith('ftxt')) txt = true;
+      else if (txt && line.startsWith('n')) {
+        executable = line.slice(1);
+        break;
+      }
+    }
+  } catch {
+    // the holder's descriptors vanished; the refusal below says so
+  }
+  let expected = '';
+  let resolved = '';
+  try {
+    expected = realpathSync(COPY_EXECUTABLE);
+  } catch {
+    // the copy is not built: nothing can be the copy window
+  }
+  try {
+    resolved = realpathSync(executable);
+  } catch {
+    // holder path unreadable
+  }
+  if (!expected || resolved !== expected) {
+    throw new Error(
+      `copy window refused: ${socket} is held by ${executable || 'nothing readable'}, not ${COPY_EXECUTABLE}`,
+    );
+  }
+  return owners[0];
+}
+
+export function herdrAppPinned(args: string[]): string {
+  const home = process.env.HOME ?? '';
+  const appHome = join(home, '.config/herdr-app');
+  const socket = join(appHome, 'herdr-app.sock');
+  const holder = copyWindowHolder(socket);
+  const answer = execFileSync(suiteBinary('herdr-app'), args, {
+    env: { HOME: home, HERDR_APP_HOME: appHome, PATH: HELPER_PATH },
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  // Bind the answer to the checked window: the same pid must still hold the
+  // same path after the call, so a window that took over mid-call fails.
+  if (copyWindowHolder(socket) !== holder) {
+    throw new Error(`copy window refused: ${socket} changed holder during the call`);
+  }
+  return answer;
+}
 
 // Desktop engine: macOS accessibility tree only, so a Linux or Windows run
 // stops with UNSUPPORTED_CAPABILITY before any test starts.
@@ -127,8 +255,12 @@ const herdrAgentTarget = {
 export default {
   workers: 1,
   targets: targetMode === 'agent' ? [herdrAgentTarget] : [herdrTarget],
-  secrets: process.env.AI_EVEO_API_KEY ? { aiEveoApiKey: process.env.AI_EVEO_API_KEY } : {},
+  secrets: process.env.E2E_AGENT_API_KEY ? { agentApiKey: process.env.E2E_AGENT_API_KEY } : {},
   agents: {
-    default: { model: eveo.chatModel('qwen4-35b-a3b') },
+    default: {
+      model: (agentProvider ?? unsetProvider).chatModel(
+        process.env.E2E_AGENT_MODEL ?? 'E2E_AGENT_MODEL-unset',
+      ),
+    },
   },
 } satisfies E2EConfig;
