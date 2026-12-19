@@ -82,6 +82,12 @@ const (
 	// expect, so it stays an expected reply (the name is rostered by
 	// nothing).
 	laneFullRefusalExit = 10
+	// closeExitWait bounds how long close's fallback waits for a signalled
+	// process to leave the process table (SOH-853): a signalled process
+	// dies at once, so the wait only covers the reap — an exiting process
+	// lingers as an unreaped zombie, which runs no program. The bound keeps
+	// close bounded; it never withholds a signal.
+	closeExitWait = 5 * time.Second
 )
 
 // names is the worker-name pool the choices offer: a handful of distinct
@@ -515,6 +521,16 @@ func (t *trial) actRelease(id int, name string) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
+	// A release the model expects to succeed that failed is a plain
+	// assertion (SOH-858): the closing form always runs here, so the
+	// product's own working refusal (exit 3, internal/cli/release.go:359-364)
+	// is the one expected nonzero — the name stays live, the task as it was.
+	// Every other nonzero — a name nobody spawned released, refused or
+	// unavailable (exit 4 and its kind) — is unexpected and fails the trial,
+	// never passes it vacuously.
+	if assertName := actReleaseVerdict(true, code); assertName != "" {
+		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", name, code, out), 0, code), nil
+	}
 	if code == 0 {
 		t.released = append(t.released, name)
 		t.live = slices.DeleteFunc(t.live, func(n string) bool { return n == name })
@@ -706,9 +722,13 @@ func sortedKeys(m map[string]int) []string {
 
 // closeTrial stops every process this trial started that it still holds
 // unreaped — by identity, the held exec.Cmd — and ends every wake child the
-// fake core still reports live (the record's own pid, never a reaped one),
+// fake core still reports live (the record's own pid, never a reaped one)
+// and every finished record's exiting supervisor (by its verified identity),
 // then forgets the trial: the next open builds a fresh one. A process already
 // reaped is never signalled: its PID may belong to another process by now.
+// On the fallback path (no fake hc, or its kill failing) close signals and
+// then waits, bounded, for the signalled processes to leave: nothing of the
+// trial outlives close.
 func (h *host) closeTrial() {
 	t := h.trial
 	if t == nil {
@@ -727,17 +747,27 @@ func (h *host) closeTrial() {
 			continue
 		}
 		// The record's pid is the wake child once its supervisor has named
-		// it; the supervisor's own pid rides in its sidecar. A finished
-		// record's pids are never signalled.
-		if rec.State != "live" {
-			continue
-		}
+		// it; the supervisor's own pid rides in its sidecar.
 		pid := rec.Pid
 		supPid := 0
 		if data, err := os.ReadFile(filepath.Join(t.coreDir, "terminals", rec.Name+".sup")); err == nil {
 			if sup, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
 				supPid = sup
 			}
+		}
+		if rec.State != "live" {
+			// A finished record's child is gone, but its supervisor may still
+			// be exiting (SOH-853): signal it only by verified identity — the
+			// lock it holds for its whole life, which a reused pid cannot
+			// answer for (the sidecar pid on Windows, SOH-848) — and wait,
+			// bounded, for it to leave. A record with no verified supervisor
+			// (no lock: written without one, a cleaned core) is never
+			// signalled: its sidecar pid may belong to another process now.
+			if supPid > 0 && supervisorLockHeld(t.coreDir, rec.Name) {
+				signalRecordedPid(supPid)
+				waitPidsGone([]int{supPid}, closeExitWait)
+			}
+			continue
 		}
 		// A trial whose last action armed a wake can close while the child's
 		// exec is still in flight (the record still holds no pid): wait,
@@ -753,15 +783,46 @@ func (h *host) closeTrial() {
 			}
 		}
 		for _, target := range []int{pid, supPid} {
-			if target <= 0 {
-				continue
-			}
-			if proc, err := os.FindProcess(target); err == nil {
-				_ = killProcess(proc)
-			}
+			signalRecordedPid(target)
 		}
+		// The signals are only a start: a live record's child and supervisor
+		// must be gone when close returns, so wait, bounded, for the
+		// signalled processes to leave the process table.
+		waitPidsGone([]int{pid, supPid}, closeExitWait)
 	}
 	h.trial = nil
+}
+
+// signalRecordedPid signals one pid of the trial through the kill seam; a
+// pid the platform cannot resolve is not signalled.
+func signalRecordedPid(pid int) {
+	if pid <= 0 {
+		return
+	}
+	if proc, err := os.FindProcess(pid); err == nil {
+		_ = killProcess(proc)
+	}
+}
+
+// waitPidsGone blocks, bounded, until every pid named has left the process
+// table or the budget passes: a signalled process dies at once and lingers
+// only as an unreaped zombie, which runs no program. The bound keeps close
+// bounded on a host that will not reap; it never skips the wait itself.
+func waitPidsGone(pids []int, budget time.Duration) {
+	deadline := time.Now().Add(budget)
+	for {
+		live := false
+		for _, pid := range pids {
+			if pid > 0 && pidRuns(pid) {
+				live = true
+				break
+			}
+		}
+		if !live || !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // fakeKill runs the fake hc's `kill <name> --json` against the trial's core,

@@ -884,6 +884,117 @@ func TestSystemRecordFired(t *testing.T) {
 	}
 }
 
+// TestSystemFiredSameNameNewGeneration holds SOH-855's reuse rule: a wake
+// name re-armed is a new generation, and its fired record replaces the old
+// one — the history never keeps the old generation's agents. The same
+// generation records once (TestSystemRecordFired's rule) and never replaces
+// itself, and the other caller's entry of the same name stands untouched:
+// its session's product path reads it, and this caller's record never did.
+func TestSystemFiredSameNameNewGeneration(t *testing.T) {
+	tr, m := systemTrial(t)
+	writeCoreRec(t, tr.coreDir, "wake-same", "finished")
+	wakes := []wakeRec{
+		{Name: "wake-same", Agents: []string{"w0"}, Owner: callerTerminal},
+		{Name: "wake-same", Agents: []string{"w9"}, Owner: wakeOtherCaller},
+	}
+	// The generation stamp is the act number of each name's arm (the trial
+	// stamps it on every successful arm); both callers armed at act 4.
+	m.wakeArmed[retiredKey(callerTerminal, "wake-same")] = 4
+	m.wakeArmed[retiredKey(wakeOtherCaller, "wake-same")] = 4
+	m.recordFired(tr.coreDir, wakes)
+	if len(m.fired) != 2 {
+		t.Fatalf("fired = %+v, want one entry per caller", m.fired)
+	}
+	// The same generation records again without replacing itself.
+	m.recordFired(tr.coreDir, wakes)
+	if len(m.fired) != 2 || m.fired[0].Agents[0] != "w0" || m.fired[0].Gen != 4 {
+		t.Fatalf("the same generation re-recorded: %+v", m.fired)
+	}
+	// The re-arm of the caller's name: a new generation watching other
+	// agents. The entry replaces — the old generation's agents go with the
+	// session record the product's re-arm dropped.
+	m.wakeArmed[retiredKey(callerTerminal, "wake-same")] = 9
+	wakes[0].Agents = []string{"w1"}
+	m.recordFired(tr.coreDir, wakes)
+	if len(m.fired) != 2 {
+		t.Fatalf("the replacement lost an entry: %+v", m.fired)
+	}
+	if !slices.Equal(m.fired[0].Agents, []string{"w1"}) || m.fired[0].Gen != 9 {
+		t.Fatalf("the reused name kept the old generation: %+v", m.fired)
+	}
+	if !slices.Equal(m.fired[1].Agents, []string{"w9"}) || m.fired[1].Owner != wakeOtherCaller {
+		t.Fatalf("the other caller's same-name entry was disturbed: %+v", m.fired)
+	}
+}
+
+// TestSystemFiredCarryCountedOnce holds SOH-855 end to end, through the real
+// handlers: arm a pair (--any), report one agent — the child fires with the
+// other pending — then re-arm plainly twice. Only the first re-arm carries a
+// fired agent (the fired record the product read and dropped from the
+// session); the second re-arm carries the live wake's own agents, and the
+// fired-carry count stays one — the answered entry is consumed and never
+// counts again.
+func TestSystemFiredCarryCountedOnce(t *testing.T) {
+	root, err := repoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &host{root: root, tmp: t.TempDir()}
+	if err := h.build(); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	previous := theHost
+	theHost = h
+	t.Cleanup(func() { theHost = previous })
+	if reply, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{"test": json.RawMessage(`"system"`)}}); err != nil || !reply.OK {
+		t.Fatalf("open: %v %+v", err, reply)
+	}
+	act := func(id int, action map[string]any) {
+		t.Helper()
+		data, err := json.Marshal(action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := h.handle(Request{ID: id, Op: "act", Raw: map[string]json.RawMessage{"action": json.RawMessage(data)}})
+		if err != nil {
+			t.Fatalf("act %v: %v", action, err)
+		}
+		if !reply.OK {
+			t.Fatalf("act %v refused: %+v", action, reply.Error)
+		}
+	}
+	act(10, map[string]any{"op": "spawn", "name": "soh823-w0"})
+	act(11, map[string]any{"op": "spawn", "name": "soh823-w1"})
+	act(12, map[string]any{"op": "spawn", "name": "soh823-w2"})
+	act(13, map[string]any{"op": "arm", "names": []string{"soh823-w0", "soh823-w1"}, "any": true})
+	act(14, map[string]any{"op": "report", "name": "soh823-w0"})
+	m := h.trial.system
+	// The pair's wake fired with w1 still pending: the history holds it.
+	if len(m.fired) != 1 || !slices.Contains(m.fired[0].Agents, "soh823-w1") {
+		t.Fatalf("the fired pair wake was not recorded: %+v", m.fired)
+	}
+	// The first plain re-arm carries the pending agent over the fired
+	// record: the fired carry, counted once, and the entry consumed.
+	act(15, map[string]any{"op": "arm", "names": []string{"soh823-w2"}})
+	if m.firedCarries != 1 {
+		t.Fatalf("the first re-arm counted %d fired carries, want 1", m.firedCarries)
+	}
+	if len(m.fired) != 0 {
+		t.Fatalf("the answered fired record was kept: %+v", m.fired)
+	}
+	// The second plain re-arm carries the live wake's own agents: no fired
+	// record stands, and the count stays the one carry of the trial. The
+	// released worker frees the lane the fourth spawn needs (the panes
+	// preset holds three builder slots).
+	act(16, map[string]any{"op": "release", "name": "soh823-w0"})
+	act(17, map[string]any{"op": "spawn", "name": "soh823-w3"})
+	act(18, map[string]any{"op": "arm", "names": []string{"soh823-w3"}})
+	if m.firedCarries != 1 {
+		t.Fatalf("the second re-arm counted %d fired carries, want exactly one for the trial", m.firedCarries)
+	}
+	h.closeTrial()
+}
+
 // TestSystemCrossCarryPlantsTheBug checks the planted bug: the observe adds
 // exactly one agent of another caller's fired wake to this caller's first
 // carried list (name order), deterministically; a trial with no foreign
