@@ -502,6 +502,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	releaseProcs(sd, agent, keepProcs, env)
 	spawn.RemoveJailReadOnlySidecar(sd, agent)
 	_ = os.Remove(core.LastReportPath(sd, agent))
+	// SOH-826b: the dispatch-time escape snapshot lives next to the marker
+	// and dies with it.
+	_ = os.Remove(waitpkg.EscapeSnapshotPath(sd, agent))
 	_ = os.Remove(filepath.Join(sd, "task-"+agent))
 	waitDir := filepath.Join(sd, "wait")
 	if entries, err := os.ReadDir(waitDir); err == nil {

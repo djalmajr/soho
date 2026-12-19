@@ -103,7 +103,7 @@ func TestSoh427LintInheritTargetCLI(t *testing.T) {
 	f.env["SOHO_BRIEF_LINT"] = "warn"
 	target := filepath.Join(f.root, "b1.md")
 	soh427WriteCLI(t, target, "# Owned files\n- `src/a.txt`\n")
-	brief := "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- inherit: `" + target + "`\n# Forbidden\nNo commit or push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
+	brief := "Test layers: unit\n# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- inherit: `" + target + "`\n# Forbidden\nNo commit or push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
 	soh427WriteCLI(t, f.brief, brief)
 	code, out, stderr := reopenDispatchRun(t, f.env, "lint", f.brief)
 	if code != 0 || !strings.Contains(out, "ok") || strings.Contains(stderr, "inherit target") {
