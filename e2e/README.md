@@ -19,12 +19,16 @@ app.
 
 ## Isolation
 
-The suite never touches the Herdr.app a person is using.
+The suite reads and copies `/Applications/Herdr.app`; it never launches, stops or writes the Herdr.app, the configuration or the herdr-core a person is using.
 
 - `scripts/prepare.sh` copies `/Applications/Herdr.app` to `.tmp/e2e/app/HerdrE2E.app` and gives the copy its own bundle id, `dev.herdr.app.e2e`. LaunchServices hands a `dev.herdr.app` launch to the copy that is already running, so a distinct bundle id is what lets the engine launch a copy of its own.
-- The copy's executable is a small shim that drops the `-ApplePersistenceIgnoreState` pair the engine always sends, because Herdr exits on an unknown argument. It execs the real binary, so the engine still tracks the pid.
+- The copy's executable is a small shim that drops the `-ApplePersistenceIgnoreState` pair the engine always sends, because Herdr exits on an unknown argument. It execs the real binary, so the engine still tracks the pid; the shim is written to a temporary file in the same directory and renamed, so the executable path is never half written.
+- `scripts/prepare.sh` refuses to run at all when the sandbox, the app directory, the copy bundle, its `Contents`, `Contents/MacOS`, `Herdr`, `Herdr.real` or the fake home is a symlink or resolves outside `.tmp/e2e/`.
 - The run sets `HOME` to `/tmp/soho-e2e-<8 hex of the sha256 of the repository root>`, a symlink to `.tmp/e2e/home`. The short path matters: macOS refuses a unix socket path over 103 bytes and the app serves `<home>/.config/herdr-app/herdr-app.sock`. The name is derived per checkout, so two checkouts on one host never share a home, and every byte of state stays inside the worktree.
-- After the run, `scripts/run.sh` stops that copy's herdr-core, and only when the core it reports keeps its state under the fake home. A core it cannot prove is the copy's is left alone and the run fails.
+- Nothing is configurable from the environment: the home, the proof and the copy are derived from the repository root, so a caller cannot point the suite or its cleanup at another installation.
+- After the run, `scripts/run.sh` cleans up by process id, never through `hc server stop`: it records the `herdr-core` pids that exist before the suite, and after it only a pid that is new, still running, named `herdr-core`, and proven by `lsof -p <pid> -Fn` to hold a file under the canonical fake home and nothing under `~/.local/state/herdr-core` or `~/.config/herdr-app` is sent SIGTERM. The line it prints names that pid and the path that proved it.
+- Everything else stops nothing and fails the run: no new pid is a clean no-op, while a pid that cannot be proven, an `lsof` that fails or does not answer within 10 s, or a home link that no longer points at `.tmp/e2e/home` — re-checked right before the suite and again right before the signal — refuse.
+- The app starts more than one core and they do not all exit at once, so the candidate set is sampled until it holds at most one new pid and stops changing; two or more still running after 15 s are ambiguous, and the run fails without signalling any of them.
 
 ## Running it
 
