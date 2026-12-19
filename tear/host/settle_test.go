@@ -319,7 +319,8 @@ func TestAcceptRecordCheckHoldsBothDirections(t *testing.T) {
 	}
 	facts = settleTestFacts(
 		[]settleTask{{Agent: settleNames[0], Report: report, State: taskRetired}},
-		[]settleActEvent{{Op: "accept", Agent: settleNames[0], Exit: 0, ExpectDone: true, Done: true, DoneReport: report, Task: 0}},
+		[]settleActEvent{{Op: "accept", Agent: settleNames[0], Exit: 0, ExpectDone: true, Done: true, DoneReport: report, Task: 0,
+			AcceptedAfter: report + "\t2026-12-19T00:00:00Z\n", AcceptedAfterOK: true}},
 		nil,
 	)
 	facts.SessDir = dir
@@ -330,6 +331,18 @@ func TestAcceptRecordCheckHoldsBothDirections(t *testing.T) {
 	}
 	if name, msg, _, _ := checkSettle(facts); name != "" {
 		t.Fatalf("the accepted accept failed %q (%s)", name, msg)
+	}
+	// Review F1: the event's own record decides, not the file a later accept
+	// rewrote. The same event with another report recorded fails, and with no
+	// record left fails, whatever accepted/<name> holds now.
+	for _, bad := range []settleActEvent{
+		{Op: "accept", Agent: settleNames[0], Exit: 0, ExpectDone: true, Done: true, DoneReport: report, Task: 0, AcceptedAfter: "other\t2026-12-19T00:00:00Z\n", AcceptedAfterOK: true},
+		{Op: "accept", Agent: settleNames[0], Exit: 0, ExpectDone: true, Done: true, DoneReport: report, Task: 0},
+	} {
+		facts.Events = []settleActEvent{bad}
+		if name, _, _, _ := checkSettle(facts); name != "accept-record" {
+			t.Fatalf("an accept whose own record is %q answered %q, want accept-record", bad.AcceptedAfter, name)
+		}
 	}
 	// The exit against the wrong expectation fails (the accepted record of the
 	// case above is out of the picture: a fresh refusal sees no record).
@@ -1059,4 +1072,43 @@ func settleSessionDir(t *testing.T, tr *trial) string {
 		t.Fatalf("the trial has no session state dir: %q %v", sess, err)
 	}
 	return sess
+}
+
+// TestSettleE2ERepeatedAcceptChecksEachOwnRecord holds review F1: two
+// generations of one name, each dispatched, reported, settled and accepted.
+// The second accept rewrites accepted/<name>; each accept event is checked
+// against the record it left, so the check holds for both.
+func TestSettleE2ERepeatedAcceptChecksEachOwnRecord(t *testing.T) {
+	settleE2ESkipWindows(t)
+	h := settleE2EHost(t)
+	defer h.closeTrial()
+	name := settleNames[0]
+	openSettleTrial(t, h, "")
+	id := 200
+	for gen := 0; gen < 2; gen++ {
+		actSpawnS(t, h, id, name)
+		actDispatchS(t, h, id+1, name)
+		actReportS(t, h, id+2, name)
+		if res := settleActOn(t, h, id+3, map[string]any{"op": "settle", "name": name}); func() bool { c, _ := res["exit"].(int); return c != 0 }() {
+			t.Fatalf("generation %d: the settle exited %v: %v", gen, res["exit"], res)
+		}
+		if res := settleActOn(t, h, id+4, map[string]any{"op": "accept", "name": name}); func() bool { c, _ := res["exit"].(int); return c != 0 }() {
+			t.Fatalf("generation %d: the accept exited %v: %v", gen, res["exit"], res)
+		}
+		id += 10
+	}
+	var reports []string
+	for _, ev := range h.trial.settle.events {
+		if ev.Op == "accept" && ev.Exit == 0 {
+			r, _, _ := strings.Cut(ev.AcceptedAfter, "\t")
+			reports = append(reports, r)
+		}
+	}
+	if len(reports) != 2 || reports[0] == reports[1] || reports[0] == "" {
+		t.Fatalf("the two accepts recorded %q, want two distinct reports", reports)
+	}
+	settleObserveOn(t, h, id)
+	if failure := settleCheckOn(t, h, id+1); failure != "" {
+		t.Fatalf("the check failed over two accepted generations: %s", failure)
+	}
 }

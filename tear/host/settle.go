@@ -119,6 +119,11 @@ type settleActEvent struct {
 	// untouched when the run refused.
 	AcceptedBefore    string
 	AcceptedUnchanged bool
+	// AcceptedAfter and AcceptedAfterOK hold the accepted record this accept
+	// left, read right after it: a later accept of the same name rewrites the
+	// file, so each event is checked against its own record.
+	AcceptedAfter   string
+	AcceptedAfterOK bool
 	// release: the form, whether the task was open before the run (the
 	// releaseOpenTask read) and the SOH-434 warning's occurrences.
 	Force          bool
@@ -392,6 +397,7 @@ func (t *trial) settleAccept(id int, name string) (*Reply, error) {
 		Op: "accept", Agent: name, Exit: code, StateBefore: stateBefore,
 		Task: idx, ExpectDone: expectDone, Done: done, DoneReport: doneReport,
 		AcceptedBefore: before, AcceptedUnchanged: before == after && (before != "" || !afterOK),
+		AcceptedAfter: after, AcceptedAfterOK: afterOK,
 	})
 	return newReply(id, []string{nodeName}).okResult(map[string]any{"exit": code, "accepted": code == 0 && afterOK}), nil
 }
@@ -837,10 +843,7 @@ func checkAcceptRecord(f settleFacts) (name, message string, expected, observed 
 			}
 			continue
 		}
-		if f.SessDir == "" {
-			continue
-		}
-		record, ok := settleReadFile(filepath.Join(f.SessDir, "accepted", ev.Agent))
+		record, ok := ev.AcceptedAfter, ev.AcceptedAfterOK
 		if !ok {
 			return "accept-record", "the accepted accept of " + ev.Agent + " left no accepted record", "a record", nil
 		}
