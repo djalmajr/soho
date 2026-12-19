@@ -1696,13 +1696,25 @@ func (b *backend) ExecWorker(ctx context.Context, req transport.WorkerExecReques
 	}
 	args = append(args, "--")
 	args = append(args, req.Argv...)
+	// SOH-860 (F5): the request's environment entries (the resolved
+	// worker.env family a pre-spawn reader carries) merge over the core
+	// environment the program runs in — the base layer the final start
+	// gives the family. Empty adds nothing and the launch env is used
+	// byte for byte; the copy never mutates the client's environment.
+	runEnv := b.client.Env
+	if len(req.Env) > 0 {
+		runEnv = b.client.Env.Clone()
+		for name, value := range req.Env {
+			runEnv[name] = value
+		}
+	}
 	runCtx := ctx
 	if timeout+hcExecCallMargin > 0 {
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithTimeout(ctx, timeout+hcExecCallMargin)
 		defer cancel()
 	}
-	res := b.client.Launch(runCtx, b.client.Env, args...)
+	res := b.client.Launch(runCtx, runEnv, args...)
 	if res.NotFound {
 		return unavailable(hc.ErrNotInstalled)
 	}
@@ -1981,13 +1993,19 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			}}
 		}
 	}
-	if start.EnvFrom != nil {
-		// SOH-785 (F1): the --env-from snapshot rides its own Start field.
-		// The profile validation above saw EnvOverrides alone, so the
-		// profile channel's proof stays intact; the merge now carries the
-		// snapshot into the child environment, and a name both carry keeps
-		// the profile's value. The copy never mutates either input map.
-		merged := make(map[string]string, len(envOverrides)+len(start.EnvFrom))
+	if len(start.WorkerEnv) > 0 || start.EnvFrom != nil {
+		// SOH-785 (F1) + SOH-860: the --env-from snapshot and the
+		// worker.env.<NAME> family ride their own Start fields. The profile
+		// validation above saw EnvOverrides alone, so the profile channel's
+		// proof stays intact; the merge now carries the family as the base
+		// layer, the snapshot above it and the launch profile's overrides
+		// above both, so an explicit --env-from name wins over worker.env
+		// and the profile wins over both. The copy never mutates any input
+		// map.
+		merged := make(map[string]string, len(start.WorkerEnv)+len(start.EnvFrom)+len(envOverrides))
+		for name, value := range start.WorkerEnv {
+			merged[name] = value
+		}
 		for name, value := range start.EnvFrom {
 			merged[name] = value
 		}

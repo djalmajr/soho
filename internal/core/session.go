@@ -141,6 +141,13 @@ func CmdSessionSet(argv []string, ctx *Config, env platform.Env, cwd string) {
 		}
 		platform.Die("session set: empty value", 2)
 	}
+	// SOH-860 (F3): the family's own rule speaks before the key gate, so
+	// the refusal names the key and never the supplied value.
+	if name, ok := WorkerEnvNameFromKey(key); ok {
+		if refusal := WorkerEnvNameRefusal(name); refusal != "" {
+			platform.Die("session set: "+refusal, 2)
+		}
+	}
 	if !ConfigKeyOk(key) {
 		platform.Die("session set: unknown key '"+key+"'", 2)
 	}
