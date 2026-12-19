@@ -45,6 +45,29 @@ func PromptSitsInInput(screen string) bool {
 	return false
 }
 
+// QueuedMarkerPending is wait's single pending decision for an existing
+// wait/<agent>.queued marker, shared with the dispatch queue-pending guard
+// (SOH-847) so no second grammar decides beside it: wait clears the record
+// only when the worker is busy and its seq changed — the queued prompt was
+// consumed into a new turn — or blocked, where the record is terminal.
+// The marker text never decides acceptance: every shape — the current
+// three-field record, the legacy two-field record, a dash or absent seq, an
+// empty, whitespace-only, CRLF-only, overflowing-epoch, multiline or
+// non-numeric-epoch marker, a lone field — stays pending on an unchanged
+// seq, so readers share this decision and resolve the pending path with
+// QueuedPromptPath: the recorded third field byte for byte, or the legacy
+// last-report fallback; a held record or an unresolvable fallback yields no
+// path.
+func QueuedMarkerPending(marker, state string, currentSeq any) bool {
+	if state == "blocked" {
+		return false
+	}
+	if state == "working" {
+		return !MarkerSeqChanged(marker, currentSeq)
+	}
+	return true
+}
+
 func MarkerSeq(marker string) string {
 	parts := strings.Fields(strings.TrimSpace(marker))
 	if len(parts) < 2 || parts[1] == "-" {

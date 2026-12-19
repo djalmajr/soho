@@ -1190,6 +1190,38 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
+	// SOH-847: a second --queue while the agent's earlier queued prompt is
+	// still pending would replace the pending records (the queued marker and
+	// task-<agent> are single-slot replaces) while both prompts reach the
+	// worker. Refuse before any write or send (exit 10, the D25 busy family),
+	// leaving the pending marker and task state untouched: wait for the
+	// worker (soho wait <agent>) before queueing the next brief. The guard
+	// runs before ANY send even with prompt_check_seconds=0: with the arrival
+	// check disabled it takes its own pre-send state read, and only when a
+	// queued marker exists, so the ported 0-dispatch still probes nothing
+	// when nothing is pending. The pending test is wait's own decision
+	// (waitpkg.QueuedMarkerPending) on that pre-send state read plus
+	// dispatch's busy predicate (the state read says working, or the pi
+	// screen shows its compaction border): the worker is busy and wait keeps
+	// the marker pending, so the prompt was not consumed into a new turn.
+	// Only a marker wait itself treats as not pending (its seq changed) and
+	// an unreadable one warn once and proceed; an amendment is not a queue.
+	if queue && !amend {
+		guardSeq, guardBusy := before.Seq, checkOn && (before.State == "working" || piCompacting())
+		if !checkOn {
+			if _, err := os.Stat(queuedMarkerPath(sd, agent)); err == nil {
+				probe := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
+				guardSeq, guardBusy = probe.Seq, probe.State == "working" || piCompacting()
+			}
+		}
+		if guardBusy {
+			if refusal, warning := pendingQueuedDispatch(sd, agent, guardSeq); refusal != "" {
+				core.DieFriction(refusal, 10, frictionLogPath, "dispatch")
+			} else if warning != "" {
+				core.Warn(warning, frictionLogPath, "dispatch")
+			}
+		}
+	}
 	// The managed Core OMP observer and the first admitted identity are
 	// reconfirmed before ANY task or sidecar write. A change here refuses
 	// with exit 2 and leaves the previous pointer, wait marker and sidecar
@@ -3195,6 +3227,40 @@ func writeReportPointer(path, value string) error { return platform.AtomicWrite(
 // read it while a dispatch runs, and a plain write would show them an empty or
 // mixed value.
 func writeQueuedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
+
+// pendingQueuedDispatch is the SOH-847 guard of a second --queue while the
+// agent's earlier queued prompt is still pending. Its pending decision is
+// wait's own (waitpkg.QueuedMarkerPending on the busy worker state and the
+// dispatch's pre-send state seq), so no second marker grammar decides here:
+// every shape wait keeps pending refuses — an empty, blank, CRLF-only,
+// overflowing-epoch, multiline, non-numeric-epoch or lone-field record
+// included — and the only marker wait treats as not pending, a consumed one
+// whose seq changed, warns and proceeds. The refusal names the brief wait
+// resolves (waitpkg.QueuedPromptPath: the recorded path byte for byte or the
+// legacy last-report fallback) when there is one, and refuses without a path
+// otherwise. An unreadable marker warns and proceeds: a read failure never
+// refuses.
+func pendingQueuedDispatch(sd, agent, currentSeq string) (refusal, warning string) {
+	path := queuedMarkerPath(sd, agent)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", ""
+		}
+		return "", fmt.Sprintf("dispatch: queued marker %s is unreadable (%s); proceeding as if no prompt were pending", path, sanitizeDispatchCause(err.Error()))
+	}
+	if !waitpkg.QueuedMarkerPending(string(data), "working", currentSeq) {
+		return "", fmt.Sprintf("dispatch: queued marker %s is no longer pending (its seq changed); proceeding as if no prompt were pending", path)
+	}
+	if markerPath := waitpkg.QueuedPromptPath(string(data), sd, agent); markerPath != "" {
+		return fmt.Sprintf("dispatch: '%s' already has a queued prompt pending (%s); nothing was sent. Wait for it to take the prompt (soho wait %s) before queueing the next brief", agent, markerPath, agent), ""
+	}
+	return fmt.Sprintf("dispatch: '%s' already has a queued prompt pending; nothing was sent. Wait for it to take the prompt (soho wait %s) before queueing the next brief", agent, agent), ""
+}
+
+// queuedMarkerPath is the single wait/<agent>.queued marker path shared by
+// the guard's pre-send probe and its reader.
+func queuedMarkerPath(sd, agent string) string { return filepath.Join(sd, "wait", agent+".queued") }
 
 // writeTaskTitleFile replaces the task title in one rename: status and the
 // pane title read it while a dispatch runs, and a plain write would show them
