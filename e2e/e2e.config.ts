@@ -1,24 +1,74 @@
 import type { E2EConfig } from 'e2e';
 import { desktop } from '@e2e-dev/desktop';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Owner safety: the copy keeps its state under HOME, so a run whose HOME is
 // not this checkout's fake-home link (scripts/run.sh sets it) would reach the
-// person's own Herdr state. Refuse before any target starts.
-const fakeHome = resolve(dirname(fileURLToPath(import.meta.url)), '../.tmp/e2e/home');
+// person's own Herdr state. Refuse before any target starts, and refuse the
+// bypasses a realpath comparison cannot see: the link must point at this
+// checkout's fake home by identity (lstat, not the resolved target), the name
+// must be the one scripts/run.sh:36 derives from this checkout, the fake home
+// itself must be a real directory (a link there could lead to the owner's
+// home, which every realpath comparison would then accept), and what it
+// resolves to must stay inside this checkout.
+const repo = realpathSync(dirname(dirname(fileURLToPath(import.meta.url))));
+const fakeHome = resolve(repo, '.tmp/e2e/home');
 const runHome = process.env.HOME ?? '';
-let homeOk = /^\/tmp\/soho-e2e-[0-9a-f]{8}$/.test(runHome);
-try {
-  homeOk = homeOk && realpathSync(runHome) === realpathSync(fakeHome);
-} catch {
-  homeOk = false;
+const linkName = `/tmp/soho-e2e-${createHash('sha256').update(repo).digest('hex').slice(0, 8)}`;
+
+function homeGuardProblem(): string {
+  let st;
+  try {
+    st = lstatSync(runHome);
+  } catch {
+    return `HOME (${runHome || 'unset'}) does not exist, and must be ${linkName}, a link to ${fakeHome}`;
+  }
+  if (!st.isSymbolicLink()) {
+    return `HOME (${runHome}) is not a symbolic link; it must be ${linkName}, a link to ${fakeHome}`;
+  }
+  const to = readlinkSync(runHome);
+  if (to !== fakeHome) {
+    return `HOME (${runHome}) links to ${to}, not ${fakeHome}`;
+  }
+  if (runHome !== linkName) {
+    return `HOME (${runHome}) is not the name scripts/run.sh derives from this checkout, ${linkName}`;
+  }
+  try {
+    st = lstatSync(fakeHome);
+  } catch {
+    return `${fakeHome} does not exist; run scripts/prepare.sh first`;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    return `${fakeHome} must be a real directory, not a link or a file`;
+  }
+  const real = realpathSync(fakeHome);
+  if (real !== repo && !real.startsWith(`${repo}/`)) {
+    return `${fakeHome} resolves to ${real}, outside this checkout ${repo}`;
+  }
+  return '';
 }
-if (!homeOk) {
+
+const homeProblem = homeGuardProblem();
+if (homeProblem) {
   throw new Error(
-    `e2e: HOME (${runHome || 'unset'}) is not this checkout's fake-home link; run the suite through scripts/run.sh (npm run test:e2e or test:e2e:agent)`,
+    `e2e: ${homeProblem}; run the suite through scripts/run.sh (npm run test:e2e or test:e2e:agent)`,
+  );
+}
+
+// The target comes from one environment variable, not from a probe inside a
+// test: unset or "plain" selects only `herdr`, "agent" only `herdr-agent`,
+// anything else fails at config load. scripts/run.sh passes the variable
+// through (it pins HOME, TMPDIR and PATH but never clears the rest of the
+// environment, scripts/run.sh:229), and the npm scripts set it for the agent
+// run alone.
+const targetMode = process.env.SOHO_E2E_TARGET ?? 'plain';
+if (targetMode !== 'plain' && targetMode !== 'agent') {
+  throw new Error(
+    `e2e: SOHO_E2E_TARGET must be unset, "plain" or "agent", got ${JSON.stringify(targetMode)}`,
   );
 }
 
@@ -53,34 +103,30 @@ const eveo = createOpenAICompatible({
 // `<HOME>/.config/herdr-app/herdr-app.sock`, and macOS refuses a socket path
 // over 103 bytes, which the worktree's path exceeds.
 //
-// Two targets over the same copy. `herdr` has no physical input: the stage
-// 1b/2 tests read the window without moving the real pointer. `herdr-agent`
-// enables it because the window draws its controls (the soho-team panel and
-// the top bar carry no accessibility node) and the desktop engine answers
-// point taps only with physical input
+// Two targets over the same copy, one per mode above. `herdr` has no physical
+// input: the stage 1b/2 tests read the window without moving the real pointer.
+// `herdr-agent` enables it because the window draws its controls (the soho-team
+// panel and the top bar carry no accessibility node) and the desktop engine
+// answers point taps only with physical input
 // (e2e/node_modules/e2e/docs/reference/desktop.mdx:219-220); it brings the
-// copy to the front and moves the real pointer while its test runs. The
-// agent test is selected for that target alone through the npm script's
-// `--target herdr-agent` (e2e/node_modules/e2e/docs/reference/cli.mdx:780,
-// "--target <ids>").
+// copy to the front and moves the real pointer while its test runs. Only the
+// mode's own target exists at load, so a plain run cannot select the other one
+// for any test, and each test's own skip line names the variable.
 //
 // workers: 1 is the documented bound for two desktop targets, because two of
 // them running at once would share the pointer and keyboard
 // (e2e/node_modules/e2e/docs/reference/desktop.mdx:452-453).
+const herdrApp = { appPath: '../.tmp/e2e/app/HerdrE2E.app', bundleId: 'dev.herdr.app.e2e' };
+const herdrTarget = { name: 'herdr', engine: desktop(), app: herdrApp };
+const herdrAgentTarget = {
+  name: 'herdr-agent',
+  engine: desktop({ physicalInput: true }),
+  app: herdrApp,
+};
+
 export default {
   workers: 1,
-  targets: [
-    {
-      name: 'herdr',
-      engine: desktop(),
-      app: { appPath: '../.tmp/e2e/app/HerdrE2E.app', bundleId: 'dev.herdr.app.e2e' },
-    },
-    {
-      name: 'herdr-agent',
-      engine: desktop({ physicalInput: true }),
-      app: { appPath: '../.tmp/e2e/app/HerdrE2E.app', bundleId: 'dev.herdr.app.e2e' },
-    },
-  ],
+  targets: targetMode === 'agent' ? [herdrAgentTarget] : [herdrTarget],
   secrets: process.env.AI_EVEO_API_KEY ? { aiEveoApiKey: process.env.AI_EVEO_API_KEY } : {},
   agents: {
     default: { model: eveo.chatModel('qwen4-35b-a3b') },

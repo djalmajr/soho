@@ -84,24 +84,34 @@ panel, then `agent.act` drives the window, which draws its controls and lists
 none of them in the accessibility tree, so the act reads screenshots and taps
 by point.
 
-Point taps need physical input, which lives on the agent target alone
-(`herdr-agent`, `e2e/e2e.config.ts:53-57`): the desktop engine answers taps at
-a point only with physical input, and only that target enables it, so the
-stage 1b/2 target keeps the app in the background. The agent test is the only
-consumer of that target: the npm script pins `--target herdr-agent` for it
-(`e2e/package.json`, `e2e/node_modules/e2e/docs/reference/cli.mdx:780`), and
-both targets point at the same copy.
+Point taps need physical input, which exists only in agent mode
+(`e2e/e2e.config.ts:68-72`, `:121-129`): the desktop engine answers taps at
+a point only with physical input, so plain mode keeps the app in the
+background. The target is chosen at config load by one environment variable,
+`SOHO_E2E_TARGET`: unset or `plain` yields only `herdr`, `agent` yields only
+`herdr-agent`, and anything else fails at load; the npm script sets the
+variable for the agent run, and each test skips with one line, before opening
+the app, when the variable names another mode. Both modes point at the same
+copy.
+
+The config also guards `HOME` itself (`e2e/e2e.config.ts:18-60`): it must be
+`/tmp/soho-e2e-<first 8 hex of sha256 of the checkout>`, the same rule as
+`e2e/scripts/run.sh:36`; it must be a symbolic link to this checkout's
+`.tmp/e2e/home`, checked with `lstat` and not only with `realpath`; that home
+must be a real directory; and its realpath must stay inside the checkout. A
+plain `npx e2e run` therefore cannot aim the suite at the person's Herdr
+state, nor at a fake home that is a link to it.
 
 The model is Qwen4 on ai-eveo, an OpenAI-compatible endpoint: base
 `https://lb-vllm-node-01.centralit.com.br/v1`, id `qwen4-35b-a3b`, which takes
-text and image input (`e2e/e2e.config.ts:18-22`, `:60-62`, through
+text and image input (`e2e/e2e.config.ts:88-92`, `:131-133`, through
 `@ai-sdk/openai-compatible`). ai-01 serves the same id as an alias of another
 model, so the config never points at it.
 
 The key comes only from `AI_EVEO_API_KEY` in the environment of the run
-(`e2e/e2e.config.ts:21`). Nothing in the repository holds it, and the launched
+(`e2e/e2e.config.ts:91`). Nothing in the repository holds it, and the launched
 app never receives it: the engine gives the app only a minimal environment.
-The same declaration under `secrets` (`e2e/e2e.config.ts:59`) registers it for
+The same declaration under `secrets` (`e2e/e2e.config.ts:130`) registers it for
 the engine's redaction: a key a custom provider reads is not redacted in
 artifacts unless it is registered or named under `secrets`
 (`e2e/node_modules/e2e/docs/reference/security.mdx:290-294`).
