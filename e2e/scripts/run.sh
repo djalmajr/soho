@@ -82,6 +82,25 @@ under() {
   return 1
 }
 
+# Creates the three sandbox directories and requires each one to be a real
+# directory before anything uses it. A mkdir that fails - a regular file planted
+# at tmp, a parent that cannot be written - or a path that is a symlink stops the
+# run here, with the suite and the cleanup never pointing at it.
+make_sandbox_dirs() {
+  local p
+  if ! mkdir -p "$sandbox" "$home_dir" "$tmp"; then
+    refuse_run "the sandbox directories cannot be created: $sandbox $home_dir $tmp"
+  fi
+  for p in "$sandbox" "$home_dir" "$tmp"; do
+    if [ -L "$p" ]; then
+      refuse_run "$p is a symlink: $p -> $(readlink "$p")"
+    fi
+    if [ ! -d "$p" ]; then
+      refuse_run "$p is not a directory"
+    fi
+  done
+}
+
 # The account's home from the directory service, canonical. Never $HOME: a
 # caller with another HOME must not be able to move the identity that decides
 # whose core the cleanup refuses to touch.
@@ -173,6 +192,16 @@ check_link() {
   return 0
 }
 
+# Sourced by e2e/scripts/scripts.test.sh for the functions above and nothing
+# else: the caller sets the paths, so no directory is created, no program of the
+# person's is run and no core is stopped. Executed, this variable makes the
+# script stop instead of running the suite.
+if [ "${SOHO_E2E_SCRIPTS_LIB:-0}" = 1 ]; then
+  # shellcheck disable=SC2317  # the exit is the fallback for a caller that runs
+  # it instead of sourcing it, where return has nowhere to go.
+  return 0 2>/dev/null || exit 0
+fi
+
 # The owner's identity comes from the directory service alone, and a run with no
 # answer from it does not run: the one stop below names that home's hc, so a
 # caller cannot point it at another account's core.
@@ -197,7 +226,7 @@ for p in "$root/.tmp" "$sandbox" "$tmp" "$home_dir"; do
   fi
 done
 
-mkdir -p "$sandbox" "$home_dir" "$tmp"
+make_sandbox_dirs
 sandbox_canon=$(canon "$sandbox") || refuse_run "the sandbox cannot be resolved: $sandbox"
 home_canon=$(canon "$home_dir") || refuse_run "the home cannot be resolved: $home_dir"
 tmp_canon=$(canon "$tmp") || refuse_run "the scratch directory cannot be resolved: $tmp"

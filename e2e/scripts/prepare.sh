@@ -85,15 +85,189 @@ under() {
 # A symlink here would turn one of this script's writes, its rm -rf or its exec
 # into a write through, a delete of or a jump to somebody else's app or
 # configuration, so the run stops before that can happen.
+#
+# A path that does not exist yet - the last component of a directory this
+# script is about to create, or the temporary file it is about to write - is
+# accepted only when its deepest existing ancestor resolves inside the sandbox:
+# a link in the middle would send the create, the rm or the mv through it all
+# the same, so the ancestor is resolved and checked before those run.
 refuse_escape() {
-  local p=$1 what=$2 resolved
+  local p=$1 what=$2 resolved anchor
   if [ -L "$p" ]; then
     refuse "$what is a symlink: $p -> $(/usr/bin/readlink "$p")"
   fi
-  [ -e "$p" ] || return 0
-  resolved=$(canon "$p") || refuse "$what cannot be resolved: $p"
+  if [ -e "$p" ]; then
+    resolved=$(canon "$p") || refuse "$what cannot be resolved: $p"
+  else
+    anchor=$p
+    while [ ! -e "$anchor" ] && [ "$anchor" != / ]; do
+      anchor=$(dirname "$anchor")
+    done
+    resolved=$(canon "$anchor") || refuse "$what cannot be resolved: $anchor"
+  fi
   under "$resolved" "$sandbox_canon" || refuse "$what resolves to $resolved, outside $sandbox"
 }
+
+# Creates one directory and requires it to be a real directory afterwards, so a
+# mkdir that fails - a planted regular file, a read-only parent - or a path that
+# is a symlink stops here instead of letting a later write go through it.
+make_dir() {
+  local p=$1 what=$2
+  if ! mkdir -p "$p"; then
+    refuse "$what cannot be created: $p"
+  fi
+  if [ -L "$p" ]; then
+    refuse "$what is a symlink: $p -> $(/usr/bin/readlink "$p")"
+  fi
+  if [ ! -d "$p" ]; then
+    refuse "$what is not a directory: $p"
+  fi
+}
+
+# The copy's identity, repaired and checked here and only here. Every path it
+# reads or writes is contained first: a planted link at the bundle, at its
+# Contents or at Info.plist would turn a plutil read or a plutil -replace into
+# a read of, or a write to, somebody else's bundle.
+repair_copy_identity() {
+  local version built id_built name_built id_now name_now
+  refuse_escape "$copy" "the app copy"
+  refuse_escape "$copy/Contents" "the bundle's Contents"
+  refuse_escape "$macos_dir" "the bundle's MacOS directory"
+  refuse_escape "$info_plist" "the bundle's Info.plist"
+
+  version=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$source_app/Contents/Info.plist")
+  built=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$info_plist" 2>/dev/null || true)
+  if [ ! -d "$copy" ] || [ "$version" != "$built" ]; then
+    rm -rf "$copy"
+    "$DITTO" "$source_app" "$copy"
+    # The rebuilt bundle is a tree this script did not contain before: contain
+    # it again before the repair writes to it.
+    refuse_escape "$copy/Contents" "the bundle's Contents"
+    refuse_escape "$info_plist" "the bundle's Info.plist"
+  fi
+
+  id_built=$("$PLISTUTIL" -extract CFBundleIdentifier raw "$info_plist" 2>/dev/null || true)
+  name_built=$("$PLISTUTIL" -extract CFBundleName raw "$info_plist" 2>/dev/null || true)
+  if [ "$id_built" != dev.herdr.app.e2e ] || [ "$name_built" != HerdrE2E ]; then
+    echo "prepare: repairing the copy's identity, $id_built/$name_built -> dev.herdr.app.e2e/HerdrE2E"
+    "$PLISTUTIL" -replace CFBundleIdentifier -string dev.herdr.app.e2e "$info_plist"
+    "$PLISTUTIL" -replace CFBundleName -string HerdrE2E "$info_plist"
+  fi
+  id_now=$("$PLISTUTIL" -extract CFBundleIdentifier raw "$info_plist" 2>/dev/null || true)
+  name_now=$("$PLISTUTIL" -extract CFBundleName raw "$info_plist" 2>/dev/null || true)
+  if [ "$id_now" != dev.herdr.app.e2e ] || [ "$name_now" != HerdrE2E ]; then
+    refuse "the copy's identity is $id_now/$name_now, not dev.herdr.app.e2e/HerdrE2E"
+  fi
+}
+
+# The shim this script writes, byte for byte. The reuse test compares the whole
+# file against it, so a shim left behind by an older version of this script, or
+# one edited by hand, is rewritten instead of trusted from its shebang alone.
+shim_body() {
+  cat <<'SHIM'
+#!/bin/bash
+# Test copy only: drop the engine's -ApplePersistenceIgnoreState pair and
+# forward every other argument unchanged. exec keeps the pid.
+here=$(dirname "$0")
+out=()
+skip=0
+for arg in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  if [ "$arg" = "-ApplePersistenceIgnoreState" ]; then skip=1; continue; fi
+  out+=("$arg")
+done
+exec "$here/Herdr.real" "${out[@]}"
+SHIM
+}
+
+# Writes the shim to a temporary file in the same directory and renames it, so
+# the executable path is never a partially written file and never a link.
+write_shim() {
+  local shim
+  shim=$(/usr/bin/mktemp "$macos_dir/.Herdr.shim.XXXXXX") ||
+    refuse "the shim's temporary file cannot be created in $macos_dir"
+  shim_body > "$shim" || refuse "the shim cannot be written: $shim"
+  chmod +x "$shim" || refuse "the shim cannot be made executable: $shim"
+  mv -f "$shim" "$macos_dir/Herdr" || refuse "the shim cannot be moved into place: $shim"
+}
+
+# The shim is the copy's executable and drops an argument the engine always
+# sends, so it is rewritten whenever the file is missing, is not a plain file,
+# or differs from what this script writes by one byte.
+ensure_shim() {
+  if [ -e "$macos_dir/Herdr" ] && [ ! -f "$macos_dir/Herdr" ]; then
+    refuse "$macos_dir/Herdr exists and is not a file"
+  fi
+  if [ ! -f "$macos_dir/Herdr" ] || ! shim_body | cmp -s - "$macos_dir/Herdr"; then
+    echo "prepare: writing the copy's shim at $macos_dir/Herdr"
+    write_shim
+  fi
+  chmod +x "$macos_dir/Herdr" || refuse "the shim cannot be made executable: $macos_dir/Herdr"
+}
+
+# The shared state is the app's own file: it is read here and frame.welcomed is
+# added only when it is missing. A file that does not parse, or that holds a
+# JSON value other than an object, is refused with a message and left exactly
+# as it is - replacing it with {} would drop whatever the app had stored.
+# The write goes to a temporary file in the same directory and is renamed.
+seed_shared_state() {
+  local out
+  refuse_escape "$config_dir" "the mod configuration directory"
+  refuse_escape "$shared_json" "the shared state"
+  refuse_escape "$shared_json.prepare-tmp" "the shared state's temporary file"
+  make_dir "$config_dir" "the mod configuration directory"
+  refuse_escape "$shared_json" "the shared state"
+  refuse_escape "$shared_json.prepare-tmp" "the shared state's temporary file"
+
+  out=$("$PYTHON3" - "$shared_json" "$shared_json.prepare-tmp" 2>&1 <<'PY'
+import json, os, sys
+path, tmp = sys.argv[1], sys.argv[2]
+seeded = True
+if os.path.lexists(path):
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except OSError as exc:
+        sys.stderr.write('the shared state cannot be read: %s\n' % exc)
+        sys.exit(2)
+    except ValueError as exc:
+        sys.stderr.write('the shared state does not parse as JSON: %s\n' % exc)
+        sys.exit(2)
+    if not isinstance(data, dict):
+        sys.stderr.write('the shared state is %s, not a JSON object\n' % type(data).__name__)
+        sys.exit(2)
+    seeded = 'frame.welcomed' not in data
+else:
+    data = {}
+if not seeded:
+    print('kept')
+    sys.exit(0)
+data['frame.welcomed'] = 'skipped'
+with open(tmp, 'w') as fh:
+    json.dump(data, fh)
+os.replace(tmp, path)
+print('seeded')
+PY
+  ) || {
+    printf '%s\n' "$out" >&2
+    refuse "the shared state was left alone: $shared_json"
+  }
+  case "$out" in
+    seeded) echo "prepare: seeded frame.welcomed=skipped in $shared_json" ;;
+    kept) echo "prepare: frame.welcomed is already set in $shared_json" ;;
+    *) refuse "the shared state answer is not one this script writes: $out" ;;
+  esac
+}
+
+# Sourced by e2e/scripts/scripts.test.sh for the functions above and nothing
+# else: the caller sets the paths, so no directory is created and no program of
+# the copy is run. Executed, this variable makes the script stop instead of
+# building a copy.
+if [ "${SOHO_E2E_SCRIPTS_LIB:-0}" = 1 ]; then
+  # shellcheck disable=SC2317  # the exit is the fallback for a caller that runs
+  # it instead of sourcing it, where return has nowhere to go.
+  return 0 2>/dev/null || exit 0
+fi
 
 for tool in "$SHASUM" "$PLISTUTIL" "$DITTO" "$CODESIGN" "$PYTHON3"; do
   [ -x "$tool" ] || refuse "$tool is missing"
@@ -116,11 +290,11 @@ for p in "$root/.tmp" "$sandbox" "$app_dir" "$home_dir"; do
   fi
 done
 
-mkdir -p "$sandbox"
+make_dir "$sandbox" "the sandbox"
 sandbox_canon=$(canon "$sandbox") || refuse "the sandbox cannot be resolved: $sandbox"
 [ "$sandbox_canon" = "$expected_sandbox" ] || refuse "$sandbox resolves to $sandbox_canon, not $expected_sandbox"
 
-mkdir -p "$home_dir"
+make_dir "$home_dir" "the home directory"
 refuse_escape "$app_dir" "the app directory"
 refuse_escape "$home_dir" "the home directory"
 
@@ -141,29 +315,8 @@ fi
 # engine also refuses to launch a bundle whose id is not the one it was told to
 # launch, so the identity is repaired and checked on every prepare: a copy left
 # behind by an interrupted run can carry the source's id at the same version.
-refuse_escape "$copy" "the app copy"
 info_plist="$copy/Contents/Info.plist"
-version=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$source_app/Contents/Info.plist")
-built=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$info_plist" 2>/dev/null || true)
-if [ ! -d "$copy" ] || [ "$version" != "$built" ]; then
-  rm -rf "$copy"
-  "$DITTO" "$source_app" "$copy"
-fi
-id_built=$("$PLISTUTIL" -extract CFBundleIdentifier raw "$info_plist" 2>/dev/null || true)
-name_built=$("$PLISTUTIL" -extract CFBundleName raw "$info_plist" 2>/dev/null || true)
-if [ "$id_built" != dev.herdr.app.e2e ] || [ "$name_built" != HerdrE2E ]; then
-  echo "prepare: repairing the copy's identity, $id_built/$name_built -> dev.herdr.app.e2e/HerdrE2E"
-  "$PLISTUTIL" -replace CFBundleIdentifier -string dev.herdr.app.e2e "$info_plist"
-  "$PLISTUTIL" -replace CFBundleName -string HerdrE2E "$info_plist"
-fi
-id_now=$("$PLISTUTIL" -extract CFBundleIdentifier raw "$info_plist" 2>/dev/null || true)
-name_now=$("$PLISTUTIL" -extract CFBundleName raw "$info_plist" 2>/dev/null || true)
-if [ "$id_now" != dev.herdr.app.e2e ] || [ "$name_now" != HerdrE2E ]; then
-  refuse "the copy's identity is $id_now/$name_now, not dev.herdr.app.e2e/HerdrE2E"
-fi
-
-refuse_escape "$copy/Contents" "the bundle's Contents"
-refuse_escape "$macos_dir" "the bundle's MacOS directory"
+repair_copy_identity
 
 # One line per file, "<sha256>  <path relative to the folder>", sorted, so two
 # folders can be compared for identity. A symlink anywhere in the tree is
@@ -198,7 +351,7 @@ if [ -d "$mod_dest" ] && [ "$(mod_manifest "$mod_dest")" = "$src_manifest" ]; th
   echo "prepare: mod soho-team is already installed at $mod_dest"
 else
   refuse_escape "$mod_dest" "the installed mod"
-  mkdir -p "$mods_dir"
+  make_dir "$mods_dir" "the mods directory"
   rm -rf "$mod_dest"
   "$DITTO" "$mod_src" "$mod_dest"
   count=$(printf '%s\n' "$src_manifest" | /usr/bin/wc -l | /usr/bin/tr -d ' ')
@@ -209,65 +362,25 @@ fi
 # state carries no frame.welcomed, the key the sheet records when it is
 # finished or skipped (frame/welcome/main.js, done()). Pre-seed that key with
 # the value the sheet's own skip path writes, so every launch of the copy
-# starts past the sheet; a home that already carries the key keeps it.
+# starts past the sheet; a home that already carries the key keeps it, and a
+# state that is not a JSON object is refused instead of replaced.
 shared_json="$config_dir/shared.json"
-mkdir -p "$config_dir"
-if [ -f "$shared_json" ] && "$PYTHON3" -c 'import json, sys; sys.exit(0 if "frame.welcomed" in json.load(open(sys.argv[1])) else 1)' "$shared_json" 2>/dev/null; then
-  echo "prepare: frame.welcomed is already set in $shared_json"
-else
-  "$PYTHON3" - "$shared_json" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-try:
-    with open(path) as fh:
-        data = json.load(fh)
-    if not isinstance(data, dict):
-        data = {}
-except (OSError, ValueError):
-    data = {}
-data.setdefault('frame.welcomed', 'skipped')
-tmp = path + '.prepare-tmp'
-with open(tmp, 'w') as fh:
-    json.dump(data, fh)
-os.replace(tmp, path)
-PY
-  echo "prepare: seeded frame.welcomed=skipped in $shared_json"
-fi
+seed_shared_state
 
 # The engine puts -ApplePersistenceIgnoreState YES first in every launch and
 # Herdr exits on an unknown argument, so the copy's executable is a shim that
 # drops that pair and execs the real binary, keeping the pid the engine tracks.
+#
+# Both are contained before the move: a link at either one would move, or
+# replace, a file of somebody else's.
+refuse_escape "$macos_dir/Herdr" "the shim"
+refuse_escape "$macos_dir/Herdr.real" "the real binary"
 if [ ! -L "$macos_dir/Herdr.real" ] && [ ! -e "$macos_dir/Herdr.real" ]; then
-  mv "$macos_dir/Herdr" "$macos_dir/Herdr.real"
+  mv "$macos_dir/Herdr" "$macos_dir/Herdr.real" || refuse "the real binary cannot be moved: $macos_dir/Herdr"
 fi
 if [ ! -x "$macos_dir/Herdr.real" ]; then
   refuse "$macos_dir/Herdr.real is missing or not executable"
 fi
-refuse_escape "$macos_dir/Herdr" "the shim"
-refuse_escape "$macos_dir/Herdr.real" "the real binary"
-
-# Rewritten whenever the shim is missing or is not the one this script writes.
-# It is written to a temporary file in the same directory and renamed, so the
-# executable path is never a partially written file and never a link.
-if [ ! -f "$macos_dir/Herdr" ] || ! head -1 "$macos_dir/Herdr" | grep -qx '#!/bin/bash'; then
-  shim=$(/usr/bin/mktemp "$macos_dir/.Herdr.shim.XXXXXX")
-  cat > "$shim" <<'SHIM'
-#!/bin/bash
-# Test copy only: drop the engine's -ApplePersistenceIgnoreState pair and
-# forward every other argument unchanged. exec keeps the pid.
-here=$(dirname "$0")
-out=()
-skip=0
-for arg in "$@"; do
-  if [ "$skip" = 1 ]; then skip=0; continue; fi
-  if [ "$arg" = "-ApplePersistenceIgnoreState" ]; then skip=1; continue; fi
-  out+=("$arg")
-done
-exec "$here/Herdr.real" "${out[@]}"
-SHIM
-  chmod +x "$shim"
-  mv -f "$shim" "$macos_dir/Herdr"
-fi
-chmod +x "$macos_dir/Herdr"
+ensure_shim
 
 "$CODESIGN" --force --deep --sign - "$copy"
