@@ -40,15 +40,19 @@
 //     as the stage-1 roster fake did.
 //   - kill <addr> --json: the finished record, exit 0; a live recorded
 //     terminal's program is signalled and the answer waits for its supervisor
-//     to finish — the record marked finished and the exit note written — so
-//     the call never returns while the program may still run, as the real hc
-//     does. rm <addr> --json: the record removed, exit 0, and only once its
-//     supervisor finished (the record marked finished, the note down); a
-//     target with no record answers exit 3 (no record left), which is how
-//     Close reports a removed terminal.
+//     to finish — the record marked finished, the exit note written and the
+//     supervisor's process itself gone — so the call never returns while the
+//     program may still run, as the real hc does. rm <addr> --json: the
+//     record removed, exit 0, and only once its supervisor finished and its
+//     process exited (the record marked finished, the note down, the
+//     supervisor's hold on its identity released); a target with no record
+//     answers exit 3 (no record left), which is how Close reports a removed
+//     terminal.
 //   - supervise <coreDir> <name>: internal — started by the fake itself
 //     (never by soho) to run one wake-shaped terminal.run program to its
-//     end and keep its record, output and exit note.
+//     end and keep its record, output and exit note. It holds the terminal's
+//     lock file for its whole life, so kill and rm answer only once it is
+//     truly gone.
 //
 // Anything else exits 65 with {"error":{"kind":"fakehc-unexpected",...}} on
 // stderr, the shape the soho client decodes (internal/hc Error).
@@ -69,11 +73,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -84,11 +86,12 @@ const sessionLabel = "soho.session"
 const session = "tear-fake-session"
 
 // supervisorFinishWait bounds how long kill and rm wait for a supervisor to
-// finish — the record marked finished and the exit note written — before
-// answering. It stays under the hc client's 30 s default call timeout
-// (internal/hcbackend hcTimeoutDefault), so the fake's own bound always
-// answers first, and it is far beyond any real supervisor end: a signalled
-// child dies at once and the supervisor writes its markers right after.
+// finish — the record marked finished, the exit note written and the
+// supervisor's process itself gone — before answering. It stays under the hc
+// client's 30 s default call timeout (internal/hcbackend hcTimeoutDefault),
+// so the fake's own bound always answers first, and it is far beyond any
+// real supervisor end: a signalled child dies at once and the supervisor
+// writes its markers and exits right after.
 const supervisorFinishWait = 20 * time.Second
 
 func main() {
@@ -247,6 +250,28 @@ func launchPath(dir, name string) string  { return filepath.Join(dir, "launches"
 // the closer kills both, by the pids the fake wrote for them.
 func supervisorPath(dir, name string) string { return filepath.Join(dir, "terminals", name+".sup") }
 
+// supervisorLockPath is the lock file the supervisor of one terminal holds
+// for its whole life (the Unix flock of proc_unix.go; the Windows half reads
+// the sidecar pid instead): kill and rm answer only once it is free, so the
+// record and the sidecar never leave out from under a live supervisor.
+func supervisorLockPath(dir, name string) string {
+	return filepath.Join(dir, "terminals", name+".sup.lock")
+}
+
+// sidecarPid reads the supervisor pid the sidecar names, or 0 when there is
+// none to read.
+func sidecarPid(dir, name string) int {
+	data, err := os.ReadFile(supervisorPath(dir, name))
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return 0
+	}
+	return pid
+}
+
 // noteExists reports whether the exit note of one terminal is down.
 func noteExists(dir, name string) bool {
 	_, err := os.Stat(notePath(dir, name))
@@ -255,19 +280,21 @@ func noteExists(dir, name string) bool {
 
 // waitSupervisorFinished blocks until the record of name is no longer live
 // and its exit note is down — the supervisor's own end markers, which it
-// writes in that order — or the bound passes; it reports whether the
-// supervisor finished. A record that vanished counts as finished: nothing is
-// left to wait for. kill and rm answer only then, as the real hc leaves the
-// program ended and the record proven when its call returns.
+// writes in that order — AND the supervisor's process itself is gone: the
+// markers answer while the supervisor may still be finishing (preempted
+// after the record write), so the answer waits for the identity the
+// supervisor holds until exit to be released too (supervisorSettled, per
+// platform). A record that vanished with no identity left counts as finished:
+// nothing is left to wait for. kill and rm answer only then, as the real hc
+// leaves the program ended and the record proven when its call returns.
 func waitSupervisorFinished(dir, name string) bool {
 	deadline := time.Now().Add(supervisorFinishWait)
 	for {
 		rec, ok := readRecord(dir, name)
-		if !ok {
-			return true
-		}
-		if rec.State != "live" && noteExists(dir, name) {
-			return true
+		if !ok || (rec.State != "live" && noteExists(dir, name)) {
+			if supervisorSettled(dir, name) {
+				return true
+			}
 		}
 		if time.Now().After(deadline) {
 			return false
@@ -295,7 +322,7 @@ func signalRecordedChild(dir, name string, pid int) {
 		return
 	}
 	if proc, err := os.FindProcess(pid); err == nil {
-		_ = proc.Signal(syscall.SIGKILL)
+		_ = signalRecordedProcess(proc)
 	}
 }
 
@@ -448,9 +475,10 @@ func list(args []string) int {
 
 // kill answers `hc kill <addr> --json` with the finished record, exit 0; a
 // live recorded terminal's program is signalled and the answer waits for its
-// supervisor to finish — the record marked finished and the exit note
-// written — so the call never returns while the program may still run, as
-// the real hc does. Every other kill argv is unplanned.
+// supervisor to finish — the record marked finished, the exit note written
+// and the supervisor's process itself gone — so the call never returns while
+// the program may still run, as the real hc does. Every other kill argv is
+// unplanned.
 func kill(args []string) int {
 	if !plannedTarget(args) {
 		unexpected(append([]string{"kill"}, args...))
@@ -470,9 +498,10 @@ func kill(args []string) int {
 // remove answers `hc rm <addr> --json`: the record removed with exit 0, and
 // exit 3 (not found) when the fake core holds no such terminal — the answer
 // Close reads as "already gone", exactly as the stage-1 fake answered it. A
-// live record leaves only once its supervisor finished — the program ended
-// and the exit note down — so rm never removes the record out from under a
-// live supervisor.
+// live record leaves only once its supervisor finished AND its process
+// exited — the program ended, the note down and the supervisor's hold on its
+// identity released — so rm never removes the record out from under a live
+// supervisor.
 func remove(args []string) int {
 	dir := coreDir()
 	if dir == "" {
@@ -492,6 +521,7 @@ func remove(args []string) int {
 	}
 	_ = os.Remove(launchPath(dir, args[0]))
 	_ = os.Remove(supervisorPath(dir, args[0]))
+	_ = os.Remove(supervisorLockPath(dir, args[0]))
 	fmt.Println(fmt.Sprintf("{\"address\":%q,\"state\":\"finished\",\"removed\":true}", args[0]))
 	return 0
 }
@@ -655,29 +685,27 @@ func terminalRun(id json.Number, params map[string]any) string {
 	return address()
 }
 
-// detachedAttr returns the process-attribute that starts a command in its
-// own session (Unix), or nil where the platform has no such field: the
-// field is set through reflection so one source builds on every platform.
-func detachedAttr() *syscall.SysProcAttr {
-	attr := &syscall.SysProcAttr{}
-	field := reflect.ValueOf(attr).Elem().FieldByName("Setsid")
-	if !field.IsValid() || !field.CanSet() {
-		return nil
-	}
-	field.SetBool(true)
-	return attr
-}
-
-// supervise runs one wake-shaped terminal.run program to its end: it starts
-// the launch request's program as its own child, captures the output, and
-// when the program ends writes the exit code and the note first and only
-// then marks the record finished, so a finished record always has its
-// evidence. The record's pid becomes the child's own once it has started.
+// supervise runs one wake-shaped terminal.run program to its end: it holds
+// the terminal's lock for its whole life — kill and rm answer only once this
+// process is gone, by any path — starts the launch request's program as its
+// own child, captures the output, and when the program ends writes the exit
+// code and the note first and only then marks the record finished, so a
+// finished record always has its evidence. The record's pid becomes the
+// child's own once it has started.
 func supervise(args []string) int {
 	if len(args) != 2 || !target(args[1]) {
 		unexpected(append([]string{"supervise"}, args...))
 	}
 	dir, name := args[0], args[1]
+	// The identity comes first: the lock is held from the first instruction
+	// to the last, so every exit path — clean, error or signal — releases it
+	// only with the process itself.
+	release, err := holdSupervisorLock(dir, name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fakehc supervise: cannot hold its lock for %q: %v\n", name, err)
+		return 1
+	}
+	defer release()
 	data, err := os.ReadFile(launchPath(dir, name))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fakehc supervise: no launch request for %q: %v\n", name, err)

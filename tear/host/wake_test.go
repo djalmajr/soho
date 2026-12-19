@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -84,7 +83,7 @@ func itoa(n int) string { return strconv.Itoa(n) }
 // not-found exit.
 func TestFakehcWakeChildLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here")
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
 	}
 	bin := buildFakehc(t)
 	log := filepath.Join(t.TempDir(), "fakehc.log")
@@ -758,6 +757,21 @@ func TestTrialEnvScrubbedOfSessionOverrides(t *testing.T) {
 	}
 }
 
+// supervisorSidecarPid reads the supervisor pid the fake core's sidecar
+// names for one terminal, failing the test when there is none to read.
+func supervisorSidecarPid(t *testing.T, core, name string) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(core, "terminals", name+".sup"))
+	if err != nil {
+		t.Fatalf("no supervisor sidecar for %s: %v", name, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("supervisor sidecar for %s = %q", name, data)
+	}
+	return pid
+}
+
 // TestFakehcKillWaitsForSupervisor holds F2.1: kill answers only once the
 // supervisor finished — the record marked finished and the exit note written
 // — so Close's rm never runs while the program may still live. The child is
@@ -765,7 +779,7 @@ func TestTrialEnvScrubbedOfSessionOverrides(t *testing.T) {
 // live and the supervisor still running.
 func TestFakehcKillWaitsForSupervisor(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here")
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
 	}
 	bin := buildFakehc(t)
 	log := filepath.Join(t.TempDir(), "fakehc.log")
@@ -794,17 +808,40 @@ func TestFakehcKillWaitsForSupervisor(t *testing.T) {
 		t.Fatalf("kill answered with no exit note: %v", err)
 	}
 	// The supervisor process itself is gone once the record is finished.
-	supData, err := os.ReadFile(filepath.Join(core, "terminals", "wake-w0.sup"))
-	if err != nil {
-		t.Fatalf("no supervisor sidecar: %v", err)
+	supPid := supervisorSidecarPid(t, core, "wake-w0")
+	waitFor(t, "the supervisor to exit", func() bool { return !processAlive(supPid) })
+}
+
+// TestFakehcKillWaitsForSupervisorProcess holds F2.1 at the process level:
+// the check is immediate, not a bounded wait — when kill answers, the
+// supervisor pid the sidecar named is already out of the process table, so
+// no wait of the caller's can precede the supervisor's end. A kill that
+// answered on the record's markers alone would leave the process alive here.
+func TestFakehcKillWaitsForSupervisorProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
 	}
-	supPid, err := strconv.Atoi(strings.TrimSpace(string(supData)))
-	if err != nil || supPid <= 0 {
-		t.Fatalf("supervisor sidecar = %q", supData)
+	bin := buildFakehc(t)
+	log := filepath.Join(t.TempDir(), "fakehc.log")
+	core := t.TempDir()
+	argv := []string{"/bin/sh", "-c", "echo child-ran; sleep 30"}
+	stdin := connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", wakeRunParamsRaw(t, "wake-w0", argv))
+	code, _, _ := runFakehcCore(t, bin, log, core, stdin, "connect", "--json")
+	if code != 0 {
+		t.Fatalf("connect exited %d", code)
 	}
-	waitFor(t, "the supervisor to exit", func() bool {
-		return syscall.Kill(supPid, 0) != nil
+	waitFor(t, "the child's output", func() bool {
+		data, err := os.ReadFile(filepath.Join(core, "terminals", "wake-w0.out"))
+		return err == nil && strings.Contains(string(data), "child-ran")
 	})
+	supPid := supervisorSidecarPid(t, core, "wake-w0")
+	code, stdout, _ := runFakehcCore(t, bin, log, core, "", "kill", "wake-w0", "--json")
+	if code != 0 || !strings.Contains(stdout, `"state":"finished"`) {
+		t.Fatalf("kill exited %d stdout %q", code, stdout)
+	}
+	if processAlive(supPid) {
+		t.Fatalf("kill answered while the supervisor (pid %d) was still alive: the record's markers answered in the process's place", supPid)
+	}
 }
 
 // TestFakehcRmWaitsForSupervisor holds F2.2: rm alone on a live record
@@ -814,7 +851,7 @@ func TestFakehcKillWaitsForSupervisor(t *testing.T) {
 // yet written.
 func TestFakehcRmWaitsForSupervisor(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here")
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
 	}
 	bin := buildFakehc(t)
 	log := filepath.Join(t.TempDir(), "fakehc.log")
@@ -845,6 +882,81 @@ func TestFakehcRmWaitsForSupervisor(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(core, "terminals", "wake-w0.exit")); err != nil {
 		t.Fatalf("rm removed the record before the supervisor finished: no exit code (%v)", err)
 	}
+}
+
+// TestFakehcRmWaitsForSupervisorProcess holds F2.2 at the process level: rm
+// alone on a live record removes the record and the supervisor's identity
+// only once the supervisor's process itself is gone — the child ends on its
+// own and the exit evidence is down. Without the wait, rm removes the record
+// and the sidecar while the supervisor still runs after its finished record,
+// and the closer has no pid left to signal.
+func TestFakehcRmWaitsForSupervisorProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
+	}
+	bin := buildFakehc(t)
+	log := filepath.Join(t.TempDir(), "fakehc.log")
+	core := t.TempDir()
+	argv := []string{"/bin/sh", "-c", "echo child-ran; sleep 3"}
+	stdin := connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", wakeRunParamsRaw(t, "wake-w0", argv))
+	code, _, _ := runFakehcCore(t, bin, log, core, stdin, "connect", "--json")
+	if code != 0 {
+		t.Fatalf("connect exited %d", code)
+	}
+	waitFor(t, "the child's output", func() bool {
+		data, err := os.ReadFile(filepath.Join(core, "terminals", "wake-w0.out"))
+		return err == nil && strings.Contains(string(data), "child-ran")
+	})
+	// The supervisor's identity, read before rm removes it.
+	supPid := supervisorSidecarPid(t, core, "wake-w0")
+	// rm while the child still lives (it sleeps three seconds): it must
+	// block until the supervisor's process is gone, then remove the record.
+	code, _, _ = runFakehcCore(t, bin, log, core, "", "rm", "wake-w0", "--json")
+	if code != 0 {
+		t.Fatalf("rm exited %d, want 0", code)
+	}
+	if _, ok := coreRecordOf(core, "wake-w0"); ok {
+		t.Fatal("the record survived rm")
+	}
+	if processAlive(supPid) {
+		t.Fatalf("rm answered while the supervisor (pid %d) was still alive: the record left out from under a live supervisor", supPid)
+	}
+}
+
+// TestCloseEndsLiveWakeChildren holds F2.3 at the trial level: a close over
+// a live wake child ends the child and its supervisor — nothing outlives
+// close, and the pids close signals are the ones the core named for the live
+// record. The child carries a thirty-second bound of its own — far beyond
+// the wait's fifteen — so a close that signalled nothing fails here instead
+// of passing on the child's own timeout, and even a failed close leaves no
+// process behind the test.
+func TestCloseEndsLiveWakeChildren(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
+	}
+	bin := buildFakehc(t)
+	log := filepath.Join(t.TempDir(), "fakehc.log")
+	core := t.TempDir()
+	argv := []string{"/bin/sh", "-c", "echo child-ran; sleep 30"}
+	stdin := connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", wakeRunParamsRaw(t, "wake-w0", argv))
+	code, _, _ := runFakehcCore(t, bin, log, core, stdin, "connect", "--json")
+	if code != 0 {
+		t.Fatalf("connect exited %d", code)
+	}
+	waitFor(t, "the child's output", func() bool {
+		data, err := os.ReadFile(filepath.Join(core, "terminals", "wake-w0.out"))
+		return err == nil && strings.Contains(string(data), "child-ran")
+	})
+	rec, ok := coreRecordOf(core, "wake-w0")
+	if !ok || rec.State != "live" || rec.Pid <= 0 {
+		t.Fatalf("record = %+v ok=%v, want a live record with its child's pid", rec, ok)
+	}
+	supPid := supervisorSidecarPid(t, core, "wake-w0")
+	h := &host{}
+	h.trial = &trial{coreDir: core}
+	h.closeTrial()
+	waitFor(t, "the wake child to end at close", func() bool { return !processAlive(rec.Pid) })
+	waitFor(t, "the supervisor to end at close", func() bool { return !processAlive(supPid) })
 }
 
 // TestWakeChoicesOfferAddForUnwatchedAndCrossCallerArm holds F3.1 and F3.2
