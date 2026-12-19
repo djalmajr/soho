@@ -42,54 +42,95 @@ const (
 const soh769Report = "$ROOT/state/ws/reports/worker-20260929T000000.md"
 
 // soh769Normalize folds one dispatch JSON line into the comparison form
-// the goldens carry (SOH-806): the line is parsed as JSON — the product
-// JSON-escapes the fixture root's backslashes on Windows — every string is
-// read as its decoded value, path separators are folded with
-// filepath.ToSlash, and the root's slash form is replaced by the goldens'
-// $ROOT. The same golden then compares on every platform, against parsed
-// fields rather than raw slash bytes.
+// the goldens carry (SOH-806). The baseline replaced the fixture root
+// with $ROOT in the raw line, and the comparison stays byte for byte
+// outside the root's path strings: no scalar is parsed or respelled, so
+// a line differing from the golden only in number spelling fails, and
+// the Windows port is text folding only — inside a string that carries
+// the root, the product's JSON-escaped backslash separators fold to
+// slashes and the root alone becomes $ROOT as the baseline did.
 func soh769Normalize(t *testing.T, root, out string) string {
 	t.Helper()
 	trimmed := strings.TrimSpace(out)
-	value, err := jsonjs.Parse([]byte(trimmed))
-	if err != nil {
-		t.Fatalf("dispatch line %q does not parse as JSON: %v", trimmed, err)
-	}
-	rooted := filepath.ToSlash(root)
-	if !strings.HasSuffix(rooted, "/") {
-		rooted += "/"
-	}
-	return jsonjs.Stringify(soh769Canonical(t, value, rooted))
+	return soh769FoldRootPaths(trimmed, soh769RootVariants(root))
 }
 
-// soh769Canonical returns value with every string under it folded to its
-// filepath.ToSlash form and the rootPrefix replaced by "$ROOT/"; objects
-// keep their key order and the other JSON scalars pass through unchanged.
-func soh769Canonical(t *testing.T, value any, rootPrefix string) any {
-	t.Helper()
-	switch v := value.(type) {
-	case string:
-		s := filepath.ToSlash(v)
-		if rest, ok := strings.CutPrefix(s, rootPrefix); ok {
-			return "$ROOT/" + rest
-		}
-		return s
-	case *jsonjs.Object:
-		obj := jsonjs.O()
-		for _, key := range v.Keys() {
-			item, _ := v.Get(key)
-			obj.Set(key, soh769Canonical(t, item, rootPrefix))
-		}
-		return obj
-	case []any:
-		list := make([]any, len(v))
-		for i, item := range v {
-			list[i] = soh769Canonical(t, item, rootPrefix)
-		}
-		return list
-	default:
-		return value
+// soh769RootVariants returns the root in the two forms a JSON line
+// carries it, slash form first and the JSON-escaped backslash form
+// second (the same string on POSIX, deduplicated): trailing separators
+// trimmed, so the root alone still matches.
+func soh769RootVariants(root string) []string {
+	slash := strings.ReplaceAll(filepath.ToSlash(root), "\\", "/")
+	slash = strings.TrimRight(slash, "/\\")
+	if slash == "" {
+		return nil
 	}
+	escaped := strings.ReplaceAll(slash, "/", `\\`)
+	if escaped == slash {
+		return []string{slash}
+	}
+	return []string{slash, escaped}
+}
+
+// soh769FoldRootPaths folds the root's paths inside one raw dispatch
+// line: inside a JSON string, an occurrence of one of the variants that
+// ends the line, is followed by a separator or ends the string becomes
+// $ROOT, and the rest of that string — the path's remaining escaped
+// Windows separators — folds to slashes. Every other string and every
+// byte outside the strings is copied byte for byte, escapes included.
+func soh769FoldRootPaths(line string, variants []string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	inString := false
+	path := false // inside a string, past a replaced root: fold its separators
+	for i := 0; i < len(line); {
+		c := line[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if c == '"' {
+			inString, path = false, false
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if path && c == '\\' && i+1 < len(line) && line[i+1] == '\\' {
+			b.WriteByte('/')
+			i += 2
+			continue
+		}
+		if !path {
+			for _, v := range variants {
+				if !strings.HasPrefix(line[i:], v) {
+					continue
+				}
+				next := i + len(v)
+				if next < len(line) && line[next] != '/' && line[next] != '\\' && line[next] != '"' {
+					continue // a sibling continues the root's name
+				}
+				b.WriteString("$ROOT")
+				path = true
+				i = next
+				break
+			}
+			if path {
+				continue
+			}
+		}
+		if c == '\\' && i+1 < len(line) {
+			b.WriteString(line[i : i+2]) // any other escape pair stays
+			i += 2
+			continue
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
 }
 
 // soh769RequireLine fails unless the normalized stdout is exactly want.
@@ -97,6 +138,109 @@ func soh769RequireLine(t *testing.T, root, out, want, path string) {
 	t.Helper()
 	if got := soh769Normalize(t, root, out); got != want {
 		t.Fatalf("%s JSON line=%s, want %s", path, got, want)
+	}
+}
+
+// TestSoh769NormalizeKeepsScalarSpelling is the F1.1 guard (SOH-806
+// correction round): the comparison is byte for byte outside the root's
+// path strings, so a line whose number differs from the golden only in
+// spelling — 2.0, 2e0 or 2.00 for the golden's 2 — does not normalize to
+// the golden and fails the comparison soh769RequireLine makes.
+func TestSoh769NormalizeKeepsScalarSpelling(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "fixture root")
+	line := `{"wait_status":"done","agent":"worker","env":2,"report":"` + filepath.ToSlash(root) + `/state/ws/reports/w.md"}`
+	want := `{"wait_status":"done","agent":"worker","env":2,"report":"$ROOT/state/ws/reports/w.md"}`
+	if got := soh769Normalize(t, root, line); got != want {
+		t.Fatalf("normalized=%s, want %s", got, want)
+	}
+	for _, spelling := range []string{"2.0", "2e0", "2.00"} {
+		variant := strings.Replace(line, `"env":2,`, `"env":`+spelling+`,`, 1)
+		if variant == line {
+			t.Fatalf("the fixture never carried the env scalar: %s", line)
+		}
+		if got := soh769Normalize(t, root, variant); got == want {
+			t.Fatalf("env %s equalized the golden's 2: %s", spelling, got)
+		}
+	}
+}
+
+// TestSoh769NormalizeRootBoundary is the F1.2 guard: the root alone and
+// the root as a path prefix both become $ROOT (the baseline replaced
+// both), and a sibling whose name merely starts with the root's stays
+// byte for byte.
+func TestSoh769NormalizeRootBoundary(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "root")
+	slash := filepath.ToSlash(root)
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			name: "root alone",
+			in:   `{"report":"` + slash + `"}`,
+			want: `{"report":"$ROOT"}`,
+		},
+		{
+			name: "root as prefix",
+			in:   `{"report":"` + slash + `/state/ws/reports/w.md"}`,
+			want: `{"report":"$ROOT/state/ws/reports/w.md"}`,
+		},
+		{
+			name: "root twice on one line",
+			in:   `{"report":"` + slash + `/a.md","duplicate_of":"` + slash + `/b.md"}`,
+			want: `{"report":"$ROOT/a.md","duplicate_of":"$ROOT/b.md"}`,
+		},
+		{
+			name: "sibling directory",
+			in:   `{"report":"` + slash + `2/state/w.md"}`,
+			want: `{"report":"` + slash + `2/state/w.md"}`,
+		},
+		{
+			name: "sibling name",
+			in:   `{"report":"` + slash + `rootx.md"}`,
+			want: `{"report":"` + slash + `rootx.md"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := soh769Normalize(t, root, tc.in); got != tc.want {
+				t.Fatalf("normalized=%s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSoh769NormalizeFoldsWindowsSeparators is the F1.3 guard: a
+// Windows fixture root and the product's JSON-escaped backslash paths
+// fold to the goldens' slash form on any host — the root alone included
+// — while a backslash sibling of the root keeps its own name and an
+// escaped backslash outside a root path stays byte for byte.
+func TestSoh769NormalizeFoldsWindowsSeparators(t *testing.T) {
+	root := `C:\Users\w\AppData\Local\Temp\soh806\fixture root`
+	escaped := `C:\\Users\\w\\AppData\\Local\\Temp\\soh806\\fixture root`
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			name: "backslash child path",
+			in:   `{"report":"` + escaped + `\\state\\ws\\reports\\w.md"}`,
+			want: `{"report":"$ROOT/state/ws/reports/w.md"}`,
+		},
+		{
+			name: "backslash root alone",
+			in:   `{"report":"` + escaped + `"}`,
+			want: `{"report":"$ROOT"}`,
+		},
+		{
+			name: "backslash sibling keeps its bytes",
+			in:   `{"report":"` + escaped + `2\\state\\w.md"}`,
+			want: `{"report":"` + escaped + `2\\state\\w.md"}`,
+		},
+		{
+			name: "escapes outside a root path stay",
+			in:   `{"raw":"a\\b","report":"` + escaped + `/x.md","note":"say \"hi\""}`,
+			want: `{"raw":"a\\b","report":"$ROOT/x.md","note":"say \"hi\""}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := soh769Normalize(t, root, tc.in); got != tc.want {
+				t.Fatalf("normalized=%s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
