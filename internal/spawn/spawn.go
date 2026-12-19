@@ -1219,6 +1219,12 @@ type spawnOptions struct {
 	// worker's PATH at exec; nil when the key is absent or not applied (the
 	// legacy transport and Windows warn instead).
 	pathPrepend []string
+	// workerEnv is the resolved worker.env.<NAME> family (SOH-860): the
+	// environment entries the native Core backend merges into the worker's
+	// environment at exec, below the --env-from snapshot and the launch
+	// profile's overrides; nil when the family is absent or not applied (the
+	// legacy transport warns instead).
+	workerEnv map[string]string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1624,6 +1630,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// warning, reuse or terminal; the legacy transport and Windows warn once
 	// that the key is not applied.
 	o.pathPrepend = resolvePathPrepend(ctx, env, warn)
+	// SOH-860: worker.env.<NAME> entries reach the native worker's own
+	// environment at exec, without --env-from or --fresh. Resolved and
+	// validated here, before any warning, reuse or terminal; {repo_root}
+	// expands to the git top-level of the worker's cwd and refuses the spawn
+	// outside a repository; the legacy transport warns once that the family
+	// is not applied.
+	o.workerEnv = resolveWorkerEnv(ctx, env, o.cwd, warn)
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -3141,7 +3154,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, WorkerEnv: o.workerEnv, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
 		}

@@ -304,6 +304,19 @@ type Start struct {
 	// nothing. The legacy Herdr backend ignores it.
 	EnvFrom map[string]string
 
+	// WorkerEnv holds the environment entries worker.env.<NAME> resolved
+	// to (SOH-860): NAMEs the caller validated before any terminal exists
+	// — the portable identifier grammar, none reserved — with the
+	// {repo_root} placeholder already expanded to the repository root of
+	// the worker's cwd. The hc backend merges them into the child
+	// environment after the launch-profile validation saw the profile
+	// channel alone, as the base layer: an explicit --env-from name wins
+	// over the family and the launch profile's EnvOverrides win over both.
+	// Values never reach a warning or a JSON field; the name alone does.
+	// Empty adds nothing. The legacy Herdr backend ignores it; the caller
+	// warns there that the family is not applied. Windows applies it.
+	WorkerEnv map[string]string
+
 	// LoginShell is the absolute path of the user's login shell that the
 	// hc backend starts the worker through ("" for off, the worker started
 	// directly). With it set the backend runs

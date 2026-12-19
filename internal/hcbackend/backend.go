@@ -1981,13 +1981,19 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			}}
 		}
 	}
-	if start.EnvFrom != nil {
-		// SOH-785 (F1): the --env-from snapshot rides its own Start field.
-		// The profile validation above saw EnvOverrides alone, so the
-		// profile channel's proof stays intact; the merge now carries the
-		// snapshot into the child environment, and a name both carry keeps
-		// the profile's value. The copy never mutates either input map.
-		merged := make(map[string]string, len(envOverrides)+len(start.EnvFrom))
+	if len(start.WorkerEnv) > 0 || start.EnvFrom != nil {
+		// SOH-785 (F1) + SOH-860: the --env-from snapshot and the
+		// worker.env.<NAME> family ride their own Start fields. The profile
+		// validation above saw EnvOverrides alone, so the profile channel's
+		// proof stays intact; the merge now carries the family as the base
+		// layer, the snapshot above it and the launch profile's overrides
+		// above both, so an explicit --env-from name wins over worker.env
+		// and the profile wins over both. The copy never mutates any input
+		// map.
+		merged := make(map[string]string, len(start.WorkerEnv)+len(start.EnvFrom)+len(envOverrides))
+		for name, value := range start.WorkerEnv {
+			merged[name] = value
+		}
 		for name, value := range start.EnvFrom {
 			merged[name] = value
 		}
