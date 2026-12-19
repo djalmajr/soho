@@ -7,8 +7,12 @@ package archtest
 //
 //  1. any package of ./cmd/soho's dependency closure (go list -e -deps
 //     ./cmd/soho) sits under the module's tear/ tree, or
-//  2. any non-test package outside tear/ imports a tear/ package (the
-//     Imports field — non-test imports only — of go list -e -json ./...).
+//  2. any non-test package outside tear/ imports a package under the
+//     module's tear/ tree — by import path or by the imported
+//     package's Dir, resolved through deps-inclusive go list data
+//     (SOH-856: a replace or a nested module can put tear/ code behind
+//     an import path the predicate does not match, and the Dir is
+//     what the build actually reads).
 //
 // The scan is only trustworthy when its data is (review F1, vacuous
 // gate), so the gate also refuses the data itself: a non-zero strict
@@ -122,6 +126,79 @@ func isTearImport(modulePath, imp string) bool {
 	return imp == root || strings.HasPrefix(imp, root+"/")
 }
 
+// modulePathOf reads the module's own path at root, not a constant
+// (risk marker [identity]): go list -m, cross-checked against the
+// module directive in go.mod.
+func modulePathOf(t *testing.T, root string) string {
+	t.Helper()
+	modulePath := strings.TrimSpace(string(goList(t, root, "list", "-m", "-f", "{{.Path}}")))
+	if modulePath == "" {
+		t.Fatal("go list -m printed no module path")
+	}
+	goMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	goModPath := ""
+	for _, line := range strings.Split(string(goMod), "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
+			goModPath = strings.TrimSpace(rest)
+			break
+		}
+	}
+	if goModPath == "" || goModPath != modulePath {
+		t.Fatalf("go.mod module %q and go list -m %q disagree or are empty", goModPath, modulePath)
+	}
+	return modulePath
+}
+
+// tearImportViolations runs the gate's product-import check against
+// root (SOH-856: refactored to take a root so the committed testdata
+// fixture module pins the replace case). Every non-test import of a
+// non-tear in-module package is refused when the import path matches
+// the tear predicate or resolves, through deps-inclusive go list data
+// (go list -e -deps -json ./...), to a package Dir under root's tear/
+// tree: a replace or a nested module can put tear/ code behind an
+// import path the predicate does not match. Packages with an empty
+// Dir are load errors, which the gate's error subtests reject; the
+// lookup here simply has no Dir to refuse on.
+func tearImportViolations(t *testing.T, root string) []string {
+	t.Helper()
+	modulePath := modulePathOf(t, root)
+	tearDir := filepath.Join(root, "tear")
+	listed := decodeGoList(t, goList(t, root, "list", "-e", "-deps", "-json", "./..."))
+	dirByPath := make(map[string]string, len(listed))
+	for _, p := range listed {
+		if p.ImportPath != "" && p.Dir != "" {
+			dirByPath[p.ImportPath] = p.Dir
+		}
+	}
+	isTear := func(p goListPackage) bool {
+		return isTearImport(modulePath, p.ImportPath) || (p.Dir != "" && underDir(p.Dir, tearDir))
+	}
+	scanned := 0
+	var violations []string
+	for _, p := range listed {
+		if p.ImportPath == "" || p.Dir == "" || !underDir(p.Dir, root) || isTear(p) {
+			continue // stdlib, dependencies and tear's own packages are not product importers
+		}
+		scanned++
+		for _, imp := range p.Imports {
+			if isTearImport(modulePath, imp) {
+				violations = append(violations, fmt.Sprintf("%s imports %s", p.ImportPath, imp))
+				continue
+			}
+			if dir, ok := dirByPath[imp]; ok && underDir(dir, tearDir) {
+				violations = append(violations, fmt.Sprintf("%s imports %s (dir %s)", p.ImportPath, imp, dir))
+			}
+		}
+	}
+	if scanned == 0 {
+		t.Fatal("go list -deps ./... listed no non-tear in-module packages: the import check would be vacuous")
+	}
+	return violations
+}
+
 // TestIsTearImport pins the boundary predicate both gates use: the root
 // tear package and its descendants are tear, a sibling with the same
 // prefix and other module paths are not.
@@ -157,27 +234,7 @@ func underDir(dir, parent string) bool {
 func TestTearBoundary(t *testing.T) {
 	root := moduleRoot(t)
 
-	// The module's own path, read from the module, not a constant
-	// (risk marker [identity]): go list -m -json, cross-checked against
-	// the module directive in go.mod.
-	modulePath := strings.TrimSpace(string(goList(t, root, "list", "-m", "-f", "{{.Path}}")))
-	if modulePath == "" {
-		t.Fatal("go list -m printed no module path")
-	}
-	goMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
-	if err != nil {
-		t.Fatalf("read go.mod: %v", err)
-	}
-	goModPath := ""
-	for _, line := range strings.Split(string(goMod), "\n") {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
-			goModPath = strings.TrimSpace(rest)
-			break
-		}
-	}
-	if goModPath == "" || goModPath != modulePath {
-		t.Fatalf("go.mod module %q and go list -m %q disagree or are empty", goModPath, modulePath)
-	}
+	modulePath := modulePathOf(t, root)
 	tearDir := filepath.Join(root, "tear")
 
 	// The two scans, once each: the product closure and the whole module.
@@ -309,24 +366,55 @@ func TestTearBoundary(t *testing.T) {
 	})
 
 	t.Run("product_packages_do_not_import_tear", func(t *testing.T) {
-		scanned := 0
-		var violations []string
-		for _, p := range modulePkgs {
-			if p.ImportPath == "" || isTear(p) {
-				continue // tear's own packages may import each other
-			}
-			scanned++
-			for _, imp := range p.Imports {
-				if isTearImport(modulePath, imp) {
-					violations = append(violations, fmt.Sprintf("%s imports %s", p.ImportPath, imp))
-				}
-			}
-		}
-		if scanned == 0 {
-			t.Fatal("go list ./... listed no non-tear packages: the import check would be vacuous")
-		}
+		violations := tearImportViolations(t, root)
 		if len(violations) > 0 {
-			t.Errorf("non-test packages outside tear/ import tear/ (%d packages scanned): %s; a _test.go import of tear/ is allowed and does not ship, a product import is not", scanned, strings.Join(violations, "; "))
+			t.Errorf("non-test packages outside tear/ import tear/ (%d violations): %s; a _test.go import of tear/ is allowed and does not ship, a product import is not", len(violations), strings.Join(violations, "; "))
 		}
 	})
+}
+
+// TestTearBoundaryReplaceFixture pins the replace case (SOH-856, F1.1)
+// through the same check the real gate runs: the fixture module's
+// product package app imports example.com/tearlib, which a replace
+// points at the nested tear/ module, so the import path matches no
+// tear predicate but the package Dir sits under the fixture root's
+// tear/ tree and the check must refuse it. The scan runs only inside
+// testdata, offline (GOPROXY=off, read-only module: the fixture has no
+// dependency outside its own tree).
+func TestTearBoundaryReplaceFixture(t *testing.T) {
+	root := tearFixtureRoot(t)
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOFLAGS", "-mod=readonly")
+	violations := tearImportViolations(t, root)
+	if len(violations) != 1 {
+		t.Fatalf("fixture violations = %v, want exactly the replaced import", violations)
+	}
+	if !strings.Contains(violations[0], "example.com/tearreplace/app imports example.com/tearlib") {
+		t.Errorf("violation %q does not name the replaced import example.com/tearlib", violations[0])
+	}
+}
+
+// TestTearBoundaryReplaceSiblingControl is the F1.3 control on the same
+// fixture: app also imports the tearx sibling, whose directory shares
+// the tear name prefix but is not under tear/, so the Dir lookup must
+// not refuse it while the replaced import is still reported.
+func TestTearBoundaryReplaceSiblingControl(t *testing.T) {
+	root := tearFixtureRoot(t)
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOFLAGS", "-mod=readonly")
+	violations := tearImportViolations(t, root)
+	if len(violations) != 1 || !strings.Contains(violations[0], "example.com/tearlib") {
+		t.Fatalf("fixture violations = %v, want only the replaced import", violations)
+	}
+	for _, v := range violations {
+		if strings.Contains(v, "tearx") {
+			t.Errorf("sibling tearx must not be refused, got %q", v)
+		}
+	}
+}
+
+// tearFixtureRoot is the committed fixture module of the replace case.
+func tearFixtureRoot(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(moduleRoot(t), "internal", "archtest", "testdata", "tearreplace")
 }
