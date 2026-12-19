@@ -186,30 +186,17 @@ func preflightSpawnJail(o *spawnOptions, kind string, profile kinds.LaunchProfil
 	if err != nil || !filepath.IsAbs(looked) {
 		refuseSpawnJail(jailExecutableMessage)
 	}
-	overrides := map[string]string(nil)
-	if o.envSnapshot != nil {
-		overrides = make(map[string]string, len(o.envSnapshot))
-		for name, value := range o.envSnapshot {
-			overrides[name] = value
-		}
-	}
-	// SOH-860 (F1): the worker.env family is the base layer of the child
-	// environment, and the jail admission binds that same merged view — a
-	// worker.env entry the final launch refuses (a name that pre-empts the
-	// session directory, a dropped forwarded name) must refuse in this
-	// preflight too, before reopen releases the old worker and before any
-	// reports/<name> staging. The family also rides the Start, the same
-	// value the final start carries.
-	if len(o.workerEnv) > 0 {
-		merged := make(map[string]string, len(o.workerEnv)+len(overrides))
-		for name, value := range o.workerEnv {
-			merged[name] = value
-		}
-		for name, value := range overrides {
-			merged[name] = value
-		}
-		overrides = merged
-	}
+	// SOH-860 (round 1 F1 + round 2 F1): the admission binds the same
+	// explicit channels the final start merges — the worker.env family,
+	// the --env-from snapshot and the launch-profile overrides, in the
+	// final start's order (a jailed launch carries no profile) — so a
+	// worker.env or --env-from entry the jail admission refuses (a name
+	// that pre-empts the session directory, a dropped forwarded name)
+	// refuses in this preflight too, before reopen releases the old worker
+	// and before any reports/<name> staging. The caller's environment is
+	// not an override and stays out of the view. The family also rides the
+	// Start, the same value the final start carries.
+	overrides := preSpawnEnvOverrides(o)
 	start := transport.Start{
 		Kind:         kind,
 		Cwd:          o.cwd,

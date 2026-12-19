@@ -16,10 +16,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
@@ -661,22 +663,180 @@ func TestWorkerEnvPiKeySeesTheFamily(t *testing.T) {
 	}
 }
 
-// TestWorkerEnvOverlayPrecedence pins the shared reader helper: the family
-// overlays the caller's environment (a name both carry keeps the family's
-// value, the caller's map is never mutated), and an absent family returns
-// the caller's environment byte for byte.
-func TestWorkerEnvOverlayPrecedence(t *testing.T) {
+// TestWorkerEnvPreSpawnEnvPrecedence pins the single effective-environment
+// builder (SOH-860 round 2): the caller's environment, then the family,
+// then the --env-from snapshot, then the launch-profile overrides — the
+// final start's exact order. The overrides view keeps the caller's
+// environment out (the jail admission and the exec request carry only the
+// explicit channels), and an absent family leaves the caller's environment
+// byte for byte.
+func TestWorkerEnvPreSpawnEnvPrecedence(t *testing.T) {
+	// Mutations: family above the snapshot flips SNAP; profile below the
+	// snapshot flips SHARED; a caller key leaking into the overrides view
+	// breaks the jail-admission parity.
 	base := platform.Env{"SHARED": "caller", "CALLER_ONLY": "caller"}
-	overlay := workerEnvOverlay(base, map[string]string{"SHARED": "family", "FAMILY_ONLY": "family"})
-	if overlay["SHARED"] != "family" || overlay["FAMILY_ONLY"] != "family" || overlay["CALLER_ONLY"] != "caller" {
-		t.Fatalf("overlay=%v, want the family over the caller's", overlay)
+	o := spawnOptions{
+		workerEnv:     map[string]string{"SHARED": "family", "FAMILY_ONLY": "family", "SNAP": "family"},
+		envSnapshot:   map[string]string{"SHARED": "snapshot", "SNAP": "snapshot"},
+		launchProfile: kinds.LaunchProfile{EnvOverrides: map[string]string{"SHARED": "profile", "PROF_ONLY": "profile"}},
+	}
+	eff := effectivePreSpawnEnv(base, &o)
+	want := platform.Env{"SHARED": "profile", "CALLER_ONLY": "caller", "FAMILY_ONLY": "family", "SNAP": "snapshot", "PROF_ONLY": "profile"}
+	if !reflect.DeepEqual(eff, want) {
+		t.Fatalf("effective=%v, want %v", eff, want)
 	}
 	if base["SHARED"] != "caller" || len(base) != 2 {
 		t.Fatalf("the caller's environment was mutated: %v", base)
 	}
-	if got := workerEnvOverlay(base, nil); len(got) != 2 || got["SHARED"] != "caller" {
-		t.Fatalf("absent family changed the environment: %v", got)
+	layers := preSpawnEnvOverrides(&o)
+	if layers["SHARED"] != "profile" || layers["SNAP"] != "snapshot" {
+		t.Fatalf("overrides=%v, want the channels in the final order", layers)
 	}
+	if _, leaked := layers["CALLER_ONLY"]; leaked {
+		t.Fatalf("the caller's environment leaked into the overrides view: %v", layers)
+	}
+	bare := spawnOptions{}
+	if got := effectivePreSpawnEnv(base, &bare); len(got) != 2 || got["SHARED"] != "caller" {
+		t.Fatalf("absent channels changed the environment: %v", got)
+	}
+	if got := preSpawnEnvOverrides(&bare); got != nil {
+		t.Fatalf("absent channels produced overrides: %v", got)
+	}
+}
+
+// TestWorkerEnvPiReadersPreferSnapshotOverFamily is E1 (round 2, F1): with
+// family and snapshot different, every pi pre-spawn reader sees the
+// --env-from winner — the models declaration reads the snapshot's
+// models.json, the MCP listing runs with the snapshot's value, and the key
+// presence resolves the merged channels (a profile-empty override above a
+// family value makes the key absent, exactly as the final start leaves it).
+func TestWorkerEnvPiReadersPreferSnapshotOverFamily(t *testing.T) {
+	// Mutations: family above the snapshot in the builder sends the models
+	// reader to the family's directory and the MCP listing the family's
+	// value; both fail here.
+	root := t.TempDir()
+	caller := filepath.Join(root, "caller")
+	family := filepath.Join(root, "family")
+	snapshot := filepath.Join(root, "snapshot")
+	for _, dir := range []string{caller, family, snapshot} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	emptyModels := []byte(`{"providers":{"p":{"models":[]}}}`)
+	listedModels := []byte(`{"providers":{"p":{"models":[{"id":"m","reasoning":true}]}}}`)
+	for dir, body := range map[string][]byte{caller: listedModels, family: emptyModels, snapshot: listedModels} {
+		if err := os.WriteFile(filepath.Join(dir, "models.json"), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := platform.Env{"SOHO_DIR": root, "SOHO_NOWRITE": "1", "PI_CODING_AGENT_DIR": caller, "HERDR_WORKSPACE_ID": "ws", "HERDR_ENV": "1"}
+	ctx := &core.Config{Entries: make(map[string]core.ConfigEntry)}
+
+	t.Run("models reader", func(t *testing.T) {
+		// The family dir lists nothing: were the family used, the reader
+		// would warn. The snapshot dir lists the model: no warning.
+		o := spawnOptions{model: "p/m", workerEnv: map[string]string{"PI_CODING_AGENT_DIR": family}, envSnapshot: map[string]string{"PI_CODING_AGENT_DIR": snapshot}}
+		warnings := 0
+		warnPiModelsJSON(&o, ctx, env, root, false, func(string, *core.Config, platform.Env, string) { warnings++ })
+		if warnings != 0 {
+			t.Fatalf("pi models reader ignored the --env-from winner: warnings=%d", warnings)
+		}
+		// The converse control: the snapshot empty where the family lists —
+		// the snapshot still wins, so the model is unlisted and warns.
+		o2 := spawnOptions{model: "p/m", workerEnv: map[string]string{"PI_CODING_AGENT_DIR": caller}, envSnapshot: map[string]string{"PI_CODING_AGENT_DIR": family}}
+		warnings2 := 0
+		warnPiModelsJSON(&o2, ctx, env, root, false, func(string, *core.Config, platform.Env, string) { warnings2++ })
+		if warnings2 != 1 {
+			t.Fatalf("snapshot did not win over the family: warnings=%d, want 1", warnings2)
+		}
+	})
+
+	t.Run("mcp reader", func(t *testing.T) {
+		cwd, bin, menv, mctx := workerEnvToolFixture(t, "implementer", "pi", []fakecli.Rule{
+			{Argv: []string{"mcp", "list", "--json"}, Stdout: `{"servers":[{"name":"s1"}]}`},
+		})
+		menv["CANARY_HOME"] = "snapshot"
+		mctx.Entries["worker_env_CANARY_HOME"] = core.ConfigEntry{Value: "family", Source: "project"}
+		spawnHcExitWithConn(t, bin, []string{"implementer", "--fresh", "--mcp", "s1", "--env-from", "CANARY_HOME"}, mctx, menv, cwd, newFakeSpawnRPCConn(rpcHelloSuccess+"\n"+rpcRunSuccess+"\n"))
+		if got := toolCallEnv(t, bin, "pi", "mcp", "list", "--json")["CANARY_HOME"]; got != "snapshot" {
+			t.Fatalf("pi MCP reader CANARY_HOME=%q, want the --env-from winner snapshot", got)
+		}
+	})
+
+	t.Run("key presence resolves the merged channels", func(t *testing.T) {
+		old := piKeyProbeCore
+		t.Cleanup(func() { piKeyProbeCore = old })
+		piKeyProbeCore = func(platform.Env, string) bool { return false }
+		snapOnly := spawnOptions{envSnapshot: map[string]string{"CUSTOM_AUTH": "from-snapshot"}}
+		if !piKeyVariablePresent(&snapOnly, platform.Env{"SOHO_TRANSPORT": "hc"}, "CUSTOM_AUTH") {
+			t.Fatal("a snapshot-supplied key was not present")
+		}
+		emptyAbove := spawnOptions{
+			workerEnv:     map[string]string{"CUSTOM_AUTH": "family"},
+			launchProfile: kinds.LaunchProfile{EnvOverrides: map[string]string{"CUSTOM_AUTH": ""}},
+		}
+		if piKeyVariablePresent(&emptyAbove, platform.Env{"SOHO_TRANSPORT": "hc"}, "CUSTOM_AUTH") {
+			t.Fatal("a profile-empty override above a family value must leave the key absent, as the final start leaves it")
+		}
+	})
+}
+
+// TestWorkerEnvPiProviderDeclarationReadsWorkerAgentDir is E2 (round 2,
+// F2): the provider declaration is read through the worker's effective
+// environment — worker.env.PI_CODING_AGENT_DIR decides which models.json
+// declares the key — so the key check refuses on the worker's declaration
+// and the control refuses on a caller-supplied directory.
+func TestWorkerEnvPiProviderDeclarationReadsWorkerAgentDir(t *testing.T) {
+	// Mutations: reading PiAgentDir from the caller again makes the worker
+	// case refuse on the caller's declaration (MISSING_AUTH).
+	root := t.TempDir()
+	caller := filepath.Join(root, "caller")
+	worker := filepath.Join(root, "worker")
+	for _, dir := range []string{caller, worker} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(caller, "models.json"), []byte(`{"providers":{"p":{"apiKey":"$MISSING_AUTH","models":[{"id":"m"}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(worker, "models.json"), []byte(`{"providers":{"p":{"apiKey":"$CUSTOM_AUTH","models":[{"id":"m"}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := piKeyProbeCore
+	t.Cleanup(func() { piKeyProbeCore = old })
+	piKeyProbeCore = func(platform.Env, string) bool { return false }
+	env := platform.Env{"SOHO_TRANSPORT": "hc", "SOHO_DIR": root, "SOHO_NOWRITE": "1", "PI_CODING_AGENT_DIR": caller, "HERDR_WORKSPACE_ID": "ws", "HERDR_ENV": "1"}
+
+	t.Run("worker declaration governs", func(t *testing.T) {
+		// CUSTOM_AUTH is set (worker.env); the caller's MISSING_AUTH is not.
+		// Only the worker's declaration accepts this spawn.
+		o := spawnOptions{model: "p/m", workerEnv: map[string]string{"PI_CODING_AGENT_DIR": worker, "CUSTOM_AUTH": "configured"}}
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			enforcePiKeyPresent(&o, env)
+		}()
+		if recovered != nil {
+			t.Fatalf("pi key check used the caller's declaration instead of worker.env: %v", recovered)
+		}
+	})
+	t.Run("control refuses on the caller-supplied directory", func(t *testing.T) {
+		o := spawnOptions{model: "p/m", workerEnv: map[string]string{"PI_CODING_AGENT_DIR": caller}}
+		var exit *platform.ExitError
+		func() {
+			defer func() {
+				if value := recover(); value != nil {
+					exit = value.(*platform.ExitError)
+				}
+			}()
+			enforcePiKeyPresent(&o, env)
+		}()
+		if exit == nil || exit.Code != 7 {
+			t.Fatalf("exit=%+v, want the startup family's exit 7 on the caller's MISSING_AUTH declaration", exit)
+		}
+	})
 }
 
 // workerEnvToolFixture is the hc fixture with the worker's own executable

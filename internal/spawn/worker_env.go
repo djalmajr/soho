@@ -189,17 +189,46 @@ func workerRepoRoot(env platform.Env, cwd string) string {
 	return strings.TrimSpace(result.Stdout)
 }
 
-// workerEnvOverlay returns env with the resolved worker.env family applied
-// over it: the family is the child environment's base layer over the
-// inherited environment, so a pre-spawn reader that runs the worker's tool
-// or reads its configuration sees the same entries the worker will receive
-// (SOH-860 F5). With no entries it returns env untouched, byte for byte.
-func workerEnvOverlay(env platform.Env, workerEnv map[string]string) platform.Env {
-	if len(workerEnv) == 0 {
+// preSpawnEnvOverrides merges the spawn's explicit environment channels in
+// the final start's precedence order: the worker.env family as the base,
+// the --env-from snapshot above it, the launch-profile overrides above
+// both — the child environment's own merge (internal/hcbackend/backend.go).
+// Only the explicit entries: the caller's environment is not an override
+// and stays out of the map, so an admission view (the jail preflight) and
+// an exec request see exactly the channels the final start carries. Nil
+// when no channel carries an entry.
+func preSpawnEnvOverrides(o *spawnOptions) map[string]string {
+	if len(o.workerEnv) == 0 && len(o.envSnapshot) == 0 && len(o.launchProfile.EnvOverrides) == 0 {
+		return nil
+	}
+	merged := make(map[string]string, len(o.workerEnv)+len(o.envSnapshot)+len(o.launchProfile.EnvOverrides))
+	for name, value := range o.workerEnv {
+		merged[name] = value
+	}
+	for name, value := range o.envSnapshot {
+		merged[name] = value
+	}
+	for name, value := range o.launchProfile.EnvOverrides {
+		merged[name] = value
+	}
+	return merged
+}
+
+// effectivePreSpawnEnv builds the worker's effective environment for a
+// pre-spawn reader in the final start's exact order: the caller's
+// environment, then the worker.env family, then the --env-from snapshot,
+// then the launch-profile overrides (SOH-860 round 2, F1). A reader that
+// runs the worker's tool or reads its configuration sees the environment
+// the worker itself will run in — the same precedence the backend gives
+// the child. With no explicit channel it returns the caller's environment
+// byte for byte.
+func effectivePreSpawnEnv(env platform.Env, o *spawnOptions) platform.Env {
+	overrides := preSpawnEnvOverrides(o)
+	if overrides == nil {
 		return env
 	}
 	out := env.Clone()
-	for name, value := range workerEnv {
+	for name, value := range overrides {
 		out[name] = value
 	}
 	return out

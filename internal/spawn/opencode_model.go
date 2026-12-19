@@ -492,7 +492,7 @@ func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.En
 	if kind != "opencode" || o.model == "" {
 		return
 	}
-	listed := checkOpenCodeListedModel(o.cwd, o.model, openCodeCatalogFor(workerEnvOverlay(env, o.workerEnv), o.launchProfile))
+	listed := checkOpenCodeListedModel(o.cwd, o.model, openCodeCatalogFor(effectivePreSpawnEnv(env, o), o.launchProfile))
 	hc := env.Get("SOHO_TRANSPORT") == "hc"
 	switch listed.state {
 	case openCodeModelNotListed:

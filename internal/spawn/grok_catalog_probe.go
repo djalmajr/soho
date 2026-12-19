@@ -71,13 +71,15 @@ func grokWorkerCatalog(svc transport.Services, paneID string, owned bool, cwd, s
 	return grokWorkerCatalogWithEnv(svc, paneID, owned, cwd, sd, env, loginShell, envDrop, workerExe, nil)
 }
 
-// grokWorkerCatalogWithEnv is the family-aware form (SOH-860 F5): workerEnv
-// are the resolved worker.env.<NAME> entries the final start gives the
-// worker, and the probe's exec request carries them so the catalog query
-// runs in the environment the worker itself will run in. The plain
-// grokWorkerCatalog delegates with no family: an absent family leaves the
-// query byte for byte as before.
-func grokWorkerCatalogWithEnv(svc transport.Services, paneID string, owned bool, cwd, sd string, env platform.Env, loginShell string, envDrop []string, workerExe string, workerEnv map[string]string) kinds.GrokCatalogOutcome {
+// grokWorkerCatalogWithEnv is the family-aware form (SOH-860 round 2, F1):
+// preSpawnEnv is the worker's effective environment the caller built for
+// the pre-spawn readers — caller, then the family, the --env-from snapshot
+// and the launch profile, the final start's order — and the probe's exec
+// request carries it, so the catalog query runs in the environment the
+// worker itself will run in. The plain grokWorkerCatalog delegates with
+// no environment: an absent family leaves the query byte for byte as
+// before.
+func grokWorkerCatalogWithEnv(svc transport.Services, paneID string, owned bool, cwd, sd string, env platform.Env, loginShell string, envDrop []string, workerExe string, preSpawnEnv platform.Env) kinds.GrokCatalogOutcome {
 	if cwd == "" || sd == "" || !owned {
 		return kinds.GrokCatalogOutcome{}
 	}
@@ -133,7 +135,7 @@ func grokWorkerCatalogWithEnv(svc transport.Services, paneID string, owned bool,
 		Cwd:     cwd,
 		Argv:    argv,
 		Receipt: receipt,
-		Env:     workerEnv,
+		Env:     preSpawnEnv,
 		Timeout: grokCatalogCallTimeout(timeoutMs),
 	}, transport.Call{Timeout: grokCatalogCallTimeout(timeoutMs)})
 	return grokCatalogOutcome(rep)

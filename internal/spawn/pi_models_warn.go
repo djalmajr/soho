@@ -26,11 +26,12 @@ func warnPiModelsJSON(o *spawnOptions, ctx *core.Config, env platform.Env, cwd s
 	if o.model == "" {
 		return
 	}
-	// SOH-860 (F5): the declaration reads the worker's effective environment
-	// — the worker.env family over the caller's — at the precedence the final
-	// start gives it, so a PI_CODING_AGENT_DIR the worker receives decides
-	// which models.json the check reads, not the caller's.
-	decl := kinds.PiOwnModelDeclaration(workerEnvOverlay(env, o.workerEnv), o.model)
+	// SOH-860 round 2 (F1): the declaration reads the worker's effective
+	// environment — caller, then the family, then the --env-from snapshot,
+	// then the launch profile, the final start's exact order — so a
+	// PI_CODING_AGENT_DIR the worker receives decides which models.json
+	// the check reads, whatever channel supplies it.
+	decl := kinds.PiOwnModelDeclaration(effectivePreSpawnEnv(env, o), o.model)
 	if !decl.Known {
 		return
 	}

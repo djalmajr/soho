@@ -123,19 +123,14 @@ func piKeyVariablePresent(o *spawnOptions, env platform.Env, variable string) bo
 			return false
 		}
 	}
-	if value, ok := o.envSnapshot[variable]; ok && value != "" {
+	if value := preSpawnEnvOverrides(o)[variable]; value != "" {
 		return true
 	}
-	if value := o.launchProfile.EnvOverrides[variable]; value != "" {
-		return true
-	}
-	// SOH-860 (F5): the worker.env family is part of the worker's effective
-	// environment — the base layer under the snapshot and the profile — so
-	// a key the family configures is present whatever the Core probe below
-	// says about the inherited environment.
-	if value := o.workerEnv[variable]; value != "" {
-		return true
-	}
+	// SOH-860 round 2 (F1): the explicit channels — the family, the
+	// --env-from snapshot and the launch profile — merge into one value
+	// exactly as the final start resolves it (family base, snapshot above,
+	// profile on top), so a key any channel supplies non-empty is present
+	// whatever the Core probe below says about the inherited environment.
 	if o.loginShell != "" {
 		return true
 	}
@@ -176,7 +171,11 @@ func piKeyMissingRefusal(o *spawnOptions, env platform.Env, decl piKeyDeclaratio
 // return. Peeking at a ReleasedPanes row is not enough: a stale row is
 // dropped below and falls through to a fresh spawn.
 func enforcePiKeyPresent(o *spawnOptions, env platform.Env) {
-	if decl, declared := piProviderKeyVariable(env, o.model); declared && !piKeyVariablePresent(o, env, decl.variable) {
+	// SOH-860 round 2 (F2): the provider declaration is read through the
+	// worker's effective environment — the same channels and order the
+	// presence check and the final start use — so PI_CODING_AGENT_DIR the
+	// worker receives decides which models.json declares the key.
+	if decl, declared := piProviderKeyVariable(effectivePreSpawnEnv(env, o), o.model); declared && !piKeyVariablePresent(o, env, decl.variable) {
 		refusePiKeyMissing(o, env, decl)
 	}
 }
