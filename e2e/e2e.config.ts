@@ -113,11 +113,17 @@ const unsetProvider = createOpenAICompatible({
 // home, and while the copy starts a not-yet-answering socket once made it
 // answer from another running window (stage-5 incident I1). Every call is
 // pinned to the copy's socket through HERDR_APP_HOME and refused unless that
-// socket exists and the single pid behind it runs the copy's executable: the
-// copy runs as Herdr.real (prepare.sh repairs the identity), the person's app
-// runs as Herdr. The refusal proof and the mutation logs are beside the
-// stage-6 report.
-const COPY_EXECUTABLE = 'Herdr.real';
+// socket exists and the single pid behind it runs this checkout's copy
+// executable, compared by its full path (lsof's txt vnode): a same-named
+// executable at another path would pass a name-only check. The helpers run
+// with a minimal environment, so no credential of the run shell reaches them.
+// The holder is re-checked after the call, so the answer is bound to the
+// checked window: status and ls carry no pid, app home or bundle id (observed
+// keys: zoom, font_size, ui_font_size, space, tab, focused_pane, layout,
+// agent, floats, overlays, errors and spaces, recent), so the holder path is
+// the only identity the answer can be bound by.
+const COPY_EXECUTABLE = join(repo, '.tmp/e2e/app/HerdrE2E.app/Contents/MacOS/Herdr.real');
+const HELPER_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 
 function suiteBinary(name: string): string {
   for (const dir of (process.env.PATH ?? '').split(':')) {
@@ -132,10 +138,12 @@ function suiteBinary(name: string): string {
   throw new Error(`${name} is not on the PATH of the suite`);
 }
 
-export function herdrAppPinned(args: string[]): string {
-  const home = process.env.HOME ?? '';
-  const appHome = join(home, '.config/herdr-app');
-  const socket = join(appHome, 'herdr-app.sock');
+// The single process holding the socket and the full path of its executable,
+// or a refusal: the socket must exist as a socket, exactly one pid may hold
+// it, and that pid's txt vnode must be this checkout's copy executable. The
+// path comes from lsof, absolute even when the process was launched through a
+// relative one (ps -o comm= is not).
+function copyWindowHolder(socket: string): string {
   let kind = 'absent';
   try {
     kind = lstatSync(socket).isSocket() ? 'socket' : 'not a socket';
@@ -147,7 +155,7 @@ export function herdrAppPinned(args: string[]): string {
   }
   let owners: string[] = [];
   try {
-    owners = execFileSync('/usr/sbin/lsof', ['-t', socket], { encoding: 'utf8' })
+    owners = execFileSync('/usr/sbin/lsof', ['-t', socket], { env: { PATH: HELPER_PATH }, encoding: 'utf8' })
       .trim()
       .split('\n')
       .filter(Boolean);
@@ -157,16 +165,58 @@ export function herdrAppPinned(args: string[]): string {
   if (owners.length !== 1) {
     throw new Error(`copy window refused: ${owners.length} processes hold ${socket}`);
   }
-  const comm = execFileSync('/bin/ps', ['-p', owners[0], '-o', 'comm='], { encoding: 'utf8' }).trim();
-  const executable = comm.slice(comm.lastIndexOf('/') + 1);
-  if (executable !== COPY_EXECUTABLE) {
-    throw new Error(`copy window refused: ${socket} is held by ${executable}, not ${COPY_EXECUTABLE}`);
+  let txt = false;
+  let executable = '';
+  try {
+    for (const line of execFileSync('/usr/sbin/lsof', ['-p', owners[0], '-F', 'n'], {
+      env: { PATH: HELPER_PATH },
+      encoding: 'utf8',
+    }).split('\n')) {
+      if (line.startsWith('ftxt')) txt = true;
+      else if (txt && line.startsWith('n')) {
+        executable = line.slice(1);
+        break;
+      }
+    }
+  } catch {
+    // the holder's descriptors vanished; the refusal below says so
   }
-  return execFileSync(suiteBinary('herdr-app'), args, {
-    env: { HOME: home, HERDR_APP_HOME: appHome, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+  let expected = '';
+  let resolved = '';
+  try {
+    expected = realpathSync(COPY_EXECUTABLE);
+  } catch {
+    // the copy is not built: nothing can be the copy window
+  }
+  try {
+    resolved = realpathSync(executable);
+  } catch {
+    // holder path unreadable
+  }
+  if (!expected || resolved !== expected) {
+    throw new Error(
+      `copy window refused: ${socket} is held by ${executable || 'nothing readable'}, not ${COPY_EXECUTABLE}`,
+    );
+  }
+  return owners[0];
+}
+
+export function herdrAppPinned(args: string[]): string {
+  const home = process.env.HOME ?? '';
+  const appHome = join(home, '.config/herdr-app');
+  const socket = join(appHome, 'herdr-app.sock');
+  const holder = copyWindowHolder(socket);
+  const answer = execFileSync(suiteBinary('herdr-app'), args, {
+    env: { HOME: home, HERDR_APP_HOME: appHome, PATH: HELPER_PATH },
     encoding: 'utf8',
     timeout: 10_000,
   });
+  // Bind the answer to the checked window: the same pid must still hold the
+  // same path after the call, so a window that took over mid-call fails.
+  if (copyWindowHolder(socket) !== holder) {
+    throw new Error(`copy window refused: ${socket} changed holder during the call`);
+  }
+  return answer;
 }
 
 // Desktop engine: macOS accessibility tree only, so a Linux or Windows run
