@@ -71,6 +71,8 @@ The first command runs the launch, panel and agent tests on the `herdr` target, 
 
 `npm run test:e2e:prepare` builds the copy on its own; `npm run test:e2e` prepares and runs. Results land in `.e2e/`, which is git-ignored.
 
+`npm run test:scripts` runs `scripts/scripts.test.sh`, the guards of the two scripts themselves: it sources each with `SOHO_E2E_SCRIPTS_LIB=1` and drives one function per case in a throwaway directory under `.tmp/soh861-test/`, so it never builds the copy, launches anything or reads `/Applications`.
+
 ## Coverage and n/a
 
 The suite proves four things: the copy opens its own window and the window is readable through the macOS accessibility tree (`tests/herdr-launch.e2e.ts`); the `soho-team` mod opens in the copy as an overlay the app's own status lists (`tests/soho-team-panel.e2e.ts`); the agent opens a plain terminal in the copy through the window's own drawn controls, proved by the copy's core (`tests/soho-team-agent.e2e.ts`); and owner safety holds on every run: the config refuses any HOME that is not the fake-home link (`e2e/e2e.config.ts:18-60`), every terminal a test opens is closed in a `finally` through the emptied environment, and each run stops the copy's core with one sanctioned `hc server stop` aimed at the fake home (`scripts/run.sh`); every `herdr-app` call is pinned to the copy's socket and refused unless that socket exists and the pid behind it runs the copy's executable (`herdrAppPinned` in `e2e/e2e.config.ts`), after one read-only call once answered from another running window while the copy was starting.
