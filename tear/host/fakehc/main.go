@@ -34,6 +34,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -98,7 +99,10 @@ func decimal(s string) bool {
 			return false
 		}
 	}
-	return true
+	// soho's --lines is an int: a value past its range is not one
+	// strconv.Itoa can write.
+	_, err := strconv.Atoi(s)
+	return err == nil
 }
 
 // sessionLabelValue reports whether v is a soho.session=<id> label value with

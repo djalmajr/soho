@@ -913,17 +913,15 @@ func isFatalFrame(err error) bool {
 // invalid id) come back as fatalFrameError.
 func parseRequest(line string) (Request, error) {
 	var r Request
-	var probe any
-	if err := json.Unmarshal([]byte(line), &probe); err != nil {
-		return r, fatalFrameError{fmt.Errorf("invalid JSON: %w", err)}
+	// Raw members only: a number member is not converted here, so an
+	// out-of-range value such as 1e999 (Infinity to the reference's
+	// JSON.parse) does not hide the id and is judged by its field below.
+	if !json.Valid([]byte(line)) {
+		return r, fatalFrameError{errors.New("invalid JSON")}
 	}
-	if _, ok := probe.(map[string]any); !ok {
-		return r, fatalFrameError{errors.New("frame must be a JSON object")}
-	}
-	// Re-read with raw members; the probe only proved the frame is an object.
 	var raws map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(line), &raws); err != nil {
-		return r, fatalFrameError{fmt.Errorf("invalid JSON: %w", err)}
+	if err := json.Unmarshal([]byte(line), &raws); err != nil || raws == nil {
+		return r, fatalFrameError{errors.New("frame must be a JSON object")}
 	}
 	r.Raw = raws
 

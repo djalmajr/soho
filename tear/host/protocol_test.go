@@ -992,6 +992,8 @@ func TestFakehcRejectsUnplannedArgv(t *testing.T) {
 		// F3.1/F3.2: a non-canonical decimal — leading zero or sign — is an
 		// unplanned argv: the client emits canonical strconv.Itoa values.
 		{"read", "foo", "--lines", "05", "--json"},
+		{"read", "foo", "--lines", "9223372036854775808", "--json"},
+		{"read", "foo", "--lines", "18446744073709551615", "--json"},
 		{"read", "foo", "--lines", "000", "--json"},
 		{"read", "foo", "--lines", "-1", "--json"},
 		{"read", "foo", "--lines", "1.5", "--json"},
@@ -1351,5 +1353,42 @@ func TestReferenceDecoderInterop(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "interop=ok") {
 		t.Fatalf("interop did not finish ok:\n%s", out)
+	}
+}
+
+// TestServeOverflowNumberKeepsID is the round-3 F1 point fix: a number the
+// reference's JSON.parse reads as Infinity (1e999) does not make an
+// id-bearing frame fatal. The frame is refused with its own id, as
+// protocol, and serving goes on to the next frame.
+func TestServeOverflowNumberKeepsID(t *testing.T) {
+	for _, frame := range []string{
+		`{"v":1e999,"id":42,"op":"describe"}`,
+		`{"v":4,"id":42,"op":"describe","extra":1e999}`,
+		`{"v":4,"id":42,"op":"settle","nowNs":1e999}`,
+	} {
+		t.Run(frame, func(t *testing.T) {
+			var out bytes.Buffer
+			in := strings.NewReader(frame + "\n" + `{"v":4,"id":43,"op":"describe"}` + "\n")
+			err := serve(in, &out, func(req Request) (*Reply, error) {
+				return newReply(req.ID, nil).okResult(nil), nil
+			})
+			if err != nil {
+				t.Fatalf("serve stopped: %v", err)
+			}
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("serve wrote %d replies, want 2: %q", len(lines), out.String())
+			}
+			var first, next Reply
+			if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+				t.Fatalf("first reply is not JSON: %v (%s)", err, lines[0])
+			}
+			if first.ID != 42 || first.OK || first.Error == nil || first.Error.Kind != "protocol" {
+				t.Errorf("first reply = %+v, want id 42, ok=false, kind protocol", first)
+			}
+			if err := json.Unmarshal([]byte(lines[1]), &next); err != nil || next.ID != 43 || !next.OK {
+				t.Errorf("second reply = %+v (%v), want id 43 ok", next, err)
+			}
+		})
 	}
 }
