@@ -96,22 +96,12 @@ owner_home() {
   canon "$line"
 }
 
-# The id a core recorded for itself, or a failure: an answer about a core is
-# only compared when both ids can be read.
-core_id() {
-  local file=$1 id
-  [ -r "$file" ] || return 1
-  id=$(sed -n 's/.*"id":"\([0-9a-fA-F]*\)".*/\1/p' "$file" | head -1)
-  [ -n "$id" ] || return 1
-  printf '%s\n' "$id"
-}
-
 # Stops the copy's core, and only through the fake home: no socket means there
 # is nothing to stop, one stop is made with the caller's environment gone, the
 # answer must be one hc actually gives, and the socket must be gone afterwards.
 # Anything else stops nothing further and fails the run.
 stop_copy_core() {
-  local socket answer rc compact stopped answer_id fake_id owner_id waited=0
+  local socket answer rc compact stopped waited=0
   socket="$home_canon/$socket_rel"
 
   if [ ! -e "$socket" ]; then
@@ -133,31 +123,12 @@ stop_copy_core() {
     '{"stopped":true}') stopped=true ;;
     '{"stopped":false}') stopped=false ;;
     *)
+      # Only these two answers exist, so an answer carrying anything else -
+      # a core id included - is refused instead of guessed at.
       echo "post: failed - hc server stop answered something this script does not accept: $answer" >&2
       return 1
       ;;
   esac
-
-  # This version answers {"stopped":true} and carries no id. When an answer
-  # does carry one, it has to be the copy's core and not the person's.
-  answer_id=$(printf '%s' "$answer" | sed -n 's/.*"id":"\([0-9a-fA-F]*\)".*/\1/p' | head -1)
-  if [ -n "$answer_id" ]; then
-    fake_id=$(core_id "$home_canon/.local/state/herdr-core/default/core.json") || {
-      echo "post: failed - the stop answer carries id $answer_id but the copy's core.json cannot be read" >&2
-      return 1
-    }
-    owner_id=$(core_id "$owner_core/default/core.json") || {
-      echo "post: failed - the stop answer carries id $answer_id but the person's core.json cannot be read" >&2
-      return 1
-    }
-    echo "post: the stop answer carries id $answer_id; the copy's is $fake_id and the person's is $owner_id"
-    if [ "$answer_id" != "$fake_id" ] || [ "$answer_id" = "$owner_id" ]; then
-      echo "post: failed - the stopped core is not the copy's; nothing further is done" >&2
-      return 1
-    fi
-  else
-    echo "post: the stop answer carries no core id"
-  fi
 
   if [ "$stopped" = false ]; then
     # hc leaves a stale socket in place when nothing runs (a run that crashed
@@ -203,10 +174,9 @@ check_link() {
 }
 
 # The owner's identity comes from the directory service alone, and a run with no
-# answer from it does not run: the stop below names that home's hc, and the
-# comparison above reads that home's core.json.
+# answer from it does not run: the one stop below names that home's hc, so a
+# caller cannot point it at another account's core.
 owner_dir=$(owner_home) || refuse_run "the directory service gives no home for this account"
-owner_core="$owner_dir/.local/state/herdr-core"
 HC="$owner_dir/.local/bin/hc"
 [ -x "$HC" ] || refuse_run "$HC is not executable"
 

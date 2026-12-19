@@ -130,15 +130,29 @@ else
 fi
 
 # A copy with its own bundle id: LaunchServices hands a dev.herdr.app launch to
-# whatever copy is already running, and a person's instance usually is.
+# whatever copy is already running, and a person's instance usually is. The
+# engine also refuses to launch a bundle whose id is not the one it was told to
+# launch, so the identity is repaired and checked on every prepare: a copy left
+# behind by an interrupted run can carry the source's id at the same version.
 refuse_escape "$copy" "the app copy"
+info_plist="$copy/Contents/Info.plist"
 version=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$source_app/Contents/Info.plist")
-built=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$copy/Contents/Info.plist" 2>/dev/null || true)
+built=$("$PLISTUTIL" -extract CFBundleShortVersionString raw "$info_plist" 2>/dev/null || true)
 if [ ! -d "$copy" ] || [ "$version" != "$built" ]; then
   rm -rf "$copy"
   "$DITTO" "$source_app" "$copy"
-  "$PLISTUTIL" -replace CFBundleIdentifier -string dev.herdr.app.e2e "$copy/Contents/Info.plist"
-  "$PLISTUTIL" -replace CFBundleName -string HerdrE2E "$copy/Contents/Info.plist"
+fi
+id_built=$("$PLISTUTIL" -extract CFBundleIdentifier raw "$info_plist" 2>/dev/null || true)
+name_built=$("$PLISTUTIL" -extract CFBundleName raw "$info_plist" 2>/dev/null || true)
+if [ "$id_built" != dev.herdr.app.e2e ] || [ "$name_built" != HerdrE2E ]; then
+  echo "prepare: repairing the copy's identity, $id_built/$name_built -> dev.herdr.app.e2e/HerdrE2E"
+  "$PLISTUTIL" -replace CFBundleIdentifier -string dev.herdr.app.e2e "$info_plist"
+  "$PLISTUTIL" -replace CFBundleName -string HerdrE2E "$info_plist"
+fi
+id_now=$("$PLISTUTIL" -extract CFBundleIdentifier raw "$info_plist" 2>/dev/null || true)
+name_now=$("$PLISTUTIL" -extract CFBundleName raw "$info_plist" 2>/dev/null || true)
+if [ "$id_now" != dev.herdr.app.e2e ] || [ "$name_now" != HerdrE2E ]; then
+  refuse "the copy's identity is $id_now/$name_now, not dev.herdr.app.e2e/HerdrE2E"
 fi
 
 refuse_escape "$copy/Contents" "the bundle's Contents"
