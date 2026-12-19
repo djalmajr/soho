@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "test:e2e:prepare": "scripts/prepare.sh",
-    "test:e2e": "scripts/prepare.sh && scripts/run.sh"
+    "test:e2e": "scripts/prepare.sh && scripts/run.sh --target herdr tests/herdr-launch.e2e.ts tests/soho-team-panel.e2e.ts \"$@\"",
+    "test:e2e:agent": "scripts/prepare.sh && scripts/run.sh --target herdr-agent tests/soho-team-agent.e2e.ts \"$@\""
   },
   "devDependencies": {
     "@ai-sdk/openai-compatible": "^3.0.109",

@@ -7,6 +7,14 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 // environment of the run, never from the repository and never into the
 // launched app, which gets a minimal environment without it. ai-01 serves the
 // same id as an alias of another model, so it is never used here.
+//
+// The same value under `secrets` registers it for the engine's redaction: a
+// key a custom provider reads is not redacted in artifacts unless it is
+// registered or named under `secrets` (e2e/node_modules/e2e/docs/reference/
+// security.mdx:290-294). The entry exists only while the variable is set:
+// an entry that resolves to undefined is INVALID_CONFIG (the resolver wants a
+// non-empty string or a provider), and with no key there is nothing to
+// redact.
 const eveo = createOpenAICompatible({
   name: 'ai-eveo',
   baseURL: 'https://lb-vllm-node-01.centralit.com.br/v1',
@@ -25,19 +33,30 @@ const eveo = createOpenAICompatible({
 // `<HOME>/.config/herdr-app/herdr-app.sock`, and macOS refuses a socket path
 // over 103 bytes, which the worktree's path exceeds.
 //
-// physicalInput: the window draws its own controls (the soho-team panel and
-// the top bar carry no accessibility node), so the agent drives them from
-// screenshots with coordinate taps, and the desktop engine answers point taps
-// only with physical input (docs/reference/desktop.mdx:219-220). It brings the
-// copy to the front and moves the real pointer while a test runs.
+// Two targets over the same copy. `herdr` has no physical input: the stage
+// 1b/2 tests read the window without moving the real pointer. `herdr-agent`
+// enables it because the window draws its controls (the soho-team panel and
+// the top bar carry no accessibility node) and the desktop engine answers
+// point taps only with physical input
+// (e2e/node_modules/e2e/docs/reference/desktop.mdx:219-220); it brings the
+// copy to the front and moves the real pointer while its test runs. The
+// agent test is selected for that target alone through the npm script's
+// `--target herdr-agent` (e2e/node_modules/e2e/docs/reference/cli.mdx:780,
+// "--target <ids>").
 export default {
   targets: [
     {
       name: 'herdr',
+      engine: desktop(),
+      app: { appPath: '../.tmp/e2e/app/HerdrE2E.app', bundleId: 'dev.herdr.app.e2e' },
+    },
+    {
+      name: 'herdr-agent',
       engine: desktop({ physicalInput: true }),
       app: { appPath: '../.tmp/e2e/app/HerdrE2E.app', bundleId: 'dev.herdr.app.e2e' },
     },
   ],
+  secrets: process.env.AI_EVEO_API_KEY ? { aiEveoApiKey: process.env.AI_EVEO_API_KEY } : {},
   agents: {
     default: { model: eveo.chatModel('qwen4-35b-a3b') },
   },
