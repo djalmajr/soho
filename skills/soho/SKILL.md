@@ -244,7 +244,7 @@ After a machine restart, status and doctor flag open, unreported tasks dispatche
 
 ## Configuration
 
-The configuration detail — the machine inventory, the six configuration layers and the session layer, `worker_messages`, the native-worker login shell, config-dir profiles and worker jail, the shared Codex executor rule, `caller_check`, Claude Code background jobs and session handoff, and the resource-pressure and footprint limits — lives in [references/configuration.md](references/configuration.md).
+The configuration detail — the machine inventory, the six configuration layers and the session layer, the `worker.env.<NAME>` worker environment family, `worker_messages`, the native-worker login shell, config-dir profiles and worker jail, the shared Codex executor rule, `caller_check`, Claude Code background jobs and session handoff, and the resource-pressure and footprint limits — lives in [references/configuration.md](references/configuration.md).
 
 ## Commands
 

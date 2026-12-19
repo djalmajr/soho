@@ -245,3 +245,139 @@ func TestWorkerEnvSessionSetRefusesReservedName(t *testing.T) {
 		t.Fatalf("session set refusal = %q, want the reserved-name rule", msg)
 	}
 }
+
+// --- correction round 2 (SOH-860 review round 1): F3 named tests ---
+
+// TestWorkerEnvConfigSetRefusalPrintsNoValueInTextForm is F3's text side:
+// the refused key's diagnostic names the key and carries no value, and the
+// command writes nothing to stdout.
+func TestWorkerEnvConfigSetRefusalPrintsNoValueInTextForm(t *testing.T) {
+	// Mutations: printing the supplied value in the message, or letting the
+	// plan's value reach stdout on the refusal path.
+	env, repo := fixture(t)
+	ctx := LoadConfig(env, repo)
+	const secret = "FAKE-text-form-secret"
+	out, errOut := capture(t, func() {
+		if code, msg := panelExit(t, func() {
+			CmdConfigSet([]string{"worker.env.PATH", secret}, &ctx, env, repo)
+		}); code != 2 || msg != "config set: worker.env.PATH is a reserved name" {
+			t.Fatalf("set exit/message = (%d, %q)", code, msg)
+		}
+	})
+	if out != "" {
+		t.Fatalf("the refusal wrote stdout %q", out)
+	}
+	if strings.Contains(errOut+out, secret) {
+		t.Fatalf("the refusal printed the value: stdout %q stderr %q", out, errOut)
+	}
+}
+
+// TestWorkerEnvConfigSetRefusalPrintsNoValueInDryRunJSONForm is F3's probe
+// case: `config set worker.env.PATH <value> --dry-run --json` exits 2 and
+// its JSON error object carries the key, valid:false and the message, and
+// never the value — for the reserved, the malformed and the empty name.
+func TestWorkerEnvConfigSetRefusalPrintsNoValueInDryRunJSONForm(t *testing.T) {
+	// Mutations: keeping plan.Value on the refused plan puts the secret
+	// back into the JSON object at internal/core/config.go CmdConfigSet.
+	for _, key := range []string{"worker.env.PATH", "worker.env.foo", "worker.env."} {
+		t.Run(key, func(t *testing.T) {
+			env, repo := fixture(t)
+			ctx := LoadConfig(env, repo)
+			const secret = "FAKE-dry-run-json-secret"
+			out, errOut := capture(t, func() {
+				if code, _ := panelExit(t, func() {
+					CmdConfigSet([]string{key, secret, "--dry-run", "--json"}, &ctx, env, repo)
+				}); code != 2 {
+					t.Fatalf("set exit = %d, want 2", code)
+				}
+			})
+			if strings.Contains(out+errOut, secret) {
+				t.Fatalf("the dry-run JSON printed the value: stdout %q stderr %q", out, errOut)
+			}
+			if !strings.Contains(out, `"key":"`+key+`"`) || !strings.Contains(out, `"valid":false`) {
+				t.Fatalf("the JSON error object lost the key or valid:false: %q", out)
+			}
+			if !strings.Contains(out, `"value":""`) {
+				t.Fatalf("the refused plan kept a value: %q", out)
+			}
+			if strings.Contains(out, "would set") {
+				t.Fatalf("the refusal ran the write plan: %q", out)
+			}
+		})
+	}
+}
+
+// TestWorkerEnvConfigSetRefusalPrintsNoValueInJSONOnlyForm: `--json` without
+// `--dry-run` is refused as an unknown option before the key is judged, so
+// that form prints no JSON object at all — no value can reach it. This is
+// the control of the three forms: only `--dry-run --json` reached the JSON
+// error object on the head.
+func TestWorkerEnvConfigSetRefusalPrintsNoValueInJSONOnlyForm(t *testing.T) {
+	// Mutations: printing the JSON error object without --dry-run, or the
+	// value inside the message.
+	env, repo := fixture(t)
+	ctx := LoadConfig(env, repo)
+	const secret = "FAKE-json-only-secret"
+	out, errOut := capture(t, func() {
+		if code, msg := panelExit(t, func() {
+			CmdConfigSet([]string{"worker.env.DB_PASSWORD", secret, "--json"}, &ctx, env, repo)
+		}); code != 2 || msg != "config set: unknown option '--json'" {
+			t.Fatalf("set exit/message = (%d, %q)", code, msg)
+		}
+	})
+	if out != "" {
+		t.Fatalf("--json without --dry-run wrote stdout %q", out)
+	}
+	if strings.Contains(errOut, secret) {
+		t.Fatalf("the message printed the value: %q", errOut)
+	}
+}
+
+// TestWorkerEnvConfigSetRefusalPrintsNoValueForAnInvalidValue is the second
+// site of F3 the sweep found: an invalid value under a family key (a '#', a
+// tab, a newline — the generic value bans) is refused with the key named and
+// no value, in the text form and in the dry-run JSON form.
+func TestWorkerEnvConfigSetRefusalPrintsNoValueForAnInvalidValue(t *testing.T) {
+	// Mutations: printing the value in the invalid-value message puts it
+	// back on the refusal path.
+	for _, value := range []string{"a#b", "a\tb", "a\nb"} {
+		env, repo := fixture(t)
+		ctx := LoadConfig(env, repo)
+		out, errOut := capture(t, func() {
+			if code, msg := panelExit(t, func() {
+				CmdConfigSet([]string{"worker.env.TOOL_OUTPUT_DIR", value}, &ctx, env, repo)
+			}); code != 2 || msg != "config set: invalid value for worker.env.TOOL_OUTPUT_DIR" {
+				t.Fatalf("set exit/message = (%d, %q)", code, msg)
+			}
+		})
+		if out != "" || strings.Contains(errOut, value) || strings.Contains(errOut, "invalid value '") {
+			t.Fatalf("the refusal carried the value: stdout %q stderr %q", out, errOut)
+		}
+	}
+	// The JSON forms: the refused plan's JSON object carries no value either
+	// (SOH-860 stage b round 2, F1).
+	for _, value := range []string{"FAKE#json-secret", "FAKE\tjson-secret", "FAKE\njson-secret"} {
+		for _, flags := range [][]string{{"--json"}, {"--dry-run", "--json"}} {
+			env, repo := fixture(t)
+			ctx := LoadConfig(env, repo)
+			out, errOut := capture(t, func() {
+				if code, _ := panelExit(t, func() {
+					CmdConfigSet(append([]string{"worker.env.TOOL_OUTPUT_DIR", value}, flags...), &ctx, env, repo)
+				}); code != 2 {
+					t.Fatalf("set %v exit = %d, want 2", flags, code)
+				}
+			})
+			if strings.Contains(out+errOut, "json-secret") || (out != "" && !strings.Contains(out, `"value":""`)) {
+				t.Fatalf("set %v printed the value: stdout %q stderr %q", flags, out, errOut)
+			}
+		}
+	}
+	// The control: a key outside the family keeps the message it always had.
+	env, repo := fixture(t)
+	ctx := LoadConfig(env, repo)
+	if _, msg := panelExit(t, func() {
+		CmdConfigSet([]string{"layout", "a\tb"}, &ctx, env, repo)
+	}); msg != "config set: invalid value 'a\tb' for layout" {
+		t.Fatalf("the generic message changed: %q", msg)
+	}
+}

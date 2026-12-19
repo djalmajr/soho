@@ -547,6 +547,28 @@ func WorkerEnvNameOk(name string) bool {
 	return WorkerEnvNameRefusal(name) == ""
 }
 
+// workerEnvKeyPrefix is the family's only accepted raw spelling: a config
+// file key must start with it. NormalizeKey folds "." and "-" into "_" and
+// drops whitespace, so a key written with another separator (worker-env.FOO)
+// or with the loader's own stored spelling (worker_env_FOO) still resolves
+// into the family the readers enumerate — while no reader can address it by
+// name — so the family refuses it instead of guessing (SOH-867).
+const workerEnvKeyPrefix = "worker.env."
+
+// WorkerEnvKeyRefusal returns the fixed one-line reason a raw config-file key
+// is not a member of the worker.env family — the message names the key and
+// never a value — or "" when the key carries the family's own spelling. An
+// empty raw key has no spelling to judge (the environment layer and a
+// fixture entry carry none) and passes. The spawn resolver and the doctor
+// print this same reason behind their own prefix, so the two never disagree
+// about a key's outcome.
+func WorkerEnvKeyRefusal(rawKey string) string {
+	if rawKey == "" || strings.HasPrefix(rawKey, workerEnvKeyPrefix) {
+		return ""
+	}
+	return rawKey + " is not a worker.env key; the family is spelled worker.env.<NAME>"
+}
+
 // TransportValueOk reports whether a transport value is one of the two the
 // key accepts (herdr, hc).
 func TransportValueOk(value string) bool {
@@ -2241,7 +2263,14 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 	// the refusal names the key, never a value.
 	if name, ok := WorkerEnvNameFromKey(key); ok {
 		if refusal := WorkerEnvNameRefusal(name); refusal != "" {
-			return fail("config set: " + refusal)
+			// SOH-860 F3: a refused worker.env key carries no value into
+			// any output form. The JSON error object (CmdConfigSet)
+			// prints plan.Value, so the refused plan drops it after the
+			// parser filled it and the text, --json and --dry-run forms
+			// all stay value-free.
+			refused, message := fail("config set: " + refusal)
+			refused.Value = ""
+			return refused, message
 		}
 	}
 	if !ConfigKeyOk(key) {
@@ -2253,6 +2282,13 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 		}
 		if retired := RetiredKindRefusal(key, value); retired != "" {
 			return fail("config set: " + retired)
+		}
+		// SOH-860 F3: the family's refusals carry no value in any form,
+		// so an invalid value under a worker.env key names the key only.
+		if _, family := WorkerEnvNameFromKey(key); family {
+			refused, message := fail("config set: invalid value for " + key)
+			refused.Value = ""
+			return refused, message
 		}
 		return fail("config set: invalid value '" + value + "' for " + key)
 	}

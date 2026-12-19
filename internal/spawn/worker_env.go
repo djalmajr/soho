@@ -69,12 +69,14 @@ var (
 // workerEnvEntry is one resolved family member: key is the loader's stored
 // (normalized) key core.Cfg reads the value through, name is the NAME the
 // raw key carried — the file's own spelling when the loader preserved it
-// (ConfigEntry.Original), else the normalized suffix. The raw NAME is what
-// validation and the refusal message name: a file key NormalizeKey would
-// silently reshape (worker.env.FOO-BAR) is refused as written, never applied
-// under the reshaped name (SOH-860 F2).
+// (ConfigEntry.Original), else the normalized suffix — and raw is that raw
+// key as the file wrote it, "" for an entry with no raw spelling (the
+// environment layer, a fixture). The raw NAME is what validation and the
+// refusal message name: a file key NormalizeKey would silently reshape
+// (worker.env.FOO-BAR) is refused as written, never applied under the
+// reshaped name (SOH-860 F2).
 type workerEnvEntry struct {
-	key, name string
+	key, name, raw string
 }
 
 // resolveWorkerEnv resolves the worker.env.<NAME> family for this spawn and
@@ -94,6 +96,13 @@ func resolveWorkerEnv(ctx *core.Config, env platform.Env, cwd string, warn func(
 		return nil
 	}
 	for _, entry := range entries {
+		// The family's own spelling first (SOH-867): a key the loader
+		// folds into the family without the dotted prefix is refused
+		// before its NAME is judged, on every transport, because the
+		// normalized key is what the readers enumerate.
+		if refusal := core.WorkerEnvKeyRefusal(entry.raw); refusal != "" {
+			core.DieFriction("spawn: "+refusal, 2, "", "spawn")
+		}
 		if refusal := core.WorkerEnvNameRefusal(entry.name); refusal != "" {
 			core.DieFriction("spawn: "+refusal, 2, "", "spawn")
 		}
@@ -130,18 +139,20 @@ func resolveWorkerEnv(ctx *core.Config, env platform.Env, cwd string, warn func(
 // configuration entries and the environment layer, deduplicated by NAME and
 // sorted so a refusal names the same key on every run. A file entry keeps
 // the raw NAME the loader preserved in ConfigEntry.Original — the stored key
-// is already normalized and would hide a malformed spelling; an entry built
-// without an Original (a test fixture, a session value written after the
-// gate) validates its normalized suffix. The environment layer enumerates
-// like every other key: SOHO_WORKER_ENV_<NAME>, and for a name both carry
-// the environment value wins exactly as core.Cfg decides.
+// is already normalized and would hide a malformed spelling — and the raw
+// key itself, which is what the spelling rule (core.WorkerEnvKeyRefusal)
+// judges; an entry built without an Original (a test fixture, a session
+// value written after the gate) validates its normalized suffix and carries
+// no raw spelling to judge. The environment layer enumerates like every
+// other key: SOHO_WORKER_ENV_<NAME>, and for a name both carry the
+// environment value wins exactly as core.Cfg decides.
 func workerEnvEntries(ctx *core.Config, env platform.Env) []workerEnvEntry {
 	seen := make(map[string]bool)
 	var entries []workerEnvEntry
-	add := func(key, name string) {
+	add := func(key, name, raw string) {
 		if !seen[name] {
 			seen[name] = true
-			entries = append(entries, workerEnvEntry{key: key, name: name})
+			entries = append(entries, workerEnvEntry{key: key, name: name, raw: raw})
 		}
 	}
 	if ctx != nil {
@@ -150,16 +161,16 @@ func workerEnvEntries(ctx *core.Config, env platform.Env) []workerEnvEntry {
 			if !ok {
 				continue
 			}
-			name := stored
-			if raw, ok := strings.CutPrefix(entry.Original, "worker.env."); ok {
-				name = raw
+			name, raw := stored, entry.Original
+			if suffix, ok := strings.CutPrefix(entry.Original, "worker.env."); ok {
+				name = suffix
 			}
-			add(key, name)
+			add(key, name, raw)
 		}
 	}
 	for name := range env {
 		if rest, ok := strings.CutPrefix(name, "SOHO_WORKER_ENV_"); ok {
-			add(workerEnvStoredPrefix+rest, rest)
+			add(workerEnvStoredPrefix+rest, rest, "")
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
