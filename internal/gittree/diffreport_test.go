@@ -194,7 +194,7 @@ func newDiffFixtureFiles(t *testing.T, owned, report, role string, files map[str
 		diffWrite(t, filepath.Join(state, "agents.tsv"), "# header\nworker\tp1\tcodex\timplementer\topenai\t0\t"+tree+"\tnow\n")
 	}
 	diffWrite(t, side, fmt.Sprintf(`{"git_tree":%q,"git_head":%q,"git_branch":"main","role":%q}`, tree, head, role))
-	env := platform.Env{"PATH": bin + string(filepath.ListSeparator) + gitDir, "SOHO_FAKECLI_CONFIG": bin, "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "ws", "SOHO_DIR": filepath.Dir(state), "SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles, "SOHO_SETTLED_GRACE": "0", "SOHO_WAIT_POLL_MS": "1", "SOHO_METRICS": "off", "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": "bad-dir", "GIT_WORK_TREE": "bad-tree", "GIT_INDEX_FILE": "bad-index"}
+	env := platform.Env{"PATH": bin + string(filepath.ListSeparator) + gitDir, "SOHO_FAKECLI_CONFIG": bin, "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "ws", "SOHO_DIR": filepath.Dir(state), "SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles, "SOHO_SETTLED_GRACE": "0", "SOHO_WAIT_POLL_MS": "1", "SOHO_METRICS": "off", "SOHO_TEST_STRENGTH": "off", "HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": "bad-dir", "GIT_WORK_TREE": "bad-tree", "GIT_INDEX_FILE": "bad-index"}
 	env["GORACE"] = fakecli.RaceOptions(env.List())
 	// Audit assertions must not depend on the host's available disk or swap.
 	env["SOHO_PRESSURE_DISK_FREE_PERCENT"] = "0"

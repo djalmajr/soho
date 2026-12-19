@@ -89,6 +89,9 @@ func newDispatchArrivalFixture(t *testing.T, initialMode string, initialSeq, nex
 	testutil.MergeEnv(env, entries)
 	env["HERDR_ENV"], env["SOHO_DIR"], env["HERDR_WORKSPACE_ID"] = "1", state, "ws"
 	env["SOHO_ROLES"], env["SOHO_SKILL_DIR"] = roles, testSkillDir(t)
+	// The SOH-835 test-strength settle warnings are not this fixture's subject
+	// (internal/wait holds their tests); its reports carry no such sections.
+	env["SOHO_TEST_STRENGTH"] = "off"
 	env["HOME"], env["USERPROFILE"], env["XDG_CONFIG_HOME"] = filepath.Join(root, "home"), filepath.Join(root, "home"), filepath.Join(root, "conf")
 	// Pin opencode's data and state roots under the fixture root too, so the
 	// fixture is contained by construction even if CleanEnv stops replacing them.

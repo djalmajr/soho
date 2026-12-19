@@ -87,6 +87,9 @@ func newWaitStatusFixture(t *testing.T, rows string, rules []fakecli.Rule) *wait
 	clean["HERDR_WORKSPACE_ID"] = "ws"
 	clean["HERDR_SOCKET_PATH"] = filepath.Join(base, "missing.sock")
 	clean["SOHO_WAIT_POLL_MS"] = "1"
+	// The SOH-835 test-strength settle warnings are not this fixture's subject
+	// (internal/wait holds their tests); its reports carry no such sections.
+	clean["SOHO_TEST_STRENGTH"] = "off"
 	clean = withFakeCLI(clean, bin)
 	return &waitStatusFixture{env: clean, state: filepath.Join(state, "ws"), bin: bin, root: cwd}
 }
