@@ -235,7 +235,8 @@ var testStrengthHeadingCloseRE = regexp.MustCompile(`[ \t]+#+$`)
 // but exact: "Obligation mutants" matches, "Obligation mutants notes" and
 // "Obligation mutants###" do not.
 func testStrengthTitle(title string) string {
-	title = strings.TrimRight(title, " \t")
+	// A trailing comment masks to NULs (reviewReachMask): not title text.
+	title = strings.TrimRight(title, " \t\x00")
 	title = testStrengthHeadingCloseRE.ReplaceAllString(title, "")
 	title = strings.TrimRight(title, " \t")
 	return text.StripMarksNFD(text.JSLower(title))
@@ -274,7 +275,9 @@ func testStrengthObligationItems(section []string) (items, notKilled int, behavi
 		items++
 		// The mutation text between the colon and the arrow: an item with no
 		// mutation proves nothing, so its result never counts as killed.
-		mutation := strings.TrimSpace(remainder[:arrow])
+		// A comment inside the mutation masks to NULs: it is not mutation
+		// text, so a comment-only mutation is empty.
+		mutation := strings.TrimSpace(strings.ReplaceAll(remainder[:arrow], "\x00", " "))
 		after := strings.TrimSpace(remainder[arrow+len("→"):])
 		word, tail, _ := strings.Cut(after, " ")
 		if mutation != "" && strings.EqualFold(word, "killed") && testStrengthKilledTailRE.MatchString(testStrengthTailText(tail)) {

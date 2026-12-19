@@ -566,6 +566,12 @@ func TestStrengthEmptyMutationNotKilled(t *testing.T) {
 	t.Run("control: an empty mutation without a tail also warns", func(t *testing.T) {
 		warns(t, "- behavior: → killed")
 	})
+	t.Run("round-2 F1: a comment-only mutation is empty", func(t *testing.T) {
+		warns(t, "- behavior: <!-- note --> → killed by `TestProbe` (.tmp/probe.log)")
+	})
+	t.Run("round-2 F1: an unspaced comment-only mutation is empty", func(t *testing.T) {
+		warns(t, "- behavior:<!--x-->→ killed by `TestProbe` (.tmp/probe.log)")
+	})
 }
 
 // TestStrengthNotKilledCountsItems covers F3.1 of the duplicate-count class:
@@ -689,6 +695,15 @@ func TestStrengthHeadingClosingHashes(t *testing.T) {
 		_, errText, rc := f.run(t)
 		if rc != 0 || soh835bHasAnyTestStrengthWarning(errText) {
 			t.Fatalf("the spaced triple closing sequence did not match: rc=%d err=%q", rc, errText)
+		}
+	})
+	t.Run("round-2 F2: a trailing comment is not heading text", func(t *testing.T) {
+		for _, heading := range []string{"## Obligation mutants <!-- note -->", "## Obligation mutants<!--x-->"} {
+			f := soh835bFixture(t, "# Report\n\n"+heading+"\n\n"+soh835bKilled+"\n\n## Items\n\n| item | state |\n| --- | --- |\n| slice | [done] |\n", metricsBriefBackend)
+			_, errText, rc := f.run(t)
+			if rc != 0 || soh835bHasAnyTestStrengthWarning(errText) {
+				t.Fatalf("%q: the commented heading did not match: rc=%d err=%q", heading, rc, errText)
+			}
 		}
 	})
 	t.Run("control: the lowercase heading still matches", func(t *testing.T) {
