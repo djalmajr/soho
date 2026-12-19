@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -475,5 +476,193 @@ func TestSoh592RunLintReuseInheritNoFalseWarning(t *testing.T) {
 	}
 	if got := lint(nil); !strings.Contains(got, "no previous task in this worktree") {
 		t.Fatalf("fresh lint lost the inherit warning: %q", got)
+	}
+}
+
+// soh592SeedGuardedRound writes one round's report and its sidecar under the
+// state dir's ws directory — the shape rounds.LedgerOf reads (the dispatch
+// path's soh562cSeedRound seeds the same ledger for the dispatch guard; the
+// pre-spawn guard SOH-801 adds reads the very same ledger). It returns the
+// report path.
+func soh592SeedGuardedRound(t *testing.T, ws, sliceKey, agent, stamp string, round int, roleKind, body string) string {
+	t.Helper()
+	reports := filepath.Join(ws, "reports")
+	briefs := filepath.Join(ws, "briefs")
+	for _, dir := range []string{reports, briefs} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reportPath := filepath.Join(reports, agent+"-"+stamp+".md")
+	if err := os.WriteFile(reportPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sidecar := "{\n\t\"version\": 1, \"kind\": \"codex\", \"submission\": \"accepted\",\n\t" +
+		"\"slice\": {\"key\": \"" + sliceKey + "\", \"declared\": true}, \"round\": " + strconv.Itoa(round) +
+		",\n\t\"role_kind\": \"" + roleKind + "\",\n\t\"report\": \"" + filepath.ToSlash(reportPath) + "\"\n}\n"
+	if err := os.WriteFile(filepath.Join(briefs, agent+"-"+stamp+".dispatch.json"), []byte(sidecar), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return reportPath
+}
+
+// soh592GuardedBrief is the structurally complete edit-role brief of a slice
+// whose last review leaves open P0–P2 findings: the lint passes it in every
+// mode, so only the round guard can fault it (no Review: line).
+func soh592GuardedBrief() string {
+	return "Slice: soh592e1-guard\n" + soh562BriefBase
+}
+
+// [E1] SOH-797: --format is a dispatch flag — splitRunArgs forwards it
+// verbatim to dispatchArgs (dispatch validates the value once), and a
+// missing value exits 2 in splitRunArgs like the other value flags.
+func TestSoh592SplitRunArgsFormat(t *testing.T) {
+	for _, format := range []string{"concise", "detailed"} {
+		spawnArgs, dispatchArgs, noWait := splitRunArgs([]string{"--format", format, "--no-wait"})
+		if len(spawnArgs) != 0 || strings.Join(dispatchArgs, " ") != "--format "+format+" --no-wait" || !noWait {
+			t.Fatalf("spawn=%v dispatch=%v noWait=%v; want --format %s forwarded to dispatch", spawnArgs, dispatchArgs, noWait, format)
+		}
+	}
+	if _, _, panicked := splitRunArgsResult([]string{"--format"}); !panicked {
+		t.Errorf("--format did not reject a missing value")
+	}
+}
+
+// [E1] SOH-797 end to end: run --format reaches dispatch in both formats
+// and the run completes.
+func TestSoh592RunForwardsFormatToDispatch(t *testing.T) {
+	for _, format := range []string{"concise", "detailed"} {
+		t.Run(format, func(t *testing.T) {
+			h := newTM3bHarness(t, tm3bFullBrief())
+			prepareRunHarness(t, &h)
+			t.Chdir(h.root)
+			code, out, errText := runForTest(t, h, "--no-wait", "--format", format)
+			if code != 0 || !strings.Contains(out, `"submitted"`) {
+				t.Fatalf("code=%d out=%q stderr=%q; want the run to complete with --format %s", code, out, errText, format)
+			}
+		})
+	}
+}
+
+// [E1] SOH-797 correction round 1, F1: every missing or invalid --format
+// value is refused in run's own parse, before the spawn — exit 2, run's
+// missing-value message (a following token that starts with "-", including
+// "--", is a missing value) or dispatch's value message, and no worker, no
+// roster row and no task file.
+func TestSoh592RunFormatRefusalsBeforeSpawn(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		message string
+	}{
+		{"option_token_no_wait", []string{"--format", "--no-wait"}, "run: --format expects a value"},
+		{"option_token_json", []string{"--format", "--json"}, "run: --format expects a value"},
+		{"double_dash", []string{"--format", "--"}, "run: --format expects a value"},
+		{"invalid_value_bogus", []string{"--format", "bogus"}, "dispatch: --format must be concise or detailed"},
+		{"bare_trailing", []string{"--format"}, "run: --format expects a value"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTM3bHarness(t, tm3bFullBrief())
+			prepareRunHarness(t, &h)
+			t.Chdir(h.root)
+			code, out, errText := runForTest(t, h, tc.args...)
+			if code != 2 || out != "" {
+				t.Fatalf("code=%d out=%q stderr=%q; want exit 2 with no spawn JSON", code, out, errText)
+			}
+			if !strings.Contains(errText, tc.message) {
+				t.Fatalf("stderr=%q, want the refusal %q", errText, tc.message)
+			}
+			soh592NoSpawnCall(t, filepath.Join(h.root, "bin", "herdr.calls.jsonl"))
+			roster, err := os.ReadFile(filepath.Join(h.ws, "agents.tsv"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(string(roster), "\n") {
+				if strings.HasPrefix(line, "implementer\t") {
+					t.Fatalf("a roster row appeared: %q", line)
+				}
+			}
+			if files, err := filepath.Glob(filepath.Join(h.ws, "briefs", "implementer-*.dispatch.json")); err != nil {
+				t.Fatal(err)
+			} else if len(files) != 0 {
+				t.Fatalf("task sidecars appeared: %v", files)
+			}
+			if _, err := os.Stat(filepath.Join(h.ws, "task-report-implementer.json")); !os.IsNotExist(err) {
+				t.Fatalf("task pointer state=%v, want absent", err)
+			}
+		})
+	}
+}
+
+// [E3] SOH-801: under brief_lint=strict, run checks the round guard's
+// ledger before the spawn: a slice whose last review leaves open P0–P2
+// findings and a brief with no Review: line refuses with the guard's own
+// message and exit 2 — no worker, no roster row, no task file.
+func TestSoh592RunRoundGuardStrictRefusesBeforeSpawn(t *testing.T) {
+	h := newTM3bHarness(t, tm3bFullBrief())
+	prepareRunHarness(t, &h)
+	h.env["SOHO_BRIEF_LINT"] = "strict"
+	if err := os.WriteFile(h.brief, []byte(soh592GuardedBrief()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	review := soh592SeedGuardedRound(t, h.ws, "soh592e1-guard", "reviewer", "20261217T100000", 1, "reviewer", soh562cReviewBody)
+	t.Chdir(h.root)
+	code, out, errText := runForTest(t, h, "--no-wait")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d out=%q stderr=%q; want the round guard's exit 2 with no spawn JSON", code, out, errText)
+	}
+	// SOH-797 correction F2: the ledger prints the sidecar's slash form of
+	// the report path (filepath.ToSlash in the seed), so compare the slash
+	// form — the raw filepath.Join spelling differs on Windows.
+	want := "soho: dispatch: slice 'soh592e1-guard' has open P0–P2 findings (F1, F2) in " + filepath.ToSlash(review) + "; name it on a Review: line"
+	if !strings.Contains(errText, want) {
+		t.Fatalf("stderr=%q, want the guard's refusal line %q", errText, want)
+	}
+	soh592NoSpawnCall(t, filepath.Join(h.root, "bin", "herdr.calls.jsonl"))
+	roster, err := os.ReadFile(filepath.Join(h.ws, "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(roster), "\n") {
+		if strings.HasPrefix(line, "implementer\t") {
+			t.Fatalf("a roster row appeared: %q", line)
+		}
+	}
+	if files, err := filepath.Glob(filepath.Join(h.ws, "briefs", "implementer-*.dispatch.json")); err != nil {
+		t.Fatal(err)
+	} else if len(files) != 0 {
+		t.Fatalf("task sidecars appeared: %v", files)
+	}
+	if _, err := os.Stat(filepath.Join(h.ws, "task-report-implementer.json")); !os.IsNotExist(err) {
+		t.Fatalf("task pointer state=%v, want absent", err)
+	}
+}
+
+// [E3 control] Under brief_lint=warn, run's pre-spawn guard prints nothing:
+// the run proceeds and dispatch's own guard warns exactly once after the
+// spawn, so the warning is never printed twice.
+func TestSoh592RunRoundGuardWarnPrintsOnce(t *testing.T) {
+	h := newTM3bHarness(t, tm3bFullBrief())
+	prepareRunHarness(t, &h)
+	h.env["SOHO_BRIEF_LINT"] = "warn"
+	if err := os.WriteFile(h.brief, []byte(soh592GuardedBrief()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	soh592SeedGuardedRound(t, h.ws, "soh592e1-guard", "reviewer", "20261217T100000", 1, "reviewer", soh562cReviewBody)
+	t.Chdir(h.root)
+	code, out, errText := runForTest(t, h, "--no-wait")
+	if code != 0 || !strings.Contains(out, `"submitted"`) {
+		t.Fatalf("code=%d out=%q stderr=%q; want the warn-mode run to proceed", code, out, errText)
+	}
+	if n := strings.Count(errText, "has open P0–P2 findings"); n != 1 {
+		t.Fatalf("stderr=%q, want the guard's warning exactly once", errText)
+	}
+	roster, err := os.ReadFile(filepath.Join(h.ws, "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(roster), "implementer\t") {
+		t.Fatalf("the run spawned no worker:\n%s", roster)
 	}
 }

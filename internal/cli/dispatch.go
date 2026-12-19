@@ -4737,6 +4737,11 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 	}
 	runLintBeforeSpawn(role, brief, spawnArgs, declared, ctx, env, cwd)
+	// SOH-801: the round guard's ledger check runs before the spawn, so a
+	// brief_lint=strict refusal of a slice with open P0–P2 findings leaves no
+	// worker, no roster row and no task file; dispatch's own guard still runs
+	// after the spawn, so under warn the warning prints exactly once.
+	runRoundGuardBeforeSpawn(role, briefBody, ctx, env, cwd)
 	spawnArgs = deriveRunJailReadOnly(briefBody, runWorkerTree(spawnArgs, declared, cwd), spawnArgs)
 	oldOut := platform.Stdout
 	var spawnOut strings.Builder
@@ -4916,6 +4921,24 @@ func splitRunArgs(argv []string) ([]string, []string, bool) {
 			// an invalid duration must not cost a pane.
 			if _, ok := core.ParseTimeoutMS(argv[i+1]); !ok {
 				core.DieFriction(fmt.Sprintf("dispatch: --timeout expects milliseconds or a duration such as 90s, 30m or 2h, got '%s'", argv[i+1]), 2, frictionLogPath, "dispatch")
+			}
+			dispatchArgs = append(dispatchArgs, a, argv[i+1])
+			i++
+		case "--format":
+			// SOH-797: a dispatch flag — forwarded once the value passes
+			// the two refusals below; dispatch validates it again there
+			// (newDispatchWriter), once before any dispatch effect. A
+			// missing value exits 2 here, before the spawn, like the
+			// other value flags. A following token that starts with "-"
+			// (including "--") is a missing value, and the value is
+			// checked here with dispatch's own message, so a missing or
+			// invalid value dies before the spawn leaves a worker behind
+			// (correction round 1, F1).
+			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "-") {
+				core.DieFriction("run: --format expects a value", 2, frictionLogPath, "run")
+			}
+			if argv[i+1] != "concise" && argv[i+1] != "detailed" {
+				core.DieFriction("dispatch: --format must be concise or detailed", 2, frictionLogPath, "dispatch")
 			}
 			dispatchArgs = append(dispatchArgs, a, argv[i+1])
 			i++

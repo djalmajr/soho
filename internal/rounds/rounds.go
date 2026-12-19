@@ -113,10 +113,19 @@ func (r Round) before(o Round) bool {
 	return r.Sidecar < o.Sidecar
 }
 
+// ReadScratchReport is the confined read every sidecar read in this package
+// goes through (SOH-803): production keeps core.ReadScratchReport, and the
+// read-count proofs swap a counting reader into it. Swapping it changes no
+// behaviour — the real reader's bounds, refusals and errors are the ones
+// every caller already sees — and the seam is exported because the advisory's
+// count proof lives in internal/spawn, which cannot reach a package-private
+// var.
+var ReadScratchReport = core.ReadScratchReport
+
 // readRound reads one sidecar and keeps it only when it carries the slice
 // key and a positive round number; the ordering pieces come from the name.
 func readRound(path, sliceKey string) (Round, bool) {
-	raw, err := core.ReadScratchReport(path)
+	raw, err := ReadScratchReport(path)
 	if err != nil {
 		return Round{}, false
 	}
