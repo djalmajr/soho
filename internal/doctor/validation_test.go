@@ -28,14 +28,20 @@ func validationFixture(t *testing.T, root string, env platform.Env) string {
 	// fixtures' VALIDATION.md layers reference against the legacy caller
 	// PATH — the fixture pins it to this bin dir — so each referenced
 	// program exists here as an executable stub and the check stays silent
-	// (correction round decision 4). The stubs live inside bin, so the
-	// root's own entries never change.
+	// (correction round decision 4). The stubs carry the fixture program
+	// extension on Windows (SOH-805): the win32 lookup discards the
+	// extensionless candidate, so a bare `go` stub would never resolve there
+	// and the warning would fire against a present program. The stubs live
+	// inside bin, so the root's own entries never change.
 	for _, name := range []string{"go", "playwright", "soho", "bun"} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		if err := os.WriteFile(filepath.Join(bin, soh781bStubName(name)), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	env["PATH"] = bin
+	// SOH-805: the fixture PATHEXT the Windows stubs carry an extension
+	// from; inert on other platforms, where the lookup never reads it.
+	env["PATHEXT"] = soh781bFixturePathExt
 	env["SOHO_DIR"] = t.TempDir()
 	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
 	var out strings.Builder

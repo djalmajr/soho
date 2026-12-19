@@ -189,7 +189,9 @@ func envPathValue(env platform.Env) string {
 }
 
 // validationPathPrependDirs resolves worker.path_prepend for this check: the
-// colon-separated directories with a leading ~/ expanded against the
+// directories split on the platform list separator (SOH-805: a ":"-only
+// split breaks a Windows ";"-separated value, leaving a "C:\bin"-style entry
+// non-absolute and silently skipped) with a leading ~/ expanded against the
 // caller's HOME, keeping the absolute ones — the entries stage a accepts at
 // spawn. An empty or relative entry carries nothing to search and is
 // skipped; the spawn refuses an invalid entry with its own exit-2 line, so
@@ -199,8 +201,9 @@ func validationPathPrependDirs(ctx *core.Config, env platform.Env) []string {
 	if raw == "" {
 		return nil
 	}
-	dirs := make([]string, 0, len(strings.Split(raw, ":")))
-	for _, entry := range strings.Split(raw, ":") {
+	separator := string(filepath.ListSeparator)
+	dirs := make([]string, 0, len(strings.Split(raw, separator)))
+	for _, entry := range strings.Split(raw, separator) {
 		if entry == "" {
 			continue
 		}
@@ -259,19 +262,20 @@ func isValidationPathAssignment(token string) bool {
 }
 
 // validationPathProgramFound reports whether the program token resolves on
-// the worker PATH: a token with a "/" is the path the caller wrote — one the
-// shell would expand, starting with "$" or "~", is never checked and stands
-// because the literal token proves nothing about the expansion (review F1),
-// an absolute one stands when a file does at it, and a relative one stands
-// when a file does at it under the project root the VALIDATION.md was read
-// from, never under the process cwd (review F1); every other token goes
-// through the same lookup the doctor's kind check uses
-// (platform.FindExecutable), on the worker environment.
+// the worker PATH: a token starting with "$" or "~" is one the shell would
+// expand and is never looked up, with or without a "/" (SOH-798), because
+// the literal token proves nothing about the expansion (review F1); a token
+// with a "/" is the path the caller wrote — an absolute one stands when a
+// file does at it, and a relative one stands when a file does at it under
+// the project root the VALIDATION.md was read from, never under the process
+// cwd (review F1); every other token goes through the same lookup the
+// doctor's kind check uses (platform.FindExecutable), on the worker
+// environment.
 func validationPathProgramFound(token string, workerEnv platform.Env, root string) bool {
+	if strings.HasPrefix(token, "$") || strings.HasPrefix(token, "~") {
+		return true
+	}
 	if strings.Contains(token, "/") {
-		if strings.HasPrefix(token, "$") || strings.HasPrefix(token, "~") {
-			return true
-		}
 		if !filepath.IsAbs(token) {
 			token = filepath.Join(root, token)
 		}
