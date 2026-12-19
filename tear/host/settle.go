@@ -427,6 +427,14 @@ func (t *trial) settleRelease(id int, a settleAction) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
+	// A release the model expects to succeed that failed is a plain
+	// assertion (review F1.5); the product's own working refusal of the
+	// closing form (exit 3, internal/cli/release.go:359-364) is the one
+	// expected nonzero: the name stays live and the task as it was, which
+	// the roster and settlement invariants check.
+	if assertName := actReleaseVerdict(a.Close, code); assertName != "" {
+		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", a.Name, code, stdout+stderr), 0, code), nil
+	}
 	warn := fmt.Sprintf(settleWarnLine, a.Name)
 	warnCount := strings.Count(stdout, warn) + strings.Count(stderr, warn)
 	if code == 0 {
