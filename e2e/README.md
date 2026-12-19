@@ -5,8 +5,10 @@ native macOS engine.
 
 ## What it proves
 
-One behavior today: the app opens its own window and that window is readable
-through the macOS accessibility tree (`tests/herdr-launch.e2e.ts`).
+Two behaviors today: the app opens its own window and that window is readable
+through the macOS accessibility tree (`tests/herdr-launch.e2e.ts`), and the
+`soho-team` mod opens in the copy as an overlay the app's own status lists
+(`tests/soho-team-panel.e2e.ts`).
 
 ## Platform and where it runs
 
@@ -28,11 +30,50 @@ The suite reads and copies `/Applications/Herdr.app`; it never launches, stops o
 - Nothing is configurable from the environment: the home, the copy and the person's identity are derived from the repository root with `pwd -P` and the directory service, and `HOME`, `TMPDIR` and `PWD` of the caller decide nothing. Both scripts set `PATH=/usr/bin:/bin:/usr/sbin:/sbin` at the top; `npx` is resolved from the caller's `PATH` before that line, must be an absolute executable path, and runs as `PATH="$(dirname "$npx"):$(dirname "$HC"):/usr/bin:/bin" "$npx" e2e run …`, where `HC` is that same `<directory-service home>/.local/bin/hc`, so the Node toolchain the suite was installed with is the one that runs, and the copy finds the account's own `hc` (`<directory-service home>/.local/bin`) when it starts its core with `hc connect`; without that directory the copy opens with no core at all.
 - The person's own state is named by the account's home from the directory service (`dscl . -read /Users/<user> NFSHomeDirectory`, canonical, and a run with no answer from it does not run), never by `HOME`; `~/.local/bin/hc` and `~/.local/state/herdr-core` are derived from it only.
 - Every path the two scripts create, write or remove inside `.tmp/e2e` — the sandbox, `tmp`, `home`, the app directory, the copy bundle, its `Contents`, `Contents/MacOS`, `Herdr` and `Herdr.real` — and the `/tmp` home link go through one resolver: `/bin/realpath` when the system has it, otherwise `cd -P` plus a `readlink` loop bounded at 32 links, so a final symlink is resolved too. Containment is a boundary-safe prefix check on that canonical form, and both scripts refuse before `mkdir -p` when the sandbox, `tmp` or `home` resolves outside `.tmp/e2e`; the `/tmp` home link is checked right after those directories exist, before the suite or `hc` runs. `/Applications/Herdr.app` is only read and copied, and the two programs they run (`npx` and `hc`) are executed by the path they were derived from, not resolved.
+- `scripts/prepare.sh` installs the mod the suite drives the way the mod's own
+  README says: the whole `plugin/herdr-app/soho-team` folder under
+  `<fake home>/.config/herdr-app/mods/soho-team/`. It refuses a symlink in the
+  source or at the destination, refuses a source missing any of the seven files
+  the mod keeps together, and re-copies only when the two folders' contents
+  differ, so a second prepare leaves an identical folder as it is. Herdr writes
+  `gpui-kit.d.ts` and `jsconfig.json` into a mod folder it loaded with its
+  panel open; those extras make the next prepare re-copy, which is the
+  normalization, not a second install.
+- A home that never recorded one opens the "Welcome to Herdr" sheet by itself:
+  the key is `frame.welcomed` in the fake home's
+  `.config/herdr-app/shared.json`, the one the sheet writes when it is finished
+  or skipped. `scripts/prepare.sh` pre-seeds it, with the value the sheet's own
+  skip path writes and keeping every other key the app had stored, so every
+  launch starts past the sheet instead of a test clicking it away.
 - After the run, `scripts/run.sh` stops the copy's core with one call: `env -i HOME=/tmp/soho-e2e-<hash> PATH=/usr/bin:/bin:/usr/sbin:/sbin <directory-service home>/.local/bin/hc server stop --json`. The emptied environment and the fake home's link are what make that call reach the copy and nothing else; `hc server status` is never called, because with no core running it starts one.
 - The call is made only when the fake home's control socket `<home>/.local/state/herdr-core/default/default.sock` exists — that socket appears while the copy's core runs and `hc` removes it when the core stops. No socket is a clean no-op that prints one line and starts nothing.
 - The answer must be exactly `{"stopped":true}` or `{"stopped":false}`, the only two this `hc` (0.1.23) gives. An answer carrying anything else — a core `id` included — fails the run, so no `core.json` is read for a comparison.
 - After `{"stopped":true}` the run fails unless the socket is gone within 10 s. `{"stopped":false}` means nothing was running and the socket is stale (`hc` leaves it in place, for example after a run that crashed before its cleanup): that is a clean no-op that says so.
 - A core of the copy does not show up as `herdr-core` in `pgrep`: it runs from `Herdr Core.app/Contents/MacOS/herdr-core` under the name `hc`, because that is the executable the suite's home invokes. Any check that looks for the name `herdr-core` misses it.
+
+## Observing the copy
+
+With the `soho-team` panel open, four channels see the copy and they see
+different things. The panel is an overlay of the window, not a terminal, and
+the window draws itself, so the accessibility tree carries one node, the window
+(`#root window "Herdr"`), and no control for the panel before or after it
+opens.
+
+- The accessibility tree through the engine: the window and its title, nothing
+  of the panel; enough to prove the window exists, not what is on it.
+- Screenshots, the engine's artifacts and `herdr-app shot`: both show the panel
+  as drawn; neither can be asserted without vision, which is the stage-3
+  `agent.act` channel.
+- `env -i HOME=<fake link> PATH=/usr/bin:/bin <account hc> ls --json`: the copy's
+  core terminals, `"terminals": []` with only the panel open. The panel is not a
+  terminal and never appears here; a worker opened from the panel is a core
+  terminal (the panel peeks at it with `terminal.peek`), so this is the list
+  that could prove one exists.
+- `herdr-app status` against the fake home: the window's own answer, `overlays`
+  and `errors`. With the panel open it lists `"soho-team"` in `overlays`, and
+  this is the channel the test asserts on: `herdr-app do mod.open --name
+  soho-team` runs the same command the palette runs, and the read-only status is
+  what sees it.
 
 ## Running it
 
@@ -42,6 +83,7 @@ The e2e CLI needs Node.js 22.22.3 or newer on 22, or 24.8.0 or newer; it refuses
 cd e2e
 npm install
 npm run test:e2e -- tests/herdr-launch.e2e.ts --retries 0
+npm run test:e2e -- tests/soho-team-panel.e2e.ts --retries 0
 ```
 
 `npm run test:e2e:prepare` builds the copy on its own; `npm run test:e2e`
