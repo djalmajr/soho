@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // The Sweep: values (decision 1): report is the default and only reports a
@@ -124,7 +125,11 @@ func parseScopeQuery(line int, value string, scope *Scope) {
 		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, "empty query"})
 		return
 	}
-	fields := strings.Fields(command)
+	fields, reason := SplitQuery(command)
+	if reason != "" {
+		scope.Malformed = append(scope.Malformed, Malformed{line, KindScopeQuery, reason})
+		return
+	}
 	isGrep := len(fields) >= 2 && fields[0] == "git" && fields[1] == "grep"
 	isLsFiles := len(fields) >= 2 && fields[0] == "git" && fields[1] == "ls-files"
 	if !isGrep && !isLsFiles {
@@ -140,6 +145,64 @@ func parseScopeQuery(line int, value string, scope *Scope) {
 		return
 	}
 	scope.Queries = append(scope.Queries, ScopeQuery{Line: line, Command: command})
+}
+
+// SplitQuery splits one Scope query command into the fields the lint hands
+// to git (SOH-821): outside quotes whitespace separates fields, single
+// quotes keep their content literally, double quotes keep their content with
+// \" and \\ the only escapes, and a quote joins the text around it into the
+// one field (`-e"a b"` is the one field `-ea b`); an empty pair of quotes is
+// one empty field. The splitter never runs a shell and interprets nothing
+// else — $, backticks and globs stay content. An unterminated quote returns
+// no fields and the reason "unterminated quote".
+func SplitQuery(command string) (fields []string, reason string) {
+	var cur strings.Builder
+	started := false
+	quote := byte(0)
+	for i := 0; i < len(command); {
+		c := command[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(command) && (command[i+1] == '"' || command[i+1] == '\\') {
+				cur.WriteByte(command[i+1])
+				i += 2
+				continue
+			}
+			if c == quote {
+				quote = 0
+				i++
+				continue
+			}
+			cur.WriteByte(c)
+			i++
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			started = true
+			i++
+			continue
+		}
+		if c < utf8.RuneSelf && unicode.IsSpace(rune(c)) {
+			if started {
+				fields = append(fields, cur.String())
+				cur.Reset()
+				started = false
+			}
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(command[i:])
+		cur.WriteString(command[i : i+size])
+		started = true
+		i += size
+	}
+	if quote != 0 {
+		return nil, "unterminated quote"
+	}
+	if started {
+		fields = append(fields, cur.String())
+	}
+	return fields, ""
 }
 
 // The option whitelist of review F1/F2: a Scope query carries only these
