@@ -1,0 +1,244 @@
+name: Tear
+
+# The four Tear model tests (roster, wake, settle, system) over the real
+# soho binary, each plain run and each planted-bug run, plus the
+# dependency gate that keeps every tear/ package out of the product
+# binary (internal/archtest/tear_boundary_test.go). Conventions follow
+# check.yml: the exact SHA is checked out by hand, Go 1.25 comes from
+# the runner toolcache (no actions/setup-go) and no third-party actions
+# are used. Node and npm come from the runner image; Tear and Bun are
+# project-local devDependencies of tear/package.json, installed with
+# npm ci inside tear/ — nothing is installed globally, and the npm
+# cache stays under the job's workspace (.tmp/).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'tear/**'
+      - 'cmd/soho/**'
+      - 'internal/**'
+      - 'skills/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/tear.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tear/**'
+      - 'cmd/soho/**'
+      - 'internal/**'
+      - 'skills/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/tear.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tear-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tear:
+    name: Tear model tests
+    runs-on: ubuntu-24.04
+    # Eight Tear runs took 13 minutes wall on a fast local arm64 machine
+    # (the four plain runs ~8, the four planted ~6); a hosted runner is
+    # slower, so the bound leaves it room and is still the job's lifetime
+    # guarantee — no step can outlive it.
+    timeout-minutes: 60
+    env:
+      GOTOOLCHAIN: auto
+      npm_config_cache: ${{ github.workspace }}/.tmp/npm
+    steps:
+      - name: Check out the exact commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q .
+          git config core.autocrlf false
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.sha }}"
+          git checkout -q --detach "${{ github.sha }}"
+      - name: Resolve the native Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v go >/dev/null 2>&1; then
+            exit 0
+          fi
+          toolcache="${RUNNER_TOOL_CACHE:-}"
+          if [[ -z "$toolcache" ]]; then
+            toolcache="${AGENT_TOOLSDIRECTORY:-}"
+          fi
+          if [[ -z "$toolcache" ]]; then
+            echo "Go is not on PATH and the runner toolcache is unset" >&2
+            exit 1
+          fi
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64) arch=x64 ;;
+            aarch64) arch=arm64 ;;
+            *)
+              echo "unsupported runner architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          bin=""
+          while IFS= read -r version; do
+            candidate="$toolcache/go/$version/$arch/bin"
+            if [[ -x "$candidate/go" ]]; then
+              bin="$candidate"
+              break
+            fi
+          done < <(ls -1 "$toolcache/go" 2>/dev/null | grep -E '^1\.25\.[0-9]+$' | sort -Vr)
+          if [[ -z "$bin" ]]; then
+            echo "Go is not on PATH and a native Go 1.25 toolcache entry was not found" >&2
+            exit 1
+          fi
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Dependency gate — tear stays out of the product
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./internal/archtest -run TestTearBoundary -count=1
+      # Tear gives the host 10 s to answer describe. On a cold runner the
+      # first `go run ./tear/host` compiles the host and its imports past
+      # that bound (exit 3, "host timed out"), and the host's open builds
+      # soho and the fake hc. Build all three once so every later run
+      # finds them in the build cache.
+      - name: Warm the Go build cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/warm"
+          go build -o "$RUNNER_TEMP/warm/" ./tear/host ./tear/host/fakehc ./cmd/soho
+      - name: Install Tear (project-local)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -euo pipefail
+          npm ci
+      # The four plain runs, once each, at the README's bounds (roster
+      # 20, wake 30, settle 30, system 30 — the bounds live in the npm
+      # scripts the README lists). A run's output streams to the log,
+      # so its failure token (tpbt1_…) is there when it fails; the step
+      # gate passes only on exit 0 — 1 on a plain run, 2 inconclusive
+      # and 3 an infrastructure error all fail the job.
+      - name: Roster (20 runs)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npm run test:tear || rc=$?
+          case "$rc" in
+            0) ;;
+            *)
+              echo "roster run exited $rc (want 0; 2 is inconclusive, 3 an infrastructure error)" >&2
+              exit 1
+              ;;
+          esac
+      - name: Wake (30 runs)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npm run test:wake || rc=$?
+          case "$rc" in
+            0) ;;
+            *)
+              echo "wake run exited $rc (want 0; 2 is inconclusive, 3 an infrastructure error)" >&2
+              exit 1
+              ;;
+          esac
+      - name: Settle (30 runs)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npm run test:settle || rc=$?
+          case "$rc" in
+            0) ;;
+            *)
+              echo "settle run exited $rc (want 0; 2 is inconclusive, 3 an infrastructure error)" >&2
+              exit 1
+              ;;
+          esac
+      - name: System (30 runs)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npm run test:system || rc=$?
+          case "$rc" in
+            0) ;;
+            *)
+              echo "system run exited $rc (want 0; 2 is inconclusive, 3 an infrastructure error)" >&2
+              exit 1
+              ;;
+          esac
+      # The planted bugs: the check must still bite. Each --plant-bug
+      # run fails with exit 1 and prints its tpbt1_… token (streamed
+      # above); any other exit code — 0 (the bug vanished), 2
+      # inconclusive or 3 infrastructure — fails the job.
+      - name: Planted bug — roster fails (exit 1)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npx tear test roster --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 20 --plant-bug || rc=$?
+          case "$rc" in
+            1) ;;
+            *)
+              echo "planted roster run exited $rc (want 1: the planted bug must be found)" >&2
+              exit 1
+              ;;
+          esac
+      - name: Planted bug — wake fails (exit 1)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npx tear test wake --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug || rc=$?
+          case "$rc" in
+            1) ;;
+            *)
+              echo "planted wake run exited $rc (want 1: the planted bug must be found)" >&2
+              exit 1
+              ;;
+          esac
+      - name: Planted bug — settle fails (exit 1)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npx tear test settle --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug || rc=$?
+          case "$rc" in
+            1) ;;
+            *)
+              echo "planted settle run exited $rc (want 1: the planted bug must be found)" >&2
+              exit 1
+              ;;
+          esac
+      - name: Planted bug — system fails (exit 1)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npx tear test system --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug || rc=$?
+          case "$rc" in
+            1) ;;
+            *)
+              echo "planted system run exited $rc (want 1: the planted bug must be found)" >&2
+              exit 1
+              ;;
+          esac

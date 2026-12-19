@@ -21,14 +21,17 @@ This is test-only infrastructure: nothing here is linked into the product binary
 
 ```sh
 cd tear
-npm install
-npm run test:tear    # roster, 20 runs
-npm run test:wake    # wake, 30 runs
-npx tear test settle --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30    # settle, 30 runs
-npx tear test system --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30    # system, 30 runs
+npm ci
+npm run test:tear     # roster, 20 runs
+npm run test:wake     # wake, 30 runs
+npm run test:settle   # settle, 30 runs
+npm run test:system   # system, 30 runs
+npm run test:all      # the four plain runs in order
 ```
 
-`npm run test:tear` is `tear test roster --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 20`; `npm run test:wake` is the same shape for the `wake` test at 30 runs. The settle test has no npm script of its own; the line above is its run. Run Tear from `tear/` (the host command walks to the repository root itself when started elsewhere).
+Each script is the same shape: `tear test <name> --host "bash -c 'cd .. && exec go run ./tear/host'" --runs <N>` (roster 20, the others 30); `test:all` runs the four plain runs in roster, wake, settle, system order. Run Tear from `tear/` (the host command walks to the repository root itself when started elsewhere).
+
+CI runs the same four commands: the **Tear** workflow (`.github/workflows/tear.yml`, job `tear`) runs each plain run once on every pull request and push to `main` that can change their outcome (`tear/**`, `cmd/soho/**`, `internal/**`, `skills/**`, `go.mod`, `go.sum`, the workflow itself), then each test's planted bug with `--plant-bug`, requiring exit 1; a plain run must exit 0 and any other exit code fails the job. The job's dependency gate is `TestTearBoundary` in `internal/archtest/tear_boundary_test.go`: it reads the real `go list` data and fails when any `tear/` package enters `./cmd/soho`'s dependency closure or when any non-test package outside `tear/` imports a `tear/` package (a `_test.go` import is allowed: test-only imports never enter the product binary).
 
 Exit codes are Tear's: 0 pass, 1 failure found, 2 inconclusive, 3 usage or infrastructure error.
 
