@@ -46,11 +46,17 @@ func runFakehcCore(t *testing.T, bin, logPath, coreDir, stdin string, argv ...st
 	return code, stdout.String(), stderr.String()
 }
 
+// fakehcExtraEnv carries the environment one test adds to every fakehc
+// launch (the spawn-registration knob, the system trial's): the test sets it
+// and clears it in its cleanup, so the fake's child environment stays built
+// through testutil.CleanEnv plus what this test names.
+var fakehcExtraEnv []string
+
 func fakehcCmd(t *testing.T, bin, logPath, coreDir string, argv ...string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(bin, argv...)
 	cmd.Dir = t.TempDir()
-	cmd.Env = append(testutil.CleanEnv(t), "FAKEHC_LOG="+logPath, "FAKECORE_DIR="+coreDir)
+	cmd.Env = append(append(testutil.CleanEnv(t), "FAKEHC_LOG="+logPath, "FAKECORE_DIR="+coreDir), fakehcExtraEnv...)
 	return cmd
 }
 
@@ -85,6 +91,11 @@ func TestFakehcWakeChildLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
 	}
+	// The spawn shape registers its name only under the knob (the system
+	// trial's): this test proves both halves — the registration and the
+	// conflict it feeds — so it adds the knob to its fakehc launches.
+	fakehcExtraEnv = []string{"FAKEHC_REGISTER_SPAWNS=1"}
+	t.Cleanup(func() { fakehcExtraEnv = nil })
 	bin := buildFakehc(t)
 	log := filepath.Join(t.TempDir(), "fakehc.log")
 	core := t.TempDir()
@@ -113,7 +124,9 @@ func TestFakehcWakeChildLifecycle(t *testing.T) {
 	if !strings.Contains(stdout, `"kind":"name_taken"`) {
 		t.Fatalf("second run answer = %q, want name_taken", stdout)
 	}
-	// The spawn shape stays fictional: no record, the address answer.
+	// The spawn shape stays fictional but registers its name: the record
+	// holds the name live (the core allocates names machine-wide), while no
+	// program, capture or supervisor ever stands behind it.
 	spawnParams, _ := json.Marshal(map[string]any{
 		"argv": []string{"/bin/sh", "-c", "echo worker"}, "caller": "t-caller", "cwd": os.TempDir(),
 		"env": map[string]string{"SOHO_TRANSPORT": "hc"}, "labels": map[string]string{"soho.session": "tear-fake-session"},
@@ -124,8 +137,40 @@ func TestFakehcWakeChildLifecycle(t *testing.T) {
 	if !strings.Contains(stdout, `"address":"soh823-w9"`) {
 		t.Fatalf("spawn answer = %q, want the address", stdout)
 	}
+	spawnRec, ok := coreRecordOf(core, "soh823-w9")
+	if !ok || spawnRec.State != "live" || spawnRec.Parent != "t-caller" {
+		t.Fatalf("record = %+v ok=%v, want the live fictional record of t-caller", spawnRec, ok)
+	}
+	if _, err := os.Stat(filepath.Join(core, "terminals", "soh823-w9.out")); err == nil {
+		t.Fatal("the spawn shape captured output; only the wake child's run is real")
+	}
+	if _, err := os.Stat(filepath.Join(core, "terminals", "soh823-w9.sup")); err == nil {
+		t.Fatal("the spawn shape started a supervisor; only the wake child's run is real")
+	}
+	// get answers the fictional worker shape, with the derived status state.
+	_, stdout, _ = runFakehcCore(t, bin, log, core, "", "get", "soh823-w9", "--json")
+	if !strings.Contains(stdout, `"argv":["pi"`) || !strings.Contains(stdout, `"state":"live"`) {
+		t.Fatalf("get = %q, want the fictional worker record", stdout)
+	}
+	// The taken name is a conflict: a second run of it answers name_taken,
+	// the error soho's spawn suffix rename reads.
+	stdin = connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", string(spawnParams))
+	_, stdout, _ = runFakehcCore(t, bin, log, core, stdin, "connect", "--json")
+	if !strings.Contains(stdout, `"kind":"name_taken"`) {
+		t.Fatalf("second spawn answer = %q, want name_taken", stdout)
+	}
+	// kill ends the fictional record at once — finished with its note, no
+	// supervisor wait — and rm removes it.
+	code, stdout, _ = runFakehcCore(t, bin, log, core, "", "kill", "soh823-w9", "--json")
+	if code != 0 || !strings.Contains(stdout, `"state":"finished"`) {
+		t.Fatalf("kill exited %d stdout %q", code, stdout)
+	}
+	code, _, _ = runFakehcCore(t, bin, log, core, "", "rm", "soh823-w9", "--json")
+	if code != 0 {
+		t.Fatalf("rm exited %d, want 0 with the record present", code)
+	}
 	if _, ok := coreRecordOf(core, "soh823-w9"); ok {
-		t.Fatalf("the spawn shape wrote a record; only the wake child's run is real")
+		t.Fatal("the fictional record survived rm")
 	}
 	// kill ends the child: the answer is the finished record, and the
 	// supervisor leaves the finished record and its exit note behind.
@@ -562,8 +607,8 @@ func TestHostServesBothTests(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests, ok := reply.Result.(map[string]any)["tests"].([]any)
-	if !ok || len(tests) != 3 {
-		t.Fatalf("describe result = %v, want three tests", reply.Result)
+	if !ok || len(tests) != 4 {
+		t.Fatalf("describe result = %v, want four tests", reply.Result)
 	}
 	ids := []string{}
 	bugs := map[string]string{}
@@ -574,11 +619,11 @@ func TestHostServesBothTests(t *testing.T) {
 			bugs[m["id"].(string)] = bug
 		}
 	}
-	if !slicesEqualUnordered(ids, []string{testID, wakeTestID, settleTestID}) {
+	if !slicesEqualUnordered(ids, []string{testID, wakeTestID, settleTestID, systemTestID}) {
 		t.Fatalf("describe ids = %v", ids)
 	}
-	if bugs[testID] != bugName || bugs[wakeTestID] != wakeBugName || bugs[settleTestID] != settleBugName {
-		t.Fatalf("describe bugs = %v, want %s, %s and %s", bugs, bugName, wakeBugName, settleBugName)
+	if bugs[testID] != bugName || bugs[wakeTestID] != wakeBugName || bugs[settleTestID] != settleBugName || bugs[systemTestID] != systemBugName {
+		t.Fatalf("describe bugs = %v, want %s, %s, %s and %s", bugs, bugName, wakeBugName, settleBugName, systemBugName)
 	}
 }
 

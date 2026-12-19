@@ -98,10 +98,15 @@ type trial struct {
 	homeDir  string   // HOME: <trial>/home
 	tmpHome  string   // TMPDIR: <trial>/tmp
 	projDir  string   // the worker cwd: <trial>/proj
-	kind     string   // "roster", "wake" or "settle": the test open selected
+	kind     string   // "roster", "wake", "settle" or "system": the test open selected
 	bug      string   // "" or the test's planted bug, from open
 	live     []string // names the roster must hold now (spawn order)
 	released []string // names released with --close, in order
+	// System-trial fields: the second caller's session state dir, the system
+	// model's record and its observe's last answer.
+	stateDirB  string       // system trials only: the second caller's SOHO_STATE_DIR
+	system     *systemModel // the system model's record (system trials only)
+	systemLook *wakeSnap    // the system observe's last answer, bug included
 	// preAction is the roster as it stood before the current step's act:
 	// what the stale-roster bug reports instead of the live roster.
 	preAction  []string
@@ -249,6 +254,13 @@ func (h *host) handle(req Request) (*Reply, error) {
 					"bug":         settleBugName,
 					"hosts":       []string{nodeName},
 				},
+				map[string]any{
+					"id":          systemTestID,
+					"description": "two orchestrators on one project: interleaved spawn, release, wake and settle over two session state dirs and one fake core — UniqueLiveRoster, OwnedCloseOnly and the SOH-814 fired carry",
+					"maxSteps":    systemMaxSteps,
+					"bug":         systemBugName,
+					"hosts":       []string{nodeName},
+				},
 			},
 		}), nil
 	case "open":
@@ -260,7 +272,7 @@ func (h *host) handle(req Request) (*Reply, error) {
 		if kind == "" {
 			kind = testID
 		}
-		if kind != testID && kind != wakeTestID && kind != settleTestID {
+		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID {
 			return newReply(req.ID, nil).failDefect("open names a test this host does not serve: " + kind), nil
 		}
 		if kind == wakeTestID && bug != "" && bug != wakeBugName {
@@ -268,6 +280,9 @@ func (h *host) handle(req Request) (*Reply, error) {
 		}
 		if kind == settleTestID && bug != "" && bug != settleBugName {
 			return newReply(req.ID, nil).failDefect("the settle test plants " + settleBugName + ", not " + bug), nil
+		}
+		if kind == systemTestID && bug != "" && bug != systemBugName {
+			return newReply(req.ID, nil).failDefect("the system test plants " + systemBugName + ", not " + bug), nil
 		}
 		h.trialN++
 		// An exclusive random-suffix directory (os.MkdirTemp) keeps every
@@ -292,13 +307,27 @@ func (h *host) handle(req Request) (*Reply, error) {
 			preAction: []string{},
 			lastLook:  []string{},
 		}
+		if kind == systemTestID {
+			// The second orchestrator resolves its own session state dir: one
+			// project, two session states, one fake core.
+			h.trial.stateDirB = filepath.Join(dir, "state-b")
+		}
 		for _, d := range []string{h.trial.stateDir, h.trial.coreDir, h.trial.homeDir, h.trial.tmpHome, h.trial.projDir} {
 			if err := os.MkdirAll(d, 0o700); err != nil {
 				return newReply(req.ID, nil).failDefect(err.Error()), nil
 			}
 		}
+		if kind == systemTestID {
+			if err := os.MkdirAll(h.trial.stateDirB, 0o700); err != nil {
+				return newReply(req.ID, nil).failDefect(err.Error()), nil
+			}
+		}
 		if kind == wakeTestID {
 			h.trial.wake = newWakeModel()
+		}
+		if kind == systemTestID {
+			h.trial.wake = newWakeModel()
+			h.trial.system = newSystemModel(h.trial.wake, h.trial.stateDir, h.trial.stateDirB)
 		}
 		if kind == settleTestID {
 			h.trial.settle = newSettleModel()
@@ -319,6 +348,9 @@ func (h *host) handle(req Request) (*Reply, error) {
 		case settleTestID:
 			choices = h.trial.settleChoices()
 			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "tasks": h.trial.settle.tasks})
+		case systemTestID:
+			choices = h.trial.systemChoices()
+			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "wakes": h.trial.wake.wakes, "live": h.trial.system.liveNames()})
 		default:
 			for _, n := range names {
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
@@ -377,6 +409,13 @@ func (h *host) act(req Request) (*Reply, error) {
 			return newReply(req.ID, nil).failDefect("action names a worker outside the pool: " + action.Name), nil
 		}
 		return t.settleAct(req.ID, action)
+	}
+	if t.kind == systemTestID {
+		var action systemAction
+		if err := json.Unmarshal(req.Raw["action"], &action); err != nil {
+			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
+		}
+		return t.systemAct(req.ID, action)
 	}
 	var action struct {
 		Op   string `json:"op"`
@@ -480,6 +519,14 @@ func (h *host) settle(req Request) (*Reply, error) {
 		t.settleLook = look
 		return newReply(req.ID, []string{nodeName}).okResult(look), nil
 	}
+	if t.kind == systemTestID {
+		look, err := t.systemObserve()
+		if err != nil {
+			return newReply(req.ID, nil).failDefect(err.Error()), nil
+		}
+		t.systemLook = look
+		return newReply(req.ID, []string{nodeName}).okResult(look), nil
+	}
 	look, err := t.observe()
 	if err != nil {
 		return newReply(req.ID, nil).failDefect(err.Error()), nil
@@ -538,6 +585,31 @@ func (h *host) check(req Request) (*Reply, error) {
 			Events:  t.settle.events,
 			Live:    t.live,
 			SessDir: sess,
+		})
+		if name != "" {
+			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
+		}
+		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
+	}
+	if t.kind == systemTestID {
+		if t.systemLook == nil {
+			return newReply(req.ID, nil).failDefect("check before settle"), nil
+		}
+		name, message, expected, observed := checkSystem(systemFacts{
+			Snap:       t.systemLook,
+			LiveA:      t.system.callers[0].live,
+			LiveB:      t.system.callers[1].live,
+			Wakes:      t.wake.wakes,
+			Events:     t.wake.events,
+			Settles:    t.wake.settles,
+			Reported:   t.wake.reported,
+			Pointered:  t.wake.pointered,
+			Core:       readCoreRecords(t.coreDir),
+			CoreDir:    t.coreDir,
+			Guards:     t.system.guards,
+			Fired:      t.system.fired,
+			PointerOf:  t.system.pointeredOf,
+			ReportedOf: t.system.reportedOf,
 		})
 		if name != "" {
 			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
@@ -650,7 +722,14 @@ func (h *host) fakeKill(t *trial, name string) bool {
 // of agents.tsv under the single session directory soho created. A state
 // directory with no session yet holds an empty roster.
 func (t *trial) observe() ([]string, error) {
-	entries, err := os.ReadDir(t.stateDir)
+	return rosterIn(t.stateDir)
+}
+
+// rosterIn reads one state root's roster: the names column of agents.tsv
+// under the single session directory soho created. A state directory with no
+// session yet holds an empty roster.
+func rosterIn(stateDir string) ([]string, error) {
+	entries, err := os.ReadDir(stateDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return []string{}, nil
@@ -662,7 +741,7 @@ func (t *trial) observe() ([]string, error) {
 		if !e.IsDir() {
 			continue
 		}
-		candidate := filepath.Join(t.stateDir, e.Name(), "agents.tsv")
+		candidate := filepath.Join(stateDir, e.Name(), "agents.tsv")
 		if _, err := os.Stat(candidate); err == nil {
 			if session != "" {
 				return nil, fmt.Errorf("state dir holds two session dirs (%s and %s)", session, e.Name())
@@ -673,7 +752,7 @@ func (t *trial) observe() ([]string, error) {
 	if session == "" {
 		return []string{}, nil
 	}
-	data, err := os.ReadFile(filepath.Join(t.stateDir, session, "agents.tsv"))
+	data, err := os.ReadFile(filepath.Join(stateDir, session, "agents.tsv"))
 	if err != nil {
 		return nil, err
 	}
@@ -779,6 +858,12 @@ func (t *trial) env() []string {
 	// child within the report action's bounded wait, and slow enough that a
 	// trial's polls stay bounded.
 	set("SOHO_WAIT_POLL_MS=500")
+	if t.kind == systemTestID {
+		// The system trial is where the core allocates worker names across
+		// the two callers: the spawn shape registers its name there (the
+		// stages 1–3 models keep the stateless spawn fiction).
+		set("FAKEHC_REGISTER_SPAWNS=1")
+	}
 	return out
 }
 
