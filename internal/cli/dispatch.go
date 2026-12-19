@@ -401,6 +401,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	var ceilingSD, ceilingLastPath string
 	var ceilingLastData []byte
 	var ceilingPrior *jsonjs.Object
+	var ceilingSnap []byte
 	var ceilingClaimed, ceilingSubmitted bool
 	if noWait {
 		ceiling = newDispatchWaitBudget(settleSecs, checkSecs, agent, env)
@@ -455,7 +456,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				return
 			}
 			if hit.code == 10 && ceilingClaimed && !ceilingSubmitted {
-				_ = restoreTaskDispatch(ceilingSD, agent, ceilingLastPath, ceilingLastData, ceilingPrior)
+				_ = restoreTaskDispatch(ceilingSD, agent, ceilingLastPath, ceilingLastData, ceilingPrior, ceilingSnap)
 			}
 			fmt.Fprintf(platform.Stderr, "soho: dispatch: --no-wait gave up after %s s waiting for %s; inspect with: %s\n", dispatchCeilingSeconds(hit.ceiling), hit.phase, dispatchInspectCommand(agent, env))
 			code = hit.code
@@ -954,7 +955,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	reportAt := func(s string) string { return filepath.Join(reportDir, agent+"-"+stamp+s+".md") }
 	lastPath := filepath.Join(sd, "last-report-"+agent)
 	lastData, _ := os.ReadFile(lastPath)
+	// SOH-826b (F3): the previous task's escape snapshot, kept before this
+	// dispatch's WriteEscapeSnapshot replaces it, so every late refusal
+	// restores it together with the pointer and the marker.
+	priorSnap, _ := os.ReadFile(waitpkg.EscapeSnapshotPath(sd, agent))
 	ceilingLastPath, ceilingLastData = lastPath, lastData
+	ceilingSnap = priorSnap
 	oldReport := strings.TrimSpace(string(lastData))
 	suffix := dispatch.DispatchPairSuffix(composedAt, reportAt, func(p string) bool { _, e := os.Stat(p); return e == nil }, oldReport)
 	composed, report := composedAt(suffix), reportAt(suffix)
@@ -1282,6 +1288,28 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if err := writeReportPointer(lastPath, report+"\n"); err != nil {
 		panic(err)
 	}
+	// SOH-826b: the dispatch-time escape snapshot for the settle
+	// worktree-escape warning, right after the marker; it never fails the
+	// dispatch (WriteEscapeSnapshot abstains silently on any failure). An
+	// amendment's owned scope is the lineage's (F2): the composed
+	// amendment carries only its own Owned section, so the previous
+	// members' composed briefs ride in as extra bodies and the snapshot
+	// records the union.
+	var escapeBodies []string
+	if amend {
+		for _, item := range history {
+			member, _ := item.(string)
+			if member == "" {
+				continue
+			}
+			if composedMember, ok := memberComposedPath(sd, member); ok {
+				if body, err := core.ReadScratchReportLimited(composedMember, amendmentOriginalBriefLimit); err == nil {
+					escapeBodies = append(escapeBodies, string(body))
+				}
+			}
+		}
+	}
+	waitpkg.WriteEscapeSnapshot(sd, agent, role, report, env, escapeBodies...)
 	clearDispatchWait := func() {
 		for _, name := range dispatchWaitFiles {
 			_ = os.Remove(filepath.Join(sd, "wait", agent+"."+name))
@@ -1348,7 +1376,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			ceiling.abort("the review worktree recheck", 10)
 			return
 		}
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 		// SOH-703 (F2): the restored pointer supersedes the published one,
 		// so the exit-2 refusal below is recorded against it.
 		published = false
@@ -1609,7 +1637,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 		if !approved {
-			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 			core.Warn(codexhooks.BlockedLine("dispatch", agent, mode), frictionLogPath, "dispatch")
 			return emitDispatchResultW(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "codex-hooks-review"), 0, sd, false, false, writer)
 		}
@@ -1666,7 +1694,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if !ev.Refuses() {
 			return 0, false
 		}
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 		state := preState.State
 		if state == "" {
 			state = agyStartupState
@@ -1725,7 +1753,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		ceiling.abort("worker identity reconfirm before the send", 10)
 
 		if !identityConfirmed {
-			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 			published = false // SOH-703 (F2): restored pointer supersedes the published one
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
@@ -1839,13 +1867,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// DJA-604 2b-3a: a person must answer the worker's prompt. Restore
 		// the task state, like the codex-hooks-review block, and end with the
 		// blocked result.
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 		markSubmitFailed()
 		return emitDispatchResultW(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "hc-blocked"), 0, sd, false, false, writer)
 	}
 	if promptRep.Err != nil {
 		finishAgyDelivery()
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 		// The failed sidecar records the pointer's task_report after the
 		// restoration — the task the pointer actually keeps; without a
 		// restored pointer the field is absent.
@@ -1946,7 +1974,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// startup observation. This branch never sends a key or resends.
 		started, sendTurn, sendTurnOK := hcSendResult(promptRep.Value)
 		if amend && !started {
-			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 			markSubmitFailed()
 			return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "hc did not confirm a started turn; inspect the worker before retrying", writer, before.Seq)
 		}
@@ -3177,12 +3205,24 @@ func writeTaskTitleFile(path, value string) error { return platform.AtomicWrite(
 // next wait reads it, and a plain write would show it an empty or mixed value.
 func writeNotReceivedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
 
-func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object) error {
+func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object, priorSnap []byte) error {
 	if prior == nil {
 		_ = os.Remove(taskreport.TaskReportPointerPath(sd, agent))
 	} else {
 		_ = taskreport.WriteTaskReportPointer(sd, agent, prior)
 		_, _ = taskreport.SyncTaskReport(sd, agent)
+	}
+	// SOH-826b (F3): the escape snapshot goes back with them — the previous
+	// task's bytes, or removed when this dispatch found none and wrote a
+	// new one, so the previous task keeps its own escape detection. The
+	// write goes through the same no-follow writer as the dispatch (SOH-826c
+	// review F4): a symlink swapped in after the dispatch write is replaced,
+	// never written through.
+	snapshot := waitpkg.EscapeSnapshotPath(sd, agent)
+	if len(priorSnap) == 0 {
+		_ = os.Remove(snapshot)
+	} else {
+		waitpkg.WriteSnapshotFile(sd, agent, priorSnap)
 	}
 	if len(priorLast) == 0 {
 		_ = os.Remove(lastPath)

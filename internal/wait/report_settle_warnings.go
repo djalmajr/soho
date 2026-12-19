@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -30,10 +31,11 @@ import (
 // are warnings only: none carries a marker and none changes a status or
 // an exit code.
 const (
-	WarningLiveProcess  = "live-process"
-	WarningCitation     = "citation"
-	WarningBlockedOwned = "blocked-by-scope-owned"
-	WarningCopyEvidence = "copy-evidence"
+	WarningLiveProcess    = "live-process"
+	WarningCitation       = "citation"
+	WarningBlockedOwned   = "blocked-by-scope-owned"
+	WarningCopyEvidence   = "copy-evidence"
+	WarningWorktreeEscape = "worktree-escape"
 )
 
 // LiveRegisteredProcWarnings builds one warning per registry row the
@@ -872,4 +874,163 @@ func stripCitedLineTail(token string) string {
 		}
 	}
 	return strings.TrimRight(token, ".,;:)")
+}
+
+// SOH-826c: the settle warning of edits that landed in the main checkout
+// instead of the brief's declared worktree. The card's field report: a pi
+// worker whose brief declared `Worktree: <linked worktree>` edited the
+// main checkout; the worktree stayed clean and settle said nothing. Three
+// reviews showed no clock is right for "changed during the task": a moved
+// file keeps its mtime, a parent directory moves for unrelated files and
+// staging changes neither. 826b's Git listings kept producing new classes
+// of problems (ignored files, path bytes, overflow, read caps), so this
+// design records and compares only the brief's literal owned paths. The
+// check therefore compares the main checkout against a snapshot taken at
+// dispatch (WriteEscapeSnapshot, worktree_escape_snapshot.go): when the
+// settled report of an edit role declares a Worktree: that is a linked
+// worktree of a repository, that worktree shows no change, the snapshot
+// records this same main checkout, and one of the snapshot's literal
+// owned paths differs from the snapshot — full mode, content, type or
+// link target, appeared or disappeared — wait warns once, naming the
+// changed paths. No Git listing and no `git status` take part in the
+// comparison: each path is read directly from the main checkout through
+// its os.Root with `Lstat` semantics, the same way at dispatch and at
+// settle. A symlink compares by its own Lstat identity and target text,
+// never by the file it points at. An entry dispatch recorded with the
+// bare `unreadable` marker — even Lstat failed for it — is not compared
+// at settle (no warning for it, never a false one — SOH-826c review
+// round 2 F1); an `unreadable:size=<n>:mtime=<ns>` entry compares by the
+// size and modification time Lstat gave, so an edit of an unreadable
+// file still warns. Every Git call is bounded
+// (5 s) with the cleaned Git environment gittree.CleanGitEnv already
+// uses, and every failure — an unreadable tree, a Git error, a timeout, a
+// missing, malformed, foreign or overflowed snapshot — abstains silently:
+// the warning stands on positive evidence only.
+
+// worktreeEscapeRole gates the warning to the edit roles of the card:
+// implementer, critical-implementer, tasker, designer, tester and the
+// retired documenter alias. A read-only role (reviewer included) never
+// warns.
+func worktreeEscapeRole(role string) bool {
+	return role != "" && strings.Contains(" "+core.EditRoles+" documenter ", " "+role+" ")
+}
+
+// SettledWorktreeEscapeWarnings reads the settled task at settlement: the
+// composed brief's declared Worktree: and Owned files, and the
+// dispatch-time escape snapshot `soho dispatch` wrote next to the
+// last-report marker. It builds the WorktreeEscape warning; a role
+// outside the edit set, a brief without an absolute Worktree:
+// declaration, a missing, malformed or foreign snapshot (one whose report
+// path is not this report, or one recorded at another main checkout), an
+// overflowed snapshot, a snapshot without literal owned paths, a declared
+// tree that is the main checkout itself, a worktree that shows any change
+// and a Git failure each abstain.
+func SettledWorktreeEscapeWarnings(agent, role, sd, report string, env platform.Env) []ReportWarning {
+	none := []ReportWarning{}
+	if !worktreeEscapeRole(role) {
+		return none
+	}
+	body := composedBriefBody(sd, report)
+	tree, state := verifyDeclaredWorktree(body)
+	if state != verifyWorktreePath {
+		return none
+	}
+	snap, ok := readEscapeSnapshot(sd, agent, report)
+	if !ok || snap.Overflow {
+		// No snapshot for this dispatch, a malformed one, one of another
+		// dispatch, or one past the path bound: the clock is gone, so an
+		// abstention is the only honest answer.
+		return none
+	}
+	// The scope is the snapshot's own: the literal owned paths dispatch
+	// recorded (the composed brief's, plus the lineage's for an
+	// amendment), so settle compares exactly what the snapshot holds.
+	paths := snap.Paths
+	if len(paths) == 0 || len(snap.Entries) == 0 {
+		return none
+	}
+	main, ok := escapeMainCheckout(env, tree)
+	if !ok {
+		return none
+	}
+	if !sameEscapeTree(snap.Main, main) {
+		// The snapshot records the main checkout it was taken at; one of
+		// another repository never compares against this settle, however
+		// the report path collides.
+		return none
+	}
+	if dirty, ok := worktreeEscapeGitDirty(env, tree); !ok || dirty {
+		// A changed worktree did its job; a failed read abstains.
+		return none
+	}
+	root, err := os.OpenRoot(main)
+	if err != nil {
+		return none
+	}
+	defer func() { _ = root.Close() }()
+	// The same read the dispatch took: every literal owned path through
+	// the checkout's os.Root, by its exact bytes and full mode.
+	matched := []string{}
+	for _, name := range paths {
+		old, recorded := snap.Entries[name]
+		if !recorded {
+			// A path the snapshot never recorded compares against
+			// nothing; the writer records every path it lists.
+			continue
+		}
+		if old.Content == escapeContentUnreadable {
+			// SOH-826c review round 2 F1: dispatch could not read this
+			// path at all — it is listed as not compared, so no
+			// warning stands on it, false or missing.
+			continue
+		}
+		mode, content := escapePathState(name, root)
+		if old.Mode != mode || old.Content != content {
+			// Content, mode, type or link target changed, the path
+			// appeared or it disappeared.
+			matched = append(matched, name)
+		}
+	}
+	if len(matched) == 0 {
+		return none
+	}
+	sort.Strings(matched)
+	preview := matched
+	if len(preview) > 3 {
+		preview = preview[:3]
+	}
+	return []ReportWarning{{WarningWorktreeEscape, fmt.Sprintf("report of '%s' declares Worktree %s, which has no changes, but the main checkout %s changed %d owned file(s) during the task (%s); the edits may have landed outside the worktree", agent, tree, main, len(matched), strings.Join(preview, ", "))}}
+}
+
+// sameEscapeTree reports whether two spellings name the same directory:
+// cleaned, symlink-resolved when both resolve, and compared through the
+// shared platform.CanonPath normalization (case-insensitive on Windows).
+func sameEscapeTree(left, right string) bool {
+	goos := platform.Current()
+	l, r := filepath.Clean(left), filepath.Clean(right)
+	if resolved, err := filepath.EvalSymlinks(l); err == nil {
+		l = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(r); err == nil {
+		r = resolved
+	}
+	return platform.CanonPath(l, goos) == platform.CanonPath(r, goos)
+}
+
+// worktreeEscapeGit is the bounded, environment-cleaned read-only Git run
+// of the check: argv only (no shell), the gittree.CleanGitEnv environment
+// gitOutput already uses, and the same 5 s cap gittree's runner applies.
+func worktreeEscapeGit(env platform.Env, tree string, args ...string) (string, bool) {
+	r := platform.RunCli("git", append([]string{"-C", tree}, args...), platform.RunOptions{Env: gittree.CleanGitEnv(env), TimeoutMs: 5000})
+	return r.Stdout, r.Status != nil && *r.Status == 0 && !r.TimedOut && r.Error == ""
+}
+
+// worktreeEscapeGitDirty reports whether the tree shows any staged,
+// unstaged or untracked change; ok is false when Git fails or times out.
+func worktreeEscapeGitDirty(env platform.Env, tree string) (dirty, ok bool) {
+	out, ok := worktreeEscapeGit(env, tree, "status", "--porcelain", "-z", "--untracked-files=normal")
+	if !ok {
+		return false, false
+	}
+	return strings.Trim(out, "\x00") != "", true
 }
