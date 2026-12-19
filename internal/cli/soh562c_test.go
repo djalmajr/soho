@@ -112,8 +112,10 @@ func TestSoh562RoundGuardWarnsAndDispatchesWithoutReview(t *testing.T) {
 	if code != 15 {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
 	}
-	want := "soho: dispatch: slice 'soh562-guard' " + soh562cGuardPhrase + " (F1, F2) in " + review + "; name it on a Review: line"
-	if !strings.Contains(errText, want) {
+	// The guard prints the ledger's report path — the sidecar's slash form —
+	// so both sides fold with filepath.ToSlash (SOH-806).
+	want := "soho: dispatch: slice 'soh562-guard' " + soh562cGuardPhrase + " (F1, F2) in " + filepath.ToSlash(review) + "; name it on a Review: line"
+	if !strings.Contains(filepath.ToSlash(errText), want) {
 		t.Fatalf("stderr = %q, want the round fault line %q", errText, want)
 	}
 	side := soh562Sidecar(t, f.state, brief)
@@ -134,8 +136,10 @@ func TestSoh562RoundGuardStrictRefusesWithoutReview(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
 	}
-	want := "soho: dispatch: slice 'soh562-guard' " + soh562cGuardPhrase + " (F1, F2) in " + review + "; name it on a Review: line"
-	if !strings.Contains(errText, want) {
+	// The refusal line carries the ledger's slash-form report path; both
+	// sides fold with filepath.ToSlash (SOH-806).
+	want := "soho: dispatch: slice 'soh562-guard' " + soh562cGuardPhrase + " (F1, F2) in " + filepath.ToSlash(review) + "; name it on a Review: line"
+	if !strings.Contains(filepath.ToSlash(errText), want) {
 		t.Fatalf("stderr = %q, want the round fault line %q", errText, want)
 	}
 	sidecars, composed, pointer, lastReport := soh562cTaskFiles(t, f)
@@ -219,8 +223,10 @@ func TestSoh562RoundGuardFaultsOlderReview(t *testing.T) {
 	if code != 15 {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
 	}
-	want := "soho: dispatch: slice 'soh562-guard' " + soh562cGuardPhrase + " (F1, F2) in " + last + "; name it on a Review: line"
-	if !strings.Contains(errText, want) {
+	// The fault line names the last review by the ledger's slash-form path;
+	// both sides fold with filepath.ToSlash (SOH-806).
+	want := "soho: dispatch: slice 'soh562-guard' " + soh562cGuardPhrase + " (F1, F2) in " + filepath.ToSlash(last) + "; name it on a Review: line"
+	if !strings.Contains(filepath.ToSlash(errText), want) {
 		t.Fatalf("stderr = %q, want the round fault line naming the last review %q", errText, want)
 	}
 	if strings.Contains(errText, "reviewer-20261217T090000.md; name it") {
@@ -331,7 +337,9 @@ func TestSoh562RoundGuardNoWaitJSONCarriesReason(t *testing.T) {
 		t.Fatalf("cause = %v, want %s", receipt["cause"], openFindingsReviewCause)
 	}
 	raw, _ := receipt["raw"].(string)
-	if !strings.Contains(raw, "slice 'soh562-guard' "+soh562cGuardPhrase+" (F1, F2) in "+review+"; name it on a Review: line") {
+	// The receipt's raw carries the same slash-form fault line; both sides
+	// fold with filepath.ToSlash (SOH-806).
+	if !strings.Contains(filepath.ToSlash(raw), "slice 'soh562-guard' "+soh562cGuardPhrase+" (F1, F2) in "+filepath.ToSlash(review)+"; name it on a Review: line") {
 		t.Fatalf("raw = %q, want the fault line of the stderr refusal", raw)
 	}
 	if receipt["report_exists"] != false || receipt["composed_prompt"] != "" || receipt["report"] != "" || receipt["task_report"] != "" {
@@ -374,8 +382,11 @@ func TestSoh562RoundGuardAmendGuardedByTaskLineage(t *testing.T) {
 	if code != 15 {
 		t.Fatalf("amendment: code=%d out=%s stderr=%s", code, out, errText)
 	}
-	want := "soho: dispatch: slice '" + key + "' " + soh562cGuardPhrase + " (F1, F2) in " + review + "; name it on a Review: line"
-	if !strings.Contains(errText, want) {
+	// The fault line names the derived key and the last review by the
+	// ledger's slash-form path; both sides fold with filepath.ToSlash
+	// (SOH-806).
+	want := "soho: dispatch: slice '" + key + "' " + soh562cGuardPhrase + " (F1, F2) in " + filepath.ToSlash(review) + "; name it on a Review: line"
+	if !strings.Contains(filepath.ToSlash(errText), want) {
 		t.Fatalf("stderr = %q, want the round fault line naming the derived key %q", errText, want)
 	}
 }
