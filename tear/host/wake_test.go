@@ -1251,3 +1251,106 @@ func TestWakeRecordDroppedAddKeepsCallerWakes(t *testing.T) {
 		t.Fatal("the wake with no record stayed in the model")
 	}
 }
+
+// runFakehcCoreDelayed is runFakehcCore with the supervisor held alive for
+// delayMs after its finished record and note (FAKEHC_EXIT_DELAY_MS).
+func runFakehcCoreDelayed(t *testing.T, bin, logPath, coreDir, stdin string, delayMs int, argv ...string) int {
+	t.Helper()
+	cmd := fakehcCmd(t, bin, logPath, coreDir, argv...)
+	cmd.Env = append(cmd.Env, "FAKEHC_EXIT_DELAY_MS="+strconv.Itoa(delayMs))
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	_ = cmd.Run()
+	if cmd.ProcessState == nil {
+		t.Fatalf("fakehc %v did not run", argv)
+	}
+	return cmd.ProcessState.ExitCode()
+}
+
+// startFinishedLingering starts a wake child that exits at once under a
+// supervisor held alive 1.5 s after its finished record, and returns once
+// the record reads finished, with the supervisor's pid.
+func startFinishedLingering(t *testing.T, bin, log, core string) int {
+	t.Helper()
+	argv := []string{"/bin/sh", "-c", "echo child-ran"}
+	stdin := connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", wakeRunParamsRaw(t, "wake-w0", argv))
+	if code := runFakehcCoreDelayed(t, bin, log, core, stdin, 1500, "connect", "--json"); code != 0 {
+		t.Fatalf("connect exited %d", code)
+	}
+	waitFor(t, "the finished record", func() bool {
+		rec, ok := coreRecordOf(core, "wake-w0")
+		return ok && rec.State == "finished"
+	})
+	supPid := supervisorSidecarPid(t, core, "wake-w0")
+	if !processAlive(supPid) {
+		t.Fatalf("the supervisor (pid %d) already exited: the lingering window was not reproduced", supPid)
+	}
+	return supPid
+}
+
+// TestFakehcFinishedRecordWaitsForSupervisorExit holds round 3's F1 for the
+// fake core: a finished record does not mean a gone supervisor, so kill and
+// rm over a finished record answer only once its process has exited.
+func TestFakehcFinishedRecordWaitsForSupervisorExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
+	}
+	bin := buildFakehc(t)
+	for _, op := range []string{"kill", "rm"} {
+		t.Run(op, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "fakehc.log")
+			core := t.TempDir()
+			supPid := startFinishedLingering(t, bin, log, core)
+			code, _, _ := runFakehcCore(t, bin, log, core, "", op, "wake-w0", "--json")
+			if code != 0 {
+				t.Fatalf("%s exited %d, want 0", op, code)
+			}
+			if processAlive(supPid) {
+				t.Fatalf("%s answered over a finished record while its supervisor (pid %d) was still alive", op, supPid)
+			}
+		})
+	}
+}
+
+// TestCloseWaitsForWakeSupervisors holds round 3's F1 for closeTrial: close
+// returns only with every wake child and supervisor of the trial gone, for a
+// live record and for a finished record whose supervisor is still exiting.
+func TestCloseWaitsForWakeSupervisors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake core's child runs /bin/sh; Windows has no such shell here (SOH-848)")
+	}
+	bin := buildFakehc(t)
+	t.Run("live", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "fakehc.log")
+		core := t.TempDir()
+		argv := []string{"/bin/sh", "-c", "echo child-ran; sleep 30"}
+		stdin := connectFrame(1, "hello", "") + connectFrame(2, "terminal.run", wakeRunParamsRaw(t, "wake-w0", argv))
+		if code := runFakehcCoreDelayed(t, bin, log, core, stdin, 1500, "connect", "--json"); code != 0 {
+			t.Fatalf("connect exited %d", code)
+		}
+		waitFor(t, "the child's pid", func() bool {
+			rec, ok := coreRecordOf(core, "wake-w0")
+			return ok && rec.State == "live" && rec.Pid > 0
+		})
+		rec, _ := coreRecordOf(core, "wake-w0")
+		supPid := supervisorSidecarPid(t, core, "wake-w0")
+		h := &host{hcBin: bin}
+		h.trial = &trial{coreDir: core}
+		h.closeTrial()
+		if processAlive(rec.Pid) || processAlive(supPid) {
+			t.Fatalf("close returned with child alive=%v supervisor alive=%v", processAlive(rec.Pid), processAlive(supPid))
+		}
+	})
+	t.Run("finished", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "fakehc.log")
+		core := t.TempDir()
+		supPid := startFinishedLingering(t, bin, log, core)
+		h := &host{hcBin: bin}
+		h.trial = &trial{coreDir: core}
+		h.closeTrial()
+		if processAlive(supPid) {
+			t.Fatalf("close returned while the finished record's supervisor (pid %d) was alive", supPid)
+		}
+	})
+}

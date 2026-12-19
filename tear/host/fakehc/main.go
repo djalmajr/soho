@@ -484,8 +484,12 @@ func kill(args []string) int {
 		unexpected(append([]string{"kill"}, args...))
 	}
 	dir := coreDir()
-	if rec, ok := readRecord(dir, args[0]); ok && rec.State == "live" {
-		signalRecordedChild(dir, args[0], rec.Pid)
+	// A finished record is not a gone supervisor: it writes the record
+	// before it exits, so kill waits for its exit whatever the state.
+	if rec, ok := readRecord(dir, args[0]); ok {
+		if rec.State == "live" {
+			signalRecordedChild(dir, args[0], rec.Pid)
+		}
 		if !waitSupervisorFinished(dir, args[0]) {
 			fmt.Fprintf(os.Stderr, "fakehc: kill %s: the supervisor did not finish the program within %s\n", args[0], supervisorFinishWait)
 			return 1
@@ -510,7 +514,7 @@ func remove(args []string) int {
 	if _, err := os.Stat(recordPath(dir, args[0])); err != nil {
 		notFound(append([]string{"rm"}, args...))
 	}
-	if rec, ok := readRecord(dir, args[0]); ok && rec.State == "live" {
+	if _, ok := readRecord(dir, args[0]); ok {
 		if !waitSupervisorFinished(dir, args[0]) {
 			fmt.Fprintf(os.Stderr, "fakehc: rm %s: the supervisor did not finish the program within %s\n", args[0], supervisorFinishWait)
 			return 1
@@ -774,6 +778,11 @@ func supervise(args []string) int {
 		rec.State = "finished"
 		rec.Status = map[string]string{"state": "finished"}
 		writeRecord(dir, rec)
+	}
+	// FAKEHC_EXIT_DELAY_MS (tests only) holds the supervisor alive after its
+	// finished record and note, the window kill, rm and close must wait out.
+	if ms, err := strconv.Atoi(os.Getenv("FAKEHC_EXIT_DELAY_MS")); err == nil && ms > 0 && ms <= 10000 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 	return 0
 }

@@ -518,6 +518,14 @@ func (h *host) closeTrial() {
 		p.stop()
 	}
 	for _, rec := range readCoreRecords(t.coreDir) {
+		// The fake core's own kill ends a live child and answers only once
+		// the supervisor's process has exited, whatever the record's state
+		// (a finished record's supervisor may still be exiting), so close
+		// returns with nothing of the trial alive. The direct signals below
+		// remain the fallback when that kill is unavailable or fails.
+		if h.fakeKill(t, rec.Name) {
+			continue
+		}
 		// The record's pid is the wake child once its supervisor has named
 		// it; the supervisor's own pid rides in its sidecar. A finished
 		// record's pids are never signalled.
@@ -554,6 +562,28 @@ func (h *host) closeTrial() {
 		}
 	}
 	h.trial = nil
+}
+
+// fakeKill runs the fake hc's `kill <name> --json` against the trial's core,
+// bounded; true when it answered 0 (the supervisor gone). Without a built fake
+// hc it reports false.
+func (h *host) fakeKill(t *trial, name string) bool {
+	if h.hcBin == "" || t.coreDir == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, h.hcBin, "kill", name, "--json")
+	env := []string{}
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if testenv.IsSessionVar(key) || key == "FAKEHC_LOG" || key == "FAKECORE_DIR" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, "FAKECORE_DIR="+t.coreDir)
+	return cmd.Run() == nil
 }
 
 // observe reads the roster rows of this trial's soho state: the names column
