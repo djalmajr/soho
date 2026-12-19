@@ -83,11 +83,11 @@ func TestLintAgentInheritOwnedFiles(t *testing.T) {
 	write("agents.tsv", "stray\tw0:p9\tcodex\timplementer\topenai\t0\t"+workerCwd+"\tnow\tgpt-5\ttask\timplementer\n")
 
 	const inheritBody = "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\n- inherit: previous brief\n# Forbidden\nNo commit/push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
-	withTree := func(tree string) string { return "Worktree: `" + tree + "`\n" + inheritBody }
-	write("inherit.md", inheritBody)
-	write("plain.md", strings.Replace(inheritBody, "- inherit: previous brief", "- prior.md", 1))
-	write("space brief.md", inheritBody)
-	write("worker's brief.md", inheritBody)
+	withTree := func(tree string) string { return "Worktree: `" + tree + "`\n" + inheritBody + "Test layers: unit\n" }
+	write("inherit.md", inheritBody+"Test layers: unit\n")
+	write("plain.md", strings.Replace(inheritBody, "- inherit: previous brief", "- prior.md", 1)+"Test layers: unit\n")
+	write("space brief.md", inheritBody+"Test layers: unit\n")
+	write("worker's brief.md", inheritBody+"Test layers: unit\n")
 	write("declared-worker.md", withTree(workerCwd))
 	write("declared-other.md", withTree(otherCwd))
 	write("declared-missing.md", withTree(missingCwd))
@@ -233,7 +233,7 @@ func TestLintAgentInheritOwnedFiles(t *testing.T) {
 			{"other controls", "with\r\x1b\x7f\u0085controls.md", `with\r\x1b\x7f\u0085controls.md`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				write(tc.brief, inheritBody)
+				write(tc.brief, inheritBody+"Test layers: unit\n")
 				code, out, errText := run(t, env, tc.brief)
 				wantHint := "soho: warning: brief " + tc.escaped + " inherits Owned files from the worker's previous task; lint cannot check that without the worker: rerun the original invocation with --agent <name> (dispatch checks it)\n"
 				if code != 1 || out != "" || errText != wantHint {
@@ -253,7 +253,7 @@ func TestLintAgentInheritOwnedFiles(t *testing.T) {
 
 		const unseen = "unseen\n\tbrief.md"
 		const unseenEscaped = `unseen\n\tbrief.md`
-		write(unseen, strings.Replace(inheritBody, "- inherit: previous brief", "- absent.go", 1))
+		write(unseen, strings.Replace(inheritBody, "- inherit: previous brief", "- absent.go", 1)+"Test layers: unit\n")
 		code, out, errText = run(t, env, unseen, "--agent", "worker")
 		wantUnseen := "soho: warning: brief " + unseenEscaped + ": Owned files item 'absent.go' is not a file at the worktree root; write its path from the root\n"
 		if code != 1 || out != "" || errText != wantUnseen {
@@ -273,7 +273,7 @@ func TestLintAgentInheritOwnedFiles(t *testing.T) {
 				" does not find at that relative path; a matching path exists at " + filepath.Join(root, "main-only.txt") +
 				" under checkout " + root + ", outside the worker tree; use it only if this brief intends that file"
 		}
-		write("cited.md", base+cite)
+		write("cited.md", base+cite+"Test layers: unit\n")
 		code, out, errText := run(t, env, "cited.md", "--agent", "worker")
 		if want := "soho: warning: " + diagnostic("cited.md") + "\n"; code != 1 || out != "" || errText != want {
 			t.Errorf("warn worker-only path: code=%d stdout=%q stderr=%q; want %q", code, out, errText, want)
@@ -284,19 +284,19 @@ func TestLintAgentInheritOwnedFiles(t *testing.T) {
 			strictCases = append(strictCases, pathCase{"cited\t\nbrief.md", `cited\t\nbrief.md`})
 		}
 		for _, tc := range strictCases {
-			write(tc.brief, base+cite)
+			write(tc.brief, base+cite+"Test layers: unit\n")
 			code, out, errText := run(t, strict, tc.brief, "--agent", "worker")
 			if want := "soho: " + diagnostic(tc.escaped) + " (brief_lint=strict)\n"; code != 2 || out != "" || errText != want {
 				t.Errorf("strict worker-only path: code=%d stdout=%q stderr=%q; want %q", code, out, errText, want)
 			}
 		}
-		write("missing-item.md", strings.Replace(base, "- None.", "- absent.go", 1))
+		write("missing-item.md", strings.Replace(base, "- None.", "- absent.go", 1)+"Test layers: unit\n")
 		code, out, errText = run(t, strict, "missing-item.md", "--agent", "worker")
 		if want := "soho: warning: brief missing-item.md: Owned files item 'absent.go' is not a file at the worktree root; write its path from the root\n"; code != 1 || out != "" || errText != want {
 			t.Errorf("strict ordinary missing item: code=%d stdout=%q stderr=%q; want %q", code, out, errText, want)
 		}
-		write("declared-has-path.md", "Worktree: `"+otherCwd+"`\n"+base+cite)
-		write("example.md", base+"Read example: `main-only.txt`.\n")
+		write("declared-has-path.md", "Worktree: `"+otherCwd+"`\n"+base+cite+"Test layers: unit\n")
+		write("example.md", base+"Read example: `main-only.txt`.\nTest layers: unit\n")
 		for _, args := range [][]string{
 			{"cited.md"},
 			{"declared-has-path.md", "--agent", "worker"},

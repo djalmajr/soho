@@ -168,6 +168,52 @@ func TestConfigGetMatchesTheListingValueColumn(t *testing.T) {
 	}
 }
 
+func TestConfigGetTestStrength(t *testing.T) {
+	// test_strength is an on-by-default switch: unset prints the fallback the
+	// prompt composition uses ("on"), and every layer that turns it off
+	// prints off, read with the same precedence (environment first).
+	t.Run("unset_prints_on", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "on\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want on", code, out, errOut)
+		}
+	})
+	t.Run("project_file_off", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "test_strength=off\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+	t.Run("env_off", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		env["SOHO_TEST_STRENGTH"] = "off"
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+	t.Run("empty_value_falls_back_to_on", func(t *testing.T) {
+		// The boundary: an empty entry is no value, so the fallback prints.
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "test_strength=\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "on\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want on", code, out, errOut)
+		}
+	})
+	t.Run("user_file_off", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "test_strength=off\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+}
+
 func TestConfigGetUnknownKeyAndUsage(t *testing.T) {
 	env, cwd := commandFixture(t)
 	code, out, errOut := runIn(t, []string{"config", "get", "nope"}, env, cwd)

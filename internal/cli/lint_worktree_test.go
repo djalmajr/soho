@@ -34,7 +34,7 @@ func TestLintReviewWorktreeAdvisory(t *testing.T) {
 		}
 	}
 	brief := filepath.Join(root, "review.md")
-	clean := "# Goal\nReview the slice.\n# Expected result\nDone.\n# Owned files\nnone\n# Forbidden\nNo commit/push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
+	clean := "Test layers: unit\n# Goal\nReview the slice.\n# Expected result\nDone.\n# Owned files\nnone\n# Forbidden\nNo commit/push.\n# Report\nDone.\n## Checklist\n- [ ] one\n"
 	writeLintWorktreeFile(t, brief, clean)
 	const want = "has no Worktree: line: this review cannot be tied to its author, so 'soho stats --by author-model' will not count it; add 'Worktree: <absolute path>' here and in the implementer's brief, or 'Author: orchestrator' when the orchestrator wrote the code or 'Author: external' for code from outside the team"
 	run := func(args []string, env platform.Env) (int, string, string) {
