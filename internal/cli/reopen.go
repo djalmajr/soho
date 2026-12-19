@@ -194,13 +194,16 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		if briefBody == "" {
 			core.DieFriction(fmt.Sprintf("reopen: '%s' has no brief to redispatch", agent), 2, frictionLogPath, "reopen")
 		}
-		// SOH-846: advisory — the warning prints and the redispatch proceeds; a reason-less exception is malformed: strict refuses it.
+		// SOH-846 (review F1): the advisory and the warn-mode malformed fault are
+		// emitted by the redispatch's dispatch lint alone — the preflight prints
+		// nothing — and keeps only the one behaviour it exists for: a malformed
+		// exception line refuses under strict before the release half, closing
+		// nothing.
 		if core.RoleIsEdit(role, env, cwd) {
-			if advisory, malformed := dispatch.SliceSizeAdvisory(briefPath, briefBody, dispatch.LintTree(briefBody, "", wdir), ctx, env); advisory != "" {
-				if malformed && core.Cfg(ctx, "brief_lint", "warn", env) == "strict" {
+			if advisory, malformed := dispatch.SliceSizeAdvisory(briefPath, briefBody, dispatch.LintTree(briefBody, "", wdir), ctx, env); malformed {
+				if core.Cfg(ctx, "brief_lint", "warn", env) == "strict" {
 					core.DieFriction("reopen: "+advisory+"; nothing was closed", 2, frictionLogPath, "reopen")
 				}
-				core.Warn("reopen: "+advisory, frictionLogPath, "reopen")
 			}
 			// SOH-534: the strict class-variant refusal runs beside the slice
 			// size fault above, also before the release half: a correction the strict

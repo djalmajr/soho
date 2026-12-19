@@ -832,3 +832,69 @@ func TestSliceSizeReviewRoundKeepsAMalformedExceptionFault(t *testing.T) {
 		})
 	}
 }
+
+// TestSliceSizeSilentEmitsNothing is the SOH-846 review F1 row at the lint:
+// with SliceSizeSilent — the pre-spawn half of `soho run` — no slice-size
+// diagnostic is emitted in warn or strict alike, because the final dispatch
+// lint is the sole emitter. The measurement stands: every variant still
+// records its counts (and a declared exception its reason) in the sidecar
+// record, and the silent lint never refuses on the size — the caller owns the
+// strict malformed refusal.
+func TestSliceSizeSilentEmitsNothing(t *testing.T) {
+	review := "Review: " + filepath.Join(string(filepath.Separator), "reports", "round-1.md") + "\n"
+	for _, row := range []struct {
+		name  string
+		extra string
+	}{
+		{name: "plain advisory"},
+		{name: "declared exception", extra: "\nSlice size: large — one subject across the merge\n"},
+		{name: "review round", extra: "\n" + review},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, mode := range []string{"warn", "strict"} {
+				root := t.TempDir()
+				brief := writeSliceSizeBrief(t, root, sliceSizePaths(12), row.extra)
+				code, msg, result := runSliceSizeLint(brief, &core.Config{Entries: map[string]core.ConfigEntry{}}, sliceSizeTestEnv(root, mode), BriefLintOptions{SliceSizeSilent: true})
+				if code != 0 {
+					t.Fatalf("%s: the silent lint refuses nothing: code=%d msg=%s", mode, code, msg)
+				}
+				if got := sliceSizeReviewWarnings(result); len(got) != 0 {
+					t.Fatalf("%s: the silent lint emits no size warning, got %q", mode, got)
+				}
+				if result.SliceSizeFault != "" {
+					t.Errorf("%s: a passing exception carries no fault: %q", mode, result.SliceSizeFault)
+				}
+				if row.name == "declared exception" && (sidecarSliceRecord == nil || sidecarSliceRecord.Reason != "one subject across the merge") {
+					t.Errorf("%s: the record must keep the declared reason: %+v", mode, sidecarSliceRecord)
+				}
+			}
+		})
+	}
+}
+
+// TestSliceSizeSilentMalformedKeepsTheFaultForTheCaller is the review F1 row
+// for the malformed exception: with SliceSizeSilent the fault leaves the
+// emitted channels — no warning and no MissingMessage, so nothing prints
+// twice — and rides SliceSizeFault alone. The caller's strict refusal before
+// the spawn keeps its signal from that field, while the non-silent dispatch
+// lint keeps carrying the fault on MissingMessage (warn warns, strict
+// refuses) as the sole emitter.
+func TestSliceSizeSilentMalformedKeepsTheFaultForTheCaller(t *testing.T) {
+	root := t.TempDir()
+	brief := writeSliceSizeBrief(t, root, sliceSizePaths(12), "\nSlice size: large —\n")
+	for _, mode := range []string{"warn", "strict"} {
+		code, msg, result := runSliceSizeLint(brief, &core.Config{Entries: map[string]core.ConfigEntry{}}, sliceSizeTestEnv(root, mode), BriefLintOptions{SliceSizeSilent: true})
+		if code != 0 {
+			t.Fatalf("%s: the silent lint refuses nothing; the caller does: code=%d msg=%s", mode, code, msg)
+		}
+		if !strings.Contains(result.SliceSizeFault, "the exception reason is required") || !strings.Contains(result.SliceSizeFault, "12 paths in 3 directories") {
+			t.Errorf("%s: the fault must carry the reason mention and the counts: %q", mode, result.SliceSizeFault)
+		}
+		if got := sliceSizeReviewWarnings(result); len(got) != 0 {
+			t.Errorf("%s: no size warning may ride beside the fault: %q", mode, got)
+		}
+		if strings.Contains(result.MissingMessage, "exception reason") {
+			t.Errorf("%s: the fault must stay off MissingMessage for a silent lint: %q", mode, result.MissingMessage)
+		}
+	}
+}
