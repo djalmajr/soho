@@ -549,7 +549,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	// hc has no layout to fix (herdr-app owns it): the regrid and the herd
 	// tab relabel are skipped without a warning, like the other no-ops.
 	if !hcMode {
-		if closes && core.Cfg(ctx, "regrid", "on", env) == "on" {
+		if closes && core.CfgDefault(ctx, "regrid", env) == "on" {
 			releaseAutoRegrid(ctx, env, cwd)
 		} else {
 			func() {

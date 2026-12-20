@@ -85,7 +85,7 @@ func guardDispatchRounds(briefRaw, sd, agent, kind, role string, amend, noWait b
 	if !core.RoleIsEdit(role, env, cwd) {
 		return
 	}
-	mode := core.Cfg(ctx, "brief_lint", "warn", env)
+	mode := core.CfgDefault(ctx, "brief_lint", env)
 	if mode == "off" {
 		return
 	}
@@ -126,7 +126,7 @@ func runRoundGuardBeforeSpawn(role, briefRaw string, ctx *core.Config, env platf
 	if !core.RoleIsEdit(role, env, cwd) {
 		return
 	}
-	mode := core.Cfg(ctx, "brief_lint", "warn", env)
+	mode := core.CfgDefault(ctx, "brief_lint", env)
 	if mode == "off" {
 		return
 	}

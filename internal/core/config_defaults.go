@@ -1,5 +1,7 @@
 package core
 
+import "github.com/djalmajr/soho/internal/platform"
+
 // consumerConfigDefaults is the table of scalar config keys whose consumers
 // have one fixed fallback when no layer sets the key (environment, user file,
 // project file and session file all silent), `soho config get` prints that
@@ -8,10 +10,9 @@ package core
 // frozen listing order and its defaults-layer values, and a key missing here
 // keeps printing the listing's VALUE column.
 //
-// The consumers keep their own literals: making them read this table would
-// touch packages outside the card's Owned files, so
-// TestConsumerDefaultsMatchTheConsumerReads in config_defaults_test.go pins
-// each consumer's literal to its table entry through the production read.
+// Consumers use CfgDefault for a plain fallback. The guard in
+// config_defaults_test.go rejects direct Cfg/core.Cfg calls that put a
+// literal back; the wrapper pin in that test still checks forwarding reads.
 var consumerConfigDefaults = map[string]string{
 	"update_check":  "on",
 	"reuse_workers": "on",
@@ -36,4 +37,14 @@ var consumerConfigDefaults = map[string]string{
 func ConfigDefaultFor(key string) (string, bool) {
 	def, ok := consumerConfigDefaults[key]
 	return def, ok
+}
+
+// CfgDefault reads a key with the fallback held by consumerConfigDefaults.
+// A key missing from the table is a programming error and panics with its name.
+func CfgDefault(ctx *Config, key string, env platform.Env) string {
+	def, ok := consumerConfigDefaults[key]
+	if !ok {
+		panic("core.CfgDefault: unknown config key " + key)
+	}
+	return Cfg(ctx, key, def, env)
 }

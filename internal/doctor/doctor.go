@@ -206,7 +206,7 @@ func CmdInit(ctx *core.Config, env platform.Env, cwd string) {
 		}
 	}
 	first := ProjectIsFirstRun(ctx, env, cwd)
-	layoutName := core.Cfg(ctx, "layout", "split", env)
+	layoutName := core.CfgDefault(ctx, "layout", env)
 	session := core.WorkspaceID(ctx, env, cwd)
 	// The auxiliary private orchestrator registration (DJA-611 D4): it
 	// warns on every refusal and never changes the init's output.
@@ -626,17 +626,17 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	for _, w := range core.LegacyLeftovers(env, cwd, platform.Current()) {
 		s.Warning(w)
 	}
-	layoutName := core.Cfg(ctx, "layout", "split", env)
+	layoutName := core.CfgDefault(ctx, "layout", env)
 	if layoutName == "split" || layoutName == "tab" {
-		s.Ok(fmt.Sprintf("config: layout=%s approvals=%s auto_approve=%s reuse_workers=%s multi_role=%s worker_context=%s", layoutName, core.Cfg(ctx, "approvals", "", env), core.Cfg(ctx, "auto_approve", "off", env), core.Cfg(ctx, "reuse_workers", "on", env), core.Cfg(ctx, "multi_role", "on", env), core.Cfg(ctx, "worker_context", "", env)))
+		s.Ok(fmt.Sprintf("config: layout=%s approvals=%s auto_approve=%s reuse_workers=%s multi_role=%s worker_context=%s", layoutName, core.Cfg(ctx, "approvals", "", env), core.CfgDefault(ctx, "auto_approve", env), core.CfgDefault(ctx, "reuse_workers", env), core.CfgDefault(ctx, "multi_role", env), core.Cfg(ctx, "worker_context", "", env)))
 	} else {
 		s.Warning(fmt.Sprintf("config: invalid layout '%s' (split|tab)", layoutName))
 	}
-	mr := core.Cfg(ctx, "multi_role", "on", env)
+	mr := core.CfgDefault(ctx, "multi_role", env)
 	if mr != "on" && mr != "off" {
 		s.Warning(fmt.Sprintf("config: multi_role='%s' is not on|off (cross-role reuse stays off until it is)", mr))
 	}
-	if hr := core.Cfg(ctx, "hooks_review", "trust", env); !core.HooksReviewModeOk(hr) {
+	if hr := core.CfgDefault(ctx, "hooks_review", env); !core.HooksReviewModeOk(hr) {
 		s.Warning(fmt.Sprintf("config: hooks_review='%s' is not trust|block (it applies as block)", hr))
 	}
 	trustCwdCheck(ctx, env, s)
@@ -677,10 +677,10 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 		s.Warning(fmt.Sprintf("config: pane_column_rows='%s' must be a row count from 1 to 9 (using 3 with pane_columns=auto)", rowsRaw))
 	}
 	if paneColumnsSet {
-		if core.Cfg(ctx, "layout", "split", env) == "tab" {
+		if core.CfgDefault(ctx, "layout", env) == "tab" {
 			s.Warning("config: pane_columns has no effect with layout=tab")
 		}
-		if core.Cfg(ctx, "regrid", "on", env) == "off" {
+		if core.CfgDefault(ctx, "regrid", env) == "off" {
 			s.Warning("config: pane_columns is set but regrid=off; workers are placed by split only, not in the declared columns")
 		}
 	}
@@ -780,7 +780,7 @@ func doctorUpdateNotice(ctx *core.Config, env platform.Env, cwd string, out io.W
 	if _, err := update.ParseVersion(BuildVersion); err != nil {
 		return
 	}
-	if core.Cfg(ctx, "update_check", "on", env) == "off" {
+	if core.CfgDefault(ctx, "update_check", env) == "off" {
 		return
 	}
 	if env.Get(update.EnvNoUpdateCheck) == "1" {
@@ -1285,8 +1285,8 @@ func doctorCanRepairPreset(dest, where string, env platform.Env, cwd string) boo
 
 func doctorLaneWarnings(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	src := core.CfgSource(ctx, "panes", env)
-	p := core.Cfg(ctx, "panes", "4", env)
-	if v := core.Cfg(ctx, "lanes", "on", env); v != "on" && v != "off" {
+	p := core.CfgDefault(ctx, "panes", env)
+	if v := core.CfgDefault(ctx, "lanes", env); v != "on" && v != "off" {
 		s.Warning(fmt.Sprintf("config: lanes='%s' is not on|off", v))
 	}
 	entry := entryScript(env)
@@ -2126,13 +2126,13 @@ func settingsDoctorHook(file string) string {
 }
 
 func trustCwdCheck(ctx *core.Config, env platform.Env, s *Say) {
-	raw := core.Cfg(ctx, "trust_cwd", "on", env)
+	raw := core.CfgDefault(ctx, "trust_cwd", env)
 	if raw != "on" && raw != "off" {
 		s.Warning(fmt.Sprintf("config: trust_cwd='%s' is not on|off (it applies as off)", raw))
 	}
-	description := "codex workers trust their repository root for the session; set trust_cwd=off to keep codex's folder dialog"
+	description := "codex and claude workers trust their repository root; codex uses a session override and claude writes its trust file; set trust_cwd=off to keep their folder dialogs"
 	if core.TrustCwdMode(ctx, env) == "off" {
-		description = "codex workers keep codex's folder dialog"
+		description = "codex and claude workers keep their folder dialogs"
 	}
 	s.Ok(fmt.Sprintf("trust_cwd: %s (%s) [%s]", core.TrustCwdMode(ctx, env), description, core.CfgSource(ctx, "trust_cwd", env)))
 }

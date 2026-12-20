@@ -25,10 +25,10 @@ func TestDoctorTrustCwd(t *testing.T) {
 			ctx := core.Config{Entries: map[string]core.ConfigEntry{"trust_cwd": {Value: value, Source: "session"}}}
 			var out strings.Builder
 			DoctorCheck(&ctx, env, root, &out)
-			mode, description := "on", "codex workers trust their repository root for the session; set trust_cwd=off to keep codex's folder dialog"
+			mode, description := "on", "codex and claude workers trust their repository root; codex uses a session override and claude writes its trust file; set trust_cwd=off to keep their folder dialogs"
 			if value != "on" {
 				mode = "off"
-				description = "codex workers keep codex's folder dialog"
+				description = "codex and claude workers keep their folder dialogs"
 			}
 			want := "trust_cwd: " + mode + " (" + description + ") [session]"
 			if !strings.Contains(out.String(), want) {
