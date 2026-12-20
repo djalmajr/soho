@@ -38,10 +38,14 @@
 //   - the wake invariants of the wake test (records, replaced/carried
 //     accuracy, one live wake per agent, child ends, settle completes).
 //
-// The cross-caller `wake-<agent>` name collision is SOH-852 (an open product
-// question): the model expects today's product answer — the second arm meets
-// the live child's name_taken and answers already-armed, arming nothing —
-// and does not treat it as a defect.
+// The cross-caller `wake-<agent>` name collision follows the product's
+// free-suffix rule (SOH-852, internal/wait/wake.go wakeChildArm): another
+// caller's live child of the derived name never blocks this caller's arm —
+// the child goes under the next free suffix (`wake-<agent>-2`, …), the
+// arming line names it, and the model expects that name from the core's live
+// records before the run; `already-armed` stays the answer of this caller's
+// own recorded live wake. The model never stops, reads or writes the other
+// caller's terminal.
 //
 // The planted bug "cross-carry": the observe adds one agent of the other
 // caller's fired wake to one of this caller's carried lists, so the carried
@@ -185,14 +189,14 @@ func (m *systemModel) reportedOf(owner, agent string) bool {
 	return m.reported[owner][agent]
 }
 
-// closedGeneration reports whether the wake's own generation was closed: the
-// owner released one of the wake's watched agents with --close (exit 0) in an
-// act after this wake's arm — the worker's terminal is gone, so the wake
-// child's wait observes it gone and ends, a legitimate end (the real
-// product's answer when a released worker had a watcher). A close of an
-// earlier generation never reaches this wake: a re-arm (or any later act of
-// the name) stamps a newer arm number, and the old guard stays behind it.
-func (m *systemModel) closedGeneration(w wakeRec) bool {
+// closedAgents names the wake's watched agents the owner closed-released in
+// the wake's current generation (exit 0, after the arm that created it): the
+// worker's terminal is gone, so the wake child's wait observes it gone. A
+// close of an earlier generation never reaches this wake — a re-arm (or any
+// later act of the name) stamps a newer arm number, and the old guard stays
+// behind it.
+func (m *systemModel) closedAgents(w wakeRec) map[string]bool {
+	closed := map[string]bool{}
 	armed := m.wakeArmed[retiredKey(w.Owner, w.Name)]
 	for _, g := range m.guards {
 		if g.Op != "release" || !g.Close || g.Exit != 0 || g.Owner != w.Owner {
@@ -202,10 +206,36 @@ func (m *systemModel) closedGeneration(w wakeRec) bool {
 			continue
 		}
 		if slices.Contains(w.Agents, g.Name) {
-			return true
+			closed[g.Name] = true
 		}
 	}
-	return false
+	return closed
+}
+
+// closedGeneration reports whether the wake's own generation was closed: the
+// owner released one of the wake's watched agents with --close (exit 0) in an
+// act after this wake's arm — the worker's terminal is gone, so the wake
+// child's wait observes it gone and ends, a legitimate end (the real
+// product's answer when a released worker had a watcher).
+func (m *systemModel) closedGeneration(w wakeRec) bool {
+	return len(m.closedAgents(w)) > 0
+}
+
+// goneEndJustified reports whether a gone observation the owner's
+// current-generation close produced ends this wake's child under the
+// product's termination rule: `--any` ends on the first settled watched
+// agent, every other wake only when each watched agent is settled — its
+// pointer in place or the close that ended it. A non-`--any` wake with a
+// watched agent still working is not pending-to-end: the product keeps that
+// child live, and no act waits for an end that cannot land.
+func (m *systemModel) goneEndJustified(w wakeRec, view map[string]bool) bool {
+	closed := m.closedAgents(w)
+	if len(closed) == 0 {
+		return false
+	}
+	return wakeEndJustified(w, func(agent string) bool {
+		return view[agent] || closed[agent]
+	})
 }
 
 // retiredKey is the retired map's key: the wake's owner and name.
@@ -445,6 +475,13 @@ func (a systemAction) owner() string {
 // systemAct performs one system action against the real soho.
 func (t *trial) systemAct(id int, a systemAction) (*Reply, error) {
 	t.logTrialEvent("act", map[string]any{"action": a, "wakes": t.wake.wakes, "live": t.system.liveNames()})
+	// Quiescence first: an end a bounded wait gave up on lands after the act
+	// that triggered it returned, so the guard windows and the reconciliation
+	// below read settled records — never a child mid-transition. Every
+	// bounded wait the act runs shares the one act-wide deadline, so their
+	// stack stays under Tear's 10 s answer bound.
+	deadline := time.Now().Add(wakeActWaitBudget)
+	t.waitWakeEndsQuiescent(deadline)
 	t.system.recordFired(t.coreDir, t.wake.wakes)
 	t.retireGone()
 	t.system.actN++
@@ -452,11 +489,11 @@ func (t *trial) systemAct(id int, a systemAction) (*Reply, error) {
 	case "spawn":
 		return t.systemSpawn(id, a)
 	case "release":
-		return t.systemRelease(id, a)
+		return t.systemRelease(id, a, deadline)
 	case "arm":
-		return t.systemArm(id, a)
+		return t.systemArm(id, a, deadline)
 	case "report":
-		return t.systemReport(id, a.Name)
+		return t.systemReport(id, a.Name, deadline)
 	case "settle":
 		return t.systemSettle(id, a)
 	default:
@@ -527,7 +564,7 @@ func systemNewNames(before, after []string) []string {
 
 // systemRelease runs one release form as the caller, guarding the other
 // caller's live set around it (OwnedCloseOnly).
-func (t *trial) systemRelease(id int, a systemAction) (*Reply, error) {
+func (t *trial) systemRelease(id int, a systemAction, deadline time.Time) (*Reply, error) {
 	c := t.system.caller(a.owner())
 	if !slices.Contains(c.live, a.Name) {
 		return newReply(id, nil).failDefect("release names a worker outside the caller's roster: " + a.Name), nil
@@ -551,15 +588,21 @@ func (t *trial) systemRelease(id int, a systemAction) (*Reply, error) {
 	}
 	if code == 0 && a.Close {
 		// The closed worker is gone: every wake watching it ends on the gone
-		// observation. Wait, bounded, for the ends — the trial's next act must
+		// observation — the ones the product's termination rule ends (a
+		// non-`--any` wake with a pending peer keeps its child live and is
+		// never waited for). Wait for the ends — the trial's next act must
 		// not race a child turning finished mid-window (the guards read both
 		// sides around the act).
-		t.waitGoneEnds(a.Name)
+		t.waitGoneEnds(a.Name, deadline)
 	}
 	guard.OtherWorkersAfter, guard.OtherWakesAfter = t.otherLiveSet(a.owner())
 	guard.Exit = code
 	guard.At = t.system.actN
 	t.system.guards = append(t.system.guards, guard)
+	// The guard is on file: retire the gone ends it justifies now, so this
+	// act's own settled records never reach the observe and check as wakes
+	// whose end no report explains (the bounded wait above landed them).
+	t.retireGone()
 	if code == 0 {
 		c.released = append(c.released, a.Name)
 		c.live = slices.DeleteFunc(c.live, func(n string) bool { return n == a.Name })
@@ -579,7 +622,7 @@ func (t *trial) systemRelease(id int, a systemAction) (*Reply, error) {
 // model's own state before the run — the caller's wakes only, in the caller's
 // session record order (the SOH-814 carry: live stops first, the caller's own
 // fired records after, --add carries nothing).
-func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
+func (t *trial) systemArm(id int, a systemAction, deadline time.Time) (*Reply, error) {
 	c := t.system.caller(a.owner())
 	if len(a.Names) == 0 {
 		return newReply(id, nil).failDefect("arm action names no agent"), nil
@@ -594,6 +637,13 @@ func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
 	sort.Strings(rosterBefore)
 	plain := wakeAction{Op: "arm", Names: a.Names, Add: a.Add}
 	expectReplaced, expectCarried := t.wakeArmExpectations(plain, ownerWakes, rosterBefore, t.system.pointerView(a.owner()), t.wakesDirOrderIn(c.stateDir))
+	// SOH-852: settle the final set's derived name's other-caller holder
+	// before the guard and the expectation read it (the handoff window a
+	// closing release leaves), then take the name the suffix walk leaves free.
+	if final := t.wakeArmFinalAgents(plain, t.system.pointerView(a.owner()), expectCarried, ownerWakes); len(final) > 0 {
+		t.waitWakeNameFree(wakeBaseName(final), a.owner(), deadline)
+	}
+	expectName := t.wakeArmNameExpectation(a.owner(), plain, t.system.pointerView(a.owner()), expectCarried, ownerWakes)
 	guard := t.systemGuard("arm", a.owner(), strings.Join(a.Names, ","), false)
 	args := append([]string{"wait"}, a.Names...)
 	args = append(args, "--wake")
@@ -625,6 +675,7 @@ func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
 		Owner: a.owner(), Requested: slices.Clone(a.Names), Kind: kind, Name: name,
 		Agents: agents, Replaced: replaced, Carried: carried,
 		ExpectReplaced: expectReplaced, ExpectCarried: expectCarried,
+		ExpectName:    expectName,
 		ReportedAtArm: t.system.pointerView(a.owner()),
 	}
 	t.wake.events = append(t.wake.events, event)
@@ -644,14 +695,15 @@ func (t *trial) systemArm(id int, a systemAction) (*Reply, error) {
 			return t.systemWakeRecordDropped(w, a, kind, replaced)
 		})
 		if kind == "armed" {
-			t.wake.wakes = append(t.wake.wakes, wakeRec{Name: name, Agents: agents, Owner: a.owner(), Any: a.Any, Carried: carried})
+			t.wake.wakes = append(t.wake.wakes, wakeRec{Name: name, Agents: agents, Owner: a.owner(), Any: a.Any, Carried: carried, Gen: t.system.actN})
 			// The name is a new generation: a gone-end retirement of the old
 			// wake never drops this record (the observe filters by the key),
 			// and the old wake's carry obligation ends with its replaced
 			// record — the new one is in the model.
 			delete(t.system.retired, retiredKey(a.owner(), name))
 			// The generation stamp: a close guard from before this arm never
-			// justifies retiring this wake (round 2's stale-generation fix).
+			// justifies retiring this wake (round 2's stale-generation fix),
+			// and the record carries it for the gone attribution's binding.
 			t.system.wakeArmed[retiredKey(a.owner(), name)] = t.system.actN
 		}
 		// Every path past the listing drops the caller's fired records: the
@@ -757,35 +809,12 @@ func (t *trial) otherLiveSet(owner string) (workers, wakes []string) {
 	return workers, wakes
 }
 
-// waitGoneEnds blocks, bounded, until every wake watching one agent holds a
-// finished record in the fake core: the gone end is the child's wait
-// observing the removed worker, and the record turns finished a poll later.
-func (t *trial) waitGoneEnds(agent string) {
-	deadline := time.Now().Add(wakeChildExitWait)
-	for {
-		pending := false
-		for _, w := range t.wake.wakes {
-			if !slices.Contains(w.Agents, agent) {
-				continue
-			}
-			rec, ok := coreRecordOf(t.coreDir, w.Name)
-			if !ok || rec.State != "finished" {
-				pending = true
-			}
-		}
-		if !pending || time.Now().After(deadline) {
-			return
-		}
-		time.Sleep(wakeChildPoll)
-	}
-}
-
 // systemReport writes one worker's report the way its owner caller's worker
 // does — the report file and the last-report pointer under that caller's
 // session state dir — and then waits, bounded, for the wake children its
 // settlement should end (either caller's: the fake core and the pointers are
 // shared facts).
-func (t *trial) systemReport(id int, name string) (*Reply, error) {
+func (t *trial) systemReport(id int, name string, deadline time.Time) (*Reply, error) {
 	c := t.system.ownerOf(name)
 	if c == nil {
 		return newReply(id, nil).failDefect("report names a worker no caller holds: " + name), nil
@@ -819,7 +848,7 @@ func (t *trial) systemReport(id int, name string) (*Reply, error) {
 		t.system.reported[c.terminal][name] = true
 		t.system.pointered[c.terminal][name] = true
 	}
-	t.waitWakeChildrenEnd()
+	t.waitWakeChildrenEnd(deadline)
 	t.system.recordFired(t.coreDir, t.wake.wakes)
 	return newReply(id, []string{nodeName}).okResult(map[string]any{"reported": name}), nil
 }
@@ -934,8 +963,9 @@ func (t *trial) systemChoices() []any {
 				case !ownerWatches:
 					// The arm of an agent another caller's wake watches:
 					// the product stops nothing of the other caller's and
-					// answers already-armed when the wake name is taken by
-					// its live child (SOH-852, today's answer).
+					// takes the next free suffix for this caller's child
+					// when the wake name is taken by its live child
+					// (SOH-852).
 					choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "arm", "names": []string{n}, "other": c.terminal == wakeOtherCaller}})
 				}
 				// The re-arm: a plain wake over the caller's wakes, which it
@@ -1151,6 +1181,7 @@ func checkSystem(f systemFacts) (name, message string, expected, observed any) {
 		CoreDir:    f.CoreDir,
 		PointerOf:  f.PointerOf,
 		ReportedOf: f.ReportedOf,
+		Guards:     f.Guards,
 	}
 	return checkWake(wakeFacts)
 }

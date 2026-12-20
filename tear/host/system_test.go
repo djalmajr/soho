@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------------------------
@@ -689,7 +690,7 @@ func TestSystemReportPointersKeyedByCaller(t *testing.T) {
 		}
 	}
 	m.callers[0].live = []string{"w0"}
-	reply, err := tr.systemReport(1, "w0")
+	reply, err := tr.systemReport(1, "w0", time.Now().Add(wakeActWaitBudget))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1353,5 +1354,210 @@ func TestSystemReleaseFailureContract(t *testing.T) {
 			t.Fatalf("release close=%v exit %d = %+v, want the act-release-failed assertion", tc.close, tc.code, reply)
 		}
 		h.closeTrial()
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// SOH-872 and SOH-876 through the real handlers.
+
+// systemE2EHost builds the host the end-to-end model tests drive (the same
+// shape TestSystemReArmNotRetiredByOldCloseE2E uses) and opens a system
+// trial; the trial is closed with the test.
+func systemE2EHost(t *testing.T) (*host, *systemModel) {
+	t.Helper()
+	root, err := repoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &host{root: root, tmp: t.TempDir()}
+	if err := h.build(); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	theHost = h
+	t.Cleanup(func() { h.closeTrial() })
+	if reply, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{"test": json.RawMessage(`"system"`)}}); err != nil || !reply.OK {
+		t.Fatalf("open: %v %+v", err, reply)
+	}
+	return h, h.trial.system
+}
+
+// systemE2EAct runs one action through the act handler.
+func systemE2EAct(t *testing.T, h *host, id int, action map[string]any) {
+	t.Helper()
+	data, err := json.Marshal(action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := h.handle(Request{ID: id, Op: "act", Raw: map[string]json.RawMessage{"action": json.RawMessage(data)}})
+	if err != nil {
+		t.Fatalf("act %v: %v", action, err)
+	}
+	if !reply.OK {
+		t.Fatalf("act %v refused: %+v", action, reply.Error)
+	}
+}
+
+// TestSystemArmTakesFreeSuffixOverOtherCaller is SOH-876's named test through
+// the real arm handler: another caller holds `wake-<agent>` live, and the
+// model expects `armed` on `wake-<agent>-2` — the first free name of the
+// suffix walk — instead of the old already-armed answer, and the other
+// caller's child stays untouched (owned-close-only). A mutant restoring the
+// old expectation (the base name, or already-armed) fails this test: the
+// arm's name no longer matches the expectation the check holds.
+func TestSystemArmTakesFreeSuffixOverOtherCaller(t *testing.T) {
+	h, m := systemE2EHost(t)
+	systemE2EAct(t, h, 10, map[string]any{"op": "spawn", "name": names[0]})
+	systemE2EAct(t, h, 11, map[string]any{"op": "spawn", "name": names[1], "other": true})
+	// The other caller holds the derived name with a live child: the core
+	// record and its session's wake record, constructed the way the handoff
+	// window leaves it (the old child's gone end still landing). The holder
+	// never ends here, so the arm's bounded name wait runs its full bound —
+	// the expectation reads the held name either way.
+	base := "wake-" + names[0]
+	writeCoreRecParented(t, h.trial.coreDir, base, "live", wakeOtherCaller)
+	sessB, err := sessDirUnder(m.callers[1].stateDir)
+	if err != nil || sessB == "" {
+		t.Fatalf("the second caller's session: %q %v", sessB, err)
+	}
+	if err := os.MkdirAll(filepath.Join(sessB, "wakes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sessB, "wake-owners"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessB, "wakes", base), []byte(names[0]+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessB, "wake-owners", base), []byte(wakeOtherCaller+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.wake.wakes = append(m.wake.wakes, wakeRec{Name: base, Agents: []string{names[0]}, Owner: wakeOtherCaller})
+	// A arms over its own agent: the derived name is the other's, live.
+	systemE2EAct(t, h, 12, map[string]any{"op": "arm", "names": []string{names[0]}})
+	if len(m.wake.events) == 0 {
+		t.Fatal("the arm recorded no event")
+	}
+	ev := m.wake.events[len(m.wake.events)-1]
+	if ev.Kind != "armed" {
+		t.Fatalf("the arm answered %q, want armed on the free suffix", ev.Kind)
+	}
+	if ev.Name != base+"-2" || ev.ExpectName != base+"-2" {
+		t.Fatalf("the arm landed on %q (expected %q), want %q — the free suffix over the other caller's live child", ev.Name, ev.ExpectName, base+"-2")
+	}
+	// The other caller's child is untouched: the guard around the arm holds
+	// its live set, the holder among it.
+	if len(m.guards) == 0 {
+		t.Fatal("the arm recorded no guard")
+	}
+	g := m.guards[len(m.guards)-1]
+	if !slices.Contains(g.OtherWakesBefore, base) || !slices.Contains(g.OtherWakesAfter, base) {
+		t.Fatalf("the arm changed the other caller's live set: %v became %v", g.OtherWakesBefore, g.OtherWakesAfter)
+	}
+	if reply, err := h.handle(Request{ID: 13, Op: "settle", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {
+		t.Fatalf("settle: %v %+v", err, reply)
+	}
+	if reply, err := h.handle(Request{ID: 14, Op: "check", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {
+		t.Fatalf("check after the suffixed arm refused: %+v", reply.Error)
+	}
+}
+
+// TestSystemArmWaitsForPendingEndBeforeGuard is SOH-872's reproduction of
+// the owned-close-only flake: the other caller's wake child ends on a report
+// whose bounded end wait gave up (the end still landing), and this caller's
+// next act opens its guard window on the child mid-transition — the child
+// vanishes on its own inside the window and owned-close-only reads it as the
+// act ending it. The start-of-act quiescence settles the end first, so the
+// guard's before-read already excludes the finished child. Before the fix the
+// before-read holds the live (pending) child and this test fails.
+func TestSystemArmWaitsForPendingEndBeforeGuard(t *testing.T) {
+	h, m := systemE2EHost(t)
+	systemE2EAct(t, h, 10, map[string]any{"op": "spawn", "name": names[0]})
+	systemE2EAct(t, h, 11, map[string]any{"op": "spawn", "name": names[1], "other": true})
+	systemE2EAct(t, h, 12, map[string]any{"op": "arm", "names": []string{names[1]}, "other": true})
+	wakeName := "wake-" + names[1]
+	if rec, ok := coreRecordOf(h.trial.coreDir, wakeName); !ok || rec.State != "live" {
+		t.Fatalf("the other caller's wake record = %+v ok=%v, want live", rec, ok)
+	}
+	// The other caller's report lands without the model's bounded wait — the
+	// shape an expired end wait leaves: the pointer is in place, the child's
+	// end still landing (its poll runs up to half a second out).
+	sessB, err := sessDirUnder(m.callers[1].stateDir)
+	if err != nil || sessB == "" {
+		t.Fatalf("the second caller's session: %q %v", sessB, err)
+	}
+	repDir := filepath.Join(sessB, "reports", names[1])
+	if err := os.MkdirAll(repDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(repDir, "report.md")
+	if err := os.WriteFile(report, []byte("# report\n\n<!-- soho:report-complete -->\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessB, "last-report-"+names[1]), []byte(report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m.reported[wakeOtherCaller] == nil {
+		m.reported[wakeOtherCaller] = map[string]bool{}
+	}
+	if m.pointered[wakeOtherCaller] == nil {
+		m.pointered[wakeOtherCaller] = map[string]bool{}
+	}
+	m.reported[wakeOtherCaller][names[1]] = true
+	m.pointered[wakeOtherCaller][names[1]] = true
+	// This caller's act now: its guard window must open on settled records.
+	systemE2EAct(t, h, 13, map[string]any{"op": "arm", "names": []string{names[0]}})
+	if len(m.guards) == 0 {
+		t.Fatal("the arm recorded no guard")
+	}
+	g := m.guards[len(m.guards)-1]
+	if slices.Contains(g.OtherWakesBefore, wakeName) {
+		t.Fatalf("the guard window opened on the other caller's child mid-transition: before %v", g.OtherWakesBefore)
+	}
+	if reply, err := h.handle(Request{ID: 14, Op: "settle", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {
+		t.Fatalf("settle: %v %+v", err, reply)
+	}
+	if reply, err := h.handle(Request{ID: 15, Op: "check", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {
+		t.Fatalf("check after the quiesced arm refused: %+v", reply.Error)
+	}
+}
+
+// TestSystemClosedReleaseEndsWatchers holds SOH-872's gone end end to end on
+// the system trial, where the spawn registration makes the gone observation
+// real: the closing release of a watched agent ends its wake child on the
+// gone observation; the release act waits, bounded, for the ends, the guard
+// on file retires them the same act, and the check holds — the finished
+// child's end is the child's own gone observation (the attribution the check
+// reads when an end lands between the observe and the check), not a missing
+// report.
+func TestSystemClosedReleaseEndsWatchers(t *testing.T) {
+	h, m := systemE2EHost(t)
+	systemE2EAct(t, h, 10, map[string]any{"op": "spawn", "name": names[0]})
+	systemE2EAct(t, h, 11, map[string]any{"op": "arm", "names": []string{names[0]}})
+	wakeName := "wake-" + names[0]
+	if rec, ok := coreRecordOf(h.trial.coreDir, wakeName); !ok || rec.State != "live" {
+		t.Fatalf("the armed wake's record = %+v ok=%v, want live", rec, ok)
+	}
+	systemE2EAct(t, h, 12, map[string]any{"op": "release", "name": names[0], "close": true})
+	// The act returned with the gone end landed and retired: the record is
+	// finished with its note, and the model dropped the wake (the record
+	// stays in the session until the owner's next arm).
+	rec, ok := coreRecordOf(h.trial.coreDir, wakeName)
+	if !ok || rec.State != "finished" {
+		t.Fatalf("the release act returned with the gone end pending: record = %+v ok=%v, want finished", rec, ok)
+	}
+	if !noteExists(h.trial.coreDir, wakeName) {
+		t.Fatal("the finished wake left no exit note")
+	}
+	if len(m.wake.wakes) != 0 || !m.retired[retiredKey(callerTerminal, wakeName)] {
+		t.Fatalf("the gone-ended wake was not retired: wakes=%+v retired=%v", m.wake.wakes, m.retired)
+	}
+	if len(wakeGoneObservations(h.trial.coreDir, wakeRec{Name: wakeName, Agents: []string{names[0]}})) == 0 {
+		t.Fatal("the child's output carries no gone observation")
+	}
+	if reply, err := h.handle(Request{ID: 13, Op: "settle", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {
+		t.Fatalf("settle: %v %+v", err, reply)
+	}
+	if reply, err := h.handle(Request{ID: 14, Op: "check", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {
+		t.Fatalf("check after the closing release refused: %+v", reply.Error)
 	}
 }
