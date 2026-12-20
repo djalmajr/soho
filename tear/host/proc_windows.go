@@ -60,3 +60,16 @@ func pidRuns(pid int) bool {
 func supervisorLockHeld(dir, name string) bool {
 	return false
 }
+
+// signalLiveRecord keeps the fallback's baseline behavior on Windows
+// (SOH-848): both pids are signalled as they always were, because no
+// identity proof exists here yet — supervisorLockHeld fails closed and the
+// sidecar pid does not survive PID reuse (review F1 above). The leftover is
+// not reported on this platform: close's behavior here stays as it is until
+// SOH-848 binds the identity to the process generation.
+func signalLiveRecord(coreDir, name string, pid, supPid int) []leftover {
+	signalRecordedPid(pid)
+	signalRecordedPid(supPid)
+	waitPidsGone([]int{pid, supPid}, closeExitWait)
+	return nil
+}
