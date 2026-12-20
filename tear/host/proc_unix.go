@@ -2,9 +2,11 @@
 
 package main
 
-// The Unix half of the Tear host's own process platform (SOH-853): the
-// liveness probe close's fallback waits on, and the supervisor's lock — the
-// identity proof a finished record's supervisor answers with. The fake core
+// The Unix half of the Tear host's own process platform (SOH-853, SOH-864):
+// the liveness probe close's fallback waits on, the supervisor's lock — the
+// identity proof a finished record's supervisor answers with — and the
+// identity-bound fallback signal close's live record takes (the lock proves
+// the supervisor, one signal ends its whole process group). The fake core
 // keeps its half in tear/host/fakehc/proc_unix.go; the tests' half stays in
 // proc_unix_test.go; SOH-848 tracks the Tear host on Windows.
 
@@ -47,4 +49,35 @@ func supervisorLockHeld(dir, name string) bool {
 	}
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return false
+}
+
+// signalLiveRecord ends one live record's child and supervisor on close's
+// fallback path and returns the record's leftover processes — the pids still
+// running afterwards, by role. The proof is the supervisor's lock (SOH-864):
+// the fake core starts the supervisor detached into a session of its own and
+// the supervisor starts the record's program as its own child, which never
+// leaves that session, so while the lock proves the supervisor, one signal
+// to the session's process group ends the supervisor and the program at once
+// — the child's identity rides with the supervisor's, and a pid the kernel
+// reused belongs to a process outside the proven session, which cannot be in
+// its group. Without the proof (no sidecar, no lock: the supervisor is gone,
+// or the record was written without one) nothing is signalled — the record's
+// pid may belong to another process now — and the leftover is reported.
+func signalLiveRecord(coreDir, name string, pid, supPid int) []leftover {
+	if supPid > 0 && supervisorLockHeld(coreDir, name) {
+		_ = syscall.Kill(-supPid, syscall.SIGKILL)
+		// The signal is only a start: the child and supervisor must be gone
+		// when close returns, so wait, bounded, for them to leave the process
+		// table (an exiting process lingers only as an unreaped zombie,
+		// which runs no program).
+		waitPidsGone([]int{pid, supPid}, closeExitWait)
+	}
+	var left []leftover
+	if pid > 0 && pidRuns(pid) {
+		left = append(left, leftover{Name: name, Role: "child", Pid: pid})
+	}
+	if supPid > 0 && pidRuns(supPid) {
+		left = append(left, leftover{Name: name, Role: "supervisor", Pid: supPid})
+	}
+	return left
 }

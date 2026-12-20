@@ -414,8 +414,12 @@ func (h *host) handle(req Request) (*Reply, error) {
 	case "check":
 		return h.check(req)
 	case "close":
-		h.closeTrial()
-		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
+		leftovers := h.closeTrial()
+		var result any
+		if len(leftovers) > 0 {
+			result = map[string]any{"leftovers": leftovers}
+		}
+		return newReply(req.ID, []string{nodeName}).okResult(result), nil
 	case "turn", "reply":
 		// tear runs every step's work to quiet with a turn, then asks for the
 		// replies of the step's sends: this host has no messages and no
@@ -775,18 +779,23 @@ func sortedKeys(m map[string]int) []string {
 
 // closeTrial stops every process this trial started that it still holds
 // unreaped — by identity, the held exec.Cmd — and ends every wake child the
-// fake core still reports live (the record's own pid, never a reaped one)
-// and every finished record's exiting supervisor (by its verified identity),
-// then forgets the trial: the next open builds a fresh one. A process already
-// reaped is never signalled: its PID may belong to another process by now.
-// On the fallback path (no fake hc, or its kill failing) close signals and
-// then waits, bounded, for the signalled processes to leave: nothing of the
-// trial outlives close.
-func (h *host) closeTrial() {
+// fake core still reports live and every finished record's exiting supervisor
+// (both by their verified identity, the supervisor's lock), then forgets the
+// trial: the next open builds a fresh one. A process already reaped is never
+// signalled: its PID may belong to another process by now.
+// On the fallback path (no fake hc, or its kill failing) close signals only
+// proven identities and then waits, bounded, for the signalled processes to
+// leave: a pid no proof stands behind is never signalled — it may belong to
+// another process now — and the leftover is reported in close's result (and
+// on stderr), never silently ignored. On Unix the proof is the supervisor's
+// lock and the signal ends the supervisor's whole process group; Windows
+// keeps its baseline bare-pid fallback until SOH-848.
+func (h *host) closeTrial() []leftover {
 	t := h.trial
 	if t == nil {
-		return
+		return nil
 	}
+	var leftovers []leftover
 	for _, p := range t.procs {
 		p.stop()
 	}
@@ -828,8 +837,8 @@ func (h *host) closeTrial() {
 		}
 		// A trial whose last action armed a wake can close while the child's
 		// exec is still in flight (the record still holds no pid): wait,
-		// bounded, for the supervisor to name the child, so close kills the
-		// program and never only its supervisor — which would orphan it.
+		// bounded, for the supervisor to name the child, so the close can
+		// name the leftover when no proof stands behind it.
 		if pid <= 0 && supPid > 0 {
 			deadline := time.Now().Add(3 * time.Second)
 			for pid <= 0 && time.Now().Before(deadline) {
@@ -839,15 +848,33 @@ func (h *host) closeTrial() {
 				}
 			}
 		}
-		for _, target := range []int{pid, supPid} {
-			signalRecordedPid(target)
-		}
-		// The signals are only a start: a live record's child and supervisor
-		// must be gone when close returns, so wait, bounded, for the
-		// signalled processes to leave the process table.
-		waitPidsGone([]int{pid, supPid}, closeExitWait)
+		// The fallback signal is bound to the target's identity (SOH-864):
+		// the platform decides how — on Unix the supervisor's lock proves the
+		// supervisor and one signal ends its whole process group, the child
+		// included; without the proof nothing is signalled and the leftover
+		// is reported, never silently ignored.
+		leftovers = append(leftovers, signalLiveRecord(t.coreDir, rec.Name, pid, supPid)...)
 	}
 	h.trial = nil
+	if len(leftovers) > 0 {
+		parts := make([]string, 0, len(leftovers))
+		for _, l := range leftovers {
+			parts = append(parts, l.Name+" "+l.Role+" "+strconv.Itoa(l.Pid))
+		}
+		fmt.Fprintf(os.Stderr, "tear-host: close left %d process(es) of the trial running: %s\n", len(leftovers), strings.Join(parts, ", "))
+	}
+	return leftovers
+}
+
+// leftover is one process of a record that close's fallback left running:
+// the record's terminal name, whether the process is the record's child or
+// its supervisor, and the pid still in the process table. Close reports
+// these in its result (and on stderr) instead of signalling a pid it cannot
+// prove: an unproven pid may belong to another process by now.
+type leftover struct {
+	Name string `json:"name"`
+	Role string `json:"role"`
+	Pid  int    `json:"pid"`
 }
 
 // signalRecordedPid signals one pid of the trial through the kill seam; a
