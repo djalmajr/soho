@@ -445,9 +445,10 @@ func TestSoh845ReviewReachNoSidecarReadsTheWaitCwd(t *testing.T) {
 	})
 }
 
-// TestSoh878ReviewReachReadsTheWaitEnv: the SOHO_REVIEW_REACH override and
-// the config layers read the env passed to WaitFor, not the process
-// environment (SOH-878). Each direction runs with the two disagreeing.
+// TestSoh878ReviewReachReadsTheWaitEnv: the SOHO_REVIEW_REACH override reads
+// the env passed to WaitFor, not the process environment (SOH-878); the
+// config layers still load with the process environment. Each direction runs
+// with the two disagreeing.
 func TestSoh878ReviewReachReadsTheWaitEnv(t *testing.T) {
 	settle := func(t *testing.T, f *metricsFixture) string {
 		t.Helper()
