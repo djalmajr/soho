@@ -227,3 +227,21 @@ func TestSoh879ValidateCommitLineIgnoresHostileGitEnv(t *testing.T) {
 		t.Fatalf("the commit line answered from the other repository:\n%s", out)
 	}
 }
+
+// TestSoh879ReleaseIntegratedListingScrubbed holds that release's integration
+// listing reads the project's repository under an inherited hostile Git
+// environment: the project's integrated worktree is listed as integrated,
+// with its removal hint, not as a plain leftover.
+func TestSoh879ReleaseIntegratedListingScrubbed(t *testing.T) {
+	repo, first, _ := releaseLeftoverRepo(t)
+	clean := filepath.Join(filepath.Dir(repo), ".worktrees", "soh879-integrated")
+	releaseLeftoverGit(t, repo, "worktree", "add", "-q", "--detach", clean, first)
+	other, _ := soh879OtherRepo(t)
+	env := soh879HostileGitEnv(releaseLeftoverEnv(t), other)
+
+	got := releaseLeftoverRun(t, repo, env)
+	plain, integrated := releaseLeftoverBlock(got)
+	if len(integrated) != 1 || !strings.Contains(integrated[0], clean) {
+		t.Fatalf("the project's integrated worktree was not classified correctly: plain=%q integrated=%q out=%q", plain, integrated, got)
+	}
+}

@@ -1196,6 +1196,9 @@ func releaseWorktreeList(wdir string, env platform.Env) []string {
 // each with its removal command, the path quoted for a POSIX shell. Nothing
 // is removed; a failing Git read lists nothing, as before.
 func releaseLeftoverWorktrees(wdir string, env platform.Env) {
+	// Both listings read Git with the scrubbed environment (SOH-879): the
+	// integration listing must describe the same repository as the first.
+	env = platform.Env(gitenv.Scrub(env))
 	leftovers := releaseWorktreeList(wdir, env)
 	if len(leftovers) == 0 {
 		return
