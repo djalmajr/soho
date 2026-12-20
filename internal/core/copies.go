@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -228,13 +229,24 @@ func WriteCopies(stateDir string, rows []CopyRow) error {
 // UpsertCopies records row, replacing the line with the same path when it
 // exists, so re-registering a path never duplicates it. The whole
 // read-modify-write runs under the inter-process registry lock, so two
-// concurrent registrations never lose a line.
+// concurrent registrations never lose a line. Under the same lock the
+// registration is refused when row.Path sits inside a copy a live removal
+// claim names (CopiesRemovingError): the claim and the refusal check are
+// one section, so a registration can never slip between a removal path's
+// last nested check and its recursive removal (SOH-865 slice 2).
 func UpsertCopies(stateDir string, row CopyRow) error {
 	unlock, err := LockCopies(stateDir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	cause, err := copiesRemovingRefusal(stateDir, row.Path)
+	if err != nil {
+		return err
+	}
+	if cause != "" {
+		return &CopiesRemovingError{Cause: cause}
+	}
 	rows, err := ReadCopies(stateDir)
 	if err != nil {
 		return err
@@ -246,6 +258,267 @@ func UpsertCopies(stateDir string, row CopyRow) error {
 		}
 	}
 	return WriteCopies(stateDir, append(rows, row))
+}
+
+// copiesRemovingName is the sidecar beside copies.tsv that records the
+// removal claims and the registrations they refused (copies-removing.tsv).
+// Its lines are written atomically under the copies registry lock; the
+// file is removed when the last claim and refusal leave it.
+const copiesRemovingName = "copies-removing.tsv"
+
+const (
+	removingKindClaim   = "removing"
+	removingKindRefusal = "refused"
+)
+
+// RemovingClaim is one live removal claim: a copy a removal path is taking
+// out. PID and Started identify the claiming process the way the procs
+// registry identifies one (platform.ProcStartIdentity): a claim whose
+// process is proved gone, or whose pid reads as another start (a reused
+// pid), is stale and never blocks a registration; an unknown read is not
+// an absence and keeps the claim.
+type RemovingClaim struct {
+	Path    string // the copy being removed, in its canonical spelling
+	PID     int
+	Started string // the claiming process's start identity, "" when unread
+}
+
+// RemovingRefusal is a registration a claim refused: Target is the path
+// the registration named, Claim the claimed copy it landed inside and At
+// the refusal time (ISO-8601 UTC). The removal's last gate keeps the
+// parent when a refusal is recorded inside it: the worker is still
+// registering there, so the removal is abandoned instead.
+type RemovingRefusal struct {
+	Target string
+	Claim  string
+	At     string
+}
+
+// RemovingClaimStale reports whether a claim's process is proved gone or
+// its pid reads as another start (reused): only those release the claim.
+// An unknown read keeps it, as the procs registry keeps a line on one, and
+// a claim recorded without a start identity is judged on liveness alone.
+// It is the seam the tests swap; the default reads the platform identity.
+var RemovingClaimStale = func(pid int, started string) bool {
+	identity, _, live := platform.ProcStartIdentity(pid, platform.Env{})
+	if live == platform.ProcGone {
+		return true
+	}
+	if live != platform.ProcRunning || started == "" {
+		return false
+	}
+	return !platform.SameStarted(identity, started)
+}
+
+// CopiesRemovingFile returns the removing-claims sidecar inside the state
+// dir.
+func CopiesRemovingFile(stateDir string) string {
+	return filepath.Join(stateDir, copiesRemovingName)
+}
+
+// CopiesRemovingError is the refusal of a registration inside a copy a
+// removal path is taking out, or inside a gc discard name: Cause is the
+// line the registration commands print with their refusal exit code.
+type CopiesRemovingError struct{ Cause string }
+
+func (e *CopiesRemovingError) Error() string { return e.Cause }
+
+// copiesRemovingRefusal is the registration-side half of the removal
+// claim, run under the registry lock by UpsertCopies: it reports the cause
+// when target sits inside a live claim's copy, recording the refusal
+// against the claim so the removal's last gate can keep the parent. A
+// malformed or unreadable sidecar refuses the registration too (fail
+// closed, as the registry's own errors do); an empty cause with a nil
+// error is no refusal.
+//
+// A discard name alone is not a refusal: a copy registered under a
+// discard-shaped name stays registrable (TestGcRegisteredDiscardStaysOwned
+// pins it, and the fixture's own temp root carries the subtest's
+// discard-shaped name), and a real discard exists only while its removal
+// runs — the removal paths claim the discard itself when they rename a
+// tree to it (copies release phase one, the gc idle section), so the claim
+// covers every discard spelling: canonical, case alias and nested.
+func copiesRemovingRefusal(stateDir, target string) (string, error) {
+	claims, _, err := readCopiesRemovingHeld(stateDir)
+	if err != nil {
+		return "", fmt.Errorf("cannot read the removing claims %s (%v)", CopiesRemovingFile(stateDir), err)
+	}
+	canonical := target
+	if resolved, resolveErr := filepath.EvalSymlinks(target); resolveErr == nil {
+		canonical = resolved
+	}
+	at := time.Now().UTC().Format(time.RFC3339)
+	for _, claim := range claims {
+		if RemovingClaimStale(claim.PID, claim.Started) {
+			continue
+		}
+		if removingPathInside(claim.Path, target) || removingPathInside(claim.Path, canonical) {
+			_ = recordCopiesRemovingRefusalHeld(stateDir, target, claim.Path, at)
+			return fmt.Sprintf("%s is being removed (soho pid %d); a copy inside it cannot survive the removal", claim.Path, claim.PID), nil
+		}
+	}
+	return "", nil
+}
+
+// removingPathInside reports whether candidate sits strictly below parent
+// — the copy itself re-registering while its removal runs is not a refusal
+// (its row only reads missing afterwards; the gc idle long-pause tests pin
+// it) — folding the case on darwin and Windows the way the copies
+// containment checks do.
+func removingPathInside(parent, candidate string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		parent, candidate = strings.ToLower(parent), strings.ToLower(candidate)
+	}
+	relative, err := filepath.Rel(parent, candidate)
+	if err != nil {
+		return false
+	}
+	return relative != "." && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative)
+}
+
+// ReadCopiesRemoving reads the claims and the refusals of the sidecar
+// under the registry lock.
+func ReadCopiesRemoving(stateDir string) ([]RemovingClaim, []RemovingRefusal, error) {
+	unlock, err := LockCopies(stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
+	return ReadCopiesRemovingHeld(stateDir)
+}
+
+// ReadCopiesRemovingHeld is ReadCopiesRemoving for a caller that already
+// holds the registry lock.
+func ReadCopiesRemovingHeld(stateDir string) ([]RemovingClaim, []RemovingRefusal, error) {
+	return readCopiesRemovingHeld(stateDir)
+}
+
+func readCopiesRemovingHeld(stateDir string) ([]RemovingClaim, []RemovingRefusal, error) {
+	raw, err := platform.ReadTextFile(CopiesRemovingFile(stateDir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []RemovingClaim{}, []RemovingRefusal{}, nil
+		}
+		return nil, nil, err
+	}
+	claims, refusals := []RemovingClaim{}, []RemovingRefusal{}
+	for _, line := range strings.Split(raw, "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 4 {
+			return nil, nil, fmt.Errorf("copies-removing.tsv: malformed line %q", line)
+		}
+		switch fields[0] {
+		case removingKindClaim:
+			pid, pidErr := strconv.Atoi(fields[2])
+			if pidErr != nil {
+				return nil, nil, fmt.Errorf("copies-removing.tsv: malformed line %q", line)
+			}
+			claims = append(claims, RemovingClaim{Path: fields[1], PID: pid, Started: fields[3]})
+		case removingKindRefusal:
+			refusals = append(refusals, RemovingRefusal{Target: fields[1], Claim: fields[2], At: fields[3]})
+		default:
+			return nil, nil, fmt.Errorf("copies-removing.tsv: malformed line %q", line)
+		}
+	}
+	return claims, refusals, nil
+}
+
+// ClaimCopiesRemoving records that a removal path is taking path out: the
+// claim runs under the registry lock until ClearCopiesRemoving removes it
+// (removal finished, kept or failed). A claim already on the path is
+// replaced by the latest remover. It returns the lock timeout error like
+// the other registry transactions.
+func ClaimCopiesRemoving(stateDir, path string, pid int, started string) error {
+	unlock, err := LockCopies(stateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return ClaimCopiesRemovingHeld(stateDir, path, pid, started)
+}
+
+// ClaimCopiesRemovingHeld is ClaimCopiesRemoving for a caller that already
+// holds the registry lock.
+func ClaimCopiesRemovingHeld(stateDir, path string, pid int, started string) error {
+	claims, refusals, err := readCopiesRemovingHeld(stateDir)
+	if err != nil {
+		return err
+	}
+	kept := make([]RemovingClaim, 0, len(claims)+1)
+	for _, claim := range claims {
+		if claim.Path != path {
+			kept = append(kept, claim)
+		}
+	}
+	kept = append(kept, RemovingClaim{Path: path, PID: pid, Started: started})
+	return writeCopiesRemovingHeld(stateDir, kept, refusals)
+}
+
+// ClearCopiesRemoving removes the claim on path and the refusals recorded
+// against it, under the registry lock: the removal finished, kept or
+// failed, and the path must not stay claimed.
+func ClearCopiesRemoving(stateDir, path string) error {
+	unlock, err := LockCopies(stateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return ClearCopiesRemovingHeld(stateDir, path)
+}
+
+// ClearCopiesRemovingHeld is ClearCopiesRemoving for a caller that already
+// holds the registry lock.
+func ClearCopiesRemovingHeld(stateDir, path string) error {
+	claims, refusals, err := readCopiesRemovingHeld(stateDir)
+	if err != nil {
+		return err
+	}
+	keptClaims := make([]RemovingClaim, 0, len(claims))
+	for _, claim := range claims {
+		if claim.Path != path {
+			keptClaims = append(keptClaims, claim)
+		}
+	}
+	keptRefusals := make([]RemovingRefusal, 0, len(refusals))
+	for _, refusal := range refusals {
+		if refusal.Claim != path {
+			keptRefusals = append(keptRefusals, refusal)
+		}
+	}
+	return writeCopiesRemovingHeld(stateDir, keptClaims, keptRefusals)
+}
+
+func recordCopiesRemovingRefusalHeld(stateDir, target, claim, at string) error {
+	claims, refusals, err := readCopiesRemovingHeld(stateDir)
+	if err != nil {
+		return err
+	}
+	refusals = append(refusals, RemovingRefusal{Target: target, Claim: claim, At: at})
+	return writeCopiesRemovingHeld(stateDir, claims, refusals)
+}
+
+// writeCopiesRemovingHeld rewrites the sidecar atomically; with nothing
+// left to record the file is removed, so a finished removal leaves no
+// trace beside the registry.
+func writeCopiesRemovingHeld(stateDir string, claims []RemovingClaim, refusals []RemovingRefusal) error {
+	lines := make([]string, 0, len(claims)+len(refusals))
+	for _, claim := range claims {
+		lines = append(lines, strings.Join([]string{removingKindClaim, claim.Path, strconv.Itoa(claim.PID), claim.Started}, "\t"))
+	}
+	for _, refusal := range refusals {
+		lines = append(lines, strings.Join([]string{removingKindRefusal, refusal.Target, refusal.Claim, refusal.At}, "\t"))
+	}
+	if len(lines) == 0 {
+		err := os.Remove(CopiesRemovingFile(stateDir))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return platform.AtomicWrite(CopiesRemovingFile(stateDir), strings.Join(lines, "\n")+"\n")
 }
 
 // DropCopiesLines re-reads the registry under the inter-process lock and
