@@ -73,3 +73,12 @@ func signalLiveRecord(coreDir, name string, pid, supPid int) []leftover {
 	waitPidsGone([]int{pid, supPid}, closeExitWait)
 	return nil
 }
+
+// signalFinishedSupervisor keeps the fallback's baseline behavior on Windows
+// (SOH-848): a finished record's supervisor is never signalled and never
+// reported — no identity proof exists on this platform yet, so this is
+// exactly the baseline close had before SOH-874 bound the Unix proof to the
+// lock holder and reported the unproven leftover.
+func signalFinishedSupervisor(coreDir, name string, supPid int) []leftover {
+	return nil
+}
