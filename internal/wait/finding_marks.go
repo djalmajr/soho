@@ -8,6 +8,7 @@ package wait
 // blocks on any of it and never changes the result.
 
 import (
+	"github.com/djalmajr/soho/internal/platform"
 	"os"
 	"path/filepath"
 
@@ -20,7 +21,7 @@ import (
 // and the warning fires at most once per report, through the
 // finding-marks-warned wait file. After that work, with the same review
 // header, checkReviewReach publishes the P2 normal-path advisory (SOH-837).
-func checkFindingMarks(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, line *jsonjs.Object, cwd string) {
+func checkFindingMarks(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, line *jsonjs.Object, cwd string, env platform.Env) {
 	// An unreadable report stays exactly as today. A report without a review
 	// header is not a review, whatever line it quotes: stats and the metrics
 	// leave it out too.
@@ -43,5 +44,5 @@ func checkFindingMarks(sd, agent, report, text string, header *reportscan.Review
 			_ = os.WriteFile(filepath.Join(sd, "wait", agent+".finding-marks-warned"), []byte(report+"\n"), 0o666)
 		}
 	}
-	checkReviewReach(sd, agent, report, text, header, cwd)
+	checkReviewReach(sd, agent, report, text, header, cwd, env)
 }
