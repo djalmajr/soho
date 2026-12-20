@@ -771,7 +771,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
 		expanded, inheritWarnings, inheritFailures := dispatch.ExpandInheritOwned(brief, briefRaw, aliases)
 		briefRaw = expanded
-		if mode := core.Cfg(ctx, "brief_lint", "warn", env); mode != "off" {
+		if mode := core.CfgDefault(ctx, "brief_lint", env); mode != "off" {
 			if mode == "strict" && len(inheritFailures) > 0 {
 				core.DieFriction(strings.Join(inheritFailures, "; ")+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 			}

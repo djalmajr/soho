@@ -585,7 +585,7 @@ func LintTree(body, inheritedWorktree, workerCwd string) string {
 var sidecarVerifyCount int
 
 func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options BriefLintOptions) BriefLintResult {
-	mode := core.Cfg(ctx, "brief_lint", "warn", env)
+	mode := core.CfgDefault(ctx, "brief_lint", env)
 	result := BriefLintResult{Mode: mode, Warnings: []string{}}
 	aliases, ignored := ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
 	bodyBytes, err := os.ReadFile(brief)

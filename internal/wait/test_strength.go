@@ -77,7 +77,7 @@ func checkTestStrength(sd, agent, report, text, role string, ctx *core.Config, e
 	if text == "" || !isTestStrengthRole(role) {
 		return
 	}
-	if core.Cfg(ctx, "test_strength", "on", env) == "off" {
+	if core.CfgDefault(ctx, "test_strength", env) == "off" {
 		return
 	}
 	// The verify skip, the same rule: a report blocked by scope or whose

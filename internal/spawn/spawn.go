@@ -787,7 +787,7 @@ func lastRosterRows(rows []string) []string {
 // Return the exact row that passed selection, so emission can verify it again.
 func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, ompPolicy string, ctx *core.Config, env platform.Env, cwd, sd string) (string, string, bool) {
 	svc := backend.New(env)
-	multi := core.Cfg(ctx, "multi_role", "on", env)
+	multi := core.CfgDefault(ctx, "multi_role", env)
 	blockedName, blockedCause, crossHit := "", "", ""
 	for _, line := range lastRosterRows(core.RosterRows(sd)) {
 		if line == "" {
@@ -1727,7 +1727,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		o.reuse = "off"
 	}
 	if o.reuse == "" {
-		o.reuse = core.Cfg(ctx, "reuse_workers", "on", env)
+		o.reuse = core.CfgDefault(ctx, "reuse_workers", env)
 	}
 	native, argsSource := configNativeArgsSource(kind, lane, o.role, ctx, env, cwd, nil)
 	sources.args = argsSource
@@ -2124,7 +2124,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}()
 	created, placement, autoRegrid := false, "given", false
 	configuredOwned := false
-	layoutMode := core.Cfg(ctx, "layout", "split", env)
+	layoutMode := core.CfgDefault(ctx, "layout", env)
 	focusBefore := ""
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		focusBefore = layout.UIFocusedPane(env)
@@ -2720,7 +2720,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		out.Set("startup_evidence", jsonjs.O(startup.FieldState, lastState, startup.FieldReason, startupGateEv.Reason, startup.FieldSource, startupGateEv.Source))
 	}
 	o.jsonWriter.line(o.outputObject(out))
-	if autoRegrid && core.Cfg(ctx, "regrid", "on", env) == "on" {
+	if autoRegrid && core.CfgDefault(ctx, "regrid", env) == "on" {
 		layout.AutoRegrid(ctx, env, cwd, "regrid after spawn failed; panes left as inserted (see friction)")
 	}
 	if blocked {

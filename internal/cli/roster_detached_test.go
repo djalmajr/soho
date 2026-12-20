@@ -990,3 +990,31 @@ func TestDetachedRosterPreservesUnverifiedRelativeCwd(t *testing.T) {
 		t.Fatalf("hc calls = %#v; want one get for the unverified relative row", got)
 	}
 }
+
+func TestDetachedRosterConfigDefaultsConsumerEmpty(t *testing.T) {
+	f := newDetachedFixture(t, nil, false)
+	env := f.env.Clone()
+	env["SOHO_TRANSPORT"] = "hc"
+	delete(env, "HC_TERMINAL_ID")
+	code, out, stderr := runIn(t, []string{"roster", "--json"}, env, f.project)
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d stderr=%q out=%q", code, stderr, out)
+	}
+	obj := detachedParse(t, out)
+	value, ok := obj.Get("settings")
+	if !ok {
+		t.Fatalf("settings is missing: %s", out)
+	}
+	settings, ok := value.(*jsonjs.Object)
+	if !ok || strings.Join(settings.Keys(), ",") != "layout,reuse_workers,multi_role,auto_approve" {
+		t.Fatalf("settings = %#v, want the four values in order", value)
+	}
+	for key, want := range map[string]string{
+		"layout": "split", "reuse_workers": "on", "multi_role": "on", "auto_approve": "off",
+	} {
+		got, _ := settings.Get(key)
+		if got != want {
+			t.Fatalf("settings.%s = %#v, want %q", key, got, want)
+		}
+	}
+}

@@ -364,7 +364,7 @@ func CmdRegrid(_ []string, ctx *core.Config, env platform.Env, cwd string) int {
 	dir := core.StateDirPath(ctx, env, cwd)
 	ws := core.WorkspaceID(ctx, env, cwd)
 	root := platform.ProjectRoot(env, cwd)
-	layout := core.Cfg(ctx, "layout", "split", env)
+	layout := core.CfgDefault(ctx, "layout", env)
 	focusBefore := UIFocusedPane(env)
 	live := livePanes(svc.Window.ListPanes(nil, transport.Scope{WorkspaceID: ws}, transport.Call{}).Value)
 	summary := []RegridEntry{}
