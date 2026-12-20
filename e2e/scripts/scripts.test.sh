@@ -419,6 +419,104 @@ item4_missing_under_a_dangling_link() {
   check_eq "item 4: and the link target is not created" 0 "$([ -e "$CASE/outside/missing" ] && echo 1 || echo 0)"
 }
 
+# ------------------------------------------------------- item 6 (SOH-873)
+# refuse_escape refuses a `..` component before the walk to the nearest existing
+# ancestor, because that walk cannot normalize it: `<sandbox>/home/missing/../../..
+# /escapee` resolves through its ancestor `<sandbox>/home/..`, which is inside,
+# and the mkdir that follows is accepted with the directory outside the sandbox.
+# Every entry of the list is one shape of that class, the last one is the path
+# the SOH-861 review reported, and the two names that only contain `..` are its
+# controls: a `..` inside a name is one component and stays accepted. Each
+# refusal case runs the function a caller runs it before - the mkdir of the
+# directory - so a check that passes also proves nothing was created.
+
+# Every case calls refuse_escape on <sandbox>/home/<variant> followed by the
+# make_dir of the same path, and compares the whole case directory before and
+# after: a refusal must leave the tree exactly as it was, outside the sandbox
+# included.
+dotdot_escape_cases='missing/../../../escapee
+a/../../x
+../x
+a/..
+a/../
+./a/../../x
+a/b/../../..'
+
+dotdot_refused() {
+  local rel=$1 slug
+  slug=$(printf '%s' "$rel" | tr -c 'A-Za-z0-9' '-')
+  new_case "item6-$slug"
+  mkdir -p "$CASE/sandbox/home" "$CASE/outside"
+  local path="$CASE/sandbox/home/$rel" before="$LOG/item6-$slug.before" after="$LOG/item6-$slug.after"
+  find "$CASE" -mindepth 1 | LC_ALL=C sort > "$before"
+  case_run "item6-$slug" "$PREPARE" "
+    sandbox_canon='$CASE/sandbox'
+    refuse_escape '$path' 'the mod configuration directory'
+    make_dir '$path' 'the mod configuration directory'
+  "
+  check_eq "item 6: '$rel' is refused" 2 "$LAST_RC"
+  check_has "item 6: '$rel' and the refusal says '..'" "$LAST_OUT" "has a '..' component: $path"
+  find "$CASE" -mindepth 1 | LC_ALL=C sort > "$after"
+  if /usr/bin/cmp -s "$before" "$after"; then
+    report 0 "item 6: '$rel' creates no directory, inside the sandbox or outside it"
+  else
+    report 1 "item 6: '$rel' creates no directory, inside the sandbox or outside it"
+    /usr/bin/diff -u "$before" "$after" | /usr/bin/head -20
+  fi
+}
+
+dotdot_name_accepted() {
+  local name=$1
+  new_case "item6-name-$name"
+  mkdir -p "$CASE/sandbox/home"
+  case_run "item6-name-$name" "$PREPARE" "
+    sandbox_canon='$CASE/sandbox'
+    refuse_escape '$CASE/sandbox/home/$name' 'the mod configuration directory'
+  "
+  check_eq "item 6: the name '$name' holds a '..' that is not a component and is accepted" 0 "$LAST_RC"
+  check_eq "item 6: and accepting '$name' creates nothing" 1 "$(find "$CASE/sandbox" -mindepth 1 | /usr/bin/wc -l | tr -d ' ')"
+}
+
+# run.sh has no refuse_escape and no caller-supplied path: its sandbox, home and
+# tmp come from the resolved repository root, and the containment loop and
+# make_sandbox_dirs below them are all a hostile layout meets. This control keeps
+# that true for the shape of the reported path: written with `..`, the sandbox
+# still resolves to the one directory, so the same class of escape needs no guard
+# of its own there. The expected path comes from the system resolver, not from
+# the script's canon.
+run_sandbox_with_dots_stays_inside() {
+  new_case item6-run-dots
+  case_run item6-run-dots "$RUN" "
+    sandbox='$CASE/sandbox/../sandbox'
+    home_dir='$CASE/sandbox/home'
+    tmp='$CASE/sandbox/tmp'
+    make_sandbox_dirs
+    canon '$CASE/sandbox/../sandbox'
+  "
+  check_eq "item 6: run.sh creates the sandbox when its path is written with '..'" 0 "$LAST_RC"
+  check_eq "item 6: and it resolves to the sandbox directory itself" "$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CASE/sandbox")" "$(/usr/bin/tail -1 "$LAST_OUT")"
+  check_eq "item 6: and nothing else is created beside it" "outside sandbox" "$(find "$CASE" -mindepth 1 -maxdepth 1 -type d -exec /usr/bin/basename {} \; | LC_ALL=C sort | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ $//')"
+}
+
+dotdot_name_controls() {
+  local name
+  for name in a..b ..a; do
+    dotdot_name_accepted "$name"
+  done
+}
+
+# One case per hostile shape, read from the list above so a new shape added there
+# is checked here too.
+dotdot_escape_cases_run() {
+  local rel
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    dotdot_refused "$rel"
+  done <<DOTDOT
+$dotdot_escape_cases
+DOTDOT
+}
+
 # ----------------------------------------------------- library guard (F1 rev)
 # SOHO_E2E_SCRIPTS_LIB=1 serves only a caller that sources the scripts; a run
 # that executes them with the variable set refuses instead of passing as a no-op.
@@ -450,6 +548,9 @@ for each in \
   item3_well_formed_copy_is_left_alone \
   item4_missing_under_a_planted_link \
   item4_missing_under_a_dangling_link \
+  run_sandbox_with_dots_stays_inside \
+  dotdot_name_controls \
+  dotdot_escape_cases_run \
   lib_guard_refuses_execution \
   item4_missing_inside_the_sandbox_is_accepted \
   item4_temporary_file_is_checked_before_the_write \

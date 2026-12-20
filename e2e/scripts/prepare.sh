@@ -81,7 +81,8 @@ under() {
   return 1
 }
 
-# Refuses a path that is a symlink or that does not resolve inside the sandbox.
+# Refuses a path that carries a `..` component, that is a symlink or that does
+# not resolve inside the sandbox.
 # A symlink here would turn one of this script's writes, its rm -rf or its exec
 # into a write through, a delete of or a jump to somebody else's app or
 # configuration, so the run stops before that can happen.
@@ -93,6 +94,14 @@ under() {
 # the same, so the ancestor is resolved and checked before those run.
 refuse_escape() {
   local p=$1 what=$2 resolved anchor
+  # A `..` component is refused first, before the walk to the nearest existing
+  # ancestor: that walk never normalizes it, so `<sandbox>/home/missing/../../../
+  # escapee` resolves through its ancestor `<sandbox>/home/..` and passes as
+  # inside, and the mkdir a caller makes next then creates the directory outside
+  # the sandbox. A `..` inside a name (a..b, ..a) is one component and stays.
+  case "$p" in
+    ..|../*|*/..|*/../*) refuse "$what has a '..' component: $p" ;;
+  esac
   if [ -L "$p" ]; then
     refuse "$what is a symlink: $p -> $(/usr/bin/readlink "$p")"
   fi
