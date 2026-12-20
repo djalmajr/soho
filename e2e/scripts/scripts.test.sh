@@ -465,6 +465,32 @@ dotdot_refused() {
   fi
 }
 
+# Relative paths reach the leading-'..' and exact-'..' alternatives that the
+# sandbox-prefixed cases above never exercise (review F1).
+dotdot_relative_refused() {
+  local rel=$1 slug
+  slug=$(printf '%s' "$rel" | tr -c 'A-Za-z0-9' '-')
+  new_case "item6-rel-$slug"
+  mkdir -p "$CASE/sandbox/home"
+  local before="$LOG/item6-rel-$slug.before" after="$LOG/item6-rel-$slug.after"
+  find "$CASE" -mindepth 1 | LC_ALL=C sort > "$before"
+  case_run "item6-rel-$slug" "$PREPARE" "
+    sandbox_canon='$CASE/sandbox'
+    cd '$CASE/sandbox/home' || exit 9
+    refuse_escape '$rel' 'the mod configuration directory'
+    make_dir '$rel' 'the mod configuration directory'
+  "
+  check_eq "item 6: relative '$rel' is refused" 2 "$LAST_RC"
+  check_has "item 6: relative '$rel' and the refusal says '..'" "$LAST_OUT" "has a '..' component: $rel"
+  find "$CASE" -mindepth 1 | LC_ALL=C sort > "$after"
+  if /usr/bin/cmp -s "$before" "$after"; then
+    report 0 "item 6: relative '$rel' creates no directory"
+  else
+    report 1 "item 6: relative '$rel' creates no directory"
+    /usr/bin/diff -u "$before" "$after" | /usr/bin/head -20
+  fi
+}
+
 dotdot_name_accepted() {
   local name=$1
   new_case "item6-name-$name"
@@ -486,22 +512,32 @@ dotdot_name_accepted() {
 # the script's canon.
 run_sandbox_with_dots_stays_inside() {
   new_case item6-run-dots
+  # A directory new_case does not create, so the control proves make_sandbox_dirs
+  # created the sandbox, home and tmp through a path written with '..' (review F2).
   case_run item6-run-dots "$RUN" "
-    sandbox='$CASE/sandbox/../sandbox'
-    home_dir='$CASE/sandbox/home'
-    tmp='$CASE/sandbox/tmp'
+    sandbox='$CASE/outside/../box'
+    home_dir='$CASE/outside/../box/home'
+    tmp='$CASE/outside/../box/tmp'
     make_sandbox_dirs
-    canon '$CASE/sandbox/../sandbox'
+    canon '$CASE/outside/../box'
   "
   check_eq "item 6: run.sh creates the sandbox when its path is written with '..'" 0 "$LAST_RC"
-  check_eq "item 6: and it resolves to the sandbox directory itself" "$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CASE/sandbox")" "$(/usr/bin/tail -1 "$LAST_OUT")"
-  check_eq "item 6: and nothing else is created beside it" "outside sandbox" "$(find "$CASE" -mindepth 1 -maxdepth 1 -type d -exec /usr/bin/basename {} \; | LC_ALL=C sort | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ $//')"
+  check_eq "item 6: and it resolves to the box directory itself" "$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CASE/box")" "$(/usr/bin/tail -1 "$LAST_OUT")"
+  check_eq "item 6: and home and tmp are created inside it" "home tmp" "$(find "$CASE/box" -mindepth 1 -maxdepth 1 -type d -exec /usr/bin/basename {} \; | LC_ALL=C sort | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ $//')"
+  check_eq "item 6: and nothing else is created beside it" "box outside sandbox" "$(find "$CASE" -mindepth 1 -maxdepth 1 -type d -exec /usr/bin/basename {} \; | LC_ALL=C sort | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ $//')"
 }
 
 dotdot_name_controls() {
   local name
   for name in a..b ..a; do
     dotdot_name_accepted "$name"
+  done
+}
+
+dotdot_relative_cases() {
+  local rel
+  for rel in '../x' '..' '../' '../../x'; do
+    dotdot_relative_refused "$rel"
   done
 }
 
@@ -551,6 +587,7 @@ for each in \
   run_sandbox_with_dots_stays_inside \
   dotdot_name_controls \
   dotdot_escape_cases_run \
+  dotdot_relative_cases \
   lib_guard_refuses_execution \
   item4_missing_inside_the_sandbox_is_accepted \
   item4_temporary_file_is_checked_before_the_write \
