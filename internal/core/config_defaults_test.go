@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// TestConsumerDefaultsMatchTheConsumerReads pins the SOH-844 defaults table
+// TestConsumerDefaultsMatchTheConsumerReads pins the defaults table
 // to the fallback every consumer passes when it reads the key (review F1): it
 // parses the production sources under internal/ and finds every call that
 // passes a table key followed by a string literal (core.Cfg and any wrapper
@@ -67,7 +67,7 @@ func TestConsumerDefaultsMatchTheConsumerReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk: %v", err)
 	}
-	for _, key := range []string{"update_check", "reuse_workers", "multi_role", "auto_approve", "test_strength"} {
+	for _, key := range []string{"update_check", "reuse_workers", "multi_role", "auto_approve", "test_strength", "regrid", "trust_cwd", "lanes", "layout", "brief_lint", "panes", "hooks_review"} {
 		if seen[key] == 0 {
 			t.Errorf("%s: no Cfg consumer found under internal/; the scan no longer sees its reads", key)
 		}
@@ -78,7 +78,7 @@ func TestConsumerDefaultsMatchTheConsumerReads(t *testing.T) {
 // it is not in the table, so `config get` leaves it to the listing's VALUE
 // column and the table never shadows a layer that sets the key.
 func TestConfigDefaultForUnknownKeys(t *testing.T) {
-	for _, key := range []string{"layout", "max_workers", "state_dir", "approvals", "nope"} {
+	for _, key := range []string{"effort_pi", "config_override_warnings", "max_workers", "state_dir", "approvals", "transport", "nope"} {
 		if def, ok := ConfigDefaultFor(key); ok {
 			t.Errorf("ConfigDefaultFor(%q) = (%q, true), want the key outside the table", key, def)
 		}
