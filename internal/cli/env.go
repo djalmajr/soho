@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"os/exec"
@@ -123,7 +124,8 @@ func sohoEnvVersion(env platform.Env) string {
 		}
 		return text
 	}
-	return versionOr(envRun("git", []string{"-C", platform.SkillDir(env), "log", "-1", "--format=%h %cs"}, env), strings.TrimPrefix(strings.TrimSpace(versionText(version, vcsRevision())), "soho "))
+	// The skill dir's own log, never an inherited repository's (SOH-879).
+	return versionOr(envRun("git", []string{"-C", platform.SkillDir(env), "log", "-1", "--format=%h %cs"}, platform.Env(gitenv.Scrub(env))), strings.TrimPrefix(strings.TrimSpace(versionText(version, vcsRevision())), "soho "))
 }
 
 // envBuildInfoDate formats a vcs.time build setting as YYYY-MM-DD. The
