@@ -292,7 +292,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
 
 	sd := core.StateDirPath(ctx, env, cwd)
-	if hcMode && !core.WorkerLifecycleHeld(sd, agent) {
+	if hcMode && releaseStateDirExists(sd) && !core.WorkerLifecycleHeld(sd, agent) {
 		unlock, err := workerLifecycleLock(sd, agent)
 		if err != nil {
 			core.DieFriction("release: "+err.Error(), 4, frictionLogPath, "release")
@@ -309,7 +309,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 		message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
 		message += waitpkg.RosterRefusalHint(agent, ctx, env, cwd)
-		core.DieFriction(message, 3, frictionLogPath, "release")
+		core.DieFriction(message+releaseForeignCwdHint(agent, hcMode, sd, svc, ctx, env, cwd), 3, frictionLogPath, "release")
 	}
 	fields := strings.Split(line, "\t")
 	field := func(index int) string {
@@ -1319,4 +1319,88 @@ func releaseCanonicalDir(p string) string {
 		resolved = eval
 	}
 	return platform.CanonPath(resolved, platform.Current())
+}
+
+// releaseRosterHintTimeout bounds the one terminal list a release refusal
+// spends on the SOH-854 foreign-cwd hint: an unreachable Core must not delay
+// the exit, the same bound the wait roster hint keeps.
+const releaseRosterHintTimeout = 1500 * time.Millisecond
+
+// releaseStateDirExists reports whether the state dir the cwd resolved is an
+// existing directory. SOH-854: a state dir that does not exist holds no
+// roster and has no lifecycle lock to take — the lock file open fails with
+// the bare OS error "no such file or directory", and nothing says the
+// session was resolved from the current directory. The command skips the
+// lock for it, and the not-in-roster refusal answers with the usual
+// not-found code and the releaseForeignCwdHint tail below.
+func releaseStateDirExists(sd string) bool {
+	info, err := os.Stat(sd)
+	return err == nil && info.IsDir()
+}
+
+// releaseForeignCwdHint is the SOH-854 tail of the not-in-roster refusal.
+// The bare refusal never said which project's state the cwd resolved, and a
+// release run from another repository read that foreign state dir and
+// refused. The tail states the cwd rule; under hc it also names the working
+// directory of a live terminal this caller spawned and still holds open —
+// the project to run release from. Nothing is looked up or released through
+// another project's state, and the terminal lookup is one bounded, read-only
+// list: it never closes, signals or types into a terminal. An invalid name
+// keeps the existing invalid-name reason alone: that spawn-never-opened-it
+// answer and a run-it-elsewhere advice contradict.
+func releaseForeignCwdHint(agent string, hcMode bool, sd string, svc transport.Services, ctx *core.Config, env platform.Env, cwd string) string {
+	if !hcMode || !waitpkg.ValidAgentName(agent) {
+		return ""
+	}
+	stateMissing := !releaseStateDirExists(sd)
+	hint := ""
+	if stateMissing {
+		hint += "; soho resolves the session from the current directory"
+	}
+	if pane, wdir, ok := releaseLiveChildTerminal(agent, svc, env); ok &&
+		!waitpkg.ReleasedPaneRegistered(agent, pane, ctx, env, cwd) {
+		// A terminal the released-panes registry already names keeps the
+		// existing close hint (waitpkg.RosterRefusalHint) alone: the same
+		// fact twice would read as two instructions.
+		return hint + "; terminal " + text.SanitizeCause(pane) + " named '" + agent +
+			"' is still live in " + text.SanitizeCause(wdir) + "; run release from that directory"
+	}
+	if stateMissing {
+		hint += "; run release from the project that spawned " + agent
+	}
+	return hint
+}
+
+// releaseLiveChildTerminal finds the live terminal this caller spawned and
+// still holds open under exactly this name — a worker of the project release
+// should run in — through one bounded read-only terminal list. It reports
+// false when no such terminal exists, when Core is unreachable, when the
+// record reports no working directory, or when the terminal belongs to
+// another caller; the refusal then keeps its plain text.
+func releaseLiveChildTerminal(agent string, svc transport.Services, env platform.Env) (pane, wdir string, ok bool) {
+	if env.Get("SOHO_TRANSPORT") != "hc" || svc.Runtime == nil {
+		return "", "", false
+	}
+	caller := env.Get("HC_TERMINAL_ID")
+	if caller == "" {
+		return "", "", false
+	}
+	reply := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{Timeout: releaseRosterHintTimeout})
+	if reply.Err != nil || !reply.Valid {
+		return "", "", false
+	}
+	for _, terminal := range reply.Value {
+		if terminal.Name != agent || !terminal.ParentKnown || terminal.Parent != caller || terminal.NativeState != "live" {
+			continue
+		}
+		wdir := terminal.Cwd
+		if wdir == "" {
+			wdir = terminal.CurrentCwd
+		}
+		if wdir == "" {
+			continue
+		}
+		return terminal.PaneID, wdir, true
+	}
+	return "", "", false
 }

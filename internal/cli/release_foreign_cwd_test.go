@@ -1,0 +1,344 @@
+package cli
+
+// SOH-854: soho release run from a cwd inside another repository resolves
+// its session from that cwd and must refuse with the usual not-found code
+// and a message naming the state dir it read, the cwd rule and — under hc,
+// for a live terminal the caller spawned and still holds open — that
+// terminal's working directory as the place to run release. The refusal
+// never reads or writes another project's state and never closes, signals
+// or types into a terminal. The fake-hc technique is the release hc
+// fixture's: fakecli.Install on PATH plus SOHO_FAKECLI_CONFIG, a fake herdr
+// that fails the test if ever called, and no SOHO_DIR so the state root
+// resolves from the cwd exactly like a real run from another repository.
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
+)
+
+const foreignCwdCaller = `{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`
+
+type foreignCwdFixture struct {
+	root    string
+	spawned string // the project that spawned the worker (A)
+	foreign string // the foreign repository the release runs from (B)
+	sdA     string // A's state dir, holding the worker roster row
+	sdB     string // the state dir B resolves (missing unless a test creates it)
+	bin     string
+	env     platform.Env
+}
+
+// newForeignCwdFixture builds the two-project setup: A holds the worker
+// roster row under .soho/sX; B is a bare directory with no state at all.
+// The caller terminal is t1 of session sX; the fake hc answers the session
+// read and the rules the test names, and the fake herdr fails the test on
+// any call.
+func newForeignCwdFixture(t *testing.T, rules []fakecli.Rule) *foreignCwdFixture {
+	t.Helper()
+	root := t.TempDir()
+	spawned := filepath.Join(root, "project-a")
+	foreign := filepath.Join(root, "project-b")
+	bin, home, conf := filepath.Join(root, "bin"), filepath.Join(root, "home"), filepath.Join(root, "conf")
+	sdA := filepath.Join(spawned, ".soho", "sX")
+	for _, dir := range []string{spawned, sdA, filepath.Join(sdA, "wait"), foreign, home, conf, bin} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roster := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n" +
+		"worker\tt7\tcodex\timplementer\topenai\t1\t" + spawned + "\tnow\tgpt-5\ttask\timplementer\t\t\t--no-daemon\thigh\n"
+	if err := os.WriteFile(filepath.Join(sdA, "agents.tsv"), []byte(roster), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	all := append([]fakecli.Rule{
+		{Argv: []string{"get", "t1", "--json"}, ArgvPrefix: true, Stdout: foreignCwdCaller},
+	}, rules...)
+	if _, err := fakecli.Install(t, bin, "hc", all); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, bin, "herdr", nil); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{
+		"PATH": bin, "HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": conf,
+		"TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin,
+		// The fake hc/herdr binaries are re-executions of this test binary.
+		"GORACE": fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()}),
+		// No SOHO_DIR: the state root resolves from the cwd, the way a real
+		// run from another repository does.
+		"SOHO_TRANSPORT": "hc", "HC_TERMINAL_ID": "t1",
+		"SOHO_LANES": "off", "SOHO_WAIT_POLL_MS": "50",
+	}
+	return &foreignCwdFixture{
+		root: root, spawned: spawned, foreign: foreign, sdA: sdA,
+		sdB: filepath.Join(foreign, ".soho", "sX"), bin: bin, env: env,
+	}
+}
+
+func (f *foreignCwdFixture) run(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, stderr strings.Builder
+	platform.Stdout, platform.Stderr = &out, &stderr
+	code := func() int {
+		defer func() { platform.Stdout, platform.Stderr = oldOut, oldErr }()
+		return Run(append([]string{"release"}, args...), f.env)
+	}()
+	return code, out.String(), stderr.String()
+}
+
+func (f *foreignCwdFixture) hcCalls(t *testing.T) []fakecli.Call {
+	t.Helper()
+	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	return calls
+}
+
+// assertReadOnlyHc fails when any recorded hc call is not one of the two
+// reads the refusal may make (the session get and the machine listing):
+// kill, rm, run, send, close and type all fail — the foreign-cwd path never
+// acts on a terminal, and the hint is read-only metadata.
+func (f *foreignCwdFixture) assertReadOnlyHc(t *testing.T) {
+	t.Helper()
+	for _, call := range f.hcCalls(t) {
+		if len(call.Argv) == 0 || (call.Argv[0] != "get" && call.Argv[0] != "ls") {
+			t.Fatalf("the refusal issued a non-read hc call: %+v", call)
+		}
+	}
+}
+
+// assertHerdrNeverCalled fails the test when the fake herdr recorded any
+// call: under transport=hc the release must never reach herdr.
+func (f *foreignCwdFixture) assertHerdrNeverCalled(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(f.bin, "herdr.calls.jsonl")); err == nil {
+		calls, _ := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))
+		t.Fatalf("herdr was called: %#v", calls)
+	}
+}
+
+// appendHcRule adds one rule to the fixture's installed fake-hc script after
+// the fixture exists, so a rule can name a path the fixture itself resolves
+// (the spawned project's directory).
+func appendHcRule(t *testing.T, f *foreignCwdFixture, rule fakecli.Rule) {
+	t.Helper()
+	path := filepath.Join(f.bin, "hc.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script struct {
+		Log   string         `json:"log"`
+		Rules []fakecli.Rule `json:"rules"`
+	}
+	if err := json.Unmarshal(raw, &script); err != nil {
+		t.Fatal(err)
+	}
+	script.Rules = append(script.Rules, rule)
+	out, err := json.Marshal(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// liveWorkerTerminal is the machine-listing record of a live hc terminal of
+// this name: parented to callerTerminal, working in dir.
+func liveWorkerTerminal(pane, parent, dir string) string {
+	record := `{"address":"` + pane + `","name":"worker","state":"live","parent":"` + parent + `"`
+	if dir != "" {
+		record += `,"cwd":"` + dir + `"`
+	}
+	return `{"terminals":[` + record + `,"labels":{"soho.session":"sX"},"status":{"state":"idle"}}]}`
+}
+
+// [E1a] A foreign cwd whose state does not exist: the usual not-found code
+// 3, the state dir it read, the cwd rule and the spawning project — and no
+// bare "no such file or directory" from the lifecycle lock, no state
+// created in the foreign repository, and the spawning project's roster
+// untouched.
+func TestReleaseForeignCwdRefusalNamesStateDirAndCwdRule(t *testing.T) {
+	f := newForeignCwdFixture(t, []fakecli.Rule{
+		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
+	})
+	t.Chdir(f.foreign)
+	code, out, stderr := f.run(t, "worker")
+	if code != 3 {
+		t.Fatalf("code=%d out=%s stderr=%s; want the usual not-found code 3", code, out, stderr)
+	}
+	want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
+		"); soho resolves the session from the current directory; run release from the project that spawned worker\n"
+	if stderr != want {
+		t.Fatalf("stderr=%q; want %q", stderr, want)
+	}
+	if strings.Contains(stderr, "no such file or directory") {
+		t.Fatalf("stderr=%q still carries the bare OS error", stderr)
+	}
+	if out != "" {
+		t.Fatalf("stdout=%q; want empty", out)
+	}
+	f.assertReadOnlyHc(t)
+	f.assertHerdrNeverCalled(t)
+	if _, err := os.Stat(filepath.Join(f.foreign, ".soho")); !os.IsNotExist(err) {
+		t.Fatalf("the foreign cwd gained state: err=%v", err)
+	}
+	if core.RosterLine(f.sdA, "worker") == "" {
+		t.Fatal("the spawning project's roster row disappeared")
+	}
+}
+
+// [E1b] An invalid name keeps the invalid-name reason alone: the
+// spawn-never-opened-it answer and a run-it-elsewhere advice contradict, so
+// the foreign-cwd tail stays out even with the state missing.
+func TestReleaseForeignCwdInvalidNameKeepsOnlyNameReason(t *testing.T) {
+	f := newForeignCwdFixture(t, []fakecli.Rule{
+		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
+	})
+	t.Chdir(f.foreign)
+	code, _, stderr := f.run(t, "Worker")
+	want := "soho: agent 'Worker' is not in the roster (state dir: " + f.sdB +
+		"); 'Worker' is not a valid agent name (must start with a lowercase letter), so spawn never opened it\n"
+	if code != 3 || stderr != want {
+		t.Fatalf("code=%d stderr=%q; want 3 %q", code, stderr, want)
+	}
+	if strings.Contains(stderr, "current directory") {
+		t.Fatalf("stderr=%q carries the foreign-cwd tail for an invalid name", stderr)
+	}
+	f.assertReadOnlyHc(t)
+}
+
+// [E2] The foreign cwd with a live terminal of that name parented to the
+// caller: the refusal also names that terminal's working directory as the
+// place to run release. Nothing is closed, signalled or removed, and the
+// spawning project's roster row survives the wrong-project refusal.
+func TestReleaseForeignCwdNamesLiveChildTerminalCwd(t *testing.T) {
+	f := newForeignCwdFixture(t, nil)
+	appendHcRule(t, f, fakecli.Rule{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: liveWorkerTerminal("t7", "t1", f.spawned)})
+	t.Chdir(f.foreign)
+	code, out, stderr := f.run(t, "worker")
+	if code != 3 {
+		t.Fatalf("code=%d out=%s stderr=%s; want the usual not-found code 3", code, out, stderr)
+	}
+	want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
+		"); soho resolves the session from the current directory; terminal t7 named 'worker' is still live in " +
+		f.spawned + "; run release from that directory\n"
+	if stderr != want {
+		t.Fatalf("stderr=%q; want %q", stderr, want)
+	}
+	if out != "" {
+		t.Fatalf("stdout=%q; want empty", out)
+	}
+	f.assertReadOnlyHc(t)
+	f.assertHerdrNeverCalled(t)
+	if core.RosterLine(f.sdA, "worker") == "" {
+		t.Fatal("the spawning project's roster row disappeared")
+	}
+}
+
+// [E2b] The child-terminal hint's discriminating cases: a terminal of the
+// name parented elsewhere, a finished terminal, and one whose record reports
+// no working directory all keep the plain foreign-cwd refusal — the hint
+// names only a live terminal this caller spawned and can place.
+func TestReleaseForeignCwdChildHintConditions(t *testing.T) {
+	base := "soho: agent 'worker' is not in the roster (state dir: "
+	plain := "; soho resolves the session from the current directory; run release from the project that spawned worker\n"
+	for _, tc := range []struct {
+		name string
+		list string
+	}{
+		{name: "parent-elsewhere", list: liveWorkerTerminal("t7", "t9", "/spawned/project")},
+		{name: "finished-terminal", list: `{"terminals":[{"address":"t7","name":"worker","state":"finished","parent":"t1","cwd":"/somewhere","status":{"state":"finished"}}]}`},
+		{name: "no-cwd-record", list: liveWorkerTerminal("t7", "t1", "")},
+		{name: "no-state-record", list: `{"terminals":[{"address":"t7","name":"worker","parent":"t1","cwd":"/spawned/project"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForeignCwdFixture(t, []fakecli.Rule{
+				{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: tc.list},
+			})
+			t.Chdir(f.foreign)
+			code, _, stderr := f.run(t, "worker")
+			if code != 3 || stderr != base+f.sdB+")"+plain {
+				t.Fatalf("code=%d stderr=%q; want 3 %q", code, stderr, base+f.sdB+")"+plain)
+			}
+			f.assertReadOnlyHc(t)
+		})
+	}
+	// A terminal the released-panes registry already names keeps the
+	// existing close hint alone: the same fact twice would read as two
+	// instructions. Here the cwd-resolved state exists (an empty roster), so
+	// the close hint of waitpkg.RosterRefusalHint fires and the foreign-cwd
+	// tail stays out.
+	t.Run("registered-terminal-keeps-close-hint", func(t *testing.T) {
+		f := newForeignCwdFixture(t, nil)
+		appendHcRule(t, f, fakecli.Rule{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: liveWorkerTerminal("t7", "t1", f.spawned)})
+		if err := os.MkdirAll(f.sdB, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.sdB, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		registry := "# name\tpane\tkind\treleased\nworker\tt7\tcodex\tnow\n"
+		if err := os.WriteFile(filepath.Join(f.sdB, "released-panes.tsv"), []byte(registry), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(f.foreign)
+		code, _, stderr := f.run(t, "worker")
+		want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
+			"); terminal t7 named 'worker' is still open outside the roster (released without --close); close it with: soho release worker --close\n"
+		if code != 3 || stderr != want {
+			t.Fatalf("code=%d stderr=%q; want 3 %q", code, stderr, want)
+		}
+		f.assertReadOnlyHc(t)
+	})
+}
+
+// [E3] The spawning project: the release is unchanged — the idle worker with
+// its report is released, the stays-open line still prints, no cwd-rule text
+// appears anywhere, and the roster row is gone.
+func TestReleaseFromSpawnedProjectIsUnchanged(t *testing.T) {
+	f := newForeignCwdFixture(t, nil)
+	t.Chdir(f.spawned)
+	report := filepath.Join(f.sdA, "reports", "worker.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(report, []byte("done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(core.LastReportPath(f.sdA, "worker"), []byte(report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := f.run(t, "worker")
+	if code != 0 {
+		t.Fatalf("code=%d out=%s stderr=%s; want a successful release", code, out, stderr)
+	}
+	if !strings.Contains(out, "released worker\n") {
+		t.Fatalf("stdout=%q; want the released line", out)
+	}
+	if !strings.Contains(stderr, "terminal t7 stays open outside the roster; close it later with: soho release worker --close") {
+		t.Fatalf("stderr=%q; want the existing stays-open line", stderr)
+	}
+	if strings.Contains(stderr, "current directory") || strings.Contains(stderr, "still live in") {
+		t.Fatalf("stderr=%q; the refusal tail leaked into a successful release", stderr)
+	}
+	if core.RosterLine(f.sdA, "worker") != "" {
+		t.Fatal("roster row kept after a successful release")
+	}
+	f.assertReadOnlyHc(t)
+	f.assertHerdrNeverCalled(t)
+}
