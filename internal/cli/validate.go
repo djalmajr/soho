@@ -18,6 +18,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/eval"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/validation"
 	"syscall"
@@ -654,9 +655,13 @@ func createValidateEvidenceDir(ctx *core.Config, env platform.Env, cwd string) (
 
 // validateCommitInfo reads the project's commit and tree state with git
 // (outside a repository, or without git, the commit is none). A dirty tree
-// is shown, never refused.
+// is shown, never refused. Both probes share one scrubbed environment
+// (SOH-879): an inherited GIT_DIR/GIT_WORK_TREE redirect or a
+// config-injection pair cannot answer the commit line from the caller's
+// repository instead of root's.
 func validateCommitInfo(env platform.Env, root string) (string, bool) {
-	res := platform.RunCli("git", []string{"rev-parse", "HEAD"}, platform.RunOptions{Env: env, Cwd: root, TimeoutMs: 15000})
+	gitEnv := platform.Env(gitenv.Scrub(env))
+	res := platform.RunCli("git", []string{"rev-parse", "HEAD"}, platform.RunOptions{Env: gitEnv, Cwd: root, TimeoutMs: 15000})
 	if res.NotFound || res.Status == nil || *res.Status != 0 {
 		return "", false
 	}
@@ -664,7 +669,7 @@ func validateCommitInfo(env platform.Env, root string) (string, bool) {
 	if sha == "" {
 		return "", false
 	}
-	st := platform.RunCli("git", []string{"status", "--porcelain"}, platform.RunOptions{Env: env, Cwd: root, TimeoutMs: 15000})
+	st := platform.RunCli("git", []string{"status", "--porcelain"}, platform.RunOptions{Env: gitEnv, Cwd: root, TimeoutMs: 15000})
 	clean := st.Status != nil && *st.Status == 0 && strings.TrimSpace(st.Stdout) == ""
 	return sha, clean
 }

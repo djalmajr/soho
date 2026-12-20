@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
@@ -434,10 +435,14 @@ func gcDropTmpLine(sd, cwd, path string) error {
 }
 
 // gcRunGit runs one bounded git command in dir and returns its result;
-// callers check the exit status (0 is success).
+// callers check the exit status (0 is success). The environment is scrubbed
+// (SOH-879): every gc git call runs through here, so an inherited
+// GIT_DIR/GIT_WORK_TREE redirect or a config-injection pair cannot move the
+// worktree probes into the caller's repository, and an inherited trace
+// variable cannot make Git write output to a caller-chosen file.
 func gcRunGit(env platform.Env, dir string, args ...string) platform.RunResult {
 	full := append([]string{"-C", dir}, args...)
-	return platform.RunCli("git", full, platform.RunOptions{Env: env, TimeoutMs: worktreeGitTimeout})
+	return platform.RunCli("git", full, platform.RunOptions{Env: platform.Env(gitenv.Scrub(env)), TimeoutMs: worktreeGitTimeout})
 }
 
 func gcGitOK(env platform.Env, dir string, args ...string) bool {
