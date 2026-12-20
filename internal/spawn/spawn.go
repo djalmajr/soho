@@ -4299,7 +4299,7 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 	if resume := ResumeArg(kind, agentArgs); resume != "" {
 		core.DieFriction(fmt.Sprintf("spawn: '%s' would make %s resume an earlier session instead of starting a new one (for claude, -c is --continue: it resumes the orchestrator's conversation in this cwd). Remove it from the native args; codex-only flags belong in args.codex", resume, kind), 2, "", "")
 	}
-	return native, agentArgs
+	return native, claudeTrustArgs(o, kind, ctx, env, admissionOnly, agentArgs)
 }
 
 // CmdSpawnReopen starts the replacement worker. Its recorded name does not
