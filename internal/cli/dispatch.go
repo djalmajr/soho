@@ -4889,12 +4889,12 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 // the tree the worker will run in -- the declared Worktree, else the
 // spawn --cwd flag, else the caller cwd (spawn's own default) -- in
 // place of the roster row dispatch reads after spawning. A strict
-// refusal dies with dispatch's exit 2 before any spawn; warnings print
-// and the run goes on. The slice size is measured silently (SOH-846
-// review F1): the final dispatch lint is the sole emitter of its advisory
-// and of the warn-mode malformed fault, so the pre-spawn lint prints
-// nothing for either and keeps only the strict refusal of a malformed
-// exception line before the spawn. A role with no role file skips the lint so the
+// refusal dies with dispatch's exit 2 before any spawn, with the same
+// message it carries today. Under warn the pre-spawn lint prints nothing
+// (SOH-850): the final dispatch lint after the spawn is the sole emitter
+// of every warning and fault, each exactly once on `soho run` — the split
+// the round guard (SOH-801) and the slice size (SOH-846 review F1) already
+// keep. A role with no role file skips the lint so the
 // spawn keeps refusing it with its own code, as dispatch checks the
 // role before linting. A --reuse spawn may land on a worker with a
 // previous task, so its inherited-Owned warning is left to dispatch's
@@ -4933,7 +4933,9 @@ func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string,
 		if findings.Mode == "strict" && slices.Contains(findings.UnseenPaths, w) {
 			core.DieFriction(w, 2, frictionLogPath, "dispatch")
 		}
-		core.Warn(w, frictionLogPath, "dispatch")
+		if findings.Mode == "strict" { // SOH-850: warn's print belongs to the dispatch lint, the sole emitter
+			core.Warn(w, frictionLogPath, "dispatch")
+		}
 	}
 	// SOH-846 review F1: the silent lint keeps the one pre-spawn slice-size
 	// behaviour — a malformed exception line refuses under strict before any
@@ -4947,11 +4949,9 @@ func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string,
 		}
 		core.DieFriction(message+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 	}
-	if findings.MissingMessage != "" {
-		if findings.Mode == "strict" {
-			core.DieFriction(findings.MissingMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
-		}
-		core.Warn(findings.MissingMessage, frictionLogPath, "dispatch")
+	// SOH-850: warn's fault print belongs to the dispatch lint; strict refuses here.
+	if findings.Mode == "strict" && findings.MissingMessage != "" {
+		core.DieFriction(findings.MissingMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 	}
 }
 
