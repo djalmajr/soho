@@ -16,11 +16,22 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 	textutil "github.com/djalmajr/soho/internal/text"
 )
 
 const mutationGuardUsage = "usage: mutation-guard <copy-dir> [--source <dir>] [--env NAME]..."
+
+// cliGitEnv is the environment every cli Git probe runs under: the caller's
+// environment without the Git variables that can redirect a repository probe
+// or make Git write trace output (gitenv.Scrub, SOH-879). It replaces the
+// partial four-variable filters the snapshot and guard calls carried; the
+// worktree and copy calls use it wherever the caller's environment reached
+// the call unchanged. A variable the calling code sets on purpose after the
+// scrub (a private GIT_INDEX_FILE, for example) is set on the returned
+// environment, not before the scrub.
+func cliGitEnv(env platform.Env) platform.Env { return gitenv.Scrub(env) }
 
 var (
 	validEnvName      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -198,13 +209,11 @@ func mutationGuardUsageError() int {
 // mutationRepositoryTop finds the main checkout even when source is a linked
 // worktree. Nonstandard Git layouts fall back to the source's worktree top.
 func mutationRepositoryTop(source string, env platform.Env) string {
-	gitEnv := env.Clone()
-	for key := range gitEnv {
-		switch strings.ToUpper(key) {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE":
-			delete(gitEnv, key)
-		}
-	}
+	// SOH-879: the full repository-local scrub (gitenv), not the
+	// four-variable filter it replaces: GIT_CONFIG_PARAMETERS, a
+	// GIT_CONFIG_COUNT pair, GIT_OBJECT_DIRECTORY and the discovery
+	// guards cannot move the top-level probe into the caller's repository.
+	gitEnv := cliGitEnv(env)
 	resolve := func(args ...string) string {
 		result := platform.RunCli("git", append([]string{"-C", source, "rev-parse"}, args...), platform.RunOptions{Env: gitEnv, Cwd: source, TimeoutMs: 5_000})
 		if result.NotFound || result.Status == nil || *result.Status != 0 {
