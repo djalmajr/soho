@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
 )
@@ -99,6 +100,53 @@ func supervisorProven(dir, name string, supPid int) bool {
 	return err == nil && pgid == supPid
 }
 
+// handoffInFlight reports the shape a re-arm leaves behind (SOH-882, PR
+// #917 review F1): the identity file under the lock still names the
+// previous generation while the sidecar already names the new supervisor,
+// so the proof fails for a pid that is simply not the holder yet — the
+// previous supervisor exits, the new one takes the lock and rewrites the
+// identity, and the proof then succeeds. An identity file that is absent,
+// unreadable or already names the sidecar's pid is not that shape: there
+// is no previous generation standing between the name and the pid.
+func handoffInFlight(dir, name string, supPid int) bool {
+	data, err := os.ReadFile(supervisorIdentityPath(dir, name))
+	if err != nil {
+		return false
+	}
+	var id supervisorIdentity
+	if json.Unmarshal(data, &id) != nil {
+		return false
+	}
+	return id.Pid != supPid
+}
+
+// supervisorProvenWithin gives a handoff in flight its bounded chance to
+// finish (SOH-882): it is supervisorProven, and while the named supervisor
+// still runs and the identity file names another generation it re-reads
+// the proof every 50 ms until the bound passes. The wait never signals and
+// never kills anything — it only keeps close from concluding "no proven
+// holder" a moment before the holder proves itself; unproven at the bound
+// the caller reports the leftover it always would, and an unproven pid is
+// never signalled either way.
+func supervisorProvenWithin(dir, name string, supPid int, budget time.Duration) bool {
+	if supervisorProven(dir, name, supPid) {
+		return true
+	}
+	if supPid <= 0 || !pidRuns(supPid) || !handoffInFlight(dir, name, supPid) {
+		return false
+	}
+	deadline := time.Now().Add(budget)
+	for {
+		time.Sleep(50 * time.Millisecond)
+		if supervisorProven(dir, name, supPid) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+	}
+}
+
 // signalLiveRecord ends one live record's child and supervisor on close's
 // fallback path and returns the record's leftover processes — the pids still
 // running afterwards, by role. The proof is the supervisor's identity under
@@ -108,12 +156,16 @@ func supervisorProven(dir, name string, supPid int) bool {
 // its pid and start identity under the lock — so one signal to the session's
 // process group ends the supervisor and the program at once, and only while
 // the holder is proven: a stale or reused sidecar names a pid the proof
-// rejects, nothing is signalled, and the leftover is reported. Without the
-// proof (no identity file, no lock, a mismatched identity: the supervisor is
-// gone, or the record was written without one) nothing is signalled — the
-// record's pid may belong to another process now.
+// rejects, nothing is signalled, and the leftover is reported. A proof that
+// fails while a handoff is in flight (SOH-882) gets the bounded re-read of
+// supervisorProvenWithin first — the re-arm's new supervisor proves itself
+// once the previous one exits, and this group signal then ends it with its
+// child. Without the proof (no identity file, no lock, a mismatched
+// identity: the supervisor is gone, or the record was written without one,
+// and no handoff is in flight) nothing is signalled — the record's pid may
+// belong to another process now.
 func signalLiveRecord(coreDir, name string, pid, supPid int) []leftover {
-	if supervisorProven(coreDir, name, supPid) {
+	if supervisorProvenWithin(coreDir, name, supPid, closeHandoffWait) {
 		_ = syscall.Kill(-supPid, syscall.SIGKILL)
 		// The signal is only a start: the child and supervisor must be gone
 		// when close returns, so wait, bounded, for them to leave the process
@@ -137,17 +189,48 @@ func signalLiveRecord(coreDir, name string, pid, supPid int) []leftover {
 // identity under the lock. A proven supervisor is signalled and waited out,
 // bounded; a supervisor no proof stands behind is never signalled — its
 // sidecar pid may belong to another process now — and while it runs it is
-// reported as the record's leftover instead of being silently skipped.
+// reported as the record's leftover instead of being silently skipped. A
+// proof that fails while a handoff is in flight (SOH-882) gets the same
+// bounded re-read: the new supervisor proves itself once the previous one
+// exits — and when the handoff rewrote the record, the proven holder now
+// leads the new generation's session, so its group ends the way a live
+// record's proven holder's does, child included.
 func signalFinishedSupervisor(coreDir, name string, supPid int) []leftover {
 	if supPid <= 0 {
 		return nil
 	}
-	if supervisorProven(coreDir, name, supPid) {
-		signalRecordedPid(supPid)
+	// The record as the branch takes it over — close read it moments ago —
+	// is the baseline the handoff's rewrite is measured against (SOH-882).
+	before, _ := coreRecordOf(coreDir, name)
+	if supervisorProvenWithin(coreDir, name, supPid, closeHandoffWait) {
+		if recordRewritten(coreDir, name, before) {
+			// The handoff's new generation took the name and started its
+			// program: the proven holder leads a session that carries the new
+			// child, so one group signal ends both, the way the live record's
+			// proven holder does. The proof that just succeeded is the identity
+			// check before the signal, and it binds the group leader to the
+			// holder — a group led by anyone else is never signalled.
+			_ = syscall.Kill(-supPid, syscall.SIGKILL)
+		} else {
+			signalRecordedPid(supPid)
+		}
 		waitPidsGone([]int{supPid}, closeExitWait)
 	}
 	if pidRuns(supPid) {
 		return []leftover{{Name: name, Role: "supervisor", Pid: supPid}}
 	}
 	return nil
+}
+
+// recordRewritten reports whether the record on disk now differs from the
+// one the branch took over: a rewrite is the handoff's own evidence that a
+// new generation has taken the name and started its program (SOH-882). A
+// record that stands unchanged — the lingering supervisor of SOH-853 —
+// keeps the baseline's single-pid signal.
+func recordRewritten(coreDir, name string, before coreRecord) bool {
+	after, ok := coreRecordOf(coreDir, name)
+	if !ok {
+		return true
+	}
+	return after.State != before.State || after.Pid != before.Pid
 }
