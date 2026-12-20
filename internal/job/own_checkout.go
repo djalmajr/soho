@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -47,7 +48,11 @@ func ownCheckoutGitQuery(env platform.Env, cwd string) (string, bool) {
 // env's PATH, a 10 s deadline, stderr discarded and stdout kept up to
 // ownCheckoutGitOutputMax bytes (the rest is drained, not stored, and
 // refuses the answer); a descendant holding stdout is waited for at most
-// one second after the deadline or the exit.
+// one second after the deadline or the exit. The environment is the scrubbed
+// one (gitenv.ScrubList, SOH-879): an inherited GIT_DIR, GIT_WORK_TREE,
+// GIT_CONFIG_PARAMETERS or a trace variable cannot redirect the anchor's
+// query into the caller's repository before the layout checks act on the
+// answer.
 func boundedGit(env platform.Env, dir string, args ...string) (string, bool) {
 	git, ok := platform.FindExecutable("git", env, platform.Current())
 	if !ok {
@@ -57,7 +62,7 @@ func boundedGit(env platform.Env, dir string, args ...string) (string, bool) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, git, args...)
 	cmd.Dir = dir
-	cmd.Env = env.List()
+	cmd.Env = gitenv.ScrubList(env.List())
 	out := &cappedOutput{max: ownCheckoutGitOutputMax}
 	cmd.Stdout = out
 	cmd.Stderr = io.Discard
