@@ -2720,10 +2720,34 @@ const rosterNameLookupTimeout = 1500 * time.Millisecond
 // terminal of the caller's own name that release left outside the roster.
 // It is advisory: an unreadable terminal list leaves the refusal unchanged.
 func RosterRefusalHint(name string, ctx *core.Config, env platform.Env, cwd string) string {
+	hint, _ := RosterRefusalHintWithListing(name, ctx, env, cwd)
+	return hint
+}
+
+// RosterRefusalHintWithListing returns the RosterRefusalHint cause plus the
+// one bounded terminal listing the hc hint spent (nil when the hint spent
+// none: an invalid name, a non-hc transport, no caller terminal, or an
+// unreachable Core). A refusal that builds a further hint on the same facts
+// — the SOH-854 foreign-cwd tail of release — reuses this listing instead
+// of spending a second bounded list, so a hanging transport bounds the
+// refusal at one timeout, never two. The cause text, the order of the
+// checks and the timeout are exactly RosterRefusalHint's.
+func RosterRefusalHintWithListing(name string, ctx *core.Config, env platform.Env, cwd string) (string, []transport.Terminal) {
 	if reason := invalidAgentNameReason(name); reason != "" {
-		return reason
+		return reason, nil
 	}
-	return releasedChildReason(name, ctx, env, cwd)
+	if core.TransportMode(ctx, env) != "hc" {
+		return "", nil
+	}
+	caller := env.Get("HC_TERMINAL_ID")
+	if caller == "" {
+		return "", nil
+	}
+	reply := backend.New(env).Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{Timeout: rosterNameLookupTimeout})
+	if reply.Err != nil || !reply.Valid {
+		return "", nil
+	}
+	return releasedChildReason(name, ctx, env, cwd, caller, reply.Value), reply.Value
 }
 
 // invalidAgentNameReason names why spawn never opened an invalid name. The
@@ -2777,22 +2801,11 @@ func ReleasedPaneRegistered(name, pane string, ctx *core.Config, env platform.En
 
 // releasedChildReason names a live hc terminal with this name whose Core
 // parent is the caller terminal and whose name and address are recorded in
-// the released-panes registry. A same-named terminal parented elsewhere, or
-// one release never registered, adds nothing; this check never closes
-// anything.
-func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd string) string {
-	if core.TransportMode(ctx, env) != "hc" {
-		return ""
-	}
-	caller := env.Get("HC_TERMINAL_ID")
-	if caller == "" {
-		return ""
-	}
-	reply := backend.New(env).Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{Timeout: rosterNameLookupTimeout})
-	if reply.Err != nil || !reply.Valid {
-		return ""
-	}
-	for _, terminal := range reply.Value {
+// the released-panes registry, in the listing RosterRefusalHintWithListing
+// already took. A same-named terminal parented elsewhere, or one release
+// never registered, adds nothing; this check never closes anything.
+func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd string, caller string, terminals []transport.Terminal) string {
+	for _, terminal := range terminals {
 		if terminal.Name != name || !terminal.ParentKnown || terminal.Parent != caller || terminal.NativeState != "live" {
 			continue
 		}

@@ -56,6 +56,9 @@ func TestReleaseReopenUnknownLeavesNoState(t *testing.T) {
 				want := "soho: agent 'unknown' is not in the roster"
 				if command == "release" {
 					want += " (state dir: " + filepath.Join(stateRoot, "unrelated") + ")"
+					// SOH-854 F1: the release not-found refusal ends with the
+					// cwd rule, herdr included; reopen keeps its own wording.
+					want += "; soho resolves the session from the current directory; run release from the project that spawned unknown"
 				}
 				want += "\n"
 				if code != 3 || out.String() != "" || stderr.String() != want {

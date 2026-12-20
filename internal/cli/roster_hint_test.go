@@ -64,7 +64,11 @@ func TestModelSetInvalidNameReason(t *testing.T) {
 func TestRosterHintKeepsValidMissingNameUnchanged(t *testing.T) {
 	f := newReleaseFixture(t, "", "")
 	r := f.run(t, "absent")
-	want := "soho: agent 'absent' is not in the roster (state dir: " + f.state + ")\n"
+	// SOH-854 F1: every release not-found refusal — hc or herdr, state
+	// present or missing — ends with the same cwd rule; the base message is
+	// unchanged and the full refusal is asserted directly.
+	want := "soho: agent 'absent' is not in the roster (state dir: " + f.state +
+		"); soho resolves the session from the current directory; run release from the project that spawned absent\n"
 	if r.code != 3 || r.stderr != want {
 		t.Fatalf("release: code=%d stderr=%q want 3 %q", r.code, r.stderr, want)
 	}

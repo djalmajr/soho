@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -280,9 +281,10 @@ func TestReleaseForeignCwdChildHintConditions(t *testing.T) {
 	}
 	// A terminal the released-panes registry already names keeps the
 	// existing close hint alone: the same fact twice would read as two
-	// instructions. Here the cwd-resolved state exists (an empty roster), so
-	// the close hint of waitpkg.RosterRefusalHint fires and the foreign-cwd
-	// tail stays out.
+	// instructions, so the foreign-cwd live-child sentence stays out. Here
+	// the cwd-resolved state exists (an empty roster), so the close hint of
+	// waitpkg.RosterRefusalHint fires; the cwd rule tail is appended like
+	// every not-found refusal (SOH-854 F1).
 	t.Run("registered-terminal-keeps-close-hint", func(t *testing.T) {
 		f := newForeignCwdFixture(t, nil)
 		appendHcRule(t, f, fakecli.Rule{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: liveWorkerTerminal("t7", "t1", f.spawned)})
@@ -299,7 +301,8 @@ func TestReleaseForeignCwdChildHintConditions(t *testing.T) {
 		t.Chdir(f.foreign)
 		code, _, stderr := f.run(t, "worker")
 		want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
-			"); terminal t7 named 'worker' is still open outside the roster (released without --close); close it with: soho release worker --close\n"
+			"); terminal t7 named 'worker' is still open outside the roster (released without --close); close it with: soho release worker --close" +
+			"; soho resolves the session from the current directory; run release from the project that spawned worker\n"
 		if code != 3 || stderr != want {
 			t.Fatalf("code=%d stderr=%q; want 3 %q", code, stderr, want)
 		}
@@ -341,4 +344,149 @@ func TestReleaseFromSpawnedProjectIsUnchanged(t *testing.T) {
 	}
 	f.assertReadOnlyHc(t)
 	f.assertHerdrNeverCalled(t)
+}
+
+// [E1c] SOH-854 F1, adapted from the review probe
+// TestReviewProbeExistingStateNoAgentNeedsCwdRule: a foreign cwd whose state
+// exists but whose roster holds no such agent refuses with the same
+// not-found code and ends with the cwd rule, exactly like the missing-state
+// refusal — the tail does not tell a foreign cwd from the project that
+// spawned the worker, and no attempt is made to.
+func TestReleaseForeignCwdExistingStateNoAgentEndsWithCwdRule(t *testing.T) {
+	f := newForeignCwdFixture(t, []fakecli.Rule{
+		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
+	})
+	if err := os.MkdirAll(f.sdB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sdB, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(f.foreign)
+	code, out, stderr := f.run(t, "worker")
+	want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
+		"); soho resolves the session from the current directory; run release from the project that spawned worker\n"
+	if code != 3 || out != "" || stderr != want {
+		t.Fatalf("code=%d out=%q stderr=%q; want 3 %q", code, out, stderr, want)
+	}
+	f.assertReadOnlyHc(t)
+	f.assertHerdrNeverCalled(t)
+}
+
+// [E1d] SOH-854 F1, adapted from the review probe
+// TestReviewProbeExistingStateLiveChildNeedsCwdRule: the existing-state
+// refusal with a live child terminal carries the cwd rule before it names
+// the terminal's working directory as the place to run release.
+func TestReleaseForeignCwdExistingStateLiveChildEndsWithCwdRule(t *testing.T) {
+	f := newForeignCwdFixture(t, nil)
+	appendHcRule(t, f, fakecli.Rule{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: liveWorkerTerminal("t7", "t1", f.spawned)})
+	if err := os.MkdirAll(f.sdB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sdB, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(f.foreign)
+	code, out, stderr := f.run(t, "worker")
+	want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
+		"); soho resolves the session from the current directory; terminal t7 named 'worker' is still live in " +
+		f.spawned + "; run release from that directory\n"
+	if code != 3 || out != "" || stderr != want {
+		t.Fatalf("code=%d out=%q stderr=%q; want 3 %q", code, out, stderr, want)
+	}
+	f.assertReadOnlyHc(t)
+	f.assertHerdrNeverCalled(t)
+}
+
+// [E4] SOH-854 F3, adapted from the review probe
+// TestReviewProbeHangingListingBound: with a hanging Core transport the
+// refusal spends exactly one `ls` and stays inside one 1500 ms budget — the
+// foreign-cwd hint reuses the wait hint's listing instead of taking a second
+// one, so a hanging transport bounds the refusal at one timeout, not two.
+func TestReleaseForeignCwdHangingListingStaysInOneBudget(t *testing.T) {
+	f := newForeignCwdFixture(t, []fakecli.Rule{
+		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`, Delay: 10000},
+	})
+	t.Chdir(f.foreign)
+	start := time.Now()
+	code, _, stderr := f.run(t, "worker")
+	elapsed := time.Since(start)
+	if code != 3 {
+		t.Fatalf("code=%d stderr=%q elapsed=%s; want 3", code, stderr, elapsed)
+	}
+	listings := 0
+	for _, call := range f.hcCalls(t) {
+		if len(call.Argv) > 0 && call.Argv[0] == "ls" {
+			listings++
+		}
+	}
+	if listings != 1 {
+		t.Fatalf("the refusal spent %d terminal listings; want the wait hint's single listing reused", listings)
+	}
+	if elapsed > 2500*time.Millisecond {
+		t.Fatalf("elapsed=%s; the refusal exceeded one 1500 ms listing budget", elapsed)
+	}
+	want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
+		"); soho resolves the session from the current directory; run release from the project that spawned worker\n"
+	if stderr != want {
+		t.Fatalf("stderr=%q; want %q", stderr, want)
+	}
+	f.assertReadOnlyHc(t)
+}
+
+// [E5] SOH-854 F2: the state dir appears inside the window between the
+// existence check and the roster read — the seam makes the check's answer
+// stale while spawn's dir and row appear — and the refusal still happens at
+// once: exit 3 with the usual message, the appended row survives (nothing is
+// removed) and no lifecycle lock is taken or left behind.
+func TestReleaseStateDirAppearingAfterCheckRefusesWithoutRemoval(t *testing.T) {
+	f := newForeignCwdFixture(t, []fakecli.Rule{
+		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
+	})
+	row := "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n" +
+		"worker\tt7\tcodex\timplementer\topenai\t1\t" + f.spawned + "\tnow\tgpt-5\ttask\timplementer\t\t\t--no-daemon\thigh\n"
+	oldMissing, oldLock := releaseStateDirMissing, workerLifecycleLock
+	t.Cleanup(func() { releaseStateDirMissing, workerLifecycleLock = oldMissing, oldLock })
+	checks, locks := 0, 0
+	releaseStateDirMissing = func(sd string) bool {
+		checks++
+		if checks == 1 {
+			// The spawn append inside the window: by the time the check's
+			// answer is used, the dir and the row exist.
+			if err := os.MkdirAll(f.sdB, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.sdB, "agents.tsv"), []byte(row), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true // the check answers "missing": its answer is already stale
+	}
+	workerLifecycleLock = func(sd, agent string) (func(), error) {
+		locks++
+		return func() {}, nil
+	}
+	t.Chdir(f.foreign)
+	code, _, stderr := f.run(t, "worker")
+	want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
+		"); soho resolves the session from the current directory; run release from the project that spawned worker\n"
+	if code != 3 || stderr != want {
+		t.Fatalf("code=%d stderr=%q; want 3 %q", code, stderr, want)
+	}
+	if core.RosterLine(f.sdB, "worker") == "" {
+		t.Fatal("the refusal removed a roster row it never locked")
+	}
+	if locks != 0 {
+		t.Fatalf("the refusal took the lifecycle lock %d time(s); it must refuse at once", locks)
+	}
+	entries, err := os.ReadDir(f.sdB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "worker-") {
+			t.Fatalf("a lifecycle lock file was left behind: %s", entry.Name())
+		}
+	}
+	f.assertReadOnlyHc(t)
 }
