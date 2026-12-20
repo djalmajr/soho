@@ -36,8 +36,10 @@ func configGetScalarKey(key string) bool {
 // the job reads print the raw string job.MachineValues resolves (the job's
 // defaults over the user file, no ~ expansion, zero user selection like
 // LoadMachine); job_auto_cleanup and job_human_input_minutes print the
-// autoCloseSettings resolution over the cwd; every other key prints the
-// `soho config` listing's VALUE column for the key.
+// autoCloseSettings resolution over the cwd; the keys of the SOH-844
+// defaults table (core.ConfigDefaultFor) print the consumer's own fallback
+// when no layer sets the key; every other key prints the `soho config`
+// listing's VALUE column for the key.
 func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd string) {
 	if len(argv) != 1 {
 		platform.Die("usage: config get <key>", 2)
@@ -53,6 +55,15 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		platform.Die("config get: unknown key '"+raw+"'", 2)
 	}
 	key := core.NormalizeKey(raw)
+	if def, ok := core.ConfigDefaultFor(key); ok {
+		// SOH-844: the key is a scalar switch whose consumer reads def as
+		// its fallback when no layer sets it (the table in
+		// internal/core/config_defaults.go): print the effective value the
+		// consumer uses, with the Cfg precedence — the environment first,
+		// then the layers, then the consumer's default from the table.
+		_, _ = fmt.Fprintf(platform.Stdout, "%s\n", core.Cfg(configCtx, key, def, env))
+		return
+	}
 	var value string
 	switch {
 	case key == "opencode_tui_profile":
@@ -107,11 +118,6 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		}
 		ctx := core.LoadConfig(env, cwd)
 		value = core.Cfg(&ctx, key, fallback, env)
-	case key == "test_strength":
-		// test_strength is an on-by-default switch: the dispatch rules stay
-		// enabled until it is turned off, exactly the fallback the prompt
-		// composition reads (testStrengthRulesFor in internal/dispatch).
-		value = core.Cfg(configCtx, key, "on", env)
 	case configGetScalarKey(key):
 		value = core.ConfigScalarValue(configCtx, key, env, cwd)
 	default:

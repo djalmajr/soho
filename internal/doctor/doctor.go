@@ -628,7 +628,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	}
 	layoutName := core.Cfg(ctx, "layout", "split", env)
 	if layoutName == "split" || layoutName == "tab" {
-		s.Ok(fmt.Sprintf("config: layout=%s approvals=%s auto_approve=%s reuse_workers=%s multi_role=%s worker_context=%s", layoutName, core.Cfg(ctx, "approvals", "", env), core.Cfg(ctx, "auto_approve", "", env), core.Cfg(ctx, "reuse_workers", "", env), core.Cfg(ctx, "multi_role", "on", env), core.Cfg(ctx, "worker_context", "", env)))
+		s.Ok(fmt.Sprintf("config: layout=%s approvals=%s auto_approve=%s reuse_workers=%s multi_role=%s worker_context=%s", layoutName, core.Cfg(ctx, "approvals", "", env), core.Cfg(ctx, "auto_approve", "off", env), core.Cfg(ctx, "reuse_workers", "on", env), core.Cfg(ctx, "multi_role", "on", env), core.Cfg(ctx, "worker_context", "", env)))
 	} else {
 		s.Warning(fmt.Sprintf("config: invalid layout '%s' (split|tab)", layoutName))
 	}
