@@ -366,3 +366,46 @@ func TestSoh837ReviewReachOffKey(t *testing.T) {
 		}
 	})
 }
+
+// TestSoh845ReviewReachNoSidecarReadsTheWaitCwd: without a recorded root the
+// review_reach key loads from the cwd passed to WaitFor, not from the process
+// cwd (SOH-845). Each direction runs with the two directories disagreeing.
+func TestSoh845ReviewReachNoSidecarReadsTheWaitCwd(t *testing.T) {
+	confDir := func(t *testing.T, conf string) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, ".agents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if conf != "" {
+			if err := os.WriteFile(filepath.Join(dir, ".agents", "soho.conf"), []byte(conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	settle := func(t *testing.T, waitCwd string) string {
+		t.Helper()
+		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
+		f.cwd = waitCwd
+		out, errText, rc := f.run(t)
+		if rc != 0 || !strings.Contains(out, `"status":"done"`) {
+			t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+		}
+		return errText
+	}
+	t.Run("off in the wait cwd silences it while the process cwd has no entry", func(t *testing.T) {
+		soh837IsolateHome(t)
+		t.Chdir(confDir(t, ""))
+		if errText := settle(t, confDir(t, "review_reach=off\n")); strings.Contains(errText, soh837WarnNeedle) {
+			t.Fatalf("review_reach=off in the wait cwd did not silence the check: %q", errText)
+		}
+	})
+	t.Run("off in the process cwd does not silence it when the wait cwd has no entry", func(t *testing.T) {
+		soh837IsolateHome(t)
+		t.Chdir(confDir(t, "review_reach=off\n"))
+		if errText := settle(t, confDir(t, "")); !strings.Contains(errText, soh837WarnNeedle) {
+			t.Fatalf("the process cwd's review_reach=off silenced the check: %q", errText)
+		}
+	})
+}
