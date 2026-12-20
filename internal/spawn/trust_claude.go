@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -24,10 +25,34 @@ func claudeTrustArgs(o spawnOptions, kind string, ctx *core.Config, env platform
 	return args
 }
 
+// claudeTrustWorkerEnv is the environment the fresh Claude launch really
+// starts with: the caller, then the explicit worker channels, the config-dir
+// override and finally the env-drop filter. Keep a private copy so resolving
+// the trust file never changes the caller's environment.
+func claudeTrustWorkerEnv(o spawnOptions, env platform.Env) platform.Env {
+	effective := effectivePreSpawnEnv(env, &o)
+	withConfigDir := platform.Env(configDirOverrides(o, "claude", effective))
+	out := withConfigDir.Clone()
+	for _, dropped := range o.envDrop {
+		for name := range out {
+			if strings.EqualFold(name, dropped) {
+				delete(out, name)
+			}
+		}
+	}
+	return out
+}
+
 // seedClaudeTrustCwd applies the persistent Claude workspace-trust entry for
 // a fresh launch. Every failure is advisory: the worker still starts.
 func seedClaudeTrustCwd(o spawnOptions, env platform.Env) {
-	workerEnv := platform.Env(configDirOverrides(o, "claude", env))
+	if o.aiJail != "" {
+		// The jail replaces CLAUDE_CONFIG_DIR with its private session dir.
+		// Soho cannot seed that directory through the caller's configuration.
+		claudeTrustWarning(o.name, "ai-jail uses a private configuration directory")
+		return
+	}
+	workerEnv := claudeTrustWorkerEnv(o, env)
 	root, reason := trustRootEnv(o.cwd, workerEnv, trustOwned)
 	if reason != "" {
 		claudeTrustWarning(o.name, reason)

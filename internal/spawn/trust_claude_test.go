@@ -521,3 +521,197 @@ func TestSpawnClaudeTrustIdleReuseDoesNotWrite(t *testing.T) {
 		t.Fatalf("reuse emitted a trust line: %q", stderr)
 	}
 }
+
+// hcClaudeTrustFixture keeps every configuration file in a temporary HOME and
+// separate fixture directories. The hc transport is the only transport that
+// applies worker.env entries.
+type hcClaudeTrustFixture struct {
+	bin, cwd, repo, root                       string
+	env                                        platform.Env
+	ctx                                        *core.Config
+	homeDir, workerDir, flagDir, callerDir     string
+	homeFile, workerFile, flagFile, callerFile string
+}
+
+func newHcClaudeTrustFixture(t *testing.T) *hcClaudeTrustFixture {
+	t.Helper()
+	base, gitEnv := trustTestEnv(t)
+	repo := trustRepo(t, base, "repo")
+	trustGit(t, repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	worktree := filepath.Join(base, "linked")
+	trustGit(t, repo, "worktree", "add", "-qb", "linked", worktree)
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", "claude")
+	cwd = worktree
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TMPDIR"} {
+		env[key] = gitEnv[key]
+	}
+	env["PATH"] = bin + string(os.PathListSeparator) + gitEnv["PATH"]
+	env["GIT_CONFIG_GLOBAL"] = os.DevNull
+	env["GIT_CONFIG_NOSYSTEM"] = "1"
+	env["SOHO_TRUST_CWD"] = "on"
+	delete(env, "CLAUDE_CONFIG_DIR")
+	dirs := map[string]string{
+		"home":   gitEnv["HOME"],
+		"worker": filepath.Join(base, "worker-config"),
+		"flag":   filepath.Join(base, "flag-config"),
+		"caller": filepath.Join(base, "caller-config"),
+	}
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &hcClaudeTrustFixture{bin: bin, cwd: cwd, repo: repo, root: root, env: env, ctx: ctx}
+	f.homeDir, f.workerDir, f.flagDir, f.callerDir = dirs["home"], dirs["worker"], dirs["flag"], dirs["caller"]
+	f.homeFile = filepath.Join(f.homeDir, ".claude.json")
+	f.workerFile = filepath.Join(f.workerDir, ".claude.json")
+	f.flagFile = filepath.Join(f.flagDir, ".claude.json")
+	f.callerFile = filepath.Join(f.callerDir, ".claude.json")
+	return f
+}
+
+func (f *hcClaudeTrustFixture) run(t *testing.T, args ...string) (string, string, map[string]any) {
+	t.Helper()
+	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "claude", "idle")})
+	if _, err := fakecli.Install(t, f.bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFakeSpawnRPCConn()
+	seedWorkerExitReceipt(t, conn)
+	argv := append([]string{"reviewer"}, args...)
+	out, stderr, _ := spawnHcWithConn(t, f.bin, argv, f.ctx, f.env, f.cwd, conn)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn not ready: %s; stderr=%s", out.String(), stderr.String())
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	return out.String(), stderr.String(), params
+}
+
+func assertClaudeTrustFileUnchanged(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{}` {
+		t.Fatalf("%s changed: %s", path, data)
+	}
+}
+
+func assertClaudeTrustFileSeeded(t *testing.T, path, root string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) == `{}` {
+		t.Fatalf("%s was not seeded", path)
+	}
+	document := readClaudeTrustDocument(t, path)
+	if !claudeTrustAccepted(t, claudeTrustEntry(t, document, root)) {
+		t.Fatalf("%s was not seeded: %s", path, document)
+	}
+}
+
+func TestSpawnHcClaudeTrustSeedUsesWorkerEnvConfigDir(t *testing.T) {
+	f := newHcClaudeTrustFixture(t)
+	f.ctx.Entries["worker_env_CLAUDE_CONFIG_DIR"] = core.ConfigEntry{Value: f.workerDir, Source: "project", Original: "worker.env.CLAUDE_CONFIG_DIR"}
+	_, stderr, params := f.run(t)
+	assertClaudeTrustFileSeeded(t, f.workerFile, f.root)
+	for _, path := range []string{f.homeFile, f.callerFile, f.flagFile} {
+		assertClaudeTrustFileUnchanged(t, path)
+	}
+	if want := claudeTrustLine(f.root, f.workerFile, "reviewer"); !strings.Contains(stderr, want) {
+		t.Fatalf("stderr=%q want line=%q", stderr, want)
+	}
+	envOverrides, ok := params["env"].(map[string]any)
+	if !ok || envOverrides["CLAUDE_CONFIG_DIR"] != f.workerDir {
+		t.Fatalf("worker env override missing: %v", params["env"])
+	}
+}
+
+func TestSpawnHcClaudeTrustSeedAfterEnvDropUsesHome(t *testing.T) {
+	f := newHcClaudeTrustFixture(t)
+	f.env["CLAUDE_CONFIG_DIR"] = f.callerDir
+	_, stderr, _ := f.run(t, "--fresh", "--env-drop", "CLAUDE_CONFIG_DIR")
+	assertClaudeTrustFileSeeded(t, f.homeFile, f.root)
+	for _, path := range []string{f.callerFile, f.workerFile, f.flagFile} {
+		assertClaudeTrustFileUnchanged(t, path)
+	}
+	if want := claudeTrustLine(f.root, f.homeFile, "reviewer"); !strings.Contains(stderr, want) {
+		t.Fatalf("stderr=%q want line=%q", stderr, want)
+	}
+}
+
+func TestSpawnHcClaudeTrustConfigDirOverridesWorkerEnv(t *testing.T) {
+	f := newHcClaudeTrustFixture(t)
+	f.ctx.Entries["worker_env_CLAUDE_CONFIG_DIR"] = core.ConfigEntry{Value: f.workerDir, Source: "project", Original: "worker.env.CLAUDE_CONFIG_DIR"}
+	_, stderr, params := f.run(t, "--config-dir", f.flagDir)
+	assertClaudeTrustFileSeeded(t, f.flagFile, f.root)
+	for _, path := range []string{f.homeFile, f.workerFile, f.callerFile} {
+		assertClaudeTrustFileUnchanged(t, path)
+	}
+	if want := claudeTrustLine(f.root, f.flagFile, "reviewer"); !strings.Contains(stderr, want) {
+		t.Fatalf("stderr=%q want line=%q", stderr, want)
+	}
+	envOverrides, ok := params["env"].(map[string]any)
+	if !ok || envOverrides["CLAUDE_CONFIG_DIR"] != f.flagDir {
+		t.Fatalf("config-dir override missing: %v", params["env"])
+	}
+}
+
+func TestSpawnClaudeTrustEnvDropHomeUsesWorkerHomeForRefusal(t *testing.T) {
+	c := newClaudeTrustSpawnFixture(t, true)
+	c.f.env["USERPROFILE"] = c.repo
+	before, err := os.ReadFile(c.configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := spawnOptions{name: "soh886-impl", role: "worker", cwd: c.worktree, kind: "claude", approvals: "auto", model: "opus", effort: "high", mcp: "inherit", envDrop: []string{"HOME"}}
+	res := core.ResolveRoleSettings("worker", c.f.ctx, c.f.env, c.worktree, core.RoleFlags{Kind: "claude", Model: "opus", Effort: "high", Approvals: "auto"})
+	oldErr := platform.Stderr
+	var errOut strings.Builder
+	platform.Stderr = &errOut
+	t.Cleanup(func() { platform.Stderr = oldErr })
+	freshSpawnArgs(o, "", "claude", c.f.ctx, c.f.env, c.worktree, res, false)
+	platform.Stderr = oldErr
+	after, err := os.ReadFile(c.configFile)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("home-drop changed the configuration: before=%q after=%q err=%v", before, after, err)
+	}
+	want := "spawn: trust_cwd: repository root is home or an ancestor of home; 'soh886-impl' starts without a trust seed (claude may ask to trust the folder)\n"
+	if got := errOut.String(); !strings.Contains(got, want) {
+		t.Fatalf("stderr=%q want full warning=%q", got, want)
+	}
+}
+
+func TestSpawnClaudeTrustAiJailSkipsSeed(t *testing.T) {
+	c := newClaudeTrustSpawnFixture(t, true)
+	before, err := os.ReadFile(c.configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := spawnOptions{name: "soh886-impl", role: "worker", cwd: c.worktree, kind: "claude", approvals: "auto", model: "opus", effort: "high", mcp: "inherit", aiJail: filepath.Join(c.f.root, "private-session")}
+	res := core.ResolveRoleSettings("worker", c.f.ctx, c.f.env, c.worktree, core.RoleFlags{Kind: "claude", Model: "opus", Effort: "high", Approvals: "auto"})
+	oldErr := platform.Stderr
+	var errOut strings.Builder
+	platform.Stderr = &errOut
+	t.Cleanup(func() { platform.Stderr = oldErr })
+	freshSpawnArgs(o, "", "claude", c.f.ctx, c.f.env, c.worktree, res, false)
+	platform.Stderr = oldErr
+	after, err := os.ReadFile(c.configFile)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("jail changed the configuration: before=%q after=%q err=%v", before, after, err)
+	}
+	want := "spawn: trust_cwd: ai-jail uses a private configuration directory; 'soh886-impl' starts without a trust seed (claude may ask to trust the folder)\n"
+	if got := errOut.String(); !strings.Contains(got, want) {
+		t.Fatalf("stderr=%q want full warning=%q", got, want)
+	}
+}
