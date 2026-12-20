@@ -110,13 +110,16 @@ func TestFakehcKillLeavesReusedPidAlone(t *testing.T) {
 	recorded := runningIdentity(t, original.Process.Pid)
 	_ = original.Process.Kill()
 	_ = original.Wait()
+	// The unix identity is the start time at one-second resolution: let the
+	// second tick over so the stand-in cannot carry the same identity.
+	time.Sleep(1100 * time.Millisecond)
 	// The process standing at the record's pid now: a foreign one.
 	stand, standDone := startStand(t)
 	writeLiveRecord(t, core, "wake-k", stand.Process.Pid, recorded)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "kill", "wake-k", "--json")
-	cmd.Env = []string{"FAKECORE_DIR=" + core, "PATH=" + os.Getenv("PATH")}
+	cmd.Env = []string{"FAKECORE_DIR=" + core, "PATH=/usr/bin:/bin"}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
@@ -150,7 +153,7 @@ func TestFakehcKillSignalsProvenChild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "kill", "wake-k", "--json")
-	cmd.Env = []string{"FAKECORE_DIR=" + core, "PATH=" + os.Getenv("PATH")}
+	cmd.Env = []string{"FAKECORE_DIR=" + core, "PATH=/usr/bin:/bin"}
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Start(); err != nil {

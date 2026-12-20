@@ -410,6 +410,10 @@ func TestFallbackCloseLeavesForeignGroupAlone(t *testing.T) {
 func goneProcessIdentity(t *testing.T) string {
 	t.Helper()
 	cmd := exec.Command("sleep", "30")
+	// The unix identity is the start time at one-second resolution: wait
+	// for the second to tick over first, so this gone process cannot share
+	// the identity of the foreign leader the caller started just before.
+	time.Sleep(1100 * time.Millisecond)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start the identity stand-in: %v", err)
 	}
