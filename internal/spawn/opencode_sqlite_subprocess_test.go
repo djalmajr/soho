@@ -47,9 +47,11 @@ const (
 	// cancellation nor a verification deadline restarted after readiness can
 	// pass.
 	sqliteReturnSlack = 500 * time.Millisecond
-	// sqliteLaunchSkew bounds the recorded launch (the agent start child's
-	// own start) from the SQL time floor (the launch instant truncated to a
-	// millisecond): process exec time only.
+	// sqliteLaunchSkew bounds the recorded launch (the OS creation instant
+	// of the agent start child) from the SQL time floor (the launch instant
+	// truncated to a millisecond): the parent's own work between taking the
+	// launch instant and forking the start child, no exec or runtime init
+	// of the child (SOH-881).
 	sqliteLaunchSkew = 250 * time.Millisecond
 )
 
@@ -205,7 +207,13 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 	if startIdx < 0 {
 		t.Fatalf("no recorded agent start: %v", records.calls)
 	}
-	m.launch = records.starts[startIdx]
+	// SOH-881: the launch is the start child's OS creation instant, stamped
+	// at fork by the parent, not its Main time, which adds the re-executed
+	// test binary's exec and runtime init (347–462 ms under load).
+	m.launch = records.creation[startIdx]
+	if m.launch.IsZero() {
+		t.Fatalf("the agent start call recorded no OS creation instant: %v", records.creation)
+	}
 	if len(records.sqlite) != 1 || len(records.sqliteStarts) != 1 {
 		t.Fatalf("sqlite3 calls=%v starts=%v, want the one database query", records.sqlite, records.sqliteStarts)
 	}
@@ -227,10 +235,11 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 	if want := opencodeSessionModelSQL(f.cwd, m.floor); m.sqliteArgv[2] != want {
 		t.Fatalf("session query=%q want %q", m.sqliteArgv[2], want)
 	}
-	// The floor is the launch instant truncated to a millisecond: it cannot
-	// be after the recorded launch, and only process exec time separates it.
-	if m.floor.After(m.launch) {
-		t.Fatalf("the SQL time floor %s is after the recorded launch %s", m.floor, m.launch)
+	// The floor is the launch instant truncated to a millisecond, taken
+	// before the start child forks: it cannot be after the recorded launch
+	// beyond the platform's creation resolution.
+	if m.floor.After(m.launch.Add(fakecli.ProcStartResolution)) {
+		t.Fatalf("the SQL time floor %s is after the recorded launch %s (resolution %s)", m.floor, m.launch, fakecli.ProcStartResolution)
 	}
 	if gap := m.launch.Sub(m.floor); gap >= sqliteLaunchSkew {
 		t.Fatalf("the SQL time floor %s is %s before the recorded launch %s, want under %s", m.floor, gap, m.launch, sqliteLaunchSkew)

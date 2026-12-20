@@ -105,14 +105,15 @@ func TestCallProcStartsRecordTheOSCreationOfEachCall(t *testing.T) {
 			t.Fatalf("call %d recorded no creation instant: %v", i, created)
 		}
 		// The kernel stamps the creation at fork, which precedes Main; the
-		// platform may floor it (Linux ticks), so it is never after Main.
-		if created[i].After(starts[i]) {
-			t.Errorf("call %d: creation %s is after the Main time %s", i, created[i], starts[i])
+		// platform's resolution (Linux ticks) is the only allowed slack.
+		if created[i].After(starts[i].Add(ProcStartResolution)) {
+			t.Errorf("call %d: creation %s is after the Main time %s (resolution %s)", i, created[i], starts[i], ProcStartResolution)
 		}
-		// A coarse clock (Linux 10 ms ticks) may floor the creation below the
-		// instant the run began; a minute of slack keeps that from counting.
-		if created[i].Before(before.Add(-time.Minute)) || created[i].After(after) {
-			t.Errorf("call %d: creation %s outside the run window %v .. %v", i, created[i], before, after)
+		// The run window holds the creation within the platform's
+		// resolution and nothing more: a creation placed through a
+		// whole-second boot time could sit up to a second early (SOH-881).
+		if created[i].Before(before.Add(-ProcStartResolution)) || created[i].After(after) {
+			t.Errorf("call %d: creation %s outside the run window %v .. %v (resolution %s)", i, created[i], before, after, ProcStartResolution)
 		}
 	}
 	if !created[1].After(created[0]) {

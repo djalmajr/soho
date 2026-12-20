@@ -73,3 +73,7 @@ func procStart() (time.Time, error) {
 	}
 	return up, nil
 }
+
+// ProcStartResolution is how far the creation instant procStart reports can
+// sit from the true one: the kern.proc.pid start pair is in microseconds (SOH-881).
+const ProcStartResolution = time.Microsecond

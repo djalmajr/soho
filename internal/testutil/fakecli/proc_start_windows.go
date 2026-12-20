@@ -29,3 +29,7 @@ func procStart() (time.Time, error) {
 	}
 	return wall, nil
 }
+
+// ProcStartResolution is how far the creation instant procStart reports can
+// sit from the true one: GetProcessTimes counts 100 ns intervals (SOH-881).
+const ProcStartResolution = 100 * time.Nanosecond

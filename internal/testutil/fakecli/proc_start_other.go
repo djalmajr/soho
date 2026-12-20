@@ -15,3 +15,7 @@ import (
 func procStart() (time.Time, error) {
 	return time.Time{}, errors.New("fakecli: process start time is not available on " + runtime.GOOS)
 }
+
+// ProcStartResolution is how far the creation instant procStart reports can
+// sit from the true one: no start instant is read off the shipped platforms (SOH-881).
+const ProcStartResolution = 0

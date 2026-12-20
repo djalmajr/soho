@@ -14,11 +14,21 @@ import (
 // userHz is the clock-tick unit proc(5) reports process start times in.
 const userHz = 100
 
+// ProcStartResolution is how far the creation instant procStart reports can
+// sit from the true one on linux: the start time and the uptime are both read
+// in clock ticks (10 ms at USER_HZ 100), so a bound against it allows this
+// much (SOH-881).
+const ProcStartResolution = 2 * (time.Second / userHz)
+
 // procStart returns the wall-clock instant the OS created this process:
-// /proc/self/stat field 22 (starttime, USER_HZ ticks since boot) against the
-// btime of /proc/stat. The kernel stamps it at fork, before the re-executed
-// image loads and the Go runtime initializes, so it carries none of the exec
-// noise a Main timestamp does (SOH-869).
+// /proc/self/stat field 22 (starttime, USER_HZ ticks since boot on the boot
+// clock), placed on the wall clock through /proc/uptime (the same boot clock,
+// read with time.Now right after). The kernel stamps the start at fork,
+// before the re-executed image loads and the Go runtime initializes, so it
+// carries none of the exec noise a Main timestamp does (SOH-869). The btime
+// of /proc/stat is not used: it is whole seconds, which would place the
+// instant up to one second early and loosen every bound read from it
+// (SOH-881).
 func procStart() (time.Time, error) {
 	stat, err := os.ReadFile("/proc/self/stat")
 	if err != nil {
@@ -42,34 +52,54 @@ func procStart() (time.Time, error) {
 	if ticks < 0 {
 		return time.Time{}, fmt.Errorf("fakecli: starttime %d is negative", ticks)
 	}
-	btime, err := procBootTime()
+	uptime, now, err := procUptime()
 	if err != nil {
 		return time.Time{}, err
 	}
-	wall := btime.Add(time.Duration(ticks) * (time.Second / userHz))
-	now := time.Now()
-	if !procStartPlausible(wall, now) {
-		return time.Time{}, fmt.Errorf("fakecli: starttime %d ticks after the boot %s gives %s, no plausible start instant", ticks, btime, wall)
+	sinceStart := uptime - time.Duration(ticks)*(time.Second/userHz)
+	wall := now.Add(-sinceStart)
+	if sinceStart < -ProcStartResolution || !procStartPlausible(wall, now) {
+		return time.Time{}, fmt.Errorf("fakecli: starttime %d ticks against uptime %s gives %s, no plausible start instant", ticks, uptime, wall)
 	}
 	return wall, nil
 }
 
-// procBootTime reads the boot instant (wall seconds) from /proc/stat.
-func procBootTime() (time.Time, error) {
-	b, err := os.ReadFile("/proc/stat")
+// procUptime reads the boot-clock uptime from /proc/uptime (seconds with two
+// decimals) and the wall clock right after it.
+func procUptime() (time.Duration, time.Time, error) {
+	b, err := os.ReadFile("/proc/uptime")
+	now := time.Now()
 	if err != nil {
-		return time.Time{}, fmt.Errorf("fakecli: read /proc/stat: %w", err)
+		return 0, time.Time{}, fmt.Errorf("fakecli: read /proc/uptime: %w", err)
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		rest, ok := strings.CutPrefix(line, "btime ")
-		if !ok {
-			continue
-		}
-		sec, err := strconv.ParseInt(strings.TrimSpace(rest), 10, 64)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("fakecli: parse btime %q: %w", rest, err)
-		}
-		return time.Unix(sec, 0), nil
+	fields := strings.Fields(string(b))
+	if len(fields) == 0 {
+		return 0, time.Time{}, errors.New("fakecli: /proc/uptime is empty")
 	}
-	return time.Time{}, errors.New("fakecli: /proc/stat has no btime line")
+	return parseUptime(fields[0], now)
+}
+
+// parseUptime parses the first /proc/uptime field ("12345.67") without a
+// float: whole seconds and up to two decimal digits.
+func parseUptime(field string, now time.Time) (time.Duration, time.Time, error) {
+	whole, frac, _ := strings.Cut(field, ".")
+	sec, err := strconv.ParseInt(whole, 10, 64)
+	if err != nil || sec < 0 {
+		return 0, time.Time{}, fmt.Errorf("fakecli: parse uptime %q", field)
+	}
+	d := time.Duration(sec) * time.Second
+	if frac != "" {
+		if len(frac) > 9 {
+			frac = frac[:9]
+		}
+		n, err := strconv.ParseInt(frac, 10, 64)
+		if err != nil || n < 0 {
+			return 0, time.Time{}, fmt.Errorf("fakecli: parse uptime %q", field)
+		}
+		for i := len(frac); i < 9; i++ {
+			n *= 10
+		}
+		d += time.Duration(n)
+	}
+	return d, now, nil
 }
