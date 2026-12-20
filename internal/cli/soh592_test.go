@@ -474,8 +474,11 @@ func TestSoh592RunLintReuseInheritNoFalseWarning(t *testing.T) {
 	if got := lint([]string{"--cwd", root, "--reuse"}); strings.Contains(got, "no previous task") {
 		t.Fatalf("--cwd then --reuse lint warned falsely: %q", got)
 	}
-	if got := lint(nil); !strings.Contains(got, "no previous task in this worktree") {
-		t.Fatalf("fresh lint lost the inherit warning: %q", got)
+	// SOH-850: under warn the pre-spawn lint prints nothing on a fresh
+	// spawn either; the final dispatch lint is the single emitter of the
+	// inherit warning, so `soho run` shows it once.
+	if got := lint(nil); got != "" {
+		t.Fatalf("fresh pre-spawn lint printed under warn (SOH-850 makes the dispatch lint the only emitter): %q", got)
 	}
 }
 
