@@ -16,6 +16,7 @@ import (
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/doctor"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
 	"github.com/djalmajr/soho/internal/ompevents"
@@ -1151,7 +1152,10 @@ func (e releaseWorktreeEntry) row() string {
 // carry the real path. A failing Git read returns none, as before.
 func releaseWorktreeList(wdir string, env platform.Env) []string {
 	cmd := exec.Command("git", "-C", wdir, "worktree", "list", "--porcelain", "-z")
-	cmd.Env = env.List()
+	// SOH-879: the listing environment is scrubbed, so an inherited
+	// GIT_DIR/GIT_WORK_TREE redirect or a config-injection pair cannot make
+	// the listing answer from the caller's repository instead of wdir's.
+	cmd.Env = gitenv.ScrubList(env.List())
 	output, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -1192,6 +1196,9 @@ func releaseWorktreeList(wdir string, env platform.Env) []string {
 // each with its removal command, the path quoted for a POSIX shell. Nothing
 // is removed; a failing Git read lists nothing, as before.
 func releaseLeftoverWorktrees(wdir string, env platform.Env) {
+	// Both listings read Git with the scrubbed environment (SOH-879): the
+	// integration listing must describe the same repository as the first.
+	env = platform.Env(gitenv.Scrub(env))
 	leftovers := releaseWorktreeList(wdir, env)
 	if len(leftovers) == 0 {
 		return

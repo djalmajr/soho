@@ -11,6 +11,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -542,9 +543,12 @@ func orphanWithin(path, dir string) bool {
 }
 
 // gitWorktreePaths lists the worktree paths of `git worktree list
-// --porcelain` run in root, or none when git fails.
+// --porcelain` run in root, or none when git fails. The environment is
+// scrubbed (SOH-879): an inherited GIT_DIR/GIT_WORK_TREE redirect or a
+// config-injection pair cannot make the listing answer from the caller's
+// repository instead of root's.
 func gitWorktreePaths(root string, env platform.Env) []string {
-	r := platform.RunCli("git", []string{"-C", root, "worktree", "list", "--porcelain"}, platform.RunOptions{Env: env, TimeoutMs: 10_000})
+	r := platform.RunCli("git", []string{"-C", root, "worktree", "list", "--porcelain"}, platform.RunOptions{Env: platform.Env(gitenv.Scrub(env)), TimeoutMs: 10_000})
 	if r.NotFound || r.TimedOut || r.Status == nil || *r.Status != 0 {
 		return nil
 	}
