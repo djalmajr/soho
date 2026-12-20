@@ -259,7 +259,10 @@ func (t *trial) retireGone() {
 			continue
 		}
 		rec, ok := coreRecordOf(t.coreDir, w.Name)
-		if !ok || rec.State != "finished" || !noteExists(t.coreDir, w.Name) || !m.closedGeneration(w) {
+		// The same termination rule checkWake and the quiescence apply
+		// (SOH-880): a non-`--any` wake whose watched peer is still working
+		// is not retired by one closed agent; checkWake then judges its end.
+		if !ok || rec.State != "finished" || !noteExists(t.coreDir, w.Name) || !m.goneEndJustified(w, m.pointerView(w.Owner)) {
 			kept = append(kept, w)
 			continue
 		}

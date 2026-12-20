@@ -1561,3 +1561,45 @@ func TestSystemClosedReleaseEndsWatchers(t *testing.T) {
 		t.Fatalf("check after the closing release refused: %+v", reply.Error)
 	}
 }
+
+// TestRetireGoneKeepsNonAnyWakeWithPendingPeer (SOH-880, from the PR #911
+// round-2 review probe): a non-`--any` wake watching w0 and w1 whose w1 was
+// closed while w0 still works is not retired by the gone close; the
+// any-control below retires the same shape when the wake is `--any`.
+func TestRetireGoneKeepsNonAnyWakeWithPendingPeer(t *testing.T) {
+	tr := newWaitTrial(t)
+	w := wakeRec{Name: "wake-x", Agents: []string{"w0", "w1"}, Owner: callerTerminal, Gen: 1}
+	tr.wake.wakes = []wakeRec{w}
+	tr.system.wakeArmed[retiredKey(callerTerminal, "wake-x")] = 1
+	tr.system.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w1", Close: true, Exit: 0, At: 2}}
+	writeCoreRecParented(t, tr.coreDir, "wake-x", "finished", callerTerminal)
+	if err := os.MkdirAll(filepath.Join(tr.coreDir, "notes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.coreDir, "notes", "wake-x.note"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr.retireGone()
+	if len(tr.wake.wakes) != 1 {
+		t.Fatalf("retireGone dropped a non-any wake whose peer is still pending: %+v", tr.wake.wakes)
+	}
+}
+
+func TestRetireGoneRetiresAnyWakeOnOneClosedAgent(t *testing.T) {
+	tr := newWaitTrial(t)
+	w := wakeRec{Name: "wake-x", Agents: []string{"w0", "w1"}, Owner: callerTerminal, Gen: 1, Any: true}
+	tr.wake.wakes = []wakeRec{w}
+	tr.system.wakeArmed[retiredKey(callerTerminal, "wake-x")] = 1
+	tr.system.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w1", Close: true, Exit: 0, At: 2}}
+	writeCoreRecParented(t, tr.coreDir, "wake-x", "finished", callerTerminal)
+	if err := os.MkdirAll(filepath.Join(tr.coreDir, "notes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.coreDir, "notes", "wake-x.note"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr.retireGone()
+	if len(tr.wake.wakes) != 0 {
+		t.Fatalf("retireGone kept an --any wake that one closed agent ended: %+v", tr.wake.wakes)
+	}
+}

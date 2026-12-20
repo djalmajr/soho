@@ -253,7 +253,10 @@ func crushLaunchToken() string {
 // worktrees report their own root, as crush's own worktreeRoot does), else
 // the directory itself, exactly like crush's projectBoundary.
 func crushProjectBoundary(env platform.Env, dir string) string {
-	res := platform.RunCli("git", []string{"rev-parse", "--show-toplevel"}, platform.RunOptions{Env: env, TimeoutMs: crushGuardTimeoutMs, Cwd: dir})
+	// The worker directory is caller-controlled and this probe runs without
+	// -C, so an inherited GIT_DIR or config-injection variable would move
+	// the boundary and blind the bounded config walk (SOH-866).
+	res := platform.RunCli("git", []string{"rev-parse", "--show-toplevel"}, platform.RunOptions{Env: scrubbedGitEnv(env), TimeoutMs: crushGuardTimeoutMs, Cwd: dir})
 	if !res.NotFound && !res.TimedOut && res.Status != nil && *res.Status == 0 {
 		root, _, _ := strings.Cut(strings.TrimRight(res.Stdout, "\r\n"), "\n")
 		if root != "" && filepath.IsAbs(root) {

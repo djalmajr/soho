@@ -1698,7 +1698,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				checkReferenceParity(sd, agent, report, text, line)
 				role := TaskRole(sd, agent)
 				checkTestLayers(sd, agent, report, text, line, role)
-				checkFindingMarks(sd, agent, report, text, header, line, cwd)
+				checkFindingMarks(sd, agent, report, text, header, line, cwd, env)
 				// SOH-835 stage 2: the test-strength sections of the settled
 				// report of the three roles, warnings only, once per report.
 				checkTestStrength(sd, agent, report, text, role, ctx, env)

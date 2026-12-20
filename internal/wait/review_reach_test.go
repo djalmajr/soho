@@ -13,9 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 const soh837WarnNeedle = "P2 finding(s) without a 'Normal path:' line"
@@ -23,12 +25,45 @@ const soh837WarnNeedle = "P2 finding(s) without a 'Normal path:' line"
 // soh837IsolateHome points the environment the config read uses at its own
 // fixture (HOME and XDG_CONFIG_HOME), neutralises the SOHO_REVIEW_REACH
 // override of the surrounding shell and returns the home root.
+//
+// The review_reach read uses the wait's own env (SOH-878), so the same keys
+// also go into the env every soh837MetricsFixture of this test passes to
+// WaitFor; soh837SetReach sets the override in both places.
 func soh837IsolateHome(t *testing.T) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("SOHO_REVIEW_REACH", "")
+	soh837Envs.Store(t, platform.Env{"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"), "SOHO_SKILL_DIR": t.TempDir()})
+	t.Cleanup(func() { soh837Envs.Delete(t) })
+}
+
+// soh837Envs holds each test's review_reach env, keyed by its *testing.T.
+var soh837Envs sync.Map
+
+// soh837SetReach sets the SOHO_REVIEW_REACH override for this test's waits.
+func soh837SetReach(t *testing.T, value string) {
+	t.Helper()
+	t.Setenv("SOHO_REVIEW_REACH", value)
+	env, ok := soh837Envs.Load(t)
+	if !ok {
+		t.Fatal("soh837SetReach before soh837IsolateHome")
+	}
+	env.(platform.Env)["SOHO_REVIEW_REACH"] = value
+}
+
+// soh837MetricsFixture is newMetricsFixture whose WaitFor env carries the
+// test's review_reach env.
+func soh837MetricsFixture(t *testing.T, metricsValue, roster, reportBody, brief, sidecar string) *metricsFixture {
+	t.Helper()
+	f := newMetricsFixture(t, metricsValue, roster, reportBody, brief, sidecar)
+	if env, ok := soh837Envs.Load(t); ok {
+		for k, v := range env.(platform.Env) {
+			f.env[k] = v
+		}
+	}
+	return f
 }
 
 // soh837Report wraps a findings body in the review header the wait reads.
@@ -49,7 +84,7 @@ const twoP2s = "- [F1] [origin: brief] [class: doc-drift] P2 — a wrong result 
 func TestSoh837ReviewReachWarns(t *testing.T) {
 	t.Run("warns once naming every P2 without the line", func(t *testing.T) {
 		soh837IsolateHome(t)
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
 		out, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d err=%q", rc, errText)
@@ -73,7 +108,7 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 		body := "- [F1] [origin: brief] [class: doc-drift] P2 — a wrong result the user sees\n" +
 			"- [F2] [origin: impl] [class: missing-bound] P2 — a process left alive\n" +
 			"  Normal path: the user submits the empty form\n"
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
@@ -88,7 +123,7 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 			"  Normal path: the user submits the empty form\n" +
 			"- [F2] [origin: impl] [class: missing-bound] P2 — a process left alive\n" +
 			"  - Normal path: the orchestrator waits on the worker\n"
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
@@ -100,7 +135,7 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 	t.Run("the label is its own line: one inline on the finding's line does not cover", func(t *testing.T) {
 		soh837IsolateHome(t)
 		body := "- [F1] [origin: brief] [class: doc-drift] P2 — a wrong result the user sees Normal path: the user submits the empty form\n"
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
@@ -113,7 +148,7 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 		soh837IsolateHome(t)
 		body := "Normal path: [F1] [origin: brief] [class: doc-drift] P2 — a wrong result the user sees\n" +
 			"- Normal path: [F2] [origin: impl] [class: missing-bound] P2 — a process left alive\n"
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
@@ -128,7 +163,7 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 		body := "- [F1] [origin: impl] [class: error-swallowed] P0 — every input fails\n" +
 			"- [F2] [origin: impl] [class: missing-bound] P1 — the main path fails\n" +
 			"- [F3] [origin: brief] [class: doc-drift] P3 — a trigger no caller produces\n"
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(header, body), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(header, body), metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
@@ -141,7 +176,7 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 		soh837IsolateHome(t)
 		header := "findings: 1 (P0 0, P1 0, P2 1, P3 0) | verdict: fail"
 		body := "- [F9] P2 — a quoted line without origin and class marks\n"
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(header, body), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(header, body), metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
@@ -154,7 +189,7 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 		soh837IsolateHome(t)
 		body := "- [F1] [origin: brief] [class: doc-drift] P2 — a wrong result the user sees\n" +
 			"  normal path: the user submits the empty form\n"
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
@@ -166,7 +201,7 @@ func TestSoh837ReviewReachWarns(t *testing.T) {
 	t.Run("a report without a review header is not a review", func(t *testing.T) {
 		soh837IsolateHome(t)
 		body := "verdict: pattern\n\n## Findings\n\n" + twoP2s
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, body, metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, body, metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
@@ -185,7 +220,7 @@ func TestSoh837ReviewReachBounds(t *testing.T) {
 	run := func(t *testing.T, body string) string {
 		t.Helper()
 		soh837IsolateHome(t)
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, body), metricsBriefBackend, "")
 		_, errText, rc := f.run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d err=%q", rc, errText)
@@ -235,7 +270,7 @@ func TestSoh837ReviewReachBounds(t *testing.T) {
 func TestSoh837ReviewReachOncePerReport(t *testing.T) {
 	t.Run("a second poll of the same report warns only once", func(t *testing.T) {
 		soh837IsolateHome(t)
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
 		_, err1, rc1 := f.run(t)
 		_, err2, rc2 := f.run(t)
 		if rc1 != 0 || rc2 != 0 {
@@ -250,7 +285,7 @@ func TestSoh837ReviewReachOncePerReport(t *testing.T) {
 	})
 	t.Run("a marker that names another report warns again", func(t *testing.T) {
 		soh837IsolateHome(t)
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
 		if err := os.WriteFile(filepath.Join(f.sd, "wait", "worker.review-reach-warned"), []byte("/another/report.md\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -261,7 +296,7 @@ func TestSoh837ReviewReachOncePerReport(t *testing.T) {
 	})
 	t.Run("an unwritable marker lets the warning repeat and never aborts", func(t *testing.T) {
 		soh837IsolateHome(t)
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
 		if err := os.Mkdir(filepath.Join(f.sd, "wait", "worker.review-reach-warned"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -297,7 +332,7 @@ func TestSoh837ReviewReachOffKey(t *testing.T) {
 	}
 	settled := func(t *testing.T, sidecar string) (string, int) {
 		t.Helper()
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, sidecar)
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, sidecar)
 		out, errText, rc := f.run(t)
 		if rc != 0 || !strings.Contains(out, `"status":"done"`) {
 			t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
@@ -322,7 +357,7 @@ func TestSoh837ReviewReachOffKey(t *testing.T) {
 	})
 	t.Run("SOHO_REVIEW_REACH=off silences it without any config", func(t *testing.T) {
 		sidecar, _ := rootFixture(t, "")
-		t.Setenv("SOHO_REVIEW_REACH", "off")
+		soh837SetReach(t, "off")
 		errText, _ := settled(t, sidecar)
 		if strings.Contains(errText, soh837WarnNeedle) {
 			t.Fatalf("the override did not silence the check: %q", errText)
@@ -330,7 +365,7 @@ func TestSoh837ReviewReachOffKey(t *testing.T) {
 	})
 	t.Run("the override wins over the config entry", func(t *testing.T) {
 		sidecar, _ := rootFixture(t, "review_reach=off\n")
-		t.Setenv("SOHO_REVIEW_REACH", "on")
+		soh837SetReach(t, "on")
 		errText, _ := settled(t, sidecar)
 		if !strings.Contains(errText, soh837WarnNeedle) {
 			t.Fatalf("the config entry silenced the check over the override: %q", errText)
@@ -346,7 +381,7 @@ func TestSoh837ReviewReachOffKey(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Chdir(root)
-		_, errText, rc := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "").run(t)
+		_, errText, rc := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "").run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
 		}
@@ -357,7 +392,7 @@ func TestSoh837ReviewReachOffKey(t *testing.T) {
 	t.Run("no sidecar root and no config entry keeps the advisory on", func(t *testing.T) {
 		soh837IsolateHome(t)
 		t.Chdir(t.TempDir())
-		_, errText, rc := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "").run(t)
+		_, errText, rc := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "").run(t)
 		if rc != 0 {
 			t.Fatalf("rc=%d", rc)
 		}
@@ -386,7 +421,7 @@ func TestSoh845ReviewReachNoSidecarReadsTheWaitCwd(t *testing.T) {
 	}
 	settle := func(t *testing.T, waitCwd string) string {
 		t.Helper()
-		f := newMetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
 		f.cwd = waitCwd
 		out, errText, rc := f.run(t)
 		if rc != 0 || !strings.Contains(out, `"status":"done"`) {
@@ -406,6 +441,37 @@ func TestSoh845ReviewReachNoSidecarReadsTheWaitCwd(t *testing.T) {
 		t.Chdir(confDir(t, "review_reach=off\n"))
 		if errText := settle(t, confDir(t, "")); !strings.Contains(errText, soh837WarnNeedle) {
 			t.Fatalf("the process cwd's review_reach=off silenced the check: %q", errText)
+		}
+	})
+}
+
+// TestSoh878ReviewReachReadsTheWaitEnv: the SOHO_REVIEW_REACH override reads
+// the env passed to WaitFor, not the process environment (SOH-878); the
+// config layers still load with the process environment. Each direction runs
+// with the two disagreeing.
+func TestSoh878ReviewReachReadsTheWaitEnv(t *testing.T) {
+	settle := func(t *testing.T, f *metricsFixture) string {
+		t.Helper()
+		out, errText, rc := f.run(t)
+		if rc != 0 || !strings.Contains(out, `"status":"done"`) {
+			t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+		}
+		return errText
+	}
+	t.Run("off in the wait env silences it while the process env has none", func(t *testing.T) {
+		soh837IsolateHome(t)
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
+		f.env["SOHO_REVIEW_REACH"] = "off"
+		if errText := settle(t, f); strings.Contains(errText, soh837WarnNeedle) {
+			t.Fatalf("SOHO_REVIEW_REACH=off in the wait env did not silence the check: %q", errText)
+		}
+	})
+	t.Run("off in the process env does not silence it when the wait env has none", func(t *testing.T) {
+		soh837IsolateHome(t)
+		t.Setenv("SOHO_REVIEW_REACH", "off")
+		f := soh837MetricsFixture(t, "off", metricsReviewerRoster, soh837Report(soh837HeaderFail, twoP2s), metricsBriefBackend, "")
+		if errText := settle(t, f); !strings.Contains(errText, soh837WarnNeedle) {
+			t.Fatalf("the process env's SOHO_REVIEW_REACH=off silenced the check: %q", errText)
 		}
 	})
 }
