@@ -23,6 +23,13 @@ package spawn
 // keeps the legacy handling and does not tighten it. There is no lower bound
 // here: the SOH-869 card saw the legacy overrun<0 assertion fail once in two
 // runs under ambient load, so the observed overruns are logged, not asserted.
+//
+// The early half of the deadline proof is not on this recorded measurement
+// either (review F1 of PR #927): an upper bound alone also accepts a check
+// that returns unreadable before the deadline ever arrives. That half is
+// proved in process by the expiry-return-at-deadline subtest below, on the
+// legacy anchor — the check's own return instant clocked by the test, at
+// full resolution, free of any fake child's exec time.
 
 import (
 	"encoding/json"
@@ -32,6 +39,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
@@ -288,6 +296,12 @@ func runSQLiteHcSubprocess(t *testing.T, f *sqliteHcSubprocessFixture) (exit *pl
 // and never closed), and the caller's first post-check transport call — the
 // worker-exit join's fresh Core read — is created under sqliteReturnSlack
 // after the deadline, measured on that call's OS creation instant.
+//
+// expiry-return-at-deadline (review F1 of PR #927): the SOH-869 in-process
+// anchor on the hc fixture — the check's own return instant, clocked by the
+// test, never precedes the startup deadline and never lands sqliteReturnSlack
+// after it, so a check that returns unreadable early (a shortened query
+// timeout, say) fails instead of passing the bound above.
 func TestOpenCodeSQLiteHcSubprocess(t *testing.T) {
 	skipUnlessWorkerExitSupervisorBuilt(t) // the post-check call is the worker-exit join, the managed supervisor path
 	f := newSQLiteHcSubprocessFixture(t, sqliteChildHoldMS, sqliteSubprocessRow)
@@ -330,4 +344,45 @@ func TestOpenCodeSQLiteHcSubprocess(t *testing.T) {
 			t.Fatalf("the worker was closed: %v", c.Argv)
 		}
 	}
+
+	// SOH-883 correction, review F1 of PR #927: the OS-creation bound above
+	// only proves the caller's post-check work stays small; it never proves
+	// the holding fixture reached the deadline, so a check returning
+	// unreadable early was accepted (the reviewer shortened
+	// openCodeModelQueryTimeoutMS 5000 → 100 and this test still passed,
+	// 264.8 ms before the deadline). The legacy path proved that half in
+	// process with its own expiry-return-at-deadline subtest: the check's
+	// own return instant, clocked by the test, at full resolution — no OS
+	// creation instant, no fake child's exec time. This is the same anchor on
+	// the hc fixture: the database child holds past the deadline and is
+	// killed by the query's own timeout (the RunCli bound of
+	// opencodeSessionModel in opencode_model.go), the check ends unreadable,
+	// and the return never precedes the deadline and never lands
+	// sqliteReturnSlack after it.
+	t.Run("expiry-return-at-deadline", func(t *testing.T) {
+		f := newSQLiteHcSubprocessFixture(t, sqliteChildHoldMS, sqliteSubprocessRow)
+		// The check runs exactly as the hc spawn runs it (the call site of
+		// spawn.go): the fixture environment's runtime, the requested model,
+		// the fixture's worker terminal — the id the roster rules name; the
+		// production call site passes the roster's terminal — and the launch
+		// instant with the startup budget. The test clocks the call itself, so
+		// the measured window holds the product's work only: the database
+		// child's exec, the deadline kill and the return.
+		launchedAt := time.Now()
+		deadline := openCodeStartDeadline(launchedAt, strconv.FormatInt(int64(sqliteSubprocessBudget/time.Millisecond), 10)+"ms")
+		check := verifyOpenCodeStartModel(backend.New(f.env).Runtime, f.env, "t7", f.cwd, sqliteSubprocessModel, launchedAt, deadline)
+		returned := time.Now()
+		t.Logf("launched=%s deadline=%s returned=%s overrun=%s state=%d effective=%q variant=%q",
+			launchedAt.Format(time.RFC3339Nano), deadline.Format(time.RFC3339Nano),
+			returned.Format(time.RFC3339Nano), returned.Sub(deadline), check.state, check.effective, check.variant)
+		if check.state != openCodeModelUnreadable || check.effective != "" || check.variant != "" {
+			t.Fatalf("check=%+v after the deadline held the %dms child: want unreadable with no model", check, sqliteChildHoldMS)
+		}
+		if returned.Before(deadline) {
+			t.Fatalf("the model check returned %s before the startup deadline %s: the database query did not hold for its remaining allowance", deadline.Sub(returned), deadline)
+		}
+		if returned.Sub(deadline) >= sqliteReturnSlack {
+			t.Fatalf("the model check returned %s after the startup deadline, want under %s: the %dms fixture hold or a wait after the deadline was consumed", returned.Sub(deadline), sqliteReturnSlack, sqliteChildHoldMS)
+		}
+	})
 }
