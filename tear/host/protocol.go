@@ -88,8 +88,8 @@ func (r Request) str(field string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	var s string
-	if err := json.Unmarshal(v, &s); err != nil {
+	s, ok := jsonString(v)
+	if !ok {
 		return "", false
 	}
 	return s, true
@@ -101,8 +101,8 @@ func (r Request) strOrNull(field string) (string, bool) {
 	if !ok || string(v) == "null" {
 		return "", false
 	}
-	var s string
-	if err := json.Unmarshal(v, &s); err != nil {
+	s, ok := jsonString(v)
+	if !ok {
 		return "", false
 	}
 	return s, true
@@ -274,6 +274,129 @@ func isJSONNull(raw json.RawMessage) bool {
 	return strings.TrimSpace(string(raw)) == "null"
 }
 
+// scanJSONString scans one raw JSON string token. It returns the byte after
+// the closing quote, or lone=true when an escape denotes an unpaired UTF-16
+// surrogate. Backslash pairs are consumed as escapes: `\\ud800` is literal
+// text, while `\\\ud800` contains a real surrogate escape.
+func scanJSONString(input string, start int) (end int, lone bool) {
+	for i := start + 1; i < len(input); {
+		switch input[i] {
+		case '"':
+			return i + 1, false
+		case '\\':
+			if i+1 >= len(input) {
+				return 0, false
+			}
+			if input[i+1] != 'u' {
+				i += 2
+				continue
+			}
+			if i+6 > len(input) {
+				return 0, false
+			}
+			code, ok := jsonHex4(input[i+2 : i+6])
+			if !ok {
+				return 0, false
+			}
+			if code >= 0xd800 && code <= 0xdbff {
+				if i+12 <= len(input) && input[i+6] == '\\' && input[i+7] == 'u' {
+					low, lowOK := jsonHex4(input[i+8 : i+12])
+					if lowOK && low >= 0xdc00 && low <= 0xdfff {
+						i += 12
+						continue
+					}
+				}
+				return 0, true
+			}
+			if code >= 0xdc00 && code <= 0xdfff {
+				return 0, true
+			}
+			i += 6
+		default:
+			i++
+		}
+	}
+	return 0, false
+}
+
+func jsonHex4(s string) (int, bool) {
+	value := 0
+	for i := 0; i < len(s); i++ {
+		value <<= 4
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			value += int(c - '0')
+		case c >= 'a' && c <= 'f':
+			value += int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			value += int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
+}
+
+// hasLoneSurrogateEscape reports whether any raw JSON string token in raw
+// contains a lone surrogate escape. Scanning complete tokens also covers
+// object keys, which encoding/json would otherwise replace during Unmarshal.
+func hasLoneSurrogateEscape(raw json.RawMessage) bool {
+	input := strings.TrimSpace(string(raw))
+	for i := 0; i < len(input); {
+		if input[i] != '"' {
+			i++
+			continue
+		}
+		end, lone := scanJSONString(input, i)
+		if lone {
+			return true
+		}
+		if end == 0 {
+			return false
+		}
+		i = end
+	}
+	return false
+}
+
+// hasLoneSurrogateEscapeInObjectKeys checks raw object keys before encoding/json
+// replaces them. Decoder offsets retain the original key token, including its
+// escapes, while Decode skips each value without losing the next key boundary.
+func hasLoneSurrogateEscapeInObjectKeys(raw json.RawMessage) bool {
+	input := strings.TrimSpace(string(raw))
+	decoder := json.NewDecoder(strings.NewReader(input))
+	if _, err := decoder.Token(); err != nil {
+		return false
+	}
+	for decoder.More() {
+		start := int(decoder.InputOffset())
+		if _, err := decoder.Token(); err != nil {
+			return false
+		}
+		end := int(decoder.InputOffset())
+		segment := input[start:end]
+		if quote := strings.IndexByte(segment, '"'); quote >= 0 {
+			if hasLoneSurrogateEscape(json.RawMessage(segment[quote:])) {
+				return true
+			}
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// jsonStringError keeps the existing shape error, but says why a string was
+// refused when its raw token contains a lone surrogate escape.
+func jsonStringError(raw json.RawMessage, field, requirement string) error {
+	if hasLoneSurrogateEscape(raw) {
+		return fmt.Errorf("'%s' contains a lone surrogate escape", field)
+	}
+	return fmt.Errorf("'%s' must be %s", field, requirement)
+}
+
 // jsonString reports whether raw holds a JSON string and returns it.
 func jsonString(raw json.RawMessage) (string, bool) {
 	s := strings.TrimSpace(string(raw))
@@ -282,6 +405,9 @@ func jsonString(raw json.RawMessage) (string, bool) {
 	}
 	var out string
 	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", false
+	}
+	if hasLoneSurrogateEscape(raw) {
 		return "", false
 	}
 	return out, true
@@ -314,7 +440,10 @@ var u64Pattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
 // is coerced, so a number where a decimal string belongs is an error.
 func u64String(raw json.RawMessage, field string) (uint64, error) {
 	s, ok := jsonString(raw)
-	if !ok || !u64Pattern.MatchString(s) {
+	if !ok {
+		return 0, jsonStringError(raw, field, "a decimal u64 string")
+	}
+	if !u64Pattern.MatchString(s) {
 		return 0, fmt.Errorf("'%s' must be a decimal u64 string", field)
 	}
 	n, err := strconv.ParseUint(s, 10, 64)
@@ -356,7 +485,7 @@ func decodeStr(o map[string]json.RawMessage, where decodeWhere, field string) (s
 	}
 	s, ok := jsonString(v)
 	if !ok {
-		return "", where.fail("'%s' must be a string", field)
+		return "", where.fail("%s", jsonStringError(v, field, "a string"))
 	}
 	return s, nil
 }
@@ -384,7 +513,7 @@ func decodeStrOrNull(o map[string]json.RawMessage, where decodeWhere, field stri
 	}
 	s, ok := jsonString(v)
 	if !ok {
-		return "", false, where.fail("'%s' must be a string or null", field)
+		return "", false, where.fail("%s", jsonStringError(v, field, "a string or null"))
 	}
 	return s, true, nil
 }
@@ -432,7 +561,7 @@ func decodeStrings(o map[string]json.RawMessage, where decodeWhere, field string
 	for _, raw := range raws {
 		s, ok := jsonString(raw)
 		if !ok {
-			return nil, where.fail("'%s' must be an array of strings", field)
+			return nil, where.fail("%s", jsonStringError(raw, field, "an array of strings"))
 		}
 		out = append(out, s)
 	}
@@ -452,11 +581,14 @@ func decodeStringMap(o map[string]json.RawMessage, where decodeWhere, field stri
 	if err := json.Unmarshal(v, &m); err != nil {
 		return nil, where.fail("'%s' must be an object", field)
 	}
+	if hasLoneSurrogateEscapeInObjectKeys(v) {
+		return nil, where.fail("'%s' contains a lone surrogate escape", field)
+	}
 	out := map[string]string{}
 	for k, raw := range m {
 		s, ok := jsonString(raw)
 		if !ok {
-			return nil, where.fail("'%s.%s' must be a string", field, k)
+			return nil, where.fail("%s", jsonStringError(raw, field+"."+k, "a string"))
 		}
 		out[k] = s
 	}
@@ -531,11 +663,14 @@ func decodeHeaders(o map[string]json.RawMessage, where decodeWhere, field string
 	if err := json.Unmarshal(v, &m); err != nil || m == nil {
 		return nil, where.fail("'%s' must be an object", field)
 	}
+	if hasLoneSurrogateEscapeInObjectKeys(v) {
+		return nil, where.fail("'%s' contains a lone surrogate escape", field)
+	}
 	out := map[string]string{}
 	for k, raw := range m {
 		s, ok := headerValue(raw)
 		if !ok {
-			return nil, where.fail("'%s.%s' must be a string or an array of two or more strings", field, k)
+			return nil, where.fail("%s", jsonStringError(raw, field+"."+k, "a string or an array of two or more strings"))
 		}
 		out[k] = s
 	}
@@ -560,12 +695,15 @@ func decodeBody(raw json.RawMessage, where decodeWhere, field string) error {
 	}
 	if keys[0] == "text" {
 		if _, ok := jsonString(b["text"]); !ok {
-			return where.fail("'%s.text' must be a string", field)
+			return where.fail("%s", jsonStringError(b["text"], field+".text", "a string"))
 		}
 		return nil
 	}
 	s, ok := jsonString(b["bytes"])
-	if !ok || !strictBase64.MatchString(s) {
+	if !ok {
+		return where.fail("%s", jsonStringError(b["bytes"], field+".bytes", "base64"))
+	}
+	if !strictBase64.MatchString(s) {
 		return where.fail("'%s.bytes' must be base64", field)
 	}
 	return nil
@@ -956,18 +1094,18 @@ func parseRequest(line string) (Request, error) {
 
 	opRaw, hasOp := raws["op"]
 	where := decodeWhere("request")
-	if hasOp {
-		if s, ok := jsonString(opRaw); ok {
-			r.Op = s
-			where = decodeWhere(s + " request")
-		}
-	}
 	opText := "undefined"
 	if hasOp {
-		if s, ok := jsonString(opRaw); ok {
-			opText = s
-		} else {
+		s, ok := jsonString(opRaw)
+		if !ok {
+			if hasLoneSurrogateEscape(opRaw) {
+				return r, where.fail("'op' contains a lone surrogate escape")
+			}
 			opText = strings.TrimSpace(string(opRaw))
+		} else {
+			r.Op = s
+			where = decodeWhere(s + " request")
+			opText = s
 		}
 	}
 
@@ -1034,8 +1172,12 @@ func parseRequest(line string) (Request, error) {
 		if _, err := decodeU64(raws, where, "nowNs"); err != nil {
 			return r, err
 		}
-		if _, err := decodeHas(raws, "action"); err != nil {
+		action, err := decodeHas(raws, "action")
+		if err != nil {
 			return r, where.fail("%s", err)
+		}
+		if hasLoneSurrogateEscape(action) {
+			return r, where.fail("'action' contains a lone surrogate escape")
 		}
 		if err := decodeSchedules(raws, where); err != nil {
 			return r, err
@@ -1226,7 +1368,13 @@ func (fr *frameReassembler) pushLine(line string) (string, bool, error) {
 		}
 	}
 	idStr, okID := jsonString(c["id"])
-	if !okID || !u64Pattern.MatchString(idStr) {
+	if !okID {
+		if hasLoneSurrogateEscape(c["id"]) {
+			return "", false, errors.New("chunk: 'id' contains a lone surrogate escape")
+		}
+		return "", false, errors.New("chunk: 'id' must be a decimal u64 string")
+	}
+	if !u64Pattern.MatchString(idStr) {
 		return "", false, errors.New("chunk: 'id' must be a decimal u64 string")
 	}
 	idNum, err := strconv.ParseInt(idStr, 10, 64)
@@ -1246,7 +1394,13 @@ func (fr *frameReassembler) pushLine(line string) (string, bool, error) {
 		return "", false, fmt.Errorf("chunk: seq %s is out of range for total %d", chunkText(c["seq"], len(c["seq"]) > 0), total)
 	}
 	dataStr, okData := jsonString(c["data"])
-	if !okData || !strictBase64.MatchString(dataStr) {
+	if !okData {
+		if hasLoneSurrogateEscape(c["data"]) {
+			return "", false, errors.New("chunk: 'data' contains a lone surrogate escape")
+		}
+		return "", false, errors.New("chunk: invalid base64 payload")
+	}
+	if !strictBase64.MatchString(dataStr) {
 		return "", false, errors.New("chunk: invalid base64 payload")
 	}
 	decoded, decErr := base64.StdEncoding.DecodeString(dataStr)

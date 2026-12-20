@@ -68,7 +68,7 @@ func TestReadCallStartsReportsAMissingFile(t *testing.T) {
 // second Main reading: it precedes the Main time of the same call, keeps the
 // call order and spans the run window like the Main times do (SOH-869).
 func TestCallProcStartsRecordTheOSCreationOfEachCall(t *testing.T) {
-	if _, err := procStart(); err != nil {
+	if _, _, err := procStart(); err != nil {
 		t.Skipf("no process start instant on this platform: %v", err)
 	}
 	dir := t.TempDir()
@@ -93,7 +93,7 @@ func TestCallProcStartsRecordTheOSCreationOfEachCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := ReadCallProcStarts(log)
+	created, err := ReadCallProcStartsWithMargin(log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,25 +101,32 @@ func TestCallProcStartsRecordTheOSCreationOfEachCall(t *testing.T) {
 		t.Fatalf("starts = %d, created = %d, want two of each", len(starts), len(created))
 	}
 	for i := range created {
-		if created[i].IsZero() {
+		if created[i].At.IsZero() {
 			t.Fatalf("call %d recorded no creation instant: %v", i, created)
 		}
-		// The kernel stamps the creation at fork, which precedes Main; the
-		// platform may floor it (Linux ticks), so it is never after Main.
-		if created[i].After(starts[i]) {
-			t.Errorf("call %d: creation %s is after the Main time %s", i, created[i], starts[i])
+		if created[i].Margin <= 0 {
+			t.Fatalf("call %d recorded no creation margin: %v", i, created[i])
 		}
-		// A coarse clock (Linux 10 ms ticks) may floor the creation below the
-		// instant the run began; a minute of slack keeps that from counting.
-		if created[i].Before(before.Add(-time.Minute)) || created[i].After(after) {
-			t.Errorf("call %d: creation %s outside the run window %v .. %v", i, created[i], before, after)
+		// The kernel stamps the creation at fork, which precedes Main. The
+		// reading's own margin, rather than a platform constant, is the slack.
+		if created[i].At.After(starts[i].Add(created[i].Margin)) {
+			t.Errorf("call %d: creation %s is after the Main time %s (margin %s)", i, created[i].At, starts[i], created[i].Margin)
+		}
+		// The run window widens by the same recorded margin on both sides.
+		if created[i].At.Before(before.Add(-created[i].Margin)) || created[i].At.After(after.Add(created[i].Margin)) {
+			t.Errorf("call %d: creation %s outside the run window %v .. %v (margin %s)", i, created[i].At, before, after, created[i].Margin)
 		}
 	}
-	if !created[1].After(created[0]) {
-		t.Errorf("creations = %v, %v, want increasing", created[0], created[1])
+	// Use the widest possible ordering allowed by both readings: the latest
+	// second instant must follow the earliest first instant.
+	if !created[1].At.Add(created[1].Margin).After(created[0].At.Add(-created[0].Margin)) {
+		t.Errorf("creations = %v, %v, want increasing within their recorded margins", created[0], created[1])
 	}
-	if gap := created[1].Sub(created[0]); gap < 120*time.Millisecond {
-		t.Errorf("second creation %v after the first, want at least its 120 ms delay", gap)
+	// The widest possible gap is the raw gap plus both reading margins; a
+	// shorter maximum cannot satisfy the original 120 ms delay bound.
+	gap := created[1].At.Sub(created[0].At) + created[0].Margin + created[1].Margin
+	if gap < 120*time.Millisecond {
+		t.Errorf("second creation %v after the first, want at least its 120 ms delay (widest gap %s)", created[1].At, gap)
 	}
 }
 
@@ -150,5 +157,53 @@ func TestReadCallStartsAcceptsLinesWithoutACreationField(t *testing.T) {
 	}
 	if len(created) != 2 || !created[0].IsZero() || !created[1].Equal(time.Unix(0, cre2)) {
 		t.Fatalf("created = %v, want zero then the recorded instant", created)
+	}
+	records, err := ReadCallProcStartsWithMargin(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 2 || !records[0].At.IsZero() || !records[1].At.Equal(time.Unix(0, cre2)) {
+		t.Fatalf("records = %v, want zero then the recorded instant", records)
+	}
+	if records[1].Margin != time.Duration(ProcStartResolution) {
+		t.Fatalf("legacy margin = %s, want the platform minimum %s", records[1].Margin, ProcStartResolution)
+	}
+}
+
+// A new starts line round-trips both the creation instant and its own margin;
+// this is the reader contract used by the spawn bounds on every platform.
+func TestReadCallProcStartsWithMarginRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "probe.calls.jsonl")
+	main := time.Now().Add(-time.Second).UnixNano()
+	created := main + int64(time.Second)
+	margin := 37 * time.Millisecond
+	body := strconv.FormatInt(main, 10) + " " + strconv.FormatInt(created, 10) + " " + strconv.FormatInt(margin.Nanoseconds(), 10) + "\n"
+	if err := os.WriteFile(log+".starts", []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	records, err := ReadCallProcStartsWithMargin(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || !records[0].At.Equal(time.Unix(0, created)) || records[0].Margin != margin {
+		t.Fatalf("records = %v, want creation %s with margin %s", records, time.Unix(0, created), margin)
+	}
+}
+
+// recordStart is the production writer; this round-trip proves that it does
+// not silently drop a margin that differs from the platform minimum.
+func TestRecordStartPersistsCreationMargin(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "probe.calls.jsonl")
+	started := time.Now()
+	created := started.Add(-time.Second)
+	margin := 37 * time.Millisecond
+	recordStart(log, started, created, margin)
+	records, err := ReadCallProcStartsWithMargin(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || !records[0].At.Equal(created) || records[0].Margin != margin {
+		t.Fatalf("records = %v, want creation %s with margin %s", records, created, margin)
 	}
 }
