@@ -159,6 +159,10 @@ var testEnvExceptions = []testEnvException{
 	{"internal/testutil/testenv/host_env.go", "HostTempDir", "Getenv", "Sanctioned fixed-key native scratch root accessor; never accepts a variable name."},
 	{"internal/wait/status_view_test.go", "TestStatusViewFakeChildRaceOptions", "LookupEnv", "The test explicitly sets GORACE before snapshotting, then verifies the child preserves options and the parent remains unchanged."},
 	{"internal/wait/status_view_test.go", "TestStatusViewFakeChildRaceOptions", "Environ", "The test explicitly sets GORACE before snapshotting, then verifies the child preserves options and the parent remains unchanged."},
+	{"tear/host/channel_addr_test.go", "soh848UnsetEnv", "LookupEnv", "Save the presence of one Tear channel key before unsetting it, to restore it in cleanup; only the named key is read (SOH-848)."},
+	{"tear/host/channel_addr_test.go", "TestChannelAddrServesLoopback", "LookupEnv", "Assert openChannel consumed TEAR_CHANNEL_ADDR as @anomaly/tear does; environment handling is the test subject (SOH-848)."},
+	{"tear/host/channel_addr_test.go", "TestChannelSocketTokenHello", "LookupEnv", "Assert openChannel consumed TEAR_SOCKET_TOKEN as @anomaly/tear does; environment handling is the test subject (SOH-848)."},
+	{"tear/host/channel_addr_test.go", "TestChannelPrecedence", "LookupEnv", "Assert openChannel consumed TEAR_CHANNEL_FDS as @anomaly/tear does; environment handling is the test subject (SOH-848)."},
 }
 
 func testEnvSourcePath(rel string) bool {
