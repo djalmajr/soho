@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/release"
 )
@@ -84,7 +85,11 @@ var doctorTmpEntriesAllowed = runtime.GOOS == "darwin" || runtime.GOOS == "linux
 // silent.
 func doctorGitRun(dir string, env platform.Env, args ...string) (string, bool) {
 	argv := append([]string{"--no-optional-locks", "-C", dir}, args...)
-	r := platform.RunCli("git", argv, platform.RunOptions{Env: env, Cwd: dir, TimeoutMs: doctorGitTimeoutMs})
+	// SOH-879: the scrubbed environment (gitenv.Scrub) — every leftover probe
+	// (worktree list, branch, status, merge-base) runs through here, and an
+	// inherited GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_PARAMETERS or
+	// GIT_CEILING_DIRECTORIES would answer for the caller's repository.
+	r := platform.RunCli("git", argv, platform.RunOptions{Env: gitenv.Scrub(env), Cwd: dir, TimeoutMs: doctorGitTimeoutMs})
 	if r.NotFound || r.TimedOut || r.Error != "" || r.Status == nil || *r.Status != 0 {
 		return "", false
 	}

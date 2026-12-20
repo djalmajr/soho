@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/text"
@@ -27,18 +28,11 @@ func git(env platform.Env, tree string, args ...string) (string, bool) {
 	return strings.TrimSpace(out), ok
 }
 
-// CleanGitEnv drops the repository-targeting selectors from a child Git
-// environment and disables optional locks. Exported so read-only Git callers
-// outside this package share one cleaned environment with gitOutput.
+// CleanGitEnv applies the shared SOH-879 scrub to a child Git environment
+// and disables optional locks. Exported so read-only Git callers outside
+// this package share one cleaned environment with gitOutput.
 func CleanGitEnv(env platform.Env) platform.Env {
-	clean := platform.Env{}
-	for k, v := range env {
-		switch strings.ToUpper(k) {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE":
-			continue
-		}
-		clean[k] = v
-	}
+	clean := gitenv.Scrub(env)
 	clean["GIT_OPTIONAL_LOCKS"] = "0"
 	return clean
 }
