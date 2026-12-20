@@ -11,6 +11,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/dispatch"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
@@ -1132,7 +1133,10 @@ func writeCanonicalStateIgnore(ctx *core.Config, env platform.Env, cwd string, c
 	if len(rels) == 0 {
 		return
 	}
-	result := platform.RunCli("git", []string{"-C", stateRoot, "rev-parse", "--is-inside-work-tree"}, platform.RunOptions{Env: env, Cwd: stateRoot})
+	// SOH-879 F1: scrubbed like the root probe — an inherited GIT_WORK_TREE,
+	// GIT_DIR, config injection or trace variable must not answer for the
+	// caller's repository or write trace output to its file.
+	result := platform.RunCli("git", []string{"-C", stateRoot, "rev-parse", "--is-inside-work-tree"}, platform.RunOptions{Env: gitenv.Scrub(env), Cwd: stateRoot})
 	if result.Status == nil || *result.Status != 0 {
 		return
 	}

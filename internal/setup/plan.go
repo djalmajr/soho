@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
 )
@@ -559,7 +560,11 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 		rels := canonicalIgnoreRels(ctx, env, cwd, root)
 		if len(rels) > 0 {
 			cmd := exec.Command("git", "-C", root, "rev-parse", "--is-inside-work-tree")
-			cmd.Env = env.List()
+			// SOH-879 F1: scrubbed like the root probe — an inherited
+			// GIT_WORK_TREE, GIT_DIR, config injection or trace variable
+			// must not answer for the caller's repository or write trace
+			// output to its file.
+			cmd.Env = gitenv.ScrubList(env.List())
 			if cmd.Run() == nil {
 				file := filepath.Join(root, ".gitignore")
 				needed := []string{}

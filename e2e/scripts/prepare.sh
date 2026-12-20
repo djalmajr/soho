@@ -16,6 +16,17 @@ PYTHON3=/usr/bin/python3
 
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$(cd "$here/.." && pwd -P)
+# soho renames a copy it removes to <name>.soho-gc-<pid>-<n> and deletes it
+# after a last check for a live core; a run started from inside that tree
+# would bind a core there in the window before the removal (SOH-865). Any
+# component, in any case: the tree may sit below the discard, on a
+# case-insensitive file system.
+case "$(printf '%s' "$root" | /usr/bin/tr '[:upper:]' '[:lower:]')" in
+  *.soho-gc-*)
+    echo "prepare: $root is a copy soho is removing; run the suite from a live checkout" >&2
+    exit 2
+    ;;
+esac
 source_app=/Applications/Herdr.app
 sandbox="$root/.tmp/e2e"
 home_dir="$sandbox/home"

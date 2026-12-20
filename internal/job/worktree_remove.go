@@ -5,7 +5,12 @@
 // deletes the branch job/<id>, never runs git with --force, never runs
 // git stash, and touches nothing outside the worktree directory. Every
 // subprocess is the real git on the current environment's PATH, through
-// runStep with the same bounded local timeout as gitsync.go's git steps.
+// runStep with the same bounded local timeout as gitsync.go's git steps, and
+// with the scrubbed environment (gitenv.Scrub, SOH-879): an inherited
+// GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_PARAMETERS or a trace variable cannot
+// redirect the ownership checks, the live reads or the removal into the
+// caller's repository. GIT_TERMINAL_PROMPT=0 and every credential variable
+// outside the scrub list survive the scrub.
 
 package job
 
@@ -14,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -72,6 +78,7 @@ func removeOwnedWorktree(checkout, dir, id string, facts ReportFacts) (removed b
 	}
 	env := platform.EnvFromOS()
 	env["GIT_TERMINAL_PROMPT"] = "0"
+	env = platform.Env(gitenv.Scrub(env))
 	if emptyLeftover(checkout, dir, env) && acceptLeftover(dir) {
 		// What an earlier removal left behind: the directory alone.
 		return true, ""

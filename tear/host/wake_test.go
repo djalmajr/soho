@@ -1681,8 +1681,18 @@ func TestWakeInvariantArmedNameAccurate(t *testing.T) {
 func writeCoreRecParented(t *testing.T, coreDir, name, state, parent string) {
 	t.Helper()
 	data, _ := json.Marshal(map[string]any{"address": name, "name": name, "state": state, "parent": parent, "pid": 4242})
-	if err := os.WriteFile(filepath.Join(coreDir, "terminals", name+".json"), data, 0o600); err != nil {
-		t.Fatal(err)
+	// Replace the record atomically, as the fake core does: a reader polling
+	// the record (waitWakeNameFree) must never see a truncated file between
+	// the truncate and the write — it reads as no record, which is not live,
+	// and ends the wait before the new state lands.
+	final := filepath.Join(coreDir, "terminals", name+".json")
+	tmp := final + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Error(err)
+		return
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		t.Error(err)
 	}
 }
 

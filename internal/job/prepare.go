@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -169,8 +170,15 @@ func (p Preparer) Prepare(req PrepareRequest) (Prepared, error) {
 	}
 	branch := "job/" + req.ID
 	workspace := req.Mode == "workspace"
+	// The git environment is the scrubbed one (gitenv.Scrub, SOH-879): an
+	// inherited GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_PARAMETERS or a trace
+	// variable cannot redirect fetch, the base resolution, the worktree
+	// creation or the push dry-run into the caller's repository. Variables
+	// outside the scrub list (GIT_SSH_COMMAND, GIT_ASKPASS, SSH_AUTH_SOCK,
+	// HOME, PATH) are kept: fetch and push keep authenticating as before.
 	gitEnv := p.Env.Clone()
 	gitEnv["GIT_TERMINAL_PROMPT"] = "0"
+	gitEnv = platform.Env(gitenv.Scrub(gitEnv))
 	ghEnv := p.Env.Clone()
 	ghEnv["GH_PROMPT_DISABLED"] = "1"
 

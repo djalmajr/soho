@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -253,7 +254,7 @@ func projectOf(cwd string, env []string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel")
 	cmd.Dir = cwd
-	cmd.Env = env
+	cmd.Env = gitenv.ScrubList(env)
 	out, err := cmd.Output()
 	if err != nil {
 		return cwd
