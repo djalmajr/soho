@@ -181,18 +181,12 @@ func workerEnvEntries(ctx *core.Config, env platform.Env) []workerEnvEntry {
 // repository root of the worktree the worker opens in — or "" when cwd is
 // outside a repository or git cannot answer. Git runs with the caller's
 // environment cleaned of every repository-local variable it can be
-// redirected by (gitLocalEnvVars, gitDiscoveryEnvVars): a caller holding
+// redirected by (scrubbedGitEnv, SOH-866): a caller holding
 // GIT_DIR or GIT_WORK_TREE — a Git hook, a spawned subshell — must not move
 // the probe into the caller's repository (SOH-860 F4). The resolver refuses
 // a {repo_root} value on the empty answer, before any terminal exists.
 func workerRepoRoot(env platform.Env, cwd string) string {
-	clean := env.Clone()
-	for _, key := range gitLocalEnvVars {
-		delete(clean, key)
-	}
-	for _, key := range gitDiscoveryEnvVars {
-		delete(clean, key)
-	}
+	clean := scrubbedGitEnv(env)
 	result := platform.RunCli("git", []string{"-C", cwd, "rev-parse", "--show-toplevel"}, platform.RunOptions{Env: clean, Cwd: cwd, TimeoutMs: 5000})
 	if result.NotFound || result.Error != "" || result.TimedOut || result.Status == nil || *result.Status != 0 {
 		return ""

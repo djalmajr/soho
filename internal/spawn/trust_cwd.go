@@ -28,13 +28,7 @@ func trustRootEnv(cwd string, env platform.Env, owned func(os.FileInfo) bool) (s
 	if err != nil {
 		return "", "cannot resolve cwd"
 	}
-	gitEnv := env.Clone()
-	for key := range gitEnv {
-		switch strings.ToUpper(key) {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CEILING_DIRECTORIES":
-			delete(gitEnv, key)
-		}
-	}
+	gitEnv := scrubbedGitEnv(env)
 	result := platform.RunCli("git", []string{"-C", abs, "rev-parse", "--path-format=absolute", "--git-common-dir"}, platform.RunOptions{Env: gitEnv, TimeoutMs: 5000, Cwd: abs})
 	if result.NotFound || result.Status == nil || *result.Status != 0 {
 		return "", "cannot resolve repository common directory"
