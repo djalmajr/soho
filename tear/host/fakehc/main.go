@@ -62,10 +62,13 @@
 //     recorded terminal. With no FAKECORE_DIR both answer the empty list,
 //     as the stage-1 roster fake did.
 //   - kill <addr> --json: the finished record, exit 0; a live recorded
-//     terminal's program is signalled and the answer waits for its supervisor
-//     to finish — the record marked finished, the exit note written and the
-//     supervisor's process itself gone — so the call never returns while the
-//     program may still run, as the real hc does. rm <addr> --json: the
+//     terminal's program is signalled — only while the kernel still reads at
+//     its pid the process start identity the supervisor recorded beside it
+//     (SOH-874: a reused pid reads another identity and is never signalled) —
+//     and the answer waits for its supervisor to finish: the record marked
+//     finished, the exit note written and the supervisor's process itself
+//     gone — so the call never returns while the program may still run, as
+//     the real hc does. rm <addr> --json: the
 //     record removed, exit 0, and only once its supervisor finished and its
 //     process exited (the record marked finished, the note down, the
 //     supervisor's hold on its identity released); a fictional (registered)
@@ -114,6 +117,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 const sessionLabel = "soho.session"
@@ -268,17 +273,23 @@ func coreDir() string { return os.Getenv("FAKECORE_DIR") }
 // worker spawn's fictional registration (Fictional — the name is allocated,
 // but no program, supervisor or lock ever stands behind it).
 type record struct {
-	Address   string            `json:"address"`
-	Name      string            `json:"name"`
-	State     string            `json:"state"`
-	Status    map[string]string `json:"status"`
-	Parent    string            `json:"parent"`
-	Labels    map[string]string `json:"labels"`
-	Argv      []string          `json:"argv"`
-	Cwd       string            `json:"cwd"`
-	Pid       int               `json:"pid"`
-	Turn      int               `json:"turn"`
-	Fictional bool              `json:"fictional,omitempty"`
+	Address string            `json:"address"`
+	Name    string            `json:"name"`
+	State   string            `json:"state"`
+	Status  map[string]string `json:"status"`
+	Parent  string            `json:"parent"`
+	Labels  map[string]string `json:"labels"`
+	Argv    []string          `json:"argv"`
+	Cwd     string            `json:"cwd"`
+	Pid     int               `json:"pid"`
+	// StartID is the process start identity of Pid, recorded by the
+	// supervisor when it names the child: hc kill signals the child only
+	// while the kernel still reads that very identity at that pid (SOH-874
+	// review follow-up — a reused pid reads another identity and is never
+	// signalled).
+	StartID   string `json:"startid,omitempty"`
+	Turn      int    `json:"turn"`
+	Fictional bool   `json:"fictional,omitempty"`
 }
 
 func recordPath(dir, name string) string  { return filepath.Join(dir, "terminals", name+".json") }
@@ -292,6 +303,45 @@ func launchPath(dir, name string) string  { return filepath.Join(dir, "launches"
 // update, and a closer that kills only the record can orphan the child, so
 // the closer kills both, by the pids the fake wrote for them.
 func supervisorPath(dir, name string) string { return filepath.Join(dir, "terminals", name+".sup") }
+
+// supervisorIdentityPath is the file the supervisor of one terminal writes
+// under its lock: its pid and its own process start identity (SOH-874).
+// The Tear host's close checks it before it signals the supervisor's
+// process group — the lock alone proves only that some supervisor stands
+// behind the name, not that the sidecar names it.
+func supervisorIdentityPath(dir, name string) string {
+	return filepath.Join(dir, "terminals", name+".supid")
+}
+
+// supervisorIdentity is the proof a supervisor leaves under its lock.
+type supervisorIdentity struct {
+	Pid      int    `json:"pid"`
+	Identity string `json:"identity"`
+}
+
+// writeSupervisorIdentity records the calling process's pid and its own
+// process start identity, the caller holding the name's lock (SOH-874).
+// The file is replaced atomically (temp file + rename), like the record:
+// a reader finds either version whole.
+func writeSupervisorIdentity(dir, name string) error {
+	identity, _, live := platform.ProcStartIdentity(os.Getpid(), platform.EnvFromOS())
+	if live != platform.ProcRunning || identity == "" {
+		return fmt.Errorf("no process identity for pid %d", os.Getpid())
+	}
+	data, err := json.Marshal(supervisorIdentity{Pid: os.Getpid(), Identity: identity})
+	if err != nil {
+		return err
+	}
+	tmp := supervisorIdentityPath(dir, name) + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, supervisorIdentityPath(dir, name)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
 
 // supervisorLockPath is the lock file the supervisor of one terminal holds
 // for its whole life (the Unix flock of proc_unix.go; the Windows half reads
@@ -380,9 +430,14 @@ func waitSupervisorFinished(dir, name string) bool {
 
 // signalRecordedChild kills the child of one live record: the record's pid
 // once the supervisor named it, waiting (bounded) for the name while the
-// supervisor is still starting the program. A record that vanishes or leaves
-// live ends the wait without a signal, and a pid of 0 at the bound ends it
-// too — the supervisor's own bound then ends the record.
+// supervisor is still starting the program. The signal is bound to the
+// child's identity (SOH-874 review follow-up): the supervisor records the
+// child's process start identity beside its pid, and the kill signals only
+// while the kernel still reads that very identity at that pid — a pid the
+// kernel reused reads another identity and is never signalled. A record
+// that vanishes or leaves live ends the wait without a signal, a pid of 0
+// at the bound ends it too, and an unproven identity ends it as well — the
+// supervisor's own bound then ends the record.
 func signalRecordedChild(dir, name string, pid int) {
 	deadline := time.Now().Add(supervisorFinishWait)
 	for pid <= 0 && time.Now().Before(deadline) {
@@ -394,6 +449,16 @@ func signalRecordedChild(dir, name string, pid int) {
 		pid = rec.Pid
 	}
 	if pid <= 0 {
+		return
+	}
+	// The identity is re-read with the pid: the record names one process
+	// generation, and the kill signals only that one.
+	rec, ok := readRecord(dir, name)
+	if !ok || rec.State != "live" || rec.Pid != pid || rec.StartID == "" {
+		return
+	}
+	identity, _, live := platform.ProcStartIdentity(pid, platform.EnvFromOS())
+	if live != platform.ProcRunning || !platform.SameStarted(identity, rec.StartID) {
 		return
 	}
 	if proc, err := os.FindProcess(pid); err == nil {
@@ -669,6 +734,7 @@ func remove(args []string) int {
 	}
 	_ = os.Remove(launchPath(dir, args[0]))
 	_ = os.Remove(supervisorPath(dir, args[0]))
+	_ = os.Remove(supervisorIdentityPath(dir, args[0]))
 	_ = os.Remove(supervisorLockPath(dir, args[0]))
 	fmt.Println(fmt.Sprintf("{\"address\":%q,\"state\":\"finished\",\"removed\":true}", args[0]))
 	return 0
@@ -1026,6 +1092,15 @@ func supervise(args []string) int {
 		return 1
 	}
 	defer release()
+	// The supervisor's own start identity goes down under its lock, before
+	// anything else (SOH-874 review follow-up): the Tear host's close reads
+	// it to prove that the sidecar pid really is the lock holder before it
+	// signals the supervisor's process group — a reused pid reads another
+	// start identity, so a stale sidecar never proves a foreign group.
+	if err := writeSupervisorIdentity(dir, name); err != nil {
+		fmt.Fprintf(os.Stderr, "fakehc supervise: cannot record its identity for %q: %v\n", name, err)
+		return 1
+	}
 	data, err := os.ReadFile(launchPath(dir, name))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fakehc supervise: no launch request for %q: %v\n", name, err)
@@ -1069,11 +1144,15 @@ func supervise(args []string) int {
 		_ = os.WriteFile(notePath(dir, name), noteData, 0o600)
 		return 1
 	}
-	// The record's pid becomes the child's own as soon as it has started: a
-	// closer that reads the record kills the program, never only this
-	// supervisor.
+	// The record's pid becomes the child's own as soon as it has started,
+	// with the child's process start identity beside it: a closer that
+	// reads the record kills that one process generation, never only this
+	// supervisor, and never a pid the kernel reused since.
 	if rec, ok := readRecord(dir, name); ok && cmd.Process != nil {
 		rec.Pid = cmd.Process.Pid
+		if identity, _, live := platform.ProcStartIdentity(cmd.Process.Pid, platform.EnvFromOS()); live == platform.ProcRunning {
+			rec.StartID = identity
+		}
 		writeRecord(dir, rec)
 	}
 	waitErr := cmd.Wait()
