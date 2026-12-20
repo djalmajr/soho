@@ -103,8 +103,9 @@ func TestDispatchWaitNameLiveChildTerminal(t *testing.T) {
 
 			code, _, stderr := runCommandOutput(t, []string{"dispatch", tc.name, f.brief}, f.env)
 			base := "soho: agent '" + tc.name + "' is not in this skill's roster (spawn it first, or pass a name you spawned)"
-			if code != 3 || stderr != base+tc.hint+"\n" {
-				t.Fatalf("dispatch: code=%d stderr=%q want 3 %q", code, stderr, base+tc.hint+"\n")
+			want := base + tc.hint + "; " + releaseCwdRuleWant(f.root) + "\n"
+			if code != 3 || stderr != want {
+				t.Fatalf("dispatch: code=%d stderr=%q want 3 %q", code, stderr, want)
 			}
 
 			code, _, stderr = runCommandOutput(t, []string{"wait", tc.name}, f.env)
@@ -131,7 +132,7 @@ func TestDispatchWaitNoTerminalKeepsMessage(t *testing.T) {
 	f := newDispatchHcFixture(t, nil)
 	addHcUnfilteredList(t, f, `{"terminals":[]}`)
 	code, _, stderr := runCommandOutput(t, []string{"dispatch", "absent", f.brief}, f.env)
-	want := "soho: agent 'absent' is not in this skill's roster (spawn it first, or pass a name you spawned)\n"
+	want := "soho: agent 'absent' is not in this skill's roster (spawn it first, or pass a name you spawned); " + releaseCwdRuleWant(f.root) + "\n"
 	if code != 3 || stderr != want {
 		t.Fatalf("dispatch: code=%d stderr=%q want 3 %q", code, stderr, want)
 	}
@@ -182,7 +183,7 @@ func TestDispatchHintCloseRoundTrip(t *testing.T) {
 
 	code, _, stderr = runCommandOutput(t, []string{"dispatch", "worker", f.brief}, f.env)
 	hint := "; terminal t7 named 'worker' is still open outside the roster (released without --close); close it with: soho release worker --close"
-	want := "soho: agent 'worker' is not in this skill's roster (spawn it first, or pass a name you spawned)" + hint + "\n"
+	want := "soho: agent 'worker' is not in this skill's roster (spawn it first, or pass a name you spawned)" + hint + "; " + releaseCwdRuleWant(f.root) + "\n"
 	if code != 3 || stderr != want {
 		t.Fatalf("dispatch after release: code=%d stderr=%q want 3 %q", code, stderr, want)
 	}

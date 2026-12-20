@@ -565,7 +565,7 @@ func Run(args []string, env platform.Env) (code int) {
 		} else if transportMode != "hc" {
 			if !core.Nowrite(decisionEnv) {
 				if _, found := platform.FindExecutable("herdr", decisionEnv, platform.Current()); found {
-					if command == "release" || command == "reopen" || command == "accept" {
+					if command == "release" || command == "reopen" || command == "accept" || command == "dispatch" || command == "compact" {
 						// Preserve StateDir's existing safety refusals, which run
 						// before any initialization or gitignore update.
 						_, _, formerWaiting := core.FormerStateWaiting(commandConfig, decisionEnv, commandCwd)
@@ -576,7 +576,13 @@ func Run(args []string, env platform.Env) (code int) {
 						// the refusal. Existing state keeps its friction log.
 						sd := core.StateDirPath(commandConfig, decisionEnv, commandCwd)
 						if info, err := os.Stat(sd); err == nil && info.IsDir() {
-							frictionLogPath = filepath.Join(sd, "friction.log")
+							if command == "dispatch" || command == "compact" {
+								// Existing state keeps the usual phase initialization; a missing
+								// dir is left for dispatch/compact's own refusal.
+								frictionLogPath = filepath.Join(core.StateDir(commandConfig, decisionEnv, commandCwd), "friction.log")
+							} else {
+								frictionLogPath = filepath.Join(sd, "friction.log")
+							}
 						}
 					} else {
 						// Local init does no state discovery here: WorkspaceID would
