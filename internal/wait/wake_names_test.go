@@ -549,3 +549,59 @@ func TestWakeNameAtBoundsTheSuffixIndex(t *testing.T) {
 		t.Fatalf("wakeNameAt(wake-a, 1) = %q, %v; want wake-a-2", name, ok)
 	}
 }
+
+// Review round 3 F1 (class ownership-parent-fallback): a stale wake record
+// whose owner sidecar names another caller proves nothing. Core reused the
+// address t10 for a finished child the session listing shows parented to the
+// caller and named like the suffix candidate; the cleanup must neither fetch
+// it by name nor close it, because only a record whose sidecar holds the
+// caller's own address is the caller's proof.
+func TestWakeStaleRecordWithForeignOwnerDoesNotProveTheSuffix(t *testing.T) {
+	conn := wakeNameSeqConn(wakeRPCTaken, wakeRPCTaken)
+	other := wakeLive("t7", "wake-w0", "t-other")
+	finished := `{"address":"t10","name":"wake-w0-2","state":"finished","parent":"t1"}`
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "wake-w0", "--json"}, Stdout: other},
+		{Argv: []string{"get", "wake-w0-2", "--json"}, Stdout: finished},
+		{Argv: []string{"get", "t10", "--json"}, Stdout: finished},
+		{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[` + other + `]}`},
+		{Argv: []string{"ls", "--label", "soho.session=sW", "--json"},
+			Stdout: `{"terminals":[` + finished + `]}`},
+	}
+	f := newWakeFixture(t, conn, []string{"w0"}, append(rules, hcCloseRules("t10")...)...)
+	for _, dir := range []string{"wakes", "wake-owners"} {
+		if err := os.MkdirAll(filepath.Join(f.sd, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "wakes", "t10"), []byte("w0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "wake-owners", "t10"), []byte("t-other\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, msg, out, stderr := f.cmd(t, "w0", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("arm: code=%d msg=%q stderr=%q, want exit 0", code, msg, stderr)
+	}
+	if arm := wakeJSON(t, out); arm["name"] != "wake-w0-2" {
+		t.Fatalf("line %v, want the search to reach wake-w0-2", arm)
+	}
+	for _, argv := range f.hcArgvs(t) {
+		if (argv[0] == "kill" || argv[0] == "rm") && len(argv) >= 2 && argv[1] == "t10" {
+			t.Fatalf("a finished child proved only by a foreign-owned record was closed: %v", argv)
+		}
+		if len(argv) >= 2 && argv[0] == "get" && argv[1] == "wake-w0-2" {
+			t.Fatalf("the suffix was fetched by name on a foreign-owned record: %v", argv)
+		}
+	}
+}
+
+// Review round 3 F2 (class suffix-search-bound): no finite cap below the
+// overflow guard; a suffix that fits the name rule is named however large the
+// index is.
+func TestWakeNameAtHasNoFiniteCap(t *testing.T) {
+	if name, ok := wakeNameAt("wake-a", 1<<20); !ok || name != "wake-a-1048577" {
+		t.Fatalf("wakeNameAt(wake-a, 1<<20) = %q, %v; want wake-a-1048577", name, ok)
+	}
+}

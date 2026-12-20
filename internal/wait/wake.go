@@ -212,7 +212,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	// records this call starts with: stopPreviousWakes and uncoveredWakeAgents
 	// drop the finished records before the arm runs, so the set is captured
 	// here, once (SOH-852 review round 2, F2).
-	recorded := wakeRecordedAddresses(storage)
+	recorded := wakeRecordedAddresses(storage, owners, caller)
 	var remaining []string
 	var stopped wakeStops
 	if add {
@@ -1006,7 +1006,7 @@ func wakeSessionTerminals(svc transport.Services) ([]transport.Terminal, bool) {
 // stopPreviousWakes or uncoveredWakeAgents drop the finished ones. An
 // unavailable store answers the empty set: no record is proved, so no
 // suffixed candidate is ever cleaned from it.
-func wakeRecordedAddresses(dir *os.Root) map[string]bool {
+func wakeRecordedAddresses(dir, owners *os.Root, caller string) map[string]bool {
 	recorded := map[string]bool{}
 	if dir == nil {
 		return recorded
@@ -1025,7 +1025,11 @@ func wakeRecordedAddresses(dir *os.Root) map[string]bool {
 		if !validWakeAddress(name) {
 			continue
 		}
-		if info, statErr := dir.Lstat(name); statErr == nil && info.Mode().IsRegular() {
+		// A record proves ownership only with its owner sidecar holding
+		// exactly the caller's address (review round 3, F1): a stale record
+		// whose address Core reused for another caller's terminal, or one
+		// without a sidecar, proves nothing.
+		if info, statErr := dir.Lstat(name); statErr == nil && info.Mode().IsRegular() && wakeOwnerSidecarMatches(owners, name, caller) {
 			recorded[name] = true
 		}
 	}
@@ -1043,9 +1047,9 @@ func wakeNameAt(base string, try int) (string, bool) {
 	if try == 0 {
 		return base, transport.ValidTerminalName(base)
 	}
-	// The terminal name limit ends the walk long before this; the bound
-	// only keeps the index from wrapping (review round 2, F3).
-	if try < 0 || try >= maxWakeSuffixTry {
+	// The terminal name limit ends the walk; this check only keeps the
+	// index from wrapping (review round 2 F3, round 3 F2: no finite cap).
+	if try < 0 || try >= math.MaxInt-1 {
 		return "", false
 	}
 	name := fmt.Sprintf("%s-%d", base, try+1)
@@ -1054,10 +1058,6 @@ func wakeNameAt(base string, try int) (string, bool) {
 	}
 	return name, true
 }
-
-// maxWakeSuffixTry bounds the suffix index so it can never overflow; the
-// native name limit ends any real search far below it.
-const maxWakeSuffixTry = 1 << 20
 
 // wakeNameFinishedOwnRecorded reports whether the session listing shows a
 // finished terminal of this name whose parent is the caller and whose
