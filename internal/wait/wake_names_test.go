@@ -14,6 +14,7 @@ package wait
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -116,7 +117,9 @@ func TestWakeNameTakenByAnotherCallerArmsTheNextFreeSuffix(t *testing.T) {
 // arms the child instead of the search answering already-armed on -10
 // (review F1, class suffix-search-bound). The held names are answered by
 // another caller's live terminals only; none of them is stopped, read or
-// written.
+// written — and no suffixed name is ever fetched by name (review round 2
+// F1): the one listing per conflict places every held name, so the cleanup
+// has no reason to read another caller's terminal.
 func TestWakeNameSearchTakesTheFreeEleventhSuffix(t *testing.T) {
 	taken := []string{"wake-w0"}
 	for i := 2; i <= 10; i++ {
@@ -128,18 +131,16 @@ func TestWakeNameSearchTakesTheFreeEleventhSuffix(t *testing.T) {
 	}
 	answers = append(answers, wakeRunNamed("t10"))
 	conn := wakeNameSeqConn(answers...)
-	// One listing per held-name check: the first ls is the plain arm's
-	// snapshot of no wakes, then every taken candidate meets another caller's
-	// live terminal; the free eleventh meets the fixture's empty default.
+	// One listing per conflict: the first ls is the plain arm's snapshot of
+	// no wakes, then every taken candidate meets another caller's live
+	// terminal; the free eleventh meets the fixture's empty default.
 	rules := []fakecli.Rule{{Argv: []string{"ls", "--json"}, Call: 1, Stdout: `{"terminals":[]}`}}
 	for i, name := range taken {
 		holder := fmt.Sprintf("t%d", 20+i)
-		record := wakeLive(holder, name, "t-other")
-		rules = append(rules,
-			fakecli.Rule{Argv: []string{"ls", "--json"}, Call: i + 2, Stdout: `{"terminals":[` + record + `]}`},
-			fakecli.Rule{Argv: []string{"get", name, "--json"}, Stdout: record})
+		rules = append(rules, fakecli.Rule{Argv: []string{"ls", "--json"}, Call: i + 2,
+			Stdout: `{"terminals":[` + wakeLive(holder, name, "t-other") + `]}`})
 	}
-	rules = append(rules, notFoundRule("wake-w0-11"))
+	rules = append(rules, notFoundRule("wake-w0"))
 	f := newWakeFixture(t, conn, []string{"w0"}, rules...)
 	code, msg, out, stderr := f.cmd(t, "w0", "--wake", "--timeout", "600000")
 	if code != 0 || msg != "" {
@@ -167,13 +168,19 @@ func TestWakeNameSearchTakesTheFreeEleventhSuffix(t *testing.T) {
 			t.Fatalf("the other caller's terminal was touched: %v", argvs)
 		}
 	}
+	for _, argv := range f.hcArgvs(t) {
+		if len(argv) >= 2 && argv[0] == "get" && strings.HasPrefix(argv[1], "wake-w0-") {
+			t.Fatalf("a suffixed name another caller holds was fetched by name: %v", argv)
+		}
+	}
 }
 
 // Review F2 (class finished-candidate-cleanup): the first arm lands on -2
 // because another caller holds the base; that child finishes while the base
-// stays held, and the plain re-arm visits the suffix candidate too — it
-// removes the finished record of the caller's own child first (get, then the
-// caller-parented Close the removal rule allows), so the wake arms again
+// stays held, and the plain re-arm visits the suffix candidate too — the
+// child was this caller's recorded wake, the conflict listing shows it
+// finished and parented by the caller, so the removal step runs (get, then
+// the caller-parented Close the removal rule allows) and the wake arms again
 // instead of the suffix staying stuck. The fake scripts Core's name table
 // after that removal: the suffix run answers free once the arm has removed
 // the finished record, which is what Core's table does when the record goes
@@ -185,17 +192,22 @@ func TestWakeFinishedSuffixRecordIsRemovedOnRearm(t *testing.T) {
 	conn := wakeNameSeqConn(wakeRPCTaken, wakeRunNamed("t10"), wakeRPCTaken, wakeRunNamed("t11"))
 	other := wakeLive("t7", "wake-w0", "t-other")
 	finished := `{"address":"t10","name":"wake-w0-2","state":"finished","parent":"t1"}`
+	// One machine listing per conflict (the snapshot, the base holder, the
+	// re-arm's): it drops the finished record, as the backend drops it from
+	// the machine-wide listing. The session listing still names the finished
+	// child — that is the proof the removal step reads — and the session
+	// read (get t1) the fixture already scripts. The suffix get serves the
+	// removal step alone: it runs only once the listing proved the child
+	// recorded and finished.
 	rules := []fakecli.Rule{
 		{Argv: []string{"ls", "--json"}, Call: 1, Stdout: `{"terminals":[]}`},
 		{Argv: []string{"ls", "--json"}, Call: 2, Stdout: `{"terminals":[` + other + `]}`},
 		{Argv: []string{"ls", "--json"}, Call: 3, Stdout: `{"terminals":[` + other + `]}`},
 		{Argv: []string{"ls", "--json"}, Call: 4, Stdout: `{"terminals":[` + other + `]}`},
+		{Argv: []string{"ls", "--label", "soho.session=sW", "--json"},
+			Stdout: `{"terminals":[` + finished + `]}`},
 		{Argv: []string{"get", "wake-w0", "--json"}, Stdout: other},
-		{Argv: []string{"get", "t10", "--json"}, Stdout: finished},
-		// The suffix candidate's removal step: nothing holds -2 in the first
-		// arm (the child is not armed yet), the finished child in the re-arm.
-		{Argv: []string{"get", "wake-w0-2", "--json"}, Call: 1, Code: 3, Stderr: wakeNotFound},
-		{Argv: []string{"get", "wake-w0-2", "--json"}, Call: 2, Stdout: finished},
+		{Argv: []string{"get", "wake-w0-2", "--json"}, Stdout: finished},
 	}
 	f := newWakeFixture(t, conn, []string{"w0"}, append(rules, hcCloseRules("t10")...)...)
 	code, msg, out, stderr := f.cmd(t, "w0", "--wake", "--timeout", "600000")
@@ -431,5 +443,109 @@ func TestWakeNameTakenWithAFailedListingStaysAlreadyArmed(t *testing.T) {
 	}
 	if runs := conn.runs(t); len(runs) != 1 {
 		t.Fatalf("runs=%v, want one run and no suffix search", runs)
+	}
+}
+
+// Review round 2 F2 (class unrecorded-finished-cleanup): the first arm runs
+// with the record store unavailable (a symlink where wakes/ must be), so it
+// arms -2 without a record; the child finishes and the store recovers as an
+// empty directory; the plain re-arm meets the finished child of the caller
+// under the same base the other caller still holds. The child carries no
+// wake record, so the cleanup proves nothing about it: it is neither
+// fetched by name, killed nor removed, and the re-arm answers already-armed
+// on the name the unrecorded child still holds (the reviewer's
+// storage-transition probe: soh852-rev-20261219T220237.unrecorded-
+// transition.log showed kill and rm for that child before the fix).
+func TestWakeUnrecordedFinishedSuffixChildIsNotRemoved(t *testing.T) {
+	conn := wakeNameSeqConn(wakeRPCTaken, wakeRunNamed("t10"), wakeRPCTaken, wakeRPCTaken)
+	other := wakeLive("t7", "wake-w0", "t-other")
+	finished := `{"address":"t10","name":"wake-w0-2","state":"finished","parent":"t1"}`
+	rules := []fakecli.Rule{
+		{Argv: []string{"get", "wake-w0", "--json"}, Call: 1, Code: 3, Stderr: wakeNotFound},
+		{Argv: []string{"get", "wake-w0", "--json"}, Call: 2, Stdout: other},
+		// The suffix get and the close rules serve the removal step alone:
+		// they stay scripted so a regression reaches them and the
+		// assertions below catch it instead of a missing-rule failure.
+		{Argv: []string{"get", "wake-w0-2", "--json"}, Stdout: finished},
+		{Argv: []string{"ls", "--json"}, Call: 1, Stdout: `{"terminals":[]}`},
+		{Argv: []string{"ls", "--json"}, Call: 2, Stdout: `{"terminals":[` + other + `]}`},
+		{Argv: []string{"ls", "--json"}, Call: 3, Stdout: `{"terminals":[` + other + `]}`},
+		{Argv: []string{"ls", "--json"}, Call: 4, Stdout: `{"terminals":[` + other + `]}`},
+		// The session listing names the caller's finished child; the record
+		// proof is what keeps the unrecorded t10 untouched.
+		{Argv: []string{"ls", "--label", "soho.session=sW", "--json"},
+			Stdout: `{"terminals":[` + finished + `]}`},
+	}
+	f := newWakeFixture(t, conn, []string{"w0"}, append(rules, hcCloseRules("t10")...)...)
+	link := filepath.Join(f.sd, "wakes")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	code, msg, out, stderr := f.cmd(t, "w0", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("first arm: code=%d msg=%q stderr=%q, want exit 0", code, msg, stderr)
+	}
+	if !strings.Contains(stderr, "wake storage unavailable") {
+		t.Fatalf("stderr=%q, want the storage-unavailable warning", stderr)
+	}
+	if arm := wakeJSON(t, out); arm["wake"] != "armed" || arm["name"] != "wake-w0-2" || arm["terminal"] != "t10" {
+		t.Fatalf("first line %v, want armed under wake-w0-2 at t10", arm)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(link, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// An unrelated wake record of this caller: the cleanup has records to
+	// prove against, so only the record proof can keep the unrecorded
+	// finished child untouched.
+	if err := os.WriteFile(filepath.Join(link, "t9"), []byte("w0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, msg, out, stderr = f.cmd(t, "w0", "--wake", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("re-arm: code=%d msg=%q stderr=%q, want exit 0", code, msg, stderr)
+	}
+	arm := wakeJSON(t, out)
+	if arm["wake"] != "already-armed" || arm["name"] != "wake-w0-2" {
+		t.Fatalf("re-arm line %v, want already-armed on wake-w0-2: the unrecorded finished child holds it and nothing may remove it", arm)
+	}
+	runs := conn.runs(t)
+	if len(runs) != 4 || runs[2]["name"] != "wake-w0" || runs[3]["name"] != "wake-w0-2" {
+		t.Fatalf("runs=%v, want base taken, -2 armed, base taken, -2 taken again", runs)
+	}
+	for _, argv := range f.hcArgvs(t) {
+		if argv[0] == "kill" || argv[0] == "rm" {
+			t.Fatalf("the unrecorded finished child was closed: %v", argv)
+		}
+		if len(argv) >= 2 && argv[0] == "get" && argv[1] == "wake-w0-2" {
+			t.Fatalf("the unrecorded finished child was fetched by name: %v", argv)
+		}
+	}
+	if argvs := wakeHcArgvsThatNames(t, f, "t7"); len(argvs) != 0 {
+		t.Fatalf("the other caller's terminal was touched: %v", argvs)
+	}
+}
+
+// Review round 2 F3 (class suffix-search-bound): the suffix index is bounded
+// before the signed overflow. wakeNameAt answers false at math.MaxInt and
+// for negative tries instead of wrapping to a negative suffix, while the
+// ordinary tries keep naming the search (control).
+func TestWakeNameAtBoundsTheSuffixIndex(t *testing.T) {
+	if name, ok := wakeNameAt("wake-a", math.MaxInt); ok {
+		t.Fatalf("wakeNameAt(wake-a, MaxInt) = %q, %v; want no name and false", name, ok)
+	}
+	if name, ok := wakeNameAt("wake-a", math.MinInt); ok {
+		t.Fatalf("wakeNameAt(wake-a, MinInt) = %q, %v; want no name and false", name, ok)
+	}
+	if name, ok := wakeNameAt("wake-a", -1); ok {
+		t.Fatalf("wakeNameAt(wake-a, -1) = %q, %v; want no name and false", name, ok)
+	}
+	if name, ok := wakeNameAt("wake-a", 0); !ok || name != "wake-a" {
+		t.Fatalf("wakeNameAt(wake-a, 0) = %q, %v; want the derived name", name, ok)
+	}
+	if name, ok := wakeNameAt("wake-a", 1); !ok || name != "wake-a-2" {
+		t.Fatalf("wakeNameAt(wake-a, 1) = %q, %v; want wake-a-2", name, ok)
 	}
 }
