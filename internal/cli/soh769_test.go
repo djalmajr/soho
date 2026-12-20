@@ -138,6 +138,15 @@ func soh769FoldRootPaths(line string, variants []string) string {
 				if next < len(line) && line[next] != '/' && line[next] != '\\' && line[next] != '"' {
 					continue // a sibling continues the root's name
 				}
+				// A root-only match consumes one trailing separator (SOH-843):
+				// "<root>/" and "<root>" fold alike whether the fixture root
+				// was spelled with a trailing separator or not, POSIX and
+				// drive roots included.
+				if next+1 < len(line) && line[next] == '/' && line[next+1] == '"' {
+					next++
+				} else if next+2 < len(line) && line[next] == '\\' && line[next+1] == '\\' && line[next+2] == '"' {
+					next += 2
+				}
 				b.WriteString("$ROOT")
 				path = true
 				i = next
@@ -411,6 +420,31 @@ func TestSoh769NormalizeFoldsWindowsSeparators(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := soh769Normalize(t, root, tc.in); got != tc.want {
 				t.Fatalf("normalized=%s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSoh769NormalizeRootTrailingSeparator is the SOH-843 guard: a root
+// spelled with or without a trailing separator folds the root alone, with
+// or without the separator, to the same $ROOT, for a POSIX root, a C:\
+// drive root and a C:/ drive root; a child path keeps its separator.
+func TestSoh769NormalizeRootTrailingSeparator(t *testing.T) {
+	for _, tc := range []struct{ name, root, in, want string }{
+		{"posix root with separator, line with separator", "/tmp/root/", `{"r":"/tmp/root/"}`, `{"r":"$ROOT"}`},
+		{"posix root with separator, line without", "/tmp/root/", `{"r":"/tmp/root"}`, `{"r":"$ROOT"}`},
+		{"posix root without separator, line with separator", "/tmp/root", `{"r":"/tmp/root/"}`, `{"r":"$ROOT"}`},
+		{"posix root without separator, line without", "/tmp/root", `{"r":"/tmp/root"}`, `{"r":"$ROOT"}`},
+		{"posix child path keeps its separator", "/tmp/root/", `{"r":"/tmp/root/a.md"}`, `{"r":"$ROOT/a.md"}`},
+		{"backslash drive root alone, escaped separator", `C:\`, `{"r":"C:\\"}`, `{"r":"$ROOT"}`},
+		{"backslash drive root alone, no separator", `C:\`, `{"r":"C:"}`, `{"r":"$ROOT"}`},
+		{"slash drive root alone, separator", "C:/", `{"r":"C:/"}`, `{"r":"$ROOT"}`},
+		{"slash drive root alone, no separator", "C:/", `{"r":"C:"}`, `{"r":"$ROOT"}`},
+		{"drive child path", `C:\`, `{"r":"C:\\a\\b.md"}`, `{"r":"$ROOT/a/b.md"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := soh769FoldRootPaths(tc.in, soh769RootVariants(tc.root)); got != tc.want {
+				t.Fatalf("root %q: folded %s, want %s", tc.root, got, tc.want)
 			}
 		})
 	}
