@@ -77,7 +77,7 @@ func TestDJA659HistoryLifetime(t *testing.T) {
 			if code != 3 || out != "" {
 				t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
 			}
-			generic := "soho: agent 'old' is not in this skill's roster (spawn it first, or pass a name you spawned)\n"
+			generic := "soho: agent 'old' is not in this skill's roster (spawn it first, or pass a name you spawned)" + "; " + releaseCwdRuleWant(f.root) + "\n"
 			if want == "" && stderr != generic {
 				t.Fatalf("invalidated hint: %q", stderr)
 			}
@@ -148,7 +148,7 @@ func TestDJA659HistoryHostileMetadata(t *testing.T) {
 				if !strings.Contains(stderr, "renamed to 'worker'") {
 					t.Fatalf("valid hint missing: %q", stderr)
 				}
-			} else if stderr != "soho: agent 'old' is not in this skill's roster (spawn it first, or pass a name you spawned)\n" {
+			} else if stderr != "soho: agent 'old' is not in this skill's roster (spawn it first, or pass a name you spawned)"+"; "+releaseCwdRuleWant(f.root)+"\n" {
 				t.Fatalf("hostile hint: %q", stderr)
 			}
 			calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))

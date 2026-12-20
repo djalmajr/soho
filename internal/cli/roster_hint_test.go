@@ -41,7 +41,7 @@ func TestDispatchInvalidNameReason(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 			code, _, stderr := f.run(t, tc.name, f.brief, "--no-wait")
-			want := "soho: agent '" + tc.name + "' is not in this skill's roster (spawn it first, or pass a name you spawned)" + tc.reason + "\n"
+			want := "soho: agent '" + tc.name + "' is not in this skill's roster (spawn it first, or pass a name you spawned)" + tc.reason + "; " + releaseCwdRuleWant(f.root) + "\n"
 			if code != 3 || stderr != want {
 				t.Fatalf("dispatch: code=%d stderr=%q want 3 %q", code, stderr, want)
 			}
