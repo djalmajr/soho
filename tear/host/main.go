@@ -779,17 +779,18 @@ func sortedKeys(m map[string]int) []string {
 
 // closeTrial stops every process this trial started that it still holds
 // unreaped — by identity, the held exec.Cmd — and ends every wake child the
-// fake core still reports live and every finished record's exiting supervisor
-// (both by their verified identity, the supervisor's lock), then forgets the
-// trial: the next open builds a fresh one. A process already reaped is never
-// signalled: its PID may belong to another process by now.
+// fake core still reports live and every finished record's exiting
+// supervisor (both by the identity their supervisor leaves under its lock —
+// the lock plus the start identity the holder wrote there, SOH-874), then
+// forgets the trial: the next open builds a fresh one. A process already
+// reaped is never signalled: its PID may belong to another process by now.
 // On the fallback path (no fake hc, or its kill failing) close signals only
 // proven identities and then waits, bounded, for the signalled processes to
 // leave: a pid no proof stands behind is never signalled — it may belong to
 // another process now — and the leftover is reported in close's result (and
 // on stderr), never silently ignored. On Unix the proof is the supervisor's
-// lock and the signal ends the supervisor's whole process group; Windows
-// keeps its baseline bare-pid fallback until SOH-848.
+// identity under its lock and one signal ends its whole process group;
+// Windows keeps its baseline bare-pid fallback until SOH-848.
 func (h *host) closeTrial() []leftover {
 	t := h.trial
 	if t == nil {
@@ -820,19 +821,15 @@ func (h *host) closeTrial() []leftover {
 		if rec.State != "live" {
 			// A finished record's child is gone, but its supervisor may still
 			// be exiting (SOH-853): signal it only by verified identity — the
-			// lock it holds for its whole life, which a reused pid cannot
-			// answer for — and wait, bounded, for it to leave. On Windows no
-			// such identity exists (the sidecar pid does not survive PID
-			// reuse, review F1), so supervisorLockHeld fails closed there and
-			// the finished record's supervisor is never signalled until SOH-848
-			// binds it to the process generation. A record with no verified
-			// supervisor (no lock: written without one, a cleaned core) is
-			// never signalled either: its sidecar pid may belong to another
-			// process now.
-			if supPid > 0 && supervisorLockHeld(t.coreDir, rec.Name) {
-				signalRecordedPid(supPid)
-				waitPidsGone([]int{supPid}, closeExitWait)
-			}
+			// identity its supervisor left under the lock it holds (SOH-874
+			// binds that identity to the lock holder) — and wait, bounded, for
+			// it to leave. A supervisor no proof stands behind is never
+			// signalled either: its sidecar pid may belong to another process
+			// now — and while it runs it is reported as the record's leftover
+			// instead of being silently skipped (SOH-874 review follow-up).
+			// Windows keeps its baseline (the signal function fails closed
+			// there until SOH-848).
+			leftovers = append(leftovers, signalFinishedSupervisor(t.coreDir, rec.Name, supPid)...)
 			continue
 		}
 		// A trial whose last action armed a wake can close while the child's
@@ -848,11 +845,12 @@ func (h *host) closeTrial() []leftover {
 				}
 			}
 		}
-		// The fallback signal is bound to the target's identity (SOH-864):
-		// the platform decides how — on Unix the supervisor's lock proves the
-		// supervisor and one signal ends its whole process group, the child
-		// included; without the proof nothing is signalled and the leftover
-		// is reported, never silently ignored.
+		// The fallback signal is bound to the target's identity (SOH-864,
+		// bound to the lock holder in SOH-874): the platform decides how — on
+		// Unix the supervisor's identity under its lock proves the supervisor
+		// and one signal ends its whole process group, the child included;
+		// without the proof nothing is signalled and the leftover is reported,
+		// never silently ignored.
 		leftovers = append(leftovers, signalLiveRecord(t.coreDir, rec.Name, pid, supPid)...)
 	}
 	h.trial = nil
