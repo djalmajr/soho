@@ -13,8 +13,9 @@ import (
 
 // TestConsumerDefaultsMatchTheConsumerReads pins the SOH-844 defaults table
 // to the fallback every consumer passes when it reads the key (review F1): it
-// parses the production sources under internal/ and finds each
-// Cfg(<ctx>, "<key>", "<fallback>", <env>) call for a table key, so a
+// parses the production sources under internal/ and finds every call that
+// passes a table key followed by a string literal (core.Cfg and any wrapper
+// that forwards a fallback, such as setup's cfgEntry), so a
 // consumer whose literal changes (or a new consumer with another literal)
 // fails here without anyone updating a copied list. Every table key but
 // review_reach (read through ctx.Entries, absent = on; pinned by its own
@@ -36,35 +37,28 @@ func TestConsumerDefaultsMatchTheConsumerReads(t *testing.T) {
 		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
-			if !ok || len(call.Args) != 4 {
+			if !ok {
 				return true
 			}
-			switch fn := call.Fun.(type) {
-			case *ast.Ident:
-				if fn.Name != "Cfg" {
-					return true
+			// Any call that passes a table key followed by a string
+			// literal is a read with a fallback (core.Cfg) or a wrapper
+			// that forwards one (setup's cfgEntry): review round 2 F1.
+			for i := 0; i+1 < len(call.Args); i++ {
+				keyLit, ok1 := call.Args[i].(*ast.BasicLit)
+				defLit, ok2 := call.Args[i+1].(*ast.BasicLit)
+				if !ok1 || !ok2 || keyLit.Kind != token.STRING || defLit.Kind != token.STRING {
+					continue
 				}
-			case *ast.SelectorExpr:
-				if fn.Sel.Name != "Cfg" {
-					return true
+				key, _ := strconv.Unquote(keyLit.Value)
+				fallback, _ := strconv.Unquote(defLit.Value)
+				def, inTable := ConfigDefaultFor(key)
+				if !inTable {
+					continue
 				}
-			default:
-				return true
-			}
-			keyLit, ok1 := call.Args[1].(*ast.BasicLit)
-			defLit, ok2 := call.Args[2].(*ast.BasicLit)
-			if !ok1 || !ok2 || keyLit.Kind != token.STRING || defLit.Kind != token.STRING {
-				return true
-			}
-			key, _ := strconv.Unquote(keyLit.Value)
-			fallback, _ := strconv.Unquote(defLit.Value)
-			def, inTable := ConfigDefaultFor(key)
-			if !inTable {
-				return true
-			}
-			seen[key]++
-			if fallback != def {
-				t.Errorf("%s: consumer reads %s with fallback %q, the table says %q", fset.Position(call.Pos()), key, fallback, def)
+				seen[key]++
+				if fallback != def {
+					t.Errorf("%s: a call passes %s with fallback %q, the table says %q", fset.Position(call.Pos()), key, fallback, def)
+				}
 			}
 			return true
 		})
