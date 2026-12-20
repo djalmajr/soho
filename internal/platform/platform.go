@@ -24,6 +24,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/skills"
 )
 
@@ -249,7 +250,14 @@ func runGit(env Env, cwd string, args ...string) (string, int) {
 	}
 	cmd := exec.Command(git, args...)
 	cmd.Dir = cwd
-	cmd.Env = env.List()
+	// SOH-879: every repository-root probe runs through here, so the scrub
+	// lives inside runGit: an inherited GIT_DIR, GIT_WORK_TREE,
+	// GIT_CONFIG_PARAMETERS or GIT_CEILING_DIRECTORIES cannot move
+	// ProjectRoot/StateProjectRoot — and every state path they feed, up to
+	// core.StateRoot writing a .gitignore rule — into the caller's
+	// repository, and an inherited GIT_TRACE cannot make Git write trace
+	// output to a caller-chosen file (gitenv).
+	cmd.Env = gitenv.ScrubList(env.List())
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = io.Discard
