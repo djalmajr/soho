@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/agentexec"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
@@ -1673,7 +1674,11 @@ func StateRoot(ctx *Config, env platform.Env, cwd string) string {
 	// must stay side-effect free there, so the append is skipped for a state
 	// path inside the skill; StateRoot still returns the path.
 	if rel != "" && !Nowrite(env) && StatePathInSkill(env, dir) == "" {
-		result := platform.RunCli("git", []string{"-C", root, "rev-parse", "--is-inside-work-tree"}, platform.RunOptions{Env: env, Cwd: root})
+		// SOH-879 F1: the follow-up probes run with the scrubbed environment
+		// like the root probe: an inherited GIT_WORK_TREE, GIT_DIR, config
+		// injection or trace variable must not answer for the caller's
+		// repository or write trace output to its file.
+		result := platform.RunCli("git", []string{"-C", root, "rev-parse", "--is-inside-work-tree"}, platform.RunOptions{Env: gitenv.Scrub(env), Cwd: root})
 		if result.Status != nil && *result.Status == 0 && GitignoreNeeds(root, rel, env) {
 			file := filepath.Join(root, ".gitignore")
 			text, err := platform.ReadTextFile(file)
@@ -1700,7 +1705,10 @@ func StateRoot(ctx *Config, env platform.Env, cwd string) string {
 }
 
 func GitignoreNeeds(root, rel string, env platform.Env) bool {
-	result := platform.RunCli("git", []string{"-C", root, "check-ignore", "-q", rel}, platform.RunOptions{Env: env, Cwd: root, TimeoutMs: 30_000})
+	// SOH-879 F1: scrubbed like StateRoot's gate — an inherited
+	// GIT_WORK_TREE/GIT_DIR would answer the check for the caller's other
+	// repository and skip this repository's ignore rule.
+	result := platform.RunCli("git", []string{"-C", root, "check-ignore", "-q", rel}, platform.RunOptions{Env: gitenv.Scrub(env), Cwd: root, TimeoutMs: 30_000})
 	if result.Status == nil || *result.Status != 1 {
 		return false
 	}

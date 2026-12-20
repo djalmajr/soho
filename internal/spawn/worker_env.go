@@ -35,36 +35,20 @@ const (
 	workerEnvLegacyWarn = "spawn: worker.env is not applied on the legacy transport"
 )
 
-// gitLocalEnvVars are the repository-local Git environment variables Git
-// itself lists in `git rev-parse --local-env-vars` (read from git 2.56.1 on
-// this host; the list is hard-coded so the probe never asks a possibly
-// redirected Git for it). gitDiscoveryEnvVars adds the two discovery guards
-// the redirect class also carries: a ceiling directory or a discovery opt-out
-// in the caller's environment would move or stop the top-level probe away
-// from the worker's cwd (SOH-860 F4).
-var (
-	gitLocalEnvVars = []string{
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
-		"GIT_CONFIG",
-		"GIT_CONFIG_PARAMETERS",
-		"GIT_CONFIG_COUNT",
-		"GIT_OBJECT_DIRECTORY",
-		"GIT_DIR",
-		"GIT_WORK_TREE",
-		"GIT_IMPLICIT_WORK_TREE",
-		"GIT_GRAFT_FILE",
-		"GIT_INDEX_FILE",
-		"GIT_NO_REPLACE_OBJECTS",
-		"GIT_REPLACE_REF_BASE",
-		"GIT_PREFIX",
-		"GIT_SHALLOW_FILE",
-		"GIT_COMMON_DIR",
-	}
-	gitDiscoveryEnvVars = []string{
-		"GIT_CEILING_DIRECTORIES",
-		"GIT_DISCOVERY_ACROSS_FILESYSTEM",
-	}
-)
+// The SOH-860/SOH-866 scrub lists lived here until SOH-879 moved them to
+// internal/gitenv, shared by every Git probe in the product: the
+// repository-local Git environment variables Git itself lists in
+// `git rev-parse --local-env-vars` (git 2.56.1 on this host; the list is
+// hard-coded so the probe never asks a possibly redirected Git for it)
+// plus the two discovery guards the redirect class also carries — a
+// ceiling directory or a discovery opt-out in the caller's environment
+// would move or stop the top-level probe away from the worker's cwd
+// (SOH-860 F4). gitenv.Scrub adds the trace family, so an inherited
+// GIT_TRACE pointing at a file cannot make a probe write trace output,
+// and spawn scrubs through scrubbedGitEnv (git_env.go), which delegates
+// to it; the gitLocalEnvVars and gitDiscoveryEnvVars aliases the
+// SOH-866 tests name live there too, reading the lists from gitenv.
+// workerRepoRoot runs Git with that scrubbed environment.
 
 // workerEnvEntry is one resolved family member: key is the loader's stored
 // (normalized) key core.Cfg reads the value through, name is the NAME the
