@@ -224,6 +224,9 @@ func CmdSessionClear(argv []string, ctx *Config, env platform.Env, cwd string) {
 		}
 		return
 	}
+	if refusal := WorkerEnvSpellingRefusal(key); refusal != "" {
+		platform.Die("session clear: "+refusal, 2)
+	}
 	if !ConfigKeyOk(key) {
 		platform.Die("session clear: unknown key '"+key+"'", 2)
 	}

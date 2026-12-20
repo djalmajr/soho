@@ -586,7 +586,10 @@ func WorkerEnvSpellingRefusal(rawKey string) string {
 	// The stored spelling (worker_env_<NAME>) and any other separator that
 	// folds into the family (worker-env.<NAME>) resolve here: NormalizeKey
 	// is the one folding rule, the same the loader applies to file keys.
-	if !strings.HasPrefix(NormalizeKey(rawKey), "worker_env_") {
+	// Case is folded too (SOH-870 review F1): WORKER_ENV_FOO is no family
+	// member for the loader, but whoever types it means the family, and the
+	// refusal that names the spelling also keeps its value out of the JSON.
+	if !strings.HasPrefix(strings.ToLower(NormalizeKey(rawKey)), "worker_env_") {
 		return ""
 	}
 	return WorkerEnvKeyRefusal(rawKey)
@@ -2562,6 +2565,9 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 	}
 	if key == "" {
 		platform.Die("usage: config unset <key> [--project|--user] (default --project)", 2)
+	}
+	if refusal := WorkerEnvSpellingRefusal(key); refusal != "" {
+		platform.Die("config unset: "+refusal, 2)
 	}
 	if !ConfigKeyOk(key) {
 		platform.Die("config unset: unknown key '"+key+"'", 2)

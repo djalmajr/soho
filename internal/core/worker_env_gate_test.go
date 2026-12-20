@@ -29,7 +29,7 @@ const spellingRefusalSuffix = " is not a worker.env key; the family is spelled w
 func TestWorkerEnvConfigSetRefusesStoredSpelling(t *testing.T) {
 	// Mutations: dropping the spelling gate lets each key fall through to
 	// the unknown-key refusal, which prints "unknown key '<key>'" instead.
-	for _, key := range []string{"worker_env_FOO", "worker-env.FOO", "worker_env_PATH", "worker-env.PATH", "worker_env_foo", "worker_env_", "worker.env_FOO", "worker-env._X9"} {
+	for _, key := range []string{"worker_env_FOO", "worker-env.FOO", "worker_env_PATH", "worker-env.PATH", "worker_env_foo", "worker_env_", "worker.env_FOO", "worker-env._X9", "WORKER_ENV_FOO", "Worker_env_FOO", "worker_ENV_FOO", "Worker.Env.FOO"} {
 		t.Run(key, func(t *testing.T) {
 			env, repo := fixture(t)
 			ctx := LoadConfig(env, repo)
@@ -60,7 +60,7 @@ func TestWorkerEnvConfigSetRefusesStoredSpelling(t *testing.T) {
 func TestWorkerEnvConfigSetStoredSpellingRefusalStaysValueFreeInDryRunJSON(t *testing.T) {
 	// Mutations: keeping plan.Value on the refused plan puts the secret back
 	// into the JSON object at CmdConfigSet.
-	for _, key := range []string{"worker_env_FOO", "worker-env.FOO", "worker_env_PATH"} {
+	for _, key := range []string{"worker_env_FOO", "worker-env.FOO", "worker_env_PATH", "WORKER_ENV_FOO", "worker_ENV_FOO"} {
 		t.Run(key, func(t *testing.T) {
 			env, repo := fixture(t)
 			ctx := LoadConfig(env, repo)
@@ -154,9 +154,8 @@ func TestWorkerEnvConfigSetKeepsTheFamilyAndOtherKeys(t *testing.T) {
 // the unknown-key message; the gate fires on keys that normalize into the
 // family, not on lookalikes.
 func TestWorkerEnvConfigSetKeepsNearMissKeysOnTheUnknownKeyMessage(t *testing.T) {
-	// Mutations: a gate that fires on every non-family key, or that folds
-	// case, changes one of these messages into the family refusal.
-	for _, key := range []string{"worker-env", "worker_envX_FOO", "my_worker_env_FOO", "WORKER_ENV_FOO", "worker.env"} {
+	// Mutations: a gate that fires on every non-family key changes one of these messages into the family refusal.
+	for _, key := range []string{"worker-env", "worker_envX_FOO", "my_worker_env_FOO", "worker.env"} {
 		t.Run(key, func(t *testing.T) {
 			env, repo := fixture(t)
 			ctx := LoadConfig(env, repo)
@@ -166,6 +165,32 @@ func TestWorkerEnvConfigSetKeepsNearMissKeysOnTheUnknownKeyMessage(t *testing.T)
 				CmdConfigSet([]string{key, secret}, &ctx, env, repo)
 			}); code != 2 || msg != want {
 				t.Fatalf("set exit/message = (%d, %q), want (2, %q)", code, msg, want)
+			}
+		})
+	}
+}
+
+// TestWorkerEnvUnsetAndClearRefuseStoredSpelling (SOH-870 review F2): config
+// unset and session clear meet the same spelling gate as the setters, ahead
+// of the key gate: exit 2 and the family message, never "unknown key".
+func TestWorkerEnvUnsetAndClearRefuseStoredSpelling(t *testing.T) {
+	// Mutations: dropping either gate lets the key reach ConfigKeyOk, which
+	// refuses it with "unknown key" instead of the family message.
+	for _, key := range []string{"worker_env_FOO", "worker-env.FOO", "WORKER_ENV_FOO"} {
+		t.Run(key, func(t *testing.T) {
+			env, repo := fixture(t)
+			want := "config unset: " + key + spellingRefusalSuffix
+			if code, msg := panelExit(t, func() {
+				CmdConfigUnset([]string{key}, env, repo)
+			}); code != 2 || msg != want {
+				t.Fatalf("config unset exit/message = (%d, %q), want (2, %q)", code, msg, want)
+			}
+			ctx := LoadConfig(env, repo)
+			want = "session clear: " + key + spellingRefusalSuffix
+			if code, msg := panelExit(t, func() {
+				CmdSessionClear([]string{key}, &ctx, env, repo)
+			}); code != 2 || msg != want {
+				t.Fatalf("session clear exit/message = (%d, %q), want (2, %q)", code, msg, want)
 			}
 		})
 	}
