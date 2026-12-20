@@ -292,15 +292,14 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
 
 	sd := core.StateDirPath(ctx, env, cwd)
-	if releaseStateDirMissing(sd) {
-		// SOH-854 F2: refuse at once, before the roster is read and before
-		// anything is removed. A state dir a concurrent spawn creates after
-		// this check belongs to that spawn: it appends its row under the
-		// lifecycle lock, and this release never reads that roster nor
-		// removes a row it did not lock. The check used to gate only the
-		// lock, leaving a spawn's append between check and roster read able
-		// to reach RosterRemove without the lock.
-		releaseNotInRosterRefusal(agent, hcMode, sd, ctx, env, cwd)
+	missing := releaseStateDirMissing(sd)
+	// SOH-854 round 2 F3: the reopen identity guard runs before the
+	// missing-state refusal — a state dir gone after preflight is a roster change.
+	if hcMode && expected.row != "" && missing {
+		platform.Die("reopen: worker roster changed after preflight; retry", 4)
+	}
+	if missing { // SOH-854 F2: refuse at once, before the roster is read and before anything is removed.
+		releaseNotInRosterRefusal(agent, hcMode, sd, ctx, env, cwd, nil)
 	}
 	if hcMode && !core.WorkerLifecycleHeld(sd, agent) {
 		unlock, err := workerLifecycleLock(sd, agent)
@@ -314,10 +313,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		platform.Die("reopen: worker roster changed after preflight; retry", 4)
 	}
 	if line == "" {
-		if closePane && releaseOrphan(agent, force, ctx, env, cwd, svc) {
+		snapshot := releaseCloseSnapshot(ctx, env, hcMode, closePane)
+		if closePane && releaseOrphan(agent, force, ctx, env, cwd, svc, snapshot...) {
 			return 0
 		}
-		releaseNotInRosterRefusal(agent, hcMode, sd, ctx, env, cwd)
+		releaseNotInRosterRefusal(agent, hcMode, sd, ctx, env, cwd, snapshot)
 	}
 	fields := strings.Split(line, "\t")
 	field := func(index int) string {
@@ -618,9 +618,9 @@ func releaseEndedInProviderError(sd, agent, state string, ctx *core.Config, env 
 // unqueryable one is refused with 10 unless --force is passed. A failed pane
 // close exits 4 and keeps the registry row: the pane is still open, and the
 // release must not claim otherwise.
-func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, cwd string, svc transport.Services) bool {
+func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, cwd string, svc transport.Services, snapshot ...releaseOrphanSnapshot) bool {
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
-	orphan, ok := core.FindOrphan(name, ctx, env, cwd)
+	orphan, ok := releaseOrphanLookup(name, hcMode, ctx, env, cwd, svc, snapshot)
 	if !ok {
 		return false
 	}
@@ -1318,12 +1318,53 @@ func releaseDirectoryCohorts(sd, agent, wdir string) []string {
 // missing-state fast path and the empty-roster path: the usual not-found
 // message naming the state dir the cwd resolved, the wait roster hint's one
 // cause, and the SOH-854 cwd-rule tail over the listing that hint already
-// took (SOH-854 F3: one terminal list per refusal, never a second). It never
-// returns: the refusal dies with the usual not-found code 3.
-func releaseNotInRosterRefusal(agent string, hcMode bool, sd string, ctx *core.Config, env platform.Env, cwd string) {
+// took (SOH-854 F3: one terminal list per refusal, never a second). The hc
+// --close path hands it the one snapshot its orphan lookup already spent
+// (SOH-854 round 2 F1): the hint then reads that listing instead of spending
+// its own, so a hanging Core bounds the whole refusal at one budget. It
+// never returns: the refusal dies with the usual not-found code 3.
+func releaseNotInRosterRefusal(agent string, hcMode bool, sd string, ctx *core.Config, env platform.Env, cwd string, snapshot []releaseOrphanSnapshot) {
 	message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
-	hint, terminals := waitpkg.RosterRefusalHintWithListing(agent, ctx, env, cwd)
+	hint, terminals := "", []transport.Terminal(nil)
+	if len(snapshot) > 0 {
+		hint, terminals = waitpkg.RosterRefusalHintFromListing(agent, ctx, env, cwd, snapshot[0].terminals)
+	} else {
+		hint, terminals = waitpkg.RosterRefusalHintWithListing(agent, ctx, env, cwd)
+	}
 	core.DieFriction(message+hint+releaseForeignCwdHint(agent, hcMode, terminals, ctx, env, cwd), 3, frictionLogPath, "release")
+}
+
+// releaseOrphanSnapshot is the one bounded terminal listing the hc --close
+// orphan path takes up front and shares with the not-in-roster refusal built
+// on its miss (SOH-854 round 2 F1): the lookup's single listing and the
+// hint's read of it spend one 1500 ms budget together, where the lookup's
+// two session listings plus the hint's own listing spent three under a
+// hanging Core.
+type releaseOrphanSnapshot struct {
+	terminals []transport.Terminal
+}
+
+// releaseCloseSnapshot takes that one listing for the hc --close path: the
+// session-scoped list core.FindOrphan's two session reads collapse into.
+// Other transports and plain releases take no snapshot and keep their own
+// lookups; a listing that times out stays in the snapshot as nil, and the
+// refusal still spends no second list.
+func releaseCloseSnapshot(ctx *core.Config, env platform.Env, hcMode, closePane bool) []releaseOrphanSnapshot {
+	if !hcMode || !closePane {
+		return nil
+	}
+	terminals, _ := waitpkg.RosterRefusalSnapshotTerminals(ctx, env)
+	return []releaseOrphanSnapshot{{terminals: terminals}}
+}
+
+// releaseOrphanLookup is releaseOrphan's orphan lookup: the snapshot's
+// single listing when the --close caller spent one, core.FindOrphan's own
+// two session listings otherwise (gc and every caller without a snapshot).
+func releaseOrphanLookup(name string, hcMode bool, ctx *core.Config, env platform.Env, cwd string, svc transport.Services, snapshot []releaseOrphanSnapshot) (core.Orphan, bool) {
+	if hcMode && len(snapshot) > 0 {
+		return core.FindOrphanInSnapshot(name, ctx, env, cwd, svc.Runtime.Caller(), snapshot[0].terminals)
+	}
+	return core.FindOrphan(name, ctx, env, cwd)
 }
 
 // releaseCanonicalDir is the directory comparison the settle half made
@@ -1354,7 +1395,10 @@ func releaseStateDirExists(sd string) bool {
 // read it used to be followed by — the window a concurrent spawn's append
 // could reach without the lifecycle lock. The production value stats the
 // directory; the refusal consults the seam once and refuses at once when it
-// reports missing, reading no roster and removing nothing.
+// reports missing, reading no roster and removing nothing. A state dir a
+// concurrent spawn creates after the check belongs to that spawn: it appends
+// its row under the lifecycle lock, and the refusal never reads that roster
+// nor removes a row it did not lock.
 var releaseStateDirMissing = func(sd string) bool { return !releaseStateDirExists(sd) }
 
 // releaseForeignCwdHint is the SOH-854 tail of the not-in-roster refusal.
@@ -1369,13 +1413,17 @@ var releaseStateDirMissing = func(sd string) bool { return !releaseStateDirExist
 // wait hint already took, so a hanging transport bounds the refusal at a
 // single timeout. Nothing is looked up or released through another project's
 // state, and the tail never closes, signals or types into a terminal. An
-// invalid name keeps the existing invalid-name reason alone: that
+// invalid name ends with the cwd rule too — every not-found refusal carries
+// it (SOH-854 round 2 F2) — but not the spawning-project advice: that
 // spawn-never-opened-it answer and a run-it-elsewhere advice contradict.
 func releaseForeignCwdHint(agent string, hcMode bool, terminals []transport.Terminal, ctx *core.Config, env platform.Env, cwd string) string {
-	if !waitpkg.ValidAgentName(agent) {
-		return ""
-	}
 	rule := "; soho resolves the session from the current directory"
+	if !waitpkg.ValidAgentName(agent) {
+		// SOH-854 round 2 F2: the invalid-name refusal keeps its reason and
+		// gains the rule alone — no project spawned the name, so the
+		// spawning-project advice stays out.
+		return rule
+	}
 	if hcMode {
 		if pane, wdir, ok := releaseLiveChildTerminal(agent, env.Get("HC_TERMINAL_ID"), terminals); ok &&
 			!waitpkg.ReleasedPaneRegistered(agent, pane, ctx, env, cwd) {

@@ -2743,11 +2743,11 @@ func RosterRefusalHintWithListing(name string, ctx *core.Config, env platform.En
 	if caller == "" {
 		return "", nil
 	}
-	reply := backend.New(env).Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{Timeout: rosterNameLookupTimeout})
-	if reply.Err != nil || !reply.Valid {
+	terminals, listed := rosterTerminalsList(ctx, env, transport.Scope{All: true})
+	if !listed {
 		return "", nil
 	}
-	return releasedChildReason(name, ctx, env, cwd, caller, reply.Value), reply.Value
+	return releasedChildReason(name, ctx, env, cwd, caller, terminals), terminals
 }
 
 // invalidAgentNameReason names why spawn never opened an invalid name. The
@@ -3041,4 +3041,48 @@ func backgroundTaskSnippet(text string, loc []int) string {
 // identity source settledCitationRoot and the evidence audit share.
 func settledReportPointer(sd, agent string) *jsonjs.Object {
 	return taskreport.ReadTaskReportPointer(sd, agent)
+}
+
+// rosterTerminalsList is the one bounded terminal listing a roster refusal
+// spends (SOH-854 F3: one 1500 ms budget per refusal): Scope.All is the
+// machine listing RosterRefusalHintWithListing reads; the caller's session is
+// the release --close orphan snapshot the not-in-roster refusal built on the
+// lookup's miss shares (SOH-854 round 2 F1). Reported false when the
+// transport does not answer within the budget; the listing is then nil and no
+// hint is built on it, exactly as an unreachable Core left the hint empty.
+func rosterTerminalsList(ctx *core.Config, env platform.Env, scope transport.Scope) ([]transport.Terminal, bool) {
+	reply := backend.New(env).Runtime.List(context.Background(), scope, transport.Call{Timeout: rosterNameLookupTimeout})
+	if reply.Err != nil || !reply.Valid {
+		return nil, false
+	}
+	return reply.Value, true
+}
+
+// RosterRefusalSnapshotTerminals is the one bounded session-scoped terminal
+// listing the release --close orphan path takes up front (SOH-854 round 2
+// F1): the single list core.FindOrphan's two session reads collapse into,
+// shared with the refusal built on the lookup's miss so a hanging Core
+// bounds the whole refusal at this one budget. Reported false when the
+// transport does not answer within the budget; the listing is then nil.
+func RosterRefusalSnapshotTerminals(ctx *core.Config, env platform.Env) ([]transport.Terminal, bool) {
+	return rosterTerminalsList(ctx, env, transport.Scope{})
+}
+
+// RosterRefusalHintFromListing is RosterRefusalHintWithListing over a
+// listing the caller already took — the release --close snapshot above — and
+// spends no listing of its own: the same cause text, the same order of the
+// checks, and a nil listing reads as no hint exactly as an unreachable Core
+// does there.
+func RosterRefusalHintFromListing(name string, ctx *core.Config, env platform.Env, cwd string, terminals []transport.Terminal) (string, []transport.Terminal) {
+	if reason := invalidAgentNameReason(name); reason != "" {
+		return reason, nil
+	}
+	if core.TransportMode(ctx, env) != "hc" {
+		return "", nil
+	}
+	caller := env.Get("HC_TERMINAL_ID")
+	if caller == "" {
+		return "", nil
+	}
+	return releasedChildReason(name, ctx, env, cwd, caller, terminals), terminals
 }

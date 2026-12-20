@@ -305,3 +305,32 @@ func FindOrphan(name string, ctx *Config, env platform.Env, cwd string) (Orphan,
 	}
 	return Orphan{}, false
 }
+
+// FindOrphanInSnapshot reports the orphan named exactly name in a terminal
+// listing the caller already took: the one bounded session-scoped snapshot
+// the release --close path shares with its not-in-roster refusal (SOH-854
+// round 2 F1), collapsing FindOrphan's two session reads — the session's
+// agent list and its workspace pane list — into that single listing. The
+// listing is the caller's session already (hc's ls --label filter), so
+// every terminal it returns is a workspace pane and an agent candidate,
+// the same two sets FindOrphan's reads produced, and the classification is
+// classifyOrphans' over them: the caller's own pane is never an orphan. It
+// lists nothing; a nil listing — a timed-out or failed snapshot — finds no
+// orphan, as Orphans reads a failed session list.
+func FindOrphanInSnapshot(name string, ctx *Config, env platform.Env, cwd string, caller transport.Caller, terminals []transport.Terminal) (Orphan, bool) {
+	if caller.WorkspaceID == "" {
+		return Orphan{}, false
+	}
+	workspacePanes := map[string]bool{}
+	live := make([]transport.Terminal, 0, len(terminals))
+	for _, terminal := range terminals {
+		workspacePanes[terminal.PaneID] = true
+		live = append(live, terminal)
+	}
+	for _, orphan := range classifyOrphans(ctx, env, cwd, orphanAgentRows(live), workspacePanes, caller.PaneID) {
+		if orphan.Name == name {
+			return orphan, true
+		}
+	}
+	return Orphan{}, false
+}

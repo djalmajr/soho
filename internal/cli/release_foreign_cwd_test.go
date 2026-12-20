@@ -23,6 +23,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 const foreignCwdCaller = `{"address":"t1","state":"live","labels":{"soho.session":"sX"}}`
@@ -203,24 +204,47 @@ func TestReleaseForeignCwdRefusalNamesStateDirAndCwdRule(t *testing.T) {
 	}
 }
 
-// [E1b] An invalid name keeps the invalid-name reason alone: the
-// spawn-never-opened-it answer and a run-it-elsewhere advice contradict, so
-// the foreign-cwd tail stays out even with the state missing.
-func TestReleaseForeignCwdInvalidNameKeepsOnlyNameReason(t *testing.T) {
-	f := newForeignCwdFixture(t, []fakecli.Rule{
-		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
-	})
-	t.Chdir(f.foreign)
-	code, _, stderr := f.run(t, "Worker")
-	want := "soho: agent 'Worker' is not in the roster (state dir: " + f.sdB +
-		"); 'Worker' is not a valid agent name (must start with a lowercase letter), so spawn never opened it\n"
-	if code != 3 || stderr != want {
-		t.Fatalf("code=%d stderr=%q; want 3 %q", code, stderr, want)
+// [E1b] SOH-854 round 2 F2, adapted from the review probe
+// TestReviewRound2InvalidNameNeedsCwdRule: an invalid name keeps its
+// invalid-name reason and ends with the cwd rule too — every not-found
+// refusal carries it — but not the spawning-project advice: spawn never
+// opened the name, so no project spawned it.
+func TestReleaseForeignCwdInvalidNameEndsWithCwdRule(t *testing.T) {
+	newFixture := func(t *testing.T, withState bool) *foreignCwdFixture {
+		t.Helper()
+		f := newForeignCwdFixture(t, []fakecli.Rule{
+			{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
+		})
+		if withState {
+			if err := os.MkdirAll(f.sdB, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.sdB, "agents.tsv"), []byte("# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return f
 	}
-	if strings.Contains(stderr, "current directory") {
-		t.Fatalf("stderr=%q carries the foreign-cwd tail for an invalid name", stderr)
+	for _, tc := range []struct {
+		name      string
+		withState bool
+	}{
+		{name: "missing-state"},
+		{name: "existing-state", withState: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, tc.withState)
+			t.Chdir(f.foreign)
+			code, out, stderr := f.run(t, "Worker")
+			want := "soho: agent 'Worker' is not in the roster (state dir: " + f.sdB +
+				"); 'Worker' is not a valid agent name (must start with a lowercase letter), so spawn never opened it; soho resolves the session from the current directory\n"
+			if code != 3 || out != "" || stderr != want {
+				t.Fatalf("code=%d stdout=%q stderr=%q; want 3 %q", code, out, stderr, want)
+			}
+			f.assertReadOnlyHc(t)
+			f.assertHerdrNeverCalled(t)
+		})
 	}
-	f.assertReadOnlyHc(t)
 }
 
 // [E2] The foreign cwd with a live terminal of that name parented to the
@@ -489,4 +513,217 @@ func TestReleaseStateDirAppearingAfterCheckRefusesWithoutRemoval(t *testing.T) {
 		}
 	}
 	f.assertReadOnlyHc(t)
+}
+
+// emptyRosterHeader is the header-only agents.tsv the existing-state sweep
+// fixtures write: the state dir exists, the roster holds no agent.
+const emptyRosterHeader = "# name\tpane\tkind\trole\tfamily\tcreated_pane\tcwd\tstarted\tmodel\tapprovals\troles\tlane\tmode\targs\teffort\n"
+
+// countListings counts the `ls` calls the fake hc recorded.
+func countListings(t *testing.T, f *foreignCwdFixture) int {
+	t.Helper()
+	listings := 0
+	for _, call := range f.hcCalls(t) {
+		if len(call.Argv) > 0 && call.Argv[0] == "ls" {
+			listings++
+		}
+	}
+	return listings
+}
+
+// [E6] SOH-854 round 2 F1, adapted from the review probe
+// TestReviewRound2CloseHangingListings: the --close orphan path under a
+// hanging Core spends exactly one `ls` — the snapshot the lookup and the
+// refusal hint share — and stays inside one 1500 ms budget, where the two
+// FindOrphan session listings plus the hint's own listing spent three.
+func TestReleaseForeignCwdCloseHangingListingsStayInOneBudget(t *testing.T) {
+	f := newForeignCwdFixture(t, []fakecli.Rule{
+		{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`, Delay: 2000},
+	})
+	if err := os.MkdirAll(f.sdB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sdB, "agents.tsv"), []byte(emptyRosterHeader), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(f.foreign)
+	start := time.Now()
+	code, out, stderr := f.run(t, "worker", "--close")
+	elapsed := time.Since(start)
+	want := "soho: agent 'worker' is not in the roster (state dir: " + f.sdB +
+		"); soho resolves the session from the current directory; run release from the project that spawned worker\n"
+	if code != 3 || out != "" || stderr != want {
+		t.Fatalf("code=%d stdout=%q stderr=%q elapsed=%s; want 3 %q", code, out, stderr, elapsed, want)
+	}
+	if listings := countListings(t, f); listings != 1 {
+		t.Fatalf("the --close refusal spent %d terminal listings; want the one shared snapshot", listings)
+	}
+	if elapsed > 2500*time.Millisecond {
+		t.Fatalf("elapsed=%s; the refusal exceeded one 1500 ms listing budget", elapsed)
+	}
+	f.assertReadOnlyHc(t)
+	f.assertHerdrNeverCalled(t)
+}
+
+// [E7] SOH-854 sweep: every release not-found refusal path bounds itself at
+// the one 1500 ms listing budget under a hanging Core — plain, --close,
+// --force, --keep-copies, existing and missing state, valid and invalid
+// names — each spending exactly one `ls` (the missing-state fast path and
+// the invalid-name hint spend none of their own when the snapshot already
+// covered the lookup, and the plain path's hint spends the one list).
+func TestReleaseForeignCwdHangingListingSweep(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		exists bool
+		args   []string
+	}{
+		{name: "plain-existing", exists: true, args: []string{"worker"}},
+		{name: "plain-missing", args: []string{"worker"}},
+		{name: "close-existing", exists: true, args: []string{"worker", "--close"}},
+		{name: "close-missing", args: []string{"worker", "--close"}},
+		{name: "force-close-existing", exists: true, args: []string{"worker", "--close", "--force"}},
+		{name: "keep-copies-existing", exists: true, args: []string{"worker", "--keep-copies"}},
+		{name: "close-invalid-existing", exists: true, args: []string{"Worker", "--close"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForeignCwdFixture(t, []fakecli.Rule{
+				{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`, Delay: 2000},
+			})
+			if tc.exists {
+				if err := os.MkdirAll(f.sdB, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(f.sdB, "agents.tsv"), []byte(emptyRosterHeader), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Chdir(f.foreign)
+			start := time.Now()
+			code, _, stderr := f.run(t, tc.args...)
+			elapsed := time.Since(start)
+			if code != 3 {
+				t.Fatalf("code=%d stderr=%q elapsed=%s; want 3", code, stderr, elapsed)
+			}
+			if listings := countListings(t, f); listings != 1 {
+				t.Fatalf("%s refusal spent %d terminal listings; want one", tc.name, listings)
+			}
+			if elapsed > 2500*time.Millisecond {
+				t.Fatalf("%s elapsed=%s; the refusal exceeded one 1500 ms listing budget", tc.name, elapsed)
+			}
+			if strings.Contains(stderr, "Worker' is not a valid agent name") != (tc.args[0] == "Worker") {
+				t.Fatalf("%s stderr=%q; the invalid-name reason does not match the name", tc.name, stderr)
+			}
+			if !strings.Contains(stderr, "soho resolves the session from the current directory") {
+				t.Fatalf("%s stderr=%q; the refusal lacks the cwd rule", tc.name, stderr)
+			}
+			f.assertReadOnlyHc(t)
+		})
+	}
+}
+
+// [E8] SOH-854 round 2 F1: the snapshot classification the shared --close
+// lookup runs — the invariants the session listing still leaves open, each
+// with a registry row that only that invariant stops: the caller's own
+// pane, a released name in another pane, a terminal release never
+// registered, an empty snapshot and an unresolvable caller session.
+func TestReleaseCloseSnapshotClassification(t *testing.T) {
+	f := newForeignCwdFixture(t, nil)
+	if err := os.MkdirAll(f.sdB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sdB, "agents.tsv"), []byte(emptyRosterHeader), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	registry := "# name\tpane\tkind\treleased\n" +
+		"worker\tt7\tcodex\tnow\north\tt1\tcodex\tnow\n"
+	if err := os.WriteFile(filepath.Join(f.sdB, "released-panes.tsv"), []byte(registry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	caller := transport.Caller{Inside: true, PaneID: "t1", WorkspaceID: "sX"}
+	terminals := []transport.Terminal{
+		{PaneID: "t1", Name: "orch", NativeState: "live", State: "idle"},
+		{PaneID: "t7", Name: "worker", NativeState: "live", State: "idle"},
+		{PaneID: "t8", Name: "worker", NativeState: "live", State: "idle"},
+		{PaneID: "t5", Name: "stray", NativeState: "live", State: "idle"},
+	}
+	orphan, ok := core.FindOrphanInSnapshot("worker", ctx, f.env, f.foreign, caller, terminals)
+	if !ok || orphan.Pane != "t7" || orphan.State != "idle" {
+		t.Fatalf("FindOrphanInSnapshot(worker)=%#v ok=%v; want the released pane t7", orphan, ok)
+	}
+	if _, ok := core.FindOrphanInSnapshot("orch", ctx, f.env, f.foreign, caller, terminals); ok {
+		t.Fatal("the caller's own pane counted as an orphan")
+	}
+	otherPane := []transport.Terminal{
+		{PaneID: "t8", Name: "worker", NativeState: "live", State: "idle"},
+	}
+	if _, ok := core.FindOrphanInSnapshot("worker", ctx, f.env, f.foreign, caller, otherPane); ok {
+		t.Fatal("the released name in another pane is not the live agent")
+	}
+	if _, ok := core.FindOrphanInSnapshot("stray", ctx, f.env, f.foreign, caller, terminals); ok {
+		t.Fatal("a terminal release never registered counted as an orphan")
+	}
+	if _, ok := core.FindOrphanInSnapshot("worker", ctx, f.env, f.foreign, caller, nil); ok {
+		t.Fatal("an empty snapshot found an orphan")
+	}
+	noSession := transport.Caller{Inside: true, PaneID: "t1"}
+	if _, ok := core.FindOrphanInSnapshot("worker", ctx, f.env, f.foreign, noSession, terminals); ok {
+		t.Fatal("an unresolvable caller session found an orphan")
+	}
+}
+
+// [E9] SOH-854 round 2 F3, adapted from the review probe
+// TestReviewRound2ExpectedRowMissingState: cmdReleaseWithExpectedRow with a
+// non-empty expected row and a missing state dir exits 4 with the reopen
+// retry — the identity guard runs before the missing-state refusal — while
+// the same missing state with no expected row stays the ordinary not-found
+// refusal (exit 3).
+func TestReleaseForeignCwdExpectedRowMissingStateRefusesWithRetry(t *testing.T) {
+	run := func(t *testing.T, row string) (int, string) {
+		t.Helper()
+		f := newForeignCwdFixture(t, []fakecli.Rule{
+			{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
+		})
+		t.Chdir(f.foreign)
+		oldOut, oldErr := platform.Stdout, platform.Stderr
+		var out, stderr strings.Builder
+		platform.Stdout, platform.Stderr = &out, &stderr
+		ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+		code, message := 0, ""
+		func() {
+			defer func() {
+				if value := recover(); value != nil {
+					exit, ok := value.(*platform.ExitError)
+					if !ok {
+						panic(value)
+					}
+					code, message = exit.Code, exit.Msg
+				}
+			}()
+			code = cmdReleaseWithExpectedRow([]string{"worker", "--close"}, ctx, f.env, f.foreign, releaseTarget{stateDir: f.sdB, row: row})
+		}()
+		platform.Stdout, platform.Stderr = oldOut, oldErr
+		if code == 0 {
+			t.Fatal("the expected-row release returned without a refusal")
+		}
+		if message == "" {
+			message = stderr.String()
+		}
+		return code, message
+	}
+	t.Run("expected-row", func(t *testing.T) {
+		code, message := run(t, "worker-row")
+		if code != 4 || !strings.Contains(message, "reopen: worker roster changed after preflight; retry") {
+			t.Fatalf("code=%d message=%q; want 4 with the reopen retry", code, message)
+		}
+	})
+	t.Run("no-expected-row", func(t *testing.T) {
+		code, message := run(t, "")
+		if code != 3 || !strings.Contains(message, "is not in the roster") {
+			t.Fatalf("code=%d message=%q; want the ordinary not-found refusal 3", code, message)
+		}
+		if strings.Contains(message, "roster changed after preflight") {
+			t.Fatalf("message=%q; the guard fired without an expected row", message)
+		}
+	})
 }
