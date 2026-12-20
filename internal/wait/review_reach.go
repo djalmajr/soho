@@ -52,14 +52,14 @@ var reviewReachHeading2RE = regexp.MustCompile(`^ {0,3}##([ \t].*)?$`)
 // missing one warns once per report, through the review-reach-warned wait
 // file, exactly as the finding-marks warning does. It never changes status,
 // exit or counts.
-func checkReviewReach(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, cwd string) {
+func checkReviewReach(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, cwd string, env platform.Env) {
 	// Without a review header the report is not a review, whatever P2 lines
 	// it quotes; the caller already required one, and the guard keeps the
 	// check independent of its caller.
 	if text == "" || header == nil {
 		return
 	}
-	if reviewReachSilenced(sd, report, cwd) {
+	if reviewReachSilenced(sd, report, cwd, env) {
 		return
 	}
 	missing := reviewReachP2WithoutNormalPath(text)
@@ -95,8 +95,11 @@ func reviewReachWarning(agent string, numbers []int) string {
 // recorded root reads the wait's own working directory — the cwd passed to
 // WaitFor, the root the other wait config keys use when there is no sidecar,
 // never the process cwd (SOH-845) — and only then falls back to on.
-func reviewReachSilenced(sd, report, cwd string) bool {
-	env := platform.EnvFromOS()
+func reviewReachSilenced(sd, report, cwd string, env platform.Env) bool {
+	// The override reads the wait's own env, not the process environment
+	// (SOH-878). The config layers below still load with the process
+	// environment: the wait's env may carry no skill directory or HOME (a
+	// library caller's minimal env), and LoadConfig needs both.
 	if value := env.Get("SOHO_REVIEW_REACH"); value != "" {
 		return value == "off"
 	}
@@ -106,7 +109,7 @@ func reviewReachSilenced(sd, report, cwd string) bool {
 		// caller's WaitFor cwd can differ from os.Getwd.
 		root = cwd
 	}
-	ctx := core.LoadConfig(env, root)
+	ctx := core.LoadConfig(platform.EnvFromOS(), root)
 	if entry, ok := ctx.Entries["review_reach"]; ok {
 		return entry.Value == "off"
 	}
