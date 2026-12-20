@@ -65,22 +65,27 @@ func procStart() (time.Time, error) {
 	return wall, nil
 }
 
-// procUptimeTries bounds how many paired samples procUptime takes to find
-// one whose wall-clock bracket fits uptimeBracket.
-const procUptimeTries = 8
+// procUptimeTries bounds how many paired samples procUptime takes looking
+// for one whose wall-clock bracket fits uptimeBracket.
+const procUptimeTries = 64
 
-// uptimeBracket is the widest wall-clock interval around one /proc/uptime
-// read that procUptime accepts as a pairing: a descheduled read between the
-// two clocks would place the creation late by the gap (SOH-881 review F1).
+// uptimeBracket is the wall-clock interval around one /proc/uptime read that
+// procUptime takes as a tight pairing: a descheduled read between the two
+// clocks would place the creation late by the gap (SOH-881 review F1).
 const uptimeBracket = 2 * time.Millisecond
 
 // procUptime reads the boot-clock uptime from /proc/uptime (seconds with two
 // decimals) bracketed by two wall-clock readings, and returns the bracket's
-// midpoint as the wall instant of the read. It retries a read whose bracket
-// is wider than uptimeBracket and fails when none fits, so a pairing never
-// carries more error than half the bracket on top of the clock ticks.
+// midpoint as the wall instant of the read, so a pairing carries at most
+// half its bracket on top of the clock ticks. It stops at the first bracket
+// within uptimeBracket; when none of procUptimeTries fits (a starved host)
+// it keeps the narrowest one rather than failing, because a missing creation
+// instant fails the bounds read from it outright, while the narrowest pairing
+// only widens the error by half its bracket (SOH-881 point check F1).
 func procUptime() (time.Duration, time.Time, error) {
-	widest := time.Duration(0)
+	var best []byte
+	var bestBefore time.Time
+	bestBracket := time.Duration(-1)
 	for range procUptimeTries {
 		before := time.Now()
 		b, err := os.ReadFile("/proc/uptime")
@@ -89,17 +94,18 @@ func procUptime() (time.Duration, time.Time, error) {
 			return 0, time.Time{}, fmt.Errorf("fakecli: read /proc/uptime: %w", err)
 		}
 		bracket := after.Sub(before)
-		if bracket > uptimeBracket {
-			widest = max(widest, bracket)
-			continue
+		if bestBracket < 0 || bracket < bestBracket {
+			best, bestBefore, bestBracket = b, before, bracket
 		}
-		fields := strings.Fields(string(b))
-		if len(fields) == 0 {
-			return 0, time.Time{}, errors.New("fakecli: /proc/uptime is empty")
+		if bracket <= uptimeBracket {
+			break
 		}
-		return parseUptime(fields[0], before.Add(bracket/2))
 	}
-	return 0, time.Time{}, fmt.Errorf("fakecli: no /proc/uptime read within %s of the wall clock in %d tries (widest %s)", uptimeBracket, procUptimeTries, widest)
+	fields := strings.Fields(string(best))
+	if len(fields) == 0 {
+		return 0, time.Time{}, errors.New("fakecli: /proc/uptime is empty")
+	}
+	return parseUptime(fields[0], bestBefore.Add(bestBracket/2))
 }
 
 // parseUptime parses the first /proc/uptime field ("12345.67") without a
