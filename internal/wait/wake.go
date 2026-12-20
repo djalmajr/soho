@@ -58,7 +58,8 @@ func ParentRosterHint(command, agent string, env platform.Env) string {
 // terminal name rule; every other set (several agents, or a name that does
 // not fit) is `wake-` and the first 8 hex digits of the SHA-256 of the
 // sorted agent names joined by ",". The name is deterministic, so a second
-// arming for the same agents meets the live child's name_taken answer.
+// arming for the same agents meets the live child's name_taken answer, which
+// stays already-armed only for this caller's own recorded wake (SOH-852).
 func WakeName(agents []string) string {
 	if len(agents) == 1 {
 		if name := "wake-" + agents[0]; transport.ValidTerminalName(name) {
@@ -207,6 +208,11 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 		defer owners.Close()
 	}
 	caller := env.Get("HC_TERMINAL_ID")
+	// The suffixed-candidate cleanup proves ownership against the wake
+	// records this call starts with: stopPreviousWakes and uncoveredWakeAgents
+	// drop the finished records before the arm runs, so the set is captured
+	// here, once (SOH-852 review round 2, F2).
+	recorded := wakeRecordedAddresses(storage, owners, caller)
 	var remaining []string
 	var stopped wakeStops
 	if add {
@@ -255,21 +261,20 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 		agents = append(agents, carried...)
 	}
 	ms := int64(timeoutMs)
-	name := WakeName(agents)
-	runCtx := context.Background()
-	// A finished child of this name still holds it until its record is
-	// removed. A removal that fails changes nothing: the run answers
-	// name_taken if the name is still held, and that is reported as is.
-	_ = runner.RemoveFinishedChild(runCtx, name, transport.Call{})
-	rep := runner.RunChild(runCtx, transport.ChildRun{
-		Name:          name,
+	// SOH-852: terminal names are global on Core, so a wake another
+	// orchestrator armed under the same derived name must not block this one:
+	// the child goes under the next free suffix when Core holds that name with
+	// a live terminal that is not one of this caller's own recorded wakes.
+	// The caller's own recorded live wake, a name the listing cannot place and
+	// a search that ran out of fitting names answer already-armed on the last.
+	name, rep := wakeChildArm(runner, svc, storage, recorded, caller, WakeName(agents), transport.ChildRun{
 		Program:       platform.LauncherPath(env),
 		Args:          wakeChildArgs(agents, ms, anyDone, w.format),
 		Cwd:           cwd,
 		NotifyCaller:  true,
 		OutliveCaller: false,
 		StateDir:      stateDir,
-	}, transport.Call{})
+	})
 	if rep.Err != nil {
 		if rep.Err.Kind == transport.FailureConflict {
 			w.event(jsonjs.O("wake", "already-armed", "agents", stringsAny(agents), "name", name))
@@ -922,4 +927,189 @@ func unwatchedWakeAgents(recorded, armed []string, sd string) []string {
 		unwatched = append(unwatched, agent)
 	}
 	return unwatched
+}
+
+// wakeChildArm starts the wake child under the derived name and returns the
+// name it landed on with the run's reply (SOH-852). The derived name keeps
+// its baseline removal step; a suffixed candidate gets one only when the
+// conflict listing proves it is the caller's own finished recorded child
+// (SOH-852 review round 2): another caller's suffixed terminal is never
+// fetched by name, and an unrecorded child of the caller is never removed.
+// A failed removal changes nothing. When Core answers name_taken and reports
+// the name held by a live terminal that is not one of the caller's own
+// recorded wakes, the run moves to the next free suffix and tries again,
+// never touching the other terminal. One listing serves each conflict: it
+// places the name and proves the next candidate's removal. The search ends
+// when a candidate stops satisfying the native terminal name rule; the
+// caller's own recorded live wake, a name the listing cannot place and that
+// exhausted search keep the baseline answer: the conflict is returned as it
+// is and reported as already-armed with the last name tried.
+func wakeChildArm(runner transport.ChildRunner, svc transport.Services, dir *os.Root, recorded map[string]bool, caller, base string, run transport.ChildRun) (string, transport.Reply[string]) {
+	runCtx := context.Background()
+	name := base
+	for try := 0; ; try++ {
+		if try == 0 {
+			_ = runner.RemoveFinishedChild(runCtx, name, transport.Call{})
+		}
+		run.Name = name
+		rep := runner.RunChild(runCtx, run, transport.Call{})
+		if rep.Err == nil || rep.Err.Kind != transport.FailureConflict {
+			return name, rep
+		}
+		next, ok := wakeNameAt(base, try+1)
+		if !ok {
+			return name, rep
+		}
+		terms, listed := wakeAllTerminals(svc)
+		if !listed || !wakeNameHeldByOther(terms, dir, caller, name) {
+			return name, rep
+		}
+		// The machine-wide listing drops the finished records, so the next
+		// candidate's proof reads the session listing — the one that still
+		// names them — and only when the caller started the call with
+		// records to prove against: no record, no possible removal, no
+		// listing (SOH-852 review round 2).
+		if len(recorded) > 0 {
+			if sessionTerms, sessionListed := wakeSessionTerminals(svc); sessionListed &&
+				wakeNameFinishedOwnRecorded(sessionTerms, caller, next, recorded) {
+				_ = runner.RemoveFinishedChild(runCtx, next, transport.Call{})
+			}
+		}
+		name = next
+	}
+}
+
+// wakeAllTerminals reads the full Core listing once. A failed or invalid
+// listing proves nothing and answers false: the run then keeps the baseline
+// name_taken answer exactly as before.
+func wakeAllTerminals(svc transport.Services) ([]transport.Terminal, bool) {
+	rep := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{})
+	if rep.Err != nil || !rep.Valid {
+		return nil, false
+	}
+	return rep.Value, true
+}
+
+// wakeSessionTerminals reads the caller session's Core listing: the listing
+// that still names the finished records the machine-wide one drops. A failed
+// or invalid listing proves nothing and answers false.
+func wakeSessionTerminals(svc transport.Services) ([]transport.Terminal, bool) {
+	rep := svc.Runtime.List(context.Background(), transport.Scope{}, transport.Call{})
+	if rep.Err != nil || !rep.Valid {
+		return nil, false
+	}
+	return rep.Value, true
+}
+
+// wakeRecordedAddresses names the addresses of the caller's wake records —
+// the regular files of the wakes directory — as the call starts it, before
+// stopPreviousWakes or uncoveredWakeAgents drop the finished ones. An
+// unavailable store answers the empty set: no record is proved, so no
+// suffixed candidate is ever cleaned from it.
+func wakeRecordedAddresses(dir, owners *os.Root, caller string) map[string]bool {
+	recorded := map[string]bool{}
+	if dir == nil {
+		return recorded
+	}
+	f, err := dir.Open(".")
+	if err != nil {
+		return recorded
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		return recorded
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !validWakeAddress(name) {
+			continue
+		}
+		// A record proves ownership only with its owner sidecar holding
+		// exactly the caller's address (review round 3, F1): a stale record
+		// whose address Core reused for another caller's terminal, or one
+		// without a sidecar, proves nothing.
+		if info, statErr := dir.Lstat(name); statErr == nil && info.Mode().IsRegular() && wakeOwnerSidecarMatches(owners, name, caller) {
+			recorded[name] = true
+		}
+	}
+	return recorded
+}
+
+// wakeNameAt is the (try+1)-th name of the wake child's name search: the
+// derived name itself for try 0, then `<name>-2`, `<name>-3`, … — the same
+// next-free-suffix rule the worker spawn collision path uses. It reports
+// false once a candidate stops satisfying the native terminal name rule —
+// the suffix no longer fits the name limit — and the caller then answers
+// name_taken as already-armed with the last name it tried. The search has
+// no fixed count of candidates: it walks the suffixes until one fits.
+func wakeNameAt(base string, try int) (string, bool) {
+	if try == 0 {
+		return base, transport.ValidTerminalName(base)
+	}
+	// The terminal name limit ends the walk; this check only keeps the
+	// index from wrapping (review round 2 F3, round 3 F2: no finite cap).
+	if try < 0 || try >= math.MaxInt-1 {
+		return "", false
+	}
+	name := fmt.Sprintf("%s-%d", base, try+1)
+	if !transport.ValidTerminalName(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// wakeNameFinishedOwnRecorded reports whether the session listing shows a
+// finished terminal of this name whose parent is the caller and whose
+// address is one of the caller's wake records as the call started it
+// (recorded). Without a record naming it nothing is proved and it answers
+// false, so neither the name fetch nor the removal ever reaches another
+// caller's terminal or an unrecorded child (SOH-852 review round 2, F1 and
+// F2).
+func wakeNameFinishedOwnRecorded(terms []transport.Terminal, caller, name string, recorded map[string]bool) bool {
+	for _, term := range terms {
+		if term.Name != name || term.NativeState == "live" {
+			continue
+		}
+		return term.ParentKnown && term.Parent == caller && recorded[term.Target.ID]
+	}
+	return false
+}
+
+// wakeNameHeldByOther reports whether the name is held by a live terminal
+// that is not one of the caller's own recorded wakes (SOH-852): the live
+// listing must name a terminal of that name whose address is not this caller's
+// wake record of a terminal Core reports live and parented by the caller.
+// Ownership comes from the caller's own records and its own live children,
+// never from the name. A listing that fails, or a name it does not report
+// live, proves nothing and answers false, so the run keeps answering
+// name_taken as already-armed exactly as before; with the record store
+// unavailable no ownership can be proved — the records are the only proof —
+// so the live holder reads as another's and the run takes the next suffix
+// (review F3). The terms come from the caller's one listing per conflict: it
+// never stops, reads or writes the other caller's terminal.
+func wakeNameHeldByOther(terms []transport.Terminal, dir *os.Root, caller, name string) bool {
+	address, own := "", false
+	for _, term := range terms {
+		if term.Name != name || term.NativeState != "live" {
+			continue
+		}
+		address = term.Target.ID
+		own = term.ParentKnown && term.Parent == caller
+		break
+	}
+	if address == "" {
+		return false
+	}
+	if !own || !validWakeAddress(address) {
+		return true
+	}
+	if dir == nil {
+		// No records can be read, so no ownership can be proved: the live
+		// holder is not treated as the caller's own and the run moves to
+		// the next suffix instead of answering already-armed.
+		return true
+	}
+	info, err := dir.Lstat(address)
+	return err != nil || !info.Mode().IsRegular()
 }
