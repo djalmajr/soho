@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------------------------
@@ -689,7 +690,7 @@ func TestSystemReportPointersKeyedByCaller(t *testing.T) {
 		}
 	}
 	m.callers[0].live = []string{"w0"}
-	reply, err := tr.systemReport(1, "w0")
+	reply, err := tr.systemReport(1, "w0", time.Now().Add(wakeActWaitBudget))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1550,7 +1551,7 @@ func TestSystemClosedReleaseEndsWatchers(t *testing.T) {
 	if len(m.wake.wakes) != 0 || !m.retired[retiredKey(callerTerminal, wakeName)] {
 		t.Fatalf("the gone-ended wake was not retired: wakes=%+v retired=%v", m.wake.wakes, m.retired)
 	}
-	if !goneObserved(h.trial.coreDir, wakeRec{Name: wakeName, Agents: []string{names[0]}}) {
+	if len(wakeGoneObservations(h.trial.coreDir, wakeRec{Name: wakeName, Agents: []string{names[0]}})) == 0 {
 		t.Fatal("the child's output carries no gone observation")
 	}
 	if reply, err := h.handle(Request{ID: 13, Op: "settle", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {

@@ -1727,10 +1727,11 @@ func TestWakeNameExpectationSuffixWalk(t *testing.T) {
 		t.Fatalf("the finished-record expectation = %q, want %q", got, base+"-4")
 	}
 	// The multi-agent set: the hashed base, suffixes riding the same walk.
-	hashed := wakeBaseName([]string{names[0], names[1]})
-	if len(hashed) != len("wake-")+8 || !strings.HasPrefix(hashed, "wake-") {
-		t.Fatalf("the multi-agent base = %q, want wake- plus 8 hex digits", hashed)
-	}
+	// The base is the literal the independent oracle computes (F3): the first
+	// 8 hex digits of the SHA-256 of the sorted names joined by "," —
+	// `printf '%s' 'soh823-w0,soh823-w1' | shasum -a 256 | cut -c1-8` →
+	// 22d964bb — never derived from the function under test.
+	const hashed = "wake-22d964bb"
 	writeCoreRecParented(t, tr.coreDir, hashed, "live", wakeOtherCaller)
 	if got := tr.wakeNameExpectation(callerTerminal, hashed); got != hashed+"-2" {
 		t.Fatalf("the held hashed base expectation = %q, want %q", got, hashed+"-2")
@@ -1745,7 +1746,7 @@ func TestWaitWakeNameFreeSettlesHolder(t *testing.T) {
 	tr, _ := systemTrial(t)
 	base := wakeBaseName([]string{names[0]})
 	start := time.Now()
-	tr.waitWakeNameFree(base, callerTerminal)
+	tr.waitWakeNameFree(base, callerTerminal, time.Now().Add(wakeActWaitBudget))
 	if time.Since(start) > time.Second {
 		t.Fatalf("waitWakeNameFree waited %v with nothing held", time.Since(start))
 	}
@@ -1754,8 +1755,297 @@ func TestWaitWakeNameFreeSettlesHolder(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 		writeCoreRecParented(t, tr.coreDir, base, "finished", wakeOtherCaller)
 	}()
-	tr.waitWakeNameFree(base, callerTerminal)
+	tr.waitWakeNameFree(base, callerTerminal, time.Now().Add(wakeActWaitBudget))
 	if rec, ok := coreRecordOf(tr.coreDir, base); !ok || rec.State != "finished" {
 		t.Fatalf("waitWakeNameFree returned with the holder still live: %+v ok=%v", rec, ok)
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// SOH-872 round 2: the gone end's product termination rule, the act-wide
+// wait budget and the independent hash oracle (review F1, F2, F3).
+
+// writeWakeOut writes one wake child's captured output into the fixture core.
+func writeWakeOut(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "terminals", name+".out"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newWaitTrial assembles the bare trial the act-wait tests read: one fake
+// core, the wake model and the system model over two session dirs.
+func newWaitTrial(t *testing.T) *trial {
+	t.Helper()
+	core := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(core, "terminals"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tr := &trial{coreDir: core, wake: newWakeModel()}
+	tr.system = newSystemModel(tr.wake, t.TempDir(), t.TempDir())
+	return tr
+}
+
+// TestWakeGoneEndIgnoresUnwatchedAgentLine adapts review finding F1's first
+// probe through checkWake: a finished child's output carries a gone line for
+// an agent the wake does not watch — another caller's worker — and a line
+// that is not the child's JSON. Neither is this child's end; the failure
+// stands. The watched agent's own gone line still ends it (the control).
+func TestWakeGoneEndIgnoresUnwatchedAgentLine(t *testing.T) {
+	b := newWakeFacts(t)
+	b.wake("wake-w0", "w0")
+	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0"}, true)
+	writeWakeOut(t, b.dir, "wake-w0", "{\"agent\":\"w1\",\"status\":\"gone\",\"report\":\"\"}\n")
+	assertWakeFails(t, b, "child-ends-when-settled")
+	// A gone line inside prose is not the child's parsed observation, and a
+	// line that does not parse proves nothing either.
+	b = newWakeFacts(t)
+	b.wake("wake-w0", "w0")
+	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0"}, true)
+	writeWakeOut(t, b.dir, "wake-w0", "warning: {\"agent\":\"w0\",\"status\":\"gone\"}\nnonsense\n")
+	assertWakeFails(t, b, "child-ends-when-settled")
+	// Control: the watched agent's own gone line ends the child.
+	writeWakeOut(t, b.dir, "wake-w0", "{\"agent\":\"w0\",\"status\":\"gone\",\"report\":\"\"}\n")
+	assertWakePasses(t, b)
+}
+
+// TestWakeGoneEndRejectsPendingPeer adapts review finding F1's second probe
+// through checkWake: a non-`--any` wake watching w0 and w1 holds a finished
+// child whose output records w1 gone while w0 never reported — the product
+// keeps that child live (the plain pass ends only when no worker is pending),
+// so the end has no known reason and the failure stands. Both watched agents
+// gone ends it; `--any` ends on the first (the controls).
+func TestWakeGoneEndRejectsPendingPeer(t *testing.T) {
+	b := newWakeFacts(t)
+	b.wake("wake-w0", "w0", "w1")
+	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0", "w1"}, true)
+	writeWakeOut(t, b.dir, "wake-w0", "{\"agent\":\"w1\",\"status\":\"gone\",\"report\":\"\"}\n")
+	assertWakeFails(t, b, "child-ends-when-settled")
+	// Control: every watched agent settled — both gone — the end holds.
+	writeWakeOut(t, b.dir, "wake-w0", "{\"agent\":\"w0\",\"status\":\"gone\",\"report\":\"\"}\n{\"agent\":\"w1\",\"status\":\"gone\",\"report\":\"\"}\n")
+	assertWakePasses(t, b)
+	// Control: `--any` ends on the first settled watched agent.
+	b = newWakeFacts(t)
+	b.wake("wake-w0", "w0", "w1")
+	b.facts.Wakes[0].Any = true
+	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0", "w1"}, true)
+	writeWakeOut(t, b.dir, "wake-w0", "{\"agent\":\"w1\",\"status\":\"gone\",\"report\":\"\"}\n")
+	assertWakePasses(t, b)
+}
+
+// TestWakeGoneEndRejectsStaleGenerationClose holds the generation binding of
+// the gone attribution: the observations belong to the current child
+// generation. A close guard of an earlier generation (at or before the wake's
+// arm stamp — a re-arm lifts it) never justifies this generation's end, and a
+// close of another owner never binds; a close after the stamp does (the
+// control).
+func TestWakeGoneEndRejectsStaleGenerationClose(t *testing.T) {
+	b := newWakeFacts(t)
+	b.wake("wake-w0", "w0")
+	b.facts.Wakes[0].Gen = 5
+	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0"}, true)
+	writeWakeOut(t, b.dir, "wake-w0", "{\"agent\":\"w0\",\"status\":\"gone\",\"report\":\"\"}\n")
+	b.facts.Guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w0", Close: true, Exit: 0, At: 3}}
+	assertWakeFails(t, b, "child-ends-when-settled")
+	b.facts.Guards[0].At = 6
+	assertWakePasses(t, b)
+	b.facts.Guards[0].Owner = "t-other"
+	assertWakeFails(t, b, "child-ends-when-settled")
+}
+
+// TestWakeBaseNameHashOracle holds the naming rule against literal expected
+// names computed independently of wakeBaseName — review finding F3's oracle:
+// the expected hash was derived from the function under test, so a wrong hash
+// input stayed green. Each literal below was computed outside the code under
+// test in the shell, with the command named in the comment.
+func TestWakeBaseNameHashOracle(t *testing.T) {
+	// Two-agent set: `wake-` plus the first 8 hex digits of the SHA-256 of
+	// the sorted names joined by ",":
+	//   printf '%s' 'soh823-w0,soh823-w1' | shasum -a 256 | cut -c1-8  → 22d964bb
+	if got := wakeBaseName([]string{names[0], names[1]}); got != "wake-22d964bb" {
+		t.Fatalf("the two-agent base = %q, want wake-22d964bb", got)
+	}
+	// The sort is the rule's, not the arm's: the same set reversed keeps the
+	// same base.
+	if got := wakeBaseName([]string{names[1], names[0]}); got != "wake-22d964bb" {
+		t.Fatalf("the reversed two-agent base = %q, want wake-22d964bb", got)
+	}
+	// A single agent whose wake-<agent> exceeds the 32-character name rule
+	// takes the hash path too — this 35-character agent gives a 40-character
+	// name, past the bound:
+	//   printf '%s' 'soh823-worker-with-a-very-long-name' | shasum -a 256 | cut -c1-8  → 253b5de3
+	long := "soh823-worker-with-a-very-long-name"
+	if len("wake-"+long) <= 32 {
+		t.Fatalf("the fixture agent does not exceed the name rule: %d", len("wake-"+long))
+	}
+	if got := wakeBaseName([]string{long}); got != "wake-253b5de3" {
+		t.Fatalf("the over-length single-agent base = %q, want wake-253b5de3", got)
+	}
+	// The name-length boundary: a 27-character agent gives wake-<agent> = 32
+	// characters — the longest fitting name, taken as is.
+	fits := "abcdefghijklmnopqrstuvwxyz0"
+	if len(fits) != 27 {
+		t.Fatalf("the boundary fixture agent = %d characters, want 27", len(fits))
+	}
+	if got := wakeBaseName([]string{fits}); got != "wake-"+fits {
+		t.Fatalf("the longest-fitting base = %q, want %q", got, "wake-"+fits)
+	}
+	// One past the bound — 28 characters, a 33-character name — takes the
+	// hash path:
+	//   printf '%s' 'abcdefghijklmnopqrstuvwxyz01' | shasum -a 256 | cut -c1-8  → 2d0d6388
+	if got := wakeBaseName([]string{fits + "1"}); got != "wake-2d0d6388" {
+		t.Fatalf("the one-past-bound base = %q, want wake-2d0d6388", got)
+	}
+}
+
+// TestWakeEndPendingSkipsNonAnyWakeWithPendingPeer adapts review finding F2's
+// probe: the owner closed-released one watched agent of a non-`--any` wake
+// while another watched agent still works — the product keeps that child
+// live, so the end is not pending-to-end and the act does not wait for it
+// (the pre-fix reading waited the full quiescence bound on an end that
+// cannot land).
+func TestWakeEndPendingSkipsNonAnyWakeWithPendingPeer(t *testing.T) {
+	tr := newWaitTrial(t)
+	tr.wake.wakes = []wakeRec{{Name: "wake-x", Agents: []string{"w0", "w1"}, Owner: callerTerminal, Gen: 1}}
+	tr.system.wakeArmed[retiredKey(callerTerminal, "wake-x")] = 1
+	tr.system.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w1", Close: true, Exit: 0, At: 2}}
+	writeCoreRecParented(t, tr.coreDir, "wake-x", "live", callerTerminal)
+	start := time.Now()
+	tr.waitWakeEndsQuiescent(time.Now().Add(wakeActWaitBudget))
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("the quiescence waited %v for an end the product does not end (non-`--any` wake, w0 still working)", elapsed)
+	}
+	if rec, ok := coreRecordOf(tr.coreDir, "wake-x"); !ok || rec.State != "live" {
+		t.Fatalf("the record = %+v ok=%v, want live — the child the product keeps", rec, ok)
+	}
+}
+
+// TestWakeEndPendingWaitsJustifiedGoneEnds holds the same rule in its other
+// direction: a justified gone end is waited for — `--any` on the first
+// settled watched agent, and a non-`--any` wake once every watched agent is
+// settled (the peer's pointer in place). The quiescence holds until the end
+// lands (the controls against a wait that never happens).
+func TestWakeEndPendingWaitsJustifiedGoneEnds(t *testing.T) {
+	// `--any`: the close ends the child on the first settled watched agent.
+	tr := newWaitTrial(t)
+	tr.wake.wakes = []wakeRec{{Name: "wake-x", Agents: []string{"w0", "w1"}, Owner: callerTerminal, Any: true, Gen: 1}}
+	tr.system.wakeArmed[retiredKey(callerTerminal, "wake-x")] = 1
+	tr.system.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w1", Close: true, Exit: 0, At: 2}}
+	writeCoreRecParented(t, tr.coreDir, "wake-x", "live", callerTerminal)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		writeCoreRecParented(t, tr.coreDir, "wake-x", "finished", callerTerminal)
+	}()
+	start := time.Now()
+	tr.waitWakeEndsQuiescent(time.Now().Add(2 * time.Second))
+	if time.Since(start) < 300*time.Millisecond {
+		t.Fatalf("the quiescence answered at once, before the justified gone end landed: %v", time.Since(start))
+	}
+	if rec, ok := coreRecordOf(tr.coreDir, "wake-x"); !ok || rec.State != "finished" {
+		t.Fatalf("the quiescence returned with the record %+v ok=%v, want finished", rec, ok)
+	}
+	// Non-`--any`, every watched agent settled: the peer reported.
+	tr = newWaitTrial(t)
+	tr.wake.wakes = []wakeRec{{Name: "wake-x", Agents: []string{"w0", "w1"}, Owner: callerTerminal, Gen: 1}}
+	tr.system.wakeArmed[retiredKey(callerTerminal, "wake-x")] = 1
+	tr.system.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w1", Close: true, Exit: 0, At: 2}}
+	tr.system.pointered[callerTerminal] = map[string]bool{"w0": true}
+	writeCoreRecParented(t, tr.coreDir, "wake-x", "live", callerTerminal)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		writeCoreRecParented(t, tr.coreDir, "wake-x", "finished", callerTerminal)
+	}()
+	start = time.Now()
+	tr.waitWakeEndsQuiescent(time.Now().Add(2 * time.Second))
+	if time.Since(start) < 300*time.Millisecond {
+		t.Fatalf("the quiescence answered at once, before the justified gone end landed: %v", time.Since(start))
+	}
+	if rec, ok := coreRecordOf(tr.coreDir, "wake-x"); !ok || rec.State != "finished" {
+		t.Fatalf("the quiescence returned with the record %+v ok=%v, want finished", rec, ok)
+	}
+}
+
+// TestActWaitsStayUnderOneActBound adapts review finding F2's stack probe:
+// two callers hold the same hashed wake's base and suffix, A's non-`--any`
+// child has a justified gone end still landing (the peer reported, the other
+// watched agent closed this generation) and the act's name holder is live —
+// the quiescence spends its 3 s clamp on the pending end and the name-free
+// settle the remaining budget under the one act-wide deadline, so the two
+// waits together stay under Tear's 10 s act answer bound (the pre-fix pair
+// of independent deadlines stacked 3 s + 8 s = 11 s).
+func TestActWaitsStayUnderOneActBound(t *testing.T) {
+	tr := newWaitTrial(t)
+	agents := []string{"w0", "w1"}
+	base := wakeBaseName(agents)
+	aName := base + "-2"
+	tr.wake.wakes = []wakeRec{
+		{Name: aName, Agents: agents, Owner: callerTerminal, Gen: 1},
+		{Name: base, Agents: agents, Owner: wakeOtherCaller},
+	}
+	tr.system.wakeArmed[retiredKey(callerTerminal, aName)] = 1
+	tr.system.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w1", Close: true, Exit: 0, At: 2}}
+	// The justified gone end still landing: the quiescence waits it out.
+	tr.system.pointered[callerTerminal] = map[string]bool{"w0": true}
+	writeCoreRecParented(t, tr.coreDir, aName, "live", callerTerminal)
+	writeCoreRecParented(t, tr.coreDir, base, "live", wakeOtherCaller)
+	start := time.Now()
+	deadline := start.Add(wakeActWaitBudget)
+	tr.waitWakeEndsQuiescent(deadline)
+	quiescent := time.Since(start)
+	tr.waitWakeNameFree(base, callerTerminal, deadline)
+	elapsed := time.Since(start)
+	t.Logf("the act's waits stacked to %v (quiescence %v)", elapsed, quiescent)
+	if quiescent < 2500*time.Millisecond {
+		t.Fatalf("the quiescence answered in %v, without waiting its justified pending end", quiescent)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("one act's quiescence and name wait stacked to %v", elapsed)
+	}
+}
+
+// TestWaitGoneEndsSkipsWakeTheProductKeepsAlive holds the close release's end
+// wait on the same termination rule: a non-`--any` wake with a pending peer
+// keeps its child live — it is skipped, never waited for, or the act burns
+// its budget on an end that cannot land. The peer settled, the close ends
+// the child and the wait holds for the end (the control).
+func TestWaitGoneEndsSkipsWakeTheProductKeepsAlive(t *testing.T) {
+	tr := newWaitTrial(t)
+	tr.wake.wakes = []wakeRec{{Name: "wake-x", Agents: []string{"w0", "w1"}, Owner: callerTerminal}}
+	writeCoreRecParented(t, tr.coreDir, "wake-x", "live", callerTerminal)
+	start := time.Now()
+	tr.waitGoneEnds("w1", time.Now().Add(2*time.Second))
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("waitGoneEnds waited %v for a child the product keeps live", elapsed)
+	}
+	// Control: the peer settled — the wait holds for the end.
+	tr.system.pointered[callerTerminal] = map[string]bool{"w0": true}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		writeCoreRecParented(t, tr.coreDir, "wake-x", "finished", callerTerminal)
+	}()
+	tr.waitGoneEnds("w1", time.Now().Add(2*time.Second))
+	if rec, ok := coreRecordOf(tr.coreDir, "wake-x"); !ok || rec.State != "finished" {
+		t.Fatalf("waitGoneEnds returned with the record %+v ok=%v, want finished", rec, ok)
+	}
+}
+
+// TestWaitWakeChildrenEndWaitsJustifiedGoneEnd holds the report act's end
+// wait on the one justified-end predicate: a gone-justified end (the peer
+// reported, the watched agent closed this generation) waits like a report
+// end — the record holds finished when the wait returns.
+func TestWaitWakeChildrenEndWaitsJustifiedGoneEnd(t *testing.T) {
+	tr := newWaitTrial(t)
+	tr.wake.wakes = []wakeRec{{Name: "wake-x", Agents: []string{"w0", "w1"}, Owner: callerTerminal, Gen: 1}}
+	tr.system.wakeArmed[retiredKey(callerTerminal, "wake-x")] = 1
+	tr.system.guards = []systemGuardEvent{{Op: "release", Owner: callerTerminal, Name: "w1", Close: true, Exit: 0, At: 2}}
+	tr.system.pointered[callerTerminal] = map[string]bool{"w0": true}
+	writeCoreRecParented(t, tr.coreDir, "wake-x", "live", callerTerminal)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		writeCoreRecParented(t, tr.coreDir, "wake-x", "finished", callerTerminal)
+	}()
+	tr.waitWakeChildrenEnd(time.Now().Add(2 * time.Second))
+	if rec, ok := coreRecordOf(tr.coreDir, "wake-x"); !ok || rec.State != "finished" {
+		t.Fatalf("waitWakeChildrenEnd returned with the record %+v ok=%v, want finished", rec, ok)
 	}
 }
