@@ -286,6 +286,11 @@ func TestTrialEnvScrubsWindowsHomeAndCacheRoots(t *testing.T) {
 		t.Setenv(strings.ToLower(name), parent+"-lower")
 	}
 	env := tr.env()
+	wantValues := map[string]string{
+		"LOCALAPPDATA": filepath.Join(tr.homeDir, "AppData", "Local"),
+		"USERPROFILE":  tr.homeDir,
+		"APPDATA":      filepath.Join(tr.homeDir, "AppData", "Roaming"),
+	}
 	for _, name := range []string{"LOCALAPPDATA", "USERPROFILE", "APPDATA"} {
 		var values []string
 		for _, kv := range env {
@@ -296,6 +301,9 @@ func TestTrialEnvScrubsWindowsHomeAndCacheRoots(t *testing.T) {
 		}
 		if len(values) != 1 {
 			t.Fatalf("trial env holds %d %s entries, want one replacement: %v", len(values), name, values)
+		}
+		if values[0] != wantValues[name] {
+			t.Fatalf("trial env %s=%q, want exact %q", name, values[0], wantValues[name])
 		}
 		rel, err := filepath.Rel(dir, values[0])
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {

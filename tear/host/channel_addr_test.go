@@ -3,10 +3,12 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,21 @@ func soh848ClearChannelEnv(t *testing.T) {
 	for _, name := range []string{"TEAR_CHANNEL_FDS", "TEAR_CHANNEL_ADDR", "TEAR_SOCKET", "TEAR_SOCKET_TOKEN", "TEAR_HOST"} {
 		t.Setenv(name, "")
 	}
+}
+
+func soh848UnsetEnv(t *testing.T, name string) {
+	t.Helper()
+	value, ok := os.LookupEnv(name)
+	if err := os.Unsetenv(name); err != nil {
+		t.Fatalf("unset %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		if ok {
+			_ = os.Setenv(name, value)
+		} else {
+			_ = os.Unsetenv(name)
+		}
+	})
 }
 
 func soh848Listener(t *testing.T) net.Listener {
@@ -289,6 +306,249 @@ func TestChannelSocketRefusesNonLoopback(t *testing.T) {
 func TestChannelSocketTargetRefusesNonLoopback(t *testing.T) {
 	if _, err := channelSocketTarget("example.com:12345"); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("non-loopback target error = %v, want a loopback refusal", err)
+	}
+}
+
+// TestChannelFdsRules pins the reference's whitespace and fall-through rules
+// (channel.js:119-121) through openChannel, and pins closeChannel's FDS versus
+// stdio ownership (channel.js:154-173).
+func TestChannelFdsRules(t *testing.T) {
+	t.Run("whitespace-padded", func(t *testing.T) {
+		soh848ClearChannelEnv(t)
+		requestR, requestW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer requestR.Close()
+		defer requestW.Close()
+		replyR, replyW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer replyR.Close()
+		defer replyW.Close()
+		t.Setenv("TEAR_CHANNEL_FDS", fmt.Sprintf(" %d , %d ", requestR.Fd(), replyW.Fd()))
+		in, out, err := openChannel()
+		if err != nil {
+			t.Fatalf("openChannel with padded FDS: %v", err)
+		}
+		inFile, ok := in.(*os.File)
+		if !ok {
+			t.Fatalf("padded FDS reader is %T, want *os.File", in)
+		}
+		outFile, ok := out.(*os.File)
+		if !ok {
+			t.Fatalf("padded FDS writer is %T, want *os.File", out)
+		}
+		if inFile.Fd() != requestR.Fd() || outFile.Fd() != replyW.Fd() {
+			t.Fatalf("padded FDS descriptors = %d,%d; want %d,%d", inFile.Fd(), outFile.Fd(), requestR.Fd(), replyW.Fd())
+		}
+		closeChannel(in)
+		if _, err := inFile.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("closeChannel left the FDS input open: stat error = %v, want os.ErrClosed", err)
+		}
+	})
+
+	t.Run("malformed-falls-through-to-stdio", func(t *testing.T) {
+		soh848ClearChannelEnv(t)
+		t.Setenv("TEAR_CHANNEL_FDS", "not-fds")
+		oldIn, oldOut := os.Stdin, os.Stdout
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stdinR.Close()
+		defer stdinW.Close()
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stdoutR.Close()
+		defer stdoutW.Close()
+		os.Stdin, os.Stdout = stdinR, stdoutW
+		defer func() { os.Stdin, os.Stdout = oldIn, oldOut }()
+		in, out, err := openChannel()
+		if err != nil {
+			t.Fatalf("openChannel with malformed FDS: %v", err)
+		}
+		if in != stdinR || out != stdoutW {
+			t.Fatalf("malformed FDS returned %T/%T, want the current stdio", in, out)
+		}
+		closeChannel(in)
+		if _, err := stdinR.Stat(); err != nil {
+			t.Fatalf("closeChannel closed stdio input: %v", err)
+		}
+		if _, err := stdoutW.Stat(); err != nil {
+			t.Fatalf("closeChannel closed stdio output: %v", err)
+		}
+	})
+}
+
+// TestChannelSocketHelloRules pins the default name and the empty-token
+// omission in the hello (channel.js:99-100,269).
+func TestChannelSocketHelloRules(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		unsetHost bool
+		host      string
+		token     string
+		wantName  string
+		wantToken bool
+	}{
+		{name: "default-name", unsetHost: true, token: "expected-token", wantName: "main", wantToken: true},
+		{name: "empty-token", host: "host-from-env", token: "", wantName: "host-from-env", wantToken: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			soh848ClearChannelEnv(t)
+			if tc.unsetHost {
+				soh848UnsetEnv(t, "TEAR_HOST")
+			} else {
+				t.Setenv("TEAR_HOST", tc.host)
+			}
+			t.Setenv("TEAR_SOCKET_TOKEN", tc.token)
+			ln := soh848Listener(t)
+			t.Setenv("TEAR_SOCKET", "tcp://"+ln.Addr().String())
+			accepted := soh848Accept(ln)
+			in, _, err := openChannel()
+			if err != nil {
+				t.Fatalf("openChannel socket hello: %v", err)
+			}
+			defer soh848CloseReader(in)
+			var conn net.Conn
+			select {
+			case result := <-accepted:
+				if result.err != nil {
+					t.Fatalf("accept socket hello: %v", result.err)
+				}
+				conn = result.conn
+			case <-time.After(5 * time.Second):
+				t.Fatal("socket hello did not connect")
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(conn).ReadString('\n')
+			if err != nil {
+				t.Fatalf("read socket hello: %v", err)
+			}
+			var hello map[string]any
+			if err := json.Unmarshal([]byte(line), &hello); err != nil {
+				t.Fatalf("hello is not JSON: %v (%q)", err, line)
+			}
+			if hello["v"] != float64(4) || hello["hello"] != "host" || hello["name"] != tc.wantName {
+				t.Fatalf("hello = %+v, want v=4, hello=host, name=%q", hello, tc.wantName)
+			}
+			token, ok := hello["token"]
+			if ok != tc.wantToken {
+				t.Fatalf("hello token presence = %v, want %v (hello %+v)", ok, tc.wantToken, hello)
+			}
+			if tc.wantToken && token != tc.token {
+				t.Fatalf("hello token = %q, want %q", token, tc.token)
+			}
+		})
+	}
+}
+
+// TestChannelSocketIPC proves that a path in TEAR_SOCKET goes through the
+// unix dial branch, rather than the TCP branch (channel.js:30-68,77-117).
+func TestChannelSocketIPC(t *testing.T) {
+	root := filepath.Join("..", "..", ".tmp")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(root, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socketPath := filepath.Join(dir, "s")
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen on unix socket %q: %v", socketPath, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	soh848ClearChannelEnv(t)
+	t.Setenv("TEAR_SOCKET", socketPath)
+	t.Setenv("TEAR_HOST", "ipc-host")
+	accepted := soh848Accept(ln)
+	in, _, err := openChannel()
+	if err != nil {
+		t.Fatalf("openChannel with IPC TEAR_SOCKET: %v", err)
+	}
+	defer soh848CloseReader(in)
+	var conn net.Conn
+	select {
+	case result := <-accepted:
+		if result.err != nil {
+			t.Fatalf("accept IPC socket: %v", result.err)
+		}
+		conn = result.conn
+	case <-time.After(5 * time.Second):
+		t.Fatal("IPC TEAR_SOCKET did not connect")
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read IPC hello: %v", err)
+	}
+	var hello map[string]any
+	if err := json.Unmarshal([]byte(line), &hello); err != nil {
+		t.Fatalf("IPC hello is not JSON: %v (%q)", err, line)
+	}
+	if hello["hello"] != "host" || hello["name"] != "ipc-host" {
+		t.Fatalf("IPC hello = %+v, want host name ipc-host", hello)
+	}
+}
+
+// TestChannelSocketTargetForms pins the parser forms in channel.js:30-68.
+func TestChannelSocketTargetForms(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		host  string
+		port  int
+	}{
+		{name: "surrounding-whitespace", value: " 127.0.0.1:1234 ", host: "127.0.0.1", port: 1234},
+		{name: "trailing-slash", value: "127.0.0.1:1234/", host: "127.0.0.1", port: 1234},
+		{name: "localhost", value: "localhost:1234", host: "127.0.0.1", port: 1234},
+		{name: "brackets", value: "[::1]:1234", host: "::1", port: 1234},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, err := channelSocketTarget(tc.value)
+			if err != nil {
+				t.Fatalf("channelSocketTarget(%q): %v", tc.value, err)
+			}
+			if target == nil {
+				t.Fatalf("channelSocketTarget(%q) returned an IPC target", tc.value)
+			}
+			if target.host != tc.host || target.port != tc.port {
+				t.Fatalf("channelSocketTarget(%q) = %+v, want host %q port %d", tc.value, target, tc.host, tc.port)
+			}
+		})
+	}
+}
+
+func TestChannelAddrBracketStrip(t *testing.T) {
+	host, port, err := channelAddrParts("[::1]:1234")
+	if err != nil {
+		t.Fatalf("channelAddrParts with brackets: %v", err)
+	}
+	if host != "::1" || port != 1234 {
+		t.Fatalf("channelAddrParts brackets = %q, %d; want ::1, 1234", host, port)
+	}
+}
+
+func TestChannelSocketRejectsInvalidName(t *testing.T) {
+	soh848ClearChannelEnv(t)
+	t.Setenv("TEAR_HOST", string([]byte{0xff}))
+	t.Setenv("TEAR_SOCKET", "tcp://bad")
+	_, _, err := openChannel()
+	if err == nil || !strings.Contains(err.Error(), "host's name") {
+		t.Fatalf("invalid name error = %v, want name UTF-8 validation", err)
 	}
 }
 
