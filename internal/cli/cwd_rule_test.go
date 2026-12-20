@@ -151,3 +151,41 @@ func TestCwdRuleExistingLegacyStateStillInitialized(t *testing.T) {
 		})
 	}
 }
+
+func TestCwdRuleDispatchRelativeStateDoesNotWriteGitignore(t *testing.T) {
+	env, repo := commandFixture(t)
+	env, _ = hcFixture(t, env, repo, "t1")
+	env["SOHO_DIR"] = ".state with 'quotes'"
+	brief := filepath.Join(repo, "brief.md")
+	if err := os.WriteFile(brief, []byte("# Goal\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sd := filepath.Join(repo, ".state with 'quotes'", "ws")
+	code, stdout, stderr := runCwdRuleCommand(t, env, "dispatch", "worker", brief, "--no-wait")
+	want := cwdRuleMissingWant("worker", sd, repo)
+	if code != 3 || stdout != "" || stderr != want {
+		t.Fatalf("dispatch relative state: code=%d stdout=%q stderr=%q; want exit 3 and stderr=%q", code, stdout, stderr, want)
+	}
+	for _, path := range []string{sd, filepath.Join(repo, ".state with 'quotes'"), filepath.Join(repo, ".gitignore")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("dispatch relative state wrote %s (err=%v)", path, err)
+		}
+	}
+}
+
+func TestCwdRuleCompactRelativeStateDoesNotWriteGitignore(t *testing.T) {
+	env, repo := commandFixture(t)
+	env, _ = hcFixture(t, env, repo, "t1")
+	env["SOHO_DIR"] = ".state with 'quotes'"
+	sd := filepath.Join(repo, ".state with 'quotes'", "ws")
+	code, stdout, stderr := runCwdRuleCommand(t, env, "compact", "absent")
+	want := cwdRuleMissingWant("absent", sd, repo)
+	if code != 3 || stdout != "" || stderr != want {
+		t.Fatalf("compact relative state: code=%d stdout=%q stderr=%q; want exit 3 and stderr=%q", code, stdout, stderr, want)
+	}
+	for _, path := range []string{sd, filepath.Join(repo, ".state with 'quotes'"), filepath.Join(repo, ".gitignore")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("compact relative state wrote %s (err=%v)", path, err)
+		}
+	}
+}

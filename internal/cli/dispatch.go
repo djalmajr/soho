@@ -390,14 +390,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		core.DieFriction("dispatch: --when-idle cannot be combined with "+other, 2, frictionLogPath, "dispatch")
 	}
-	// Resolve the state dir before the advisory transport so a missing dir
-	// refuses without probing the worker or taking the lifecycle lock. Keep
-	// the advisory in its original position when the state dir exists.
-	sd := core.StateDirPath(ctx, env, cwd)
-	missingState := false
-	if _, err := os.Stat(sd); os.IsNotExist(err) {
-		missingState = true
-	} else {
+	// Run has already made a read-only state probe. Its friction log is set
+	// only for an existing state directory, so use that result without
+	// resolving the command's state path before the baseline position.
+	stateDirExists := frictionLogPath != ""
+	if stateDirExists {
 		dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
 	}
 	// One shared ceiling for every --no-wait wait. The deferred recovery
@@ -425,9 +422,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// Resolve the native command before any compact step, task state,
 	// collaboration cleanup or interaction with the worker.
 	platform.LauncherPath(env)
+	stateEnv := env
+	if !stateDirExists {
+		stateEnv = env.Clone()
+		stateEnv["SOHO_NOWRITE"] = "1"
+	}
+	sd := core.StateDirPath(ctx, stateEnv, cwd)
 	refusedSD = sd
 	ceilingSD = sd
-	if missingState {
+	if _, err := os.Stat(sd); os.IsNotExist(err) {
 		message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
 		message += "; " + releaseCwdRule(cwd)
 		core.DieFriction(message, 3, frictionLogPath, "dispatch")
