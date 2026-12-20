@@ -340,6 +340,76 @@ func liveNestedCoreKeptFresh(parent, sd string, snapshot []core.CopyRow, remap f
 	return liveNestedCoreKept(parent, rows, remap)
 }
 
+// removalGate is the last check a removal runs right before the recursive
+// removal, after the hook window (SOH-865 slice 2): the claim a removal
+// path wrote before its nested check makes every registration inside the
+// parent fail (core.UpsertCopies), and the gate closes what is left — a
+// registered child nested in the target with a live core on a fresh
+// registry read, or a registration the claim refused inside the target
+// (recorded in the sidecar): either keeps the copy, the removal is
+// abandoned and the gate's caller clears the claim. sd is the state dir;
+// snapshot are the rows the run read before (the fallback of the fresh
+// read); remap translates a registered child path to its current spelling
+// when the tree moved (the copies release phase two, the gc idle discard).
+type removalGate struct {
+	sd       string
+	snapshot []core.CopyRow
+	remap    func(string) string
+}
+
+// keepCause returns the kept-line cause when the removal of target must be
+// abandoned: a live claim covers target and the fresh registry read finds
+// a nested live core, or a refusal was recorded inside target. "" lets the
+// removal run. A claim or registry read that fails keeps the copy: the
+// gate cannot prove the window is clean.
+func (g removalGate) keepCause(target string) string {
+	unlock, err := core.LockCopies(g.sd)
+	if err != nil {
+		return fmt.Sprintf("cannot lock the registry for the removal check (%v)", err)
+	}
+	claims, refusals, readErr := core.ReadCopiesRemovingHeld(g.sd)
+	unlock()
+	if readErr != nil {
+		return fmt.Sprintf("cannot read the removing claims (%v)", readErr)
+	}
+	covered := false
+	for _, claim := range claims {
+		if core.RemovingClaimStale(claim.PID, claim.Started) {
+			continue
+		}
+		if removalClaimCovers(claim.Path, target) {
+			covered = true
+			break
+		}
+	}
+	if !covered {
+		return ""
+	}
+	rows, err := core.ReadCopies(g.sd)
+	if err != nil {
+		return fmt.Sprintf("cannot read copy registry %s (%v)", core.CopiesFile(g.sd), err)
+	}
+	if cause := liveNestedCoreKept(target, rows, g.remap); cause != "" {
+		return cause
+	}
+	for _, refusal := range refusals {
+		if removalClaimCovers(target, refusal.Target) {
+			return fmt.Sprintf("registration of %s was refused while the copy was being removed; the removal is abandoned", refusal.Target)
+		}
+	}
+	return ""
+}
+
+// removalClaimCovers reports whether candidate sits at or below parent by
+// filesystem identity — the containment the nested checks run (canonical
+// spellings, case folded on darwin and Windows), so a claim, a row or a
+// refused target spelled through an alias, the macOS system alias or a
+// case alias is covered too.
+func removalClaimCovers(parent, candidate string) bool {
+	parentCanonical, parentOK := canonicalCopyPath(parent)
+	return nestedCopyInside(parent, parentCanonical, parentOK, candidate)
+}
+
 // nestedCopyInside reports whether the registered copy candidate sits under
 // parent by filesystem identity: the canonical spellings of both —
 // canonicalCopyPath, the resolution copies add and release already apply,

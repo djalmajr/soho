@@ -996,15 +996,23 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, scan.keptLine(resolved))
 			continue
 		}
+		// The claim makes every registration inside the copy fail from the
+		// last nested check on, until the removal finishes or is abandoned
+		// (SOH-865 slice 2).
+		if err := claimRemoving(sd, row.Path, env); err != nil {
+			_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%v)\n", row.Path, err)
+			continue
+		}
 		// A registered copy nested under this one hosts its own core: the
 		// recursive removal would delete it with the parent (SOH-865 F3).
 		// The read is fresh at removal time and the containment runs by
 		// filesystem identity (SOH-865 review round 2 F1).
 		if cause := liveNestedCoreKeptFresh(row.Path, sd, rows, nil); cause != "" {
+			clearRemovingClaim(sd, row.Path)
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, cause)
 			continue
 		}
-		if err := removeCopy(resolved, parentInfo); err != nil {
+		if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
 			if errors.Is(err, errCopyChanged) {
 				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", row.Path)
 			} else {
@@ -1111,13 +1119,21 @@ func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, s
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, scan.keptLine(copyResolved))
 			return true
 		}
+		// The claim makes every registration inside the copy fail from the
+		// last nested check on, until the removal finishes or is abandoned
+		// (SOH-865 slice 2).
+		if err := claimRemoving(sd, path, env); err != nil {
+			_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%v)\n", path, err)
+			return true
+		}
 		// Fresh at removal time, identity containment as the registered
 		// removals run (SOH-865 review round 2 F1).
 		if cause := liveNestedCoreKeptFresh(copyResolved, sd, rows, nil); cause != "" {
+			clearRemovingClaim(sd, path)
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, cause)
 			return true
 		}
-		if err := removeCopy(copyResolved, parentInfo); err != nil {
+		if err := removeCopy(copyResolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
 			if errors.Is(err, errCopyChanged) {
 				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", path)
 			} else {

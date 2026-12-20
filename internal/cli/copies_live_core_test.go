@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1256,5 +1258,440 @@ func TestCopiesLiveCoreStopCommandQuotesHome(t *testing.T) {
 	}
 	if strings.Contains(got, "HOME="+home+" ") {
 		t.Fatalf("the home is unquoted in %q", got)
+	}
+}
+
+// --- SOH-865 slice 2: the public nested-registration windows. A removal
+// path claims its copy (and, when it renames the tree, the discard itself)
+// under the registry lock before its last nested check; every registration
+// inside the claim fails (core.UpsertCopies) and the refusal is recorded,
+// so the removal's last gate keeps the parent instead of deleting the
+// child with its live core. The four tests below are the reviewer's public
+// probes (release, gc idle, copies release phase two and the drop window)
+// copied in with the refusal asserted; the remaining tests cover the claim
+// lifecycle: staleness, the outside-parent control and the clear after a
+// finished removal.
+
+// newRegistrationFixtureDir makes a directory under the short live-core
+// root for a registration-side test.
+func newRegistrationFixtureDir(t *testing.T, base, name string) string {
+	t.Helper()
+	dir := filepath.Join(base, name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestCopiesLiveCoreRegistrationReleaseWindowRefusedKeepsParent is the
+// release probe: a child registered through public copies add after the
+// run's nested check and inside the removal window is refused (exit 2, the
+// claim's line), the removal is abandoned, and the child with its live
+// core stays.
+func TestCopiesLiveCoreRegistrationReleaseWindowRefusedKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, host, spare, _ := newOwnedLiveCoreFixture(t, false)
+	child := filepath.Join(host, "n")
+	hooked := false
+	addCode := -1
+	original := removeCopyHook
+	removeCopyHook = func(path string) {
+		if path != host || hooked {
+			return
+		}
+		hooked = true
+		if err := os.MkdirAll(child, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		makeLiveCoreSocket(t, child, true)
+		ctx := core.LoadConfig(f.env, f.cwd)
+		addCode = copiesAdd([]string{child}, &ctx, f.env, f.cwd)
+	}
+	t.Cleanup(func() { removeCopyHook = original })
+	f.env["SOHO_AGENT"] = "worker"
+	code, out, errOut := f.run(t, f.env, "release", "worker")
+	if code != 0 {
+		t.Fatalf("release failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if !hooked {
+		t.Fatal("the public registration hook did not run")
+	}
+	if addCode != 2 {
+		t.Fatalf("copies add inside the removal window returned %d; want 2: the claim refuses it (stderr=%q)", addCode, errOut)
+	}
+	if !strings.Contains(errOut, "copies add: refusing") || !strings.Contains(errOut, "is being removed") {
+		t.Fatalf("stderr=%q; want the copies add refusal line naming the claim", errOut)
+	}
+	if !strings.Contains(errOut, "kept") || !strings.Contains(errOut, child) {
+		t.Fatalf("stderr=%q; want the gate's kept line naming the refused registration %s", errOut, child)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("the child registered through copies add during release was removed: %v (stderr=%q)", err, errOut)
+	}
+	if _, err := os.Stat(host); err != nil {
+		t.Fatalf("the parent kept for the refused registration was removed: %v", err)
+	}
+	conn, err := net.DialTimeout("unix", liveHerdrCoreSocket(child), 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("the child's listener stopped answering: %v", err)
+	}
+	_ = conn.Close()
+	if _, err := os.Stat(spare); !os.IsNotExist(err) {
+		t.Fatalf("the unrelated copy stayed: %v", err)
+	}
+	rows := f.copiesRows(t)
+	if len(rows) != 1 || rows[0].Path != host {
+		t.Fatalf("registry rows=%#v; want only the kept parent's line", rows)
+	}
+	claims, refusals, err := core.ReadCopiesRemoving(f.stateDir(t))
+	if err != nil || len(claims) != 0 || len(refusals) != 0 {
+		t.Fatalf("claims=%#v refusals=%#v err=%v; want the abandoned removal's claim cleared", claims, refusals, err)
+	}
+}
+
+// TestCopiesLiveCoreRegistrationGcIdleWindowRefusedKeepsDiscard is the
+// gc idle-owner probe: a child registered through public copies add inside
+// the discard window (after the rename, before the recursive removal) is
+// refused, and the discard with the child and its live core stays.
+func TestCopiesLiveCoreRegistrationGcIdleWindowRefusedKeepsDiscard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	g, _, _, _ := newIdleLiveCoreFixture(t, false)
+	var discard, child string
+	hooked := false
+	addCode := -1
+	original := removeCopyHook
+	removeCopyHook = func(path string) {
+		if !strings.Contains(path, ".soho-gc-") || hooked {
+			return
+		}
+		hooked = true
+		discard = path
+		child = filepath.Join(path, "n")
+		if err := os.MkdirAll(child, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		makeLiveCoreSocket(t, child, true)
+		ctx := core.LoadConfig(g.f.env, g.f.cwd)
+		addCode = copiesAdd([]string{child}, &ctx, g.f.env, g.f.cwd)
+	}
+	t.Cleanup(func() { removeCopyHook = original })
+	code, out, errOut := g.f.run(t, g.f.env, "gc", "--yes")
+	if code != 0 {
+		t.Fatalf("gc failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if !hooked {
+		t.Fatal("the gc idle probe did not reach the discard")
+	}
+	if addCode != 2 {
+		t.Fatalf("copies add inside the gc idle discard window returned %d; want 2: the discard's claim refuses it (stderr=%q)", addCode, errOut)
+	}
+	if !strings.Contains(errOut, "copies add: refusing") || !strings.Contains(errOut, "is being removed") {
+		t.Fatalf("stderr=%q; want the copies add refusal line naming the claim", errOut)
+	}
+	if !strings.Contains(out, discard) || !strings.Contains(out, "kept") {
+		t.Fatalf("out=%q; want the kept line naming the discard %s", out, discard)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("the child registered through copies add in the gc idle window was removed: %v (out=%q)", err, out)
+	}
+	if _, err := os.Stat(discard); err != nil {
+		t.Fatalf("the discard kept for the refused registration was removed: %v", err)
+	}
+	conn, err := net.DialTimeout("unix", liveHerdrCoreSocket(child), 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("the child's listener stopped answering: %v", err)
+	}
+	_ = conn.Close()
+	claims, refusals, err := core.ReadCopiesRemoving(g.f.stateDir(t))
+	if err != nil || len(claims) != 0 || len(refusals) != 0 {
+		t.Fatalf("claims=%#v refusals=%#v err=%v; want the abandoned removal's claims cleared", claims, refusals, err)
+	}
+}
+
+// TestCopiesLiveCoreRegistrationCopiesReleaseWindowRefusedKeepsDiscard is
+// the copies release phase-two probe: a discard-spelled child registered
+// through public copies add after the phase-one check is refused, and the
+// copy stays at its discard with the child and its live core.
+func TestCopiesLiveCoreRegistrationCopiesReleaseWindowRefusedKeepsDiscard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := newCopiesFixture(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+	addReleaseReport(t, f.stateDir(t), "worker", false)
+	base := newLiveCoreRoot(t)
+	host := filepath.Join(base, "host")
+	if err := os.MkdirAll(host, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.writeCopies(t, []core.CopyRow{{Path: host, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"}})
+	var discard, child string
+	hooked := false
+	addCode := -1
+	original := removeCopyHook
+	removeCopyHook = func(path string) {
+		if !strings.Contains(path, ".soho-gc-") || hooked {
+			return
+		}
+		hooked = true
+		discard = path
+		child = filepath.Join(path, "n")
+		if err := os.MkdirAll(child, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		makeLiveCoreSocket(t, child, true)
+		ctx := core.LoadConfig(f.env, f.cwd)
+		addCode = copiesAdd([]string{child}, &ctx, f.env, f.cwd)
+	}
+	t.Cleanup(func() { removeCopyHook = original })
+	f.env["SOHO_AGENT"] = "worker"
+	code, out, errOut := f.run(t, f.env, "copies", "release", host)
+	if code != 0 {
+		t.Fatalf("copies release failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if !hooked {
+		t.Fatal("the phase-two probe did not reach the discard")
+	}
+	if addCode != 2 {
+		t.Fatalf("copies add inside the phase-two window returned %d; want 2: the discard's claim refuses it (stderr=%q)", addCode, errOut)
+	}
+	if !strings.Contains(errOut, "copies add: refusing") || !strings.Contains(errOut, "is being removed") {
+		t.Fatalf("stderr=%q; want the copies add refusal line naming the claim", errOut)
+	}
+	if !strings.Contains(errOut, "the copy stays at "+discard) {
+		t.Fatalf("stderr=%q; want the kept line naming the discard %s", errOut, discard)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("the discard-spelled child registered through copies add was removed: %v (stderr=%q)", err, errOut)
+	}
+	if _, err := os.Stat(discard); err != nil {
+		t.Fatalf("the discard kept for the refused registration was removed: %v", err)
+	}
+	conn, err := net.DialTimeout("unix", liveHerdrCoreSocket(child), 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("the child's listener stopped answering: %v", err)
+	}
+	_ = conn.Close()
+	claims, refusals, err := core.ReadCopiesRemoving(f.stateDir(t))
+	if err != nil || len(claims) != 0 || len(refusals) != 0 {
+		t.Fatalf("claims=%#v refusals=%#v err=%v; want the abandoned removal's claims cleared", claims, refusals, err)
+	}
+}
+
+// TestCopiesLiveCoreRegistrationCopiesReleaseDropWindowRefusedKeepsChild
+// is the drop-window arm of the same probe: the phase-one registry section
+// holds the registry lock, so a registration inside it cannot reach the
+// claim check at all — it fails on the lock instead, and the run refuses
+// rather than removing the tree: the child stays, unregistered.
+func TestCopiesLiveCoreRegistrationCopiesReleaseDropWindowRefusedKeepsChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := newCopiesFixture(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+	addReleaseReport(t, f.stateDir(t), "worker", false)
+	base := newLiveCoreRoot(t)
+	host := filepath.Join(base, "host")
+	if err := os.MkdirAll(host, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.writeCopies(t, []core.CopyRow{{Path: host, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"}})
+	oldTimeout := core.CopiesLockTimeout
+	core.CopiesLockTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { core.CopiesLockTimeout = oldTimeout })
+	var discard, child string
+	hooked := false
+	original := copiesReleaseDrop
+	copiesReleaseDrop = func(sd string, removed map[string]bool) error {
+		entries, err := os.ReadDir(filepath.Dir(host))
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), "host.soho-gc-") {
+				continue
+			}
+			discard = filepath.Join(filepath.Dir(host), entry.Name())
+			child = filepath.Join(discard, "n")
+			if err := os.MkdirAll(child, 0o700); err != nil {
+				return err
+			}
+			makeLiveCoreSocket(t, child, true)
+			// The registration panics the run through the lock refusal
+			// (DieFriction), so the probe marks the window before it.
+			hooked = true
+			ctx := core.LoadConfig(f.env, f.cwd)
+			copiesAdd([]string{child}, &ctx, f.env, f.cwd)
+			break
+		}
+		if !hooked {
+			t.Fatal("the drop-window probe did not reach the discard")
+		}
+		return original(sd, removed)
+	}
+	t.Cleanup(func() { copiesReleaseDrop = original })
+	f.env["SOHO_AGENT"] = "worker"
+	code, out, errOut := f.run(t, f.env, "copies", "release", host)
+	if !hooked {
+		t.Fatalf("the drop-window probe did not reach the discard: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if code == 0 {
+		t.Fatalf("the registration inside the locked section succeeded; want the run to refuse: out=%q stderr=%q", out, errOut)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("the child created in the drop window was removed: %v (code=%d stderr=%q)", err, code, errOut)
+	}
+	for _, row := range f.copiesRows(t) {
+		if row.Path == child {
+			t.Fatalf("the registration inside the locked section reached the registry: %#v", row)
+		}
+	}
+}
+
+// TestCopiesLiveCoreRegistrationOutsideRemovingParentUnaffected is the
+// scope control: the claim refuses only what sits inside the claimed copy
+// — a registration of a sibling copy succeeds while the parent is claimed.
+func TestCopiesLiveCoreRegistrationOutsideRemovingParentUnaffected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := newCopiesFixture(t, nil)
+	base := newLiveCoreRoot(t)
+	claimed := newRegistrationFixtureDir(t, base, "claimed")
+	sibling := newRegistrationFixtureDir(t, base, "sibling")
+	insideClaimed := newRegistrationFixtureDir(t, claimed, "n")
+	insideSibling := newRegistrationFixtureDir(t, sibling, "n")
+	sd := f.stateDir(t)
+	if err := core.ClaimCopiesRemoving(sd, claimed, os.Getpid(), ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = core.ClearCopiesRemoving(sd, claimed) })
+	if code, out, errOut := f.run(t, f.env, "copies", "add", insideClaimed); code != 2 {
+		t.Fatalf("copies add inside the claimed copy returned %d; want 2: out=%q stderr=%q", code, out, errOut)
+	}
+	if code, out, errOut := f.run(t, f.env, "copies", "add", insideSibling); code != 0 {
+		t.Fatalf("copies add outside the claimed copy returned %d; want 0: out=%q stderr=%q", code, out, errOut)
+	}
+	rows := f.copiesRows(t)
+	if len(rows) != 1 || rows[0].Path != insideSibling {
+		t.Fatalf("registry rows=%#v; want only the sibling's line", rows)
+	}
+}
+
+// TestCopiesLiveCoreRegistrationStaleClaimDoesNotBlock covers the claim's
+// expiry: a claim whose process is proved gone, or whose pid reads as
+// another start (a reused pid), never blocks a registration; the control
+// arm keeps a claim of this very process with its real start identity and
+// the registration is refused.
+func TestCopiesLiveCoreRegistrationStaleClaimDoesNotBlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := newCopiesFixture(t, nil)
+	base := newLiveCoreRoot(t)
+	claimed := newRegistrationFixtureDir(t, base, "claimed")
+	child := newRegistrationFixtureDir(t, claimed, "n")
+	sd := f.stateDir(t)
+	// A pid the kernel proves gone: a reaped child of this test.
+	dead := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := dead.Run(); err != nil {
+		t.Fatal(err)
+	}
+	deadPid := dead.Process.Pid
+	if err := core.ClaimCopiesRemoving(sd, claimed, deadPid, "test-start-identity"); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := f.run(t, f.env, "copies", "add", child); code != 0 {
+		t.Fatalf("a claim of a gone pid blocked the registration: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	// A reused pid: this process, with a start identity it does not have.
+	if err := core.ClaimCopiesRemoving(sd, claimed, os.Getpid(), "not-the-real-start"); err != nil {
+		t.Fatal(err)
+	}
+	reusedChild := newRegistrationFixtureDir(t, claimed, "n2")
+	if code, out, errOut := f.run(t, f.env, "copies", "add", reusedChild); code != 0 {
+		t.Fatalf("a claim of a reused pid blocked the registration: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	// The control: this process with its real start identity stays live.
+	identity, _, live := platform.ProcStartIdentity(os.Getpid(), platform.Env{})
+	if live != platform.ProcRunning || identity == "" {
+		t.Skipf("the platform cannot read this process's start identity (live=%d); the staleness control needs it", live)
+	}
+	if err := core.ClaimCopiesRemoving(sd, claimed, os.Getpid(), identity); err != nil {
+		t.Fatal(err)
+	}
+	liveChild := newRegistrationFixtureDir(t, claimed, "n3")
+	if code, out, errOut := f.run(t, f.env, "copies", "add", liveChild); code != 2 {
+		t.Fatalf("a claim of this live process returned %d; want 2: out=%q stderr=%q", code, out, errOut)
+	}
+}
+
+// TestCopiesLiveCoreRegistrationClaimClearedAfterRemoval is the
+// lifecycle control: a removal that runs to completion leaves no claim and
+// no refusal behind, and the copies it removes go as they did before the
+// claim existed.
+func TestCopiesLiveCoreRegistrationClaimClearedAfterRemoval(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, host, spare, _ := newOwnedLiveCoreFixture(t, false)
+	code, out, errOut := f.run(t, f.env, "release", "worker")
+	if code != 0 {
+		t.Fatalf("release failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	for _, path := range []string{host, spare} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s was not removed: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(core.CopiesRemovingFile(f.stateDir(t))); !os.IsNotExist(err) {
+		t.Fatalf("the removing-claims sidecar stayed after a finished removal: %v", err)
+	}
+	claims, refusals, err := core.ReadCopiesRemoving(f.stateDir(t))
+	if err != nil || len(claims) != 0 || len(refusals) != 0 {
+		t.Fatalf("claims=%#v refusals=%#v err=%v; want none", claims, refusals, err)
+	}
+}
+
+// TestCopiesLiveCoreRegistrationMutationCopyRefusedInsideRemovingParent
+// is the mutation-copy arm of the registration refusal: the row of a copy
+// made inside a claimed parent stays out of the registry, with the same
+// not-registered warning every refused registration prints.
+func TestCopiesLiveCoreRegistrationMutationCopyRefusedInsideRemovingParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := newCopiesFixture(t, nil)
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+	f.env["SOHO_AGENT"] = "worker"
+	base := newLiveCoreRoot(t)
+	claimed := newRegistrationFixtureDir(t, base, "claimed")
+	dest := newRegistrationFixtureDir(t, claimed, "copy")
+	sd := f.stateDir(t)
+	if err := core.ClaimCopiesRemoving(sd, claimed, os.Getpid(), ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = core.ClearCopiesRemoving(sd, claimed) })
+	oldErr := platform.Stderr
+	var errOut bytes.Buffer
+	platform.Stderr = &errOut
+	t.Cleanup(func() { platform.Stderr = oldErr })
+	worker, pane, _ := registerMutationCopy(f.env, f.cwd, filepath.Join(f.repo, "source"), dest)
+	// The refusal keeps the attribution the command would have written on
+	// the origin marker: the generic error path returns "-" instead.
+	if worker != "worker" || pane != "p-worker" {
+		t.Fatalf("registerMutationCopy returned (%q, %q); want the roster owner and pane of the refused copy", worker, pane)
+	}
+	if !strings.Contains(errOut.String(), "copy not registered") || !strings.Contains(errOut.String(), "is being removed") {
+		t.Fatalf("stderr=%q; want the not-registered warning naming the claim", errOut.String())
+	}
+	for _, row := range f.copiesRows(t) {
+		if row.Path == dest {
+			t.Fatalf("the copy inside the claimed parent reached the registry: %#v", row)
+		}
 	}
 }

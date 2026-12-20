@@ -860,6 +860,16 @@ func registerMutationCopy(env platform.Env, cwd, source, dest string) (worker, t
 		Report:  report,
 	}
 	if err := upsertCopies(sd, row); err != nil {
+		var removing *core.CopiesRemovingError
+		if errors.As(err, &removing) {
+			// A removal path claims its copy and every registration inside
+			// it while the claim is live (SOH-865 slice 2): the copy stays
+			// unregistered, with the same warning as every other refused
+			// registration, and the origin marker still carries the
+			// attribution.
+			mutationCopyNotRegistered(removing.Cause)
+			return owner, pane, workspace
+		}
 		if err = queueCopy("mutation-copy", sd, row, err, env); err != nil {
 			mutationCopyNotRegistered(err.Error())
 			return
