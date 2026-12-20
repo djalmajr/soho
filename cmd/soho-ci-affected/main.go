@@ -35,6 +35,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/djalmajr/soho/internal/gitenv"
 )
 
 // goPackage is the subset of go list -json fields the rule needs.
@@ -169,6 +171,7 @@ func allPackagesTrigger(changed []string) bool {
 func changedFiles(root, base, head string) ([]string, error) {
 	cmd := exec.Command("git", "diff", "--name-only", "--no-renames", "-z", base, head)
 	cmd.Dir = root
+	cmd.Env = gitenv.ScrubList(os.Environ())
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
