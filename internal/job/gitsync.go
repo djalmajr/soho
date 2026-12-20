@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -133,12 +134,17 @@ func (g *GitSync) ghTimeout() time.Duration {
 	return g.limited(g.GhTimeout)
 }
 
-// gitEnv is the subprocess environment for git steps: GIT_TERMINAL_PROMPT=0
-// so a push that would ask for credentials fails instead of hanging.
+// gitEnv is the subprocess environment for git steps: the scrubbed
+// environment (gitenv.Scrub, SOH-879 — an inherited GIT_DIR, GIT_WORK_TREE,
+// GIT_CONFIG_PARAMETERS or a trace variable cannot redirect these probes
+// into the caller's repository) plus GIT_TERMINAL_PROMPT=0, so a push that
+// would ask for credentials fails instead of hanging. Variables outside the
+// scrub list — GIT_SSH_COMMAND, GIT_ASKPASS, SSH_AUTH_SOCK, HOME, PATH —
+// are kept: the push keeps authenticating as before.
 func (g *GitSync) gitEnv() platform.Env {
 	env := g.Env.Clone()
 	env["GIT_TERMINAL_PROMPT"] = "0"
-	return env
+	return platform.Env(gitenv.Scrub(env))
 }
 
 // ghEnv is the subprocess environment for gh steps: GH_PROMPT_DISABLED=1.
