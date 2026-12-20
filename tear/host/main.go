@@ -102,6 +102,14 @@ const (
 	// lingers as an unreaped zombie, which runs no program. The bound keeps
 	// close bounded; it never withholds a signal.
 	closeExitWait = 5 * time.Second
+	// closeHandoffWait bounds how long close's fallback waits for a
+	// supervisor handoff in flight to finish (SOH-882, PR #917 review F1):
+	// on a re-arm the previous supervisor can still hold the lock and its
+	// identity file while the sidecar already names the new one, so the
+	// proof fails for a pid that is simply not the holder yet. The bound
+	// keeps close bounded; at it an unproven pid is reported as the
+	// leftover it always was, never signalled.
+	closeHandoffWait = 5 * time.Second
 )
 
 // names is the worker-name pool the choices offer: a handful of distinct
@@ -163,6 +171,15 @@ type liveProc struct {
 // killProcess sends the kill a close's stop sends; it is the one seam a test
 // replaces to observe the signal without a second process.
 var killProcess = func(p *os.Process) error { return p.Signal(os.Kill) }
+
+// coreRecordsReadHook runs after close has read the core's records and
+// before it reads any record's supervisor sidecar (SOH-882): a re-arm
+// landing between those two reads leaves the record close holds over a
+// sidecar already naming the new supervisor — the handoff window on the
+// finished record's branch. It is empty in production: the fake core's
+// exit-delay knob and the test's own launch open the window, and no
+// product path sets it.
+var coreRecordsReadHook = func() {}
 
 // stop signals the held process only while the host still holds it
 // unreaped: a reaped process (done) is never signalled, and a process whose
@@ -788,9 +805,15 @@ func sortedKeys(m map[string]int) []string {
 // proven identities and then waits, bounded, for the signalled processes to
 // leave: a pid no proof stands behind is never signalled — it may belong to
 // another process now — and the leftover is reported in close's result (and
-// on stderr), never silently ignored. On Unix the proof is the supervisor's
-// identity under its lock and one signal ends its whole process group;
-// Windows keeps its baseline bare-pid fallback until SOH-848.
+// on stderr), never silently ignored. A proof that fails while a handoff is
+// in flight — the sidecar already names the new supervisor while the
+// previous one still holds the lock and its identity, a re-arm's shape
+// (SOH-882) — waits, bounded (closeHandoffWait), for the handoff to finish
+// and re-reads the identity before concluding there is no proven holder;
+// unproven at the bound, the newest named supervisor stays the reported
+// leftover. On Unix the proof is the supervisor's identity under its lock
+// and one signal ends its whole process group; Windows keeps its baseline
+// bare-pid fallback until SOH-848.
 func (h *host) closeTrial() []leftover {
 	t := h.trial
 	if t == nil {
@@ -800,7 +823,9 @@ func (h *host) closeTrial() []leftover {
 	for _, p := range t.procs {
 		p.stop()
 	}
-	for _, rec := range readCoreRecords(t.coreDir) {
+	recs := readCoreRecords(t.coreDir)
+	coreRecordsReadHook()
+	for _, rec := range recs {
 		// The fake core's own kill ends a live child and answers only once
 		// the supervisor's process has exited, whatever the record's state
 		// (a finished record's supervisor may still be exiting), so close
@@ -826,9 +851,11 @@ func (h *host) closeTrial() []leftover {
 			// it to leave. A supervisor no proof stands behind is never
 			// signalled either: its sidecar pid may belong to another process
 			// now — and while it runs it is reported as the record's leftover
-			// instead of being silently skipped (SOH-874 review follow-up).
-			// Windows keeps its baseline (the signal function fails closed
-			// there until SOH-848).
+			// instead of being silently skipped (SOH-874 review follow-up). A
+			// handoff that rewrote the record while the wait ran ends the
+			// proven holder's whole group — the new generation's child with it
+			// (SOH-882). Windows keeps its baseline (the signal function fails
+			// closed there until SOH-848).
 			leftovers = append(leftovers, signalFinishedSupervisor(t.coreDir, rec.Name, supPid)...)
 			continue
 		}
