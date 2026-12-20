@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -200,6 +201,11 @@ type sqliteSubprocessMeasurement struct {
 // TestOpenCodeSQLiteSubprocess/expiry-return-at-deadline.
 func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int, stdout, stderr string, m sqliteSubprocessMeasurement) {
 	t.Helper()
+	// The launch and post-check bounds are anchored at OS creation instants
+	// (SOH-869, SOH-881); off the shipped platforms fakecli records none.
+	if fakecli.ProcStartResolution == 0 {
+		t.Skip("no OS process creation instant on " + runtime.GOOS)
+	}
 	code, stdout, stderr, _ = runCmdSpawn(t, f, []string{"worker", "--timeout", "2400ms"})
 	m.returned = time.Now()
 	records := readSQLiteSubprocessRecords(t, f.bin)

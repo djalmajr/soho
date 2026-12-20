@@ -112,7 +112,7 @@ func TestCallProcStartsRecordTheOSCreationOfEachCall(t *testing.T) {
 		// The run window holds the creation within the platform's
 		// resolution and nothing more: a creation placed through a
 		// whole-second boot time could sit up to a second early (SOH-881).
-		if created[i].Before(before.Add(-ProcStartResolution)) || created[i].After(after) {
+		if created[i].Before(before.Add(-ProcStartResolution)) || created[i].After(after.Add(ProcStartResolution)) {
 			t.Errorf("call %d: creation %s outside the run window %v .. %v (resolution %s)", i, created[i], before, after, ProcStartResolution)
 		}
 	}
